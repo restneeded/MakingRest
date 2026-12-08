@@ -19,3 +19,6 @@ crates/makingrest-app/ui/dist/
 crates/makingrest-app/gen/
 # The schema v2 store the memory migration test reads.
 !fixtures/memory/v2/memory.db
+
+# Local state folder if MAKINGREST_HOME points into the repo
+.makingrest/
