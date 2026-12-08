@@ -1,0 +1,257 @@
+{
+  "generated_at_ms": 1796736195545,
+  "records": [
+    {
+      "confidence": 0.5,
+      "confirmations": 0,
+      "contradictions": 0,
+      "evidence": 2,
+      "helped": 0,
+      "history": 2,
+      "id": 1,
+      "kind": "failure",
+      "linked": [],
+      "misled": 0,
+      "scope": "project:app",
+      "shown": 0,
+      "status": "active",
+      "superseded_by": null
+    },
+    {
+      "confidence": 0.6800000071525574,
+      "confirmations": 2,
+      "contradictions": 0,
+      "evidence": 3,
+      "helped": 2,
+      "history": 3,
+      "id": 2,
+      "kind": "lesson",
+      "linked": [
+        1
+      ],
+      "misled": 0,
+      "scope": "project:app",
+      "shown": 2,
+      "status": "active",
+      "superseded_by": null
+    },
+    {
+      "confidence": 0.5,
+      "confirmations": 0,
+      "contradictions": 0,
+      "evidence": 1,
+      "helped": 0,
+      "history": 1,
+      "id": 3,
+      "kind": "fact",
+      "linked": [],
+      "misled": 1,
+      "scope": "project:app",
+      "shown": 1,
+      "status": "active",
+      "superseded_by": null
+    },
+    {
+      "confidence": 0.800000011920929,
+      "confirmations": 0,
+      "contradictions": 0,
+      "evidence": 1,
+      "helped": 0,
+      "history": 1,
+      "id": 4,
+      "kind": "preference",
+      "linked": [],
+      "misled": 0,
+      "scope": "global",
+      "shown": 0,
+      "status": "active",
+      "superseded_by": null
+    },
+    {
+      "confidence": 0.5,
+      "confirmations": 0,
+      "contradictions": 0,
+      "evidence": 1,
+      "helped": 0,
+      "history": 1,
+      "id": 5,
+      "kind": "fact",
+      "linked": [],
+      "misled": 0,
+      "scope": "global",
+      "shown": 1,
+      "status": "active",
+      "superseded_by": null
+    },
+    {
+      "confidence": 0.5,
+      "confirmations": 0,
+      "contradictions": 0,
+      "evidence": 1,
+      "helped": 0,
+      "history": 1,
+      "id": 6,
+      "kind": "failure",
+      "linked": [],
+      "misled": 0,
+      "scope": "project:other",
+      "shown": 0,
+      "status": "active",
+      "superseded_by": null
+    },
+    {
+      "confidence": 0.125,
+      "confirmations": 0,
+      "contradictions": 2,
+      "evidence": 3,
+      "helped": 0,
+      "history": 5,
+      "id": 7,
+      "kind": "lesson",
+      "linked": [],
+      "misled": 0,
+      "scope": "project:other",
+      "shown": 0,
+      "status": "retired",
+      "superseded_by": null
+    },
+    {
+      "confidence": 0.5,
+      "confirmations": 0,
+      "contradictions": 0,
+      "evidence": 1,
+      "helped": 0,
+      "history": 2,
+      "id": 8,
+      "kind": "lesson",
+      "linked": [],
+      "misled": 0,
+      "scope": "project:app",
+      "shown": 0,
+      "status": "superseded",
+      "superseded_by": 9
+    },
+    {
+      "confidence": 0.5,
+      "confirmations": 0,
+      "contradictions": 0,
+      "evidence": 1,
+      "helped": 0,
+      "history": 1,
+      "id": 9,
+      "kind": "lesson",
+      "linked": [],
+      "misled": 0,
+      "scope": "project:app",
+      "shown": 0,
+      "status": "active",
+      "superseded_by": null
+    },
+    {
+      "confidence": 0.5,
+      "confirmations": 0,
+      "contradictions": 0,
+      "evidence": 1,
+      "helped": 0,
+      "history": 2,
+      "id": 10,
+      "kind": "fact",
+      "linked": [],
+      "misled": 0,
+      "scope": "project:app",
+      "shown": 0,
+      "status": "retired",
+      "superseded_by": null
+    },
+    {
+      "confidence": 0.5,
+      "confirmations": 0,
+      "contradictions": 0,
+      "evidence": 1,
+      "helped": 0,
+      "history": 1,
+      "id": 11,
+      "kind": "fact",
+      "linked": [],
+      "misled": 0,
+      "scope": "project:app",
+      "shown": 0,
+      "status": "active",
+      "superseded_by": null
+    }
+  ],
+  "searches": [
+    {
+      "ids": [
+        2,
+        11,
+        1
+      ],
+      "name": "build in app"
+    },
+    {
+      "ids": [
+        1,
+        2,
+        11,
+        3,
+        9
+      ],
+      "name": "fingerprint"
+    },
+    {
+      "ids": [
+        3,
+        9
+      ],
+      "name": "cargo in app"
+    },
+    {
+      "ids": [
+        6
+      ],
+      "name": "npm in other"
+    },
+    {
+      "ids": [
+        5
+      ],
+      "name": "powershell anywhere"
+    },
+    {
+      "ids": [
+        2,
+        4,
+        11,
+        5,
+        3,
+        9,
+        1
+      ],
+      "name": "everything in app"
+    },
+    {
+      "ids": [
+        9,
+        8
+      ],
+      "name": "inactive too"
+    },
+    {
+      "ids": [
+        2,
+        9,
+        8,
+        7
+      ],
+      "name": "lessons only"
+    },
+    {
+      "ids": [
+        2,
+        11
+      ],
+      "name": "windows platform"
+    }
+  ]
+}

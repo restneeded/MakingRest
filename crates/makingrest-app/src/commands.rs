@@ -1,0 +1,573 @@
+//! The commands the window can call, and the app's shared state.
+
+use crate::backend::{self, Launched, ResumeRequest, RunSummary, StartRequest};
+use crate::catalog::{self, ProviderModels};
+use crate::defaults::{self, Defaults};
+use crate::keys::{self, TestResult};
+use crate::memory_view;
+use makingrest_core::inbox;
+use makingrest_core::paths;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use tauri::State;
+
+pub struct AppState {
+    state_dir: PathBuf,
+    /// Runs this window started, by run id.
+    launched: Mutex<HashMap<String, Launched>>,
+    /// The model catalog from the last listing, kept until Refresh or a key change.
+    catalog: Mutex<Option<Vec<ProviderModels>>>,
+}
+
+impl AppState {
+    fn cli(&self) -> Result<PathBuf, String> {
+        backend::find_cli().ok_or_else(|| {
+            "Could not find the makingrest CLI. Reinstall MakingRest, or set MAKINGREST_CLI to its path.".to_string()
+        })
+    }
+
+    /// Whether a process is running this run: one the app started, or one from the
+    /// command line that is keeping its live marker fresh.
+    fn live(&self, id: &str) -> bool {
+        let started_here = {
+            let mut launched = self.launched.lock().unwrap_or_else(|e| e.into_inner());
+            match launched.get_mut(id) {
+                Some(l) => matches!(l.child.try_wait(), Ok(None)),
+                None => false,
+            }
+        };
+        started_here || inbox::is_live(&paths::run_dir(&self.state_dir, id))
+    }
+
+    fn forget_catalog(&self) {
+        *self.catalog.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn output_of(&self, id: &str) -> Option<String> {
+        let launched = self.launched.lock().unwrap_or_else(|e| e.into_inner());
+        launched
+            .get(id)
+            .and_then(|l| fs::read_to_string(&l.output).ok())
+    }
+}
+
+#[derive(Serialize)]
+struct Overview {
+    version: &'static str,
+    state_dir: String,
+    cli: Option<String>,
+    /// The user's Desktop folder, where a run works when no folder is chosen.
+    desktop_dir: String,
+    platform: &'static str,
+}
+
+#[tauri::command]
+async fn overview(state: State<'_, AppState>) -> Result<Overview, String> {
+    Ok(Overview {
+        version: env!("CARGO_PKG_VERSION"),
+        state_dir: state.state_dir.display().to_string(),
+        cli: backend::find_cli().map(|p| p.display().to_string()),
+        desktop_dir: desktop_folder().display().to_string(),
+        platform: std::env::consts::OS,
+    })
+}
+
+#[tauri::command]
+async fn list_runs(state: State<'_, AppState>) -> Result<Vec<RunSummary>, String> {
+    let tasks = backend::open_tasks(&state.state_dir);
+    Ok(backend::run_ids(&state.state_dir)
+        .iter()
+        .map(|id| backend::summarize(&state.state_dir, id, tasks.as_ref(), state.live(id)))
+        .collect())
+}
+
+#[derive(Serialize)]
+struct RunDetail {
+    summary: RunSummary,
+    events: Vec<backend::EventOut>,
+    tasks: Vec<backend::TaskOut>,
+    screens: Vec<String>,
+    memory: Vec<backend::MemoryOut>,
+    output: Option<String>,
+    run_dir: String,
+    /// Messages the person sent that the run has not read yet.
+    queued: Vec<inbox::Queued>,
+}
+
+#[tauri::command]
+async fn run_detail(
+    state: State<'_, AppState>,
+    id: String,
+    from_seq: u64,
+) -> Result<RunDetail, String> {
+    if !backend::valid_run_id(&id) {
+        return Err(format!("`{id}` is not a run id"));
+    }
+    let dir = &state.state_dir;
+    let tasks = backend::open_tasks(dir);
+    Ok(RunDetail {
+        summary: backend::summarize(dir, &id, tasks.as_ref(), state.live(&id)),
+        events: backend::events_from(dir, &id, from_seq),
+        tasks: backend::tasks_of(tasks.as_ref(), &id),
+        screens: backend::screens_of(dir, &id),
+        memory: backend::memory_for_run(dir, &id),
+        output: state.output_of(&id),
+        run_dir: paths::run_dir(dir, &id).display().to_string(),
+        queued: inbox::pending(&paths::run_dir(dir, &id)),
+    })
+}
+
+#[tauri::command]
+async fn screenshot(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> Result<String, String> {
+    backend::screenshot(&state.state_dir, &id, &name)
+}
+
+#[tauri::command]
+async fn start_run(state: State<'_, AppState>, request: StartRequest) -> Result<String, String> {
+    let args = backend::run_args(&request)?;
+    let cli = state.cli()?;
+    // No folder chosen means the user's Desktop.
+    let workdir = match request.workdir.trim() {
+        "" => desktop_folder(),
+        dir => PathBuf::from(dir),
+    };
+    fs::create_dir_all(&workdir)
+        .map_err(|e| format!("could not create {}: {e}", workdir.display()))?;
+    let launched = backend::launch(&cli, &args, Some(&workdir), &state.state_dir)?;
+    let id = launched.run_id.clone();
+    state
+        .launched
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id.clone(), launched);
+    Ok(id)
+}
+
+#[tauri::command]
+async fn resume_run(state: State<'_, AppState>, request: ResumeRequest) -> Result<String, String> {
+    let args = backend::resume_args(&request)?;
+    let cli = state.cli()?;
+    let launched = backend::launch(&cli, &args, None, &state.state_dir)?;
+    let id = launched.run_id.clone();
+    state
+        .launched
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id.clone(), launched);
+    Ok(id)
+}
+
+#[derive(Serialize)]
+struct SendResult {
+    /// The run was going and will read the message at its next step.
+    queued: bool,
+    /// The run had ended or stopped, so it was continued with the message.
+    continued: bool,
+}
+
+/// Sends a message to a run. A run that is going reads it at its next step. A run that
+/// has ended or stopped is continued with it, as a follow up.
+#[tauri::command]
+async fn send_message(
+    state: State<'_, AppState>,
+    id: String,
+    text: String,
+) -> Result<SendResult, String> {
+    if !backend::valid_run_id(&id) {
+        return Err(format!("`{id}` is not a run id"));
+    }
+    let run_dir = paths::run_dir(&state.state_dir, &id);
+    if !paths::events_path(&state.state_dir, &id).is_file() {
+        return Err(format!("There is no run `{id}`."));
+    }
+    inbox::push(&run_dir, &text)?;
+    let live = {
+        let dir = state.state_dir.clone();
+        let started_here = {
+            let mut launched = state.launched.lock().unwrap_or_else(|e| e.into_inner());
+            launched
+                .get_mut(&id)
+                .is_some_and(|l| matches!(l.child.try_wait(), Ok(None)))
+        };
+        let id = id.clone();
+        started_here
+            || tauri::async_runtime::spawn_blocking(move || {
+                inbox::is_live(&paths::run_dir(&dir, &id))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    if live {
+        return Ok(SendResult {
+            queued: true,
+            continued: false,
+        });
+    }
+    let args = backend::resume_args(&ResumeRequest {
+        run: id.clone(),
+        ..ResumeRequest::default()
+    })?;
+    let cli = state.cli()?;
+    let dir = state.state_dir.clone();
+    let launched =
+        tauri::async_runtime::spawn_blocking(move || backend::launch(&cli, &args, None, &dir))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| {
+                format!("Your message is saved, but the run could not be continued: {e}")
+            })?;
+    state
+        .launched
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, launched);
+    Ok(SendResult {
+        queued: false,
+        continued: true,
+    })
+}
+
+/// Asks a run to stop with `makingrest stop`, the same switch the CLI and the hotkey use.
+#[tauri::command]
+async fn stop_run(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    if !backend::valid_run_id(&id) {
+        return Err(format!("`{id}` is not a run id"));
+    }
+    let cli = state.cli()?;
+    let args = ["stop".to_string(), "--run".into(), id];
+    backend::run_cli(&cli, &args, &state.state_dir).map(|out| out.trim().to_string())
+}
+
+#[tauri::command]
+async fn list_windows(state: State<'_, AppState>) -> Result<Value, String> {
+    let cli = state.cli()?;
+    let out = backend::run_cli(&cli, &["windows".into(), "--json".into()], &state.state_dir)?;
+    serde_json::from_str(&out).map_err(|e| format!("could not read the window list: {e}"))
+}
+
+#[tauri::command]
+async fn memory_list(
+    state: State<'_, AppState>,
+    include_inactive: bool,
+) -> Result<Vec<backend::MemoryOut>, String> {
+    backend::memory_list(&state.state_dir, include_inactive)
+}
+
+#[tauri::command]
+async fn memory_history(
+    state: State<'_, AppState>,
+    id: u64,
+) -> Result<Vec<backend::HistoryOut>, String> {
+    backend::memory_history(&state.state_dir, id)
+}
+
+#[tauri::command]
+async fn memory_projects(
+    state: State<'_, AppState>,
+) -> Result<Vec<memory_view::ProjectOut>, String> {
+    memory_view::memory_projects(&state.state_dir)
+}
+
+/// Pin, unpin, retire, restore, delete, or purge a record.
+#[tauri::command]
+async fn memory_update(state: State<'_, AppState>, id: u64, op: String) -> Result<String, String> {
+    memory_view::memory_update(&state.state_dir, id, &op)
+}
+
+#[tauri::command]
+async fn memory_set_scope(
+    state: State<'_, AppState>,
+    id: u64,
+    scope: String,
+) -> Result<(), String> {
+    memory_view::memory_set_scope(&state.state_dir, id, &scope)
+}
+
+#[tauri::command]
+async fn memory_edit(
+    state: State<'_, AppState>,
+    id: u64,
+    trigger: String,
+    action: String,
+) -> Result<(), String> {
+    memory_view::memory_edit(&state.state_dir, id, &trigger, &action)
+}
+
+#[tauri::command]
+async fn memory_merge(state: State<'_, AppState>, keep: u64, other: u64) -> Result<(), String> {
+    memory_view::memory_merge(&state.state_dir, keep, other)
+}
+
+#[tauri::command]
+async fn memory_proposal(state: State<'_, AppState>, id: u64, accept: bool) -> Result<(), String> {
+    memory_view::memory_proposal(&state.state_dir, id, accept)
+}
+
+#[tauri::command]
+async fn memory_card(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<memory_view::CardOut, String> {
+    memory_view::memory_card(&state.state_dir, &project_id)
+}
+
+#[tauri::command]
+async fn memory_save_layout(
+    state: State<'_, AppState>,
+    project_id: String,
+    sections: Vec<memory_view::SectionOut>,
+) -> Result<memory_view::CardOut, String> {
+    memory_view::memory_save_layout(&state.state_dir, &project_id, &sections)
+}
+
+#[tauri::command]
+async fn memory_rescan(state: State<'_, AppState>, project_id: String) -> Result<String, String> {
+    memory_view::memory_rescan(&state.state_dir, &project_id)
+}
+
+#[tauri::command]
+async fn memory_review(state: State<'_, AppState>) -> Result<memory_view::ReviewOut, String> {
+    memory_view::memory_review(&state.state_dir)
+}
+
+#[tauri::command]
+async fn memory_run(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<memory_view::RunMemoryOut, String> {
+    if !backend::valid_run_id(&id) {
+        return Err(format!("`{id}` is not a run id"));
+    }
+    memory_view::memory_run(&state.state_dir, &id)
+}
+
+/// Adds a note with `makingrest memory --add`, so it gets the same starting confidence as
+/// a note added from the CLI.
+#[tauri::command]
+async fn memory_add(
+    state: State<'_, AppState>,
+    text: String,
+    kind: String,
+    project: Option<String>,
+) -> Result<String, String> {
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err("Write the note first.".into());
+    }
+    let cli = state.cli()?;
+    let mut args = vec![
+        "memory".to_string(),
+        "--add".into(),
+        text,
+        "--kind".into(),
+        kind,
+    ];
+    if let Some(project) = project
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+    {
+        args.push("--project".into());
+        args.push(project);
+    }
+    backend::run_cli(&cli, &args, &state.state_dir).map(|out| out.trim().to_string())
+}
+
+#[tauri::command]
+async fn settings(state: State<'_, AppState>) -> Result<backend::Settings, String> {
+    Ok(backend::settings(&state.state_dir))
+}
+
+#[tauri::command]
+async fn save_settings(
+    state: State<'_, AppState>,
+    raw: String,
+) -> Result<backend::Settings, String> {
+    backend::save_settings(&state.state_dir, &raw)
+}
+
+#[tauri::command]
+async fn get_defaults(state: State<'_, AppState>) -> Result<Defaults, String> {
+    defaults::read(&state.state_dir)
+}
+
+#[tauri::command]
+async fn save_defaults(state: State<'_, AppState>, defaults: Defaults) -> Result<Defaults, String> {
+    defaults::save(&state.state_dir, &defaults)
+}
+
+/// Saves a key in the system key store. The key comes in once and is never sent back.
+#[tauri::command]
+async fn save_key(
+    state: State<'_, AppState>,
+    provider: String,
+    key: String,
+) -> Result<backend::Settings, String> {
+    keys::save_key(&state.state_dir, &provider, &key)?;
+    state.forget_catalog();
+    Ok(backend::settings(&state.state_dir))
+}
+
+#[tauri::command]
+async fn remove_key(
+    state: State<'_, AppState>,
+    provider: String,
+) -> Result<backend::Settings, String> {
+    keys::remove_key(&provider)?;
+    state.forget_catalog();
+    Ok(backend::settings(&state.state_dir))
+}
+
+#[tauri::command]
+async fn test_key(state: State<'_, AppState>, provider: String) -> Result<TestResult, String> {
+    let dir = state.state_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || keys::test_key(&dir, &provider))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn model_suggestions(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let tasks = backend::open_tasks(&state.state_dir);
+    let recent: Vec<RunSummary> = backend::run_ids(&state.state_dir)
+        .iter()
+        .take(30)
+        .map(|id| backend::summarize(&state.state_dir, id, tasks.as_ref(), false))
+        .collect();
+    Ok(backend::model_suggestions(&state.state_dir, &recent))
+}
+
+/// Opens a folder, such as a run folder or the state folder, in the file manager.
+/// Every model each ready provider offers. The answer is kept for the session, and
+/// `refresh` asks the providers again.
+#[tauri::command]
+async fn list_models(
+    state: State<'_, AppState>,
+    refresh: bool,
+) -> Result<Vec<ProviderModels>, String> {
+    if !refresh
+        && let Some(kept) = state
+            .catalog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    {
+        return Ok(kept);
+    }
+    let dir = state.state_dir.clone();
+    let fresh = tauri::async_runtime::spawn_blocking(move || catalog::list_all(&dir))
+        .await
+        .map_err(|e| e.to_string())??;
+    *state.catalog.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
+    Ok(fresh)
+}
+
+/// A small preview of an image file, as a data URL, for the visual goal thumbnails.
+#[tauri::command]
+async fn image_preview(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || backend::image_preview(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_folder(path: String) -> Result<(), String> {
+    let path = PathBuf::from(path);
+    if !path.is_dir() {
+        return Err(format!("{} is not a folder", path.display()));
+    }
+    let opener = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
+        .arg(&path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not open {}: {e}", path.display()))
+}
+
+/// The monitors, for the monitor pickers.
+#[tauri::command]
+async fn list_monitors() -> Result<Vec<makingrest_control::Monitor>, String> {
+    let mut desktop = makingrest_control::native_desktop().map_err(|e| e.to_string())?;
+    desktop.monitors().map_err(|e| e.to_string())
+}
+
+/// Flashes each monitor's number on that monitor.
+#[tauri::command]
+async fn identify_monitors() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut desktop = makingrest_control::native_desktop().map_err(|e| e.to_string())?;
+        desktop
+            .identify(std::time::Duration::from_millis(2500))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn desktop_folder() -> PathBuf {
+    paths::desktop_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn run_app() {
+    let state_dir = paths::default_state_dir().unwrap_or_else(|| PathBuf::from(".makingrest"));
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(AppState {
+            state_dir,
+            launched: Mutex::new(HashMap::new()),
+            catalog: Mutex::new(None),
+        })
+        .invoke_handler(tauri::generate_handler![
+            overview,
+            list_runs,
+            run_detail,
+            screenshot,
+            start_run,
+            resume_run,
+            send_message,
+            stop_run,
+            list_windows,
+            memory_list,
+            memory_history,
+            memory_add,
+            memory_projects,
+            memory_update,
+            memory_set_scope,
+            memory_edit,
+            memory_merge,
+            memory_proposal,
+            memory_card,
+            memory_save_layout,
+            memory_rescan,
+            memory_review,
+            memory_run,
+            settings,
+            save_settings,
+            model_suggestions,
+            get_defaults,
+            save_defaults,
+            save_key,
+            remove_key,
+            test_key,
+            list_models,
+            image_preview,
+            open_folder,
+            list_monitors,
+            identify_monitors,
+        ])
+        .run(tauri::generate_context!())
+        .expect("MakingRest could not open its window");
+}

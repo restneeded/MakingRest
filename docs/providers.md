@@ -1,0 +1,219 @@
+# Model providers
+
+MakingRest can use a model from whichever provider you like. You pick one with `--model <provider>:<model>`, and the key comes from an environment variable or from a key you saved in the app or with `makingrest keys set`. Nothing about a run changes with the provider: the same tools, the same budgets, and the same event log.
+
+```
+makingrest run --goal "..." --model anthropic:claude-sonnet-4-5
+makingrest run --goal "..." --model openai:gpt-4.1
+makingrest run --goal "..." --model gemini:gemini-2.5-flash
+makingrest run --goal "..." --model ollama:qwen2.5-coder:14b
+makingrest run --goal "..." --model openrouter:stealth/tinsel-alpha
+```
+
+Everything after the first colon is the model id, exactly as the provider names it, so ids with slashes or their own colons work. `makingrest providers` lists every provider it knows, its base URL, and whether its key variable is set. It never prints a key.
+
+The model needs to support tool calls. MakingRest works only through tools.
+
+## Built in providers
+
+| Provider | Talks to | Key variable | Default base URL |
+|---|---|---|---|
+| `openai` | OpenAI chat completions | `OPENAI_API_KEY` | `https://api.openai.com/v1` |
+| `anthropic` | Anthropic Messages API | `ANTHROPIC_API_KEY` | `https://api.anthropic.com` |
+| `gemini` | Gemini `generateContent` | `GEMINI_API_KEY` | `https://generativelanguage.googleapis.com/v1beta` |
+| `openrouter` | OpenRouter | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` |
+| `venice` | Venice | `VENICE_API_KEY` | `https://api.venice.ai/api/v1` |
+| `azure` | Azure OpenAI | `AZURE_OPENAI_API_KEY` | none, set `AZURE_OPENAI_ENDPOINT` |
+| `xai` | xAI | `XAI_API_KEY` | `https://api.x.ai/v1` |
+| `groq` | Groq | `GROQ_API_KEY` | `https://api.groq.com/openai/v1` |
+| `together` | Together AI | `TOGETHER_API_KEY` | `https://api.together.xyz/v1` |
+| `deepseek` | DeepSeek | `DEEPSEEK_API_KEY` | `https://api.deepseek.com` |
+| `mistral` | Mistral | `MISTRAL_API_KEY` | `https://api.mistral.ai/v1` |
+| `ollama` | Ollama | `OLLAMA_API_KEY`, optional | `http://localhost:11434/v1` |
+| `lmstudio` | LM Studio | `LMSTUDIO_API_KEY`, optional | `http://localhost:1234/v1` |
+| `vllm` | vLLM | `VLLM_API_KEY`, optional | `http://localhost:8000/v1` |
+| `llamacpp` | llama.cpp server | `LLAMACPP_API_KEY`, optional | `http://localhost:8080/v1` |
+| `compat` | any OpenAI compatible server | whatever `--api-key-env` names | none, pass `--base-url` |
+
+OpenAI, Anthropic, and Gemini have their own adapters. Everything else in the table, and anything you add yourself, goes through one OpenAI compatible adapter that speaks `/chat/completions`. The OpenAI Responses API is not used. Chat completions covers tools and images for every model MakingRest needs today.
+
+## Setting a key
+
+A key is looked up in this order:
+
+1. The provider's environment variable, such as `OPENROUTER_API_KEY`.
+2. The key saved for that provider in Windows Credential Manager, as a generic credential named `MakingRest/<provider>`, such as `MakingRest/openrouter`.
+
+So an environment variable always wins, and the CLI and the desktop app find the same keys. Keys are never written to the config file.
+
+The easiest way is the app: Settings, Keys. Paste the key, press Save, then Test. The window only ever learns whether a key is set and where it came from. It never gets the key back.
+
+From a terminal:
+
+```
+makingrest keys set openrouter     # asks for the key without showing it
+makingrest keys list               # set or not set for each provider, never the key
+makingrest keys remove openrouter  # removes the saved key, not the environment variable
+```
+
+`keys set` also reads one line from standard input when it is piped, which suits scripts.
+
+**Test.** The Test button makes the smallest call that proves a key works. For OpenRouter it is a one word chat with the free `stealth/tinsel-alpha` model. For the others it lists the provider's models, which costs nothing: `GET /models` for OpenAI compatible providers, `GET /v1/models` for Anthropic, `GET /models` for Gemini, and the models list for Azure.
+
+**Linux.** There is no key store on Linux, so `keys set` says so and keys come from environment variables only.
+
+To use an environment variable instead, on Windows set it for your user and open a new terminal:
+
+```
+[Environment]::SetEnvironmentVariable('ANTHROPIC_API_KEY', '<your key>', 'User')
+```
+
+On Linux, `export ANTHROPIC_API_KEY=<your key>` in your shell profile.
+
+A key is sent only in the request header its provider expects: `Authorization: Bearer` for OpenAI compatible servers, `api-key` for Azure, `x-api-key` for Anthropic, and `x-goog-api-key` for Gemini. It is never put in a URL, written to the event log, printed, or included in an error message. Error text from a provider has any key in it replaced with `<redacted>`.
+
+## Provider notes
+
+**OpenAI.** `--model openai:gpt-4.1`. If you set a reply limit in the config file, it is sent as `max_completion_tokens`, which newer OpenAI models need.
+
+**Anthropic.** `--model anthropic:claude-sonnet-4-5`. The API needs a reply limit on every request. It comes from the model's `max_output_tokens`, which defaults to 8192 for current Claude models. To turn on extended thinking, give the model a budget in the config file:
+
+```
+[models."anthropic:claude-sonnet-4-5"]
+thinking_budget = 8000
+```
+
+The budget is added to the reply limit, so the visible reply keeps its room.
+
+**Gemini.** `--model gemini:gemini-2.5-flash`. Tool schemas are trimmed to the JSON Schema keywords Gemini accepts. `thinking_budget` works here too and also asks for thought summaries, which go in the log.
+
+**OpenRouter.** `--model openrouter:<vendor>/<model>`, for example `openrouter:anthropic/claude-sonnet-4.5` or `openrouter:stealth/tinsel-alpha`. OpenRouter returns reasoning as `reasoning_details`, which MakingRest sends back on the following turns. Free and stealth models may log prompts on the provider side, so do not send anything private to them.
+
+**Azure OpenAI.** The model id is your deployment name. Set the endpoint and API version, then run:
+
+```
+[Environment]::SetEnvironmentVariable('AZURE_OPENAI_ENDPOINT', 'https://<resource>.openai.azure.com', 'User')
+[Environment]::SetEnvironmentVariable('AZURE_OPENAI_API_VERSION', '2024-10-21', 'User')
+makingrest run --goal "..." --model azure:<deployment name>
+```
+
+With an API version set, requests go to `/openai/deployments/<deployment>/chat/completions?api-version=...`. To use Azure's newer v1 API instead, leave the version unset and point the base URL at `https://<resource>.openai.azure.com/openai/v1`.
+
+**Ollama, LM Studio, vLLM, llama.cpp.** Start the server, then use its model name, such as `ollama:llama3.2` or `lmstudio:qwen2.5-coder-7b-instruct`. No key is needed. If the variable in the table is set, its value is sent as a bearer token, which suits a vLLM or llama.cpp server started with `--api-key`. Pick a model that handles tool calls well. Small local models often do not. The context window these servers use depends on how they were started, so tell MakingRest what it is (see Capabilities below).
+
+**Venice.** `--model venice:<model>`, for example `venice:qwen-4-max` or `venice:venice-uncensored-1-2`. Venice speaks OpenAI chat completions at `https://api.venice.ai/api/v1` with a bearer key from `VENICE_API_KEY`. Venice adds its own system prompt to every chat unless told not to, and that prompt would sit in front of MakingRest's instructions, so MakingRest sends `venice_parameters.include_venice_system_prompt = false` by default. To change that, or to use other Venice parameters, set the whole object in the config file:
+
+```
+[providers.venice.extra_body.venice_parameters]
+include_venice_system_prompt = false
+enable_web_search = "auto"
+```
+
+Venice adds and retires models often, so read the current ids from `GET https://api.venice.ai/api/v1/models` rather than from a list. Unknown hosted models are treated as taking images with a 128,000 token window, which fits most Venice text models. Set the real window in `[models."venice:<model>"]` if you want more (see Capabilities below).
+
+**xAI, Groq, Together, DeepSeek, Mistral.** Set the key and use the provider's own model id, such as `xai:grok-4`, `groq:llama-3.3-70b-versatile`, or `deepseek:deepseek-chat`.
+
+**Anything else that speaks OpenAI chat completions.** Use `compat` with a base URL and, if it needs one, the name of the variable holding its key:
+
+```
+makingrest run --goal "..." --model compat:<model id> --base-url https://example.com/v1 --api-key-env EXAMPLE_API_KEY
+```
+
+or give it a name in the config file, as below.
+
+## The config file
+
+The config file is optional. It lives at `config.toml` in the state folder, which is `%LOCALAPPDATA%\MakingRest\config.toml` on Windows and `~/.local/state/makingrest/config.toml` on Linux. `--config <file>` or the `MAKINGREST_CONFIG` variable point somewhere else.
+
+```
+# Used when --model is not given.
+default_model = "anthropic:claude-sonnet-4-5"
+
+# A provider of your own. kind is openai_compat (the default for a new name),
+# azure_openai, anthropic, or gemini.
+[providers.lab]
+kind = "openai_compat"
+base_url = "http://10.0.0.5:8000/v1"
+api_key_env = "LAB_API_KEY"
+default_model = "qwen3-32b"
+timeout_secs = 300
+headers = { "X-Team" = "infra" }
+# Header values read from environment variables, for anything secret.
+header_envs = { "X-Gateway-Token" = "LAB_GATEWAY_TOKEN" }
+# Added to the top level of every request body.
+extra_body = { temperature = 0.2 }
+# details (the default), content, or none. See Reasoning below.
+reasoning_passback = "details"
+
+[providers.lab.capabilities]
+context_window = 65536
+
+# Changing a built in provider works the same way.
+[providers.openrouter]
+extra_body = { reasoning = { effort = "low" } }
+
+# Settings for one model, keyed by the full spec.
+[models."ollama:llama3.2-vision"]
+images = true
+context_window = 32768
+
+[models."anthropic:claude-opus-4-1"]
+thinking_budget = 8000
+max_output_tokens = 16000
+```
+
+With the `lab` provider above, `--model lab` uses `qwen3-32b`, and `--model lab:other-model` picks another one.
+
+A config file with `api_key` in it is refused, with a message saying to use `api_key_env`.
+
+## Which setting wins
+
+When the same thing is set in more than one place, the first one in each list wins.
+
+* Model: `--model`, then `default_model` in the config file.
+* Model id, when the spec is only a provider name: `default_model` under that provider.
+* Base URL: `--base-url`, then the `<PROVIDER>_BASE_URL` variable (for example `OPENROUTER_BASE_URL` or `LAB_BASE_URL`, and `AZURE_OPENAI_ENDPOINT` for Azure), then `base_url` in the config file, then the built in default.
+* Key variable: `--api-key-env`, then `api_key_env` in the config file, then the built in one. The key itself always comes from that variable.
+* Capabilities and reply limits: `[models."<provider>:<model>"]`, then `[providers.<name>.capabilities]`, then the built in guess.
+* Thinking budget: `[models."<provider>:<model>"]`, then `[providers.<name>]`.
+
+## Capabilities
+
+Each model has a small record of what it can do:
+
+* `tools`: takes tool definitions. A model marked without tools is refused, because MakingRest needs them.
+* `images`: takes image input. `--image` with a model marked without images is refused before the run starts.
+* `reasoning`: returns reasoning that may need to be sent back.
+* `context_window`: tokens the model can hold. The runtime uses this to decide when to compact the conversation.
+* `max_output_tokens`: the reply limit for APIs that need one.
+
+The built in values are guesses from the model name. Current Claude, Gemini, and GPT models are known, along with a few families that are text only, such as DeepSeek and GPT 3.5.
+
+A model the table does not know is treated differently depending on where it runs:
+
+* On a hosted provider, it is assumed to take images, with a 128000 token window. If it cannot take images, the provider refuses the request and says so. This covers OpenRouter, xAI, Groq, Together, Mistral, Azure, and `compat` or a config defined provider pointed at a remote server.
+* On a local server, it is assumed to be text only, with an 8192 token window, unless the name says otherwise, for example `llava`, `vision`, or `gemma3`. Some local servers drop images without an error, so assuming they work would fail quietly. A server counts as local when the provider is `ollama`, `lmstudio`, `vllm`, or `llamacpp`, or when its base URL points at this machine: `localhost`, `127.0.0.1` or anything else under `127.`, `::1`, or `0.0.0.0`.
+
+`makingrest run` prints what it assumed on the `model` line at the start, and the config file corrects anything it got wrong, for example `images = true` under `[models."ollama:my-vision-model"]`.
+
+## Reasoning
+
+Some models return their reasoning along with the reply, and some of them want it back on the next turn, especially while tool calls are going on. MakingRest keeps it on the assistant message, writes it to the event log with the reply, and resends it in the provider's own format:
+
+* OpenRouter and other OpenAI compatible servers: the `reasoning_details` array goes back unchanged. Plain `reasoning` or `reasoning_content` text is logged. It is sent back as `reasoning_content` only when the provider has `reasoning_passback = "content"`, which some servers want for thinking with tool calls. `reasoning_passback = "none"` sends nothing back.
+* Anthropic: `thinking` and `redacted_thinking` blocks, signatures included, go back with the rest of the assistant turn exactly as received.
+* Gemini: parts carrying a `thoughtSignature` go back exactly as received, so each signature stays on its part.
+
+Reasoning from one provider is never sent to another. `makingrest log` marks replies that came with reasoning, and `makingrest log --json` shows it in full.
+
+## Errors and retries
+
+A 429, any 5xx (including Anthropic's 529), or a network failure is retried. A model call gets three attempts in all. Before each retry, MakingRest waits as long as the provider asked, if it asked:
+
+* a `Retry-After` header, as a number of seconds or an HTTP date,
+* a `retry-after-ms` header, which OpenAI and Azure send and which wins because it is more precise,
+* or, for Gemini, the `retryDelay` in the `RetryInfo` detail of the error body.
+
+A wait longer than 60 seconds is cut to 60. Without any of these, the wait is 2 seconds, then 4. If the wait would run past the run's time budget, the run ends instead of waiting. The `model_error` event records the wait the provider asked for and the wait used, and `makingrest log` shows it, as in `retrying in 7.0s`.
+
+A 401 or 403 ends the run and the message says to check the key. Other 4xx errors end the run with the provider's own message.

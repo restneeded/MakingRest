@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "../../target/installer-stage/makingrest.exe": "bin/makingrest.exe",
+      "../../target/installer-stage/makingrest-helper.exe": "bin/makingrest-helper.exe",
+      "installer/path.ps1": "installer/path.ps1"
+    }
+  }
+}

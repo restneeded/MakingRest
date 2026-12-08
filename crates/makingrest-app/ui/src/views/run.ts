@@ -1,0 +1,351 @@
+import { api, RunDetail, RunEvent, Task, TokenStats } from "../api";
+import { runMemoryCard } from "./memory";
+import { h, clear, status, short, when, duration, toast, errorText, count } from "../dom";
+import type { App } from "../main";
+
+const shotCache = new Map<string, string>();
+
+async function shot(id: string, name: string): Promise<string> {
+  const key = `${id}/${name}`;
+  if (!shotCache.has(key)) shotCache.set(key, await api.screenshot(id, name));
+  return shotCache.get(key)!;
+}
+
+function pre(text: string) {
+  return text ? h("pre", text) : null;
+}
+
+/** One event as a row of the timeline, or null for events that add nothing to read. */
+export function eventRow(e: RunEvent): HTMLElement | null {
+  const d = e.data || {};
+  const row = (cls: string, kind: string, ...body: any[]) =>
+    h(`div.ev${cls}`, h("div.seq", String(e.seq)), h("div", h("div.kind", kind), ...body));
+  switch (e.kind) {
+    case "run_started":
+      return row(".good", "Run started", h("div.text", `Model ${d.model || "?"} in ${d.workdir || "?"}`));
+    case "run_resumed":
+      return row(".good", `Resumed, session ${d.session ?? ""}`, h("div.text", `Model ${d.model || "?"} after ${d.steps ?? 0} steps`));
+    case "user_message": {
+      // Something the person typed while the run was going shows as their side of the chat.
+      if (typeof d.say === "string") {
+        return h("div.chat.you", h("div.bubble", h("div.who", "You"), h("div.text", d.say)));
+      }
+      const from = d.from || "user";
+      const text = String(d.text || "");
+      if (from === "runtime" || from === "system") return row("", "Runtime", pre(short(text, 1200)));
+      return row("", from === "user" ? "Goal" : from, h("div.text", text));
+    }
+    case "model_message": {
+      const calls: string[] = (d.tool_calls || []).map((c: any) => c.name);
+      // What the model says in words is its side of the chat. Steps with no words stay rows.
+      if (d.text && String(d.text).trim()) {
+        return h("div.chat.model", h("div.bubble",
+          h("div.who", `Model \u00b7 step ${d.step ?? ""}${d.reasoning ? " \u00b7 reasoned" : ""}`),
+          h("div.text", d.text),
+          calls.length ? h("div.chips", calls.map((c) => h("span.chip", c))) : null));
+      }
+      return row(".step", `Step ${d.step ?? ""}${d.reasoning ? " \u00b7 reasoned" : ""}`,
+        d.text ? h("div.text", d.text) : null,
+        calls.length ? h("div.chips", calls.map((c) => h("span.chip", c))) : null);
+    }
+    case "tool_call":
+      return row("", `Call ${d.name || ""}`, pre(short(String(d.arguments || ""), 600)));
+    case "tool_result":
+      return row(d.ok === false ? ".bad" : "", `${d.ok === false ? "Error" : "Result"} ${d.name || ""}`, pre(String(d.content || "")));
+    case "model_error":
+      return row(".bad", `Model error, attempt ${d.attempt ?? ""}`, h("div.text", String(d.message || "")));
+    case "verification": {
+      const passed = d.passed === true;
+      const what = passed ? "passed" : d.timed_out ? "failed, timed out" : d.visual ? "failed" : `failed, exit ${d.exit_code}`;
+      return row(passed ? ".good" : ".bad", `Check #${d.task ?? ""} ${what}`,
+        h("div.text", String(d.check || "")), !passed && d.output ? pre(String(d.output)) : null);
+    }
+    case "checkpoint":
+      return row("", d.task ? `Checkpoint after check #${d.task}` : "Checkpoint at the start",
+        d.git_commit ? h("div.text.mono", `git ${String(d.git_commit).slice(0, 10)}`) : null);
+    case "memory": {
+      const ids = d.record ? `#${d.record}` : (d.records || []).map((r: number) => `#${r}`).join(" ");
+      return row("", `Memory: ${String(d.action || "").replace(/_/g, " ")} ${ids}`, d.context ? h("div.text", short(String(d.context), 300)) : null);
+    }
+    case "stuck":
+      return row(".bad", `Stuck, rung ${d.rung_number ?? ""}: ${String(d.rung || "").replace(/_/g, " ")}`,
+        h("div.text", [d.description, d.detail].filter(Boolean).join(". ")));
+    case "compaction":
+      return row("", `Context reset: ${String(d.reason || "").replace(/_/g, " ")}`,
+        h("div.text", `About ${d.before_tokens ?? "?"} tokens down to ${d.after_tokens ?? "?"}`));
+    case "desktop": {
+      const state = d.stopped ? "stopped" : d.refused ? "refused" : d.ok ? (d.screen_changed === false ? "done, nothing changed" : "done") : "failed";
+      return row(d.refused || d.stopped || d.ok === false ? ".bad" : "", `Desktop ${d.tool || ""}: ${state}`,
+        d.reason ? h("div.text", String(d.reason)) : d.action ? h("div.text.mono", short(String(d.action), 240)) : null);
+    }
+    case "run_ended":
+      return row(d.end === "verified" || d.end === "finished" ? ".good" : ".bad", `Run ended: ${d.end || ""}`,
+        h("div.text", `${d.steps ?? 0} steps, ${d.tool_calls ?? 0} tool calls${d.detail ? `. ${d.detail}` : ""}`));
+    default:
+      return row("", e.kind, pre(JSON.stringify(d, null, 2)));
+  }
+}
+
+/** How full the conversation is, and the tokens the run has burned. */
+function contextCard(t: TokenStats, running: boolean): HTMLElement {
+  const used = t.totals.input + t.totals.output;
+  if (!t.totals.requests && !t.context_tokens) {
+    return h("div.card",
+      h("div.card-head", h("h3", "Context and tokens"), h("span.label", "waiting")),
+      h("div.empty", "Token counts show up after the first reply from the model."));
+  }
+  const limit = t.context_limit || t.compact_at || 0;
+  const pct = limit ? Math.min(100, Math.round((t.context_tokens * 100) / limit)) : 0;
+  const mark = t.context_limit && t.compact_at && t.compact_at < t.context_limit
+    ? Math.round((t.compact_at * 100) / t.context_limit) : null;
+  const near = t.compact_at ? t.context_tokens >= t.compact_at * 0.9 : false;
+  return h("div.card.ctx",
+    h("div.card-head", h("h3", "Context and tokens"), h("span.label", limit ? `${pct}% full` : "")),
+    h("div.ctx-body",
+      limit ? h(`div.ctx-bar${pct >= 85 ? ".hot" : ""}`,
+        h("div.fill", { style: `width:${pct}%` }),
+        mark !== null ? h("div.mark", { style: `left:${mark}%`, title: `Auto compaction at ${t.compact_at!.toLocaleString()} tokens` }) : null) : null,
+      h("div.ctx-line", h("b", count(t.context_tokens)), limit ? ` of ${count(limit)} tokens in the window` : " tokens in the window"),
+      t.compact_at ? h("div.hint", near
+        ? `Close to ${count(t.compact_at)}, where older steps are summarized to make room.`
+        : `Older steps are summarized automatically at ${count(t.compact_at)} tokens.`) : null,
+      h("dl.kv.tok",
+        h("dt", "Burned in total"), h("dd", `${count(used)}${running ? " so far" : ""}`),
+        h("dt", "Sent to the model"), h("dd", count(t.totals.input)),
+        h("dt", "Written by the model"), h("dd", count(t.totals.output)),
+        t.totals.cached ? h("dt", "Served from cache") : null, t.totals.cached ? h("dd", count(t.totals.cached)) : null,
+        h("dt", "Model calls"), h("dd", String(t.totals.requests)))));
+}
+
+function checksCard(tasks: Task[]): HTMLElement {
+  const passed = tasks.filter((t) => t.status === "verified").length;
+  return h("div.card",
+    h("div.card-head", h("h3", "Checks"), h("span.label", tasks.length ? `${passed} of ${tasks.length} passed` : "none")),
+    tasks.length
+      ? tasks.map((t) => h("div.check",
+          h("div.line1", h("span.desc", t.description || `Check #${t.id}`), status(t.status === "verified" ? "verified" : "open")),
+          h("div.cmd", t.check),
+          t.attempts ? h("div.hint.mute", `${t.attempts} failed attempt${t.attempts === 1 ? "" : "s"}`) : null,
+          t.status !== "verified" && t.last_output ? h("pre", { style: "margin:4px 0 0;max-height:120px;overflow:auto;font-family:var(--mono);font-size:11.5px;color:var(--mute);white-space:pre-wrap" }, t.last_output) : null))
+      : h("div.empty", "This run has no checks. It ends when the model calls finish."));
+}
+
+export function runView(app: App, id: string): HTMLElement {
+  const page = h("div.run-page");
+  const bar = h("div.stopbar");
+  const body = h("div.page.wide", { style: "padding-top:28px" });
+  page.append(bar, body);
+
+  const headBox = h("div");
+  const timeline = h("div.timeline");
+  const jump = h("button.btn.jump-latest", { type: "button", hidden: true, onclick: () => { trailFollow = true; scrollToLatest(true); showJump(); } }, "Jump to latest");
+  const queuedBox = h("div.queued");
+  const trail = h("div.trail", timeline, queuedBox, jump);
+  const side = h("div.stack");
+  const contextBox = h("div");
+  // Chat box. Messages go to the run the way the person typed them, and a run that has
+  // ended is continued with the message.
+  const sayInput = h("textarea.say-input", {
+    rows: "2", spellcheck: "true",
+    placeholder: "Message the run. It reads this at its next step.",
+    onkeydown: (e: KeyboardEvent) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); }
+    },
+  }) as HTMLTextAreaElement;
+  const sayBtn = h("button.btn.btn-dark", { type: "button", onclick: () => void send() }, "Send") as HTMLButtonElement;
+  const composer = h("div.composer", sayInput, sayBtn);
+  const shotsBox = h("div.card");
+  const checksBox = h("div");
+  const memBox = h("div");
+  const outputBox = h("div");
+  side.append(contextBox, checksBox, shotsBox, memBox, outputBox);
+  body.append(headBox, h("div.grid-2",
+    h("div.card.trail-card", h("div.card-head", h("h3", "Steps and chat"), h("span.label", "live")), trail, composer),
+    side));
+
+  let nextSeq = 0;
+  let timer = 0;
+  let selected: string | null = null;
+  let follow = true;
+  let lastScreens = "";
+  let detail: RunDetail | null = null;
+  let stopping = false;
+  // The action trail follows the newest event until the person scrolls up.
+  let trailFollow = true;
+  const nearBottom = () => trail.scrollHeight - trail.scrollTop - trail.clientHeight < 48;
+  function scrollToLatest(smooth = false) {
+    trail.scrollTo({ top: trail.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+  }
+  function showJump() {
+    jump.hidden = trailFollow || trail.scrollHeight <= trail.clientHeight + 4;
+  }
+  let lastTop = 0;
+  trail.addEventListener("scroll", () => {
+    const top = trail.scrollTop;
+    if (nearBottom()) trailFollow = true;
+    else if (top < lastTop - 2) trailFollow = false;
+    lastTop = top;
+    showJump();
+  }, { passive: true });
+
+  async function renderShots(screens: string[]) {
+    const key = screens.join("|");
+    if (key === lastScreens) return;
+    lastScreens = key;
+    if (!screens.length) {
+      clear(shotsBox, h("div.card-head", h("h3", "Screenshots"), h("span.label", "0")),
+        h("div.empty", "Screenshots the agent takes show up here."));
+      return;
+    }
+    if (follow || !selected || !screens.includes(selected)) selected = screens[screens.length - 1];
+    const main = h("img.shot-main", { alt: selected });
+    const thumbs = screens.slice(-12);
+    clear(shotsBox,
+      h("div.card-head", h("h3", "Screenshots"), h("span.label", `${screens.length}`)),
+      main,
+      h("div.shot-cap", h("span.mono", selected), h("span", follow ? "following the latest" : h("button.btn.btn-quiet", { onclick: () => { follow = true; lastScreens = ""; renderShots(screens); } }, "Follow latest"))),
+      h("div.shots", thumbs.map((n) => {
+        const img = h("img", { alt: n });
+        shot(id, n).then((src) => img.setAttribute("src", src)).catch(() => {});
+        return h(`button${n === selected ? ".on" : ""}`, { title: n, onclick: () => { selected = n; follow = n === screens[screens.length - 1]; lastScreens = ""; renderShots(screens); } }, img);
+      })));
+    const src = await shot(id, selected!).catch(() => "");
+    main.setAttribute("src", src);
+    main.addEventListener("click", () => {
+      const box = h("div.lightbox", { onclick: () => box.remove() }, h("img", { src }));
+      document.body.append(box);
+    });
+  }
+
+  function renderHead(d: RunDetail) {
+    const s = d.summary;
+    const running = s.live || s.status === "running";
+    const end = running ? Date.now() : s.last_event_ms;
+    clear(bar,
+      h("div", { style: "display:flex;gap:18px;align-items:center;min-width:0" },
+        status(running ? "running" : s.status),
+        h("span.mono.mute", s.id),
+        h("span.mute", `${s.steps} steps \u00b7 ${s.tool_calls} tool calls \u00b7 ${duration(end - s.started_ms)}`)),
+      h("div.head-actions",
+        h("button.btn.btn-quiet", { onclick: () => api.openFolder(d.run_dir).catch((e) => toast(errorText(e), true)) }, "Open run folder"),
+        resumeControls(s, running),
+        running ? h("button.btn.btn-stop", { onclick: stop, disabled: stopping }, stopping ? "Stopping\u2026" : "Stop run", h("span.kbd", "Ctrl+Alt+Backspace")) : null));
+    clear(headBox, h("header.head.run-head",
+      h("div",
+        h("div.label", `Run \u00b7 started ${when(s.started_ms)}`),
+        h("h1", s.goal || "Untitled run"),
+        h("div.meta",
+          h("span", h("b", "Model"), s.model || "?"),
+          h("span", h("b", "Folder"), s.workdir || "?"),
+          s.project ? h("span", h("b", "Memory scope"), s.project) : null,
+          s.detail ? h("span", h("b", "Note"), short(s.detail, 160)) : null))));
+  }
+
+  // Resume lets the person set the step limit for the resumed session, prefilled with
+  // the run's current limit.
+  let resumeLimit = "";
+  let resumeLimitFor: number | null | undefined = undefined;
+  function resumeControls(s: RunDetail["summary"], running: boolean): HTMLElement[] {
+    if (!s.resumable || running) return [];
+    if (resumeLimitFor !== s.max_steps) {
+      resumeLimitFor = s.max_steps;
+      resumeLimit = s.max_steps ? String(s.max_steps) : "";
+    }
+    const input = h("input", {
+      type: "number", min: "1", value: resumeLimit, placeholder: "50", title: "Steps this resumed session may take",
+      oninput: (e: Event) => { resumeLimit = (e.target as HTMLInputElement).value; },
+    });
+    return [h("label.resume-limit", h("span", "Step limit"), input),
+      h("button.btn.btn-line", { onclick: () => resume(false) }, "Resume"),
+      h("button.btn.btn-line", { onclick: () => resume(true) }, "Resume with control")];
+  }
+
+  async function resume(control: boolean) {
+    const text = resumeLimit.trim();
+    const steps = text ? parseInt(text) : undefined;
+    if (text && (!Number.isFinite(steps) || (steps as number) < 1)) {
+      toast("The step limit must be a whole number of at least 1", true);
+      return;
+    }
+    try {
+      await api.resume(id, control, steps);
+      toast("Run resumed");
+      app.refreshSide();
+      nextSeq = 0; clear(timeline); trailFollow = true; poll();
+    } catch (e) {
+      toast(errorText(e), true);
+    }
+  }
+  let sending = false;
+  async function send() {
+    const text = sayInput.value.trim();
+    if (!text || sending) return;
+    sending = true;
+    sayBtn.disabled = true;
+    try {
+      const r = await api.send(id, text);
+      sayInput.value = "";
+      toast(r.continued ? "The run was not going, so it continues with your message" : "Sent. The run reads it at its next step");
+      if (r.continued) app.refreshSide();
+      trailFollow = true;
+      void poll();
+    } catch (e) {
+      toast(errorText(e), true);
+    } finally {
+      sending = false;
+      sayBtn.disabled = false;
+      sayInput.focus();
+    }
+  }
+  async function stop() {
+    stopping = true;
+    if (detail) renderHead(detail);
+    try {
+      toast(await api.stop(id) || "Asked the run to stop");
+    } catch (e) {
+      stopping = false;
+      toast(errorText(e), true);
+    }
+  }
+
+  async function poll() {
+    clearTimeout(timer);
+    try {
+      const d = await api.run(id, nextSeq);
+      detail = d;
+      for (const e of d.events) {
+        const row = eventRow(e);
+        if (row) timeline.append(row);
+        nextSeq = e.seq + 1;
+      }
+      if (!timeline.childElementCount) timeline.append(h("div.empty", h("div.big", "Waiting for the first step"), "The model is being called."));
+      else timeline.querySelector(".empty")?.remove();
+      const running = d.summary.live || d.summary.status === "running";
+      if (!running) stopping = false;
+      renderHead(d);
+      clear(contextBox, contextCard(d.summary.tokens, running));
+      clear(queuedBox, d.queued.map((q) => h("div.chat.you.waiting", h("div.bubble",
+        h("div.who", "You \u00b7 waiting for the next step"), h("div.text", q.text)))));
+      sayInput.placeholder = running
+        ? "Message the run. It reads this at its next step."
+        : "Message this run to continue it from where it stopped.";
+      clear(checksBox, checksCard(d.tasks));
+      const mem = await api.memoryRun(id).catch(() => null);
+      clear(memBox, runMemoryCard(mem, d.memory));
+      clear(outputBox, !running && d.output && d.output.trim()
+        ? h("div.card", h("div.card-head", h("h3", "CLI output"), h("span.label", "last lines")), h("pre", { style: "margin:0;padding:14px 18px;font-family:var(--mono);font-size:12px;white-space:pre-wrap;color:var(--ink-3);max-height:260px;overflow:auto" }, d.output.split("\n").slice(-30).join("\n")))
+        : null);
+      renderShots(d.screens);
+      if (trailFollow) scrollToLatest();
+      showJump();
+      timer = window.setTimeout(poll, running ? 1000 : 6000);
+    } catch (e) {
+      clear(headBox, h("div.notice.err", errorText(e)));
+      timer = window.setTimeout(poll, 4000);
+    }
+  }
+
+  app.onLeave(() => clearTimeout(timer));
+  poll();
+  return page;
+}

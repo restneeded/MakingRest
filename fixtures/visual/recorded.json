@@ -1,0 +1,18 @@
+[
+  {
+    "frame_hash": "52a25417aca1ec76",
+    "description": "the heading reads MakingRest",
+    "pass": false,
+    "reason": "Heading reads MakngRest, not MakingRest.",
+    "model": "openrouter:stealth/tinsel-alpha",
+    "image": "broken.png"
+  },
+  {
+    "frame_hash": "c73199e29104b832",
+    "description": "the heading reads MakingRest",
+    "pass": true,
+    "reason": "The heading clearly reads MakingRest.",
+    "model": "openrouter:stealth/tinsel-alpha",
+    "image": "fixed.png"
+  }
+]

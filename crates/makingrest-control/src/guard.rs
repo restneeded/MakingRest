@@ -1,0 +1,976 @@
+//! The guard: every capture and action goes through it, and anything outside the windows
+//! a person approved is refused with a reason.
+//!
+//! The rules:
+//!
+//! * Control (mouse and keyboard) is off unless the scope allows it.
+//! * A window is in scope when its title contains an approved title (ignoring case), when
+//!   it was approved by id or by process, or when an approved window owns it, which
+//!   covers its dialogs. Approving the full desktop puts everything in scope.
+//! * A pointer action is allowed only when the window under every point it touches is in
+//!   scope and the point is inside that window's frame. The pointer is moved there first
+//!   and the window under the real pointer position is checked again, so a window that
+//!   pops up between the check and the press cannot receive the click.
+//! * Keys and text go only to an approved window. The guard brings it to the front first,
+//!   checks that it really is in front, and checks again between chunks of text, so typing
+//!   stops if the person clicks into another window halfway.
+//! * Key combinations that switch windows or open system UI are refused, and so is the
+//!   stop hotkey, so the agent cannot press it for the person.
+//! * Captures are limited to approved windows, unless the full desktop is approved.
+//! * Once the stop signal fires, everything is refused.
+
+use crate::{
+    Action, Capture, CaptureTarget, ControlError, Desktop, STOP_HOTKEY, StopSignal, TreeLimits,
+    UiNode, WindowInfo, parse_combo,
+};
+use serde::{Deserialize, Serialize};
+
+/// Text is typed in chunks of this many characters, with a focus check before each. The
+/// check costs a few system calls, far less than sending the characters, and it is what
+/// stops typing when the person clicks into another window halfway through.
+const TYPE_CHUNK: usize = 16;
+/// How long to wait after raising a covered window before checking what is under the
+/// pointer again.
+const RAISE_SETTLE_MS: u64 = 120;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum Approval {
+    /// Windows whose title contains this text, ignoring case.
+    Title(String),
+    Window(u64),
+    /// Every window of a process, such as a browser the runtime started itself.
+    Process(u32),
+    /// Every window of an executable, such as `notepad.exe`. This is steadier than a
+    /// title, which changes as the app works, and it is what `--process` uses.
+    ProcessName(String),
+    FullDesktop,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scope {
+    pub approvals: Vec<Approval>,
+    /// Mouse and keyboard actions are allowed. Without it only capture and UI reading work.
+    pub allow_control: bool,
+    /// Which monitor the run uses. `primary` unless changed. Input outside it is refused
+    /// and captures show only it.
+    #[serde(default)]
+    pub monitor: crate::MonitorChoice,
+}
+
+impl Scope {
+    pub fn is_empty(&self) -> bool {
+        self.approvals.is_empty()
+    }
+
+    pub fn full_desktop(&self) -> bool {
+        self.approvals.contains(&Approval::FullDesktop)
+    }
+
+    fn approves_directly(&self, w: &WindowInfo) -> bool {
+        let title = w.title.to_lowercase();
+        self.approvals.iter().any(|a| match a {
+            Approval::Title(t) => !t.trim().is_empty() && title.contains(&t.to_lowercase()),
+            Approval::Window(id) => *id == w.id,
+            Approval::Process(pid) => *pid == w.process_id,
+            Approval::ProcessName(name) => {
+                !name.trim().is_empty()
+                    && w.process_name.eq_ignore_ascii_case(name.trim())
+                    // A window whose process could not be read must not match by accident.
+                    && !w.process_name.is_empty()
+            }
+            Approval::FullDesktop => true,
+        })
+    }
+
+    /// Whether a window is in scope, given every window on the desktop (to follow owners).
+    pub fn approves(&self, w: &WindowInfo, all: &[WindowInfo]) -> bool {
+        if self.approves_directly(w) {
+            return true;
+        }
+        let mut owner = w.owner;
+        for _ in 0..8 {
+            let Some(id) = owner else { break };
+            match all.iter().find(|o| o.id == id) {
+                Some(o) if self.approves_directly(o) => return true,
+                Some(o) => owner = o.owner,
+                None => break,
+            }
+        }
+        false
+    }
+
+    /// A short description for logs and prompts.
+    pub fn describe(&self) -> String {
+        if self.approvals.is_empty() {
+            return "nothing".into();
+        }
+        let parts: Vec<String> = self
+            .approvals
+            .iter()
+            .map(|a| match a {
+                Approval::Title(t) => format!("windows titled \"{t}\""),
+                Approval::Window(id) => format!("window {id}"),
+                Approval::Process(pid) => format!("windows of process {pid}"),
+                Approval::ProcessName(name) => format!("windows of {name}"),
+                Approval::FullDesktop => "the full desktop".into(),
+            })
+            .collect();
+        parts.join(", ")
+    }
+}
+
+/// A desktop backend wrapped in the scope rules.
+pub struct Guard {
+    desktop: Box<dyn Desktop>,
+    scope: Scope,
+    stop: StopSignal,
+}
+
+impl Guard {
+    pub fn new(desktop: Box<dyn Desktop>, scope: Scope, stop: StopSignal) -> Self {
+        Self {
+            desktop,
+            scope,
+            stop,
+        }
+    }
+
+    pub fn backend(&self) -> &str {
+        self.desktop.backend()
+    }
+
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    pub fn stop_signal(&self) -> &StopSignal {
+        &self.stop
+    }
+
+    /// Adds an approval, such as the process of a browser the runtime just started.
+    pub fn approve(&mut self, approval: Approval) {
+        if !self.scope.approvals.contains(&approval) {
+            self.scope.approvals.push(approval);
+        }
+    }
+
+    fn check_stop(&self) -> Result<(), ControlError> {
+        if self.stop.is_stopped() {
+            Err(ControlError::Stopped)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Windows in scope, front to back.
+    pub fn approved_windows(&mut self) -> Result<Vec<WindowInfo>, ControlError> {
+        let all = self.desktop.windows()?;
+        Ok(all
+            .iter()
+            .filter(|w| self.scope.approves(w, &all))
+            .cloned()
+            .collect())
+    }
+
+    /// Every window on the desktop, for `makingrest windows`. Not offered to the model.
+    pub fn all_windows(&mut self) -> Result<Vec<WindowInfo>, ControlError> {
+        self.desktop.windows()
+    }
+
+    pub fn monitors(&mut self) -> Result<Vec<crate::Monitor>, ControlError> {
+        self.desktop.monitors()
+    }
+
+    /// An approved window: the one whose title contains `title` when given, or else the
+    /// front most approved window.
+    pub fn pick_window(&mut self, title: Option<&str>) -> Result<WindowInfo, ControlError> {
+        let approved = self.approved_windows()?;
+        let found = match title.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => {
+                let needle = t.to_lowercase();
+                approved
+                    .into_iter()
+                    .find(|w| w.title.to_lowercase().contains(&needle))
+            }
+            None => approved.into_iter().next(),
+        };
+        found.ok_or_else(|| match title {
+            Some(t) if !t.trim().is_empty() => ControlError::NotFound(format!(
+                "no approved window has \"{t}\" in its title. Approved: {}",
+                self.scope.describe()
+            )),
+            _ => ControlError::NotFound(format!(
+                "no approved window is open. Approved: {}",
+                self.scope.describe()
+            )),
+        })
+    }
+
+    fn approved_window(&mut self, id: u64) -> Result<WindowInfo, ControlError> {
+        let all = self.desktop.windows()?;
+        match all.iter().find(|w| w.id == id) {
+            Some(w) if self.scope.approves(w, &all) => Ok(w.clone()),
+            Some(w) => Err(ControlError::Refused(format!(
+                "window \"{}\" is not one of the approved windows ({})",
+                w.title,
+                self.scope.describe()
+            ))),
+            None => Err(ControlError::NotFound(format!("window {id} is gone"))),
+        }
+    }
+
+    pub fn capture(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError> {
+        self.check_stop()?;
+        match target {
+            CaptureTarget::Window(id) => {
+                self.approved_window(*id)?;
+            }
+            CaptureTarget::Region(rect) if !self.scope.full_desktop() => {
+                let inside = self
+                    .approved_windows()?
+                    .iter()
+                    .any(|w| w.bounds.intersect(rect) == Some(*rect));
+                if !inside {
+                    return Err(ControlError::Refused(format!(
+                        "the region {rect} is not inside an approved window"
+                    )));
+                }
+            }
+            CaptureTarget::Desktop | CaptureTarget::Monitor(_) if !self.scope.full_desktop() => {
+                return Err(ControlError::Refused(
+                    "capturing a whole monitor needs the full desktop approved. Capture an approved window instead".into(),
+                ));
+            }
+            _ => {}
+        }
+        let capture = self.desktop.capture(target)?;
+        let Some(area) = self.monitor_area()? else {
+            return Ok(capture);
+        };
+        // A monitor capture of the chosen monitor, or anything inside it, is unchanged.
+        if capture.area.intersect(&area) == Some(capture.area) {
+            return Ok(capture);
+        }
+        if matches!(target, CaptureTarget::Desktop) {
+            let index = {
+                let monitors = self.desktop.monitors()?;
+                crate::resolve_monitor(&self.scope.monitor, &monitors).index
+            };
+            if let Some(index) = index {
+                return self.desktop.capture(&CaptureTarget::Monitor(index));
+            }
+        }
+        let Some((local, part)) = crate::clip_to_monitor(capture.area, area) else {
+            return Err(ControlError::Refused(format!(
+                "what was captured ({}) is outside the chosen monitor ({area})",
+                capture.area
+            )));
+        };
+        let frame = capture
+            .frame
+            .crop(local)
+            .map_err(|e| ControlError::Failed(e.to_string()))?;
+        Ok(Capture {
+            frame,
+            area: part,
+            method: capture.method,
+        })
+    }
+
+    pub fn ui_tree(&mut self, window: u64, limits: TreeLimits) -> Result<UiNode, ControlError> {
+        self.check_stop()?;
+        self.approved_window(window)?;
+        self.desktop.ui_tree(window, limits)
+    }
+
+    pub fn focus(&mut self, window: u64) -> Result<(), ControlError> {
+        self.check_stop()?;
+        if !self.scope.allow_control {
+            return Err(ControlError::Refused(
+                "desktop control is off for this run. Start it with --allow-control to let the agent use the mouse and keyboard".into(),
+            ));
+        }
+        self.approved_window(window)?;
+        self.desktop.focus(window)
+    }
+
+    pub fn close_window(&mut self, window: u64) -> Result<(), ControlError> {
+        self.check_stop()?;
+        if !self.scope.allow_control {
+            return Err(ControlError::Refused(
+                "desktop control is off for this run, so windows cannot be closed".into(),
+            ));
+        }
+        self.approved_window(window)?;
+        self.desktop.close_window(window)
+    }
+
+    /// Checks an action against the scope without doing it.
+    pub fn check(&mut self, action: &Action, window: Option<u64>) -> Result<(), ControlError> {
+        self.check_stop()?;
+        self.check_enabled()?;
+        self.check_keys(action)?;
+        if self.scope.full_desktop() {
+            return Ok(());
+        }
+        self.check_points(action)?;
+        self.check_keyboard_target(action, window)
+    }
+
+    /// Checks an action against the scope and hands back the window list it used, so the
+    /// caller can act on it without enumerating the desktop again.
+    /// The chosen monitor's rectangle, or `None` for every monitor.
+    pub fn monitor_area(&mut self) -> Result<Option<crate::Rect>, ControlError> {
+        if self.scope.monitor == crate::MonitorChoice::All {
+            return Ok(None);
+        }
+        let monitors = self.desktop.monitors()?;
+        Ok(crate::resolve_monitor(&self.scope.monitor, &monitors).area)
+    }
+
+    fn check_monitor_points(&mut self, action: &Action) -> Result<(), ControlError> {
+        if action.points().is_empty() {
+            return Ok(());
+        }
+        let Some(area) = self.monitor_area()? else {
+            return Ok(());
+        };
+        for (x, y) in action.points() {
+            if !area.contains(x, y) {
+                return Err(ControlError::Refused(format!(
+                    "({x}, {y}) is outside the chosen monitor, which covers {area}. Only that monitor is used for this run"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Keyboard input goes to the window in front. If that window is wholly on another
+    /// monitor, the keys would act outside the chosen monitor, so they are refused.
+    fn check_monitor_keyboard(
+        &mut self,
+        action: &Action,
+        window: Option<u64>,
+    ) -> Result<(), ControlError> {
+        if !action.uses_keyboard() {
+            return Ok(());
+        }
+        let Some(area) = self.monitor_area()? else {
+            return Ok(());
+        };
+        let target = match window {
+            Some(id) => Some(id),
+            None => self.desktop.foreground()?,
+        };
+        let Some(target) = target else { return Ok(()) };
+        if let Some(w) = self.desktop.windows()?.iter().find(|w| w.id == target)
+            && w.bounds.intersect(&area).is_none()
+        {
+            return Err(ControlError::Refused(format!(
+                "\"{}\" has keyboard focus but is on another monitor, outside the chosen monitor ({area})",
+                w.title
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_with_windows(
+        &mut self,
+        action: &Action,
+        window: Option<u64>,
+    ) -> Result<Vec<WindowInfo>, ControlError> {
+        self.check_stop()?;
+        self.check_enabled()?;
+        self.check_keys(action)?;
+        self.check_monitor_points(action)?;
+        self.check_monitor_keyboard(action, window)?;
+        if self.scope.full_desktop() {
+            return Ok(Vec::new());
+        }
+        let (all, under) = self.snapshot_points(action)?;
+        for ((x, y), hit) in action.points().into_iter().zip(under) {
+            self.check_point(&all, x, y, hit)?;
+        }
+        self.check_keyboard_target_in(action, window, &all)?;
+        Ok(all)
+    }
+
+    /// Control has to be on and the screen unlocked before anything is sent.
+    fn check_enabled(&mut self) -> Result<(), ControlError> {
+        if !self.scope.allow_control {
+            return Err(ControlError::Refused(
+                "desktop control is off for this run. Start it with --allow-control to let the agent use the mouse and keyboard".into(),
+            ));
+        }
+        if self.desktop.locked() {
+            return Err(ControlError::Refused(
+                "the screen is locked, so input would go to the lock screen. Nothing is sent until the person unlocks it".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuses combinations that would take the next keystrokes outside the approved
+    /// windows, and the stop hotkey the person uses to stop the run.
+    fn check_keys(&self, action: &Action) -> Result<(), ControlError> {
+        let Action::Key { combo } = action else {
+            return Ok(());
+        };
+        let parsed = parse_combo(combo).map_err(ControlError::Failed)?;
+        if parsed.leaves_window() {
+            return Err(ControlError::Refused(format!(
+                "{parsed} switches windows or opens system UI, which could send the next keys outside the approved windows"
+            )));
+        }
+        if parse_combo(STOP_HOTKEY).is_ok_and(|stop| stop == parsed) {
+            return Err(ControlError::Refused(format!(
+                "{STOP_HOTKEY} is the stop hotkey, which is for the person, not the agent"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The window under a point must be in scope and the point must be inside its frame.
+    /// `under` is the window the backend says is at the point, already resolved.
+    fn check_point(
+        &self,
+        all: &[WindowInfo],
+        x: i32,
+        y: i32,
+        under: Option<u64>,
+    ) -> Result<(), ControlError> {
+        let Some(w) = under.and_then(|id| all.iter().find(|w| w.id == id)) else {
+            return Err(ControlError::Refused(format!(
+                "({x}, {y}) is not on any approved window. Something else is on top there, such as a hidden overlay or a system window"
+            )));
+        };
+        if !self.scope.approves(w, all) {
+            return Err(ControlError::Refused(format!(
+                "({x}, {y}) lands on \"{}\", which is not an approved window ({})",
+                w.title,
+                self.scope.describe()
+            )));
+        }
+        if !w.bounds.contains(x, y) {
+            return Err(ControlError::Refused(format!(
+                "({x}, {y}) is outside the frame of \"{}\" ({})",
+                w.title, w.bounds
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_points(&mut self, action: &Action) -> Result<(), ControlError> {
+        let all = self.desktop.windows()?;
+        for (x, y) in action.points() {
+            let under = self.desktop.window_at(x, y)?;
+            self.check_point(&all, x, y, under)?;
+        }
+        Ok(())
+    }
+
+    /// The window list and the windows under each point, gathered in one go.
+    ///
+    /// A pointer action needs the list twice: once to decide whether the point is on an
+    /// approved window, and once after the pointer has moved to see what really is under
+    /// it. Enumerating every window on the desktop is the expensive part of that, so it
+    /// is done once here and reused.
+    fn snapshot_points(
+        &mut self,
+        action: &Action,
+    ) -> Result<(Vec<WindowInfo>, Vec<Option<u64>>), ControlError> {
+        let all = self.desktop.windows()?;
+        let mut under = Vec::with_capacity(action.points().len());
+        for (x, y) in action.points() {
+            under.push(self.desktop.window_at(x, y)?);
+        }
+        Ok((all, under))
+    }
+
+    /// Keys and text only go to a window that is in scope.
+    fn check_keyboard_target(
+        &mut self,
+        action: &Action,
+        window: Option<u64>,
+    ) -> Result<(), ControlError> {
+        if !action.uses_keyboard() {
+            return Ok(());
+        }
+        let all = self.desktop.windows()?;
+        self.check_keyboard_target_in(action, window, &all)
+    }
+
+    /// The keyboard half of the check, against a window list the caller already has.
+    fn check_keyboard_target_in(
+        &mut self,
+        action: &Action,
+        window: Option<u64>,
+        all: &[WindowInfo],
+    ) -> Result<(), ControlError> {
+        if !action.uses_keyboard() {
+            return Ok(());
+        }
+        let target = match window {
+            Some(id) => Some(id),
+            None => self.desktop.foreground()?,
+        };
+        let Some(target) = target else {
+            return Err(ControlError::Refused(
+                "no window has keyboard focus, so the keys would go nowhere approved".into(),
+            ));
+        };
+        match all.iter().find(|w| w.id == target) {
+            Some(w) if self.scope.approves(w, all) => {}
+            Some(w) => {
+                return Err(ControlError::Refused(format!(
+                    "keyboard focus is on \"{}\", which is not an approved window. Click an approved window first",
+                    w.title
+                )));
+            }
+            None => {
+                return Err(ControlError::Refused(
+                    "the window with keyboard focus is not on the window list".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks an action and does it. Keyboard actions go to `window` when given (brought
+    /// to the front first) or to the window in front, which must be approved.
+    ///
+    /// For a pointer action the pointer is moved to the point first, and what is under
+    /// the pointer is checked again after it moves. A window that appears on top between
+    /// the check and the press is caught, so the click never lands on it.
+    pub fn perform(&mut self, action: &Action, window: Option<u64>) -> Result<(), ControlError> {
+        let all = self.raise_under_points(action)?;
+        self.check_with_windows(action, window)?;
+        if !action.uses_keyboard() {
+            self.place_and_recheck(action, all)?;
+            return self.desktop.perform(action);
+        }
+        let target = match window {
+            Some(id) => id,
+            None => self
+                .desktop
+                .foreground()?
+                .ok_or_else(|| ControlError::Refused("no window has keyboard focus".into()))?,
+        };
+        self.bring_to_front(target)?;
+        match action {
+            Action::TypeText { text } => {
+                let chars: Vec<char> = text.chars().collect();
+                for chunk in chars.chunks(TYPE_CHUNK) {
+                    self.check_stop()?;
+                    self.check_enabled()?;
+                    if self.desktop.foreground()? != Some(target) {
+                        return Err(ControlError::Refused(
+                            "another window came to the front while typing, so typing stopped"
+                                .into(),
+                        ));
+                    }
+                    let piece: String = chunk.iter().collect();
+                    self.desktop.perform(&Action::TypeText { text: piece })?;
+                }
+                Ok(())
+            }
+            other => {
+                self.check_stop()?;
+                self.check_enabled()?;
+                if self.desktop.foreground()? != Some(target) {
+                    return Err(ControlError::Refused(
+                        "another window came to the front, so the keys were not sent".into(),
+                    ));
+                }
+                self.desktop.perform(other)
+            }
+        }
+    }
+
+    /// Moves the pointer to where the action aims and checks what is under it there.
+    /// The backend's own `perform` moves again as part of the press, so this only
+    /// settles the pointer and closes the gap between the check and the press.
+    ///
+    /// `all` is the window list from the check a moment ago. It is used again as long as
+    /// the desktop still has the same number of windows, which is the normal case; a
+    /// window that has just opened or closed makes a new list.
+    fn place_and_recheck(
+        &mut self,
+        action: &Action,
+        all: Vec<WindowInfo>,
+    ) -> Result<(), ControlError> {
+        if self.scope.full_desktop() || action.points().is_empty() {
+            return Ok(());
+        }
+        let points = action.points();
+        let (x, y) = points[0];
+        self.desktop.perform(&Action::MouseMove { x, y })?;
+        self.check_stop()?;
+        let now = self.desktop.windows()?;
+        let all = if now.len() == all.len() { all } else { now };
+        for (x, y) in points {
+            let under = self.desktop.window_at(x, y)?;
+            self.check_point(&all, x, y, under)?;
+        }
+        Ok(())
+    }
+
+    /// When a pointer action aims inside an approved window that another window covers,
+    /// brings the approved window to the front first. `check` then looks again at what is
+    /// under each point, so this never lets a click land on the covering window.
+    ///
+    /// Returns the window list it read, which is still the right one when nothing had to
+    /// be raised.
+    fn raise_under_points(&mut self, action: &Action) -> Result<Vec<WindowInfo>, ControlError> {
+        let Some(&(x, y)) = action.points().first() else {
+            return Ok(Vec::new());
+        };
+        if !self.scope.allow_control || self.scope.full_desktop() || self.stop.is_stopped() {
+            return Ok(Vec::new());
+        }
+        let all = self.desktop.windows()?;
+        let Some(target) = all
+            .iter()
+            .find(|w| !w.minimized && w.bounds.contains(x, y) && self.scope.approves(w, &all))
+            .map(|w| w.id)
+        else {
+            return Ok(all);
+        };
+        if self.desktop.window_at(x, y)? == Some(target) {
+            return Ok(all);
+        }
+        self.desktop.focus(target)?;
+        std::thread::sleep(std::time::Duration::from_millis(RAISE_SETTLE_MS));
+        Ok(Vec::new())
+    }
+
+    fn bring_to_front(&mut self, window: u64) -> Result<(), ControlError> {
+        if self.desktop.foreground()? == Some(window) || self.scope.full_desktop() {
+            return Ok(());
+        }
+        self.desktop.focus(window)?;
+        if self.desktop.foreground()? != Some(window) {
+            return Err(ControlError::Refused(
+                "Windows would not bring the approved window to the front, so the keys were not sent".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FakeDesktop, FakeWindow, Monitor, MouseButton, Rect};
+
+    fn guard(scope: Scope) -> (Guard, FakeDesktop) {
+        let desktop = FakeDesktop::new(vec![
+            FakeWindow::new(1, "MakingRest Helper", Rect::new(100, 100, 400, 300)),
+            FakeWindow::new(2, "Bank - Browser", Rect::new(600, 100, 400, 300)),
+        ]);
+        let probe = desktop.clone();
+        (
+            Guard::new(Box::new(desktop), scope, StopSignal::new()),
+            probe,
+        )
+    }
+
+    fn helper_scope(control: bool) -> Scope {
+        Scope {
+            approvals: vec![Approval::Title("helper".into())],
+            allow_control: control,
+            ..Default::default()
+        }
+    }
+
+    fn click(x: i32, y: i32) -> Action {
+        Action::Click {
+            x,
+            y,
+            button: MouseButton::Left,
+            count: 1,
+        }
+    }
+
+    #[test]
+    fn a_covered_approved_window_is_raised_before_a_click() {
+        let desktop = FakeDesktop::new(vec![
+            FakeWindow::new(2, "Bank - Browser", Rect::new(0, 0, 800, 600)),
+            FakeWindow::new(1, "MakingRest Helper", Rect::new(100, 100, 400, 300)),
+        ]);
+        let probe = desktop.clone();
+        let mut g = Guard::new(Box::new(desktop), helper_scope(true), StopSignal::new());
+        // Inside the helper's frame, but the browser is on top: the helper comes up first.
+        g.perform(&click(150, 150), None).unwrap();
+        assert_eq!(
+            probe
+                .actions()
+                .iter()
+                .filter(|a| !matches!(a, Action::MouseMove { .. }))
+                .count(),
+            1
+        );
+        // Outside the helper the browser stays on top and the click is refused.
+        let err = g.perform(&click(700, 500), None).unwrap_err();
+        assert!(matches!(err, ControlError::Refused(m) if m.contains("Bank")));
+        assert_eq!(
+            probe
+                .actions()
+                .iter()
+                .filter(|a| !matches!(a, Action::MouseMove { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn control_needs_the_flag() {
+        let (mut g, probe) = guard(helper_scope(false));
+        let err = g.perform(&click(200, 200), None).unwrap_err();
+        assert!(matches!(err, ControlError::Refused(m) if m.contains("--allow-control")));
+        assert!(probe.actions().is_empty());
+        assert!(g.capture(&CaptureTarget::Window(1)).is_ok());
+    }
+
+    #[test]
+    fn clicks_outside_the_approved_window_are_refused() {
+        let (mut g, probe) = guard(helper_scope(true));
+        g.perform(&click(200, 200), None).unwrap();
+        let other = g.perform(&click(700, 200), None).unwrap_err();
+        assert!(matches!(&other, ControlError::Refused(m) if m.contains("Bank")));
+        let nowhere = g.perform(&click(5, 5), None).unwrap_err();
+        assert!(matches!(nowhere, ControlError::Refused(_)));
+        let drag = Action::Drag {
+            from_x: 200,
+            from_y: 200,
+            to_x: 700,
+            to_y: 200,
+        };
+        assert!(g.perform(&drag, None).is_err());
+        // Only the first click ever reached the desktop. Pointer moves are part of the
+        // refused attempts, so only presses and drags count here.
+        let presses: Vec<Action> = probe
+            .actions()
+            .into_iter()
+            .filter(|a| !matches!(a, Action::MouseMove { .. }))
+            .collect();
+        assert_eq!(presses, vec![click(200, 200)]);
+    }
+
+    #[test]
+    fn keys_go_only_to_approved_windows() {
+        let (mut g, probe) = guard(helper_scope(true));
+        probe.set_foreground(2);
+        let typed = Action::TypeText {
+            text: "hello".into(),
+        };
+        assert!(g.perform(&typed, None).is_err());
+        g.perform(&typed, Some(1)).unwrap();
+        assert_eq!(probe.text_of(1), "hello");
+        assert_eq!(probe.text_of(2), "");
+        for combo in ["win+r", "alt+tab", STOP_HOTKEY] {
+            let err = g
+                .perform(
+                    &Action::Key {
+                        combo: combo.into(),
+                    },
+                    Some(1),
+                )
+                .unwrap_err();
+            assert!(matches!(err, ControlError::Refused(_)), "{combo}");
+        }
+        assert!(
+            g.perform(
+                &Action::Key {
+                    combo: "nonsense+".into()
+                },
+                Some(1)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn typing_stops_when_focus_moves() {
+        let (mut g, probe) = guard(helper_scope(true));
+        probe.steal_focus_after_chars(2, 20);
+        let long = Action::TypeText {
+            text: "x".repeat(40),
+        };
+        let err = g.perform(&long, Some(1)).unwrap_err();
+        assert!(matches!(err, ControlError::Refused(m) if m.contains("typing stopped")));
+        assert!(probe.text_of(1).len() < 40);
+    }
+
+    #[test]
+    fn captures_and_trees_stay_in_scope() {
+        let (mut g, _) = guard(helper_scope(false));
+        assert!(matches!(
+            g.capture(&CaptureTarget::Window(2)),
+            Err(ControlError::Refused(_))
+        ));
+        assert!(matches!(
+            g.capture(&CaptureTarget::Desktop),
+            Err(ControlError::Refused(_))
+        ));
+        assert!(
+            g.capture(&CaptureTarget::Region(Rect::new(110, 110, 50, 50)))
+                .is_ok()
+        );
+        assert!(
+            g.capture(&CaptureTarget::Region(Rect::new(90, 110, 50, 50)))
+                .is_err()
+        );
+        assert!(g.ui_tree(2, TreeLimits::default()).is_err());
+        assert_eq!(g.pick_window(None).unwrap().id, 1);
+        assert!(g.pick_window(Some("bank")).is_err());
+        let mut full = guard(Scope {
+            approvals: vec![Approval::FullDesktop],
+            allow_control: true,
+            ..Default::default()
+        })
+        .0;
+        assert!(full.capture(&CaptureTarget::Desktop).is_ok());
+        assert!(full.perform(&click(700, 200), None).is_ok());
+    }
+
+    #[test]
+    fn dialogs_of_approved_windows_are_in_scope() {
+        let mut dialog = FakeWindow::new(3, "Save changes?", Rect::new(150, 150, 100, 50));
+        dialog.info.owner = Some(1);
+        let desktop = FakeDesktop::new(vec![
+            dialog,
+            FakeWindow::new(1, "MakingRest Helper", Rect::new(100, 100, 400, 300)),
+        ]);
+        let mut g = Guard::new(Box::new(desktop), helper_scope(true), StopSignal::new());
+        assert!(g.perform(&click(152, 152), None).is_ok());
+        assert_eq!(g.approved_windows().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_window_that_pops_up_under_the_pointer_gets_no_click() {
+        let (mut g, probe) = guard(helper_scope(true));
+        // The helper is where the click aims, but a window appears on top of it as the
+        // pointer arrives, the way a notification or a dialog would.
+        probe.pop_up_on_next_move(FakeWindow::new(
+            9,
+            "Update available",
+            Rect::new(0, 0, 800, 600),
+        ));
+        let err = g.perform(&click(200, 200), None).unwrap_err();
+        assert!(matches!(err, ControlError::Refused(m) if m.contains("Update available")));
+        // The pointer move happened, the click did not.
+        assert_eq!(probe.actions(), vec![Action::MouseMove { x: 200, y: 200 }]);
+    }
+
+    #[test]
+    fn process_names_approve_every_window_of_that_app() {
+        let mut notepad = FakeWindow::new(5, "notes.txt - Notepad", Rect::new(0, 0, 300, 200));
+        notepad.info.process_name = "notepad.exe".into();
+        let mut other = FakeWindow::new(6, "Bank - Browser", Rect::new(400, 0, 300, 200));
+        other.info.process_name = "brave.exe".into();
+        let mut unknown = FakeWindow::new(7, "Mystery", Rect::new(800, 0, 300, 200));
+        unknown.info.process_name = String::new();
+        let desktop = FakeDesktop::new(vec![notepad, other, unknown]);
+        let probe = desktop.clone();
+        let scope = Scope {
+            approvals: vec![Approval::ProcessName("Notepad.EXE".into())],
+            allow_control: true,
+            ..Default::default()
+        };
+        let mut g = Guard::new(Box::new(desktop), scope, StopSignal::new());
+        let approved = g.approved_windows().unwrap();
+        assert_eq!(approved.len(), 1);
+        assert_eq!(approved[0].id, 5);
+        // A window whose process could not be read is never approved by name.
+        assert!(g.pick_window(Some("Mystery")).is_err());
+        g.perform(&click(10, 10), None).unwrap();
+        assert!(g.perform(&click(410, 10), None).is_err());
+        assert_eq!(probe.actions().len(), 2);
+    }
+
+    #[test]
+    fn the_stop_signal_refuses_everything() {
+        let (mut g, probe) = guard(helper_scope(true));
+        g.stop_signal().request();
+        assert_eq!(
+            g.perform(&click(200, 200), None),
+            Err(ControlError::Stopped)
+        );
+        assert_eq!(
+            g.capture(&CaptureTarget::Window(1)).unwrap_err(),
+            ControlError::Stopped
+        );
+        assert!(probe.actions().is_empty());
+    }
+
+    fn mon(index: usize, x: i32, y: i32, w: u32, h: u32, primary: bool) -> Monitor {
+        Monitor {
+            index,
+            name: format!("M{index}"),
+            friendly_name: String::new(),
+            id: format!("id-{index}"),
+            bounds: Rect::new(x, y, w, h),
+            work_area: Rect::new(x, y, w, h),
+            scale: 1.0,
+            primary,
+        }
+    }
+
+    /// Two monitors side by side, the left one primary, with the full desktop approved.
+    fn two_monitors(choice: crate::MonitorChoice) -> (Guard, FakeDesktop) {
+        let desktop = FakeDesktop::new(vec![
+            FakeWindow::new(1, "Left app", Rect::new(100, 100, 400, 300)),
+            FakeWindow::new(2, "Right app", Rect::new(1900, 100, 400, 300)),
+        ]);
+        desktop.set_monitors(vec![
+            mon(0, 0, 0, 1600, 1000, true),
+            mon(1, 1600, 0, 1600, 1000, false),
+        ]);
+        let probe = desktop.clone();
+        let scope = Scope {
+            approvals: vec![Approval::FullDesktop],
+            allow_control: true,
+            monitor: choice,
+        };
+        (
+            Guard::new(Box::new(desktop), scope, StopSignal::new()),
+            probe,
+        )
+    }
+
+    #[test]
+    fn input_outside_the_chosen_monitor_is_refused() {
+        let (mut g, probe) = two_monitors(crate::MonitorChoice::Primary);
+        assert!(g.perform(&click(300, 200), None).is_ok());
+        let err = g.perform(&click(2000, 200), None).unwrap_err();
+        assert!(matches!(err, ControlError::Refused(_)), "{err}");
+        assert!(
+            err.to_string().contains("outside the chosen monitor"),
+            "{err}"
+        );
+        assert_eq!(probe.actions().len(), 1);
+
+        let (mut g, _) = two_monitors(crate::MonitorChoice::Id("id-1".into()));
+        assert!(g.perform(&click(2000, 200), None).is_ok());
+        assert!(g.perform(&click(300, 200), None).is_err());
+
+        let (mut g, _) = two_monitors(crate::MonitorChoice::All);
+        assert!(g.perform(&click(300, 200), None).is_ok());
+        assert!(g.perform(&click(2000, 200), None).is_ok());
+    }
+
+    #[test]
+    fn desktop_captures_cover_only_the_chosen_monitor() {
+        let (mut g, _) = two_monitors(crate::MonitorChoice::Primary);
+        let c = g.capture(&CaptureTarget::Desktop).unwrap();
+        assert_eq!(c.area, Rect::new(0, 0, 1600, 1000));
+        let (mut g, _) = two_monitors(crate::MonitorChoice::Id("1".into()));
+        let c = g.capture(&CaptureTarget::Desktop).unwrap();
+        assert_eq!(c.area, Rect::new(1600, 0, 1600, 1000));
+        let (mut g, _) = two_monitors(crate::MonitorChoice::All);
+        let c = g.capture(&CaptureTarget::Desktop).unwrap();
+        assert_eq!(c.area, Rect::new(0, 0, 3200, 1000));
+    }
+}

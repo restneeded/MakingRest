@@ -1,0 +1,17 @@
+[package]
+name = "makingrest-goal"
+description = "Goal contracts, command verifiers, the SQLite task store, and git checkpoints for MakingRest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+makingrest-tools.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

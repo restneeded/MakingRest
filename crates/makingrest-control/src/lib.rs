@@ -1,0 +1,487 @@
+//! Desktop backends for MakingRest: screen capture, mouse and keyboard input, UI trees,
+//! and the guard that keeps every action inside the windows a person approved.
+//!
+//! The `Desktop` trait is the seam between the runtime and a platform. The Windows
+//! backend is the one that ships. A backend for another platform, or one that talks to
+//! an outside driver, implements the same trait and nothing above it changes. `FakeDesktop`
+//! implements it with a scripted window so tests and CI run without a display.
+//!
+//! Coordinates everywhere in this crate are physical pixels on the virtual desktop: the
+//! origin is the top left of the primary monitor, and monitors to its left or above it
+//! have negative coordinates. The Windows backend makes the process per monitor DPI
+//! aware before it does anything, so these are real device pixels and not scaled ones.
+
+mod fake;
+mod guard;
+mod keys;
+mod monitors;
+mod stop;
+#[cfg(windows)]
+mod windows;
+
+pub use fake::{FakeDesktop, FakeWindow};
+pub use guard::{Approval, Guard, Scope};
+pub use keys::{Key, KeyCombo, parse_combo};
+pub use makingrest_perception::{Frame, Rect};
+pub use monitors::{
+    MonitorChoice, ResolvedMonitor, clip_to_monitor, desktop_to_image, image_to_desktop,
+    resolve_monitor,
+};
+pub use stop::{HotkeyWatch, STOP_HOTKEY, StopSignal};
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Windows,
+    Linux,
+    MacOs,
+    Other,
+}
+
+impl Platform {
+    /// The platform this binary was built for.
+    pub fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Platform::Windows
+        } else if cfg!(target_os = "linux") {
+            Platform::Linux
+        } else if cfg!(target_os = "macos") {
+            Platform::MacOs
+        } else {
+            Platform::Other
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+impl MouseButton {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "" | "left" => Some(MouseButton::Left),
+            "right" => Some(MouseButton::Right),
+            "middle" => Some(MouseButton::Middle),
+            _ => None,
+        }
+    }
+}
+
+/// One thing the agent can do to the desktop. Points are physical desktop pixels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Action {
+    MouseMove {
+        x: i32,
+        y: i32,
+    },
+    /// Moves to the point, then presses and releases the button `count` times.
+    Click {
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        count: u32,
+    },
+    /// Presses at one point, moves to another, and releases.
+    Drag {
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+    },
+    /// Types text as Unicode characters into whatever has keyboard focus.
+    TypeText {
+        text: String,
+    },
+    /// Presses a key or a combination such as `ctrl+s`, then releases it.
+    Key {
+        combo: String,
+    },
+    /// Scrolls at a point. Positive `dy` scrolls down, positive `dx` scrolls right, in
+    /// notches of the wheel.
+    Scroll {
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+    },
+}
+
+impl Action {
+    /// The point the action lands on, for actions that have one.
+    pub fn points(&self) -> Vec<(i32, i32)> {
+        match self {
+            Action::MouseMove { x, y }
+            | Action::Click { x, y, .. }
+            | Action::Scroll { x, y, .. } => {
+                vec![(*x, *y)]
+            }
+            Action::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+            } => vec![(*from_x, *from_y), (*to_x, *to_y)],
+            Action::TypeText { .. } | Action::Key { .. } => Vec::new(),
+        }
+    }
+
+    pub fn uses_keyboard(&self) -> bool {
+        matches!(self, Action::TypeText { .. } | Action::Key { .. })
+    }
+
+    /// A short description for logs. Typed text is shown by length only, since it can be
+    /// a password the person asked the agent to enter.
+    pub fn describe(&self) -> String {
+        match self {
+            Action::MouseMove { x, y } => format!("move the mouse to ({x}, {y})"),
+            Action::Click {
+                x,
+                y,
+                button,
+                count,
+            } => {
+                let times = match count {
+                    1 => String::new(),
+                    2 => " twice".into(),
+                    n => format!(" {n} times"),
+                };
+                format!("{button:?} click at ({x}, {y}){times}").to_lowercase()
+            }
+            Action::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+            } => format!("drag from ({from_x}, {from_y}) to ({to_x}, {to_y})"),
+            Action::TypeText { text } => format!("type {} characters", text.chars().count()),
+            Action::Key { combo } => format!("press {combo}"),
+            Action::Scroll { x, y, dx, dy } => format!("scroll ({dx}, {dy}) at ({x}, {y})"),
+        }
+    }
+}
+
+/// A monitor and where it sits on the virtual desktop.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Monitor {
+    pub index: usize,
+    /// The system device name, such as `\\.\DISPLAY1` on Windows.
+    pub name: String,
+    /// The monitor's own name, such as `DELL U2720Q`, when the system reports one.
+    #[serde(default)]
+    pub friendly_name: String,
+    /// A stable id for this monitor, such as its device path on Windows. Saved in
+    /// config.toml so the same monitor is found again after a restart.
+    #[serde(default)]
+    pub id: String,
+    pub bounds: Rect,
+    /// The part not covered by the taskbar.
+    pub work_area: Rect,
+    /// Display scaling, 1.0 at 96 DPI and 2.0 at 200 percent.
+    pub scale: f64,
+    pub primary: bool,
+}
+
+/// A top level window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    /// The window handle on Windows. Stable for as long as the window exists.
+    pub id: u64,
+    pub title: String,
+    pub process_id: u32,
+    /// The executable name without its folder, such as `notepad.exe`, when it can be read.
+    pub process_name: String,
+    /// The visible frame, without the invisible resize border Windows adds.
+    pub bounds: Rect,
+    pub minimized: bool,
+    pub foreground: bool,
+    /// The window that owns this one, such as the main window of a dialog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<u64>,
+}
+
+/// What to capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureTarget {
+    /// Every monitor, as one frame covering the virtual desktop.
+    Desktop,
+    /// One monitor by index, as listed by `Desktop::monitors`.
+    Monitor(usize),
+    /// One window by id. Windows that are covered by others are still captured when the
+    /// backend can ask the window to draw itself.
+    Window(u64),
+    /// A rectangle of the desktop.
+    Region(Rect),
+}
+
+/// A captured frame and the desktop rectangle it shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capture {
+    pub frame: Frame,
+    /// Where the frame's pixels sit on the desktop. Frame pixel (0, 0) is `area.x`,
+    /// `area.y`, one to one in physical pixels.
+    pub area: Rect,
+    /// Which capture path produced the frame, such as `dxgi`, `gdi`, or `print_window`.
+    pub method: String,
+}
+
+/// One element of a window's accessibility tree.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiNode {
+    /// Control type, such as `button`, `edit`, `document`, or `menu item`.
+    pub role: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub automation_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub class_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<Rect>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub focused: bool,
+    /// Text of an edit or document, or the value of a slider or combo box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// The tooltip or hint text, which often says what a button without a name does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    /// `on`, `off`, or `indeterminate` for a check box, radio button, or toggle button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toggle: Option<String>,
+    /// For a list item, tab item, or tree item: whether it is selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    /// `expanded`, `collapsed`, or `partially expanded` for a menu, combo box, or tree item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    /// A password field. Its text is never read, since the tree may be shown to a model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub password: bool,
+    /// The value was longer than the tree limit and was cut.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<UiNode>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl UiNode {
+    /// Every node in the tree, depth first, with its depth.
+    pub fn walk(&self) -> Vec<(usize, &UiNode)> {
+        let mut out = Vec::new();
+        fn visit<'a>(node: &'a UiNode, depth: usize, out: &mut Vec<(usize, &'a UiNode)>) {
+            out.push((depth, node));
+            for child in &node.children {
+                visit(child, depth + 1, out);
+            }
+        }
+        visit(self, 0, &mut out);
+        out
+    }
+
+    pub fn count(&self) -> usize {
+        1 + self.children.iter().map(UiNode::count).sum::<usize>()
+    }
+}
+
+/// How much of a UI tree to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeLimits {
+    pub max_depth: usize,
+    pub max_nodes: usize,
+    /// Longest value text kept per node.
+    pub max_value_chars: usize,
+}
+
+impl Default for TreeLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: 12,
+            max_nodes: 400,
+            max_value_chars: 2_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlError {
+    /// The backend cannot do this here, such as desktop control on Linux today.
+    Unsupported(String),
+    /// The guard refused the action because it falls outside the approved scope.
+    Refused(String),
+    /// The person pressed the stop hotkey or asked the run to stop.
+    Stopped,
+    NotFound(String),
+    /// The window or element was there and is not any more.
+    Gone(String),
+    /// The action took too long, such as waiting for a window to stop changing.
+    Timeout(String),
+    Failed(String),
+}
+
+impl fmt::Display for ControlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ControlError::Unsupported(m) => write!(f, "not supported here: {m}"),
+            ControlError::Refused(m) => write!(f, "refused: {m}"),
+            ControlError::Stopped => write!(f, "stopped: the person asked the run to stop"),
+            ControlError::NotFound(m) => write!(f, "not found: {m}"),
+            ControlError::Gone(m) => write!(f, "gone: {m}"),
+            ControlError::Timeout(m) => write!(f, "timed out: {m}"),
+            ControlError::Failed(m) => write!(f, "action failed: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for ControlError {}
+
+/// One desktop backend. Implemented per platform, and by `FakeDesktop` for tests.
+///
+/// Backends do what they are told. Scope checks live in `Guard`, which wraps a backend,
+/// so a new backend gets the same safety rules without writing them again.
+pub trait Desktop {
+    /// A short label, such as `windows` or `fake`.
+    fn backend(&self) -> &str;
+    fn monitors(&mut self) -> Result<Vec<Monitor>, ControlError>;
+    /// Visible top level windows with a title, front to back.
+    fn windows(&mut self) -> Result<Vec<WindowInfo>, ControlError>;
+    /// The top level window under a desktop point.
+    fn window_at(&mut self, x: i32, y: i32) -> Result<Option<u64>, ControlError>;
+    fn foreground(&mut self) -> Result<Option<u64>, ControlError>;
+    /// Restores and brings a window to the front.
+    fn focus(&mut self, window: u64) -> Result<(), ControlError>;
+    fn capture(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError>;
+    fn perform(&mut self, action: &Action) -> Result<(), ControlError>;
+    fn ui_tree(&mut self, window: u64, limits: TreeLimits) -> Result<UiNode, ControlError>;
+    /// Asks a window to close, the way its close button would. Apps may still ask to save.
+    fn close_window(&mut self, window: u64) -> Result<(), ControlError>;
+    /// Whether the lock screen is up. Input then goes to the lock screen, so the guard
+    /// refuses every action until the person unlocks.
+    fn locked(&mut self) -> bool {
+        false
+    }
+    /// Flashes each monitor's number on that monitor for `duration`.
+    fn identify(&mut self, duration: std::time::Duration) -> Result<(), ControlError> {
+        let _ = duration;
+        Err(ControlError::Unsupported(
+            "showing monitor numbers is only built for Windows so far".into(),
+        ))
+    }
+}
+
+/// The desktop backend for this platform. On Windows that is the native backend. Other
+/// platforms get an error that says desktop control is not built for them yet.
+pub fn native_desktop() -> Result<Box<dyn Desktop>, ControlError> {
+    #[cfg(windows)]
+    {
+        Ok(Box::new(windows::WindowsDesktop::new()?))
+    }
+    #[cfg(not(windows))]
+    {
+        Err(ControlError::Unsupported(format!(
+            "screen capture and desktop control are available on Windows only, and this is {}",
+            std::env::consts::OS
+        )))
+    }
+}
+
+/// Finds windows whose title contains `title`, ignoring case.
+pub fn find_windows(
+    desktop: &mut dyn Desktop,
+    title: &str,
+) -> Result<Vec<WindowInfo>, ControlError> {
+    let needle = title.to_lowercase();
+    Ok(desktop
+        .windows()?
+        .into_iter()
+        .filter(|w| w.title.to_lowercase().contains(&needle))
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_platform_matches_the_build_target() {
+        let p = Platform::current();
+        if cfg!(windows) {
+            assert_eq!(p, Platform::Windows);
+        } else if cfg!(target_os = "linux") {
+            assert_eq!(p, Platform::Linux);
+        }
+    }
+
+    #[test]
+    fn actions_describe_themselves_without_typed_text() {
+        let typed = Action::TypeText {
+            text: "hunter2".into(),
+        };
+        assert_eq!(typed.describe(), "type 7 characters");
+        assert!(typed.uses_keyboard());
+        assert!(typed.points().is_empty());
+        let click = Action::Click {
+            x: 1,
+            y: 2,
+            button: MouseButton::Left,
+            count: 2,
+        };
+        assert_eq!(click.describe(), "left click at (1, 2) twice");
+        assert_eq!(click.points(), vec![(1, 2)]);
+        assert_eq!(MouseButton::parse("Right"), Some(MouseButton::Right));
+        assert_eq!(MouseButton::parse("thumb"), None);
+    }
+
+    #[test]
+    fn trees_walk_depth_first() {
+        let tree = UiNode {
+            role: "window".into(),
+            children: vec![
+                UiNode {
+                    role: "edit".into(),
+                    ..UiNode::default()
+                },
+                UiNode {
+                    role: "pane".into(),
+                    children: vec![UiNode {
+                        role: "button".into(),
+                        ..UiNode::default()
+                    }],
+                    ..UiNode::default()
+                },
+            ],
+            ..UiNode::default()
+        };
+        let roles: Vec<(usize, &str)> = tree
+            .walk()
+            .iter()
+            .map(|(d, n)| (*d, n.role.as_str()))
+            .collect();
+        assert_eq!(
+            roles,
+            vec![(0, "window"), (1, "edit"), (1, "pane"), (2, "button")]
+        );
+        assert_eq!(tree.count(), 4);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn other_platforms_say_control_is_not_built() {
+        assert!(matches!(
+            native_desktop(),
+            Err(ControlError::Unsupported(_))
+        ));
+    }
+}

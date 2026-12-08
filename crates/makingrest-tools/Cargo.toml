@@ -1,0 +1,16 @@
+[package]
+name = "makingrest-tools"
+description = "Tools the MakingRest agent can call: shell, file read, write, edit, and finish"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+makingrest-models.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,322 @@
+[
+  {
+    "text": "I was wrong about the config key, it is max_steps.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "My mistake, the test lives in tests/integration.rs.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I misread the error message; the missing file is ready.flag, not ready.txt.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I forgot to save the file before running the build.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "That was wrong: the port is 8080.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I made a mistake in the regex, it should escape the dot.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "Let me revert that change, it broke the parser.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "Scratch that, the function is in utils.rs.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I assumed the config was TOML, but it is actually JSON.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I shouldn't have deleted the lock file.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I used the wrong path for the fixture.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "Sorry, I edited the generated file instead of the source.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I overlooked the second call site.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I mistakenly ran the tests in the wrong folder.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "My earlier fix was incorrect because it ignored empty input.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I got the flag name wrong; it is --all-targets.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I introduced a bug when I renamed the variable.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I didn't realize the script runs on Windows PowerShell 5.1.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "That's on me, I skipped the format step.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I misunderstood the goal, it asks for a CSV, not JSON.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I broke the build by removing the import.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "My bad, the env var is MAKINGREST_HOME.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I confused the two crates, the store is in makingrest-memory.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I was too quick to blame the network.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "Actually, the file is generated at build time.",
+    "previous_failed": true,
+    "admission": true
+  },
+  {
+    "text": "This was a mistake, the old behavior was right.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I accidentally overwrote the README.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I should have checked the exit code first.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I was mistaken about the default, it is 50 steps.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "Looking at the output again, my change caused the failure.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "Oops, wrong file.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "I mixed up the old and new text in the edit.",
+    "previous_failed": false,
+    "admission": true
+  },
+  {
+    "text": "The test expects 3 but the function returns 4, so the function is wrong.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "The user said \"I was wrong about the port\" in the issue.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "If I was wrong about the key, the check will fail again.",
+    "previous_failed": true,
+    "admission": false
+  },
+  {
+    "text": "What if I made a mistake in the path?",
+    "previous_failed": true,
+    "admission": false
+  },
+  {
+    "text": "In case I misread the log, I will run it again.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "`assert_eq!(result, \"wrong\")` is the line that fails.",
+    "previous_failed": true,
+    "admission": false
+  },
+  {
+    "text": "> I made a mistake in the migration",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "The error says the value is wrong.",
+    "previous_failed": true,
+    "admission": false
+  },
+  {
+    "text": "The previous run was wrong about the platform.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "This is not wrong, it just looks odd.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "Make sure nothing is reverted by accident.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "The comment claims the helper is never called.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "I checked the config and it is correct.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "I will revert the formatting change if the check fails.",
+    "previous_failed": true,
+    "admission": false
+  },
+  {
+    "text": "Could I have the wrong folder?",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "The wrong answer in the fixture is intentional.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "Nothing is broken; the build passed.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "I think the docs are mistaken about the default.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "They wrote that my mistake was in the parser.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "The test name test_wrong_input covers the error case.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "Actually, the file is generated at build time.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "I made the change you asked for.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "I forgot nothing; every step is in the plan.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "I was right that the cache was stale.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "It might be wrong to assume the port is free.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "Error: wrong number of arguments (expected 2, got 3).",
+    "previous_failed": true,
+    "admission": false
+  },
+  {
+    "text": "My error handling now covers the timeout.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "Sorry for the long output, here is the summary.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "I assumed the default was fine and it was.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "This is wrong according to the linter, but the linter rule is disabled upstream.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "Let me rollback the database migration as the task asks.",
+    "previous_failed": false,
+    "admission": false
+  },
+  {
+    "text": "```\nI was wrong\n```",
+    "previous_failed": true,
+    "admission": false
+  }
+]

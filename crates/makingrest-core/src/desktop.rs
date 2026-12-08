@@ -1,0 +1,1687 @@
+//! The desktop tools the model can call, and the session that backs them.
+//!
+//! A `DesktopSession` wraps a `Guard`, so every capture and action is checked against the
+//! windows the person approved. It turns the model's view of the screen into real desktop
+//! coordinates: screenshots are shrunk before the model sees them, and the model gives
+//! click points in the pixels of the last screenshot, which the session maps back. UI
+//! elements read with `ui_tree` get short ids (`e7`) so the model can click an element
+//! without working out coordinates at all.
+//!
+//! After an action the session waits for the screen to stop changing rather than for a
+//! fixed time, so a quick click is not padded out and a slow app is still given the time
+//! it needs. A whole sequence of actions can go out in one call with `desktop_batch`,
+//! which is what makes a multi step task on a window cost one round trip to the model
+//! instead of one per click.
+//!
+//! Tools: `screenshot`, `ui_tree`, `list_windows`, `click`, `type_text`, `press_key`,
+//! `scroll`, `drag`, `hover`, `focus_window`, `wait_for_screen`, `desktop_batch`,
+//! `close_window`, and `open_browser`. Mouse and keyboard tools are only offered when
+//! control is allowed.
+
+use makingrest_control::{
+    Action, Approval, Capture, CaptureTarget, ControlError, Desktop, Guard, MouseButton, Rect,
+    Scope, StopSignal, TreeLimits, UiNode, WindowInfo,
+};
+use makingrest_models::ToolSpec;
+use makingrest_perception::Frame;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::time::{Duration, Instant};
+
+pub const SCREENSHOT_TOOL: &str = "screenshot";
+pub const UI_TREE_TOOL: &str = "ui_tree";
+pub const LIST_WINDOWS_TOOL: &str = "list_windows";
+pub const CLICK_TOOL: &str = "click";
+pub const TYPE_TOOL: &str = "type_text";
+pub const KEY_TOOL: &str = "press_key";
+pub const SCROLL_TOOL: &str = "scroll";
+pub const DRAG_TOOL: &str = "drag";
+pub const HOVER_TOOL: &str = "hover";
+pub const FOCUS_TOOL: &str = "focus_window";
+pub const WAIT_TOOL: &str = "wait_for_screen";
+pub const BATCH_TOOL: &str = "desktop_batch";
+pub const CLOSE_TOOL: &str = "close_window";
+pub const BROWSER_TOOL: &str = "open_browser";
+
+/// Tools that change the desktop. The rest only look.
+pub const ACTION_TOOLS: [&str; 9] = [
+    CLICK_TOOL,
+    TYPE_TOOL,
+    KEY_TOOL,
+    SCROLL_TOOL,
+    DRAG_TOOL,
+    HOVER_TOOL,
+    FOCUS_TOOL,
+    BATCH_TOOL,
+    CLOSE_TOOL,
+];
+const LOOK_TOOLS: [&str; 5] = [
+    SCREENSHOT_TOOL,
+    UI_TREE_TOOL,
+    LIST_WINDOWS_TOOL,
+    WAIT_TOOL,
+    BROWSER_TOOL,
+];
+
+/// Screenshots are shrunk to fit this box before the model sees them. Most models that
+/// take images work best at about a megapixel, and text stays readable at this size.
+pub const DEFAULT_MAX_IMAGE: (u32, u32) = (1280, 800);
+/// Longest an action waits for the screen to stop changing before it gives up waiting.
+const SETTLE_MAX: Duration = Duration::from_millis(700);
+/// How often the screen is looked at while waiting for it to settle.
+const SETTLE_POLL: Duration = Duration::from_millis(30);
+/// Two captures in a row have to match before the screen counts as settled.
+const SETTLE_MATCHES: usize = 2;
+/// Longest UI tree listing shown to the model.
+const TREE_CHARS: usize = 12_000;
+/// How long `wait_for_screen` waits before giving up.
+const WAIT_FOR_SCREEN: Duration = Duration::from_secs(15);
+/// How often the screen is looked at while waiting for it to settle.
+const WAIT_POLL: Duration = Duration::from_millis(200);
+/// A zoomed screenshot is never smaller than this, so it stays readable.
+const MIN_ZOOM: u32 = 96;
+/// Most actions one `desktop_batch` call may run.
+const BATCH_MAX: usize = 20;
+
+/// Desktop options saved with the run, so a resume gets the same scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopSettings {
+    pub scope: Scope,
+    #[serde(default = "default_max_image")]
+    pub max_image: (u32, u32),
+}
+
+fn default_max_image() -> (u32, u32) {
+    DEFAULT_MAX_IMAGE
+}
+
+impl DesktopSettings {
+    pub fn new(scope: Scope) -> Self {
+        Self {
+            scope,
+            max_image: DEFAULT_MAX_IMAGE,
+        }
+    }
+}
+
+/// A screenshot saved to disk, ready to show the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenImage {
+    pub path: PathBuf,
+    /// `Frame::screen_hash` of what was captured, for stuck detection and memory.
+    pub hash: String,
+    pub png: Vec<u8>,
+}
+
+impl ScreenImage {
+    pub fn data_url(&self) -> String {
+        use base64::Engine;
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&self.png)
+        )
+    }
+}
+
+/// What a desktop tool hands back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesktopReply {
+    pub ok: bool,
+    pub content: String,
+    pub image: Option<ScreenImage>,
+    /// Extra fields for the log, such as `refused` or `stopped`.
+    pub extra: Value,
+}
+
+impl DesktopReply {
+    fn ok(content: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            content: content.into(),
+            image: None,
+            extra: json!({}),
+        }
+    }
+
+    fn error(error: ControlError) -> Self {
+        let extra = match &error {
+            ControlError::Refused(reason) => json!({"refused": true, "reason": reason}),
+            ControlError::Stopped => json!({"stopped": true}),
+            _ => json!({}),
+        };
+        Self {
+            ok: false,
+            content: error.to_string(),
+            image: None,
+            extra,
+        }
+    }
+
+    pub fn refused(&self) -> bool {
+        self.extra["refused"] == true
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.extra["stopped"] == true
+    }
+}
+
+/// How the last screenshot maps to the desktop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct View {
+    window: Option<u64>,
+    /// The desktop rectangle the screenshot covers.
+    area: Rect,
+    /// The rectangle the image was cropped to, which is what its pixels refer to. Equal
+    /// to `area` unless the model asked for a zoomed region.
+    shown: Rect,
+    /// Scale from image pixels to desktop pixels.
+    scale: f64,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug, Clone)]
+struct Element {
+    window: u64,
+    bounds: Option<Rect>,
+    label: String,
+    role: String,
+    name: String,
+}
+
+/// A screen probe that can be reused for a moment.
+#[derive(Debug, Clone)]
+struct Probe {
+    /// The window title the probe asked for, or None for the front most approved window.
+    window: Option<String>,
+    at: Instant,
+    hash: String,
+    /// Whether an action has happened since this was taken. A probe taken before an
+    /// action must never stand in for one taken after it: that would report "the screen
+    /// did not change" when nobody has looked yet.
+    stale: bool,
+}
+
+/// How long a probe is reused as "the screen has not changed" before the window is
+/// captured again. The probes around one action are microseconds apart, so this only
+/// ever saves work; anything the model or the person does shows up on the next capture.
+const PROBE_REUSE: Duration = Duration::from_millis(120);
+
+pub struct DesktopSession {
+    guard: Guard,
+    settings: DesktopSettings,
+    screens: PathBuf,
+    workdir: PathBuf,
+    images: bool,
+    view: Option<View>,
+    elements: Vec<Element>,
+    counter: u32,
+    browsers: Vec<(Child, PathBuf)>,
+    last_hash: Option<String>,
+    last_file: Option<PathBuf>,
+    probe_at: Option<Probe>,
+    /// Set while `desktop_batch` runs its steps, so they do not wait for the screen
+    /// between each other.
+    batching: bool,
+}
+
+/// The highest number in `screen-0007.png` style names in a folder, so a resumed run
+/// does not write over earlier screenshots.
+fn highest_number(dir: &Path) -> u32 {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let stem = name.strip_suffix(".png")?;
+                    stem.rsplit('-').next()?.parse::<u32>().ok()
+                })
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+}
+
+fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn int_arg(args: &Value, key: &str) -> Option<i64> {
+    args.get(key)
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+}
+
+fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> ToolSpec {
+    ToolSpec {
+        name: name.into(),
+        description: description.into(),
+        parameters: json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        }),
+    }
+}
+
+impl DesktopSession {
+    /// `screens` is where screenshots are saved, usually `<run dir>/screens`. `images` says
+    /// whether the model takes images; without them screenshots are saved but not shown.
+    pub fn new(
+        desktop: Box<dyn Desktop>,
+        settings: DesktopSettings,
+        stop: StopSignal,
+        screens: impl Into<PathBuf>,
+        workdir: impl Into<PathBuf>,
+        images: bool,
+    ) -> Self {
+        let screens = screens.into();
+        Self {
+            guard: Guard::new(desktop, settings.scope.clone(), stop),
+            settings,
+            counter: highest_number(&screens),
+            screens,
+            workdir: workdir.into(),
+            images,
+            view: None,
+            elements: Vec::new(),
+            browsers: Vec::new(),
+            last_hash: None,
+            last_file: None,
+            probe_at: None,
+            batching: false,
+        }
+    }
+
+    pub fn settings(&self) -> &DesktopSettings {
+        &self.settings
+    }
+
+    pub fn allow_control(&self) -> bool {
+        self.guard.scope().allow_control
+    }
+
+    pub fn stop_signal(&self) -> &StopSignal {
+        self.guard.stop_signal()
+    }
+
+    pub fn backend(&self) -> &str {
+        self.guard.backend()
+    }
+
+    /// The most recent screen hash the session saw, from a screenshot, a check, or a probe.
+    pub fn last_hash(&self) -> Option<&str> {
+        self.last_hash.as_deref()
+    }
+
+    /// The most recent screenshot or check frame saved to disk.
+    pub fn last_file(&self) -> Option<&Path> {
+        self.last_file.as_deref()
+    }
+
+    /// A paragraph for the system prompt.
+    pub fn prompt(&self) -> String {
+        let mut text = format!(
+            "Desktop: you can see {}. Take a screenshot to look. Coordinates you give to click, scroll, hover, and drag are pixels in your most recent screenshot; the runtime maps them to the screen. ui_tree lists accessible elements with ids like e7 that click, type_text, hover, and scroll accept instead of coordinates, which is more reliable when an element is listed. When an app is loading or animating, wait_for_screen returns as soon as the window stops changing.",
+            self.guard.scope().describe()
+        );
+        if self.allow_control() {
+            text.push_str(" You may use the mouse and keyboard, but only inside those windows. Actions elsewhere are refused and logged. The person can stop the run at any time. When you already know a whole sequence of actions, send them together with desktop_batch instead of one call per action; that is the difference between a form filled in one step and one step per field. After acting, look before acting again: a screenshot or ui_tree shows what really happened.");
+        } else {
+            text.push_str(" Mouse and keyboard control is off for this run, so you can look but not click or type.");
+        }
+        match &self.guard.scope().monitor {
+            makingrest_control::MonitorChoice::All => {}
+            makingrest_control::MonitorChoice::Primary => text.push_str(
+                " This run uses the primary monitor only: screenshots of the desktop show that monitor, and actions on other monitors are refused.",
+            ),
+            makingrest_control::MonitorChoice::Id(_) => text.push_str(
+                " This run uses one chosen monitor only: screenshots of the desktop show that monitor, and actions on other monitors are refused.",
+            ),
+        }
+        if !self.images {
+            text.push_str(" This model does not take images, so screenshots are saved but not shown to you. Use ui_tree to read windows.");
+        }
+        text
+    }
+
+    pub fn handles(&self, name: &str) -> bool {
+        LOOK_TOOLS.contains(&name) || (self.allow_control() && ACTION_TOOLS.contains(&name))
+    }
+
+    pub fn is_action(name: &str) -> bool {
+        ACTION_TOOLS.contains(&name)
+    }
+
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        let window = json!({"type": "string", "description": "Part of the title of an approved window. Defaults to the front most approved window."});
+        let mut specs = vec![
+            spec(
+                SCREENSHOT_TOOL,
+                "Capture an approved window and look at it. The image is shrunk to a size models read well; later click, scroll, and drag coordinates are pixels in this image. Give x, y, width, and height to zoom into part of the last screenshot instead: the full resolution pixels of that part are shown, and click coordinates then refer to the zoomed image.",
+                json!({
+                    "window": window,
+                    "x": {"type": "integer", "description": "Left edge of the part to zoom into, in the pixels of the last screenshot."},
+                    "y": {"type": "integer", "description": "Top edge of the part to zoom into, in the pixels of the last screenshot."},
+                    "width": {"type": "integer", "description": "Width of the part to zoom into."},
+                    "height": {"type": "integer", "description": "Height of the part to zoom into."}
+                }),
+                &[],
+            ),
+            spec(
+                UI_TREE_TOOL,
+                "Read the accessibility tree of an approved window: buttons, text boxes, menus, and their text and state. Each element gets an id such as e7 that click, type_text, and scroll accept. Use find to list only elements whose name, id, role, or text contains a phrase.",
+                json!({
+                    "window": window,
+                    "find": {"type": "string", "description": "Only list elements matching this text, ignoring case."},
+                    "max_depth": {"type": "integer", "description": "How deep to read, 1 to 25. Default 12."}
+                }),
+                &[],
+            ),
+            spec(
+                LIST_WINDOWS_TOOL,
+                "List the approved windows that are open, with their size and which one has focus.",
+                json!({}),
+                &[],
+            ),
+            spec(
+                WAIT_TOOL,
+                "Wait until an approved window stops changing, for an app that is loading or animating. It returns as soon as the screen is still, or fails after 15 seconds. Use it instead of guessing how long to wait, then take a screenshot.",
+                json!({"window": window}),
+                &[],
+            ),
+            spec(
+                BROWSER_TOOL,
+                "Open a web page in a new browser window with a clean profile, to look at something you built. Takes an http or https URL, or a file path inside the working directory. The window is approved for this run and closed when the run ends.",
+                json!({"url": {"type": "string", "description": "An http(s) URL or a path to an .html file in the working directory."}}),
+                &["url"],
+            ),
+        ];
+        if self.allow_control() {
+            let element = json!({"type": "string", "description": "An element id from the last ui_tree, such as e7, or its exact role or name, such as \"Done\". Used instead of x and y."});
+            let x = json!({"type": "integer", "description": "Pixels from the left of the last screenshot."});
+            let y = json!({"type": "integer", "description": "Pixels from the top of the last screenshot."});
+            specs.extend([
+                spec(
+                    CLICK_TOOL,
+                    "Click inside an approved window, at a point in the last screenshot or on an element from ui_tree.",
+                    json!({
+                        "x": x, "y": y, "element": element,
+                        "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                        "double": {"type": "boolean", "description": "Double click."}
+                    }),
+                    &[],
+                ),
+                spec(
+                    TYPE_TOOL,
+                    "Type text into an approved window. With element, that element is clicked first so the text goes into it. Newlines press Enter.",
+                    json!({"text": {"type": "string"}, "element": element, "window": window}),
+                    &["text"],
+                ),
+                spec(
+                    KEY_TOOL,
+                    "Press a key or a combination in an approved window, such as enter, tab, esc, ctrl+a, ctrl+s, or alt+f4. Combinations that switch windows (alt+tab, the Windows key) are refused.",
+                    json!({"keys": {"type": "string"}, "window": window}),
+                    &["keys"],
+                ),
+                spec(
+                    SCROLL_TOOL,
+                    "Scroll with the mouse wheel at a point in the last screenshot or over an element. dy is notches down (negative is up), dx is notches right.",
+                    json!({"x": x, "y": y, "element": element, "dy": {"type": "integer"}, "dx": {"type": "integer"}}),
+                    &[],
+                ),
+                spec(
+                    DRAG_TOOL,
+                    "Press the left button at one point of the last screenshot, move to another, and release.",
+                    json!({"from_x": {"type": "integer"}, "from_y": {"type": "integer"}, "to_x": {"type": "integer"}, "to_y": {"type": "integer"}}),
+                    &["from_x", "from_y", "to_x", "to_y"],
+                ),
+                spec(
+                    HOVER_TOOL,
+                    "Move the pointer over a point or an element without pressing anything, so a tooltip or a hover menu appears.",
+                    json!({"x": x, "y": y, "element": element}),
+                    &[],
+                ),
+                spec(
+                    BATCH_TOOL,
+                    "Run several desktop actions in one call, in order. Use it when you already know the whole sequence, such as click a field, type, press Tab, type again. Each step is checked against the approved windows like any other action, and the batch stops at the first step that is refused. It takes up to 20 steps.",
+                    json!({
+                        "actions": {
+                            "type": "array",
+                            "description": "The steps, in order.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "tool": {"type": "string", "enum": ["click", "type_text", "press_key", "scroll", "drag", "hover"]},
+                                    "arguments": {"type": "object", "description": "The arguments that tool takes, without its window."}
+                                },
+                                "required": ["tool", "arguments"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "window": window
+                    }),
+                    &["actions"],
+                ),
+                spec(
+                    FOCUS_TOOL,
+                    "Bring an approved window to the front and give it keyboard focus, as clicking its title bar would. Use it before press_key when the window may not be in front.",
+                    json!({"window": window}),
+                    &[],
+                ),
+                spec(
+                    CLOSE_TOOL,
+                    "Ask an approved window to close, as its close button would. The app may still ask about unsaved work.",
+                    json!({"window": window}),
+                    &[],
+                ),
+            ]);
+        }
+        specs
+    }
+
+    /// Runs a desktop tool. Errors come back as a failed reply so the model can adjust.
+    pub fn call(&mut self, name: &str, args: &Value) -> DesktopReply {
+        let result = match name {
+            SCREENSHOT_TOOL => self.screenshot_tool(args),
+            UI_TREE_TOOL => self.ui_tree(args),
+            LIST_WINDOWS_TOOL => self.list_windows(),
+            WAIT_TOOL => self.wait_for_screen(str_arg(args, "window")),
+            BROWSER_TOOL => self.open_browser(str_arg(args, "url").unwrap_or("")),
+            CLICK_TOOL | TYPE_TOOL | KEY_TOOL | SCROLL_TOOL | DRAG_TOOL | HOVER_TOOL
+            | FOCUS_TOOL | BATCH_TOOL | CLOSE_TOOL
+                if !self.allow_control() =>
+            {
+                Err(ControlError::Refused(
+                    "desktop control is off for this run. Start it with --allow-control to let the agent use the mouse and keyboard".into(),
+                ))
+            }
+            CLICK_TOOL => self.click(args),
+            TYPE_TOOL => self.type_text(args),
+            KEY_TOOL => self.press_key(args),
+            SCROLL_TOOL => self.scroll(args),
+            DRAG_TOOL => self.drag(args),
+            HOVER_TOOL => self.hover(args),
+            BATCH_TOOL => self.batch(args),
+            FOCUS_TOOL => self.focus(str_arg(args, "window")),
+            CLOSE_TOOL => self.close(str_arg(args, "window")),
+            other => Err(ControlError::NotFound(format!("no desktop tool named `{other}`"))),
+        };
+        result.unwrap_or_else(DesktopReply::error)
+    }
+
+    /// `screenshot`, with an optional region of the last screenshot to zoom into.
+    fn screenshot_tool(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
+        let title = str_arg(args, "window");
+        let region = match (
+            int_arg(args, "x"),
+            int_arg(args, "y"),
+            int_arg(args, "width"),
+            int_arg(args, "height"),
+        ) {
+            (Some(x), Some(y), Some(w), Some(h)) if w > 0 && h > 0 => {
+                if self.view.is_none() {
+                    return Err(ControlError::Failed(
+                        "take a screenshot before asking to zoom into part of it".into(),
+                    ));
+                }
+                let (x, y, w, h) = (
+                    x.clamp(0, i32::MAX as i64) as i32,
+                    y.clamp(0, i32::MAX as i64) as i32,
+                    w.clamp(1, i32::MAX as i64) as u32,
+                    h.clamp(1, i32::MAX as i64) as u32,
+                );
+                Some(Rect::new(x, y, w, h))
+            }
+            (None, None, None, None) => None,
+            _ => {
+                return Err(ControlError::Failed(
+                    "to zoom, give x, y, width, and height in the pixels of the last screenshot"
+                        .into(),
+                ));
+            }
+        };
+        self.screenshot_of(title, region)
+    }
+
+    fn next_path(&mut self, kind: &str) -> PathBuf {
+        self.counter += 1;
+        self.screens.join(format!("{kind}-{:04}.png", self.counter))
+    }
+
+    /// The approved window a tool means: by title, or the front most approved one.
+    fn pick(&mut self, title: Option<&str>) -> Result<WindowInfo, ControlError> {
+        self.guard.pick_window(title)
+    }
+
+    /// Captures what a tool or a check should see: a window by title, the front most
+    /// approved window, or the whole desktop when it is approved and no window is named.
+    pub fn capture(
+        &mut self,
+        title: Option<&str>,
+    ) -> Result<(Capture, Option<WindowInfo>), ControlError> {
+        if title.is_none() && self.guard.scope().full_desktop() {
+            let capture = self.guard.capture(&CaptureTarget::Desktop)?;
+            return Ok((capture, None));
+        }
+        let window = self.pick(title)?;
+        let capture = self.guard.capture(&CaptureTarget::Window(window.id))?;
+        Ok((capture, Some(window)))
+    }
+
+    /// Captures for a visual check and saves the full size frame next to the screenshots.
+    pub fn capture_for_check(
+        &mut self,
+        title: Option<&str>,
+    ) -> Result<(Frame, PathBuf, String), String> {
+        let (capture, window) = self.capture(title).map_err(|e| e.to_string())?;
+        let path = self.next_path("check");
+        capture.frame.save(&path).map_err(|e| e.to_string())?;
+        self.last_hash = Some(capture.frame.screen_hash());
+        self.last_file = Some(path.clone());
+        let label = match window {
+            Some(w) => format!("window \"{}\"", w.title),
+            None => "the desktop".to_string(),
+        };
+        Ok((capture.frame, path, label))
+    }
+
+    /// A quiet capture for stuck detection: the screen hash of the front most approved
+    /// window, or None when nothing can be captured right now.
+    pub fn probe_hash(&mut self) -> Option<String> {
+        let hash = self
+            .capture(None)
+            .ok()
+            .map(|(c, _)| c.frame.screen_hash())?;
+        self.last_hash = Some(hash.clone());
+        Some(hash)
+    }
+
+    /// The hash of the window an action would land on, before or after it runs. A capture
+    /// taken a moment ago for the same window is reused, so the two probes around one
+    /// action cost one real capture when the screen has not changed in between.
+    ///
+    /// A probe that was taken before an action is never reused after it: the whole point
+    /// of the second probe is to see what the action did.
+    pub fn probe_window(&mut self, title: Option<&str>) -> Option<String> {
+        if let Some(kept) = self.probe_at.as_ref()
+            && !kept.stale
+            && kept.window.as_deref() == title
+            && kept.at.elapsed() < PROBE_REUSE
+        {
+            return Some(kept.hash.clone());
+        }
+        let hash = self
+            .capture(title)
+            .ok()
+            .map(|(c, _)| c.frame.screen_hash())?;
+        self.probe_at = Some(Probe {
+            window: title.map(str::to_string),
+            at: Instant::now(),
+            hash: hash.clone(),
+            stale: false,
+        });
+        Some(hash)
+    }
+
+    /// Marks the probe taken so far as out of date, because something has just been done
+    /// to the screen. The next probe captures for real.
+    fn invalidate_probe(&mut self) {
+        if let Some(kept) = self.probe_at.as_mut() {
+            kept.stale = true;
+        }
+    }
+
+    /// Waits for the window an action was aimed at to stop changing, and says how the
+    /// screen moved. A window that is already still is confirmed in one poll, so a quick
+    /// click costs about forty milliseconds rather than a fixed wait, and an app that is
+    /// still redrawing is given up to `SETTLE_MAX` to finish.
+    ///
+    /// Returns the hash of the settled screen, which is what the caller compares with the
+    /// one from before the action.
+    fn settle(&mut self, title: Option<&str>) -> Option<String> {
+        let start = Instant::now();
+        let mut last = self.probe_window(title);
+        let mut matches = 0usize;
+        while start.elapsed() < SETTLE_MAX {
+            std::thread::sleep(SETTLE_POLL);
+            let now = self.probe_window(title);
+            if now.is_some() && now == last {
+                matches += 1;
+                if matches >= SETTLE_MATCHES {
+                    return now;
+                }
+            } else {
+                matches = 0;
+                last = now;
+            }
+        }
+        last
+    }
+
+    /// Captures a window and shows it to the model. `region` is in the pixels of the last
+    /// screenshot, so a model can zoom into a part it wants to read more closely; the
+    /// full resolution pixels of that part are shown and click coordinates then refer to
+    /// the zoomed image.
+    fn screenshot_of(
+        &mut self,
+        title: Option<&str>,
+        region: Option<Rect>,
+    ) -> Result<DesktopReply, ControlError> {
+        let (capture, window) = self.capture(title)?;
+        // Where the window sits now, which is where the points of this image land.
+        let origin = self.origin_of(capture.area, window.as_ref().map(|w| w.id));
+        let (shown, frame) = match region {
+            None => (capture.area, capture.frame.clone()),
+            Some(wanted) => {
+                let area = capture.area;
+                let requested = Rect::new(
+                    origin.0
+                        + (wanted.x as f64 / self.view.map_or(1.0, |v| v.scale)).round() as i32,
+                    origin.1
+                        + (wanted.y as f64 / self.view.map_or(1.0, |v| v.scale)).round() as i32,
+                    ((wanted.width as f64 / self.view.map_or(1.0, |v| v.scale)).round() as u32)
+                        .max(1),
+                    ((wanted.height as f64 / self.view.map_or(1.0, |v| v.scale)).round() as u32)
+                        .max(1),
+                );
+                let Some(part) = requested.intersect(&area) else {
+                    return Err(ControlError::Failed(format!(
+                        "the region {wanted} is outside the last screenshot"
+                    )));
+                };
+                if part.width < MIN_ZOOM || part.height < MIN_ZOOM {
+                    return Err(ControlError::Failed(format!(
+                        "the region {wanted} is too small to zoom into. Give a region of at least {MIN_ZOOM}x{MIN_ZOOM} pixels"
+                    )));
+                }
+                let local = Rect::new(part.x - area.x, part.y - area.y, part.width, part.height);
+                let piece = capture
+                    .frame
+                    .crop(local)
+                    .map_err(|e| ControlError::Failed(e.to_string()))?;
+                (part, piece)
+            }
+        };
+        let (max_w, max_h) = self.settings.max_image;
+        let (small, scale) = frame.fit_within(max_w, max_h);
+        let png = small
+            .to_png()
+            .map_err(|e| ControlError::Failed(e.to_string()))?;
+        let path = self.next_path("screen");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| ControlError::Failed(format!("could not save the screenshot: {e}")))?;
+        }
+        std::fs::write(&path, &png)
+            .map_err(|e| ControlError::Failed(format!("could not save the screenshot: {e}")))?;
+        let hash = capture.frame.screen_hash();
+        self.last_hash = Some(hash.clone());
+        self.last_file = Some(path.clone());
+        self.view = Some(View {
+            window: window.as_ref().map(|w| w.id),
+            area: capture.area,
+            shown,
+            scale,
+            width: small.width,
+            height: small.height,
+        });
+        let what = match &window {
+            Some(w) => format!("window \"{}\"", w.title),
+            None => "the desktop".into(),
+        };
+        let zoomed = shown != capture.area;
+        let size = if scale < 1.0 {
+            format!(
+                "{}x{} pixels, shrunk from {}x{}",
+                small.width, small.height, frame.width, frame.height
+            )
+        } else {
+            format!("{}x{} pixels", small.width, small.height)
+        };
+        let mut content = if zoomed {
+            format!(
+                "Zoomed screenshot of {what}, the part of the last screenshot from ({}, {}) to ({}, {}): {size}. Click coordinates now refer to this zoomed image. Saved as {}.",
+                shown.x - origin.0,
+                shown.y - origin.1,
+                shown.right() - origin.0,
+                shown.bottom() - origin.1,
+                path.display()
+            )
+        } else {
+            format!(
+                "Screenshot of {what}: {size}. Click coordinates refer to this image. Saved as {}.",
+                path.display()
+            )
+        };
+        if !self.images {
+            content.push_str(" This model does not take images, so the picture is not shown. Use ui_tree to read the window.");
+        }
+        Ok(DesktopReply {
+            ok: true,
+            content,
+            image: self.images.then(|| ScreenImage {
+                path: path.clone(),
+                hash: hash.clone(),
+                png,
+            }),
+            extra: json!({
+                "screenshot": path.display().to_string(),
+                "screen_hash": hash,
+                "method": capture.method,
+                "area": capture.area,
+                "shown": shown,
+                "scale": scale,
+            }),
+        })
+    }
+
+    /// Where a captured area sits on the desktop now: its own origin, unless it is a
+    /// window that has moved since, in which case the window's new position is used.
+    fn origin_of(&mut self, area: Rect, window: Option<u64>) -> (i32, i32) {
+        if let Some(id) = window
+            && let Ok(windows) = self.guard.approved_windows()
+            && let Some(now) = windows.into_iter().find(|w| w.id == id)
+        {
+            return (now.bounds.x, now.bounds.y);
+        }
+        (area.x, area.y)
+    }
+
+    fn list_windows(&mut self) -> Result<DesktopReply, ControlError> {
+        let windows = self.guard.approved_windows()?;
+        if windows.is_empty() {
+            return Ok(DesktopReply::ok(format!(
+                "No approved window is open. Approved: {}.",
+                self.guard.scope().describe()
+            )));
+        }
+        let lines: Vec<String> = windows
+            .iter()
+            .map(|w| {
+                format!(
+                    "- \"{}\" ({}, {}x{}{}{})",
+                    w.title,
+                    if w.process_name.is_empty() {
+                        "unknown app"
+                    } else {
+                        &w.process_name
+                    },
+                    w.bounds.width,
+                    w.bounds.height,
+                    if w.foreground { ", has focus" } else { "" },
+                    if w.minimized { ", minimized" } else { "" },
+                )
+            })
+            .collect();
+        Ok(DesktopReply::ok(format!(
+            "Approved windows:\n{}",
+            lines.join("\n")
+        )))
+    }
+
+    /// Maps a point in the last screenshot to the desktop. When the screenshot was of a
+    /// window that has moved since, the point moves with it.
+    fn map_point(&mut self, x: i64, y: i64) -> Result<(i32, i32), ControlError> {
+        let Some(view) = self.view else {
+            return Err(ControlError::Failed(
+                "take a screenshot first, so the coordinates have something to refer to, or pass an element id from ui_tree".into(),
+            ));
+        };
+        if x < 0 || y < 0 || x >= view.width as i64 || y >= view.height as i64 {
+            return Err(ControlError::Refused(format!(
+                "({x}, {y}) is outside the last screenshot, which is {}x{} and covers only the approved area",
+                view.width, view.height
+            )));
+        }
+        // The image may show a zoomed part of the window. Its top left sits at an offset
+        // inside the window, and that offset moves with the window.
+        let (origin_x, origin_y) = self.origin_of(view.area, view.window);
+        let offset = (view.shown.x - view.area.x, view.shown.y - view.area.y);
+        Ok((
+            origin_x + offset.0 + (x as f64 / view.scale).round() as i32,
+            origin_y + offset.1 + (y as f64 / view.scale).round() as i32,
+        ))
+    }
+
+    /// Finds an element from the last ui_tree listing by id (`e7`), or failing that by a
+    /// phrase: an exact role or name first, then a name containing the phrase.
+    fn element(&self, id: &str) -> Result<&Element, ControlError> {
+        let id = id.trim();
+        let index = id
+            .strip_prefix(['e', 'E'])
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1));
+        if let Some(i) = index {
+            return self.elements.get(i).ok_or_else(|| {
+                ControlError::NotFound(format!(
+                    "element `{id}` is not in the last ui_tree listing. Run ui_tree again"
+                ))
+            });
+        }
+        let phrase = id.to_lowercase();
+        let on_screen = || self.elements.iter().skip(1).filter(|e| e.bounds.is_some());
+        on_screen()
+            .find(|e| e.role.eq_ignore_ascii_case(&phrase) || e.name.to_lowercase() == phrase)
+            .or_else(|| on_screen().find(|e| e.name.to_lowercase().contains(&phrase)))
+            .ok_or_else(|| {
+                ControlError::NotFound(format!(
+                    "no element in the last ui_tree listing matches `{id}`. Run ui_tree again, or use an id such as e7"
+                ))
+            })
+    }
+
+    fn element_center(&self, id: &str) -> Result<(i32, i32, u64), ControlError> {
+        let e = self.element(id)?;
+        let b = e.bounds.ok_or_else(|| {
+            ControlError::Failed(format!(
+                "element {id} ({}) has no position on screen",
+                e.label
+            ))
+        })?;
+        let (x, y) = b.center();
+        Ok((x, y, e.window))
+    }
+
+    /// The point an action aims at: an element, or x and y in the last screenshot.
+    fn target(&mut self, args: &Value) -> Result<(i32, i32), ControlError> {
+        if let Some(id) = str_arg(args, "element") {
+            let (x, y, _) = self.element_center(id)?;
+            return Ok((x, y));
+        }
+        match (int_arg(args, "x"), int_arg(args, "y")) {
+            (Some(x), Some(y)) => self.map_point(x, y),
+            _ => Err(ControlError::Failed(
+                "give x and y from the last screenshot, or an element id from ui_tree".into(),
+            )),
+        }
+    }
+
+    /// Waits for the screen to settle after an action and reports what it did. Inside a
+    /// batch the steps run back to back instead, and the batch settles once at the end.
+    fn done(&mut self, what: String, title: Option<&str>) -> DesktopReply {
+        // Whatever was probed before the action is out of date now, so the wait below
+        // looks at the screen for real.
+        self.invalidate_probe();
+        if self.batching {
+            return DesktopReply::ok(what);
+        }
+        let settled = self.settle(title);
+        if let Some(hash) = &settled {
+            self.last_hash = Some(hash.clone());
+        }
+        DesktopReply::ok(format!("{what}. Take a screenshot to see the result."))
+    }
+
+    fn click(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
+        let (x, y) = self.target(args)?;
+        let button = match str_arg(args, "button") {
+            Some(b) => MouseButton::parse(b)
+                .ok_or_else(|| ControlError::Failed(format!("unknown button `{b}`")))?,
+            None => MouseButton::Left,
+        };
+        let count = if args.get("double").and_then(Value::as_bool) == Some(true) {
+            2
+        } else {
+            1
+        };
+        let action = Action::Click {
+            x,
+            y,
+            button,
+            count,
+        };
+        self.guard.perform(&action, None)?;
+        Ok(self.done(
+            format!("Did a {}", action.describe()),
+            str_arg(args, "window"),
+        ))
+    }
+
+    /// Moves the pointer without pressing anything, so a tooltip or a hover menu can
+    /// show. It is a pointer action and is checked against the approved windows like a
+    /// click is.
+    fn hover(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
+        let (x, y) = self.target(args)?;
+        self.guard.perform(&Action::MouseMove { x, y }, None)?;
+        Ok(self.done(
+            format!("Moved the pointer to ({x}, {y})"),
+            str_arg(args, "window"),
+        ))
+    }
+
+    /// Brings an approved window to the front and gives it keyboard focus, which is what
+    /// a person does by clicking its title bar. Keys then go to it without a click.
+    fn focus(&mut self, title: Option<&str>) -> Result<DesktopReply, ControlError> {
+        let window = self.pick(title)?;
+        self.guard.focus(window.id)?;
+        Ok(self.done(format!("Brought \"{}\" to the front", window.title), title))
+    }
+
+    /// Waits until the approved window stops changing, then says how long it took. This
+    /// is for apps that load or animate: it saves the model from guessing with sleeps and
+    /// from reading a half drawn screen.
+    fn wait_for_screen(&mut self, title: Option<&str>) -> Result<DesktopReply, ControlError> {
+        let start = Instant::now();
+        let mut last = self.probe_window(title);
+        let mut stable_since = Instant::now();
+        // Two captures in a row have to match, and the screen has to have been still for
+        // one poll interval, so a single repeated frame is not mistaken for settled.
+        loop {
+            if self.guard.stop_signal().is_stopped() {
+                return Err(ControlError::Stopped);
+            }
+            std::thread::sleep(WAIT_POLL);
+            let now = self.probe_window(title);
+            if now != last {
+                last = now;
+                stable_since = Instant::now();
+                continue;
+            }
+            if stable_since.elapsed() >= WAIT_POLL && last.is_some() {
+                let took = start.elapsed();
+                let screen = match &last {
+                    Some(hash) => {
+                        self.last_hash = Some(hash.clone());
+                        format!(
+                            " It has been still for {}.",
+                            stable_since.elapsed().as_millis()
+                        )
+                    }
+                    None => String::new(),
+                };
+                return Ok(DesktopReply::ok(format!(
+                    "The screen stopped changing after {:.1} seconds.{screen} Take a screenshot to see it.",
+                    took.as_secs_f64()
+                )));
+            }
+            if start.elapsed() >= WAIT_FOR_SCREEN {
+                return Err(ControlError::Timeout(format!(
+                    "the screen was still changing after {} seconds. Take a screenshot to see what it shows",
+                    WAIT_FOR_SCREEN.as_secs()
+                )));
+            }
+        }
+    }
+
+    fn type_text(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
+        let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+        if text.is_empty() {
+            return Err(ControlError::Failed(
+                "type_text needs non empty text".into(),
+            ));
+        }
+        let window = if let Some(id) = str_arg(args, "element") {
+            let (x, y, window) = self.element_center(id)?;
+            self.guard.perform(
+                &Action::Click {
+                    x,
+                    y,
+                    button: MouseButton::Left,
+                    count: 1,
+                },
+                None,
+            )?;
+            std::thread::sleep(Duration::from_millis(150));
+            window
+        } else {
+            self.pick(str_arg(args, "window"))?.id
+        };
+        let action = Action::TypeText {
+            text: text.to_string(),
+        };
+        self.guard.perform(&action, Some(window))?;
+        Ok(self.done(
+            format!("Typed {} characters", text.chars().count()),
+            str_arg(args, "window"),
+        ))
+    }
+
+    fn press_key(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
+        let keys = str_arg(args, "keys")
+            .ok_or_else(|| ControlError::Failed("press_key needs keys".into()))?;
+        let title = str_arg(args, "window");
+        let window = self.pick(title)?.id;
+        self.guard.perform(
+            &Action::Key {
+                combo: keys.to_string(),
+            },
+            Some(window),
+        )?;
+        Ok(self.done(format!("Pressed {keys}"), title))
+    }
+
+    fn scroll(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
+        let (x, y) = match self.target(args) {
+            Ok(p) => p,
+            Err(_) if args.get("x").is_none() && args.get("element").is_none() => {
+                // No point given: scroll in the middle of the front most approved window.
+                self.pick(None)?.bounds.center()
+            }
+            Err(e) => return Err(e),
+        };
+        let dy = int_arg(args, "dy").unwrap_or(0).clamp(-50, 50) as i32;
+        let dx = int_arg(args, "dx").unwrap_or(0).clamp(-50, 50) as i32;
+        if dx == 0 && dy == 0 {
+            return Err(ControlError::Failed(
+                "scroll needs a non zero dy or dx".into(),
+            ));
+        }
+        let action = Action::Scroll { x, y, dx, dy };
+        self.guard.perform(&action, None)?;
+        Ok(self.done(
+            format!("Scrolled {dy} down and {dx} right"),
+            str_arg(args, "window"),
+        ))
+    }
+
+    fn drag(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
+        let get =
+            |k| int_arg(args, k).ok_or_else(|| ControlError::Failed(format!("drag needs {k}")));
+        let (fx, fy, tx, ty) = (get("from_x")?, get("from_y")?, get("to_x")?, get("to_y")?);
+        let (from_x, from_y) = self.map_point(fx, fy)?;
+        let (to_x, to_y) = self.map_point(tx, ty)?;
+        self.guard.perform(
+            &Action::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+            },
+            None,
+        )?;
+        Ok(self.done("Dragged".into(), str_arg(args, "window")))
+    }
+
+    /// Runs several actions in one call. Each step is checked by the guard exactly as it
+    /// would be on its own, so a step that falls outside the approved windows is refused
+    /// and the batch stops there. The point of the tool is round trips: a model that
+    /// already knows what it is going to do can finish in one step instead of one per
+    /// click, and the steps do not wait for the screen between them.
+    fn batch(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
+        let steps = args
+            .get("actions")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                ControlError::Failed(
+                    "desktop_batch needs actions: a list of {tool, arguments} steps".into(),
+                )
+            })?;
+        if steps.is_empty() {
+            return Err(ControlError::Failed(
+                "desktop_batch needs at least one action".into(),
+            ));
+        }
+        if steps.len() > BATCH_MAX {
+            return Err(ControlError::Failed(format!(
+                "desktop_batch takes at most {BATCH_MAX} actions, and this list has {}",
+                steps.len()
+            )));
+        }
+        let mut lines = Vec::with_capacity(steps.len());
+        self.batching = true;
+        let mut stopped = None;
+        for (index, step) in steps.iter().enumerate() {
+            let tool = step.get("tool").and_then(Value::as_str).unwrap_or("");
+            let arguments = step.get("arguments").unwrap_or(&Value::Null);
+            if !matches!(
+                tool,
+                CLICK_TOOL | TYPE_TOOL | KEY_TOOL | SCROLL_TOOL | DRAG_TOOL | HOVER_TOOL
+            ) {
+                self.batching = false;
+                return Err(ControlError::Failed(format!(
+                    "step {} names `{tool}`, which desktop_batch cannot run. It takes click, type_text, press_key, scroll, drag, and hover",
+                    index + 1
+                )));
+            }
+            let reply = self.call(tool, arguments);
+            let what = reply.content.trim_end_matches('.').to_string();
+            if !reply.ok {
+                lines.push(format!("{}. {} FAILED: {what}", index + 1, tool));
+                stopped = Some(reply.extra);
+                break;
+            }
+            lines.push(format!("{}. {}: {what}", index + 1, tool));
+        }
+        self.batching = false;
+        self.invalidate_probe();
+        let settled = self.settle(str_arg(args, "window"));
+        if let Some(hash) = &settled {
+            self.last_hash = Some(hash.clone());
+        }
+        if let Some(extra) = stopped {
+            return Ok(DesktopReply {
+                ok: false,
+                content: format!(
+                    "Stopped at step {} of {}.\n{}\nFix the cause and carry on from there.",
+                    lines.len(),
+                    steps.len(),
+                    lines.join("\n")
+                ),
+                image: None,
+                extra,
+            });
+        }
+        Ok(DesktopReply::ok(format!(
+            "Did {} actions.\n{}\nTake a screenshot to see the result.",
+            steps.len(),
+            lines.join("\n")
+        )))
+    }
+
+    fn close(&mut self, title: Option<&str>) -> Result<DesktopReply, ControlError> {
+        let window = self.pick(title)?;
+        self.guard.close_window(window.id)?;
+        Ok(self.done(format!("Asked \"{}\" to close", window.title), title))
+    }
+
+    fn ui_tree(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
+        let window = self.pick(str_arg(args, "window"))?;
+        let depth = int_arg(args, "max_depth").unwrap_or(12).clamp(1, 25) as usize;
+        let limits = TreeLimits {
+            max_depth: depth,
+            ..TreeLimits::default()
+        };
+        let tree = self.guard.ui_tree(window.id, limits)?;
+        let find = str_arg(args, "find").map(str::to_lowercase);
+        self.elements.clear();
+        let mut lines = Vec::new();
+        let mut shown = 0usize;
+        for (depth, node) in tree.walk() {
+            let id = self.elements.len() + 1;
+            let label = describe_node(node);
+            self.elements.push(Element {
+                window: window.id,
+                bounds: node.bounds,
+                label: label.clone(),
+                role: node.role.clone(),
+                name: node.name.clone(),
+            });
+            let matches = find.as_ref().is_none_or(|f| {
+                [
+                    &node.name,
+                    &node.automation_id,
+                    &node.role,
+                    node.value.as_deref().unwrap_or(""),
+                ]
+                .iter()
+                .any(|s| s.to_lowercase().contains(f.as_str()))
+            });
+            let filler = matches!(node.role.as_str(), "pane" | "group" | "custom")
+                && node.name.is_empty()
+                && node.value.is_none();
+            if !matches || (find.is_none() && filler && depth > 0) {
+                continue;
+            }
+            shown += 1;
+            let indent = if find.is_some() {
+                String::new()
+            } else {
+                "  ".repeat(depth)
+            };
+            lines.push(format!("{indent}[e{id}] {label}"));
+        }
+        let mut text = format!(
+            "UI tree of \"{}\" ({} elements read{}):\n{}",
+            window.title,
+            tree.count(),
+            match &find {
+                Some(f) => format!(", {shown} match \"{f}\""),
+                None => String::new(),
+            },
+            lines.join("\n")
+        );
+        if text.chars().count() > TREE_CHARS {
+            text = text.chars().take(TREE_CHARS).collect::<String>()
+                + "\n[... the rest was left out. Use find to narrow it down.]";
+        }
+        if lines.is_empty() {
+            text.push_str("(nothing matched)");
+        }
+        Ok(DesktopReply::ok(text))
+    }
+
+    fn open_browser(&mut self, url: &str) -> Result<DesktopReply, ControlError> {
+        let url = browser_url(url, &self.workdir).map_err(ControlError::Failed)?;
+        let profile = self
+            .screens
+            .with_file_name(format!("browser-profile-{}", self.browsers.len() + 1));
+        let child = launch_browser(&url, &profile)?;
+        let pid = child.id();
+        self.browsers.push((child, profile));
+        self.guard.approve(Approval::Process(pid));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let found = self
+                .guard
+                .approved_windows()?
+                .into_iter()
+                .find(|w| w.process_id == pid);
+            if let Some(w) = found {
+                std::thread::sleep(Duration::from_millis(800));
+                let title = self
+                    .guard
+                    .approved_windows()?
+                    .into_iter()
+                    .find(|x| x.id == w.id)
+                    .map_or(w.title, |x| x.title);
+                return Ok(DesktopReply {
+                    ok: true,
+                    content: format!(
+                        "Opened {url} in a browser window titled \"{title}\". It is approved for this run. Take a screenshot to look at it."
+                    ),
+                    image: None,
+                    extra: json!({"browser_pid": pid, "url": url}),
+                });
+            }
+            if Instant::now() > deadline {
+                return Err(ControlError::Failed(
+                    "the browser started but no window appeared within 20 seconds".into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// Closes browsers this session started and removes their profiles.
+    pub fn shutdown(&mut self) {
+        for (mut child, profile) in self.browsers.drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
+            for _ in 0..10 {
+                if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+    }
+}
+
+impl Drop for DesktopSession {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn describe_node(node: &UiNode) -> String {
+    let mut text = node.role.clone();
+    if !node.name.is_empty() {
+        text.push_str(&format!(" \"{}\"", flatten(&node.name, 80)));
+    }
+    if node.password {
+        text.push_str(" (password field, text not read)");
+    } else if let Some(v) = &node.value
+        && !v.is_empty()
+    {
+        text.push_str(&format!(" value=\"{}\"", flatten(v, 200)));
+    }
+    if let Some(toggle) = &node.toggle {
+        text.push_str(&format!(" ({toggle})"));
+    }
+    if let Some(selected) = node.selected {
+        text.push_str(if selected {
+            " (selected)"
+        } else {
+            " (not selected)"
+        });
+    }
+    if let Some(expanded) = node.expanded {
+        text.push_str(if expanded {
+            " (expanded)"
+        } else {
+            " (collapsed)"
+        });
+    }
+    if let Some(help) = &node.help {
+        text.push_str(&format!(" help=\"{}\"", flatten(help, 120)));
+    }
+    if !node.automation_id.is_empty() {
+        text.push_str(&format!(" id={}", node.automation_id));
+    }
+    if !node.enabled {
+        text.push_str(" (disabled)");
+    }
+    if node.focused {
+        text.push_str(" (focused)");
+    }
+    if node.bounds.is_none() {
+        text.push_str(" (off screen)");
+    }
+    text
+}
+
+fn flatten(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        flat.chars().take(max).collect::<String>() + "..."
+    }
+}
+
+/// Turns what the model gave into a URL the browser may open: http and https as they
+/// are, and paths to files inside the working directory as file URLs.
+fn browser_url(given: &str, workdir: &Path) -> Result<String, String> {
+    let given = given.trim();
+    if given.is_empty() {
+        return Err("open_browser needs a url".into());
+    }
+    let lower = given.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(given.to_string());
+    }
+    let path_text = given.strip_prefix("file:///").unwrap_or(given);
+    let path = makingrest_tools::resolve_in_workdir(workdir, path_text)?;
+    if !path.is_file() {
+        return Err(format!("{} is not a file", path.display()));
+    }
+    let text = path.display().to_string().replace('\\', "/");
+    let encoded = text.replace(' ', "%20");
+    Ok(if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    })
+}
+
+#[cfg(windows)]
+fn launch_browser(url: &str, profile: &Path) -> Result<Child, ControlError> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for var in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(var) {
+            let base = PathBuf::from(base);
+            candidates.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
+            candidates.push(base.join(r"Google\Chrome\Application\chrome.exe"));
+        }
+    }
+    let exe = candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            ControlError::Unsupported("neither Microsoft Edge nor Google Chrome was found".into())
+        })?;
+    std::process::Command::new(exe)
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .args([
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-sync",
+            "--disable-extensions",
+            "--new-window",
+            "--window-size=1280,900",
+        ])
+        .arg(url)
+        .spawn()
+        .map_err(|e| ControlError::Failed(format!("could not start the browser: {e}")))
+}
+
+#[cfg(not(windows))]
+fn launch_browser(_url: &str, _profile: &Path) -> Result<Child, ControlError> {
+    Err(ControlError::Unsupported(
+        "opening a browser window is only built for Windows so far".into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makingrest_control::{FakeDesktop, FakeWindow};
+
+    fn session(control: bool) -> (DesktopSession, FakeDesktop, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDesktop::new(vec![
+            FakeWindow::new(1, "MakingRest Helper", Rect::new(100, 100, 400, 300)),
+            FakeWindow::new(2, "Mail", Rect::new(600, 100, 400, 300)),
+        ]);
+        let scope = Scope {
+            approvals: vec![Approval::Title("helper".into())],
+            allow_control: control,
+            ..Default::default()
+        };
+        let s = DesktopSession::new(
+            Box::new(fake.clone()),
+            DesktopSettings::new(scope),
+            StopSignal::new(),
+            dir.path().join("screens"),
+            dir.path(),
+            true,
+        );
+        (s, fake, dir)
+    }
+
+    #[test]
+    fn control_tools_are_offered_only_with_control() {
+        let (look, _, _d1) = session(false);
+        let names: Vec<String> = look.specs().into_iter().map(|s| s.name).collect();
+        assert!(names.contains(&"screenshot".to_string()));
+        assert!(names.contains(&"wait_for_screen".to_string()));
+        assert!(!names.contains(&"click".to_string()));
+        assert!(!names.contains(&"hover".to_string()));
+        assert!(!look.handles("click"));
+        let (act, _, _d2) = session(true);
+        assert!(act.handles("click"));
+        assert!(act.handles("hover"));
+        assert!(act.handles("focus_window"));
+        assert!(act.handles("desktop_batch"));
+        assert_eq!(act.specs().len(), 14);
+        assert!(act.prompt().contains("windows titled \"helper\""));
+    }
+
+    #[test]
+    fn a_batch_runs_its_steps_and_stops_at_the_first_refusal() {
+        let (mut s, fake, _dir) = session(true);
+        assert!(s.call("screenshot", &json!({})).ok);
+        let tree = s.call("ui_tree", &json!({}));
+        assert!(tree.ok);
+        let all = s.call(
+            "desktop_batch",
+            &json!({"actions": [
+                {"tool": "type_text", "arguments": {"element": "e2", "text": "hello"}},
+                {"tool": "press_key", "arguments": {"keys": "ctrl+a"}},
+                {"tool": "type_text", "arguments": {"element": "e2", "text": "again"}},
+            ]}),
+        );
+        assert!(all.ok, "{}", all.content);
+        assert!(all.content.contains("Did 3 actions"), "{}", all.content);
+        assert_eq!(fake.text_of(1), "again");
+
+        // A step outside the approved window is refused, and the steps after it do not run.
+        let stopped = s.call(
+            "desktop_batch",
+            &json!({"actions": [
+                {"tool": "click", "arguments": {"x": 5000, "y": 60}},
+                {"tool": "type_text", "arguments": {"element": "e2", "text": "never"}},
+            ]}),
+        );
+        assert!(!stopped.ok, "{}", stopped.content);
+        assert!(stopped.refused(), "{}", stopped.content);
+        assert!(
+            stopped.content.contains("Stopped at step 1 of 2"),
+            "{}",
+            stopped.content
+        );
+        assert_eq!(fake.text_of(1), "again");
+    }
+
+    #[test]
+    fn a_batch_takes_only_the_actions_it_can_check() {
+        let (mut s, _, _dir) = session(true);
+        assert!(s.call("screenshot", &json!({})).ok);
+        let wrong_tool = s.call(
+            "desktop_batch",
+            &json!({"actions": [{"tool": "screenshot", "arguments": {}}]}),
+        );
+        assert!(!wrong_tool.ok, "{}", wrong_tool.content);
+        assert!(
+            wrong_tool.content.contains("cannot run"),
+            "{}",
+            wrong_tool.content
+        );
+        let empty = s.call("desktop_batch", &json!({"actions": []}));
+        assert!(!empty.ok);
+        let missing = s.call("desktop_batch", &json!({}));
+        assert!(!missing.ok);
+        // A list longer than the limit is refused rather than truncated.
+        let many: Vec<Value> = (0..30)
+            .map(|_| json!({"tool": "hover", "arguments": {"x": 1, "y": 1}}))
+            .collect();
+        assert!(!s.call("desktop_batch", &json!({"actions": many})).ok);
+    }
+
+    #[test]
+    fn screenshots_are_saved_and_points_map_back() {
+        let (mut s, fake, _dir) = session(true);
+        let shot = s.call("screenshot", &json!({}));
+        assert!(shot.ok, "{}", shot.content);
+        let image = shot.image.expect("an image for the model");
+        assert!(image.path.is_file());
+        assert!(image.data_url().starts_with("data:image/png;base64,"));
+        assert_eq!(shot.extra["scale"], 1.0);
+        let click = s.call("click", &json!({"x": 50, "y": 60}));
+        assert!(click.ok, "{}", click.content);
+        // The pointer is moved there first, so the press is the second action.
+        let press = fake
+            .actions()
+            .into_iter()
+            .find(|a| matches!(a, Action::Click { .. }))
+            .expect("a click reached the desktop");
+        assert!(matches!(press, Action::Click { x: 150, y: 160, .. }));
+        let outside = s.call("click", &json!({"x": 5000, "y": 60}));
+        assert!(!outside.ok);
+    }
+
+    #[test]
+    fn a_zoomed_screenshot_maps_its_points_back() {
+        let (mut s, fake, _dir) = session(true);
+        assert!(s.call("screenshot", &json!({})).ok);
+        // The helper is 400x300 at (100, 100) and shown at scale 1.0, so this asks for
+        // its top left quarter at full resolution.
+        let zoom = s.call(
+            "screenshot",
+            &json!({"x": 0, "y": 0, "width": 200, "height": 150}),
+        );
+        assert!(zoom.ok, "{}", zoom.content);
+        assert_eq!(zoom.extra["shown"], json!(Rect::new(100, 100, 200, 150)));
+        assert_eq!(zoom.extra["scale"], 1.0);
+        // A point in the zoomed image is measured from the zoomed area's corner.
+        let click = s.call("click", &json!({"x": 10, "y": 20}));
+        assert!(click.ok, "{}", click.content);
+        let press = fake
+            .actions()
+            .into_iter()
+            .find(|a| matches!(a, Action::Click { .. }))
+            .expect("a click reached the desktop");
+        assert!(matches!(press, Action::Click { x: 110, y: 120, .. }));
+        // A region outside the window is refused, and a tiny one is too small to be read.
+        assert!(
+            !s.call(
+                "screenshot",
+                &json!({"x": 5000, "y": 0, "width": 100, "height": 100})
+            )
+            .ok
+        );
+        assert!(
+            !s.call(
+                "screenshot",
+                &json!({"x": 0, "y": 0, "width": 10, "height": 10})
+            )
+            .ok
+        );
+        // A partial region is an error rather than a silent full screenshot.
+        assert!(!s.call("screenshot", &json!({"x": 0, "y": 0})).ok);
+    }
+
+    #[test]
+    fn hover_focus_and_wait_work_without_pressing_anything() {
+        let (mut s, fake, _dir) = session(true);
+        assert!(s.call("screenshot", &json!({})).ok);
+        let hover = s.call("hover", &json!({"x": 10, "y": 10}));
+        assert!(hover.ok, "{}", hover.content);
+        assert!(
+            fake.actions()
+                .iter()
+                .all(|a| matches!(a, Action::MouseMove { .. })),
+            "hover must not press anything"
+        );
+        let focus = s.call("focus_window", &json!({}));
+        assert!(focus.ok, "{}", focus.content);
+        // The fake desktop does not animate, so waiting settles at once.
+        let wait = s.call("wait_for_screen", &json!({}));
+        assert!(wait.ok, "{}", wait.content);
+        assert!(wait.content.contains("stopped changing"));
+        // Without a screenshot there is nothing for coordinates to refer to.
+        let (mut fresh, _, _d) = session(true);
+        assert!(!fresh.call("hover", &json!({"x": 1, "y": 1})).ok);
+    }
+
+    #[test]
+    fn elements_can_be_clicked_and_typed_into() {
+        let (mut s, fake, _dir) = session(true);
+        let tree = s.call("ui_tree", &json!({"find": "text"}));
+        assert!(tree.ok);
+        assert!(
+            tree.content.contains("[e2] edit \"Text\""),
+            "{}",
+            tree.content
+        );
+        let typed = s.call(
+            "type_text",
+            &json!({"element": "e2", "text": "hello helper"}),
+        );
+        assert!(typed.ok, "{}", typed.content);
+        assert_eq!(fake.text_of(1), "hello helper");
+        assert!(!s.call("click", &json!({"element": "e99"})).ok);
+        let tree = s.call("ui_tree", &json!({}));
+        assert!(tree.content.contains("value=\"hello helper\""));
+        // Elements can also be named by role or name.
+        let typed = s.call("type_text", &json!({"element": "edit", "text": "!"}));
+        assert!(typed.ok, "{}", typed.content);
+        assert_eq!(fake.text_of(1), "hello helper!");
+        assert!(!s.call("click", &json!({"element": "nothing like this"})).ok);
+        assert!(s.call("click", &json!({"element": "done"})).ok);
+        assert_eq!(fake.closed(), vec![(1, "hello helper!".to_string())]);
+    }
+
+    #[test]
+    fn refusals_say_so() {
+        let (mut look, _, _d) = session(false);
+        let r = look.call("click", &json!({"x": 1, "y": 1}));
+        assert!(r.refused());
+        let (mut s, fake, _d2) = session(true);
+        s.call("screenshot", &json!({}));
+        let r = s.call("press_key", &json!({"keys": "win+r"}));
+        assert!(r.refused(), "{}", r.content);
+        let r = s.call("screenshot", &json!({"window": "mail"}));
+        assert!(!r.ok);
+        s.stop_signal().request();
+        let r = s.call("click", &json!({"x": 10, "y": 10}));
+        assert!(r.stopped());
+        assert!(fake.actions().is_empty());
+    }
+
+    #[test]
+    fn browser_urls_stay_in_the_workdir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), "<h1>hi</h1>").unwrap();
+        assert_eq!(
+            browser_url("https://rest.ac", dir.path()).unwrap(),
+            "https://rest.ac"
+        );
+        let file = browser_url("index.html", dir.path()).unwrap();
+        assert!(
+            file.starts_with("file://") && file.ends_with("index.html"),
+            "{file}"
+        );
+        assert!(browser_url("../secret.html", dir.path()).is_err());
+        assert!(browser_url("missing.html", dir.path()).is_err());
+        assert!(browser_url("", dir.path()).is_err());
+    }
+}

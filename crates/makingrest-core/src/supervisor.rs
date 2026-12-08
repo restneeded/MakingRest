@@ -1,0 +1,4235 @@
+//! The supervisor: the agent loop driven by a goal contract.
+//!
+//! The model gets the Phase 1 tools plus `verify` (run the checks now) and `memory_note`
+//! (save a note). When the run has desktop access, it also gets the desktop tools from
+//! `crate::desktop`, and their screenshots are shown to the model in the next message. Its `finish` call is only a claim: the supervisor runs every open check
+//! and the run ends as verified only when all of them pass. A run with no checks ends on
+//! `finish`, as in Phase 1, and is reported as finished rather than verified.
+//!
+//! Along the way the supervisor:
+//!
+//! * writes failures to memory in the step that sees them, links the next attempts to
+//!   them, and writes a lesson when a fix works (docs/design/memory.md, Capture);
+//! * briefs the model before risky or repeated actions and cross checks memory against
+//!   what happened (Cross checking);
+//! * refuses identical repeats of approaches memory is confident do not work (Forbid);
+//! * watches the stuck signals and climbs the escalation ladder (Never stuck);
+//! * takes a checkpoint when the run starts and each time a check passes, with an
+//!   optional git commit;
+//! * compacts the conversation at a token limit, flushing memory first and guarding
+//!   against compacting over and over;
+//! * saves its state to the task store after every step and logs every message it adds,
+//!   so `resume_run` can rebuild the run after a kill;
+//! * runs visual checks itself, from a capture or an image file, with a reference diff, a
+//!   judge model, or both;
+//! * adds the screen to stuck detection, so a run whose files and screen both stay the
+//!   same is seen as making no progress;
+//! * stops at the start of the next step, or before the next desktop action, when the
+//!   person presses the stop hotkey or runs `makingrest stop`.
+
+use crate::agent::{Budget, GoalImage, complete_with_retry};
+use crate::desktop::{DesktopSession, DesktopSettings, ScreenImage};
+use crate::eventlog::{Event, EventKind, EventLog, EventLogError};
+use crate::inbox;
+use crate::memory_glue::{
+    self, BRIEF_RECORDS, CARRY_TOKENS, CaptureState, CarryInput, Ctx, GOAL_RECORDS, GOAL_TOKENS,
+    LEARNED_AFTER, MemoryCapture, ModelReflector, PULL_RECORDS, PULL_TOKENS, STEP_RECORDS,
+    TOUCHED_STEPS, carry_block, curate_checkpoint, curate_run_end, injected_event, memory_note,
+};
+use crate::replay::replay;
+use crate::stuck::{Ladder, Rung, StuckConfig, StuckSignal, StuckState};
+use crate::tokens::estimate_request;
+use crate::usage::{TokenTotals, totals_from_events};
+use crate::worktree::{file_hash, tree_hash};
+use makingrest_control::StopSignal;
+use makingrest_goal::{
+    GoalContract, RunStatus, StoreError, TaskStatus, TaskStore, Verdict, Verifier,
+    commit_checkpoint, is_git_repo, rollback_to, run_verifier,
+};
+use makingrest_memory::Verdict as AttemptVerdict;
+use makingrest_memory::{
+    ActionDescriptor, ActionKind, Attempt, Briefing, Captured, CrossCheck, DebriefInput, Evidence,
+    FailureCapture, FeedbackMap, Fingerprint, FixOutcome, Ledger, MemoryError, MemoryStore,
+    ObservedOutcome, Pattern, PlatformTag, PredictionOutcome, RecordBody, RecordId, RecordKind,
+    Scope, Source, Stance, advice_matches, apply_feedback, capture_failure, detect_patterns,
+    error_signature, fingerprint, format_attempts, no_effect_fingerprint, parse_attempts,
+    pattern_advice, program_of, redact, write_lesson,
+};
+use makingrest_memory::{
+    BRIEFING_HEADER, BriefingItem, Card, InjectionPhase, MEMORY_FRAMING, Origin, Query, RecordMeta,
+    Rendered, RunBudget, SqliteStore, run_cap, stance_for,
+};
+use makingrest_models::{
+    ContentPart, Message, ModelProvider, ModelRequest, Role, ToolCall, ToolSpec,
+};
+use makingrest_perception::{DEFAULT_THRESHOLD, Frame, VisualCheck, VisualJudge, run_visual_check};
+use makingrest_tools::{ToolContext, Toolbox, resolve_in_workdir};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub const VERIFY_TOOL: &str = "verify";
+pub const NOTE_TOOL: &str = "memory_note";
+pub const SEARCH_TOOL: &str = "memory_search";
+/// After this many replies in a row with no tool call, the run ends.
+const MAX_IDLE_REPLIES: u32 = 2;
+const NUDGE: &str = "Your last reply had no tool call. Use a tool to make progress, or call finish with a short summary if you believe the goal is met.";
+/// Sent after a plain reply to the person, so the next model call has a user turn to answer.
+const CHAT_NUDGE: &str = "Carry on with the goal. Use a tool to make progress, or call finish with a short summary if it is met.";
+/// Most characters of an action or check quoted in a memory briefing's heading, so the
+/// heading does not eat the step budget.
+const HEADING_CHARS: usize = 100;
+/// Paths remembered for the first touch trigger. Older ones drop first.
+const TOUCHED_MAX: usize = 200;
+/// A record shown in a briefing is not shown again for this many steps.
+const BRIEFING_REPEAT_STEPS: u32 = 10;
+/// Same normalized action within this many recent actions counts as repeated.
+const RECENT_ACTIONS: usize = 20;
+/// Memory is consolidated every this many steps, as well as at the start and after each
+/// passed check.
+const CONSOLIDATE_EVERY: u32 = 50;
+/// Thrash guard: this many compactions within `THRASH_WINDOW` steps stops the run.
+const THRASH_LIMIT: usize = 3;
+const THRASH_WINDOW: u32 = 10;
+/// Output from a check kept in the log and shown to the model.
+const CHECK_OUTPUT_LOGGED: usize = 4_000;
+const CHECK_OUTPUT_SHOWN: usize = 1_500;
+/// Screenshots kept in the conversation. Older ones are replaced by a short note, so a
+/// long desktop session does not fill the context with images.
+const KEEP_SCREENSHOTS: usize = 3;
+/// Marks the runtime messages that carry screenshots.
+pub const SCREENSHOT_MARK: &str = "[screenshot]";
+const SCREENSHOT_DROPPED: &str = "[an older screenshot was removed to save context]";
+const INTERRUPTED: &str = "interrupted: the run was stopped before this call returned, so its effect is unknown. Check the state before relying on it.";
+
+/// Options saved with the run, so a resume uses the same ones.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SupervisorSettings {
+    /// The project's display name.
+    pub project: String,
+    /// The project id memory uses for this run's records (see `ProjectIdentity`). Runs
+    /// saved before memory v2 have none, and keep using `project` as their scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Which memory capture signals are on.
+    #[serde(default)]
+    pub memory: MemoryCapture,
+    /// Compact when the conversation reaches this many tokens (already reduced for the
+    /// model's window, see `tokens::compaction_threshold`).
+    pub compact_at_tokens: usize,
+    pub verify_timeout_secs: u64,
+    /// Commit the working tree at each checkpoint, which also enables rollback.
+    pub git_checkpoints: bool,
+    /// How the caller built the model, such as `anthropic:claude-sonnet-4-5`. The
+    /// supervisor only stores it, so a resume can build the same model again.
+    #[serde(default)]
+    pub model_spec: Option<String>,
+    /// Longest a single shell command may run. Stored for the same reason.
+    #[serde(default = "default_shell_timeout")]
+    pub shell_timeout_secs: u64,
+    /// The desktop scope, when the run may see or control windows. Stored so a resume
+    /// gets the same scope; the caller still builds the desktop itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<DesktopSettings>,
+    /// The model that judges visual checks, as a spec, when it is not the run's model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_spec: Option<String>,
+    /// The model's context window in tokens, when known. Used to show how full the
+    /// conversation is and to set memory's run cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<usize>,
+    /// Whether the model was given the research tools. The caller builds the toolbox;
+    /// this records the choice.
+    #[serde(default = "default_research")]
+    pub research: bool,
+    #[serde(skip)]
+    pub stuck: StuckConfig,
+    /// The run's folder in the state folder, where goal images are kept. Not stored: the
+    /// caller sets it from the state folder and the run id.
+    #[serde(skip)]
+    pub run_dir: Option<PathBuf>,
+}
+
+fn default_shell_timeout() -> u64 {
+    120
+}
+
+fn default_research() -> bool {
+    true
+}
+
+/// How a supervised run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Every check passed. `summary` is the model's claim, or a note from the runtime.
+    Verified {
+        summary: String,
+    },
+    /// The model called finish on a run with no checks.
+    Finished {
+        summary: String,
+    },
+    StepBudgetExhausted,
+    WallClockExhausted,
+    ModelStopped {
+        last_text: String,
+    },
+    ModelFailed {
+        message: String,
+    },
+    /// The ladder reached its last rung. `report` is written for a person.
+    Stuck {
+        report: String,
+    },
+    /// Compaction could not bring the conversation under the limit, or kept repeating.
+    ContextExhausted {
+        tokens: usize,
+        detail: String,
+    },
+    /// The person pressed the stop hotkey or ran `makingrest stop`.
+    Stopped {
+        reason: String,
+    },
+}
+
+impl Outcome {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Outcome::Verified { .. } => "verified",
+            Outcome::Finished { .. } => "finished",
+            Outcome::StepBudgetExhausted => "step_budget",
+            Outcome::WallClockExhausted => "wall_clock",
+            Outcome::ModelStopped { .. } => "model_stopped",
+            Outcome::ModelFailed { .. } => "model_failed",
+            Outcome::Stuck { .. } => "stuck",
+            Outcome::ContextExhausted { .. } => "context_exhausted",
+            Outcome::Stopped { .. } => "stopped",
+        }
+    }
+
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Outcome::Verified { summary } | Outcome::Finished { summary } => Some(summary),
+            Outcome::ModelStopped { last_text } => Some(last_text),
+            Outcome::ModelFailed { message } => Some(message),
+            Outcome::Stuck { report } => Some(report),
+            Outcome::ContextExhausted { detail, .. } => Some(detail),
+            Outcome::Stopped { reason } => Some(reason),
+            Outcome::StepBudgetExhausted | Outcome::WallClockExhausted => None,
+        }
+    }
+
+    pub fn run_status(&self) -> RunStatus {
+        match self {
+            Outcome::Verified { .. } => RunStatus::Verified,
+            Outcome::Finished { .. } => RunStatus::Finished,
+            Outcome::Stuck { .. } => RunStatus::Stuck,
+            Outcome::ModelFailed { .. } => RunStatus::Failed,
+            Outcome::StepBudgetExhausted
+            | Outcome::WallClockExhausted
+            | Outcome::ModelStopped { .. }
+            | Outcome::ContextExhausted { .. }
+            | Outcome::Stopped { .. } => RunStatus::Stopped,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisedReport {
+    pub outcome: Outcome,
+    /// Model calls across every session of the run.
+    pub steps: u32,
+    pub tool_calls: u32,
+    /// Wall clock time across every session.
+    pub elapsed: Duration,
+}
+
+#[derive(Debug)]
+pub enum SupervisorError {
+    Log(EventLogError),
+    Store(StoreError),
+    Memory(MemoryError),
+    Setup(String),
+}
+
+impl fmt::Display for SupervisorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SupervisorError::Log(e) => write!(f, "{e}"),
+            SupervisorError::Store(e) => write!(f, "{e}"),
+            SupervisorError::Memory(e) => write!(f, "{e}"),
+            SupervisorError::Setup(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl std::error::Error for SupervisorError {}
+
+impl From<EventLogError> for SupervisorError {
+    fn from(e: EventLogError) -> Self {
+        SupervisorError::Log(e)
+    }
+}
+
+impl From<StoreError> for SupervisorError {
+    fn from(e: StoreError) -> Self {
+        SupervisorError::Store(e)
+    }
+}
+
+impl From<MemoryError> for SupervisorError {
+    fn from(e: MemoryError) -> Self {
+        SupervisorError::Memory(e)
+    }
+}
+
+/// What the supervisor works with. The caller owns all of it.
+pub struct Services<'a> {
+    pub model: &'a mut dyn ModelProvider,
+    pub tools: &'a Toolbox,
+    pub ctx: &'a ToolContext,
+    pub log: &'a mut dyn EventLog,
+    pub tasks: &'a mut TaskStore,
+    pub memory: &'a mut SqliteStore,
+    /// Screen capture and control, when the run has a desktop scope.
+    pub desktop: Option<&'a mut DesktopSession>,
+    /// Judges visual checks. Without one, checks that need a judge fail with a reason.
+    pub judge: Option<&'a mut dyn VisualJudge>,
+    /// The model for memory reflection at run end, when `reflect_model` names one.
+    /// Without it the run's own model is used.
+    pub reflector: Option<&'a mut dyn ModelProvider>,
+    /// Stops the run at the start of the next step when it fires.
+    pub stop: Option<StopSignal>,
+}
+
+/// An action that failed and has not been fixed yet, with what was tried since.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct OpenFailure {
+    /// The action's description, such as `shell: cargo build` or `verify #1: cargo test`.
+    key: String,
+    record: u64,
+    fingerprint: String,
+    /// Event log entry of the most recent failure.
+    seq: u64,
+    attempts: Vec<TriedAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct TriedAction {
+    key: String,
+    description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Forbidden {
+    key: String,
+    description: String,
+    record: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct RecentAction {
+    step: u32,
+    key: String,
+    description: String,
+    ok: bool,
+}
+
+/// Everything the supervisor needs to carry across a kill. Saved after every step.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct RunState {
+    open_failures: Vec<OpenFailure>,
+    forbidden: Vec<Forbidden>,
+    ladder: Ladder,
+    stuck: StuckState,
+    recent: VecDeque<RecentAction>,
+    /// (record id, step) for records shown in a briefing.
+    shown: Vec<(u64, u32)>,
+    /// Steps at which the conversation was compacted.
+    compactions: Vec<u32>,
+    idle_replies: u32,
+    /// Every action this run has tried and how it went. This is what stops a loop: the
+    /// third identical attempt is refused with the reason, and the loop shapes read from
+    /// it name the way out.
+    ledger: Ledger,
+    /// What memory showed and whether it helped, by record id.
+    feedback: FeedbackMap,
+    /// Tokens spent so far, kept here too so they survive a resume.
+    tokens: TokenTotals,
+    /// Memory capture: scratch notes, pending wins, and what the signals need to see.
+    capture: CaptureState,
+    /// Memory tokens injected in this run, against the run cap.
+    budget: RunBudget,
+    /// Records on the project card, which is in the system message for the whole run.
+    in_card: Vec<u64>,
+    /// Paths the run's tools have touched, with the step of the latest touch.
+    touched: Vec<(String, u32)>,
+    /// The open criterion the last check run saw, 0 before the first.
+    criterion: u32,
+}
+
+/// The system prompt for supervised runs.
+pub fn supervised_system_prompt(workdir: &Path) -> String {
+    let shell = if cfg!(windows) {
+        "Windows PowerShell"
+    } else {
+        "sh"
+    };
+    format!(
+        "You are MakingRest, an agent working toward one goal on this computer without a person watching.\n\n\
+         Working directory: {}\n\
+         Operating system: {}. The shell tool runs {shell}.\n\n\
+         Use the tools to do the work. File paths are relative to the working directory, and the file tools cannot reach outside it.\n\
+         The goal comes with checks that the runtime runs itself. Calling finish is a claim that the goal is met: the runtime then runs every open check, and the run only ends when they all pass. If a check fails you will see its output, and you keep working. You can run the checks at any time with the verify tool.\n\
+         {MEMORY_FRAMING}\n\
+         The runtime refuses an exact repeat of an approach that memory is confident does not work. When that happens, try something different.\n\
+         When you learn something worth keeping, such as a fix that worked or a fact about this project, save it with memory_note. To look up what memory knows about something, such as how this project runs its tests, use memory_search.\n\
+         You cannot ask the user questions in this version.",
+        workdir.display(),
+        std::env::consts::OS,
+    )
+}
+
+fn runtime_specs(with_checks: bool) -> Vec<ToolSpec> {
+    let mut specs = vec![ToolSpec {
+        name: NOTE_TOOL.into(),
+        description: "Save a note to long term memory, such as a fix that worked, a fact about this project or machine, or something that does not work. Notes start as claims and gain or lose confidence as later steps agree or disagree with them.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["lesson", "fact", "failure", "preference"], "description": "lesson: in this situation, do this. fact: something stable about the project or machine. failure: something that does not work. preference: how the person wants things done."},
+                "text": {"type": "string", "description": "The note, in one or two sentences."},
+                "scope": {"type": "string", "enum": ["project", "global"], "description": "project (the default) or global for notes that hold everywhere."}
+            },
+            "required": ["kind", "text"],
+            "additionalProperties": false
+        }),
+    }, ToolSpec {
+        name: SEARCH_TOOL.into(),
+        description: "Search long term memory for notes about something, such as a command, an error, or a part of this project. Returns a few short notes, best first.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "What to look for, in a few words."},
+                "kind": {"type": "string", "enum": ["failure", "lesson", "fact", "preference", "mistake", "win", "decision"], "description": "Only notes of this kind."}
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        }),
+    }];
+    if with_checks {
+        specs.push(ToolSpec {
+            name: VERIFY_TOOL.into(),
+            description: "Run the goal's open checks now and see which pass. If every check passes, the run ends as done.".into(),
+            parameters: json!({"type": "object", "properties": {}, "additionalProperties": false}),
+        });
+    }
+    specs
+}
+
+fn flatten(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        let cut: String = flat.chars().take(max).collect();
+        format!("{cut}...")
+    }
+}
+
+/// The last `max` characters of `text`.
+fn tail(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        text.to_string()
+    } else {
+        let kept: String = text.chars().skip(count - max).collect();
+        format!("[... earlier output left out ...]\n{kept}")
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Identifies an exact action: the tool and its arguments, with shell commands
+/// whitespace normalized and their timeout ignored.
+fn approach_key(name: &str, args: &Value) -> String {
+    let canonical = if name == "shell" {
+        let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+        json!({ "command": command.split_whitespace().collect::<Vec<_>>().join(" ") })
+    } else {
+        args.clone()
+    };
+    let digest = Sha256::digest(format!("{name}\n{canonical}").as_bytes());
+    hex(&digest[..6])
+}
+
+fn str_arg<'a>(args: &'a Value, key: &str) -> &'a str {
+    args.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// A short readable description of a tool call. It doubles as the memory context for
+/// failures of that call, so it is kept stable for the same call.
+fn describe_call(name: &str, args: &Value) -> String {
+    match name {
+        "shell" => format!("shell: {}", flatten(str_arg(args, "command"), 200)),
+        "write_file" => format!(
+            "write_file {} ({} bytes)",
+            str_arg(args, "path"),
+            str_arg(args, "content").len()
+        ),
+        "edit_file" => format!(
+            "edit_file {}: replace \"{}\" with \"{}\"",
+            str_arg(args, "path"),
+            flatten(str_arg(args, "old_text"), 40),
+            flatten(str_arg(args, "new_text"), 40)
+        ),
+        "read_file" => format!("read_file {}", str_arg(args, "path")),
+        other => format!("{other} {}", flatten(&args.to_string(), 120)),
+    }
+}
+
+const TEST_COMMANDS: [&str; 15] = [
+    "cargo test",
+    "cargo nextest",
+    "npm test",
+    "npm run test",
+    "pnpm test",
+    "yarn test",
+    "pytest",
+    "python -m pytest",
+    "python3 -m pytest",
+    "go test",
+    "dotnet test",
+    "mvn test",
+    "gradle test",
+    "ctest",
+    "make test",
+];
+
+fn is_test_command(command: &str) -> bool {
+    let lower = command.trim().to_ascii_lowercase();
+    TEST_COMMANDS.iter().any(|t| lower.starts_with(t))
+}
+
+/// What kind of action a tool call is, for memory. None for read only tools.
+fn classify(name: &str, args: &Value) -> Option<ActionKind> {
+    match name {
+        "shell" if is_test_command(str_arg(args, "command")) => Some(ActionKind::Test),
+        "shell" => Some(ActionKind::Command),
+        "write_file" | "edit_file" => Some(ActionKind::Edit),
+        _ => None,
+    }
+}
+
+/// The exit code at the start of a shell tool result (`exit code 2`). None when the
+/// command timed out or ended without a code.
+fn exit_code_of(content: &str) -> Option<i32> {
+    content
+        .strip_prefix("exit code ")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+struct Supervisor<'a> {
+    model: &'a mut dyn ModelProvider,
+    reflector: Option<&'a mut dyn ModelProvider>,
+    desktop: Option<&'a mut DesktopSession>,
+    judge: Option<&'a mut dyn VisualJudge>,
+    stop: Option<StopSignal>,
+    /// Screenshots to show the model with the next runtime message.
+    pending_images: Vec<ScreenImage>,
+    /// Screen hash seen during the current step, added to memory evidence.
+    step_screen: Option<String>,
+    tools: &'a Toolbox,
+    ctx: &'a ToolContext,
+    log: &'a mut dyn EventLog,
+    tasks: &'a mut TaskStore,
+    memory: &'a mut SqliteStore,
+    run_id: String,
+    contract: GoalContract,
+    settings: SupervisorSettings,
+    state: RunState,
+    messages: Vec<Message>,
+    system: Message,
+    specs: Vec<ToolSpec>,
+    steps: u32,
+    /// The step count when this session began. The step budget counts only the steps
+    /// taken since then, so a resumed run gets a fresh budget.
+    session_step_base: u32,
+    tool_calls: u32,
+    session_start: Instant,
+    prior_elapsed: Duration,
+    pending_notes: Vec<String>,
+    consult: Option<(String, Briefing)>,
+    /// Tokens the provider reported for the last request, prompt plus reply.
+    reported_tokens: usize,
+    /// The last message the model saw came from the person, so a plain text reply is an
+    /// answer to them rather than a missed tool call.
+    answering_person: bool,
+    scope: Scope,
+    platform: PlatformTag,
+    /// The project card in the system message.
+    card: Card,
+    /// The system prompt without the card, so the card can be rebuilt after a reset.
+    base_prompt: String,
+}
+
+/// Starts a new supervised run. Writes the run and its tasks to the task store, logs the
+/// start, runs the checks once so the first failure is on record before the model acts,
+/// and then drives the model until the run ends.
+pub fn start_run(
+    services: Services<'_>,
+    run_id: &str,
+    contract: GoalContract,
+    images: &[GoalImage],
+    settings: SupervisorSettings,
+) -> Result<SupervisedReport, SupervisorError> {
+    contract
+        .validate()
+        .map_err(|e| SupervisorError::Setup(e.to_string()))?;
+    let _live = inbox::mark_live(settings.run_dir.as_deref());
+    let settings_json =
+        serde_json::to_value(&settings).map_err(|e| SupervisorError::Setup(e.to_string()))?;
+    services.tasks.create_run(
+        run_id,
+        &contract,
+        &services.ctx.workdir,
+        &settings.project,
+        services.model.name(),
+        &settings_json,
+    )?;
+    let mut sup = Supervisor::new(services, run_id, contract, settings, RunState::default());
+    let image_labels: Vec<&str> = images.iter().map(|i| i.label.as_str()).collect();
+    sup.event(
+        EventKind::RunStarted,
+        json!({
+            "goal": sup.contract.goal,
+            "model": sup.model.name(),
+            "workdir": sup.ctx.workdir.display().to_string(),
+            "os": std::env::consts::OS,
+            "max_steps": sup.contract.max_steps,
+            "max_wall_secs": sup.contract.max_wall_secs,
+            "tools": sup.specs.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+            "images": image_labels,
+            "checks": sup.contract.criteria.iter().map(|c| c.description.clone()).collect::<Vec<_>>(),
+            "project": sup.settings.project,
+            "project_id": sup.settings.project_id,
+            "compact_at_tokens": sup.settings.compact_at_tokens,
+            "context_window": sup.settings.context_window,
+            "research": sup.settings.research,
+            "desktop": sup.desktop.as_deref().map(|d| json!({
+                "backend": d.backend(),
+                "scope": d.settings().scope.approvals,
+                "allow_control": d.allow_control(),
+            })),
+            "judge": sup.judge.as_deref().map(|j| j.name().to_string()),
+        }),
+    )?;
+    let goal_text = sup.goal_message()?;
+    let image_files: Vec<String> = images
+        .iter()
+        .filter_map(|i| i.file.as_ref().map(|f| f.display().to_string()))
+        .collect();
+    sup.event(
+        EventKind::UserMessage,
+        json!({ "from": "user", "text": goal_text, "images": image_labels, "image_files": image_files }),
+    )?;
+    sup.messages.push(Message::user_with_images(
+        goal_text,
+        images.iter().map(|i| i.url.clone()).collect(),
+    ));
+
+    let report = sup.memory.consolidate()?;
+    if !report.is_empty() {
+        sup.event(
+            EventKind::Memory,
+            json!({"action": "consolidated", "report": format!("{report:?}")}),
+        )?;
+    }
+    if sup.settings.memory.scan_project
+        && let Some(project_id) = sup.settings.project_id.clone()
+    {
+        let root = makingrest_memory::ProjectIdentity::resolve(&sup.ctx.workdir).root;
+        if let Some(data) =
+            memory_glue::maybe_scan(&mut *sup.memory, &sup.run_id, &project_id, &root)?
+        {
+            sup.event(EventKind::Memory, data)?;
+        }
+    }
+    if sup.settings.memory.curate != makingrest_memory::CurateLevel::Off {
+        let root = sup.project_root();
+        let project = sup.settings.project_id.clone();
+        if let Some(data) =
+            memory_glue::sweep_at_start(&mut *sup.memory, project.as_deref(), root.as_deref())?
+        {
+            sup.event(EventKind::Memory, data)?;
+        }
+    }
+    let seq = sup.log.len().saturating_sub(1);
+    sup.checkpoint(None, seq)?;
+
+    let mut early = None;
+    if !sup.contract.criteria.is_empty() {
+        let (all, report) = sup.verify("start", false)?;
+        if all {
+            early = Some(Outcome::Verified {
+                summary: "Every check already passed before the first step.".into(),
+            });
+        } else {
+            sup.pending_notes.push(format!(
+                "Before you started, the runtime ran the checks.\n{report}"
+            ));
+        }
+    }
+    if early.is_none() {
+        if !sup.card.text.is_empty() {
+            let card = sup.card.clone();
+            sup.state.budget.used += card.tokens;
+            sup.note_injection(InjectionPhase::Start, &card.text, &card.rows)?;
+        }
+        let room = sup
+            .settings
+            .memory
+            .budgets
+            .start
+            .saturating_sub(sup.card.tokens)
+            .min(GOAL_TOKENS);
+        let briefing = sup.goal_briefing(room, GOAL_RECORDS)?;
+        if !briefing.is_empty() {
+            sup.note_injection(InjectionPhase::Start, &briefing.text, &briefing.rows)?;
+            sup.pending_notes.push(briefing.text);
+        }
+        sup.flush_notes()?;
+    }
+    sup.finish(early)
+}
+
+/// Continues a run from its event log and the task store. Tool calls that never got a
+/// result are answered as interrupted, every check is run again (including ones that had
+/// passed, since the kill may have landed mid change), and the model picks up where the
+/// conversation left off. `max_steps` and `max_wall_secs` replace the stored budget when
+/// given, and the new step limit is saved with the run. The step budget counts only the
+/// steps of this resumed session, so a run that stopped at its step limit can continue.
+/// The time budget counts the whole run.
+pub fn resume_run(
+    services: Services<'_>,
+    run_id: &str,
+    events: &[Event],
+    settings: SupervisorSettings,
+    max_steps: Option<u32>,
+    max_wall_secs: Option<u64>,
+) -> Result<SupervisedReport, SupervisorError> {
+    let record = services
+        .tasks
+        .run(run_id)?
+        .ok_or_else(|| SupervisorError::Setup(format!("the task store has no run `{run_id}`")))?;
+    // A message waiting for an ended run continues it as a follow up.
+    let queued = settings
+        .run_dir
+        .as_deref()
+        .map_or(0, |dir| inbox::pending(dir).len());
+    if record.status.is_done() && queued == 0 {
+        return Err(SupervisorError::Setup(format!(
+            "run `{run_id}` already ended as {}. Send it a message with `makingrest say` to continue it.",
+            record.status.as_str()
+        )));
+    }
+    if settings.run_dir.as_deref().is_some_and(inbox::is_live) {
+        return Err(SupervisorError::Setup(format!(
+            "run `{run_id}` is running right now. Send it a message with `makingrest say` instead."
+        )));
+    }
+    let _live = inbox::mark_live(settings.run_dir.as_deref());
+    let mut contract = record.contract.clone();
+    if let Some(steps) = max_steps {
+        contract.max_steps = steps;
+    }
+    if let Some(secs) = max_wall_secs {
+        contract.max_wall_secs = secs;
+    }
+    let mut state: RunState = serde_json::from_value(record.state.clone()).unwrap_or_default();
+    if record.status == RunStatus::Stuck {
+        // A person has had a look. Give the ladder a fresh start.
+        state.ladder.reset();
+    }
+    let mut sup = Supervisor::new(services, run_id, contract, settings, state);
+    let replayed = replay(events, &sup.system);
+    sup.messages = replayed.messages;
+    sup.steps = replayed.steps;
+    sup.session_step_base = replayed.steps;
+    if max_steps.is_some() {
+        // Keep the new limit for later resumes too.
+        let stored = serde_json::to_value(&sup.contract)
+            .map_err(|e| SupervisorError::Setup(e.to_string()))?;
+        sup.tasks.save_contract(run_id, &stored)?;
+    }
+    sup.tool_calls = replayed.tool_calls;
+    sup.prior_elapsed = replayed.elapsed;
+    // The log is the record of what was spent. Take the totals from it, so a kill between
+    // a reply and the state save loses nothing.
+    sup.state.tokens = totals_from_events(events);
+    sup.tasks.set_run_status(run_id, RunStatus::Running, None)?;
+    sup.event(
+        EventKind::RunResumed,
+        json!({
+            "session": replayed.sessions + 1,
+            "steps": sup.steps,
+            "tool_calls": sup.tool_calls,
+            "prior_elapsed_ms": replayed.elapsed.as_millis() as u64,
+            "interrupted": replayed.interrupted.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+            "model": sup.model.name(),
+        }),
+    )?;
+    for call in &replayed.interrupted {
+        sup.answer(
+            sup.steps,
+            call,
+            false,
+            INTERRUPTED,
+            json!({"interrupted": true}),
+        )?;
+    }
+    let open_claim = sup.tasks.open_claim(run_id)?;
+    let mut early = None;
+    if sup.contract.criteria.is_empty() {
+        if let Some(claim) = &open_claim {
+            sup.tasks.settle_claim(claim.id, "accepted")?;
+            if queued == 0 {
+                early = Some(Outcome::Finished {
+                    summary: claim.summary.clone(),
+                });
+            }
+        }
+    } else {
+        let (all, report) = sup.verify("resume", true)?;
+        if let Some(claim) = &open_claim {
+            sup.tasks
+                .settle_claim(claim.id, if all { "accepted" } else { "rejected" })?;
+        }
+        if all && queued == 0 {
+            early = Some(Outcome::Verified {
+                summary: open_claim.map_or_else(
+                    || "Every check passed when the run was resumed.".to_string(),
+                    |c| c.summary,
+                ),
+            });
+        } else {
+            sup.pending_notes.push(format!(
+                "This run was stopped and has now been resumed. The runtime ran the checks again.\n{report}"
+            ));
+        }
+    }
+    if early.is_none() {
+        sup.flush_notes()?;
+    }
+    sup.finish(early)
+}
+
+impl<'a> Supervisor<'a> {
+    fn new(
+        services: Services<'a>,
+        run_id: &str,
+        contract: GoalContract,
+        settings: SupervisorSettings,
+        state: RunState,
+    ) -> Self {
+        let mut specs = services.tools.specs();
+        specs.retain(|s| s.name != VERIFY_TOOL && s.name != NOTE_TOOL && s.name != SEARCH_TOOL);
+        specs.extend(runtime_specs(!contract.criteria.is_empty()));
+        let mut prompt = supervised_system_prompt(&services.ctx.workdir);
+        if let Some(desktop) = services.desktop.as_deref() {
+            specs.extend(desktop.specs());
+            prompt.push_str("\n\n");
+            prompt.push_str(&desktop.prompt());
+        }
+        let base_prompt = prompt.clone();
+        let scope = Scope::Project(
+            settings
+                .project_id
+                .clone()
+                .unwrap_or_else(|| settings.project.clone()),
+        );
+        let platform = PlatformTag::current();
+        let mut state = state;
+        // The card goes in the system message once, so it is byte identical on every
+        // request of the run. A card that cannot be built is left out rather than
+        // stopping the run.
+        let card = services
+            .memory
+            .project_card(&scope, platform)
+            .unwrap_or_default();
+        let card = if card.tokens <= settings.memory.budgets.start {
+            card
+        } else {
+            Card::default()
+        };
+        if !card.text.is_empty() {
+            prompt.push_str("\n\n");
+            prompt.push_str(&card.text);
+        }
+        state.in_card = card.rows.iter().map(|(id, _)| id.0).collect();
+        if state.budget.cap == 0 {
+            state.budget = RunBudget::new(
+                settings
+                    .memory
+                    .budgets
+                    .run
+                    .min(run_cap(settings.context_window)),
+            );
+        }
+        let system = Message::system(prompt);
+        Self {
+            model: services.model,
+            desktop: services.desktop,
+            judge: services.judge,
+            reflector: services.reflector,
+            stop: services.stop,
+            pending_images: Vec::new(),
+            step_screen: None,
+            tools: services.tools,
+            ctx: services.ctx,
+            log: services.log,
+            tasks: services.tasks,
+            memory: services.memory,
+            run_id: run_id.to_string(),
+            scope,
+            platform,
+            card,
+            base_prompt,
+            contract,
+            settings,
+            state,
+            messages: vec![system.clone()],
+            system,
+            specs,
+            steps: 0,
+            session_step_base: 0,
+            tool_calls: 0,
+            session_start: Instant::now(),
+            prior_elapsed: Duration::ZERO,
+            pending_notes: Vec::new(),
+            consult: None,
+            reported_tokens: 0,
+            answering_person: false,
+        }
+    }
+
+    fn event(&mut self, kind: EventKind, data: Value) -> Result<u64, SupervisorError> {
+        Ok(self.log.append(kind, data)?)
+    }
+
+    /// Logs the memory events capture returned.
+    fn memory_events(&mut self, events: Vec<Value>) -> Result<(), SupervisorError> {
+        for data in events {
+            self.event(EventKind::Memory, data)?;
+        }
+        Ok(())
+    }
+
+    /// The project id behind this run's scope, None for a global scope.
+    fn project_key(&self) -> Option<String> {
+        match &self.scope {
+            Scope::Project(id) => Some(id.clone()),
+            Scope::Global => None,
+        }
+    }
+
+    /// The description of the run's most recent actions, oldest first.
+    fn recent_descriptions(&self) -> Vec<String> {
+        self.state
+            .recent
+            .iter()
+            .map(|a| a.description.clone())
+            .collect()
+    }
+
+    fn run_evidence(&self, seq: u64) -> Vec<Evidence> {
+        let mut evidence = vec![Evidence::Event(seq), Evidence::Run(self.run_id.clone())];
+        if let Some(hash) = &self.step_screen {
+            evidence.push(Evidence::ScreenshotHash(hash.clone()));
+        }
+        evidence
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.stop.as_ref().is_some_and(StopSignal::is_stopped)
+            || self
+                .desktop
+                .as_deref()
+                .is_some_and(|d| d.stop_signal().is_stopped())
+    }
+
+    /// Replaces the images in all but the last few screenshot messages with a note.
+    fn prune_screenshots(&mut self) {
+        let mut seen = 0;
+        for message in self.messages.iter_mut().rev() {
+            if message.role != Role::User || !message.has_images() {
+                continue;
+            }
+            if !message.text().contains(SCREENSHOT_MARK) {
+                continue;
+            }
+            seen += 1;
+            if seen > KEEP_SCREENSHOTS {
+                for part in &mut message.content {
+                    if matches!(part, ContentPart::ImageUrl(_)) {
+                        *part = ContentPart::Text(SCREENSHOT_DROPPED.into());
+                    }
+                }
+            }
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.prior_elapsed + self.session_start.elapsed()
+    }
+
+    fn max_wall(&self) -> Duration {
+        Duration::from_secs(self.contract.max_wall_secs)
+    }
+
+    /// Adds a user message from the runtime, logged first so a resume sees it too.
+    fn say(&mut self, from: &str, text: String) -> Result<(), SupervisorError> {
+        self.event(EventKind::UserMessage, json!({"from": from, "text": text}))?;
+        self.messages.push(Message::user(text));
+        Ok(())
+    }
+
+    /// Brings the messages the person queued into the conversation. Each is logged
+    /// first, so a resume sees it too.
+    fn take_messages(&mut self) -> Result<(), SupervisorError> {
+        let Some(dir) = self.settings.run_dir.clone() else {
+            return Ok(());
+        };
+        let queued = inbox::take(&dir);
+        if queued.is_empty() {
+            return Ok(());
+        }
+        for message in queued {
+            let text = format!(
+                "The person sent you a message:\n\n{}\n\nRead it and change course if it asks you to. If it is a question, answer in a short plain reply, then carry on with the goal.",
+                message.text
+            );
+            let seq = self.event(
+                EventKind::UserMessage,
+                json!({
+                    "from": "user",
+                    "text": text,
+                    "say": message.text,
+                    "inbox_id": message.id,
+                    "sent_ms": message.at_ms,
+                }),
+            )?;
+            self.messages.push(Message::user(text));
+            let project = self.project_key();
+            let last_action = self.state.recent.back().map(|a| a.description.clone());
+            let shown = self.state.shown.clone();
+            let mut ctx = Ctx {
+                store: &mut *self.memory,
+                run_id: &self.run_id,
+                project_id: project.as_deref(),
+                step: self.steps,
+                seq,
+                switches: self.settings.memory,
+            };
+            let (events, helped) = self.state.capture.on_person_message(
+                &mut ctx,
+                &message.text,
+                last_action.as_deref(),
+                &shown,
+            )?;
+            apply_feedback(&mut self.state.feedback, &helped, true, true);
+            self.memory_events(events)?;
+        }
+        self.answering_person = true;
+        self.save()
+    }
+
+    fn flush_notes(&mut self) -> Result<(), SupervisorError> {
+        if self.pending_notes.is_empty() && self.pending_images.is_empty() {
+            return Ok(());
+        }
+        let mut text = std::mem::take(&mut self.pending_notes).join("\n\n");
+        let images = std::mem::take(&mut self.pending_images);
+        if images.is_empty() {
+            return self.say("runtime", text);
+        }
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        let files: Vec<String> = images
+            .iter()
+            .map(|i| i.path.display().to_string())
+            .collect();
+        text.push_str(&format!(
+            "{SCREENSHOT_MARK} {} from this step: {}",
+            if images.len() == 1 {
+                "Screenshot"
+            } else {
+                "Screenshots"
+            },
+            files.join(", ")
+        ));
+        self.event(
+            EventKind::UserMessage,
+            json!({"from": "runtime", "text": text, "image_files": files}),
+        )?;
+        self.messages.push(Message::user_with_images(
+            text,
+            images.iter().map(ScreenImage::data_url).collect(),
+        ));
+        Ok(())
+    }
+
+    /// Logs a tool result and adds it to the conversation. Returns its log sequence.
+    fn answer(
+        &mut self,
+        step: u32,
+        call: &ToolCall,
+        ok: bool,
+        content: &str,
+        extra: Value,
+    ) -> Result<u64, SupervisorError> {
+        let mut data = json!({
+            "step": step, "id": call.id, "name": call.name, "ok": ok, "content": content,
+        });
+        if let (Some(map), Value::Object(more)) = (data.as_object_mut(), extra) {
+            map.extend(more);
+        }
+        let seq = self.event(EventKind::ToolResult, data)?;
+        self.messages.push(Message::tool_result(&call.id, content));
+        self.tool_calls += 1;
+        Ok(seq)
+    }
+
+    fn log_call(&mut self, step: u32, call: &ToolCall) -> Result<u64, SupervisorError> {
+        self.event(
+            EventKind::ToolCall,
+            json!({"step": step, "id": call.id, "name": call.name, "arguments": call.arguments}),
+        )
+    }
+
+    fn save(&mut self) -> Result<(), SupervisorError> {
+        let state = serde_json::to_value(&self.state)
+            .map_err(|e| SupervisorError::Setup(format!("could not save run state: {e}")))?;
+        self.tasks.save_state(&self.run_id, &state)?;
+        Ok(())
+    }
+
+    fn goal_message(&self) -> Result<String, SupervisorError> {
+        let tasks = self.tasks.tasks(&self.run_id)?;
+        let mut text = format!("Goal: {}\n\n", self.contract.goal);
+        if tasks.is_empty() {
+            text.push_str(
+                "There are no automatic checks for this goal, so the run ends when you call finish.",
+            );
+        } else {
+            text.push_str("Checks. The run ends only when every one of these passes:");
+            for task in tasks {
+                let status = match task.status {
+                    TaskStatus::Open => "open",
+                    TaskStatus::Verified => "passed",
+                };
+                text.push_str(&format!("\n{}. {} [{status}]", task.id, task.description));
+            }
+        }
+        Ok(text)
+    }
+
+    /// The first check that has not passed, or 0 when there is none.
+    fn current_criterion(&self) -> Result<u32, SupervisorError> {
+        Ok(self
+            .tasks
+            .tasks(&self.run_id)?
+            .into_iter()
+            .find(|t| t.status == TaskStatus::Open)
+            .map_or(0, |t| t.id))
+    }
+
+    /// A briefing for the goal as a whole: what memory knows that matches the goal, the
+    /// open criterion, the latest failure, and the paths touched lately, within
+    /// `max_tokens` and `max_records` and the run cap.
+    fn goal_briefing(
+        &mut self,
+        max_tokens: usize,
+        max_records: usize,
+    ) -> Result<Rendered, SupervisorError> {
+        let open = self.state.open_failures.last().cloned();
+        let criterion = self.current_criterion()?;
+        let mut text = self.contract.goal.clone();
+        if let Some(task) = self
+            .tasks
+            .tasks(&self.run_id)?
+            .into_iter()
+            .find(|t| t.id == criterion)
+        {
+            text.push(' ');
+            text.push_str(&task.description);
+        }
+        if let Some(open) = &open {
+            text.push(' ');
+            text.push_str(&open.key);
+        }
+        let query = self.memory_query(
+            text,
+            open.map(|o| Fingerprint::from_normalized(o.fingerprint)),
+        );
+        let briefing = self.memory.briefing(&query)?;
+        Ok(self.render_fresh(&briefing, BRIEFING_HEADER, max_tokens, max_records))
+    }
+
+    /// A retrieval query for this run: its scope, platform, and the paths touched lately.
+    fn memory_query(&self, text: String, fingerprint: Option<Fingerprint>) -> Query {
+        let step = self.steps;
+        Query {
+            text,
+            fingerprint,
+            scope: Some(self.scope.clone()),
+            platform: Some(self.platform),
+            paths: self
+                .state
+                .touched
+                .iter()
+                .filter(|(_, s)| step.saturating_sub(*s) < TOUCHED_STEPS)
+                .map(|(p, _)| p.clone())
+                .collect(),
+            ..Query::default()
+        }
+    }
+
+    /// Whether the model followed a record often enough in this run to have learned it.
+    fn learned(&self, id: RecordId) -> bool {
+        self.state
+            .feedback
+            .get(&id.0)
+            .is_some_and(|f| f.helped + f.misled >= LEARNED_AFTER)
+    }
+
+    /// Renders the records of a briefing the model does not already have: not on the
+    /// card, not shown in the last few steps, and not learned in this run. Lines that
+    /// forbid an approach skip the card and learned checks, not the repeat rule. What is rendered is counted against the
+    /// run cap and marked as shown.
+    fn render_fresh(
+        &mut self,
+        briefing: &Briefing,
+        heading: &str,
+        max_tokens: usize,
+        max_records: usize,
+    ) -> Rendered {
+        let step = self.steps;
+        let fresh = Briefing {
+            items: briefing
+                .items
+                .iter()
+                .filter(|item| {
+                    let id = item.record.id;
+                    // A forbid line skips the card and learned checks, but not the repeat
+                    // rule: the runtime refuses the forbidden action anyway, with the
+                    // record named, so showing the line every step only costs tokens.
+                    // Phase 7 found it shown three steps running in the config key
+                    // scenario; see docs/memory-v2-results.md.
+                    !self.recently_shown(id, step)
+                        && (item.stance == Stance::ForbidsApproach
+                            || !(self.state.in_card.contains(&id.0) || self.learned(id)))
+                })
+                .cloned()
+                .collect(),
+        };
+        let rendered = self
+            .state
+            .budget
+            .render(&fresh, heading, max_tokens, max_records);
+        self.state
+            .shown
+            .retain(|(_, s)| step.saturating_sub(*s) < BRIEFING_REPEAT_STEPS);
+        self.state
+            .shown
+            .extend(rendered.rows.iter().map(|(id, _)| (id.0, step)));
+        rendered
+    }
+
+    /// Logs memory text that is about to reach the model: one row per record in the
+    /// store's injection log and one `Memory` event with the cost of the whole text.
+    fn note_injection(
+        &mut self,
+        phase: InjectionPhase,
+        text: &str,
+        rows: &[(RecordId, usize)],
+    ) -> Result<(), SupervisorError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let step = self.steps;
+        self.memory.log_injection(&self.run_id, step, phase, rows)?;
+        self.event(EventKind::Memory, injected_event(step, phase, text, rows))?;
+        Ok(())
+    }
+
+    fn finish(mut self, early: Option<Outcome>) -> Result<SupervisedReport, SupervisorError> {
+        let outcome = match early {
+            Some(outcome) => outcome,
+            None => self.drive()?,
+        };
+        if let Some(desktop) = self.desktop.as_deref_mut() {
+            desktop.shutdown();
+        }
+        self.debrief()?;
+        self.capture_at_end(&outcome)?;
+        self.save()?;
+        let elapsed = self.elapsed();
+        self.event(
+            EventKind::RunEnded,
+            json!({
+                "end": outcome.label(),
+                "detail": outcome.detail(),
+                "steps": self.steps,
+                "tool_calls": self.tool_calls,
+                "elapsed_ms": elapsed.as_millis() as u64,
+            }),
+        )?;
+        self.tasks
+            .set_run_status(&self.run_id, outcome.run_status(), outcome.detail())?;
+        Ok(SupervisedReport {
+            outcome,
+            steps: self.steps,
+            tool_calls: self.tool_calls,
+            elapsed,
+        })
+    }
+
+    /// Run end capture: confirms that each pending win's check still holds, stages the
+    /// wins that did, distills the scratch block, and promotes the run's candidates.
+    fn capture_at_end(&mut self, outcome: &Outcome) -> Result<(), SupervisorError> {
+        let mut holds = BTreeMap::new();
+        let tasks = self.tasks.tasks(&self.run_id)?;
+        let timeout = Duration::from_secs(self.settings.verify_timeout_secs);
+        for criterion in self.state.capture.criteria_to_confirm() {
+            if criterion == 0 {
+                let done = matches!(outcome, Outcome::Verified { .. } | Outcome::Finished { .. });
+                holds.insert(0, done);
+                continue;
+            }
+            let Some(task) = tasks.iter().find(|t| t.id == criterion) else {
+                holds.insert(criterion, false);
+                continue;
+            };
+            let (held, how) = if task.status != TaskStatus::Verified {
+                (false, "open")
+            } else if self.state.capture.held_since_verified(criterion) {
+                (true, "nothing changed since it passed")
+            } else if let Verifier::Command { .. } = &task.verifier {
+                let passed = run_verifier(&task.verifier, &self.ctx.workdir, timeout)
+                    .map(|v| v.passed)
+                    .unwrap_or(false);
+                (passed, "ran again at run end")
+            } else {
+                (true, "passed earlier and cannot be rerun cheaply")
+            };
+            self.event(
+                EventKind::Memory,
+                json!({"step": self.steps, "action": "win_check_confirmed", "task": criterion, "held": held, "how": how}),
+            )?;
+            holds.insert(criterion, held);
+        }
+        let project = self.project_key();
+        let seq = self.log.len().saturating_sub(1);
+        let mut ctx = Ctx {
+            store: &mut *self.memory,
+            run_id: &self.run_id,
+            project_id: project.as_deref(),
+            step: self.steps,
+            seq,
+            switches: self.settings.memory,
+        };
+        let events = self.state.capture.finish(&mut ctx, &holds)?;
+        self.memory_events(events)?;
+
+        let verified = matches!(outcome, Outcome::Verified { .. });
+        let level = self.settings.memory.curate;
+        let root = self.project_root();
+        let model: &mut dyn ModelProvider = match self.reflector.as_mut() {
+            Some(reflector) => &mut **reflector,
+            None => &mut *self.model,
+        };
+        let mut reflector = ModelReflector(model);
+        let reflector: Option<&mut dyn makingrest_memory::Reflector> = match level {
+            makingrest_memory::CurateLevel::Balanced | makingrest_memory::CurateLevel::Model => {
+                Some(&mut reflector)
+            }
+            _ => None,
+        };
+        let events = curate_run_end(
+            &mut *self.memory,
+            &self.run_id,
+            project.as_deref(),
+            self.steps,
+            verified,
+            level,
+            reflector,
+            root.as_deref(),
+        )?;
+        self.memory_events(events)?;
+        Ok(())
+    }
+
+    /// The project folder, for re checking facts, when the run has a project id.
+    fn project_root(&self) -> Option<PathBuf> {
+        self.settings
+            .project_id
+            .as_ref()
+            .map(|_| makingrest_memory::ProjectIdentity::resolve(&self.ctx.workdir).root)
+    }
+
+    /// The tier 1 candidate pass during the run.
+    fn curate_now(&mut self, why: &str) -> Result<(), SupervisorError> {
+        if let Some(data) = curate_checkpoint(&mut *self.memory, &self.run_id, self.steps, why)? {
+            self.event(EventKind::Memory, data)?;
+        }
+        Ok(())
+    }
+
+    /// Writes what this run learned back into memory, so the next run starts higher up,
+    /// and logs the insights and any change it suggests for a person to review.
+    ///
+    /// A run that learned nothing new writes nothing. The proposals are advice, never
+    /// applied: the runtime does not edit the project or its checks on its own.
+    fn debrief(&mut self) -> Result<(), SupervisorError> {
+        let checks: Vec<(u32, String, bool, u32)> = self
+            .tasks
+            .tasks(&self.run_id)?
+            .into_iter()
+            .map(|t| {
+                (
+                    t.id,
+                    t.description,
+                    t.status == TaskStatus::Verified,
+                    t.attempts,
+                )
+            })
+            .collect();
+        let records: Vec<makingrest_memory::MemoryRecord> = self
+            .state
+            .feedback
+            .keys()
+            .filter_map(|id| self.memory.get(RecordId(*id)).ok())
+            .collect();
+        let input = DebriefInput {
+            run_id: &self.run_id,
+            goal: &self.contract.goal,
+            scope: self.scope.clone(),
+            checks: &checks,
+            ledger: &self.state.ledger,
+            feedback: &self.state.feedback,
+            records: &records,
+        };
+        let mut debrief = makingrest_memory::analyse(&input);
+        if debrief.is_empty() {
+            return Ok(());
+        }
+        makingrest_memory::write_back(&mut *self.memory, &input, &mut debrief)?;
+        let insights: Vec<Value> = debrief
+            .insights
+            .iter()
+            .map(|i| json!({"kind": i.label(), "summary": i.summary()}))
+            .collect();
+        let proposals: Vec<Value> = debrief
+            .proposals
+            .iter()
+            .map(|p| json!({"title": p.title, "reason": p.reason, "change": p.change}))
+            .collect();
+        self.event(
+            EventKind::Memory,
+            json!({
+                "step": self.steps,
+                "action": "debrief",
+                "insights": insights,
+                "proposals": proposals,
+                "written": debrief.written,
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn drive(&mut self) -> Result<Outcome, SupervisorError> {
+        loop {
+            if self.stop_requested() {
+                return Ok(Outcome::Stopped {
+                    reason: "the person asked the run to stop. Continue it with makingrest resume"
+                        .into(),
+                });
+            }
+            if self.steps.saturating_sub(self.session_step_base) >= self.contract.max_steps {
+                return Ok(Outcome::StepBudgetExhausted);
+            }
+            if self.elapsed() >= self.max_wall() {
+                return Ok(Outcome::WallClockExhausted);
+            }
+            self.take_messages()?;
+            if let Some(end) = self.maybe_compact()? {
+                return Ok(end);
+            }
+            self.steps += 1;
+            let step = self.steps;
+            self.step_screen = None;
+            self.prune_screenshots();
+
+            let request = ModelRequest {
+                messages: self.messages.clone(),
+                tools: self.specs.clone(),
+            };
+            let budget = Budget {
+                max_steps: self.contract.max_steps,
+                max_wall: self.max_wall().saturating_sub(self.prior_elapsed),
+            };
+            let response = match complete_with_retry(
+                &mut *self.model,
+                &request,
+                &mut *self.log,
+                step,
+                self.session_start,
+                budget,
+            )? {
+                Ok(response) => response,
+                Err(error) => {
+                    return Ok(Outcome::ModelFailed {
+                        message: error.to_string(),
+                    });
+                }
+            };
+            if let Some(usage) = response.usage {
+                self.reported_tokens = (usage.prompt_tokens + usage.completion_tokens) as usize;
+                self.state.tokens.add(
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    usage.cached_tokens,
+                );
+            }
+            let context_tokens = self.estimate_tokens();
+            let reply = response.message;
+            let text = reply.text();
+            let message_seq = self.event(
+                EventKind::ModelMessage,
+                json!({
+                    "step": step,
+                    "text": text,
+                    "tool_calls": reply.tool_calls.iter().map(|c| json!({
+                        "id": c.id, "name": c.name, "arguments": c.arguments,
+                    })).collect::<Vec<Value>>(),
+                    "reasoning": reply.reasoning,
+                    "finish_reason": response.finish_reason,
+                    "usage": response.usage.map(|u| json!({
+                        "prompt_tokens": u.prompt_tokens,
+                        "completion_tokens": u.completion_tokens,
+                        "cached_tokens": u.cached_tokens,
+                    })),
+                    "context": {
+                        "tokens": context_tokens,
+                        "limit": self.settings.context_window,
+                        "compact_at": self.settings.compact_at_tokens,
+                    },
+                    "totals": self.state.tokens,
+                }),
+            )?;
+            let reasoning = reply.reasoning.as_ref().and_then(|r| r.text.clone());
+            let calls = reply.tool_calls.clone();
+            self.messages.push(reply);
+            let recent = self.recent_descriptions();
+            let project = self.project_key();
+            let mut ctx = Ctx {
+                store: &mut *self.memory,
+                run_id: &self.run_id,
+                project_id: project.as_deref(),
+                step,
+                seq: message_seq,
+                switches: self.settings.memory,
+            };
+            let events =
+                self.state
+                    .capture
+                    .on_model_text(&mut ctx, &text, reasoning.as_deref(), &recent)?;
+            self.memory_events(events)?;
+
+            if calls.is_empty() {
+                if std::mem::take(&mut self.answering_person) && !text.trim().is_empty() {
+                    // A plain answer to the person. It is not a missed tool call.
+                    self.say("runtime", CHAT_NUDGE.into())?;
+                    self.save()?;
+                    continue;
+                }
+                self.state.idle_replies += 1;
+                if self.state.idle_replies >= MAX_IDLE_REPLIES {
+                    return Ok(Outcome::ModelStopped { last_text: text });
+                }
+                self.say("runtime", NUDGE.into())?;
+                self.save()?;
+                continue;
+            }
+            self.state.idle_replies = 0;
+            self.answering_person = false;
+
+            let mut claim: Option<(u64, String)> = None;
+            let mut ended: Option<Outcome> = None;
+            for call in &calls {
+                if claim.is_some() || ended.is_some() {
+                    self.answer(
+                        step,
+                        call,
+                        false,
+                        "skipped: an earlier call in this reply ended the step",
+                        json!({}),
+                    )?;
+                    continue;
+                }
+                match call.name.as_str() {
+                    "finish" => claim = self.take_claim(step, call)?,
+                    VERIFY_TOOL if !self.contract.criteria.is_empty() => {
+                        ended = self.verify_tool(step, call)?;
+                    }
+                    NOTE_TOOL => self.note_tool(step, call)?,
+                    SEARCH_TOOL => self.search_tool(step, call)?,
+                    _ => self.run_tool(step, call)?,
+                }
+            }
+            if ended.is_none()
+                && let Some((claim_id, summary)) = claim
+            {
+                ended = self.check_claim(claim_id, summary)?;
+            }
+            if let Some(outcome) = ended {
+                self.flush_notes()?;
+                return Ok(outcome);
+            }
+            self.flush_notes()?;
+            if let Some(outcome) = self.after_step(step)? {
+                return Ok(outcome);
+            }
+            self.flush_notes()?;
+            self.save()?;
+        }
+    }
+
+    /// Handles `finish`. Returns the claim to check once the rest of the reply has run.
+    fn take_claim(
+        &mut self,
+        step: u32,
+        call: &ToolCall,
+    ) -> Result<Option<(u64, String)>, SupervisorError> {
+        self.log_call(step, call)?;
+        let result = self.tools.call(self.ctx, "finish", &call.arguments);
+        let Some(summary) = result.finish_summary else {
+            self.answer(step, call, false, &result.content, json!({}))?;
+            return Ok(None);
+        };
+        let content = if self.contract.criteria.is_empty() {
+            format!("finished: {summary}")
+        } else {
+            "claim received. The runtime is running the checks now.".to_string()
+        };
+        let seq = self.answer(step, call, true, &content, json!({"claim": true}))?;
+        let claim_id = self.tasks.record_claim(&self.run_id, step, seq, &summary)?;
+        Ok(Some((claim_id, summary)))
+    }
+
+    /// Settles a `finish` claim. With no checks it is accepted as is. Otherwise every open
+    /// check runs, and only a full pass ends the run.
+    fn check_claim(
+        &mut self,
+        claim_id: u64,
+        summary: String,
+    ) -> Result<Option<Outcome>, SupervisorError> {
+        if self.contract.criteria.is_empty() {
+            self.tasks.settle_claim(claim_id, "accepted")?;
+            return Ok(Some(Outcome::Finished { summary }));
+        }
+        let (all, report) = self.verify("claim", false)?;
+        if all {
+            self.tasks.settle_claim(claim_id, "accepted")?;
+            return Ok(Some(Outcome::Verified { summary }));
+        }
+        self.tasks.settle_claim(claim_id, "rejected")?;
+        self.pending_notes.push(format!(
+            "You called finish, but not every check passes, so the run goes on.\n{report}"
+        ));
+        Ok(None)
+    }
+
+    fn verify_tool(
+        &mut self,
+        step: u32,
+        call: &ToolCall,
+    ) -> Result<Option<Outcome>, SupervisorError> {
+        self.log_call(step, call)?;
+        let (all, report) = self.verify("tool", false)?;
+        self.answer(step, call, true, &report, json!({}))?;
+        Ok(all.then(|| Outcome::Verified {
+            summary: "Every check passed when the model ran verify.".into(),
+        }))
+    }
+
+    /// Runs the checks. Checks that already passed are skipped unless `include_verified`
+    /// is set. Returns whether every check now passes and a report for the model.
+    fn verify(
+        &mut self,
+        trigger: &str,
+        include_verified: bool,
+    ) -> Result<(bool, String), SupervisorError> {
+        let step = self.steps;
+        let timeout = Duration::from_secs(self.settings.verify_timeout_secs);
+        let mut lines = Vec::new();
+        let mut all = true;
+        for task in self.tasks.tasks(&self.run_id)? {
+            if task.status == TaskStatus::Verified && !include_verified {
+                lines.push(format!("#{} {}: passed earlier", task.id, task.description));
+                continue;
+            }
+            let key = format!("verify #{}: {}", task.id, task.verifier.describe());
+            let visual = matches!(task.verifier, Verifier::Visual { .. });
+            let (verdict, visual_detail) = if visual {
+                self.run_visual(&task.verifier)
+            } else {
+                let verdict = run_verifier(&task.verifier, &self.ctx.workdir, timeout)
+                    .unwrap_or_else(|e| Verdict {
+                        passed: false,
+                        exit_code: None,
+                        timed_out: false,
+                        output: e.to_string(),
+                        elapsed: Duration::ZERO,
+                    });
+                (verdict, Value::Null)
+            };
+            let output = redact(&verdict.output).as_str().to_string();
+            let mut data = json!({
+                "step": step,
+                "task": task.id,
+                "trigger": trigger,
+                "check": task.verifier.describe(),
+                "passed": verdict.passed,
+                "exit_code": verdict.exit_code,
+                "timed_out": verdict.timed_out,
+                "elapsed_ms": verdict.elapsed.as_millis() as u64,
+                "output": tail(&output, CHECK_OUTPUT_LOGGED),
+            });
+            if visual {
+                data["visual"] = visual_detail;
+            }
+            let seq = self.event(EventKind::Verification, data)?;
+            let observed = (!verdict.passed).then(|| match &task.verifier {
+                // A visual verdict's wording changes from run to run, so its fingerprint
+                // is the check itself: the same check failing again is the same failure.
+                Verifier::Visual { .. } => fingerprint(
+                    ActionKind::Verifier,
+                    "visual",
+                    None,
+                    &task.verifier.describe(),
+                ),
+                Verifier::Command { command, .. } => fingerprint(
+                    ActionKind::Verifier,
+                    &program_of(command),
+                    verdict.exit_code,
+                    &error_signature(&output),
+                ),
+                Verifier::Manual => fingerprint(ActionKind::Verifier, "manual", None, ""),
+            });
+            let checked = self.settle_consult(&key, verdict.passed, observed.clone(), seq)?;
+            match observed {
+                None => {
+                    let was_open = task.status == TaskStatus::Open;
+                    if was_open {
+                        self.tasks.set_task_status(
+                            &self.run_id,
+                            task.id,
+                            TaskStatus::Verified,
+                            Some(seq),
+                        )?;
+                    }
+                    self.resolve_failure(&key, seq)?;
+                    if was_open || include_verified {
+                        self.state.capture.on_check_passed(
+                            step,
+                            seq,
+                            task.id,
+                            &task.description,
+                            &self.state.ledger,
+                        );
+                    }
+                    if was_open {
+                        self.criterion_verified(task.id, seq)?;
+                    }
+                    lines.push(format!("#{} {}: passed", task.id, task.description));
+                }
+                Some(fp) => {
+                    all = false;
+                    self.state.capture.on_check_failed(step, task.id);
+                    if task.status == TaskStatus::Verified {
+                        self.tasks.set_task_status(
+                            &self.run_id,
+                            task.id,
+                            TaskStatus::Open,
+                            None,
+                        )?;
+                    }
+                    self.tasks.note_failed_check(
+                        &self.run_id,
+                        task.id,
+                        &tail(&output, CHECK_OUTPUT_LOGGED),
+                    )?;
+                    let id = self.record_failure(&key, task.id, fp, &output, seq, &checked)?;
+                    let how = if visual {
+                        "visual check".to_string()
+                    } else if verdict.timed_out {
+                        "timed out".to_string()
+                    } else {
+                        verdict
+                            .exit_code
+                            .map_or("did not run".to_string(), |c| format!("exit code {c}"))
+                    };
+                    lines.push(format!(
+                        "#{} {}: FAILED ({how}, memory {id})\n{}",
+                        task.id,
+                        task.description,
+                        tail(&output, CHECK_OUTPUT_SHOWN)
+                    ));
+                }
+            }
+        }
+        self.criterion_changed()?;
+        Ok((all, lines.join("\n")))
+    }
+
+    /// Runs a visual check: gets the frame, loads the reference, and asks the judge.
+    /// Problems such as a missing file or no screen access fail the check with a reason.
+    fn run_visual(&mut self, verifier: &Verifier) -> (Verdict, Value) {
+        let start = Instant::now();
+        let result = self.visual_outcome(verifier);
+        let (passed, output, detail) = match result {
+            Ok((outcome, detail)) => (outcome.passed, outcome.summary, detail),
+            Err(reason) => (false, format!("failed: {reason}"), json!({"error": reason})),
+        };
+        (
+            Verdict {
+                passed,
+                exit_code: None,
+                timed_out: false,
+                output,
+                elapsed: start.elapsed(),
+            },
+            detail,
+        )
+    }
+
+    fn visual_outcome(
+        &mut self,
+        verifier: &Verifier,
+    ) -> Result<(makingrest_perception::VisualOutcome, Value), String> {
+        let Verifier::Visual {
+            description,
+            reference_image,
+            window,
+            image,
+            threshold,
+            judge,
+            pixel_compare,
+        } = verifier
+        else {
+            return Err("not a visual check".into());
+        };
+        let workdir = self.ctx.workdir.clone();
+        let load = |path: &str| -> Result<Frame, String> {
+            let resolved = resolve_in_workdir(&workdir, path)?;
+            Frame::load(&resolved).map_err(|e| e.to_string())
+        };
+        // Goal images are kept in the run's folder, outside the working directory.
+        let load_reference = |path: &str| -> Result<Frame, String> {
+            let candidate = Path::new(path);
+            if candidate.is_absolute()
+                && let Some(run_dir) = &self.settings.run_dir
+                && candidate.starts_with(run_dir)
+                && !path.contains("..")
+            {
+                return Frame::load(candidate).map_err(|e| e.to_string());
+            }
+            load(path)
+        };
+        let (frame, source) = match image {
+            Some(path) => (load(path)?, path.clone()),
+            None => {
+                let Some(desktop) = self.desktop.as_deref_mut() else {
+                    return Err("this check looks at the screen, and the run has no desktop access. Start it with --window <title> or --full-screen".into());
+                };
+                let (frame, saved, label) = desktop.capture_for_check(window.as_deref())?;
+                self.step_screen = desktop.last_hash().map(str::to_string);
+                (frame, format!("{label}, saved as {}", saved.display()))
+            }
+        };
+        let reference = match reference_image {
+            Some(path) => Some(load_reference(path)?),
+            None => None,
+        };
+        let check = VisualCheck {
+            description,
+            reference: reference.as_ref(),
+            threshold: threshold.unwrap_or(DEFAULT_THRESHOLD),
+            use_judge: judge.unwrap_or(reference.is_none()),
+            pixel_compare: pixel_compare.unwrap_or(true),
+        };
+        let outcome = run_visual_check(&frame, &check, self.judge.as_deref_mut())
+            .map_err(|e| e.to_string())?;
+        let detail = json!({
+            "source": source,
+            "screen_hash": frame.screen_hash(),
+            "diff": outcome.diff,
+            "judge": outcome.judge.as_ref().map(|v| json!({"pass": v.passed, "reason": v.reason})),
+        });
+        Ok((outcome, detail))
+    }
+
+    fn note_tool(&mut self, step: u32, call: &ToolCall) -> Result<(), SupervisorError> {
+        let seq = self.log_call(step, call)?;
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        let project = self.project_key();
+        let mut ctx = Ctx {
+            store: &mut *self.memory,
+            run_id: &self.run_id,
+            project_id: project.as_deref(),
+            step,
+            seq,
+            switches: self.settings.memory,
+        };
+        let (ok, reply, data) = memory_note(&mut self.state.capture, &mut ctx, &args)?;
+        if let Some(Value::Number(id)) = data.get("about")
+            && let Some(id) = id.as_u64()
+        {
+            let helped = data["verdict"] == "helped";
+            apply_feedback(&mut self.state.feedback, &[RecordId(id)], true, helped);
+        }
+        let candidate = data.get("candidate").cloned().unwrap_or(Value::Null);
+        self.event(EventKind::Memory, data)?;
+        self.answer(step, call, ok, &reply, json!({"candidate": candidate}))?;
+        Ok(())
+    }
+
+    /// The failure an action is expected to produce, if it failed before: an open
+    /// failure in this run, or the newest record in memory for the same action.
+    fn predicted_fingerprint(
+        &self,
+        description: &str,
+    ) -> Result<Option<Fingerprint>, SupervisorError> {
+        if let Some(open) = self
+            .state
+            .open_failures
+            .iter()
+            .find(|f| f.key == description)
+        {
+            return Ok(Some(Fingerprint::from_normalized(open.fingerprint.clone())));
+        }
+        Ok(self
+            .memory
+            .latest_failure_for_context(description, &self.scope, self.platform)?
+            .and_then(|r| r.body.fingerprint))
+    }
+
+    /// Hash of what an action can change: the file for edits, the whole tree for shell
+    /// commands. None for anything else.
+    fn probe(&mut self, name: &str, args: &Value, kind: Option<ActionKind>) -> Option<String> {
+        match kind {
+            Some(ActionKind::Edit) => {
+                let path = resolve_in_workdir(&self.ctx.workdir, str_arg(args, "path")).ok()?;
+                Some(file_hash(&path).unwrap_or_else(|| "missing".into()))
+            }
+            Some(ActionKind::Command) if name == "shell" => Some(tree_hash(&self.ctx.workdir)),
+            Some(ActionKind::Desktop) => {
+                let window = args.get("window").and_then(Value::as_str);
+                self.desktop.as_deref_mut()?.probe_window(window)
+            }
+            _ => None,
+        }
+    }
+
+    fn recently_shown(&self, id: RecordId, step: u32) -> bool {
+        self.state
+            .shown
+            .iter()
+            .any(|(r, s)| *r == id.0 && step.saturating_sub(*s) < BRIEFING_REPEAT_STEPS)
+    }
+
+    /// Queues the parts of a briefing the model has not seen in the last few steps,
+    /// within the step budget.
+    fn show_briefing(&mut self, briefing: &Briefing, heading: &str) -> Result<(), SupervisorError> {
+        let step = self.steps;
+        let budget = self.settings.memory.budgets.step;
+        let rendered = self.render_fresh(briefing, heading, budget, STEP_RECORDS);
+        if rendered.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<u64> = rendered.rows.iter().map(|(id, _)| id.0).collect();
+        self.event(
+            EventKind::Memory,
+            json!({"step": step, "action": "briefing", "records": ids, "about": heading}),
+        )?;
+        self.note_injection(InjectionPhase::Step, &rendered.text, &rendered.rows)?;
+        self.pending_notes.push(rendered.text);
+        Ok(())
+    }
+
+    /// Notes a path a tool touched. Returns true on the first touch of a path that has
+    /// path scoped records in memory.
+    fn touch_path(&mut self, path: &str) -> Result<bool, SupervisorError> {
+        let step = self.steps;
+        if let Some(entry) = self.state.touched.iter_mut().find(|(p, _)| p == path) {
+            entry.1 = step;
+            return Ok(false);
+        }
+        self.state.touched.push((path.to_string(), step));
+        if self.state.touched.len() > TOUCHED_MAX {
+            self.state.touched.remove(0);
+        }
+        Ok(self.memory.has_path_records(&self.scope, path)?)
+    }
+
+    /// When the open criterion changes to a new one after the first check run, shows
+    /// what memory knows about the new one.
+    fn criterion_changed(&mut self) -> Result<(), SupervisorError> {
+        let current = self.current_criterion()?;
+        if current == 0 || current == self.state.criterion {
+            return Ok(());
+        }
+        let first = self.state.criterion == 0;
+        self.state.criterion = current;
+        if first {
+            return Ok(());
+        }
+        let Some(task) = self
+            .tasks
+            .tasks(&self.run_id)?
+            .into_iter()
+            .find(|t| t.id == current)
+        else {
+            return Ok(());
+        };
+        let query = self.memory_query(task.description.clone(), None);
+        let briefing = self.memory.briefing(&query)?;
+        self.show_briefing(
+            &briefing,
+            &format!(
+                "Memory briefing for the next check, `{}`:",
+                flatten(&task.description, HEADING_CHARS)
+            ),
+        )
+    }
+
+    /// The `memory_search` tool: a few records that match the model's query, within the
+    /// pull budget.
+    fn search_tool(&mut self, step: u32, call: &ToolCall) -> Result<(), SupervisorError> {
+        self.log_call(step, call)?;
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        let text = args
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if text.trim().is_empty() {
+            self.answer(
+                step,
+                call,
+                false,
+                "memory_search needs a query: a few words about what to look for.",
+                json!({}),
+            )?;
+            return Ok(());
+        }
+        let kinds = args
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(RecordKind::parse)
+            .into_iter()
+            .collect();
+        let query = Query {
+            kinds,
+            max_records: PULL_RECORDS,
+            max_tokens: PULL_TOKENS,
+            ..self.memory_query(text, None)
+        };
+        let items = self
+            .memory
+            .retrieve(&query)?
+            .into_iter()
+            .map(|scored| BriefingItem {
+                stance: stance_for(&scored.record),
+                exact: scored.exact,
+                record: scored.record,
+            })
+            .collect();
+        let rendered = self.state.budget.render(
+            &Briefing { items },
+            "Memory search results:",
+            PULL_TOKENS,
+            PULL_RECORDS,
+        );
+        let ids: Vec<u64> = rendered.rows.iter().map(|(id, _)| id.0).collect();
+        self.state
+            .shown
+            .extend(rendered.rows.iter().map(|(id, _)| (id.0, step)));
+        self.note_injection(InjectionPhase::Pull, &rendered.text, &rendered.rows)?;
+        let reply = if rendered.is_empty() {
+            "Memory has nothing that matches.".to_string()
+        } else {
+            rendered.text
+        };
+        self.answer(step, call, true, &reply, json!({"records": ids}))?;
+        Ok(())
+    }
+
+    /// Compares what happened with a briefing's predictions and updates the records.
+    /// Returns the records it judged.
+    ///
+    /// `fixed_since` says the action failed earlier in this run and files changed since
+    /// then. A pass in that case is explained by the change, which fix linking records,
+    /// so it does not count against the records that predicted the failure. Only a pass
+    /// with nothing changed in between contradicts them.
+    fn cross_check(
+        &mut self,
+        briefing: &Briefing,
+        succeeded: bool,
+        had_effect: bool,
+        observed: Option<Fingerprint>,
+        seq: u64,
+        fixed_since: bool,
+    ) -> Result<Vec<RecordId>, SupervisorError> {
+        let mut briefing = briefing.clone();
+        if succeeded && fixed_since {
+            briefing.items.retain(|item| {
+                !matches!(
+                    item.stance,
+                    Stance::WarnsOfFailure | Stance::ForbidsApproach
+                )
+            });
+        }
+        if briefing.is_empty() {
+            return Ok(Vec::new());
+        }
+        let outcome = ObservedOutcome {
+            succeeded,
+            had_effect,
+            fingerprint: observed,
+            evidence: self.run_evidence(seq),
+        };
+        let results = self.memory.after_action(&briefing, &outcome)?;
+        let judged: Vec<_> = results
+            .iter()
+            .filter(|r| r.outcome != PredictionOutcome::Inconclusive)
+            .collect();
+        if !judged.is_empty() {
+            let shown: Vec<Value> = judged
+                .iter()
+                .map(|r| {
+                    json!({
+                        "record": r.record.0,
+                        "outcome": r.outcome.as_str(),
+                        "status": r.status_after.as_str(),
+                    })
+                })
+                .collect();
+            self.event(
+                EventKind::Memory,
+                json!({"step": self.steps, "action": "cross_check", "results": shown}),
+            )?;
+        }
+        Ok(judged.iter().map(|r| r.record).collect())
+    }
+
+    /// True when `key` failed earlier in this run and something changed since.
+    fn fixed_since(&self, key: &str) -> bool {
+        self.state
+            .open_failures
+            .iter()
+            .any(|f| f.key == key && !f.attempts.is_empty())
+    }
+
+    /// Cross checks the briefing from the Consult rung once the action it was about runs.
+    fn settle_consult(
+        &mut self,
+        key: &str,
+        succeeded: bool,
+        observed: Option<Fingerprint>,
+        seq: u64,
+    ) -> Result<Vec<RecordId>, SupervisorError> {
+        if self.consult.as_ref().is_none_or(|(k, _)| k != key) {
+            return Ok(Vec::new());
+        }
+        let Some((_, briefing)) = self.consult.take() else {
+            return Ok(Vec::new());
+        };
+        let fixed_since = self.fixed_since(key);
+        self.cross_check(&briefing, succeeded, true, observed, seq, fixed_since)
+    }
+
+    fn run_tool(&mut self, step: u32, call: &ToolCall) -> Result<(), SupervisorError> {
+        self.log_call(step, call)?;
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        let key = approach_key(&call.name, &args);
+        let description = describe_call(&call.name, &args);
+        let criterion = self.current_criterion()?;
+
+        // An identical repeat of an action this run has already tried twice without it
+        // working is refused here, before it costs a step. This is the loop breaker: it
+        // does not wait for the stuck signals, which need several steps to notice.
+        if let Some(refusal) = self.state.ledger.refusal(&key) {
+            let content = refusal.message(&description);
+            self.event(
+                EventKind::Memory,
+                json!({
+                    "step": step,
+                    "action": "repeat_refused",
+                    "reason": refusal.kind.as_str(),
+                    "tries": refusal.tries,
+                    "record": refusal.record,
+                    "context": description,
+                }),
+            )?;
+            self.answer(
+                step,
+                call,
+                false,
+                &content,
+                json!({"refused": true, "repeat": true, "record": refusal.record}),
+            )?;
+            self.state.ledger.note(
+                &key,
+                &description,
+                criterion,
+                step,
+                AttemptVerdict::Failed,
+                refusal.fingerprint.as_deref(),
+                refusal.record,
+                None,
+            );
+            self.state.stuck.note_repeat(step, criterion);
+            self.remember(step, key, description, false);
+            return Ok(());
+        }
+
+        if let Some(f) = self.state.forbidden.iter().find(|f| f.key == key).cloned() {
+            let content = format!(
+                "refused: memory record #{} is confident that `{}` does not fix this. Try a clearly different approach.",
+                f.record, f.description
+            );
+            self.answer(
+                step,
+                call,
+                false,
+                &content,
+                json!({"refused": true, "record": f.record}),
+            )?;
+            self.remember(step, key, description, false);
+            return Ok(());
+        }
+
+        let on_desktop = self
+            .desktop
+            .as_deref()
+            .is_some_and(|d| d.handles(&call.name));
+        let kind = if on_desktop {
+            DesktopSession::is_action(&call.name).then_some(ActionKind::Desktop)
+        } else {
+            classify(&call.name, &args)
+        };
+        let repeated = self.state.recent.iter().any(|a| a.key == key);
+        let risky = matches!(
+            kind,
+            Some(ActionKind::Edit | ActionKind::Command | ActionKind::Desktop)
+        );
+        let first_touch = match args.get("path").and_then(Value::as_str) {
+            Some(path) if !path.trim().is_empty() => self.touch_path(path)?,
+            _ => false,
+        };
+        let mut briefing = Briefing::default();
+        if kind.is_some() && (risky || repeated) {
+            let query = self.memory_query(
+                description.clone(),
+                self.predicted_fingerprint(&description)?,
+            );
+            briefing = memory_glue::without_echoes(
+                self.memory.briefing(&query)?,
+                &self.done_actions(&description),
+            );
+            self.show_briefing(
+                &briefing,
+                &format!(
+                    "Memory briefing for `{}`:",
+                    flatten(&description, HEADING_CHARS)
+                ),
+            )?;
+        } else if first_touch {
+            let query = self.memory_query(description.clone(), None);
+            let shown = memory_glue::without_echoes(
+                self.memory.briefing(&query)?,
+                &self.done_actions(&description),
+            );
+            self.show_briefing(
+                &shown,
+                &format!(
+                    "Memory briefing for `{}`:",
+                    flatten(&description, HEADING_CHARS)
+                ),
+            )?;
+        }
+
+        let before = self.probe(&call.name, &args, kind);
+        let (result, image, extra) = if on_desktop {
+            let object = if args.is_object() {
+                args.clone()
+            } else {
+                json!({})
+            };
+            let desktop = self.desktop.as_deref_mut().expect("checked above");
+            let reply = desktop.call(&call.name, &object);
+            let result = if reply.ok {
+                makingrest_tools::ToolResult::ok(reply.content.clone())
+            } else {
+                makingrest_tools::ToolResult::error(reply.content.clone())
+            };
+            (result, reply.image, reply.extra)
+        } else {
+            (
+                self.tools.call(self.ctx, &call.name, &call.arguments),
+                None,
+                json!({}),
+            )
+        };
+        let after = self.probe(&call.name, &args, kind);
+        let changed = matches!((&before, &after), (Some(a), Some(b)) if a != b);
+        if let Some(hash) = extra["screen_hash"].as_str() {
+            self.step_screen = Some(hash.to_string());
+        } else if kind == Some(ActionKind::Desktop) && after.is_some() {
+            self.step_screen = after.clone();
+        }
+        let refused = extra["refused"] == true;
+        let seq = self.answer(step, call, result.ok, &result.content, extra.clone())?;
+        if kind == Some(ActionKind::Desktop) || refused || extra["stopped"] == true {
+            self.event(
+                EventKind::Desktop,
+                json!({
+                    "step": step,
+                    "tool": call.name,
+                    "action": description,
+                    "ok": result.ok,
+                    "refused": refused,
+                    "stopped": extra["stopped"] == true,
+                    "reason": extra["reason"],
+                    "screen_changed": match (&before, &after) {
+                        (Some(a), Some(b)) => json!(a != b),
+                        _ => Value::Null,
+                    },
+                }),
+            )?;
+        }
+        if let Some(image) = image {
+            self.pending_images.push(image);
+        }
+
+        let failed = !result.ok && kind.is_some();
+        // An edit that left the file as it was, or a desktop action after which the
+        // window looks the same, had no effect.
+        let no_effect = result.ok
+            && match kind {
+                Some(ActionKind::Edit) => !changed,
+                Some(ActionKind::Desktop) => before.is_some() && after.is_some() && !changed,
+                _ => false,
+            };
+        let observed = if failed {
+            let program = if call.name == "shell" {
+                program_of(str_arg(&args, "command"))
+            } else {
+                call.name.clone()
+            };
+            let exit = if call.name == "shell" {
+                exit_code_of(&result.content)
+            } else {
+                None
+            };
+            kind.map(|k| fingerprint(k, &program, exit, &error_signature(&result.content)))
+        } else if no_effect {
+            kind.map(|k| no_effect_fingerprint(k, &description))
+        } else {
+            None
+        };
+        let succeeded = observed.is_none();
+        let fixed_since = self.fixed_since(&description);
+        let mut checked = self.cross_check(
+            &briefing,
+            succeeded,
+            !no_effect,
+            observed.clone(),
+            seq,
+            fixed_since,
+        )?;
+        checked.extend(self.settle_consult(&description, succeeded, observed.clone(), seq)?);
+
+        // Whether memory's advice helped, measured from what just happened. This is only
+        // counted for actions memory was consulted about, which is what the briefing was.
+        if !briefing.is_empty() {
+            let records = briefing.record_ids();
+            let followed = briefing
+                .items
+                .iter()
+                .any(|item| item.exact || advice_matches(&item.record, &description));
+            apply_feedback(&mut self.state.feedback, &records, followed, succeeded);
+            for id in &records {
+                let _ = self.memory.note_feedback(*id, followed, succeeded);
+            }
+        }
+
+        let failing = self.state.open_failures.first().map(|f| f.key.clone());
+        let project = self.project_key();
+        let mut ctx = Ctx {
+            store: &mut *self.memory,
+            run_id: &self.run_id,
+            project_id: project.as_deref(),
+            step,
+            seq,
+            switches: self.settings.memory,
+        };
+        let events = self.state.capture.on_action(
+            &mut ctx,
+            &call.name,
+            &args,
+            &description,
+            result.ok && !no_effect,
+            &result.content,
+            (before.as_deref(), after.as_deref()),
+            failing.as_deref(),
+        )?;
+        self.memory_events(events)?;
+
+        let mut failure_record = None;
+        if let Some(fp) = observed.clone() {
+            let text = if no_effect && kind == Some(ActionKind::Desktop) {
+                format!("{description} ran but the window looked the same afterwards")
+            } else if no_effect {
+                format!("{description} ran but left the file unchanged")
+            } else {
+                result.content.clone()
+            };
+            failure_record =
+                Some(self.record_failure(&description, criterion, fp, &text, seq, &checked)?);
+        } else if kind.is_some() {
+            self.resolve_failure(&description, seq)?;
+        }
+
+        // What this action did, in the ledger that stops loops. A refusal is a failure
+        // too: an action that keeps being refused must not be retried forever either.
+        let verdict = if failed || refused {
+            AttemptVerdict::Failed
+        } else if no_effect {
+            AttemptVerdict::NoEffect
+        } else {
+            AttemptVerdict::Worked
+        };
+        self.state.ledger.note(
+            &key,
+            &description,
+            criterion,
+            step,
+            verdict,
+            observed.as_ref().map(Fingerprint::as_str),
+            failure_record.map(|id| id.0),
+            (!succeeded).then_some(result.content.as_str()),
+        );
+        if changed && !failed {
+            for open in &mut self.state.open_failures {
+                if open.key != description {
+                    open.attempts.push(TriedAction {
+                        key: key.clone(),
+                        description: description.clone(),
+                    });
+                    let extra = open.attempts.len().saturating_sub(10);
+                    open.attempts.drain(..extra);
+                }
+            }
+        }
+        self.remember(step, key, description, succeeded);
+        Ok(())
+    }
+
+    /// The action about to run and the ones that worked in recent steps, for
+    /// `memory_glue::without_echoes`.
+    fn done_actions(&self, current: &str) -> Vec<String> {
+        std::iter::once(current.to_string())
+            .chain(
+                self.state
+                    .recent
+                    .iter()
+                    .filter(|a| a.ok)
+                    .map(|a| a.description.clone()),
+            )
+            .collect()
+    }
+
+    fn remember(&mut self, step: u32, key: String, description: String, ok: bool) {
+        self.state.recent.push_back(RecentAction {
+            step,
+            key,
+            description,
+            ok,
+        });
+        while self.state.recent.len() > RECENT_ACTIONS {
+            self.state.recent.pop_front();
+        }
+    }
+
+    /// Writes a failure to memory in the step that saw it, links what was tried since the
+    /// same action last failed, and feeds the stuck detector.
+    fn record_failure(
+        &mut self,
+        key: &str,
+        criterion: u32,
+        fp: Fingerprint,
+        error: &str,
+        seq: u64,
+        checked: &[RecordId],
+    ) -> Result<RecordId, SupervisorError> {
+        let step = self.steps;
+        let signature = error_signature(error);
+        let capture = FailureCapture {
+            scope: self.scope.clone(),
+            platform: self.platform,
+            fingerprint: fp.clone(),
+            context: key.to_string(),
+            error: tail(error, 2_000),
+            note: format!("`{key}` failed: {}", flatten(&signature, 200)),
+            evidence: self.run_evidence(seq),
+        };
+        let captured = capture_failure(&mut *self.memory, capture, checked)?;
+        let id = captured.id();
+        self.event(
+            EventKind::Memory,
+            json!({
+                "step": step,
+                "action": match captured { Captured::New(_) => "failure_recorded", Captured::Repeat(_) => "failure_repeated" },
+                "record": id.0,
+                "fingerprint": fp.as_str(),
+                "context": key,
+            }),
+        )?;
+
+        let evidence = self.run_evidence(seq);
+        let mut linked = None;
+        match self.state.open_failures.iter_mut().find(|f| f.key == key) {
+            Some(open) => {
+                // The same failure again after changes: those changes did not fix it. A
+                // different failure means the changes did something, so they are not
+                // marked as failed, and the new failure takes over.
+                if open.fingerprint == fp.as_str() && !open.attempts.is_empty() {
+                    let tried: Vec<Attempt> = open.attempts.iter().map(to_attempt).collect();
+                    self.memory.link_outcome(
+                        RecordId(open.record),
+                        format_attempts(&tried),
+                        FixOutcome::Failed,
+                        evidence,
+                    )?;
+                    linked = Some((open.record, tried.len()));
+                }
+                open.attempts.clear();
+                open.record = id.0;
+                open.fingerprint = fp.as_str().to_string();
+                open.seq = seq;
+            }
+            None => self.state.open_failures.push(OpenFailure {
+                key: key.to_string(),
+                record: id.0,
+                fingerprint: fp.as_str().to_string(),
+                seq,
+                attempts: Vec::new(),
+            }),
+        }
+        if let Some((record, count)) = linked {
+            self.event(
+                EventKind::Memory,
+                json!({"step": step, "action": "attempts_failed", "record": record, "attempts": count}),
+            )?;
+        }
+        self.state.stuck.note_failure(step, criterion, fp.as_str());
+
+        // Anything memory already knows about this exact failure, such as a lesson from
+        // an earlier run, is worth showing now. The record just written is not.
+        self.state.shown.push((id.0, step));
+        let action = ActionDescriptor {
+            kind: ActionKind::Verifier,
+            summary: key.to_string(),
+            fingerprint: Some(fp),
+            scope: self.scope.clone(),
+            platform: self.platform,
+            repeated: false,
+        };
+        let mut briefing = self.memory.before_action(&action)?;
+        briefing.items.retain(|item| item.exact);
+        self.show_briefing(
+            &briefing,
+            &format!(
+                "Memory has seen this failure of `{}` before:",
+                flatten(key, HEADING_CHARS)
+            ),
+        )?;
+        Ok(id)
+    }
+
+    /// An action that had failed now worked. If anything changed in between, the changes
+    /// are linked to the failure as what worked and a lesson is written.
+    fn resolve_failure(&mut self, key: &str, seq: u64) -> Result<(), SupervisorError> {
+        let Some(pos) = self.state.open_failures.iter().position(|f| f.key == key) else {
+            return Ok(());
+        };
+        let open = self.state.open_failures.remove(pos);
+        let failure_id = RecordId(open.record);
+        if open.attempts.is_empty() {
+            // Nothing the runtime saw changed in between, so there is no fix to learn.
+            // The failure may be flaky or depend on something outside the working folder.
+            self.event(
+                EventKind::Memory,
+                json!({"step": self.steps, "action": "failure_cleared", "record": failure_id.0, "context": key}),
+            )?;
+            return Ok(());
+        }
+        let worked: Vec<Attempt> = open.attempts.iter().map(to_attempt).collect();
+        self.memory.link_outcome(
+            failure_id,
+            format_attempts(&worked),
+            FixOutcome::Worked,
+            self.run_evidence(seq),
+        )?;
+        let failure = self.memory.get(failure_id)?;
+        let criterion = match key
+            .strip_prefix("verify #")
+            .and_then(|rest| rest.split(':').next())
+            .and_then(|n| n.parse().ok())
+        {
+            Some(n) => n,
+            None => self.current_criterion()?,
+        };
+        let signature = failure
+            .body
+            .error
+            .as_ref()
+            .map(|e| flatten(&error_signature(e.as_str()), 120))
+            .unwrap_or_default();
+        let what = if signature.is_empty() {
+            format!("`{key}` fails")
+        } else {
+            format!("`{key}` fails with {signature}")
+        };
+        let descriptions: Vec<String> = worked.iter().map(|a| a.description.clone()).collect();
+        self.state
+            .capture
+            .on_fixed(self.steps, seq, criterion, &what, &descriptions);
+        let evidence = self.run_evidence(seq);
+        let lesson = write_lesson(&mut *self.memory, &failure, &worked, evidence)?;
+        self.event(
+            EventKind::Memory,
+            json!({"step": self.steps, "action": "lesson_recorded", "record": lesson.0, "failure": failure_id.0}),
+        )?;
+        Ok(())
+    }
+
+    fn consolidate(&mut self) -> Result<(), SupervisorError> {
+        let report = self.memory.consolidate()?;
+        if !report.is_empty() {
+            self.event(
+                EventKind::Memory,
+                json!({"step": self.steps, "action": "consolidated", "report": format!("{report:?}")}),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn criterion_verified(&mut self, task_id: u32, seq: u64) -> Result<(), SupervisorError> {
+        self.state.ladder.reset();
+        self.state.forbidden.clear();
+        self.state.stuck.criterion_verified();
+        self.consolidate()?;
+        self.curate_now("a check passed")?;
+        self.checkpoint(Some(task_id), seq)
+    }
+
+    /// Records the state of the run, plus a git commit when that is turned on.
+    fn checkpoint(&mut self, task: Option<u32>, seq: u64) -> Result<(), SupervisorError> {
+        let workdir = self.ctx.workdir.clone();
+        let tree = tree_hash(&workdir);
+        let mut commit = None;
+        let mut git_error = None;
+        if self.settings.git_checkpoints {
+            if is_git_repo(&workdir) {
+                let message = match task {
+                    Some(id) => format!("makingrest {}: check #{id} passed", self.run_id),
+                    None => format!("makingrest {}: start", self.run_id),
+                };
+                match commit_checkpoint(&workdir, &message) {
+                    Ok(hash) => commit = Some(hash),
+                    Err(e) => git_error = Some(e.to_string()),
+                }
+            } else {
+                git_error = Some("the working directory is not a git repository".into());
+            }
+        }
+        let tasks: Vec<Value> = self
+            .tasks
+            .tasks(&self.run_id)?
+            .iter()
+            .map(|t| json!({"id": t.id, "status": t.status.as_str()}))
+            .collect();
+        let snapshot = json!({
+            "step": self.steps,
+            "tree_hash": tree,
+            "tasks": tasks,
+            "state": serde_json::to_value(&self.state).unwrap_or(Value::Null),
+        });
+        let id =
+            self.tasks
+                .add_checkpoint(&self.run_id, task, seq, &snapshot, commit.as_deref())?;
+        self.event(
+            EventKind::Checkpoint,
+            json!({
+                "step": self.steps,
+                "checkpoint": id,
+                "task": task,
+                "tree_hash": tree,
+                "git_commit": commit,
+                "git_error": git_error,
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn after_step(&mut self, step: u32) -> Result<Option<Outcome>, SupervisorError> {
+        if step.is_multiple_of(CONSOLIDATE_EVERY) {
+            self.consolidate()?;
+        }
+        if self.memory.uncurated_weight(&self.run_id)? >= makingrest_memory::EARLY_CURATION_WEIGHT {
+            self.curate_now("the candidates weigh enough")?;
+        }
+        if self.contract.criteria.is_empty() {
+            return Ok(None);
+        }
+        let tree = tree_hash(&self.ctx.workdir);
+        let screen = self
+            .desktop
+            .as_deref_mut()
+            .and_then(DesktopSession::probe_hash);
+        self.state.stuck.note_step(&tree, screen.as_deref());
+        let criterion = self.current_criterion()?;
+        match self
+            .state
+            .stuck
+            .check(step, criterion, &self.settings.stuck)
+        {
+            Some(signal) => self.climb(step, signal),
+            None => Ok(None),
+        }
+    }
+
+    /// Takes the next rung of the escalation ladder.
+    fn climb(
+        &mut self,
+        step: u32,
+        signal: StuckSignal,
+    ) -> Result<Option<Outcome>, SupervisorError> {
+        let criterion = self.current_criterion()?;
+        if self.state.ladder.fresh_context_open {
+            // Stuck again after a fresh start: starting over did not help, which is worth
+            // remembering as a failed path.
+            self.state.ladder.fresh_context_open = false;
+            self.record_path_failure(criterion, "a fresh context restart")?;
+        }
+        let rung = self.state.ladder.climb();
+        let number = self.state.ladder.taken;
+        self.state.stuck.cool_down(step, &self.settings.stuck);
+        let detail = match rung {
+            Rung::Consult => self.rung_consult(&signal)?,
+            Rung::Forbid => self.rung_forbid(&signal)?,
+            Rung::TryAnother => {
+                let tried: Vec<String> = self
+                    .state
+                    .recent
+                    .iter()
+                    .rev()
+                    .take(6)
+                    .map(|a| format!("- {}", a.description))
+                    .collect();
+                self.pending_notes.push(format!(
+                    "The run still looks stuck: {signal}. Stop repeating what you have been doing. Say in one sentence why the last attempts did not work, then try a clearly different approach.\nRecent actions, newest first:\n{}",
+                    tried.join("\n")
+                ));
+                "asked for a different approach".to_string()
+            }
+            Rung::FreshContext => {
+                self.fresh_context(&format!("the run was stuck: {signal}"))?;
+                "cleared the conversation and restarted from a short brief".to_string()
+            }
+            Rung::Rollback => self.rung_rollback(&signal)?,
+            Rung::Stop => self.stuck_report(&signal)?,
+        };
+        // What the ledger shows about the shape of the loop, which is more useful than the
+        // signal alone: it says which way out applies to this particular loop.
+        let patterns = self.loop_patterns(criterion);
+        if !patterns.is_empty() && rung != Rung::Stop {
+            self.pending_notes.push(format!(
+                "What the runtime can see about this loop:\n{}",
+                pattern_advice(&patterns)
+            ));
+            let names: Vec<&str> = patterns.iter().map(Pattern::label).collect();
+            self.event(
+                EventKind::Memory,
+                json!({"step": step, "action": "loop_patterns", "patterns": names}),
+            )?;
+        }
+        self.event(
+            EventKind::Stuck,
+            json!({
+                "step": step,
+                "signal": signal.label(),
+                "description": signal.to_string(),
+                "rung": rung.label(),
+                "rung_number": number,
+                "detail": detail,
+            }),
+        )?;
+        if rung == Rung::Stop {
+            return Ok(Some(Outcome::Stuck { report: detail }));
+        }
+        Ok(None)
+    }
+
+    /// The loop shapes the ledger shows for the check the run is on.
+    fn loop_patterns(&self, criterion: u32) -> Vec<Pattern> {
+        detect_patterns(
+            &self.state.ledger,
+            criterion,
+            self.state.stuck.unchanged_steps(),
+        )
+    }
+
+    fn rung_consult(&mut self, signal: &StuckSignal) -> Result<String, SupervisorError> {
+        let open = signal
+            .fingerprint()
+            .and_then(|fp| {
+                self.state
+                    .open_failures
+                    .iter()
+                    .find(|f| f.fingerprint == fp)
+            })
+            .or(self.state.open_failures.last())
+            .cloned();
+        let action = ActionDescriptor {
+            kind: ActionKind::Verifier,
+            summary: match &open {
+                Some(o) => format!("{} {}", self.contract.goal, o.key),
+                None => self.contract.goal.clone(),
+            },
+            fingerprint: open
+                .as_ref()
+                .map(|o| Fingerprint::from_normalized(o.fingerprint.clone())),
+            scope: self.scope.clone(),
+            platform: self.platform,
+            repeated: true,
+        };
+        let briefing = self.memory.before_action(&action)?;
+        let found = briefing.items.len();
+        let budget = self.settings.memory.budgets.stuck;
+        let rendered = self
+            .state
+            .budget
+            .render(&briefing, BRIEFING_HEADER, budget, BRIEF_RECORDS);
+        let text = if rendered.is_empty() {
+            "Memory has nothing on this beyond what you have already seen."
+        } else {
+            rendered.text.as_str()
+        };
+        let note = format!(
+            "The run looks stuck: {signal}. The runtime checked memory for anything that helps.\n{text}"
+        );
+        self.note_injection(InjectionPhase::Stuck, &note, &rendered.rows)?;
+        self.pending_notes.push(note);
+        let step = self.steps;
+        self.state
+            .shown
+            .extend(rendered.rows.iter().map(|(id, _)| (id.0, step)));
+        if let Some(open) = open
+            && !briefing.is_empty()
+        {
+            self.consult = Some((open.key, briefing));
+        }
+        Ok(format!("consulted memory and found {found} records"))
+    }
+
+    fn rung_forbid(&mut self, signal: &StuckSignal) -> Result<String, SupervisorError> {
+        for record in self.memory.forbidding_records(&self.scope, self.platform)? {
+            let Some(fix) = &record.body.attempted_fix else {
+                continue;
+            };
+            for attempt in parse_attempts(fix) {
+                if let Some(key) = attempt.key
+                    && !self.state.forbidden.iter().any(|f| f.key == key)
+                {
+                    self.state.forbidden.push(Forbidden {
+                        key,
+                        description: attempt.description,
+                        record: record.id.0,
+                    });
+                }
+            }
+        }
+        if self.state.forbidden.is_empty() {
+            self.pending_notes.push(format!(
+                "The run still looks stuck: {signal}. Memory is not yet confident that any approach tried so far fails, so nothing is refused. Look at the failure output again before the next change."
+            ));
+            return Ok("nothing confident enough to forbid".into());
+        }
+        let list: Vec<String> = self
+            .state
+            .forbidden
+            .iter()
+            .map(|f| format!("- {} (memory #{})", f.description, f.record))
+            .collect();
+        self.pending_notes.push(format!(
+            "The run still looks stuck: {signal}. Memory is confident these approaches do not work, so the runtime will refuse exact repeats of them:\n{}",
+            list.join("\n")
+        ));
+        Ok(format!("forbade {} approaches", self.state.forbidden.len()))
+    }
+
+    fn rung_rollback(&mut self, signal: &StuckSignal) -> Result<String, SupervisorError> {
+        let workdir = self.ctx.workdir.clone();
+        let commit = if self.settings.git_checkpoints && is_git_repo(&workdir) {
+            self.tasks
+                .checkpoints(&self.run_id)?
+                .into_iter()
+                .rev()
+                .find_map(|c| c.git_commit)
+        } else {
+            None
+        };
+        let Some(commit) = commit else {
+            self.pending_notes.push(format!(
+                "The run still looks stuck: {signal}. Rolling back needs git checkpoints, which are off for this run, so the working directory was left as it is."
+            ));
+            return Ok("skipped: no git checkpoint to roll back to".into());
+        };
+        if let Err(e) = rollback_to(&workdir, &commit) {
+            self.pending_notes.push(format!(
+                "The run still looks stuck: {signal}. Rolling back to the last checkpoint failed: {e}"
+            ));
+            return Ok(format!("rollback failed: {e}"));
+        }
+        let criterion = self.current_criterion()?;
+        self.record_path_failure(criterion, "the changes since the last checkpoint")?;
+        for open in &mut self.state.open_failures {
+            open.attempts.clear();
+        }
+        let short: String = commit.chars().take(10).collect();
+        self.fresh_context(&format!(
+            "the run was stuck ({signal}), so the working directory was rolled back to checkpoint commit {short}"
+        ))?;
+        Ok(format!("rolled back to {short}"))
+    }
+
+    /// Remembers that a whole line of work did not get a check to pass.
+    fn record_path_failure(&mut self, criterion: u32, path: &str) -> Result<(), SupervisorError> {
+        let tried: Vec<Attempt> = self
+            .state
+            .open_failures
+            .iter()
+            .flat_map(|f| f.attempts.iter().map(to_attempt))
+            .collect();
+        let target = format!("check #{criterion} after {path}");
+        let seq = self.log.len().saturating_sub(1);
+        let body = RecordBody {
+            kind: RecordKind::Failure,
+            source: Source::Runtime,
+            scope: self.scope.clone(),
+            platforms: vec![self.platform],
+            fingerprint: Some(no_effect_fingerprint(ActionKind::Verifier, &target)),
+            context: target,
+            error: None,
+            note: redact(&format!(
+                "Working on \"{}\", {path} did not get check #{criterion} to pass.",
+                self.contract.goal
+            ))
+            .as_str()
+            .to_string(),
+            attempted_fix: (!tried.is_empty()).then(|| format_attempts(&tried)),
+            outcome: if tried.is_empty() {
+                FixOutcome::Untried
+            } else {
+                FixOutcome::Failed
+            },
+            evidence: self.run_evidence(seq),
+            linked: self
+                .state
+                .open_failures
+                .iter()
+                .map(|f| RecordId(f.record))
+                .collect(),
+            meta: RecordMeta::new(Origin::NoEffect),
+        };
+        let id = self.memory.record(body)?;
+        self.event(
+            EventKind::Memory,
+            json!({"step": self.steps, "action": "path_failed", "record": id.0, "path": path}),
+        )?;
+        Ok(())
+    }
+
+    fn stuck_report(&self, signal: &StuckSignal) -> Result<String, SupervisorError> {
+        let mut report = format!(
+            "Stopped because the run is stuck: {signal}.\nGoal: {}\n",
+            self.contract.goal
+        );
+        for task in self.tasks.tasks(&self.run_id)? {
+            if task.status == TaskStatus::Open {
+                report.push_str(&format!(
+                    "Check #{} still fails: {} (failed {} times)\n",
+                    task.id, task.description, task.attempts
+                ));
+                if let Some(out) = &task.last_output {
+                    report.push_str(&format!("Last output:\n{}\n", tail(out, 800)));
+                }
+            }
+        }
+        let records: Vec<String> = self
+            .state
+            .open_failures
+            .iter()
+            .map(|f| format!("#{} ({})", f.record, f.key))
+            .collect();
+        if !records.is_empty() {
+            report.push_str(&format!("Memory records: {}\n", records.join(", ")));
+        }
+        if let Some(desktop) = self.desktop.as_deref() {
+            match (desktop.last_hash(), desktop.last_file()) {
+                (Some(hash), Some(file)) => report.push_str(&format!(
+                    "Screen: last capture {} (hash {hash}).\n",
+                    file.display()
+                )),
+                (Some(hash), None) => report.push_str(&format!("Screen hash: {hash}.\n")),
+                _ => {}
+            }
+        }
+        report.push_str(&format!(
+            "See them with `makingrest memory --run {0}`. Fix the cause or change the checks, then continue with `makingrest resume --run {0}`.",
+            self.run_id
+        ));
+        Ok(report)
+    }
+
+    fn estimate_tokens(&self) -> usize {
+        estimate_request(&self.messages, &self.specs).max(self.reported_tokens)
+    }
+
+    /// A short brief that stands in for the conversation after a reset.
+    fn brief(&self, header: &str, include_recent: bool) -> Result<String, SupervisorError> {
+        let mut text = format!("{header}\n\n{}", self.goal_message()?);
+        if !self.state.open_failures.is_empty() {
+            text.push_str("\n\nStill failing:");
+            for f in &self.state.open_failures {
+                text.push_str(&format!("\n- `{}` (memory #{})", f.key, f.record));
+                if !f.attempts.is_empty() {
+                    let tried: Vec<&str> =
+                        f.attempts.iter().map(|a| a.description.as_str()).collect();
+                    text.push_str(&format!(". Tried since: {}", tried.join("; ")));
+                }
+            }
+        }
+        if !self.state.forbidden.is_empty() {
+            text.push_str("\n\nApproaches the runtime will refuse:");
+            for f in &self.state.forbidden {
+                text.push_str(&format!("\n- {} (memory #{})", f.description, f.record));
+            }
+        }
+        // The ledger knows more than the recent actions do: it knows which of them worked
+        // and which were dead ends. A fresh context that is told both starts from the
+        // useful part instead of rediscovering the rest.
+        let criterion = self.current_criterion()?;
+        let worked = self.state.ledger.worked_for(criterion);
+        if !worked.is_empty() {
+            text.push_str("\n\nWhat has worked on this check so far:");
+            for entry in worked.iter().take(6) {
+                text.push_str(&format!(
+                    "\n- step {}: {} (worked {} of {} times)",
+                    entry.last_step, entry.description, entry.effects, entry.tries
+                ));
+            }
+        }
+        let dead = self.state.ledger.dead_ends_for(criterion);
+        if !dead.is_empty() {
+            text.push_str("\n\nWhat has not worked on this check, do not repeat these:");
+            for entry in dead.iter().take(10) {
+                text.push_str(&format!(
+                    "\n- step {}: {} ({} of {} tries, none worked)",
+                    entry.last_step, entry.description, entry.tries, entry.tries
+                ));
+            }
+        }
+        if include_recent && !self.state.recent.is_empty() {
+            text.push_str("\n\nRecent actions, oldest first:");
+            for a in &self.state.recent {
+                let how = if a.ok { "ok" } else { "failed" };
+                text.push_str(&format!("\n- step {}: {} ({how})", a.step, a.description));
+            }
+        }
+        Ok(text)
+    }
+
+    /// Replaces the conversation with the system prompt and `texts`, logging the new
+    /// messages so a resume rebuilds the same thing. Returns the new size in tokens.
+    fn reset_conversation(
+        &mut self,
+        reason: &str,
+        texts: Vec<String>,
+        before: usize,
+    ) -> Result<usize, SupervisorError> {
+        let mut messages = vec![self.system.clone()];
+        messages.extend(texts.iter().cloned().map(Message::user));
+        let after = estimate_request(&messages, &self.specs);
+        self.event(
+            EventKind::Compaction,
+            json!({
+                "step": self.steps,
+                "reason": reason,
+                "before_tokens": before,
+                "after_tokens": after,
+                "limit_tokens": self.settings.compact_at_tokens,
+                "messages": texts,
+            }),
+        )?;
+        self.messages = messages;
+        self.reported_tokens = 0;
+        Ok(after)
+    }
+
+    /// The carry block for a reset, within `max_tokens` and `CARRY_TOKENS`. It is
+    /// counted against the run's memory total but not cut by the run cap, since the
+    /// scratch notes must survive a reset. What it shows is logged and marked as shown.
+    fn carry(
+        &mut self,
+        phase: InjectionPhase,
+        max_tokens: usize,
+    ) -> Result<Rendered, SupervisorError> {
+        let input = CarryInput {
+            run_id: &self.run_id,
+            scratch: &self.state.capture.scratch,
+            feedback: &self.state.feedback,
+            in_card: &self.state.in_card,
+            scope: &self.scope,
+            platform: self.platform,
+        };
+        let carried = carry_block(&*self.memory, &input, max_tokens.min(CARRY_TOKENS))?;
+        if carried.is_empty() {
+            return Ok(carried);
+        }
+        let step = self.steps;
+        self.state.budget.used += carried.tokens();
+        self.state
+            .shown
+            .extend(carried.rows.iter().map(|(id, _)| (id.0, step)));
+        self.note_injection(phase, &carried.text, &carried.rows)?;
+        Ok(carried)
+    }
+
+    /// Rebuilds the project card from the store, not from the conversation, and puts it
+    /// in the system message again. Logged only when its text changed, since an
+    /// unchanged card costs nothing new.
+    fn refresh_card(&mut self) -> Result<(), SupervisorError> {
+        let card = self.memory.project_card(&self.scope, self.platform)?;
+        let card = if card.tokens <= self.settings.memory.budgets.start {
+            card
+        } else {
+            Card::default()
+        };
+        if card.text == self.card.text {
+            return Ok(());
+        }
+        let mut prompt = self.base_prompt.clone();
+        if !card.text.is_empty() {
+            prompt.push_str("\n\n");
+            prompt.push_str(&card.text);
+            self.state.budget.used += card.tokens;
+            self.note_injection(InjectionPhase::Compaction, &card.text, &card.rows)?;
+        }
+        self.system = Message::system(prompt);
+        self.state.in_card = card.rows.iter().map(|(id, _)| id.0).collect();
+        self.card = card;
+        Ok(())
+    }
+
+    fn fresh_context(&mut self, why: &str) -> Result<(), SupervisorError> {
+        let before = self.estimate_tokens();
+        let mut brief = self.brief(
+            &format!("The runtime cleared the conversation because {why}. This brief replaces it. Take a fresh look rather than repeating earlier attempts."),
+            false,
+        )?;
+        brief.push_str(&format!(
+            "\n\nState now: working tree hash {}",
+            tree_hash(&self.ctx.workdir)
+        ));
+        if let Some(desktop) = self.desktop.as_deref_mut() {
+            match desktop.probe_hash() {
+                Some(hash) => brief.push_str(&format!(
+                    ", screen hash {hash}. Take a screenshot before acting on the screen."
+                )),
+                None => brief.push_str(". The approved window could not be captured just now."),
+            }
+        } else {
+            brief.push('.');
+        }
+        let mut texts = vec![brief];
+        // The reset drops what was shown, so nothing counts as recently shown now.
+        self.state.shown.clear();
+        let budget = self.settings.memory.budgets.stuck;
+        let carried = self.carry(InjectionPhase::Stuck, budget)?;
+        let room = budget.saturating_sub(carried.tokens());
+        if !carried.is_empty() {
+            texts.push(carried.text);
+        }
+        let briefing = self.goal_briefing(room, BRIEF_RECORDS)?;
+        if !briefing.is_empty() {
+            self.note_injection(InjectionPhase::Stuck, &briefing.text, &briefing.rows)?;
+            texts.push(briefing.text);
+        }
+        self.reset_conversation("fresh_context", texts, before)?;
+        self.state.ladder.fresh_context_open = true;
+        Ok(())
+    }
+
+    /// Compacts when the conversation reaches the token limit. Memory is written in the
+    /// step that observes something, so nothing is buffered; the flush here consolidates
+    /// memory and saves the run state before the transcript is dropped. The brief keeps
+    /// the goal, the checks and their status, open failures with their memory ids, refused
+    /// approaches, recent actions, and a fresh memory briefing.
+    fn maybe_compact(&mut self) -> Result<Option<Outcome>, SupervisorError> {
+        let limit = self.settings.compact_at_tokens;
+        let before = self.estimate_tokens();
+        if before < limit {
+            return Ok(None);
+        }
+        let step = self.steps;
+        self.state
+            .compactions
+            .retain(|s| step.saturating_sub(*s) < THRASH_WINDOW);
+        if self.state.compactions.len() + 1 >= THRASH_LIMIT {
+            return Ok(Some(Outcome::ContextExhausted {
+                tokens: before,
+                detail: format!(
+                    "the conversation hit the compaction limit of {limit} tokens {THRASH_LIMIT} times within {THRASH_WINDOW} steps, so compacting again would not help. Raise compact_at or split the goal into smaller ones."
+                ),
+            }));
+        }
+        // The flush: everything the run has observed is already in the store or in the
+        // run state, so this settles the candidates and saves before the transcript goes.
+        // No model call. The summary below is never read back as memory.
+        self.consolidate()?;
+        self.curate_now("a compaction is coming")?;
+        self.save()?;
+        self.refresh_card()?;
+        let mut texts = vec![self.brief(
+            "The conversation was compacted to stay under the context limit. This brief replaces it.",
+            true,
+        )?];
+        let notes = std::mem::take(&mut self.pending_notes);
+        if !notes.is_empty() {
+            texts.push(notes.join("\n\n"));
+        }
+        self.state.shown.clear();
+        let budget = self.settings.memory.budgets.compaction;
+        let carried = self.carry(InjectionPhase::Compaction, budget)?;
+        let room = budget.saturating_sub(carried.tokens());
+        if !carried.is_empty() {
+            texts.push(carried.text);
+        }
+        let briefing = self.goal_briefing(room, BRIEF_RECORDS)?;
+        if !briefing.is_empty() {
+            self.note_injection(InjectionPhase::Compaction, &briefing.text, &briefing.rows)?;
+            texts.push(briefing.text);
+        }
+        let after = self.reset_conversation("token_limit", texts, before)?;
+        self.state.compactions.push(step);
+        if after >= limit {
+            return Ok(Some(Outcome::ContextExhausted {
+                tokens: after,
+                detail: format!(
+                    "even the compacted brief is about {after} tokens, over the limit of {limit}. Raise compact_at or use a model with a larger context window."
+                ),
+            }));
+        }
+        Ok(None)
+    }
+}
+
+fn to_attempt(tried: &TriedAction) -> Attempt {
+    Attempt {
+        key: Some(tried.key.clone()),
+        description: tried.description.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eventlog::InMemoryEventLog;
+    use makingrest_models::{FakeModel, FakeStep};
+    use std::path::PathBuf;
+
+    struct Harness {
+        dir: tempfile::TempDir,
+        tools: Toolbox,
+        ctx: ToolContext,
+        log: InMemoryEventLog,
+        tasks: TaskStore,
+        memory: SqliteStore,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = ToolContext::new(dir.path().to_path_buf());
+            Self {
+                dir,
+                tools: Toolbox::standard(),
+                ctx,
+                log: InMemoryEventLog::new(),
+                tasks: TaskStore::in_memory().unwrap(),
+                memory: SqliteStore::in_memory().unwrap(),
+            }
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+
+        fn start(
+            &mut self,
+            model: &mut FakeModel,
+            contract: GoalContract,
+            settings: SupervisorSettings,
+        ) -> SupervisedReport {
+            let services = Services {
+                model,
+                tools: &self.tools,
+                ctx: &self.ctx,
+                log: &mut self.log,
+                tasks: &mut self.tasks,
+                memory: &mut self.memory,
+                desktop: None,
+                judge: None,
+                reflector: None,
+                stop: None,
+            };
+            start_run(services, "run-1", contract, &[], settings).unwrap()
+        }
+
+        fn start_on_desktop(
+            &mut self,
+            model: &mut FakeModel,
+            contract: GoalContract,
+            desktop: &mut DesktopSession,
+            judge: &mut dyn VisualJudge,
+        ) -> SupervisedReport {
+            let services = Services {
+                model,
+                tools: &self.tools,
+                ctx: &self.ctx,
+                log: &mut self.log,
+                tasks: &mut self.tasks,
+                memory: &mut self.memory,
+                desktop: Some(desktop),
+                judge: Some(judge),
+                reflector: None,
+                stop: None,
+            };
+            let mut s = settings();
+            s.desktop = Some(desktop_settings());
+            start_run(services, "run-1", contract, &[], s).unwrap()
+        }
+
+        fn events(&self, kind: EventKind) -> Vec<&Value> {
+            self.log
+                .events()
+                .iter()
+                .filter(|e| e.kind == kind)
+                .map(|e| &e.data)
+                .collect()
+        }
+    }
+
+    fn settings() -> SupervisorSettings {
+        SupervisorSettings {
+            project: "test".into(),
+            project_id: None,
+            memory: MemoryCapture::default(),
+            compact_at_tokens: 256_000,
+            verify_timeout_secs: 60,
+            git_checkpoints: false,
+            model_spec: None,
+            shell_timeout_secs: 60,
+            desktop: None,
+            judge_spec: None,
+            context_window: None,
+            research: true,
+            stuck: StuckConfig::default(),
+            run_dir: None,
+        }
+    }
+
+    fn script(steps: Value) -> FakeModel {
+        let steps: Vec<FakeStep> = serde_json::from_value(steps).unwrap();
+        FakeModel::new(steps)
+    }
+
+    fn call(name: &str, arguments: Value) -> Value {
+        json!({"tool_calls": [{"name": name, "arguments": arguments}]})
+    }
+
+    /// A check that passes once `done.txt` exists, in the shell the tools use.
+    fn file_exists_check() -> String {
+        if cfg!(windows) {
+            "if (Test-Path done.txt) { exit 0 } else { exit 1 }".into()
+        } else {
+            "test -f done.txt".into()
+        }
+    }
+
+    #[test]
+    fn finish_is_only_a_claim_until_the_check_passes() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("create done.txt", 20, 600);
+        contract.add_command(file_exists_check(), 0);
+        let mut model = script(json!([
+            call("finish", json!({"summary": "done already"})),
+            call("write_file", json!({"path": "done.txt", "content": "yes"})),
+            call("finish", json!({"summary": "created done.txt"})),
+        ]));
+        let report = h.start(&mut model, contract, settings());
+        assert_eq!(
+            report.outcome,
+            Outcome::Verified {
+                summary: "created done.txt".into()
+            }
+        );
+        assert!(h.path("done.txt").exists());
+
+        let checks = h.events(EventKind::Verification);
+        let passed: Vec<bool> = checks.iter().map(|c| c["passed"] == true).collect();
+        // The start, the rejected claim, and the accepted claim.
+        assert_eq!(passed, vec![false, false, true]);
+
+        // The failure was written down, the write was linked as the fix, and a lesson
+        // with the same fingerprint followed.
+        let records = h.memory.records_for_run("run-1").unwrap();
+        let failure = records
+            .iter()
+            .find(|r| r.body.kind == RecordKind::Failure)
+            .unwrap();
+        assert_eq!(failure.body.outcome, FixOutcome::Worked);
+        assert!(
+            failure
+                .body
+                .attempted_fix
+                .as_deref()
+                .unwrap()
+                .contains("write_file done.txt")
+        );
+        let lesson = records
+            .iter()
+            .find(|r| r.body.kind == RecordKind::Lesson)
+            .unwrap();
+        assert_eq!(lesson.body.fingerprint, failure.body.fingerprint);
+        // The pass came after a change, so it does not count against the failure record.
+        assert_eq!(failure.contradictions, 0);
+
+        let checkpoints = h.tasks.checkpoints("run-1").unwrap();
+        assert_eq!(checkpoints.len(), 2);
+        assert_eq!(checkpoints[1].task, Some(1));
+    }
+
+    fn desktop_settings() -> DesktopSettings {
+        DesktopSettings::new(makingrest_control::Scope {
+            approvals: vec![makingrest_control::Approval::Title("helper".into())],
+            allow_control: true,
+            ..Default::default()
+        })
+    }
+
+    /// Passes when the helper's field holds the expected text, the way a real judge
+    /// would read it off the screenshot.
+    struct FieldJudge {
+        fake: makingrest_control::FakeDesktop,
+        want: &'static str,
+    }
+
+    impl VisualJudge for FieldJudge {
+        fn name(&self) -> &str {
+            "field judge"
+        }
+
+        fn judge(
+            &mut self,
+            _frame: &Frame,
+            _description: &str,
+        ) -> Result<makingrest_perception::JudgeVerdict, makingrest_perception::PerceptionError>
+        {
+            let text = self.fake.text_of(1);
+            Ok(makingrest_perception::JudgeVerdict {
+                passed: text == self.want,
+                reason: format!("the field reads {text:?}"),
+            })
+        }
+    }
+
+    fn fake_session(dir: &Path) -> (DesktopSession, makingrest_control::FakeDesktop) {
+        use makingrest_control::{FakeDesktop, FakeWindow};
+        use makingrest_perception::Rect;
+        let fake = FakeDesktop::new(vec![
+            FakeWindow::new(1, "MakingRest Helper", Rect::new(100, 100, 400, 300)),
+            FakeWindow::new(2, "Mail", Rect::new(600, 100, 400, 300)),
+        ]);
+        let session = DesktopSession::new(
+            Box::new(fake.clone()),
+            desktop_settings(),
+            StopSignal::new(),
+            dir.join("screens"),
+            dir,
+            true,
+        );
+        (session, fake)
+    }
+
+    #[test]
+    fn a_desktop_run_types_into_the_window_and_a_visual_check_confirms_it() {
+        let mut h = Harness::new();
+        let (mut desktop, fake) = fake_session(h.dir.path());
+        let mut judge = FieldJudge {
+            fake: fake.clone(),
+            want: "MakingRest",
+        };
+        let mut contract = GoalContract::new("type MakingRest into the helper", 20, 600);
+        contract.add_visual("the text field reads MakingRest");
+        let mut model = script(json!([
+            call("screenshot", json!({})),
+            call("ui_tree", json!({"find": "text"})),
+            call("type_text", json!({"element": "e2", "text": "MakingRest"})),
+            // Outside the approved window: refused, and the refusal is logged.
+            call("click", json!({"x": 5000, "y": 5000})),
+            call("finish", json!({"summary": "typed it"})),
+        ]));
+        let report = h.start_on_desktop(&mut model, contract, &mut desktop, &mut judge);
+        assert_eq!(
+            report.outcome,
+            Outcome::Verified {
+                summary: "typed it".into()
+            }
+        );
+        assert_eq!(fake.text_of(1), "MakingRest");
+        assert_eq!(fake.text_of(2), "");
+
+        let checks = h.events(EventKind::Verification);
+        let passed: Vec<bool> = checks.iter().map(|c| c["passed"] == true).collect();
+        assert_eq!(passed, vec![false, true]);
+        assert!(checks[1]["visual"]["screen_hash"].is_string());
+
+        let desktop_events = h.events(EventKind::Desktop);
+        assert!(
+            desktop_events
+                .iter()
+                .any(|e| e["tool"] == "type_text" && e["ok"] == true)
+        );
+        assert!(desktop_events.iter().any(|e| e["refused"] == true));
+
+        // The screenshot went to the model in the next message, and its file was logged.
+        let second = &model.requests()[1];
+        assert!(second.messages.iter().any(|m| m.has_images()));
+        let shown = h.events(EventKind::UserMessage);
+        assert!(shown.iter().any(|e| e["image_files"].is_array()));
+
+        // The step that typed carries the screen hash as evidence.
+        let records = h.memory.records_for_run("run-1").unwrap();
+        assert!(records.iter().any(|r| {
+            r.body
+                .evidence
+                .iter()
+                .any(|e| matches!(e, Evidence::ScreenshotHash(_)))
+        }));
+    }
+
+    #[test]
+    fn the_stop_switch_ends_the_run_before_the_next_step() {
+        let mut h = Harness::new();
+        let (mut desktop, fake) = fake_session(h.dir.path());
+        let mut judge = FieldJudge {
+            fake: fake.clone(),
+            want: "never",
+        };
+        let mut contract = GoalContract::new("type forever", 20, 600);
+        contract.add_visual("the text field reads never");
+        desktop.stop_signal().request();
+        let mut model = script(json!([call("type_text", json!({"text": "x"}))]));
+        let report = h.start_on_desktop(&mut model, contract, &mut desktop, &mut judge);
+        assert!(matches!(report.outcome, Outcome::Stopped { .. }));
+        assert!(fake.actions().is_empty());
+        assert!(model.requests().is_empty());
+    }
+
+    #[test]
+    fn a_run_without_checks_ends_on_finish() {
+        let mut h = Harness::new();
+        let mut model = script(json!([call("finish", json!({"summary": "nothing to do"}))]));
+        let report = h.start(&mut model, GoalContract::new("say hi", 5, 60), settings());
+        assert_eq!(
+            report.outcome,
+            Outcome::Finished {
+                summary: "nothing to do".into()
+            }
+        );
+        assert!(h.events(EventKind::Verification).is_empty());
+    }
+
+    #[test]
+    fn memory_notes_are_saved_with_the_model_as_source() {
+        let mut h = Harness::new();
+        let mut model = script(json!([
+            call(
+                "memory_note",
+                json!({"kind": "fact", "text": "This project builds with make."})
+            ),
+            call("memory_note", json!({"kind": "rumor", "text": "x"})),
+            call("finish", json!({"summary": "noted"})),
+        ]));
+        h.start(
+            &mut model,
+            GoalContract::new("take notes", 5, 60),
+            settings(),
+        );
+        let notes = h.memory.records_for_run("run-1").unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].body.source, Source::Model);
+        assert_eq!(notes[0].body.scope, Scope::Project("test".into()));
+        let results = h.events(EventKind::ToolResult);
+        assert_eq!(results[1]["ok"], false);
+    }
+
+    #[test]
+    fn a_stuck_run_climbs_the_ladder_forbids_a_repeat_and_stops() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("make the check pass", 300, 600);
+        contract.add_command("exit 1", 0);
+        let mut steps = Vec::new();
+        for _ in 0..100 {
+            steps.push(call(
+                "write_file",
+                json!({"path": "flag.txt", "content": "try"}),
+            ));
+            steps.push(call("verify", json!({})));
+        }
+        let mut model = script(Value::Array(steps));
+        let report = h.start(&mut model, contract, settings());
+        let Outcome::Stuck { report: text } = &report.outcome else {
+            panic!("expected stuck, got {:?}", report.outcome);
+        };
+        assert!(text.contains("makingrest resume --run run-1"), "{text}");
+
+        let rungs: Vec<&str> = h
+            .events(EventKind::Stuck)
+            .iter()
+            .map(|e| e["rung"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            rungs,
+            vec![
+                "consult",
+                "forbid",
+                "try_another",
+                "try_another",
+                "fresh_context",
+                "rollback",
+                "stop"
+            ]
+        );
+        let refused = h
+            .events(EventKind::ToolResult)
+            .iter()
+            .filter(|r| r["refused"] == true)
+            .count();
+        assert!(
+            refused > 0,
+            "the confident failed attempt should be refused"
+        );
+        // The fresh start happened, and getting stuck again afterwards was recorded.
+        assert!(
+            h.events(EventKind::Compaction)
+                .iter()
+                .any(|c| c["reason"] == "fresh_context")
+        );
+        assert!(
+            h.events(EventKind::Memory)
+                .iter()
+                .any(|m| m["action"] == "path_failed")
+        );
+    }
+
+    #[test]
+    fn compaction_keeps_the_goal_and_the_thrash_guard_stops_the_run() {
+        let mut h = Harness::new();
+        let filler: String = (0..800).map(|i| format!("filler line {i}\n")).collect();
+        fs_write(&h.path("big.txt"), &filler);
+        let goal = "read big.txt and keep this exact goal sentence";
+        let mut steps = Vec::new();
+        for _ in 0..10 {
+            steps.push(call("read_file", json!({"path": "big.txt"})));
+        }
+        let mut model = script(Value::Array(steps));
+        let mut tight = settings();
+        // Room for the prompt and the brief, but not for the file as well.
+        let base = estimate_request(
+            &[
+                Message::system(supervised_system_prompt(&h.ctx.workdir)),
+                Message::user(goal),
+            ],
+            &[h.tools.specs(), runtime_specs(false)].concat(),
+        );
+        tight.compact_at_tokens = base + 1_000;
+        let report = h.start(&mut model, GoalContract::new(goal, 10, 600), tight);
+
+        let compactions = h.events(EventKind::Compaction);
+        assert!(compactions.len() >= 2, "{compactions:?}");
+        for c in &compactions {
+            assert_eq!(c["reason"], "token_limit");
+            assert!(c["messages"][0].as_str().unwrap().contains(goal));
+        }
+        // The model saw the goal again in the first request after a compaction.
+        let after = &model.requests()[2];
+        assert!(after.messages[1].text().contains(goal));
+        assert!(matches!(report.outcome, Outcome::ContextExhausted { .. }));
+    }
+
+    fn fs_write(path: &Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn a_third_identical_attempt_is_refused_before_it_runs() {
+        let mut h = Harness::new();
+        // No checks, so the run ends on the model's own finish and nothing else can.
+        let contract = GoalContract::new("get something done", 40, 600);
+        let same = call("shell", json!({"command": "exit 3"}));
+        let mut steps = vec![same.clone(), same.clone(), same.clone(), same.clone()];
+        steps.push(call("finish", json!({"summary": "gave up"})));
+        let mut model = script(Value::Array(steps));
+        let report = h.start(&mut model, contract, settings());
+        assert_eq!(
+            report.outcome,
+            Outcome::Finished {
+                summary: "gave up".into()
+            }
+        );
+
+        // The third identical attempt was refused, and the fourth was too.
+        let refused: Vec<&Value> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .filter(|r| r["refused"] == true && r["repeat"] == true)
+            .collect();
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        assert!(
+            refused[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("tried 2 times"),
+            "{:?}",
+            refused[0]
+        );
+        // Only the first two attempts ran, so the shell was not started a third time.
+        let ran = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .filter(|r| r["name"] == "shell" && r["refused"] != true)
+            .count();
+        assert_eq!(ran, 2);
+        // The refusal is in the log, so a person can see why the run was held back.
+        assert!(
+            h.events(EventKind::Memory)
+                .iter()
+                .any(|m| m["action"] == "repeat_refused")
+        );
+    }
+
+    #[test]
+    fn an_action_that_worked_is_never_refused_however_often_it_repeats() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("write the file", 40, 600);
+        contract.add_command(file_exists_check(), 0);
+        let write = call("write_file", json!({"path": "done.txt", "content": "yes"}));
+        let mut steps = vec![write.clone(), write.clone(), write.clone(), write.clone()];
+        steps.push(call("finish", json!({"summary": "written"})));
+        let mut model = script(Value::Array(steps));
+        let report = h.start(&mut model, contract, settings());
+        assert!(matches!(report.outcome, Outcome::Verified { .. }));
+        let refusals = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .filter(|r| r["repeat"] == true)
+            .count();
+        assert_eq!(refusals, 0, "a write that works may be repeated");
+    }
+
+    #[test]
+    fn a_loop_seen_in_the_ledger_names_the_way_out() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("make the check pass", 200, 600);
+        contract.add_command("exit 1", 0);
+        // Three differently worded attempts that all fail the same way, then the same
+        // thing again so the stuck signal fires.
+        let mut steps = Vec::new();
+        for command in [
+            "exit 3",
+            "exit 3 # again",
+            "cmd /c exit 3",
+            "exit 3",
+            "exit 3",
+            "exit 3",
+            "exit 3",
+            "exit 3",
+            "exit 3",
+            "exit 3",
+            "exit 3",
+            "exit 3",
+        ] {
+            steps.push(call("shell", json!({"command": command})));
+        }
+        let mut model = script(Value::Array(steps));
+        let _report = h.start(&mut model, contract, settings());
+
+        // The ladder noticed, and the patterns it found are in the log with their names.
+        let patterns = h
+            .events(EventKind::Memory)
+            .into_iter()
+            .filter(|m| m["action"] == "loop_patterns")
+            .collect::<Vec<_>>();
+        assert!(!patterns.is_empty(), "the ledger should show a loop shape");
+        let names: Vec<String> = patterns
+            .iter()
+            .flat_map(|p| p["patterns"].as_array().cloned().unwrap_or_default())
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|n| n == "same_failure" || n == "same_action"),
+            "{names:?}"
+        );
+        // The model was told something specific about this loop, not only that it is stuck.
+        let notes: String = h
+            .events(EventKind::UserMessage)
+            .into_iter()
+            .filter_map(|m| m["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            notes.contains("What the runtime can see about this loop"),
+            "{notes}"
+        );
+    }
+
+    #[test]
+    fn a_run_that_passes_a_check_writes_down_what_worked() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("create done.txt", 20, 600);
+        contract.add_command(file_exists_check(), 0);
+        let mut model = script(json!([
+            call("write_file", json!({"path": "done.txt", "content": "yes"})),
+            call("finish", json!({"summary": "created done.txt"})),
+        ]));
+        let report = h.start(&mut model, contract, settings());
+        assert!(matches!(report.outcome, Outcome::Verified { .. }));
+
+        // The debrief ran and wrote a lesson naming the change that made the check pass.
+        let debrief = h
+            .events(EventKind::Memory)
+            .into_iter()
+            .find(|m| m["action"] == "debrief")
+            .expect("the run was debriefed");
+        let insights = debrief["insights"].as_array().cloned().unwrap_or_default();
+        assert!(
+            insights.iter().any(|i| i["kind"] == "check_passed"
+                && i["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("write_file done.txt")),
+            "{insights:?}"
+        );
+        let records = h.memory.records_for_run("run-1").unwrap();
+        assert!(
+            records
+                .iter()
+                .any(|r| r.body.kind == RecordKind::Lesson && r.body.note.contains("passed after")),
+            "{:?}",
+            records
+                .iter()
+                .map(|r| r.body.note.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_fresh_context_is_told_what_worked_and_what_did_not() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("make the check pass", 300, 600);
+        contract.add_command("exit 1", 0);
+        let mut steps = Vec::new();
+        // Something that works, then enough failures to climb to a fresh context.
+        steps.push(call(
+            "write_file",
+            json!({"path": "note.txt", "content": "x"}),
+        ));
+        for _ in 0..100 {
+            steps.push(call("verify", json!({})));
+        }
+        let mut model = script(Value::Array(steps));
+        let _report = h.start(&mut model, contract, settings());
+
+        let briefs: Vec<String> = h
+            .events(EventKind::Compaction)
+            .into_iter()
+            .filter_map(|c| {
+                let messages = c["messages"].as_array()?;
+                Some(
+                    messages
+                        .iter()
+                        .filter_map(|m| m.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            })
+            .collect();
+        assert!(!briefs.is_empty(), "a fresh context happened");
+        let text = briefs.join("\n");
+        assert!(
+            text.contains("What has worked on this check so far"),
+            "{text}"
+        );
+        assert!(text.contains("write_file note.txt"), "{text}");
+    }
+
+    #[test]
+    fn helpers_describe_and_key_actions() {
+        let a = approach_key(
+            "shell",
+            &json!({"command": "cargo   test", "timeout_secs": 5}),
+        );
+        let b = approach_key("shell", &json!({"command": "cargo test"}));
+        assert_eq!(a, b);
+        assert_ne!(a, approach_key("shell", &json!({"command": "cargo build"})));
+        assert_eq!(
+            describe_call("write_file", &json!({"path": "a.txt", "content": "abc"})),
+            "write_file a.txt (3 bytes)"
+        );
+        assert!(is_test_command("  Cargo Test --workspace"));
+        assert!(!is_test_command("cargo build"));
+        assert_eq!(exit_code_of("exit code 101\nstdout:"), Some(101));
+        assert_eq!(exit_code_of("timed out after 5s"), None);
+        assert_eq!(tail("abcdef", 3), "[... earlier output left out ...]\ndef");
+    }
+
+    fn writes(count: usize) -> Value {
+        Value::Array(
+            (0..count)
+                .map(|i| {
+                    call(
+                        "write_file",
+                        json!({"path": format!("note-{i}.txt"), "content": "x"}),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    impl Harness {
+        fn resume(&mut self, model: &mut FakeModel, max_steps: Option<u32>) -> SupervisedReport {
+            let events = self.log.events().to_vec();
+            let services = Services {
+                model,
+                tools: &self.tools,
+                ctx: &self.ctx,
+                log: &mut self.log,
+                tasks: &mut self.tasks,
+                memory: &mut self.memory,
+                desktop: None,
+                judge: None,
+                reflector: None,
+                stop: None,
+            };
+            resume_run(services, "run-1", &events, settings(), max_steps, None).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_resumed_run_gets_a_fresh_step_budget() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("keep going", 2, 600);
+        contract.add_command(file_exists_check(), 0);
+        let mut model = script(writes(10));
+        let first = h.start(&mut model, contract, settings());
+        assert_eq!(first.outcome, Outcome::StepBudgetExhausted);
+        assert_eq!(first.steps, 2);
+
+        // Resuming without a new limit continues for two more steps, not zero.
+        let mut model = script(writes(10));
+        let second = h.resume(&mut model, None);
+        assert_eq!(second.outcome, Outcome::StepBudgetExhausted);
+        assert_eq!(second.steps, 4);
+
+        // A new limit applies to the resumed session and is saved with the run.
+        let mut model = script(writes(10));
+        let third = h.resume(&mut model, Some(3));
+        assert_eq!(third.outcome, Outcome::StepBudgetExhausted);
+        assert_eq!(third.steps, 7);
+        assert_eq!(h.tasks.run("run-1").unwrap().unwrap().contract.max_steps, 3);
+
+        // The saved limit is used by the next resume.
+        let mut model = script(writes(10));
+        let fourth = h.resume(&mut model, None);
+        assert_eq!(fourth.steps, 10);
+    }
+
+    impl Harness {
+        fn try_resume(
+            &mut self,
+            model: &mut FakeModel,
+            settings: SupervisorSettings,
+        ) -> Result<SupervisedReport, SupervisorError> {
+            let events = self.log.events().to_vec();
+            let services = Services {
+                model,
+                tools: &self.tools,
+                ctx: &self.ctx,
+                log: &mut self.log,
+                tasks: &mut self.tasks,
+                memory: &mut self.memory,
+                desktop: None,
+                judge: None,
+                reflector: None,
+                stop: None,
+            };
+            resume_run(services, "run-1", &events, settings, None, None)
+        }
+    }
+
+    fn in_run_dir(h: &Harness) -> SupervisorSettings {
+        let mut s = settings();
+        s.run_dir = Some(h.path("rd"));
+        s
+    }
+
+    /// A tool call that drops a message in the run's inbox, as the window would while
+    /// the run is going.
+    fn person_says(id: &str, text: &str) -> Value {
+        call(
+            "write_file",
+            json!({
+                "path": format!("rd/inbox/{id}.json"),
+                "content": json!({"id": id, "at_ms": 1, "text": text}).to_string(),
+            }),
+        )
+    }
+
+    fn user_texts(model: &FakeModel, request: usize) -> Vec<String> {
+        model.requests()[request]
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .map(Message::text)
+            .collect()
+    }
+
+    #[test]
+    fn a_message_sent_mid_run_reaches_the_model_at_the_next_step() {
+        let mut h = Harness::new();
+        let mut model = script(json!([
+            person_says("0001", "use tabs, not spaces"),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        let report = h.start(
+            &mut model,
+            GoalContract::new("tidy", 10, 600),
+            in_run_dir(&h),
+        );
+        assert!(matches!(report.outcome, Outcome::Finished { .. }));
+        // The first request could not have it. The second one did.
+        assert!(!user_texts(&model, 0).iter().any(|t| t.contains("use tabs")));
+        assert!(
+            user_texts(&model, 1)
+                .iter()
+                .any(|t| t.contains("use tabs, not spaces"))
+        );
+        let said: Vec<&Value> = h
+            .events(EventKind::UserMessage)
+            .into_iter()
+            .filter(|d| d["say"].is_string())
+            .collect();
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0]["say"], "use tabs, not spaces");
+        assert_eq!(said[0]["from"], "user");
+        // It is out of the inbox and kept in read.
+        assert!(inbox::pending(&h.path("rd")).is_empty());
+        assert!(h.path("rd/inbox/read/0001.json").exists());
+    }
+
+    #[test]
+    fn a_plain_answer_to_the_person_is_not_a_missed_tool_call() {
+        let mut h = Harness::new();
+        let mut model = script(json!([
+            person_says("0001", "why tabs?"),
+            {"text": "Because the project already uses them."},
+            {"text": "Carrying on."},
+            call("finish", json!({"summary": "done"})),
+        ]));
+        let report = h.start(
+            &mut model,
+            GoalContract::new("tidy", 10, 600),
+            in_run_dir(&h),
+        );
+        // Two text only replies in a row would stop the run, but the first one answered
+        // the person.
+        assert!(
+            matches!(report.outcome, Outcome::Finished { .. }),
+            "{:?}",
+            report.outcome
+        );
+    }
+
+    #[test]
+    fn a_message_continues_a_finished_run_as_a_follow_up() {
+        let mut h = Harness::new();
+        let mut model = script(json!([call("finish", json!({"summary": "done"}))]));
+        let first = h.start(
+            &mut model,
+            GoalContract::new("make a thing", 10, 600),
+            in_run_dir(&h),
+        );
+        assert!(matches!(first.outcome, Outcome::Finished { .. }));
+
+        // Without a message, an ended run stays ended.
+        let mut idle = script(json!([]));
+        assert!(h.try_resume(&mut idle, in_run_dir(&h)).is_err());
+
+        inbox::push(&h.path("rd"), "also write notes.txt").unwrap();
+        let mut model = script(json!([
+            call(
+                "write_file",
+                json!({"path": "notes.txt", "content": "notes"})
+            ),
+            call("finish", json!({"summary": "added notes"})),
+        ]));
+        let second = h.try_resume(&mut model, in_run_dir(&h)).unwrap();
+        assert_eq!(
+            second.outcome,
+            Outcome::Finished {
+                summary: "added notes".into()
+            }
+        );
+        assert!(h.path("notes.txt").exists());
+        assert!(
+            user_texts(&model, 0)
+                .iter()
+                .any(|t| t.contains("also write notes.txt"))
+        );
+        // The step budget is fresh for the follow up.
+        assert_eq!(second.steps, 3);
+    }
+
+    #[test]
+    fn a_message_beats_an_already_passing_check_on_resume() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("make done.txt", 10, 600);
+        contract.add_command(file_exists_check(), 0);
+        let mut model = script(json!([
+            call("write_file", json!({"path": "done.txt", "content": "x"})),
+            call("finish", json!({"summary": "made it"})),
+        ]));
+        let first = h.start(&mut model, contract, in_run_dir(&h));
+        assert!(matches!(first.outcome, Outcome::Verified { .. }));
+        inbox::push(&h.path("rd"), "now also make b.txt").unwrap();
+        let mut model = script(json!([
+            call("write_file", json!({"path": "b.txt", "content": "y"})),
+            call("finish", json!({"summary": "made b"})),
+        ]));
+        let second = h.try_resume(&mut model, in_run_dir(&h)).unwrap();
+        // The check still passes, but the model got to act on the message first.
+        assert!(h.path("b.txt").exists());
+        assert!(matches!(second.outcome, Outcome::Verified { .. }));
+    }
+
+    #[test]
+    fn a_run_that_is_running_cannot_be_resumed_again() {
+        let mut h = Harness::new();
+        let mut model = script(json!([call("finish", json!({"summary": "done"}))]));
+        h.start(&mut model, GoalContract::new("g", 10, 600), in_run_dir(&h));
+        let _alive = inbox::mark_live(Some(&h.path("rd")));
+        inbox::push(&h.path("rd"), "hello").unwrap();
+        let mut model = script(json!([]));
+        let error = h.try_resume(&mut model, in_run_dir(&h)).unwrap_err();
+        assert!(error.to_string().contains("running right now"), "{error}");
+    }
+
+    #[test]
+    fn tokens_are_counted_and_survive_a_resume() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("count", 2, 600);
+        contract.add_command(file_exists_check(), 0);
+        let mut model = script(json!([
+            {"usage": {"prompt_tokens": 1000, "completion_tokens": 50, "cached_tokens": 300},
+             "tool_calls": [{"name": "write_file", "arguments": {"path": "a.txt", "content": "x"}}]},
+            {"usage": {"prompt_tokens": 1200, "completion_tokens": 40},
+             "tool_calls": [{"name": "write_file", "arguments": {"path": "b.txt", "content": "x"}}]},
+        ]));
+        let mut s = settings();
+        s.context_window = Some(400_000);
+        let first = h.start(&mut model, contract, s.clone());
+        assert_eq!(first.outcome, Outcome::StepBudgetExhausted);
+
+        let stats = crate::usage::stats_from_events(h.log.events());
+        assert_eq!(stats.totals.input, 2200);
+        assert_eq!(stats.totals.output, 90);
+        assert_eq!(stats.totals.cached, 300);
+        assert_eq!(stats.totals.requests, 2);
+        assert!(stats.context_tokens >= 1240, "{stats:?}");
+        assert_eq!(stats.context_limit, Some(400_000));
+        assert_eq!(stats.compact_at, Some(256_000));
+        // The same totals are in the task store.
+        let stored = h.tasks.run("run-1").unwrap().unwrap().state;
+        assert_eq!(stored["tokens"]["input"], 2200);
+        assert_eq!(stored["tokens"]["cached"], 300);
+
+        // A resumed session adds to them rather than starting over.
+        let mut model = script(json!([
+            {"usage": {"prompt_tokens": 500, "completion_tokens": 10},
+             "tool_calls": [{"name": "write_file", "arguments": {"path": "c.txt", "content": "x"}}]},
+        ]));
+        // The script runs out after one more reply, which ends the session.
+        let second = h.try_resume(&mut model, s).unwrap();
+        assert!(matches!(second.outcome, Outcome::ModelFailed { .. }));
+        let after = crate::usage::stats_from_events(h.log.events());
+        assert_eq!(after.totals.input, 2700);
+        let last = h
+            .events(EventKind::ModelMessage)
+            .last()
+            .map(|d| d["totals"]["input"].as_u64())
+            .unwrap();
+        assert_eq!(last, Some(2700));
+    }
+}

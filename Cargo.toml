@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.6"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/restneeded/MakingRest"
+publish = false
+
+[workspace.dependencies]
+makingrest-core = { path = "crates/makingrest-core" }
+makingrest-models = { path = "crates/makingrest-models" }
+makingrest-tools = { path = "crates/makingrest-tools" }
+makingrest-goal = { path = "crates/makingrest-goal" }
+makingrest-memory = { path = "crates/makingrest-memory" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "2"
+clap = { version = "4", features = ["derive"] }
+base64 = "0.22"
+tempfile = "3"
+toml = "0.9"
+# The bundled feature compiles SQLite into the binary, so Windows needs no system SQLite.
+rusqlite = { version = "0.43", features = ["bundled"] }
+sha2 = "0.11"
+regex = "1"
+png = "0.18"
+# JPEG, GIF, and WebP reading for goal images and references. PNG stays with the png crate.
+image = { version = "0.25", default-features = false, features = ["jpeg", "gif", "webp"] }
+makingrest-perception = { path = "crates/makingrest-perception" }
+makingrest-control = { path = "crates/makingrest-control" }
+
+# The bundled SQLite is C code that a debug build would otherwise compile without
+# optimization, which makes memory curation about two and a half times slower in tests
+# and dev builds. Our own crates keep the normal debug settings.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
