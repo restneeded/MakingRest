@@ -38,7 +38,7 @@
     "targets": [
       "nsis"
     ],
-    "publisher": "Rest Services",
+    "publisher": "Rest",
     "copyright": "Copyright 2026 Rest. Apache License 2.0.",
     "category": "DeveloperTool",
     "shortDescription": "An agent runtime that works toward a goal until its checks pass.",
