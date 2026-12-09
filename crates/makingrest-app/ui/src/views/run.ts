@@ -1,5 +1,6 @@
-import { api, RunDetail, RunEvent, Task, TokenStats } from "../api";
+import { api, DraftView, RunDetail, Task, TokenStats } from "../api";
 import { runMemoryCard } from "./memory";
+import { Timeline, nowLine } from "./steps";
 import { h, clear, status, short, when, duration, toast, errorText, count } from "../dom";
 import type { App } from "../main";
 
@@ -16,81 +17,6 @@ async function shot(id: string, name: string): Promise<string> {
   shotCache.set(key, src);
   while (shotCache.size > SHOT_CACHE_MAX) shotCache.delete(shotCache.keys().next().value!);
   return src;
-}
-
-function pre(text: string) {
-  return text ? h("pre", text) : null;
-}
-
-/** One event as a row of the timeline, or null for events that add nothing to read. */
-export function eventRow(e: RunEvent): HTMLElement | null {
-  const d = e.data || {};
-  const row = (cls: string, kind: string, ...body: any[]) =>
-    h(`div.ev${cls}`, h("div.seq", String(e.seq)), h("div", h("div.kind", kind), ...body));
-  switch (e.kind) {
-    case "run_started":
-      return row(".good", "Run started", h("div.text", `Model ${d.model || "?"} in ${d.workdir || "?"}`));
-    case "run_resumed":
-      return row(".good", `Resumed, session ${d.session ?? ""}`, h("div.text", `Model ${d.model || "?"} after ${d.steps ?? 0} steps`));
-    case "user_message": {
-      // Something the person typed while the run was going shows as their side of the chat.
-      if (typeof d.say === "string") {
-        return h("div.chat.you", h("div.bubble", h("div.who", "You"), h("div.text", d.say)));
-      }
-      const from = d.from || "user";
-      const text = String(d.text || "");
-      if (from === "runtime" || from === "system") return row("", "Runtime", pre(short(text, 1200)));
-      return row("", from === "user" ? "Goal" : from, h("div.text", text));
-    }
-    case "model_message": {
-      const calls: string[] = (d.tool_calls || []).map((c: any) => c.name);
-      // What the model says in words is its side of the chat. Steps with no words stay rows.
-      if (d.text && String(d.text).trim()) {
-        return h("div.chat.model", h("div.bubble",
-          h("div.who", `Model \u00b7 step ${d.step ?? ""}${d.reasoning ? " \u00b7 reasoned" : ""}`),
-          h("div.text", d.text),
-          calls.length ? h("div.chips", calls.map((c) => h("span.chip", c))) : null));
-      }
-      return row(".step", `Step ${d.step ?? ""}${d.reasoning ? " \u00b7 reasoned" : ""}`,
-        d.text ? h("div.text", d.text) : null,
-        calls.length ? h("div.chips", calls.map((c) => h("span.chip", c))) : null);
-    }
-    case "tool_call":
-      return row("", `Call ${d.name || ""}`, pre(short(String(d.arguments || ""), 600)));
-    case "tool_result":
-      return row(d.ok === false ? ".bad" : "", `${d.ok === false ? "Error" : "Result"} ${d.name || ""}`, pre(String(d.content || "")));
-    case "model_error":
-      return row(".bad", `Model error, attempt ${d.attempt ?? ""}`, h("div.text", String(d.message || "")));
-    case "verification": {
-      const passed = d.passed === true;
-      const what = passed ? "passed" : d.timed_out ? "failed, timed out" : d.visual ? "failed" : `failed, exit ${d.exit_code}`;
-      return row(passed ? ".good" : ".bad", `Check #${d.task ?? ""} ${what}`,
-        h("div.text", String(d.check || "")), !passed && d.output ? pre(String(d.output)) : null);
-    }
-    case "checkpoint":
-      return row("", d.task ? `Checkpoint after check #${d.task}` : "Checkpoint at the start",
-        d.git_commit ? h("div.text.mono", `git ${String(d.git_commit).slice(0, 10)}`) : null);
-    case "memory": {
-      const ids = d.record ? `#${d.record}` : (d.records || []).map((r: number) => `#${r}`).join(" ");
-      return row("", `Memory: ${String(d.action || "").replace(/_/g, " ")} ${ids}`, d.context ? h("div.text", short(String(d.context), 300)) : null);
-    }
-    case "stuck":
-      return row(".bad", `Stuck, rung ${d.rung_number ?? ""}: ${String(d.rung || "").replace(/_/g, " ")}`,
-        h("div.text", [d.description, d.detail].filter(Boolean).join(". ")));
-    case "compaction":
-      return row("", `Context reset: ${String(d.reason || "").replace(/_/g, " ")}`,
-        h("div.text", `About ${d.before_tokens ?? "?"} tokens down to ${d.after_tokens ?? "?"}`));
-    case "desktop": {
-      const state = d.stopped ? "stopped" : d.refused ? "refused" : d.ok ? (d.screen_changed === false ? "done, nothing changed" : "done") : "failed";
-      return row(d.refused || d.stopped || d.ok === false ? ".bad" : "", `Desktop ${d.tool || ""}: ${state}`,
-        d.reason ? h("div.text", String(d.reason)) : d.action ? h("div.text.mono", short(String(d.action), 240)) : null);
-    }
-    case "run_ended":
-      return row(d.end === "verified" || d.end === "finished" ? ".good" : ".bad", `Run ended: ${d.end || ""}`,
-        h("div.text", `${d.steps ?? 0} steps, ${d.tool_calls ?? 0} tool calls${d.detail ? `. ${d.detail}` : ""}`));
-    default:
-      return row("", e.kind, pre(JSON.stringify(d, null, 2)));
-  }
 }
 
 /** How full the conversation is, and the tokens the run has burned. */
@@ -144,7 +70,38 @@ export function runView(app: App, id: string): HTMLElement {
   page.append(bar, body);
 
   const headBox = h("div");
-  const timeline = h("div.timeline");
+  const steps = new Timeline();
+  const timeline = steps.el;
+  // Which rows show, kept between runs and sessions.
+  type Filter = "all" | "steps" | "problems";
+  let filter = (localStorage.getItem("trailFilter") as Filter) || "steps";
+  let thinkingOpen = localStorage.getItem("trailThinking") === "1";
+  steps.setFilter(filter);
+  steps.setReasoningOpen(thinkingOpen);
+  const filterBox = h("div.trail-filters");
+  function renderFilters() {
+    const opt = (value: Filter, label: string, title: string) =>
+      h(`button.seg${filter === value ? ".on" : ""}`, {
+        type: "button", title,
+        onclick: () => { filter = value; localStorage.setItem("trailFilter", value); steps.setFilter(value); renderFilters(); },
+      }, label);
+    clear(filterBox,
+      h("div.segs",
+        opt("steps", "Steps", "Steps, chat, and checks, without runtime and memory notes"),
+        opt("problems", "Problems", "Only failed calls, failed checks, errors, and stuck notes"),
+        opt("all", "Everything", "Every event in the log")),
+      h(`button.seg.solo${thinkingOpen ? ".on" : ""}`, {
+        type: "button", title: "Open the model's reasoning on every step",
+        onclick: () => {
+          thinkingOpen = !thinkingOpen;
+          localStorage.setItem("trailThinking", thinkingOpen ? "1" : "0");
+          steps.setReasoningOpen(thinkingOpen);
+          renderFilters();
+        },
+      }, "Thinking"));
+  }
+  renderFilters();
+  const nowBox = h("div.now-box");
   const jump = h("button.btn.jump-latest", { type: "button", hidden: true, onclick: () => { trailFollow = true; scrollToLatest(true); showJump(); } }, "Jump to latest");
   const queuedBox = h("div.queued");
   const trail = h("div.trail", timeline, queuedBox, jump);
@@ -167,11 +124,13 @@ export function runView(app: App, id: string): HTMLElement {
   const outputBox = h("div");
   side.append(contextBox, checksBox, shotsBox, memBox, outputBox);
   body.append(headBox, h("div.grid-2",
-    h("div.card.trail-card", h("div.card-head", h("h3", "Steps and chat"), h("span.label", "live")), trail, composer),
+    h("div.card.trail-card", h("div.card-head", h("h3", "Steps and chat"), filterBox), nowBox, trail, composer),
     side));
 
   let nextSeq = 0;
   let timer = 0;
+  let stamp = "";
+  let draft: DraftView | null = null;
   let selected: string | null = null;
   let follow = true;
   let lastScreens = "";
@@ -285,7 +244,7 @@ export function runView(app: App, id: string): HTMLElement {
       await api.resume(id, control, steps);
       toast("Run resumed");
       app.refreshSide();
-      generation++; nextSeq = 0; clear(timeline); trailFollow = true; barKey = ""; void poll();
+      generation++; nextSeq = 0; steps.reset(); trailFollow = true; barKey = ""; void poll();
     } catch (e) {
       toast(errorText(e), true);
     }
@@ -322,6 +281,22 @@ export function runView(app: App, id: string): HTMLElement {
     }
   }
 
+  /** The Now line and the card for the reply being written. */
+  function renderLive() {
+    const s = detail?.summary;
+    const running = !!s && (s.live || s.status === "running");
+    // A run that died mid reply can leave its draft behind.
+    steps.showDraft(running ? draft : null);
+    clear(nowBox, s ? nowLine({
+      running, stopping, status: s.status, detail: s.detail, pending: running ? steps.running() : null,
+      draft: running ? draft : null, lastEventMs: steps.lastEventMs, step: steps.lastStep,
+    }) : null);
+    if (trailFollow) scrollToLatest();
+    showJump();
+  }
+  // Elapsed times on the Now line move on their own.
+  const ticker = window.setInterval(() => { if (detail) renderLive(); }, 1000);
+
   // One poll at a time. A poll asked for while one is in flight runs right after it, so
   // two polls never read from the same sequence number and add the same rows twice.
   let inFlight = false;
@@ -334,29 +309,64 @@ export function runView(app: App, id: string): HTMLElement {
     clearTimeout(timer);
     if (inFlight) { again = true; return; }
     inFlight = true;
+    let ok = false;
     try {
-      await pollOnce();
+      ok = await pollOnce();
     } finally {
       inFlight = false;
     }
-    if (again && !left) { again = false; void poll(); }
+    if (again && !left) { again = false; void poll(); return; }
+    if (ok) void watch();
   }
 
-  async function pollOnce() {
+  // After each read the page waits for the run to change, rather than asking every
+  // second. A change to the reply being written fetches only that.
+  let watchToken = 0;
+  async function watch() {
+    if (left) return;
+    const token = ++watchToken;
+    try {
+      const next = await api.watch(id, stamp);
+      if (left || token !== watchToken) return;
+      const [events, , inbox] = stamp.split("/");
+      const [events2, , inbox2] = next.split("/");
+      if (next !== stamp && events === events2 && inbox === inbox2) {
+        const r = await api.draft(id);
+        if (left || token !== watchToken) return;
+        stamp = r.stamp;
+        draft = r.draft;
+        renderLive();
+        void watch();
+        return;
+      }
+      // Something else changed, or a while passed with nothing, which also catches a
+      // process that ended without writing anything.
+      void poll();
+    } catch {
+      if (left || token !== watchToken) return;
+      timer = window.setTimeout(poll, 4000);
+    }
+  }
+
+  async function pollOnce(): Promise<boolean> {
     try {
       const asked = generation;
       const d = await api.run(id, nextSeq);
-      if (left) return;
-      if (asked !== generation) { again = true; return; }
+      if (left) return false;
+      if (asked !== generation) { again = true; return false; }
       detail = d;
+      stamp = d.stamp;
+      draft = d.draft;
       for (const e of d.events) {
         if (e.seq < nextSeq) continue;
-        const row = eventRow(e);
-        if (row) timeline.append(row);
+        steps.add(e);
         nextSeq = e.seq + 1;
       }
-      if (!timeline.childElementCount) timeline.append(h("div.empty", h("div.big", "Waiting for the first step"), "The model is being called."));
-      else timeline.querySelector(".empty")?.remove();
+      if (steps.empty) {
+        if (!timeline.querySelector(":scope > .empty")) {
+          timeline.prepend(h("div.empty", h("div.big", "Waiting for the first step"), "The model is being called."));
+        }
+      } else timeline.querySelector(":scope > .empty")?.remove();
       const running = d.summary.live || d.summary.status === "running";
       if (!running) stopping = false;
       renderHead(d);
@@ -367,25 +377,25 @@ export function runView(app: App, id: string): HTMLElement {
         ? "Message the run. It reads this at its next step."
         : "Message this run to continue it from where it stopped.";
       clear(checksBox, checksCard(d.tasks));
+      renderShots(d.screens);
+      renderLive();
       const mem = await api.memoryRun(id).catch(() => null);
-      if (left) return;
+      if (left) return false;
       clear(memBox, runMemoryCard(mem, d.memory));
       clear(outputBox, !running && d.output && d.output.trim()
         ? h("div.card", h("div.card-head", h("h3", "CLI output"), h("span.label", "last lines")), h("pre", { style: "margin:0;padding:14px 18px;font-family:var(--mono);font-size:12px;white-space:pre-wrap;color:var(--ink-3);max-height:260px;overflow:auto" }, d.output.split("\n").slice(-30).join("\n")))
         : null);
-      renderShots(d.screens);
-      if (trailFollow) scrollToLatest();
-      showJump();
-      if (!left) timer = window.setTimeout(poll, running ? 1000 : 6000);
+      return true;
     } catch (e) {
-      if (left) return;
+      if (left) return false;
       clear(headBox, h("div.notice.err", errorText(e)));
       barKey = "";
       timer = window.setTimeout(poll, 4000);
+      return false;
     }
   }
 
-  app.onLeave(() => { left = true; clearTimeout(timer); });
+  app.onLeave(() => { left = true; clearTimeout(timer); clearInterval(ticker); });
   poll();
   return page;
 }

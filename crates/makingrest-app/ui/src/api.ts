@@ -45,7 +45,16 @@ export interface RunMemory {
   candidates: { step: number; signal: string; candidate: number | null; fate: string; record: number | null; note: string | null }[];
 }
 export type MemoryOp = "pin" | "unpin" | "retire" | "restore" | "delete" | "purge";
-export interface RunDetail { summary: RunSummary; events: RunEvent[]; tasks: Task[]; screens: string[]; memory: Memory[]; output: string | null; run_dir: string; queued: Queued[]; }
+export interface RunDetail {
+  summary: RunSummary; events: RunEvent[]; tasks: Task[]; screens: string[]; memory: Memory[]; output: string | null; run_dir: string; queued: Queued[];
+  /** The reply the model is writing now, while it streams. */
+  draft: DraftView | null;
+  /** Pass to `watch` to wait for the next change. */
+  stamp: string;
+}
+export interface DraftView {
+  step: number; thinking: string; text: string; tools: string[]; tool_input_chars: number; updated_ms: number;
+}
 export interface Queued { id: string; at_ms: number; text: string; }
 export interface SendResult { queued: boolean; continued: boolean; }
 export interface History { at_ms: number; change: string; reason: string; }
@@ -104,6 +113,9 @@ export const api = {
   overview: () => invoke<Overview>("overview"),
   runs: () => invoke<RunSummary[]>("list_runs"),
   run: (id: string, fromSeq: number) => invoke<RunDetail>("run_detail", { id, fromSeq }),
+  /** Resolves with the run's new stamp once something changes, or after about 15 seconds. */
+  watch: (id: string, stamp: string) => invoke<string>("watch_run", { id, stamp }),
+  draft: (id: string) => invoke<{ draft: DraftView | null; stamp: string }>("run_draft", { id }),
   screenshot: (id: string, name: string) => invoke<string>("screenshot", { id, name }),
   start: (request: StartRequest) => invoke<string>("start_run", { request }),
   resume: (run: string, allowControl: boolean, maxSteps?: number) =>

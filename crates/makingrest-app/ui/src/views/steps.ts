@@ -1,0 +1,366 @@
+// The run's timeline as one card per step. A step card holds what the model thought, what
+// it said, and each tool call with its result on one line, so following a run means
+// reading down the cards rather than matching calls to results across separate rows.
+import type { DraftView, RunEvent } from "../api";
+import { h, clear, short, duration, count } from "../dom";
+
+/** What a row is about, for the filters. */
+type Category = "step" | "chat" | "check" | "runtime" | "memory" | "milestone";
+
+interface CallSlot {
+  key: string;
+  step: number;
+  name: string;
+  args: any;
+  rawArgs: string;
+  startedMs: number | null;
+  endedMs: number | null;
+  ok: boolean | null;
+  result: string;
+  desktop: any | null;
+  el: HTMLDetailsElement;
+  state: HTMLElement;
+  gist: HTMLElement;
+  body: HTMLElement;
+  card: StepCard;
+}
+
+interface StepCard {
+  step: number;
+  el: HTMLElement;
+  calls: HTMLElement;
+  slots: CallSlot[];
+}
+
+/** The pending call the Now line talks about. */
+export interface Running { name: string; label: string; startedMs: number; step: number; }
+
+function parseArgs(raw: unknown): any {
+  if (raw && typeof raw === "object") return raw;
+  try { return JSON.parse(String(raw || "{}")); } catch { return {}; }
+}
+
+/** The one argument that says what a call is doing, such as a command or a path. */
+export function callLabel(name: string, args: any): string {
+  const pick = (...keys: string[]) => {
+    for (const k of keys) if (typeof args?.[k] === "string" && args[k].trim()) return args[k];
+    return "";
+  };
+  const named = pick("command", "path", "query", "url", "summary", "note", "text", "app", "title", "key", "target");
+  if (named) return short(named, 160);
+  if (name === "verify" && args?.task !== undefined) return `check #${args.task}`;
+  const rest = JSON.stringify(args ?? {});
+  return rest === "{}" ? "" : short(rest, 160);
+}
+
+/** The first line of a result worth showing next to its call. */
+function firstLine(text: string): string {
+  const line = (text || "").split("\n").map((l) => l.trim()).find(Boolean) || "";
+  return short(line, 140);
+}
+
+function lines(text: string, prefix: string, cls: string): HTMLElement[] {
+  return String(text ?? "").split("\n").map((l) => h(`div.${cls}`, prefix + l));
+}
+
+/** What a call asked for, shown when its row is opened. Edits show as a diff. */
+function argsView(name: string, args: any, raw: string): HTMLElement {
+  if (name === "edit_file" && typeof args.old_text === "string") {
+    return h("div.diff",
+      h("div.diff-path", args.path || ""),
+      ...lines(args.old_text, "- ", "del"),
+      ...lines(args.new_text ?? "", "+ ", "add"),
+      args.replace_all ? h("div.diff-note", "every match replaced") : null);
+  }
+  if (name === "write_file" && typeof args.content === "string") {
+    const n = args.content.split("\n").length;
+    return h("div.diff",
+      h("div.diff-path", `${args.path || ""} · ${n} line${n === 1 ? "" : "s"} written`),
+      ...lines(args.content, "+ ", "add"));
+  }
+  if (name === "shell" && typeof args.command === "string") return h("pre.cmd", args.command);
+  const text = Object.keys(args || {}).length ? JSON.stringify(args, null, 2) : raw;
+  return text && text !== "{}" ? h("pre", text) : h("div.hint", "No arguments.");
+}
+
+export class Timeline {
+  readonly el = h("div.timeline");
+  private cards = new Map<number, StepCard>();
+  private slots = new Map<string, CallSlot>();
+  private ghost: HTMLElement | null = null;
+  private reasoningOpen = false;
+  /** When the newest event was written. */
+  lastEventMs = 0;
+  /** The newest step the model has replied for. */
+  lastStep = 0;
+
+  reset() {
+    this.cards.clear();
+    this.slots.clear();
+    this.ghost = null;
+    this.lastEventMs = 0;
+    this.lastStep = 0;
+    clear(this.el);
+  }
+
+  get empty(): boolean {
+    return !this.el.querySelector(".step-card, .ev, .chat");
+  }
+
+  /** Opens or closes every reasoning section, including those of steps still to come. */
+  setReasoningOpen(open: boolean) {
+    this.reasoningOpen = open;
+    this.el.querySelectorAll<HTMLDetailsElement>("details.reasoning").forEach((d) => { d.open = open; });
+  }
+
+  setFilter(filter: "all" | "steps" | "problems") {
+    this.el.dataset.filter = filter;
+  }
+
+  /** The newest call that has started and has no result yet. */
+  running(): Running | null {
+    let found: CallSlot | null = null;
+    for (const slot of this.slots.values()) {
+      if (slot.startedMs !== null && slot.ok === null && (!found || slot.startedMs >= found.startedMs!)) found = slot;
+    }
+    return found ? { name: found.name, label: callLabel(found.name, found.args), startedMs: found.startedMs!, step: found.step } : null;
+  }
+
+  add(e: RunEvent) {
+    this.lastEventMs = Math.max(this.lastEventMs, e.at_ms);
+    const d = e.data || {};
+    switch (e.kind) {
+      case "model_message": return this.addStep(e, d);
+      case "tool_call": {
+        const slot = this.slot(d.step, d.id);
+        if (!slot) return this.row(e, "step", "", `Call ${d.name || ""}`, h("pre", short(String(d.arguments || ""), 600)));
+        slot.startedMs = e.at_ms;
+        this.paint(slot);
+        return;
+      }
+      case "tool_result": {
+        const slot = this.slot(d.step, d.id);
+        if (!slot) {
+          return this.row(e, "step", d.ok === false ? ".bad.problem" : "", `${d.ok === false ? "Error" : "Result"} ${d.name || ""}`,
+            h("pre", String(d.content || "")));
+        }
+        slot.ok = d.ok !== false;
+        slot.result = String(d.content ?? "");
+        slot.endedMs = e.at_ms;
+        if (slot.startedMs === null) slot.startedMs = e.at_ms;
+        if (!slot.ok) {
+          slot.card.el.classList.add("has-error", "problem");
+        }
+        this.paint(slot);
+        return;
+      }
+      case "desktop": {
+        const card = this.cards.get(d.step);
+        const slot = card?.slots.find((s) => s.name === d.tool && !s.desktop) ?? null;
+        if (slot) {
+          slot.desktop = d;
+          this.paint(slot);
+          return;
+        }
+        const state = d.stopped ? "stopped" : d.refused ? "refused" : d.ok ? (d.screen_changed === false ? "done, nothing changed" : "done") : "failed";
+        const bad = d.refused || d.stopped || d.ok === false;
+        return this.row(e, "step", bad ? ".bad.problem" : "", `Desktop ${d.tool || ""}: ${state}`,
+          d.reason ? h("div.text", String(d.reason)) : d.action ? h("div.text.mono", short(String(d.action), 240)) : null);
+      }
+      case "user_message": {
+        if (typeof d.say === "string") {
+          return this.put(h("div.chat.you.cat-chat", h("div.bubble", h("div.who", "You"), h("div.text", d.say))));
+        }
+        const from = d.from || "user";
+        const text = String(d.text || "");
+        if (from === "runtime" || from === "system") {
+          return this.row(e, "runtime", "", "Runtime", h("details.note", h("summary", short(text, 180)), h("pre", text)));
+        }
+        return this.row(e, "milestone", ".goal", from === "user" ? "Goal" : from, h("div.text", text));
+      }
+      case "run_started":
+        return this.row(e, "milestone", ".good", "Run started", h("div.text", `Model ${d.model || "?"} in ${d.workdir || "?"}`));
+      case "run_resumed":
+        return this.row(e, "milestone", ".good", `Resumed, session ${d.session ?? ""}`, h("div.text", `Model ${d.model || "?"} after ${d.steps ?? 0} steps`));
+      case "run_ended": {
+        const good = d.end === "verified" || d.end === "finished";
+        return this.row(e, "milestone", good ? ".good" : ".bad.problem", `Run ended: ${String(d.end || "").replace(/_/g, " ")}`,
+          h("div.text", `${d.steps ?? 0} steps, ${d.tool_calls ?? 0} tool calls${d.detail ? `. ${d.detail}` : ""}`));
+      }
+      case "model_error":
+        return this.row(e, "runtime", d.retrying ? ".bad" : ".bad.problem",
+          d.retrying ? `Model error, trying again (attempt ${d.attempt ?? ""})` : `Model error, attempt ${d.attempt ?? ""}`,
+          h("div.text", String(d.message || "")));
+      case "verification": {
+        const passed = d.passed === true;
+        const what = passed ? "passed" : d.timed_out ? "failed, timed out" : d.visual ? "failed" : `failed, exit ${d.exit_code}`;
+        return this.row(e, "check", passed ? ".good" : ".bad.problem", `Check #${d.task ?? ""} ${what}`,
+          h("div.text", String(d.check || "")), !passed && d.output ? h("pre", String(d.output)) : null);
+      }
+      case "checkpoint":
+        return this.row(e, "runtime", "", d.task ? `Checkpoint after check #${d.task}` : "Checkpoint at the start",
+          d.git_commit ? h("div.text.mono", `git ${String(d.git_commit).slice(0, 10)}`) : null);
+      case "memory": {
+        const ids = d.record ? `#${d.record}` : (d.records || []).map((r: number) => `#${r}`).join(" ");
+        return this.row(e, "memory", "", `Memory: ${String(d.action || "").replace(/_/g, " ")} ${ids}`,
+          d.context ? h("div.text", short(String(d.context), 300)) : null);
+      }
+      case "stuck":
+        return this.row(e, "runtime", ".bad.problem", `Stuck, rung ${d.rung_number ?? ""}: ${String(d.rung || "").replace(/_/g, " ")}`,
+          h("div.text", [d.description, d.detail].filter(Boolean).join(". ")));
+      case "compaction":
+        return this.row(e, "runtime", "", `Context reset: ${String(d.reason || "").replace(/_/g, " ")}`,
+          h("div.text", `About ${count(d.before_tokens ?? 0)} tokens down to ${count(d.after_tokens ?? 0)}`));
+      default:
+        return this.row(e, "runtime", "", e.kind.replace(/_/g, " "), h("pre", JSON.stringify(d, null, 2)));
+    }
+  }
+
+  /** Shows the reply being written as a card after the last step, or removes it. */
+  showDraft(draft: DraftView | null) {
+    if (!draft || (!draft.thinking && !draft.text && !draft.tools.length)) {
+      this.ghost?.remove();
+      this.ghost = null;
+      return;
+    }
+    // A finished step's card replaces the draft for it.
+    if (this.cards.has(draft.step)) {
+      this.ghost?.remove();
+      this.ghost = null;
+      return;
+    }
+    const tail = (text: string, n: number) => (text.length > n ? "…" + text.slice(-n) : text);
+    const ghost = h("div.step-card.live.cat-step",
+      h("div.step-head", h("span.step-num", `Step ${draft.step}`), h("span.step-meta", "writing…")),
+      draft.thinking ? h("div.live-thinking", tail(draft.thinking, 700)) : null,
+      draft.text ? h("div.step-text", tail(draft.text, 1500)) : null,
+      draft.tools.length ? h("div.calls", draft.tools.map((t, i) => h("div.call-line.pending",
+        h("span.call-state", "…"), h("span.call-name", t),
+        h("span.call-label", i === draft.tools.length - 1 && draft.tool_input_chars
+          ? `writing arguments, ${count(draft.tool_input_chars)} characters` : "")))) : null);
+    if (this.ghost) this.ghost.replaceWith(ghost);
+    else this.el.append(ghost);
+    this.ghost = ghost;
+  }
+
+  private addStep(e: RunEvent, d: any) {
+    const step = Number(d.step ?? 0);
+    this.lastStep = Math.max(this.lastStep, step);
+    const calls: any[] = d.tool_calls || [];
+    const reasoning = typeof d.reasoning?.text === "string" ? d.reasoning.text.trim() : "";
+    const usage = d.usage || {};
+    const meta = [
+      new Date(e.at_ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" }),
+      usage.completion_tokens ? `${count(usage.completion_tokens)} out` : "",
+      usage.prompt_tokens ? `${count(usage.prompt_tokens)} in${usage.cached_tokens ? `, ${Math.round((usage.cached_tokens * 100) / usage.prompt_tokens)}% cached` : ""}` : "",
+      d.finish_reason && /max_tokens|length/i.test(d.finish_reason) ? "cut off at the reply limit" : "",
+    ].filter(Boolean).join(" · ");
+    const callsBox = h("div.calls");
+    const el = h("div.step-card.cat-step", { "data-step": String(step) },
+      h("div.step-head", h("span.step-num", `Step ${step}`), h("span.step-meta", meta)),
+      reasoning ? h(`details.reasoning`, { open: this.reasoningOpen },
+        h("summary", h("span.r-label", "Thinking"), h("span.r-gist", short(reasoning, 160))),
+        h("div.r-text", reasoning)) : null,
+      d.text && String(d.text).trim() ? h("div.step-text", String(d.text)) : null,
+      callsBox);
+    const card: StepCard = { step, el, calls: callsBox, slots: [] };
+    this.cards.set(step, card);
+    for (const c of calls) {
+      const args = parseArgs(c.arguments);
+      const state = h("span.call-state");
+      const gist = h("span.call-gist");
+      const body = h("div.call-body");
+      const details = h("details.call",
+        h("summary.call-line", state, h("span.call-name", c.name), h("span.call-label", callLabel(c.name, args)), gist),
+        body) as HTMLDetailsElement;
+      const slot: CallSlot = {
+        key: `${step}:${c.id}`, step, name: c.name, args, rawArgs: String(c.arguments ?? ""),
+        startedMs: null, endedMs: null, ok: null, result: "", desktop: null, el: details, state, gist, body, card,
+      };
+      details.addEventListener("toggle", () => { if (details.open) this.fill(slot); });
+      card.slots.push(slot);
+      this.slots.set(slot.key, slot);
+      callsBox.append(details);
+      this.paint(slot);
+    }
+    if (!calls.length && !(d.text && String(d.text).trim())) {
+      callsBox.append(h("div.hint", "No words and no tool calls in this reply."));
+    }
+    // The finished step replaces its draft.
+    if (this.ghost) { this.ghost.remove(); this.ghost = null; }
+    this.put(el);
+  }
+
+  private slot(step: unknown, id: unknown): CallSlot | null {
+    return this.slots.get(`${Number(step ?? 0)}:${String(id ?? "")}`) ?? null;
+  }
+
+  private paint(slot: CallSlot) {
+    const { state, gist } = slot;
+    slot.el.classList.toggle("bad", slot.ok === false);
+    slot.el.classList.toggle("pending", slot.ok === null);
+    if (slot.ok === null) {
+      state.textContent = slot.startedMs === null ? "·" : "…";
+      state.title = slot.startedMs === null ? "Waiting to run" : "Running";
+      gist.textContent = slot.startedMs === null ? "" : "running";
+    } else {
+      state.textContent = slot.ok ? "✓" : "✗";
+      state.title = slot.ok ? "Worked" : "Failed";
+      const took = slot.startedMs !== null && slot.endedMs !== null && slot.endedMs - slot.startedMs >= 1000
+        ? `${duration(slot.endedMs - slot.startedMs)} · ` : "";
+      const desk = slot.desktop && slot.desktop.screen_changed === false ? "screen unchanged · " : "";
+      gist.textContent = took + desk + firstLine(slot.result);
+    }
+    if (slot.el.open) this.fill(slot);
+  }
+
+  /** Builds an opened call's details: what it asked for and what came back. */
+  private fill(slot: CallSlot) {
+    clear(slot.body,
+      h("div.call-sec", "Asked"),
+      argsView(slot.name, slot.args, slot.rawArgs),
+      slot.desktop?.action ? h("div.hint", short(String(slot.desktop.action), 300)) : null,
+      slot.desktop?.reason ? h("div.hint", String(slot.desktop.reason)) : null,
+      h("div.call-sec", slot.ok === null ? "No result yet" : slot.ok ? "Result" : "Error"),
+      slot.ok === null ? null : h(`pre${slot.ok ? "" : ".bad"}`, slot.result || "(empty)"));
+  }
+
+  private row(e: RunEvent, cat: Category, cls: string, kind: string, ...body: any[]) {
+    this.put(h(`div.ev.cat-${cat}${cls}`, h("div.seq", String(e.seq)), h("div", h("div.kind", kind), ...body)));
+  }
+
+  private put(el: HTMLElement) {
+    this.el.querySelector(":scope > .empty")?.remove();
+    if (this.ghost) this.el.insertBefore(el, this.ghost);
+    else this.el.append(el);
+  }
+}
+
+/** One line on what the run is doing this moment. */
+export function nowLine(opts: {
+  running: boolean; stopping: boolean; status: string; detail: string | null;
+  pending: Running | null; draft: DraftView | null; lastEventMs: number; step: number;
+}): HTMLElement {
+  const { running, stopping, status, pending, draft } = opts;
+  const since = (ms: number) => duration(Date.now() - ms);
+  if (!running) {
+    return h("div.now.idle", h("span.now-dot"), h("span.now-what", `Not running · ${status.replace(/_/g, " ")}`),
+      opts.detail ? h("span.now-detail", short(opts.detail, 160)) : null);
+  }
+  if (stopping) return h("div.now", h("span.now-dot"), h("span.now-what", "Stopping…"));
+  if (pending) {
+    return h("div.now", h("span.now-dot"), h("span.now-step", `Step ${pending.step}`),
+      h("span.now-what", `Running ${pending.name}`), h("span.now-detail.mono", pending.label),
+      h("span.now-time", since(pending.startedMs)));
+  }
+  if (draft && (draft.thinking || draft.text || draft.tools.length)) {
+    const last = (text: string) => short(text.split(/(?<=[.!?\n])\s/).filter((s) => s.trim()).slice(-1)[0] || text, 180);
+    const what = draft.tools.length
+      ? [`Writing a ${draft.tools[draft.tools.length - 1]} call`, draft.tool_input_chars ? `${count(draft.tool_input_chars)} characters so far` : ""]
+      : draft.text ? ["Writing", last(draft.text)] : ["Thinking", last(draft.thinking)];
+    return h("div.now", h("span.now-dot"), h("span.now-step", `Step ${draft.step}`),
+      h("span.now-what", what[0]), what[1] ? h("span.now-detail", what[1]) : null);
+  }
+  return h("div.now", h("span.now-dot"), h("span.now-step", `Step ${opts.step + 1}`),
+    h("span.now-what", "Waiting for the model"), opts.lastEventMs ? h("span.now-time", since(opts.lastEventMs)) : null);
+}

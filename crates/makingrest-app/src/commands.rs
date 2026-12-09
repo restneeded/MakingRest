@@ -5,14 +5,15 @@ use crate::catalog::{self, ProviderModels};
 use crate::defaults::{self, Defaults};
 use crate::keys::{self, TestResult};
 use crate::memory_view;
-use makingrest_core::inbox;
 use makingrest_core::paths;
+use makingrest_core::{draft, inbox};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 use tauri::State;
 
 pub struct AppState {
@@ -96,6 +97,10 @@ struct RunDetail {
     run_dir: String,
     /// Messages the person sent that the run has not read yet.
     queued: Vec<inbox::Queued>,
+    /// The reply the model is writing now, while it streams.
+    draft: Option<draft::DraftView>,
+    /// Pass to `watch_run` to wait for the next change.
+    stamp: String,
 }
 
 #[tauri::command]
@@ -108,8 +113,12 @@ async fn run_detail(
         return Err(format!("`{id}` is not a run id"));
     }
     let dir = &state.state_dir;
+    // Taken first, so a change made while the rest is read still wakes the next wait.
+    let stamp = backend::run_stamp(dir, &id);
     let tasks = backend::open_tasks(dir);
     Ok(RunDetail {
+        stamp,
+        draft: backend::draft_of(dir, &id),
         summary: backend::summarize(dir, &id, tasks.as_ref(), state.live(&id)),
         events: backend::events_from(dir, &id, from_seq),
         tasks: backend::tasks_of(tasks.as_ref(), &id),
@@ -119,6 +128,45 @@ async fn run_detail(
         run_dir: paths::run_dir(dir, &id).display().to_string(),
         queued: inbox::pending(&paths::run_dir(dir, &id)),
     })
+}
+
+#[derive(Serialize)]
+struct DraftOut {
+    draft: Option<draft::DraftView>,
+    stamp: String,
+}
+
+/// Only the reply being written, for when nothing else about the run changed.
+#[tauri::command]
+async fn run_draft(state: State<'_, AppState>, id: String) -> Result<DraftOut, String> {
+    if !backend::valid_run_id(&id) {
+        return Err(format!("`{id}` is not a run id"));
+    }
+    let dir = &state.state_dir;
+    let stamp = backend::run_stamp(dir, &id);
+    Ok(DraftOut {
+        draft: backend::draft_of(dir, &id),
+        stamp,
+    })
+}
+
+/// Returns once the run has something new to show, or after a while with nothing, so the
+/// window hears about a step within a tenth of a second without reading the run each time.
+#[tauri::command]
+async fn watch_run(
+    state: State<'_, AppState>,
+    id: String,
+    stamp: String,
+) -> Result<String, String> {
+    if !backend::valid_run_id(&id) {
+        return Err(format!("`{id}` is not a run id"));
+    }
+    let dir = state.state_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        backend::wait_for_change(&dir, &id, &stamp, Duration::from_secs(15))
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -548,6 +596,8 @@ pub fn run_app() {
             overview,
             list_runs,
             run_detail,
+            watch_run,
+            run_draft,
             screenshot,
             start_run,
             resume_run,
