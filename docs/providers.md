@@ -187,7 +187,9 @@ A config file with `api_key` in it is refused, with a message saying to use `api
 
 When the same thing is set in more than one place, the first one in each list wins.
 
-* Model: `--model`, then `default_model` in the config file.
+* Model: `--model`, then `[roles] planner` when the run has an executor, then `default_model` in the config file.
+* Executor: `--executor`, then `[roles] executor`. `--no-executor` turns it off for one run.
+* Effort: `[roles] planner_effort` or `executor_effort` for a run that hands work off, then `[models."<provider>:<model>"]`, then `[providers.<name>]`.
 * Model id, when the spec is only a provider name: `default_model` under that provider.
 * Base URL: `--base-url`, then the `<PROVIDER>_BASE_URL` variable (for example `OPENROUTER_BASE_URL` or `LAB_BASE_URL`, and `AZURE_OPENAI_ENDPOINT` for Azure), then `base_url` in the config file, then the built in default.
 * Key variable: `--api-key-env`, then `api_key_env` in the config file, then the built in one. The key itself always comes from that variable.

@@ -18,6 +18,9 @@ const BUDGET_LEVELS: [(&str, f64); 3] = [("low", 0.5), ("normal", 1.0), ("high",
 #[serde(default)]
 pub struct Defaults {
     pub model: Option<String>,
+    /// A cheaper model the run's model hands the work to, from `[roles] executor`. Set,
+    /// the default model plans and this one does the hands-on work.
+    pub executor: Option<String>,
     pub allow_control: bool,
     pub apps: Vec<String>,
     pub windows: Vec<String>,
@@ -50,6 +53,7 @@ impl Default for Defaults {
     fn default() -> Self {
         Defaults {
             model: None,
+            executor: None,
             allow_control: false,
             apps: Vec::new(),
             windows: Vec::new(),
@@ -118,6 +122,7 @@ pub fn read(state_dir: &Path) -> Result<Defaults, String> {
     let run = config.run;
     Ok(Defaults {
         model: config.default_model,
+        executor: config.roles.executor,
         allow_control: run.allow_control.unwrap_or(false),
         apps: run.apps,
         windows: run.windows,
@@ -233,6 +238,11 @@ pub fn apply(raw: &str, d: &Defaults) -> Result<String, String> {
         );
     }
     set_int(section(&mut doc, "compaction")?, "compact_at", d.compact_at);
+    set_str(
+        section(&mut doc, "roles")?,
+        "executor",
+        d.executor.as_deref(),
+    );
     {
         let memory = section(&mut doc, "memory")?;
         // Memory, capture, and curation are on by default, so only the off states are
@@ -270,7 +280,7 @@ pub fn apply(raw: &str, d: &Defaults) -> Result<String, String> {
             }
         }
     }
-    for name in ["run", "compaction", "memory"] {
+    for name in ["run", "compaction", "memory", "roles"] {
         if doc
             .get(name)
             .and_then(|i| i.as_table())

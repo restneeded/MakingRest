@@ -5,7 +5,7 @@
 
 use base64::Engine;
 use makingrest_core::eventlog::{EventKind, read_events};
-use makingrest_core::usage::{TokenStats, stats_from_events};
+use makingrest_core::usage::{RoleTokens, TokenStats, role_totals, stats_from_events};
 use makingrest_core::{draft, inbox, paths};
 use makingrest_goal::{RunStatus, TaskStatus, TaskStore};
 use makingrest_memory::{
@@ -169,6 +169,10 @@ pub struct StartRequest {
     pub monitor: Option<String>,
     /// Visual goal images. The CLI copies them into the run's folder.
     pub goal_images: Vec<String>,
+    /// A cheaper model to hand the work to. The run's model then plans.
+    pub executor: Option<String>,
+    /// Let one model do all the work even if the config names an executor.
+    pub no_executor: bool,
 }
 
 fn filled(value: &Option<String>) -> Option<&str> {
@@ -211,6 +215,18 @@ pub fn run_args(req: &StartRequest) -> Result<Vec<String>, String> {
         }
         args.push("--model".into());
         args.push(model.into());
+    }
+    if let Some(executor) = filled(&req.executor) {
+        if !executor.contains(':') {
+            return Err(
+                "The executor needs the form provider:model, such as anthropic:claude-haiku-5-5."
+                    .into(),
+            );
+        }
+        args.push("--executor".into());
+        args.push(executor.into());
+    } else if req.no_executor {
+        args.push("--no-executor".into());
     }
     if let Some(project) = filled(&req.project) {
         args.push("--project".into());
@@ -455,6 +471,10 @@ pub struct RunSummary {
     pub live: bool,
     /// Tokens spent so far and how full the conversation is.
     pub tokens: TokenStats,
+    /// The executor model, when the run's model plans and hands the work to it.
+    pub executor: Option<String>,
+    /// Tokens by role and model. More than one entry only when the run handed work off.
+    pub roles: Vec<RoleTokens>,
 }
 
 pub fn run_ids(state_dir: &Path) -> Vec<String> {
@@ -521,6 +541,10 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
         max_steps: None,
         live,
         tokens: stats_from_events(&events),
+        executor: started
+            .and_then(|e| e.data["executor"].as_str())
+            .map(str::to_string),
+        roles: role_totals(&events),
     };
     match record {
         Some(record) => {
@@ -594,6 +618,13 @@ pub fn events_from(state_dir: &Path, id: &str, from_seq: u64) -> Vec<EventOut> {
             // The raw reasoning blocks are for sending back to the provider, often
             // encrypted, and as long again as the reasoning text the window shows.
             if let Some(reasoning) = data.get_mut("reasoning").and_then(Value::as_object_mut) {
+                reasoning.remove("blocks");
+            }
+            // The same inside an executor's event.
+            if let Some(reasoning) = data
+                .pointer_mut("/data/reasoning")
+                .and_then(Value::as_object_mut)
+            {
                 reasoning.remove("blocks");
             }
             trim_value(&mut data);
@@ -1033,6 +1064,12 @@ pub fn model_suggestions(state_dir: &Path, recent: &[RunSummary]) -> Vec<String>
     if let Some(m) = &config.default_model {
         push(m);
     }
+    for m in [&config.roles.planner, &config.roles.executor]
+        .into_iter()
+        .flatten()
+    {
+        push(m);
+    }
     for m in config.models.keys() {
         push(m);
     }
@@ -1178,6 +1215,40 @@ mod tests {
             ..Default::default()
         };
         assert!(run_args(&bad_model).is_err());
+    }
+
+    #[test]
+    fn an_executor_becomes_a_flag_or_is_turned_off() {
+        let base = StartRequest {
+            goal: Some("x".into()),
+            workdir: ".".into(),
+            ..Default::default()
+        };
+        let with = StartRequest {
+            executor: Some(" anthropic:claude-haiku-5-5 ".into()),
+            no_executor: true,
+            ..base.clone()
+        };
+        let args = run_args(&with).unwrap();
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--executor", "anthropic:claude-haiku-5-5"])
+        );
+        assert!(!args.contains(&"--no-executor".to_string()));
+        let without = StartRequest {
+            no_executor: true,
+            ..base.clone()
+        };
+        assert!(
+            run_args(&without)
+                .unwrap()
+                .contains(&"--no-executor".to_string())
+        );
+        let bad = StartRequest {
+            executor: Some("haiku".into()),
+            ..base
+        };
+        assert!(run_args(&bad).is_err());
     }
 
     #[test]

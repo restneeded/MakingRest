@@ -83,6 +83,13 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
     suggestions: () => suggestions,
     onChange: (spec) => { d.model = spec || null; },
   }).el;
+  const executor = modelPicker({
+    value: d.executor || "",
+    emptyLabel: () => "None, one model does all the work",
+    providers: () => providers,
+    suggestions: () => suggestions,
+    onChange: (spec) => { d.executor = spec || null; },
+  }).el;
 
   // Apps it may control: typed names plus a picker of what is open now.
   const appsBox = h("div");
@@ -147,7 +154,8 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
   return h("div.stack", { style: "gap:34px;max-width:940px" },
     h("section",
       h("div.section-title", h("span.num", "I"), h("h2", "Model")),
-      row("Default model", "The model a run uses unless you pick another one for that run. Models that still need a key say so.", model)),
+      row("Default model", "The model a run uses unless you pick another one for that run. Models that still need a key say so.", model),
+      row("Executor", "A cheaper model to hand the hands-on work to. With one set, the model above plans: it looks around, writes a plan, and delegates each piece to this one, then checks the result.", executor)),
     h("section",
       h("div.section-title", h("span.num", "II"), h("h2", "Your computer")),
       row("Let it use the mouse and keyboard", "Off means it can look at the screen but never clicks or types. On, it acts only inside the apps below. Ctrl+Alt+Backspace stops it at any time.",

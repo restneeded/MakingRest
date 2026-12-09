@@ -3,6 +3,7 @@
 //! contract with memory, checkpoints, stuck detection, and compaction.
 
 pub mod agent;
+pub mod delegate;
 pub mod desktop;
 pub mod draft;
 pub mod eventlog;
@@ -21,6 +22,6 @@ pub use agent::{Budget, GoalImage, RunEnd, RunReport, RunSettings, run};
 pub use eventlog::{Event, EventKind, EventLog, EventLogError, InMemoryEventLog, JsonlEventLog};
 pub use memory_glue::{MemoryBudgets, MemoryCapture, rescan_project};
 pub use supervisor::{
-    Outcome, Services, SupervisedReport, SupervisorError, SupervisorSettings, resume_run,
-    start_run, supervised_system_prompt,
+    ExecutorOf, Outcome, Services, SupervisedReport, SupervisorError, SupervisorSettings,
+    resume_run, start_run, supervised_system_prompt,
 };

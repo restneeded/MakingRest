@@ -17,7 +17,13 @@ export interface RunSummary {
   checks_total: number; checks_passed: number; resumable: boolean; live: boolean;
   max_steps: number | null;
   tokens: TokenStats;
+  /** The executor model, when the run's model plans and hands the work to it. */
+  executor: string | null;
+  /** Tokens by role and model; more than one entry only when work was handed off. */
+  roles: RoleTokens[];
 }
+export interface RoleTokens { role: string; model: string; totals: TokenStats["totals"]; }
+export interface PlanStep { title: string; detail?: string; checks?: string[]; status: "pending" | "running" | "done" | "failed" | "skipped"; }
 export interface RunEvent { seq: number; at_ms: number; kind: string; data: any; }
 export interface Task { id: number; description: string; check: string; status: string; attempts: number; last_output: string | null; }
 export interface Memory {
@@ -54,6 +60,8 @@ export interface RunDetail {
 }
 export interface DraftView {
   step: number; thinking: string; text: string; tools: string[]; tool_input_chars: number; updated_ms: number;
+  /** Set while an executor writes: which handed off piece of work. */
+  executor?: number;
 }
 export interface Queued { id: string; at_ms: number; text: string; }
 export interface SendResult { queued: boolean; continued: boolean; }
@@ -78,9 +86,10 @@ export interface StartRequest {
   allow_control: boolean; judge_model?: string; max_steps?: number; max_time?: string; git_checkpoints: boolean;
   no_default_checks?: boolean; no_allow_control?: boolean; monitor?: string;
   goal_images?: string[];
+  executor?: string; no_executor?: boolean;
 }
 export interface Defaults {
-  model: string | null; allow_control: boolean; apps: string[]; windows: string[]; full_desktop: boolean;
+  model: string | null; executor: string | null; allow_control: boolean; apps: string[]; windows: string[]; full_desktop: boolean;
   checks: string[]; visual_checks: string[]; max_steps: number | null; max_time: string | null;
   git_checkpoints: boolean; compact_at: number | null; when_stuck: "early" | "normal" | "patient"; monitor: string;
   /** True keeps web_search and web_fetch away from the model. Research is on by default. */

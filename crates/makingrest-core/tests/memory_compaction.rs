@@ -37,6 +37,9 @@ fn settings() -> SupervisorSettings {
         judge_spec: None,
         context_window: None,
         research: false,
+        executor_spec: None,
+        executor_max_steps: None,
+        executor_of: None,
         stuck: StuckConfig::default(),
         run_dir: None,
     }
@@ -133,6 +136,7 @@ fn a_lesson_and_the_scratch_survive_compaction_a_crash_and_a_resume() {
             judge: None,
             reflector: None,
             stop: None,
+            executor: None,
         };
         start_run(services, "run-1", contract, &[], settings())
     }));
@@ -186,6 +190,7 @@ fn a_lesson_and_the_scratch_survive_compaction_a_crash_and_a_resume() {
             judge: None,
             reflector: None,
             stop: None,
+            executor: None,
         };
         resume_run(services, "run-1", &events, settings(), None, None).unwrap()
     };
@@ -257,6 +262,7 @@ fn a_lesson_and_the_scratch_survive_compaction_a_crash_and_a_resume() {
             judge: None,
             reflector: None,
             stop: None,
+            executor: None,
         };
         start_run(services, "run-2", contract, &[], settings()).unwrap()
     };

@@ -30,6 +30,10 @@ pub struct DraftView {
     /// usually a file being written.
     pub tool_input_chars: usize,
     pub updated_ms: u64,
+    /// Which handed off piece of work is writing, when an executor is. None for the
+    /// run's own model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<u32>,
 }
 
 pub fn draft_path(run_dir: &Path) -> PathBuf {
@@ -65,10 +69,17 @@ impl Draft {
         }
     }
 
+    /// Marks the draft as an executor's, for the run view.
+    pub fn for_executor(mut self, executor: Option<u32>) -> Self {
+        self.view.executor = executor;
+        self
+    }
+
     /// Starts over, for a new try after an error.
     pub fn restart(&mut self) {
         self.view = DraftView {
             step: self.view.step,
+            executor: self.view.executor,
             ..DraftView::default()
         };
         self.dirty = true;

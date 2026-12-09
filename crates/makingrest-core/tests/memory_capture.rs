@@ -31,6 +31,9 @@ fn settings(project: &str, memory: MemoryCapture) -> SupervisorSettings {
         judge_spec: None,
         context_window: None,
         research: false,
+        executor_spec: None,
+        executor_max_steps: None,
+        executor_of: None,
         stuck: StuckConfig::default(),
         run_dir: None,
     }
@@ -116,6 +119,7 @@ fn run_with(
             judge: None,
             reflector: None,
             stop: None,
+            executor: None,
         };
         start_run(services, run_id, contract, &[], settings(project, capture)).unwrap()
     };
