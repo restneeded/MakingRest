@@ -43,6 +43,11 @@ pub enum EventKind {
     /// story. `executor` numbers the handed off piece of work, `kind` and `data` are the
     /// executor's own event. Replay and the planner's token totals skip these.
     Executor,
+    /// An executor asked the planner model for help, with the `ask_planner` tool or from
+    /// the stuck ladder. `why`, `question`, the planner's `answer` (or `error`), and the
+    /// planner's `usage`. It sits inside an `Executor` event, and its tokens count as the
+    /// planner's.
+    Advice,
 }
 
 /// One line of the log.

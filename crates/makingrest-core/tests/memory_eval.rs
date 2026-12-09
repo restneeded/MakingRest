@@ -260,6 +260,8 @@ fn run_once(
             reflector: None,
             stop: None,
             executor: None,
+            planner: None,
+            launcher: None,
         };
         start_run(
             services,

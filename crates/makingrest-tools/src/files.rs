@@ -100,6 +100,11 @@ impl Tool for WriteFile {
 
 pub struct EditFile;
 
+/// `text` with every line break as \r\n.
+fn to_crlf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
 impl EditFile {
     fn run(ctx: &ToolContext, args: &Value) -> Result<String, String> {
         let requested = string_arg(args, "path")?;
@@ -115,6 +120,16 @@ impl EditFile {
         let path = resolve_in_workdir(&ctx.workdir, requested)?;
         let text = fs::read_to_string(&path)
             .map_err(|e| format!("could not read `{requested}` as text: {e}"))?;
+        // Models write line breaks as \n. In a file with Windows line breaks (\r\n), the
+        // text is matched and replaced with those instead, so the file keeps its style.
+        let (old_crlf, new_crlf);
+        let (old, new) = if !text.contains(old) && text.contains("\r\n") && old.contains('\n') {
+            old_crlf = to_crlf(old);
+            new_crlf = to_crlf(new);
+            (old_crlf.as_str(), new_crlf.as_str())
+        } else {
+            (old, new)
+        };
         let count = text.matches(old).count();
         if count == 0 {
             return Err(format!("`old_text` was not found in {requested}"));
@@ -213,6 +228,24 @@ mod tests {
         let result = tools.call(&ctx, "read_file", r#"{"path": "bin.dat"}"#);
         assert!(!result.ok);
         assert!(result.content.contains("binary"));
+    }
+
+    #[test]
+    fn an_edit_with_unix_line_breaks_matches_a_windows_file() {
+        let (dir, ctx, tools) = setup();
+        let file = dir.path().join("m.py");
+        fs::write(&file, "def f():\r\n    raise NotImplementedError\r\n").unwrap();
+        let edit = tools.call(
+            &ctx,
+            "edit_file",
+            r#"{"path": "m.py", "old_text": "def f():\n    raise NotImplementedError", "new_text": "def f():\n    return 1"}"#,
+        );
+        assert!(edit.ok, "{}", edit.content);
+        // The file keeps its own line breaks, new lines included.
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "def f():\r\n    return 1\r\n"
+        );
     }
 
     #[test]

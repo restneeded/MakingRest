@@ -29,8 +29,8 @@
 
 use crate::agent::{Budget, GoalImage, complete_with_retry};
 use crate::delegate::{
-    self, DEFAULT_EXECUTOR_STEPS, DELEGATE_TOOL, Delegation, EXECUTOR_ONLY, ExecutorLog, PLAN_TOOL,
-    PlanStep, Report, StepStatus,
+    self, ASK_TOOL, DEFAULT_EXECUTOR_STEPS, DELEGATE_TOOL, Delegation, EXECUTOR_ONLY, ExecutorLog,
+    PLAN_TOOL, PLANNER_QUESTIONS, PlanStep, Report, StepStatus,
 };
 use crate::desktop::{DesktopSession, DesktopSettings, ScreenImage};
 use crate::draft::Draft;
@@ -41,15 +41,17 @@ use crate::memory_glue::{
     LEARNED_AFTER, MemoryCapture, ModelReflector, PULL_RECORDS, PULL_TOKENS, STEP_RECORDS,
     TOUCHED_STEPS, carry_block, curate_checkpoint, curate_run_end, injected_event, memory_note,
 };
+use crate::parallel::{self, ChildSummary, ExecutorLaunch, Launcher, LogTail, PARALLEL_TOOL};
 use crate::replay::replay;
-use crate::stuck::{Ladder, Rung, StuckConfig, StuckSignal, StuckState};
+use crate::stuck::{EXECUTOR_LADDER, Ladder, Rung, StuckConfig, StuckSignal, StuckState};
 use crate::tokens::{compaction_threshold, estimate_request};
 use crate::usage::{TokenTotals, totals_from_events};
 use crate::worktree::{file_hash, tree_hash};
 use makingrest_control::StopSignal;
 use makingrest_goal::{
-    GoalContract, RunStatus, StoreError, TaskStatus, TaskStore, Verdict, Verifier, changed_files,
-    commit_checkpoint, is_git_repo, rollback_to, run_verifier,
+    GoalContract, RunStatus, StoreError, TaskStatus, TaskStore, Verdict, Verifier, add_worktree,
+    apply_patch, changed_files, commit_checkpoint, diff as git_diff, diff_commits, is_git_repo,
+    remove_worktree, repo_root, rollback_to, run_verifier, snapshot,
 };
 use makingrest_memory::Verdict as AttemptVerdict;
 use makingrest_memory::{
@@ -188,6 +190,9 @@ pub struct ExecutorOf {
     pub run: String,
     /// Which handed off piece of work this is, counted from 1.
     pub number: u32,
+    /// The planner's model spec, which answers the executor's questions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner: Option<String>,
 }
 
 fn default_shell_timeout() -> u64 {
@@ -343,6 +348,12 @@ pub struct Services<'a> {
     /// The executor, when the run's model plans and hands the work to another model.
     /// `settings.executor_spec` records which one.
     pub executor: Option<&'a mut dyn ModelProvider>,
+    /// The planner, when this run is an executor's. It answers `ask_planner` and is asked
+    /// on the stuck ladder.
+    pub planner: Option<&'a mut dyn ModelProvider>,
+    /// Starts executor runs in their own processes, so a planner can hand out work side
+    /// by side with `delegate_parallel`.
+    pub launcher: Option<&'a dyn Launcher>,
 }
 
 /// An action that failed and has not been fixed yet, with what was tried since.
@@ -417,15 +428,13 @@ struct RunState {
     plan: Vec<PlanStep>,
     /// Each piece of work handed to the executor, oldest first.
     delegations: Vec<Delegation>,
+    /// Questions this executor run asked the planner with `ask_planner`.
+    planner_questions: u32,
 }
 
 /// The system prompt for supervised runs.
 pub fn supervised_system_prompt(workdir: &Path) -> String {
-    let shell = if cfg!(windows) {
-        "Windows PowerShell"
-    } else {
-        "sh"
-    };
+    let shell = makingrest_tools::shell_name();
     format!(
         "You are MakingRest, an agent working toward one goal on this computer without a person watching.\n\n\
          Working directory: {}\n\
@@ -489,6 +498,17 @@ fn flatten(text: &str, max: usize) -> String {
 }
 
 /// The last `max` characters of `text`.
+/// `text` on one line, cut to `max` characters.
+fn clip_line(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let mut cut: String = flat.chars().take(max).collect();
+    cut.push('…');
+    cut
+}
+
 fn tail(text: &str, max: usize) -> String {
     let count = text.chars().count();
     if count <= max {
@@ -590,6 +610,9 @@ struct Supervisor<'a> {
     reflector: Option<&'a mut dyn ModelProvider>,
     /// The executor. With one, this run's model is the planner.
     executor: Option<&'a mut dyn ModelProvider>,
+    /// The planner, when this run is an executor's.
+    planner: Option<&'a mut dyn ModelProvider>,
+    launcher: Option<&'a dyn Launcher>,
     desktop: Option<&'a mut DesktopSession>,
     judge: Option<&'a mut dyn VisualJudge>,
     stop: Option<StopSignal>,
@@ -915,10 +938,25 @@ impl<'a> Supervisor<'a> {
             specs.extend(delegate::planner_specs());
             prompt.push_str("\n\n");
             prompt.push_str(&delegate::planner_prompt(services.desktop.is_some()));
+            // Side by side work needs a repository to copy and merge, and one screen
+            // cannot be shared.
+            if services.launcher.is_some()
+                && services.desktop.is_none()
+                && is_git_repo(&services.ctx.workdir)
+            {
+                specs.push(parallel::spec());
+                prompt.push('\n');
+                prompt.push_str(&parallel::prompt_note());
+            }
         } else if let Some(desktop) = services.desktop.as_deref() {
             specs.extend(desktop.specs());
             prompt.push_str("\n\n");
             prompt.push_str(&desktop.prompt());
+        }
+        if services.planner.is_some() {
+            specs.extend(delegate::executor_specs());
+            prompt.push_str("\n\n");
+            prompt.push_str(&delegate::executor_prompt());
         }
         let base_prompt = prompt.clone();
         let scope = Scope::Project(
@@ -962,6 +1000,8 @@ impl<'a> Supervisor<'a> {
             judge: services.judge,
             reflector: services.reflector,
             executor: services.executor,
+            planner: services.planner,
+            launcher: services.launcher,
             stop: services.stop,
             pending_images: Vec::new(),
             step_screen: None,
@@ -1742,6 +1782,10 @@ impl<'a> Supervisor<'a> {
                     DELEGATE_TOOL if self.executor.is_some() => {
                         ended = self.delegate_tool(step, call)?;
                     }
+                    ASK_TOOL if self.planner.is_some() => self.ask_tool(step, call)?,
+                    PARALLEL_TOOL if self.executor.is_some() && self.launcher.is_some() => {
+                        ended = self.delegate_parallel_tool(step, call)?;
+                    }
                     _ => self.run_tool(step, call)?,
                 }
             }
@@ -1877,6 +1921,7 @@ impl<'a> Supervisor<'a> {
         settings.executor_of = Some(crate::supervisor::ExecutorOf {
             run: self.run_id.clone(),
             number,
+            planner: self.settings.model_spec.clone(),
         });
         let mut log = ExecutorLog::new(&mut *self.log, number);
         let services = Services {
@@ -1891,6 +1936,8 @@ impl<'a> Supervisor<'a> {
             reflector: None,
             stop: self.stop.clone(),
             executor: None,
+            planner: Some(&mut *self.model),
+            launcher: None,
         };
         let result = start_run(services, &child_id, contract, &[], settings);
         let report = match result {
@@ -1910,16 +1957,23 @@ impl<'a> Supervisor<'a> {
             .run(&child_id)?
             .and_then(|r| serde_json::from_value(r.state).ok())
             .unwrap_or_default();
-        let checks: Vec<(String, bool)> = self
+        let checks: Vec<delegate::CheckLine> = self
             .tasks
             .tasks(&child_id)?
             .into_iter()
-            .map(|t| (t.description, t.status == TaskStatus::Verified))
+            .map(|t| delegate::CheckLine {
+                passed: t.status == TaskStatus::Verified,
+                description: t.description,
+                output: t.last_output,
+            })
             .collect();
-        let changed = if is_git_repo(&self.ctx.workdir) {
-            changed_files(&self.ctx.workdir).ok()
+        let (changed, diff) = if is_git_repo(&self.ctx.workdir) {
+            (
+                changed_files(&self.ctx.workdir).ok(),
+                git_diff(&self.ctx.workdir).ok(),
+            )
         } else {
-            None
+            (None, None)
         };
         let label = report.outcome.label();
         let done = matches!(
@@ -1933,6 +1987,8 @@ impl<'a> Supervisor<'a> {
             steps: report.steps,
             checks: &checks,
             changed: changed.as_deref(),
+            diff: diff.as_deref(),
+            asked: child_state.planner_questions,
             person: &child_state.person_messages,
         }
         .text();
@@ -1971,6 +2027,317 @@ impl<'a> Supervisor<'a> {
         Ok(None)
     }
 
+    /// `delegate_parallel`: two or more executor runs at once, each in its own worktree
+    /// and process, merged back into the working tree when all have ended.
+    fn delegate_parallel_tool(
+        &mut self,
+        step: u32,
+        call: &ToolCall,
+    ) -> Result<Option<Outcome>, SupervisorError> {
+        self.log_call(step, call)?;
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        let asks = match parallel::parse_parallel(&args, self.state.plan.len()) {
+            Ok(asks) => asks,
+            Err(message) => {
+                self.answer(step, call, false, &message, json!({}))?;
+                return Ok(None);
+            }
+        };
+        let Some(launcher) = self.launcher else {
+            self.answer(
+                step,
+                call,
+                false,
+                "not available in this run: use delegate",
+                json!({}),
+            )?;
+            return Ok(None);
+        };
+        let remaining = self.max_wall().saturating_sub(self.elapsed());
+        if remaining.is_zero() {
+            self.answer(
+                step,
+                call,
+                false,
+                "not run: the run's time budget is used up",
+                json!({}),
+            )?;
+            return Ok(None);
+        }
+        let workdir = self.ctx.workdir.clone();
+        let prepared = repo_root(&workdir).and_then(|(top, prefix)| {
+            let base = snapshot(&workdir, "MakingRest: the tree before parallel handoffs")?;
+            Ok((top, prefix, base))
+        });
+        let (top, prefix, base) = match prepared {
+            Ok(p) => p,
+            Err(e) => {
+                let content =
+                    format!("not run: {e}. Hand the work out one piece at a time with delegate.");
+                self.answer(step, call, false, &content, json!({}))?;
+                return Ok(None);
+            }
+        };
+        // Absolute, because git makes the worktrees from inside the repository.
+        let trees = match &self.settings.run_dir {
+            Some(dir) => dir.join("worktrees"),
+            None => std::env::temp_dir().join(format!(
+                "makingrest-{}-{}-worktrees",
+                self.run_id,
+                std::process::id()
+            )),
+        };
+        let trees = std::path::absolute(&trees).unwrap_or(trees);
+        let cap = self
+            .settings
+            .executor_max_steps
+            .unwrap_or(DEFAULT_EXECUTOR_STEPS)
+            .max(1);
+
+        struct Child {
+            number: u32,
+            run_id: String,
+            step: Option<u32>,
+            task: String,
+            tree: PathBuf,
+            workdir: PathBuf,
+            process: Option<Box<dyn parallel::ExecutorProcess>>,
+            tail: Option<LogTail>,
+            events: Vec<Event>,
+            error: Option<String>,
+        }
+        let mut children: Vec<Child> = Vec::new();
+        for mut ask in asks {
+            if ask.checks.is_empty()
+                && let Some(n) = ask.step
+            {
+                ask.checks = self.state.plan[n as usize - 1].checks.clone();
+            }
+            let mut number = self.state.delegations.len() as u32 + 1;
+            let mut run_id = format!("{}-x{number}", self.run_id);
+            while self.tasks.run(&run_id)?.is_some()
+                || self.state.delegations.iter().any(|d| d.run_id == run_id)
+            {
+                number += 1;
+                run_id = format!("{}-x{number}", self.run_id);
+            }
+            let tree = trees.join(format!("x{number}"));
+            let child_workdir = parallel::workdir_in(&tree, &prefix);
+            self.state.delegations.push(Delegation {
+                number,
+                run_id: run_id.clone(),
+                task: ask.task.clone(),
+                step: ask.step,
+                worktree: Some(tree.to_string_lossy().into_owned()),
+                ..Delegation::default()
+            });
+            self.set_step_status(ask.step, StepStatus::Running, "delegated side by side")?;
+            let mut child = Child {
+                number,
+                run_id: run_id.clone(),
+                step: ask.step,
+                task: ask.task.clone(),
+                tree: tree.clone(),
+                workdir: child_workdir.clone(),
+                process: None,
+                tail: None,
+                events: Vec::new(),
+                error: None,
+            };
+            let started = add_worktree(&top, &tree, &base)
+                .map_err(|e| e.to_string())
+                .and_then(|()| {
+                    launcher.launch(&ExecutorLaunch {
+                        run_id,
+                        number,
+                        parent_run: self.run_id.clone(),
+                        goal: delegate::executor_goal(&ask.task, &self.contract.goal),
+                        checks: ask.checks.clone(),
+                        max_steps: ask.max_steps.map_or(cap, |n| n.min(cap)),
+                        max_secs: remaining.as_secs().max(1),
+                        workdir: child_workdir,
+                        executor_spec: self.settings.executor_spec.clone(),
+                        planner_spec: self.settings.model_spec.clone(),
+                        project: self.settings.project.clone(),
+                    })
+                });
+            match started {
+                Ok(process) => {
+                    child.tail = Some(LogTail::new(process.events_path()));
+                    child.process = Some(process);
+                }
+                Err(e) => child.error = Some(e),
+            }
+            children.push(child);
+        }
+        self.save()?;
+
+        // Follow them, copying their events in as they come, until all have ended.
+        let mut stopped = false;
+        loop {
+            let mut going = false;
+            for child in children.iter_mut() {
+                if let Some(process) = child.process.as_mut()
+                    && !process.finished()
+                {
+                    going = true;
+                }
+                if let Some(tail) = child.tail.as_mut() {
+                    for event in tail.read_new() {
+                        self.log.append(
+                            EventKind::Executor,
+                            delegate::wrap(child.number, event.kind, event.data.clone()),
+                        )?;
+                        child.events.push(event);
+                    }
+                }
+            }
+            if !going {
+                break;
+            }
+            // Each executor has the time left as its own limit. A minute past the
+            // planner's budget, one that is still going is stuck, and is asked to stop.
+            let overdue = self.elapsed() > self.max_wall() + Duration::from_secs(60);
+            if !stopped && (overdue || self.stop_requested()) {
+                stopped = true;
+                for child in children.iter_mut() {
+                    if let Some(process) = child.process.as_mut() {
+                        process.stop();
+                    }
+                }
+                continue;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+
+        // Merge what they did, the finished ones first, then report in task order.
+        let summaries: Vec<ChildSummary> = children
+            .iter()
+            .map(|c| ChildSummary::from_events(&c.events))
+            .collect();
+        let mut order: Vec<usize> = (0..children.len()).collect();
+        order.sort_by_key(|&i| !summaries[i].done());
+        let mut merges: Vec<(String, String)> =
+            vec![(String::new(), String::new()); children.len()];
+        for &i in &order {
+            let child = &children[i];
+            if child.error.is_some() {
+                merges[i].1 = "It did not start, so there is nothing to merge.".into();
+                continue;
+            }
+            let patch = snapshot(&child.workdir, "MakingRest: an executor's work")
+                .and_then(|done| diff_commits(&top, &base, &done));
+            merges[i] = match patch {
+                Err(e) => (
+                    String::new(),
+                    format!("Its changes could not be read: {e}."),
+                ),
+                Ok(patch) if patch.trim().is_empty() => (patch, "It changed no files.".into()),
+                Ok(patch) => match apply_patch(&workdir, &patch) {
+                    Ok(()) => (
+                        patch,
+                        "Its changes were applied to the working tree.".into(),
+                    ),
+                    Err(e) => {
+                        let saved = self
+                            .settings
+                            .run_dir
+                            .clone()
+                            .unwrap_or_else(std::env::temp_dir)
+                            .join(format!("{}.patch", child.run_id));
+                        let note = match std::fs::write(&saved, &patch) {
+                            Ok(()) => format!("The patch is saved at {}.", saved.display()),
+                            Err(_) => "The patch could not be saved.".to_string(),
+                        };
+                        (
+                            patch,
+                            format!(
+                                "Its changes could NOT be applied, because the working tree changed under them ({e}). Nothing of it was applied. {note} Hand out a task that makes these changes again on top of the current files."
+                            ),
+                        )
+                    }
+                },
+            };
+        }
+        for child in children.iter().filter(|c| c.tree.exists()) {
+            if let Err(e) = remove_worktree(&top, &child.tree) {
+                self.event(
+                    EventKind::Memory,
+                    json!({"step": step, "action": "worktree_left", "path": child.tree, "error": e.to_string()}),
+                )?;
+            }
+        }
+
+        let mut reports = Vec::new();
+        let mut numbers = Vec::new();
+        let mut outcomes = Vec::new();
+        for (i, child) in children.iter().enumerate() {
+            let summary = &summaries[i];
+            let label = match (&child.error, &summary.end) {
+                (Some(_), _) => "not_run",
+                (None, Some(end)) => end.as_str(),
+                (None, None) => "not_ended",
+            };
+            let detail = child.error.clone().or_else(|| summary.detail.clone());
+            let checks: Vec<delegate::CheckLine> =
+                summary.checks.iter().map(|(_, c)| c.clone()).collect();
+            let (patch, merge) = &merges[i];
+            let mut text = Report {
+                number: child.number,
+                outcome: label,
+                detail: detail.as_deref(),
+                steps: summary.steps,
+                checks: &checks,
+                changed: None,
+                diff: Some(patch.as_str()),
+                asked: summary.asked,
+                person: &[],
+            }
+            .text();
+            text = format!(
+                "Task {}: {}\n{text}\n{merge}",
+                i + 1,
+                clip_line(&child.task, 120)
+            );
+            reports.push(text);
+            numbers.push(child.number);
+            outcomes.push(label.to_string());
+            if label == "not_ended" && self.tasks.run(&child.run_id)?.is_some() {
+                self.tasks.set_run_status(
+                    &child.run_id,
+                    RunStatus::Stopped,
+                    Some("its process ended without finishing the run"),
+                )?;
+            }
+            self.finish_delegation(child.number, label, summary.steps, summary.tokens)?;
+            let status = if summary.done() {
+                StepStatus::Done
+            } else {
+                StepStatus::Failed
+            };
+            self.set_step_status(child.step, status, label)?;
+        }
+        let all_done =
+            summaries.iter().all(ChildSummary::done) && children.iter().all(|c| c.error.is_none());
+        let content = format!(
+            "{} executor runs worked side by side, each in its own copy of the repository.\n\n{}\n\nEach piece was checked in its own copy, not together with the others. Look at the working tree and run the checks before you finish.",
+            children.len(),
+            reports.join("\n\n---\n\n")
+        );
+        self.answer(
+            step,
+            call,
+            all_done,
+            &content,
+            json!({"executors": numbers, "outcomes": outcomes}),
+        )?;
+        // Stopped for going over time, the run loop ends the run on its time limit.
+        if self.stop_requested() {
+            return Ok(Some(Self::stopped()));
+        }
+        Ok(None)
+    }
+
     fn finish_delegation(
         &mut self,
         number: u32,
@@ -1994,15 +2361,29 @@ impl<'a> Supervisor<'a> {
     /// After a kill during a `delegate` call: the executor's run is marked stopped, its
     /// step goes back to pending, and its tokens are counted from the log.
     fn settle_interrupted_delegation(&mut self) -> Result<(), SupervisorError> {
-        let Some(open) = self
+        let open: Vec<Delegation> = self
             .state
             .delegations
             .iter()
-            .find(|d| d.outcome.is_none())
+            .filter(|d| d.outcome.is_none())
             .cloned()
-        else {
-            return Ok(());
-        };
+            .collect();
+        for open in open {
+            self.settle_one(open)?;
+        }
+        Ok(())
+    }
+
+    fn settle_one(&mut self, open: Delegation) -> Result<(), SupervisorError> {
+        if let Some(tree) = &open.worktree {
+            // A side by side run is another process, which may outlive the planner's.
+            if let Some(launcher) = self.launcher {
+                launcher.stop_run(&open.run_id);
+            }
+            if let Ok((top, _)) = repo_root(&self.ctx.workdir) {
+                let _ = remove_worktree(&top, Path::new(tree));
+            }
+        }
         if self.tasks.run(&open.run_id)?.is_some() {
             self.tasks.set_run_status(
                 &open.run_id,
@@ -3158,7 +3539,11 @@ impl<'a> Supervisor<'a> {
             self.state.ladder.fresh_context_open = false;
             self.record_path_failure(criterion, "a fresh context restart")?;
         }
-        let rung = self.state.ladder.climb();
+        let rung = if self.planner.is_some() {
+            self.state.ladder.climb_on(&EXECUTOR_LADDER)
+        } else {
+            self.state.ladder.climb()
+        };
         let number = self.state.ladder.taken;
         self.state.stuck.cool_down(step, &self.settings.stuck);
         let detail = match rung {
@@ -3184,6 +3569,7 @@ impl<'a> Supervisor<'a> {
                 "cleared the conversation and restarted from a short brief".to_string()
             }
             Rung::Rollback => self.rung_rollback(&signal)?,
+            Rung::AskPlanner => self.rung_ask_planner(step, &signal)?,
             Rung::Stop => self.stuck_report(&signal)?,
         };
         // What the ledger shows about the shape of the loop, which is more useful than the
@@ -3224,6 +3610,212 @@ impl<'a> Supervisor<'a> {
             criterion,
             self.state.stuck.unchanged_steps(),
         )
+    }
+
+    /// Asks the planner model for help with one call and no tools, so everything it needs
+    /// goes in the question: the task, recent actions, open failures, and the diff.
+    /// Returns its answer, or `None` when the call failed or came back empty. Either way
+    /// an `Advice` event records it.
+    fn consult_planner(
+        &mut self,
+        step: u32,
+        why: &str,
+        question: Option<&str>,
+    ) -> Result<Option<String>, SupervisorError> {
+        if self.planner.is_none() {
+            return Ok(None);
+        }
+        let recent: Vec<String> = self
+            .state
+            .recent
+            .iter()
+            .rev()
+            .take(8)
+            .map(|a| {
+                let how = if a.ok { "ok" } else { "failed" };
+                format!("{} ({how})", a.description)
+            })
+            .collect();
+        let mut failures = Vec::new();
+        let open: Vec<(String, u64)> = self
+            .state
+            .open_failures
+            .iter()
+            .rev()
+            .take(3)
+            .map(|f| (f.key.clone(), f.seq))
+            .collect();
+        for (key, seq) in open {
+            let error = self
+                .log
+                .read_from(seq)?
+                .into_iter()
+                .next()
+                .and_then(|e| {
+                    ["content", "output"]
+                        .iter()
+                        .find_map(|k| e.data[*k].as_str().map(str::to_string))
+                })
+                .unwrap_or_default();
+            let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
+            failures.push(format!("{key}: {}", tail(&error, 600)));
+        }
+        let (changed, diff) = if is_git_repo(&self.ctx.workdir) {
+            (
+                changed_files(&self.ctx.workdir).ok(),
+                git_diff(&self.ctx.workdir).ok(),
+            )
+        } else {
+            (None, None)
+        };
+        let prompt = delegate::Consult {
+            goal: &self.contract.goal,
+            why,
+            question,
+            recent: &recent,
+            failures: &failures,
+            changed: changed.as_deref(),
+            diff: diff.as_deref(),
+        }
+        .prompt();
+        let request = ModelRequest {
+            messages: vec![Message::user(prompt)],
+            tools: Vec::new(),
+        };
+        let budget = Budget {
+            max_steps: self.contract.max_steps,
+            max_wall: self.max_wall().saturating_sub(self.prior_elapsed),
+        };
+        let signals: Vec<StopSignal> = self
+            .stop
+            .iter()
+            .cloned()
+            .chain(self.desktop.as_deref().map(|d| d.stop_signal().clone()))
+            .collect();
+        let stop = move || signals.iter().any(StopSignal::is_stopped);
+        let model = self
+            .settings
+            .executor_of
+            .as_ref()
+            .and_then(|e| e.planner.clone());
+        let Some(planner) = self.planner.as_deref_mut() else {
+            return Ok(None);
+        };
+        let reply = complete_with_retry(
+            planner,
+            &request,
+            &mut *self.log,
+            step,
+            self.session_start,
+            budget,
+            &stop,
+            None,
+        )?;
+        match reply {
+            Ok(response) => {
+                let answer = response.message.text().trim().to_string();
+                self.event(
+                    EventKind::Advice,
+                    json!({
+                        "step": step,
+                        "why": why,
+                        "question": question,
+                        "answer": answer,
+                        "model": model,
+                        "usage": response.usage.map(|u| json!({
+                            "prompt_tokens": u.prompt_tokens,
+                            "completion_tokens": u.completion_tokens,
+                            "cached_tokens": u.cached_tokens,
+                        })),
+                    }),
+                )?;
+                Ok((!answer.is_empty()).then_some(answer))
+            }
+            Err(error) => {
+                self.event(
+                    EventKind::Advice,
+                    json!({
+                        "step": step,
+                        "why": why,
+                        "question": question,
+                        "model": model,
+                        "error": error.to_string(),
+                    }),
+                )?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// The executor's `ask_planner` tool.
+    fn ask_tool(&mut self, step: u32, call: &ToolCall) -> Result<(), SupervisorError> {
+        self.log_call(step, call)?;
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        let question = args["question"].as_str().map(str::trim).unwrap_or("");
+        if question.is_empty() {
+            self.answer(
+                step,
+                call,
+                false,
+                "ask_planner needs a question.",
+                json!({}),
+            )?;
+            return Ok(());
+        }
+        if self.state.planner_questions >= PLANNER_QUESTIONS {
+            let content = format!(
+                "You have asked the planner {PLANNER_QUESTIONS} questions, the most for this task. Decide for yourself, and say in your summary what you were unsure of: the planner reads it."
+            );
+            self.answer(step, call, false, &content, json!({}))?;
+            return Ok(());
+        }
+        let question = question.to_string();
+        match self.consult_planner(step, "the executor asked a question", Some(&question))? {
+            Some(answer) => {
+                self.state.planner_questions += 1;
+                let content = delegate::advice_note("your question", &answer);
+                let asked = self.state.planner_questions;
+                self.answer(step, call, true, &content, json!({"asked": asked}))?;
+            }
+            None => {
+                self.answer(
+                    step,
+                    call,
+                    false,
+                    "The planner could not answer just now. Decide for yourself, and say in your summary what you were unsure of.",
+                    json!({}),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The executor's ladder asks the planner before trying another way on its own.
+    fn rung_ask_planner(
+        &mut self,
+        step: u32,
+        signal: &StuckSignal,
+    ) -> Result<String, SupervisorError> {
+        // Memory first: it is free, and its note goes to the executor with the advice.
+        let consulted = self.rung_consult(signal)?;
+        let why = format!("the executor looks stuck: {signal}");
+        match self.consult_planner(step, &why, None)? {
+            Some(answer) => {
+                self.pending_notes.push(format!(
+                    "The runtime also asked the planner, which knows the whole goal. Follow its advice unless what you see says it is wrong.\n{}",
+                    delegate::advice_note("you looked stuck", &answer)
+                ));
+                Ok(format!("{consulted}, then asked the planner"))
+            }
+            None => {
+                self.pending_notes.push(
+                    "Stop repeating what you have been doing. Say in one sentence why the last attempts did not work, then try a clearly different approach.".to_string()
+                );
+                Ok(format!(
+                    "{consulted}; the planner could not answer, so asked for a different approach"
+                ))
+            }
+        }
     }
 
     fn rung_consult(&mut self, signal: &StuckSignal) -> Result<String, SupervisorError> {
@@ -3863,6 +4455,8 @@ mod tests {
                 reflector: None,
                 stop: None,
                 executor: None,
+                planner: None,
+                launcher: None,
             };
             start_run(services, "run-1", contract, &[], settings).unwrap()
         }
@@ -3886,6 +4480,8 @@ mod tests {
                 reflector: None,
                 stop: None,
                 executor: None,
+                planner: None,
+                launcher: None,
             };
             let mut s = settings();
             s.desktop = Some(desktop_settings());
@@ -4550,6 +5146,8 @@ mod tests {
                 reflector: None,
                 stop: None,
                 executor: None,
+                planner: None,
+                launcher: None,
             };
             resume_run(services, "run-1", &events, settings(), max_steps, None).unwrap()
         }
@@ -4603,6 +5201,8 @@ mod tests {
                 reflector: None,
                 stop: None,
                 executor: None,
+                planner: None,
+                launcher: None,
             };
             resume_run(services, "run-1", &events, settings, None, None)
         }
@@ -4740,6 +5340,8 @@ mod tests {
             reflector: None,
             stop: Some(stop),
             executor: None,
+            planner: None,
+            launcher: None,
         };
         let report = start_run(
             services,
@@ -4933,6 +5535,8 @@ mod tests {
                 reflector: None,
                 stop: None,
                 executor: Some(executor),
+                planner: None,
+                launcher: None,
             };
             let mut s = settings();
             s.model_spec = Some("fake:planner.json".into());
@@ -5076,6 +5680,8 @@ mod tests {
             reflector: None,
             stop: None,
             executor: Some(&mut executor),
+            planner: None,
+            launcher: None,
         };
         start_run(services, "run-1", contract, &[], s).unwrap();
         let answer = h
@@ -5122,6 +5728,459 @@ mod tests {
         assert_eq!(
             h.tasks.run("run-1-x1").unwrap().unwrap().status,
             RunStatus::Stopped
+        );
+    }
+
+    /// The executor's own events, unwrapped from the planner's log.
+    /// Makes the harness folder a git repository with `files` committed.
+    fn git_repo(h: &Harness, files: &[(&str, &str)]) -> bool {
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(h.dir.path())
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !run(&["init", "-q"]) {
+            return false;
+        }
+        run(&["config", "user.name", "Parallel Test"]);
+        run(&["config", "user.email", "test@example.invalid"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        for (name, text) in files {
+            std::fs::write(h.path(name), text).unwrap();
+        }
+        run(&["add", "-A"]) && run(&["commit", "-q", "-m", "start"])
+    }
+
+    /// Stands in for executor processes: each launch writes one file in its worktree and
+    /// a log that says it finished, and the "process" has ended at once.
+    struct FakeLauncher {
+        writes: Vec<(&'static str, &'static str)>,
+        logs: PathBuf,
+        launched: std::cell::RefCell<Vec<crate::parallel::ExecutorLaunch>>,
+    }
+
+    struct Ended(PathBuf);
+
+    impl crate::parallel::ExecutorProcess for Ended {
+        fn events_path(&self) -> PathBuf {
+            self.0.clone()
+        }
+        fn finished(&mut self) -> bool {
+            true
+        }
+        fn stop(&mut self) {}
+    }
+
+    impl crate::parallel::Launcher for FakeLauncher {
+        fn launch(
+            &self,
+            launch: &crate::parallel::ExecutorLaunch,
+        ) -> Result<Box<dyn crate::parallel::ExecutorProcess>, String> {
+            let i = self.launched.borrow().len();
+            let (file, text) = self.writes[i];
+            std::fs::write(launch.workdir.join(file), text).unwrap();
+            let path = self.logs.join(format!("{}.jsonl", launch.run_id));
+            let mut log = crate::eventlog::JsonlEventLog::create(&path).unwrap();
+            log.append(EventKind::RunStarted, json!({"goal": launch.goal}))
+                .unwrap();
+            log.append(
+                EventKind::ModelMessage,
+                json!({"usage": {"prompt_tokens": 100, "completion_tokens": 5}}),
+            )
+            .unwrap();
+            log.append(
+                EventKind::RunEnded,
+                json!({"end": "finished", "detail": format!("wrote {file}"), "steps": 2}),
+            )
+            .unwrap();
+            self.launched.borrow_mut().push(launch.clone());
+            Ok(Box::new(Ended(path)))
+        }
+        fn stop_run(&self, _run_id: &str) {}
+    }
+
+    fn run_parallel(
+        h: &mut Harness,
+        launcher: &FakeLauncher,
+        planner: &mut FakeModel,
+        run_dir: &Path,
+    ) -> SupervisedReport {
+        let mut executor = script(json!([]));
+        let services = Services {
+            model: planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut executor),
+            planner: None,
+            launcher: Some(launcher),
+        };
+        let mut s = settings();
+        s.model_spec = Some("fake:planner.json".into());
+        s.executor_spec = Some("fake:executor.json".into());
+        s.run_dir = Some(run_dir.to_path_buf());
+        start_run(
+            services,
+            "run-1",
+            GoalContract::new("two files", 20, 600),
+            &[],
+            s,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn two_executors_work_side_by_side_and_both_changes_land() {
+        let mut h = Harness::new();
+        if !git_repo(&h, &[("a.txt", "one\ntwo\n"), ("b.txt", "b\n")]) {
+            eprintln!("git is not available, skipping");
+            return;
+        }
+        // Work in progress that the executors must see and that must survive.
+        std::fs::write(h.path("wip.txt"), "wip\n").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let launcher = FakeLauncher {
+            writes: vec![("a.txt", "one\nTWO\n"), ("c.txt", "c\n")],
+            logs: state.path().to_path_buf(),
+            launched: Default::default(),
+        };
+        let mut planner = script(json!([
+            call(
+                "update_plan",
+                json!({"steps": [{"title": "Change a"}, {"title": "Add c"}]})
+            ),
+            call(
+                "delegate_parallel",
+                json!({"tasks": [
+                    {"task": "Make line two of a.txt upper case.", "step": 1},
+                    {"task": "Create c.txt.", "step": 2},
+                ]})
+            ),
+            call("finish", json!({"summary": "both done"})),
+        ]));
+        let report = run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
+        assert!(
+            matches!(report.outcome, Outcome::Finished { .. }),
+            "{:?}",
+            report.outcome
+        );
+
+        // The planner was offered the tool, and each executor got its own worktree.
+        assert!(tool_names(&planner, 0).contains(&"delegate_parallel".to_string()));
+        let launched = launcher.launched.borrow();
+        assert_eq!(launched.len(), 2);
+        assert_ne!(launched[0].workdir, launched[1].workdir);
+        assert_eq!(launched[0].run_id, "run-1-x1");
+        assert_eq!(launched[1].number, 2);
+        assert!(launched[0].goal.contains("Make line two"));
+
+        // Both changes are in the working tree, the work in progress is still there, and
+        // the worktrees are gone.
+        assert_eq!(
+            std::fs::read_to_string(h.path("a.txt")).unwrap(),
+            "one\nTWO\n"
+        );
+        assert!(h.path("c.txt").exists());
+        assert!(h.path("wip.txt").exists());
+        assert!(!launched[0].workdir.exists());
+
+        // The planner saw one report per task, and the executors' events are in its log.
+        let result = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .find(|r| r["name"] == "delegate_parallel")
+            .unwrap()
+            .clone();
+        assert_eq!(result["ok"], true);
+        let content = result["content"].as_str().unwrap();
+        assert!(content.contains("Task 1: Make line two"), "{content}");
+        assert!(content.contains("Task 2: Create c.txt."));
+        assert_eq!(
+            content.matches("were applied to the working tree").count(),
+            2
+        );
+        assert!(content.contains("+TWO"));
+        let ended = executor_events(&h, EventKind::RunEnded);
+        assert_eq!(ended.len(), 2);
+        assert_eq!(h.plan_statuses().last().unwrap(), &vec!["done", "done"]);
+        let state: RunState =
+            serde_json::from_value(h.tasks.run("run-1").unwrap().unwrap().state).unwrap();
+        assert_eq!(state.delegations.len(), 2);
+        assert!(
+            state
+                .delegations
+                .iter()
+                .all(|d| d.outcome.as_deref() == Some("finished"))
+        );
+        assert_eq!(state.delegations[0].tokens.input, 100);
+    }
+
+    #[test]
+    fn changes_to_the_same_lines_cannot_both_land() {
+        let mut h = Harness::new();
+        if !git_repo(&h, &[("a.txt", "one\ntwo\n")]) {
+            eprintln!("git is not available, skipping");
+            return;
+        }
+        let state = tempfile::tempdir().unwrap();
+        let launcher = FakeLauncher {
+            writes: vec![("a.txt", "one\nTWO\n"), ("a.txt", "one\n2\n")],
+            logs: state.path().to_path_buf(),
+            launched: Default::default(),
+        };
+        let mut planner = script(json!([
+            call(
+                "delegate_parallel",
+                json!({"tasks": [
+                    {"task": "Upper case it."},
+                    {"task": "Make it a digit."},
+                ]})
+            ),
+            call("finish", json!({"summary": "tried"})),
+        ]));
+        let run_dir = state.path().join("run");
+        run_parallel(&mut h, &launcher, &mut planner, &run_dir);
+        // The first one wins, the second is reported with its patch kept.
+        assert_eq!(
+            std::fs::read_to_string(h.path("a.txt")).unwrap(),
+            "one\nTWO\n"
+        );
+        let result = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .find(|r| r["name"] == "delegate_parallel")
+            .unwrap()
+            .clone();
+        let content = result["content"].as_str().unwrap();
+        assert!(content.contains("could NOT be applied"), "{content}");
+        assert!(run_dir.join("run-1-x2.patch").exists());
+    }
+
+    #[test]
+    fn side_by_side_work_needs_a_repository() {
+        let mut h = Harness::new();
+        let state = tempfile::tempdir().unwrap();
+        let launcher = FakeLauncher {
+            writes: vec![],
+            logs: state.path().to_path_buf(),
+            launched: Default::default(),
+        };
+        let mut planner = script(json!([call("finish", json!({"summary": "nothing"}))]));
+        // A temp folder may sit inside a repository on some machines.
+        if is_git_repo(h.dir.path()) {
+            return;
+        }
+        run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
+        let names = tool_names(&planner, 0);
+        assert!(names.contains(&"delegate".to_string()));
+        assert!(!names.contains(&"delegate_parallel".to_string()));
+    }
+
+    fn executor_events(h: &Harness, kind: EventKind) -> Vec<Value> {
+        h.log
+            .events()
+            .iter()
+            .filter_map(crate::delegate::unwrap)
+            .map(|(_, e)| e)
+            .filter(|e| e.kind == kind)
+            .map(|e| e.data)
+            .collect()
+    }
+
+    #[test]
+    fn an_executor_asks_the_planner_a_question_and_gets_its_answer() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("create done.txt", 20, 600);
+        contract.add_command(file_exists_check(), 0);
+        let mut planner = script(json!([
+            call("delegate", json!({"task": "Create done.txt."})),
+            {"text": "Write yes into done.txt."},
+            call("finish", json!({"summary": "done.txt is in place"})),
+        ]));
+        let mut executor = script(json!([
+            call("ask_planner", json!({"question": "What goes in done.txt?"})),
+            call("write_file", json!({"path": "done.txt", "content": "yes"})),
+            call("finish", json!({"summary": "wrote done.txt"})),
+        ]));
+        let report = h.start_planning(&mut planner, &mut executor, contract);
+        assert!(
+            matches!(report.outcome, Outcome::Verified { .. }),
+            "{:?}",
+            report.outcome
+        );
+
+        // Only the executor has the tool, and its prompt says what it is for.
+        assert!(tool_names(&executor, 0).contains(&"ask_planner".to_string()));
+        assert!(!tool_names(&planner, 0).contains(&"ask_planner".to_string()));
+        assert!(
+            executor.requests()[0].messages[0]
+                .text()
+                .contains("You are the executor")
+        );
+
+        // The planner was asked in one message with no tools, and it saw the task.
+        let consult = &planner.requests()[1];
+        assert!(consult.tools.is_empty());
+        assert_eq!(consult.messages.len(), 1);
+        let asked = consult.messages[0].text();
+        assert!(asked.contains("What goes in done.txt?"));
+        assert!(asked.contains("Create done.txt."));
+
+        // The answer is the tool's result, and the log keeps it as advice.
+        let result = executor_events(&h, EventKind::ToolResult)
+            .into_iter()
+            .find(|r| r["name"] == "ask_planner")
+            .unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["asked"], 1);
+        assert!(
+            result["content"]
+                .as_str()
+                .unwrap()
+                .contains("Write yes into done.txt.")
+        );
+        let advice = executor_events(&h, EventKind::Advice);
+        assert_eq!(advice.len(), 1);
+        assert_eq!(advice[0]["model"], "fake:planner.json");
+        assert_eq!(advice[0]["question"], "What goes in done.txt?");
+
+        // The planner's report says a question was asked.
+        let answer = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .find(|r| r["name"] == "delegate")
+            .unwrap()
+            .clone();
+        assert!(
+            answer["content"]
+                .as_str()
+                .unwrap()
+                .contains("asked you 1 question")
+        );
+    }
+
+    #[test]
+    fn an_executor_runs_out_of_questions() {
+        let mut h = Harness::new();
+        let contract = GoalContract::new("answer questions", 20, 600);
+        let mut planner = script(json!([
+            call("delegate", json!({"task": "Ask away."})),
+            {"text": "one"},
+            {"text": "two"},
+            {"text": "three"},
+            call("finish", json!({"summary": "done"})),
+        ]));
+        let ask = || call("ask_planner", json!({"question": "and?"}));
+        let mut executor = script(json!([
+            ask(),
+            ask(),
+            ask(),
+            ask(),
+            call("finish", json!({"summary": "asked enough"})),
+        ]));
+        let report = h.start_planning(&mut planner, &mut executor, contract);
+        assert!(
+            matches!(report.outcome, Outcome::Finished { .. }),
+            "{:?}",
+            report.outcome
+        );
+        let results: Vec<bool> = executor_events(&h, EventKind::ToolResult)
+            .iter()
+            .filter(|r| r["name"] == "ask_planner")
+            .map(|r| r["ok"] == true)
+            .collect();
+        assert_eq!(results, vec![true, true, true, false]);
+        assert_eq!(executor_events(&h, EventKind::Advice).len(), 3);
+    }
+
+    #[test]
+    fn a_stuck_executor_asks_the_planner_then_hands_the_problem_back() {
+        let mut h = Harness::new();
+        let contract = GoalContract::new("make the check pass", 300, 600);
+        let mut planner = script(json!([
+            call(
+                "delegate",
+                json!({"task": "Make the check pass.", "checks": ["exit 1"]})
+            ),
+            {"text": "Stop rewriting flag.txt: that check can never pass."},
+            call("finish", json!({"summary": "the check cannot pass"})),
+        ]));
+        let mut steps = Vec::new();
+        for _ in 0..100 {
+            steps.push(call(
+                "write_file",
+                json!({"path": "flag.txt", "content": "try"}),
+            ));
+            steps.push(call("verify", json!({})));
+        }
+        let mut executor = script(Value::Array(steps));
+        let mut s = settings();
+        s.model_spec = Some("fake:planner.json".into());
+        s.executor_spec = Some("fake:executor.json".into());
+        s.executor_max_steps = Some(200);
+        let services = Services {
+            model: &mut planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut executor),
+            planner: None,
+            launcher: None,
+        };
+        let report = start_run(services, "run-1", contract, &[], s).unwrap();
+        assert!(
+            matches!(report.outcome, Outcome::Finished { .. }),
+            "{:?}",
+            report.outcome
+        );
+
+        // The executor's shorter ladder asks the planner, then stops instead of restarting.
+        let rungs: Vec<String> = executor_events(&h, EventKind::Stuck)
+            .iter()
+            .map(|e| e["rung"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(rungs, vec!["ask_planner", "forbid", "try_another", "stop"]);
+        let advice = executor_events(&h, EventKind::Advice);
+        assert_eq!(advice.len(), 1);
+        assert!(advice[0]["question"].is_null());
+        assert!(advice[0]["why"].as_str().unwrap().contains("looks stuck"));
+
+        // The advice reached the executor.
+        let told = executor
+            .requests()
+            .iter()
+            .flat_map(|r| r.messages.iter())
+            .any(|m| m.text().contains("Stop rewriting flag.txt"));
+        assert!(told);
+        assert_eq!(
+            h.tasks.run("run-1-x1").unwrap().unwrap().status,
+            RunStatus::Stuck
+        );
+        let answer = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .find(|r| r["name"] == "delegate")
+            .unwrap()
+            .clone();
+        assert!(
+            answer["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Executor run 1 ended as stuck")
         );
     }
 }

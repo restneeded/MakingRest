@@ -382,6 +382,9 @@ impl SqliteStore {
                 .map_err(|e| MemoryError::Backend(format!("{}: {e}", parent.display())))?;
         }
         let conn = Connection::open(path).map_err(backend)?;
+        // Write-ahead logging lets executors in other processes write at the same time.
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(backend)?;
         Self::init(conn, Some(path.to_path_buf()))
     }
 

@@ -1,6 +1,7 @@
-//! The shell tool. On Windows it runs Windows PowerShell (`powershell.exe`). Elsewhere it
-//! runs `sh -c`. Each call has a timeout, after which the process tree is killed, and each
-//! output stream is capped, keeping the start and the end of long output.
+//! The shell tool. On Windows it runs PowerShell 7 (`pwsh.exe`) when it is installed and
+//! Windows PowerShell (`powershell.exe`) otherwise. Elsewhere it runs `sh -c`. Each call
+//! has a timeout, after which the process tree is killed, and each output stream is
+//! capped, keeping the start and the end of long output.
 
 use crate::{Cancel, Tool, ToolContext, ToolResult, object_schema, string_arg};
 use makingrest_models::ToolSpec;
@@ -42,6 +43,89 @@ fn powershell_script(command: &str) -> String {
     )
 }
 
+/// Which PowerShell the shell tool runs. `MAKINGREST_POWERSHELL` names a program to use
+/// instead, such as `powershell.exe` to stay on Windows PowerShell 5.1.
+#[cfg(windows)]
+fn powershell() -> &'static PowerShell {
+    use std::sync::OnceLock;
+    static FOUND: OnceLock<PowerShell> = OnceLock::new();
+    FOUND.get_or_init(|| {
+        let chosen = std::env::var_os("MAKINGREST_POWERSHELL")
+            .map(PathBuf::from)
+            .or_else(find_pwsh);
+        match chosen {
+            Some(program) => {
+                let classic = program
+                    .file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("powershell.exe"));
+                PowerShell {
+                    program,
+                    modern: !classic,
+                }
+            }
+            None => PowerShell {
+                program: PathBuf::from("powershell.exe"),
+                modern: false,
+            },
+        }
+    })
+}
+
+#[cfg(windows)]
+struct PowerShell {
+    program: PathBuf,
+    /// PowerShell 7, which has `&&` and `||`.
+    modern: bool,
+}
+
+/// `pwsh.exe` on the PATH or where its installer puts it. The Store and winget install it
+/// as an app alias, a link that `exists` does not see, so the link itself is checked.
+#[cfg(windows)]
+fn find_pwsh() -> Option<PathBuf> {
+    let on_path = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let installed =
+        std::env::var_os("ProgramFiles").map(|dir| PathBuf::from(dir).join("PowerShell").join("7"));
+    on_path
+        .into_iter()
+        .chain(installed)
+        .map(|dir| dir.join("pwsh.exe"))
+        .find(|exe| exe.symlink_metadata().is_ok())
+}
+
+/// The shell the tool runs, as the model is told it.
+pub fn shell_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        if powershell().modern {
+            "PowerShell 7 (pwsh)"
+        } else {
+            "Windows PowerShell 5.1 (powershell.exe)"
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        "sh"
+    }
+}
+
+/// What the model should know about the shell's syntax, or nothing.
+fn syntax_note() -> &'static str {
+    #[cfg(windows)]
+    {
+        if powershell().modern {
+            " Use PowerShell syntax, not bash: there are no `<<` heredocs (write a file with a here-string, @'...'@ | Set-Content -Encoding utf8 path, with the closing '@ at the start of its line). `&&` and `||` work."
+        } else {
+            " Use PowerShell syntax, not bash: there are no `<<` heredocs (write a file with a here-string, @'...'@ | Set-Content -Encoding utf8 path, with the closing '@ at the start of its line) and no `&&` (use `;` or `if ($?) { ... }`)."
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        ""
+    }
+}
+
 fn shell_command(command: &str) -> io::Result<Prepared> {
     #[cfg(windows)]
     {
@@ -58,7 +142,7 @@ fn shell_command(command: &str) -> io::Result<Prepared> {
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
         bytes.extend_from_slice(powershell_script(command).as_bytes());
         std::fs::write(&path, bytes)?;
-        let mut cmd = Command::new("powershell.exe");
+        let mut cmd = Command::new(&powershell().program);
         // ExecutionPolicy Bypass applies to this process only, so scripts the agent writes
         // can run without changing the machine policy.
         cmd.args([
@@ -70,6 +154,13 @@ fn shell_command(command: &str) -> io::Result<Prepared> {
             "-File",
         ])
         .arg(&path);
+        // Python writes to a pipe in the Windows code page, so accented text arrives
+        // garbled and printing some characters fails outright. PowerShell already reads
+        // output as UTF-8; this makes Python write it that way too, unless the person
+        // chose otherwise.
+        if std::env::var_os("PYTHONIOENCODING").is_none() {
+            cmd.env("PYTHONIOENCODING", "utf-8");
+        }
         Ok(Prepared {
             command: cmd,
             script: Some(path),
@@ -328,15 +419,11 @@ impl Tool for ShellTool {
     }
 
     fn spec(&self) -> ToolSpec {
-        let shell = if cfg!(windows) {
-            "Windows PowerShell (powershell.exe)"
-        } else {
-            "sh"
-        };
+        let (shell, syntax) = (shell_name(), syntax_note());
         ToolSpec {
             name: self.name().into(),
             description: format!(
-                "Run a command with {shell}, starting in the working directory. Long output keeps its start and end. The command is stopped if it runs past the timeout."
+                "Run a command with {shell}, starting in the working directory. Long output keeps its start and end. The command is stopped if it runs past the timeout.{syntax}"
             ),
             parameters: object_schema(
                 json!({
@@ -356,6 +443,52 @@ impl Tool for ShellTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_7_is_used_when_installed_and_chains_with_and() {
+        if !powershell().modern {
+            return;
+        }
+        assert_eq!(shell_name(), "PowerShell 7 (pwsh)");
+        let dir = std::env::temp_dir();
+        let both = run_shell(
+            "Write-Output a && Write-Output b",
+            &dir,
+            Duration::from_secs(60),
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(both.exit_code, Some(0), "{}", both.stderr);
+        assert!(both.stdout.contains('a') && both.stdout.contains('b'));
+        // A failing program stops the chain and its exit code comes through.
+        let stopped = run_shell(
+            "cmd /c exit 3 && Write-Output never",
+            &dir,
+            Duration::from_secs(60),
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(stopped.exit_code, Some(3));
+        assert!(!stopped.stdout.contains("never"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn python_is_told_to_write_utf8() {
+        if std::env::var_os("PYTHONIOENCODING").is_some() {
+            return;
+        }
+        let dir = std::env::temp_dir();
+        let out = run_shell(
+            "Write-Output \"enc=$env:PYTHONIOENCODING\"",
+            &dir,
+            Duration::from_secs(60),
+            10_000,
+        )
+        .unwrap();
+        assert!(out.stdout.contains("enc=utf-8"), "{}", out.stdout);
+    }
     use crate::Toolbox;
 
     fn tmp() -> tempfile::TempDir {

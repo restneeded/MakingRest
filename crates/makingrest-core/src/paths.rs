@@ -48,6 +48,16 @@ pub fn run_dir(state_dir: &Path, run_id: &str) -> PathBuf {
     runs_dir(state_dir).join(run_id)
 }
 
+/// A run that a planner started as one of its executors, in a process of its own, has
+/// this file in its folder, holding the planner's run id. Lists of runs leave such runs
+/// out, because the planner's run shows them.
+pub const EXECUTOR_MARK: &str = "executor_of";
+
+/// Whether `run_id` is an executor run that a planner started in a process of its own.
+pub fn is_executor_run(state_dir: &Path, run_id: &str) -> bool {
+    run_dir(state_dir, run_id).join(EXECUTOR_MARK).is_file()
+}
+
 pub fn events_path(state_dir: &Path, run_id: &str) -> PathBuf {
     run_dir(state_dir, run_id).join("events.jsonl")
 }

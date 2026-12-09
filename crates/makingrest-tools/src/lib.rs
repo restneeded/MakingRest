@@ -13,7 +13,7 @@ mod shell;
 
 pub use files::{EditFile, ReadFile, WriteFile};
 pub use research::{ResearchKeys, WebFetch, WebSearch};
-pub use shell::{ShellOutput, ShellTool, run_shell, run_shell_until};
+pub use shell::{ShellOutput, ShellTool, run_shell, run_shell_until, shell_name};
 
 use makingrest_models::ToolSpec;
 use serde_json::{Value, json};

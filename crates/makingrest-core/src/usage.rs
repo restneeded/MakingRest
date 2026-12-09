@@ -225,6 +225,8 @@ pub fn role_totals(events: &[Event]) -> Vec<RoleTokens> {
                             .to_string();
                         add("executor", &name, &inner.data["usage"]);
                     }
+                    // The planner answering an executor's question is the planner's spend.
+                    EventKind::Advice => add("planner", &model, &inner.data["usage"]),
                     _ => {}
                 }
             }
@@ -295,6 +297,7 @@ mod tests {
             wrapped(1, "run_started", json!({"model": "haiku"})),
             wrapped(1, "model_message", json!({"usage": usage(20)})),
             wrapped(1, "model_message", json!({"usage": usage(30)})),
+            wrapped(1, "advice", json!({"usage": usage(7)})),
             plain(EventKind::ModelMessage, json!({"usage": usage(200)})),
         ];
         let roles = role_totals(&events);
@@ -303,14 +306,16 @@ mod tests {
             (roles[0].role.as_str(), roles[0].model.as_str()),
             ("planner", "opus")
         );
-        assert_eq!(roles[0].totals.input, 300);
+        // The planner's own turns plus its answer to the executor's question.
+        assert_eq!(roles[0].totals.input, 307);
+        assert_eq!(roles[0].totals.requests, 3);
         assert_eq!(
             (roles[1].role.as_str(), roles[1].model.as_str()),
             ("executor", "haiku")
         );
         assert_eq!(roles[1].totals.input, 50);
         assert_eq!(roles[1].totals.requests, 2);
-        // The planner's own totals leave the executor out.
+        // The planner's own conversation leaves the executor and its questions out.
         assert_eq!(totals_from_events(&events).input, 300);
         let alone = role_totals(&events[..2]);
         assert_eq!(alone[0].role, "model");

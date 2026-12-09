@@ -229,6 +229,8 @@ pub enum Rung {
     FreshContext,
     /// Return to the last git checkpoint, then start over from a short brief.
     Rollback,
+    /// Ask the planner model what to do. Only an executor's run has a planner.
+    AskPlanner,
     /// Stop and report to a person.
     Stop,
 }
@@ -241,6 +243,7 @@ impl Rung {
             Rung::TryAnother => "try_another",
             Rung::FreshContext => "fresh_context",
             Rung::Rollback => "rollback",
+            Rung::AskPlanner => "ask_planner",
             Rung::Stop => "stop",
         }
     }
@@ -257,6 +260,13 @@ pub const LADDER: [Rung; 7] = [
     Rung::Stop,
 ];
 
+/// The ladder of an executor's run. An executor has few steps, so its first rung checks
+/// memory and asks the planner together. The planner knows the whole goal and can
+/// re-plan, so after that the executor hands the problem back instead of restarting or
+/// rolling back on its own.
+pub const EXECUTOR_LADDER: [Rung; 4] =
+    [Rung::AskPlanner, Rung::Forbid, Rung::TryAnother, Rung::Stop];
+
 /// Where a run is on the ladder for the check it is working on.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ladder {
@@ -269,8 +279,13 @@ pub struct Ladder {
 impl Ladder {
     /// Takes the next rung. Once at the top it keeps answering `Stop`.
     pub fn climb(&mut self) -> Rung {
-        let rung = LADDER[self.taken.min(LADDER.len() - 1)];
-        self.taken = (self.taken + 1).min(LADDER.len());
+        self.climb_on(&LADDER)
+    }
+
+    /// Takes the next rung of `ladder`, which ends with `Stop`.
+    pub fn climb_on(&mut self, ladder: &[Rung]) -> Rung {
+        let rung = ladder[self.taken.min(ladder.len() - 1)];
+        self.taken = (self.taken + 1).min(ladder.len());
         rung
     }
 
@@ -368,5 +383,10 @@ mod tests {
         assert_eq!(rungs[7], Rung::Stop);
         ladder.reset();
         assert_eq!(ladder.climb(), Rung::Consult);
+
+        let mut ladder = Ladder::default();
+        let rungs: Vec<Rung> = (0..5).map(|_| ladder.climb_on(&EXECUTOR_LADDER)).collect();
+        assert_eq!(&rungs[..4], &EXECUTOR_LADDER);
+        assert_eq!(rungs[4], Rung::Stop);
     }
 }

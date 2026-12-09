@@ -2,6 +2,7 @@
 
 mod describe;
 mod desktop_cmd;
+mod launch;
 mod memory_cmd;
 
 use base64::Engine;
@@ -266,6 +267,17 @@ struct RunArgs {
     /// Do not print events while the run goes.
     #[arg(long)]
     quiet: bool,
+    /// The run id to use. Set by a planner starting one of its executors.
+    #[arg(long, hide = true)]
+    run_id: Option<String>,
+    /// The planner's run, when this run is one of its executors in a process of its own.
+    #[arg(long, hide = true, requires = "executor_number")]
+    executor_of: Option<String>,
+    #[arg(long, hide = true, requires = "executor_of")]
+    executor_number: Option<u32>,
+    /// The planner's model, which answers this executor's questions.
+    #[arg(long, hide = true, requires = "executor_of")]
+    planner: Option<String>,
 }
 
 #[derive(Args)]
@@ -586,13 +598,16 @@ fn build_model(
     })
 }
 
+/// The state folder, made absolute: executors started in their own processes work in
+/// other folders and must still find it.
 fn state_dir_or_default(flag: Option<PathBuf>) -> Result<PathBuf, String> {
-    flag.or_else(paths::default_state_dir).ok_or_else(|| {
+    let dir = flag.or_else(paths::default_state_dir).ok_or_else(|| {
         format!(
             "could not find a place for run data. Set {} or pass --state-dir",
             paths::HOME_ENV
         )
-    })
+    })?;
+    std::path::absolute(&dir).map_err(|e| format!("bad state folder {}: {e}", dir.display()))
 }
 
 fn load_image(path: &Path) -> Result<GoalImage, String> {
@@ -1057,10 +1072,15 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
                 config_file.display()
             )
         })?;
+    let is_executor = args.executor_of.is_some();
     let overrides = Overrides {
         base_url: args.base_url.clone(),
         api_key_env: args.api_key_env.clone(),
-        effort: config.roles.planner_effort.filter(|_| planning),
+        effort: if is_executor {
+            config.roles.executor_effort
+        } else {
+            config.roles.planner_effort.filter(|_| planning)
+        },
     };
     let parsed = parse_model_spec(&spec)?;
     let stored_spec = storable_spec(&parsed, &spec)?;
@@ -1072,6 +1092,22 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
     let mut executor = match &stored_executor {
         Some(e) => Some(build_executor(e, &config, 0)?),
         None => None,
+    };
+    // An executor in its own process asks the planner's model its questions.
+    let mut planner = match (&args.planner, is_executor) {
+        (Some(p), true) => {
+            let planner_overrides = Overrides {
+                effort: config.roles.planner_effort,
+                ..Overrides::default()
+            };
+            Some(build_model(
+                parse_model_spec(p)?,
+                &config,
+                &planner_overrides,
+                0,
+            )?)
+        }
+        _ => None,
     };
     let mut reflector = reflect_model(&config)?;
     let capabilities = model.capabilities();
@@ -1109,7 +1145,14 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
     );
     let (mut tasks, mut memory) = open_stores(&state_dir, &config)?;
     let (project, project_id) = resolve_project(&mut memory, args.project.as_deref(), &workdir)?;
-    let run_id = paths::new_run_id();
+    let run_id = match &args.run_id {
+        Some(id) if !valid_run_id(id) => return Err(format!("bad run id {id}")),
+        Some(id) if tasks.run(id).map_err(|e| e.to_string())?.is_some() => {
+            return Err(format!("run {id} already exists"));
+        }
+        Some(id) => id.clone(),
+        None => paths::new_run_id(),
+    };
     let run_dir = paths::run_dir(&state_dir, &run_id);
     let goal_images = store_goal_images(&run_dir, &args.images)?;
     let images = goal_images
@@ -1137,7 +1180,14 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         research: !args.no_research && config.run.research.unwrap_or(true),
         executor_spec: stored_executor,
         executor_max_steps: config.roles.executor_max_steps,
-        executor_of: None,
+        executor_of: args
+            .executor_of
+            .clone()
+            .map(|run| makingrest_core::supervisor::ExecutorOf {
+                run,
+                number: args.executor_number.unwrap_or(1),
+                planner: args.planner.clone(),
+            }),
         stuck: stuck_config(&config.run)?,
         run_dir: Some(run_dir.clone()),
     };
@@ -1184,6 +1234,10 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
     }
 
     let stop = run_stop(desktop.as_ref(), &run_dir)?;
+    let launcher = launch::ProcessLauncher {
+        state_dir: state_dir.clone(),
+        config: Some(config_file.clone()).filter(|p| p.is_file()),
+    };
     let mut ctx = ToolContext::new(workdir);
     ctx.shell_timeout = args.shell_timeout;
     ctx.cancel = Some(cancel_on(&stop));
@@ -1210,6 +1264,10 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         executor: executor
             .as_mut()
             .map(|m| -> &mut dyn ModelProvider { m.as_mut() }),
+        planner: planner
+            .as_mut()
+            .map(|m| -> &mut dyn ModelProvider { m.as_mut() }),
+        launcher: Some(&launcher),
     };
     let report =
         start_run(services, &run_id, contract, &images, settings).map_err(|e| e.to_string())?;
@@ -1293,11 +1351,24 @@ fn token_line(stats: &usage::TokenStats) -> String {
 
 fn print_tokens(state_dir: &Path, run_id: &str) {
     let events = read_events(&paths::events_path(state_dir, run_id)).unwrap_or_default();
-    let stats = usage::stats_from_events(&events);
+    let mut stats = usage::stats_from_events(&events);
+    let roles = usage::role_totals(&events);
+    if roles.len() > 1 {
+        // The headline counts every model. The context stays the planner's.
+        stats.totals = roles
+            .iter()
+            .fold(usage::TokenTotals::default(), |all, role| {
+                usage::TokenTotals {
+                    input: all.input + role.totals.input,
+                    output: all.output + role.totals.output,
+                    cached: all.cached + role.totals.cached,
+                    requests: all.requests + role.totals.requests,
+                }
+            });
+    }
     if stats.totals.requests > 0 {
         println!("{}", token_line(&stats));
     }
-    let roles = usage::role_totals(&events);
     if roles.len() > 1 {
         for role in roles {
             let t = role.totals;
@@ -1608,6 +1679,11 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
         executor: executor
             .as_mut()
             .map(|m| -> &mut dyn ModelProvider { m.as_mut() }),
+        planner: None,
+        launcher: Some(&launch::ProcessLauncher {
+            state_dir: state_dir.clone(),
+            config: Some(config_file.clone()).filter(|p| p.is_file()),
+        }),
     };
     let report = resume_run(
         services,
@@ -2051,6 +2127,7 @@ fn cmd_runs(state_dir: Option<PathBuf>) -> Result<ExitCode, String> {
             .filter_map(Result::ok)
             .filter(|e| e.path().is_dir())
             .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|id| !paths::is_executor_run(&state_dir, id))
             .collect(),
         Err(_) => Vec::new(),
     };
