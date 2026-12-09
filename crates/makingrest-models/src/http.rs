@@ -4,6 +4,7 @@
 use crate::ModelError;
 use serde_json::Value;
 use std::fmt;
+use std::io::{BufRead, BufReader};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_ERROR_CHARS: usize = 2000;
@@ -96,22 +97,63 @@ impl Http {
     /// Posts `body` as JSON and returns the parsed reply. HTTP errors carry the provider's
     /// own error message when it gave one.
     pub(crate) fn post_json(&self, url: &str, body: &Value) -> Result<Value, ModelError> {
+        let text = self
+            .send(url, body)?
+            .into_string()
+            .map_err(|e| ModelError::Transport(format!("reading the response: {e}")))?;
+        serde_json::from_str(&text).map_err(|e| {
+            ModelError::BadResponse(format!("response is not JSON ({e}): {}", self.scrub(&text)))
+        })
+    }
+
+    /// Posts `body` and reads the reply as server sent events, passing each event's name
+    /// and JSON data to `on_event` as it arrives. Data that is not JSON is skipped.
+    pub(crate) fn post_stream(
+        &self,
+        url: &str,
+        body: &Value,
+        on_event: &mut dyn FnMut(&str, Value) -> Result<(), ModelError>,
+    ) -> Result<(), ModelError> {
+        let reader = BufReader::new(self.send(url, body)?.into_reader());
+        let mut event = String::new();
+        let mut data = String::new();
+        for line in reader.lines() {
+            let line = line.map_err(|e| {
+                ModelError::Transport(self.scrub(&format!("reading the stream: {e}")))
+            })?;
+            let line = line.strip_suffix('\r').unwrap_or(&line);
+            if line.is_empty() {
+                if !data.is_empty()
+                    && let Ok(value) = serde_json::from_str::<Value>(&data)
+                {
+                    on_event(&event, value)?;
+                }
+                event.clear();
+                data.clear();
+            } else if let Some(name) = line.strip_prefix("event:") {
+                event = name.trim().to_string();
+            } else if let Some(more) = line.strip_prefix("data:") {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(more.strip_prefix(' ').unwrap_or(more));
+            }
+        }
+        if !data.is_empty()
+            && let Ok(value) = serde_json::from_str::<Value>(&data)
+        {
+            on_event(&event, value)?;
+        }
+        Ok(())
+    }
+
+    fn send(&self, url: &str, body: &Value) -> Result<ureq::Response, ModelError> {
         let mut request = self.agent.post(url).set("Content-Type", "application/json");
         for (name, value) in &self.headers {
             request = request.set(name, value.as_str());
         }
         match request.send_string(&body.to_string()) {
-            Ok(response) => {
-                let text = response
-                    .into_string()
-                    .map_err(|e| ModelError::Transport(format!("reading the response: {e}")))?;
-                serde_json::from_str(&text).map_err(|e| {
-                    ModelError::BadResponse(format!(
-                        "response is not JSON ({e}): {}",
-                        self.scrub(&text)
-                    ))
-                })
-            }
+            Ok(response) => Ok(response),
             Err(ureq::Error::Status(status, response)) => {
                 let header = response
                     .header("retry-after-ms")

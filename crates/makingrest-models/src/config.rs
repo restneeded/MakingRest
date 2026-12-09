@@ -4,9 +4,9 @@
 //! corrects capability guesses. It never holds API keys. A provider names the environment
 //! variable its key lives in with `api_key_env`.
 
-use crate::ModelError;
 use crate::capabilities::CapabilityOverrides;
 use crate::registry::{ProviderKind, ReasoningPassback};
+use crate::{Effort, ModelError};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -147,8 +147,16 @@ pub struct ProviderEntry {
     #[serde(default)]
     pub extra_body: Map<String, Value>,
     pub reasoning_passback: Option<ReasoningPassback>,
-    /// Token budget for extended thinking on Anthropic and Gemini.
+    /// Token budget for extended thinking on Gemini and on Claude models before 4.6.
+    /// Later Claude models refuse a budget; set `effort` for them instead.
     pub thinking_budget: Option<u32>,
+    /// How hard the model thinks: low, medium, high, xhigh, or max. Sent to Anthropic as
+    /// `output_config.effort` and to OpenAI style reasoning models as `reasoning_effort`.
+    pub effort: Option<Effort>,
+    /// Stream replies. On by default for Anthropic. Turn it off for a proxy that cannot.
+    pub stream: Option<bool>,
+    /// Ask Anthropic to cache the repeated start of each request. On by default.
+    pub prompt_cache: Option<bool>,
     pub timeout_secs: Option<u64>,
     /// Capability overrides for every model of this provider.
     #[serde(default)]
@@ -164,6 +172,7 @@ pub struct ModelEntry {
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
     pub thinking_budget: Option<u32>,
+    pub effort: Option<Effort>,
 }
 
 impl ModelEntry {
@@ -246,6 +255,9 @@ context_window = 65536
 [models."anthropic:claude-opus-4-1"]
 thinking_budget = 8000
 images = true
+
+[models."anthropic:claude-opus-5-5"]
+effort = "xhigh"
 "#,
         )
         .unwrap();
@@ -259,6 +271,10 @@ images = true
         assert_eq!(
             config.models["anthropic:claude-opus-4-1"].thinking_budget,
             Some(8000)
+        );
+        assert_eq!(
+            config.models["anthropic:claude-opus-5-5"].effort,
+            Some(Effort::Xhigh)
         );
     }
 

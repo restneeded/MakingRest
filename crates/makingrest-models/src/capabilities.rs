@@ -141,9 +141,13 @@ pub fn builtin(kind: ProviderKind, model: &str, local: bool) -> Capabilities {
     let has = |needle: &str| m.contains(needle);
 
     if kind == ProviderKind::Anthropic || has("claude") {
-        let reasoning = has("3-7") || has("-4") || has("opus-4") || has("sonnet-4");
-        let old = has("claude-3-opus") || has("claude-3-haiku") || has("claude-3-sonnet");
-        return caps(true, reasoning, 200_000, if old { 4_096 } else { 8_192 });
+        let claude = Claude::parse(&m);
+        return caps(
+            true,
+            claude.reasoning(),
+            claude.context_window(),
+            claude.max_output(),
+        );
     }
     if kind == ProviderKind::Gemini || has("gemini") {
         let reasoning = has("2.5") || has("gemini-3") || has("thinking");
@@ -194,6 +198,128 @@ pub fn builtin(kind: ProviderKind, model: &str, local: bool) -> Capabilities {
     caps(true, reasoning, 128_000, 8_192)
 }
 
+/// How a Claude model takes its thinking settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeThinking {
+    /// Claude 4.6 and later: `{type: "adaptive"}`, with depth set by `effort`. A token
+    /// budget is refused. `summarize` says the model hides its reasoning unless asked for
+    /// a summary with `display: "summarized"`.
+    Adaptive { summarize: bool },
+    /// Earlier models: `{type: "enabled", budget_tokens}`, only when a budget is set.
+    Budget,
+    /// Models without extended thinking.
+    None,
+}
+
+/// A Claude model as its id names it: family and version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Claude {
+    family: ClaudeFamily,
+    /// Major and minor version, such as (4, 5). (0, 0) when the id has none.
+    version: (u32, u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaudeFamily {
+    Opus,
+    Sonnet,
+    Haiku,
+    /// Fable and Mythos, which are newer than any version number says.
+    Frontier,
+    Unknown,
+}
+
+impl Claude {
+    /// Reads ids such as `claude-opus-5-5`, `claude-sonnet-4-5-20250929`,
+    /// `claude-3-7-sonnet-20250219`, `anthropic.claude-haiku-4-5-v1:0`, or
+    /// `anthropic/claude-sonnet-4.5`. Dates and other long numbers are skipped.
+    pub fn parse(model: &str) -> Self {
+        let m = model.to_ascii_lowercase();
+        let family = if m.contains("fable") || m.contains("mythos") {
+            ClaudeFamily::Frontier
+        } else if m.contains("opus") {
+            ClaudeFamily::Opus
+        } else if m.contains("sonnet") {
+            ClaudeFamily::Sonnet
+        } else if m.contains("haiku") {
+            ClaudeFamily::Haiku
+        } else {
+            ClaudeFamily::Unknown
+        };
+        let after = m.find("claude").map_or(m.as_str(), |i| &m[i..]);
+        let numbers: Vec<u32> = after
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty() && t.len() <= 2 && t.chars().all(|c| c.is_ascii_digit()))
+            .filter_map(|t| t.parse().ok())
+            .collect();
+        let version = match numbers.as_slice() {
+            [major, minor, ..] => (*major, *minor),
+            [major] => (*major, 0),
+            [] => (0, 0),
+        };
+        Self { family, version }
+    }
+
+    /// Claude 4.6 and later, Haiku 5 and later, and Fable and Mythos.
+    fn adaptive(self) -> bool {
+        match self.family {
+            ClaudeFamily::Frontier => true,
+            ClaudeFamily::Haiku => self.version >= (5, 0),
+            ClaudeFamily::Opus | ClaudeFamily::Sonnet | ClaudeFamily::Unknown => {
+                self.version >= (4, 6)
+            }
+        }
+    }
+
+    pub fn thinking(self) -> ClaudeThinking {
+        if self.adaptive() {
+            // Claude Opus 4.6 and Sonnet 4.6 summarize by default. Later models do not.
+            let summarize = self.family == ClaudeFamily::Frontier || self.version >= (4, 7);
+            ClaudeThinking::Adaptive { summarize }
+        } else if self.reasoning() {
+            ClaudeThinking::Budget
+        } else {
+            ClaudeThinking::None
+        }
+    }
+
+    fn reasoning(self) -> bool {
+        self.adaptive() || self.version >= (4, 0) || self.version == (3, 7)
+    }
+
+    fn context_window(self) -> u32 {
+        if self.adaptive() { 1_000_000 } else { 200_000 }
+    }
+
+    /// The most the API allows in one reply, or `None` for an id MakingRest does not
+    /// recognise.
+    pub fn output_limit(self) -> Option<u32> {
+        match (self.family, self.version) {
+            _ if self.adaptive() => Some(128_000),
+            (ClaudeFamily::Opus, (4, 0) | (4, 1)) => Some(32_000),
+            (_, v) if v >= (4, 0) || v == (3, 7) => Some(64_000),
+            (_, (3, 5)) => Some(8_192),
+            (_, (3, _)) => Some(4_096),
+            _ => None,
+        }
+    }
+
+    /// The reply limit asked for by default. Current models allow up to 128K, but replies
+    /// that long are rare in an agent loop and need streaming, so 64K leaves room for
+    /// thinking and a large file without reserving the whole budget.
+    fn max_output(self) -> u32 {
+        match (self.family, self.version) {
+            _ if self.adaptive() => 64_000,
+            (ClaudeFamily::Opus, (4, 0) | (4, 1)) => 32_000,
+            (_, v) if v >= (4, 0) || v == (3, 7) => 64_000,
+            (_, (3, 5)) => 8_192,
+            (_, (3, _)) => 4_096,
+            // An id without a version that MakingRest recognises.
+            _ => 16_000,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +345,116 @@ mod tests {
 
         let routed = builtin(ProviderKind::OpenAiCompat, "stealth/tinsel-alpha", false);
         assert!(routed.images && routed.tools);
+    }
+
+    #[test]
+    fn claude_ids_give_the_right_window_limit_and_thinking() {
+        let cases = [
+            (
+                "claude-opus-5-5",
+                1_000_000,
+                64_000,
+                ClaudeThinking::Adaptive { summarize: true },
+            ),
+            (
+                "claude-sonnet-5-5",
+                1_000_000,
+                64_000,
+                ClaudeThinking::Adaptive { summarize: true },
+            ),
+            (
+                "claude-haiku-5-5",
+                1_000_000,
+                64_000,
+                ClaudeThinking::Adaptive { summarize: true },
+            ),
+            (
+                "claude-fable-5-2",
+                1_000_000,
+                64_000,
+                ClaudeThinking::Adaptive { summarize: true },
+            ),
+            (
+                "claude-mythos-5-2",
+                1_000_000,
+                64_000,
+                ClaudeThinking::Adaptive { summarize: true },
+            ),
+            (
+                "claude-opus-4-8",
+                1_000_000,
+                64_000,
+                ClaudeThinking::Adaptive { summarize: true },
+            ),
+            (
+                "claude-opus-4-6",
+                1_000_000,
+                64_000,
+                ClaudeThinking::Adaptive { summarize: false },
+            ),
+            (
+                "claude-sonnet-4-6",
+                1_000_000,
+                64_000,
+                ClaudeThinking::Adaptive { summarize: false },
+            ),
+            (
+                "claude-sonnet-4-5-20250929",
+                200_000,
+                64_000,
+                ClaudeThinking::Budget,
+            ),
+            ("claude-haiku-4-5", 200_000, 64_000, ClaudeThinking::Budget),
+            (
+                "claude-opus-4-1-20250805",
+                200_000,
+                32_000,
+                ClaudeThinking::Budget,
+            ),
+            (
+                "claude-opus-4-20250514",
+                200_000,
+                32_000,
+                ClaudeThinking::Budget,
+            ),
+            (
+                "claude-3-7-sonnet-20250219",
+                200_000,
+                64_000,
+                ClaudeThinking::Budget,
+            ),
+            (
+                "claude-3-5-haiku-20241022",
+                200_000,
+                8_192,
+                ClaudeThinking::None,
+            ),
+            (
+                "claude-3-opus-20240229",
+                200_000,
+                4_096,
+                ClaudeThinking::None,
+            ),
+            (
+                "anthropic.claude-sonnet-5-5",
+                1_000_000,
+                64_000,
+                ClaudeThinking::Adaptive { summarize: true },
+            ),
+            (
+                "anthropic/claude-sonnet-4.5",
+                200_000,
+                64_000,
+                ClaudeThinking::Budget,
+            ),
+        ];
+        for (id, window, out, thinking) in cases {
+            let c = builtin(ProviderKind::Anthropic, id, false);
+            assert_eq!(c.context_window, window, "{id}");
+            assert_eq!(c.max_output_tokens, out, "{id}");
+            assert_eq!(c.reasoning, thinking != ClaudeThinking::None, "{id}");
+            assert_eq!(Claude::parse(id).thinking(), thinking, "{id}");
+        }
     }
 
     #[test]

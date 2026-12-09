@@ -9,13 +9,19 @@
 //! * With extended thinking on, replies carry `thinking` blocks with signatures (or
 //!   `redacted_thinking` blocks). These must come back unchanged in the assistant turn
 //!   while tool use is going on, so the whole content array is kept and resent.
+//! * Claude 4.6 and later take `thinking: {type: "adaptive"}` and an `effort`, and refuse a
+//!   token budget. Earlier models take a budget. `capabilities::Claude` says which.
+//! * Prompt caching matches on the start of the request, so the system prompt carries a
+//!   cache marker and the request asks for automatic caching of the conversation so far.
+//! * Replies stream as server sent events when `stream` is on. The events are put back
+//!   together into the same JSON a plain request returns, so one parser reads both.
 
 use crate::http::{HeaderValue, Http, Secret, arguments_object, merge_extra};
 use crate::media::parse_data_url;
 use crate::registry::ProviderSettings;
 use crate::{
-    Capabilities, ContentPart, Message, ModelError, ModelProvider, ModelRequest, ModelResponse,
-    Reasoning, ReasoningFormat, Role, ToolCall, Usage,
+    Capabilities, Claude, ClaudeThinking, ContentPart, Effort, LiveDelta, Message, ModelError,
+    ModelProvider, ModelRequest, ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage,
 };
 use serde_json::{Map, Value, json};
 
@@ -28,7 +34,13 @@ pub struct Anthropic {
     url: String,
     http: Http,
     extra_body: Map<String, Value>,
+    thinking: ClaudeThinking,
     thinking_budget: Option<u32>,
+    effort: Option<Effort>,
+    /// The API's own reply limit for this model, when MakingRest knows it.
+    output_limit: Option<u32>,
+    stream: bool,
+    prompt_cache: bool,
     capabilities: Capabilities,
 }
 
@@ -51,13 +63,19 @@ impl Anthropic {
         if let Some(limit) = settings.max_output_tokens {
             capabilities.max_output_tokens = limit;
         }
+        let claude = Claude::parse(&model);
         Self {
             label: format!("{}:{model}", settings.provider),
             url: format!("{base}/v1/messages"),
+            thinking: claude.thinking(),
+            output_limit: claude.output_limit(),
             model,
             http: Http::new(settings.timeout, headers).with_secret(settings.api_key.as_ref()),
             extra_body: settings.extra_body,
             thinking_budget: settings.thinking_budget,
+            effort: settings.effort,
+            stream: settings.stream,
+            prompt_cache: settings.prompt_cache,
             capabilities,
         }
     }
@@ -72,14 +90,17 @@ impl Anthropic {
                     continue;
                 }
                 Role::User => ("user", user_blocks(&message.content)),
-                Role::Tool => (
-                    "user",
-                    vec![json!({
+                Role::Tool => {
+                    let mut block = json!({
                         "type": "tool_result",
                         "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
                         "content": message.text(),
-                    })],
-                ),
+                    });
+                    if message.is_error {
+                        block["is_error"] = json!(true);
+                    }
+                    ("user", vec![block])
+                }
                 Role::Assistant => ("assistant", assistant_blocks(message)),
             };
             match turns.last_mut() {
@@ -95,12 +116,51 @@ impl Anthropic {
         let mut max_tokens = self.capabilities.max_output_tokens;
         let mut body = json!({ "model": self.model, "messages": messages });
         if !system.is_empty() {
-            body["system"] = json!(system.join("\n\n"));
+            let mut block = json!({ "type": "text", "text": system.join("\n\n") });
+            if self.prompt_cache {
+                // The tools and system prompt never change during a run, so they get a
+                // marker of their own that later turns always read back.
+                block["cache_control"] = json!({ "type": "ephemeral" });
+            }
+            body["system"] = json!([block]);
         }
-        if let Some(budget) = self.thinking_budget {
-            body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
-            // The budget counts against max_tokens, so leave room for the visible reply.
-            max_tokens += budget;
+        if self.prompt_cache {
+            // Automatic caching moves a second marker to the end of each request, so every
+            // turn reads the conversation before it from the cache.
+            body["cache_control"] = json!({ "type": "ephemeral" });
+        }
+        match self.thinking {
+            ClaudeThinking::Adaptive { summarize } => {
+                body["thinking"] = if summarize {
+                    // Without this the reasoning comes back empty, and the run view has
+                    // nothing to show of what the model was thinking.
+                    json!({ "type": "adaptive", "display": "summarized" })
+                } else {
+                    json!({ "type": "adaptive" })
+                };
+                if let Some(effort) = self.effort {
+                    body["output_config"] = json!({ "effort": effort.as_str() });
+                }
+            }
+            ClaudeThinking::Budget | ClaudeThinking::None => {
+                if let Some(budget) = self.thinking_budget {
+                    // The budget counts against max_tokens, so leave room for the visible
+                    // reply, within what the model allows.
+                    let wanted = max_tokens.saturating_add(budget);
+                    max_tokens = self.output_limit.map_or(wanted, |limit| wanted.min(limit));
+                    // When the model's limit cut the total, the budget gives way so the
+                    // reply keeps some room. The API needs the budget under max_tokens.
+                    let budget = if max_tokens < wanted {
+                        budget.min(max_tokens.saturating_sub(4096)).max(1024)
+                    } else {
+                        budget
+                    };
+                    body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+                }
+            }
+        }
+        if let Some(limit) = self.output_limit {
+            max_tokens = max_tokens.min(limit);
         }
         body["max_tokens"] = json!(max_tokens);
         if !request.tools.is_empty() {
@@ -169,13 +229,221 @@ impl ModelProvider for Anthropic {
     }
 
     fn complete(&mut self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
-        let body = self.request_body(request);
-        let reply = self.http.post_json(&self.url, &body)?;
+        self.complete_live(request, &mut |_| {})
+    }
+
+    fn complete_live(
+        &mut self,
+        request: &ModelRequest,
+        live: &mut dyn FnMut(LiveDelta),
+    ) -> Result<ModelResponse, ModelError> {
+        let mut body = self.request_body(request);
+        if self.stream {
+            body["stream"] = json!(true);
+        }
+        let reply = match self.send(&body, live) {
+            Err(error) if thinking_mismatch(&error) => {
+                // The reasoning sent back no longer matches the conversation, because an
+                // earlier message changed or another model wrote it. The API takes the
+                // history without it, so try once more that way.
+                strip_thinking(&mut body);
+                self.send(&body, live)?
+            }
+            other => other?,
+        };
         parse_response(&reply).map_err(|e| match e {
             ModelError::Rejected(m) => ModelError::Rejected(self.http.scrub(&m)),
             other => other,
         })
     }
+}
+
+impl Anthropic {
+    fn send(&self, body: &Value, live: &mut dyn FnMut(LiveDelta)) -> Result<Value, ModelError> {
+        if body.get("stream") == Some(&json!(true)) {
+            let mut message = StreamedMessage::default();
+            self.http.post_stream(&self.url, body, &mut |event, data| {
+                message.add(event, data, live)
+            })?;
+            message.finish()
+        } else {
+            self.http.post_json(&self.url, body)
+        }
+    }
+}
+
+/// The 400 Claude gives when a thinking block sent back is bound to a different
+/// conversation or model.
+fn thinking_mismatch(error: &ModelError) -> bool {
+    match error {
+        ModelError::Http {
+            status: 400, body, ..
+        } => {
+            let body = body.to_ascii_lowercase();
+            body.contains("thinking") && body.contains("signature")
+        }
+        _ => false,
+    }
+}
+
+/// Removes every thinking block from the history. Each turn keeps its text and tool calls.
+fn strip_thinking(body: &mut Value) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for message in messages {
+        let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        content.retain(|block| {
+            !matches!(
+                block["type"].as_str(),
+                Some("thinking" | "redacted_thinking")
+            )
+        });
+        if content.is_empty() {
+            content.push(json!({ "type": "text", "text": "(no reply)" }));
+        }
+    }
+}
+
+/// A streamed reply put back together into the JSON a plain request returns.
+#[derive(Default)]
+struct StreamedMessage {
+    message: Option<Value>,
+    blocks: Vec<Value>,
+    /// The raw JSON text of each tool call's input, by block index.
+    inputs: Vec<String>,
+    stopped: bool,
+}
+
+impl StreamedMessage {
+    fn add(
+        &mut self,
+        event: &str,
+        data: Value,
+        live: &mut dyn FnMut(LiveDelta),
+    ) -> Result<(), ModelError> {
+        let kind = data.get("type").and_then(Value::as_str).unwrap_or(event);
+        match kind {
+            "message_start" => self.message = data.get("message").cloned(),
+            "content_block_start" => {
+                let index = block_index(&data);
+                let block = data.get("content_block").cloned().unwrap_or(Value::Null);
+                if block["type"] == "tool_use"
+                    && let Some(name) = block["name"].as_str()
+                {
+                    live(LiveDelta::ToolStart(name.to_string()));
+                }
+                if self.blocks.len() <= index {
+                    self.blocks.resize(index + 1, Value::Null);
+                    self.inputs.resize(index + 1, String::new());
+                }
+                self.blocks[index] = block;
+            }
+            "content_block_delta" => {
+                let index = block_index(&data);
+                let delta = &data["delta"];
+                let Some(block) = self.blocks.get_mut(index) else {
+                    return Ok(());
+                };
+                match delta["type"].as_str() {
+                    Some("text_delta") => {
+                        let piece = delta["text"].as_str().unwrap_or_default();
+                        append(block, "text", piece);
+                        live(LiveDelta::Text(piece.to_string()));
+                    }
+                    Some("thinking_delta") => {
+                        let piece = delta["thinking"].as_str().unwrap_or_default();
+                        append(block, "thinking", piece);
+                        live(LiveDelta::Thinking(piece.to_string()));
+                    }
+                    Some("signature_delta") => {
+                        append(
+                            block,
+                            "signature",
+                            delta["signature"].as_str().unwrap_or_default(),
+                        );
+                    }
+                    Some("input_json_delta") => {
+                        let piece = delta["partial_json"].as_str().unwrap_or_default();
+                        self.inputs[index].push_str(piece);
+                        live(LiveDelta::ToolInput(piece.to_string()));
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                let index = block_index(&data);
+                if let Some(block) = self.blocks.get_mut(index)
+                    && block["type"] == "tool_use"
+                    && !self.inputs[index].trim().is_empty()
+                {
+                    block["input"] = serde_json::from_str(&self.inputs[index]).map_err(|e| {
+                        ModelError::BadResponse(format!("tool input is not JSON ({e})"))
+                    })?;
+                }
+            }
+            "message_delta" => {
+                let message = self.message.get_or_insert_with(|| json!({}));
+                if let Some(reason) = data["delta"].get("stop_reason") {
+                    message["stop_reason"] = reason.clone();
+                }
+                if let Some(Value::Object(usage)) = data.get("usage") {
+                    for (key, value) in usage {
+                        if !value.is_null() {
+                            message["usage"][key] = value.clone();
+                        }
+                    }
+                }
+            }
+            "message_stop" => self.stopped = true,
+            "error" => {
+                let error = &data["error"];
+                let message = error["message"].as_str().unwrap_or("no message given");
+                // An error in the middle of a stream has no HTTP status of its own. Give
+                // the ones that mean "try again" the status they would have had.
+                let status = match error["type"].as_str() {
+                    Some("overloaded_error") => 529,
+                    Some("rate_limit_error") => 429,
+                    Some("api_error") => 500,
+                    _ => return Err(ModelError::Rejected(message.to_string())),
+                };
+                return Err(ModelError::Http {
+                    status,
+                    body: message.to_string(),
+                    retry_after: None,
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Value, ModelError> {
+        if !self.stopped {
+            return Err(ModelError::Transport(
+                "the reply stream ended before the reply was complete".into(),
+            ));
+        }
+        let mut message = self.message.unwrap_or_else(|| json!({}));
+        message["content"] =
+            Value::Array(self.blocks.into_iter().filter(|b| !b.is_null()).collect());
+        Ok(message)
+    }
+}
+
+fn block_index(data: &Value) -> usize {
+    data["index"]
+        .as_u64()
+        .and_then(|i| usize::try_from(i).ok())
+        .unwrap_or(0)
+}
+
+fn append(block: &mut Value, key: &str, piece: &str) {
+    let mut text = block[key].as_str().unwrap_or_default().to_string();
+    text.push_str(piece);
+    block[key] = json!(text);
 }
 
 pub fn parse_response(value: &Value) -> Result<ModelResponse, ModelError> {
@@ -323,7 +591,11 @@ mod tests {
         assert_eq!(req.header("x-api-key"), Some("ant-key"));
         assert_eq!(req.header("anthropic-version"), Some(API_VERSION));
         let body = &req.body;
-        assert_eq!(body["system"], "be brief");
+        assert_eq!(body["system"][0]["text"], "be brief");
+        assert!(body["system"][0].get("cache_control").is_none());
+        assert!(body.get("cache_control").is_none());
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("stream").is_none());
         assert_eq!(body["max_tokens"], 1000);
         assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
         let messages = body["messages"].as_array().unwrap();
@@ -392,6 +664,209 @@ mod tests {
         let resent = seen.recv().unwrap();
         assert_eq!(resent.body["messages"][1]["role"], "assistant");
         assert_eq!(resent.body["messages"][1]["content"], content);
+    }
+
+    fn current(model: &str, base: &str) -> Anthropic {
+        let settings = crate::registry::resolve(
+            &format!("anthropic:{model}"),
+            &crate::config::Config::default(),
+            &|name| (name == "ANTHROPIC_API_KEY").then(|| "k".to_string()),
+            &crate::registry::Overrides::default(),
+        )
+        .unwrap()
+        .settings;
+        let mut settings = settings;
+        settings.base_url = base.to_string();
+        Anthropic::new(model, settings)
+    }
+
+    #[test]
+    fn current_models_get_adaptive_thinking_effort_caching_and_error_flags() {
+        let mut p = current("claude-opus-5-5", "http://unused");
+        p.thinking_budget = Some(8000);
+        p.effort = Some(Effort::Xhigh);
+        let mut req = request();
+        req.messages[3] = Message::tool_error("t1", "no such file");
+        let body = p.request_body(&req);
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "adaptive", "display": "summarized"})
+        );
+        assert_eq!(body["output_config"]["effort"], "xhigh");
+        // A budget is refused by these models, so it is not sent.
+        assert!(body["thinking"].get("budget_tokens").is_none());
+        assert_eq!(body["max_tokens"], 64_000);
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(body["cache_control"]["type"], "ephemeral");
+        let results = &body["messages"][2]["content"];
+        assert_eq!(results[0]["is_error"], true);
+        assert!(results[1].get("is_error").is_none());
+        assert!(p.stream);
+    }
+
+    #[test]
+    fn opus_4_6_thinks_adaptively_without_asking_for_a_summary() {
+        let body = current("claude-opus-4-6", "http://unused").request_body(&request());
+        assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+        assert!(body.get("output_config").is_none());
+    }
+
+    #[test]
+    fn a_thinking_budget_stays_inside_the_model_limit() {
+        let mut p = current("claude-sonnet-4-5", "http://unused");
+        p.thinking_budget = Some(8000);
+        let body = p.request_body(&request());
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["thinking"]["budget_tokens"], 8000);
+        assert_eq!(body["max_tokens"], 64_000);
+        // An old model without a budget gets no thinking field at all.
+        let plain = current("claude-3-5-haiku-20241022", "http://unused").request_body(&request());
+        assert!(plain.get("thinking").is_none());
+        assert_eq!(plain["max_tokens"], 8_192);
+    }
+
+    fn sse(events: &[Value]) -> String {
+        let mut out = String::new();
+        for event in events {
+            let name = event["type"].as_str().unwrap();
+            out.push_str(&format!("event: {name}\ndata: {event}\n\n"));
+        }
+        out
+    }
+
+    #[test]
+    fn a_streamed_reply_is_put_back_together_and_shown_as_it_arrives() {
+        let stream = sse(&[
+            json!({"type": "message_start", "message": {"type": "message", "role": "assistant", "content": [], "usage": {"input_tokens": 10, "cache_read_input_tokens": 90, "output_tokens": 1}}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Read a "}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "first."}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig-1"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "ping"}),
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Reading."}}),
+            json!({"type": "content_block_stop", "index": 1}),
+            json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "{\"path\":"}}),
+            json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "\"a\"}"}}),
+            json!({"type": "content_block_stop", "index": 2}),
+            json!({"type": "content_block_start", "index": 3, "content_block": {"type": "tool_use", "id": "toolu_2", "name": "list_dir", "input": {}}}),
+            json!({"type": "content_block_stop", "index": 3}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 42}}),
+            json!({"type": "message_stop"}),
+        ]);
+        let (base, seen) = serve(vec![(200, stream)]);
+        let mut p = current("claude-opus-5-5", &base);
+        let mut shown = Vec::new();
+        let reply = p
+            .complete_live(&request(), &mut |delta| shown.push(delta))
+            .unwrap();
+        assert_eq!(seen.recv().unwrap().body["stream"], true);
+
+        assert_eq!(reply.message.text(), "Reading.");
+        assert_eq!(reply.message.tool_calls.len(), 2);
+        assert_eq!(reply.message.tool_calls[0].arguments, r#"{"path":"a"}"#);
+        assert_eq!(reply.message.tool_calls[1].arguments, "{}");
+        let reasoning = reply.message.reasoning.unwrap();
+        assert_eq!(reasoning.text.as_deref(), Some("Read a first."));
+        // The thinking block goes back with its signature, as the API needs.
+        assert_eq!(reasoning.blocks[0]["signature"], "sig-1");
+        assert_eq!(reasoning.blocks[2]["input"]["path"], "a");
+        assert_eq!(reply.finish_reason.as_deref(), Some("tool_use"));
+        let usage = reply.usage.unwrap();
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.cached_tokens, 90);
+        assert_eq!(usage.completion_tokens, 42);
+        assert_eq!(
+            shown,
+            vec![
+                LiveDelta::Thinking("Read a ".into()),
+                LiveDelta::Thinking("first.".into()),
+                LiveDelta::Text("Reading.".into()),
+                LiveDelta::ToolStart("read_file".into()),
+                LiveDelta::ToolInput("{\"path\":".into()),
+                LiveDelta::ToolInput("\"a\"}".into()),
+                LiveDelta::ToolStart("list_dir".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_broken_or_overloaded_stream_can_be_tried_again() {
+        let cut = sse(&[
+            json!({"type": "message_start", "message": {"type": "message", "content": []}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ]);
+        let overloaded = sse(&[
+            json!({"type": "message_start", "message": {"type": "message", "content": []}}),
+            json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
+        ]);
+        let invalid = sse(&[
+            json!({"type": "error", "error": {"type": "invalid_request_error", "message": "bad"}}),
+        ]);
+        let (base, _seen) = serve(vec![(200, cut), (200, overloaded), (200, invalid)]);
+        let mut p = current("claude-sonnet-5-5", &base);
+        let first = p.complete(&request()).unwrap_err();
+        assert!(matches!(first, ModelError::Transport(_)), "{first:?}");
+        assert!(first.is_retryable());
+        let second = p.complete(&request()).unwrap_err();
+        assert!(
+            matches!(second, ModelError::Http { status: 529, .. }),
+            "{second:?}"
+        );
+        assert!(second.is_retryable());
+        let third = p.complete(&request()).unwrap_err();
+        assert!(!third.is_retryable(), "{third:?}");
+    }
+
+    #[test]
+    fn reasoning_the_api_will_not_take_back_is_stripped_and_tried_once_more() {
+        let content = json!([
+            {"type": "thinking", "thinking": "Need a.", "signature": "sig-abc"},
+            {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "a"}}
+        ]);
+        let mismatch = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."}}"#;
+        let done = json!({"type": "message", "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"}).to_string();
+        let (base, seen) = serve(vec![(400, mismatch.to_string()), (200, done)]);
+        let mut p = provider(&base);
+        let req = ModelRequest {
+            messages: vec![
+                Message::user("go"),
+                Message::assistant(
+                    None,
+                    vec![ToolCall {
+                        id: "toolu_1".into(),
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"a"}"#.into(),
+                    }],
+                )
+                .with_reasoning(Some(Reasoning {
+                    format: ReasoningFormat::Anthropic,
+                    text: Some("Need a.".into()),
+                    blocks: content.as_array().unwrap().clone(),
+                })),
+                Message::tool_result("toolu_1", "A"),
+            ],
+            tools: vec![],
+        };
+        assert_eq!(p.complete(&req).unwrap().message.text(), "ok");
+        let first = seen.recv().unwrap();
+        assert_eq!(first.body["messages"][1]["content"][0]["type"], "thinking");
+        let second = seen.recv().unwrap();
+        let resent = second.body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(resent.len(), 1);
+        assert_eq!(resent[0]["type"], "tool_use");
+
+        // Any other 400 is not retried.
+        let (base, seen) = serve(vec![(
+            400,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad tools"}}"#
+                .into(),
+        )]);
+        assert!(provider(&base).complete(&req).is_err());
+        seen.recv().unwrap();
+        assert!(seen.try_recv().is_err());
     }
 
     #[test]

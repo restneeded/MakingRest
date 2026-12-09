@@ -2,6 +2,7 @@
 //! for, feed the results back, and repeat until the model calls `finish` or a budget runs
 //! out. Every step is written to the event log as it happens.
 
+use crate::draft::Draft;
 use crate::eventlog::{EventKind, EventLog, EventLogError};
 use makingrest_models::{Message, ModelError, ModelProvider, ModelRequest, ModelResponse};
 use makingrest_tools::{ToolContext, Toolbox};
@@ -178,7 +179,8 @@ pub fn run(
             tools: specs.clone(),
         };
         let response =
-            match complete_with_retry(model, &request, log, steps, start, budget, &|| false)? {
+            match complete_with_retry(model, &request, log, steps, start, budget, &|| false, None)?
+            {
                 Ok(response) => response,
                 Err(error) => {
                     break RunEnd::ModelFailed {
@@ -247,7 +249,7 @@ pub fn run(
                 EventKind::ToolResult,
                 json!({ "step": steps, "id": call.id, "name": call.name, "ok": result.ok, "content": result.content }),
             )?;
-            messages.push(Message::tool_result(&call.id, &result.content));
+            messages.push(Message::tool_outcome(&call.id, &result.content, result.ok));
             if let Some(summary) = result.finish_summary {
                 finished = Some(summary);
             }
@@ -278,7 +280,9 @@ pub fn run(
 
 /// Calls the model, retrying transient errors with a short backoff that never runs past
 /// the wall clock budget. The wait between tries ends early, without another try, when
-/// `stop` says the run should stop. The outer `Result` is for log failures only.
+/// `stop` says the run should stop. A streaming reply's pieces go to `draft`, which starts
+/// over with each try. The outer `Result` is for log failures only.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn complete_with_retry(
     model: &mut dyn ModelProvider,
     request: &ModelRequest,
@@ -287,10 +291,20 @@ pub(crate) fn complete_with_retry(
     start: Instant,
     budget: Budget,
     stop: &dyn Fn() -> bool,
+    mut draft: Option<&mut Draft>,
 ) -> Result<Result<ModelResponse, ModelError>, EventLogError> {
     let mut attempt = 1;
     loop {
-        match model.complete(request) {
+        if attempt > 1
+            && let Some(draft) = draft.as_deref_mut()
+        {
+            draft.restart();
+        }
+        let reply = match draft.as_deref_mut() {
+            Some(draft) => model.complete_live(request, &mut |delta| draft.add(delta)),
+            None => model.complete(request),
+        };
+        match reply {
             Ok(response) => return Ok(Ok(response)),
             Err(error) => {
                 let wait = retry_wait(&error, attempt);
@@ -589,8 +603,10 @@ mod tests {
         let started = Instant::now();
         let asked = Instant::now();
         let stop = move || asked.elapsed() > Duration::from_millis(200);
-        let result =
-            complete_with_retry(&mut model, &request, &mut log, 1, started, budget, &stop).unwrap();
+        let result = complete_with_retry(
+            &mut model, &request, &mut log, 1, started, budget, &stop, None,
+        )
+        .unwrap();
         assert!(result.is_err());
         assert!(
             started.elapsed() < Duration::from_secs(5),

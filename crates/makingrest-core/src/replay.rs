@@ -119,9 +119,12 @@ pub fn replay(events: &[Event], system: &Message) -> Replayed {
             }
             EventKind::ToolResult => {
                 tool_calls += 1;
-                messages.push(Message::tool_result(
+                // Logs from before `ok` was written count as having worked.
+                let ok = event.data["ok"].as_bool().unwrap_or(true);
+                messages.push(Message::tool_outcome(
                     text(&event.data, "id"),
                     text(&event.data, "content"),
+                    ok,
                 ));
             }
             EventKind::Compaction => {
@@ -221,6 +224,8 @@ mod tests {
         assert_eq!(r.messages[1].text(), "Goal: g");
         assert_eq!(r.messages[2].role, Role::Assistant);
         assert_eq!(r.messages[3].tool_call_id.as_deref(), Some("a"));
+        // A result logged without `ok` counts as having worked.
+        assert!(!r.messages[3].is_error);
         assert_eq!(r.interrupted.len(), 1);
         assert_eq!(r.interrupted[0].id, "b");
         assert_eq!(r.model_replies, 2);
@@ -228,6 +233,27 @@ mod tests {
         assert_eq!(r.tool_calls, 1);
         assert_eq!(r.elapsed, Duration::from_millis(400));
         assert_eq!(r.sessions, 1);
+    }
+
+    #[test]
+    fn a_failed_call_replays_as_an_error() {
+        let events = vec![
+            event(0, 0, EventKind::RunStarted, json!({})),
+            event(
+                1,
+                0,
+                EventKind::ModelMessage,
+                json!({"step": 1, "text": "", "tool_calls": [{"id": "a", "name": "shell", "arguments": "{}"}]}),
+            ),
+            event(
+                2,
+                0,
+                EventKind::ToolResult,
+                json!({"step": 1, "id": "a", "ok": false, "content": "exit 1"}),
+            ),
+        ];
+        let r = replay(&events, &Message::system("sys"));
+        assert!(r.messages[2].is_error);
     }
 
     #[test]
