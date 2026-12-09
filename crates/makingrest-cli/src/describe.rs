@@ -193,6 +193,19 @@ pub fn line(event: &Event) -> String {
                 .unwrap_or_default();
             format!("plan ({}): {}", str_field(d, "why"), steps.join("; "))
         }
+        EventKind::Advice => {
+            let asked = match d["question"].as_str() {
+                Some(question) => format!("asked \"{}\"", shorten(question, 80)),
+                None => str_field(d, "why").to_string(),
+            };
+            match d["error"].as_str() {
+                Some(error) => format!("planner advice ({asked}): failed: {}", shorten(error, 120)),
+                None => format!(
+                    "planner advice ({asked}): {}",
+                    shorten(str_field(d, "answer"), 160)
+                ),
+            }
+        }
         EventKind::Executor => match makingrest_core::delegate::unwrap(event) {
             Some((number, inner)) => {
                 let text = line(&inner);

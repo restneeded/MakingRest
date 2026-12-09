@@ -776,6 +776,8 @@ pub fn cmd_drive(args: DriveArgs) -> Result<ExitCode, String> {
         reflector: None,
         stop: Some(run.stop.clone()),
         executor: None,
+        planner: None,
+        launcher: None,
     };
     let report = start_run(services, &run_id, contract, &[], supervisor_settings)
         .map_err(|e| e.to_string())?;

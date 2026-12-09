@@ -251,12 +251,9 @@ fn message_json(message: &Message, passback: ReasoningPassback) -> Value {
 /// Parses a `/chat/completions` reply.
 pub fn parse_response(value: &Value) -> Result<ModelResponse, ModelError> {
     if let Some(error) = value.get("error") {
-        let message = error
-            .get("message")
-            .and_then(Value::as_str)
-            .or(error.as_str())
-            .unwrap_or("no message given");
-        return Err(ModelError::Rejected(message.to_string()));
+        let message =
+            crate::http::error_text(error).unwrap_or_else(|| "no message given".to_string());
+        return Err(ModelError::Rejected(message));
     }
     let choice = value
         .get("choices")

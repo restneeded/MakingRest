@@ -451,6 +451,7 @@ dl.kv.tok { font-size: 13px; margin: 2px 0 0; }
 .handoff[open] > summary::before { transform: rotate(90deg); }
 .handoff-head { display: flex; gap: 10px; align-items: baseline; min-width: 0; }
 .handoff-who { font-size: 10.5px; letter-spacing: .14em; text-transform: uppercase; font-weight: 700; color: var(--ink-2); flex: none; }
+.handoff-task { color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1 1 auto; }
 .handoff-model { font-family: var(--mono); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .handoff-state { font-family: var(--mono); font-size: 11.5px; flex: none; }
 .handoff.bad .handoff-state { color: var(--err); }
@@ -478,6 +479,9 @@ dl.kv.tok { font-size: 13px; margin: 2px 0 0; }
 .kv.tok.roles { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
 
 .ev .note > summary { cursor: pointer; color: var(--ink-3); }
+.ev.advice { box-shadow: inset 2px 0 0 var(--ink-3); }
+.ev.advice .advice-why { color: var(--ink-3); font-style: italic; }
+.ev.advice .advice-answer { color: var(--ink); margin-top: 6px; }
 .ev.goal .text { color: var(--ink); font-size: 14.5px; }
 
 /* Filters. Milestones such as the goal and the run's end always show. */

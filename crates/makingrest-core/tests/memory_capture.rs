@@ -120,6 +120,8 @@ fn run_with(
             reflector: None,
             stop: None,
             executor: None,
+            planner: None,
+            launcher: None,
         };
         start_run(services, run_id, contract, &[], settings(project, capture)).unwrap()
     };

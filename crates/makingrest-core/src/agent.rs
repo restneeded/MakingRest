@@ -13,18 +13,37 @@ use std::time::{Duration, Instant};
 
 /// After this many replies in a row with no tool call, the run ends.
 const MAX_IDLE_REPLIES: u32 = 2;
-/// Attempts per model call when the error is retryable (network, 429, 5xx).
+/// Attempts per model call when the error is retryable (network, 5xx).
 const MAX_MODEL_ATTEMPTS: u32 = 3;
+/// Attempts when the provider says it is rate limited (HTTP 429). Free and shared model
+/// pools often turn requests away for a minute or so, so these wait longer and try more.
+const MAX_RATE_LIMIT_ATTEMPTS: u32 = 5;
 /// The longest wait a provider's `Retry-After` can ask for. Longer requests are cut to
 /// this, so one rate limit cannot stall a run for minutes.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 
 /// How long to wait before attempt `attempt + 1`: what the provider asked for, capped,
-/// or else 2, 4, 8 seconds and so on.
+/// or else 2, 4, 8 seconds and so on, and 5, 10, 20, 40 seconds after a rate limit.
 pub(crate) fn retry_wait(error: &ModelError, attempt: u32) -> Duration {
     match error.retry_after() {
         Some(asked) => asked.min(MAX_RETRY_WAIT),
+        None if rate_limited(error) => {
+            Duration::from_secs(5 * 2u64.pow(attempt.saturating_sub(1))).min(MAX_RETRY_WAIT)
+        }
         None => Duration::from_secs(2u64.pow(attempt)),
+    }
+}
+
+fn rate_limited(error: &ModelError) -> bool {
+    matches!(error, ModelError::Http { status: 429, .. })
+}
+
+/// How many attempts a model call gets after this error.
+fn max_attempts(error: &ModelError) -> u32 {
+    if rate_limited(error) {
+        MAX_RATE_LIMIT_ATTEMPTS
+    } else {
+        MAX_MODEL_ATTEMPTS
     }
 }
 
@@ -102,11 +121,7 @@ pub struct RunReport {
 }
 
 pub fn system_prompt(workdir: &Path) -> String {
-    let shell = if cfg!(windows) {
-        "Windows PowerShell"
-    } else {
-        "sh"
-    };
+    let shell = makingrest_tools::shell_name();
     format!(
         "You are MakingRest, an agent working toward one goal on this computer without a person watching.\n\n\
          Working directory: {}\n\
@@ -310,7 +325,7 @@ pub(crate) fn complete_with_retry(
                 let wait = retry_wait(&error, attempt);
                 let time_left = budget.max_wall.saturating_sub(start.elapsed());
                 let retrying =
-                    error.is_retryable() && attempt < MAX_MODEL_ATTEMPTS && wait < time_left;
+                    error.is_retryable() && attempt < max_attempts(&error) && wait < time_left;
                 log.append(
                     EventKind::ModelError,
                     json!({
@@ -518,8 +533,18 @@ mod tests {
             retry_wait(&http(Some(Duration::from_secs(3600))), 1),
             MAX_RETRY_WAIT
         );
-        assert_eq!(retry_wait(&http(None), 1), Duration::from_secs(2));
-        assert_eq!(retry_wait(&http(None), 2), Duration::from_secs(4));
+        assert_eq!(retry_wait(&http(None), 1), Duration::from_secs(5));
+        assert_eq!(retry_wait(&http(None), 2), Duration::from_secs(10));
+        assert_eq!(retry_wait(&http(None), 4), Duration::from_secs(40));
+        assert_eq!(retry_wait(&http(None), 5), MAX_RETRY_WAIT);
+        assert_eq!(max_attempts(&http(None)), MAX_RATE_LIMIT_ATTEMPTS);
+        let server = ModelError::Http {
+            status: 503,
+            body: String::new(),
+            retry_after: None,
+        };
+        assert_eq!(retry_wait(&server, 2), Duration::from_secs(4));
+        assert_eq!(max_attempts(&server), MAX_MODEL_ATTEMPTS);
         assert_eq!(
             retry_wait(&ModelError::Transport("reset".into()), 1),
             Duration::from_secs(2)

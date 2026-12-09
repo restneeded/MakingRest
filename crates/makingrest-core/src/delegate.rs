@@ -18,6 +18,17 @@ use serde_json::{Value, json};
 
 pub const PLAN_TOOL: &str = "update_plan";
 pub const DELEGATE_TOOL: &str = "delegate";
+/// The executor's tool for asking the planner a question.
+pub const ASK_TOOL: &str = "ask_planner";
+/// Questions one executor run may ask the planner with `ask_planner`. The stuck ladder's
+/// own consult does not count against it.
+pub const PLANNER_QUESTIONS: u32 = 3;
+/// Most characters of `git diff` shown to the planner.
+const DIFF_CHARS: usize = 6_000;
+/// Most characters of the planner's advice passed on to the executor.
+const ADVICE_CHARS: usize = 4_000;
+/// Most characters of a failing check's output quoted in a report, from its end.
+const CHECK_OUTPUT_CHARS: usize = 1_500;
 /// Tools the planner does not get.
 pub const EXECUTOR_ONLY: &[&str] = &["write_file", "edit_file"];
 /// Most steps one handed off piece of work may take when nothing else says.
@@ -80,6 +91,9 @@ pub struct Delegation {
     pub outcome: Option<String>,
     pub steps: u32,
     pub tokens: TokenTotals,
+    /// The git worktree it worked in, when it ran beside others with `delegate_parallel`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 /// What the planner asked for in a `delegate` call.
@@ -109,10 +123,8 @@ fn kind_name(kind: EventKind) -> Value {
 
 impl EventLog for ExecutorLog<'_> {
     fn append(&mut self, kind: EventKind, data: Value) -> Result<u64, EventLogError> {
-        self.parent.append(
-            EventKind::Executor,
-            json!({"executor": self.executor, "kind": kind_name(kind), "data": data}),
-        )
+        self.parent
+            .append(EventKind::Executor, wrap(self.executor, kind, data))
     }
 
     fn len(&self) -> u64 {
@@ -132,6 +144,11 @@ impl EventLog for ExecutorLog<'_> {
             })
             .collect())
     }
+}
+
+/// The data of an `Executor` event that carries executor `number`'s own event.
+pub fn wrap(number: u32, kind: EventKind, data: Value) -> Value {
+    json!({"executor": number, "kind": kind_name(kind), "data": data})
 }
 
 /// The executor event inside an `Executor` event, with its executor number.
@@ -160,7 +177,7 @@ pub fn planner_prompt(desktop: bool) -> String {
          1. Look at the goal and the project, then write a short plan with update_plan. Each step should be a piece of work the executor can finish in a few dozen tool calls.\n\
          2. Delegate one step at a time. The executor sees only the task you write, not this conversation, so name the files, the change, and how to tell it worked, and give checks (shell commands that must exit 0) whenever you can.\n\
          3. Read each report and look at what changed. Then move on, delegate a fix that says what went wrong, or revise the plan.\n\
-         4. Use the shell only to look and to test, never to change files.\n\
+         4. Use the shell only to look and to test, not to change files. The one exception: when a report says the executor's model failed (rate limited or unreachable) rather than the work, and delegating again fails the same way, make the change yourself with the shell instead of giving up.\n\
          When the goal is met, call finish.",
     );
     if desktop {
@@ -196,7 +213,7 @@ pub fn planner_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: DELEGATE_TOOL.into(),
-            description: "Hand one piece of work to the executor, a cheaper model with the file, shell, and research tools. It sees only what you write here, so make the task stand on its own: what to change, in which files, and what done looks like. Give checks whenever you can: the executor keeps working until they pass. Returns a report of how it went and which files changed.".into(),
+            description: "Hand one piece of work to the executor, a cheaper model with the file, shell, and research tools. It sees only what you write here, so make the task stand on its own: what to change, in which files, and what done looks like. Give checks whenever you can: the executor keeps working until they pass. Returns a report of how it went and which files changed. For independent pieces in different files, delegate_parallel runs them at the same time, when it is offered.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -320,16 +337,39 @@ pub fn executor_goal(task: &str, overall: &str) -> String {
     )
 }
 
+/// One of the executor's checks as the report shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckLine {
+    pub description: String,
+    pub passed: bool,
+    /// What the check printed the last time it ran, shown when it is not passing.
+    pub output: Option<String>,
+}
+
+/// The end of `text`, where a failure's cause usually is.
+fn tail_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let rest: String = text.chars().skip(count - max).collect();
+    format!("…{rest}")
+}
+
 /// What the planner reads when the executor's run ends.
 pub struct Report<'a> {
     pub number: u32,
     pub outcome: &'a str,
     pub detail: Option<&'a str>,
     pub steps: u32,
-    /// (description, passed) for each check the executor's run had.
-    pub checks: &'a [(String, bool)],
+    /// Each check the executor's run had.
+    pub checks: &'a [CheckLine],
     /// `git status --short`, when the working directory is a git repository.
     pub changed: Option<&'a str>,
+    /// `git diff HEAD`, so the planner can review the change without reading every file.
+    pub diff: Option<&'a str>,
+    /// How many questions the executor asked the planner.
+    pub asked: u32,
     /// What the person said to the executor while it worked.
     pub person: &'a [String],
 }
@@ -344,15 +384,39 @@ impl Report<'_> {
             text.push_str("\n\nIts report:\n");
             text.push_str(&clip(detail, SUMMARY_CHARS));
         }
+        match self.outcome {
+            "model_failed" => text.push_str("\n\nThe executor's model failed, not the work: the provider turned the requests away, so nothing was tried. Delegating again may fail the same way. Try once more, and if it fails again, make the change yourself with the shell."),
+            "step_budget" | "wall_clock" | "stuck" | "model_stopped" | "context_exhausted" => text.push_str("\n\nThe work is not done. Read the failing output and the diff below, work out what is still wrong, then delegate a narrower task that names it and says how to fix it. Leave the editing to the executor."),
+            _ => {}
+        }
         if !self.checks.is_empty() {
             text.push_str("\n\nChecks:");
-            for (description, passed) in self.checks {
-                let mark = if *passed { "passed" } else { "not passing" };
-                text.push_str(&format!("\n- {description}: {mark}"));
+            for check in self.checks {
+                let mark = if check.passed {
+                    "passed"
+                } else {
+                    "not passing"
+                };
+                text.push_str(&format!("\n- {}: {mark}", check.description));
+                if let Some(output) = check
+                    .output
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|o| !check.passed && !o.is_empty())
+                {
+                    text.push_str(&format!(
+                        "\n  Last output:\n```\n{}\n```",
+                        tail_chars(output, CHECK_OUTPUT_CHARS)
+                    ));
+                }
             }
         }
-        match self.changed.map(str::trim) {
-            Some("") => text.push_str("\n\nNo files changed in the working tree."),
+        // Only the end is trimmed: a status line starts with a space that is part of its
+        // status code.
+        match self.changed.map(str::trim_end) {
+            Some(changed) if changed.trim().is_empty() => {
+                text.push_str("\n\nNo files changed in the working tree.")
+            }
             Some(changed) => {
                 let lines: Vec<&str> = changed.lines().collect();
                 text.push_str("\n\nChanged files (git status):\n");
@@ -366,6 +430,17 @@ impl Report<'_> {
             }
             None => {}
         }
+        if let Some(diff) = self.diff.map(str::trim).filter(|d| !d.is_empty()) {
+            text.push_str("\n\nDiff of tracked files (review it before you move on):\n```diff\n");
+            text.push_str(&diff_excerpt(diff));
+            text.push_str("\n```");
+        }
+        if self.asked > 0 {
+            text.push_str(&format!(
+                "\n\nThe executor asked you {} question(s) along the way.",
+                self.asked
+            ));
+        }
         if !self.person.is_empty() {
             text.push_str("\n\nThe person sent messages while the executor worked:");
             for message in self.person {
@@ -374,6 +449,114 @@ impl Report<'_> {
         }
         text
     }
+}
+
+/// What the executor reads about the planner, after its own system prompt.
+pub fn executor_prompt() -> String {
+    format!(
+        "## You are the executor\n\
+         A planner model handed you this task. It knows the whole goal and the plan; you see only your task. If something about the task is unclear, or you are unsure which of two approaches it wants, ask it with {ASK_TOOL} instead of guessing. Each question costs a call to a larger model, so you get {PLANNER_QUESTIONS} for this task: ask when it matters, not to confirm what you can check yourself. When you finish, the planner reads your summary and looks at what changed."
+    )
+}
+
+pub fn executor_specs() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        name: ASK_TOOL.into(),
+        description: format!(
+            "Ask the planner, the model that handed you this task, a question. It sees your task, the larger goal, what you did recently, the open failures, and the diff, so say what you need to know, not the background. At most {PLANNER_QUESTIONS} questions for this task."
+        ),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "What you need the planner to decide or explain."}
+            },
+            "required": ["question"]
+        }),
+    }]
+}
+
+/// What the planner is shown when an executor asks it for help. It is a single call
+/// with no tools, so everything the planner needs is in it.
+pub struct Consult<'a> {
+    /// The executor's goal: its task and the goal it belongs to.
+    pub goal: &'a str,
+    /// Why the planner is asked: the executor's question, or that it is stuck.
+    pub why: &'a str,
+    pub question: Option<&'a str>,
+    /// The executor's recent actions, newest first.
+    pub recent: &'a [String],
+    /// Failures that are still open, each with its error.
+    pub failures: &'a [String],
+    pub changed: Option<&'a str>,
+    pub diff: Option<&'a str>,
+}
+
+impl Consult<'_> {
+    pub fn prompt(&self) -> String {
+        let mut text = String::from(
+            "You are the planner of a run. You handed a task to the executor, a cheaper model, and it needs your help. You cannot call tools here: answer from what is below. Be concrete and short: say what to do next, naming the files, commands, or change, and what to stop doing if it is going in circles. If the task as written cannot work, say so plainly and say what the executor should do instead.\n\n",
+        );
+        text.push_str(&format!("## The executor's task\n{}\n\n", self.goal.trim()));
+        text.push_str(&format!("## Why you are asked\n{}\n", self.why.trim()));
+        if let Some(question) = self.question.map(str::trim).filter(|q| !q.is_empty()) {
+            text.push_str(&format!("\n## Its question\n{question}\n"));
+        }
+        if !self.recent.is_empty() {
+            text.push_str("\n## What it did recently, newest first\n");
+            for action in self.recent {
+                text.push_str(&format!("- {action}\n"));
+            }
+        }
+        if !self.failures.is_empty() {
+            text.push_str("\n## Failures still open\n");
+            for failure in self.failures {
+                text.push_str(&format!("- {failure}\n"));
+            }
+        }
+        match self.changed.map(str::trim_end) {
+            Some(changed) if changed.trim().is_empty() => {
+                text.push_str("\n## Changed files\nNone yet.\n")
+            }
+            Some(changed) => {
+                let lines: Vec<&str> = changed.lines().take(CHANGED_FILES_SHOWN).collect();
+                text.push_str(&format!(
+                    "\n## Changed files (git status)\n{}\n",
+                    lines.join("\n")
+                ));
+            }
+            None => {}
+        }
+        if let Some(diff) = self.diff.map(str::trim).filter(|d| !d.is_empty()) {
+            text.push_str(&format!(
+                "\n## Diff\n```diff\n{}\n```\n",
+                diff_excerpt(diff)
+            ));
+        }
+        text
+    }
+}
+
+/// The planner's advice as the executor gets it.
+pub fn advice_note(why: &str, answer: &str) -> String {
+    format!(
+        "The planner answered ({why}):\n{}",
+        clip(answer, ADVICE_CHARS)
+    )
+}
+
+/// The start of a diff, cut at a line end, with a note of how much was left out.
+pub fn diff_excerpt(diff: &str) -> String {
+    let diff = diff.trim();
+    if diff.chars().count() <= DIFF_CHARS {
+        return diff.to_string();
+    }
+    let cut: String = diff.chars().take(DIFF_CHARS).collect();
+    let cut = match cut.rfind('\n') {
+        Some(at) => &cut[..at],
+        None => cut.as_str(),
+    };
+    let left = diff.lines().count().saturating_sub(cut.lines().count());
+    format!("{cut}\n… {left} more lines of diff not shown")
 }
 
 /// The plan as the `Plan` event carries it.
@@ -444,27 +627,41 @@ mod tests {
 
     #[test]
     fn the_report_says_how_it_ended_what_passed_and_what_changed() {
+        let check = |description: &str, passed: bool, output: &str| CheckLine {
+            description: description.to_string(),
+            passed,
+            output: Some(output.to_string()),
+        };
         let checks = vec![
-            ("cargo test".to_string(), true),
-            ("cargo clippy".to_string(), false),
+            check("cargo test", true, "test result: ok"),
+            check("cargo clippy", false, "warning: unused variable `x`"),
         ];
         let person = vec!["use tabs".to_string()];
         let text = Report {
             number: 3,
-            outcome: "verified",
+            outcome: "step_budget",
             detail: Some("Added the parser."),
             steps: 7,
             checks: &checks,
             changed: Some(" M src/parser.rs\n?? tests/parser.rs\n"),
+            diff: Some("--- a/src/parser.rs\n+++ b/src/parser.rs\n+fn parse() {}\n"),
+            asked: 2,
             person: &person,
         }
         .text();
-        assert!(text.starts_with("Executor run 3 ended as verified after 7 steps."));
+        assert!(text.starts_with("Executor run 3 ended as step_budget after 7 steps."));
         assert!(text.contains("Added the parser."));
+        assert!(text.contains("The work is not done."));
         assert!(text.contains("- cargo test: passed"));
         assert!(text.contains("- cargo clippy: not passing"));
+        // A failing check's output is quoted; a passing one's is not.
+        assert!(text.contains("warning: unused variable `x`"));
+        assert!(!text.contains("test result: ok"));
         assert!(text.contains("?? tests/parser.rs"));
         assert!(text.contains("- use tabs"));
+        assert!(text.contains("```diff\n--- a/src/parser.rs"));
+        assert!(text.contains("+fn parse() {}"));
+        assert!(text.contains("asked you 2 question(s)"));
         let quiet = Report {
             number: 1,
             outcome: "finished",
@@ -472,9 +669,62 @@ mod tests {
             steps: 1,
             checks: &[],
             changed: Some(""),
+            diff: None,
+            asked: 0,
             person: &[],
         }
         .text();
         assert!(quiet.contains("No files changed"));
+        assert!(!quiet.contains("```diff"));
+        assert!(!quiet.contains("question"));
+    }
+
+    #[test]
+    fn a_long_diff_is_cut_at_a_line_end_with_a_count() {
+        let diff: String = (0..2_000).map(|i| format!("+line {i}\n")).collect();
+        let shown = diff_excerpt(&diff);
+        assert!(shown.chars().count() < diff.chars().count());
+        assert!(shown.starts_with("+line 0\n"));
+        let last = shown.lines().last().unwrap();
+        assert!(last.starts_with("… ") && last.ends_with("more lines of diff not shown"));
+        // Every line before the note is whole.
+        let before: Vec<&str> = shown.lines().collect();
+        assert!(before[before.len() - 2].starts_with("+line "));
+        assert_eq!(diff_excerpt("+one\n"), "+one");
+    }
+
+    #[test]
+    fn the_planner_is_asked_with_everything_it_needs_in_one_message() {
+        let recent = vec!["shell: cargo test (failed)".to_string()];
+        let failures = vec!["verify #1: cargo test: assertion failed".to_string()];
+        let text = Consult {
+            goal: "Fix the parser.\n\nThis is part of a larger goal: ship 1.0",
+            why: "the executor asked a question",
+            question: Some("Should empty input be an error?"),
+            recent: &recent,
+            failures: &failures,
+            changed: Some(" M src/parser.rs"),
+            diff: Some("+fn parse() {}"),
+        }
+        .prompt();
+        assert!(text.contains("You cannot call tools here"));
+        assert!(text.contains("Fix the parser."));
+        assert!(text.contains("## Its question\nShould empty input be an error?"));
+        assert!(text.contains("- shell: cargo test (failed)"));
+        assert!(text.contains("- verify #1: cargo test: assertion failed"));
+        assert!(text.contains(" M src/parser.rs"));
+        assert!(text.contains("```diff\n+fn parse() {}\n```"));
+        let stuck = Consult {
+            goal: "Fix the parser.",
+            why: "the executor looks stuck",
+            question: None,
+            recent: &[],
+            failures: &[],
+            changed: None,
+            diff: None,
+        }
+        .prompt();
+        assert!(!stuck.contains("## Its question"));
+        assert!(!stuck.contains("## Diff"));
     }
 }

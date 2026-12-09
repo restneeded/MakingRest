@@ -39,7 +39,7 @@ impl fmt::Display for VerifyError {
 impl std::error::Error for VerifyError {}
 
 /// Runs a check in `workdir`. A command check uses the same shell as the shell tool
-/// (Windows PowerShell on Windows, `sh` elsewhere), so a check written for one platform's
+/// (PowerShell on Windows, `sh` elsewhere), so a check written for one platform's
 /// shell may need adjusting on the other.
 pub fn run_verifier(
     verifier: &Verifier,

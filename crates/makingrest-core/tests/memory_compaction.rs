@@ -137,6 +137,8 @@ fn a_lesson_and_the_scratch_survive_compaction_a_crash_and_a_resume() {
             reflector: None,
             stop: None,
             executor: None,
+            planner: None,
+            launcher: None,
         };
         start_run(services, "run-1", contract, &[], settings())
     }));
@@ -191,6 +193,8 @@ fn a_lesson_and_the_scratch_survive_compaction_a_crash_and_a_resume() {
             reflector: None,
             stop: None,
             executor: None,
+            planner: None,
+            launcher: None,
         };
         resume_run(services, "run-1", &events, settings(), None, None).unwrap()
     };
@@ -263,6 +267,8 @@ fn a_lesson_and_the_scratch_survive_compaction_a_crash_and_a_resume() {
             reflector: None,
             stop: None,
             executor: None,
+            planner: None,
+            launcher: None,
         };
         start_run(services, "run-2", contract, &[], settings()).unwrap()
     };

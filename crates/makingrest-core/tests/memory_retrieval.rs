@@ -109,6 +109,8 @@ fn run(
             reflector: None,
             stop: None,
             executor: None,
+            planner: None,
+            launcher: None,
         };
         start_run(services, run_id, contract, &[], settings(context_window)).unwrap();
     }

@@ -4,6 +4,7 @@
 //
 // When the run's model plans and hands work to an executor, each `delegate` call gets the
 // executor's own timeline right under it, open while it works and folded once it reports.
+// A `delegate_parallel` call gets one such timeline per executor, side by side in time.
 import type { DraftView, PlanStep, RunEvent } from "../api";
 import { h, clear, short, duration, count } from "../dom";
 
@@ -21,8 +22,8 @@ interface CallSlot {
   ok: boolean | null;
   result: string;
   desktop: any | null;
-  /** The executor run a `delegate` call started. */
-  handoff: Handoff | null;
+  /** The executor runs a `delegate` or `delegate_parallel` call started. */
+  handoffs: Handoff[];
   el: HTMLDetailsElement;
   state: HTMLElement;
   gist: HTMLElement;
@@ -40,6 +41,8 @@ interface StepCard {
 /** One executor run, shown under the `delegate` call that started it. */
 interface Handoff {
   number: number;
+  /** The task, shown when one call started several executors. */
+  task: string;
   model: string;
   end: string | null;
   timeline: Timeline;
@@ -69,7 +72,7 @@ export function callLabel(name: string, args: any): string {
   if (name === "update_plan" && Array.isArray(args?.steps)) {
     return `${args.steps.length} step${args.steps.length === 1 ? "" : "s"}: ${args.steps.map((s: any) => s?.title).filter(Boolean).join("; ")}`.slice(0, 160);
   }
-  const named = pick("command", "path", "query", "url", "task", "summary", "note", "text", "app", "title", "key", "target");
+  const named = pick("command", "path", "query", "url", "task", "question", "summary", "note", "text", "app", "title", "key", "target");
   if (named) return short(named, 160);
   if (name === "verify" && args?.task !== undefined) return `check #${args.task}`;
   const rest = JSON.stringify(args ?? {});
@@ -160,11 +163,15 @@ export class Timeline {
     }
     if (!found) return null;
     const own: Running = { name: found.name, label: callLabel(found.name, found.args), startedMs: found.startedMs!, step: found.step };
-    const handoff = found.handoff;
-    if (!handoff) return own;
-    const inner = handoff.timeline.running();
-    if (inner) return { ...inner, executor: handoff.number };
-    return { ...own, executor: handoff.number, executorStep: handoff.timeline.lastStep };
+    if (!found.handoffs.length) return own;
+    let inner: Running | null = null;
+    for (const handoff of found.handoffs) {
+      const r = handoff.timeline.running();
+      if (r && (!inner || r.startedMs >= inner.startedMs)) inner = { ...r, executor: handoff.number };
+    }
+    if (inner) return inner;
+    const first = found.handoffs.find((x) => !x.end) ?? found.handoffs[0];
+    return { ...own, executor: first.number, executorStep: first.timeline.lastStep };
   }
 
   add(e: RunEvent) {
@@ -197,10 +204,10 @@ export class Timeline {
         if (!slot.ok) {
           slot.card.el.classList.add("has-error", "problem");
         }
-        // Once the executor has reported, its steps fold away under the planner's flow.
-        if (slot.handoff) {
-          slot.handoff.el.open = false;
-          this.paintHandoff(slot.handoff);
+        // Once the executors have reported, their steps fold away under the planner's flow.
+        for (const handoff of slot.handoffs) {
+          handoff.el.open = false;
+          this.paintHandoff(handoff);
         }
         this.paint(slot);
         return;
@@ -261,6 +268,16 @@ export class Timeline {
         const ids = d.record ? `#${d.record}` : (d.records || []).map((r: number) => `#${r}`).join(" ");
         return this.row(e, "memory", "", `Memory: ${String(d.action || "").replace(/_/g, " ")} ${ids}`,
           d.context ? h("div.text", short(String(d.context), 300)) : null);
+      }
+      case "advice": {
+        // An executor asked the planner, itself or from the stuck ladder.
+        const asked = d.question ? `“${short(String(d.question), 200)}”` : String(d.why || "");
+        if (d.error) {
+          return this.row(e, "runtime", ".bad.problem", "The planner could not answer",
+            h("div.text", asked), h("div.text", short(String(d.error), 300)));
+        }
+        return this.row(e, "chat", ".advice", d.question ? "Asked the planner" : "The planner stepped in",
+          h("div.text.advice-why", asked), h("div.text.advice-answer", String(d.answer || "")));
       }
       case "stuck":
         return this.row(e, "runtime", ".bad.problem", `Stuck, rung ${d.rung_number ?? ""}: ${String(d.rung || "").replace(/_/g, " ")}`,
@@ -337,7 +354,7 @@ export class Timeline {
         body) as HTMLDetailsElement;
       const slot: CallSlot = {
         key: `${step}:${c.id}`, step, name: c.name, args, rawArgs: String(c.arguments ?? ""),
-        startedMs: null, endedMs: null, ok: null, result: "", desktop: null, handoff: null, el: details, state, gist, body, card,
+        startedMs: null, endedMs: null, ok: null, result: "", desktop: null, handoffs: [], el: details, state, gist, body, card,
       };
       details.addEventListener("toggle", () => { if (details.open) this.fill(slot); });
       card.slots.push(slot);
@@ -366,20 +383,26 @@ export class Timeline {
   }
 
   private openHandoff(number: number): Handoff {
-    // The newest delegate call that has no executor run yet.
+    // The newest handoff call with room for another executor run: a delegate call with
+    // none yet, or a delegate_parallel call with fewer than it has tasks.
     let slot: CallSlot | null = null;
     for (const s of this.slots.values()) {
-      if (s.name === "delegate" && !s.handoff && s.ok === null) slot = s;
+      if (s.ok !== null) continue;
+      if (s.name === "delegate" && !s.handoffs.length) slot = s;
+      const tasks = Array.isArray(s.args?.tasks) ? s.args.tasks : [];
+      if (s.name === "delegate_parallel" && s.handoffs.length < tasks.length) slot = s;
     }
     const timeline = new Timeline(true);
     timeline.setReasoningOpen(this.reasoningOpen);
     const head = h("span.handoff-head");
     const el = h("details.handoff", { open: true }, h("summary", head), timeline.el) as HTMLDetailsElement;
-    const handoff: Handoff = { number, model: "", end: null, timeline, el, head };
+    const task = slot && slot.name === "delegate_parallel" ? String(slot.args.tasks[slot.handoffs.length]?.task ?? "") : "";
+    const handoff: Handoff = { number, task, model: "", end: null, timeline, el, head };
     this.handoffs.set(number, handoff);
     if (slot) {
-      slot.handoff = handoff;
-      slot.el.after(el);
+      const last = slot.handoffs[slot.handoffs.length - 1];
+      (last ? last.el : slot.el).after(el);
+      slot.handoffs.push(handoff);
       if (slot.ok !== null) el.open = false;
     } else {
       this.put(h("div.cat-step", el));
@@ -394,6 +417,7 @@ export class Timeline {
     handoff.el.classList.toggle("problem", handoff.el.classList.contains("bad"));
     clear(handoff.head,
       h("span.handoff-who", `Executor run ${handoff.number}`),
+      handoff.task ? h("span.handoff-task", short(handoff.task, 90)) : null,
       handoff.model ? h("span.handoff-model", handoff.model) : null,
       h("span.handoff-state", `${state} · ${steps} step${steps === 1 ? "" : "s"}`));
   }
@@ -458,7 +482,7 @@ export function nowLine(opts: {
   }
   if (stopping) return h("div.now", h("span.now-dot"), h("span.now-what", "Stopping…"));
   // A handoff with nothing running inside it yet: the executor is thinking or waiting.
-  const waitingHandoff = pending && pending.name === "delegate" && pending.executor !== undefined;
+  const waitingHandoff = pending && (pending.name === "delegate" || pending.name === "delegate_parallel") && pending.executor !== undefined;
   if (pending && !waitingHandoff) {
     return h("div.now", h("span.now-dot"), who(pending.executor), h("span.now-step", `Step ${pending.step}`),
       h("span.now-what", `Running ${pending.name}`), h("span.now-detail.mono", pending.label),

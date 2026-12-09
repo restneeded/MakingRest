@@ -10,6 +10,7 @@ pub mod eventlog;
 pub mod inbox;
 pub mod judge;
 mod memory_glue;
+pub mod parallel;
 pub mod paths;
 pub mod replay;
 pub mod stuck;

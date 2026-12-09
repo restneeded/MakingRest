@@ -107,6 +107,8 @@ fn run_once(run_id: &str, memory: &mut SqliteStore, tasks: &mut TaskStore) -> Ru
             reflector: None,
             stop: None,
             executor: None,
+            planner: None,
+            launcher: None,
         };
         start_run(services, run_id, contract, &[], settings()).unwrap()
     };

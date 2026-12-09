@@ -225,7 +225,12 @@ impl TaskStore {
             std::fs::create_dir_all(parent)
                 .map_err(|e| StoreError(format!("{}: {e}", parent.display())))?;
         }
-        Self::init(Connection::open(path).map_err(db)?)
+        let conn = Connection::open(path).map_err(db)?;
+        // Write-ahead logging lets an executor in another process write while this one
+        // reads and writes. It sticks to the file, so this only does work the first time.
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(db)?;
+        Self::init(conn)
     }
 
     pub fn in_memory() -> Result<Self, StoreError> {

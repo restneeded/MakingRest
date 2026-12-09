@@ -249,14 +249,28 @@ fn retry_delay_in_body(body: &str) -> Option<Duration> {
 /// `{"error": {"message": "..."}}`, `{"error": "..."}`, or `{"message": "..."}`.
 pub(crate) fn error_message(body: &str) -> Option<String> {
     let value: Value = serde_json::from_str(body).ok()?;
-    let error = value.get("error").unwrap_or(&value);
+    error_text(value.get("error").unwrap_or(&value))
+}
+
+/// The message of a provider's `error` object. OpenRouter puts the upstream provider's
+/// own words in `metadata.raw` and only "Provider returned error" in `message`, so the
+/// raw text is added when it says more.
+pub(crate) fn error_text(error: &Value) -> Option<String> {
     if let Some(text) = error.as_str() {
         return Some(text.to_string());
     }
-    error
-        .get("message")
+    let message = error.get("message").and_then(Value::as_str);
+    let raw = error
+        .get("metadata")
+        .and_then(|m| m.get("raw"))
         .and_then(Value::as_str)
-        .map(str::to_string)
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty() && Some(*raw) != message);
+    match (message, raw) {
+        (Some(message), Some(raw)) => Some(format!("{message}: {raw}")),
+        (None, Some(raw)) => Some(raw.to_string()),
+        (message, None) => message.map(str::to_string),
+    }
 }
 
 /// Adds every key of `extra` to the top level of `body`, replacing what is there.
@@ -314,6 +328,10 @@ mod tests {
             Some("slow down")
         );
         assert_eq!(error_message("<html>gateway</html>"), None);
+        assert_eq!(
+            error_message(r#"{"error":{"message":"Provider returned error","code":429,"metadata":{"raw":"m:free is temporarily rate-limited upstream.","provider_name":"x"}}}"#).as_deref(),
+            Some("Provider returned error: m:free is temporarily rate-limited upstream.")
+        );
     }
 
     #[test]

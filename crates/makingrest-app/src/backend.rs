@@ -485,6 +485,7 @@ pub fn run_ids(state_dir: &Path) -> Vec<String> {
                 .filter(|e| e.path().is_dir())
                 .filter_map(|e| e.file_name().into_string().ok())
                 .filter(|id| valid_run_id(id))
+                .filter(|id| !paths::is_executor_run(state_dir, id))
                 .collect()
         })
         .unwrap_or_default();

@@ -40,7 +40,7 @@ The run ends when every check passes, when the model calls `finish` on a run wit
 
 ## Goals and checks
 
-A check is a command that runs in the working folder, in the same shell the shell tool uses (Windows PowerShell on Windows, `sh` elsewhere). It passes when it exits with the expected code, 0 by default.
+A check is a command that runs in the working folder, in the same shell the shell tool uses (PowerShell on Windows, `sh` elsewhere). It passes when it exits with the expected code, 0 by default.
 
 ```
 makingrest run --goal "Make the tests pass" --verify "cargo test" --model <provider>:<model> --workdir <project>
@@ -103,7 +103,30 @@ With an executor, the run's model is the planner. It keeps the read and shell to
 
 The goal's own checks still decide when the run is done: the planner's `finish` is a claim, as always.
 
+The executor can lean on the planner in two ways, each a single call to the planner model with no tools. The planner is shown the executor's task, its recent actions, the failures still open, the changed files, and the diff, so it can answer without the executor's conversation.
+
+* `ask_planner` lets the executor ask a question when the task is unclear, up to three times per handoff.
+* When the executor gets stuck, its ladder is shorter than a normal run's. The first time, the runtime checks memory and asks the planner together; then it forbids repeats, asks for another way, and finally stops and hands the problem back. The planner knows the whole goal and can re-plan, so the executor does not restart or roll back on its own.
+
+The advice shows in the run view under the executor's step, and its tokens count as the planner's. The report the planner gets when a handoff ends includes the end of each failing check's output and the diff of tracked files, so it can see what is still wrong and review the change before moving on.
+
 The executor's events go into the planner's log, so `makingrest log` and the run view show the whole run in one place. In the app each executor run sits under the `delegate` call that started it, open while it works and folded once it reports, and the Now line follows the executor while it runs. A message you send while the executor works reaches the executor at its next step, and the planner sees it in the report.
+
+### Several executors at once
+
+In a git repository, the planner also gets `delegate_parallel`. It hands two or three independent pieces of work to executors that run at the same time. Each executor:
+
+* runs as a `makingrest run` process of its own
+* works in its own git worktree, made from a snapshot of the working tree, so it sees your uncommitted changes and new files too
+* gets its own checks, step limit, and planner to ask
+
+The snapshot goes through a temporary index. Your index, HEAD, and branches are not touched, and the worktrees sit in the run's folder in the state folder.
+
+While they work, the planner copies their events into its own log, so the run view shows each executor under the call with its task and follows it live. When all have ended, each one's changes are applied to the working tree in turn, finished runs first. If a change no longer applies because an earlier one touched the same lines, none of it is applied. Its patch is saved in the run's folder, the planner's report says so, and the planner can hand out a task that makes the change again. Each piece was checked in its own copy, so the planner is told to run the checks on the combined tree before it finishes.
+
+Stop stops the executors too. A run that resumes after its process was killed asks any executors still going to stop and removes their worktrees. Executor runs started this way have their own folder under `runs`, marked with an `executor_of` file, and run lists leave them out. Live drafts of their replies are not shown; their steps appear as each one finishes.
+
+`delegate_parallel` is not offered outside a git repository, or when the run uses the desktop, since there is only one screen.
 
 Tokens are counted per role: `makingrest run` and `resume` print a line for the planner and one for the executor, the run view's token card splits them, and `makingrest runs` counts both.
 
@@ -263,8 +286,8 @@ If compacting would happen a third time within ten steps, or the brief alone is 
 
 ## Tools
 
-* `shell` runs a command in the working directory. On Windows it uses Windows PowerShell (`powershell.exe`). Elsewhere it uses `sh`. Each command has a timeout, after which the process and anything it started are killed. Each output stream is capped at 64 KiB, keeping the start and the end.
-* `read_file`, `write_file`, and `edit_file` work on text files inside the working directory. `edit_file` replaces exact text and refuses to guess when the text matches more than once.
+* `shell` runs a command in the working directory. On Windows it uses PowerShell 7 (`pwsh.exe`) when it is installed, which has `&&` and `||`, and Windows PowerShell 5.1 (`powershell.exe`) otherwise. Set `MAKINGREST_POWERSHELL` to a program to choose one, such as `powershell.exe`. Python's output is set to UTF-8 (`PYTHONIOENCODING`) unless you set it. Elsewhere it uses `sh`. Each command has a timeout, after which the process and anything it started are killed. Each output stream is capped at 64 KiB, keeping the start and the end.
+* `read_file`, `write_file`, and `edit_file` work on text files inside the working directory. `edit_file` replaces exact text and refuses to guess when the text matches more than once. In a file with Windows line breaks, the text is matched with those, so an edit written with plain line breaks still applies, and the file keeps its own.
 * `finish` claims the goal is met. With checks, the runtime runs them and the run only ends if they pass. Without checks, the run ends.
 * `verify` runs the open checks now. It is only offered when the goal has checks.
 * `memory_note` saves a lesson, fact, failure, or preference to memory.
