@@ -5,8 +5,8 @@
 
 use base64::Engine;
 use makingrest_core::eventlog::{EventKind, read_events};
-use makingrest_core::paths;
 use makingrest_core::usage::{TokenStats, stats_from_events};
+use makingrest_core::{draft, inbox, paths};
 use makingrest_goal::{RunStatus, TaskStatus, TaskStore};
 use makingrest_memory::{
     MemoryRecord, MemoryStore, RecordId, Scope, SqliteStore, estimate_tokens, render_compact_line,
@@ -591,6 +591,11 @@ pub fn events_from(state_dir: &Path, id: &str, from_seq: u64) -> Vec<EventOut> {
         .filter(|e| e.seq >= from_seq)
         .map(|e| {
             let mut data = e.data;
+            // The raw reasoning blocks are for sending back to the provider, often
+            // encrypted, and as long again as the reasoning text the window shows.
+            if let Some(reasoning) = data.get_mut("reasoning").and_then(Value::as_object_mut) {
+                reasoning.remove("blocks");
+            }
             trim_value(&mut data);
             EventOut {
                 seq: e.seq,
@@ -600,6 +605,41 @@ pub fn events_from(state_dir: &Path, id: &str, from_seq: u64) -> Vec<EventOut> {
             }
         })
         .collect()
+}
+
+/// A short string that changes whenever there is something new to show for a run: an
+/// event, a change to the reply being written, or a message sent or read. The window waits
+/// for it to change instead of reading the whole run every second.
+pub fn run_stamp(state_dir: &Path, id: &str) -> String {
+    let run_dir = paths::run_dir(state_dir, id);
+    let file = |path: &Path| {
+        fs::metadata(path)
+            .ok()
+            .map(|m| (m.len(), m.modified().map(to_ms).unwrap_or(0)))
+    };
+    let inbox = fs::read_dir(inbox::inbox_dir(&run_dir)).map_or(0, |d| d.count());
+    format!(
+        "{:?}/{:?}/{inbox}",
+        file(&paths::events_path(state_dir, id)),
+        file(&draft::draft_path(&run_dir)),
+    )
+}
+
+/// Waits until `run_stamp` differs from `seen`, or `limit` passes, and returns the stamp.
+pub fn wait_for_change(state_dir: &Path, id: &str, seen: &str, limit: Duration) -> String {
+    let until = Instant::now() + limit;
+    loop {
+        let stamp = run_stamp(state_dir, id);
+        if stamp != seen || Instant::now() >= until {
+            return stamp;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The reply the model is writing now, if the run is streaming one.
+pub fn draft_of(state_dir: &Path, id: &str) -> Option<draft::DraftView> {
+    draft::read(&paths::run_dir(state_dir, id))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1219,6 +1259,65 @@ mod tests {
         let later = events_from(state, id, 1);
         assert_eq!(later.len(), 2);
         assert_eq!(later[0].kind, json!("model_message"));
+    }
+
+    #[test]
+    fn the_stamp_changes_with_new_events_drafts_and_messages_and_wakes_a_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let id = "20261207T143100Z-3f2c";
+        let events = paths::events_path(state, id);
+        let run_dir = paths::run_dir(state, id);
+        fs::create_dir_all(&run_dir).unwrap();
+        let first = json!({"seq": 0, "at_ms": 1, "kind": "model_message", "data": {"step": 1, "text": "hi", "tool_calls": [],
+            "reasoning": {"format": "anthropic", "text": "think", "blocks": [{"type": "thinking", "thinking": "think", "signature": "s"}]}}});
+        fs::write(&events, format!("{first}\n")).unwrap();
+
+        let a = run_stamp(state, id);
+        assert_eq!(run_stamp(state, id), a);
+        // The window gets the reasoning text, not the blocks sent back to the provider.
+        let shown = events_from(state, id, 0);
+        assert_eq!(shown[0].data["reasoning"]["text"], "think");
+        assert!(shown[0].data["reasoning"].get("blocks").is_none());
+
+        let mut draft = makingrest_core::draft::Draft::new(Some(&run_dir), 2);
+        draft.add(makingrest_models::LiveDelta::Text("writing".into()));
+        let b = run_stamp(state, id);
+        assert_ne!(b, a);
+        assert_eq!(draft_of(state, id).unwrap().text, "writing");
+        drop(draft);
+        assert!(draft_of(state, id).is_none());
+
+        let c = run_stamp(state, id);
+        inbox::push(&run_dir, "use tabs").unwrap();
+        let d = run_stamp(state, id);
+        assert_ne!(c, d);
+
+        // A wait returns at once on a change, and at its limit without one.
+        let started = Instant::now();
+        assert_eq!(wait_for_change(state, id, &c, Duration::from_secs(5)), d);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let started = Instant::now();
+        assert_eq!(
+            wait_for_change(state, id, &d, Duration::from_millis(300)),
+            d
+        );
+        assert!(started.elapsed() >= Duration::from_millis(300));
+
+        let writer = {
+            let events = events.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                let more = json!({"seq": 1, "at_ms": 2, "kind": "run_ended", "data": {}});
+                let mut text = fs::read_to_string(&events).unwrap();
+                text.push_str(&format!("{more}\n"));
+                fs::write(&events, text).unwrap();
+            })
+        };
+        let started = Instant::now();
+        assert_ne!(wait_for_change(state, id, &d, Duration::from_secs(5)), d);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        writer.join().unwrap();
     }
 
     #[test]
