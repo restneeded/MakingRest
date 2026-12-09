@@ -98,3 +98,5 @@ How to run it is in `docs/usage.md`, and how to pick a model provider is in `doc
 ## License
 
 Apache License 2.0. See LICENSE and NOTICE.
+
+Made by [Rest](https://rest.ac)
