@@ -330,6 +330,11 @@ pub fn parse_response(value: &Value) -> Result<ModelResponse, ModelError> {
             .or_else(|| u.get("cached_tokens"))
             .and_then(Value::as_u64)
             .unwrap_or(0),
+        // OpenRouter reports what each request cost, in US dollars.
+        cost_micros: u
+            .get("cost")
+            .and_then(Value::as_f64)
+            .map(|dollars| (dollars.max(0.0) * 1e6).round() as u64),
     });
 
     Ok(ModelResponse {
@@ -394,7 +399,7 @@ mod tests {
                     }]
                 }
             }],
-            "usage": {"prompt_tokens": 120, "completion_tokens": 18}
+            "usage": {"prompt_tokens": 120, "completion_tokens": 18, "cost": 0.000042}
         })
         .to_string()
     }
@@ -446,6 +451,7 @@ mod tests {
                 prompt_tokens: 120,
                 completion_tokens: 18,
                 cached_tokens: 0,
+                cost_micros: Some(42),
             })
         );
         assert!(response.message.reasoning.is_none());

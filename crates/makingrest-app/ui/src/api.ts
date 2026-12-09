@@ -3,7 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 
 export interface Overview { version: string; state_dir: string; cli: string | null; desktop_dir: string; platform: string; }
 export interface TokenStats {
-  totals: { input: number; output: number; cached: number; requests: number };
+  totals: {
+    input: number; output: number; cached: number; requests: number;
+    /** Cost of the calls whose cost is known, in millionths of a US dollar. */
+    cost_micros: number;
+    /** Calls whose cost is not known. */
+    unpriced: number;
+  };
   /** Tokens in the conversation now. */
   context_tokens: number;
   context_limit: number | null;

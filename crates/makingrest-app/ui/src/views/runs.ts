@@ -1,5 +1,5 @@
 import { api, RunSummary } from "../api";
-import { h, clear, status, short, when, errorText, count } from "../dom";
+import { h, clear, status, short, when, errorText, count, costText } from "../dom";
 import type { App } from "../main";
 
 type Filter = "all" | "active" | "attention" | "done";
@@ -12,13 +12,18 @@ function tokenCell(r: RunSummary): HTMLElement {
   if (!t || !t.totals.requests) return h("td", h("span.mute", "none yet"));
   const roles = r.roles && r.roles.length > 1 ? r.roles : null;
   const all = roles
-    ? roles.reduce((a, x) => ({ input: a.input + x.totals.input, output: a.output + x.totals.output, cached: a.cached + x.totals.cached }), { input: 0, output: 0, cached: 0 })
+    ? roles.reduce((a, x) => ({
+      input: a.input + x.totals.input, output: a.output + x.totals.output, cached: a.cached + x.totals.cached,
+      requests: a.requests + x.totals.requests, cost_micros: a.cost_micros + (x.totals.cost_micros ?? 0),
+      unpriced: a.unpriced + (x.totals.unpriced ?? x.totals.requests),
+    }), { input: 0, output: 0, cached: 0, requests: 0, cost_micros: 0, unpriced: 0 })
     : t.totals;
+  const cost = costText(all);
   const limit = t.context_limit || t.compact_at || 0;
   const full = limit ? ` \u00b7 ${Math.min(100, Math.round((t.context_tokens * 100) / limit))}% full` : "";
   const split = roles ? "\n" + roles.map((x) => `${x.role} ${x.model}: ${(x.totals.input + x.totals.output).toLocaleString()}`).join("\n") : "";
   return h("td", { title: `${all.input.toLocaleString()} in, ${all.output.toLocaleString()} out, ${all.cached.toLocaleString()} cached${split}` },
-    count(all.input + all.output), h("span.sub", `${count(t.context_tokens)} in window${full}`));
+    count(all.input + all.output), cost ? h("span.cost", ` · ${cost}`) : null, h("span.sub", `${count(t.context_tokens)} in window${full}`));
 }
 
 /** Tokens of memory text put in front of the model. */

@@ -4,7 +4,7 @@
 //! corrects capability guesses. It never holds API keys. A provider names the environment
 //! variable its key lives in with `api_key_env`.
 
-use crate::capabilities::CapabilityOverrides;
+use crate::capabilities::{CapabilityOverrides, Price};
 use crate::registry::{ProviderKind, ReasoningPassback};
 use crate::{Effort, ModelError};
 use serde::Deserialize;
@@ -187,7 +187,7 @@ pub struct ProviderEntry {
     pub capabilities: CapabilityOverrides,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelEntry {
     pub tools: Option<bool>,
@@ -197,6 +197,14 @@ pub struct ModelEntry {
     pub max_output_tokens: Option<u32>,
     pub thinking_budget: Option<u32>,
     pub effort: Option<Effort>,
+    /// US dollars per million input tokens. With `output_price`, sets the price the
+    /// run shows costs with, for a provider that does not report them.
+    pub input_price: Option<f64>,
+    /// US dollars per million output tokens.
+    pub output_price: Option<f64>,
+    /// US dollars per million input tokens read from the cache. Defaults to the input
+    /// price.
+    pub cached_price: Option<f64>,
 }
 
 impl ModelEntry {
@@ -207,6 +215,12 @@ impl ModelEntry {
             reasoning: self.reasoning,
             context_window: self.context_window,
             max_output_tokens: self.max_output_tokens,
+            price: match (self.input_price, self.output_price) {
+                (Some(input), Some(output)) => {
+                    Some(Price::from_dollars(input, output, self.cached_price))
+                }
+                _ => None,
+            },
         }
     }
 }
@@ -300,6 +314,20 @@ effort = "xhigh"
             config.models["anthropic:claude-opus-5-5"].effort,
             Some(Effort::Xhigh)
         );
+    }
+
+    #[test]
+    fn a_model_entry_sets_a_price_only_with_both_input_and_output() {
+        let config = Config::parse(
+            "[models.\"work:big\"]\ninput_price = 3.0\noutput_price = 15.0\ncached_price = 0.3\n\n[models.\"work:half\"]\ninput_price = 1.0\n",
+        )
+        .unwrap();
+        let price = config.models["work:big"].overrides().price.unwrap();
+        assert_eq!(
+            (price.input, price.output, price.cached),
+            (3_000_000, 15_000_000, Some(300_000))
+        );
+        assert!(config.models["work:half"].overrides().price.is_none());
     }
 
     #[test]

@@ -511,6 +511,7 @@ pub fn parse_response(value: &Value) -> Result<ModelResponse, ModelError> {
             prompt_tokens: count("input_tokens") + cached + count("cache_creation_input_tokens"),
             completion_tokens: count("output_tokens"),
             cached_tokens: cached,
+            cost_micros: None,
         }
     });
     Ok(ModelResponse {

@@ -1,0 +1,10 @@
+{
+  "goal": "Add a --top N option to wordcount.py. With it, the script prints the N most common words instead of the totals, one per line as `word count`, most common first and alphabetical among equal counts. Without it, the script works as it does now. test_wordcount.py describes the behaviour; make it pass without changing it.",
+  "checks": [
+    "python -m unittest -q test_wordcount",
+    "git diff --quiet HEAD -- test_wordcount.py"
+  ],
+  "max_steps": 25,
+  "max_time": "10m",
+  "about": "Extend a small command line program without breaking what it already does."
+}

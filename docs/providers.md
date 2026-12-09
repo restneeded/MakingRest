@@ -177,6 +177,12 @@ context_window = 32768
 [models."anthropic:claude-opus-4-1"]
 thinking_budget = 8000
 max_output_tokens = 16000
+
+# Prices in US dollars per million tokens, for costs next to the token counts.
+[models."lab:qwen3-32b"]
+input_price = 0.4
+output_price = 1.2
+cached_price = 0.1
 ```
 
 With the `lab` provider above, `--model lab` uses `qwen3-32b`, and `--model lab:other-model` picks another one.
@@ -195,6 +201,16 @@ When the same thing is set in more than one place, the first one in each list wi
 * Key variable: `--api-key-env`, then `api_key_env` in the config file, then the built in one. The key itself always comes from that variable.
 * Capabilities and reply limits: `[models."<provider>:<model>"]`, then `[providers.<name>.capabilities]`, then the built in guess.
 * Thinking budget: `[models."<provider>:<model>"]`, then `[providers.<name>]`.
+
+## Costs
+
+The run view, `makingrest status`, and the run list show what a run cost next to its token counts, for the planner and each executor too.
+
+* OpenRouter reports the cost of every reply, so its models need no setup.
+* Models on a local server, and OpenRouter models whose id ends in `:free`, cost $0.
+* For any other model, set `input_price` and `output_price` (and `cached_price` if the provider charges less for cached input) under `[models."<provider>:<model>"]`. Prices change too often to keep a built in table, so there is none.
+
+Without a reported cost or a price, no cost is shown. When only some replies had one, the cost reads "at least".
 
 ## Capabilities
 

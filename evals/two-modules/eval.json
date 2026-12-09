@@ -1,0 +1,11 @@
+{
+  "goal": "Fill in the two unfinished modules, units.py and stats.py, so test_units.py and test_stats.py pass. The two modules do not depend on each other. Do not change the tests.",
+  "checks": [
+    "python -m unittest -q test_units",
+    "python -m unittest -q test_stats",
+    "git diff --quiet HEAD -- test_units.py test_stats.py"
+  ],
+  "max_steps": 40,
+  "max_time": "15m",
+  "about": "Two independent pieces of work in separate files: a planner can hand them out side by side."
+}

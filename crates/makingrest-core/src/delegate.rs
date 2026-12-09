@@ -330,6 +330,51 @@ pub fn parse_delegate(args: &Value, plan_len: usize) -> Result<DelegateArgs, Str
     })
 }
 
+/// Why a check cannot pass whatever the executor does, judged from what it printed when
+/// it ran before the handoff, or None when it may just be waiting for the work.
+///
+/// Only failures of the check itself count: a program that is not installed, a module run
+/// with `-m` that is missing, or a syntax error in the check's own code. A failing test,
+/// or a missing file the task is meant to create, is what a check is for.
+pub fn broken_check(command: &str, output: &str) -> Option<String> {
+    let lower = output.to_lowercase();
+    // `python -m pytest` with no pytest installed.
+    let words: Vec<&str> = command.split_whitespace().collect();
+    for pair in words.windows(2) {
+        if pair[0] == "-m" {
+            let module = pair[1].trim_matches(['"', '\'']).to_lowercase();
+            if lower.contains(&format!("no module named {module}"))
+                || lower.contains(&format!("no module named '{module}'"))
+            {
+                return Some(format!("the module `{module}` is not installed"));
+            }
+        }
+    }
+    // The program the check runs is not installed. A path, such as ./build.sh, may be
+    // a script the task creates, so only a bare program name counts.
+    let program = words
+        .first()
+        .map(|w| w.trim_matches(['"', '\'']))
+        .unwrap_or("");
+    let bare = !program.is_empty() && !program.contains(['/', '\\']) && !program.starts_with('.');
+    let not_found = lower.contains("is not recognized as")
+        || lower.contains("command not found")
+        || lower.contains(": not found")
+        || lower.contains("not found in path");
+    if bare && not_found && lower.contains(&program.to_lowercase()) {
+        return Some(format!("`{program}` is not installed or not on the PATH"));
+    }
+    // The check's own code does not parse: python -c with bad syntax, or a command the
+    // shell cannot read.
+    if lower.contains("file \"<string>\"") && lower.contains("syntaxerror") {
+        return Some("the Python code in the check has a syntax error".into());
+    }
+    if lower.contains("parsererror") {
+        return Some("the shell cannot parse the check".into());
+    }
+    None
+}
+
 /// The goal the executor's run gets.
 pub fn executor_goal(task: &str, overall: &str) -> String {
     format!(
@@ -677,6 +722,22 @@ mod tests {
         assert!(quiet.contains("No files changed"));
         assert!(!quiet.contains("```diff"));
         assert!(!quiet.contains("question"));
+    }
+
+    #[test]
+    fn checks_that_cannot_pass_are_told_apart_from_checks_still_failing() {
+        let pytest = "C:\\Python39\\python.exe: No module named pytest";
+        assert!(broken_check("python -m pytest test_math.py -v", pytest).is_some());
+        // The module the task is meant to write is just not there yet.
+        let missing = "ModuleNotFoundError: No module named 'mathutil'";
+        assert!(broken_check("python -m unittest test_math", missing).is_none());
+        let ps = "ruff : The term 'ruff' is not recognized as a name of a cmdlet, function";
+        assert!(broken_check("ruff check .", ps).is_some());
+        assert!(broken_check("./build.sh", "bash: ./build.sh: command not found").is_none());
+        let syntax = "  File \"<string>\", line 1\n    try: x\nSyntaxError: invalid syntax";
+        assert!(broken_check("python -c \"try: x\"", syntax).is_some());
+        let failing = "AssertionError: 3 != 4\nFAILED (failures=1)";
+        assert!(broken_check("python -m unittest -q", failing).is_none());
     }
 
     #[test]

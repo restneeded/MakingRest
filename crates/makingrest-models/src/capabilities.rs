@@ -18,6 +18,10 @@ pub struct Capabilities {
     pub context_window: u32,
     /// Tokens to allow for one reply, where the API asks for a limit.
     pub max_output_tokens: u32,
+    /// What the model costs, when it is known: free models, local servers, and prices
+    /// set in the config file. A provider that reports the cost of each reply, as
+    /// OpenRouter does, needs none.
+    pub price: Option<Price>,
 }
 
 impl Default for Capabilities {
@@ -28,7 +32,46 @@ impl Default for Capabilities {
             reasoning: false,
             context_window: 32_768,
             max_output_tokens: 4_096,
+            price: None,
         }
+    }
+}
+
+/// Prices per million tokens, in millionths of a US dollar, so $3.00 is 3_000_000.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Price {
+    pub input: u64,
+    pub output: u64,
+    /// For input read from the provider's cache. None charges it as plain input.
+    pub cached: Option<u64>,
+}
+
+impl Price {
+    pub const FREE: Price = Price {
+        input: 0,
+        output: 0,
+        cached: None,
+    };
+
+    /// From dollars per million tokens, as the config file and price pages give them.
+    pub fn from_dollars(input: f64, output: f64, cached: Option<f64>) -> Self {
+        let micros = |d: f64| (d.max(0.0) * 1e6).round() as u64;
+        Self {
+            input: micros(input),
+            output: micros(output),
+            cached: cached.map(micros),
+        }
+    }
+
+    /// The cost of one reply, in millionths of a dollar. `cached` is the part of `input`
+    /// served from the cache.
+    pub fn cost_micros(&self, input: u64, cached: u64, output: u64) -> u64 {
+        let cached = cached.min(input);
+        let per = |tokens: u64, price: u64| u128::from(tokens) * u128::from(price);
+        let total = per(input - cached, self.input)
+            + per(cached, self.cached.unwrap_or(self.input))
+            + per(output, self.output);
+        u64::try_from((total + 500_000) / 1_000_000).unwrap_or(u64::MAX)
     }
 }
 
@@ -41,6 +84,9 @@ pub struct CapabilityOverrides {
     pub reasoning: Option<bool>,
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
+    /// Set from the prices on a model's config entry, not read on its own.
+    #[serde(skip)]
+    pub price: Option<Price>,
 }
 
 impl Capabilities {
@@ -59,6 +105,9 @@ impl Capabilities {
         }
         if let Some(v) = o.max_output_tokens {
             self.max_output_tokens = v;
+        }
+        if let Some(v) = o.price {
+            self.price = Some(v);
         }
         self
     }
@@ -94,6 +143,7 @@ fn caps(
         reasoning,
         context_window,
         max_output_tokens,
+        price: None,
     }
 }
 
@@ -135,6 +185,16 @@ fn is_loopback_url(url: &str) -> bool {
 /// to be text only, because some local servers drop images without saying so. The context
 /// window of a local server depends on how it was started, so the guess there is small.
 pub fn builtin(kind: ProviderKind, model: &str, local: bool) -> Capabilities {
+    let mut found = builtin_shape(kind, model, local);
+    // A model on this machine costs nothing per token, and OpenRouter's `:free` variants
+    // cost nothing. Other prices change too often to keep a table of them here.
+    if local || model.to_ascii_lowercase().ends_with(":free") {
+        found.price = Some(Price::FREE);
+    }
+    found
+}
+
+fn builtin_shape(kind: ProviderKind, model: &str, local: bool) -> Capabilities {
     let full = model.to_ascii_lowercase();
     // OpenRouter and similar use `vendor/model`. The part after the slash names the model.
     let m = full.rsplit('/').next().unwrap_or(&full).to_string();
@@ -323,6 +383,39 @@ impl Claude {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_and_local_models_cost_nothing_and_others_have_no_guessed_price() {
+        let free = builtin(
+            ProviderKind::OpenAiCompat,
+            "nvidia/nemotron-3.5-lightning:free",
+            false,
+        );
+        assert_eq!(free.price, Some(Price::FREE));
+        assert_eq!(
+            builtin(ProviderKind::OpenAiCompat, "qwen3:8b", true).price,
+            Some(Price::FREE)
+        );
+        assert_eq!(
+            builtin(ProviderKind::OpenAiCompat, "openai/gpt-5", false).price,
+            None
+        );
+    }
+
+    #[test]
+    fn a_price_charges_cached_input_at_its_own_rate_and_rounds_to_a_millionth() {
+        let price = Price::from_dollars(3.0, 15.0, Some(0.3));
+        // 1M input of which 400k cached, 100k output: 1.8 + 0.12 + 1.5 dollars.
+        assert_eq!(price.cost_micros(1_000_000, 400_000, 100_000), 3_420_000);
+        let plain = Price::from_dollars(3.0, 15.0, None);
+        assert_eq!(plain.cost_micros(1_000_000, 400_000, 0), 3_000_000);
+        // 100 tokens at $0.10 per million is 10 millionths.
+        assert_eq!(
+            Price::from_dollars(0.1, 0.0, None).cost_micros(100, 0, 0),
+            10
+        );
+        assert_eq!(Price::FREE.cost_micros(5_000, 0, 500), 0);
+    }
 
     #[test]
     fn known_families_get_sensible_guesses() {

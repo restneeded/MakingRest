@@ -2,6 +2,7 @@
 
 mod describe;
 mod desktop_cmd;
+mod eval;
 mod launch;
 mod memory_cmd;
 
@@ -94,6 +95,8 @@ enum Command {
     Resume(ResumeArgs),
     /// Show or add memory records.
     Memory(MemoryArgs),
+    /// Run the fixed eval goals and say whether the release gate passes.
+    Eval(Box<eval::EvalArgs>),
     /// Show what a run learned and the changes it suggests for the project.
     Debrief {
         /// Run id, as printed when the run started.
@@ -471,6 +474,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Run(args) => cmd_run(*args),
+        Command::Eval(args) => eval::cmd_eval(*args),
         Command::Resume(args) => cmd_resume(args),
         Command::Memory(args) => cmd_memory(args),
         Command::Debrief { run, state_dir } => cmd_debrief(&run, state_dir),
@@ -1333,6 +1337,9 @@ fn token_line(stats: &usage::TokenStats) -> String {
         line.push_str(&format!(" ({} cached)", count(t.cached)));
     }
     line.push_str(&format!(", {} out", count(t.output)));
+    if let Some(cost) = t.cost_text() {
+        line.push_str(&format!(", {cost}"));
+    }
     if stats.context_tokens > 0 {
         line.push_str(&format!("; context {}", count(stats.context_tokens)));
         if let Some(limit) = stats.context_limit.filter(|l| *l > 0) {
@@ -1355,16 +1362,10 @@ fn print_tokens(state_dir: &Path, run_id: &str) {
     let roles = usage::role_totals(&events);
     if roles.len() > 1 {
         // The headline counts every model. The context stays the planner's.
-        stats.totals = roles
-            .iter()
-            .fold(usage::TokenTotals::default(), |all, role| {
-                usage::TokenTotals {
-                    input: all.input + role.totals.input,
-                    output: all.output + role.totals.output,
-                    cached: all.cached + role.totals.cached,
-                    requests: all.requests + role.totals.requests,
-                }
-            });
+        stats.totals = usage::TokenTotals::default();
+        for role in &roles {
+            stats.totals.merge(&role.totals);
+        }
     }
     if stats.totals.requests > 0 {
         println!("{}", token_line(&stats));
@@ -1372,8 +1373,9 @@ fn print_tokens(state_dir: &Path, run_id: &str) {
     if roles.len() > 1 {
         for role in roles {
             let t = role.totals;
+            let cost = t.cost_text().map(|c| format!(", {c}")).unwrap_or_default();
             println!(
-                "  {} {}: {} in ({} cached), {} out, {} replies",
+                "  {} {}: {} in ({} cached), {} out, {} replies{cost}",
                 role.role,
                 role.model,
                 count(t.input),
@@ -2368,6 +2370,8 @@ mod tests {
                 output: 4_000,
                 cached: 50_000,
                 requests: 9,
+                unpriced: 9,
+                ..Default::default()
             },
             context_tokens: 40_000,
             context_limit: Some(400_000),
@@ -2377,6 +2381,14 @@ mod tests {
         assert_eq!(
             token_line(&stats),
             "tokens: 120.0k in (50.0k cached), 4.0k out; context 40.0k of 400.0k (10%), compacts at 256.0k"
+        );
+        // With a known cost for every call, the cost follows the token counts.
+        let mut priced = stats;
+        priced.totals.unpriced = 0;
+        priced.totals.cost_micros = 1_234_000;
+        assert!(
+            token_line(&priced)
+                .starts_with("tokens: 120.0k in (50.0k cached), 4.0k out, $1.23; context")
         );
     }
 

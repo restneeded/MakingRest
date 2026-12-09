@@ -162,6 +162,8 @@ makingrest status --run <run id>
 
 Every reply from the model is logged with the tokens the provider reported: sent, written, and the part served from a cache when the provider says so. The run view shows how full the conversation is against the model's window, with a mark where automatic compaction happens (256,000 tokens unless set lower), and the totals burned. `makingrest runs` shows a total per run, and `status` and the last line of `run` and `resume` show the same numbers. The totals come from the log, so they carry on across a resume.
 
+Each of those places also shows what the run cost, when it is known: OpenRouter reports the cost of each reply, local and `:free` models cost nothing, and the config file can set a price for any other model. [providers.md](providers.md#costs) has the details.
+
 ## Memory
 
 Memory lives in `memory.db` in the state folder, or wherever `[memory] path` in the config file points. It follows [design/memory.md](design/memory.md). In short:

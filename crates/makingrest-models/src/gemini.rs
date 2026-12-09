@@ -326,6 +326,7 @@ pub fn parse_response(value: &Value) -> Result<ModelResponse, ModelError> {
             .get("cachedContentTokenCount")
             .and_then(Value::as_u64)
             .unwrap_or(0),
+        cost_micros: None,
     });
     Ok(ModelResponse {
         message: Message::assistant((!text.is_empty()).then_some(text), tool_calls)

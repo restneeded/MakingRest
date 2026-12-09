@@ -1,0 +1,10 @@
+{
+  "goal": "The tests in test_pager.py fail. Fix the bugs in pager.py so they pass. Do not change test_pager.py.",
+  "checks": [
+    "python -m unittest -q test_pager",
+    "git diff --quiet HEAD -- test_pager.py"
+  ],
+  "max_steps": 25,
+  "max_time": "10m",
+  "about": "Two small bugs in one file: rounding down instead of up, and a slice one item too long."
+}

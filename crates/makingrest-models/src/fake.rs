@@ -28,6 +28,9 @@ pub struct FakeUsage {
     pub completion_tokens: u64,
     #[serde(default)]
     pub cached_tokens: u64,
+    /// What the reply cost, in millionths of a dollar, as a provider that reports it says.
+    #[serde(default)]
+    pub cost_micros: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -136,6 +139,7 @@ fn response(step: FakeStep, turn: usize) -> ModelResponse {
             prompt_tokens: u.prompt_tokens,
             completion_tokens: u.completion_tokens,
             cached_tokens: u.cached_tokens,
+            cost_micros: u.cost_micros,
         }),
     }
 }
@@ -277,6 +281,7 @@ impl ModelProvider for ReactiveModel {
                 prompt_tokens: estimate(&text),
                 completion_tokens: estimate(step.text.as_deref().unwrap_or("")) + estimate(&reply),
                 cached_tokens: 0,
+                cost_micros: None,
             });
         }
         Ok(response(step, self.turns))
