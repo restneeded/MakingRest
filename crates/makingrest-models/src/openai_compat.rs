@@ -9,8 +9,8 @@
 use crate::http::{HeaderValue, Http, Secret, merge_extra};
 use crate::registry::{ProviderKind, ProviderSettings, ReasoningPassback};
 use crate::{
-    Capabilities, ContentPart, Message, ModelError, ModelProvider, ModelRequest, ModelResponse,
-    Reasoning, ReasoningFormat, Role, ToolCall, Usage,
+    Capabilities, ContentPart, Effort, Message, ModelError, ModelProvider, ModelRequest,
+    ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage,
 };
 use serde_json::{Map, Value, json};
 
@@ -27,6 +27,8 @@ pub struct OpenAiCompatible {
     /// `max_completion_tokens` for OpenAI and Azure, `max_tokens` elsewhere.
     max_tokens_field: &'static str,
     max_tokens: Option<u32>,
+    /// `reasoning_effort`, or OpenRouter's `reasoning.effort`, when the config sets one.
+    effort: Option<(&'static str, &'static str)>,
     capabilities: Capabilities,
 }
 
@@ -70,6 +72,9 @@ impl OpenAiCompatible {
             extra_body: settings.extra_body,
             passback: settings.reasoning_passback,
             max_tokens: settings.max_output_tokens,
+            effort: settings
+                .effort
+                .map(|e| (effort_field(&settings.provider), openai_effort(e))),
             capabilities: settings.capabilities,
         }
     }
@@ -92,6 +97,12 @@ impl OpenAiCompatible {
         if let Some(limit) = self.max_tokens {
             body[self.max_tokens_field] = json!(limit);
         }
+        match self.effort {
+            Some(("reasoning", level)) => body["reasoning"] = json!({ "effort": level }),
+            Some((field, level)) => body[field] = json!(level),
+            None => {}
+        }
+        // The config file's own fields win over the effort setting.
         merge_extra(&mut body, &self.extra_body);
         body
     }
@@ -113,6 +124,25 @@ impl ModelProvider for OpenAiCompatible {
             ModelError::Rejected(m) => ModelError::Rejected(self.http.scrub(&m)),
             other => other,
         })
+    }
+}
+
+/// OpenRouter takes `reasoning: {effort}`; OpenAI and most servers like it take
+/// `reasoning_effort`.
+fn effort_field(provider: &str) -> &'static str {
+    if provider == "openrouter" {
+        "reasoning"
+    } else {
+        "reasoning_effort"
+    }
+}
+
+/// The chat completions effort levels stop at `high`.
+fn openai_effort(effort: Effort) -> &'static str {
+    match effort {
+        Effort::Low => "low",
+        Effort::Medium => "medium",
+        Effort::High | Effort::Xhigh | Effort::Max => "high",
     }
 }
 
@@ -506,6 +536,30 @@ mod tests {
             ReasoningPassback::Details,
         );
         assert!(body["messages"][0].get("reasoning_details").is_none());
+    }
+
+    #[test]
+    fn effort_goes_where_each_provider_reads_it_and_the_config_wins() {
+        let mut s = ProviderSettings::new("openai", ProviderKind::OpenAiCompat, "http://x");
+        s.effort = Some(Effort::Xhigh);
+        let body = OpenAiCompatible::new("o4", s).request_body(&sample_request());
+        assert_eq!(body["reasoning_effort"], "high");
+
+        let mut s = ProviderSettings::new("openrouter", ProviderKind::OpenAiCompat, "http://x");
+        s.effort = Some(Effort::Low);
+        let body = OpenAiCompatible::new("m", s).request_body(&sample_request());
+        assert_eq!(body["reasoning"]["effort"], "low");
+
+        let mut s = ProviderSettings::new("work", ProviderKind::OpenAiCompat, "http://x");
+        s.effort = Some(Effort::Low);
+        s.extra_body
+            .insert("reasoning_effort".into(), json!("medium"));
+        let body = OpenAiCompatible::new("m", s).request_body(&sample_request());
+        assert_eq!(body["reasoning_effort"], "medium");
+
+        let s = ProviderSettings::new("work", ProviderKind::OpenAiCompat, "http://x");
+        let body = OpenAiCompatible::new("m", s).request_body(&sample_request());
+        assert!(body.get("reasoning_effort").is_none());
     }
 
     #[test]

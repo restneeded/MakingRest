@@ -28,7 +28,7 @@ pub mod registry;
 mod testutil;
 
 pub use anthropic::Anthropic;
-pub use capabilities::Capabilities;
+pub use capabilities::{Capabilities, Claude, ClaudeThinking};
 pub use config::Config;
 pub use fake::{FakeModel, FakeStep, FakeToolCall, ReactiveModel, ReactiveRule};
 pub use gemini::Gemini;
@@ -115,6 +115,8 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     /// Set on assistant replies when the provider returned reasoning.
     pub reasoning: Option<Reasoning>,
+    /// Set on tool results for a call that failed, so providers that can say so do.
+    pub is_error: bool,
 }
 
 impl Message {
@@ -125,6 +127,7 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             reasoning: None,
+            is_error: false,
         }
     }
 
@@ -151,6 +154,7 @@ impl Message {
             tool_calls,
             tool_call_id: None,
             reasoning: None,
+            is_error: false,
         }
     }
 
@@ -163,6 +167,22 @@ impl Message {
         let mut message = Self::plain(Role::Tool, text.into());
         message.tool_call_id = Some(call_id.into());
         message
+    }
+
+    /// A tool result for a call that failed.
+    pub fn tool_error(call_id: impl Into<String>, text: impl Into<String>) -> Self {
+        let mut message = Self::tool_result(call_id, text);
+        message.is_error = true;
+        message
+    }
+
+    /// A tool result, marked as an error when `ok` is false.
+    pub fn tool_outcome(call_id: impl Into<String>, text: impl Into<String>, ok: bool) -> Self {
+        if ok {
+            Self::tool_result(call_id, text)
+        } else {
+            Self::tool_error(call_id, text)
+        }
     }
 
     /// All text parts joined with newlines. Images are left out.
@@ -312,6 +332,53 @@ impl fmt::Display for ModelError {
 
 impl std::error::Error for ModelError {}
 
+/// How deeply a model thinks before it answers, where the provider lets the caller say.
+/// Lower effort is cheaper and faster; higher effort is better at hard problems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Xhigh => "xhigh",
+            Effort::Max => "max",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Effort::Low),
+            "medium" => Some(Effort::Medium),
+            "high" => Some(Effort::High),
+            "xhigh" => Some(Effort::Xhigh),
+            "max" => Some(Effort::Max),
+            _ => None,
+        }
+    }
+}
+
+/// A piece of a reply as it streams in, for showing the reply while it is written. The
+/// finished `ModelResponse` is what the run acts on; these are only for display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveDelta {
+    Text(String),
+    Thinking(String),
+    /// The model started a tool call with this name.
+    ToolStart(String),
+    /// More of the current tool call's arguments, as raw JSON text.
+    ToolInput(String),
+}
+
 /// One adapter per model provider implements this.
 pub trait ModelProvider {
     /// A short label for logs, such as `fake` or `anthropic:<model id>`.
@@ -322,6 +389,17 @@ pub trait ModelProvider {
         Capabilities::default()
     }
     fn complete(&mut self, request: &ModelRequest) -> Result<ModelResponse, ModelError>;
+
+    /// `complete`, passing pieces of the reply to `live` as they arrive when the provider
+    /// streams. Providers that do not stream answer the same way `complete` does.
+    fn complete_live(
+        &mut self,
+        request: &ModelRequest,
+        live: &mut dyn FnMut(LiveDelta),
+    ) -> Result<ModelResponse, ModelError> {
+        let _ = live;
+        self.complete(request)
+    }
 }
 
 #[cfg(test)]

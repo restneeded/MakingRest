@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod desktop;
+pub mod draft;
 pub mod eventlog;
 pub mod inbox;
 pub mod judge;

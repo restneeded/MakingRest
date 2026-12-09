@@ -29,6 +29,7 @@
 
 use crate::agent::{Budget, GoalImage, complete_with_retry};
 use crate::desktop::{DesktopSession, DesktopSettings, ScreenImage};
+use crate::draft::Draft;
 use crate::eventlog::{Event, EventKind, EventLog, EventLogError};
 use crate::inbox;
 use crate::memory_glue::{
@@ -105,6 +106,11 @@ const CHECK_OUTPUT_SHOWN: usize = 1_500;
 /// Screenshots kept in the conversation. Older ones are replaced by a short note, so a
 /// long desktop session does not fill the context with images.
 const KEEP_SCREENSHOTS: usize = 3;
+/// How many screenshots past `KEEP_SCREENSHOTS` build up before older ones are dropped.
+/// Dropping one edits earlier history, which restarts the provider's prompt cache and
+/// makes the reasoning sent back after it invalid, so it is done in batches rather than
+/// one screenshot at every step.
+const SCREENSHOT_BATCH: usize = 8;
 /// Marks the runtime messages that carry screenshots.
 pub const SCREENSHOT_MARK: &str = "[screenshot]";
 const SCREENSHOT_DROPPED: &str = "[an older screenshot was removed to save context]";
@@ -978,27 +984,6 @@ impl<'a> Supervisor<'a> {
                 .is_some_and(|d| d.stop_signal().is_stopped())
     }
 
-    /// Replaces the images in all but the last few screenshot messages with a note.
-    fn prune_screenshots(&mut self) {
-        let mut seen = 0;
-        for message in self.messages.iter_mut().rev() {
-            if message.role != Role::User || !message.has_images() {
-                continue;
-            }
-            if !message.text().contains(SCREENSHOT_MARK) {
-                continue;
-            }
-            seen += 1;
-            if seen > KEEP_SCREENSHOTS {
-                for part in &mut message.content {
-                    if matches!(part, ContentPart::ImageUrl(_)) {
-                        *part = ContentPart::Text(SCREENSHOT_DROPPED.into());
-                    }
-                }
-            }
-        }
-    }
-
     fn elapsed(&self) -> Duration {
         self.prior_elapsed + self.session_start.elapsed()
     }
@@ -1125,7 +1110,8 @@ impl<'a> Supervisor<'a> {
             map.extend(more);
         }
         let seq = self.event(EventKind::ToolResult, data)?;
-        self.messages.push(Message::tool_result(&call.id, content));
+        self.messages
+            .push(Message::tool_outcome(&call.id, content, ok));
         self.tool_calls += 1;
         Ok(seq)
     }
@@ -1504,7 +1490,7 @@ impl<'a> Supervisor<'a> {
             self.steps += 1;
             let step = self.steps;
             self.step_screen = None;
-            self.prune_screenshots();
+            prune_screenshots(&mut self.messages);
 
             let request = ModelRequest {
                 messages: self.messages.clone(),
@@ -1521,7 +1507,8 @@ impl<'a> Supervisor<'a> {
                 .chain(self.desktop.as_deref().map(|d| d.stop_signal().clone()))
                 .collect();
             let stop = move || signals.iter().any(StopSignal::is_stopped);
-            let response = match complete_with_retry(
+            let mut draft = Draft::new(self.settings.run_dir.as_deref(), step);
+            let response = complete_with_retry(
                 &mut *self.model,
                 &request,
                 &mut *self.log,
@@ -1529,7 +1516,10 @@ impl<'a> Supervisor<'a> {
                 self.session_start,
                 budget,
                 &stop,
-            )? {
+                Some(&mut draft),
+            )?;
+            drop(draft);
+            let response = match response {
                 Ok(response) => response,
                 Err(_) if self.stop_requested() => return Ok(Self::stopped()),
                 Err(error) => {
@@ -3387,12 +3377,111 @@ fn to_attempt(tried: &TriedAction) -> Attempt {
     }
 }
 
+/// Once more than `KEEP_SCREENSHOTS + SCREENSHOT_BATCH` screenshot messages still hold
+/// their images, replaces the images in all but the last `KEEP_SCREENSHOTS` with a note.
+///
+/// The provider signs the reasoning it sends back against everything before it, so
+/// after an earlier message changes, the reasoning in later replies no longer checks
+/// out and Claude refuses the request. That reasoning is dropped here. Reasoning from
+/// before the first changed message stays, since what came before it is unchanged.
+fn prune_screenshots(messages: &mut [Message]) {
+    let is_shot =
+        |m: &Message| m.role == Role::User && m.has_images() && m.text().contains(SCREENSHOT_MARK);
+    let shots: Vec<usize> = (0..messages.len())
+        .filter(|&i| is_shot(&messages[i]))
+        .collect();
+    if shots.len() <= KEEP_SCREENSHOTS + SCREENSHOT_BATCH {
+        return;
+    }
+    let drop = &shots[..shots.len() - KEEP_SCREENSHOTS];
+    for &i in drop {
+        for part in &mut messages[i].content {
+            if matches!(part, ContentPart::ImageUrl(_)) {
+                *part = ContentPart::Text(SCREENSHOT_DROPPED.into());
+            }
+        }
+    }
+    for message in &mut messages[drop[0]..] {
+        message.reasoning = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::eventlog::InMemoryEventLog;
     use makingrest_models::{FakeModel, FakeStep};
     use std::path::PathBuf;
+
+    fn screenshot_turns(count: usize) -> Vec<Message> {
+        let mut messages = vec![Message::system("sys")];
+        for i in 0..count {
+            messages.push(Message::user_with_images(
+                format!("{SCREENSHOT_MARK} step {i}"),
+                vec!["data:image/png;base64,AA==".into()],
+            ));
+            messages.push(
+                Message::assistant(Some(format!("reply {i}")), vec![]).with_reasoning(Some(
+                    makingrest_models::Reasoning {
+                        format: makingrest_models::ReasoningFormat::Anthropic,
+                        text: Some("t".into()),
+                        blocks: vec![
+                            json!({"type": "thinking", "thinking": "t", "signature": "s"}),
+                        ],
+                    },
+                )),
+            );
+        }
+        messages
+    }
+
+    #[test]
+    fn screenshots_are_dropped_in_batches_with_the_reasoning_they_invalidate() {
+        let with_images = |m: &[Message]| m.iter().filter(|m| m.has_images()).count();
+        // Up to the batch size nothing earlier changes, so the cache and reasoning hold.
+        let mut messages = screenshot_turns(KEEP_SCREENSHOTS + SCREENSHOT_BATCH);
+        let before = messages.clone();
+        prune_screenshots(&mut messages);
+        assert_eq!(messages, before);
+
+        // One more, and all but the last few lose their images at once.
+        let mut messages = screenshot_turns(KEEP_SCREENSHOTS + SCREENSHOT_BATCH + 1);
+        prune_screenshots(&mut messages);
+        assert_eq!(with_images(&messages), KEEP_SCREENSHOTS);
+        assert!(messages[1].text().contains(SCREENSHOT_DROPPED));
+        // Reasoning from the first changed message on is gone; none came before it here.
+        assert!(messages.iter().all(|m| m.reasoning.is_none()));
+
+        // The next steps add screenshots without touching earlier messages again.
+        let pruned = messages.clone();
+        messages.extend(screenshot_turns(2).into_iter().skip(1));
+        prune_screenshots(&mut messages);
+        assert_eq!(&messages[..pruned.len()], &pruned[..]);
+        assert_eq!(with_images(&messages), KEEP_SCREENSHOTS + 2);
+    }
+
+    #[test]
+    fn reasoning_before_the_first_dropped_screenshot_is_kept() {
+        let mut messages = vec![
+            Message::system("sys"),
+            Message::user("goal"),
+            Message::assistant(Some("plan".into()), vec![]).with_reasoning(Some(
+                makingrest_models::Reasoning {
+                    format: makingrest_models::ReasoningFormat::Anthropic,
+                    text: Some("early".into()),
+                    blocks: vec![],
+                },
+            )),
+        ];
+        messages.extend(
+            screenshot_turns(KEEP_SCREENSHOTS + SCREENSHOT_BATCH + 1)
+                .into_iter()
+                .skip(1),
+        );
+        prune_screenshots(&mut messages);
+        assert!(messages[2].reasoning.is_some());
+        assert!(messages[3..].iter().all(|m| m.reasoning.is_none()));
+    }
 
     struct Harness {
         dir: tempfile::TempDir,

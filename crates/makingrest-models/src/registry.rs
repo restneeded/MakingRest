@@ -14,6 +14,7 @@
 //! * capabilities: `[models."<provider>:<model>"]`, then `[providers.<name>.capabilities]`,
 //!   then the built in guess.
 
+use crate::Effort;
 use crate::capabilities::{self, Capabilities};
 use crate::config::Config;
 use crate::http::{HeaderValue, Secret};
@@ -278,6 +279,11 @@ pub struct ProviderSettings {
     pub api_version: Option<String>,
     pub reasoning_passback: ReasoningPassback,
     pub thinking_budget: Option<u32>,
+    pub effort: Option<Effort>,
+    /// Stream replies, where the adapter can.
+    pub stream: bool,
+    /// Mark the repeated start of each request for the provider's prompt cache.
+    pub prompt_cache: bool,
     /// Set only when the config file gives a reply limit. Some APIs require one anyway,
     /// and those use `capabilities.max_output_tokens`.
     pub max_output_tokens: Option<u32>,
@@ -302,6 +308,9 @@ impl ProviderSettings {
             api_version: None,
             reasoning_passback: ReasoningPassback::default(),
             thinking_budget: None,
+            effort: None,
+            stream: false,
+            prompt_cache: false,
             max_output_tokens: None,
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             capabilities: Capabilities::default(),
@@ -483,6 +492,9 @@ pub fn resolve(
             api_version,
             reasoning_passback: entry.reasoning_passback.unwrap_or_default(),
             thinking_budget: model_entry.thinking_budget.or(entry.thinking_budget),
+            effort: model_entry.effort.or(entry.effort),
+            stream: entry.stream.unwrap_or(kind == ProviderKind::Anthropic),
+            prompt_cache: entry.prompt_cache.unwrap_or(true),
             max_output_tokens,
             timeout: Duration::from_secs(entry.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS)),
             capabilities,

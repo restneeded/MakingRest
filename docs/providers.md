@@ -74,9 +74,18 @@ A key is sent only in the request header its provider expects: `Authorization: B
 
 ## Provider notes
 
-**OpenAI.** `--model openai:gpt-4.1`. If you set a reply limit in the config file, it is sent as `max_completion_tokens`, which newer OpenAI models need.
+**OpenAI.** `--model openai:gpt-4.1`. If you set a reply limit in the config file, it is sent as `max_completion_tokens`, which newer OpenAI models need. An `effort` setting is sent as `reasoning_effort` (`reasoning.effort` on OpenRouter), with `xhigh` and `max` sent as `high`. A `reasoning_effort` in `extra_body` wins over it.
 
-**Anthropic.** `--model anthropic:claude-sonnet-4-5`. The API needs a reply limit on every request. It comes from the model's `max_output_tokens`, which defaults to 8192 for current Claude models. To turn on extended thinking, give the model a budget in the config file:
+**Anthropic.** `--model anthropic:claude-opus-5-5`. The API needs a reply limit on every request. It comes from the model's `max_output_tokens`, which defaults to 64000 for current Claude models and is never set above what the model allows.
+
+Claude 4.6 and later models always think, and you set how hard with `effort`: `low`, `medium`, `high`, `xhigh`, or `max`. Leave it out to use the model's own default. MakingRest asks for a summary of the reasoning, which goes in the log and the run view.
+
+```
+[models."anthropic:claude-opus-5-5"]
+effort = "xhigh"
+```
+
+Earlier models, such as Claude Sonnet 4.5, take a thinking budget instead. Newer models refuse a budget, so it is only sent to the models that take one:
 
 ```
 [models."anthropic:claude-sonnet-4-5"]
@@ -84,6 +93,14 @@ thinking_budget = 8000
 ```
 
 The budget is added to the reply limit, so the visible reply keeps its room.
+
+Replies stream, so the run view can show a reply while it is written, and the start of each request is marked for Anthropic's prompt cache, which makes the repeated part of every turn much cheaper. Turn either off for a proxy that cannot take it:
+
+```
+[providers.anthropic]
+stream = false
+prompt_cache = false
+```
 
 **Gemini.** `--model gemini:gemini-2.5-flash`. Tool schemas are trimmed to the JSON Schema keywords Gemini accepts. `thinking_budget` works here too and also asks for thought summaries, which go in the log.
 
