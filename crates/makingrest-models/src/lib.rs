@@ -215,6 +215,40 @@ pub struct ModelResponse {
     pub usage: Option<Usage>,
 }
 
+impl ModelResponse {
+    /// The reply was cut off at the output token limit, so its text or the arguments of
+    /// its last tool call may be incomplete.
+    pub fn truncated(&self) -> bool {
+        matches!(
+            self.finish_reason
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            // Anthropic, OpenAI style, and Gemini spell it differently.
+            Some("max_tokens" | "length" | "model_length")
+        )
+    }
+
+    /// The provider declined to answer, for safety or policy reasons.
+    pub fn refused(&self) -> bool {
+        matches!(
+            self.finish_reason
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some(
+                "refusal"
+                    | "content_filter"
+                    | "safety"
+                    | "prohibited_content"
+                    | "blocklist"
+                    | "spii"
+                    | "recitation"
+            )
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelError {
     /// The named environment variable is not set or is empty.
@@ -319,6 +353,26 @@ mod tests {
         };
         let m = Message::assistant(None, vec![]).with_reasoning(Some(empty));
         assert!(m.reasoning.is_none());
+    }
+
+    #[test]
+    fn cut_off_and_refused_replies_are_recognised_for_every_provider() {
+        let reply = |reason: &str| ModelResponse {
+            message: Message::assistant(None, vec![]),
+            finish_reason: Some(reason.into()),
+            usage: None,
+        };
+        for cut in ["max_tokens", "length", "MAX_TOKENS"] {
+            assert!(reply(cut).truncated(), "{cut}");
+            assert!(!reply(cut).refused(), "{cut}");
+        }
+        for no in ["refusal", "content_filter", "SAFETY", "PROHIBITED_CONTENT"] {
+            assert!(reply(no).refused(), "{no}");
+            assert!(!reply(no).truncated(), "{no}");
+        }
+        for fine in ["stop", "end_turn", "tool_use", "tool_calls", "STOP"] {
+            assert!(!reply(fine).truncated() && !reply(fine).refused(), "{fine}");
+        }
     }
 
     #[test]

@@ -17,6 +17,9 @@ pub struct FakeStep {
     /// Token usage to report with this reply, for tests of the counters.
     #[serde(default)]
     pub usage: Option<FakeUsage>,
+    /// Why the reply ended, as a provider says it. `stop` when not given.
+    #[serde(default)]
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -128,7 +131,7 @@ fn response(step: FakeStep, turn: usize) -> ModelResponse {
         .collect();
     ModelResponse {
         message: Message::assistant(step.text, tool_calls),
-        finish_reason: Some("stop".into()),
+        finish_reason: Some(step.finish_reason.unwrap_or_else(|| "stop".into())),
         usage: step.usage.map(|u| Usage {
             prompt_tokens: u.prompt_tokens,
             completion_tokens: u.completion_tokens,

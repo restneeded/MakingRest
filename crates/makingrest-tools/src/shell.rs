@@ -2,11 +2,11 @@
 //! runs `sh -c`. Each call has a timeout, after which the process tree is killed, and each
 //! output stream is capped, keeping the start and the end of long output.
 
-use crate::{Tool, ToolContext, ToolResult, object_schema, string_arg};
+use crate::{Cancel, Tool, ToolContext, ToolResult, object_schema, string_arg};
 use makingrest_models::ToolSpec;
 use serde_json::{Value, json};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -19,18 +19,45 @@ pub struct ShellOutput {
     pub stdout: String,
     pub stderr: String,
     pub timed_out: bool,
+    /// The run was stopped while the command ran, so it was killed.
+    pub cancelled: bool,
     pub stdout_bytes: usize,
     pub stderr_bytes: usize,
 }
 
-fn shell_command(command: &str) -> Command {
+/// The command, ready to start, and a script file to delete once it has ended.
+struct Prepared {
+    command: Command,
+    script: Option<PathBuf>,
+}
+
+/// The PowerShell script that wraps a command. It makes output UTF-8 and passes on the
+/// exit status of the command's last statement: the native program's code when that
+/// statement ran a program that failed, 1 when a cmdlet failed, and 0 when it worked,
+/// even if an earlier program in the command failed.
+#[cfg(any(windows, test))]
+fn powershell_script(command: &str) -> String {
+    format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$ProgressPreference = 'SilentlyContinue'\n{command}\n$__mr_ok = $?\nif ($__mr_ok) {{ exit 0 }}\nif ($LASTEXITCODE) {{ exit $LASTEXITCODE }}\nexit 1\n"
+    )
+}
+
+fn shell_command(command: &str) -> io::Result<Prepared> {
     #[cfg(windows)]
     {
-        // UTF-8 output so the bytes decode cleanly. The trailer passes a native program's
-        // exit code through, and turns a failed last cmdlet into exit code 1.
-        let script = format!(
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$ProgressPreference = 'SilentlyContinue'\n{command}\n$__mr_ok = $?\nif ($LASTEXITCODE) {{ exit $LASTEXITCODE }}\nif (-not $__mr_ok) {{ exit 1 }}"
-        );
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        // The command goes in a script file rather than on the command line, so quotes
+        // reach PowerShell as written and long commands do not hit the command line limit.
+        // The byte order mark makes Windows PowerShell read the file as UTF-8.
+        let path = std::env::temp_dir().join(format!(
+            "makingrest-{}-{}.ps1",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(powershell_script(command).as_bytes());
+        std::fs::write(&path, bytes)?;
         let mut cmd = Command::new("powershell.exe");
         // ExecutionPolicy Bypass applies to this process only, so scripts the agent writes
         // can run without changing the machine policy.
@@ -40,16 +67,22 @@ fn shell_command(command: &str) -> Command {
             "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
-            "-Command",
-            &script,
-        ]);
-        cmd
+            "-File",
+        ])
+        .arg(&path);
+        Ok(Prepared {
+            command: cmd,
+            script: Some(path),
+        })
     }
     #[cfg(not(windows))]
     {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(command);
-        cmd
+        Ok(Prepared {
+            command: cmd,
+            script: None,
+        })
     }
 }
 
@@ -60,7 +93,35 @@ pub fn run_shell(
     timeout: Duration,
     output_cap: usize,
 ) -> io::Result<ShellOutput> {
-    let mut cmd = shell_command(command);
+    run_shell_until(command, cwd, timeout, output_cap, None)
+}
+
+/// `run_shell`, but the command is also killed as soon as `cancel` says so.
+pub fn run_shell_until(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    output_cap: usize,
+    cancel: Option<&Cancel>,
+) -> io::Result<ShellOutput> {
+    let Prepared {
+        command: mut cmd,
+        script,
+    } = shell_command(command)?;
+    let result = run_prepared(&mut cmd, cwd, timeout, output_cap, cancel);
+    if let Some(path) = script {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+fn run_prepared(
+    cmd: &mut Command,
+    cwd: &Path,
+    timeout: Duration,
+    output_cap: usize,
+    cancel: Option<&Cancel>,
+) -> io::Result<ShellOutput> {
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -92,12 +153,21 @@ pub fn run_shell(
 
     let start = Instant::now();
     let mut timed_out = false;
+    let mut cancelled = false;
+    let mut last_cancel_check = start;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
         if start.elapsed() >= timeout {
             timed_out = true;
+        } else if let Some(cancel) = cancel
+            && last_cancel_check.elapsed() >= Duration::from_millis(200)
+        {
+            last_cancel_check = Instant::now();
+            cancelled = cancel.is_set();
+        }
+        if timed_out || cancelled {
             kill_tree(&mut child);
             let _ = child.wait();
             break None;
@@ -123,6 +193,7 @@ pub fn run_shell(
         stdout: out.text,
         stderr: err.text,
         timed_out,
+        cancelled,
         stdout_bytes: out.total,
         stderr_bytes: err.total,
     })
@@ -211,9 +282,17 @@ impl ShellTool {
             .and_then(Value::as_u64)
             .map(Duration::from_secs)
             .map_or(ctx.shell_timeout, |asked| asked.min(ctx.shell_timeout));
-        let out = run_shell(command, &ctx.workdir, timeout, ctx.output_cap)
-            .map_err(|e| format!("could not start the shell: {e}"))?;
-        let mut text = if out.timed_out {
+        let out = run_shell_until(
+            command,
+            &ctx.workdir,
+            timeout,
+            ctx.output_cap,
+            ctx.cancel.as_ref(),
+        )
+        .map_err(|e| format!("could not start the shell: {e}"))?;
+        let mut text = if out.cancelled {
+            "stopped: the run was asked to stop, so the command was killed".to_string()
+        } else if out.timed_out {
             format!(
                 "timed out after {:.1}s and was stopped",
                 timeout.as_secs_f64()
@@ -235,7 +314,7 @@ impl ShellTool {
         if out.stdout.is_empty() && out.stderr.is_empty() {
             text.push_str("\n\n(no output)");
         }
-        if out.timed_out || out.exit_code != Some(0) {
+        if out.timed_out || out.cancelled || out.exit_code != Some(0) {
             Err(text)
         } else {
             Ok(text)
@@ -317,6 +396,71 @@ mod tests {
         };
         let out = run_shell(native, dir.path(), Duration::from_secs(60), 4096).unwrap();
         assert_eq!(out.exit_code, Some(4));
+    }
+
+    #[test]
+    fn an_earlier_failure_does_not_fail_a_command_whose_last_part_worked() {
+        let dir = tmp();
+        let command = if cfg!(windows) {
+            "cmd /c exit 4; Write-Output done"
+        } else {
+            "sh -c 'exit 4'; echo done"
+        };
+        let out = run_shell(command, dir.path(), Duration::from_secs(60), 4096).unwrap();
+        assert_eq!(out.exit_code, Some(0), "{out:?}");
+        assert!(out.stdout.contains("done"));
+    }
+
+    #[test]
+    fn quotes_reach_the_shell_as_written() {
+        let dir = tmp();
+        let command = r#"echo "it's" 'say "hi"'"#;
+        let out = run_shell(command, dir.path(), Duration::from_secs(60), 4096).unwrap();
+        assert_eq!(out.exit_code, Some(0), "{out:?}");
+        assert!(out.stdout.contains("it's"), "{out:?}");
+        assert!(out.stdout.contains(r#"say "hi""#), "{out:?}");
+    }
+
+    #[test]
+    fn the_wrapper_passes_on_the_last_statement_status() {
+        let script = powershell_script("Write-Output hi");
+        let tail: Vec<&str> = script.lines().rev().take(4).collect();
+        assert_eq!(
+            tail,
+            vec![
+                "exit 1",
+                "if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+                "if ($__mr_ok) { exit 0 }",
+                "$__mr_ok = $?"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cancel_kills_the_command_early() {
+        let dir = tmp();
+        let sleep = if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        };
+        let start = Instant::now();
+        let cancel = Cancel::new(move || start.elapsed() > Duration::from_millis(500));
+        let out = run_shell_until(
+            sleep,
+            dir.path(),
+            Duration::from_secs(60),
+            4096,
+            Some(&cancel),
+        )
+        .unwrap();
+        assert!(out.cancelled);
+        assert!(!out.timed_out);
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "took {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

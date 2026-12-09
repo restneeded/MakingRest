@@ -6,6 +6,7 @@ mod memory_cmd;
 
 use base64::Engine;
 use clap::{Args, Parser, Subcommand};
+use makingrest_control::StopSignal;
 use makingrest_core::eventlog::{
     EventKind, EventLog, EventLogError, JsonlEventLog, now_ms, read_events,
 };
@@ -25,7 +26,7 @@ use makingrest_models::config::{CONFIG_ENV, CONFIG_FILE_NAME, Config, MemorySect
 use makingrest_models::keys::{self, KeySource};
 use makingrest_models::registry::{self, Overrides};
 use makingrest_models::{FakeModel, FakeStep, Message, ModelProvider};
-use makingrest_tools::{ResearchKeys, ToolContext, Toolbox};
+use makingrest_tools::{Cancel, ResearchKeys, ToolContext, Toolbox};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
@@ -1104,14 +1105,15 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         eprintln!("visual checks judged by {}", j.name());
     }
 
+    let stop = run_stop(desktop.as_ref(), &run_dir)?;
     let mut ctx = ToolContext::new(workdir);
     ctx.shell_timeout = args.shell_timeout;
+    ctx.cancel = Some(cancel_on(&stop));
     let mut echo = EchoLog {
         inner: log,
         quiet: args.quiet,
     };
     let max_steps = contract.max_steps;
-    let stop = desktop.as_ref().map(|d| d.stop.clone());
     let services = Services {
         model: model.as_mut(),
         tools: &toolbox,
@@ -1126,7 +1128,7 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         reflector: reflector
             .as_mut()
             .map(|m| -> &mut dyn ModelProvider { m.as_mut() }),
-        stop,
+        stop: Some(stop),
     };
     let report =
         start_run(services, &run_id, contract, &images, settings).map_err(|e| e.to_string())?;
@@ -1134,6 +1136,25 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
     let code = print_outcome(&report, &run_id, max_steps);
     print_tokens(&state_dir, &run_id);
     Ok(code)
+}
+
+/// The run's stop switch: the desktop's when the run has one, so the hotkey works too, or
+/// else the stop file alone. Every run gets one, so `makingrest stop` and the app's Stop
+/// button work for runs that never touch the desktop.
+fn run_stop(
+    desktop: Option<&desktop_cmd::DesktopRun>,
+    run_dir: &Path,
+) -> Result<StopSignal, String> {
+    match desktop {
+        Some(d) => Ok(d.stop.clone()),
+        None => desktop_cmd::stop_signal(run_dir),
+    }
+}
+
+/// Lets a running shell command end early when the run is asked to stop.
+fn cancel_on(stop: &StopSignal) -> Cancel {
+    let stop = stop.clone();
+    Cancel::new(move || stop.is_stopped())
 }
 
 /// The context window as a number, when the model has one worth showing.
@@ -1351,7 +1372,16 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
         })?;
     let mut settings: SupervisorSettings = serde_json::from_value(record.settings.clone())
         .map_err(|e| format!("the stored settings for this run are not readable: {e}"))?;
-    settings.run_dir = Some(paths::run_dir(&state_dir, &args.run));
+    let run_dir = paths::run_dir(&state_dir, &args.run);
+    // Checked before the stop file is cleared, so a resume cannot undo a stop that a
+    // running process has not seen yet.
+    if inbox::is_live(&run_dir) {
+        return Err(format!(
+            "run `{}` is running right now. Send it a message with `makingrest say` instead.",
+            args.run
+        ));
+    }
+    settings.run_dir = Some(run_dir.clone());
     let spec = args
         .model
         .clone()
@@ -1425,7 +1455,7 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
     let mut desktop = match &settings.desktop {
         Some(d) => Some(desktop_cmd::open_desktop(
             d,
-            &paths::run_dir(&state_dir, &args.run),
+            &run_dir,
             &record.workdir,
             capabilities.images,
         )?),
@@ -1435,14 +1465,15 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
         desktop_cmd::announce(run, &args.run);
     }
 
+    let stop = run_stop(desktop.as_ref(), &run_dir)?;
     let mut ctx = ToolContext::new(record.workdir.clone());
     ctx.shell_timeout = Duration::from_secs(settings.shell_timeout_secs);
+    ctx.cancel = Some(cancel_on(&stop));
     let mut echo = EchoLog {
         inner: log,
         quiet: args.quiet,
     };
     let max_steps = args.max_steps.unwrap_or(record.contract.max_steps);
-    let stop = desktop.as_ref().map(|d| d.stop.clone());
     let toolbox = toolbox(&config, settings.research);
     let services = Services {
         model: model.as_mut(),
@@ -1458,7 +1489,7 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
         reflector: reflector
             .as_mut()
             .map(|m| -> &mut dyn ModelProvider { m.as_mut() }),
-        stop,
+        stop: Some(stop),
     };
     let report = resume_run(
         services,
@@ -2301,6 +2332,23 @@ mod tests {
                 > StuckConfig::default().no_progress_steps
         );
         assert!(stuck_config(&level("never")).is_err());
+    }
+
+    #[test]
+    fn a_run_without_the_desktop_still_has_a_stop_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join(desktop_cmd::STOP_FILE);
+        fs::write(&stale, "stop\n").unwrap();
+        let stop = run_stop(None, dir.path()).unwrap();
+        // A stop left from an earlier session is cleared, so the run does not end at once.
+        assert!(!stale.exists());
+        assert!(!stop.is_stopped());
+        let cancel = cancel_on(&stop);
+        assert!(!cancel.is_set());
+        // `makingrest stop` writes the file, and both the run and its commands see it.
+        fs::write(&stale, "stop\n").unwrap();
+        assert!(stop.is_stopped());
+        assert!(cancel.is_set());
     }
 
     #[test]

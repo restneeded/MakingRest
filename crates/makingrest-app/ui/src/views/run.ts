@@ -3,12 +3,19 @@ import { runMemoryCard } from "./memory";
 import { h, clear, status, short, when, duration, toast, errorText, count } from "../dom";
 import type { App } from "../main";
 
+// Screenshots are data URLs of a few hundred kilobytes each, so only the most recent
+// ones are kept. A Map keeps insertion order, so the first key is the oldest.
 const shotCache = new Map<string, string>();
+const SHOT_CACHE_MAX = 40;
 
 async function shot(id: string, name: string): Promise<string> {
   const key = `${id}/${name}`;
-  if (!shotCache.has(key)) shotCache.set(key, await api.screenshot(id, name));
-  return shotCache.get(key)!;
+  const cached = shotCache.get(key);
+  if (cached !== undefined) return cached;
+  const src = await api.screenshot(id, name);
+  shotCache.set(key, src);
+  while (shotCache.size > SHOT_CACHE_MAX) shotCache.delete(shotCache.keys().next().value!);
+  return src;
 }
 
 function pre(text: string) {
@@ -217,10 +224,17 @@ export function runView(app: App, id: string): HTMLElement {
     });
   }
 
+  // The bar is only rebuilt when what it shows changes, so the step limit box keeps its
+  // focus and what the person is typing while the page polls.
+  let barKey = "";
   function renderHead(d: RunDetail) {
     const s = d.summary;
     const running = s.live || s.status === "running";
     const end = running ? Date.now() : s.last_event_ms;
+    const key = JSON.stringify([running, s.status, s.id, s.steps, s.tool_calls, duration(end - s.started_ms),
+      s.resumable, s.max_steps, stopping, d.run_dir, s.goal, s.model, s.workdir, s.project, s.detail, s.started_ms]);
+    if (key === barKey) return;
+    barKey = key;
     clear(bar,
       h("div", { style: "display:flex;gap:18px;align-items:center;min-width:0" },
         status(running ? "running" : s.status),
@@ -271,7 +285,7 @@ export function runView(app: App, id: string): HTMLElement {
       await api.resume(id, control, steps);
       toast("Run resumed");
       app.refreshSide();
-      nextSeq = 0; clear(timeline); trailFollow = true; poll();
+      generation++; nextSeq = 0; clear(timeline); trailFollow = true; barKey = ""; void poll();
     } catch (e) {
       toast(errorText(e), true);
     }
@@ -308,12 +322,35 @@ export function runView(app: App, id: string): HTMLElement {
     }
   }
 
+  // One poll at a time. A poll asked for while one is in flight runs right after it, so
+  // two polls never read from the same sequence number and add the same rows twice.
+  let inFlight = false;
+  let again = false;
+  let left = false;
+  // Bumped when the timeline starts over, so a reply to an older request is dropped.
+  let generation = 0;
   async function poll() {
+    if (left) return;
     clearTimeout(timer);
+    if (inFlight) { again = true; return; }
+    inFlight = true;
     try {
+      await pollOnce();
+    } finally {
+      inFlight = false;
+    }
+    if (again && !left) { again = false; void poll(); }
+  }
+
+  async function pollOnce() {
+    try {
+      const asked = generation;
       const d = await api.run(id, nextSeq);
+      if (left) return;
+      if (asked !== generation) { again = true; return; }
       detail = d;
       for (const e of d.events) {
+        if (e.seq < nextSeq) continue;
         const row = eventRow(e);
         if (row) timeline.append(row);
         nextSeq = e.seq + 1;
@@ -331,6 +368,7 @@ export function runView(app: App, id: string): HTMLElement {
         : "Message this run to continue it from where it stopped.";
       clear(checksBox, checksCard(d.tasks));
       const mem = await api.memoryRun(id).catch(() => null);
+      if (left) return;
       clear(memBox, runMemoryCard(mem, d.memory));
       clear(outputBox, !running && d.output && d.output.trim()
         ? h("div.card", h("div.card-head", h("h3", "CLI output"), h("span.label", "last lines")), h("pre", { style: "margin:0;padding:14px 18px;font-family:var(--mono);font-size:12px;white-space:pre-wrap;color:var(--ink-3);max-height:260px;overflow:auto" }, d.output.split("\n").slice(-30).join("\n")))
@@ -338,14 +376,16 @@ export function runView(app: App, id: string): HTMLElement {
       renderShots(d.screens);
       if (trailFollow) scrollToLatest();
       showJump();
-      timer = window.setTimeout(poll, running ? 1000 : 6000);
+      if (!left) timer = window.setTimeout(poll, running ? 1000 : 6000);
     } catch (e) {
+      if (left) return;
       clear(headBox, h("div.notice.err", errorText(e)));
+      barKey = "";
       timer = window.setTimeout(poll, 4000);
     }
   }
 
-  app.onLeave(() => clearTimeout(timer));
+  app.onLeave(() => { left = true; clearTimeout(timer); });
   poll();
   return page;
 }

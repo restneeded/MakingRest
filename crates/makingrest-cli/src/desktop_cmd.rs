@@ -116,6 +116,22 @@ pub struct DesktopRun {
     hotkey: Option<HotkeyWatch>,
 }
 
+/// The stop switch for a run: the stop file in its folder, which `makingrest stop` and
+/// the app's Stop button write. A stop file left from an earlier stop is removed, so a
+/// resumed run does not stop at once.
+pub fn stop_signal(run_dir: &Path) -> Result<StopSignal, String> {
+    let stop_file = run_dir.join(STOP_FILE);
+    if stop_file.exists() {
+        fs::remove_file(&stop_file).map_err(|e| {
+            format!(
+                "could not clear the old stop file {}: {e}",
+                stop_file.display()
+            )
+        })?;
+    }
+    Ok(StopSignal::new().with_file(&stop_file))
+}
+
 /// Opens the native desktop for a run. The stop file from an earlier stop is removed,
 /// so a resumed run does not stop at once.
 pub fn open_desktop(
@@ -135,16 +151,7 @@ fn open_with(
     workdir: &Path,
     images: bool,
 ) -> Result<DesktopRun, String> {
-    let stop_file = run_dir.join(STOP_FILE);
-    if stop_file.exists() {
-        fs::remove_file(&stop_file).map_err(|e| {
-            format!(
-                "could not clear the old stop file {}: {e}",
-                stop_file.display()
-            )
-        })?;
-    }
-    let stop = StopSignal::new().with_file(&stop_file);
+    let stop = stop_signal(run_dir)?;
     let hotkey = if settings.scope.allow_control {
         match stop.watch_hotkey() {
             Ok(watch) => watch,

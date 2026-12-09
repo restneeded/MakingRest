@@ -92,6 +92,10 @@ const RECENT_ACTIONS: usize = 20;
 /// Memory is consolidated every this many steps, as well as at the start and after each
 /// passed check.
 const CONSOLIDATE_EVERY: u32 = 50;
+/// Messages from the person kept for the brief after a reset, newest last.
+const PERSON_MESSAGES_KEPT: usize = 5;
+/// Most characters of one such message quoted in the brief.
+const PERSON_MESSAGE_CHARS: usize = 1_500;
 /// Thrash guard: this many compactions within `THRASH_WINDOW` steps stops the run.
 const THRASH_LIMIT: usize = 3;
 const THRASH_WINDOW: u32 = 10;
@@ -104,6 +108,9 @@ const KEEP_SCREENSHOTS: usize = 3;
 /// Marks the runtime messages that carry screenshots.
 pub const SCREENSHOT_MARK: &str = "[screenshot]";
 const SCREENSHOT_DROPPED: &str = "[an older screenshot was removed to save context]";
+/// Sent when a reply hit the output token limit.
+const TRUNCATED: &str = "Your last reply was cut off at the output token limit, so its tool calls were not run: their arguments may be incomplete. Make smaller calls, for example write a large file in several parts with write_file and edit_file, and keep the text around them short.";
+const NOT_RUN_TRUNCATED: &str = "not run: the reply was cut off at the output token limit, so these arguments may be incomplete";
 const INTERRUPTED: &str = "interrupted: the run was stopped before this call returned, so its effect is unknown. Check the state before relying on it.";
 
 /// Options saved with the run, so a resume uses the same ones.
@@ -371,6 +378,9 @@ struct RunState {
     touched: Vec<(String, u32)>,
     /// The open criterion the last check run saw, 0 before the first.
     criterion: u32,
+    /// The last few messages the person sent, so a compaction or fresh start keeps what
+    /// they asked for.
+    person_messages: Vec<String>,
 }
 
 /// The system prompt for supervised runs.
@@ -1030,6 +1040,15 @@ impl<'a> Supervisor<'a> {
                 }),
             )?;
             self.messages.push(Message::user(text));
+            self.state
+                .person_messages
+                .push(flatten(&message.text, PERSON_MESSAGE_CHARS));
+            let extra = self
+                .state
+                .person_messages
+                .len()
+                .saturating_sub(PERSON_MESSAGES_KEPT);
+            self.state.person_messages.drain(..extra);
             let project = self.project_key();
             let last_action = self.state.recent.back().map(|a| a.description.clone());
             let shown = self.state.shown.clone();
@@ -1459,13 +1478,16 @@ impl<'a> Supervisor<'a> {
         Ok(())
     }
 
+    fn stopped() -> Outcome {
+        Outcome::Stopped {
+            reason: "the person asked the run to stop. Continue it with makingrest resume".into(),
+        }
+    }
+
     fn drive(&mut self) -> Result<Outcome, SupervisorError> {
         loop {
             if self.stop_requested() {
-                return Ok(Outcome::Stopped {
-                    reason: "the person asked the run to stop. Continue it with makingrest resume"
-                        .into(),
-                });
+                return Ok(Self::stopped());
             }
             if self.steps.saturating_sub(self.session_step_base) >= self.contract.max_steps {
                 return Ok(Outcome::StepBudgetExhausted);
@@ -1473,10 +1495,12 @@ impl<'a> Supervisor<'a> {
             if self.elapsed() >= self.max_wall() {
                 return Ok(Outcome::WallClockExhausted);
             }
-            self.take_messages()?;
+            // Compact first, so a message taken now goes into the new conversation rather
+            // than being dropped with the old one.
             if let Some(end) = self.maybe_compact()? {
                 return Ok(end);
             }
+            self.take_messages()?;
             self.steps += 1;
             let step = self.steps;
             self.step_screen = None;
@@ -1490,6 +1514,13 @@ impl<'a> Supervisor<'a> {
                 max_steps: self.contract.max_steps,
                 max_wall: self.max_wall().saturating_sub(self.prior_elapsed),
             };
+            let signals: Vec<StopSignal> = self
+                .stop
+                .iter()
+                .cloned()
+                .chain(self.desktop.as_deref().map(|d| d.stop_signal().clone()))
+                .collect();
+            let stop = move || signals.iter().any(StopSignal::is_stopped);
             let response = match complete_with_retry(
                 &mut *self.model,
                 &request,
@@ -1497,8 +1528,10 @@ impl<'a> Supervisor<'a> {
                 step,
                 self.session_start,
                 budget,
+                &stop,
             )? {
                 Ok(response) => response,
+                Err(_) if self.stop_requested() => return Ok(Self::stopped()),
                 Err(error) => {
                     return Ok(Outcome::ModelFailed {
                         message: error.to_string(),
@@ -1514,6 +1547,8 @@ impl<'a> Supervisor<'a> {
                 );
             }
             let context_tokens = self.estimate_tokens();
+            let truncated = response.truncated();
+            let refused = response.refused();
             let reply = response.message;
             let text = reply.text();
             let message_seq = self.event(
@@ -1542,6 +1577,49 @@ impl<'a> Supervisor<'a> {
             let reasoning = reply.reasoning.as_ref().and_then(|r| r.text.clone());
             let calls = reply.tool_calls.clone();
             self.messages.push(reply);
+            if refused {
+                // Every call still gets an answer, so the conversation stays valid if the
+                // person resumes the run with another model.
+                for call in &calls {
+                    self.answer(
+                        step,
+                        call,
+                        false,
+                        "not run: the provider declined the reply",
+                        json!({}),
+                    )?;
+                }
+                return Ok(Outcome::ModelFailed {
+                    message: format!(
+                        "the model provider declined to answer ({}). Change the goal or try another model, then continue with makingrest resume",
+                        response.finish_reason.as_deref().unwrap_or("refusal")
+                    ),
+                });
+            }
+            if truncated {
+                for call in &calls {
+                    self.answer(
+                        step,
+                        call,
+                        false,
+                        NOT_RUN_TRUNCATED,
+                        json!({"truncated": true}),
+                    )?;
+                }
+                self.event(
+                    EventKind::ModelError,
+                    json!({"step": step, "message": "the reply hit the output token limit", "truncated": true, "retrying": false}),
+                )?;
+                if calls.is_empty() {
+                    self.state.idle_replies += 1;
+                    if self.state.idle_replies >= MAX_IDLE_REPLIES {
+                        return Ok(Outcome::ModelStopped { last_text: text });
+                    }
+                }
+                self.say("runtime", TRUNCATED.into())?;
+                self.save()?;
+                continue;
+            }
             let recent = self.recent_descriptions();
             let project = self.project_key();
             let mut ctx = Ctx {
@@ -1587,6 +1665,17 @@ impl<'a> Supervisor<'a> {
                         "skipped: an earlier call in this reply ended the step",
                         json!({}),
                     )?;
+                    continue;
+                }
+                if self.stop_requested() {
+                    self.answer(
+                        step,
+                        call,
+                        false,
+                        "skipped: the run was asked to stop before this call ran",
+                        json!({"stopped": true}),
+                    )?;
+                    ended = Some(Self::stopped());
                     continue;
                 }
                 match call.name.as_str() {
@@ -2305,6 +2394,12 @@ impl<'a> Supervisor<'a> {
                 json!({}),
             )
         };
+        if !result.ok && !on_desktop && self.stop_requested() {
+            // The stop cut the call short. That says nothing about the action, so it is
+            // not written to memory or the ledger as a failure.
+            self.answer(step, call, false, &result.content, json!({"stopped": true}))?;
+            return Ok(());
+        }
         let after = self.probe(&call.name, &args, kind);
         let changed = matches!((&before, &after), (Some(a), Some(b)) if a != b);
         if let Some(hash) = extra["screen_hash"].as_str() {
@@ -3036,6 +3131,14 @@ impl<'a> Supervisor<'a> {
     /// A short brief that stands in for the conversation after a reset.
     fn brief(&self, header: &str, include_recent: bool) -> Result<String, SupervisorError> {
         let mut text = format!("{header}\n\n{}", self.goal_message()?);
+        if !self.state.person_messages.is_empty() {
+            text.push_str(
+                "\n\nWhat the person told you during this run, oldest first. It still applies:",
+            );
+            for said in &self.state.person_messages {
+                text.push_str(&format!("\n- {said}"));
+            }
+        }
         if !self.state.open_failures.is_empty() {
             text.push_str("\n\nStill failing:");
             for f in &self.state.open_failures {
@@ -3071,9 +3174,14 @@ impl<'a> Supervisor<'a> {
         if !dead.is_empty() {
             text.push_str("\n\nWhat has not worked on this check, do not repeat these:");
             for entry in dead.iter().take(10) {
+                let tries = if entry.tries == 1 {
+                    "1 try".to_string()
+                } else {
+                    format!("{} tries", entry.tries)
+                };
                 text.push_str(&format!(
-                    "\n- step {}: {} ({} of {} tries, none worked)",
-                    entry.last_step, entry.description, entry.tries, entry.tries
+                    "\n- step {}: {} ({tries}, none worked)",
+                    entry.last_step, entry.description
                 ));
             }
         }
@@ -3586,6 +3694,46 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_cut_off_at_the_token_limit_does_not_run_its_calls() {
+        let mut h = Harness::new();
+        let mut model = script(json!([
+            {
+                "tool_calls": [{"name": "write_file", "arguments": {"path": "half.txt", "content": "cut"}}],
+                "finish_reason": "max_tokens"
+            },
+            call("finish", json!({"summary": "done"})),
+        ]));
+        let report = h.start(&mut model, GoalContract::new("write", 5, 60), settings());
+        assert!(matches!(report.outcome, Outcome::Finished { .. }));
+        assert!(!h.path("half.txt").exists());
+        let results = h.events(EventKind::ToolResult);
+        assert_eq!(results[0]["truncated"], true);
+        assert!(
+            user_texts(&model, 1)
+                .iter()
+                .any(|t| t.contains("cut off at the output token limit"))
+        );
+    }
+
+    #[test]
+    fn a_refused_reply_ends_the_run_without_running_its_calls() {
+        let mut h = Harness::new();
+        let mut model = script(json!([
+            {
+                "tool_calls": [{"name": "write_file", "arguments": {"path": "no.txt", "content": "x"}}],
+                "finish_reason": "refusal"
+            },
+        ]));
+        let report = h.start(&mut model, GoalContract::new("write", 5, 60), settings());
+        assert!(
+            matches!(&report.outcome, Outcome::ModelFailed { message } if message.contains("declined")),
+            "{report:?}"
+        );
+        assert!(!h.path("no.txt").exists());
+        assert_eq!(h.events(EventKind::ToolResult).len(), 1);
+    }
+
+    #[test]
     fn a_run_without_checks_ends_on_finish() {
         let mut h = Harness::new();
         let mut model = script(json!([call("finish", json!({"summary": "nothing to do"}))]));
@@ -4087,6 +4235,107 @@ mod tests {
         // It is out of the inbox and kept in read.
         assert!(inbox::pending(&h.path("rd")).is_empty());
         assert!(h.path("rd/inbox/read/0001.json").exists());
+    }
+
+    #[test]
+    fn what_the_person_said_survives_a_compaction() {
+        let mut h = Harness::new();
+        let filler: String = (0..800).map(|i| format!("filler line {i}\n")).collect();
+        fs_write(&h.path("big.txt"), &filler);
+        let goal = "read big.txt";
+        let mut steps = vec![person_says("0001", "use tabs, not spaces")];
+        for _ in 0..6 {
+            steps.push(call("read_file", json!({"path": "big.txt"})));
+        }
+        let mut model = script(Value::Array(steps));
+        let mut tight = in_run_dir(&h);
+        let base = estimate_request(
+            &[
+                Message::system(supervised_system_prompt(&h.ctx.workdir)),
+                Message::user(goal),
+            ],
+            &[h.tools.specs(), runtime_specs(false)].concat(),
+        );
+        tight.compact_at_tokens = base + 1_000;
+        h.start(&mut model, GoalContract::new(goal, 6, 600), tight);
+
+        let compactions = h.events(EventKind::Compaction);
+        assert!(!compactions.is_empty());
+        let brief = compactions[0]["messages"][0].as_str().unwrap();
+        assert!(brief.contains("use tabs, not spaces"), "{brief}");
+        // Every request after the message was taken still carries it.
+        for request in 1..model.requests().len() {
+            assert!(
+                user_texts(&model, request)
+                    .iter()
+                    .any(|t| t.contains("use tabs, not spaces")),
+                "request {request} lost the person's message"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stop_kills_a_running_command_and_ends_the_run() {
+        let mut h = Harness::new();
+        let stop = StopSignal::new();
+        let for_cancel = stop.clone();
+        h.ctx.cancel = Some(makingrest_tools::Cancel::new(move || {
+            for_cancel.is_stopped()
+        }));
+        let sleep = if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        };
+        let mut model = script(json!([
+            call("shell", json!({"command": sleep})),
+            call("finish", json!({"summary": "never"})),
+        ]));
+        let presser = stop.clone();
+        let pressing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            presser.request();
+        });
+        let started = Instant::now();
+        let services = Services {
+            model: &mut model,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: Some(stop),
+        };
+        let report = start_run(
+            services,
+            "run-1",
+            GoalContract::new("wait", 10, 600),
+            &[],
+            settings(),
+        )
+        .unwrap();
+        pressing.join().unwrap();
+        assert!(
+            matches!(report.outcome, Outcome::Stopped { .. }),
+            "{report:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(model.requests().len(), 1);
+        // Being stopped is not a failure of the command, so memory does not learn one.
+        assert!(
+            !h.events(EventKind::Memory)
+                .iter()
+                .any(|m| m["action"] == "failure_recorded")
+        );
+        let results = h.events(EventKind::ToolResult);
+        assert_eq!(results[0]["stopped"], true);
     }
 
     #[test]
