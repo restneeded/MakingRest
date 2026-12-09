@@ -5,14 +5,20 @@ import type { App } from "../main";
 type Filter = "all" | "active" | "attention" | "done";
 const ATTENTION = ["stuck", "failed", "stopped", "interrupted", "not ended"];
 
-/** Tokens burned, with how full the conversation is underneath. */
+/** Tokens burned, with how full the conversation is underneath. A run that handed work
+ *  to an executor counts both models. */
 function tokenCell(r: RunSummary): HTMLElement {
   const t = r.tokens;
   if (!t || !t.totals.requests) return h("td", h("span.mute", "none yet"));
+  const roles = r.roles && r.roles.length > 1 ? r.roles : null;
+  const all = roles
+    ? roles.reduce((a, x) => ({ input: a.input + x.totals.input, output: a.output + x.totals.output, cached: a.cached + x.totals.cached }), { input: 0, output: 0, cached: 0 })
+    : t.totals;
   const limit = t.context_limit || t.compact_at || 0;
   const full = limit ? ` \u00b7 ${Math.min(100, Math.round((t.context_tokens * 100) / limit))}% full` : "";
-  return h("td", { title: `${t.totals.input.toLocaleString()} in, ${t.totals.output.toLocaleString()} out, ${t.totals.cached.toLocaleString()} cached` },
-    count(t.totals.input + t.totals.output), h("span.sub", `${count(t.context_tokens)} in window${full}`));
+  const split = roles ? "\n" + roles.map((x) => `${x.role} ${x.model}: ${(x.totals.input + x.totals.output).toLocaleString()}`).join("\n") : "";
+  return h("td", { title: `${all.input.toLocaleString()} in, ${all.output.toLocaleString()} out, ${all.cached.toLocaleString()} cached${split}` },
+    count(all.input + all.output), h("span.sub", `${count(t.context_tokens)} in window${full}`));
 }
 
 /** Tokens of memory text put in front of the model. */
@@ -53,7 +59,8 @@ export function runsView(app: App): HTMLElement {
       h("thead", h("tr", h("th", "Goal"), h("th", "Model"), h("th", "Checks"), h("th", "Steps"), h("th", "Tokens"), h("th", "Memory"), h("th", "Status"))),
       h("tbody", shown.map((r) => h("tr.click", { onclick: () => app.go({ view: "run", id: r.id }) },
         h("td.goal-cell", short(r.goal || "Untitled run", 140), h("span.sub", `${when(r.started_ms)} \u00b7 ${r.id}`)),
-        h("td.mono", { style: "color:var(--ink-3)" }, short(r.model, 40)),
+        h("td.mono", { style: "color:var(--ink-3)", title: r.executor ? `plans with ${r.model}, hands the work to ${r.executor}` : r.model },
+          short(r.model, 40), r.executor ? h("span.sub", `→ ${short(r.executor, 40)}`) : null),
         h("td", r.checks_total ? `${r.checks_passed} / ${r.checks_total}` : h("span.mute", "none")),
         h("td", String(r.steps)),
         tokenCell(r),

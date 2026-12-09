@@ -88,6 +88,40 @@ Resume rebuilds the conversation from the event log and the run state from the t
 
 Resume uses the model the run started with unless `--model` says otherwise. `--max-steps` and `--max-time` replace the budget for the whole run, counting what was already used. A run that ended as verified or finished cannot be resumed. A run that got stuck can be, after you have had a look, and its escalation ladder starts over.
 
+## A planner and an executor
+
+A run can split the work between two models: a stronger one that plans and checks, and a cheaper one that does the hands-on work.
+
+```
+makingrest run --goal "add a --json flag to the export command" --verify "cargo test"   --model anthropic:claude-opus-5-5 --executor anthropic:claude-haiku-5-5
+```
+
+With an executor, the run's model is the planner. It keeps the read and shell tools, the checks, and memory, but not `write_file` or `edit_file`. It gets two more tools:
+
+* `update_plan` writes the plan down: an ordered list of steps, each with checks of its own when it has any. The run view pins the plan under the Now line and marks each step as it goes.
+* `delegate` hands one piece of work to the executor. The executor sees only the task the planner wrote, plus the goal it belongs to, not the planner's conversation. Each handoff runs as a full run of its own: its own checks (the ones the planner gave, or the plan step's), memory, stuck ladder, and step limit. When it ends, the planner gets a report of how it ended, the executor's summary, which checks passed, and which files changed (`git status`, in a git repository), and decides what comes next.
+
+The goal's own checks still decide when the run is done: the planner's `finish` is a claim, as always.
+
+The executor's events go into the planner's log, so `makingrest log` and the run view show the whole run in one place. In the app each executor run sits under the `delegate` call that started it, open while it works and folded once it reports, and the Now line follows the executor while it runs. A message you send while the executor works reaches the executor at its next step, and the planner sees it in the report.
+
+Tokens are counted per role: `makingrest run` and `resume` print a line for the planner and one for the executor, the run view's token card splits them, and `makingrest runs` counts both.
+
+Set it up once in the config file instead of on every run:
+
+```toml
+[roles]
+planner = "anthropic:claude-opus-5-5"     # used when --model is not given
+executor = "anthropic:claude-haiku-5-5"   # turns planning on for every run
+planner_effort = "high"
+executor_effort = "low"
+executor_max_steps = 40                   # most steps for one handoff
+```
+
+`--no-executor` runs one model for a single run even when the config names an executor. A resume rebuilds the same executor (`--executor` replaces it). If the process is killed while the executor works, the resumed planner is told the handoff was interrupted, the step goes back to pending, and the files the executor changed are still there for the planner to look at.
+
+Splitting the work is not always cheaper. Each model keeps its own prompt cache, so a planner that reads a lot and an executor that starts from scratch on every handoff can spend more than one model at a lower effort. Try both on your own goals.
+
 ## Talking to a run
 
 A run is a conversation, and you can join it while it works:

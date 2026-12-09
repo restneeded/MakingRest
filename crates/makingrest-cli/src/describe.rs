@@ -173,6 +173,36 @@ pub fn line(event: &Event) -> String {
             d["before_tokens"],
             d["after_tokens"]
         ),
+        EventKind::Plan => {
+            let steps: Vec<String> = d["steps"]
+                .as_array()
+                .map(|steps| {
+                    steps
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            format!(
+                                "{}. {} [{}]",
+                                i + 1,
+                                shorten(str_field(s, "title"), 60),
+                                str_field(s, "status")
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            format!("plan ({}): {}", str_field(d, "why"), steps.join("; "))
+        }
+        EventKind::Executor => match makingrest_core::delegate::unwrap(event) {
+            Some((number, inner)) => {
+                let text = line(&inner);
+                let text = text
+                    .split_once("] ")
+                    .map_or(text.as_str(), |(_, rest)| rest);
+                format!("  executor {number} | {text}")
+            }
+            None => "executor event".to_string(),
+        },
     };
     format!("[{:>3}] {body}", event.seq)
 }

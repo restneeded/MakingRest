@@ -28,6 +28,10 @@
 //!   person presses the stop hotkey or runs `makingrest stop`.
 
 use crate::agent::{Budget, GoalImage, complete_with_retry};
+use crate::delegate::{
+    self, DEFAULT_EXECUTOR_STEPS, DELEGATE_TOOL, Delegation, EXECUTOR_ONLY, ExecutorLog, PLAN_TOOL,
+    PlanStep, Report, StepStatus,
+};
 use crate::desktop::{DesktopSession, DesktopSettings, ScreenImage};
 use crate::draft::Draft;
 use crate::eventlog::{Event, EventKind, EventLog, EventLogError};
@@ -39,12 +43,12 @@ use crate::memory_glue::{
 };
 use crate::replay::replay;
 use crate::stuck::{Ladder, Rung, StuckConfig, StuckSignal, StuckState};
-use crate::tokens::estimate_request;
+use crate::tokens::{compaction_threshold, estimate_request};
 use crate::usage::{TokenTotals, totals_from_events};
 use crate::worktree::{file_hash, tree_hash};
 use makingrest_control::StopSignal;
 use makingrest_goal::{
-    GoalContract, RunStatus, StoreError, TaskStatus, TaskStore, Verdict, Verifier,
+    GoalContract, RunStatus, StoreError, TaskStatus, TaskStore, Verdict, Verifier, changed_files,
     commit_checkpoint, is_git_repo, rollback_to, run_verifier,
 };
 use makingrest_memory::Verdict as AttemptVerdict;
@@ -159,12 +163,31 @@ pub struct SupervisorSettings {
     /// this records the choice.
     #[serde(default = "default_research")]
     pub research: bool,
+    /// The executor model as a spec, when the run's model plans and hands the work to
+    /// another model. Stored so a resume builds the same executor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_spec: Option<String>,
+    /// Most steps one handed off piece of work may take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_max_steps: Option<u32>,
+    /// Set on an executor's run: the planner's run and which piece of work this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_of: Option<ExecutorOf>,
     #[serde(skip)]
     pub stuck: StuckConfig,
     /// The run's folder in the state folder, where goal images are kept. Not stored: the
     /// caller sets it from the state folder and the run id.
     #[serde(skip)]
     pub run_dir: Option<PathBuf>,
+}
+
+/// Where an executor's run belongs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutorOf {
+    /// The planner's run id.
+    pub run: String,
+    /// Which handed off piece of work this is, counted from 1.
+    pub number: u32,
 }
 
 fn default_shell_timeout() -> u64 {
@@ -317,6 +340,9 @@ pub struct Services<'a> {
     pub reflector: Option<&'a mut dyn ModelProvider>,
     /// Stops the run at the start of the next step when it fires.
     pub stop: Option<StopSignal>,
+    /// The executor, when the run's model plans and hands the work to another model.
+    /// `settings.executor_spec` records which one.
+    pub executor: Option<&'a mut dyn ModelProvider>,
 }
 
 /// An action that failed and has not been fixed yet, with what was tried since.
@@ -387,6 +413,10 @@ struct RunState {
     /// The last few messages the person sent, so a compaction or fresh start keeps what
     /// they asked for.
     person_messages: Vec<String>,
+    /// The planner's plan, when the run has an executor.
+    plan: Vec<PlanStep>,
+    /// Each piece of work handed to the executor, oldest first.
+    delegations: Vec<Delegation>,
 }
 
 /// The system prompt for supervised runs.
@@ -558,6 +588,8 @@ fn exit_code_of(content: &str) -> Option<i32> {
 struct Supervisor<'a> {
     model: &'a mut dyn ModelProvider,
     reflector: Option<&'a mut dyn ModelProvider>,
+    /// The executor. With one, this run's model is the planner.
+    executor: Option<&'a mut dyn ModelProvider>,
     desktop: Option<&'a mut DesktopSession>,
     judge: Option<&'a mut dyn VisualJudge>,
     stop: Option<StopSignal>,
@@ -612,7 +644,10 @@ pub fn start_run(
     contract
         .validate()
         .map_err(|e| SupervisorError::Setup(e.to_string()))?;
-    let _live = inbox::mark_live(settings.run_dir.as_deref());
+    // An executor's run shares the planner's folder, and the planner already keeps it
+    // marked as live.
+    let child = settings.executor_of.is_some();
+    let _live = inbox::mark_live(settings.run_dir.as_deref().filter(|_| !child));
     let settings_json =
         serde_json::to_value(&settings).map_err(|e| SupervisorError::Setup(e.to_string()))?;
     services.tasks.create_run(
@@ -648,6 +683,8 @@ pub fn start_run(
                 "allow_control": d.allow_control(),
             })),
             "judge": sup.judge.as_deref().map(|j| j.name().to_string()),
+            "executor": sup.executor.as_deref().map(|m| m.name().to_string()),
+            "executor_of": sup.settings.executor_of,
         }),
     )?;
     let goal_text = sup.goal_message()?;
@@ -664,14 +701,20 @@ pub fn start_run(
         images.iter().map(|i| i.url.clone()).collect(),
     ));
 
-    let report = sup.memory.consolidate()?;
+    // The planner's run already did this upkeep for an executor's.
+    let report = if child {
+        Default::default()
+    } else {
+        sup.memory.consolidate()?
+    };
     if !report.is_empty() {
         sup.event(
             EventKind::Memory,
             json!({"action": "consolidated", "report": format!("{report:?}")}),
         )?;
     }
-    if sup.settings.memory.scan_project
+    if !child
+        && sup.settings.memory.scan_project
         && let Some(project_id) = sup.settings.project_id.clone()
     {
         let root = makingrest_memory::ProjectIdentity::resolve(&sup.ctx.workdir).root;
@@ -681,7 +724,7 @@ pub fn start_run(
             sup.event(EventKind::Memory, data)?;
         }
     }
-    if sup.settings.memory.curate != makingrest_memory::CurateLevel::Off {
+    if !child && sup.settings.memory.curate != makingrest_memory::CurateLevel::Off {
         let root = sup.project_root();
         let project = sup.settings.project_id.clone();
         if let Some(data) =
@@ -814,6 +857,7 @@ pub fn resume_run(
             json!({"interrupted": true}),
         )?;
     }
+    sup.settle_interrupted_delegation()?;
     let open_claim = sup.tasks.open_claim(run_id)?;
     let mut early = None;
     if sup.contract.criteria.is_empty() {
@@ -858,11 +902,20 @@ impl<'a> Supervisor<'a> {
         settings: SupervisorSettings,
         state: RunState,
     ) -> Self {
+        let planner = services.executor.is_some();
         let mut specs = services.tools.specs();
         specs.retain(|s| s.name != VERIFY_TOOL && s.name != NOTE_TOOL && s.name != SEARCH_TOOL);
+        if planner {
+            specs.retain(|s| !EXECUTOR_ONLY.contains(&s.name.as_str()));
+        }
         specs.extend(runtime_specs(!contract.criteria.is_empty()));
         let mut prompt = supervised_system_prompt(&services.ctx.workdir);
-        if let Some(desktop) = services.desktop.as_deref() {
+        if planner {
+            // The planner hands desktop work to the executor, so it gets no desktop tools.
+            specs.extend(delegate::planner_specs());
+            prompt.push_str("\n\n");
+            prompt.push_str(&delegate::planner_prompt(services.desktop.is_some()));
+        } else if let Some(desktop) = services.desktop.as_deref() {
             specs.extend(desktop.specs());
             prompt.push_str("\n\n");
             prompt.push_str(&desktop.prompt());
@@ -908,6 +961,7 @@ impl<'a> Supervisor<'a> {
             desktop: services.desktop,
             judge: services.judge,
             reflector: services.reflector,
+            executor: services.executor,
             stop: services.stop,
             pending_images: Vec::new(),
             step_screen: None,
@@ -1284,7 +1338,10 @@ impl<'a> Supervisor<'a> {
             Some(outcome) => outcome,
             None => self.drive()?,
         };
-        if let Some(desktop) = self.desktop.as_deref_mut() {
+        // An executor's run borrows the planner's desktop, which stays open for it.
+        if self.settings.executor_of.is_none()
+            && let Some(desktop) = self.desktop.as_deref_mut()
+        {
             desktop.shutdown();
         }
         self.debrief()?;
@@ -1366,8 +1423,13 @@ impl<'a> Supervisor<'a> {
             None => &mut *self.model,
         };
         let mut reflector = ModelReflector(model);
+        // An executor's run skips the model reflection: it would cost a model call for
+        // every handoff, and the planner's run reflects at its own end.
+        let child = self.settings.executor_of.is_some();
         let reflector: Option<&mut dyn makingrest_memory::Reflector> = match level {
-            makingrest_memory::CurateLevel::Balanced | makingrest_memory::CurateLevel::Model => {
+            makingrest_memory::CurateLevel::Balanced | makingrest_memory::CurateLevel::Model
+                if !child =>
+            {
                 Some(&mut reflector)
             }
             _ => None,
@@ -1507,7 +1569,8 @@ impl<'a> Supervisor<'a> {
                 .chain(self.desktop.as_deref().map(|d| d.stop_signal().clone()))
                 .collect();
             let stop = move || signals.iter().any(StopSignal::is_stopped);
-            let mut draft = Draft::new(self.settings.run_dir.as_deref(), step);
+            let mut draft = Draft::new(self.settings.run_dir.as_deref(), step)
+                .for_executor(self.settings.executor_of.as_ref().map(|e| e.number));
             let response = complete_with_retry(
                 &mut *self.model,
                 &request,
@@ -1675,6 +1738,10 @@ impl<'a> Supervisor<'a> {
                     }
                     NOTE_TOOL => self.note_tool(step, call)?,
                     SEARCH_TOOL => self.search_tool(step, call)?,
+                    PLAN_TOOL if self.executor.is_some() => self.plan_tool(step, call)?,
+                    DELEGATE_TOOL if self.executor.is_some() => {
+                        ended = self.delegate_tool(step, call)?;
+                    }
                     _ => self.run_tool(step, call)?,
                 }
             }
@@ -1694,6 +1761,264 @@ impl<'a> Supervisor<'a> {
             self.flush_notes()?;
             self.save()?;
         }
+    }
+
+    /// Handles `update_plan`: replaces the plan and logs it.
+    fn plan_tool(&mut self, step: u32, call: &ToolCall) -> Result<(), SupervisorError> {
+        self.log_call(step, call)?;
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        match delegate::parse_plan(&args) {
+            Ok(plan) => {
+                let content = format!("The plan has {} steps.", plan.len());
+                self.state.plan = plan;
+                self.event(
+                    EventKind::Plan,
+                    delegate::plan_event(&self.state.plan, "planner"),
+                )?;
+                self.answer(step, call, true, &content, json!({}))?;
+            }
+            Err(message) => {
+                self.answer(step, call, false, &message, json!({}))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_step_status(
+        &mut self,
+        number: Option<u32>,
+        status: StepStatus,
+        why: &str,
+    ) -> Result<(), SupervisorError> {
+        let Some(index) = number.map(|n| n as usize - 1) else {
+            return Ok(());
+        };
+        let Some(step) = self.state.plan.get_mut(index) else {
+            return Ok(());
+        };
+        step.status = status;
+        self.event(EventKind::Plan, delegate::plan_event(&self.state.plan, why))?;
+        Ok(())
+    }
+
+    /// Handles `delegate`: runs the piece of work as an executor run of its own and
+    /// answers with its report. Returns an outcome when the person stopped the run.
+    fn delegate_tool(
+        &mut self,
+        step: u32,
+        call: &ToolCall,
+    ) -> Result<Option<Outcome>, SupervisorError> {
+        self.log_call(step, call)?;
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        let mut ask = match delegate::parse_delegate(&args, self.state.plan.len()) {
+            Ok(ask) => ask,
+            Err(message) => {
+                self.answer(step, call, false, &message, json!({}))?;
+                return Ok(None);
+            }
+        };
+        if ask.checks.is_empty()
+            && let Some(n) = ask.step
+        {
+            ask.checks = self.state.plan[n as usize - 1].checks.clone();
+        }
+        let remaining = self.max_wall().saturating_sub(self.elapsed());
+        if remaining.is_zero() {
+            self.answer(
+                step,
+                call,
+                false,
+                "not run: the run's time budget is used up",
+                json!({}),
+            )?;
+            return Ok(None);
+        }
+        let mut number = self.state.delegations.len() as u32 + 1;
+        let mut child_id = format!("{}-x{number}", self.run_id);
+        while self.tasks.run(&child_id)?.is_some() {
+            number += 1;
+            child_id = format!("{}-x{number}", self.run_id);
+        }
+        let cap = self
+            .settings
+            .executor_max_steps
+            .unwrap_or(DEFAULT_EXECUTOR_STEPS)
+            .max(1);
+        let max_steps = ask.max_steps.map_or(cap, |n| n.min(cap));
+        let mut contract = GoalContract::new(
+            delegate::executor_goal(&ask.task, &self.contract.goal),
+            max_steps,
+            remaining.as_secs().max(1),
+        );
+        for check in &ask.checks {
+            contract.add_command(check.clone(), 0);
+        }
+        self.state.delegations.push(Delegation {
+            number,
+            run_id: child_id.clone(),
+            task: ask.task.clone(),
+            step: ask.step,
+            ..Delegation::default()
+        });
+        self.set_step_status(ask.step, StepStatus::Running, "delegated")?;
+        self.save()?;
+
+        let Some(executor) = self.executor.as_deref_mut() else {
+            return Ok(None);
+        };
+        let window = executor.capabilities().context_window as usize;
+        let window = (window > 0).then_some(window);
+        let mut settings = self.settings.clone();
+        settings.model_spec = self.settings.executor_spec.clone();
+        settings.executor_spec = None;
+        settings.judge_spec = None;
+        settings.context_window = window;
+        settings.compact_at_tokens = compaction_threshold(self.settings.compact_at_tokens, window);
+        settings.executor_of = Some(crate::supervisor::ExecutorOf {
+            run: self.run_id.clone(),
+            number,
+        });
+        let mut log = ExecutorLog::new(&mut *self.log, number);
+        let services = Services {
+            model: executor,
+            tools: self.tools,
+            ctx: self.ctx,
+            log: &mut log,
+            tasks: &mut *self.tasks,
+            memory: &mut *self.memory,
+            desktop: self.desktop.as_deref_mut(),
+            judge: None,
+            reflector: None,
+            stop: self.stop.clone(),
+            executor: None,
+        };
+        let result = start_run(services, &child_id, contract, &[], settings);
+        let report = match result {
+            Ok(report) => report,
+            Err(SupervisorError::Setup(message)) => {
+                let content = format!("not run: {message}");
+                self.finish_delegation(number, "not_run", 0, TokenTotals::default())?;
+                self.set_step_status(ask.step, StepStatus::Failed, "delegate failed")?;
+                self.answer(step, call, false, &content, json!({"executor": number}))?;
+                return Ok(None);
+            }
+            Err(other) => return Err(other),
+        };
+
+        let child_state: RunState = self
+            .tasks
+            .run(&child_id)?
+            .and_then(|r| serde_json::from_value(r.state).ok())
+            .unwrap_or_default();
+        let checks: Vec<(String, bool)> = self
+            .tasks
+            .tasks(&child_id)?
+            .into_iter()
+            .map(|t| (t.description, t.status == TaskStatus::Verified))
+            .collect();
+        let changed = if is_git_repo(&self.ctx.workdir) {
+            changed_files(&self.ctx.workdir).ok()
+        } else {
+            None
+        };
+        let label = report.outcome.label();
+        let done = matches!(
+            report.outcome,
+            Outcome::Verified { .. } | Outcome::Finished { .. }
+        );
+        let content = Report {
+            number,
+            outcome: label,
+            detail: report.outcome.detail(),
+            steps: report.steps,
+            checks: &checks,
+            changed: changed.as_deref(),
+            person: &child_state.person_messages,
+        }
+        .text();
+        for said in &child_state.person_messages {
+            self.state.person_messages.push(said.clone());
+        }
+        let extra = self
+            .state
+            .person_messages
+            .len()
+            .saturating_sub(PERSON_MESSAGES_KEPT);
+        self.state.person_messages.drain(..extra);
+        self.finish_delegation(number, label, report.steps, child_state.tokens)?;
+        let status = if done {
+            StepStatus::Done
+        } else {
+            StepStatus::Failed
+        };
+        self.set_step_status(ask.step, status, label)?;
+        self.answer(
+            step,
+            call,
+            done,
+            &content,
+            json!({
+                "executor": number,
+                "executor_run": child_id,
+                "outcome": label,
+                "executor_steps": report.steps,
+                "tokens": child_state.tokens,
+            }),
+        )?;
+        if matches!(report.outcome, Outcome::Stopped { .. }) || self.stop_requested() {
+            return Ok(Some(Self::stopped()));
+        }
+        Ok(None)
+    }
+
+    fn finish_delegation(
+        &mut self,
+        number: u32,
+        outcome: &str,
+        steps: u32,
+        tokens: TokenTotals,
+    ) -> Result<(), SupervisorError> {
+        if let Some(d) = self
+            .state
+            .delegations
+            .iter_mut()
+            .find(|d| d.number == number)
+        {
+            d.outcome = Some(outcome.to_string());
+            d.steps = steps;
+            d.tokens = tokens;
+        }
+        self.save()
+    }
+
+    /// After a kill during a `delegate` call: the executor's run is marked stopped, its
+    /// step goes back to pending, and its tokens are counted from the log.
+    fn settle_interrupted_delegation(&mut self) -> Result<(), SupervisorError> {
+        let Some(open) = self
+            .state
+            .delegations
+            .iter()
+            .find(|d| d.outcome.is_none())
+            .cloned()
+        else {
+            return Ok(());
+        };
+        if self.tasks.run(&open.run_id)?.is_some() {
+            self.tasks.set_run_status(
+                &open.run_id,
+                RunStatus::Stopped,
+                Some("the planner's run was stopped while this ran"),
+            )?;
+        }
+        let tokens = self
+            .tasks
+            .run(&open.run_id)?
+            .and_then(|r| serde_json::from_value::<RunState>(r.state).ok())
+            .map(|s| s.tokens)
+            .unwrap_or_default();
+        self.finish_delegation(open.number, "interrupted", 0, tokens)?;
+        self.set_step_status(open.step, StepStatus::Pending, "interrupted")?;
+        Ok(())
     }
 
     /// Handles `finish`. Returns the claim to check once the rest of the reply has run.
@@ -3129,6 +3454,16 @@ impl<'a> Supervisor<'a> {
                 text.push_str(&format!("\n- {said}"));
             }
         }
+        if !self.state.plan.is_empty() {
+            text.push_str("\n\nYour plan so far:");
+            for (index, step) in self.state.plan.iter().enumerate() {
+                let status = serde_json::to_value(step.status)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                text.push_str(&format!("\n{}. {} [{status}]", index + 1, step.title));
+            }
+        }
         if !self.state.open_failures.is_empty() {
             text.push_str("\n\nStill failing:");
             for f in &self.state.open_failures {
@@ -3527,6 +3862,7 @@ mod tests {
                 judge: None,
                 reflector: None,
                 stop: None,
+                executor: None,
             };
             start_run(services, "run-1", contract, &[], settings).unwrap()
         }
@@ -3549,6 +3885,7 @@ mod tests {
                 judge: Some(judge),
                 reflector: None,
                 stop: None,
+                executor: None,
             };
             let mut s = settings();
             s.desktop = Some(desktop_settings());
@@ -3579,6 +3916,9 @@ mod tests {
             judge_spec: None,
             context_window: None,
             research: true,
+            executor_spec: None,
+            executor_max_steps: None,
+            executor_of: None,
             stuck: StuckConfig::default(),
             run_dir: None,
         }
@@ -4209,6 +4549,7 @@ mod tests {
                 judge: None,
                 reflector: None,
                 stop: None,
+                executor: None,
             };
             resume_run(services, "run-1", &events, settings(), max_steps, None).unwrap()
         }
@@ -4261,6 +4602,7 @@ mod tests {
                 judge: None,
                 reflector: None,
                 stop: None,
+                executor: None,
             };
             resume_run(services, "run-1", &events, settings, None, None)
         }
@@ -4397,6 +4739,7 @@ mod tests {
             judge: None,
             reflector: None,
             stop: Some(stop),
+            executor: None,
         };
         let report = start_run(
             services,
@@ -4569,5 +4912,216 @@ mod tests {
             .map(|d| d["totals"]["input"].as_u64())
             .unwrap();
         assert_eq!(last, Some(2700));
+    }
+
+    impl Harness {
+        fn start_planning(
+            &mut self,
+            planner: &mut FakeModel,
+            executor: &mut FakeModel,
+            contract: GoalContract,
+        ) -> SupervisedReport {
+            let services = Services {
+                model: planner,
+                tools: &self.tools,
+                ctx: &self.ctx,
+                log: &mut self.log,
+                tasks: &mut self.tasks,
+                memory: &mut self.memory,
+                desktop: None,
+                judge: None,
+                reflector: None,
+                stop: None,
+                executor: Some(executor),
+            };
+            let mut s = settings();
+            s.model_spec = Some("fake:planner.json".into());
+            s.executor_spec = Some("fake:executor.json".into());
+            start_run(services, "run-1", contract, &[], s).unwrap()
+        }
+
+        fn plan_statuses(&self) -> Vec<Vec<String>> {
+            self.events(EventKind::Plan)
+                .iter()
+                .map(|p| {
+                    p["steps"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|s| s["status"].as_str().unwrap().to_string())
+                        .collect()
+                })
+                .collect()
+        }
+    }
+
+    fn tool_names(model: &FakeModel, request: usize) -> Vec<String> {
+        model.requests()[request]
+            .tools
+            .iter()
+            .map(|t| t.name.clone())
+            .collect()
+    }
+
+    fn plan_and_delegate() -> FakeModel {
+        script(json!([
+            call(
+                "update_plan",
+                json!({"steps": [
+                    {"title": "Create done.txt", "checks": [file_exists_check()]}
+                ]})
+            ),
+            call(
+                "delegate",
+                json!({"task": "Create done.txt containing yes.", "step": 1})
+            ),
+            call("finish", json!({"summary": "done.txt is in place"})),
+        ]))
+    }
+
+    #[test]
+    fn a_planner_hands_the_work_to_the_executor_and_checks_the_result() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("create done.txt", 20, 600);
+        contract.add_command(file_exists_check(), 0);
+        let mut planner = plan_and_delegate();
+        let mut executor = script(json!([
+            call("write_file", json!({"path": "done.txt", "content": "yes"})),
+            call("finish", json!({"summary": "wrote done.txt"})),
+        ]));
+        let report = h.start_planning(&mut planner, &mut executor, contract);
+        assert_eq!(
+            report.outcome,
+            Outcome::Verified {
+                summary: "done.txt is in place".into()
+            }
+        );
+        assert!(h.path("done.txt").exists());
+
+        // The planner cannot edit files and can delegate; the executor is the reverse.
+        let planner_tools = tool_names(&planner, 0);
+        assert!(planner_tools.contains(&"delegate".to_string()));
+        assert!(planner_tools.contains(&"read_file".to_string()));
+        assert!(!planner_tools.contains(&"write_file".to_string()));
+        let executor_tools = tool_names(&executor, 0);
+        assert!(executor_tools.contains(&"write_file".to_string()));
+        assert!(!executor_tools.contains(&"delegate".to_string()));
+        // The executor gets the task and the larger goal, not the planner's conversation.
+        let asked = user_texts(&executor, 0).join("\n");
+        assert!(asked.contains("Create done.txt containing yes."));
+        assert!(asked.contains("create done.txt"));
+        assert!(!asked.contains("update_plan"));
+
+        // The step's check came from the plan, and the executor's run passed it.
+        let child = h.tasks.run("run-1-x1").unwrap().unwrap();
+        assert_eq!(child.status, RunStatus::Verified);
+        assert_eq!(child.contract.criteria.len(), 1);
+        assert_eq!(
+            h.plan_statuses(),
+            vec![vec!["pending"], vec!["running"], vec!["done"]]
+        );
+
+        // The planner's answer is the executor's report.
+        let answer = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .find(|r| r["name"] == "delegate")
+            .unwrap()
+            .clone();
+        assert_eq!(answer["ok"], true);
+        assert_eq!(answer["executor_run"], "run-1-x1");
+        let content = answer["content"].as_str().unwrap();
+        assert!(content.starts_with("Executor run 1 ended as verified"));
+        assert!(content.contains("wrote done.txt"));
+
+        // The executor's events are in the planner's log, wrapped, and replay skips them.
+        let wrapped: Vec<(u32, Event)> = h
+            .log
+            .events()
+            .iter()
+            .filter_map(crate::delegate::unwrap)
+            .collect();
+        assert!(wrapped.iter().all(|(n, _)| *n == 1));
+        assert!(
+            wrapped
+                .iter()
+                .any(|(_, e)| e.kind == EventKind::RunEnded && e.data["end"] == "verified")
+        );
+        let replayed = replay(h.log.events(), &Message::system("s"));
+        assert_eq!(replayed.steps, 3);
+        assert!(replayed.interrupted.is_empty());
+    }
+
+    #[test]
+    fn a_failed_handoff_is_reported_and_the_step_marked_failed() {
+        let mut h = Harness::new();
+        let contract = GoalContract::new("create done.txt", 3, 600);
+        let mut planner = plan_and_delegate();
+        // The executor never makes the file and runs out of steps.
+        let mut executor = script(json!([
+            call("read_file", json!({"path": "missing.txt"})),
+            call("read_file", json!({"path": "other.txt"})),
+        ]));
+        let mut s = settings();
+        s.executor_max_steps = Some(2);
+        let services = Services {
+            model: &mut planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut executor),
+        };
+        start_run(services, "run-1", contract, &[], s).unwrap();
+        let answer = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .find(|r| r["name"] == "delegate")
+            .unwrap()
+            .clone();
+        assert_eq!(answer["ok"], false);
+        assert_eq!(answer["outcome"], "step_budget");
+        assert!(answer["content"].as_str().unwrap().contains("not passing"));
+        assert_eq!(h.plan_statuses().last().unwrap(), &vec!["failed"]);
+    }
+
+    #[test]
+    fn a_handoff_cut_off_by_a_kill_is_settled_when_the_planner_resumes() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("create done.txt", 2, 600);
+        contract.add_command(file_exists_check(), 0);
+        let mut planner = plan_and_delegate();
+        let mut executor = script(json!([
+            call("write_file", json!({"path": "done.txt", "content": "yes"})),
+            call("finish", json!({"summary": "wrote done.txt"})),
+        ]));
+        // Two planner steps: the plan and the handoff, then the step budget ends it.
+        let first = h.start_planning(&mut planner, &mut executor, contract);
+        assert_eq!(first.outcome, Outcome::StepBudgetExhausted);
+        // As if the process had died while the executor ran.
+        let mut record = h.tasks.run("run-1").unwrap().unwrap();
+        record.state["delegations"][0]["outcome"] = Value::Null;
+        record.state["plan"][0]["status"] = json!("running");
+        h.tasks.save_state("run-1", &record.state).unwrap();
+        h.tasks
+            .set_run_status("run-1-x1", RunStatus::Running, None)
+            .unwrap();
+
+        let mut next = script(json!([]));
+        let resumed = h.resume(&mut next, None);
+        // The executor had made the file before the kill, so the resume finds it done.
+        assert!(matches!(resumed.outcome, Outcome::Verified { .. }));
+        let state = h.tasks.run("run-1").unwrap().unwrap().state;
+        assert_eq!(state["delegations"][0]["outcome"], "interrupted");
+        assert_eq!(state["plan"][0]["status"], "pending");
+        assert_eq!(
+            h.tasks.run("run-1-x1").unwrap().unwrap().status,
+            RunStatus::Stopped
+        );
     }
 }

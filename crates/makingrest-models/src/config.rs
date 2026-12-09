@@ -36,6 +36,30 @@ pub struct Config {
     /// Defaults for `makingrest run`. A flag on the command line always wins.
     #[serde(default)]
     pub run: RunSection,
+    /// A planner model that hands the work to a cheaper executor model.
+    #[serde(default)]
+    pub roles: RolesSection,
+}
+
+/// Models for a run split between a planner and an executor. With an executor set, the
+/// run's model plans: it looks around, writes a plan, and hands each piece of work to the
+/// executor, which runs it as a run of its own and reports back.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RolesSection {
+    /// The planner, as a spec. Used when `--model` is not given, before `default_model`.
+    pub planner: Option<String>,
+    /// The executor, as a spec. Setting it turns planning on for every run, unless the
+    /// run is started with `--no-executor`.
+    pub executor: Option<String>,
+    /// Effort for the planner, which wins over the effort in the provider and model
+    /// entries. Applies only when the run has an executor.
+    pub planner_effort: Option<Effort>,
+    /// Effort for the executor.
+    pub executor_effort: Option<Effort>,
+    /// Most steps one piece of handed off work may take, unless the planner asks for
+    /// fewer. Default 40.
+    pub executor_max_steps: Option<u32>,
 }
 
 /// Defaults for new runs, so the CLI and the desktop app start runs the same way.
@@ -286,6 +310,26 @@ effort = "xhigh"
         assert_eq!(config.compaction.compact_at, Some(64000));
         assert_eq!(config.memory.path.as_deref(), Some(Path::new("mem/a.db")));
         assert!(Config::parse("[compaction]\nlimit = 5\n").is_err());
+    }
+
+    #[test]
+    fn roles_name_a_planner_and_an_executor_with_their_own_effort() {
+        let config = Config::parse(
+            "[roles]\nplanner = \"anthropic:claude-opus-5-5\"\nexecutor = \"anthropic:claude-haiku-5-5\"\nplanner_effort = \"high\"\nexecutor_effort = \"low\"\nexecutor_max_steps = 25\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.roles.planner.as_deref(),
+            Some("anthropic:claude-opus-5-5")
+        );
+        assert_eq!(
+            config.roles.executor.as_deref(),
+            Some("anthropic:claude-haiku-5-5")
+        );
+        assert_eq!(config.roles.planner_effort, Some(Effort::High));
+        assert_eq!(config.roles.executor_effort, Some(Effort::Low));
+        assert_eq!(config.roles.executor_max_steps, Some(25));
+        assert!(Config::parse("[roles]\nworker = \"x:y\"\n").is_err());
     }
 
     #[test]

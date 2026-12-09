@@ -261,6 +261,9 @@ pub fn base_url_env(provider: &str) -> String {
 pub struct Overrides {
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
+    /// Effort for this use of the model, such as a planner or executor role. Wins over
+    /// the effort in the config's provider and model entries.
+    pub effort: Option<Effort>,
 }
 
 /// Everything a provider adapter needs, after presets, config, environment, and flags
@@ -492,7 +495,7 @@ pub fn resolve(
             api_version,
             reasoning_passback: entry.reasoning_passback.unwrap_or_default(),
             thinking_budget: model_entry.thinking_budget.or(entry.thinking_budget),
-            effort: model_entry.effort.or(entry.effort),
+            effort: overrides.effort.or(model_entry.effort).or(entry.effort),
             stream: entry.stream.unwrap_or(kind == ProviderKind::Anthropic),
             prompt_cache: entry.prompt_cache.unwrap_or(true),
             max_output_tokens,
@@ -679,6 +682,35 @@ mod tests {
     }
 
     #[test]
+    fn a_role_effort_wins_over_the_config() {
+        let config = Config::parse(
+            "[providers.anthropic]\neffort = \"medium\"\n\n[models.\"anthropic:claude-opus-5-5\"]\neffort = \"xhigh\"\n",
+        )
+        .unwrap();
+        let env = env_of(&[("ANTHROPIC_API_KEY", "k")]);
+        let effort = |overrides: &Overrides, spec: &str| {
+            resolve(spec, &config, &env, overrides)
+                .unwrap()
+                .settings
+                .effort
+        };
+        let none = Overrides::default();
+        assert_eq!(
+            effort(&none, "anthropic:claude-opus-5-5"),
+            Some(Effort::Xhigh)
+        );
+        assert_eq!(
+            effort(&none, "anthropic:claude-sonnet-5-5"),
+            Some(Effort::Medium)
+        );
+        let low = Overrides {
+            effort: Some(Effort::Low),
+            ..Overrides::default()
+        };
+        assert_eq!(effort(&low, "anthropic:claude-opus-5-5"), Some(Effort::Low));
+    }
+
+    #[test]
     fn base_url_precedence_is_flag_then_env_then_config_then_preset() {
         let config =
             Config::parse("[providers.openrouter]\nbase_url = \"http://config/v1\"\n").unwrap();
@@ -691,6 +723,7 @@ mod tests {
                 &Overrides {
                     base_url: flag.map(str::to_string),
                     api_key_env: None,
+                    effort: None,
                 },
             )
             .unwrap()
@@ -724,6 +757,7 @@ mod tests {
             &Overrides {
                 base_url: Some("https://openrouter.ai/api/v1".into()),
                 api_key_env: Some("OPENROUTER_API_KEY".into()),
+                effort: None,
             },
         )
         .unwrap();
@@ -736,6 +770,7 @@ mod tests {
             &Overrides {
                 base_url: Some("http://localhost:9/v1".into()),
                 api_key_env: Some("NOPE_KEY".into()),
+                effort: None,
             },
         )
         .unwrap_err();
@@ -801,6 +836,7 @@ max_output_tokens = 1024
                 &Overrides {
                     base_url: Some(url.into()),
                     api_key_env: None,
+                    effort: None,
                 },
             )
             .unwrap()
@@ -853,6 +889,7 @@ max_output_tokens = 1024
             &Overrides {
                 base_url: Some("ftp://x".into()),
                 api_key_env: None,
+                effort: None,
             },
         )
         .unwrap_err();

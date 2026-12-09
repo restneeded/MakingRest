@@ -66,6 +66,9 @@ fn settings() -> SupervisorSettings {
         judge_spec: None,
         context_window: None,
         research: false,
+        executor_spec: None,
+        executor_max_steps: None,
+        executor_of: None,
         stuck: StuckConfig::default(),
         run_dir: None,
     }
@@ -103,6 +106,7 @@ fn run_once(run_id: &str, memory: &mut SqliteStore, tasks: &mut TaskStore) -> Ru
             judge: None,
             reflector: None,
             stop: None,
+            executor: None,
         };
         start_run(services, run_id, contract, &[], settings()).unwrap()
     };

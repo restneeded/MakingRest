@@ -12,6 +12,6 @@ mod store;
 mod verify;
 
 pub use contract::{ContractError, Criterion, GoalContract, Verifier};
-pub use git::{GitError, commit_checkpoint, is_git_repo, rollback_to};
+pub use git::{GitError, changed_files, commit_checkpoint, is_git_repo, rollback_to};
 pub use store::{Checkpoint, Claim, RunRecord, RunStatus, StoreError, Task, TaskStatus, TaskStore};
 pub use verify::{Verdict, VerifyError, run_verifier};

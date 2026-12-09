@@ -36,6 +36,13 @@ pub enum EventKind {
     Compaction,
     /// A desktop action ran or was refused, or the stop switch fired.
     Desktop,
+    /// The planner wrote or changed its plan, or a step's status changed. `steps` holds
+    /// the whole plan.
+    Plan,
+    /// An event of an executor run, kept in the planner's log so the run reads as one
+    /// story. `executor` numbers the handed off piece of work, `kind` and `data` are the
+    /// executor's own event. Replay and the planner's token totals skip these.
+    Executor,
 }
 
 /// One line of the log.

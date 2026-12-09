@@ -1,6 +1,6 @@
-import { api, DraftView, RunDetail, Task, TokenStats } from "../api";
+import { api, DraftView, RoleTokens, RunDetail, Task, TokenStats } from "../api";
 import { runMemoryCard } from "./memory";
-import { Timeline, nowLine } from "./steps";
+import { Timeline, nowLine, planPanel } from "./steps";
 import { h, clear, status, short, when, duration, toast, errorText, count } from "../dom";
 import type { App } from "../main";
 
@@ -19,9 +19,12 @@ async function shot(id: string, name: string): Promise<string> {
   return src;
 }
 
-/** How full the conversation is, and the tokens the run has burned. */
-function contextCard(t: TokenStats, running: boolean): HTMLElement {
-  const used = t.totals.input + t.totals.output;
+/** How full the conversation is, and the tokens the run has burned. A run that handed
+ *  work off also shows what the planner and the executor each spent. */
+function contextCard(t: TokenStats, running: boolean, roles: RoleTokens[]): HTMLElement {
+  const split = roles.length > 1;
+  const sum = (pick: (r: RoleTokens) => number) => roles.reduce((n, r) => n + pick(r), 0);
+  const used = split ? sum((r) => r.totals.input + r.totals.output) : t.totals.input + t.totals.output;
   if (!t.totals.requests && !t.context_tokens) {
     return h("div.card",
       h("div.card-head", h("h3", "Context and tokens"), h("span.label", "waiting")),
@@ -47,7 +50,12 @@ function contextCard(t: TokenStats, running: boolean): HTMLElement {
         h("dt", "Sent to the model"), h("dd", count(t.totals.input)),
         h("dt", "Written by the model"), h("dd", count(t.totals.output)),
         t.totals.cached ? h("dt", "Served from cache") : null, t.totals.cached ? h("dd", count(t.totals.cached)) : null,
-        h("dt", "Model calls"), h("dd", String(t.totals.requests)))));
+        h("dt", "Model calls"), h("dd", String(split ? sum((r) => r.totals.requests) : t.totals.requests))),
+      split ? h("dl.kv.tok.roles", roles.flatMap((r) => [
+        h("dt", { title: r.model }, `${r.role[0].toUpperCase()}${r.role.slice(1)}`),
+        h("dd", `${count(r.totals.input + r.totals.output)} (${count(r.totals.input)} in${r.totals.cached ? `, ${count(r.totals.cached)} cached` : ""}, ${count(r.totals.output)} out)`),
+      ])) : null,
+      split ? h("div.hint", "The context bar is the planner's conversation. Each executor run starts its own.") : null));
 }
 
 function checksCard(tasks: Task[]): HTMLElement {
@@ -102,6 +110,20 @@ export function runView(app: App, id: string): HTMLElement {
   }
   renderFilters();
   const nowBox = h("div.now-box");
+  const planBox = h("div.plan-box");
+  let planOpen = true;
+  let planKey = "";
+  function renderPlan() {
+    const key = JSON.stringify(steps.plan);
+    if (key === planKey) return;
+    planKey = key;
+    const panel = planPanel(steps.plan) as HTMLDetailsElement | null;
+    if (panel) {
+      panel.open = planOpen;
+      panel.addEventListener("toggle", () => { planOpen = panel.open; });
+    }
+    clear(planBox, panel);
+  }
   const jump = h("button.btn.jump-latest", { type: "button", hidden: true, onclick: () => { trailFollow = true; scrollToLatest(true); showJump(); } }, "Jump to latest");
   const queuedBox = h("div.queued");
   const trail = h("div.trail", timeline, queuedBox, jump);
@@ -124,7 +146,7 @@ export function runView(app: App, id: string): HTMLElement {
   const outputBox = h("div");
   side.append(contextBox, checksBox, shotsBox, memBox, outputBox);
   body.append(headBox, h("div.grid-2",
-    h("div.card.trail-card", h("div.card-head", h("h3", "Steps and chat"), filterBox), nowBox, trail, composer),
+    h("div.card.trail-card", h("div.card-head", h("h3", "Steps and chat"), filterBox), nowBox, planBox, trail, composer),
     side));
 
   let nextSeq = 0;
@@ -191,7 +213,7 @@ export function runView(app: App, id: string): HTMLElement {
     const running = s.live || s.status === "running";
     const end = running ? Date.now() : s.last_event_ms;
     const key = JSON.stringify([running, s.status, s.id, s.steps, s.tool_calls, duration(end - s.started_ms),
-      s.resumable, s.max_steps, stopping, d.run_dir, s.goal, s.model, s.workdir, s.project, s.detail, s.started_ms]);
+      s.resumable, s.max_steps, stopping, d.run_dir, s.goal, s.model, s.executor, s.workdir, s.project, s.detail, s.started_ms]);
     if (key === barKey) return;
     barKey = key;
     clear(bar,
@@ -208,7 +230,8 @@ export function runView(app: App, id: string): HTMLElement {
         h("div.label", `Run \u00b7 started ${when(s.started_ms)}`),
         h("h1", s.goal || "Untitled run"),
         h("div.meta",
-          h("span", h("b", "Model"), s.model || "?"),
+          h("span", h("b", s.executor ? "Planner" : "Model"), s.model || "?"),
+          s.executor ? h("span", h("b", "Executor"), s.executor) : null,
           h("span", h("b", "Folder"), s.workdir || "?"),
           s.project ? h("span", h("b", "Memory scope"), s.project) : null,
           s.detail ? h("span", h("b", "Note"), short(s.detail, 160)) : null))));
@@ -244,7 +267,7 @@ export function runView(app: App, id: string): HTMLElement {
       await api.resume(id, control, steps);
       toast("Run resumed");
       app.refreshSide();
-      generation++; nextSeq = 0; steps.reset(); trailFollow = true; barKey = ""; void poll();
+      generation++; nextSeq = 0; steps.reset(); planKey = ""; trailFollow = true; barKey = ""; void poll();
     } catch (e) {
       toast(errorText(e), true);
     }
@@ -370,7 +393,8 @@ export function runView(app: App, id: string): HTMLElement {
       const running = d.summary.live || d.summary.status === "running";
       if (!running) stopping = false;
       renderHead(d);
-      clear(contextBox, contextCard(d.summary.tokens, running));
+      clear(contextBox, contextCard(d.summary.tokens, running, d.summary.roles || []));
+      renderPlan();
       clear(queuedBox, d.queued.map((q) => h("div.chat.you.waiting", h("div.bubble",
         h("div.who", "You \u00b7 waiting for the next step"), h("div.text", q.text)))));
       sayInput.placeholder = running

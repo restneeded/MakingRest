@@ -442,6 +442,41 @@ dl.kv.tok { font-size: 13px; margin: 2px 0 0; }
 .diff .diff-note { color: var(--mute); padding-top: 4px; }
 .diff .add { color: var(--ink); background: color-mix(in srgb, var(--ink) 7%, transparent); }
 .diff .del { color: var(--err); background: color-mix(in srgb, var(--err) 9%, transparent); text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--err) 45%, transparent); }
+/* An executor run, under the delegate call that started it. */
+.handoff { margin: 4px 0 8px 22px; border-left: 2px solid var(--line-2); }
+.handoff.bad { border-left-color: var(--err); }
+.handoff > summary { list-style: none; cursor: pointer; display: flex; gap: 10px; align-items: baseline; padding: 4px 10px; font-size: 12px; color: var(--mute); min-width: 0; }
+.handoff > summary::-webkit-details-marker { display: none; }
+.handoff > summary::before { content: "B8"; font-size: 10px; transition: transform .15s var(--ease); }
+.handoff[open] > summary::before { transform: rotate(90deg); }
+.handoff-head { display: flex; gap: 10px; align-items: baseline; min-width: 0; }
+.handoff-who { font-size: 10.5px; letter-spacing: .14em; text-transform: uppercase; font-weight: 700; color: var(--ink-2); flex: none; }
+.handoff-model { font-family: var(--mono); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.handoff-state { font-family: var(--mono); font-size: 11.5px; flex: none; }
+.handoff.bad .handoff-state { color: var(--err); }
+.timeline.nested .step-card { padding: 8px 10px 6px; }
+.timeline.nested .step-text { font-size: 13.5px; }
+.timeline.nested .ev { padding-left: 10px; }
+
+/* The planner's plan, pinned under the Now line. */
+.plan-box:empty { display: none; }
+.plan { border-bottom: 1px solid var(--line); background: var(--bg-2); padding: 6px 18px 8px; font-size: 13px; }
+.plan-head { list-style: none; cursor: pointer; display: flex; gap: 10px; align-items: baseline; }
+.plan-head::-webkit-details-marker { display: none; }
+.plan-title { font-size: 10.5px; letter-spacing: .18em; text-transform: uppercase; font-weight: 700; color: var(--ink-2); }
+.plan-count { font-family: var(--mono); font-size: 11.5px; color: var(--mute); }
+.plan-steps { margin: 4px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; max-height: 168px; overflow: auto; }
+.plan-step { display: flex; gap: 10px; align-items: baseline; min-width: 0; color: var(--ink-3); }
+.plan-mark { font-family: var(--mono); width: 12px; flex: none; text-align: center; }
+.plan-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.plan-step.running { color: var(--ink); font-weight: 600; }
+.plan-step.running .plan-mark { animation: beat 1.4s ease-in-out infinite; }
+.plan-step.done, .plan-step.skipped { color: var(--mute); }
+.plan-step.skipped .plan-text { text-decoration: line-through; }
+.plan-step.failed, .plan-step.failed .plan-mark { color: var(--err); }
+.now-exec { font-size: 10.5px; letter-spacing: .14em; text-transform: uppercase; font-weight: 700; color: var(--ink-2); flex: none; }
+.kv.tok.roles { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+
 .ev .note > summary { cursor: pointer; color: var(--ink-3); }
 .ev.goal .text { color: var(--ink); font-size: 14.5px; }
 

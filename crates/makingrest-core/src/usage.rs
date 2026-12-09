@@ -159,6 +159,81 @@ pub fn totals_from_events(events: &[Event]) -> TokenTotals {
     totals
 }
 
+/// Tokens one model spent in a run, in one role.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RoleTokens {
+    /// `planner` or `executor` when the run handed work off, else `model`.
+    pub role: String,
+    pub model: String,
+    pub totals: TokenTotals,
+}
+
+/// Tokens by role and model, the run's own model first. A run that handed work to an
+/// executor has its executor runs' replies in its log as `Executor` events; those are
+/// counted under `executor`. The model name comes from the latest start or resume.
+pub fn role_totals(events: &[Event]) -> Vec<RoleTokens> {
+    let delegated = events.iter().any(|e| e.kind == EventKind::Executor);
+    let own_role = if delegated { "planner" } else { "model" };
+    let mut out: Vec<RoleTokens> = Vec::new();
+    let mut add = |role: &str, model: &str, usage: &serde_json::Value| {
+        let (Some(input), Some(output)) = (
+            number(usage, "prompt_tokens"),
+            number(usage, "completion_tokens"),
+        ) else {
+            return;
+        };
+        let index = match out.iter().position(|r| r.role == role && r.model == model) {
+            Some(index) => index,
+            None => {
+                out.push(RoleTokens {
+                    role: role.to_string(),
+                    model: model.to_string(),
+                    totals: TokenTotals::default(),
+                });
+                out.len() - 1
+            }
+        };
+        out[index]
+            .totals
+            .add(input, output, number(usage, "cached_tokens").unwrap_or(0));
+    };
+    let mut model = String::new();
+    let mut executor_models: Vec<(u32, String)> = Vec::new();
+    for event in events {
+        match event.kind {
+            EventKind::RunStarted | EventKind::RunResumed => {
+                if let Some(name) = event.data["model"].as_str() {
+                    model = name.to_string();
+                }
+            }
+            EventKind::ModelMessage => add(own_role, &model, &event.data["usage"]),
+            EventKind::Executor => {
+                let Some((number, inner)) = crate::delegate::unwrap(event) else {
+                    continue;
+                };
+                match inner.kind {
+                    EventKind::RunStarted => {
+                        let name = inner.data["model"].as_str().unwrap_or("").to_string();
+                        executor_models.retain(|(n, _)| *n != number);
+                        executor_models.push((number, name));
+                    }
+                    EventKind::ModelMessage => {
+                        let name = executor_models
+                            .iter()
+                            .find(|(n, _)| *n == number)
+                            .map_or("", |(_, m)| m.as_str())
+                            .to_string();
+                        add("executor", &name, &inner.data["usage"]);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Totals plus the size of the conversation at the last point the log shows it.
 pub fn stats_from_events(events: &[Event]) -> TokenStats {
     let mut stats = TokenStats {
@@ -198,6 +273,48 @@ pub fn stats_from_events(events: &[Event]) -> TokenStats {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn tokens_are_split_between_the_planner_and_the_executor() {
+        let usage = |input: u64| json!({"prompt_tokens": input, "completion_tokens": 10});
+        let wrapped = |number: u32, kind: &str, data: serde_json::Value| Event {
+            seq: 0,
+            at_ms: 0,
+            kind: EventKind::Executor,
+            data: json!({"executor": number, "kind": kind, "data": data}),
+        };
+        let plain = |kind: EventKind, data: serde_json::Value| Event {
+            seq: 0,
+            at_ms: 0,
+            kind,
+            data,
+        };
+        let events = vec![
+            plain(EventKind::RunStarted, json!({"model": "opus"})),
+            plain(EventKind::ModelMessage, json!({"usage": usage(100)})),
+            wrapped(1, "run_started", json!({"model": "haiku"})),
+            wrapped(1, "model_message", json!({"usage": usage(20)})),
+            wrapped(1, "model_message", json!({"usage": usage(30)})),
+            plain(EventKind::ModelMessage, json!({"usage": usage(200)})),
+        ];
+        let roles = role_totals(&events);
+        assert_eq!(roles.len(), 2);
+        assert_eq!(
+            (roles[0].role.as_str(), roles[0].model.as_str()),
+            ("planner", "opus")
+        );
+        assert_eq!(roles[0].totals.input, 300);
+        assert_eq!(
+            (roles[1].role.as_str(), roles[1].model.as_str()),
+            ("executor", "haiku")
+        );
+        assert_eq!(roles[1].totals.input, 50);
+        assert_eq!(roles[1].totals.requests, 2);
+        // The planner's own totals leave the executor out.
+        assert_eq!(totals_from_events(&events).input, 300);
+        let alone = role_totals(&events[..2]);
+        assert_eq!(alone[0].role, "model");
+    }
 
     fn event(seq: u64, kind: EventKind, data: serde_json::Value) -> Event {
         Event {

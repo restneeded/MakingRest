@@ -35,6 +35,9 @@ fn settings(context_window: Option<usize>) -> SupervisorSettings {
         judge_spec: None,
         context_window,
         research: false,
+        executor_spec: None,
+        executor_max_steps: None,
+        executor_of: None,
         stuck: StuckConfig::default(),
         run_dir: None,
     }
@@ -105,6 +108,7 @@ fn run(
             judge: None,
             reflector: None,
             stop: None,
+            executor: None,
         };
         start_run(services, run_id, contract, &[], settings(context_window)).unwrap();
     }

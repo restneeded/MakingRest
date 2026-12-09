@@ -1,7 +1,10 @@
 // The run's timeline as one card per step. A step card holds what the model thought, what
 // it said, and each tool call with its result on one line, so following a run means
 // reading down the cards rather than matching calls to results across separate rows.
-import type { DraftView, RunEvent } from "../api";
+//
+// When the run's model plans and hands work to an executor, each `delegate` call gets the
+// executor's own timeline right under it, open while it works and folded once it reports.
+import type { DraftView, PlanStep, RunEvent } from "../api";
 import { h, clear, short, duration, count } from "../dom";
 
 /** What a row is about, for the filters. */
@@ -18,6 +21,8 @@ interface CallSlot {
   ok: boolean | null;
   result: string;
   desktop: any | null;
+  /** The executor run a `delegate` call started. */
+  handoff: Handoff | null;
   el: HTMLDetailsElement;
   state: HTMLElement;
   gist: HTMLElement;
@@ -32,8 +37,23 @@ interface StepCard {
   slots: CallSlot[];
 }
 
-/** The pending call the Now line talks about. */
-export interface Running { name: string; label: string; startedMs: number; step: number; }
+/** One executor run, shown under the `delegate` call that started it. */
+interface Handoff {
+  number: number;
+  model: string;
+  end: string | null;
+  timeline: Timeline;
+  el: HTMLDetailsElement;
+  head: HTMLElement;
+}
+
+/** The pending call the Now line talks about. `executor` is set when an executor runs it. */
+export interface Running {
+  name: string; label: string; startedMs: number; step: number;
+  executor?: number;
+  /** For a handoff still waiting on the executor's model: its last step. */
+  executorStep?: number;
+}
 
 function parseArgs(raw: unknown): any {
   if (raw && typeof raw === "object") return raw;
@@ -46,7 +66,10 @@ export function callLabel(name: string, args: any): string {
     for (const k of keys) if (typeof args?.[k] === "string" && args[k].trim()) return args[k];
     return "";
   };
-  const named = pick("command", "path", "query", "url", "summary", "note", "text", "app", "title", "key", "target");
+  if (name === "update_plan" && Array.isArray(args?.steps)) {
+    return `${args.steps.length} step${args.steps.length === 1 ? "" : "s"}: ${args.steps.map((s: any) => s?.title).filter(Boolean).join("; ")}`.slice(0, 160);
+  }
+  const named = pick("command", "path", "query", "url", "task", "summary", "note", "text", "app", "title", "key", "target");
   if (named) return short(named, 160);
   if (name === "verify" && args?.task !== undefined) return `check #${args.task}`;
   const rest = JSON.stringify(args ?? {});
@@ -84,22 +107,32 @@ function argsView(name: string, args: any, raw: string): HTMLElement {
 }
 
 export class Timeline {
-  readonly el = h("div.timeline");
+  readonly el: HTMLElement;
   private cards = new Map<number, StepCard>();
   private slots = new Map<string, CallSlot>();
+  private handoffs = new Map<number, Handoff>();
   private ghost: HTMLElement | null = null;
   private reasoningOpen = false;
   /** When the newest event was written. */
   lastEventMs = 0;
   /** The newest step the model has replied for. */
   lastStep = 0;
+  /** The plan as the newest plan event has it, when the run has one. */
+  plan: PlanStep[] | null = null;
+
+  /** `nested` is an executor's timeline inside the planner's. */
+  constructor(private readonly nested = false) {
+    this.el = h(nested ? "div.timeline.nested" : "div.timeline");
+  }
 
   reset() {
     this.cards.clear();
     this.slots.clear();
+    this.handoffs.clear();
     this.ghost = null;
     this.lastEventMs = 0;
     this.lastStep = 0;
+    this.plan = null;
     clear(this.el);
   }
 
@@ -111,19 +144,27 @@ export class Timeline {
   setReasoningOpen(open: boolean) {
     this.reasoningOpen = open;
     this.el.querySelectorAll<HTMLDetailsElement>("details.reasoning").forEach((d) => { d.open = open; });
+    for (const handoff of this.handoffs.values()) handoff.timeline.setReasoningOpen(open);
   }
 
   setFilter(filter: "all" | "steps" | "problems") {
     this.el.dataset.filter = filter;
   }
 
-  /** The newest call that has started and has no result yet. */
+  /** The newest call that has started and has no result yet. During a handoff, the
+   *  executor's own running call when it has one. */
   running(): Running | null {
     let found: CallSlot | null = null;
     for (const slot of this.slots.values()) {
       if (slot.startedMs !== null && slot.ok === null && (!found || slot.startedMs >= found.startedMs!)) found = slot;
     }
-    return found ? { name: found.name, label: callLabel(found.name, found.args), startedMs: found.startedMs!, step: found.step } : null;
+    if (!found) return null;
+    const own: Running = { name: found.name, label: callLabel(found.name, found.args), startedMs: found.startedMs!, step: found.step };
+    const handoff = found.handoff;
+    if (!handoff) return own;
+    const inner = handoff.timeline.running();
+    if (inner) return { ...inner, executor: handoff.number };
+    return { ...own, executor: handoff.number, executorStep: handoff.timeline.lastStep };
   }
 
   add(e: RunEvent) {
@@ -131,6 +172,11 @@ export class Timeline {
     const d = e.data || {};
     switch (e.kind) {
       case "model_message": return this.addStep(e, d);
+      case "executor": return this.addExecutor(e, d);
+      case "plan":
+        // The plan panel shows it; the update_plan call is already in its step card.
+        this.plan = Array.isArray(d.steps) ? d.steps : null;
+        return;
       case "tool_call": {
         const slot = this.slot(d.step, d.id);
         if (!slot) return this.row(e, "step", "", `Call ${d.name || ""}`, h("pre", short(String(d.arguments || ""), 600)));
@@ -150,6 +196,11 @@ export class Timeline {
         if (slot.startedMs === null) slot.startedMs = e.at_ms;
         if (!slot.ok) {
           slot.card.el.classList.add("has-error", "problem");
+        }
+        // Once the executor has reported, its steps fold away under the planner's flow.
+        if (slot.handoff) {
+          slot.handoff.el.open = false;
+          this.paintHandoff(slot.handoff);
         }
         this.paint(slot);
         return;
@@ -176,15 +227,21 @@ export class Timeline {
         if (from === "runtime" || from === "system") {
           return this.row(e, "runtime", "", "Runtime", h("details.note", h("summary", short(text, 180)), h("pre", text)));
         }
+        if (this.nested && from === "user") {
+          // The executor's goal is the planner's task, already in the delegate call.
+          return this.row(e, "runtime", "", "Task", h("details.note", h("summary", short(text, 180)), h("pre", text)));
+        }
         return this.row(e, "milestone", ".goal", from === "user" ? "Goal" : from, h("div.text", text));
       }
       case "run_started":
-        return this.row(e, "milestone", ".good", "Run started", h("div.text", `Model ${d.model || "?"} in ${d.workdir || "?"}`));
+        if (this.nested) return;
+        return this.row(e, "milestone", ".good", "Run started",
+          h("div.text", d.executor ? `Planner ${d.model || "?"}, executor ${d.executor}, in ${d.workdir || "?"}` : `Model ${d.model || "?"} in ${d.workdir || "?"}`));
       case "run_resumed":
         return this.row(e, "milestone", ".good", `Resumed, session ${d.session ?? ""}`, h("div.text", `Model ${d.model || "?"} after ${d.steps ?? 0} steps`));
       case "run_ended": {
         const good = d.end === "verified" || d.end === "finished";
-        return this.row(e, "milestone", good ? ".good" : ".bad.problem", `Run ended: ${String(d.end || "").replace(/_/g, " ")}`,
+        return this.row(e, "milestone", good ? ".good" : ".bad.problem", `${this.nested ? "Executor run" : "Run"} ended: ${String(d.end || "").replace(/_/g, " ")}`,
           h("div.text", `${d.steps ?? 0} steps, ${d.tool_calls ?? 0} tool calls${d.detail ? `. ${d.detail}` : ""}`));
       }
       case "model_error":
@@ -216,8 +273,13 @@ export class Timeline {
     }
   }
 
-  /** Shows the reply being written as a card after the last step, or removes it. */
+  /** Shows the reply being written as a card after the last step, or removes it. An
+   *  executor's reply goes into its own timeline. */
   showDraft(draft: DraftView | null) {
+    for (const handoff of this.handoffs.values()) {
+      handoff.timeline.showDraft(draft && draft.executor === handoff.number ? draft : null);
+    }
+    if (draft && draft.executor && !this.nested) draft = null;
     if (!draft || (!draft.thinking && !draft.text && !draft.tools.length)) {
       this.ghost?.remove();
       this.ghost = null;
@@ -275,7 +337,7 @@ export class Timeline {
         body) as HTMLDetailsElement;
       const slot: CallSlot = {
         key: `${step}:${c.id}`, step, name: c.name, args, rawArgs: String(c.arguments ?? ""),
-        startedMs: null, endedMs: null, ok: null, result: "", desktop: null, el: details, state, gist, body, card,
+        startedMs: null, endedMs: null, ok: null, result: "", desktop: null, handoff: null, el: details, state, gist, body, card,
       };
       details.addEventListener("toggle", () => { if (details.open) this.fill(slot); });
       card.slots.push(slot);
@@ -289,6 +351,51 @@ export class Timeline {
     // The finished step replaces its draft.
     if (this.ghost) { this.ghost.remove(); this.ghost = null; }
     this.put(el);
+  }
+
+  /** An executor's event, unwrapped into the timeline under its `delegate` call. */
+  private addExecutor(e: RunEvent, d: any) {
+    const number = Number(d.executor ?? 0);
+    const inner: RunEvent = { seq: e.seq, at_ms: e.at_ms, kind: String(d.kind || ""), data: d.data || {} };
+    let handoff = this.handoffs.get(number);
+    if (!handoff) handoff = this.openHandoff(number);
+    if (inner.kind === "run_started") handoff.model = String(inner.data.model || "");
+    if (inner.kind === "run_ended") handoff.end = String(inner.data.end || "");
+    handoff.timeline.add(inner);
+    this.paintHandoff(handoff);
+  }
+
+  private openHandoff(number: number): Handoff {
+    // The newest delegate call that has no executor run yet.
+    let slot: CallSlot | null = null;
+    for (const s of this.slots.values()) {
+      if (s.name === "delegate" && !s.handoff && s.ok === null) slot = s;
+    }
+    const timeline = new Timeline(true);
+    timeline.setReasoningOpen(this.reasoningOpen);
+    const head = h("span.handoff-head");
+    const el = h("details.handoff", { open: true }, h("summary", head), timeline.el) as HTMLDetailsElement;
+    const handoff: Handoff = { number, model: "", end: null, timeline, el, head };
+    this.handoffs.set(number, handoff);
+    if (slot) {
+      slot.handoff = handoff;
+      slot.el.after(el);
+      if (slot.ok !== null) el.open = false;
+    } else {
+      this.put(h("div.cat-step", el));
+    }
+    return handoff;
+  }
+
+  private paintHandoff(handoff: Handoff) {
+    const steps = handoff.timeline.lastStep;
+    const state = handoff.end ? handoff.end.replace(/_/g, " ") : "working";
+    handoff.el.classList.toggle("bad", !!handoff.end && handoff.end !== "verified" && handoff.end !== "finished");
+    handoff.el.classList.toggle("problem", handoff.el.classList.contains("bad"));
+    clear(handoff.head,
+      h("span.handoff-who", `Executor run ${handoff.number}`),
+      handoff.model ? h("span.handoff-model", handoff.model) : null,
+      h("span.handoff-state", `${state} · ${steps} step${steps === 1 ? "" : "s"}`));
   }
 
   private slot(step: unknown, id: unknown): CallSlot | null {
@@ -336,20 +443,24 @@ export class Timeline {
   }
 }
 
-/** One line on what the run is doing this moment. */
+/** One line on what the run is doing this moment. During a handoff it follows the
+ *  executor, marked with its number. */
 export function nowLine(opts: {
   running: boolean; stopping: boolean; status: string; detail: string | null;
   pending: Running | null; draft: DraftView | null; lastEventMs: number; step: number;
 }): HTMLElement {
   const { running, stopping, status, pending, draft } = opts;
   const since = (ms: number) => duration(Date.now() - ms);
+  const who = (executor?: number) => (executor ? h("span.now-exec", `Executor ${executor}`) : null);
   if (!running) {
     return h("div.now.idle", h("span.now-dot"), h("span.now-what", `Not running · ${status.replace(/_/g, " ")}`),
       opts.detail ? h("span.now-detail", short(opts.detail, 160)) : null);
   }
   if (stopping) return h("div.now", h("span.now-dot"), h("span.now-what", "Stopping…"));
-  if (pending) {
-    return h("div.now", h("span.now-dot"), h("span.now-step", `Step ${pending.step}`),
+  // A handoff with nothing running inside it yet: the executor is thinking or waiting.
+  const waitingHandoff = pending && pending.name === "delegate" && pending.executor !== undefined;
+  if (pending && !waitingHandoff) {
+    return h("div.now", h("span.now-dot"), who(pending.executor), h("span.now-step", `Step ${pending.step}`),
       h("span.now-what", `Running ${pending.name}`), h("span.now-detail.mono", pending.label),
       h("span.now-time", since(pending.startedMs)));
   }
@@ -358,9 +469,26 @@ export function nowLine(opts: {
     const what = draft.tools.length
       ? [`Writing a ${draft.tools[draft.tools.length - 1]} call`, draft.tool_input_chars ? `${count(draft.tool_input_chars)} characters so far` : ""]
       : draft.text ? ["Writing", last(draft.text)] : ["Thinking", last(draft.thinking)];
-    return h("div.now", h("span.now-dot"), h("span.now-step", `Step ${draft.step}`),
+    return h("div.now", h("span.now-dot"), who(draft.executor), h("span.now-step", `Step ${draft.step}`),
       h("span.now-what", what[0]), what[1] ? h("span.now-detail", what[1]) : null);
+  }
+  if (pending && waitingHandoff) {
+    return h("div.now", h("span.now-dot"), who(pending.executor), h("span.now-step", `Step ${(pending.executorStep ?? 0) + 1}`),
+      h("span.now-what", "Waiting for the model"), h("span.now-detail", pending.label),
+      h("span.now-time", since(opts.lastEventMs || pending.startedMs)));
   }
   return h("div.now", h("span.now-dot"), h("span.now-step", `Step ${opts.step + 1}`),
     h("span.now-what", "Waiting for the model"), opts.lastEventMs ? h("span.now-time", since(opts.lastEventMs)) : null);
+}
+
+const PLAN_MARK: Record<string, string> = { pending: "○", running: "…", done: "✓", failed: "✗", skipped: "–" };
+
+/** The planner's plan, pinned under the Now line. */
+export function planPanel(plan: PlanStep[] | null): HTMLElement | null {
+  if (!plan || !plan.length) return null;
+  const done = plan.filter((s) => s.status === "done" || s.status === "skipped").length;
+  return h("details.plan", { open: true },
+    h("summary.plan-head", h("span.plan-title", "Plan"), h("span.plan-count", `${done} of ${plan.length} done`)),
+    h("ol.plan-steps", plan.map((s) => h(`li.plan-step.${s.status}`, { title: [s.detail, ...(s.checks || [])].filter(Boolean).join("\n") },
+      h("span.plan-mark", PLAN_MARK[s.status] || "○"), h("span.plan-text", s.title)))));
 }

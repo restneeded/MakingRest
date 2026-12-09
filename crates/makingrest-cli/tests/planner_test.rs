@@ -1,0 +1,147 @@
+//! A planner model handing the work to an executor model, run against the built binary,
+//! across a stop at the step limit and a resume.
+
+use serde_json::{Value, json};
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn makingrest(args: &[&str], state: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_makingrest"))
+        .args(args)
+        .arg("--state-dir")
+        .arg(state)
+        .env_remove("MAKINGREST_CONFIG")
+        .env_remove("MAKINGREST_HOME")
+        .output()
+        .expect("the makingrest binary runs")
+}
+
+fn shown(out: &Output) -> String {
+    format!(
+        "status {:?}\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn exists_check(name: &str) -> String {
+    if cfg!(windows) {
+        format!("if (Test-Path {name}) {{ exit 0 }} else {{ exit 1 }}")
+    } else {
+        format!("test -f {name}")
+    }
+}
+
+fn call(name: &str, arguments: Value) -> Value {
+    json!({"tool_calls": [{"name": name, "arguments": arguments}]})
+}
+
+fn only_run_id(state: &Path) -> String {
+    let runs: Vec<_> = fs::read_dir(state.join("runs"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(runs.len(), 1, "expected one run folder, found {runs:?}");
+    runs[0].clone()
+}
+
+#[test]
+fn a_planner_hands_off_two_steps_across_a_resume() {
+    let work = tempfile::tempdir().unwrap();
+    let scripts = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let planner = scripts.path().join("planner.json");
+    let executor = scripts.path().join("executor.json");
+    fs::write(
+        &planner,
+        serde_json::to_string(&json!([
+            call(
+                "update_plan",
+                json!({"steps": [
+                    {"title": "Make a.txt", "checks": [exists_check("a.txt")]},
+                    {"title": "Make b.txt", "checks": [exists_check("b.txt")]},
+                ]})
+            ),
+            call(
+                "delegate",
+                json!({"task": "Create a.txt containing a.", "step": 1})
+            ),
+            call(
+                "delegate",
+                json!({"task": "Create b.txt containing b.", "step": 2})
+            ),
+            call("finish", json!({"summary": "both files are there"})),
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &executor,
+        serde_json::to_string(&json!([
+            call("write_file", json!({"path": "a.txt", "content": "a"})),
+            call("finish", json!({"summary": "made a.txt"})),
+            call("write_file", json!({"path": "b.txt", "content": "b"})),
+            call("finish", json!({"summary": "made b.txt"})),
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let planner_spec = format!("fake:{}", planner.display());
+    let executor_spec = format!("fake:{}", executor.display());
+    let a = exists_check("a.txt");
+    let b = exists_check("b.txt");
+    let out = makingrest(
+        &[
+            "run",
+            "--goal",
+            "make a.txt and b.txt",
+            "--model",
+            &planner_spec,
+            "--executor",
+            &executor_spec,
+            "--verify",
+            &a,
+            "--verify",
+            &b,
+            "--max-steps",
+            "2",
+            "--workdir",
+            work.path().to_str().unwrap(),
+        ],
+        state.path(),
+    );
+    // The plan and the first handoff, then the planner's step limit.
+    assert_eq!(out.status.code(), Some(3), "{}", shown(&out));
+    assert!(work.path().join("a.txt").exists());
+    assert!(!work.path().join("b.txt").exists());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("the model above plans"), "{}", shown(&out));
+    assert!(
+        stderr.contains("executor 1 |   call write_file"),
+        "{}",
+        shown(&out)
+    );
+
+    let run_id = only_run_id(state.path());
+    let resumed = makingrest(
+        &["resume", "--run", &run_id, "--max-steps", "5"],
+        state.path(),
+    );
+    assert!(resumed.status.success(), "{}", shown(&resumed));
+    // The resumed executor picked up its script after the replies it had used.
+    assert_eq!(fs::read_to_string(work.path().join("b.txt")).unwrap(), "b");
+    assert!(String::from_utf8_lossy(&resumed.stdout).contains("verified"));
+
+    let log = makingrest(&["log", "--run", &run_id], state.path());
+    let text = String::from_utf8_lossy(&log.stdout);
+    assert!(
+        text.contains("plan (planner): 1. Make a.txt [pending]"),
+        "{text}"
+    );
+    assert!(text.contains("[done]; 2. Make b.txt [done]"), "{text}");
+    assert!(text.contains("executor 2 | run ended: verified"), "{text}");
+    // Executor runs live inside the planner's run, not as runs of their own.
+    assert_eq!(only_run_id(state.path()), run_id);
+}

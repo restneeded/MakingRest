@@ -16,6 +16,8 @@ interface Draft {
   goal: string; workdir: string;
   // More options, all optional.
   model: string; control: Control; picked: string[]; extraChecks: string[];
+  // An executor for this run, empty for the default, and a switch for one model only.
+  executor: string; oneModel: boolean;
   skipDefaultChecks: boolean; maxSteps: string; maxTime: string; goalFile: string; useFile: boolean;
   // Empty means the default monitor.
   monitor: string;
@@ -28,7 +30,7 @@ function loadDraft(): Draft {
   const { workdir: _old, ...saved } = JSON.parse(localStorage.getItem("draft2") || "{}");
   return {
     goalImages: [],
-    goal: "", workdir: "", model: "", control: "default", picked: [], monitor: "",
+    goal: "", workdir: "", model: "", control: "default", picked: [], monitor: "", executor: "", oneModel: false,
     extraChecks: [], skipDefaultChecks: false, maxSteps: "", maxTime: "", goalFile: "", useFile: false,
     ...saved,
   };
@@ -55,6 +57,23 @@ export function newRunView(app: App): HTMLElement {
     onChange: (spec) => { d.model = spec; save(); showModelHint(); },
   });
   function showModelHint() { modelHint.textContent = keyProblem(d.model || defaults?.model || "", providers); }
+  const executorHint = h("div.hint");
+  const executorPick = modelPicker({
+    value: d.executor,
+    emptyLabel: () => defaults?.executor
+      ? `Use my default executor (${describe(defaults.executor, providers).name})`
+      : "None, one model does all the work",
+    providers: () => providers,
+    suggestions: () => suggestions,
+    extra: () => [defaults?.executor, d.executor],
+    onChange: (spec) => { d.executor = spec; save(); showExecutorHint(); },
+  });
+  function showExecutorHint() {
+    const spec = d.oneModel ? "" : d.executor || defaults?.executor || "";
+    executorHint.textContent = spec
+      ? keyProblem(spec, providers) || "The model above plans and checks; this one does the hands-on work."
+      : "";
+  }
 
   function describeDefaults() {
     if (!defaults) return;
@@ -62,8 +81,10 @@ export function newRunView(app: App): HTMLElement {
     const control = defaults.allow_control ? "may use the mouse and keyboard in the apps you approved" : "looks but does not touch your apps";
     const checks = defaults.checks.length ? `runs ${defaults.checks.length === 1 ? "1 check" : `${defaults.checks.length} checks`} before it calls the work done` : "has no checks of its own, so it stops when the model says it is done";
     const folder = d.workdir.trim() ? d.workdir.trim() : `${app.overview.desktop_dir} (your Desktop)`;
+    const executor = defaults.executor ? describe(defaults.executor, providers).name : null;
+    const who = executor ? `Plans with ${model} and hands the work to ${executor}` : `Uses ${model}`;
     clear(summary, model
-      ? `Uses ${model}, works in ${folder}, ${control}, and ${checks}. Change these in Settings.`
+      ? `${who}, works in ${folder}, ${control}, and ${checks}. Change these in Settings.`
       : h("span.err", "Pick a default model in Settings, or choose one under More options."));
   }
 
@@ -72,7 +93,9 @@ export function newRunView(app: App): HTMLElement {
     defaults = def;
     suggestions = models;
     modelPick.update();
+    executorPick.update();
     showModelHint();
+    showExecutorHint();
     describeDefaults();
   }).catch((e) => clear(summary, h("span.err", errorText(e))));
 
@@ -81,7 +104,7 @@ export function newRunView(app: App): HTMLElement {
   async function start() {
     if (starting) return;
     clear(errorBox);
-    const def: Defaults = defaults || { model: null, allow_control: false, apps: [], windows: [], full_desktop: false, checks: [], visual_checks: [], max_steps: null, max_time: null, git_checkpoints: false, compact_at: null, when_stuck: "normal", monitor: "primary", no_research: false };
+    const def: Defaults = defaults || { model: null, executor: null, allow_control: false, apps: [], windows: [], full_desktop: false, checks: [], visual_checks: [], max_steps: null, max_time: null, git_checkpoints: false, compact_at: null, when_stuck: "normal", monitor: "primary", no_research: false };
     const extra = d.extraChecks.map((c) => c.trim()).filter(Boolean);
     const picked = d.control === "off" ? [] : d.picked;
     const request: StartRequest = {
@@ -104,8 +127,11 @@ export function newRunView(app: App): HTMLElement {
       git_checkpoints: false,
       monitor: d.monitor || undefined,
       goal_images: d.goalImages,
+      executor: d.oneModel ? undefined : d.executor || undefined,
+      no_executor: d.oneModel,
     };
-    const problem = keyProblem(d.model || defaults?.model || "", providers);
+    const problem = keyProblem(d.model || defaults?.model || "", providers)
+      || (d.oneModel ? "" : keyProblem(d.executor || defaults?.executor || "", providers));
     if (problem) { clear(errorBox, h("div.notice.err", problem)); return; }
     starting = true;
     startBtn.setAttribute("disabled", "");
@@ -232,6 +258,8 @@ export function newRunView(app: App): HTMLElement {
     h("summary", "More options for this run"),
     h("div.stack.more-body", { style: "gap:20px" },
       h("div.field", h("div.label", "Model"), modelPick.el, modelHint),
+      h("div.field", h("div.label", "Executor"), executorPick.el, executorHint,
+        sw("One model does all the work this time", () => d.oneModel, (v) => { d.oneModel = v; showExecutorHint(); })),
       h("div.field", h("div.label", "Mouse and keyboard"), controlSeg, controlNote),
       h("div.field", h("div.label", "Monitor"), monitorPicker(true, () => d.monitor, (v) => { d.monitor = v; save(); }).element),
       h("div.field", h("div.label", "Extra checks for this run"), checksBox,

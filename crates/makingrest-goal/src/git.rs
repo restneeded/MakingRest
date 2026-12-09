@@ -44,6 +44,12 @@ pub fn is_git_repo(dir: &Path) -> bool {
     git(dir, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|out| out == "true")
 }
 
+/// The working tree's changes against the last commit, one file per line, as
+/// `git status --short` prints them.
+pub fn changed_files(dir: &Path) -> Result<String, GitError> {
+    git(dir, &["status", "--short", "--untracked-files=all"])
+}
+
 /// Commits everything in the working tree and returns the commit id. When there is
 /// nothing to commit it returns the current commit instead of making an empty one.
 pub fn commit_checkpoint(dir: &Path, message: &str) -> Result<String, GitError> {

@@ -210,6 +210,14 @@ struct RunArgs {
     /// Defaults to `default_model` in the config file.
     #[arg(long)]
     model: Option<String>,
+    /// A cheaper model to hand the hands-on work to, as `<provider>:<model>`. The run's
+    /// model then plans: it looks around, writes a plan, and delegates each piece to this
+    /// one. Defaults to [roles] executor in the config file.
+    #[arg(long, conflicts_with = "no_executor")]
+    executor: Option<String>,
+    /// Let one model do all the work, even if [roles] executor is set.
+    #[arg(long)]
+    no_executor: bool,
     /// Base URL for the provider, overriding the config file and the built in default.
     #[arg(long)]
     base_url: Option<String>,
@@ -268,6 +276,10 @@ struct ResumeArgs {
     /// Model to continue with. Defaults to the one the run started with.
     #[arg(long)]
     model: Option<String>,
+    /// Executor to continue with, for a run that hands work off. Defaults to the one the
+    /// run started with.
+    #[arg(long)]
+    executor: Option<String>,
     #[arg(long)]
     base_url: Option<String>,
     #[arg(long)]
@@ -864,6 +876,52 @@ fn reflect_model(config: &Config) -> Result<Option<Box<dyn ModelProvider>>, Stri
     }
 }
 
+/// The spec as the run stores it: a fake script path is made absolute, so `resume`
+/// finds it from anywhere.
+fn storable_spec(parsed: &ModelSpec, spec: &str) -> Result<String, String> {
+    Ok(match parsed {
+        ModelSpec::FakeScript(path) => format!(
+            "fake:{}",
+            std::path::absolute(path)
+                .map_err(|e| format!("bad script path {}: {e}", path.display()))?
+                .display()
+        ),
+        _ => spec.to_string(),
+    })
+}
+
+/// Builds the executor for a run that hands work off, with `[roles] executor_effort`.
+/// `skip` is as for `build_model`.
+fn build_executor(
+    spec: &str,
+    config: &Config,
+    skip: usize,
+) -> Result<Box<dyn ModelProvider>, String> {
+    let parsed = parse_model_spec(spec)?;
+    let overrides = Overrides {
+        effort: config.roles.executor_effort,
+        ..Overrides::default()
+    };
+    let model = build_model(parsed, config, &overrides, skip)?;
+    if !model.capabilities().tools {
+        return Err(format!(
+            "the executor {} is not marked as supporting tool calls. If it does, set tools = true under [models.\"{spec}\"] in the config file",
+            model.name()
+        ));
+    }
+    Ok(model)
+}
+
+/// How many replies the executors of a run have used, so a resumed fake executor skips
+/// them.
+fn executor_replies(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter_map(makingrest_core::delegate::unwrap)
+        .filter(|(_, e)| e.kind == EventKind::ModelMessage)
+        .count()
+}
+
 fn stuck_config(run: &RunSection) -> Result<StuckConfig, String> {
     let normal = StuckConfig::default();
     Ok(match run.when_stuck.as_deref() {
@@ -979,9 +1037,19 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
     let state_dir = state_dir_or_default(args.state_dir.clone())?;
     let (config, config_file) = load_config(args.config.clone(), &state_dir)?;
     apply_run_defaults(&mut args, &config.run)?;
+    let executor_spec = if args.no_executor {
+        None
+    } else {
+        args.executor
+            .clone()
+            .or_else(|| config.roles.executor.clone())
+            .filter(|s| !s.trim().is_empty())
+    };
+    let planning = executor_spec.is_some();
     let spec = args
         .model
         .clone()
+        .or_else(|| config.roles.planner.clone().filter(|_| planning))
         .or_else(|| config.default_model.clone())
         .ok_or_else(|| {
             format!(
@@ -992,19 +1060,19 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
     let overrides = Overrides {
         base_url: args.base_url.clone(),
         api_key_env: args.api_key_env.clone(),
+        effort: config.roles.planner_effort.filter(|_| planning),
     };
     let parsed = parse_model_spec(&spec)?;
-    // A fake script path is stored absolute, so `resume` finds it from anywhere.
-    let stored_spec = match &parsed {
-        ModelSpec::FakeScript(path) => format!(
-            "fake:{}",
-            std::path::absolute(path)
-                .map_err(|e| format!("bad script path {}: {e}", path.display()))?
-                .display()
-        ),
-        _ => spec.clone(),
-    };
+    let stored_spec = storable_spec(&parsed, &spec)?;
     let mut model = build_model(parsed, &config, &overrides, 0)?;
+    let stored_executor = match &executor_spec {
+        Some(e) => Some(storable_spec(&parse_model_spec(e)?, e)?),
+        None => None,
+    };
+    let mut executor = match &stored_executor {
+        Some(e) => Some(build_executor(e, &config, 0)?),
+        None => None,
+    };
     let mut reflector = reflect_model(&config)?;
     let capabilities = model.capabilities();
     if !capabilities.tools {
@@ -1067,6 +1135,9 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         judge_spec: judge_spec.clone(),
         context_window: known_window(capabilities.context_window),
         research: !args.no_research && config.run.research.unwrap_or(true),
+        executor_spec: stored_executor,
+        executor_max_steps: config.roles.executor_max_steps,
+        executor_of: None,
         stuck: stuck_config(&config.run)?,
         run_dir: Some(run_dir.clone()),
     };
@@ -1082,6 +1153,13 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
     eprintln!("run {run_id}");
     eprintln!("log {}", log_path.display());
     eprintln!("model {} ({})", model.name(), capabilities.summary());
+    if let Some(e) = &executor {
+        eprintln!(
+            "executor {} ({}), the model above plans and hands the work to it",
+            e.name(),
+            e.capabilities().summary()
+        );
+    }
     eprintln!(
         "checks {}, compaction at {} tokens, memory project {} ({})",
         contract.criteria.len(),
@@ -1129,6 +1207,9 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
             .as_mut()
             .map(|m| -> &mut dyn ModelProvider { m.as_mut() }),
         stop: Some(stop),
+        executor: executor
+            .as_mut()
+            .map(|m| -> &mut dyn ModelProvider { m.as_mut() }),
     };
     let report =
         start_run(services, &run_id, contract, &images, settings).map_err(|e| e.to_string())?;
@@ -1216,6 +1297,21 @@ fn print_tokens(state_dir: &Path, run_id: &str) {
     if stats.totals.requests > 0 {
         println!("{}", token_line(&stats));
     }
+    let roles = usage::role_totals(&events);
+    if roles.len() > 1 {
+        for role in roles {
+            let t = role.totals;
+            println!(
+                "  {} {}: {} in ({} cached), {} out, {} replies",
+                role.role,
+                role.model,
+                count(t.input),
+                count(t.cached),
+                count(t.output),
+                t.requests
+            );
+        }
+    }
 }
 
 fn cmd_say(args: SayArgs) -> Result<ExitCode, String> {
@@ -1253,6 +1349,7 @@ fn cmd_say(args: SayArgs) -> Result<ExitCode, String> {
     cmd_resume(ResumeArgs {
         run: args.run,
         model: args.model,
+        executor: None,
         base_url: None,
         api_key_env: None,
         config: None,
@@ -1399,11 +1496,26 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
         }
         ModelSpec::Provider(_) => 0,
     };
+    if let Some(e) = &args.executor {
+        settings.executor_spec = Some(storable_spec(&parse_model_spec(e)?, e)?);
+    }
+    let planning = settings.executor_spec.is_some();
     let overrides = Overrides {
         base_url: args.base_url.clone(),
         api_key_env: args.api_key_env.clone(),
+        effort: config.roles.planner_effort.filter(|_| planning),
     };
     let mut model = build_model(parsed, &config, &overrides, skip)?;
+    let mut executor = match &settings.executor_spec {
+        Some(e) => {
+            let skip = match parse_model_spec(e)? {
+                ModelSpec::FakeDemo | ModelSpec::FakeScript(_) => executor_replies(&events),
+                ModelSpec::Provider(_) => 0,
+            };
+            Some(build_executor(e, &config, skip)?)
+        }
+        None => None,
+    };
     let mut reflector = reflect_model(&config)?;
     let capabilities = model.capabilities();
     if !capabilities.tools {
@@ -1452,6 +1564,9 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
     eprintln!("resuming run {}", args.run);
     eprintln!("log {}", log_path.display());
     eprintln!("model {} ({})", model.name(), capabilities.summary());
+    if let Some(e) = &executor {
+        eprintln!("executor {}", e.name());
+    }
     let mut desktop = match &settings.desktop {
         Some(d) => Some(desktop_cmd::open_desktop(
             d,
@@ -1490,6 +1605,9 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
             .as_mut()
             .map(|m| -> &mut dyn ModelProvider { m.as_mut() }),
         stop: Some(stop),
+        executor: executor
+            .as_mut()
+            .map(|m| -> &mut dyn ModelProvider { m.as_mut() }),
     };
     let report = resume_run(
         services,
@@ -1955,9 +2073,12 @@ fn cmd_runs(state_dir: Option<PathBuf>) -> Result<ExitCode, String> {
             .find(|e| e.kind == EventKind::RunEnded)
             .and_then(|e| e.data["end"].as_str())
             .unwrap_or("not ended");
-        let stats = usage::stats_from_events(&events);
-        let spent = if stats.totals.requests > 0 {
-            count(stats.totals.input + stats.totals.output)
+        let spent: u64 = usage::role_totals(&events)
+            .iter()
+            .map(|r| r.totals.input + r.totals.output)
+            .sum();
+        let spent = if spent > 0 {
+            count(spent)
         } else {
             "-".to_string()
         };

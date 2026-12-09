@@ -530,6 +530,7 @@ pub fn cmd_verify_visual(args: VerifyVisualArgs) -> Result<ExitCode, String> {
             let overrides = Overrides {
                 base_url: args.base_url.clone(),
                 api_key_env: args.api_key_env.clone(),
+                effort: None,
             };
             let parsed = parse_model_spec(spec)?;
             if !matches!(parsed, ModelSpec::Provider(_)) {
@@ -757,6 +758,9 @@ pub fn cmd_drive(args: DriveArgs) -> Result<ExitCode, String> {
         judge_spec: None,
         context_window: None,
         research: true,
+        executor_spec: None,
+        executor_max_steps: None,
+        executor_of: None,
         stuck: StuckConfig::default(),
         run_dir: None,
     };
@@ -771,6 +775,7 @@ pub fn cmd_drive(args: DriveArgs) -> Result<ExitCode, String> {
         judge: None,
         reflector: None,
         stop: Some(run.stop.clone()),
+        executor: None,
     };
     let report = start_run(services, &run_id, contract, &[], supervisor_settings)
         .map_err(|e| e.to_string())?;
