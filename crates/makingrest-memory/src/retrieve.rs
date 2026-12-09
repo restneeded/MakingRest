@@ -385,8 +385,16 @@ impl SqliteStore {
                         .map_or(0.0, |r| EMBEDDING_WEIGHT * cosine(q, &r)),
                     _ => 0.0,
                 };
-                tuning.bm25_weight * bm25.get(&id).copied().unwrap_or(0.0)
-                    + tuning.path_weight * f64::from(u8::from(path))
+                let words = tuning.bm25_weight * bm25.get(&id).copied().unwrap_or(0.0);
+                // A path match with nothing else in common counts half (see
+                // `Query::paths_alone`), which keeps it under the floor.
+                let path_weight = if words > 0.0 || embedded > 0.0 || topic || query.paths_alone {
+                    tuning.path_weight
+                } else {
+                    tuning.path_weight / 2.0
+                };
+                words
+                    + path_weight * f64::from(u8::from(path))
                     + tuning.topic_weight * f64::from(u8::from(topic))
                     + embedded
             };

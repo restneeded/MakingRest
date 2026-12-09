@@ -1,9 +1,10 @@
 //! Secret redaction. Everything the runtime stores in memory goes through `redact` first.
 //!
-//! This is a best effort filter. It knows common key formats (OpenAI style `sk-` keys,
-//! GitHub, Slack, AWS, and Google keys, JWTs, private key blocks), credentials inside URLs,
-//! `name=value` pairs whose name suggests a secret, and the values of environment
-//! variables whose names suggest a secret. It cannot promise to catch every secret, which
+//! This is a best effort filter. It knows common key formats (`sk-` keys such as
+//! OpenAI's, Anthropic's, and OpenRouter's, GitHub, GitLab, Slack, Stripe, Hugging Face,
+//! AWS, and Google keys, JWTs, private key blocks), credentials inside URLs, `name=value`
+//! pairs and JSON fields whose name suggests a secret, command line flags such as
+//! `--password x`, and the values of environment variables whose names suggest a secret. It cannot promise to catch every secret, which
 //! is why the design keeps a manual purge for anything that slips through.
 
 use crate::RedactedText;
@@ -24,6 +25,10 @@ static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         (r"\bxox[abprs]-[A-Za-z0-9-]{10,}", MASK),
         (r"\bAKIA[0-9A-Z]{16}\b", MASK),
         (r"\bAIza[0-9A-Za-z_\-]{30,}", MASK),
+        (r"\bya29\.[0-9A-Za-z_\-]{20,}", MASK),
+        (r"\bglpat-[0-9A-Za-z_\-]{20,}", MASK),
+        (r"\bhf_[0-9A-Za-z]{30,}", MASK),
+        (r"\b[spr]k_(?:live|test)_[0-9A-Za-z]{16,}", MASK),
         (
             r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
             MASK,
@@ -34,7 +39,11 @@ static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         ),
         (r"(?i)(https?://)[^/\s:@]+:[^/\s@]+@", "${1}[redacted]@"),
         (
-            r#"(?i)\b([\w.-]*(?:api[_-]?key|apikey|secret|token|password|passwd|pwd|access[_-]?key|credential)[\w.-]*\s*[:=]\s*)(["']?)[^\s"',;&]{4,}"#,
+            r#"(?i)\b([\w.-]*(?:api[_-]?key|apikey|secret|token|password|passwd|pwd|access[_-]?key|credential)[\w.-]*["']?\s*[:=]\s*)(["']?)[^\s"',;&]{4,}"#,
+            "${1}${2}[redacted]",
+        ),
+        (
+            r#"(?i)(\s--?(?:password|passwd|pwd|token|api-key|apikey|secret|access-key)\s+)(["']?)[^\s"'-][^\s"']{3,}"#,
             "${1}${2}[redacted]",
         ),
     ]
@@ -115,6 +124,29 @@ mod tests {
         );
         let block = "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----";
         assert_eq!(r(block), "[redacted private key]");
+    }
+
+    #[test]
+    fn json_fields_flags_and_more_key_formats_are_masked() {
+        assert_eq!(
+            r(r#"{"api_key": "abcd1234efgh", "name": "demo"}"#),
+            r#"{"api_key": "[redacted]", "name": "demo"}"#
+        );
+        assert_eq!(
+            r("mysql -u root --password hunter2x -h db"),
+            "mysql -u root --password [redacted] -h db"
+        );
+        for key in [
+            format!("sk_live_{}", "a1B2c3D4".repeat(3)),
+            format!("hf_{}", "a1B2c3D4".repeat(5)),
+            format!("glpat-{}", "a1B2c3D4".repeat(3)),
+            format!("ya29.{}", "a1B2c3D4".repeat(3)),
+        ] {
+            let out = r(&format!("using {key} now"));
+            assert!(!out.contains(&key), "{out}");
+        }
+        // A flag followed by another flag is not a value.
+        assert_eq!(r("git push --token --force"), "git push --token --force");
     }
 
     #[test]

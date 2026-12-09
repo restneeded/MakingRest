@@ -12,7 +12,7 @@ use crate::{
     CORE_RUNS, ChangeKind, CheckKind, Confidence, Evidence, Feedback, MemoryError, MemoryStore,
     RecordId, RecordStatus, SqliteStore, canonical_key, ckey_tokens, redact,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
 
 /// Longest trigger, action, and reason, in characters (docs/memory-v2.md, data model).
@@ -220,7 +220,10 @@ impl SqliteStore {
     pub fn set_pinned(&mut self, id: RecordId, pinned: bool) -> Result<(), MemoryError> {
         self.get(id)?;
         let now = self.clock.now_ms();
-        let tx = self.conn.transaction().map_err(backend)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         tx.execute(
             "UPDATE records SET pinned = ?1, updated_at = ?2 WHERE id = ?3",
             params![i64::from(pinned), now, id.0 as i64],
@@ -258,7 +261,10 @@ impl SqliteStore {
         let why = why.map(|w| cut_to(redact(w).as_str(), WHY_CHARS));
         let ckey = canonical_key(&trigger, &action);
         let now = self.clock.now_ms();
-        let tx = self.conn.transaction().map_err(backend)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         tx.execute(
             "UPDATE records SET context = ?1, note = ?2, why = ?3, ckey = ?4, tokens = 0, updated_at = ?5 WHERE id = ?6",
             params![trigger, action, why, ckey, now, id.0 as i64],
@@ -289,7 +295,10 @@ impl SqliteStore {
         let gone = self.get(other)?;
         self.get(keep)?;
         let now = self.clock.now_ms();
-        let tx = self.conn.transaction().map_err(backend)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         let evidence: Vec<Evidence> = gone.body.evidence.clone();
         insert_evidence(&tx, keep.0 as i64, &evidence)?;
         tx.execute(
@@ -346,7 +355,10 @@ impl SqliteStore {
             return Ok(false);
         }
         let now = self.clock.now_ms();
-        let tx = self.conn.transaction().map_err(backend)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         tx.execute(
             "UPDATE records SET contradictions = contradictions + 1, updated_at = ?1 WHERE id = ?2",
             params![now, id.0 as i64],

@@ -55,42 +55,58 @@ pub fn judge_prompt(description: &str) -> String {
     )
 }
 
-/// Reads a judge's reply. It looks for a JSON object with a `pass` field first, then
-/// falls back to a reply that starts with PASS or FAIL.
+/// The verdict in one JSON object, when it has a `pass` field.
+fn verdict_in(value: &Value) -> Option<JudgeVerdict> {
+    let passed = match value.get("pass").or_else(|| value.get("passed"))? {
+        Value::Bool(b) => *b,
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "pass" | "yes" => true,
+            "false" | "fail" | "no" => false,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let reason = value
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some(JudgeVerdict { passed, reason })
+}
+
+/// Reads a judge's reply. It looks for a JSON object with a `pass` field first, the last
+/// one when there are several (a model that thinks aloud gives its answer last), then
+/// falls back to a reply whose first word is PASS or FAIL.
 pub fn parse_judge_reply(text: &str) -> Result<JudgeVerdict, PerceptionError> {
     let trimmed = text.trim();
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
-        && start < end
-        && let Ok(value) = serde_json::from_str::<Value>(&trimmed[start..=end])
-    {
-        let passed = match value.get("pass").or_else(|| value.get("passed")) {
-            Some(Value::Bool(b)) => Some(*b),
-            Some(Value::String(s)) => match s.to_ascii_lowercase().as_str() {
-                "true" | "pass" | "yes" => Some(true),
-                "false" | "fail" | "no" => Some(false),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(passed) = passed {
-            let reason = value
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            return Ok(JudgeVerdict { passed, reason });
+    let starts: Vec<usize> = trimmed.match_indices('{').map(|(i, _)| i).collect();
+    for &start in starts.iter().rev() {
+        // Reads one value from here and ignores what follows it.
+        let mut values = serde_json::Deserializer::from_str(&trimmed[start..]).into_iter::<Value>();
+        if let Some(Ok(value)) = values.next()
+            && let Some(verdict) = verdict_in(&value)
+        {
+            return Ok(verdict);
         }
     }
-    let upper = trimmed.to_ascii_uppercase();
-    for (word, passed) in [("PASS", true), ("FAIL", false)] {
-        if upper.starts_with(word) {
-            let reason = trimmed[word.len()..]
-                .trim_start_matches([':', '.', '-', ' '])
-                .trim()
-                .to_string();
-            return Ok(JudgeVerdict { passed, reason });
-        }
+    // The first word only, so "PASSWORD is empty" is not read as a pass.
+    let word: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let passed = match word.as_str() {
+        "PASS" | "PASSED" | "PASSES" => Some(true),
+        "FAIL" | "FAILED" | "FAILS" => Some(false),
+        _ => None,
+    };
+    if let Some(passed) = passed {
+        let reason = trimmed[word.len()..]
+            .trim_start_matches([':', '.', '-', ' '])
+            .trim()
+            .to_string();
+        return Ok(JudgeVerdict { passed, reason });
     }
     Err(PerceptionError::Verify(format!(
         "the judge's reply did not say pass or fail: {}",
@@ -342,6 +358,16 @@ mod tests {
         assert_eq!(v.reason, "the heading is right");
         assert!(!parse_judge_reply("fail - wrong color").unwrap().passed);
         assert!(parse_judge_reply("maybe").is_err());
+        // A word that only starts like PASS is not a verdict.
+        assert!(parse_judge_reply("PASSWORD field is empty").is_err());
+        assert!(!parse_judge_reply("FAILED: no button").unwrap().passed);
+        // The last object wins, and braces elsewhere do not get in the way.
+        let v = parse_judge_reply(
+            r#"At first {"pass": true} seemed right, but the {button} is gray. {"pass": false, "reason": "gray"}"#,
+        )
+        .unwrap();
+        assert!(!v.passed);
+        assert_eq!(v.reason, "gray");
         assert!(judge_prompt("a blue button").contains("a blue button"));
     }
 

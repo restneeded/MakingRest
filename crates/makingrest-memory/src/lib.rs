@@ -675,6 +675,12 @@ pub struct Query {
     pub paths: Vec<String>,
     /// Topics the injection point cares about. Records on one of them score higher.
     pub topics: Vec<Topic>,
+    /// Lets a record in on its path alone. Off by default: a record that only shares a
+    /// file with the query, and none of its words, is usually about something else that
+    /// happened in that file, so its path weight counts half. The briefing for the first
+    /// touch of a file turns this on, since showing what is known about the file is its
+    /// purpose.
+    pub paths_alone: bool,
 }
 
 impl Default for Query {
@@ -690,6 +696,7 @@ impl Default for Query {
             max_tokens: 1500,
             paths: Vec::new(),
             topics: Vec::new(),
+            paths_alone: false,
         }
     }
 }

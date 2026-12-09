@@ -235,7 +235,7 @@ Built per injection point from: goal text and the current criterion; the last to
 ### Scoring
 
 1. Candidates come from four sources: exact fingerprint match; BM25 from the existing FTS5 index; path glob overlap with touched paths; pinned records.
-2. `relevance` is 1.0 for an exact fingerprint, else `0.6 * bm25_normalized + 0.2 * path_overlap + 0.2 * topic_match`.
+2. `relevance` is 1.0 for an exact fingerprint, else `0.6 * bm25_normalized + 0.2 * path_overlap + 0.2 * topic_match`. A path overlap with no words, topic or embedding in common counts half (0.1), which keeps it under the floor, except in the briefing for the first touch of a file, where showing what is known about the file is the point.
 3. `value` is `confidence * usefulness * recency * scope_weight`, where usefulness is the existing feedback weight, recency is the existing half life factor, and scope weight is 1.0 for project and 0.8 for global.
 4. Final score is `relevance * value`. Floor 0.15. Ties and near duplicates are cut with a diversity rule: a record whose `ckey` similarity to one already chosen is 0.7 or more is skipped.
 5. This is lexical plus structure, with no embeddings and no new heavy dependency. A trait `Embedder` is defined and off. If it is turned on later, it adds a fourth term to relevance and nothing else changes.

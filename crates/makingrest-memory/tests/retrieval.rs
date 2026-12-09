@@ -209,7 +209,11 @@ fn path_globs_and_topics_add_relevance_and_global_records_weigh_less() {
     assert!(ids(&store, &q).is_empty());
     q.paths = vec!["ui/src/app/main.ts".into()];
     q.topics = vec![Topic::Convention];
-    // Path overlap alone gives 0.2 relevance: 0.2 * 0.9 is above the floor.
+    // A path with no words in common counts half, 0.1 * 0.9, under the floor: the record
+    // is probably about something else that happened in that file.
+    assert!(ids(&store, &q).is_empty());
+    // The first touch of a file asks for what is known about it, and gets the full 0.2.
+    q.paths_alone = true;
     assert_eq!(ids(&store, &q), [ui]);
 
     let mut store = fresh();
@@ -836,6 +840,7 @@ fn golden(tuning: RetrievalTuning) -> Golden {
     let weak_found = ids(&store, &query("quasar lockfile drift")).contains(&weak);
     let mut path_query = query("unrelated words");
     path_query.paths = vec!["ui/src/app/main.ts".into()];
+    path_query.paths_alone = true;
     let path_found = ids(&store, &path_query).contains(&by_path);
     Golden {
         records,

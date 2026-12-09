@@ -3,7 +3,7 @@
 //! stands, so `makingrest resume` can pick it up after a kill.
 
 use crate::{GoalContract, Verifier};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -254,7 +254,10 @@ impl TaskStore {
         settings: &Value,
     ) -> Result<(), StoreError> {
         let now = now_ms();
-        let tx = self.conn.transaction().map_err(db)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
         tx.execute(
             "INSERT INTO runs (run_id, goal, contract, workdir, project, model, settings, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', ?8, ?8)",
             params![
@@ -568,6 +571,44 @@ mod tests {
         c.add_command("cargo test", 0);
         c.add_command("cargo clippy", 0);
         c
+    }
+
+    #[test]
+    fn two_processes_can_write_to_one_store_at_once() {
+        // A planner and its executors each hold a connection to the same file.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.db");
+        TaskStore::open(&path).unwrap();
+        let writers: Vec<_> = (0..2)
+            .map(|w| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut store = TaskStore::open(&path).unwrap();
+                    for i in 0..40 {
+                        let id = format!("w{w}-r{i}");
+                        store
+                            .create_run(
+                                &id,
+                                &contract(),
+                                Path::new("/work"),
+                                "demo",
+                                "fake",
+                                &json!({}),
+                            )
+                            .unwrap();
+                        store
+                            .set_run_status(&id, RunStatus::Stopped, Some("done"))
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let store = TaskStore::open(&path).unwrap();
+        assert!(store.run("w0-r39").unwrap().is_some());
+        assert!(store.run("w1-r39").unwrap().is_some());
     }
 
     #[test]
