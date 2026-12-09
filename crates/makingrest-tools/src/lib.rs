@@ -1,0 +1,285 @@
+//! Tools the agent can call: `shell`, `read_file`, `write_file`, `edit_file`, `finish`,
+//! and, when research is on, `web_search` and `web_fetch`.
+//!
+//! The file tools only accept paths inside the run's working directory. That check is
+//! lexical: it resolves `.` and `..` but does not follow symbolic links. The shell tool is
+//! not sandboxed. It runs with the user's own permissions, starting in the working
+//! directory, so point runs at a directory you are willing to let it change.
+
+mod files;
+pub mod html;
+pub mod research;
+mod shell;
+
+pub use files::{EditFile, ReadFile, WriteFile};
+pub use research::{ResearchKeys, WebFetch, WebSearch};
+pub use shell::{ShellOutput, ShellTool, run_shell};
+
+use makingrest_models::ToolSpec;
+use serde_json::{Value, json};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+pub const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Shell output kept per stream. Longer output keeps its start and its end.
+pub const DEFAULT_OUTPUT_CAP: usize = 64 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct ToolContext {
+    pub workdir: PathBuf,
+    pub shell_timeout: Duration,
+    pub output_cap: usize,
+}
+
+impl ToolContext {
+    pub fn new(workdir: impl Into<PathBuf>) -> Self {
+        Self {
+            workdir: workdir.into(),
+            shell_timeout: DEFAULT_SHELL_TIMEOUT,
+            output_cap: DEFAULT_OUTPUT_CAP,
+        }
+    }
+}
+
+/// What a tool hands back to the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolResult {
+    pub ok: bool,
+    pub content: String,
+    /// Set only by `finish`. The agent loop stops when it sees this.
+    pub finish_summary: Option<String>,
+}
+
+impl ToolResult {
+    pub fn ok(content: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            content: content.into(),
+            finish_summary: None,
+        }
+    }
+
+    pub fn error(content: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            content: content.into(),
+            finish_summary: None,
+        }
+    }
+
+    pub fn finish(summary: impl Into<String>) -> Self {
+        let summary = summary.into();
+        Self {
+            ok: true,
+            content: format!("finished: {summary}"),
+            finish_summary: Some(summary),
+        }
+    }
+
+    fn from_result(result: Result<String, String>) -> Self {
+        match result {
+            Ok(text) => Self::ok(text),
+            Err(text) => Self::error(text),
+        }
+    }
+}
+
+pub trait Tool {
+    fn name(&self) -> &'static str;
+    fn spec(&self) -> ToolSpec;
+    fn call(&self, ctx: &ToolContext, args: &Value) -> ToolResult;
+}
+
+/// Ends the run with a summary.
+pub struct Finish;
+
+impl Tool for Finish {
+    fn name(&self) -> &'static str {
+        "finish"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name().into(),
+            description: "End the run. Call this once the goal is met, or when you cannot make further progress, with a short summary of what was done or what blocked you.".into(),
+            parameters: object_schema(
+                json!({ "summary": { "type": "string", "description": "What was done, or what blocked you." } }),
+                &["summary"],
+            ),
+        }
+    }
+
+    fn call(&self, _ctx: &ToolContext, args: &Value) -> ToolResult {
+        match args.get("summary").and_then(Value::as_str).map(str::trim) {
+            Some(summary) if !summary.is_empty() => ToolResult::finish(summary),
+            _ => ToolResult::error("finish needs a non empty `summary` string"),
+        }
+    }
+}
+
+/// The set of tools offered to the model.
+pub struct Toolbox {
+    tools: Vec<Box<dyn Tool>>,
+}
+
+impl Toolbox {
+    /// The Phase 1 set: shell, read_file, write_file, edit_file, finish.
+    pub fn standard() -> Self {
+        Self {
+            tools: vec![
+                Box::new(ShellTool),
+                Box::new(ReadFile),
+                Box::new(WriteFile),
+                Box::new(EditFile),
+                Box::new(Finish),
+            ],
+        }
+    }
+
+    /// Adds `web_search` and `web_fetch`. Either key may be missing: search then falls
+    /// back to DuckDuckGo, which needs none.
+    pub fn with_research(mut self, keys: ResearchKeys) -> Self {
+        self.tools.push(Box::new(WebSearch::new(keys)));
+        self.tools.push(Box::new(WebFetch));
+        self
+    }
+
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        self.tools.iter().map(|tool| tool.spec()).collect()
+    }
+
+    pub fn names(&self) -> Vec<&'static str> {
+        self.tools.iter().map(|tool| tool.name()).collect()
+    }
+
+    /// Runs a tool by name with the raw JSON arguments the model sent. Problems with the
+    /// name or the arguments come back as an error result so the model can correct itself.
+    pub fn call(&self, ctx: &ToolContext, name: &str, raw_arguments: &str) -> ToolResult {
+        let Some(tool) = self.tools.iter().find(|tool| tool.name() == name) else {
+            return ToolResult::error(format!(
+                "unknown tool `{name}`. Available tools: {}",
+                self.names().join(", ")
+            ));
+        };
+        let args: Value = if raw_arguments.trim().is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_str(raw_arguments) {
+                Ok(value) => value,
+                Err(e) => return ToolResult::error(format!("arguments are not valid JSON: {e}")),
+            }
+        };
+        if !args.is_object() {
+            return ToolResult::error("arguments must be a JSON object");
+        }
+        tool.call(ctx, &args)
+    }
+}
+
+/// Resolves a path the model gave against the working directory and refuses anything that
+/// lands outside it. The check is lexical and does not follow symbolic links.
+pub fn resolve_in_workdir(workdir: &Path, requested: &str) -> Result<PathBuf, String> {
+    if requested.trim().is_empty() {
+        return Err("path is empty".into());
+    }
+    let requested_path = Path::new(requested);
+    let joined = if requested_path.is_absolute() {
+        requested_path.to_path_buf()
+    } else {
+        workdir.join(requested_path)
+    };
+    let resolved = normalize(&joined);
+    if resolved.starts_with(normalize(workdir)) {
+        Ok(resolved)
+    } else {
+        Err(format!(
+            "path `{requested}` is outside the working directory"
+        ))
+    }
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+pub(crate) fn string_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing string argument `{key}`"))
+}
+
+pub(crate) fn object_schema(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_stay_inside_the_workdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(
+            resolve_in_workdir(root, "a/b.txt").unwrap(),
+            normalize(&root.join("a").join("b.txt"))
+        );
+        assert!(resolve_in_workdir(root, "a/../b.txt").is_ok());
+        assert!(resolve_in_workdir(root, "../escape.txt").is_err());
+        assert!(resolve_in_workdir(root, "a/../../escape.txt").is_err());
+        assert!(resolve_in_workdir(root, "").is_err());
+        let other = tempfile::tempdir().unwrap();
+        let outside = other.path().join("x.txt");
+        assert!(resolve_in_workdir(root, outside.to_str().unwrap()).is_err());
+        let inside = root.join("ok.txt");
+        assert!(resolve_in_workdir(root, inside.to_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn toolbox_reports_bad_names_and_bad_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path());
+        let tools = Toolbox::standard();
+        let unknown = tools.call(&ctx, "launch_rockets", "{}");
+        assert!(!unknown.ok);
+        assert!(unknown.content.contains("read_file"));
+        assert!(!tools.call(&ctx, "read_file", "{not json").ok);
+        assert!(!tools.call(&ctx, "read_file", "[1, 2]").ok);
+        assert_eq!(
+            tools.names(),
+            ["shell", "read_file", "write_file", "edit_file", "finish"]
+        );
+        assert_eq!(tools.specs().len(), 5);
+    }
+
+    #[test]
+    fn finish_needs_a_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path());
+        let tools = Toolbox::standard();
+        let done = tools.call(&ctx, "finish", r#"{"summary": "all good"}"#);
+        assert_eq!(done.finish_summary.as_deref(), Some("all good"));
+        assert!(
+            tools
+                .call(&ctx, "finish", r#"{"summary": "  "}"#)
+                .finish_summary
+                .is_none()
+        );
+        assert!(!tools.call(&ctx, "finish", "{}").ok);
+    }
+}

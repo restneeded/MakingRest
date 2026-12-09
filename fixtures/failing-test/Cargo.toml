@@ -1,0 +1,9 @@
+[package]
+name = "failing-test-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# An empty workspace table keeps this crate out of the MakingRest workspace when cargo is
+# run inside the fixture folder.
+[workspace]

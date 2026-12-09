@@ -1,0 +1,113 @@
+import "@fontsource/instrument-serif/400.css";
+import "@fontsource/instrument-serif/400-italic.css";
+import "@fontsource-variable/manrope";
+import "./style.css";
+import { api, Overview, RunSummary } from "./api";
+import { h, clear, status, short, toast } from "./dom";
+import { newRunView } from "./views/new-run";
+import { runView } from "./views/run";
+import { runsView } from "./views/runs";
+import { memoryView } from "./views/memory";
+import { settingsView } from "./views/settings";
+
+export type Route = { view: "new" } | { view: "runs" } | { view: "run"; id: string } | { view: "memory" } | { view: "settings" };
+
+export interface App {
+  overview: Overview;
+  go(route: Route): void;
+  refreshSide(): void;
+  /** Called by a view to register work to undo when the view is left, such as a poll timer. */
+  onLeave(fn: () => void): void;
+}
+
+const root = document.getElementById("app")!;
+const theme = localStorage.getItem("theme") || "dark";
+document.documentElement.dataset.theme = theme;
+
+const NAV: [Route["view"], string, string][] = [
+  ["new", "I", "New run"],
+  ["runs", "II", "Runs"],
+  ["memory", "III", "Memory"],
+  ["settings", "IV", "Settings"],
+];
+
+async function boot() {
+  let overview: Overview;
+  try {
+    overview = await api.overview();
+  } catch (e) {
+    clear(root, h("div.page", h("div.notice.err", `MakingRest could not start: ${e}`)));
+    return;
+  }
+  const nav = h("nav.nav");
+  const live = h("div.side-live");
+  const themeBtn = h("button.theme-toggle", { onclick: toggleTheme }, theme === "dark" ? "Light" : "Dark");
+  const side = h("aside.side",
+    h("div.brand", h("div.brand-mark", "Making", h("em", "Rest")), h("div.brand-sub", "Agent runtime")),
+    nav,
+    live,
+    h("div.side-foot",
+      h("div.row", h("span.label", `v${overview.version}`), themeBtn),
+      overview.cli ? null : h("div.notice.err", "The makingrest CLI was not found. Runs cannot start."),
+    ),
+  );
+  const main = h("main.main");
+  clear(root, h("div.shell", side, main));
+
+  let leave: (() => void)[] = [];
+  let current: Route = { view: "new" };
+
+  function toggleTheme() {
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    localStorage.setItem("theme", next);
+    themeBtn.textContent = next === "dark" ? "Light" : "Dark";
+  }
+
+  function renderNav() {
+    clear(nav, NAV.map(([view, num, label]) => {
+      const on = current.view === view || (current.view === "run" && view === "runs");
+      return h(`button${on ? ".on" : ""}`, { onclick: () => app.go({ view } as Route) }, h("span.num", num), h("span", label));
+    }));
+  }
+
+  async function refreshSide() {
+    let runs: RunSummary[] = [];
+    try { runs = await api.runs(); } catch { /* the list is a convenience */ }
+    const active = runs.filter((r) => r.live || r.status === "running").slice(0, 4);
+    if (!active.length) { clear(live); return; }
+    clear(live, h("div.label", "Running now"), active.map((r) =>
+      h("button.run-chip", { onclick: () => app.go({ view: "run", id: r.id }) },
+        h("span.g", short(r.goal, 60)), status("running"))));
+  }
+
+  const app: App = {
+    overview,
+    go(route) {
+      leave.forEach((fn) => fn());
+      leave = [];
+      current = route;
+      renderNav();
+      main.scrollTop = 0;
+      const page = (() => {
+        switch (route.view) {
+          case "new": return newRunView(app);
+          case "runs": return runsView(app);
+          case "run": return runView(app, route.id);
+          case "memory": return memoryView(app);
+          case "settings": return settingsView(app);
+        }
+      })();
+      clear(main, page);
+    },
+    refreshSide,
+    onLeave(fn) { leave.push(fn); },
+  };
+
+  window.addEventListener("unhandledrejection", (e) => toast(String(e.reason), true));
+  app.go({ view: "new" });
+  refreshSide();
+  setInterval(refreshSide, 5000);
+}
+
+boot();

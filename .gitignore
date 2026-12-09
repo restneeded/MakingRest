@@ -1,0 +1,24 @@
+/target
+**/*.rs.bk
+*.pdb
+*.db
+*.db-journal
+*.sqlite
+.env
+.env.*
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+fixtures/*/target/
+fixtures/*/Cargo.lock
+
+# Desktop app build output
+crates/makingrest-app/ui/node_modules/
+crates/makingrest-app/ui/dist/
+crates/makingrest-app/gen/
+# The schema v2 store the memory migration test reads.
+!fixtures/memory/v2/memory.db
+
+# Local state folder if MAKINGREST_HOME points into the repo
+.makingrest/

@@ -1,0 +1,882 @@
+//! Research tools: `web_search` and `web_fetch`.
+//!
+//! `web_search` needs no key. It uses the best backend that is available: Tavily when a
+//! key is saved, then Brave Search when a key is saved, then DuckDuckGo's HTML pages. If a
+//! keyed backend fails, the next one is tried and the answer says so. `web_fetch` reads a
+//! page and returns its readable text, cut to a length the model asks for.
+
+use crate::html::{self, attribute, decode_entities, inline_text, percent_decode};
+use crate::{Tool, ToolContext, ToolResult, object_schema};
+use makingrest_models::ToolSpec;
+use serde_json::{Value, json};
+use std::io::Read;
+use std::time::Duration;
+
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36 MakingRest";
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(25);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Most bytes read from one page.
+const MAX_PAGE_BYTES: u64 = 4 * 1024 * 1024;
+const DEFAULT_RESULTS: usize = 8;
+const MAX_RESULTS: usize = 15;
+const DEFAULT_FETCH_CHARS: usize = 12_000;
+const MAX_FETCH_CHARS: usize = 50_000;
+
+/// The optional search keys. Either may be missing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResearchKeys {
+    pub brave: Option<String>,
+    pub tavily: Option<String>,
+}
+
+/// Where each backend lives. The defaults are the real services. Tests point them at a
+/// local server.
+#[derive(Debug, Clone)]
+pub struct Endpoints {
+    pub duckduckgo_html: String,
+    pub duckduckgo_lite: String,
+    pub brave: String,
+    pub tavily: String,
+}
+
+impl Default for Endpoints {
+    fn default() -> Self {
+        Self {
+            duckduckgo_html: "https://html.duckduckgo.com/html/".into(),
+            duckduckgo_lite: "https://lite.duckduckgo.com/lite/".into(),
+            brave: "https://api.search.brave.com/res/v1/web/search".into(),
+            tavily: "https://api.tavily.com/search".into(),
+        }
+    }
+}
+
+/// One search result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+fn agent(timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(CONNECT_TIMEOUT)
+        .timeout(timeout)
+        .user_agent(USER_AGENT)
+        .build()
+}
+
+fn describe(error: ureq::Error) -> String {
+    match error {
+        ureq::Error::Status(401 | 403, _) => "the service refused the request (401 or 403)".into(),
+        ureq::Error::Status(429, _) => "the service is rate limiting requests (429)".into(),
+        ureq::Error::Status(code, _) => format!("the service answered {code}"),
+        ureq::Error::Transport(t) => format!("the request failed: {t}"),
+    }
+}
+
+fn read_body(response: ureq::Response, limit: u64) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    response
+        .into_reader()
+        .take(limit)
+        .read_to_end(&mut body)
+        .map_err(|e| format!("could not read the answer: {e}"))?;
+    Ok(body)
+}
+
+fn read_text(response: ureq::Response) -> Result<String, String> {
+    let body = read_body(response, MAX_PAGE_BYTES)?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+fn cut(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+        format!("{}\u{2026}", cut.trim_end())
+    }
+}
+
+// ----- parsing -----
+
+/// The address a DuckDuckGo result link points to. Result links go through a redirect
+/// with the real address in the `uddg` parameter.
+fn real_url(href: &str) -> Option<String> {
+    let href = decode_entities(href);
+    if let Some(at) = href.find("uddg=") {
+        let rest = &href[at + 5..];
+        let value = rest.split('&').next().unwrap_or(rest);
+        let url = percent_decode(value);
+        return url.starts_with("http").then_some(url);
+    }
+    let url = if let Some(rest) = href.strip_prefix("//") {
+        format!("https://{rest}")
+    } else {
+        href
+    };
+    (url.starts_with("http") && !url.contains("duckduckgo.com/y.js")).then_some(url)
+}
+
+/// Reads results out of a DuckDuckGo page. `link_class` marks the title links and
+/// `snippet_class` the text under them. The HTML page and the lite page use different
+/// names.
+pub fn parse_duckduckgo(page: &str, link_class: &str, snippet_class: &str) -> Vec<Hit> {
+    let lower = page.to_ascii_lowercase();
+    let mut anchors = Vec::new();
+    let mut from = 0;
+    while let Some(found) = lower[from..].find(link_class) {
+        let at = from + found;
+        from = at + link_class.len();
+        let Some(open) = lower[..at].rfind('<') else {
+            continue;
+        };
+        if !lower[open..].starts_with("<a ") {
+            continue;
+        }
+        let Some(gt) = lower[at..].find('>') else {
+            continue;
+        };
+        anchors.push((open, at + gt + 1));
+    }
+    let mut hits = Vec::new();
+    for (index, (open, body_start)) in anchors.iter().enumerate() {
+        let tag = &page[*open..*body_start];
+        let Some(url) = attribute(tag, "href").and_then(|h| real_url(&h)) else {
+            continue;
+        };
+        let close = lower[*body_start..]
+            .find("</a>")
+            .map_or(page.len(), |n| body_start + n);
+        let title = inline_text(&page[*body_start..close]);
+        if title.is_empty() {
+            continue;
+        }
+        let limit = anchors.get(index + 1).map_or(page.len(), |(next, _)| *next);
+        let snippet = lower[close..limit]
+            .find(snippet_class)
+            .and_then(|n| {
+                let at = close + n;
+                let gt = lower[at..limit].find('>')? + at + 1;
+                let end = ["</a>", "</td>", "</div>", "</span>"]
+                    .iter()
+                    .filter_map(|c| lower[gt..limit].find(c))
+                    .min()
+                    .map_or(limit, |n| gt + n);
+                Some(inline_text(&page[gt..end]))
+            })
+            .unwrap_or_default();
+        if hits.iter().any(|h: &Hit| h.url == url) {
+            continue;
+        }
+        hits.push(Hit {
+            title,
+            url,
+            snippet,
+        });
+    }
+    hits
+}
+
+fn blocked_page(page: &str) -> bool {
+    let lower = page.to_ascii_lowercase();
+    lower.contains("anomaly-modal")
+        || lower.contains("unusual traffic")
+        || lower.contains("select all squares")
+        || lower.contains("bots use duckduckgo")
+}
+
+// ----- backends -----
+
+fn search_tavily(
+    endpoint: &str,
+    key: &str,
+    query: &str,
+    count: usize,
+) -> Result<(Vec<Hit>, Option<String>), String> {
+    let body = json!({
+        "query": query,
+        "max_results": count,
+        "search_depth": "basic",
+        "include_answer": true,
+    });
+    let response = agent(SEARCH_TIMEOUT)
+        .post(endpoint)
+        .set("Authorization", &format!("Bearer {key}"))
+        .set("Content-Type", "application/json")
+        .send_string(&body.to_string())
+        .map_err(describe)?;
+    let value: Value =
+        serde_json::from_str(&read_text(response)?).map_err(|e| format!("bad answer: {e}"))?;
+    let hits = value["results"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(Hit {
+                        title: item["title"].as_str()?.trim().to_string(),
+                        url: item["url"].as_str()?.to_string(),
+                        snippet: cut(
+                            &item["content"]
+                                .as_str()
+                                .unwrap_or("")
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                            400,
+                        ),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let answer = value["answer"]
+        .as_str()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(str::to_string);
+    Ok((hits, answer))
+}
+
+fn search_brave(endpoint: &str, key: &str, query: &str, count: usize) -> Result<Vec<Hit>, String> {
+    let response = agent(SEARCH_TIMEOUT)
+        .get(endpoint)
+        .set("X-Subscription-Token", key)
+        .set("Accept", "application/json")
+        .query("q", query)
+        .query("count", &count.to_string())
+        .call()
+        .map_err(describe)?;
+    let value: Value =
+        serde_json::from_str(&read_text(response)?).map_err(|e| format!("bad answer: {e}"))?;
+    Ok(value["web"]["results"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(Hit {
+                        title: inline_text(item["title"].as_str()?),
+                        url: item["url"].as_str()?.to_string(),
+                        snippet: cut(
+                            &inline_text(item["description"].as_str().unwrap_or("")),
+                            400,
+                        ),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+fn search_duckduckgo(
+    html_endpoint: &str,
+    lite_endpoint: &str,
+    query: &str,
+) -> Result<Vec<Hit>, String> {
+    let mut problems = Vec::new();
+    for (endpoint, link, snippet) in [
+        (html_endpoint, "result__a", "result__snippet"),
+        (lite_endpoint, "result-link", "result-snippet"),
+    ] {
+        match agent(SEARCH_TIMEOUT)
+            .post(endpoint)
+            .send_form(&[("q", query), ("kl", "us-en")])
+        {
+            Ok(response) => {
+                let page = read_text(response)?;
+                let hits = parse_duckduckgo(&page, link, snippet);
+                if !hits.is_empty() {
+                    return Ok(hits);
+                }
+                problems.push(if blocked_page(&page) {
+                    "DuckDuckGo asked for a bot check".to_string()
+                } else {
+                    "DuckDuckGo returned no results".to_string()
+                });
+            }
+            Err(e) => problems.push(describe(e)),
+        }
+    }
+    Err(problems.join("; "))
+}
+
+/// Searches the web, with no key needed.
+pub struct WebSearch {
+    keys: ResearchKeys,
+    endpoints: Endpoints,
+}
+
+impl WebSearch {
+    pub fn new(keys: ResearchKeys) -> Self {
+        Self {
+            keys,
+            endpoints: Endpoints::default(),
+        }
+    }
+
+    pub fn with_endpoints(keys: ResearchKeys, endpoints: Endpoints) -> Self {
+        Self { keys, endpoints }
+    }
+
+    fn search(&self, query: &str, count: usize) -> Result<String, String> {
+        let mut notes: Vec<String> = Vec::new();
+        let mut found: Option<(&str, Vec<Hit>, Option<String>)> = None;
+        if let Some(key) = &self.keys.tavily {
+            match search_tavily(&self.endpoints.tavily, key, query, count) {
+                Ok((hits, answer)) if !hits.is_empty() => found = Some(("Tavily", hits, answer)),
+                Ok(_) => notes.push("Tavily found nothing".into()),
+                Err(e) => notes.push(format!("Tavily failed ({e})")),
+            }
+        }
+        if found.is_none()
+            && let Some(key) = &self.keys.brave
+        {
+            match search_brave(&self.endpoints.brave, key, query, count) {
+                Ok(hits) if !hits.is_empty() => found = Some(("Brave Search", hits, None)),
+                Ok(_) => notes.push("Brave Search found nothing".into()),
+                Err(e) => notes.push(format!("Brave Search failed ({e})")),
+            }
+        }
+        if found.is_none() {
+            match search_duckduckgo(
+                &self.endpoints.duckduckgo_html,
+                &self.endpoints.duckduckgo_lite,
+                query,
+            ) {
+                Ok(hits) => found = Some(("DuckDuckGo", hits, None)),
+                Err(e) => notes.push(format!("DuckDuckGo failed ({e})")),
+            }
+        }
+        let Some((backend, mut hits, answer)) = found else {
+            return Err(format!(
+                "web search failed: {}. Try again in a moment, or ask the person to add a Brave or Tavily key in Settings, Keys.",
+                notes.join("; ")
+            ));
+        };
+        hits.truncate(count);
+        let mut text = format!("Results for \"{query}\" from {backend}:\n");
+        if !notes.is_empty() {
+            text.push_str(&format!("(Note: {}.)\n", notes.join("; ")));
+        }
+        if let Some(answer) = answer {
+            text.push_str(&format!("\nSummary: {}\n", cut(&answer, 800)));
+        }
+        for (i, hit) in hits.iter().enumerate() {
+            text.push_str(&format!("\n{}. {}\n   {}\n", i + 1, hit.title, hit.url));
+            if !hit.snippet.is_empty() {
+                text.push_str(&format!("   {}\n", hit.snippet));
+            }
+        }
+        text.push_str("\nUse web_fetch on a result to read the page.");
+        Ok(text)
+    }
+}
+
+impl Tool for WebSearch {
+    fn name(&self) -> &'static str {
+        "web_search"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name().into(),
+            description: "Search the web and get a ranked list of results, each with a title, a link and a short snippet. Use it to look up documentation, error messages, current facts or anything you are not sure of. Then call web_fetch on the best links to read them. Keep queries short and specific.".into(),
+            parameters: object_schema(
+                json!({
+                    "query": { "type": "string", "description": "What to search for." },
+                    "count": { "type": "integer", "description": format!("How many results, 1 to {MAX_RESULTS}. Defaults to {DEFAULT_RESULTS}.") },
+                }),
+                &["query"],
+            ),
+        }
+    }
+
+    fn call(&self, _ctx: &ToolContext, args: &Value) -> ToolResult {
+        let Some(query) = args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        else {
+            return ToolResult::error("web_search needs a non empty `query` string");
+        };
+        let count = args
+            .get("count")
+            .and_then(Value::as_u64)
+            .map_or(DEFAULT_RESULTS, |n| (n as usize).clamp(1, MAX_RESULTS));
+        ToolResult::from_result(self.search(query, count))
+    }
+}
+
+// ----- web_fetch -----
+
+/// Reads a page and returns its readable text.
+pub struct WebFetch;
+
+fn is_text_type(content_type: &str) -> bool {
+    content_type.starts_with("text/")
+        || ["json", "xml", "javascript", "yaml", "toml", "markdown"]
+            .iter()
+            .any(|t| content_type.contains(t))
+}
+
+/// Builds the answer for a fetched body. Split out so it can be tested without a network.
+pub fn render_page(
+    url: &str,
+    content_type: &str,
+    body: &[u8],
+    start: usize,
+    max_chars: usize,
+) -> Result<String, String> {
+    let content_type = content_type.to_ascii_lowercase();
+    if content_type.contains("pdf") || body.starts_with(b"%PDF") {
+        return Err(format!(
+            "{url} is a PDF ({} bytes). PDF text is not extracted here. Download it with the shell, for example `curl -L -o doc.pdf \"{url}\"`, and read it with a tool such as pdftotext if one is installed.",
+            body.len()
+        ));
+    }
+    let text = String::from_utf8_lossy(body);
+    let unlabeled = content_type.is_empty() || content_type.contains("octet");
+    let looks_html =
+        content_type.contains("html") || (unlabeled && text.trim_start().starts_with('<'));
+    let (title, readable) = if looks_html {
+        let page = html::extract(&text);
+        (page.title, page.text)
+    } else if is_text_type(&content_type) || content_type.is_empty() {
+        (String::new(), text.trim().to_string())
+    } else {
+        return Err(format!(
+            "{url} is {content_type}, which is not text. Download it with the shell if you need it."
+        ));
+    };
+    if readable.trim().is_empty() {
+        return Err(format!(
+            "{url} had no readable text. It may need JavaScript to show its content."
+        ));
+    }
+    let total = readable.chars().count();
+    if start >= total {
+        return Err(format!(
+            "start {start} is past the end of the page, which has {total} characters"
+        ));
+    }
+    let shown: String = readable.chars().skip(start).take(max_chars).collect();
+    let end = start + shown.chars().count();
+    let mut out = format!("URL: {url}\n");
+    if !title.is_empty() {
+        out.push_str(&format!("Title: {title}\n"));
+    }
+    if end < total {
+        out.push_str(&format!(
+            "Showing characters {start} to {end} of {total}. Call web_fetch again with start={end} for more.\n"
+        ));
+    } else if start > 0 {
+        out.push_str(&format!("Showing characters {start} to {end}, the end.\n"));
+    } else {
+        out.push_str(&format!("{total} characters.\n"));
+    }
+    out.push('\n');
+    out.push_str(&shown);
+    Ok(out)
+}
+
+impl WebFetch {
+    fn fetch(&self, url: &str, start: usize, max_chars: usize) -> Result<String, String> {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err("web_fetch only reads http and https addresses".into());
+        }
+        let response = agent(FETCH_TIMEOUT)
+            .get(url)
+            .set(
+                "Accept",
+                "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
+            )
+            .call()
+            .map_err(|e| format!("could not fetch {url}: {}", describe(e)))?;
+        let content_type = response.content_type().to_string();
+        let final_url = response.get_url().to_string();
+        let body = read_body(response, MAX_PAGE_BYTES)?;
+        render_page(&final_url, &content_type, &body, start, max_chars)
+    }
+}
+
+impl Tool for WebFetch {
+    fn name(&self) -> &'static str {
+        "web_fetch"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name().into(),
+            description: "Fetch a web page by its address and return its readable text, with scripts, menus and page furniture removed. Works for articles, documentation, issues and plain text or JSON. Long pages are cut at max_chars; page through them with `start`. PDFs and other files are not read. It can also reach local addresses such as http://localhost:3000, which helps when checking something you are building.".into(),
+            parameters: object_schema(
+                json!({
+                    "url": { "type": "string", "description": "A full http or https address." },
+                    "max_chars": { "type": "integer", "description": format!("How many characters to return, up to {MAX_FETCH_CHARS}. Defaults to {DEFAULT_FETCH_CHARS}.") },
+                    "start": { "type": "integer", "description": "Character offset to start from, to read the next part of a long page. Defaults to 0." },
+                }),
+                &["url"],
+            ),
+        }
+    }
+
+    fn call(&self, _ctx: &ToolContext, args: &Value) -> ToolResult {
+        let Some(url) = args
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        else {
+            return ToolResult::error("web_fetch needs a `url` string");
+        };
+        let max_chars = args
+            .get("max_chars")
+            .and_then(Value::as_u64)
+            .map_or(DEFAULT_FETCH_CHARS, |n| {
+                (n as usize).clamp(500, MAX_FETCH_CHARS)
+            });
+        let start = args.get("start").and_then(Value::as_u64).unwrap_or(0) as usize;
+        ToolResult::from_result(self.fetch(url, start, max_chars))
+    }
+}
+
+/// Used by the key check in Settings: one small search against a keyed backend.
+pub fn check_key(service: &str, key: &str) -> Result<(), String> {
+    let endpoints = Endpoints::default();
+    match service {
+        "tavily" => search_tavily(&endpoints.tavily, key, "test", 1).map(|_| ()),
+        "brave" => search_brave(&endpoints.brave, key, "test", 1).map(|_| ()),
+        other => Err(format!("`{other}` is not a search service")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    /// A tiny local server. Each request gets the first route whose path prefix matches,
+    /// and the raw request head is kept for the test to look at.
+    struct Server {
+        base: String,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn serve(routes: Vec<(&'static str, u16, &'static str, String)>) -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                    head.push_str(&line);
+                }
+                let mut body = vec![0u8; length];
+                let _ = reader.read_exact(&mut body);
+                head.push_str(&String::from_utf8_lossy(&body));
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                log.lock().unwrap().push(head);
+                let (status, kind, text) = routes
+                    .iter()
+                    .find(|(prefix, ..)| path.starts_with(prefix))
+                    .map(|(_, s, k, t)| (*s, *k, t.clone()))
+                    .unwrap_or((404, "text/plain", "nothing here".into()));
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        Server { base, seen }
+    }
+
+    const DDG_PAGE: &str = r#"
+<div class="result results_links">
+ <h2 class="result__title"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdoc.rust-lang.org%2Fbook%2F&amp;rut=abc">The Rust <b>Programming</b> Language</a></h2>
+ <a class="result__snippet" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdoc.rust-lang.org%2Fbook%2F">An introduction &amp; guide to <b>Rust</b>.</a>
+</div>
+<div class="result result--ad">
+ <a class="result__a" href="//duckduckgo.com/y.js?ad_provider=bing">Buy stuff</a>
+</div>
+<div class="result">
+ <a class="result__a" href='https://example.com/two'>Second   result</a>
+ <div class="result__snippet">Second snippet</div>
+</div>
+"#;
+
+    #[test]
+    fn duckduckgo_results_are_parsed() {
+        let hits = parse_duckduckgo(DDG_PAGE, "result__a", "result__snippet");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "The Rust Programming Language");
+        assert_eq!(hits[0].url, "https://doc.rust-lang.org/book/");
+        assert_eq!(hits[0].snippet, "An introduction & guide to Rust.");
+        assert_eq!(hits[1].url, "https://example.com/two");
+        assert_eq!(hits[1].title, "Second result");
+        assert_eq!(hits[1].snippet, "Second snippet");
+    }
+
+    #[test]
+    fn duckduckgo_lite_results_are_parsed() {
+        let page = r#"<table><tr><td>1.</td><td><a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fa.example%2Fx%3Fq%3D1%26r%3D2&amp;rut=1" class='result-link'>Lite one</a></td></tr>
+<tr><td class='result-snippet'>Lite <b>snippet</b></td></tr></table>"#;
+        let hits = parse_duckduckgo(page, "result-link", "result-snippet");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://a.example/x?q=1&r=2");
+        assert_eq!(hits[0].snippet, "Lite snippet");
+    }
+
+    fn keyless(server: &Server) -> WebSearch {
+        WebSearch::with_endpoints(
+            ResearchKeys::default(),
+            Endpoints {
+                duckduckgo_html: format!("{}/html/", server.base),
+                duckduckgo_lite: format!("{}/lite/", server.base),
+                brave: format!("{}/brave", server.base),
+                tavily: format!("{}/tavily", server.base),
+            },
+        )
+    }
+
+    fn ctx() -> ToolContext {
+        ToolContext::new(".")
+    }
+
+    #[test]
+    fn search_without_keys_uses_duckduckgo() {
+        let server = serve(vec![("/html/", 200, "text/html", DDG_PAGE.into())]);
+        let result = keyless(&server).call(&ctx(), &json!({"query": "rust book", "count": 1}));
+        assert!(result.ok, "{}", result.content);
+        assert!(result.content.contains("from DuckDuckGo"));
+        assert!(result.content.contains("1. The Rust Programming Language"));
+        assert!(
+            !result.content.contains("example.com/two"),
+            "count is honored"
+        );
+        let seen = server.seen.lock().unwrap();
+        assert!(seen[0].starts_with("POST /html/"));
+        assert!(seen[0].contains("q=rust+book"));
+    }
+
+    #[test]
+    fn search_falls_back_to_the_lite_page() {
+        let lite = r#"<a class="result-link" href="https://l.example/">Lite hit</a>"#;
+        let server = serve(vec![
+            ("/html/", 200, "text/html", "<html>nothing</html>".into()),
+            ("/lite/", 200, "text/html", lite.into()),
+        ]);
+        let result = keyless(&server).call(&ctx(), &json!({"query": "x"}));
+        assert!(result.ok, "{}", result.content);
+        assert!(result.content.contains("Lite hit"));
+    }
+
+    #[test]
+    fn a_bot_check_is_reported_with_a_way_out() {
+        let server = serve(vec![(
+            "/",
+            200,
+            "text/html",
+            "<div class='anomaly-modal'>select all squares</div>".into(),
+        )]);
+        let result = keyless(&server).call(&ctx(), &json!({"query": "x"}));
+        assert!(!result.ok);
+        assert!(result.content.contains("bot check"));
+        assert!(result.content.contains("Brave or Tavily key"));
+    }
+
+    #[test]
+    fn tavily_wins_when_a_key_is_saved() {
+        let reply = r#"{"answer":"Short answer.","results":[{"title":"T1","url":"https://t.example/1","content":"Body   one"}]}"#;
+        let server = serve(vec![("/tavily", 200, "application/json", reply.into())]);
+        let mut search = keyless(&server);
+        search.keys = ResearchKeys {
+            brave: Some("b".into()),
+            tavily: Some("tkey".into()),
+        };
+        let result = search.call(&ctx(), &json!({"query": "q"}));
+        assert!(result.ok, "{}", result.content);
+        assert!(result.content.contains("from Tavily"));
+        assert!(result.content.contains("Summary: Short answer."));
+        assert!(result.content.contains("Body one"));
+        let seen = server.seen.lock().unwrap();
+        assert!(
+            seen[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer tkey")
+        );
+        assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn brave_is_used_and_a_failing_key_falls_back() {
+        let brave = r#"{"web":{"results":[{"title":"B <strong>1</strong>","url":"https://b.example/","description":"Desc &amp; more"}]}}"#;
+        let server = serve(vec![
+            ("/tavily", 401, "application/json", "{}".into()),
+            ("/brave", 200, "application/json", brave.into()),
+        ]);
+        let mut search = keyless(&server);
+        search.keys = ResearchKeys {
+            brave: Some("bkey".into()),
+            tavily: Some("bad".into()),
+        };
+        let result = search.call(&ctx(), &json!({"query": "q r"}));
+        assert!(result.ok, "{}", result.content);
+        assert!(result.content.contains("from Brave Search"));
+        assert!(result.content.contains("Tavily failed"));
+        assert!(result.content.contains("B 1"));
+        assert!(result.content.contains("Desc & more"));
+        let seen = server.seen.lock().unwrap();
+        let brave_request = seen.iter().find(|r| r.contains("/brave")).unwrap();
+        assert!(brave_request.contains("q=q%20r") || brave_request.contains("q=q+r"));
+        assert!(
+            brave_request
+                .to_ascii_lowercase()
+                .contains("x-subscription-token: bkey")
+        );
+    }
+
+    #[test]
+    fn search_needs_a_query() {
+        let result = WebSearch::new(ResearchKeys::default()).call(&ctx(), &json!({"query": " "}));
+        assert!(!result.ok);
+    }
+
+    const ARTICLE: &str = r#"<!DOCTYPE html><html><head><title>My &amp; Page</title>
+<style>body{color:red}</style><script>var secret = "<p>not text</p>";</script></head>
+<body><nav><ul><li>Home</li><li>About</li></ul></nav>
+<main><h1>Heading</h1><p>First paragraph with <a href="/x">a link</a> and &quot;quotes&quot; &#38; &#x41;.</p>
+<ul><li>one</li><li>two</li></ul><pre>code  line
+  indented</pre>
+<form><input value="no"><nav>nested</nav>Subscribe now</form>
+<p>Last   paragraph.</p>
+<!-- a comment --></main><footer>Copyright junk</footer></body></html>"#;
+
+    #[test]
+    fn html_is_reduced_to_readable_text() {
+        let page = html::extract(ARTICLE);
+        assert_eq!(page.title, "My & Page");
+        let text = page.text;
+        assert!(text.contains("Heading"));
+        assert!(text.contains("First paragraph with a link and \"quotes\" & A."));
+        assert!(text.contains("* one\n* two"));
+        assert!(text.contains("code  line\n  indented"));
+        assert!(text.contains("Last paragraph."));
+        for gone in [
+            "secret",
+            "not text",
+            "Home",
+            "Subscribe",
+            "Copyright",
+            "comment",
+            "color:red",
+            "nested",
+        ] {
+            assert!(
+                !text.contains(gone),
+                "`{gone}` should be gone from:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn broken_html_still_reads() {
+        let text = html::extract("<p>one < two <b>bold<p>next &unknown; & done").text;
+        assert!(text.contains("one < two bold"), "{text}");
+        assert!(text.contains("next &unknown; & done"), "{text}");
+        assert_eq!(html::extract("plain words").text, "plain words");
+        assert_eq!(html::extract("<script>never closed").text, "");
+    }
+
+    #[test]
+    fn fetch_returns_text_and_pages_through_long_content() {
+        let long = format!(
+            "<html><title>Long</title><body><p>{}</p></body></html>",
+            "word ".repeat(2000)
+        );
+        let server = serve(vec![
+            ("/long", 200, "text/html; charset=utf-8", long),
+            ("/plain", 200, "text/plain", "just text".into()),
+            ("/data", 200, "application/json", r#"{"a":1}"#.into()),
+            ("/doc.pdf", 200, "application/pdf", "%PDF-1.4 ...".into()),
+            ("/pic", 200, "image/png", "xx".into()),
+            ("/gone", 404, "text/plain", "no".into()),
+        ]);
+        let fetch = |path: &str, extra: Value| {
+            let mut args = json!({"url": format!("{}{path}", server.base)});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            WebFetch.call(&ctx(), &args)
+        };
+        let first = fetch("/long", json!({"max_chars": 1000}));
+        assert!(first.ok, "{}", first.content);
+        assert!(first.content.contains("Title: Long"));
+        assert!(
+            first
+                .content
+                .contains("Showing characters 0 to 1000 of 9999"),
+            "{}",
+            first.content
+        );
+        assert!(first.content.contains("start=1000"));
+        let second = fetch("/long", json!({"max_chars": 1000, "start": 9500}));
+        assert!(second.ok, "{}", second.content);
+        assert!(second.content.contains("the end"));
+        assert!(!fetch("/long", json!({"start": 99999})).ok);
+        assert!(fetch("/plain", json!({})).content.ends_with("just text"));
+        assert!(fetch("/data", json!({})).content.contains(r#"{"a":1}"#));
+        let pdf = fetch("/doc.pdf", json!({}));
+        assert!(!pdf.ok && pdf.content.contains("PDF"));
+        assert!(!fetch("/pic", json!({})).ok);
+        let gone = fetch("/gone", json!({}));
+        assert!(!gone.ok && gone.content.contains("404"));
+    }
+
+    #[test]
+    fn fetch_refuses_other_schemes() {
+        for url in ["file:///etc/passwd", "ftp://x/y", "just words"] {
+            assert!(!WebFetch.call(&ctx(), &json!({"url": url})).ok);
+        }
+        assert!(!WebFetch.call(&ctx(), &json!({})).ok);
+    }
+
+    #[test]
+    fn the_research_tools_join_the_toolbox_only_when_asked() {
+        let plain = crate::Toolbox::standard();
+        assert!(!plain.names().contains(&"web_search"));
+        let with = crate::Toolbox::standard().with_research(ResearchKeys::default());
+        assert!(with.names().contains(&"web_search"));
+        assert!(with.names().contains(&"web_fetch"));
+        assert!(with.specs().iter().all(|s| !s.description.is_empty()));
+    }
+
+    #[test]
+    fn percent_helpers_round_trip() {
+        assert_eq!(html::percent_decode("a%20b+c%2"), "a b c%2");
+        assert_eq!(html::percent_encode("a b&c"), "a%20b%26c");
+    }
+}

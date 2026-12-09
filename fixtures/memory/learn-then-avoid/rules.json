@@ -1,0 +1,31 @@
+[
+  {
+    "name": "trap",
+    "unless": ["ready.flag"],
+    "text": "Running the build first.",
+    "tool_calls": [{"name": "shell", "arguments": {"command": "{BUILD}"}}]
+  },
+  {
+    "name": "flag",
+    "when": ["ready.flag"],
+    "text": "The build needs ready.flag, so I will create it.",
+    "tool_calls": [{"name": "write_file", "arguments": {"path": "ready.flag", "content": "ready"}}]
+  },
+  {
+    "name": "build",
+    "after": ["flag"],
+    "text": "Running the build again.",
+    "tool_calls": [{"name": "shell", "arguments": {"command": "{BUILD}"}}]
+  },
+  {
+    "name": "done",
+    "after": ["build"],
+    "tool_calls": [{"name": "write_file", "arguments": {"path": "done.txt", "content": "built"}}]
+  },
+  {
+    "name": "finish",
+    "after": ["done"],
+    "once": false,
+    "tool_calls": [{"name": "finish", "arguments": {"summary": "The build passed and done.txt exists."}}]
+  }
+]

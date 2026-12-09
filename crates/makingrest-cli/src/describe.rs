@@ -1,0 +1,238 @@
+//! One line summaries of events, used while a run goes and by `makingrest log`.
+
+use makingrest_core::{Event, EventKind};
+use serde_json::Value;
+
+/// Collapses whitespace and cuts text to `max` characters.
+pub fn shorten(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        let cut: String = flat.chars().take(max).collect();
+        format!("{cut}...")
+    }
+}
+
+fn str_field<'a>(data: &'a Value, key: &str) -> &'a str {
+    data.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+pub fn line(event: &Event) -> String {
+    let d = &event.data;
+    let body = match event.kind {
+        EventKind::RunStarted => format!(
+            "run started: model {}, workdir {}, goal: {}",
+            str_field(d, "model"),
+            str_field(d, "workdir"),
+            shorten(str_field(d, "goal"), 200)
+        ),
+        EventKind::UserMessage => {
+            // A message the person typed while the run was going shows what they typed.
+            if let Some(said) = d["say"].as_str() {
+                return format!("person says: {}", shorten(said, 200));
+            }
+            format!(
+                "{}: {}",
+                str_field(d, "from"),
+                shorten(str_field(d, "text"), 200)
+            )
+        }
+        EventKind::ModelMessage => {
+            let names: Vec<&str> = d["tool_calls"]
+                .as_array()
+                .map(|calls| calls.iter().filter_map(|c| c["name"].as_str()).collect())
+                .unwrap_or_default();
+            let text = shorten(str_field(d, "text"), 200);
+            let mut out = format!("model, step {}", d["step"]);
+            if !text.is_empty() {
+                out.push_str(&format!(": {text}"));
+            }
+            if !names.is_empty() {
+                out.push_str(&format!(" [calls {}]", names.join(", ")));
+            }
+            if d["reasoning"].is_object() {
+                out.push_str(" [with reasoning]");
+            }
+            out
+        }
+        EventKind::ToolCall => format!(
+            "  call {} {}",
+            str_field(d, "name"),
+            shorten(str_field(d, "arguments"), 200)
+        ),
+        EventKind::ToolResult => format!(
+            "  {} {}: {}",
+            if d["ok"] == true { "ok" } else { "error" },
+            str_field(d, "name"),
+            shorten(str_field(d, "content"), 300)
+        ),
+        EventKind::ModelError => format!(
+            "model error (attempt {}{}): {}",
+            d["attempt"],
+            match (d["retrying"] == true, d["wait_ms"].as_u64()) {
+                (true, Some(ms)) => format!(", retrying in {:.1}s", ms as f64 / 1000.0),
+                (true, None) => ", retrying".to_string(),
+                (false, _) => String::new(),
+            },
+            shorten(str_field(d, "message"), 300)
+        ),
+        EventKind::RunEnded => {
+            let detail = shorten(str_field(d, "detail"), 200);
+            let mut out = format!(
+                "run ended: {} after {} steps and {} tool calls",
+                str_field(d, "end"),
+                d["steps"],
+                d["tool_calls"]
+            );
+            if !detail.is_empty() {
+                out.push_str(&format!(". {detail}"));
+            }
+            out
+        }
+        EventKind::RunResumed => format!(
+            "run resumed: session {}, model {}, after {} steps, {} interrupted calls",
+            d["session"],
+            str_field(d, "model"),
+            d["steps"],
+            d["interrupted"].as_array().map_or(0, Vec::len)
+        ),
+        EventKind::Verification => {
+            let result = if d["passed"] == true {
+                "passed".to_string()
+            } else if d["visual"].is_object() {
+                format!("FAILED ({})", shorten(str_field(d, "output"), 160))
+            } else if d["timed_out"] == true {
+                "FAILED (timed out)".to_string()
+            } else {
+                format!("FAILED (exit code {})", d["exit_code"])
+            };
+            format!(
+                "check #{} ({}): {result}: {}",
+                d["task"],
+                str_field(d, "trigger"),
+                shorten(str_field(d, "check"), 120)
+            )
+        }
+        EventKind::Checkpoint => {
+            let mut out = match d["task"].as_u64() {
+                Some(task) => format!("checkpoint {} after check #{task}", d["checkpoint"]),
+                None => format!("checkpoint {} at the start", d["checkpoint"]),
+            };
+            if let Some(commit) = d["git_commit"].as_str() {
+                out.push_str(&format!(
+                    ", git {}",
+                    shorten(commit, 10).trim_end_matches('.')
+                ));
+            }
+            if let Some(error) = d["git_error"].as_str() {
+                out.push_str(&format!(", git skipped: {}", shorten(error, 120)));
+            }
+            out
+        }
+        EventKind::Memory => {
+            let mut out = format!("memory: {}", str_field(d, "action").replace('_', " "));
+            if let Some(record) = d["record"].as_u64() {
+                out.push_str(&format!(" #{record}"));
+            }
+            if let Some(records) = d["records"].as_array() {
+                let ids: Vec<String> = records.iter().map(|r| format!("#{r}")).collect();
+                out.push_str(&format!(" {}", ids.join(" ")));
+            }
+            let context = str_field(d, "context");
+            if !context.is_empty() {
+                out.push_str(&format!(" ({})", shorten(context, 120)));
+            }
+            out
+        }
+        EventKind::Stuck => format!(
+            "stuck, rung {} {}: {}. {}",
+            d["rung_number"],
+            str_field(d, "rung").replace('_', " "),
+            str_field(d, "description"),
+            shorten(str_field(d, "detail"), 200)
+        ),
+        EventKind::Desktop => {
+            let state = if d["stopped"] == true {
+                "STOPPED".to_string()
+            } else if d["refused"] == true {
+                format!("REFUSED ({})", shorten(str_field(d, "reason"), 200))
+            } else if d["ok"] == true {
+                match d["screen_changed"].as_bool() {
+                    Some(false) => "done, screen unchanged".to_string(),
+                    _ => "done".to_string(),
+                }
+            } else {
+                "failed".to_string()
+            };
+            format!("desktop {}: {state}", str_field(d, "tool"))
+        }
+        EventKind::Compaction => format!(
+            "context reset ({}): about {} tokens down to {}",
+            str_field(d, "reason").replace('_', " "),
+            d["before_tokens"],
+            d["after_tokens"]
+        ),
+    };
+    format!("[{:>3}] {body}", event.seq)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn shorten_flattens_and_cuts() {
+        assert_eq!(shorten("a\n  b\tc", 10), "a b c");
+        assert_eq!(shorten("abcdefghij", 4), "abcd...");
+    }
+
+    #[test]
+    fn lines_name_the_tool_and_outcome() {
+        let event = Event {
+            seq: 4,
+            at_ms: 0,
+            kind: EventKind::ToolResult,
+            data: json!({"name": "write_file", "ok": true, "content": "wrote 5 bytes to hello.txt"}),
+        };
+        assert_eq!(
+            line(&event),
+            "[  4]   ok write_file: wrote 5 bytes to hello.txt"
+        );
+    }
+
+    #[test]
+    fn checks_and_memory_read_plainly() {
+        let check = Event {
+            seq: 9,
+            at_ms: 0,
+            kind: EventKind::Verification,
+            data: json!({"task": 1, "trigger": "claim", "check": "cargo test", "passed": false, "exit_code": 101}),
+        };
+        assert_eq!(
+            line(&check),
+            "[  9] check #1 (claim): FAILED (exit code 101): cargo test"
+        );
+        let memory = Event {
+            seq: 10,
+            at_ms: 0,
+            kind: EventKind::Memory,
+            data: json!({"action": "failure_recorded", "record": 3, "context": "verify #1: cargo test"}),
+        };
+        assert_eq!(
+            line(&memory),
+            "[ 10] memory: failure recorded #3 (verify #1: cargo test)"
+        );
+        let refused = Event {
+            seq: 11,
+            at_ms: 0,
+            kind: EventKind::Desktop,
+            data: json!({"tool": "click", "action": "click {\"x\":5}", "ok": false, "refused": true, "reason": "the point is outside the approved windows"}),
+        };
+        assert_eq!(
+            line(&refused),
+            "[ 11] desktop click: REFUSED (the point is outside the approved windows)"
+        );
+    }
+}

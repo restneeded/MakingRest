@@ -1,0 +1,98 @@
+// Builds the schema v2 fixture with the old store code. Not part of the repo.
+use makingrest_memory::*;
+use serde_json::json;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn body(kind: RecordKind, scope: Scope, fp: Option<&str>, context: &str, error: Option<&str>, note: &str, run: &str) -> RecordBody {
+    RecordBody {
+        kind,
+        source: if kind == RecordKind::Preference { Source::Human } else { Source::Runtime },
+        scope,
+        platforms: if kind == RecordKind::Failure { vec![PlatformTag::Windows] } else { vec![] },
+        fingerprint: fp.map(Fingerprint::from_normalized),
+        context: context.into(),
+        error: error.map(|e| RedactedText::from_redacted(e)),
+        note: note.into(),
+        attempted_fix: None,
+        outcome: FixOutcome::Untried,
+        evidence: vec![Evidence::Run(run.into())],
+        linked: vec![],
+    }
+}
+
+fn main() {
+    let out = std::path::PathBuf::from(std::env::args().nth(1).expect("out dir"));
+    std::fs::create_dir_all(&out).unwrap();
+    let db = out.join("memory.db");
+    let _ = std::fs::remove_file(&db);
+    let mut s = SqliteStore::open(&db).unwrap();
+    let app = || Scope::Project("app".into());
+    let other = || Scope::Project("other".into());
+    let r1 = s.record(body(RecordKind::Failure, app(), Some("cmd:build exit 3"), "run .\\build.ps1", Some("exit 3: ready.flag is missing"), "The build fails until ready.flag exists in the project folder.", "run-a")).unwrap();
+    s.link_outcome(r1, "New-Item ready.flag".into(), FixOutcome::Worked, vec![Evidence::Run("run-a".into())]).unwrap();
+    let mut b2 = body(RecordKind::Lesson, app(), None, "before running the build script", None, "Create ready.flag first, then run the build.", "run-a");
+    b2.linked = vec![r1];
+    let r2 = s.record(b2).unwrap();
+    s.report_prediction(r2, PredictionOutcome::Confirmed, vec![Evidence::Run("run-b".into())]).unwrap();
+    s.report_prediction(r2, PredictionOutcome::Confirmed, vec![Evidence::Run("run-c".into())]).unwrap();
+    let r3 = s.record(body(RecordKind::Fact, app(), None, "testing the workspace", None, "Tests run with cargo test --workspace.", "run-a")).unwrap();
+    let r4 = s.record(body(RecordKind::Preference, Scope::Global, None, "writing docs and messages", None, "Use plain wording and no dashes as punctuation.", "run-a")).unwrap();
+    let r5 = s.record(body(RecordKind::Fact, Scope::Global, None, "chaining shell commands on Windows", None, "Windows PowerShell 5.1 has no && operator, use ; and check $?.", "run-b")).unwrap();
+    let r6 = s.record(body(RecordKind::Failure, other(), Some("cmd:npm install offline"), "npm install", Some("network unreachable"), "npm install fails without network access.", "run-d")).unwrap();
+    let r7 = s.record(body(RecordKind::Lesson, other(), None, "installing packages", None, "Use the offline cache for npm install.", "run-d")).unwrap();
+    s.report_prediction(r7, PredictionOutcome::Contradicted, vec![Evidence::Run("run-e".into())]).unwrap();
+    s.report_prediction(r7, PredictionOutcome::Contradicted, vec![Evidence::Run("run-f".into())]).unwrap();
+    let r8 = s.record(body(RecordKind::Lesson, app(), None, "formatting the code", None, "Run rustfmt on each file by hand.", "run-b")).unwrap();
+    let r9 = s.record(body(RecordKind::Lesson, app(), None, "formatting the code", None, "Run cargo fmt from the workspace root.", "run-c")).unwrap();
+    s.supersede(r8, r9, "cargo fmt covers the whole workspace").unwrap();
+    let r10 = s.record(body(RecordKind::Fact, app(), None, "the ui folder", None, "The UI lives in crates/makingrest-app/ui and builds with npm run build.", "run-c")).unwrap();
+    s.retire(r10, "a person said it is out of date").unwrap();
+    let r11 = s.record(body(RecordKind::Fact, Scope::Project("app".into()), None, "building the ui", None, "The UI builds with npm run build in the ui folder.", "run-c")).unwrap();
+    s.note_feedback(r2, true, true).unwrap();
+    s.note_feedback(r2, true, true).unwrap();
+    s.note_feedback(r3, true, false).unwrap();
+    s.note_feedback(r5, false, false).unwrap();
+    let _ = (r4, r6, r11);
+    drop(s);
+
+    let s = SqliteStore::open(&db).unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+    let queries: Vec<(&str, Query)> = vec![
+        ("build in app", Query { text: "build ready flag".into(), scope: Some(app()), ..Query::default() }),
+        ("fingerprint", Query { text: "run build".into(), fingerprint: Some(Fingerprint::from_normalized("cmd:build exit 3")), scope: Some(app()), ..Query::default() }),
+        ("cargo in app", Query { text: "cargo test fmt".into(), scope: Some(app()), ..Query::default() }),
+        ("npm in other", Query { text: "npm install offline".into(), scope: Some(other()), ..Query::default() }),
+        ("powershell anywhere", Query { text: "powershell windows".into(), ..Query::default() }),
+        ("everything in app", Query { scope: Some(app()), ..Query::default() }),
+        ("inactive too", Query { text: "formatting ui".into(), include_inactive: true, ..Query::default() }),
+        ("lessons only", Query { text: "build install formatting".into(), kinds: vec![RecordKind::Lesson], include_inactive: true, ..Query::default() }),
+        ("windows platform", Query { text: "build npm".into(), platform: Some(PlatformTag::Linux), ..Query::default() }),
+    ];
+    let mut golden = vec![];
+    for (name, q) in &queries {
+        let ids: Vec<u64> = s.search(q).unwrap().into_iter().map(|(r, _)| r.id.0).collect();
+        golden.push(json!({"name": name, "ids": ids}));
+    }
+    let mut records = vec![];
+    for r in s.all(true).unwrap().into_iter().rev() {
+        records.push(json!({
+            "id": r.id.0,
+            "kind": r.body.kind.as_str(),
+            "scope": r.body.scope.to_db(),
+            "status": r.status.as_str(),
+            "confidence": r.confidence.value(),
+            "confirmations": r.confirmations,
+            "contradictions": r.contradictions,
+            "shown": r.feedback.shown,
+            "helped": r.feedback.helped,
+            "misled": r.feedback.misled,
+            "history": s.history(r.id).unwrap().len(),
+            "evidence": r.body.evidence.len(),
+            "linked": r.body.linked.iter().map(|l| l.0).collect::<Vec<_>>(),
+            "superseded_by": r.superseded_by.map(|x| x.0),
+        }));
+    }
+    let out_json = json!({"generated_at_ms": now, "searches": golden, "records": records});
+    std::fs::write(out.join("expected.json"), serde_json::to_string_pretty(&out_json).unwrap() + "\n").unwrap();
+    println!("ok {}", db.display());
+}

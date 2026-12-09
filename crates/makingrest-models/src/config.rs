@@ -1,0 +1,318 @@
+//! The optional config file, `config.toml` in the state folder.
+//!
+//! It names providers beyond the built in ones, changes settings for built in ones, and
+//! corrects capability guesses. It never holds API keys. A provider names the environment
+//! variable its key lives in with `api_key_env`.
+
+use crate::ModelError;
+use crate::capabilities::CapabilityOverrides;
+use crate::registry::{ProviderKind, ReasoningPassback};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Environment variable that points at a config file somewhere else.
+pub const CONFIG_ENV: &str = "MAKINGREST_CONFIG";
+pub const CONFIG_FILE_NAME: &str = "config.toml";
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Model spec used when `--model` is not given, such as `anthropic:claude-sonnet-4-5`.
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub providers: BTreeMap<String, ProviderEntry>,
+    /// Keyed by the full spec, such as `"ollama:qwen2.5-coder:14b"`.
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelEntry>,
+    /// When runs compact their context. The providers ignore this section. The supervisor
+    /// in `makingrest-core` reads it.
+    #[serde(default)]
+    pub compaction: CompactionSection,
+    /// Where the living memory is kept.
+    #[serde(default)]
+    pub memory: MemorySection,
+    /// Defaults for `makingrest run`. A flag on the command line always wins.
+    #[serde(default)]
+    pub run: RunSection,
+}
+
+/// Defaults for new runs, so the CLI and the desktop app start runs the same way.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunSection {
+    /// Let the agent use the mouse and keyboard in the approved windows.
+    pub allow_control: Option<bool>,
+    /// Window titles the agent may see when a run names none, as `--window` does.
+    #[serde(default)]
+    pub windows: Vec<String>,
+    /// Apps the agent may see when a run names none, by executable name, as `--process`.
+    #[serde(default)]
+    pub apps: Vec<String>,
+    /// Approve the whole desktop when a run names no windows, as `--full-screen`.
+    pub full_desktop: Option<bool>,
+    /// Commands that must exit 0, used when a run gives no checks of its own.
+    #[serde(default)]
+    pub checks: Vec<String>,
+    /// Visual checks, used when a run gives no checks of its own.
+    #[serde(default)]
+    pub visual_checks: Vec<String>,
+    pub max_steps: Option<u32>,
+    /// Such as `30m` or `2h`.
+    pub max_time: Option<String>,
+    /// Commit to git at the start and after each passing check, in folders that are git
+    /// repositories.
+    pub git_checkpoints: Option<bool>,
+    /// Judge for visual checks, as `<provider>:<model>`.
+    pub judge_model: Option<String>,
+    /// How soon a run counts as stuck: `early`, `normal`, or `patient`.
+    pub when_stuck: Option<String>,
+    /// Which monitor computer control uses: `primary` (the default), `all`, or a stable
+    /// monitor id from `makingrest windows`. A monitor that is not connected any more
+    /// falls back to the primary one.
+    pub monitor: Option<String>,
+    /// Give the model `web_search` and `web_fetch`. On unless this is `false`.
+    pub research: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactionSection {
+    /// Compact once the conversation reaches this many tokens. The default is 256,000.
+    /// A model with a smaller context window compacts at 80 percent of that window.
+    pub compact_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySection {
+    /// The memory database. A relative path is taken from the state folder. The default
+    /// is `memory.db` in the state folder.
+    pub path: Option<std::path::PathBuf>,
+    /// Use memory at all. Default on. Off, runs neither read nor write the store.
+    pub enabled: Option<bool>,
+    /// Capture the model's own admissions of a mistake. Default on.
+    pub capture_self_admissions: Option<bool>,
+    /// Capture corrections and approval from the person's messages. Default on.
+    pub capture_corrections: Option<bool>,
+    /// Capture fixes and approaches that worked and still held at run end. Default on.
+    pub capture_wins: Option<bool>,
+    /// Scan the project's manifests on its first run and when they change. Default on.
+    pub scan_project: Option<bool>,
+    /// Also read the model's reasoning for admissions. Default off, because it is long
+    /// and noisy.
+    pub scan_reasoning: Option<bool>,
+    /// How much curation runs: off, rules, balanced, or model. Default balanced.
+    pub curate: Option<String>,
+    /// The model for the run end reflection, as a spec. Empty means the run's model.
+    pub reflect_model: Option<String>,
+    /// Most tokens of memory at run start: the project card plus goal records. Default 1200.
+    pub start_budget: Option<usize>,
+    /// Most tokens of memory in one step briefing. Default 300.
+    pub step_budget: Option<usize>,
+    /// Most tokens of memory when the run looks stuck. Default 600.
+    pub stuck_budget: Option<usize>,
+    /// Most tokens of memory after a compaction. Default 1500.
+    pub compaction_budget: Option<usize>,
+    /// Most tokens of memory over a whole run, also kept under 5 percent of the context
+    /// window. Default 12000.
+    pub run_budget: Option<usize>,
+    /// Embeddings for retrieval. Only `off` exists for now.
+    pub embeddings: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderEntry {
+    /// Wire format. Defaults to the built in provider's, or `openai_compat` for a new name.
+    pub kind: Option<ProviderKind>,
+    pub base_url: Option<String>,
+    /// Name of the environment variable holding the API key.
+    pub api_key_env: Option<String>,
+    /// Only here so a key pasted into the file is refused with a clear message.
+    pub api_key: Option<toml::Value>,
+    /// Extra request headers with fixed values.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Extra request headers whose values come from environment variables. The map goes
+    /// from header name to variable name. Use this for anything secret.
+    #[serde(default)]
+    pub header_envs: BTreeMap<String, String>,
+    /// Model used when the spec is only the provider name.
+    pub default_model: Option<String>,
+    /// Azure OpenAI `api-version`. When set, requests use the deployment style URL.
+    pub api_version: Option<String>,
+    /// Fields added to the top level of every request body, such as `temperature`.
+    #[serde(default)]
+    pub extra_body: Map<String, Value>,
+    pub reasoning_passback: Option<ReasoningPassback>,
+    /// Token budget for extended thinking on Anthropic and Gemini.
+    pub thinking_budget: Option<u32>,
+    pub timeout_secs: Option<u64>,
+    /// Capability overrides for every model of this provider.
+    #[serde(default)]
+    pub capabilities: CapabilityOverrides,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelEntry {
+    pub tools: Option<bool>,
+    pub images: Option<bool>,
+    pub reasoning: Option<bool>,
+    pub context_window: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+    pub thinking_budget: Option<u32>,
+}
+
+impl ModelEntry {
+    pub fn overrides(&self) -> CapabilityOverrides {
+        CapabilityOverrides {
+            tools: self.tools,
+            images: self.images,
+            reasoning: self.reasoning,
+            context_window: self.context_window,
+            max_output_tokens: self.max_output_tokens,
+        }
+    }
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Self, ModelError> {
+        let config: Config = toml::from_str(text)
+            .map_err(|e| ModelError::Config(format!("config file is not valid: {e}")))?;
+        for (name, entry) in &config.providers {
+            if entry.api_key.is_some() {
+                return Err(ModelError::Config(format!(
+                    "[providers.{name}] has api_key. Keys are not read from the config file. Put the key in an environment variable and name it with api_key_env"
+                )));
+            }
+        }
+        Ok(config)
+    }
+
+    /// Reads `path`. A missing file is an empty config unless `required` is set.
+    pub fn load(path: &Path, required: bool) -> Result<Self, ModelError> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text)
+                .map_err(|e| ModelError::Config(format!("{}: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => Ok(Self::default()),
+            Err(e) => Err(ModelError::Config(format!(
+                "could not read config file {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn run_defaults_parse() {
+        let config = super::Config::parse(
+            "[run]\nallow_control = true\napps = [\"notepad.exe\"]\nchecks = [\"cargo test\"]\nmax_time = \"15m\"\nwhen_stuck = \"patient\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.run.allow_control, Some(true));
+        assert_eq!(config.run.apps, ["notepad.exe"]);
+        assert_eq!(config.run.checks, ["cargo test"]);
+        assert_eq!(config.run.max_time.as_deref(), Some("15m"));
+        assert_eq!(config.run.when_stuck.as_deref(), Some("patient"));
+        assert!(super::Config::parse("[run]\nunknown = 1\n").is_err());
+    }
+
+    use super::*;
+
+    #[test]
+    fn full_example_parses() {
+        let config = Config::parse(
+            r#"
+default_model = "work:qwen3-32b"
+
+[providers.work]
+kind = "openai_compat"
+base_url = "http://10.0.0.5:8000/v1"
+api_key_env = "WORK_KEY"
+headers = { "X-Team" = "infra" }
+header_envs = { "X-Gateway-Token" = "WORK_GATEWAY_TOKEN" }
+extra_body = { temperature = 0.2, reasoning = { effort = "low" } }
+reasoning_passback = "content"
+timeout_secs = 120
+
+[providers.work.capabilities]
+context_window = 65536
+
+[models."anthropic:claude-opus-4-1"]
+thinking_budget = 8000
+images = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.default_model.as_deref(), Some("work:qwen3-32b"));
+        let work = &config.providers["work"];
+        assert_eq!(work.kind, Some(ProviderKind::OpenAiCompat));
+        assert_eq!(work.headers["X-Team"], "infra");
+        assert_eq!(work.extra_body["reasoning"]["effort"], "low");
+        assert_eq!(work.reasoning_passback, Some(ReasoningPassback::Content));
+        assert_eq!(work.capabilities.context_window, Some(65536));
+        assert_eq!(
+            config.models["anthropic:claude-opus-4-1"].thinking_budget,
+            Some(8000)
+        );
+    }
+
+    #[test]
+    fn run_sections_parse() {
+        let config =
+            Config::parse("[compaction]\ncompact_at = 64000\n\n[memory]\npath = \"mem/a.db\"\n")
+                .unwrap();
+        assert_eq!(config.compaction.compact_at, Some(64000));
+        assert_eq!(config.memory.path.as_deref(), Some(Path::new("mem/a.db")));
+        assert!(Config::parse("[compaction]\nlimit = 5\n").is_err());
+    }
+
+    #[test]
+    fn memory_capture_switches_parse_and_default_to_unset() {
+        let config = Config::parse(
+            "[memory]\ncapture_self_admissions = false\ncapture_corrections = true\ncapture_wins = false\nscan_project = false\nscan_reasoning = true\n",
+        )
+        .unwrap();
+        assert_eq!(config.memory.capture_self_admissions, Some(false));
+        assert_eq!(config.memory.capture_corrections, Some(true));
+        assert_eq!(config.memory.capture_wins, Some(false));
+        assert_eq!(config.memory.scan_project, Some(false));
+        assert_eq!(config.memory.scan_reasoning, Some(true));
+        let empty = Config::parse("").unwrap();
+        assert_eq!(empty.memory.capture_wins, None);
+        assert_eq!(empty.memory.curate, None);
+        let curate =
+            Config::parse("[memory]\ncurate = \"rules\"\nreflect_model = \"openrouter:x\"\n")
+                .unwrap();
+        assert_eq!(curate.memory.curate.as_deref(), Some("rules"));
+        assert_eq!(curate.memory.reflect_model.as_deref(), Some("openrouter:x"));
+        assert!(Config::parse("[memory]\ncapture_everything = true\n").is_err());
+    }
+
+    #[test]
+    fn keys_in_the_file_are_refused() {
+        let error = Config::parse("[providers.openai]\napi_key = \"sk-123\"\n").unwrap_err();
+        let shown = error.to_string();
+        assert!(shown.contains("api_key_env"), "{shown}");
+        assert!(!shown.contains("sk-123"), "{shown}");
+    }
+
+    #[test]
+    fn unknown_fields_and_bad_toml_are_errors() {
+        assert!(Config::parse("[providers.x]\nbase_ur = \"http://a\"\n").is_err());
+        assert!(Config::parse("not = [toml").is_err());
+    }
+
+    #[test]
+    fn missing_file_is_empty_unless_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(Config::load(&path, false).unwrap(), Config::default());
+        assert!(Config::load(&path, true).is_err());
+    }
+}

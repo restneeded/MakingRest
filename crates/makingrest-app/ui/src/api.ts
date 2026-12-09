@@ -1,0 +1,140 @@
+// Typed wrappers for the commands in src/commands.rs.
+import { invoke } from "@tauri-apps/api/core";
+
+export interface Overview { version: string; state_dir: string; cli: string | null; desktop_dir: string; platform: string; }
+export interface TokenStats {
+  totals: { input: number; output: number; cached: number; requests: number };
+  /** Tokens in the conversation now. */
+  context_tokens: number;
+  context_limit: number | null;
+  compact_at: number | null;
+  /** Memory text put in front of the model, by phase. */
+  memory: { start: number; step: number; stuck: number; compaction: number; pull: number; injections: number };
+}
+export interface RunSummary {
+  id: string; goal: string; status: string; detail: string | null; model: string; workdir: string;
+  project: string | null; started_ms: number; last_event_ms: number; steps: number; tool_calls: number;
+  checks_total: number; checks_passed: number; resumable: boolean; live: boolean;
+  max_steps: number | null;
+  tokens: TokenStats;
+}
+export interface RunEvent { seq: number; at_ms: number; kind: string; data: any; }
+export interface Task { id: number; description: string; check: string; status: string; attempts: number; last_output: string | null; }
+export interface Memory {
+  id: number; kind: string; status: string; scope: string; project_id: string | null; source: string; note: string; context: string;
+  error: string | null; attempted_fix: string | null; outcome: string; confidence: number;
+  confirmations: number; contradictions: number; shown: number; helped: number; misled: number;
+  linked: number[]; created_ms: number; updated_ms: number;
+  pinned: boolean; distinct_runs: number; last_used_ms: number | null; origin: string;
+  topic: string | null; slot: string | null; why: string | null; paths: string[]; tokens: number;
+}
+export interface MemoryProject { id: string; name: string; paths: string[]; scanned_ms: number | null; records: number; }
+export interface CardSection { section: string; quota: number; }
+export interface ProjectCard {
+  text: string; tokens: number; limit: number;
+  rows: { id: number; tokens: number; pinned: boolean; note: string }[];
+  layout: CardSection[]; unused: string[];
+}
+export interface MemoryReview {
+  flagged: Memory[]; proposals: { record: Memory; text: string }[]; contradicted: Memory[]; misled: Memory[];
+  changed_imports: { path: string; reason: string }[];
+}
+export interface RunMemory {
+  phases: { phase: string; tokens: number; injections: number }[]; total_tokens: number;
+  shown: { id: number; step: number; phase: string; tokens: number; kind: string; note: string; outcome: string }[];
+  candidates: { step: number; signal: string; candidate: number | null; fate: string; record: number | null; note: string | null }[];
+}
+export type MemoryOp = "pin" | "unpin" | "retire" | "restore" | "delete" | "purge";
+export interface RunDetail { summary: RunSummary; events: RunEvent[]; tasks: Task[]; screens: string[]; memory: Memory[]; output: string | null; run_dir: string; queued: Queued[]; }
+export interface Queued { id: string; at_ms: number; text: string; }
+export interface SendResult { queued: boolean; continued: boolean; }
+export interface History { at_ms: number; change: string; reason: string; }
+export interface Provider {
+  name: string; kind: string; base_url: string | null; api_key_env: string | null; key_set: boolean;
+  /** env, saved, missing, or none. The key itself never reaches the window. */
+  key_source: "env" | "saved" | "missing" | "none"; from_config: boolean; about: string;
+}
+export interface Settings {
+  state_dir: string; config_path: string; config_from_env: boolean; config_exists: boolean; raw: string;
+  parse_error: string | null; default_model: string | null; compact_at: number | null; memory_path: string;
+  memory_path_set: boolean; models: string[]; providers: Provider[]; key_store: string; can_save_keys: boolean;
+  search_keys: SearchKey[];
+}
+export interface SearchKey {
+  name: string; label: string; api_key_env: string; key_set: boolean; key_source: "env" | "saved" | "missing"; about: string;
+}
+export interface StartRequest {
+  goal?: string; goal_file?: string; model?: string; workdir: string; project?: string;
+  verify: string[]; visual: string[]; windows: string[]; processes: string[]; full_screen: boolean;
+  allow_control: boolean; judge_model?: string; max_steps?: number; max_time?: string; git_checkpoints: boolean;
+  no_default_checks?: boolean; no_allow_control?: boolean; monitor?: string;
+  goal_images?: string[];
+}
+export interface Defaults {
+  model: string | null; allow_control: boolean; apps: string[]; windows: string[]; full_desktop: boolean;
+  checks: string[]; visual_checks: string[]; max_steps: number | null; max_time: string | null;
+  git_checkpoints: boolean; compact_at: number | null; when_stuck: "early" | "normal" | "patient"; monitor: string;
+  /** True keeps web_search and web_fetch away from the model. Research is on by default. */
+  no_research: boolean;
+  memory_enabled: boolean;
+  memory_curate: "off" | "rules" | "balanced" | "model";
+  capture_self_admissions: boolean; capture_corrections: boolean; capture_wins: boolean;
+  /** low, normal, and high scale all five budgets. custom means the file has its own numbers. */
+  memory_budget: "low" | "normal" | "high" | "custom";
+}
+export interface MonitorInfo {
+  index: number; name: string; friendly_name: string; id: string;
+  bounds: { x: number; y: number; width: number; height: number }; scale: number; primary: boolean;
+}
+export interface ModelEntry { id: string; name: string | null; note: string | null; }
+export interface ProviderModels { provider: string; about: string; models: ModelEntry[]; error: string | null; note: string | null; }
+export interface KeyTest { ok: boolean; message: string; }
+export interface WindowInfo { id: number; title: string; process_name: string; minimized: boolean; foreground: boolean; }
+
+// The live model catalog is asked for once per session. Refresh and any key change ask again.
+let catalogCache: Promise<ProviderModels[]> | null = null;
+
+export const api = {
+  catalog: (refresh = false) => {
+    if (refresh || !catalogCache) {
+      catalogCache = invoke<ProviderModels[]>("list_models", { refresh }).catch((e) => { catalogCache = null; throw e; });
+    }
+    return catalogCache;
+  },
+  overview: () => invoke<Overview>("overview"),
+  runs: () => invoke<RunSummary[]>("list_runs"),
+  run: (id: string, fromSeq: number) => invoke<RunDetail>("run_detail", { id, fromSeq }),
+  screenshot: (id: string, name: string) => invoke<string>("screenshot", { id, name }),
+  start: (request: StartRequest) => invoke<string>("start_run", { request }),
+  resume: (run: string, allowControl: boolean, maxSteps?: number) =>
+    invoke<string>("resume_run", { request: { run, allow_control: allowControl, max_steps: maxSteps } }),
+  send: (id: string, text: string) => invoke<SendResult>("send_message", { id, text }),
+  imagePreview: (path: string) => invoke<string>("image_preview", { path }),
+  stop: (id: string) => invoke<string>("stop_run", { id }),
+  windows: () => invoke<{ windows: WindowInfo[] }>("list_windows"),
+  memory: (includeInactive: boolean) => invoke<Memory[]>("memory_list", { includeInactive }),
+  history: (id: number) => invoke<History[]>("memory_history", { id }),
+  addMemory: (text: string, kind: string, project?: string) => invoke<string>("memory_add", { text, kind, project }),
+  memoryProjects: () => invoke<MemoryProject[]>("memory_projects"),
+  memoryUpdate: (id: number, op: MemoryOp) => invoke<string>("memory_update", { id, op }),
+  memoryScope: (id: number, scope: string) => invoke<void>("memory_set_scope", { id, scope }),
+  memoryEdit: (id: number, trigger: string, action: string) => invoke<void>("memory_edit", { id, trigger, action }),
+  memoryMerge: (keep: number, other: number) => invoke<void>("memory_merge", { keep, other }),
+  memoryProposal: (id: number, accept: boolean) => invoke<void>("memory_proposal", { id, accept }),
+  memoryCard: (projectId: string) => invoke<ProjectCard>("memory_card", { projectId }),
+  memorySaveLayout: (projectId: string, sections: CardSection[]) => invoke<ProjectCard>("memory_save_layout", { projectId, sections }),
+  memoryRescan: (projectId: string) => invoke<string>("memory_rescan", { projectId }),
+  memoryReview: () => invoke<MemoryReview>("memory_review"),
+  memoryRun: (id: string) => invoke<RunMemory>("memory_run", { id }),
+  settings: () => invoke<Settings>("settings"),
+  saveSettings: (raw: string) => invoke<Settings>("save_settings", { raw }),
+  models: () => invoke<string[]>("model_suggestions"),
+  defaults: () => invoke<Defaults>("get_defaults"),
+  saveDefaults: (defaults: Defaults) => invoke<Defaults>("save_defaults", { defaults }),
+  saveKey: (provider: string, key: string) => { catalogCache = null; return invoke<Settings>("save_key", { provider, key }); },
+  removeKey: (provider: string) => { catalogCache = null; return invoke<Settings>("remove_key", { provider }); },
+  testKey: (provider: string) => invoke<KeyTest>("test_key", { provider }),
+  monitors: () => invoke<MonitorInfo[]>("list_monitors"),
+  identifyMonitors: () => invoke<void>("identify_monitors"),
+  openFolder: (path: string) => invoke<void>("open_folder", { path }),
+};

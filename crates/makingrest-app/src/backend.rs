@@ -1,0 +1,1248 @@
+//! Everything the app does that is not window plumbing: finding the state folder and the
+//! CLI, reading runs, tasks, memory, and the config file, and turning a request from the
+//! window into CLI arguments. None of it depends on Tauri, so it is tested like any other
+//! crate.
+
+use base64::Engine;
+use makingrest_core::eventlog::{EventKind, read_events};
+use makingrest_core::paths;
+use makingrest_core::usage::{TokenStats, stats_from_events};
+use makingrest_goal::{RunStatus, TaskStatus, TaskStore};
+use makingrest_memory::{
+    MemoryRecord, MemoryStore, RecordId, Scope, SqliteStore, estimate_tokens, render_compact_line,
+};
+use makingrest_models::config::{CONFIG_ENV, CONFIG_FILE_NAME, Config};
+use makingrest_models::keys;
+use makingrest_models::registry;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Task store and goal state, in the state folder. Same name the CLI uses.
+pub const GOALS_DB: &str = "goals.db";
+/// Default memory database, in the state folder. Same name the CLI uses.
+pub const MEMORY_DB: &str = "memory.db";
+/// Environment variable that points the app at a specific `makingrest` binary.
+pub const CLI_ENV: &str = "MAKINGREST_CLI";
+/// Longest string kept in an event sent to the window. The full text stays in the log.
+const MAX_FIELD: usize = 4000;
+/// A run whose log has not moved for this long, and that the app did not start, is shown
+/// as interrupted rather than running.
+const QUIET_AFTER_MS: u64 = 120_000;
+
+/// Windows flag that keeps a console program from opening a console window.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub fn to_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn now_ms() -> u64 {
+    to_ms(SystemTime::now())
+}
+
+/// Same rule as the CLI: a run id is a plain folder name.
+pub fn valid_run_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The config file the CLI would read: `MAKINGREST_CONFIG`, then `config.toml` in the
+/// state folder. Returns the path and whether it came from the environment.
+pub fn config_path(state_dir: &Path) -> (PathBuf, bool) {
+    if let Some(path) = std::env::var_os(CONFIG_ENV).filter(|v| !v.is_empty()) {
+        return (PathBuf::from(path), true);
+    }
+    (state_dir.join(CONFIG_FILE_NAME), false)
+}
+
+pub fn load_config(state_dir: &Path) -> Result<Config, String> {
+    let (path, required) = config_path(state_dir);
+    Config::load(&path, required).map_err(|e| e.to_string())
+}
+
+/// Same rule as the CLI's memory path.
+pub fn memory_path(state_dir: &Path, config: &Config) -> PathBuf {
+    match &config.memory.path {
+        Some(path) if path.is_absolute() => path.clone(),
+        Some(path) => state_dir.join(path),
+        None => state_dir.join(MEMORY_DB),
+    }
+}
+
+/// Finds the CLI: `MAKINGREST_CLI`, then `bin\makingrest.exe` next to the app (the
+/// installed layout), then `makingrest.exe` next to the app (a cargo build), then PATH.
+pub fn find_cli() -> Option<PathBuf> {
+    let name = format!("makingrest{}", std::env::consts::EXE_SUFFIX);
+    if let Some(path) = std::env::var_os(CLI_ENV).filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        for candidate in [dir.join("bin").join(&name), dir.join(&name)] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(&name))
+            .find(|p| p.is_file())
+    })
+}
+
+/// A command for the CLI that never opens a console window and never waits on input.
+pub fn cli_command(cli: &Path) -> Command {
+    let mut command = Command::new(cli);
+    command.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// Runs a short CLI command and returns its output, or its error text.
+pub fn run_cli(cli: &Path, args: &[String], state_dir: &Path) -> Result<String, String> {
+    let output = cli_command(cli)
+        .args(args)
+        .env(paths::HOME_ENV, state_dir)
+        .output()
+        .map_err(|e| format!("could not start {}: {e}", cli.display()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if output.status.success() {
+        Ok(stdout)
+    } else {
+        let text = if stderr.trim().is_empty() {
+            stdout
+        } else {
+            stderr
+        };
+        Err(text.trim().trim_start_matches("error: ").to_string())
+    }
+}
+
+// ----- starting runs -----
+
+/// What the New run screen sends.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct StartRequest {
+    pub goal: Option<String>,
+    pub goal_file: Option<String>,
+    pub model: Option<String>,
+    pub workdir: String,
+    pub project: Option<String>,
+    pub verify: Vec<String>,
+    pub visual: Vec<String>,
+    pub windows: Vec<String>,
+    pub processes: Vec<String>,
+    pub full_screen: bool,
+    pub allow_control: bool,
+    pub judge_model: Option<String>,
+    pub max_steps: Option<u32>,
+    pub max_time: Option<String>,
+    pub git_checkpoints: bool,
+    /// Skip the checks in the [run] defaults for this run.
+    pub no_default_checks: bool,
+    /// Turn mouse and keyboard off for this run even if the defaults turn it on.
+    pub no_allow_control: bool,
+    /// Which monitor for this run: empty for the default, or primary, all, or an id.
+    pub monitor: Option<String>,
+    /// Visual goal images. The CLI copies them into the run's folder.
+    pub goal_images: Vec<String>,
+}
+
+fn filled(value: &Option<String>) -> Option<&str> {
+    value.as_deref().map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn push_each(args: &mut Vec<String>, flag: &str, values: &[String]) {
+    for value in values.iter().map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        args.push(flag.into());
+        args.push(value.into());
+    }
+}
+
+/// Turns a request into `makingrest run` arguments. The checks here only cover what the
+/// window can get wrong. The CLI still validates everything.
+pub fn run_args(req: &StartRequest) -> Result<Vec<String>, String> {
+    let mut args = vec!["run".to_string(), "--quiet".to_string()];
+    match (filled(&req.goal), filled(&req.goal_file)) {
+        (_, Some(file)) => {
+            args.push("--goal-file".into());
+            args.push(file.into());
+        }
+        (Some(goal), None) => {
+            args.push("--goal".into());
+            args.push(goal.into());
+        }
+        (None, None) => return Err("Write a goal or pick a goal file.".into()),
+    }
+    // Left out when empty, so the app can pass the Desktop folder it resolved.
+    if !req.workdir.trim().is_empty() {
+        args.push("--workdir".into());
+        args.push(req.workdir.trim().into());
+    }
+    if let Some(model) = filled(&req.model) {
+        if !model.contains(':') && model != "fake" {
+            return Err(
+                "The model needs the form provider:model, such as openrouter:minimax/minimax-m4."
+                    .into(),
+            );
+        }
+        args.push("--model".into());
+        args.push(model.into());
+    }
+    if let Some(project) = filled(&req.project) {
+        args.push("--project".into());
+        args.push(project.into());
+    }
+    push_each(&mut args, "--verify", &req.verify);
+    push_each(&mut args, "--visual", &req.visual);
+    push_each(&mut args, "--window", &req.windows);
+    push_each(&mut args, "--process", &req.processes);
+    if req.full_screen {
+        args.push("--full-screen".into());
+    }
+    if req.allow_control {
+        args.push("--allow-control".into());
+    } else if req.no_allow_control {
+        args.push("--no-allow-control".into());
+    }
+    if req.no_default_checks {
+        args.push("--no-default-checks".into());
+    }
+    if let Some(judge) = filled(&req.judge_model) {
+        args.push("--judge-model".into());
+        args.push(judge.into());
+    }
+    if let Some(steps) = req.max_steps {
+        args.push("--max-steps".into());
+        args.push(steps.to_string());
+    }
+    if let Some(time) = filled(&req.max_time) {
+        args.push("--max-time".into());
+        args.push(time.into());
+    }
+    if req.git_checkpoints {
+        args.push("--git-checkpoints".into());
+    }
+    if let Some(monitor) = filled(&req.monitor) {
+        args.push("--monitor".into());
+        args.push(monitor.into());
+    }
+    push_each(&mut args, "--goal-image", &req.goal_images);
+    Ok(args)
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ResumeRequest {
+    pub run: String,
+    pub model: Option<String>,
+    pub allow_control: bool,
+    /// Step limit for the resumed session. Empty keeps the run's stored limit.
+    pub max_steps: Option<u32>,
+}
+
+/// Reads an image for a thumbnail in the window. Refuses files that are not images or
+/// are very large, so the window cannot be used to read other files.
+pub fn image_preview(path: &Path) -> Result<String, String> {
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let mime = match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => {
+            return Err(format!(
+                "{} is not a png, jpg, gif, or webp image",
+                path.display()
+            ));
+        }
+    };
+    let size = fs::metadata(path)
+        .map_err(|e| format!("could not read {}: {e}", path.display()))?
+        .len();
+    if size > 25 * 1024 * 1024 {
+        return Err(format!("{} is larger than 25 MB", path.display()));
+    }
+    let bytes = fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    use base64::Engine;
+    Ok(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
+pub fn resume_args(req: &ResumeRequest) -> Result<Vec<String>, String> {
+    if !valid_run_id(&req.run) {
+        return Err(format!("`{}` is not a run id", req.run));
+    }
+    let mut args = vec![
+        "resume".to_string(),
+        "--quiet".into(),
+        "--run".into(),
+        req.run.clone(),
+    ];
+    if let Some(model) = filled(&req.model) {
+        args.push("--model".into());
+        args.push(model.into());
+    }
+    if req.allow_control {
+        args.push("--allow-control".into());
+    }
+    if let Some(steps) = req.max_steps {
+        if steps == 0 {
+            return Err("The step limit must be at least 1.".into());
+        }
+        args.push("--max-steps".into());
+        args.push(steps.to_string());
+    }
+    Ok(args)
+}
+
+/// The run id from the CLI's first lines of output: `run <id>` for a new run and
+/// `resuming run <id>` for a resumed one.
+pub fn run_id_from_output(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let line = line.trim();
+        let id = line
+            .strip_prefix("resuming run ")
+            .or_else(|| line.strip_prefix("run "))?;
+        valid_run_id(id).then(|| id.to_string())
+    })
+}
+
+/// A CLI run the app started. Its output goes to a file rather than a pipe, so the run
+/// keeps going, and keeps writing, if the window is closed.
+pub struct Launched {
+    pub run_id: String,
+    pub child: Child,
+    pub output: PathBuf,
+}
+
+/// Starts the CLI and waits until it has named its run, or has failed.
+pub fn launch(
+    cli: &Path,
+    args: &[String],
+    workdir: Option<&Path>,
+    state_dir: &Path,
+) -> Result<Launched, String> {
+    let launch_dir = state_dir.join("app");
+    fs::create_dir_all(&launch_dir)
+        .map_err(|e| format!("could not create {}: {e}", launch_dir.display()))?;
+    let output = launch_dir.join(format!("launch-{}.log", now_ms()));
+    let file = fs::File::create(&output)
+        .map_err(|e| format!("could not create {}: {e}", output.display()))?;
+    let err = file.try_clone().map_err(|e| e.to_string())?;
+    let mut command = cli_command(cli);
+    command
+        .args(args)
+        .env(paths::HOME_ENV, state_dir)
+        .stdout(file)
+        .stderr(err);
+    if let Some(dir) = workdir {
+        command.current_dir(dir);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("could not start {}: {e}", cli.display()))?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let text = fs::read_to_string(&output).unwrap_or_default();
+        if let Some(run_id) = run_id_from_output(&text) {
+            return Ok(Launched {
+                run_id,
+                child,
+                output,
+            });
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let text = fs::read_to_string(&output).unwrap_or_default();
+            let message = text
+                .lines()
+                .map(|l| l.trim_start_matches("error: "))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(if message.trim().is_empty() {
+                format!("makingrest exited with {status} before the run started")
+            } else {
+                message.trim().to_string()
+            });
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            return Err("makingrest did not start a run within 30 seconds".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+// ----- reading runs -----
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct RunSummary {
+    pub id: String,
+    pub goal: String,
+    /// running, interrupted, verified, finished, stopped, stuck, failed, or the Phase 1
+    /// end reason for runs without a task store record.
+    pub status: String,
+    pub detail: Option<String>,
+    pub model: String,
+    pub workdir: String,
+    pub project: Option<String>,
+    pub started_ms: u64,
+    pub last_event_ms: u64,
+    pub steps: u64,
+    pub tool_calls: u64,
+    pub checks_total: usize,
+    pub checks_passed: usize,
+    pub resumable: bool,
+    /// The run's step limit, counted per session.
+    pub max_steps: Option<u32>,
+    /// A process is running this run: one the app started, or one from the command line.
+    pub live: bool,
+    /// Tokens spent so far and how full the conversation is.
+    pub tokens: TokenStats,
+}
+
+pub fn run_ids(state_dir: &Path) -> Vec<String> {
+    let mut ids: Vec<String> = fs::read_dir(paths::runs_dir(state_dir))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|e| e.path().is_dir())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|id| valid_run_id(id))
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    ids
+}
+
+pub fn open_tasks(state_dir: &Path) -> Option<TaskStore> {
+    let path = state_dir.join(GOALS_DB);
+    path.is_file()
+        .then(|| TaskStore::open(&path).ok())
+        .flatten()
+}
+
+pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bool) -> RunSummary {
+    let events = read_events(&paths::events_path(state_dir, id)).unwrap_or_default();
+    let started = events.iter().find(|e| e.kind == EventKind::RunStarted);
+    let field = |key: &str| {
+        started
+            .and_then(|e| e.data[key].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let ended = events.iter().rev().find(|e| e.kind == EventKind::RunEnded);
+    let steps = events
+        .iter()
+        .filter(|e| e.kind == EventKind::ModelMessage)
+        .count() as u64;
+    let tool_calls = events
+        .iter()
+        .filter(|e| e.kind == EventKind::ToolCall)
+        .count() as u64;
+    let last_event_ms = events.last().map(|e| e.at_ms).unwrap_or(0);
+    let record = tasks.and_then(|t| t.run(id).ok().flatten());
+    let checks = tasks.and_then(|t| t.tasks(id).ok()).unwrap_or_default();
+    let mut summary = RunSummary {
+        id: id.to_string(),
+        goal: field("goal"),
+        status: String::new(),
+        detail: None,
+        model: field("model"),
+        workdir: field("workdir"),
+        project: None,
+        started_ms: started.map(|e| e.at_ms).unwrap_or(0),
+        last_event_ms,
+        steps,
+        tool_calls,
+        checks_total: checks.len(),
+        checks_passed: checks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Verified)
+            .count(),
+        resumable: false,
+        max_steps: None,
+        live,
+        tokens: stats_from_events(&events),
+    };
+    match record {
+        Some(record) => {
+            if summary.goal.is_empty() {
+                summary.goal = record.contract.goal.clone();
+            }
+            if summary.model.is_empty() {
+                summary.model = record.model.clone();
+            }
+            if summary.workdir.is_empty() {
+                summary.workdir = record.workdir.display().to_string();
+            }
+            summary.project = Some(record.project.clone());
+            summary.detail = record.detail.clone();
+            summary.resumable = !record.status.is_done() && !live;
+            summary.max_steps = Some(record.contract.max_steps);
+            summary.status = match record.status {
+                RunStatus::Running
+                    if !live && now_ms().saturating_sub(last_event_ms) > QUIET_AFTER_MS =>
+                {
+                    "interrupted".into()
+                }
+                status => status.as_str().into(),
+            };
+        }
+        None => {
+            summary.status = match ended.and_then(|e| e.data["end"].as_str()) {
+                Some(end) => end.to_string(),
+                None if live => "running".into(),
+                None => "not ended".into(),
+            };
+            summary.detail = ended
+                .and_then(|e| e.data["detail"].as_str())
+                .map(str::to_string);
+        }
+    }
+    summary
+}
+
+/// Cuts long strings in an event so the window gets a readable amount.
+pub fn trim_value(value: &mut Value) {
+    match value {
+        Value::String(text) if text.chars().count() > MAX_FIELD => {
+            let cut: String = text.chars().take(MAX_FIELD).collect();
+            *text = format!(
+                "{cut}\n[{} more characters in the log]",
+                text.chars().count() - MAX_FIELD
+            );
+        }
+        Value::Array(items) => items.iter_mut().for_each(trim_value),
+        Value::Object(map) => map.values_mut().for_each(trim_value),
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EventOut {
+    pub seq: u64,
+    pub at_ms: u64,
+    pub kind: Value,
+    pub data: Value,
+}
+
+pub fn events_from(state_dir: &Path, id: &str, from_seq: u64) -> Vec<EventOut> {
+    read_events(&paths::events_path(state_dir, id))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.seq >= from_seq)
+        .map(|e| {
+            let mut data = e.data;
+            trim_value(&mut data);
+            EventOut {
+                seq: e.seq,
+                at_ms: e.at_ms,
+                kind: serde_json::to_value(e.kind).unwrap_or(Value::Null),
+                data,
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskOut {
+    pub id: u32,
+    pub description: String,
+    pub check: String,
+    pub status: String,
+    pub attempts: u32,
+    pub last_output: Option<String>,
+}
+
+pub fn tasks_of(tasks: Option<&TaskStore>, id: &str) -> Vec<TaskOut> {
+    tasks
+        .and_then(|t| t.tasks(id).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| TaskOut {
+            id: t.id,
+            description: t.description,
+            check: t.verifier.describe(),
+            status: t.status.as_str().into(),
+            attempts: t.attempts,
+            last_output: t.last_output.map(|mut o| {
+                if o.chars().count() > 1500 {
+                    o = o.chars().take(1500).collect::<String>() + "...";
+                }
+                o
+            }),
+        })
+        .collect()
+}
+
+/// Screenshot file names in `<run dir>/screens`, oldest first.
+pub fn screens_of(state_dir: &Path, id: &str) -> Vec<String> {
+    let dir = paths::run_dir(state_dir, id).join("screens");
+    let mut names: Vec<(SystemTime, String)> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|e| {
+                    let name = e.file_name().into_string().ok()?;
+                    let lower = name.to_ascii_lowercase();
+                    if !(lower.ends_with(".png") || lower.ends_with(".jpg")) {
+                        return None;
+                    }
+                    let modified = e.metadata().and_then(|m| m.modified()).ok()?;
+                    Some((modified, name))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names.into_iter().map(|(_, n)| n).collect()
+}
+
+/// A screenshot as a data URL. The name must be a plain file name in the run's screens
+/// folder.
+pub fn screenshot(state_dir: &Path, id: &str, name: &str) -> Result<String, String> {
+    if !valid_run_id(id) || name.contains(['/', '\\']) || name.contains("..") || name.is_empty() {
+        return Err("not a screenshot of this run".into());
+    }
+    let path = paths::run_dir(state_dir, id).join("screens").join(name);
+    let bytes = fs::read(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let mime = if name.to_ascii_lowercase().ends_with(".jpg") {
+        "image/jpeg"
+    } else {
+        "image/png"
+    };
+    Ok(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
+
+// ----- memory -----
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryOut {
+    pub id: u64,
+    pub kind: String,
+    pub status: String,
+    /// `global`, or `project:<name>` with the project's display name when the store
+    /// knows it, so the view does not show a raw project id.
+    pub scope: String,
+    /// The project id behind a project scope, for tools that need it.
+    pub project_id: Option<String>,
+    pub source: String,
+    pub note: String,
+    pub context: String,
+    pub error: Option<String>,
+    pub attempted_fix: Option<String>,
+    pub outcome: String,
+    pub confidence: f32,
+    pub confirmations: u32,
+    pub contradictions: u32,
+    pub shown: u32,
+    pub helped: u32,
+    pub misled: u32,
+    pub linked: Vec<u64>,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub pinned: bool,
+    /// Runs that confirmed it.
+    pub distinct_runs: u32,
+    pub last_used_ms: Option<u64>,
+    /// The signal that produced it, such as `self_admission` or `scan`.
+    pub origin: String,
+    pub topic: Option<String>,
+    pub slot: Option<String>,
+    pub why: Option<String>,
+    pub paths: Vec<String>,
+    /// What its line costs in a briefing.
+    pub tokens: u32,
+}
+
+/// Project id to display name, from the store's projects table.
+pub(crate) fn project_names(store: &SqliteStore) -> HashMap<String, String> {
+    store
+        .projects()
+        .map(|rows| rows.into_iter().map(|p| (p.id, p.name)).collect())
+        .unwrap_or_default()
+}
+
+fn scope_label(scope: &Scope, names: &HashMap<String, String>) -> String {
+    match scope {
+        Scope::Project(id) => match names.get(id) {
+            Some(name) => format!("project:{name}"),
+            None => scope.to_db(),
+        },
+        Scope::Global => scope.to_db(),
+    }
+}
+
+impl MemoryOut {
+    pub(crate) fn new(r: &MemoryRecord, names: &HashMap<String, String>) -> Self {
+        MemoryOut {
+            id: r.id.0,
+            kind: r.body.kind.as_str().into(),
+            status: r.status.as_str().into(),
+            scope: scope_label(&r.body.scope, names),
+            project_id: r.project_id.clone(),
+            source: r.body.source.as_str().into(),
+            note: r.body.note.clone(),
+            context: r.body.context.clone(),
+            error: r.body.error.as_ref().map(|e| e.as_str().to_string()),
+            attempted_fix: r.body.attempted_fix.clone(),
+            outcome: r.body.outcome.as_str().into(),
+            confidence: r.confidence.value(),
+            confirmations: r.confirmations,
+            contradictions: r.contradictions,
+            shown: r.feedback.shown,
+            helped: r.feedback.helped,
+            misled: r.feedback.misled,
+            linked: r.body.linked.iter().map(|l| l.0).collect(),
+            created_ms: to_ms(r.created_at),
+            updated_ms: to_ms(r.updated_at),
+            pinned: r.pinned,
+            distinct_runs: r.distinct_runs,
+            last_used_ms: r.last_used_at.map(to_ms),
+            origin: r.body.meta.origin.as_str().into(),
+            topic: r.body.meta.topic.map(|t| t.as_str().to_string()),
+            slot: r.body.meta.slot.clone(),
+            why: r.body.meta.why.clone(),
+            paths: r.body.meta.paths.clone(),
+            tokens: match r.tokens {
+                0 => estimate_tokens(&render_compact_line(r)) as u32,
+                n => n,
+            },
+        }
+    }
+}
+
+/// Opens the memory database only if it exists, so looking never creates one.
+pub fn open_memory(state_dir: &Path) -> Result<Option<SqliteStore>, String> {
+    let config = load_config(state_dir).unwrap_or_default();
+    let path = memory_path(state_dir, &config);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    SqliteStore::open(&path)
+        .map(Some)
+        .map_err(|e| format!("could not open {}: {e}", path.display()))
+}
+
+pub fn memory_list(state_dir: &Path, include_inactive: bool) -> Result<Vec<MemoryOut>, String> {
+    let Some(store) = open_memory(state_dir)? else {
+        return Ok(Vec::new());
+    };
+    let names = project_names(&store);
+    let mut records: Vec<MemoryOut> = store
+        .all(include_inactive)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map(|r| MemoryOut::new(r, &names))
+        .collect();
+    records.sort_by_key(|r| std::cmp::Reverse(r.updated_ms));
+    Ok(records)
+}
+
+pub fn memory_for_run(state_dir: &Path, id: &str) -> Vec<MemoryOut> {
+    open_memory(state_dir)
+        .ok()
+        .flatten()
+        .and_then(|store| {
+            let names = project_names(&store);
+            store
+                .records_for_run(id)
+                .ok()
+                .map(|records| records.iter().map(|r| MemoryOut::new(r, &names)).collect())
+        })
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryOut {
+    pub at_ms: u64,
+    pub change: String,
+    pub reason: String,
+}
+
+pub fn memory_history(state_dir: &Path, id: u64) -> Result<Vec<HistoryOut>, String> {
+    let Some(store) = open_memory(state_dir)? else {
+        return Ok(Vec::new());
+    };
+    Ok(store
+        .history(RecordId(id))
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|h| HistoryOut {
+            at_ms: to_ms(h.at),
+            change: h.change.as_str().into(),
+            reason: h.reason,
+        })
+        .collect())
+}
+
+// ----- settings -----
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderOut {
+    pub name: String,
+    pub kind: String,
+    pub base_url: Option<String>,
+    pub api_key_env: Option<String>,
+    /// Whether a key is set. The key itself never leaves the backend.
+    pub key_set: bool,
+    /// `env` when the environment variable is set, `saved` when the key is in the key
+    /// store, `missing` otherwise.
+    pub key_source: String,
+    pub from_config: bool,
+    pub about: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Settings {
+    pub state_dir: String,
+    pub config_path: String,
+    pub config_from_env: bool,
+    pub config_exists: bool,
+    pub raw: String,
+    pub parse_error: Option<String>,
+    pub default_model: Option<String>,
+    pub compact_at: Option<u64>,
+    pub memory_path: String,
+    pub memory_path_set: bool,
+    pub models: Vec<String>,
+    pub providers: Vec<ProviderOut>,
+    /// Where saved keys live, such as `Windows Credential Manager`.
+    pub key_store: String,
+    pub can_save_keys: bool,
+    /// The optional search keys for the research tools.
+    pub search_keys: Vec<SearchKeyOut>,
+}
+
+/// A search service the research tools can use with a key. Search works without one.
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchKeyOut {
+    pub name: String,
+    pub label: String,
+    pub api_key_env: String,
+    pub key_set: bool,
+    /// `env`, `saved`, or `missing`.
+    pub key_source: String,
+    pub about: String,
+}
+
+fn search_keys(store: &dyn keys::KeyStore) -> Vec<SearchKeyOut> {
+    [
+        (
+            "tavily",
+            "Tavily",
+            "Returns a short answer with its sources. Free tier at tavily.com.",
+        ),
+        (
+            "brave",
+            "Brave Search",
+            "Independent web index. Free tier at brave.com/search/api.",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, label, about)| {
+        let var = keys::SEARCH_SERVICES.iter().find(|(n, _)| *n == name)?.1;
+        let source = keys::key_source(var, name, store, &crate::keys::env_var);
+        Some(SearchKeyOut {
+            name: name.into(),
+            label: label.into(),
+            api_key_env: var.into(),
+            key_set: source != keys::KeySource::Missing,
+            key_source: crate::keys::source_name(source).into(),
+            about: about.into(),
+        })
+    })
+    .collect()
+}
+
+pub fn settings(state_dir: &Path) -> Settings {
+    let (path, from_env) = config_path(state_dir);
+    let raw = fs::read_to_string(&path).unwrap_or_default();
+    let (config, parse_error) = match Config::load(&path, from_env) {
+        Ok(config) => (config, None),
+        Err(e) => (Config::default(), Some(e.to_string())),
+    };
+    let store = keys::system_store();
+    let env = keys::lookup(&config, store.as_ref(), &crate::keys::env_var);
+    let providers = registry::list_providers(&config, &env)
+        .into_iter()
+        .map(|p| ProviderOut {
+            key_source: match &p.api_key_env {
+                Some(var) => crate::keys::source_name(keys::key_source(
+                    var,
+                    &p.name,
+                    store.as_ref(),
+                    &crate::keys::env_var,
+                ))
+                .to_string(),
+                None => "none".to_string(),
+            },
+            name: p.name,
+            kind: p.kind.to_string(),
+            base_url: p.base_url,
+            api_key_env: p.api_key_env,
+            key_set: p.key_set,
+            from_config: p.from_config,
+            about: p.about,
+        })
+        .collect();
+    Settings {
+        state_dir: state_dir.display().to_string(),
+        config_path: path.display().to_string(),
+        config_from_env: from_env,
+        config_exists: path.is_file(),
+        raw,
+        parse_error,
+        default_model: config.default_model.clone(),
+        compact_at: config.compaction.compact_at,
+        memory_path: memory_path(state_dir, &config).display().to_string(),
+        memory_path_set: config.memory.path.is_some(),
+        models: config.models.keys().cloned().collect(),
+        providers,
+        key_store: store.describe().to_string(),
+        can_save_keys: store.can_save(),
+        search_keys: search_keys(store.as_ref()),
+    }
+}
+
+/// Saves the config file after checking it parses the way the CLI will read it. A file
+/// that puts a key in the config is refused by the same check the CLI uses.
+pub fn save_settings(state_dir: &Path, raw: &str) -> Result<Settings, String> {
+    Config::parse(raw).map_err(|e| e.to_string())?;
+    let (path, _) = config_path(state_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+    }
+    fs::write(&path, raw).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(settings(state_dir))
+}
+
+/// Model specs worth offering in the picker: the config default, configured models, and
+/// the models of recent runs, without repeats.
+pub fn model_suggestions(state_dir: &Path, recent: &[RunSummary]) -> Vec<String> {
+    let config = load_config(state_dir).unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |m: &str| {
+        let m = m.trim();
+        if !m.is_empty() && m.contains(':') && !out.iter().any(|o| o == m) {
+            out.push(m.to_string());
+        }
+    };
+    if let Some(m) = &config.default_model {
+        push(m);
+    }
+    for m in config.models.keys() {
+        push(m);
+    }
+    for run in recent {
+        push(&run.model);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_memory_list_names_projects_instead_of_showing_ids() {
+        use makingrest_memory::{Origin, ProjectIdentity, Proposed, RecordKind};
+        let state = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let project = ProjectIdentity::resolve(work.path());
+        {
+            let mut store = SqliteStore::open(state.path().join(MEMORY_DB)).unwrap();
+            store.upsert_project(&project).unwrap();
+            store
+                .place(Proposed {
+                    run_id: "r1".into(),
+                    project_id: Some(project.id.clone()),
+                    kind: RecordKind::Fact,
+                    origin: Origin::Note,
+                    topic: None,
+                    slot: None,
+                    trigger: "running the tests".into(),
+                    action: "cargo test".into(),
+                    why: None,
+                    paths: vec![],
+                    check: None,
+                    evidence: vec![],
+                })
+                .unwrap();
+        }
+        let list = memory_list(state.path(), false).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].scope, format!("project:{}", project.name));
+        assert_eq!(list[0].project_id.as_deref(), Some(project.id.as_str()));
+        assert_eq!(memory_for_run(state.path(), "r1")[0].scope, list[0].scope);
+    }
+
+    #[test]
+    fn run_ids_are_found_in_cli_output() {
+        let out = "run 20261207T143100Z-3f2a\nlog C:\\x\\events.jsonl\n";
+        assert_eq!(
+            run_id_from_output(out).as_deref(),
+            Some("20261207T143100Z-3f2a")
+        );
+        let resumed = "resuming run 20261207T143100Z-3f2a\nlog x\n";
+        assert_eq!(
+            run_id_from_output(resumed).as_deref(),
+            Some("20261207T143100Z-3f2a")
+        );
+        assert_eq!(run_id_from_output("error: no model\n"), None);
+        assert_eq!(run_id_from_output("run ../x\n"), None);
+    }
+
+    #[test]
+    fn requests_become_cli_arguments() {
+        let req = StartRequest {
+            goal: Some("  make hello.txt ".into()),
+            model: Some("openrouter:minimax/minimax-m4".into()),
+            workdir: "C:\\work".into(),
+            verify: vec!["cargo test".into(), " ".into()],
+            windows: vec!["Notepad".into()],
+            allow_control: true,
+            max_steps: Some(20),
+            ..Default::default()
+        };
+        let args = run_args(&req).unwrap();
+        assert_eq!(
+            args,
+            [
+                "run",
+                "--quiet",
+                "--goal",
+                "make hello.txt",
+                "--workdir",
+                "C:\\work",
+                "--model",
+                "openrouter:minimax/minimax-m4",
+                "--verify",
+                "cargo test",
+                "--window",
+                "Notepad",
+                "--allow-control",
+                "--max-steps",
+                "20"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_goal_file_wins_and_overrides_become_flags() {
+        let req = StartRequest {
+            goal: Some("ignored".into()),
+            goal_file: Some("goal.json".into()),
+            workdir: ".".into(),
+            ..Default::default()
+        };
+        let args = run_args(&req).unwrap();
+        assert!(args.windows(2).any(|w| w == ["--goal-file", "goal.json"]));
+        assert!(!args.contains(&"--goal".to_string()));
+
+        let overrides = StartRequest {
+            goal: Some("x".into()),
+            workdir: ".".into(),
+            no_allow_control: true,
+            no_default_checks: true,
+            ..Default::default()
+        };
+        let args = run_args(&overrides).unwrap();
+        assert!(args.contains(&"--no-allow-control".to_string()));
+        assert!(args.contains(&"--no-default-checks".to_string()));
+        assert!(run_args(&StartRequest::default()).is_err());
+        let bad_model = StartRequest {
+            goal: Some("x".into()),
+            workdir: ".".into(),
+            model: Some("gpt-4o".into()),
+            ..Default::default()
+        };
+        assert!(run_args(&bad_model).is_err());
+    }
+
+    #[test]
+    fn resume_can_set_the_step_limit() {
+        let args = resume_args(&ResumeRequest {
+            run: "20261207T143100Z-3f2a".into(),
+            max_steps: Some(25),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(&args[args.len() - 2..], ["--max-steps", "25"]);
+        assert!(
+            resume_args(&ResumeRequest {
+                run: "20261207T143100Z-3f2a".into(),
+                max_steps: Some(0),
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
+    #[test]
+    fn resume_needs_a_real_run_id() {
+        let ok = resume_args(&ResumeRequest {
+            run: "20261207T143100Z-3f2a".into(),
+            allow_control: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            ok,
+            [
+                "resume",
+                "--quiet",
+                "--run",
+                "20261207T143100Z-3f2a",
+                "--allow-control"
+            ]
+        );
+        assert!(
+            resume_args(&ResumeRequest {
+                run: "..\\x".into(),
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn long_strings_are_cut_for_the_window() {
+        let mut value = json!({"content": "a".repeat(MAX_FIELD + 10), "n": 3, "list": ["short"]});
+        trim_value(&mut value);
+        let content = value["content"].as_str().unwrap();
+        assert!(content.starts_with(&"a".repeat(MAX_FIELD)));
+        assert!(content.ends_with("[10 more characters in the log]"));
+        assert_eq!(value["list"][0], "short");
+    }
+
+    #[test]
+    fn runs_are_read_from_the_event_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let id = "20261207T143100Z-3f2a";
+        let events = paths::events_path(state, id);
+        fs::create_dir_all(events.parent().unwrap()).unwrap();
+        let lines = [
+            json!({"seq": 0, "at_ms": 1000, "kind": "run_started", "data": {"goal": "say hi", "model": "fake", "workdir": "C:\\w"}}),
+            json!({"seq": 1, "at_ms": 1100, "kind": "model_message", "data": {"step": 1, "text": "hi", "tool_calls": []}}),
+            json!({"seq": 2, "at_ms": 1200, "kind": "run_ended", "data": {"end": "finished", "steps": 1, "tool_calls": 0}}),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        fs::write(&events, text).unwrap();
+        assert_eq!(run_ids(state), [id]);
+        let summary = summarize(state, id, None, false);
+        assert_eq!(summary.goal, "say hi");
+        assert_eq!(summary.status, "finished");
+        assert_eq!(summary.steps, 1);
+        assert_eq!(summary.started_ms, 1000);
+        assert!(!summary.resumable);
+        let later = events_from(state, id, 1);
+        assert_eq!(later.len(), 2);
+        assert_eq!(later[0].kind, json!("model_message"));
+    }
+
+    #[test]
+    fn a_run_summary_carries_its_tokens_and_live_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let id = "20261207T143100Z-3f2b";
+        let events = paths::events_path(state, id);
+        fs::create_dir_all(events.parent().unwrap()).unwrap();
+        let lines = [
+            json!({"seq": 0, "at_ms": 1000, "kind": "run_started", "data": {"goal": "g", "model": "fake", "workdir": "C:\\w", "compact_at_tokens": 256000, "context_window": 400000}}),
+            json!({"seq": 1, "at_ms": 1100, "kind": "model_message", "data": {"step": 1, "text": "hi", "tool_calls": [],
+                "usage": {"prompt_tokens": 900, "completion_tokens": 100, "cached_tokens": 400},
+                "context": {"tokens": 1000, "limit": 400000, "compact_at": 256000}}}),
+            json!({"seq": 2, "at_ms": 1200, "kind": "model_message", "data": {"step": 2, "text": "", "tool_calls": [],
+                "usage": {"prompt_tokens": 1500, "completion_tokens": 50},
+                "context": {"tokens": 1550, "limit": 400000, "compact_at": 256000}}}),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        fs::write(&events, text).unwrap();
+        let summary = summarize(state, id, None, false);
+        assert_eq!(summary.tokens.totals.input, 2400);
+        assert_eq!(summary.tokens.totals.output, 150);
+        assert_eq!(summary.tokens.totals.cached, 400);
+        assert_eq!(summary.tokens.context_tokens, 1550);
+        assert_eq!(summary.tokens.context_limit, Some(400_000));
+        assert_eq!(summary.tokens.compact_at, Some(256_000));
+        assert!(!summary.live);
+    }
+
+    #[test]
+    fn settings_list_the_search_keys_without_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings(dir.path());
+        let names: Vec<&str> = s.search_keys.iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(names, ["tavily", "brave"]);
+        assert_eq!(s.search_keys[0].api_key_env, "TAVILY_API_KEY");
+        assert!(s.search_keys.iter().all(|k| !k.about.is_empty()));
+        // They are search services, not model providers.
+        assert!(
+            s.providers
+                .iter()
+                .all(|p| p.name != "brave" && p.name != "tavily")
+        );
+    }
+
+    #[test]
+    fn screenshots_must_be_plain_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "20261207T143100Z-3f2a";
+        let screens = paths::run_dir(dir.path(), id).join("screens");
+        fs::create_dir_all(&screens).unwrap();
+        fs::write(screens.join("screen-0001.png"), [1u8, 2, 3]).unwrap();
+        assert_eq!(screens_of(dir.path(), id), ["screen-0001.png"]);
+        assert_eq!(
+            screenshot(dir.path(), id, "screen-0001.png").unwrap(),
+            "data:image/png;base64,AQID"
+        );
+        assert!(screenshot(dir.path(), id, "..\\goals.db").is_err());
+        assert!(screenshot(dir.path(), "../x", "a.png").is_err());
+    }
+
+    #[test]
+    fn settings_refuse_keys_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(save_settings(dir.path(), "[providers.openai]\napi_key = \"sk-1\"\n").is_err());
+        let saved = save_settings(dir.path(), "default_model = \"ollama:llama3.2\"\n").unwrap();
+        assert_eq!(saved.default_model.as_deref(), Some("ollama:llama3.2"));
+        assert!(saved.config_exists);
+        assert!(saved.providers.iter().any(|p| p.name == "openrouter"));
+    }
+}

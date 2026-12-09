@@ -1,0 +1,446 @@
+# Using MakingRest
+
+A model takes steps toward a goal using a shell and file tools, and every step is written to an event log on disk. A goal can come with checks, commands that must succeed or images that must show something, before the run counts as done. Failures and the fixes that worked go into a living memory that later runs use. A killed run can be resumed. On Windows a run can also look at windows you approve and, when you allow it, use the mouse and keyboard in them. See [Seeing and driving the desktop](#seeing-and-driving-the-desktop).
+
+## Running a goal
+
+From the repository root:
+
+```
+cargo run -p makingrest-cli -- run --goal "Create a file named hello.txt containing the word hello" --model fake --workdir <folder>
+```
+
+Options:
+
+* `--goal` is what the agent should get done.
+* `--verify "<command>"` adds a check: a command that must exit with 0. It can be repeated. See [Goals and checks](#goals-and-checks).
+* `--goal-file <file>` reads the goal and its checks from a JSON file instead.
+* `--model` is one of:
+  * `fake`, a built in script that writes `hello.txt`, reads it back, and finishes. It ignores the goal. It exists so the loop can be tested without a key.
+  * `fake:<script.json>`, a script of your own. The file is a JSON array of replies, each with optional `text` and a list of `tool_calls`, for example `[{"tool_calls": [{"name": "finish", "arguments": {"summary": "done"}}]}]`.
+  * `<provider>:<model>`, a real model, for example `anthropic:claude-sonnet-4-5`, `openai:gpt-4.1`, `gemini:gemini-2.5-flash`, `ollama:llama3.2`, or `openrouter:openai/gpt-4o-mini`. Use a model that supports tool calls. [providers.md](providers.md) lists every provider.
+
+  Without `--model`, the run uses `default_model` from the config file.
+* `--base-url` and `--api-key-env` point a provider somewhere else, or give `compat` the server and key variable it needs.
+* `--config` reads a config file other than `config.toml` in the state folder.
+* `--workdir` is the folder the agent works in. It defaults to the current folder.
+* `--max-steps` is the most model calls the run may make. The default is 50.
+* `--max-time` is the wall clock limit, such as `90s`, `15m`, or `2h`. The default is `30m`.
+* `--shell-timeout` is the longest one shell command may run. The default is `2m`.
+* `--image <file>` attaches a png, jpg, gif, or webp image to the goal. It can be repeated.
+* `--verify-timeout` is the longest one check may run. The default is `10m`.
+* `--project <name>` names the memory scope for the run. It defaults to the name of the working folder.
+* `--compact-at <tokens>` sets when the conversation is compacted. See [Compaction](#compaction).
+* `--git-checkpoints` commits the working folder at the start and each time a check passes. It needs a git repository, and it is what lets a stuck run roll back.
+* `--state-dir` changes where run data is kept.
+* `--quiet` stops events being printed while the run goes.
+* `--window <title>`, `--process <exe>`, `--full-screen`, `--allow-control`, `--visual "<description>"`, and `--judge-model` are the desktop options. See [Seeing and driving the desktop](#seeing-and-driving-the-desktop).
+
+The run ends when every check passes, when the model calls `finish` on a run with no checks, when a budget runs out, when the model replies twice in a row without calling a tool, when the model keeps failing, or when the run is stuck and has tried everything on the escalation ladder. The exit code is 0 for verified or finished, 3 for stopped without finishing, 4 for a model error, 5 for stuck, 7 for stopped by you with the stop hotkey or `makingrest stop`, and 1 for a setup problem such as a missing key. When a run stops without finishing, the last line says how to resume it.
+
+## Goals and checks
+
+A check is a command that runs in the working folder, in the same shell the shell tool uses (Windows PowerShell on Windows, `sh` elsewhere). It passes when it exits with the expected code, 0 by default.
+
+```
+makingrest run --goal "Make the tests pass" --verify "cargo test" --model <provider>:<model> --workdir <project>
+```
+
+The model's `finish` call is only a claim. When it calls `finish`, the runtime runs every open check. If one fails, the model sees the output and keeps working. The run ends as verified only when all of them pass. The model can also call `verify` to run the checks at any time. The checks run once before the first step too, so the starting failure is on record, and a goal whose checks already pass ends right away.
+
+A goal file has this shape:
+
+```
+{
+  "goal": "Make the tests pass and keep clippy clean",
+  "criteria": [
+    {"description": "unit tests", "verify": {"kind": "command", "command": "cargo test"}},
+    {"verify": {"kind": "command", "command": "cargo clippy -- -D warnings", "expect_exit": 0}}
+  ]
+}
+```
+
+A visual check looks at an image and decides whether it shows something:
+
+```
+{"verify": {"kind": "visual", "description": "the heading reads MakingRest", "image": "shot.png"}}
+{"verify": {"kind": "visual", "description": "the dialog says Saved", "window": "Notes"}}
+{"verify": {"kind": "visual", "description": "the home page", "image": "shot.png", "reference_image": "expected.png", "threshold": 0.02}}
+```
+
+The picture comes from `image`, a PNG in the working folder, or else from a capture of the approved window whose title contains `window`, or of the front most approved window. With `reference_image` the picture is compared pixel by pixel with that PNG and passes when no more than `threshold` of the pixels differ (0.01 by default). A judge model reads `description` and says pass or fail when there is no reference, or when `"judge": true` is set. Every part that is set up has to pass. `--visual "<description>"` on the command line adds a check of the front most approved window.
+
+The judge is `--judge-model`, or the run's own model when it is a real one that takes images. `--judge-model recorded:<file>` replays verdicts recorded earlier, which is how tests run visual checks without a key. A visual check that has no judge to ask fails and says so.
+
+Manual checks are not supported, and a goal file that uses one is refused. Budgets are steps and wall clock time only (`--max-steps`, `--max-time`). There is no money budget.
+
+Each time a check passes for the first time, the runtime takes a checkpoint: a snapshot of the task list, a hash of the working folder, and the run state, plus a git commit when `--git-checkpoints` is on. Checkpoints are in `goals.db` in the state folder.
+
+## Resuming a run
+
+If a run is killed or stops, continue it with:
+
+```
+makingrest resume --run <run id>
+```
+
+Resume rebuilds the conversation from the event log and the run state from the task store. Any tool call that never got a result is answered as interrupted, so the model knows its effect is unknown. Then every check runs again, including ones that had passed, because the kill may have landed in the middle of a change. Steps already in the log are not taken again.
+
+Resume uses the model the run started with unless `--model` says otherwise. `--max-steps` and `--max-time` replace the budget for the whole run, counting what was already used. A run that ended as verified or finished cannot be resumed. A run that got stuck can be, after you have had a look, and its escalation ladder starts over.
+
+## Talking to a run
+
+A run is a conversation, and you can join it while it works:
+
+```
+makingrest say <run id> "use tabs, not spaces"
+makingrest status --run <run id>
+```
+
+`say` drops your message in the run's `inbox` folder. A run that is going reads it at the start of its next step and sees it as a message from you, so it can change course or answer a question in a short reply. A run that is not going, including one that finished or was stopped, is continued with your message as a follow up, with a fresh step budget (`--max-steps` sets it). Add `--no-resume` to only queue the message. Because the inbox is a folder, the same works from the app, the command line, or a run started by either.
+
+`status` shows whether the run is going, its steps, its tokens, and any messages still waiting to be read.
+
+## Tokens
+
+Every reply from the model is logged with the tokens the provider reported: sent, written, and the part served from a cache when the provider says so. The run view shows how full the conversation is against the model's window, with a mark where automatic compaction happens (256,000 tokens unless set lower), and the totals burned. `makingrest runs` shows a total per run, and `status` and the last line of `run` and `resume` show the same numbers. The totals come from the log, so they carry on across a resume.
+
+## Memory
+
+Memory lives in `memory.db` in the state folder, or wherever `[memory] path` in the config file points. It follows [design/memory.md](design/memory.md). In short:
+
+* When an action fails (a check, a shell command, a file edit), the failure is written down in the same step with a fingerprint of the error. Secrets in the error text are masked first: API keys, tokens, passwords in URLs, private keys, and the values of environment variables whose names contain KEY, TOKEN, SECRET, PASSWORD, or CREDENTIAL.
+* Changes made after a failure are linked to it. If the same failure comes back, they are marked as not working. If the action passes, they are marked as the fix and a lesson is written with the same fingerprint, so the next run that hits that failure is told what worked.
+* Before a risky action (a file edit or a shell command that is not a test run) or a repeated one, the runtime looks up matching records and shows them to the model as a briefing. Afterwards it compares what happened with what the records predicted. A record that keeps being right gains confidence. One that is wrong loses it, is flagged below 0.4, and is retired below 0.15. Every change is kept in a history table.
+* The model can save its own notes with the `memory_note` tool. They start as claims at confidence 0.5. Notes you add by hand start at 0.8.
+* Every run keeps a ledger of what it tried and how it went: the exact action, how many times, how many of those changed anything, and what the failure was. The ledger is what stops a loop (see below).
+* Memory records carry a second score next to confidence: whether showing them has helped. A record that was shown and the action then worked is credited; one that was shown and the action failed anyway is marked against. Records that have helped rank above records nobody has tried, which rank above records that have misled.
+
+To look at memory:
+
+```
+makingrest memory                     # active records
+makingrest memory --all               # include flagged, retired, and superseded ones
+makingrest memory --run <run id>      # records with evidence from one run
+makingrest memory --id 3              # one record in full, with its links and history
+makingrest memory --add "The build needs Node 20" --project myapp
+```
+
+### What a run learned
+
+When a run ends it writes down what it learned, so the next run starts higher up:
+
+* A check that went from failing to passing becomes a lesson naming the change that made it pass.
+* A check that never passed becomes a failure record, so the next run is briefed about it before it spends the same steps.
+* Memory records whose advice helped are credited, and ones that were shown and failed every time are marked as worth a look.
+
+Where the run can see a change to the project that would help, it writes a proposal. A check that failed many times across many different attempts is usually a check that is asking for something the goal cannot deliver, and the run says so. **Proposals are never applied.** The runtime does not edit your files, change a check, or lower a threshold on its own. It writes down what it saw and what it suggests.
+
+```
+makingrest debrief --run <run id>     # what the run learned and what it suggests
+```
+
+### When a run is stuck
+
+Stuck is measured, not guessed: the same failure three times within ten steps, no change to the working folder for five steps (and, on a run that can see the screen, no change to the approved window either), or too many steps on one check (40, or twice the median of the checks already passed). When a signal fires, the runtime climbs one rung and waits three steps before the next:
+
+1. Consult memory about the failure and show what it finds.
+2. Forbid: approaches that memory is confident do not work (confidence 0.6 or more) are refused if the model repeats them exactly.
+3. Ask for a clearly different approach. This rung is used twice.
+4. Fresh context: the conversation is replaced by a short brief with the goal, the checks, what failed, and what was tried, plus the hash of the working folder and of the screen so the model knows where things stand. On a desktop run it is told to take a new screenshot before it acts.
+5. Roll back to the last git checkpoint and start fresh again. Without `--git-checkpoints` this rung is skipped.
+6. Stop and print a report, with exit code 5. On a desktop run the report names the last screenshot.
+
+Passing a check resets the ladder.
+
+The ladder is the slow path. The fast path is the ledger, and it does not wait for a signal:
+
+* **An identical repeat is refused before it runs.** Once the same exact action has been tried twice and has not once worked, the third attempt is refused with the reason, how many times it was tried, and the memory record that holds the detail. This covers the two ways an agent loops: the same command failing the same way, and the same click landing and changing nothing. An action that has ever worked is never refused, however often it repeats.
+* **The shape of the loop is named.** When the ladder does fire, the runtime reads the ledger and says which way out applies: one action repeated (do not run it again), several differently worded attempts into the same failure (change the approach, not the phrasing), several actions that all changed nothing (the window is not showing what the model thinks, so look again), or the same failure with nothing moving (something has to change before this can pass). This replaces a bare "you are stuck" with the specific thing that is wrong.
+* **A fresh context is told what worked.** The brief after a reset lists what has worked on the current check and what has not, so a new context starts from the useful part instead of rediscovering the rest.
+
+## Memory v2
+
+Memory v2 keeps memory short and checked. The design is in [memory-v2.md](memory-v2.md) and the measured results in [memory-v2-results.md](memory-v2-results.md).
+
+What changes for a run:
+
+1. Memory belongs to a project, found from the repository's first commit, its remote, or its folder. Two folders with the same name stay apart, and a clone keeps its memory. Records can also be global.
+2. The run starts with a short project card in the system message: the commands, layout, conventions, gotchas, and decisions memory knows for this project. After that, memory speaks only when something calls for it, such as a risky action, a failure memory has seen before, or the first touch of a file it has notes about. The model can ask with the `memory_search` tool.
+3. The runtime notices more than failures: the model saying it was wrong, a revert, a correction you type, a command that worked, and a fix whose check still passes at run end. These wait as candidates and are tidied into records at run end.
+4. Memory has token budgets for the start, each step, a stuck run, and after a compaction, and a cap for the whole run.
+
+The `[memory]` section of the config file:
+
+```toml
+[memory]
+enabled = true            # false gives each run an empty memory of its own
+curate = "balanced"       # off, rules, balanced, or model
+capture_self_admissions = true
+capture_corrections = true
+capture_wins = true
+scan_project = true
+start_budget = 1200
+step_budget = 300
+stuck_budget = 600
+compaction_budget = 1500
+run_budget = 12000
+embeddings = "off"        # the only value
+```
+
+Looking after memory by hand:
+
+```
+makingrest memory list                          # active and flagged records
+makingrest memory show 12                       # one record with its history
+makingrest memory pin 12                        # always on the card or start briefing
+makingrest memory edit 12 --action "new text"   # your words, checked for secrets again
+makingrest memory scope 12 global               # or a project name
+makingrest memory merge 12 15                   # fold 15 into 12
+makingrest memory retire 12                     # and restore 12 to bring it back
+makingrest memory delete 12                     # retire it and never capture it again
+makingrest memory purge 12 --yes                # remove it for good, leaving a tombstone
+makingrest memory card                          # the project card exactly as a run sees it
+makingrest memory why <run id>                  # what a run was shown and what it wrote
+makingrest memory export --out memory.md        # and memory import memory.md
+makingrest memory tidy                          # curate now
+makingrest memory stats                         # tokens, repeat rates, and store health
+```
+
+The Memory view in the app does the same with Project, Global, This run, and Needs a look tabs and a card editor.
+
+## Compaction
+
+When the conversation reaches the limit, the runtime replaces it with a brief: the goal, every check and whether it has passed, the failures still open with their memory ids, the approaches it will refuse, the recent actions, and a fresh memory briefing. Memory is written as things happen, so nothing is lost with the old transcript. The compaction is logged with the new messages, so a resume rebuilds the same conversation.
+
+The limit is 256,000 tokens, or 80 percent of the model's context window when that is smaller (the window comes from the model's capabilities, see [providers.md](providers.md)). Change it with `--compact-at` or in the config file:
+
+```
+[compaction]
+compact_at = 128000
+
+[memory]
+path = "memory.db"
+```
+
+Tokens are estimated as one per four characters of text, plus four per message, 1000 per image, and the tool definitions once. When the provider reports how many tokens the last request used, the larger of the two numbers counts.
+
+If compacting would happen a third time within ten steps, or the brief alone is over the limit, the run stops instead of compacting over and over. Raise the limit or split the goal.
+
+## Tools
+
+* `shell` runs a command in the working directory. On Windows it uses Windows PowerShell (`powershell.exe`). Elsewhere it uses `sh`. Each command has a timeout, after which the process and anything it started are killed. Each output stream is capped at 64 KiB, keeping the start and the end.
+* `read_file`, `write_file`, and `edit_file` work on text files inside the working directory. `edit_file` replaces exact text and refuses to guess when the text matches more than once.
+* `finish` claims the goal is met. With checks, the runtime runs them and the run only ends if they pass. Without checks, the run ends.
+* `verify` runs the open checks now. It is only offered when the goal has checks.
+* `memory_note` saves a lesson, fact, failure, or preference to memory.
+* `web_search` and `web_fetch`, the research tools, are on by default. `web_search` finds pages and needs no key: it uses DuckDuckGo, or Tavily or Brave Search when a key for one is saved or set as `TAVILY_API_KEY` or `BRAVE_API_KEY` (Tavily first, then Brave, then DuckDuckGo, and a failing key falls through to the next). `web_fetch` reads a page and returns its text without scripts, menus, and footers, cut to a length the model chooses and pageable with `start`. It reads HTML, plain text, and JSON, and says plainly when a page is a PDF or needs JavaScript. Turn research off with `research = false` under `[run]`, `--no-research` on `run` or `resume`, or the switch in Settings.
+* The desktop tools, on a run with `--window` or `--full-screen`, are in [the next section](#seeing-and-driving-the-desktop).
+
+The file tools refuse paths outside the working directory. The shell tool is not sandboxed. It runs as you, with your permissions. Point runs at a folder you are happy for it to change, and do not run it with a real model against anything you cannot afford to lose.
+
+## Where run data goes
+
+The state folder is, in order:
+
+1. `--state-dir`, if given.
+2. `MAKINGREST_HOME`, if set.
+3. On Windows, `%LOCALAPPDATA%\MakingRest`.
+4. Elsewhere, `$XDG_STATE_HOME/makingrest`, or `~/.local/state/makingrest`.
+
+Each run gets `runs/<run id>/events.jsonl` in that folder. The task store and checkpoints are in `goals.db` and memory is in `memory.db`, both in the state folder itself. The run id is the UTC start time plus a short suffix, such as `20261207T144428Z-79a0`. Each line is one event:
+
+```
+{"seq":4,"at_ms":1796741068123,"kind":"tool_result","data":{"step":1,"id":"fake_1_0","name":"write_file","ok":true,"content":"wrote 5 bytes to hello.txt"}}
+```
+
+Event kinds are `run_started`, `user_message`, `model_message`, `tool_call`, `tool_result`, `model_error`, `run_ended`, `run_resumed`, `verification`, `checkpoint`, `memory`, `stuck`, `compaction`, and `desktop`. A `desktop` event is written for every mouse or keyboard action and for every refusal, with the reason. Messages the runtime adds, such as check reports and memory briefings, are `user_message` events from `runtime`. A `model_message` includes any reasoning the model returned with the reply. Each line is flushed to disk before the next step, so the log is readable after a crash. Images attached with `--image` are logged by name and size only. Screenshots are saved as PNG files in `runs/<run id>/screens` and logged by path, so a resumed run shows the model the same pictures.
+
+To read a log:
+
+```
+cargo run -p makingrest-cli -- runs
+cargo run -p makingrest-cli -- log --run <run id>
+cargo run -p makingrest-cli -- log --run <run id> --json
+```
+
+## Seeing and driving the desktop
+
+This part works on Windows and was tested on Windows 11. The desktop commands are for Windows, and on Linux they say so. The recorded variants below work on Linux too.
+
+A run only sees windows you name:
+
+```
+makingrest run --goal "Fill in the form and press Save" --window "Expense Form" --allow-control --model <provider>:<model>
+```
+* `--window <title>` approves every window whose title contains that text, ignoring case, plus the dialogs those windows open. It can be repeated. `--process <exe>` approves every window of an app by its executable name, such as `notepad.exe`, which holds when the title changes as the app works. It can be repeated too. `--full-screen` approves the whole desktop instead.
+* Without `--allow-control` the agent can look (screenshots and the UI tree) but cannot click or type. `resume` never carries control over on its own: pass `--allow-control` again.
+* To stop a run that has control, press Ctrl+Alt+Backspace, or run `makingrest stop --run <run id>` from another terminal. The run stops before its next step or its next action, with exit code 7, and can be resumed.
+* MakingRest runs as a normal program under your account. It is not a Windows service and should not be run as one, because a service has no desktop to see.
+
+### What the agent can do
+
+* `screenshot` captures an approved window. The image is shrunk to fit 1280 by 800 and sent to the model with the next message. Click coordinates are pixels in that image, and the runtime maps them back to the screen, even if the window moved since. The last three screenshots stay in the conversation and older ones are replaced by a note. Giving `x`, `y`, `width`, and `height` zooms into that part of the last screenshot at full resolution, and click coordinates then refer to the zoomed image.
+* `ui_tree` reads the window's accessibility tree: buttons, text boxes, menus, and their text. Each element gets an id such as `e7`, and `find` narrows the list. Elements also carry the state that matters for acting on them: whether a check box is on, whether a list or tab item is selected, whether a menu is open, and whether a control is disabled. A password field is marked and its text is never read.
+* `list_windows` lists the approved windows that are open.
+* `wait_for_screen` waits until an approved window stops changing and returns as soon as it is still, or fails after 15 seconds. It saves the model from guessing how long to wait for an app that is loading.
+* `open_browser` opens a page in Edge or Chrome with a clean temporary profile, so the agent can look at something it built. It takes an http or https address, or an HTML file inside the working folder. The browser window is approved for the run and closed at the end.
+* With `--allow-control`: `click`, `type_text`, `press_key`, `scroll`, `drag`, `hover`, `focus_window`, `desktop_batch`, and `close_window`. Anything that takes a point also takes an element, by id or by its exact role or name, such as `"element": "Done"`. `hover` moves the pointer without pressing, for a tooltip or a hover menu. `focus_window` brings a window to the front so keys go to it without a click.
+* `desktop_batch` runs several actions in one call, in order, and stops at the first step the guard refuses. Use it when the whole sequence is already known, such as click a field, type, press Tab, type again. It is the difference between filling a form in one step and one step per field, and the steps do not wait for the screen between each other. It takes up to 20 steps.
+
+After an action the runtime waits for the window to stop changing rather than for a fixed time, so a quick click is not padded out and a slow app is still given the time it needs. A window that is already still is confirmed in a few tens of milliseconds.
+
+### What is refused
+
+Every refusal is written to the log as a `desktop` event and shown to the model, so it can adjust.
+
+* A click, scroll, hover, or drag whose point is not on an approved window, or is on a window that covers it. When an approved window is only covered by another one, it is brought to the front first and the point is checked again.
+* A window that appears on top between the check and the press. The pointer is moved to the point first, and what is under it there is checked again, so a notification or a dialog that pops up takes no click.
+* Typing when an approved window is not in front. Text is typed in short pieces, with a check before each that the approved window still has focus.
+* Key combinations that switch windows or open system screens, such as the Windows key, Alt+Tab, Ctrl+Esc, and Ctrl+Alt+Del, and the stop hotkey itself.
+* Anything at all while the screen is locked. The lock is read from the input desktop Windows gives the process, so it is caught even when no lock screen window is in front.
+* A point the pointer cannot be moved to. The position is read back after every move, so a click never lands somewhere other than where it was aimed.
+
+### Desktop commands
+
+```
+makingrest windows                                    # monitors and open windows
+makingrest monitors                                   # monitors with names, sizes, scale, and stable ids
+makingrest monitors --identify                        # flash each monitor's number on its screen
+makingrest windows --at 640,400                       # which window is at a point
+makingrest capture --window "Calculator" --out frame.png
+makingrest drive --demo                               # the control self test
+makingrest verify-visual --image shot.png --goal "the heading reads MakingRest" --model <provider>:<model>
+makingrest stop --run <run id>
+```
+
+Coordinates are physical pixels on the whole desktop, so a 4K screen at 200 percent scaling is 3840 wide, not 1920. Captures use DXGI desktop duplication for monitors and the window's own drawing for windows, so a window behind others is still captured. GDI is the fallback for both. The first frame a fresh duplication hands out is sometimes black, so a black frame is read again before it is taken as a real black screen. The duplication object is released after each capture, so a run never stops you sharing or recording your screen. A frame captured a moment ago for the same area is reused while it is fresh, so the probes the runtime does around one action cost one real capture instead of three. The screen hash is read from a few dozen rows of the frame rather than all of it, which is what makes "did anything change" cost well under a millisecond on a 4K screen.
+
+`drive --demo` starts `makingrest-helper`, a small window from this repo with a text box and a Done button. A scripted model takes a screenshot, reads the UI tree, types a known line into the text box, tries a click outside the window and the Windows key (both refused and logged), and presses Done. The helper reports what it received, and the demo passes when that matches and both refusals are in the log. `drive --demo --recorded` does the same on an in memory desktop, which needs no display. Build the helper first with `cargo build --workspace`.
+
+`verify-visual` checks one image. `--reference <png>` compares it with a reference, and `--model <provider>:<model>` asks a model. `--model fake` replays `recorded.json` next to the image (or `--recording <file>`), and `--record` with a real model saves its verdict there. The fixtures in `fixtures/visual` were recorded that way:
+
+```
+makingrest verify-visual --image fixtures/visual/broken.png --goal "the heading reads MakingRest" --model fake   # fails, exit 6
+makingrest verify-visual --image fixtures/visual/fixed.png --goal "the heading reads MakingRest" --model fake    # passes
+```
+
+The headed tests drive the real desktop, so they are off by default. On Windows, with the screen unlocked and nothing important in front:
+
+```
+cargo build --workspace
+$env:MAKINGREST_HEADED = "1"
+cargo test -p makingrest-cli --test phase3_exit_test -- --ignored
+```
+
+## Trying a real model
+
+Each provider reads its key from an environment variable, such as `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY`, or from a key saved in Windows Credential Manager. The environment variable wins when both are set. The key is sent only in a request header and is never written to the event log, printed, or included in error messages. [providers.md](providers.md) has the variable for each provider. The example here uses OpenRouter.
+
+The quickest way on Windows is to save it once:
+
+```
+makingrest keys set openrouter
+```
+
+It asks for the key without showing it and saves it as `MakingRest/openrouter` in Credential Manager. The desktop app's Settings, Keys tab does the same. Or set an environment variable for your user, then open a new terminal:
+
+```
+[Environment]::SetEnvironmentVariable('OPENROUTER_API_KEY', '<your key>', 'User')
+```
+
+Then run a small goal in a scratch folder:
+
+```
+mkdir $env:TEMP\mr-try
+cargo run -p makingrest-cli -- run --goal "Create notes.md with three facts about the Rust language, then read it back" --model openrouter:openai/gpt-4o-mini --workdir $env:TEMP\mr-try --max-steps 10 --max-time 5m
+```
+
+On Linux, `export OPENROUTER_API_KEY=<your key>` in the shell first.
+
+`makingrest keys list` and `makingrest providers` show which keys are set, and where from, without showing them. Linux has no key store, so use environment variables there.
+
+## Run defaults
+
+The `[run]` section of `config.toml` holds what every run starts with, so you do not have to repeat flags. The app's Settings, Defaults tab edits the same section. A flag on the command line always wins.
+
+```
+default_model = "openrouter:stealth/tinsel-alpha"
+
+[run]
+allow_control = true          # mouse and keyboard, in approved apps only
+apps = ["notepad.exe"]        # approved by program name
+windows = []                  # approved by window title
+full_desktop = false
+checks = ["cargo test"]       # must pass before a run counts as done
+visual_checks = []            # judged from a screenshot
+max_steps = 50
+max_time = "30m"
+git_checkpoints = false
+when_stuck = "normal"         # early, normal, or patient
+monitor = "primary"           # primary, all, or a stable monitor id
+research = true               # web_search and web_fetch; false turns them off
+
+[compaction]
+compact_at = 256000
+```
+
+Checks given with `--verify` or `--visual` replace the default checks for that run, and `--no-default-checks` skips them. Windows or apps given with `--window` or `--process` replace the default ones. `--no-allow-control` turns control off for one run when the default turns it on. `when_stuck` sets how soon a run counts as stuck: `early` changes course after fewer repeats, `patient` waits longer.
+
+## The desktop app
+
+MakingRest also comes as a Windows app. It is a window over the same files the CLI uses, so anything started in one shows up in the other.
+
+* **New run.** One big box for the goal in plain words, an optional work folder, and Start. The work folder starts empty, with the placeholder `Desktop (default)`, and is never filled in from an earlier run. When it is left empty the run works in your Desktop folder, found through the Windows known folder for the Desktop, so a Desktop moved to OneDrive is found too (on Linux, the XDG desktop folder, then your home folder). The command line is unchanged: `makingrest run` without `--workdir` still uses the current folder. Everything else comes from your defaults, and a line under Start says what they are. **More options** changes things for that run only: the model (shown by name, such as MiniMax M4 through OpenRouter), mouse and keyboard on or off, more apps to approve, extra checks or skipping the default ones, step and time limits, and reading the goal from a goal file.
+* **Run view.** Steps, tool calls, and results stream in as the run goes, and what the model says in words and what you type show as chat bubbles. A message box at the bottom sends your message to the run, or continues it if it has ended. Beside the trail are how full the context window is and the tokens burned, the checks and whether each has passed, the screenshots the agent took (click one to see it full size), and the memory notes the run wrote. **Stop run** asks the run to stop the same way `makingrest stop --run <id>` and Ctrl+Alt+Backspace do. A stopped, stuck, or interrupted run shows **Resume** and **Resume with control**.
+* **Runs.** Every run in the state folder, newest first, with tabs for running, needs a look, and done.
+* **Memory.** Search and filter the living memory, see a note's confidence, track record, and history, and add a note by hand. Notes added here go through `makingrest memory --add`, so they start at the same 80 percent confidence.
+* **Settings.** Three tabs. **Defaults** is what every run starts with, in plain words, saved to the `[run]` section of `config.toml` (see Run defaults above): the default model, whether it may use the mouse and keyboard, the apps it may control, checks to run every time, checking the result by looking at the screen, git checkpoints, when to summarize long conversations, what to do when stuck, and limits. Memory has its own section with the on switch, how much tidying runs, what gets captured, and how much memory a run sees. **Keys** has a row per provider with a masked field and Save, Remove, and Test buttons. Saved keys go to Windows Credential Manager, and the window only learns whether each key is set. A second card holds the optional Tavily and Brave search keys for the research tools. **Advanced** has the provider list with kinds and base URLs, where files live, and an editor for `config.toml`, checked with the same parser the CLI uses before it is saved.
+
+Runs started from the app are launched through the `makingrest` CLI with their output written to a file, so a run behaves exactly as it does in a terminal and keeps going if the window is closed. Dark theme is the default, with a light theme one click away at the bottom of the sidebar.
+
+### Installing on Windows
+
+Run `MakingRest_<version>_x64-setup.exe`. It installs for the current user only, with no admin prompt, to `%LOCALAPPDATA%\MakingRest`. That is also the state folder, and the installer only adds its own files next to your run data. The app is `makingrest-app.exe`. The `makingrest` CLI and the helper go in `bin`, and that `bin` folder is added to your user PATH, so `makingrest` works in any new terminal. You get a Start menu shortcut, and the last page offers a desktop shortcut. Uninstall from Settings, Apps. The uninstaller removes the program files, the shortcuts, the uninstall entry, and the PATH entry. Runs, `goals.db`, `memory.db`, and `config.toml` are kept. The box to delete app data only clears the window's WebView cache.
+
+If the app says a key is not set right after you set one, it was started before the change. Close it and open it again so it picks up the new environment.
+
+The installer is not code signed, so SmartScreen may warn the first time. Choose More info, then Run anyway.
+
+### Building the installer
+
+```powershell
+pwsh scripts/build-installer.ps1
+```
+
+This needs Rust, Node 20 or newer, and WebView2 (already on Windows 11). It builds the CLI and helper in release, builds the app's front end, and has Tauri wrap everything in an NSIS installer under `target\release\bundle\nsis`. CI builds the same installer on `windows-latest` and keeps it as the `makingrest-windows-installer` artifact. To sign later, set `MAKINGREST_SIGN_COMMAND` to a signing command with `%1` for the file, and the script passes it to Tauri.
+
+### Working on the app
+
+```powershell
+cd crates/makingrest-app/ui
+npm install
+npx tauri dev
+```
+
+`tauri dev` serves the front end with hot reload and runs the app in debug, which finds the CLI next to it in `target\debug`. Build the CLI first with `cargo build -p makingrest-cli`.
+
+## Choosing a monitor
+
+With more than one monitor, a run can be limited to one of them. The choice is `primary` (the default), `all`, a monitor index as `makingrest monitors` lists them (counting from 0), or a stable monitor id, which is the monitor's device path on Windows and stays the same across restarts. If a saved id is not connected any more, the primary monitor is used and a note says so.
+
+```
+makingrest run --goal "..." --full-screen --allow-control --monitor primary
+makingrest run --goal "..." --full-screen --allow-control --monitor 1
+makingrest run --goal "..." --full-screen --allow-control --monitor "\\?\DISPLAY#GSM5B09#5&..."
+```
+
+The default lives in `[run] monitor` in `config.toml`. In the app, Settings, Defaults has a Monitor picker and an Identify button, and More options on the New run screen overrides it for one run.
+
+What the choice changes:
+
+* **Screenshots.** A screenshot of the desktop, and a visual check that looks at the desktop, show only the chosen monitor. A screenshot of an approved window that reaches onto another monitor is cut to the chosen one. A window wholly on another monitor is refused.
+* **Coordinates.** The model gives points in the pixels of its last screenshot, which starts at the top left of the chosen monitor. The runtime adds the monitor's position on the virtual desktop, which can be negative when the monitor is left of or above the primary, and undoes any shrinking of the image. All of these are physical pixels, so different scaling on different monitors does not change them.
+* **Input.** The guard refuses a click, scroll, or drag that lands outside the chosen monitor, and refuses typing when the window with keyboard focus is wholly on another monitor. The refusal is reported to the model and logged.
+
+`makingrest capture --monitor <index>` still captures one monitor by index without changing any run.

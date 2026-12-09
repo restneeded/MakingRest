@@ -1,0 +1,352 @@
+//! Model providers for MakingRest.
+//!
+//! This crate holds the request and response types the agent loop uses, and one adapter
+//! per wire format:
+//!
+//! * `OpenAiCompatible` speaks the OpenAI style `/chat/completions` API. It covers OpenAI,
+//!   OpenRouter, Azure OpenAI, xAI, Groq, Together, DeepSeek, Mistral, and local servers
+//!   such as Ollama, LM Studio, vLLM, and llama.cpp.
+//! * `Anthropic` speaks the Anthropic Messages API.
+//! * `Gemini` speaks the Google Gemini `generateContent` API.
+//! * `FakeModel` replays a script, for tests and CI.
+//!
+//! `registry` turns a `provider:model` spec and the optional config file into a ready
+//! provider. API keys are read from environment variables, sent only in request headers,
+//! and kept out of logs, debug output, and error messages.
+
+mod anthropic;
+pub mod capabilities;
+pub mod config;
+mod fake;
+mod gemini;
+mod http;
+pub mod keys;
+mod media;
+mod openai_compat;
+pub mod registry;
+#[cfg(test)]
+mod testutil;
+
+pub use anthropic::Anthropic;
+pub use capabilities::Capabilities;
+pub use config::Config;
+pub use fake::{FakeModel, FakeStep, FakeToolCall, ReactiveModel, ReactiveRule};
+pub use gemini::Gemini;
+pub use http::Secret;
+pub use openai_compat::OpenAiCompatible;
+pub use registry::{ProviderKind, ProviderSettings, ReasoningPassback};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fmt;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentPart {
+    Text(String),
+    /// An image given as an `https:` URL or a `data:` URL holding base64 bytes.
+    ImageUrl(String),
+}
+
+/// A tool call as the model asked for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// The arguments as raw JSON text, exactly as the model produced them.
+    pub arguments: String,
+}
+
+/// Which wire format a `Reasoning` record is in. A provider only sends reasoning back in
+/// its own format and ignores the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningFormat {
+    /// `reasoning_details` and `reasoning` or `reasoning_content` from an OpenAI style API.
+    #[serde(rename = "openai_compat")]
+    OpenAiCompat,
+    /// Anthropic content blocks, including `thinking` blocks with their signatures.
+    Anthropic,
+    /// Gemini content parts, including the `thoughtSignature` fields on them.
+    Gemini,
+}
+
+/// Reasoning that came with an assistant reply.
+///
+/// Some providers sign or encrypt their reasoning and expect it back, unchanged, on the
+/// following turns, mainly while tool calls are going on. The agent keeps the whole
+/// assistant message in the conversation, so whatever is stored here is resent.
+///
+/// What `blocks` holds depends on the format. For `OpenAiCompat` it is the
+/// `reasoning_details` array. For `Anthropic` and `Gemini` it is the whole assistant
+/// content as the provider sent it, because the signatures are tied to the blocks or parts
+/// around them, and resending it verbatim is the only safe way to keep them valid.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Reasoning {
+    pub format: ReasoningFormat,
+    /// Readable reasoning text, when the provider gives any. It is logged but only resent
+    /// by OpenAI compatible providers set to `reasoning_passback = "content"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<Value>,
+}
+
+impl Reasoning {
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty() && self.text.as_deref().is_none_or(str::is_empty)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Message {
+    pub role: Role,
+    pub content: Vec<ContentPart>,
+    pub tool_calls: Vec<ToolCall>,
+    /// Set on tool results: the id of the call this answers.
+    pub tool_call_id: Option<String>,
+    /// Set on assistant replies when the provider returned reasoning.
+    pub reasoning: Option<Reasoning>,
+}
+
+impl Message {
+    fn plain(role: Role, text: String) -> Self {
+        Self {
+            role,
+            content: vec![ContentPart::Text(text)],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            reasoning: None,
+        }
+    }
+
+    pub fn system(text: impl Into<String>) -> Self {
+        Self::plain(Role::System, text.into())
+    }
+
+    pub fn user(text: impl Into<String>) -> Self {
+        Self::plain(Role::User, text.into())
+    }
+
+    pub fn user_with_images(text: impl Into<String>, image_urls: Vec<String>) -> Self {
+        let mut message = Self::user(text);
+        message
+            .content
+            .extend(image_urls.into_iter().map(ContentPart::ImageUrl));
+        message
+    }
+
+    pub fn assistant(text: Option<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: text.map(ContentPart::Text).into_iter().collect(),
+            tool_calls,
+            tool_call_id: None,
+            reasoning: None,
+        }
+    }
+
+    pub fn with_reasoning(mut self, reasoning: Option<Reasoning>) -> Self {
+        self.reasoning = reasoning.filter(|r| !r.is_empty());
+        self
+    }
+
+    pub fn tool_result(call_id: impl Into<String>, text: impl Into<String>) -> Self {
+        let mut message = Self::plain(Role::Tool, text.into());
+        message.tool_call_id = Some(call_id.into());
+        message
+    }
+
+    /// All text parts joined with newlines. Images are left out.
+    pub fn text(&self) -> String {
+        let parts: Vec<&str> = self
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Text(text) => Some(text.as_str()),
+                ContentPart::ImageUrl(_) => None,
+            })
+            .collect();
+        parts.join("\n")
+    }
+
+    pub fn has_images(&self) -> bool {
+        self.content
+            .iter()
+            .any(|p| matches!(p, ContentPart::ImageUrl(_)))
+    }
+}
+
+/// A tool the model may call, described with a JSON schema for its arguments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelRequest {
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolSpec>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Usage {
+    /// Everything the provider read for the request, cached parts included.
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    /// The part of `prompt_tokens` served from the provider's cache, when it says so.
+    pub cached_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelResponse {
+    pub message: Message,
+    pub finish_reason: Option<String>,
+    pub usage: Option<Usage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelError {
+    /// The named environment variable is not set or is empty.
+    MissingKey(String),
+    /// The model spec or the config file does not describe a usable provider.
+    Config(String),
+    Transport(String),
+    Http {
+        status: u16,
+        body: String,
+        /// How long the provider asked us to wait before trying again, from a
+        /// `Retry-After` header or the error body.
+        retry_after: Option<Duration>,
+    },
+    /// The provider answered, but with an error object instead of a completion.
+    Rejected(String),
+    BadResponse(String),
+    ScriptExhausted,
+}
+
+impl ModelError {
+    /// Network trouble, rate limits, and server errors are worth another try.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            ModelError::Transport(_) => true,
+            ModelError::Http { status, .. } => *status == 429 || *status >= 500,
+            _ => false,
+        }
+    }
+
+    /// The wait the provider asked for, if it asked.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            ModelError::Http { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ModelError::MissingKey(var) => write!(f, "the {var} environment variable is not set"),
+            ModelError::Config(m) => write!(f, "{m}"),
+            ModelError::Transport(m) => write!(f, "could not reach the model provider: {m}"),
+            ModelError::Http { status, body, .. } => {
+                write!(f, "model provider returned HTTP {status}: {body}")?;
+                if *status == 401 || *status == 403 {
+                    write!(f, " (check that the API key is valid for this provider)")?;
+                }
+                Ok(())
+            }
+            ModelError::Rejected(m) => write!(f, "model provider rejected the request: {m}"),
+            ModelError::BadResponse(m) => {
+                write!(f, "unexpected response from the model provider: {m}")
+            }
+            ModelError::ScriptExhausted => write!(f, "the fake model has no scripted replies left"),
+        }
+    }
+}
+
+impl std::error::Error for ModelError {}
+
+/// One adapter per model provider implements this.
+pub trait ModelProvider {
+    /// A short label for logs, such as `fake` or `anthropic:<model id>`.
+    fn name(&self) -> &str;
+    /// What the model can take and how big its context is. The default suits a small
+    /// text only model.
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+    fn complete(&mut self, request: &ModelRequest) -> Result<ModelResponse, ModelError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_text_skips_images() {
+        let m =
+            Message::user_with_images("look at this", vec!["data:image/png;base64,AAAA".into()]);
+        assert_eq!(m.text(), "look at this");
+        assert_eq!(m.content.len(), 2);
+        assert!(m.has_images());
+    }
+
+    #[test]
+    fn tool_result_carries_the_call_id() {
+        let m = Message::tool_result("call_1", "done");
+        assert_eq!(m.role, Role::Tool);
+        assert_eq!(m.tool_call_id.as_deref(), Some("call_1"));
+    }
+
+    #[test]
+    fn empty_reasoning_is_dropped() {
+        let empty = Reasoning {
+            format: ReasoningFormat::OpenAiCompat,
+            text: Some(String::new()),
+            blocks: vec![],
+        };
+        let m = Message::assistant(None, vec![]).with_reasoning(Some(empty));
+        assert!(m.reasoning.is_none());
+    }
+
+    #[test]
+    fn only_transient_errors_are_retryable() {
+        let http = |status| ModelError::Http {
+            status,
+            body: String::new(),
+            retry_after: None,
+        };
+        assert!(ModelError::Transport("reset".into()).is_retryable());
+        assert!(http(429).is_retryable());
+        assert!(http(503).is_retryable());
+        assert!(http(529).is_retryable());
+        assert!(!http(401).is_retryable());
+        assert!(!http(400).is_retryable());
+        assert!(!ModelError::MissingKey("OPENAI_API_KEY".into()).is_retryable());
+        assert!(!ModelError::ScriptExhausted.is_retryable());
+    }
+
+    #[test]
+    fn auth_errors_say_to_check_the_key() {
+        let shown = ModelError::Http {
+            status: 401,
+            body: "invalid x-api-key".into(),
+            retry_after: None,
+        }
+        .to_string();
+        assert!(shown.contains("HTTP 401"));
+        assert!(shown.contains("check that the API key"));
+    }
+}

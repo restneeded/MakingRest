@@ -1,0 +1,476 @@
+//! A desktop that exists only in memory, for tests and CI.
+//!
+//! It has windows with a text field each, a keyboard focus, and a frame it draws on
+//! request, so the guard, the agent tools, and the drive demo can be tested on a machine
+//! with no display. Clones share the same state, so a test can keep one clone as a probe
+//! while the guard owns the other.
+
+use crate::{
+    Action, Capture, CaptureTarget, ControlError, Desktop, Frame, Key, Monitor, Rect, TreeLimits,
+    UiNode, WindowInfo, parse_combo,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+const TITLE_BAR: u32 = 24;
+
+#[derive(Debug, Clone)]
+pub struct FakeWindow {
+    pub info: WindowInfo,
+    /// What has been typed into the window's text field.
+    pub text: String,
+}
+
+impl FakeWindow {
+    pub fn new(id: u64, title: &str, bounds: Rect) -> Self {
+        Self {
+            info: WindowInfo {
+                id,
+                title: title.into(),
+                process_id: 1000 + id as u32,
+                process_name: "fake.exe".into(),
+                bounds,
+                minimized: false,
+                foreground: false,
+                owner: None,
+            },
+            text: String::new(),
+        }
+    }
+
+    /// Where the text field sits, inside the window under its title bar.
+    pub fn field(&self) -> Rect {
+        let b = self.info.bounds;
+        Rect::new(
+            b.x + 10,
+            b.y + TITLE_BAR as i32 + 10,
+            b.width.saturating_sub(20),
+            b.height.saturating_sub(TITLE_BAR + 60),
+        )
+    }
+
+    /// Where the Done button sits, at the bottom right. Clicking it closes the window,
+    /// the way the helper does.
+    pub fn close_button(&self) -> Rect {
+        let b = self.info.bounds;
+        Rect::new(b.right() - 90, b.bottom() - 40, 80, 30)
+    }
+}
+
+#[derive(Debug, Default)]
+struct State {
+    /// Front to back.
+    windows: Vec<FakeWindow>,
+    foreground: Option<u64>,
+    actions: Vec<Action>,
+    /// Windows closed so far and the text they held.
+    closed: Vec<(u64, String)>,
+    /// (window, characters): after that many typed characters, focus moves to the window.
+    steal_after: Option<(u64, usize)>,
+    /// A window that appears on top the next time the pointer moves.
+    pop_up: Option<FakeWindow>,
+    typed: usize,
+    selected_all: bool,
+    screen: Rect,
+    monitors: Vec<Monitor>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FakeDesktop {
+    state: Rc<RefCell<State>>,
+}
+
+impl FakeDesktop {
+    /// Windows are given front to back. The first one starts with keyboard focus.
+    pub fn new(windows: Vec<FakeWindow>) -> Self {
+        let foreground = windows.first().map(|w| w.info.id);
+        Self {
+            state: Rc::new(RefCell::new(State {
+                windows,
+                foreground,
+                screen: Rect::new(0, 0, 1600, 1000),
+                monitors: Vec::new(),
+                ..State::default()
+            })),
+        }
+    }
+
+    /// Gives the fake desktop a monitor layout, for tests of monitor choice.
+    pub fn set_monitors(&self, monitors: Vec<Monitor>) {
+        let mut s = self.state.borrow_mut();
+        // The fake screen grows to cover every monitor in the layout.
+        for m in &monitors {
+            s.screen = s.screen.union(&m.bounds);
+        }
+        s.monitors = monitors;
+    }
+
+    pub fn actions(&self) -> Vec<Action> {
+        self.state.borrow().actions.clone()
+    }
+
+    pub fn text_of(&self, id: u64) -> String {
+        let s = self.state.borrow();
+        s.windows
+            .iter()
+            .find(|w| w.info.id == id)
+            .map(|w| w.text.clone())
+            .or_else(|| {
+                s.closed
+                    .iter()
+                    .find(|(c, _)| *c == id)
+                    .map(|(_, t)| t.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn closed(&self) -> Vec<(u64, String)> {
+        self.state.borrow().closed.clone()
+    }
+
+    pub fn window(&self, id: u64) -> Option<FakeWindow> {
+        self.state
+            .borrow()
+            .windows
+            .iter()
+            .find(|w| w.info.id == id)
+            .cloned()
+    }
+
+    pub fn set_foreground(&self, id: u64) {
+        self.state.borrow_mut().foreground = Some(id);
+    }
+
+    /// After `chars` more typed characters, keyboard focus jumps to `window`, the way it
+    /// would if a person clicked somewhere else.
+    pub fn steal_focus_after_chars(&self, window: u64, chars: usize) {
+        let mut s = self.state.borrow_mut();
+        let at = s.typed + chars;
+        s.steal_after = Some((window, at));
+    }
+
+    /// The next time the pointer moves, this window appears on top of everything, the way
+    /// a notification or a dialog popping up would.
+    pub fn pop_up_on_next_move(&self, window: FakeWindow) {
+        self.state.borrow_mut().pop_up = Some(window);
+    }
+
+    fn raise(s: &mut State, id: u64) {
+        if let Some(i) = s.windows.iter().position(|w| w.info.id == id) {
+            let w = s.windows.remove(i);
+            s.windows.insert(0, w);
+            s.foreground = Some(id);
+        }
+    }
+
+    fn color(id: u64) -> [u8; 4] {
+        let palette = [
+            [244, 241, 234, 255],
+            [220, 230, 242, 255],
+            [232, 222, 240, 255],
+            [222, 240, 226, 255],
+        ];
+        palette[(id as usize) % palette.len()]
+    }
+
+    fn draw(s: &State) -> Frame {
+        let screen = s.screen;
+        let mut frame = Frame::solid(screen.width, screen.height, [24, 26, 32, 255]);
+        let local = |r: Rect| Rect::new(r.x - screen.x, r.y - screen.y, r.width, r.height);
+        for w in s.windows.iter().rev() {
+            let b = w.info.bounds;
+            frame.fill(local(b), Self::color(w.info.id));
+            frame.fill(
+                local(Rect::new(b.x, b.y, b.width, TITLE_BAR)),
+                [60, 60, 70, 255],
+            );
+            let field = w.field();
+            frame.fill(local(field), [255, 255, 255, 255]);
+            // Each typed character becomes a small dark block, wrapping at the field edge.
+            let per_row = (field.width / 8).max(1) as usize;
+            for (i, c) in w.text.chars().filter(|c| *c != '\n').enumerate() {
+                let (row, col) = ((i / per_row) as i32, (i % per_row) as i32);
+                let shade = 40 + (c as u32 % 80) as u8;
+                frame.fill(
+                    local(Rect::new(
+                        field.x + 4 + col * 8,
+                        field.y + 4 + row * 16,
+                        6,
+                        12,
+                    )),
+                    [shade, shade, shade, 255],
+                );
+            }
+            frame.fill(local(w.close_button()), [90, 110, 160, 255]);
+        }
+        frame
+    }
+
+    fn type_into_front(s: &mut State, text: &str) -> Result<(), ControlError> {
+        for c in text.chars() {
+            if let Some((window, at)) = s.steal_after
+                && s.typed >= at
+            {
+                s.steal_after = None;
+                Self::raise(s, window);
+            }
+            let front = s.foreground;
+            let Some(w) = s.windows.iter_mut().find(|w| Some(w.info.id) == front) else {
+                return Err(ControlError::Failed("no window has focus".into()));
+            };
+            if s.selected_all {
+                w.text.clear();
+                s.selected_all = false;
+            }
+            w.text.push(c);
+            s.typed += 1;
+        }
+        Ok(())
+    }
+}
+
+impl Desktop for FakeDesktop {
+    fn backend(&self) -> &str {
+        "fake"
+    }
+
+    fn monitors(&mut self) -> Result<Vec<Monitor>, ControlError> {
+        let s = self.state.borrow();
+        if !s.monitors.is_empty() {
+            return Ok(s.monitors.clone());
+        }
+        Ok(vec![Monitor {
+            index: 0,
+            name: "FAKE1".into(),
+            friendly_name: "Fake monitor".into(),
+            id: "fake-1".into(),
+            bounds: s.screen,
+            work_area: s.screen,
+            scale: 1.0,
+            primary: true,
+        }])
+    }
+
+    fn windows(&mut self) -> Result<Vec<WindowInfo>, ControlError> {
+        let s = self.state.borrow();
+        Ok(s.windows
+            .iter()
+            .map(|w| {
+                let mut info = w.info.clone();
+                info.foreground = s.foreground == Some(info.id);
+                info
+            })
+            .collect())
+    }
+
+    fn window_at(&mut self, x: i32, y: i32) -> Result<Option<u64>, ControlError> {
+        Ok(self
+            .state
+            .borrow()
+            .windows
+            .iter()
+            .find(|w| w.info.bounds.contains(x, y))
+            .map(|w| w.info.id))
+    }
+
+    fn foreground(&mut self) -> Result<Option<u64>, ControlError> {
+        Ok(self.state.borrow().foreground)
+    }
+
+    fn focus(&mut self, window: u64) -> Result<(), ControlError> {
+        let mut s = self.state.borrow_mut();
+        if !s.windows.iter().any(|w| w.info.id == window) {
+            return Err(ControlError::NotFound(format!("window {window}")));
+        }
+        Self::raise(&mut s, window);
+        Ok(())
+    }
+
+    fn capture(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError> {
+        let s = self.state.borrow();
+        let frame = Self::draw(&s);
+        let area = match target {
+            CaptureTarget::Monitor(n) if !s.monitors.is_empty() => s
+                .monitors
+                .iter()
+                .find(|m| m.index == *n)
+                .map(|m| m.bounds)
+                .ok_or_else(|| ControlError::NotFound(format!("monitor {n}")))?,
+            CaptureTarget::Desktop | CaptureTarget::Monitor(0) => s.screen,
+            CaptureTarget::Monitor(n) => {
+                return Err(ControlError::NotFound(format!("monitor {n}")));
+            }
+            CaptureTarget::Window(id) => s
+                .windows
+                .iter()
+                .find(|w| w.info.id == *id)
+                .map(|w| w.info.bounds)
+                .ok_or_else(|| ControlError::NotFound(format!("window {id}")))?,
+            CaptureTarget::Region(r) => *r,
+        };
+        let area = area
+            .intersect(&s.screen)
+            .ok_or_else(|| ControlError::Failed("the area is off screen".into()))?;
+        let frame = frame
+            .crop(Rect::new(
+                area.x - s.screen.x,
+                area.y - s.screen.y,
+                area.width,
+                area.height,
+            ))
+            .map_err(|e| ControlError::Failed(e.to_string()))?;
+        Ok(Capture {
+            frame,
+            area,
+            method: "fake".into(),
+        })
+    }
+
+    fn perform(&mut self, action: &Action) -> Result<(), ControlError> {
+        let mut s = self.state.borrow_mut();
+        if let Action::MouseMove { .. } = action
+            && let Some(window) = s.pop_up.take()
+        {
+            s.windows.insert(0, window);
+        }
+        s.actions.push(action.clone());
+        match action {
+            Action::Click { x, y, .. } => {
+                let hit = s
+                    .windows
+                    .iter()
+                    .find(|w| w.info.bounds.contains(*x, *y))
+                    .map(|w| (w.info.id, w.close_button().contains(*x, *y)));
+                if let Some((id, close)) = hit {
+                    Self::raise(&mut s, id);
+                    if close {
+                        let i = s.windows.iter().position(|w| w.info.id == id).unwrap_or(0);
+                        let w = s.windows.remove(i);
+                        s.closed.push((id, w.text));
+                        s.foreground = s.windows.first().map(|w| w.info.id);
+                    }
+                }
+                Ok(())
+            }
+            Action::TypeText { text } => Self::type_into_front(&mut s, text),
+            Action::Key { combo } => {
+                let combo = parse_combo(combo).map_err(ControlError::Failed)?;
+                let front = s.foreground;
+                match (combo.modifiers.as_slice(), combo.key) {
+                    ([], Key::Enter) => Self::type_into_front(&mut s, "\n"),
+                    ([], Key::Backspace) | ([], Key::Delete) => {
+                        let all = std::mem::take(&mut s.selected_all);
+                        if let Some(w) = s.windows.iter_mut().find(|w| Some(w.info.id) == front) {
+                            if all {
+                                w.text.clear();
+                            } else {
+                                w.text.pop();
+                            }
+                        }
+                        Ok(())
+                    }
+                    ([Key::Ctrl], Key::Char('a')) => {
+                        s.selected_all = true;
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            }
+            Action::MouseMove { .. } | Action::Drag { .. } | Action::Scroll { .. } => Ok(()),
+        }
+    }
+
+    fn ui_tree(&mut self, window: u64, _limits: TreeLimits) -> Result<UiNode, ControlError> {
+        let s = self.state.borrow();
+        let w = s
+            .windows
+            .iter()
+            .find(|w| w.info.id == window)
+            .ok_or_else(|| ControlError::NotFound(format!("window {window}")))?;
+        Ok(UiNode {
+            role: "window".into(),
+            name: w.info.title.clone(),
+            bounds: Some(w.info.bounds),
+            enabled: true,
+            focused: s.foreground == Some(window),
+            children: vec![
+                UiNode {
+                    role: "edit".into(),
+                    name: "Text".into(),
+                    automation_id: "input".into(),
+                    bounds: Some(w.field()),
+                    enabled: true,
+                    value: Some(w.text.clone()),
+                    ..UiNode::default()
+                },
+                UiNode {
+                    role: "button".into(),
+                    name: "Done".into(),
+                    automation_id: "done".into(),
+                    bounds: Some(w.close_button()),
+                    enabled: true,
+                    ..UiNode::default()
+                },
+            ],
+            ..UiNode::default()
+        })
+    }
+
+    fn close_window(&mut self, window: u64) -> Result<(), ControlError> {
+        let mut s = self.state.borrow_mut();
+        let i = s
+            .windows
+            .iter()
+            .position(|w| w.info.id == window)
+            .ok_or_else(|| ControlError::NotFound(format!("window {window}")))?;
+        let w = s.windows.remove(i);
+        s.closed.push((window, w.text));
+        if s.foreground == Some(window) {
+            s.foreground = s.windows.first().map(|w| w.info.id);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MouseButton;
+
+    #[test]
+    fn the_fake_types_draws_and_closes() {
+        let mut d = FakeDesktop::new(vec![FakeWindow::new(
+            1,
+            "Helper",
+            Rect::new(100, 100, 400, 300),
+        )]);
+        let before = d.capture(&CaptureTarget::Window(1)).unwrap();
+        assert_eq!(before.area, Rect::new(100, 100, 400, 300));
+        assert_eq!((before.frame.width, before.frame.height), (400, 300));
+        d.perform(&Action::TypeText {
+            text: "hi there".into(),
+        })
+        .unwrap();
+        d.perform(&Action::Key {
+            combo: "backspace".into(),
+        })
+        .unwrap();
+        assert_eq!(d.text_of(1), "hi ther");
+        let after = d.capture(&CaptureTarget::Window(1)).unwrap();
+        assert_ne!(before.frame.screen_hash(), after.frame.screen_hash());
+        let tree = d.ui_tree(1, TreeLimits::default()).unwrap();
+        assert_eq!(tree.children[0].value.as_deref(), Some("hi ther"));
+        let (x, y) = FakeWindow::new(1, "", Rect::new(100, 100, 400, 300))
+            .close_button()
+            .center();
+        d.perform(&Action::Click {
+            x,
+            y,
+            button: MouseButton::Left,
+            count: 1,
+        })
+        .unwrap();
+        assert_eq!(d.closed(), vec![(1, "hi ther".to_string())]);
+        assert!(d.windows().unwrap().is_empty());
+    }
+}

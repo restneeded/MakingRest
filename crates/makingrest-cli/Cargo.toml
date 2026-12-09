@@ -1,0 +1,28 @@
+[package]
+name = "makingrest-cli"
+description = "The makingrest command line program"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "makingrest"
+path = "src/main.rs"
+
+[dependencies]
+makingrest-control.workspace = true
+makingrest-core.workspace = true
+makingrest-goal.workspace = true
+makingrest-memory.workspace = true
+makingrest-models.workspace = true
+makingrest-perception.workspace = true
+makingrest-tools.workspace = true
+base64.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+rpassword = "7"
+
+[dev-dependencies]
+tempfile.workspace = true
