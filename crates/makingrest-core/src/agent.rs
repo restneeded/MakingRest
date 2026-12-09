@@ -177,14 +177,15 @@ pub fn run(
             messages: messages.clone(),
             tools: specs.clone(),
         };
-        let response = match complete_with_retry(model, &request, log, steps, start, budget)? {
-            Ok(response) => response,
-            Err(error) => {
-                break RunEnd::ModelFailed {
-                    message: error.to_string(),
-                };
-            }
-        };
+        let response =
+            match complete_with_retry(model, &request, log, steps, start, budget, &|| false)? {
+                Ok(response) => response,
+                Err(error) => {
+                    break RunEnd::ModelFailed {
+                        message: error.to_string(),
+                    };
+                }
+            };
 
         let reply = response.message;
         let text = reply.text();
@@ -276,7 +277,8 @@ pub fn run(
 }
 
 /// Calls the model, retrying transient errors with a short backoff that never runs past
-/// the wall clock budget. The outer `Result` is for log failures only.
+/// the wall clock budget. The wait between tries ends early, without another try, when
+/// `stop` says the run should stop. The outer `Result` is for log failures only.
 pub(crate) fn complete_with_retry(
     model: &mut dyn ModelProvider,
     request: &ModelRequest,
@@ -284,6 +286,7 @@ pub(crate) fn complete_with_retry(
     step: u32,
     start: Instant,
     budget: Budget,
+    stop: &dyn Fn() -> bool,
 ) -> Result<Result<ModelResponse, ModelError>, EventLogError> {
     let mut attempt = 1;
     loop {
@@ -305,13 +308,27 @@ pub(crate) fn complete_with_retry(
                         "retry_after_ms": error.retry_after().map(|d| d.as_millis() as u64),
                     }),
                 )?;
-                if !retrying {
+                if !retrying || !sleep_unless(wait, stop) {
                     return Ok(Err(error));
                 }
-                thread::sleep(wait);
                 attempt += 1;
             }
         }
+    }
+}
+
+/// Sleeps for `wait`, checking `stop` along the way. Returns false when it stopped early.
+fn sleep_unless(wait: Duration, stop: &dyn Fn() -> bool) -> bool {
+    let until = Instant::now() + wait;
+    loop {
+        if stop() {
+            return false;
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        thread::sleep(left.min(Duration::from_millis(100)));
     }
 }
 
@@ -551,6 +568,35 @@ mod tests {
             .unwrap();
         assert_eq!(error.data["retrying"], false);
         assert_eq!(error.data["retry_after_ms"], 30_000);
+    }
+
+    #[test]
+    fn a_stop_cuts_the_retry_wait_short() {
+        let mut model = RateLimitedOnce {
+            retry_after: Some(Duration::from_secs(30)),
+            failed: false,
+            inner: FakeModel::hello_demo(),
+        };
+        let mut log = InMemoryEventLog::new();
+        let request = ModelRequest {
+            messages: vec![Message::user("g")],
+            tools: vec![],
+        };
+        let budget = Budget {
+            max_steps: 10,
+            max_wall: Duration::from_secs(120),
+        };
+        let started = Instant::now();
+        let asked = Instant::now();
+        let stop = move || asked.elapsed() > Duration::from_millis(200);
+        let result =
+            complete_with_retry(&mut model, &request, &mut log, 1, started, budget, &stop).unwrap();
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "waited {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

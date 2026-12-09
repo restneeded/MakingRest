@@ -13,11 +13,13 @@ mod shell;
 
 pub use files::{EditFile, ReadFile, WriteFile};
 pub use research::{ResearchKeys, WebFetch, WebSearch};
-pub use shell::{ShellOutput, ShellTool, run_shell};
+pub use shell::{ShellOutput, ShellTool, run_shell, run_shell_until};
 
 use makingrest_models::ToolSpec;
 use serde_json::{Value, json};
+use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -29,6 +31,9 @@ pub struct ToolContext {
     pub workdir: PathBuf,
     pub shell_timeout: Duration,
     pub output_cap: usize,
+    /// Asked while a long tool call runs. When it says yes, the call is cut short, so a
+    /// person who stops the run does not wait for a slow command to finish.
+    pub cancel: Option<Cancel>,
 }
 
 impl ToolContext {
@@ -37,7 +42,28 @@ impl ToolContext {
             workdir: workdir.into(),
             shell_timeout: DEFAULT_SHELL_TIMEOUT,
             output_cap: DEFAULT_OUTPUT_CAP,
+            cancel: None,
         }
+    }
+}
+
+/// A check that says whether the work in progress should stop.
+#[derive(Clone)]
+pub struct Cancel(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl Cancel {
+    pub fn new(check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(check))
+    }
+
+    pub fn is_set(&self) -> bool {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for Cancel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Cancel")
     }
 }
 

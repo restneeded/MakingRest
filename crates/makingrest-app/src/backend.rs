@@ -344,6 +344,33 @@ pub struct Launched {
     pub output: PathBuf,
 }
 
+/// How long the CLI output of a run the app started is kept.
+const KEEP_LAUNCH_LOGS: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+
+/// Removes launch logs last written more than `keep` before `now`. The run's own log and
+/// state are elsewhere; these only hold what the CLI printed.
+fn prune_launch_logs(dir: &Path, now: SystemTime, keep: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("launch-") && name.ends_with(".log")) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > keep);
+        if old {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Starts the CLI and waits until it has named its run, or has failed.
 pub fn launch(
     cli: &Path,
@@ -354,6 +381,7 @@ pub fn launch(
     let launch_dir = state_dir.join("app");
     fs::create_dir_all(&launch_dir)
         .map_err(|e| format!("could not create {}: {e}", launch_dir.display()))?;
+    prune_launch_logs(&launch_dir, SystemTime::now(), KEEP_LAUNCH_LOGS);
     let output = launch_dir.join(format!("launch-{}.log", now_ms()));
     let file = fs::File::create(&output)
         .map_err(|e| format!("could not create {}: {e}", output.display()))?;
@@ -1010,6 +1038,23 @@ mod tests {
         assert_eq!(list[0].scope, format!("project:{}", project.name));
         assert_eq!(list[0].project_id.as_deref(), Some(project.id.as_str()));
         assert_eq!(memory_for_run(state.path(), "r1")[0].scope, list[0].scope);
+    }
+
+    #[test]
+    fn old_launch_logs_are_removed_and_other_files_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["launch-1.log", "launch-2.log", "notes.txt"] {
+            fs::write(dir.path().join(name), "x").unwrap();
+        }
+        // Nothing is old yet.
+        prune_launch_logs(dir.path(), SystemTime::now(), Duration::from_secs(60));
+        assert!(dir.path().join("launch-1.log").exists());
+        // Seen from a day later, with a keep of an hour, the logs go and the rest stays.
+        let later = SystemTime::now() + Duration::from_secs(24 * 60 * 60);
+        prune_launch_logs(dir.path(), later, Duration::from_secs(60 * 60));
+        assert!(!dir.path().join("launch-1.log").exists());
+        assert!(!dir.path().join("launch-2.log").exists());
+        assert!(dir.path().join("notes.txt").exists());
     }
 
     #[test]

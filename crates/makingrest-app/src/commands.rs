@@ -141,7 +141,13 @@ async fn start_run(state: State<'_, AppState>, request: StartRequest) -> Result<
     };
     fs::create_dir_all(&workdir)
         .map_err(|e| format!("could not create {}: {e}", workdir.display()))?;
-    let launched = backend::launch(&cli, &args, Some(&workdir), &state.state_dir)?;
+    // Waiting for the run id can take seconds, so it runs off the async workers.
+    let dir = state.state_dir.clone();
+    let launched = tauri::async_runtime::spawn_blocking(move || {
+        backend::launch(&cli, &args, Some(&workdir), &dir)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let id = launched.run_id.clone();
     state
         .launched
@@ -155,7 +161,11 @@ async fn start_run(state: State<'_, AppState>, request: StartRequest) -> Result<
 async fn resume_run(state: State<'_, AppState>, request: ResumeRequest) -> Result<String, String> {
     let args = backend::resume_args(&request)?;
     let cli = state.cli()?;
-    let launched = backend::launch(&cli, &args, None, &state.state_dir)?;
+    let dir = state.state_dir.clone();
+    let launched =
+        tauri::async_runtime::spawn_blocking(move || backend::launch(&cli, &args, None, &dir))
+            .await
+            .map_err(|e| e.to_string())??;
     let id = launched.run_id.clone();
     state
         .launched
@@ -243,7 +253,11 @@ async fn stop_run(state: State<'_, AppState>, id: String) -> Result<String, Stri
     }
     let cli = state.cli()?;
     let args = ["stop".to_string(), "--run".into(), id];
-    backend::run_cli(&cli, &args, &state.state_dir).map(|out| out.trim().to_string())
+    let dir = state.state_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || backend::run_cli(&cli, &args, &dir))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|out| out.trim().to_string())
 }
 
 #[tauri::command]
