@@ -27,6 +27,16 @@ Write a short summary line, then a blank line, then details if they help.
 
 Keep changes focused, add tests for new behavior, and describe what you changed and why. CI builds and tests on Windows and Linux, so check both when your change touches platform code.
 
+## Releases
+
+Before a release, run the eval suite with the models you test with, and compare it with the last release's report:
+
+```
+makingrest eval --model <planner> --executor <executor> --baseline <last report.json>
+```
+
+It exits with an error when fewer than 80 percent of the cases pass, or when a case that passed last time fails now. [evals/README.md](evals/README.md) explains the cases and how to add one.
+
 ## License
 
 By contributing you agree that your work is licensed under the Apache License 2.0.

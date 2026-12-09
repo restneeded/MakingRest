@@ -650,11 +650,34 @@ pub fn run_stamp(state_dir: &Path, id: &str) -> String {
             .map(|m| (m.len(), m.modified().map(to_ms).unwrap_or(0)))
     };
     let inbox = fs::read_dir(inbox::inbox_dir(&run_dir)).map_or(0, |d| d.count());
+    let executors: Vec<_> = executor_dirs(state_dir, id)
+        .iter()
+        .map(|d| file(&draft::draft_path(d)))
+        .collect();
     format!(
-        "{:?}/{:?}/{inbox}",
+        "{:?}/{:?}/{inbox}/{executors:?}",
         file(&paths::events_path(state_dir, id)),
         file(&draft::draft_path(&run_dir)),
     )
+}
+
+/// The run folders of the executors a planner's run started in processes of their own,
+/// for `delegate_parallel`. Only a run that has made worktrees has any, so other runs
+/// cost one folder check.
+fn executor_dirs(state_dir: &Path, id: &str) -> Vec<PathBuf> {
+    if !paths::run_dir(state_dir, id).join("worktrees").is_dir() {
+        return Vec::new();
+    }
+    let prefix = format!("{id}-x");
+    let Ok(entries) = fs::read_dir(paths::runs_dir(state_dir)) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.starts_with(&prefix) && paths::is_executor_run(state_dir, name))
+        .map(|name| paths::run_dir(state_dir, &name))
+        .collect()
 }
 
 /// Waits until `run_stamp` differs from `seen`, or `limit` passes, and returns the stamp.
@@ -669,9 +692,15 @@ pub fn wait_for_change(state_dir: &Path, id: &str, seen: &str, limit: Duration) 
     }
 }
 
-/// The reply the model is writing now, if the run is streaming one.
+/// The reply the model is writing now, if the run is streaming one. While executors work
+/// side by side in their own processes, the newest of their drafts.
 pub fn draft_of(state_dir: &Path, id: &str) -> Option<draft::DraftView> {
-    draft::read(&paths::run_dir(state_dir, id))
+    draft::read(&paths::run_dir(state_dir, id)).or_else(|| {
+        executor_dirs(state_dir, id)
+            .iter()
+            .filter_map(|d| draft::read(d))
+            .max_by_key(|d| d.updated_ms)
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1358,6 +1387,23 @@ mod tests {
         assert_ne!(b, a);
         assert_eq!(draft_of(state, id).unwrap().text, "writing");
         drop(draft);
+        assert!(draft_of(state, id).is_none());
+
+        // An executor working side by side writes its draft in its own run folder.
+        fs::create_dir_all(run_dir.join("worktrees")).unwrap();
+        let child = paths::run_dir(state, &format!("{id}-x2"));
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join(paths::EXECUTOR_MARK), id).unwrap();
+        let before = run_stamp(state, id);
+        let mut side = makingrest_core::draft::Draft::new(Some(&child), 4).for_executor(Some(2));
+        side.add(makingrest_models::LiveDelta::Text("side by side".into()));
+        assert_ne!(run_stamp(state, id), before);
+        let shown = draft_of(state, id).unwrap();
+        assert_eq!(
+            (shown.executor, shown.text.as_str()),
+            (Some(2), "side by side")
+        );
+        drop(side);
         assert!(draft_of(state, id).is_none());
 
         let c = run_stamp(state, id);

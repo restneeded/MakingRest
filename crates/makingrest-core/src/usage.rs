@@ -19,6 +19,12 @@ pub struct TokenTotals {
     pub cached: u64,
     /// Model calls that reported usage.
     pub requests: u64,
+    /// What the calls with a known cost cost, in millionths of a US dollar.
+    pub cost_micros: u64,
+    /// Calls whose cost is not known: the provider did not report it and the config
+    /// file sets no price for the model. When this is above 0, `cost_micros` is less
+    /// than the real cost.
+    pub unpriced: u64,
 }
 
 impl TokenTotals {
@@ -27,6 +33,64 @@ impl TokenTotals {
         self.output += output;
         self.cached += cached;
         self.requests += 1;
+    }
+
+    /// Adds `other` to these totals.
+    pub fn merge(&mut self, other: &TokenTotals) {
+        self.input += other.input;
+        self.output += other.output;
+        self.cached += other.cached;
+        self.requests += other.requests;
+        self.cost_micros += other.cost_micros;
+        self.unpriced += other.unpriced;
+    }
+
+    /// Adds the cost of one call, or counts it as unpriced.
+    pub fn add_cost(&mut self, cost_micros: Option<u64>) {
+        match cost_micros {
+            Some(cost) => self.cost_micros += cost,
+            None => self.unpriced += 1,
+        }
+    }
+
+    /// Adds a usage object from the log: tokens and cost.
+    fn add_logged(&mut self, usage: &serde_json::Value) {
+        let (Some(input), Some(output)) = (
+            number(usage, "prompt_tokens"),
+            number(usage, "completion_tokens"),
+        ) else {
+            return;
+        };
+        self.add(input, output, number(usage, "cached_tokens").unwrap_or(0));
+        self.add_cost(number(usage, "cost_micros"));
+    }
+
+    /// The cost as text, such as `$0.42`, `at least $0.42` when some calls had no price,
+    /// or None when no call had one.
+    pub fn cost_text(&self) -> Option<String> {
+        if self.requests == 0 || self.unpriced == self.requests {
+            return None;
+        }
+        let money = dollars(self.cost_micros);
+        Some(if self.unpriced > 0 {
+            format!("at least {money}")
+        } else {
+            money
+        })
+    }
+}
+
+/// Millionths of a dollar as text: cents for a dollar or more, more places below that.
+pub fn dollars(micros: u64) -> String {
+    let d = micros as f64 / 1e6;
+    if micros == 0 {
+        "$0.00".into()
+    } else if d >= 1.0 {
+        format!("${d:.2}")
+    } else if d >= 0.01 {
+        format!("${d:.3}")
+    } else {
+        format!("${d:.4}")
     }
 }
 
@@ -148,13 +212,7 @@ fn number(data: &serde_json::Value, key: &str) -> Option<u64> {
 pub fn totals_from_events(events: &[Event]) -> TokenTotals {
     let mut totals = TokenTotals::default();
     for event in events.iter().filter(|e| e.kind == EventKind::ModelMessage) {
-        let usage = &event.data["usage"];
-        if let (Some(input), Some(output)) = (
-            number(usage, "prompt_tokens"),
-            number(usage, "completion_tokens"),
-        ) {
-            totals.add(input, output, number(usage, "cached_tokens").unwrap_or(0));
-        }
+        totals.add_logged(&event.data["usage"]);
     }
     totals
 }
@@ -176,12 +234,10 @@ pub fn role_totals(events: &[Event]) -> Vec<RoleTokens> {
     let own_role = if delegated { "planner" } else { "model" };
     let mut out: Vec<RoleTokens> = Vec::new();
     let mut add = |role: &str, model: &str, usage: &serde_json::Value| {
-        let (Some(input), Some(output)) = (
-            number(usage, "prompt_tokens"),
-            number(usage, "completion_tokens"),
-        ) else {
+        if number(usage, "prompt_tokens").is_none() || number(usage, "completion_tokens").is_none()
+        {
             return;
-        };
+        }
         let index = match out.iter().position(|r| r.role == role && r.model == model) {
             Some(index) => index,
             None => {
@@ -193,9 +249,7 @@ pub fn role_totals(events: &[Event]) -> Vec<RoleTokens> {
                 out.len() - 1
             }
         };
-        out[index]
-            .totals
-            .add(input, output, number(usage, "cached_tokens").unwrap_or(0));
+        out[index].totals.add_logged(usage);
     };
     let mut model = String::new();
     let mut executor_models: Vec<(u32, String)> = Vec::new();
@@ -331,6 +385,45 @@ mod tests {
     }
 
     #[test]
+    fn costs_add_up_and_say_when_some_replies_had_no_price() {
+        let reply = |seq, usage: serde_json::Value| {
+            event(seq, EventKind::ModelMessage, json!({"usage": usage}))
+        };
+        let priced = vec![
+            reply(
+                1,
+                json!({"prompt_tokens": 10, "completion_tokens": 1, "cost_micros": 420_000}),
+            ),
+            reply(
+                2,
+                json!({"prompt_tokens": 10, "completion_tokens": 1, "cost_micros": 5_000}),
+            ),
+        ];
+        let totals = totals_from_events(&priced);
+        assert_eq!(totals.cost_micros, 425_000);
+        assert_eq!(totals.cost_text().as_deref(), Some("$0.425"));
+        let mut mixed = priced;
+        mixed.push(reply(
+            3,
+            json!({"prompt_tokens": 10, "completion_tokens": 1}),
+        ));
+        assert_eq!(
+            totals_from_events(&mixed).cost_text().as_deref(),
+            Some("at least $0.425")
+        );
+        let free = vec![reply(
+            1,
+            json!({"prompt_tokens": 10, "completion_tokens": 1, "cost_micros": 0}),
+        )];
+        assert_eq!(
+            totals_from_events(&free).cost_text().as_deref(),
+            Some("$0.00")
+        );
+        assert_eq!(dollars(12_340_000), "$12.34");
+        assert_eq!(dollars(1_234), "$0.0012");
+    }
+
+    #[test]
     fn totals_add_up_and_context_follows_the_last_event() {
         let events = vec![
             event(
@@ -361,6 +454,9 @@ mod tests {
         assert_eq!(stats.totals.output, 120);
         assert_eq!(stats.totals.cached, 200);
         assert_eq!(stats.totals.requests, 2);
+        // Neither reply logged a cost, so there is no price to show.
+        assert_eq!(stats.totals.unpriced, 2);
+        assert_eq!(stats.totals.cost_text(), None);
         assert_eq!(stats.context_tokens, 1570);
         assert_eq!(stats.context_limit, Some(400000));
         assert_eq!(stats.compact_at, Some(256000));

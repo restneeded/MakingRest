@@ -1,0 +1,10 @@
+{
+  "goal": "Implement slugify in textkit.py so the tests in test_textkit.py pass. Use only the standard library and do not change the tests.",
+  "checks": [
+    "python -m unittest -q test_textkit",
+    "git diff --quiet HEAD -- test_textkit.py"
+  ],
+  "max_steps": 25,
+  "max_time": "10m",
+  "about": "Write one function from a specification given only as tests, accents included."
+}

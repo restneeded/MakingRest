@@ -226,6 +226,23 @@ pub struct Usage {
     pub completion_tokens: u64,
     /// The part of `prompt_tokens` served from the provider's cache, when it says so.
     pub cached_tokens: u64,
+    /// What the request cost in millionths of a US dollar, when the provider says so.
+    pub cost_micros: Option<u64>,
+}
+
+impl Usage {
+    /// The cost the provider reported, or else the cost at `price`.
+    pub fn cost_at(&self, price: Option<capabilities::Price>) -> Option<u64> {
+        self.cost_micros.or_else(|| {
+            price.map(|p| {
+                p.cost_micros(
+                    self.prompt_tokens,
+                    self.cached_tokens,
+                    self.completion_tokens,
+                )
+            })
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

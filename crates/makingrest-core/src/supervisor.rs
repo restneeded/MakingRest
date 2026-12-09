@@ -430,6 +430,10 @@ struct RunState {
     delegations: Vec<Delegation>,
     /// Questions this executor run asked the planner with `ask_planner`.
     planner_questions: u32,
+    /// Checks a planner handed out that ran before the handoff and could pass, so they
+    /// are not run again before the next one.
+    #[serde(default)]
+    checks_tried: Vec<String>,
 }
 
 /// The system prompt for supervised runs.
@@ -1631,6 +1635,8 @@ impl<'a> Supervisor<'a> {
                     });
                 }
             };
+            let price = self.model.capabilities().price;
+            let cost = response.usage.and_then(|u| u.cost_at(price));
             if let Some(usage) = response.usage {
                 self.reported_tokens = (usage.prompt_tokens + usage.completion_tokens) as usize;
                 self.state.tokens.add(
@@ -1638,6 +1644,7 @@ impl<'a> Supervisor<'a> {
                     usage.completion_tokens,
                     usage.cached_tokens,
                 );
+                self.state.tokens.add_cost(cost);
             }
             let context_tokens = self.estimate_tokens();
             let truncated = response.truncated();
@@ -1658,6 +1665,7 @@ impl<'a> Supervisor<'a> {
                         "prompt_tokens": u.prompt_tokens,
                         "completion_tokens": u.completion_tokens,
                         "cached_tokens": u.cached_tokens,
+                        "cost_micros": cost,
                     })),
                     "context": {
                         "tokens": context_tokens,
@@ -1813,7 +1821,16 @@ impl<'a> Supervisor<'a> {
         let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
         match delegate::parse_plan(&args) {
             Ok(plan) => {
-                let content = format!("The plan has {} steps.", plan.len());
+                let mut content = format!("The plan has {} steps.", plan.len());
+                let waiting = plan
+                    .iter()
+                    .filter(|s| s.status == StepStatus::Pending)
+                    .count();
+                if waiting >= 2 && self.specs.iter().any(|s| s.name == PARALLEL_TOOL) {
+                    content.push_str(&format!(
+                        " {waiting} are still to do. Hand out the ones that touch different files and do not need each other's results together, in one {PARALLEL_TOOL} call, so they run at the same time."
+                    ));
+                }
                 self.state.plan = plan;
                 self.event(
                     EventKind::Plan,
@@ -1875,6 +1892,10 @@ impl<'a> Supervisor<'a> {
                 "not run: the run's time budget is used up",
                 json!({}),
             )?;
+            return Ok(None);
+        }
+        if let Some(problem) = self.broken_checks(&ask.checks)? {
+            self.answer(step, call, false, &problem, json!({}))?;
             return Ok(None);
         }
         let mut number = self.state.delegations.len() as u32 + 1;
@@ -2053,6 +2074,19 @@ impl<'a> Supervisor<'a> {
             )?;
             return Ok(None);
         };
+        let mut asks = asks;
+        for ask in &mut asks {
+            if ask.checks.is_empty()
+                && let Some(n) = ask.step
+            {
+                ask.checks = self.state.plan[n as usize - 1].checks.clone();
+            }
+        }
+        let all_checks: Vec<String> = asks.iter().flat_map(|a| a.checks.clone()).collect();
+        if let Some(problem) = self.broken_checks(&all_checks)? {
+            self.answer(step, call, false, &problem, json!({}))?;
+            return Ok(None);
+        }
         let remaining = self.max_wall().saturating_sub(self.elapsed());
         if remaining.is_zero() {
             self.answer(
@@ -2107,12 +2141,8 @@ impl<'a> Supervisor<'a> {
             error: Option<String>,
         }
         let mut children: Vec<Child> = Vec::new();
-        for mut ask in asks {
-            if ask.checks.is_empty()
-                && let Some(n) = ask.step
-            {
-                ask.checks = self.state.plan[n as usize - 1].checks.clone();
-            }
+        // Each task's checks were filled in from its plan step before the pre-flight.
+        for ask in asks {
             let mut number = self.state.delegations.len() as u32 + 1;
             let mut run_id = format!("{}-x{number}", self.run_id);
             while self.tasks.run(&run_id)?.is_some()
@@ -2334,6 +2364,37 @@ impl<'a> Supervisor<'a> {
         // Stopped for going over time, the run loop ends the run on its time limit.
         if self.stop_requested() {
             return Ok(Some(Self::stopped()));
+        }
+        Ok(None)
+    }
+
+    /// Runs each check the planner wrote that has not run yet, once, before the work is
+    /// handed out. A check that cannot pass whatever the executor does (a program or
+    /// module that is not installed, a syntax error in the check) would only burn the
+    /// executor's steps, so the handoff is refused with what the check printed.
+    fn broken_checks(&mut self, checks: &[String]) -> Result<Option<String>, SupervisorError> {
+        let timeout = Duration::from_secs(self.settings.verify_timeout_secs.clamp(1, 60));
+        for command in checks {
+            if self.state.checks_tried.contains(command) {
+                continue;
+            }
+            let verifier = makingrest_goal::Verifier::Command {
+                command: command.clone(),
+                expect_exit: 0,
+            };
+            let Ok(verdict) = run_verifier(&verifier, &self.ctx.workdir, timeout) else {
+                continue;
+            };
+            let output = redact(&verdict.output).as_str().to_string();
+            if !verdict.passed
+                && let Some(why) = delegate::broken_check(command, &output)
+            {
+                return Ok(Some(format!(
+                    "not handed out: the check `{command}` cannot pass as written, because {why}. It printed:\n```\n{}\n```\nWrite a check that works here (look at how the project runs its tests), then hand the task out again.",
+                    tail(&output, 800)
+                )));
+            }
+            self.state.checks_tried.push(command.clone());
         }
         Ok(None)
     }
@@ -3702,6 +3763,7 @@ impl<'a> Supervisor<'a> {
         let Some(planner) = self.planner.as_deref_mut() else {
             return Ok(None);
         };
+        let price = planner.capabilities().price;
         let reply = complete_with_retry(
             planner,
             &request,
@@ -3727,6 +3789,7 @@ impl<'a> Supervisor<'a> {
                             "prompt_tokens": u.prompt_tokens,
                             "completion_tokens": u.completion_tokens,
                             "cached_tokens": u.cached_tokens,
+                            "cost_micros": u.cost_at(price),
                         })),
                     }),
                 )?;
@@ -5874,8 +5937,21 @@ mod tests {
             report.outcome
         );
 
-        // The planner was offered the tool, and each executor got its own worktree.
+        // The planner was offered the tool, and nudged toward it by its plan.
         assert!(tool_names(&planner, 0).contains(&"delegate_parallel".to_string()));
+        let plan_result = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .find(|r| r["name"] == "update_plan")
+            .unwrap()
+            .clone();
+        assert!(
+            plan_result["content"]
+                .as_str()
+                .unwrap()
+                .contains("in one delegate_parallel call")
+        );
+        // Each executor got its own worktree.
         let launched = launcher.launched.borrow();
         assert_eq!(launched.len(), 2);
         assert_ne!(launched[0].workdir, launched[1].workdir);
@@ -5994,6 +6070,34 @@ mod tests {
             .filter(|e| e.kind == kind)
             .map(|e| e.data)
             .collect()
+    }
+
+    #[test]
+    fn a_check_that_cannot_pass_is_sent_back_before_the_handoff() {
+        let mut h = Harness::new();
+        let contract = GoalContract::new("make done.txt", 20, 600);
+        let mut planner = script(json!([
+            call(
+                "delegate",
+                json!({"task": "Create done.txt.", "checks": ["nosuchprogram_mr --check"]})
+            ),
+            call("finish", json!({"summary": "gave up"})),
+        ]));
+        let mut executor = script(json!([]));
+        h.start_planning(&mut planner, &mut executor, contract);
+        let result = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .find(|r| r["name"] == "delegate")
+            .unwrap()
+            .clone();
+        assert_eq!(result["ok"], false);
+        let content = result["content"].as_str().unwrap();
+        assert!(content.contains("cannot pass as written"), "{content}");
+        assert!(content.contains("nosuchprogram_mr"));
+        // Nothing was handed out, so the executor never ran.
+        assert!(executor.requests().is_empty());
+        assert!(executor_events(&h, EventKind::RunStarted).is_empty());
     }
 
     #[test]

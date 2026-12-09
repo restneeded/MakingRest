@@ -1,7 +1,7 @@
 import { api, DraftView, RoleTokens, RunDetail, Task, TokenStats } from "../api";
 import { runMemoryCard } from "./memory";
 import { Timeline, nowLine, planPanel } from "./steps";
-import { h, clear, status, short, when, duration, toast, errorText, count } from "../dom";
+import { h, clear, status, short, when, duration, toast, errorText, count, costText } from "../dom";
 import type { App } from "../main";
 
 // Screenshots are data URLs of a few hundred kilobytes each, so only the most recent
@@ -25,6 +25,11 @@ function contextCard(t: TokenStats, running: boolean, roles: RoleTokens[]): HTML
   const split = roles.length > 1;
   const sum = (pick: (r: RoleTokens) => number) => roles.reduce((n, r) => n + pick(r), 0);
   const used = split ? sum((r) => r.totals.input + r.totals.output) : t.totals.input + t.totals.output;
+  const cost = costText(split ? {
+    requests: sum((r) => r.totals.requests),
+    cost_micros: sum((r) => r.totals.cost_micros ?? 0),
+    unpriced: sum((r) => r.totals.unpriced ?? r.totals.requests),
+  } : t.totals);
   if (!t.totals.requests && !t.context_tokens) {
     return h("div.card",
       h("div.card-head", h("h3", "Context and tokens"), h("span.label", "waiting")),
@@ -50,10 +55,11 @@ function contextCard(t: TokenStats, running: boolean, roles: RoleTokens[]): HTML
         h("dt", "Sent to the model"), h("dd", count(t.totals.input)),
         h("dt", "Written by the model"), h("dd", count(t.totals.output)),
         t.totals.cached ? h("dt", "Served from cache") : null, t.totals.cached ? h("dd", count(t.totals.cached)) : null,
-        h("dt", "Model calls"), h("dd", String(split ? sum((r) => r.totals.requests) : t.totals.requests))),
+        h("dt", "Model calls"), h("dd", String(split ? sum((r) => r.totals.requests) : t.totals.requests)),
+        cost ? h("dt", "Cost") : null, cost ? h("dd", { title: "What the provider reported, or the price set in the config file" }, cost) : null),
       split ? h("dl.kv.tok.roles", roles.flatMap((r) => [
         h("dt", { title: r.model }, `${r.role[0].toUpperCase()}${r.role.slice(1)}`),
-        h("dd", `${count(r.totals.input + r.totals.output)} (${count(r.totals.input)} in${r.totals.cached ? `, ${count(r.totals.cached)} cached` : ""}, ${count(r.totals.output)} out)`),
+        h("dd", `${count(r.totals.input + r.totals.output)} (${count(r.totals.input)} in${r.totals.cached ? `, ${count(r.totals.cached)} cached` : ""}, ${count(r.totals.output)} out)${costText(r.totals) ? `, ${costText(r.totals)}` : ""}`),
       ])) : null,
       split ? h("div.hint", "The context bar is the planner's conversation. Each executor run starts its own.") : null));
 }

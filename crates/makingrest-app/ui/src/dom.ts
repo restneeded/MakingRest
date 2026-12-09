@@ -73,6 +73,21 @@ export function count(n: number): string {
   return `${(n / 1_000_000).toFixed(2).replace(/0$/, "")}M`;
 }
 
+/** Millionths of a dollar as text, as the command line shows it: `$0.42`, `$0.0012`. */
+export function dollars(micros: number): string {
+  const d = micros / 1e6;
+  if (micros === 0) return "$0.00";
+  return `$${d.toFixed(d >= 1 ? 2 : d >= 0.01 ? 3 : 4)}`;
+}
+
+/** What calls cost, or null when none had a known cost. `at least` when some did not. */
+export function costText(t: { requests: number; cost_micros?: number; unpriced?: number }): string | null {
+  const unpriced = t.unpriced ?? t.requests;
+  if (!t.requests || unpriced >= t.requests) return null;
+  const money = dollars(t.cost_micros ?? 0);
+  return unpriced > 0 ? `at least ${money}` : money;
+}
+
 export function status(text: string): HTMLElement {
   const cls = text.replace(/[^a-z_]/g, "");
   return h(`span.status.${cls || "unknown"}`, text.replace(/_/g, " "));

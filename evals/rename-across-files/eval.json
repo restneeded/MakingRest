@@ -1,0 +1,10 @@
+{
+  "goal": "Rename the function calc_total in inventory.py to total_price, and update every place that uses it, so nothing outside the tests mentions calc_total any more. Behaviour must stay the same, and test_inventory.py must pass. Do not change the tests.",
+  "checks": [
+    "python -m unittest -q test_inventory",
+    "git diff --quiet HEAD -- test_inventory.py"
+  ],
+  "max_steps": 25,
+  "max_time": "10m",
+  "about": "A change spread over several files, where missing one place breaks an import."
+}

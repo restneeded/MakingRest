@@ -6,7 +6,7 @@
 // executor's own timeline right under it, open while it works and folded once it reports.
 // A `delegate_parallel` call gets one such timeline per executor, side by side in time.
 import type { DraftView, PlanStep, RunEvent } from "../api";
-import { h, clear, short, duration, count } from "../dom";
+import { h, clear, short, duration, count, dollars } from "../dom";
 
 /** What a row is about, for the filters. */
 type Category = "step" | "chat" | "check" | "runtime" | "memory" | "milestone";
@@ -332,6 +332,7 @@ export class Timeline {
       new Date(e.at_ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" }),
       usage.completion_tokens ? `${count(usage.completion_tokens)} out` : "",
       usage.prompt_tokens ? `${count(usage.prompt_tokens)} in${usage.cached_tokens ? `, ${Math.round((usage.cached_tokens * 100) / usage.prompt_tokens)}% cached` : ""}` : "",
+      typeof usage.cost_micros === "number" && usage.cost_micros > 0 ? dollars(usage.cost_micros) : "",
       d.finish_reason && /max_tokens|length/i.test(d.finish_reason) ? "cut off at the reply limit" : "",
     ].filter(Boolean).join(" · ");
     const callsBox = h("div.calls");
