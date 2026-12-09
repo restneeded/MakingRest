@@ -18,7 +18,7 @@ use crate::{
 };
 use crate::{CheckKind, Origin, RecordMeta, Topic};
 use crate::{Injection, InjectionPhase, StoreHealth};
-use rusqlite::{Connection, OptionalExtension, Params, Row, params};
+use rusqlite::{Connection, OptionalExtension, Params, Row, TransactionBehavior, params};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -483,7 +483,10 @@ impl SqliteStore {
         phase: InjectionPhase,
         rows: &[(RecordId, usize)],
     ) -> Result<(), MemoryError> {
-        let tx = self.conn.transaction().map_err(backend)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         for (record, tokens) in rows {
             tx.execute(
                 "INSERT INTO injections (run_id, step, phase, record_id, tokens) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -892,7 +895,10 @@ impl SqliteStore {
         reason: &str,
     ) -> Result<(), MemoryError> {
         self.raw(id)?;
-        let tx = self.conn.transaction().map_err(backend)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         tx.execute(
             "UPDATE records SET status = ?1, updated_at = ?2 WHERE id = ?3",
             params![status.as_str(), self.clock.now_ms(), id.0 as i64],
@@ -991,7 +997,9 @@ fn backup_path(path: &Path) -> PathBuf {
 /// Applies the v3 steps and rebuilds the full text index in one transaction, so a
 /// failure leaves the store as it was.
 fn migrate_to_v3(conn: &mut Connection, existed: bool) -> Result<(), MemoryError> {
-    let tx = conn.transaction().map_err(backend)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(backend)?;
     for step in V3_STEPS {
         if let Err(e) = tx.execute_batch(step)
             && !e.to_string().contains("duplicate column")
@@ -1054,7 +1062,10 @@ impl SqliteStore {
         // The reason is free text like the note, so it goes through redaction here.
         let why = meta.why.as_deref().map(|w| redact(w).as_str().to_string());
         let ckey = canonical_key(&body.context, &body.note);
-        let tx = self.conn.transaction().map_err(backend)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         tx.execute(
             "INSERT INTO records (kind, source, scope, platforms, fingerprint, context, error, note, attempted_fix, outcome, confidence, confirmations, contradictions, status, superseded_by, created_at, updated_at, recency_at, project_id, topic, slot, why, paths, origin, ckey, check_kind, check_arg) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0, ?12, NULL, ?13, ?13, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             params![
@@ -1149,7 +1160,10 @@ impl MemoryStore for SqliteStore {
         evidence: Vec<Evidence>,
     ) -> Result<(), MemoryError> {
         self.raw(id)?;
-        let tx = self.conn.transaction().map_err(backend)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         tx.execute(
             "UPDATE records SET attempted_fix = ?1, outcome = ?2, updated_at = ?3 WHERE id = ?4",
             params![
@@ -1175,7 +1189,10 @@ impl MemoryStore for SqliteStore {
 
     fn add_evidence(&mut self, id: RecordId, evidence: Vec<Evidence>) -> Result<(), MemoryError> {
         self.raw(id)?;
-        let tx = self.conn.transaction().map_err(backend)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         insert_evidence(&tx, id.0 as i64, &evidence)?;
         push_history(
             &tx,
@@ -1220,7 +1237,10 @@ impl MemoryStore for SqliteStore {
             status_for(after)
         };
         let now = self.clock.now_ms();
-        let tx = self.conn.transaction().map_err(backend)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         tx.execute(
             "UPDATE records SET confidence = ?1, confirmations = confirmations + ?2, contradictions = contradictions + ?3, status = ?4, updated_at = ?5, recency_at = CASE WHEN ?2 = 1 THEN ?5 ELSE recency_at END WHERE id = ?6",
             params![
@@ -1270,7 +1290,10 @@ impl MemoryStore for SqliteStore {
     fn supersede(&mut self, old: RecordId, new: RecordId, reason: &str) -> Result<(), MemoryError> {
         self.raw(old)?;
         self.raw(new)?;
-        let tx = self.conn.transaction().map_err(backend)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         tx.execute(
             "UPDATE records SET status = 'superseded', superseded_by = ?1, updated_at = ?2 WHERE id = ?3",
             params![new.0 as i64, self.clock.now_ms(), old.0 as i64],
@@ -1370,7 +1393,10 @@ impl MemoryStore for SqliteStore {
             });
             let canonical = group[0].id;
             for other in &group[1..] {
-                let tx = self.conn.transaction().map_err(backend)?;
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(backend)?;
                 tx.execute(
                     "INSERT INTO evidence (record_id, kind, value) SELECT ?1, kind, value FROM evidence WHERE record_id = ?2",
                     params![canonical.0 as i64, other.id.0 as i64],

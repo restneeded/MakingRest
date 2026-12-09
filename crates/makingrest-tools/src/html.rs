@@ -102,7 +102,8 @@ fn title_of(html: &str, lower: &str) -> String {
     let start = open + gt + 1;
     let end = lower[start..]
         .find("</title")
-        .map_or(html.len().min(start + 300), |n| start + n);
+        // Without a closing tag, the first 300 bytes, cut where a character ends.
+        .map_or_else(|| html.floor_char_boundary(start + 300), |n| start + n);
     decode_entities(&html[start..end])
         .split_whitespace()
         .collect::<Vec<_>>()

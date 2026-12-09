@@ -9,7 +9,7 @@ use crate::tidy::{ACTION_CHARS, TRIGGER_CHARS, cut_to, sanitize_for_global};
 use crate::{
     ChangeKind, Confidence, MemoryError, RecordId, RecordStatus, Scope, SqliteStore, redact,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 /// The meta key prefix the sweep writes global proposals under.
 const PROPOSAL_PREFIX: &str = "global_proposal:";
@@ -103,7 +103,10 @@ impl SqliteStore {
             self.rewrite(id, &trigger, &action, None, "sanitized to become global")?;
         }
         let now = self.clock.now_ms();
-        let tx = self.conn.transaction().map_err(backend)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         tx.execute(
             "UPDATE records SET scope = ?1, project_id = ?2, updated_at = ?3 WHERE id = ?4",
             params![scope.to_db(), project_id_of(&scope), now, id.0 as i64],
@@ -168,7 +171,10 @@ impl SqliteStore {
         let record = self.get(id)?;
         let tombstone = self.bury(&record, "purged")?;
         let n = id.0 as i64;
-        let tx = self.conn.transaction().map_err(backend)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         let evidence = tx
             .execute("DELETE FROM evidence WHERE record_id = ?1", params![n])
             .map_err(backend)?;

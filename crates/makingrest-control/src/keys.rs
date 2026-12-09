@@ -144,10 +144,13 @@ pub fn parse_combo(text: &str) -> Result<KeyCombo, String> {
             "`{bad}` in `{text}` is not a modifier. Only ctrl, shift, alt, and win can be held with another key"
         ));
     }
-    Ok(KeyCombo {
-        modifiers: keys,
-        key,
-    })
+    // One order and no repeats, so `alt+ctrl+x` and `ctrl+alt+x` are the same combination
+    // to the guard, which compares them against the keys it refuses.
+    let modifiers = [Key::Ctrl, Key::Shift, Key::Alt, Key::Meta]
+        .into_iter()
+        .filter(|m| keys.contains(m) && *m != key)
+        .collect();
+    Ok(KeyCombo { modifiers, key })
 }
 
 #[cfg(test)]
@@ -169,6 +172,11 @@ mod tests {
         assert!(parse_combo("a+b").is_err());
         assert!(parse_combo("ctrl+banana").is_err());
         assert!(parse_combo("f25").is_err());
+        // Order and repeats do not matter.
+        assert_eq!(
+            parse_combo("alt+ctrl+ctrl+backspace").unwrap(),
+            parse_combo("ctrl+alt+backspace").unwrap()
+        );
     }
 
     #[test]

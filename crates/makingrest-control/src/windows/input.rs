@@ -422,14 +422,19 @@ pub(crate) fn perform(action: &Action, window: Option<HWND>) -> Result<(), Contr
             // pointer position after every step, which only the first move needs.
             let distance = ((to_x - from_x) as f64).hypot((to_y - from_y) as f64);
             let steps = ((distance / 12.0).ceil() as i32).clamp(2, 60);
-            for i in 1..=steps {
-                move_fast(
-                    from_x + (to_x - from_x) * i / steps,
-                    from_y + (to_y - from_y) * i / steps,
-                )?;
-                sleep(GAP);
-            }
-            send(&[mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0)])
+            let moved = (|| {
+                for i in 1..=steps {
+                    move_fast(
+                        from_x + (to_x - from_x) * i / steps,
+                        from_y + (to_y - from_y) * i / steps,
+                    )?;
+                    sleep(GAP);
+                }
+                Ok(())
+            })();
+            // The button goes up even when a move failed, so it is never left held.
+            let released = send(&[mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0)]);
+            moved.and(released)
         }
         Action::TypeText { text } => type_text(text, layout),
         Action::Key { combo } => press_combo(combo, layout),

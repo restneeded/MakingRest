@@ -10,7 +10,7 @@
 
 use crate::sqlite::{backend, push_history};
 use crate::{ChangeKind, MemoryError, Scope, SqliteStore};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -252,7 +252,10 @@ impl SqliteStore {
     pub fn claim_legacy(&mut self, id: &str, name: &str) -> Result<usize, MemoryError> {
         let legacy = Scope::Project(name.to_string()).to_db();
         let now = self.clock.now_ms();
-        let tx = self.conn.transaction().map_err(backend)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         let ids: Vec<i64> = {
             let mut stmt = tx
                 .prepare(

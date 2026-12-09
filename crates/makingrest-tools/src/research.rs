@@ -808,6 +808,9 @@ mod tests {
         assert!(text.contains("one < two bold"), "{text}");
         assert!(text.contains("next &unknown; & done"), "{text}");
         assert_eq!(html::extract("plain words").text, "plain words");
+        // A title that never closes is cut where a character ends, not inside one.
+        let unclosed = format!("<title>a{}", "é".repeat(400));
+        assert!(html::extract(&unclosed).title.starts_with("aé"));
         assert_eq!(html::extract("<script>never closed").text, "");
     }
 

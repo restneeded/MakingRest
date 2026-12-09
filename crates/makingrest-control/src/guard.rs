@@ -16,7 +16,10 @@
 //!   stops if the person clicks into another window halfway.
 //! * Key combinations that switch windows or open system UI are refused, and so is the
 //!   stop hotkey, so the agent cannot press it for the person.
-//! * Captures are limited to approved windows, unless the full desktop is approved.
+//! * Captures are limited to approved windows, unless the full desktop is approved. A
+//!   capture made from screen pixels has any window that is not approved and sits in
+//!   front of the captured area painted over, so a covering window's contents never
+//!   reach the model.
 //! * Once the stop signal fires, everything is refused.
 
 use crate::{
@@ -32,6 +35,8 @@ const TYPE_CHUNK: usize = 16;
 /// How long to wait after raising a covered window before checking what is under the
 /// pointer again.
 const RAISE_SETTLE_MS: u64 = 120;
+/// What a window that is not approved looks like in a capture.
+const MASK: [u8; 4] = [0, 0, 0, 255];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -244,7 +249,10 @@ impl Guard {
             }
             _ => {}
         }
-        let capture = self.desktop.capture(target)?;
+        let mut capture = self.desktop.capture(target)?;
+        if !self.scope.full_desktop() {
+            self.mask_unapproved(target, &mut capture)?;
+        }
         let Some(area) = self.monitor_area()? else {
             return Ok(capture);
         };
@@ -278,6 +286,49 @@ impl Guard {
         })
     }
 
+    /// Paints over windows that are not approved and sit in front of what was captured.
+    ///
+    /// A window or region capture made from screen pixels shows whatever is on top there.
+    /// A window drawn by `PrintWindow` shows only itself, so it needs none of this.
+    fn mask_unapproved(
+        &mut self,
+        target: &CaptureTarget,
+        capture: &mut Capture,
+    ) -> Result<(), ControlError> {
+        if capture.method == "print_window" {
+            return Ok(());
+        }
+        let all = self.desktop.windows()?;
+        // Windows are listed front to back, so the ones before the captured window (or
+        // the approved window the region lies in) are the ones that can cover it.
+        let behind = match target {
+            CaptureTarget::Window(id) => all.iter().position(|w| w.id == *id),
+            CaptureTarget::Region(rect) => all.iter().position(|w| {
+                !w.minimized
+                    && w.bounds.intersect(rect) == Some(*rect)
+                    && self.scope.approves(w, &all)
+            }),
+            _ => return Ok(()),
+        };
+        let front = &all[..behind.unwrap_or(all.len())];
+        let area = capture.area;
+        for w in front {
+            if w.minimized || self.scope.approves(w, &all) {
+                continue;
+            }
+            if let Some(cover) = w.bounds.intersect(&area) {
+                let local = crate::Rect::new(
+                    cover.x - area.x,
+                    cover.y - area.y,
+                    cover.width,
+                    cover.height,
+                );
+                capture.frame.fill(local, MASK);
+            }
+        }
+        Ok(())
+    }
+
     pub fn ui_tree(&mut self, window: u64, limits: TreeLimits) -> Result<UiNode, ControlError> {
         self.check_stop()?;
         self.approved_window(window)?;
@@ -306,20 +357,12 @@ impl Guard {
         self.desktop.close_window(window)
     }
 
-    /// Checks an action against the scope without doing it.
+    /// Checks an action against the scope without doing it: the same checks `perform`
+    /// makes, the chosen monitor included.
     pub fn check(&mut self, action: &Action, window: Option<u64>) -> Result<(), ControlError> {
-        self.check_stop()?;
-        self.check_enabled()?;
-        self.check_keys(action)?;
-        if self.scope.full_desktop() {
-            return Ok(());
-        }
-        self.check_points(action)?;
-        self.check_keyboard_target(action, window)
+        self.check_with_windows(action, window).map(|_| ())
     }
 
-    /// Checks an action against the scope and hands back the window list it used, so the
-    /// caller can act on it without enumerating the desktop again.
     /// The chosen monitor's rectangle, or `None` for every monitor.
     pub fn monitor_area(&mut self) -> Result<Option<crate::Rect>, ControlError> {
         if self.scope.monitor == crate::MonitorChoice::All {
@@ -375,6 +418,8 @@ impl Guard {
         Ok(())
     }
 
+    /// Checks an action against the scope and hands back the window list it used, so the
+    /// caller can act on it without enumerating the desktop again.
     fn check_with_windows(
         &mut self,
         action: &Action,
@@ -461,15 +506,6 @@ impl Guard {
         Ok(())
     }
 
-    fn check_points(&mut self, action: &Action) -> Result<(), ControlError> {
-        let all = self.desktop.windows()?;
-        for (x, y) in action.points() {
-            let under = self.desktop.window_at(x, y)?;
-            self.check_point(&all, x, y, under)?;
-        }
-        Ok(())
-    }
-
     /// The window list and the windows under each point, gathered in one go.
     ///
     /// A pointer action needs the list twice: once to decide whether the point is on an
@@ -486,19 +522,6 @@ impl Guard {
             under.push(self.desktop.window_at(x, y)?);
         }
         Ok((all, under))
-    }
-
-    /// Keys and text only go to a window that is in scope.
-    fn check_keyboard_target(
-        &mut self,
-        action: &Action,
-        window: Option<u64>,
-    ) -> Result<(), ControlError> {
-        if !action.uses_keyboard() {
-            return Ok(());
-        }
-        let all = self.desktop.windows()?;
-        self.check_keyboard_target_in(action, window, &all)
     }
 
     /// The keyboard half of the check, against a window list the caller already has.
@@ -690,6 +713,48 @@ mod tests {
             y,
             button: MouseButton::Left,
             count: 1,
+        }
+    }
+
+    #[test]
+    fn the_stop_hotkey_is_refused_in_any_order() {
+        let (mut g, _) = guard(helper_scope(true));
+        for combo in ["ctrl+alt+backspace", "alt+ctrl+backspace", "Alt+Ctrl+Back"] {
+            let err = g
+                .check(
+                    &Action::Key {
+                        combo: combo.into(),
+                    },
+                    Some(1),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, ControlError::Refused(m) if m.contains("stop hotkey")),
+                "{combo}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_in_front_of_a_capture_is_painted_over() {
+        // The bank page covers the right half of the helper.
+        let desktop = FakeDesktop::new(vec![
+            FakeWindow::new(2, "Bank - Browser", Rect::new(300, 100, 400, 300)),
+            FakeWindow::new(1, "MakingRest Helper", Rect::new(100, 100, 400, 300)),
+        ]);
+        let mut g = Guard::new(Box::new(desktop), helper_scope(false), StopSignal::new());
+        for target in [
+            CaptureTarget::Window(1),
+            CaptureTarget::Region(Rect::new(150, 150, 300, 100)),
+        ] {
+            let c = g.capture(&target).unwrap();
+            let at = |x: i32, y: i32| {
+                c.frame
+                    .pixel((x - c.area.x) as u32, (y - c.area.y) as u32)
+                    .unwrap()
+            };
+            assert_eq!(at(400, 200), MASK, "{target:?}: the bank page is hidden");
+            assert_ne!(at(200, 200), MASK, "{target:?}: the helper still shows");
         }
     }
 

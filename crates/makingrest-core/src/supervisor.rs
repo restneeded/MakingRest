@@ -3054,7 +3054,8 @@ impl<'a> Supervisor<'a> {
                 ),
             )?;
         } else if first_touch {
-            let query = self.memory_query(description.clone(), None);
+            let mut query = self.memory_query(description.clone(), None);
+            query.paths_alone = true;
             let shown = memory_glue::without_echoes(
                 self.memory.briefing(&query)?,
                 &self.done_actions(&description),
