@@ -136,6 +136,22 @@ pub const PRESETS: &[Preset] = &[
         "OpenRouter",
     ),
     preset(
+        "orcarouter",
+        OpenAiCompat,
+        Some("https://api.orcarouter.ai/v1"),
+        Some("ORCAROUTER_API_KEY"),
+        true,
+        "OrcaRouter",
+    ),
+    preset(
+        "silkcompute",
+        OpenAiCompat,
+        Some("https://api.silkcompute.com"),
+        Some("SILK_API_KEY"),
+        true,
+        "Silk Compute",
+    ),
+    preset(
         "venice",
         OpenAiCompat,
         Some("https://api.venice.ai/api/v1"),
@@ -871,6 +887,40 @@ max_output_tokens = 1024
         assert_eq!(r.settings.kind, ProviderKind::AzureOpenai);
         assert_eq!(r.settings.base_url, "https://res.openai.azure.com");
         assert_eq!(r.settings.api_version.as_deref(), Some("2024-10-21"));
+    }
+
+    #[test]
+    fn orcarouter_is_built_in_and_needs_its_key() {
+        let r = resolve_with(
+            "orcarouter:openai/gpt-5-mini",
+            "",
+            &[("ORCAROUTER_API_KEY", "sk-orca-test")],
+        )
+        .unwrap();
+        assert_eq!(r.settings.kind, ProviderKind::OpenAiCompat);
+        assert_eq!(r.settings.base_url, "https://api.orcarouter.ai/v1");
+        assert_eq!(r.model, "openai/gpt-5-mini");
+        let missing = resolve_with("orcarouter:openai/gpt-5-mini", "", &[])
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("ORCAROUTER_API_KEY"), "{missing}");
+    }
+
+    #[test]
+    fn silkcompute_is_built_in_and_needs_its_key() {
+        let r = resolve_with(
+            "silkcompute:glm-5.3-uncensored",
+            "",
+            &[("SILK_API_KEY", "sk-test")],
+        )
+        .unwrap();
+        assert_eq!(r.settings.kind, ProviderKind::OpenAiCompat);
+        assert_eq!(r.settings.base_url, "https://api.silkcompute.com");
+        assert_eq!(r.model, "glm-5.3-uncensored");
+        let missing = resolve_with("silkcompute:glm-5.3-uncensored", "", &[])
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("SILK_API_KEY"), "{missing}");
     }
 
     #[test]
