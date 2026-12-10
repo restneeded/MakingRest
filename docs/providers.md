@@ -22,6 +22,8 @@ The model needs to support tool calls. MakingRest works only through tools.
 | `anthropic` | Anthropic Messages API | `ANTHROPIC_API_KEY` | `https://api.anthropic.com` |
 | `gemini` | Gemini `generateContent` | `GEMINI_API_KEY` | `https://generativelanguage.googleapis.com/v1beta` |
 | `openrouter` | OpenRouter | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` |
+| `orcarouter` | OrcaRouter | `ORCAROUTER_API_KEY` | `https://api.orcarouter.ai/v1` |
+| `silkcompute` | Silk Compute | `SILK_API_KEY` | `https://api.silkcompute.com` |
 | `venice` | Venice | `VENICE_API_KEY` | `https://api.venice.ai/api/v1` |
 | `azure` | Azure OpenAI | `AZURE_OPENAI_API_KEY` | none, set `AZURE_OPENAI_ENDPOINT` |
 | `xai` | xAI | `XAI_API_KEY` | `https://api.x.ai/v1` |
@@ -105,6 +107,10 @@ prompt_cache = false
 **Gemini.** `--model gemini:gemini-2.5-flash`. Tool schemas are trimmed to the JSON Schema keywords Gemini accepts. `thinking_budget` works here too and also asks for thought summaries, which go in the log.
 
 **OpenRouter.** `--model openrouter:<vendor>/<model>`, for example `openrouter:anthropic/claude-sonnet-4.5` or `openrouter:stealth/tinsel-alpha`. OpenRouter returns reasoning as `reasoning_details`, which MakingRest sends back on the following turns. Free and stealth models may log prompts on the provider side, so do not send anything private to them.
+
+**OrcaRouter.** `--model orcarouter:<vendor>/<model>`, using the model ids OrcaRouter lists. It speaks the OpenAI chat API, so it works like any OpenAI compatible provider. Costs show only when you set a price for the model (see Costs), because MakingRest reads a reported cost only from OpenRouter's format.
+
+**Silk Compute.** `--model silkcompute:<model>`, such as `silkcompute:glm-5.3-uncensored`, using the ids Silk Compute lists. It speaks the OpenAI chat API, and its models are open weight models with refusals removed. As with OrcaRouter, set a price for a model to see its costs.
 
 **Azure OpenAI.** The model id is your deployment name. Set the endpoint and API version, then run:
 

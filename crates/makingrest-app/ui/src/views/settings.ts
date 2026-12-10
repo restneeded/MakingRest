@@ -209,7 +209,7 @@ function sourceText(p: Provider, store: string): { text: string; cls: string } {
 }
 
 function keysTab(s: Settings, done: (s: Settings) => void): HTMLElement {
-  const order = ["openrouter", "anthropic", "openai", "gemini", "venice"];
+  const order = ["openrouter", "orcarouter", "silkcompute", "anthropic", "openai", "gemini", "venice"];
   const rank = (p: Provider) => { const i = order.indexOf(p.name); return i < 0 ? order.length + (LOCAL.includes(p.name) ? 1 : 0) : i; };
   const rows = s.providers.filter((p) => p.api_key_env).sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
   return h("div.stack", { style: "gap:18px;max-width:1040px" },
