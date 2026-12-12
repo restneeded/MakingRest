@@ -2127,6 +2127,7 @@ dependencies = [
 name = "makingrest-re"
 version = "0.0.8"
 dependencies = [
+ "makingrest-memory",
  "serde",
  "serde_json",
  "sha2",

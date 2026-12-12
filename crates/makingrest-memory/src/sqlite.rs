@@ -421,6 +421,8 @@ impl SqliteStore {
             backup_once(&conn, path)?;
         }
         conn.execute_batch(SCHEMA).map_err(backend)?;
+        conn.execute_batch(crate::re_evidence::RE_SCHEMA)
+            .map_err(backend)?;
         // A store written before the feedback columns existed still opens: each column
         // is added when it is missing and the migration is a no-op otherwise.
         for statement in MIGRATIONS {

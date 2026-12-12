@@ -5,6 +5,7 @@ mod desktop_cmd;
 mod eval;
 mod launch;
 mod memory_cmd;
+mod re_cmd;
 
 use base64::Engine;
 use clap::{Args, Parser, Subcommand};
@@ -250,6 +251,13 @@ struct RunArgs {
     /// Do not give the model web_search and web_fetch, even if [run] research is on.
     #[arg(long)]
     no_research: bool,
+    /// RE mode: give the model the reverse engineering tools (binary inspection, REA
+    /// decompilation, crash dump analysis) and RE guidance. Default [re] enabled.
+    #[arg(long, conflicts_with = "no_re")]
+    re: bool,
+    /// Leave RE mode off, even if [re] enabled is set.
+    #[arg(long)]
+    no_re: bool,
     /// Longest a single shell command may run.
     #[arg(long, default_value = "2m", value_parser = parse_duration)]
     shell_timeout: Duration,
@@ -323,6 +331,12 @@ struct ResumeArgs {
     /// Do not give the model web_search and web_fetch.
     #[arg(long)]
     no_research: bool,
+    /// Turn RE mode on for the rest of the run. Without a flag the run keeps its mode.
+    #[arg(long, conflicts_with = "no_re")]
+    re: bool,
+    /// Turn RE mode off for the rest of the run.
+    #[arg(long)]
+    no_re: bool,
     #[arg(long)]
     state_dir: Option<PathBuf>,
     #[arg(long)]
@@ -1182,6 +1196,7 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         judge_spec: judge_spec.clone(),
         context_window: known_window(capabilities.context_window),
         research: !args.no_research && config.run.research.unwrap_or(true),
+        re: re_cmd::wanted(args.re, args.no_re, &config),
         executor_spec: stored_executor,
         executor_max_steps: config.roles.executor_max_steps,
         executor_of: args
@@ -1195,7 +1210,14 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         stuck: stuck_config(&config.run)?,
         run_dir: Some(run_dir.clone()),
     };
-    let toolbox = toolbox(&config, settings.research);
+    let toolbox = re_cmd::add_tools(
+        toolbox(&config, settings.research),
+        &config,
+        settings.re,
+        memory.path(),
+        &run_dir,
+        &run_id,
+    );
     let mut judge = match &judge_spec {
         Some(spec) if contract_has_visual(&contract) => {
             Some(desktop_cmd::build_judge(spec, &config, &overrides)?)
@@ -1433,6 +1455,8 @@ fn cmd_say(args: SayArgs) -> Result<ExitCode, String> {
         judge_model: None,
         research: false,
         no_research: false,
+        re: false,
+        no_re: false,
         state_dir: args.state_dir,
         quiet: args.quiet,
     })
@@ -1662,7 +1686,18 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
         quiet: args.quiet,
     };
     let max_steps = args.max_steps.unwrap_or(record.contract.max_steps);
-    let toolbox = toolbox(&config, settings.research);
+    // A flag changes the stored mode; without one the run keeps it.
+    if args.re || args.no_re {
+        settings.re = re_cmd::wanted(args.re, args.no_re, &config);
+    }
+    let toolbox = re_cmd::add_tools(
+        toolbox(&config, settings.research),
+        &config,
+        settings.re,
+        memory.path(),
+        &run_dir,
+        &args.run,
+    );
     let services = Services {
         model: model.as_mut(),
         tools: &toolbox,

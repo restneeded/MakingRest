@@ -59,6 +59,17 @@ pub(crate) fn carry_block(
         .collect();
     sections.push(("Your scratch notes for this run:", scratch));
 
+    // What RE mode saved about the binaries this run touched. Nothing for other runs.
+    let findings = store
+        .re_digest_lines(input.run_id, crate::re_profile::DIGEST_LINES)?
+        .into_iter()
+        .map(|line| (None, format!("- {line}")))
+        .collect();
+    sections.push((
+        "Reverse engineering findings saved so far (re_evidence with the path lists all):",
+        findings,
+    ));
+
     let mut helped: Vec<(u32, RecordId)> = input
         .feedback
         .iter()
@@ -1427,6 +1438,63 @@ mod tests {
         };
         assert!(
             carry_block(&store, &empty, CARRY_TOKENS)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn reverse_engineering_findings_survive_the_reset() {
+        let store = SqliteStore::in_memory().unwrap();
+        let hash = "c0ffee".repeat(10) + "abcd";
+        store
+            .re_upsert_target(
+                &makingrest_memory::ReTarget {
+                    hash: hash.clone(),
+                    path: "C:\\Games\\game.exe".into(),
+                    kind: "pe".into(),
+                    arch: None,
+                    size: 1,
+                },
+                Some("r1"),
+            )
+            .unwrap();
+        store
+            .re_note_fact(&makingrest_memory::NewFact {
+                target_hash: &hash,
+                kind: makingrest_memory::ReFactKind::Offset,
+                key: "Player.hp",
+                value: "+0x10 f32",
+                status: makingrest_memory::ReStatus::Confirmed,
+                evidence_id: None,
+                run_id: Some("r1"),
+            })
+            .unwrap();
+        let scope = Scope::Project("p".into());
+        let feedback = FeedbackMap::new();
+        let input = |run_id| CarryInput {
+            run_id,
+            scratch: &[],
+            feedback: &feedback,
+            in_card: &[],
+            scope: &scope,
+            platform: PlatformTag::current(),
+        };
+        let carried = carry_block(&store, &input("r1"), CARRY_TOKENS).unwrap();
+        assert!(
+            carried.text.contains("Reverse engineering findings"),
+            "{}",
+            carried.text
+        );
+        assert!(
+            carried
+                .text
+                .contains("offset player.hp = +0x10 f32 (confirmed)"),
+            "{}",
+            carried.text
+        );
+        assert!(
+            carry_block(&store, &input("r2"), CARRY_TOKENS)
                 .unwrap()
                 .is_empty()
         );

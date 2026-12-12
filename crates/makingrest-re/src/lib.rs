@@ -56,6 +56,8 @@ pub struct ReConfig {
     /// The memory database that holds the evidence index, shared by a planner and its
     /// executors.
     pub memory_db: Option<PathBuf>,
+    /// Folders where the app under study writes its own logs.
+    pub log_dirs: Vec<PathBuf>,
 }
 
 impl ReConfig {
@@ -71,6 +73,7 @@ impl ReConfig {
             server_side_families: false,
             run_id: None,
             memory_db: None,
+            log_dirs: Vec::new(),
         }
     }
 

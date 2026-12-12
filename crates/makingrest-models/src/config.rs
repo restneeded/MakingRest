@@ -39,6 +39,40 @@ pub struct Config {
     /// A planner model that hands the work to a cheaper executor model.
     #[serde(default)]
     pub roles: RolesSection,
+    /// Reverse engineering mode and where its tools live.
+    #[serde(default)]
+    pub re: ReSection,
+}
+
+/// RE mode: the reverse engineering tools and guidance for runs, and the paths of the
+/// tools behind them. Every path is detected when left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReSection {
+    /// Give runs the reverse engineering tools. Default off; `--re` turns it on for one run.
+    pub enabled: Option<bool>,
+    /// The managed `rea-agents` install. Default `%LOCALAPPDATA%\MakingRest\tools\rea`.
+    pub install_dir: Option<std::path::PathBuf>,
+    /// The Node.js program. Default: `node` on PATH.
+    pub node: Option<std::path::PathBuf>,
+    /// Ghidra's install folder (the one holding `support`).
+    pub ghidra: Option<std::path::PathBuf>,
+    /// IDA's install folder.
+    pub ida: Option<std::path::PathBuf>,
+    /// Hopper's launcher.
+    pub hopper: Option<std::path::PathBuf>,
+    /// The Kuna program.
+    pub kuna: Option<std::path::PathBuf>,
+    /// Most bytes of one tool result sent to the model; larger ones are spilled to a file.
+    /// Default 6144.
+    pub max_output_bytes: Option<usize>,
+    /// Longest one REA call may take, in seconds. Default 180.
+    pub call_timeout_secs: Option<u64>,
+    /// Also ask REA to load only the probed target's tool families. Default off.
+    pub server_side_families: Option<bool>,
+    /// Folders where an app or game writes its own logs, read by `re_crash_logs`.
+    #[serde(default)]
+    pub log_dirs: Vec<std::path::PathBuf>,
 }
 
 /// Models for a run split between a planner and an executor. With an executor set, the
@@ -267,6 +301,20 @@ mod tests {
         assert_eq!(config.run.max_time.as_deref(), Some("15m"));
         assert_eq!(config.run.when_stuck.as_deref(), Some("patient"));
         assert!(super::Config::parse("[run]\nunknown = 1\n").is_err());
+    }
+
+    #[test]
+    fn re_section_parses() {
+        let config = super::Config::parse(
+            "[re]\nenabled = true\nghidra = 'C:/tools/ghidra_11.4_PUBLIC'\nmax_output_bytes = 8192\nlog_dirs = ['C:/Games/Foo/Logs']\n",
+        )
+        .unwrap();
+        assert_eq!(config.re.enabled, Some(true));
+        assert_eq!(config.re.max_output_bytes, Some(8192));
+        assert_eq!(config.re.log_dirs.len(), 1);
+        assert!(config.re.ghidra.is_some());
+        assert!(super::Config::parse("[re]\nunknown = 1\n").is_err());
+        assert_eq!(super::Config::parse("").unwrap().re.enabled, None);
     }
 
     use super::*;

@@ -12,6 +12,7 @@ pub mod judge;
 mod memory_glue;
 pub mod parallel;
 pub mod paths;
+pub mod re_profile;
 pub mod replay;
 pub mod stuck;
 pub mod supervisor;

@@ -6,6 +6,9 @@ use crate::mcp::{McpClient, McpError, ServerCommand};
 use crate::probe::{self, Pe, Probe, TargetKind};
 use crate::spill::{self, Spill};
 use crate::{ReConfig, clip};
+use makingrest_memory::{
+    FactOutcome, FixStatus, NewFact, ReEvidence, ReFactKind, ReStatus, ReTarget, SqliteStore,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -120,11 +123,29 @@ pub fn specs() -> Vec<ReSpec> {
         },
         ReSpec {
             name: "re_evidence",
-            description: "Read back a large result by its handle (rs_...) a page of lines at a time or by grep, or fetch a REA Evidence record by id (ev_...).",
+            description: "The evidence store. With handle (rs_...): read a large result back a page of lines at a time or by grep. With evidence_id (ev_...): fetch a REA Evidence record. With path and record: save findings about that binary (kept across compactions, shared with parallel executors, and shown to later runs). With path alone: list what is known about it, optionally filtered by kind and query.",
             parameters: object(
                 json!({
                     "handle": {"type": "string"},
                     "evidence_id": {"type": "string"},
+                    "path": {"type": "string", "description": "The target binary the findings are about."},
+                    "record": {
+                        "type": "array",
+                        "description": "Findings to save, in one call.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": {"type": "string", "enum": ["symbol", "struct", "offset", "finding", "note", "crash"]},
+                                "key": {"type": "string", "description": "Address, struct or field name, topic, or for crash the signature."},
+                                "value": {"type": "string", "description": "The name, layout, offset, conclusion, or root cause."},
+                                "status": {"type": "string", "enum": ["observed", "inferred", "confirmed", "refuted", "diagnosed", "fixed", "wontfix"]},
+                                "evidence_id": {"type": "string"}
+                            },
+                            "required": ["kind", "key", "value"]
+                        }
+                    },
+                    "kind": {"type": "string", "enum": ["symbol", "struct", "offset", "finding", "note"], "description": "When listing: only this kind."},
+                    "query": {"type": "string", "description": "When listing: only entries whose key or value contains this."},
                     "offset": {"type": "integer", "description": "First line, from 0."},
                     "limit": {"type": "integer", "description": "Lines, at most 200."},
                     "grep": {"type": "string", "description": "Only lines containing this text."},
@@ -181,6 +202,10 @@ struct Inner {
     /// Targets REA has open in the current server, by path.
     opened: BTreeSet<PathBuf>,
     last_target: Option<PathBuf>,
+    /// The hash of the target the current call is about, for indexing its evidence.
+    current: Option<String>,
+    store: Option<SqliteStore>,
+    store_failed: bool,
     stats: ReStats,
 }
 
@@ -233,12 +258,13 @@ impl ReToolkit {
         cancel: &dyn Fn() -> bool,
     ) -> ReOutput {
         let mut inner = self.lock();
+        inner.current = None;
         let result = match name {
             "re_probe" => self.re_probe(&mut inner, args, workdir),
             "re_inspect" => self.re_inspect(&mut inner, args, workdir, cancel),
             "re_search" => self.re_search(&mut inner, args, workdir, cancel),
             "re_decompile" => self.re_decompile(&mut inner, args, workdir, cancel),
-            "re_evidence" => self.re_evidence(&mut inner, args, cancel),
+            "re_evidence" => self.re_evidence(&mut inner, args, workdir, cancel),
             "re_discover_tools" => self.re_discover_tools(&mut inner, args, cancel),
             "re_call" => self.re_call(&mut inner, args, workdir, cancel),
             other => Err(format!("unknown reverse engineering tool `{other}`")),
@@ -309,6 +335,10 @@ impl ReToolkit {
             installed.is_some(),
             backends.native_provider().is_some()
         ));
+        inner.current = Some(probe.sha256.clone());
+        if let Some(known) = self.remember_target(inner, &probe) {
+            out["known"] = known;
+        }
         inner.probes.insert(path, probe);
         Ok(out)
     }
@@ -493,20 +523,45 @@ impl ReToolkit {
         &self,
         inner: &mut Inner,
         args: &Value,
+        workdir: &Path,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
         let limit = args["limit"].as_u64().unwrap_or(80) as usize;
         let grep = args["grep"].as_str();
         if let Some(handle) = args["handle"].as_str() {
-            let path = self.find_spill(handle).ok_or_else(|| {
+            let path = self.find_spill(inner, handle).ok_or_else(|| {
                 format!("no stored result `{handle}`. Handles look like rs_ and 12 hex digits")
             })?;
             return spill::read_lines(&path, offset, limit, grep, self.spill.cap());
         }
+        if let Some(target) = args["path"]
+            .as_str()
+            .filter(|_| args["evidence_id"].is_null())
+        {
+            let path = resolve(workdir, target);
+            let hash = self
+                .target_hash(inner, &path)
+                .ok_or_else(|| format!("could not read {}", path.display()))?;
+            return match args["record"].as_array() {
+                Some(items) => self.record_findings(inner, &hash, items),
+                None => self.list_findings(inner, &hash, args),
+            };
+        }
         let Some(id) = args["evidence_id"].as_str() else {
-            return Err("re_evidence needs `handle` or `evidence_id`".into());
+            return Err("re_evidence needs `handle`, `evidence_id`, or `path`".into());
         };
+        // Evidence an earlier call already spilled is read from disk, not fetched again.
+        if let Some(handle) = self
+            .store(inner)
+            .and_then(|s| s.re_find_evidence(id).ok().flatten())
+            .and_then(|e| e.handle)
+            && let Some(path) = self.find_spill(inner, &handle)
+        {
+            let mut page = spill::read_lines(&path, offset, limit, grep, self.spill.cap())?;
+            page["handle"] = json!(handle);
+            return Ok(page);
+        }
         let tool = self.pick(
             inner,
             &["get_evidence_bundle", "inspect_analysis_view"],
@@ -629,6 +684,14 @@ impl ReToolkit {
                     );
                 }
             }
+        }
+        // Evidence is filed under the binary the call names, or the last one probed.
+        let named = ["path", "executable", "artifact_path", "binary_path", "file"]
+            .iter()
+            .find_map(|k| arguments[*k].as_str().map(PathBuf::from))
+            .or_else(|| inner.last_target.clone());
+        if let Some(path) = named.filter(|p| p.exists()) {
+            inner.current = self.target_hash(inner, &path);
         }
         self.call_tool(inner, &format!("re_call:{name}"), &tool, arguments, cancel)
     }
@@ -782,6 +845,7 @@ impl ReToolkit {
     ) -> Result<Value, String> {
         let tool = self.pick(inner, names, cancel)?;
         if let Some(path) = target {
+            inner.current = self.target_hash(inner, path);
             self.ensure_open(inner, path, cancel)?;
         }
         let mut canonical = canonical.to_vec();
@@ -897,6 +961,7 @@ impl ReToolkit {
         arguments: Value,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
+        let summary = clip(&format!("{label} {}", arguments), 200);
         let result = self.raw_call(inner, &tool.name, arguments, cancel)?;
         if result["isError"] == true {
             let text = error_text(&result);
@@ -910,30 +975,255 @@ impl ReToolkit {
             return Err(format!("{} failed: {}{hint}", tool.name, clip(&text, 1200)));
         }
         let payload = result_payload(&result);
-        let mut out = self.spilled(inner, label, &payload);
+        let (mut out, capped) = self.spilled_with(inner, label, &payload);
         if let Some(map) = out.as_object_mut() {
             map.insert("via".into(), json!(tool.name));
         }
+        self.index_evidence(inner, &tool.name, &summary, &capped);
         Ok(out)
+    }
+
+    /// Indexes the evidence ids in a result under the current target.
+    fn index_evidence(&self, inner: &mut Inner, tool: &str, summary: &str, capped: &spill::Capped) {
+        if capped.evidence_ids.is_empty() {
+            return;
+        }
+        let Some(target) = inner.current.clone() else {
+            return;
+        };
+        let run_id = self.cfg.run_id.clone();
+        let Some(store) = self.store(inner) else {
+            return;
+        };
+        for id in &capped.evidence_ids {
+            let _ = store.re_add_evidence(&ReEvidence {
+                target_hash: target.clone(),
+                evidence_id: id.clone(),
+                tool: tool.to_string(),
+                summary: summary.to_string(),
+                handle: capped.handle.clone(),
+                run_id: run_id.clone(),
+            });
+        }
     }
 
     /// Caps a value for the model, counting what was kept out.
     fn spilled(&self, inner: &mut Inner, label: &str, value: &Value) -> Value {
+        self.spilled_with(inner, label, value).0
+    }
+
+    fn spilled_with(
+        &self,
+        inner: &mut Inner,
+        label: &str,
+        value: &Value,
+    ) -> (Value, spill::Capped) {
         let capped = self.spill.cap_value(label, value);
-        if capped.handle.is_some() {
+        if let (Some(handle), Some(path)) = (&capped.handle, &capped.path) {
             inner.stats.spilled += 1;
             inner.stats.bytes_kept_out +=
                 capped.bytes.saturating_sub(capped.value.to_string().len()) as u64;
+            let target = inner.current.clone();
+            if let Some(store) = self.store(inner) {
+                let _ = store.re_record_spill(
+                    handle,
+                    &path.display().to_string(),
+                    label,
+                    target.as_deref(),
+                    capped.bytes,
+                );
+            }
         }
         let mut out = json!({"result": capped.value});
         if !capped.evidence_ids.is_empty() && capped.handle.is_none() {
             out["evidence_ids"] = json!(capped.evidence_ids.iter().take(12).collect::<Vec<_>>());
         }
-        out
+        (out, capped)
     }
 
-    fn find_spill(&self, handle: &str) -> Option<PathBuf> {
-        self.spill.find(handle)
+    /// A spilled result's file: this run's own, or one another run sharing the evidence
+    /// store wrote (a parallel executor's, say).
+    fn find_spill(&self, inner: &mut Inner, handle: &str) -> Option<PathBuf> {
+        if let Some(path) = self.spill.find(handle) {
+            return Some(path);
+        }
+        if !spill::valid_handle(handle) {
+            return None;
+        }
+        self.store(inner)
+            .and_then(|s| s.re_spill_path(handle).ok().flatten())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+    }
+
+    // ---- the evidence store --------------------------------------------------------
+
+    /// The shared evidence store, opened on first use. Without a configured database the
+    /// tools work as before and simply remember nothing.
+    fn store<'a>(&self, inner: &'a mut Inner) -> Option<&'a SqliteStore> {
+        if inner.store.is_none() && !inner.store_failed {
+            match self.cfg.memory_db.as_ref().map(SqliteStore::open) {
+                Some(Ok(store)) => inner.store = Some(store),
+                _ => inner.store_failed = true,
+            }
+        }
+        inner.store.as_ref()
+    }
+
+    /// The SHA-256 of a target, probing it the first time.
+    fn target_hash(&self, inner: &mut Inner, path: &Path) -> Option<String> {
+        if let Some(p) = inner.probes.get(path) {
+            return Some(p.sha256.clone());
+        }
+        let probe = probe::probe(path).ok()?;
+        let hash = probe.sha256.clone();
+        self.remember_target(inner, &probe);
+        inner.families.extend(probe.families.iter().copied());
+        inner.probes.insert(path.to_path_buf(), probe);
+        Some(hash)
+    }
+
+    /// Stores a probed target and returns what earlier runs learned about it.
+    fn remember_target(&self, inner: &mut Inner, probe: &Probe) -> Option<Value> {
+        let run_id = self.cfg.run_id.clone();
+        let store = self.store(inner)?;
+        let kind = serde_json::to_value(probe.kind)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        store
+            .re_upsert_target(
+                &ReTarget {
+                    hash: probe.sha256.clone(),
+                    path: probe.path.display().to_string(),
+                    kind,
+                    arch: probe.arch.clone(),
+                    size: probe.size,
+                },
+                run_id.as_deref(),
+            )
+            .ok()?;
+        let summary = store.re_target_summary(&probe.sha256).ok()?;
+        if summary.facts == 0 && summary.evidence == 0 && summary.crashes == 0 {
+            return None;
+        }
+        let facts: Vec<String> = store
+            .re_facts(&probe.sha256, None, None, 8)
+            .ok()?
+            .iter()
+            .map(|f| f.line())
+            .collect();
+        let crashes: Vec<String> = store
+            .re_crashes(Some(&probe.sha256), None, 3)
+            .ok()?
+            .iter()
+            .map(|c| c.line())
+            .collect();
+        Some(json!({
+            "facts": summary.facts,
+            "confirmed": summary.confirmed,
+            "evidence_ids": summary.evidence,
+            "open_crashes": summary.open_crashes,
+            "top": facts,
+            "crashes": crashes,
+            "more": "re_evidence {\"path\": ..., \"query\": ...} lists the rest",
+        }))
+    }
+
+    fn record_findings(
+        &self,
+        inner: &mut Inner,
+        hash: &str,
+        items: &[Value],
+    ) -> Result<Value, String> {
+        let run_id = self.cfg.run_id.clone();
+        let store = self
+            .store(inner)
+            .ok_or("no evidence store is configured for this run, so findings cannot be saved")?;
+        let mut results = Vec::new();
+        for (i, item) in items.iter().enumerate().take(100) {
+            let field = |k: &str| item[k].as_str().map(str::trim).filter(|v| !v.is_empty());
+            let (Some(kind), Some(key), Some(value)) =
+                (field("kind"), field("key"), field("value"))
+            else {
+                results.push(json!({"item": i, "error": "needs kind, key, and value"}));
+                continue;
+            };
+            let status = field("status").unwrap_or("observed");
+            if kind == "crash" {
+                let fix = match status {
+                    "fixed" => FixStatus::Fixed,
+                    "wontfix" => FixStatus::WontFix,
+                    "open" => FixStatus::Open,
+                    _ => FixStatus::Diagnosed,
+                };
+                let known = store
+                    .re_set_crash_diagnosis(key, Some(value), fix)
+                    .map_err(|e| e.to_string())?;
+                results.push(if known {
+                    json!({"item": i, "crash": key, "status": fix.as_str()})
+                } else {
+                    json!({"item": i, "error": format!("no crash with signature {key}; run re_crash_analyze first")})
+                });
+                continue;
+            }
+            let Some(kind) = ReFactKind::parse(kind) else {
+                results.push(json!({"item": i, "error": format!("unknown kind {kind}")}));
+                continue;
+            };
+            let Some(status) = ReStatus::parse(status) else {
+                results.push(json!({"item": i, "error": format!("unknown status {status}")}));
+                continue;
+            };
+            let outcome = store
+                .re_note_fact(&NewFact {
+                    target_hash: hash,
+                    kind,
+                    key,
+                    value,
+                    status,
+                    evidence_id: field("evidence_id"),
+                    run_id: run_id.as_deref(),
+                })
+                .map(|(_, o)| o);
+            results.push(match outcome {
+                Ok(FactOutcome::Kept) => {
+                    json!({"item": i, "kept": "a confirmed or identical fact already stands"})
+                }
+                Ok(o) => json!({"item": i, "saved": o}),
+                Err(e) => json!({"item": i, "error": e.to_string()}),
+            });
+        }
+        Ok(json!({"target": &hash[..16], "results": results}))
+    }
+
+    fn list_findings(&self, inner: &mut Inner, hash: &str, args: &Value) -> Result<Value, String> {
+        let store = self
+            .store(inner)
+            .ok_or("no evidence store is configured for this run")?;
+        let kind = args["kind"].as_str().and_then(ReFactKind::parse);
+        let query = args["query"].as_str().filter(|q| !q.is_empty());
+        let limit = args["limit"].as_u64().unwrap_or(60).clamp(1, 500) as usize;
+        let facts: Vec<String> = store
+            .re_facts(hash, kind, query, limit)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map(|f| f.line())
+            .collect();
+        let crashes: Vec<String> = store
+            .re_crashes(Some(hash), None, 20)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map(|c| c.line())
+            .collect();
+        let evidence: Vec<String> = store
+            .re_evidence_for(hash, 20)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map(|e| format!("{} {} {}", e.evidence_id, e.tool, clip(&e.summary, 100)))
+            .collect();
+        let value = json!({"target": &hash[..16], "facts": facts, "crashes": crashes, "recent_evidence": evidence});
+        Ok(self.spilled(inner, "re_evidence", &value))
     }
 }
 
@@ -1047,6 +1337,8 @@ mod tests {
         let mut cfg = ReConfig::new(dir.path().join("scratch"));
         cfg.install_dir = dir.path().join("no-rea");
         cfg.max_output_bytes = cap;
+        cfg.memory_db = Some(dir.path().join("memory.db"));
+        cfg.run_id = Some("run-1".into());
         let kit = if connected {
             cfg.server = Some(ServerCommand {
                 program: dir.path().join("missing-server"),
@@ -1234,6 +1526,77 @@ mod tests {
         assert!(!ok && out.as_str().unwrap().contains("re_discover_tools"));
         let (ok, _) = call(&f, "re_inspect", json!({"view": "imports"}));
         assert!(!ok, "a missing path is an error");
+    }
+
+    #[test]
+    fn evidence_and_findings_persist_for_the_next_run_and_other_executors() {
+        let f = fixture(true, 2048);
+        call(&f, "re_probe", json!({"path": "game.exe"}));
+        let (ok, out) = call(
+            &f,
+            "re_decompile",
+            json!({"path": "game.exe", "address": "0x140001010"}),
+        );
+        assert!(ok);
+        let ev = out["evidence_ids"][0].as_str().unwrap().to_string();
+        let (ok, saved) = call(
+            &f,
+            "re_evidence",
+            json!({"path": "game.exe", "record": [
+                {"kind": "symbol", "key": "0x140001010", "value": "UpdateTick", "status": "confirmed", "evidence_id": ev},
+                {"kind": "struct", "key": "Player", "value": "+0x10 hp:f32", "status": "inferred"},
+                {"kind": "bogus", "key": "x", "value": "y"},
+            ]}),
+        );
+        assert!(ok, "{saved}");
+        assert_eq!(saved["results"][0]["saved"], "inserted");
+        assert!(saved["results"][2]["error"].is_string());
+        // A big result is spilled and indexed by its evidence id.
+        let (ok, big) = call(
+            &f,
+            "re_call",
+            json!({"tool": "big", "arguments": {"items": 3000}}),
+        );
+        assert!(ok);
+        let handle = big["result"]["handle"].as_str().unwrap().to_string();
+
+        // The next run (another toolkit, no server at all) sees all of it.
+        let mut cfg = ReConfig::new(f.dir.path().join("scratch-2"));
+        cfg.install_dir = f.dir.path().join("no-rea");
+        cfg.memory_db = Some(f.dir.path().join("memory.db"));
+        let next = ReToolkit::new(cfg);
+        let run = |name: &str, args: Value| {
+            let out = next.call(name, &args, f.dir.path(), &never);
+            (
+                out.ok,
+                serde_json::from_str::<Value>(&out.content).unwrap_or(json!(out.content)),
+            )
+        };
+        let (ok, probe) = run("re_probe", json!({"path": "game.exe"}));
+        assert!(ok);
+        assert_eq!(probe["known"]["confirmed"], 1);
+        assert!(
+            probe["known"]["top"][0]
+                .as_str()
+                .unwrap()
+                .contains("UpdateTick")
+        );
+        let (ok, listed) = run(
+            "re_evidence",
+            json!({"path": "game.exe", "query": "player"}),
+        );
+        assert!(ok);
+        assert_eq!(listed["result"]["facts"].as_array().unwrap().len(), 1);
+        // Another run's spilled file is found through the store, by handle or evidence id.
+        let (ok, page) = run("re_evidence", json!({"handle": handle, "limit": 2}));
+        assert!(ok, "{page}");
+        let (ok, by_id) = run(
+            "re_evidence",
+            json!({"evidence_id": crate::mock::mock_evidence_id("big"), "limit": 2}),
+        );
+        assert!(ok, "{by_id}");
+        assert_eq!(by_id["handle"], json!(handle));
+        assert_eq!(next.stats().server_requests, 0);
     }
 
     #[test]
