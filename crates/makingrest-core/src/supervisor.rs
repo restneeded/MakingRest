@@ -446,6 +446,9 @@ struct RunState {
     /// are not run again before the next one.
     #[serde(default)]
     checks_tried: Vec<String>,
+    /// The planner has its shell and file tools: an executor run failed or got stuck.
+    #[serde(default)]
+    planner_hands_on: bool,
 }
 
 /// The system prompt for supervised runs.
@@ -648,6 +651,8 @@ struct Supervisor<'a> {
     messages: Vec<Message>,
     system: Message,
     specs: Vec<ToolSpec>,
+    /// The planner's shell and file tools, held back until an executor struggles.
+    held: Vec<ToolSpec>,
     steps: u32,
     /// The step count when this session began. The step budget counts only the steps
     /// taken since then, so a resumed run gets a fresh budget.
@@ -945,8 +950,14 @@ impl<'a> Supervisor<'a> {
         let planner = services.executor.is_some();
         let mut specs = services.tools.specs();
         specs.retain(|s| s.name != VERIFY_TOOL && s.name != NOTE_TOOL && s.name != SEARCH_TOOL);
+        let mut held = Vec::new();
         if planner {
             specs.retain(|s| !EXECUTOR_ONLY.contains(&s.name.as_str()));
+            // The executor runs the commands and tool calls. The planner plans them, and
+            // gets the shell and file tools only to unblock an executor that struggled.
+            if !state.planner_hands_on {
+                held = std::mem::take(&mut specs);
+            }
         }
         specs.extend(runtime_specs(!contract.criteria.is_empty()));
         let mut prompt = supervised_system_prompt(&services.ctx.workdir);
@@ -1043,6 +1054,7 @@ impl<'a> Supervisor<'a> {
             messages: vec![system.clone()],
             system,
             specs,
+            held,
             steps: 0,
             session_step_base: 0,
             tool_calls: 0,
@@ -1951,6 +1963,12 @@ impl<'a> Supervisor<'a> {
         self.set_step_status(ask.step, StepStatus::Running, "delegated")?;
         self.save()?;
 
+        // The tracked changes before the handoff, so its report shows only its own.
+        let diff_before = if is_git_repo(&self.ctx.workdir) {
+            git_diff(&self.ctx.workdir).ok()
+        } else {
+            None
+        };
         let Some(executor) = self.executor.as_deref_mut() else {
             return Ok(None);
         };
@@ -2014,7 +2032,9 @@ impl<'a> Supervisor<'a> {
         let (changed, diff) = if is_git_repo(&self.ctx.workdir) {
             (
                 changed_files(&self.ctx.workdir).ok(),
-                git_diff(&self.ctx.workdir).ok(),
+                git_diff(&self.ctx.workdir)
+                    .ok()
+                    .map(|after| delegate::diff_since(diff_before.as_deref(), &after)),
             )
         } else {
             (None, None)
@@ -2052,6 +2072,9 @@ impl<'a> Supervisor<'a> {
             StepStatus::Failed
         };
         self.set_step_status(ask.step, status, label)?;
+        if !done && !matches!(report.outcome, Outcome::Stopped { .. }) {
+            self.hands_on(label);
+        }
         self.answer(
             step,
             call,
@@ -2373,6 +2396,14 @@ impl<'a> Supervisor<'a> {
         }
         let all_done =
             summaries.iter().all(ChildSummary::done) && children.iter().all(|c| c.error.is_none());
+        if !all_done {
+            let failed = outcomes
+                .iter()
+                .find(|o| !matches!(o.as_str(), "verified" | "finished"))
+                .cloned()
+                .unwrap_or_else(|| "not done".into());
+            self.hands_on(&failed);
+        }
         let content = format!(
             "{} executor runs worked side by side, each in its own copy of the repository.\n\n{}\n\nEach piece was checked in its own copy, not together with the others. Look at the working tree and run the checks before you finish.",
             children.len(),
@@ -2390,6 +2421,19 @@ impl<'a> Supervisor<'a> {
             return Ok(Some(Self::stopped()));
         }
         Ok(None)
+    }
+
+    /// Gives the planner its shell and file tools after an executor run ended as `outcome`
+    /// without finishing the work. Once per run; the tool list then stays as it is.
+    fn hands_on(&mut self, outcome: &str) {
+        if self.held.is_empty() {
+            return;
+        }
+        self.specs.append(&mut self.held);
+        self.state.planner_hands_on = true;
+        self.pending_notes.push(format!(
+            "The executor run ended as {outcome} without finishing. You now also have the shell and file tools, to find out what is blocking it: read the failing output, look at the files, run a command. Then hand back a narrower task that says what to fix. Leave the editing to the executor."
+        ));
     }
 
     /// Runs each check the planner wrote that has not run yet, once, before the work is
@@ -2414,7 +2458,7 @@ impl<'a> Supervisor<'a> {
                 && let Some(why) = delegate::broken_check(command, &output)
             {
                 return Ok(Some(format!(
-                    "not handed out: the check `{command}` cannot pass as written, because {why}. It printed:\n```\n{}\n```\nWrite a check that works here (look at how the project runs its tests), then hand the task out again.",
+                    "not handed out: the check `{command}` cannot pass as written, because {why}. It printed:\n```\n{}\n```\nWrite a check that works here (how the project runs its tests; delegate a short task to find out if you do not know), then hand the task out again.",
                     tail(&output, 800)
                 )));
             }
@@ -5797,11 +5841,16 @@ mod tests {
         );
         assert!(h.path("done.txt").exists());
 
-        // The planner cannot edit files and can delegate; the executor is the reverse.
-        let planner_tools = tool_names(&planner, 0);
-        assert!(planner_tools.contains(&"delegate".to_string()));
-        assert!(planner_tools.contains(&"read_file".to_string()));
-        assert!(!planner_tools.contains(&"write_file".to_string()));
+        // The planner plans and delegates; the executor runs the tools. While every
+        // handoff succeeds the planner never gets the shell or file tools.
+        for request in 0..planner.requests().len() {
+            let planner_tools = tool_names(&planner, request);
+            assert!(planner_tools.contains(&"delegate".to_string()));
+            assert!(planner_tools.contains(&"update_plan".to_string()));
+            for hands_on in ["read_file", "write_file", "shell"] {
+                assert!(!planner_tools.contains(&hands_on.to_string()), "{hands_on}");
+            }
+        }
         let executor_tools = tool_names(&executor, 0);
         assert!(executor_tools.contains(&"write_file".to_string()));
         assert!(!executor_tools.contains(&"delegate".to_string()));
@@ -5889,6 +5938,16 @@ mod tests {
         assert_eq!(answer["outcome"], "step_budget");
         assert!(answer["content"].as_str().unwrap().contains("not passing"));
         assert_eq!(h.plan_statuses().last().unwrap(), &vec!["failed"]);
+        // The failed handoff gives the planner its file tools, and says why.
+        assert!(!tool_names(&planner, 1).contains(&"read_file".to_string()));
+        let after = planner.requests().len() - 1;
+        assert!(tool_names(&planner, after).contains(&"read_file".to_string()));
+        assert!(!tool_names(&planner, after).contains(&"write_file".to_string()));
+        assert!(
+            user_texts(&planner, after)
+                .join("\n")
+                .contains("You now also have the shell and file tools")
+        );
     }
 
     #[test]
