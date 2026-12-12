@@ -105,6 +105,14 @@ impl Spill {
         }
     }
 
+    /// Writes a payload to a file whatever its size, for records that are always kept
+    /// behind a handle. Returns the handle, the file, and its size.
+    pub fn keep(&self, tool: &str, payload: &Value) -> Result<(String, PathBuf, usize), String> {
+        let pretty = serde_json::to_string_pretty(payload).map_err(|e| e.to_string())?;
+        let (handle, path) = self.write(tool, "json", &pretty)?;
+        Ok((handle, path, pretty.len()))
+    }
+
     /// Like `cap_value` for plain text, such as a log.
     pub fn cap_text(&self, tool: &str, text: &str) -> Capped {
         let evidence_ids = evidence_ids(text);

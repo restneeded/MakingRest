@@ -100,5 +100,7 @@ mod tests {
         assert!(!plain.names().iter().any(|n| n.starts_with("re_")));
         let re = add_tools(Toolbox::standard(), &config, true, None, dir.path(), "r1");
         assert!(re.names().contains(&"re_probe"));
+        assert!(re.names().contains(&"re_crash_analyze"));
+        assert!(re.names().contains(&"re_crash_correlate"));
     }
 }
