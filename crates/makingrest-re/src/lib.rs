@@ -11,6 +11,7 @@
 
 pub mod backends;
 pub mod catalog;
+pub mod components;
 pub mod crash;
 pub mod crashlogs;
 pub mod mcp;
@@ -97,6 +98,15 @@ impl ReConfig {
     /// The installed `rea-agents` version, from its package.json.
     pub fn installed_version(&self) -> Option<String> {
         setup::installed_version(&self.install_dir)
+    }
+
+    /// What this machine has, looking for managed tools beside this install folder.
+    pub fn detect_backends(&self) -> backends::Backends {
+        let mut overrides = self.overrides.clone();
+        overrides
+            .tools
+            .get_or_insert_with(|| components::tools_dir(&self.install_dir));
+        backends::detect(&overrides)
     }
 }
 

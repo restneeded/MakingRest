@@ -113,7 +113,11 @@ export interface ReStatus {
   ready: boolean; install_dir: string; pinned: string; installed: string | null; update_available: boolean;
   node: string | null; node_version: string | null; node_ok: boolean; npm: string | null;
   ghidra: string | null; ida: string | null; hopper: string | null; kuna: string | null; engine: string | null;
+  java_home: string | null; tools_dir: string; components: ReComponent[];
   problems: string[]; notes: string[];
+}
+export interface ReComponent {
+  id: string; name: string; version: string; installed: string | null; needed: boolean; download_bytes: number; license: string;
 }
 export interface MonitorInfo {
   index: number; name: string; friendly_name: string; id: string;
@@ -175,5 +179,5 @@ export const api = {
   identifyMonitors: () => invoke<void>("identify_monitors"),
   openFolder: (path: string) => invoke<void>("open_folder", { path }),
   reStatus: () => invoke<ReStatus>("re_status"),
-  reInstall: () => invoke<ReStatus>("re_install"),
+  reInstall: (reinstall: boolean) => invoke<ReStatus>("re_install", { reinstall }),
 };

@@ -1,12 +1,16 @@
 //! Getting REA ready on this machine: Node.js, the pinned `rea-agents` package in the
 //! managed folder, and the native engines REA can drive.
 //!
-//! REA is installed from npm on first enable, never bundled with MakingRest: the package
-//! is large, and keeping it out keeps the installer small. An install goes to a staging
-//! folder first and replaces the old one only when it is complete, so a failed or
-//! cancelled install leaves the working one in place.
+//! One install sets up everything reverse engineering needs, all inside MakingRest's
+//! tools folder: REA from npm, plus the pinned components in [`crate::components`] that
+//! the machine lacks (a portable Node.js, and Ghidra with its JDK when no native engine
+//! is found). They are fetched on first enable rather than shipped in the installer,
+//! which keeps it small. Each install goes to a staging folder first and replaces the
+//! old one only when it is complete, so a failed or cancelled install leaves the working
+//! one in place.
 
 use crate::backends::{self, Backends, Overrides};
+use crate::components::{self, Component};
 use crate::{REA_PACKAGE, REA_VERSION};
 use serde::Serialize;
 use std::io::{BufRead, BufReader, Write};
@@ -41,10 +45,74 @@ pub struct SetupStatus {
     pub kuna: Option<PathBuf>,
     /// The engine REA will use for native code.
     pub engine: Option<String>,
+    /// The JDK Ghidra runs on.
+    pub java_home: Option<PathBuf>,
+    /// Where MakingRest keeps REA and the components it installs.
+    pub tools_dir: PathBuf,
+    /// The pinned components, and which ones an install would add.
+    pub components: Vec<ComponentState>,
     /// What stops REA from being ready, in plain words.
     pub problems: Vec<String>,
     /// Things that work but limit what REA can do.
     pub notes: Vec<String>,
+}
+
+/// One pinned component in the status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ComponentState {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    /// The version in the tools folder, if any.
+    pub installed: Option<String>,
+    /// An install would add or update it.
+    pub needed: bool,
+    pub download_bytes: u64,
+    pub license: String,
+}
+
+/// Overrides that look for managed tools beside `install_dir`, unless set already.
+fn with_tools(overrides: &Overrides, install_dir: &Path) -> Overrides {
+    let mut o = overrides.clone();
+    o.tools
+        .get_or_insert_with(|| components::tools_dir(install_dir));
+    o
+}
+
+fn node_ok(found: &Backends) -> bool {
+    found
+        .node_version
+        .as_deref()
+        .and_then(node_major)
+        .is_some_and(|m| m >= MIN_NODE_MAJOR)
+}
+
+/// The components an install would add here, in install order.
+pub fn plan(found: &Backends, tools: &Path, overrides: &Overrides) -> Vec<Component> {
+    let mut out = Vec::new();
+    if !components::SUPPORTED {
+        return out;
+    }
+    if !node_ok(found) && overrides.node.is_none() && !components::NODE.is_current(tools) {
+        out.push(components::NODE);
+    }
+    let managed = components::managed_ghidra(tools);
+    let own_ghidra = found.ghidra.is_some() && found.ghidra != managed;
+    let other_engine =
+        found.ida.is_some() || found.hopper.is_some() || found.kuna.is_some() || own_ghidra;
+    let java_on_path = backends::which(if cfg!(windows) { "java.exe" } else { "java" }).is_some();
+    if !other_engine && overrides.ghidra.is_none() {
+        if !components::JDK.is_current(tools) {
+            out.push(components::JDK);
+        }
+        if !components::GHIDRA.is_current(tools) {
+            out.push(components::GHIDRA);
+        }
+    } else if own_ghidra && found.java_home.is_none() && !java_on_path {
+        // Someone's own Ghidra with no JDK to run on: add only the JDK.
+        out.push(components::JDK);
+    }
+    out
 }
 
 /// The installed `rea-agents` version in `install_dir`.
@@ -79,11 +147,33 @@ pub fn node_major(version: &str) -> Option<u32> {
 
 /// Checks everything, without changing anything.
 pub fn status(install_dir: &Path, overrides: &Overrides) -> SetupStatus {
-    let found = backends::detect(overrides);
-    status_with(install_dir, &found)
+    let overrides = with_tools(overrides, install_dir);
+    let found = backends::detect(&overrides);
+    status_full(install_dir, &found, &overrides)
 }
 
 pub fn status_with(install_dir: &Path, found: &Backends) -> SetupStatus {
+    status_full(install_dir, found, &Overrides::default())
+}
+
+fn status_full(install_dir: &Path, found: &Backends, overrides: &Overrides) -> SetupStatus {
+    let tools = overrides
+        .tools
+        .clone()
+        .unwrap_or_else(|| components::tools_dir(install_dir));
+    let planned = plan(found, &tools, overrides);
+    let states = [components::NODE, components::JDK, components::GHIDRA]
+        .iter()
+        .map(|c| ComponentState {
+            id: c.id.into(),
+            name: c.name.into(),
+            version: c.version.into(),
+            installed: c.installed(&tools),
+            needed: planned.contains(c),
+            download_bytes: c.size,
+            license: c.license.into(),
+        })
+        .collect();
     let installed = installed_version(install_dir).filter(|_| rea_script(install_dir).is_file());
     let node_ok = found
         .node_version
@@ -94,6 +184,10 @@ pub fn status_with(install_dir: &Path, found: &Backends) -> SetupStatus {
     let mut problems = Vec::new();
     let mut notes = Vec::new();
     match (&found.node, &found.node_version) {
+        (None, _) if planned.contains(&components::NODE) => problems.push(format!(
+            "Node.js {MIN_NODE_MAJOR} or newer was not found. Install adds Node.js {} to MakingRest's tools folder.",
+            components::NODE.version
+        )),
         (None, _) => problems.push(format!(
             "Node.js {MIN_NODE_MAJOR} or newer is needed. Install it from nodejs.org, or set [re] node in config.toml to node.exe."
         )),
@@ -122,7 +216,27 @@ pub fn status_with(install_dir: &Path, found: &Backends) -> SetupStatus {
         );
     }
     let engine = found.native_provider().map(str::to_string);
-    if engine.is_none() {
+    let adds: Vec<&Component> = planned
+        .iter()
+        .filter(|c| c.id != components::NODE.id)
+        .collect();
+    if !adds.is_empty() {
+        let bytes: u64 = adds.iter().map(|c| c.size).sum();
+        let names: Vec<String> = adds
+            .iter()
+            .map(|c| format!("{} {}", c.name, c.version))
+            .collect();
+        notes.push(format!(
+            "{}. Install adds {} ({} MB download) to MakingRest's tools folder.",
+            if engine.is_none() {
+                "No Ghidra, IDA, Hopper, or Kuna found, so native code cannot be decompiled yet"
+            } else {
+                "Ghidra has no JDK to run on"
+            },
+            names.join(" and "),
+            bytes.div_ceil(1_000_000)
+        ));
+    } else if engine.is_none() {
         notes.push(
             "No Ghidra, IDA, Hopper, or Kuna found: native decompilation is limited. .NET, JavaScript, Android, and the local views still work. Set [re] ghidra or ida in config.toml if one is installed somewhere unusual.".into(),
         );
@@ -142,6 +256,9 @@ pub fn status_with(install_dir: &Path, found: &Backends) -> SetupStatus {
         hopper: found.hopper.clone(),
         kuna: found.kuna.clone(),
         engine,
+        java_home: found.java_home.clone(),
+        tools_dir: tools,
+        components: states,
         problems,
         notes,
     }
@@ -220,37 +337,56 @@ pub fn install_args(prefix: &Path) -> Vec<String> {
     ]
 }
 
-/// Installs or updates REA in `install_dir` with npm, then reports the new status.
-/// `progress` gets npm's output a line at a time; it is also written to `install.log`.
+/// Sets up everything reverse engineering needs: Node.js if missing, REA in
+/// `install_dir` with npm, and Ghidra with its JDK if no native engine is found. REA is
+/// reinstalled only when it is not the pinned version, or with `reinstall`. `progress`
+/// gets a line at a time; npm's output also goes to `install.log`.
 pub fn install(
     install_dir: &Path,
     overrides: &Overrides,
+    reinstall: bool,
     progress: &mut dyn FnMut(&str),
     cancel: &dyn Fn() -> bool,
 ) -> Result<SetupStatus, String> {
-    let found = backends::detect(overrides);
-    let node_ok = found
-        .node_version
-        .as_deref()
-        .and_then(node_major)
-        .is_some_and(|m| m >= MIN_NODE_MAJOR);
-    if !node_ok {
-        return Err(status_with(install_dir, &found)
+    let overrides = with_tools(overrides, install_dir);
+    let tools = overrides.tools.clone().unwrap_or_default();
+    let mut found = backends::detect(&overrides);
+    let planned = plan(&found, &tools, &overrides);
+    if planned.contains(&components::NODE) {
+        components::install(&components::NODE, &tools, progress, cancel)?;
+        found = backends::detect(&overrides);
+    }
+    if !node_ok(&found) {
+        return Err(status_full(install_dir, &found, &overrides)
             .problems
             .first()
             .cloned()
             .unwrap_or_else(|| "Node.js was not found".into()));
     }
-    let npm = found
-        .node
-        .as_ref()
-        .and_then(|n| npm_for(n))
-        .ok_or("npm was not found next to Node.js or on PATH")?;
-    let log_path = install_dir.with_extension("install.log");
-    install_with(install_dir, &mut |staging| {
-        run_npm(&npm, staging, &log_path, progress, cancel)
-    })?;
-    Ok(status_with(install_dir, &found))
+    let current = installed_version(install_dir).as_deref() == Some(REA_VERSION)
+        && rea_script(install_dir).is_file();
+    if current && !reinstall {
+        progress(&format!("{REA_PACKAGE} {REA_VERSION} is installed"));
+    } else {
+        let npm = found
+            .node
+            .as_ref()
+            .and_then(|n| npm_for(n))
+            .ok_or("npm was not found next to Node.js or on PATH")?;
+        progress(&format!(
+            "installing {REA_PACKAGE}@{REA_VERSION} into {}",
+            install_dir.display()
+        ));
+        let log_path = install_dir.with_extension("install.log");
+        install_with(install_dir, &mut |staging| {
+            run_npm(&npm, staging, &log_path, progress, cancel)
+        })?;
+    }
+    for component in planned.iter().filter(|c| c.id != components::NODE.id) {
+        components::install(component, &tools, progress, cancel)?;
+    }
+    let found = backends::detect(&overrides);
+    Ok(status_full(install_dir, &found, &overrides))
 }
 
 /// The staging and swap around an install step, which fills the folder it is given.

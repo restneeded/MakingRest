@@ -12,6 +12,16 @@ REA is not bundled or vendored: on request it is installed from the npm registry
 user's local app data folder and runs there as a separate process. REA is licensed under the
 MIT License by its authors; the license text ships in the installed package.
 
+Analysis engine and runtimes. On the same request, when the machine lacks them, MakingRest
+downloads pinned releases of the following into the same folder, checks each against its
+SHA-256, and runs them as separate programs. None is bundled, vendored, or modified, and
+each keeps the license files that come with it:
+
+  Ghidra (https://github.com/NationalSecurityAgency/ghidra), Apache License 2.0.
+  Eclipse Temurin JDK (https://adoptium.net), GNU General Public License version 2 with the
+  Classpath Exception.
+  Node.js (https://nodejs.org), MIT License, only when no Node.js 20 or newer is installed.
+
 Crash dump analysis. The makingrest CLI includes the rust-minidump crates (minidump,
 minidump-processor, minidump-unwind, https://github.com/rust-minidump/rust-minidump),
 Copyright (c) 2015-2023 rust-minidump contributors, licensed under the MIT License:
