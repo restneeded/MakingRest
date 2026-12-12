@@ -2,12 +2,15 @@
 
 use crate::backends::{self, Backends};
 use crate::catalog::{Catalog, Family, ToolInfo, map_args};
+use crate::crash::{self, CrashAnalysis, Site};
+use crate::crashlogs::{self, LogQuery};
 use crate::mcp::{McpClient, McpError, ServerCommand};
 use crate::probe::{self, Pe, Probe, TargetKind};
 use crate::spill::{self, Spill};
 use crate::{ReConfig, clip};
 use makingrest_memory::{
-    FactOutcome, FixStatus, NewFact, ReEvidence, ReFactKind, ReStatus, ReTarget, SqliteStore,
+    FactOutcome, FixStatus, NewCrash, NewFact, ReEvidence, ReFactKind, ReStatus, ReTarget,
+    SqliteStore,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -15,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Every tool the toolpack offers, in the order the model sees them.
-pub const TOOL_NAMES: [&str; 7] = [
+pub const TOOL_NAMES: [&str; 10] = [
     "re_probe",
     "re_inspect",
     "re_search",
@@ -23,7 +26,22 @@ pub const TOOL_NAMES: [&str; 7] = [
     "re_evidence",
     "re_discover_tools",
     "re_call",
+    "re_crash_analyze",
+    "re_crash_logs",
+    "re_crash_correlate",
 ];
+
+const PSEUDOCODE_TOOLS: &[&str] = &[
+    "procedure_pseudo_code",
+    "decompile_function",
+    "analyze_function",
+];
+const ASSEMBLY_TOOLS: &[&str] = &[
+    "procedure_assembly",
+    "read_function_instructions",
+    "disassemble_function",
+];
+const CALLER_TOOLS: &[&str] = &["procedure_callers", "xrefs_to", "xrefs"];
 
 /// A tool definition, independent of the agent's own tool types.
 #[derive(Debug, Clone, PartialEq)]
@@ -179,6 +197,46 @@ pub fn specs() -> Vec<ReSpec> {
                 "additionalProperties": false,
             }),
         },
+        ReSpec {
+            name: "re_crash_analyze",
+            description: "Read a Windows minidump locally (no REA): exception code and meaning, faulting module, base, RVA, thread, top frames as module+RVA, registers, main modules. The full stack walk and module list go behind a handle. The crash signature is saved, so a repeat is recognised with any earlier diagnosis.",
+            parameters: object(
+                json!({
+                    "path": {"type": "string", "description": "The .dmp file."},
+                    "frames": {"type": "integer", "description": "Top frames to show, default 12."},
+                    "modules": {"type": "integer", "description": "Modules to show, default 12."},
+                }),
+                &["path"],
+            ),
+        },
+        ReSpec {
+            name: "re_crash_logs",
+            description: "Find recent crashes in one call, newest first: Event Log Application Error (1000), WER (1001), and .NET (1026) entries with module+offset and exception code; dump files from WER, CrashDumps, and engine crash folders; recent log files with their error lines and exit codes.",
+            parameters: object(
+                json!({
+                    "process": {"type": "string", "description": "Only this program, such as game.exe."},
+                    "sources": {"type": "array", "items": {"type": "string", "enum": ["events", "dumps", "logs"]}, "description": "Default all."},
+                    "since_hours": {"type": "integer"},
+                    "dirs": {"type": "array", "items": {"type": "string"}, "description": "Extra log folders."},
+                    "limit": {"type": "integer", "description": "Entries per source, default 6."},
+                }),
+                &[],
+            ),
+        },
+        ReSpec {
+            name: "re_crash_correlate",
+            description: "Explain a crash site in one call: maps the faulting RVA and the next frames in that module to the local binary, decompiles each with REA, shows the disassembly around the faulting instruction and the callers, and adds struct layouts, offsets, and earlier diagnoses from the evidence store. Give dump, or module and rva.",
+            parameters: object(
+                json!({
+                    "dump": {"type": "string", "description": "A .dmp file."},
+                    "module": {"type": "string", "description": "Without a dump: the module, such as game.dll."},
+                    "rva": {"type": "string", "description": "Without a dump: the RVA, such as 0x1a2b3c."},
+                    "binary": {"type": "string", "description": "The local copy of the module, when it is not where the crashed process loaded it from."},
+                    "frames": {"type": "integer", "description": "Frames of that module to explain, default 3."},
+                }),
+                &[],
+            ),
+        },
     ]
 }
 
@@ -207,6 +265,10 @@ struct Inner {
     store: Option<SqliteStore>,
     store_failed: bool,
     stats: ReStats,
+    /// Analysed dumps, by path, so correlation does not parse them again.
+    crashes: HashMap<PathBuf, CrashAnalysis>,
+    /// A smaller output cap for the parts of a combined answer.
+    budget: Option<usize>,
 }
 
 impl std::fmt::Debug for ReToolkit {
@@ -267,6 +329,9 @@ impl ReToolkit {
             "re_evidence" => self.re_evidence(&mut inner, args, workdir, cancel),
             "re_discover_tools" => self.re_discover_tools(&mut inner, args, cancel),
             "re_call" => self.re_call(&mut inner, args, workdir, cancel),
+            "re_crash_analyze" => self.re_crash_analyze(&mut inner, args, workdir),
+            "re_crash_logs" => self.re_crash_logs(&mut inner, args, workdir),
+            "re_crash_correlate" => self.re_crash_correlate(&mut inner, args, workdir, cancel),
             other => Err(format!("unknown reverse engineering tool `{other}`")),
         };
         match result {
@@ -490,17 +555,9 @@ impl ReToolkit {
             return Err("re_decompile needs `address` or `function`".into());
         }
         let tools: &[&str] = match args["view"].as_str().unwrap_or("pseudocode") {
-            "pseudocode" => &[
-                "procedure_pseudo_code",
-                "decompile_function",
-                "analyze_function",
-            ],
-            "assembly" => &[
-                "procedure_assembly",
-                "read_function_instructions",
-                "disassemble_function",
-            ],
-            "callers" => &["procedure_callers", "xrefs_to", "xrefs"],
+            "pseudocode" => PSEUDOCODE_TOOLS,
+            "assembly" => ASSEMBLY_TOOLS,
+            "callers" => CALLER_TOOLS,
             "callees" => &["procedure_callees", "xrefs_from"],
             other => return Err(format!("unknown view `{other}`")),
         };
@@ -697,6 +754,501 @@ impl ReToolkit {
     }
 
     // ---- REA plumbing --------------------------------------------------------------
+
+    // ---- crash diagnosis -----------------------------------------------------------
+
+    fn re_crash_analyze(
+        &self,
+        inner: &mut Inner,
+        args: &Value,
+        workdir: &Path,
+    ) -> Result<Value, String> {
+        let path = resolve(workdir, str_arg(args, "path")?);
+        let frames = args["frames"].as_u64().unwrap_or(12).clamp(1, 64) as usize;
+        let modules = args["modules"].as_u64().unwrap_or(12).clamp(1, 200) as usize;
+        let analysis = crash::analyze(&path, frames, modules)?;
+        let mut out = analysis.summary.clone();
+
+        // The full stack walk is always kept, however small the summary.
+        match self.spill.keep("re_crash_analyze", &analysis.full) {
+            Ok((handle, file, bytes)) => {
+                self.note_spill(inner, &handle, &file, "re_crash_analyze", bytes, bytes);
+                out["full"] = json!({
+                    "handle": handle,
+                    "has": "every thread's stack and every module with version and debug id",
+                    "read": format!("re_evidence {{\"handle\": \"{handle}\", \"grep\": \"...\"}}"),
+                });
+            }
+            Err(e) => out["full"] = json!(format!("not saved: {e}")),
+        }
+
+        let blamed = analysis.blamed.clone();
+        let local = blamed
+            .as_ref()
+            .map(|b| PathBuf::from(&b.path))
+            .filter(|p| p.is_file());
+        if let Some(signature) = &analysis.signature {
+            let target = local.as_ref().and_then(|p| self.target_hash(inner, p));
+            let run_id = self.cfg.run_id.clone();
+            let dump = path.display().to_string();
+            if let Some(store) = self.store(inner) {
+                match store.re_record_crash(&NewCrash {
+                    signature,
+                    exception_name: &analysis.exception_name,
+                    target_hash: target.as_deref(),
+                    dump_path: Some(&dump),
+                    run_id: run_id.as_deref(),
+                }) {
+                    Ok(record) if record.count > 1 || record.root_cause.is_some() => {
+                        out["known"] = json!({
+                            "seen": record.count,
+                            "status": record.fix_status,
+                            "root_cause": record.root_cause,
+                        });
+                    }
+                    Ok(_) => out["saved"] = json!("new signature, recorded"),
+                    Err(e) => out["saved"] = json!(format!("not recorded: {e}")),
+                }
+            }
+        }
+
+        let mut next = Vec::new();
+        if let Some(b) = &blamed {
+            if local.is_some() {
+                next.push(format!(
+                    "re_crash_correlate {{\"dump\": \"{}\"}} decompiles {} and its callers",
+                    path.display(),
+                    b.label()
+                ));
+            } else {
+                next.push(format!(
+                    "re_crash_correlate {{\"dump\": \"{}\", \"binary\": \"<local copy of {}>\"}}: {} is not on this machine",
+                    path.display(),
+                    b.name,
+                    b.path
+                ));
+            }
+        }
+        if analysis.signature.is_some() {
+            next.push("when the cause is found, save it: re_evidence record kind=crash key=<signature> status=diagnosed".into());
+        }
+        out["next"] = json!(next);
+        inner.crashes.insert(path, analysis);
+        // Large frame or module counts were asked for; past twice the cap, spill.
+        inner.budget = Some(self.cfg.max_output_bytes * 2);
+        let value = self.spilled(inner, "re_crash_analyze", &out);
+        inner.budget = None;
+        Ok(value["result"].clone())
+    }
+
+    fn re_crash_logs(
+        &self,
+        inner: &mut Inner,
+        args: &Value,
+        workdir: &Path,
+    ) -> Result<Value, String> {
+        let mut query = LogQuery {
+            process: args["process"]
+                .as_str()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
+            limit: args["limit"].as_u64().unwrap_or(6).clamp(1, 50) as usize,
+            since_hours: args["since_hours"].as_u64(),
+            dirs: args["dirs"]
+                .as_array()
+                .map(|d| {
+                    d.iter()
+                        .filter_map(Value::as_str)
+                        .map(|p| resolve(workdir, p))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            ..LogQuery::default()
+        };
+        if let Some(sources) = args["sources"].as_array() {
+            let has = |s: &str| sources.iter().any(|v| v.as_str() == Some(s));
+            query.events = has("events");
+            query.dumps = has("dumps");
+            query.logs = has("logs");
+        }
+        let found = crashlogs::collect(&query, &self.cfg.log_dirs);
+
+        let store = self.store(inner);
+        let events: Vec<String> = found
+            .events
+            .iter()
+            .map(|e| {
+                let mut line = e.line();
+                if let Some(sig) = e.signature()
+                    && let Some(store) = store
+                    && let Ok(Some(known)) = store.re_crash(&sig.key())
+                {
+                    line.push_str(&format!(" [known: {}]", known.line()));
+                }
+                line
+            })
+            .collect();
+        let newest_dump = found.dumps.iter().find_map(|d| d.dump.clone()).or_else(|| {
+            found
+                .events
+                .iter()
+                .flat_map(|e| e.files.iter())
+                .map(PathBuf::from)
+                .find(|p| p.is_file() && p.extension().is_some_and(|x| x != "xml"))
+        });
+        let mut out = json!({});
+        if query.events {
+            out["events"] = json!(events);
+        }
+        if query.dumps {
+            out["dumps"] = json!(found.dumps.iter().map(|d| d.line()).collect::<Vec<_>>());
+        }
+        if query.logs {
+            out["logs"] = json!(
+                found
+                    .logs
+                    .iter()
+                    .map(|l| {
+                        let mut v = json!({
+                            "file": l.path.display().to_string(),
+                            "time": crash::iso_secs(l.time),
+                            "lines": l.lines,
+                        });
+                        if !l.exit_codes.is_empty() {
+                            v["exit_codes"] = json!(l.exit_codes);
+                        }
+                        v
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+        if !found.notes.is_empty() {
+            out["notes"] = json!(found.notes);
+        }
+        if let Some(dump) = newest_dump {
+            out["next"] = json!(format!(
+                "re_crash_analyze {{\"path\": \"{}\"}}",
+                dump.display()
+            ));
+        }
+        Ok(self.spilled(inner, "re_crash_logs", &out)["result"].take())
+    }
+
+    fn re_crash_correlate(
+        &self,
+        inner: &mut Inner,
+        args: &Value,
+        workdir: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        let depth = args["frames"].as_u64().unwrap_or(3).clamp(1, 8) as usize;
+        let mut out = json!({});
+        let mut dump_dir = None;
+        let mut signature = None;
+        let sites: Vec<Site> = if let Some(dump) = args["dump"].as_str().filter(|d| !d.is_empty()) {
+            let path = resolve(workdir, dump);
+            dump_dir = path.parent().map(Path::to_path_buf);
+            let analysis = match inner.crashes.get(&path) {
+                Some(a) => a.clone(),
+                None => {
+                    let a = crash::analyze(&path, 12, 12)?;
+                    inner.crashes.insert(path.clone(), a.clone());
+                    a
+                }
+            };
+            let blamed = analysis.blamed.clone().ok_or(
+                "the dump has no faulting module to correlate (a snapshot dump, or a fault outside every module); read its threads with re_crash_analyze",
+            )?;
+            signature = analysis.signature.as_ref().map(|s| s.key());
+            out["signature"] = json!(signature);
+            out["exception"] = analysis.summary["exception"].clone();
+            // The blamed frame, then the frames below it in the same module: its callers.
+            let mut sites = vec![blamed.clone()];
+            let start = analysis
+                .frames
+                .iter()
+                .position(|f| f.address == blamed.address)
+                .map_or(0, |i| i + 1);
+            for frame in &analysis.frames[start.min(analysis.frames.len())..] {
+                if sites.len() >= depth {
+                    break;
+                }
+                if frame.name == blamed.name && !sites.iter().any(|s| s.rva == frame.rva) {
+                    sites.push(frame.clone());
+                }
+            }
+            let others: Vec<String> = analysis
+                .frames
+                .iter()
+                .filter(|f| f.name != blamed.name && !f.system)
+                .take(4)
+                .map(Site::label)
+                .collect();
+            if !others.is_empty() {
+                out["other_modules_on_stack"] = json!(others);
+            }
+            sites
+        } else {
+            let module =
+                str_arg(args, "module").map_err(|_| "give dump, or module and rva".to_string())?;
+            let rva = parse_address(str_arg(args, "rva")?)?;
+            vec![Site {
+                path: module.to_string(),
+                name: crash::file_name(module),
+                base: 0,
+                size: 0,
+                rva,
+                address: 0,
+                timestamp: 0,
+                system: false,
+            }]
+        };
+        let blamed = sites[0].clone();
+
+        // The local copy of the module.
+        let binary = args["binary"]
+            .as_str()
+            .filter(|b| !b.is_empty())
+            .map(|b| resolve(workdir, b))
+            .or_else(|| locate_binary(&blamed, workdir, dump_dir.as_deref()));
+        let mut unknowns: Vec<String> = Vec::new();
+        let pe = binary.as_ref().and_then(|b| Pe::open(b).ok());
+        match (&binary, &pe) {
+            (Some(b), Some(pe)) => {
+                out["binary"] = json!(b.display().to_string());
+                if blamed.timestamp != 0 && pe.timestamp != blamed.timestamp {
+                    unknowns.push(format!(
+                        "{} has PE timestamp {:08x} but the crashed module had {:08x}: a different build, so these addresses may not match",
+                        b.display(),
+                        pe.timestamp,
+                        blamed.timestamp
+                    ));
+                }
+            }
+            (Some(b), None) => unknowns.push(format!("{} is not a readable PE file", b.display())),
+            (None, _) => unknowns.push(format!(
+                "{} was not found on this machine; pass binary=<path to the same build>",
+                blamed.name
+            )),
+        }
+
+        let mut site_values: Vec<Value> = sites
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let mut v = json!({
+                    "frame": if i == 0 { "fault" } else { "caller" },
+                    "at": s.label(),
+                });
+                if let Some(pe) = &pe {
+                    v["va"] = json!(format!("{:#x}", pe.image_base + s.rva));
+                    if let Some(section) = pe.section_of(s.rva) {
+                        v["section"] = json!(section.name);
+                    }
+                    if let Some(export) =
+                        u32::try_from(s.rva).ok().and_then(|r| pe.nearest_export(r))
+                    {
+                        v["nearest_export"] = json!(export);
+                    }
+                }
+                v
+            })
+            .collect();
+
+        // What earlier runs and the other executors learned.
+        let hash = match (&binary, &pe) {
+            (Some(b), Some(_)) => self.target_hash(inner, b),
+            _ => None,
+        };
+        let words: Vec<String> = site_values
+            .iter()
+            .filter_map(|v| v["nearest_export"].as_str())
+            .filter_map(|e| e.split('+').next().map(str::to_string))
+            .chain(sites.iter().map(|s| format!("{:#x}", s.rva)))
+            .collect();
+        let known = self.crash_knowledge(
+            inner,
+            hash.as_deref(),
+            &blamed.name,
+            signature.as_deref(),
+            &words,
+        );
+        if !known.as_object().is_some_and(|m| m.is_empty()) {
+            out["known"] = known;
+        }
+
+        // REA: the code at each site.
+        match (&binary, &pe, self.server_ready()) {
+            (Some(b), Some(pe), Some(_)) => {
+                let cap = self.cfg.max_output_bytes;
+                'sites: for (i, s) in sites.iter().enumerate() {
+                    let va = format!("{:#x}", pe.image_base + s.rva);
+                    let views: &[(&str, &[&str], usize)] = if i == 0 {
+                        &[
+                            ("pseudocode", PSEUDOCODE_TOOLS, cap / 3),
+                            ("assembly", ASSEMBLY_TOOLS, cap / 4),
+                            ("callers", CALLER_TOOLS, cap / 6),
+                        ]
+                    } else {
+                        &[("pseudocode", PSEUDOCODE_TOOLS, cap / 6)]
+                    };
+                    for (view, tools, budget) in views {
+                        if cancel() {
+                            break 'sites;
+                        }
+                        inner.budget = Some(*budget);
+                        let result = self.via_rea(
+                            inner,
+                            "re_crash_correlate",
+                            tools,
+                            &[
+                                ("path", json!(b.display().to_string())),
+                                ("address", json!(va)),
+                                ("limit", json!(40)),
+                            ],
+                            Some(b),
+                            cancel,
+                        );
+                        inner.budget = None;
+                        match result {
+                            Ok(mut v) => {
+                                if *view == "assembly"
+                                    && let Some(lines) = self.lines_around(inner, &v, pe.image_base + s.rva)
+                                {
+                                    v["around_fault"] = json!(lines);
+                                }
+                                site_values[i][*view] = v;
+                            }
+                            Err(e) => {
+                                let fatal = e.starts_with("REA did not start")
+                                    || e.contains("Node.js was not found")
+                                    || e.contains("is not installed");
+                                site_values[i][*view] = json!(format!("failed: {}", clip(&e, 300)));
+                                if fatal {
+                                    unknowns.push("REA could not start, so there is no decompilation".into());
+                                    break 'sites;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (Some(_), Some(_), None) => unknowns.push(
+                "REA is not installed, so there is no decompilation; the location above is from the PE exports alone".into(),
+            ),
+            _ => {}
+        }
+
+        out["sites"] = json!(site_values);
+        if !unknowns.is_empty() {
+            out["unknowns"] = json!(unknowns);
+        }
+        if let Some(sig) = &signature {
+            out["next"] = json!(format!(
+                "state the cause as observation, inference, or unknown, citing ev_ ids; then re_evidence {{\"path\": \"{}\", \"record\": [{{\"kind\": \"crash\", \"key\": \"{sig}\", \"value\": \"<root cause>\", \"status\": \"diagnosed\"}}]}}",
+                binary
+                    .as_ref()
+                    .map(|b| b.display().to_string())
+                    .unwrap_or_else(|| blamed.name.clone())
+            ));
+        }
+        // The parts were capped one by one; the whole gets twice the usual room.
+        inner.budget = Some(self.cfg.max_output_bytes * 2);
+        let value = self.spilled(inner, "re_crash_correlate", &out);
+        inner.budget = None;
+        Ok(value["result"].clone())
+    }
+
+    /// Stored knowledge relevant to a crash: this signature's diagnosis, earlier crashes
+    /// in the same module, and the struct layouts, offsets, and symbols saved for it.
+    fn crash_knowledge(
+        &self,
+        inner: &mut Inner,
+        hash: Option<&str>,
+        module: &str,
+        signature: Option<&str>,
+        words: &[String],
+    ) -> Value {
+        let Some(store) = self.store(inner) else {
+            return json!({});
+        };
+        let mut known = json!({});
+        if let Some(sig) = signature
+            && let Ok(Some(record)) = store.re_crash(sig)
+        {
+            known["this_crash"] = json!({
+                "seen": record.count,
+                "status": record.fix_status,
+                "root_cause": record.root_cause,
+            });
+        }
+        let prior: Vec<String> = store
+            .re_crashes(None, Some(module), 6)
+            .unwrap_or_default()
+            .iter()
+            .filter(|c| Some(c.signature.as_str()) != signature)
+            .map(|c| c.line())
+            .collect();
+        if !prior.is_empty() {
+            known["other_crashes_in_module"] = json!(prior);
+        }
+        if let Some(hash) = hash {
+            let mut facts: Vec<String> = Vec::new();
+            let mut add = |list: Vec<makingrest_memory::ReFact>| {
+                for fact in list {
+                    let line = fact.line();
+                    if !facts.contains(&line) {
+                        facts.push(line);
+                    }
+                }
+            };
+            for word in words {
+                add(store
+                    .re_facts(hash, None, Some(word), 4)
+                    .unwrap_or_default());
+            }
+            add(store
+                .re_facts(hash, Some(ReFactKind::Struct), None, 6)
+                .unwrap_or_default());
+            add(store
+                .re_facts(hash, Some(ReFactKind::Offset), None, 6)
+                .unwrap_or_default());
+            add(store
+                .re_facts(hash, Some(ReFactKind::Finding), None, 4)
+                .unwrap_or_default());
+            facts.truncate(16);
+            if !facts.is_empty() {
+                known["facts"] = json!(facts);
+            }
+        }
+        known
+    }
+
+    /// The lines of a spilled disassembly around one address, so the faulting
+    /// instruction is visible without reading the whole function.
+    fn lines_around(&self, inner: &mut Inner, value: &Value, address: u64) -> Option<Vec<String>> {
+        let handle = value["result"]["handle"].as_str()?;
+        let path = self.find_spill(inner, handle)?;
+        let text = std::fs::read_to_string(path).ok()?.replace("\\n", "\n");
+        let needle = format!("{address:x}");
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.to_ascii_lowercase().contains(&needle))?;
+        let from = at.saturating_sub(8);
+        let to = (at + 9).min(lines.len());
+        Some(
+            lines[from..to]
+                .iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    let mark = if from + i == at { "=> " } else { "   " };
+                    format!("{mark}{}", clip(l.trim(), 160))
+                })
+                .collect(),
+        )
+    }
 
     /// The installed REA version, or the custom command's name, when it can be started.
     fn server_ready(&self) -> Option<String> {
@@ -1018,27 +1570,43 @@ impl ReToolkit {
         label: &str,
         value: &Value,
     ) -> (Value, spill::Capped) {
-        let capped = self.spill.cap_value(label, value);
+        let capped = match inner.budget {
+            Some(cap) => Spill::new(self.spill.dir(), cap).cap_value(label, value),
+            None => self.spill.cap_value(label, value),
+        };
         if let (Some(handle), Some(path)) = (&capped.handle, &capped.path) {
-            inner.stats.spilled += 1;
-            inner.stats.bytes_kept_out +=
-                capped.bytes.saturating_sub(capped.value.to_string().len()) as u64;
-            let target = inner.current.clone();
-            if let Some(store) = self.store(inner) {
-                let _ = store.re_record_spill(
-                    handle,
-                    &path.display().to_string(),
-                    label,
-                    target.as_deref(),
-                    capped.bytes,
-                );
-            }
+            let kept = capped.bytes.saturating_sub(capped.value.to_string().len());
+            self.note_spill(inner, handle, path, label, capped.bytes, kept);
         }
         let mut out = json!({"result": capped.value});
         if !capped.evidence_ids.is_empty() && capped.handle.is_none() {
             out["evidence_ids"] = json!(capped.evidence_ids.iter().take(12).collect::<Vec<_>>());
         }
         (out, capped)
+    }
+
+    /// Counts a spilled result and indexes its file, so other executors can read it.
+    fn note_spill(
+        &self,
+        inner: &mut Inner,
+        handle: &str,
+        path: &Path,
+        label: &str,
+        bytes: usize,
+        kept_out: usize,
+    ) {
+        inner.stats.spilled += 1;
+        inner.stats.bytes_kept_out += kept_out as u64;
+        let target = inner.current.clone();
+        if let Some(store) = self.store(inner) {
+            let _ = store.re_record_spill(
+                handle,
+                &path.display().to_string(),
+                label,
+                target.as_deref(),
+                bytes,
+            );
+        }
     }
 
     /// A spilled result's file: this run's own, or one another run sharing the evidence
@@ -1295,6 +1863,47 @@ fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
         Value::Array(list) => list.iter().find_map(|v| find_key(v, key)),
         _ => None,
     }
+}
+
+/// A hex address, with or without `0x`.
+fn parse_address(text: &str) -> Result<u64, String> {
+    let t = text.trim();
+    let digits = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .unwrap_or(t);
+    u64::from_str_radix(digits, 16).map_err(|_| format!("`{text}` is not a hex address"))
+}
+
+/// The local copy of a crashed module: where the process loaded it from, or by name in
+/// the working directory or next to the dump.
+fn locate_binary(site: &Site, workdir: &Path, dump_dir: Option<&Path>) -> Option<PathBuf> {
+    let original = PathBuf::from(&site.path);
+    if original.is_file() {
+        return Some(original);
+    }
+    let mut dirs = vec![workdir.to_path_buf()];
+    dirs.extend(dump_dir.map(Path::to_path_buf));
+    for dir in &dirs {
+        let candidate = dir.join(&site.name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let mut found = None;
+    let mut budget = 6000;
+    crashlogs::walk(workdir, 4, &mut budget, &mut |path, meta| {
+        if found.is_none()
+            && meta.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(&site.name))
+        {
+            found = Some(path.to_path_buf());
+        }
+    });
+    found
 }
 
 fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -1599,6 +2208,174 @@ mod tests {
         assert_eq!(next.stats().server_requests, 0);
     }
 
+    fn dump(f: &Fixture, name: &str, code: u32, in_ntdll: bool) -> String {
+        crate::crash::tests::write_dump(f.dir.path(), name, code, in_ntdll)
+            .display()
+            .to_string()
+    }
+
+    #[test]
+    fn crash_analysis_saves_the_signature_and_recognises_a_repeat() {
+        let f = fixture(false, 6144);
+        let path = dump(&f, "crash.dmp", 0xC000_0005, false);
+        let (ok, out) = call(&f, "re_crash_analyze", json!({"path": path}));
+        assert!(ok, "{out}");
+        assert_eq!(out["signature"], "game.dll+0x1a2b3c:c0000005");
+        assert_eq!(out["faulting"]["rva"], "0x1a2b3c");
+        assert_eq!(out["saved"], "new signature, recorded");
+        assert!(out.to_string().len() < 6144);
+        // The full stack walk is behind a handle and reads back by grep.
+        let handle = out["full"]["handle"].as_str().unwrap().to_string();
+        let (ok, page) = call(
+            &f,
+            "re_evidence",
+            json!({"handle": handle, "grep": "crashed"}),
+        );
+        assert!(ok, "{page}");
+        assert!(
+            page["lines"]
+                .as_str()
+                .unwrap()
+                .contains("\"crashed\": true"),
+            "{page}"
+        );
+
+        let (_, again) = call(&f, "re_crash_analyze", json!({"path": path}));
+        assert_eq!(again["known"]["seen"], 2);
+        let exe = f.exe.display().to_string();
+        let (ok, saved) = call(
+            &f,
+            "re_evidence",
+            json!({"path": exe, "record": [{"kind": "crash", "key": "game.dll+0x1a2b3c:c0000005", "value": "Player::inventory read before load", "status": "diagnosed"}]}),
+        );
+        assert!(ok, "{saved}");
+        assert_eq!(saved["results"][0]["status"], "diagnosed");
+        // A later run sharing the store sees the diagnosis on the next occurrence.
+        let mut cfg = f.kit.config().clone();
+        cfg.run_id = Some("run-2".into());
+        let next = ReToolkit::new(cfg);
+        let out = next.call(
+            "re_crash_analyze",
+            &json!({"path": path}),
+            f.dir.path(),
+            &never,
+        );
+        let out: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(out["known"]["seen"], 3);
+        assert_eq!(
+            out["known"]["root_cause"],
+            "Player::inventory read before load"
+        );
+        assert_eq!(out["known"]["status"], "diagnosed");
+    }
+
+    #[test]
+    fn correlation_without_rea_still_maps_the_rva_and_brings_saved_layouts() {
+        let f = fixture(false, 6144);
+        let exe = f.exe.display().to_string();
+        let (ok, _) = call(
+            &f,
+            "re_evidence",
+            json!({"path": exe, "record": [
+                {"kind": "struct", "key": "Player", "value": "+0x18 Inventory* inventory", "status": "confirmed"},
+                {"kind": "symbol", "key": "0x1010", "value": "UpdateTick: per-frame update", "status": "inferred"}
+            ]}),
+        );
+        assert!(ok);
+        let (ok, out) = call(
+            &f,
+            "re_crash_correlate",
+            json!({"module": "game.exe", "rva": "0x1010", "binary": "game.exe"}),
+        );
+        assert!(ok, "{out}");
+        let site = &out["sites"][0];
+        assert_eq!(site["at"], "game.exe+0x1010");
+        assert_eq!(site["va"], "0x140001010");
+        assert_eq!(site["section"], ".text");
+        assert_eq!(site["nearest_export"], "UpdateTick+0x0");
+        let facts = out["known"]["facts"].to_string();
+        assert!(facts.contains("Inventory* inventory"), "{out}");
+        assert!(facts.contains("UpdateTick: per-frame update"), "{out}");
+        assert!(
+            out["unknowns"].to_string().contains("REA is not installed"),
+            "{out}"
+        );
+        assert_eq!(f.kit.stats().server_requests, 0);
+        let (ok, err) = call(&f, "re_crash_correlate", json!({"rva": "0x10"}));
+        assert!(!ok);
+        assert!(
+            err.as_str()
+                .unwrap()
+                .contains("give dump, or module and rva")
+        );
+    }
+
+    #[test]
+    fn correlation_decompiles_the_fault_and_its_callers_in_one_call() {
+        let f = fixture(true, 6144);
+        let path = dump(&f, "crash.dmp", 0xC000_0005, false);
+        let (ok, out) = call(
+            &f,
+            "re_crash_correlate",
+            json!({"dump": path, "binary": "game.exe", "frames": 2}),
+        );
+        assert!(ok, "{out}");
+        assert_eq!(out["signature"], "game.dll+0x1a2b3c:c0000005");
+        assert_eq!(out["exception"]["name"], "EXCEPTION_ACCESS_VIOLATION");
+        let sites = out["sites"].as_array().unwrap();
+        assert_eq!(sites.len(), 2, "{out}");
+        assert_eq!(sites[0]["va"], "0x1401a2b3c");
+        for view in ["pseudocode", "assembly", "callers"] {
+            assert_eq!(
+                sites[0][view]["result"]["normalized_result"]["arguments"]["procedure_address"],
+                "0x1401a2b3c",
+                "{view}: {out}"
+            );
+        }
+        assert_eq!(sites[1]["frame"], "caller");
+        assert_eq!(
+            sites[1]["at"],
+            format!("game.dll+{:#x}", 0x1a2b3c + 0x40 - 1)
+        );
+        assert!(sites[1]["pseudocode"]["via"].is_string());
+        // The local copy is another build: said plainly rather than trusted.
+        assert!(
+            out["unknowns"].to_string().contains("a different build"),
+            "{out}"
+        );
+        assert!(out.to_string().len() <= 2 * 6144 + 512);
+        // Evidence from correlation is filed under the binary for later runs.
+        let (_, listed) = call(&f, "re_evidence", json!({"path": "game.exe"}));
+        assert!(
+            listed.to_string().contains("re_crash_correlate"),
+            "{listed}"
+        );
+    }
+
+    #[test]
+    fn crash_logs_read_the_given_log_folders() {
+        let f = fixture(false, 6144);
+        let logs = f.dir.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::write(
+            logs.join("app.log"),
+            "start\nFATAL: device lost\nexit code 3\n",
+        )
+        .unwrap();
+        let (ok, out) = call(
+            &f,
+            "re_crash_logs",
+            json!({"sources": ["logs"], "dirs": ["logs"]}),
+        );
+        assert!(ok, "{out}");
+        assert!(out.get("events").is_none());
+        assert_eq!(
+            out["logs"][0]["lines"],
+            json!(["FATAL: device lost", "exit code 3"])
+        );
+        assert_eq!(out["logs"][0]["exit_codes"], json!(["3"]));
+    }
+
     #[test]
     fn the_tool_definitions_are_small_and_fixed() {
         let specs = specs();
@@ -1607,7 +2384,8 @@ mod tests {
             .iter()
             .map(|s| s.name.len() + s.description.len() + s.parameters.to_string().len())
             .sum();
-        assert!(bytes < 8_000, "{bytes}");
+        // Ten tools in under 11 KB, against REA's 200 KB compact tool list.
+        assert!(bytes < 11_000, "{bytes}");
         assert_eq!(specs, super::specs(), "byte identical across calls");
     }
 }

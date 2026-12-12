@@ -12,9 +12,16 @@ makingrest-memory.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+# Local crash dump analysis. No symbol server or network: frames are given as module and
+# RVA, which is what correlation with REA needs.
+minidump = "0.28"
+minidump-processor = "0.28"
+minidump-unwind = "0.28"
 
 [dev-dependencies]
 tempfile.workspace = true
+minidump-synth = "0.28"
+test-assembler = "0.1"
 
 [[test]]
 name = "mock_process"

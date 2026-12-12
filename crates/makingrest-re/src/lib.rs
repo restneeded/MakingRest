@@ -11,6 +11,8 @@
 
 pub mod backends;
 pub mod catalog;
+pub mod crash;
+pub mod crashlogs;
 pub mod mcp;
 #[doc(hidden)]
 pub mod mock;

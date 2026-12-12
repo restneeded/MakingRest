@@ -15,7 +15,7 @@ pub fn prompt(planner: bool, parallel: bool) -> String {
          - If the source code is in the working directory, read it instead: use the re_* tools only for what has no source.\n\
          - Start with re_probe on the target. It is free, reads the file locally, and shows what earlier runs already learned about this exact binary.\n\
          - Prefer the local views (re_inspect for sections, imports, exports, strings; re_search for strings and symbols) before REA calls, which are slower.\n\
-         - For a crash, run re_crash_analyze on the dump, then re_crash_correlate on its faulting module and RVA, before guessing at a cause. Correlate by module and RVA, never by a function name you assume.\n\
+         - For a crash, find it with re_crash_logs when no dump is given, run re_crash_analyze on the dump, then re_crash_correlate on its faulting module and RVA, before guessing at a cause. Correlate by module and RVA, never by a function name you assume.\n\
          - Keep three things apart in what you write: observations (seen in tool output, cite the Evidence ID ev_... or handle rs_...), inferences (your reasoning, say so), and unknowns (say what would settle them).\n\
          - Save what you confirm with re_evidence {path, record: [...]}: symbols, struct layouts, offsets, findings, and crash root causes. Saved findings survive compaction and are shared with other runs; unsaved ones may be lost.\n\
          - Large results come back as an outline with a handle; read more with re_evidence {handle, grep} instead of asking again.\n\
