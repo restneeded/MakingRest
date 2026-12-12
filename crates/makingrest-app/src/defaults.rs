@@ -1,5 +1,5 @@
 //! The run defaults the Settings screen edits. They live in config.toml, in the top level
-//! `default_model`, the `[run]` section, `[compaction]`, and `[memory]`, so the CLI and
+//! `default_model`, the `[run]` section, `[compaction]`, `[memory]`, and `[re]`, so the CLI and
 //! the app start runs the same way. Saving edits the file in place and keeps everything else in it,
 //! comments included.
 
@@ -47,6 +47,9 @@ pub struct Defaults {
     /// low, normal, or high, which scale all five budgets, or custom when the file has
     /// numbers of its own. Saving custom leaves the numbers alone.
     pub memory_budget: String,
+    /// Runs get the reverse engineering tools, from `[re] enabled`. Off by default, so
+    /// normal runs carry none of them.
+    pub re_mode: bool,
 }
 
 impl Default for Defaults {
@@ -73,6 +76,7 @@ impl Default for Defaults {
             capture_corrections: true,
             capture_wins: true,
             memory_budget: "normal".into(),
+            re_mode: false,
         }
     }
 }
@@ -149,6 +153,7 @@ pub fn read(state_dir: &Path) -> Result<Defaults, String> {
         capture_corrections: config.memory.capture_corrections != Some(false),
         capture_wins: config.memory.capture_wins != Some(false),
         memory_budget: budget_level(&config.memory),
+        re_mode: config.re.enabled == Some(true),
     })
 }
 
@@ -280,7 +285,9 @@ pub fn apply(raw: &str, d: &Defaults) -> Result<String, String> {
             }
         }
     }
-    for name in ["run", "compaction", "memory", "roles"] {
+    // Only `enabled` is the Settings screen's; the other [re] keys are left as they are.
+    set_flag(section(&mut doc, "re")?, "enabled", d.re_mode);
+    for name in ["run", "compaction", "memory", "roles", "re"] {
         if doc
             .get(name)
             .and_then(|i| i.as_table())
@@ -449,6 +456,27 @@ path = \"mem.db\"",
         assert_eq!(saved.memory_curate, "rules");
         assert!(!saved.capture_wins);
         assert_eq!(saved.memory_budget, "low");
+    }
+
+    #[test]
+    fn re_mode_writes_only_its_own_key() {
+        let raw = "[re]\nghidra = \"C:/ghidra\"\n";
+        let on = Defaults {
+            re_mode: true,
+            ..Default::default()
+        };
+        let text = apply(raw, &on).unwrap();
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(config.re.enabled, Some(true));
+        assert_eq!(config.re.ghidra.as_deref(), Some(Path::new("C:/ghidra")));
+        let off = apply(&text, &Defaults::default()).unwrap();
+        let config = Config::parse(&off).unwrap();
+        assert_eq!(config.re.enabled, None);
+        assert!(config.re.ghidra.is_some());
+        // With nothing else in it, the section goes away.
+        assert!(!apply("", &Defaults::default()).unwrap().contains("[re]"));
+        let dir = tempfile::tempdir().unwrap();
+        assert!(save(dir.path(), &on).unwrap().re_mode);
     }
 
     #[test]

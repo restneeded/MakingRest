@@ -181,6 +181,11 @@ enum Command {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
+    /// Check or install REA, the analysis backend that RE mode (--re) uses.
+    Re {
+        #[command(subcommand)]
+        action: re_cmd::ReAction,
+    },
 }
 
 #[derive(Args)]
@@ -508,6 +513,7 @@ fn main() -> ExitCode {
         Command::Say(args) => cmd_say(args),
         Command::Status { run, state_dir } => cmd_status(&run, state_dir),
         Command::Stop { run, state_dir } => desktop_cmd::cmd_stop(&run, state_dir),
+        Command::Re { action } => re_cmd::cmd_re(action),
     };
     match result {
         Ok(code) => code,

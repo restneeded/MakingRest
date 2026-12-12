@@ -298,6 +298,32 @@ If compacting would happen a third time within ten steps, or the brief alone is 
 
 The file tools refuse paths outside the working directory. The shell tool is not sandboxed. It runs as you, with your permissions. Point runs at a folder you are happy for it to change, and do not run it with a real model against anything you cannot afford to lose.
 
+## Reverse engineering mode
+
+With `--re` on `run` or `resume`, `enabled = true` under `[re]`, or the switch in Settings, a run gets ten `re_*` tools for programs without source and for crashes. Without it, runs carry none of them. `--no-re` turns it off for one run.
+
+* `re_probe` identifies a file without running it: format (PE, .NET, ELF, Mach-O, APK, Electron, Unity, minidump), architecture, SHA-256, sections and imported DLLs, and what earlier runs saved about that exact binary.
+* `re_inspect` and `re_search` read sections, imports, exports, strings, and symbols locally. `re_decompile` gets pseudocode, assembly, callers, or callees of one function from REA.
+* `re_crash_logs` finds recent crashes in one call: Application Error (1000), Windows Error Reporting (1001), and .NET Runtime (1026) events, dumps in WER, CrashDumps, and engine crash folders, and error lines and exit codes from log folders (`log_dirs` under `[re]`, or `dirs`).
+* `re_crash_analyze` reads a minidump locally: exception code and meaning, faulting module, base, and RVA, the crashing thread, top frames as module and RVA, registers, and the main modules. A fault inside Windows or the C runtime is blamed on the first calling frame outside them. The signature (module, RVA, exception code) is saved, so a repeat says how often it was seen and what it was diagnosed as.
+* `re_crash_correlate` explains a crash site in one call: the RVA and the next frames in that module mapped onto the local binary, REA's pseudocode and the disassembly around the faulting instruction, the callers, and the struct layouts, offsets, and earlier crashes saved for that binary. It says when the local binary is a different build.
+* `re_evidence` saves symbols, struct layouts, offsets, findings, and crash root causes against a binary's hash, lists them, and reads large results back by handle. They survive compaction, are shared with parallel executors, and are shown to later runs.
+* `re_discover_tools` and `re_call` reach REA's other tools, a family at a time.
+
+Large results are written to `re` in the run folder and the model gets an outline with a handle (`rs_...`) instead. REA's own tool list is never sent to the model.
+
+REA (the `rea-agents` npm package, pinned to a known version) is not bundled. `makingrest re status` says what is ready, and `makingrest re install`, or Install in Settings, puts it in `%LOCALAPPDATA%\MakingRest\tools\rea`. It needs Node.js 20 or newer. Ghidra, IDA, Hopper, or Kuna are found on their own, and native decompilation needs one of them. Paths under `[re]` override detection:
+
+```toml
+[re]
+enabled = true
+ghidra = "C:/Tools/ghidra_11.3"
+log_dirs = ["C:/Users/me/AppData/LocalLow/Studio/Game"]
+max_output_bytes = 6144
+```
+
+Crash analysis, the local views, and the evidence store work without REA.
+
 ## Where run data goes
 
 The state folder is, in order:

@@ -1,4 +1,4 @@
-import { api, Defaults, Provider, Settings } from "../api";
+import { api, Defaults, Provider, ReStatus, Settings } from "../api";
 import { h, clear, toast, errorText } from "../dom";
 import { LOCAL } from "../models";
 import { modelPicker } from "../model-picker";
@@ -194,9 +194,58 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
         h("div", { style: "display:grid;grid-template-columns:1fr 1fr;gap:10px" },
           h("input", { type: "number", min: "1", placeholder: "50 steps", value: d.max_steps ?? "", oninput: (e: Event) => { const v = parseInt((e.target as HTMLInputElement).value); d.max_steps = Number.isFinite(v) ? v : null; } }),
           h("input", { type: "text", placeholder: "30m", value: d.max_time ?? "", oninput: (e: Event) => { d.max_time = (e.target as HTMLInputElement).value.trim() || null; } })))),
+    h("section",
+      h("div.section-title", h("span.num", "VII"), h("h2", "Reverse engineering")),
+      row("Reverse engineering mode", "Runs get tools to inspect programs, decompile them with REA, and diagnose crash dumps. Off, runs carry none of these tools. A single run can still turn it on with --re.",
+        sw(() => d.re_mode, (v) => (d.re_mode = v))),
+      row("REA", "The analysis backend for decompiling. It is downloaded once from npm into your local app data, not bundled. Crash dumps and the local views work without it.", reCard())),
     h("div", { style: "display:flex;gap:12px;align-items:center" }, saveBtn, h("span.hint", `Saved to ${s.config_path}`)),
     status,
   );
+}
+
+// The REA status card. It loads on its own so the rest of the tab does not wait for it.
+function reCard(): HTMLElement {
+  const card = h("div.stack", { style: "gap:8px" }, h("span.hint", "Checking\u2026"));
+  let installing = false;
+
+  const render = (st: ReStatus | null, error?: string) => {
+    if (!st) {
+      clear(card, h("div.notice.err", error || "Could not check REA."), h("div", button("Check again", false)));
+      return;
+    }
+    const pill = st.ready ? h("span.pill.ok", "Ready") : h("span.pill.missing", "Not ready");
+    const version = st.installed ? `REA ${st.installed} installed` : "REA not installed";
+    const node = st.node ? `Node.js ${st.node_version || "?"}` : "Node.js not found";
+    const engine = st.engine ? `Engine: ${st.engine}` : "No native engine found";
+    const label = st.installed ? (st.update_available ? `Update to ${st.pinned}` : "Reinstall") : `Install REA ${st.pinned}`;
+    clear(card,
+      h("div.inline", { style: "gap:10px;align-items:center" }, pill, h("span", `${version} \u00b7 ${node} \u00b7 ${engine}`)),
+      st.problems.length ? h("div.stack", { style: "gap:4px" }, st.problems.map((p) => h("div.hint.err", p))) : null,
+      st.notes.length ? h("div.stack", { style: "gap:4px" }, st.notes.map((n) => h("div.hint", n))) : null,
+      h("div.hint.mono", st.install_dir),
+      h("div.inline", { style: "gap:8px" }, button(label, true, !st.node_ok), button("Check again", false)));
+  };
+
+  function button(text: string, install: boolean, disabled = false): HTMLElement {
+    const b = h(`button.btn.${install ? "btn-dark" : "btn-line"}`, { disabled: disabled || installing, onclick: async () => {
+      if (install) {
+        installing = true;
+        b.textContent = "Installing\u2026 this can take a few minutes";
+        b.setAttribute("disabled", "");
+        try { render(await api.reInstall()); toast("REA is installed"); }
+        catch (e) { render(null, errorText(e)); }
+        finally { installing = false; }
+      } else {
+        clear(card, h("span.hint", "Checking\u2026"));
+        api.reStatus().then((st) => render(st)).catch((e) => render(null, errorText(e)));
+      }
+    } }, text);
+    return b;
+  }
+
+  api.reStatus().then((st) => render(st)).catch((e) => render(null, errorText(e)));
+  return card;
 }
 
 function sourceText(p: Provider, store: string): { text: string; cls: string } {

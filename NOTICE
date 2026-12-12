@@ -3,3 +3,31 @@ Copyright 2026 Rest
 
 This product includes software developed by the MakingRest contributors.
 Licensed under the Apache License, Version 2.0.
+
+Third-party software
+
+Reverse engineering backend. In reverse engineering mode MakingRest can download and run
+REA (Reverse Engineer Anything, the rea-agents npm package, https://github.com/morluto/rea).
+REA is not bundled or vendored: on request it is installed from the npm registry into the
+user's local app data folder and runs there as a separate process. REA is licensed under the
+MIT License by its authors; the license text ships in the installed package.
+
+Crash dump analysis. The makingrest CLI includes the rust-minidump crates (minidump,
+minidump-processor, minidump-unwind, https://github.com/rust-minidump/rust-minidump),
+Copyright (c) 2015-2023 rust-minidump contributors, licensed under the MIT License:
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify, merge,
+  publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+  to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+  PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+  FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  DEALINGS IN THE SOFTWARE.

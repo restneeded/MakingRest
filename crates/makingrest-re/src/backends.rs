@@ -67,7 +67,8 @@ pub fn detect(overrides: &Overrides) -> Backends {
         .node
         .clone()
         .filter(|p| p.is_file())
-        .or_else(|| which(if cfg!(windows) { "node.exe" } else { "node" }));
+        .or_else(|| which(if cfg!(windows) { "node.exe" } else { "node" }))
+        .or_else(find_node);
     let node_version = node.as_ref().and_then(|n| run_version(n, &["--version"]));
     Backends {
         node,
@@ -93,6 +94,27 @@ pub fn detect(overrides: &Overrides) -> Backends {
             .filter(|p| p.exists())
             .or_else(|| which(if cfg!(windows) { "kuna.exe" } else { "kuna" })),
     }
+}
+
+/// Node.js where installers put it, for when PATH does not have it yet (an app started
+/// before Node.js was installed keeps its old PATH).
+fn find_node() -> Option<PathBuf> {
+    let mut places = Vec::new();
+    for var in ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"] {
+        if let Some(root) = std::env::var_os(var).map(PathBuf::from) {
+            places.push(root.join("nodejs").join("node.exe"));
+            places.push(root.join("Programs").join("nodejs").join("node.exe"));
+        }
+    }
+    // nvm-windows points this link at the active version.
+    if let Some(link) = std::env::var_os("NVM_SYMLINK").map(PathBuf::from) {
+        places.push(link.join("node.exe"));
+    }
+    if !cfg!(windows) {
+        places.push(PathBuf::from("/usr/local/bin/node"));
+        places.push(PathBuf::from("/opt/homebrew/bin/node"));
+    }
+    places.into_iter().find(|p| p.is_file())
 }
 
 /// A program on PATH.

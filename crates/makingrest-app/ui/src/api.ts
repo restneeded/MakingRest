@@ -105,6 +105,15 @@ export interface Defaults {
   capture_self_admissions: boolean; capture_corrections: boolean; capture_wins: boolean;
   /** low, normal, and high scale all five budgets. custom means the file has its own numbers. */
   memory_budget: "low" | "normal" | "high" | "custom";
+  /** Runs get the reverse engineering tools. Off by default. */
+  re_mode: boolean;
+}
+/** What `makingrest re status` reports about REA, the reverse engineering backend. */
+export interface ReStatus {
+  ready: boolean; install_dir: string; pinned: string; installed: string | null; update_available: boolean;
+  node: string | null; node_version: string | null; node_ok: boolean; npm: string | null;
+  ghidra: string | null; ida: string | null; hopper: string | null; kuna: string | null; engine: string | null;
+  problems: string[]; notes: string[];
 }
 export interface MonitorInfo {
   index: number; name: string; friendly_name: string; id: string;
@@ -165,4 +174,6 @@ export const api = {
   monitors: () => invoke<MonitorInfo[]>("list_monitors"),
   identifyMonitors: () => invoke<void>("identify_monitors"),
   openFolder: (path: string) => invoke<void>("open_folder", { path }),
+  reStatus: () => invoke<ReStatus>("re_status"),
+  reInstall: () => invoke<ReStatus>("re_install"),
 };

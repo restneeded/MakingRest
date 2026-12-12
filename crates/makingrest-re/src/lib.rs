@@ -18,6 +18,7 @@ pub mod mcp;
 pub mod mock;
 pub mod probe;
 mod router;
+pub mod setup;
 pub mod spill;
 
 pub use backends::{Backends, Overrides};
@@ -95,14 +96,7 @@ impl ReConfig {
 
     /// The installed `rea-agents` version, from its package.json.
     pub fn installed_version(&self) -> Option<String> {
-        let manifest = self
-            .install_dir
-            .join("node_modules")
-            .join(REA_PACKAGE)
-            .join("package.json");
-        let text = std::fs::read_to_string(manifest).ok()?;
-        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-        value["version"].as_str().map(str::to_string)
+        setup::installed_version(&self.install_dir)
     }
 }
 

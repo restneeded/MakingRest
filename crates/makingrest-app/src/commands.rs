@@ -578,6 +578,39 @@ async fn list_monitors() -> Result<Vec<makingrest_control::Monitor>, String> {
     desktop.monitors().map_err(|e| e.to_string())
 }
 
+/// Set while an REA install runs, so a second click does not start another.
+static RE_INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether REA, the reverse engineering backend, is ready: `makingrest re status`.
+#[tauri::command]
+async fn re_status(state: State<'_, AppState>) -> Result<Value, String> {
+    re_cli(&state, "status").await
+}
+
+/// Installs or updates the pinned REA: `makingrest re install`. Takes minutes.
+#[tauri::command]
+async fn re_install(state: State<'_, AppState>) -> Result<Value, String> {
+    use std::sync::atomic::Ordering;
+    if RE_INSTALLING.swap(true, Ordering::SeqCst) {
+        return Err("An install is already running.".into());
+    }
+    let result = re_cli(&state, "install").await;
+    RE_INSTALLING.store(false, Ordering::SeqCst);
+    result
+}
+
+async fn re_cli(state: &AppState, action: &str) -> Result<Value, String> {
+    let cli = state.cli()?;
+    let state_dir = state.state_dir.clone();
+    let args = vec!["re".to_string(), action.to_string(), "--json".to_string()];
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = backend::run_cli(&cli, &args, &state_dir)?;
+        serde_json::from_str(&out).map_err(|e| format!("could not read the REA status: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Flashes each monitor's number on that monitor.
 #[tauri::command]
 async fn identify_monitors() -> Result<(), String> {
@@ -644,6 +677,8 @@ pub fn run_app() {
             open_folder,
             list_monitors,
             identify_monitors,
+            re_status,
+            re_install,
         ])
         .run(tauri::generate_context!())
         .expect("MakingRest could not open its window");
