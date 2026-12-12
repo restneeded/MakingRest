@@ -8,7 +8,8 @@ import { monitorPicker } from "../monitor-picker";
 import type { App } from "../main";
 
 // The New run screen: a goal, a folder, and Start. Everything else comes from the
-// defaults in Settings, and "More options" changes them for one run only.
+// defaults in Settings, and "More options" changes them for one run only. Those options
+// apply only while the panel is open: a closed panel means the defaults, whatever it holds.
 
 type Control = "default" | "on" | "off";
 
@@ -23,6 +24,16 @@ interface Draft {
   monitor: string;
   // Visual goal images, as paths. Not remembered between visits.
   goalImages: string[];
+  // Whether More options is open. Its options are used only when it is.
+  moreOpen: boolean;
+}
+
+function loadBlank(): Draft {
+  return {
+    goalImages: [],
+    goal: "", workdir: "", model: "", control: "default", picked: [], monitor: "", executor: "", oneModel: false,
+    extraChecks: [], skipDefaultChecks: false, maxSteps: "", maxTime: "", goalFile: "", useFile: false, moreOpen: false,
+  };
 }
 
 function loadDraft(): Draft {
@@ -31,7 +42,7 @@ function loadDraft(): Draft {
   return {
     goalImages: [],
     goal: "", workdir: "", model: "", control: "default", picked: [], monitor: "", executor: "", oneModel: false,
-    extraChecks: [], skipDefaultChecks: false, maxSteps: "", maxTime: "", goalFile: "", useFile: false,
+    extraChecks: [], skipDefaultChecks: false, maxSteps: "", maxTime: "", goalFile: "", useFile: false, moreOpen: false,
     ...saved,
   };
 }
@@ -56,7 +67,7 @@ export function newRunView(app: App): HTMLElement {
     extra: () => [defaults?.model, d.model],
     onChange: (spec) => { d.model = spec; save(); showModelHint(); },
   });
-  function showModelHint() { modelHint.textContent = keyProblem(d.model || defaults?.model || "", providers); }
+  function showModelHint() { modelHint.textContent = keyProblem((d.moreOpen && d.model) || defaults?.model || "", providers); }
   const executorHint = h("div.hint");
   const executorPick = modelPicker({
     value: d.executor,
@@ -69,7 +80,7 @@ export function newRunView(app: App): HTMLElement {
     onChange: (spec) => { d.executor = spec; save(); showExecutorHint(); },
   });
   function showExecutorHint() {
-    const spec = d.oneModel ? "" : d.executor || defaults?.executor || "";
+    const spec = d.moreOpen && d.oneModel ? "" : (d.moreOpen && d.executor) || defaults?.executor || "";
     executorHint.textContent = spec
       ? keyProblem(spec, providers) || "The model above plans and checks; this one does the hands-on work."
       : "";
@@ -104,34 +115,36 @@ export function newRunView(app: App): HTMLElement {
   async function start() {
     if (starting) return;
     clear(errorBox);
+    // A closed More options panel stands for no changes, so nothing hidden is applied.
+    const o: Draft = d.moreOpen ? d : { ...loadBlank(), goal: d.goal, goalFile: d.goalFile, useFile: d.useFile, workdir: d.workdir, goalImages: d.goalImages };
     const def: Defaults = defaults || { model: null, executor: null, allow_control: false, apps: [], windows: [], full_desktop: false, checks: [], visual_checks: [], max_steps: null, max_time: null, git_checkpoints: false, compact_at: null, when_stuck: "normal", monitor: "primary", no_research: false };
-    const extra = d.extraChecks.map((c) => c.trim()).filter(Boolean);
-    const picked = d.control === "off" ? [] : d.picked;
+    const extra = o.extraChecks.map((c) => c.trim()).filter(Boolean);
+    const picked = o.control === "off" ? [] : o.picked;
     const request: StartRequest = {
       goal: d.useFile ? undefined : d.goal,
       goal_file: d.useFile ? d.goalFile : undefined,
-      model: d.model || undefined,
+      model: o.model || undefined,
       workdir: d.workdir,
       // Anything given here replaces the matching defaults in the CLI, so extras are sent
       // together with the defaults they add to.
-      verify: extra.length ? [...(d.skipDefaultChecks ? [] : def.checks), ...extra] : [],
-      visual: extra.length && !d.skipDefaultChecks ? def.visual_checks : [],
+      verify: extra.length ? [...(o.skipDefaultChecks ? [] : def.checks), ...extra] : [],
+      visual: extra.length && !o.skipDefaultChecks ? def.visual_checks : [],
       windows: picked.length ? def.windows : [],
       processes: picked.length ? [...new Set([...def.apps, ...picked])] : [],
       full_screen: picked.length ? def.full_desktop : false,
-      allow_control: d.control === "on",
-      no_allow_control: d.control === "off",
-      no_default_checks: d.skipDefaultChecks,
-      max_steps: parseInt(d.maxSteps) || undefined,
-      max_time: d.maxTime.trim() || undefined,
+      allow_control: o.control === "on",
+      no_allow_control: o.control === "off",
+      no_default_checks: o.skipDefaultChecks,
+      max_steps: parseInt(o.maxSteps) || undefined,
+      max_time: o.maxTime.trim() || undefined,
       git_checkpoints: false,
-      monitor: d.monitor || undefined,
+      monitor: o.monitor || undefined,
       goal_images: d.goalImages,
-      executor: d.oneModel ? undefined : d.executor || undefined,
-      no_executor: d.oneModel,
+      executor: o.oneModel ? undefined : o.executor || undefined,
+      no_executor: o.oneModel,
     };
-    const problem = keyProblem(d.model || defaults?.model || "", providers)
-      || (d.oneModel ? "" : keyProblem(d.executor || defaults?.executor || "", providers));
+    const problem = keyProblem(o.model || defaults?.model || "", providers)
+      || (o.oneModel ? "" : keyProblem(o.executor || defaults?.executor || "", providers));
     if (problem) { clear(errorBox, h("div.notice.err", problem)); return; }
     starting = true;
     startBtn.setAttribute("disabled", "");
@@ -254,7 +267,10 @@ export function newRunView(app: App): HTMLElement {
 
   const workdirInput = h("input.mono", { type: "text", value: d.workdir, placeholder: "Desktop (default)", oninput: (e: Event) => { d.workdir = (e.target as HTMLInputElement).value; save(); describeDefaults(); } }) as HTMLInputElement;
 
-  const more = h("details.more",
+  const more = h("details.more", {
+      open: d.moreOpen,
+      ontoggle: (e: Event) => { d.moreOpen = (e.target as HTMLDetailsElement).open; save(); showModelHint(); showExecutorHint(); },
+    },
     h("summary", "More options for this run"),
     h("div.stack.more-body", { style: "gap:20px" },
       h("div.field", h("div.label", "Model"), modelPick.el, modelHint),
