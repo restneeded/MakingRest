@@ -308,6 +308,18 @@ async fn stop_run(state: State<'_, AppState>, id: String) -> Result<String, Stri
         .map(|out| out.trim().to_string())
 }
 
+/// Asks a running run to compact its conversation at the start of its next step.
+#[tauri::command]
+async fn compact_run(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    if !backend::valid_run_id(&id) {
+        return Err(format!("`{id}` is not a run id"));
+    }
+    if !paths::events_path(&state.state_dir, &id).is_file() {
+        return Err(format!("There is no run `{id}`."));
+    }
+    inbox::request_compact(&paths::run_dir(&state.state_dir, &id))
+}
+
 #[tauri::command]
 async fn list_windows(state: State<'_, AppState>) -> Result<Value, String> {
     let cli = state.cli()?;
@@ -603,6 +615,7 @@ pub fn run_app() {
             resume_run,
             send_message,
             stop_run,
+            compact_run,
             list_windows,
             memory_list,
             memory_history,

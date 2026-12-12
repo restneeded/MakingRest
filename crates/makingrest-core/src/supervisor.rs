@@ -1597,7 +1597,12 @@ impl<'a> Supervisor<'a> {
             }
             // Compact first, so a message taken now goes into the new conversation rather
             // than being dropped with the old one.
-            if let Some(end) = self.maybe_compact()? {
+            let asked = self
+                .settings
+                .run_dir
+                .as_deref()
+                .is_some_and(inbox::take_compact_request);
+            if let Some(end) = self.maybe_compact(asked)? {
                 return Ok(end);
             }
             self.take_messages()?;
@@ -4333,17 +4338,20 @@ impl<'a> Supervisor<'a> {
     /// memory and saves the run state before the transcript is dropped. The brief keeps
     /// the goal, the checks and their status, open failures with their memory ids, refused
     /// approaches, recent actions, and a fresh memory briefing.
-    fn maybe_compact(&mut self) -> Result<Option<Outcome>, SupervisorError> {
+    ///
+    /// `asked` is a compaction the person asked for. It runs whatever the size and does
+    /// not count toward the thrash guard.
+    fn maybe_compact(&mut self, asked: bool) -> Result<Option<Outcome>, SupervisorError> {
         let limit = self.settings.compact_at_tokens;
         let before = self.estimate_tokens();
-        if before < limit {
+        if before < limit && !asked {
             return Ok(None);
         }
         let step = self.steps;
         self.state
             .compactions
             .retain(|s| step.saturating_sub(*s) < THRASH_WINDOW);
-        if self.state.compactions.len() + 1 >= THRASH_LIMIT {
+        if !asked && self.state.compactions.len() + 1 >= THRASH_LIMIT {
             return Ok(Some(Outcome::ContextExhausted {
                 tokens: before,
                 detail: format!(
@@ -4358,10 +4366,12 @@ impl<'a> Supervisor<'a> {
         self.curate_now("a compaction is coming")?;
         self.save()?;
         self.refresh_card()?;
-        let mut texts = vec![self.brief(
-            "The conversation was compacted to stay under the context limit. This brief replaces it.",
-            true,
-        )?];
+        let header = if asked {
+            "The person asked for the conversation to be compacted. This brief replaces it."
+        } else {
+            "The conversation was compacted to stay under the context limit. This brief replaces it."
+        };
+        let mut texts = vec![self.brief(header, true)?];
         let notes = std::mem::take(&mut self.pending_notes);
         if !notes.is_empty() {
             texts.push(notes.join("\n\n"));
@@ -4378,8 +4388,11 @@ impl<'a> Supervisor<'a> {
             self.note_injection(InjectionPhase::Compaction, &briefing.text, &briefing.rows)?;
             texts.push(briefing.text);
         }
-        let after = self.reset_conversation("token_limit", texts, before)?;
-        self.state.compactions.push(step);
+        let reason = if asked { "manual" } else { "token_limit" };
+        let after = self.reset_conversation(reason, texts, before)?;
+        if !asked {
+            self.state.compactions.push(step);
+        }
         if after >= limit {
             return Ok(Some(Outcome::ContextExhausted {
                 tokens: after,
@@ -5365,6 +5378,26 @@ mod tests {
             .filter(|m| m.role == Role::User)
             .map(Message::text)
             .collect()
+    }
+
+    #[test]
+    fn a_compaction_the_person_asks_for_runs_at_the_next_step() {
+        let mut h = Harness::new();
+        let goal = "keep this goal through a manual compaction";
+        let mut model = script(json!([
+            call("write_file", json!({"path": "rd/compact.request", "content": "1"})),
+            call("write_file", json!({"path": "a.txt", "content": "x"})),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        let report = h.start(&mut model, GoalContract::new(goal, 10, 600), in_run_dir(&h));
+        assert!(matches!(report.outcome, Outcome::Finished { .. }));
+        let compactions = h.events(EventKind::Compaction);
+        assert_eq!(compactions.len(), 1, "{compactions:?}");
+        assert_eq!(compactions[0]["reason"], "manual");
+        assert!(compactions[0]["messages"][0].as_str().unwrap().contains(goal));
+        // The request is used up, and the model saw the brief in its next request.
+        assert!(!h.path("rd/compact.request").exists());
+        assert!(user_texts(&model, 1).iter().any(|t| t.contains("asked for the conversation to be compacted")));
     }
 
     #[test]
