@@ -24,5 +24,11 @@ clap.workspace = true
 serde_json.workspace = true
 rpassword = "7"
 
+[features]
+# The reverse engineering toolpack is built in; RE mode decides at run time whether a run
+# gets the tools. Build with --no-default-features to leave it out.
+default = ["re"]
+re = ["makingrest-tools/re"]
+
 [dev-dependencies]
 tempfile.workspace = true

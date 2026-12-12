@@ -2124,10 +2124,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "makingrest-re"
+version = "0.0.8"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "makingrest-tools"
 version = "0.0.8"
 dependencies = [
  "makingrest-models",
+ "makingrest-re",
  "serde_json",
  "tempfile",
  "ureq",
