@@ -108,6 +108,9 @@ fn arguments(
         args.push("--planner".into());
         args.push(planner.clone().into());
     }
+    if launch.re {
+        args.push("--re".into());
+    }
     if let Some(config) = config {
         args.push("--config".into());
         args.push(config.clone().into());
@@ -188,6 +191,7 @@ mod tests {
             executor_spec: Some("openrouter:small".into()),
             planner_spec: Some("openrouter:big".into()),
             project: "demo".into(),
+            re: false,
         };
         let args: Vec<String> = arguments(&launch, std::path::Path::new("state"), None)
             .into_iter()

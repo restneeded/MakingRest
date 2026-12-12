@@ -42,6 +42,9 @@ pub struct ExecutorLaunch {
     /// The memory project, so the run learns into the planner's project and not one named
     /// after the worktree folder.
     pub project: String,
+    /// RE mode, so the executor gets the reverse engineering tools and shares the
+    /// planner's evidence store.
+    pub re: bool,
 }
 
 /// Starts executor runs in their own processes. The command line provides it.

@@ -138,6 +138,13 @@ macro_rules! text_enum {
     };
 }
 
+// Declared after `text_enum` so it can use it.
+mod re_evidence;
+pub use re_evidence::{
+    CrashRecord, CrashSignature, FactOutcome, FixStatus, NewCrash, NewFact, RE_VALUE_CHARS,
+    ReEvidence, ReFact, ReFactKind, ReStatus, ReTarget, ReTargetSummary, normalize_key,
+};
+
 /// Identifier a store assigns to a record when it is first written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RecordId(pub u64);

@@ -173,6 +173,10 @@ pub struct SupervisorSettings {
     /// this records the choice.
     #[serde(default = "default_research")]
     pub research: bool,
+    /// RE mode: the caller gave the model the reverse engineering tools, and the system
+    /// prompt carries the RE guidance. Off for runs saved before RE mode existed.
+    #[serde(default)]
+    pub re: bool,
     /// The executor model as a spec, when the run's model plans and hands the work to
     /// another model. Stored so a resume builds the same executor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -712,6 +716,7 @@ pub fn start_run(
             "compact_at_tokens": sup.settings.compact_at_tokens,
             "context_window": sup.settings.context_window,
             "research": sup.settings.research,
+            "re": sup.settings.re,
             "desktop": sup.desktop.as_deref().map(|d| json!({
                 "backend": d.backend(),
                 "scope": d.settings().scope.approvals,
@@ -969,6 +974,11 @@ impl<'a> Supervisor<'a> {
             specs.extend(delegate::executor_specs());
             prompt.push_str("\n\n");
             prompt.push_str(&delegate::executor_prompt());
+        }
+        if settings.re {
+            let parallel = specs.iter().any(|s| s.name == parallel::PARALLEL_TOOL);
+            prompt.push_str("\n\n");
+            prompt.push_str(&crate::re_profile::prompt(planner, parallel));
         }
         let base_prompt = prompt.clone();
         let scope = Scope::Project(
@@ -2202,6 +2212,7 @@ impl<'a> Supervisor<'a> {
                         executor_spec: self.settings.executor_spec.clone(),
                         planner_spec: self.settings.model_spec.clone(),
                         project: self.settings.project.clone(),
+                        re: self.settings.re,
                     })
                 });
             match started {
@@ -4620,11 +4631,30 @@ mod tests {
             judge_spec: None,
             context_window: None,
             research: true,
+            re: false,
             executor_spec: None,
             executor_max_steps: None,
             executor_of: None,
             stuck: StuckConfig::default(),
             run_dir: None,
+        }
+    }
+
+    #[test]
+    fn re_mode_adds_its_guidance_and_normal_runs_stay_without_it() {
+        for re in [false, true] {
+            let mut h = Harness::new();
+            let mut model = script(json!([call("finish", json!({"summary": "looked"}))]));
+            let mut s = settings();
+            s.re = re;
+            h.start(
+                &mut model,
+                GoalContract::new("explain the binary", 5, 60),
+                s,
+            );
+            let system = model.requests()[0].messages[0].text();
+            assert_eq!(system.contains("Reverse engineering mode"), re, "re = {re}");
+            assert_eq!(h.events(EventKind::RunStarted)[0]["re"], re);
         }
     }
 

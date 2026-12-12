@@ -758,6 +758,7 @@ pub fn cmd_drive(args: DriveArgs) -> Result<ExitCode, String> {
         judge_spec: None,
         context_window: None,
         research: true,
+        re: false,
         executor_spec: None,
         executor_max_steps: None,
         executor_of: None,

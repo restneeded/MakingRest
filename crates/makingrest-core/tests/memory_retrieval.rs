@@ -35,6 +35,7 @@ fn settings(context_window: Option<usize>) -> SupervisorSettings {
         judge_spec: None,
         context_window,
         research: false,
+        re: false,
         executor_spec: None,
         executor_max_steps: None,
         executor_of: None,

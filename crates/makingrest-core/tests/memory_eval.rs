@@ -164,6 +164,7 @@ fn settings(project: &str, capture: MemoryCapture) -> SupervisorSettings {
         judge_spec: None,
         context_window: None,
         research: false,
+        re: false,
         executor_spec: None,
         executor_max_steps: None,
         executor_of: None,
