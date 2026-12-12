@@ -100,6 +100,27 @@ impl MockServer {
                         });
                         continue;
                     }
+                    // Like REA, refuse a call that leaves out a required argument.
+                    let missing: Vec<&str> = self
+                        .tools
+                        .iter()
+                        .find(|t| t["name"] == name.as_str())
+                        .and_then(|t| t["inputSchema"]["required"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .filter(|k| args.get(*k).is_none())
+                        .collect();
+                    if !missing.is_empty() {
+                        let text = json!({"error": {"code": "invalid_request", "message": format!("The arguments for MCP tool {name} do not match its advertised input schema."), "details": {"missing": missing}}});
+                        send(
+                            &out,
+                            reply(
+                                json!({"isError": true, "content": [{"type": "text", "text": text.to_string()}]}),
+                            ),
+                        );
+                        continue;
+                    }
                     send(&out, reply(call(&name, &args)));
                 }
                 other => send(
@@ -131,13 +152,13 @@ impl MockServer {
             tool("exit", None, json!({}), &[]),
             tool("fail", None, json!({}), &[]),
             tool("big", None, json!({"items": {"type": "integer"}}), &[]),
+            // The schemas below follow REA 7.1's own for the tools the router calls.
             tool(
-                "discover_tools",
-                Some("core"),
-                json!({"names": {"type": "array"}}),
+                "binary_session",
+                Some("native"),
+                json!({"detail": {"type": "string"}}),
                 &[],
             ),
-            tool("binary_session", Some("native"), json!({}), &[]),
             tool(
                 "open_binary",
                 Some("native"),
@@ -147,38 +168,38 @@ impl MockServer {
             tool(
                 "inspect_artifact",
                 Some("core"),
-                json!({"artifact_path": {"type": "string"}, "detail": {"type": "string"}}),
-                &["artifact_path"],
+                json!({"path": {"type": "string"}, "detail": {"type": "string"}}),
+                &[],
             ),
             tool(
                 "search_procedures",
                 None,
-                json!({"query": {"type": "string"}, "limit": {"type": "integer"}}),
-                &["query"],
+                json!({"pattern": {"type": "string"}, "mode": {"type": "string"}, "document": {"type": "string"}}),
+                &["pattern"],
             ),
             tool(
                 "procedure_pseudo_code",
                 None,
-                json!({"procedure_address": {"type": "string"}}),
-                &["procedure_address"],
+                json!({"procedure": {"type": "string"}, "document": {"type": "string"}, "detail": {"type": "string"}}),
+                &["procedure"],
             ),
             tool(
                 "procedure_assembly",
                 None,
-                json!({"procedure_address": {"type": "string"}, "limit": {"type": "integer"}}),
-                &["procedure_address"],
+                json!({"procedure": {"type": "string"}, "document": {"type": "string"}}),
+                &["procedure"],
             ),
             tool(
                 "procedure_callers",
                 None,
-                json!({"procedure_address": {"type": "string"}}),
-                &["procedure_address"],
+                json!({"procedure": {"type": "string"}, "document": {"type": "string"}, "detail": {"type": "string"}}),
+                &["procedure"],
             ),
             tool(
                 "get_evidence_bundle",
                 Some("evidence"),
-                json!({"evidence_id": {"type": "string"}}),
-                &["evidence_id"],
+                json!({"filters": {"type": "object"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}, "detail": {"type": "string"}}),
+                &[],
             ),
             tool(
                 "analyze_javascript_application",

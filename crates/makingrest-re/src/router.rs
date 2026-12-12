@@ -626,6 +626,9 @@ impl ReToolkit {
         )?;
         let arguments = if tool.name == "inspect_analysis_view" {
             json!({"source": {"kind": "retained-evidence", "evidence_id": id}, "view": {"offset": offset, "limit": limit.min(200)}})
+        } else if tool.properties().contains(&"filters") {
+            // REA 7 looks a record up by a filter rather than an argument of its own.
+            json!({"filters": {"evidence_id": id}, "offset": offset, "limit": limit, "detail": "records"})
         } else {
             map_args(
                 &tool,
@@ -2031,7 +2034,7 @@ mod tests {
         assert_eq!(out["via"], "procedure_pseudo_code");
         assert_eq!(
             out["result"]["normalized_result"]["arguments"],
-            json!({"procedure_address": "0x140001010"})
+            json!({"procedure": "0x140001010"})
         );
         assert_eq!(out["evidence_ids"].as_array().unwrap().len(), 1);
         let after_first = f.kit.stats().server_requests;
@@ -2327,7 +2330,7 @@ mod tests {
         assert_eq!(sites[0]["va"], "0x1401a2b3c");
         for view in ["pseudocode", "assembly", "callers"] {
             assert_eq!(
-                sites[0][view]["result"]["normalized_result"]["arguments"]["procedure_address"],
+                sites[0][view]["result"]["normalized_result"]["arguments"]["procedure"],
                 "0x1401a2b3c",
                 "{view}: {out}"
             );
