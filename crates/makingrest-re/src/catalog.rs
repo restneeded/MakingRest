@@ -302,6 +302,8 @@ pub const ALIASES: &[(&str, &[&str])] = &[
             "function_address",
             "addr",
             "start_address",
+            // REA's procedure tools take an address or a name as `procedure`.
+            "procedure",
         ],
     ),
     (
@@ -401,11 +403,24 @@ mod tests {
                 ("limit", Value::Null),
             ],
         );
-        assert_eq!(args, json!({"procedure_address": "0x1400"}));
+        assert_eq!(args, json!({"procedure": "0x1400"}));
         assert_eq!(dropped, vec!["path"]);
-        let inspect = catalog.get("inspect_artifact").unwrap();
-        let (args, _) = map_args(inspect, &[("path", json!("a.exe"))]);
-        assert_eq!(args, json!({"artifact_path": "a.exe"}));
+        // Other spellings of the same argument, as older or other servers name them.
+        let other = Catalog::from_tools(
+            "6",
+            &[
+                json!({"name": "inspect", "inputSchema": {"type": "object", "properties": {
+                "artifact_path": {"type": "string"}, "procedure_address": {"type": "string"}}}}),
+            ],
+        );
+        let (args, _) = map_args(
+            other.get("inspect").unwrap(),
+            &[("path", json!("a.exe")), ("address", json!("0x1400"))],
+        );
+        assert_eq!(
+            args,
+            json!({"artifact_path": "a.exe", "procedure_address": "0x1400"})
+        );
     }
 
     #[test]
