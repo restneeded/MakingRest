@@ -15,6 +15,9 @@ pub struct Overrides {
     pub ida: Option<PathBuf>,
     pub hopper: Option<PathBuf>,
     pub kuna: Option<PathBuf>,
+    /// The managed tools folder, where MakingRest puts the Node.js, JDK, and Ghidra it
+    /// installs. Defaults to the one beside the default REA install.
+    pub tools: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -25,6 +28,8 @@ pub struct Backends {
     pub ida: Option<PathBuf>,
     pub hopper: Option<PathBuf>,
     pub kuna: Option<PathBuf>,
+    /// The JDK Ghidra runs on: MakingRest's own, else JAVA_HOME.
+    pub java_home: Option<PathBuf>,
 }
 
 impl Backends {
@@ -48,6 +53,17 @@ impl Backends {
         let mut env = Vec::new();
         if let Some(g) = &self.ghidra {
             env.push(("GHIDRA_INSTALL_DIR".into(), g.display().to_string()));
+            // Ghidra finds its JDK through JAVA_HOME or PATH; set both for this process
+            // only, so a managed JDK works without a system install.
+            if let Some(java) = &self.java_home {
+                env.push(("JAVA_HOME".into(), java.display().to_string()));
+                let mut path = std::ffi::OsString::from(java.join("bin"));
+                if let Some(old) = std::env::var_os("PATH") {
+                    path.push(if cfg!(windows) { ";" } else { ":" });
+                    path.push(old);
+                }
+                env.push(("PATH".into(), path.to_string_lossy().into_owned()));
+            }
         }
         if let Some(h) = &self.hopper {
             env.push(("HOPPER_LAUNCHER_PATH".into(), h.display().to_string()));
@@ -63,21 +79,45 @@ impl Backends {
 }
 
 pub fn detect(overrides: &Overrides) -> Backends {
-    let node = overrides
+    let tools = overrides
+        .tools
+        .clone()
+        .unwrap_or_else(|| crate::components::tools_dir(&crate::default_install_dir()));
+    let mut node = overrides
         .node
         .clone()
         .filter(|p| p.is_file())
         .or_else(|| which(if cfg!(windows) { "node.exe" } else { "node" }))
         .or_else(find_node);
-    let node_version = node.as_ref().and_then(|n| run_version(n, &["--version"]));
+    let mut node_version = node.as_ref().and_then(|n| run_version(n, &["--version"]));
+    // The Node.js MakingRest installed, when the machine's own is missing or too old.
+    let usable = node_version
+        .as_deref()
+        .and_then(crate::setup::node_major)
+        .is_some_and(|m| m >= crate::setup::MIN_NODE_MAJOR);
+    if !usable
+        && overrides.node.is_none()
+        && let Some(managed) = crate::components::managed_node(&tools)
+    {
+        node_version = run_version(&managed, &["--version"]);
+        node = Some(managed);
+    }
+    let ghidra = overrides
+        .ghidra
+        .clone()
+        .filter(|p| is_ghidra(p))
+        .or_else(|| crate::components::managed_ghidra(&tools))
+        .or_else(find_ghidra);
+    let java_home = crate::components::managed_java_home(&tools).or_else(|| {
+        let home = PathBuf::from(std::env::var_os("JAVA_HOME")?);
+        let java = if cfg!(windows) { "java.exe" } else { "java" };
+        home.join("bin").join(java).is_file().then_some(home)
+    });
     Backends {
         node,
         node_version,
-        ghidra: overrides
-            .ghidra
-            .clone()
-            .filter(|p| is_ghidra(p))
-            .or_else(find_ghidra),
+        java_home,
+        ghidra,
         ida: overrides
             .ida
             .clone()
@@ -161,7 +201,7 @@ pub fn run_version(program: &Path, args: &[&str]) -> Option<String> {
         .filter(|l| !l.is_empty())
 }
 
-fn is_ghidra(dir: &Path) -> bool {
+pub(crate) fn is_ghidra(dir: &Path) -> bool {
     let support = dir.join("support");
     support.join("analyzeHeadless.bat").is_file() || support.join("analyzeHeadless").is_file()
 }

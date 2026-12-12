@@ -198,7 +198,7 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
       h("div.section-title", h("span.num", "VII"), h("h2", "Reverse engineering")),
       row("Reverse engineering mode", "Runs get tools to inspect programs, decompile them with REA, and diagnose crash dumps. Off, runs carry none of these tools. A single run can still turn it on with --re.",
         sw(() => d.re_mode, (v) => (d.re_mode = v))),
-      row("REA", "The analysis backend for decompiling. It is downloaded once from npm into your local app data, not bundled. Crash dumps and the local views work without it.", reCard())),
+      row("REA", "The analysis backend for decompiling, with the Ghidra engine and the JDK it runs on. Install fetches the pinned versions once into MakingRest's tools folder in your local app data and checks each download. Crash dumps and the local views work without it.", reCard())),
     h("div", { style: "display:flex;gap:12px;align-items:center" }, saveBtn, h("span.hint", `Saved to ${s.config_path}`)),
     status,
   );
@@ -218,22 +218,31 @@ function reCard(): HTMLElement {
     const version = st.installed ? `REA ${st.installed} installed` : "REA not installed";
     const node = st.node ? `Node.js ${st.node_version || "?"}` : "Node.js not found";
     const engine = st.engine ? `Engine: ${st.engine}` : "No native engine found";
-    const label = st.installed ? (st.update_available ? `Update to ${st.pinned}` : "Reinstall") : `Install REA ${st.pinned}`;
+    const adds = st.components.filter((c) => c.needed);
+    const mb = Math.ceil(adds.reduce((n, c) => n + c.download_bytes, 0) / 1e6);
+    const complete = !!st.installed && !st.update_available && !adds.length;
+    const label = complete ? "Reinstall REA"
+      : !st.installed ? `Install${adds.length ? ` (${mb} MB more)` : ""}`
+      : st.update_available ? `Update to ${st.pinned}`
+      : `Install ${adds.map((c) => c.name).join(" and ")} (${mb} MB)`;
+    const canInstall = st.node_ok || st.components.some((c) => c.id === "node" && c.needed);
+    const have = st.components.filter((c) => c.installed).map((c) => `${c.name} ${c.installed}`);
     clear(card,
       h("div.inline", { style: "gap:10px;align-items:center" }, pill, h("span", `${version} \u00b7 ${node} \u00b7 ${engine}`)),
       st.problems.length ? h("div.stack", { style: "gap:4px" }, st.problems.map((p) => h("div.hint.err", p))) : null,
       st.notes.length ? h("div.stack", { style: "gap:4px" }, st.notes.map((n) => h("div.hint", n))) : null,
-      h("div.hint.mono", st.install_dir),
-      h("div.inline", { style: "gap:8px" }, button(label, true, !st.node_ok), button("Check again", false)));
+      have.length ? h("div.hint", `Also installed by MakingRest: ${have.join(", ")}`) : null,
+      h("div.hint.mono", st.tools_dir),
+      h("div.inline", { style: "gap:8px" }, button(label, true, !canInstall, complete), button("Check again", false)));
   };
 
-  function button(text: string, install: boolean, disabled = false): HTMLElement {
+  function button(text: string, install: boolean, disabled = false, reinstall = false): HTMLElement {
     const b = h(`button.btn.${install ? "btn-dark" : "btn-line"}`, { disabled: disabled || installing, onclick: async () => {
       if (install) {
         installing = true;
-        b.textContent = "Installing\u2026 this can take a few minutes";
+        b.textContent = "Installing\u2026 this can take several minutes";
         b.setAttribute("disabled", "");
-        try { render(await api.reInstall()); toast("REA is installed"); }
+        try { render(await api.reInstall(reinstall)); toast("Reverse engineering tools are installed"); }
         catch (e) { render(null, errorText(e)); }
         finally { installing = false; }
       } else {

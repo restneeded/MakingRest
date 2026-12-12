@@ -312,7 +312,7 @@ With `--re` on `run` or `resume`, `enabled = true` under `[re]`, or the switch i
 
 Large results are written to `re` in the run folder and the model gets an outline with a handle (`rs_...`) instead. REA's own tool list is never sent to the model.
 
-REA (the `rea-agents` npm package, pinned to a known version) is not bundled. `makingrest re status` says what is ready, and `makingrest re install`, or Install in Settings, puts it in `%LOCALAPPDATA%\MakingRest\tools\rea`. It needs Node.js 20 or newer. Ghidra, IDA, Hopper, or Kuna are found on their own, and native decompilation needs one of them. Paths under `[re]` override detection:
+`makingrest re status` says what is ready. `makingrest re install`, or Install in Settings, sets up everything in `%LOCALAPPDATA%\MakingRest\tools`: REA (the `rea-agents` npm package) in `rea`, and, when the machine lacks them, Ghidra in `ghidra` with the Temurin JDK it runs on in `jdk`, and a portable Node.js in `node`. Every version is pinned and every download is checked against its SHA-256 before it is unpacked. Nothing is installed system wide: MakingRest hands REA the paths itself. They are fetched on first install, not shipped in the installer, so the installer stays small. `--reinstall` installs REA again even when it is current. An IDA, Hopper, Kuna, or Ghidra of your own is found on its own and used instead, and paths under `[re]` override detection:
 
 ```toml
 [re]

@@ -587,14 +587,23 @@ async fn re_status(state: State<'_, AppState>) -> Result<Value, String> {
     re_cli(&state, "status").await
 }
 
-/// Installs or updates the pinned REA: `makingrest re install`. Takes minutes.
+/// Sets up REA and what it needs: `makingrest re install`. Takes minutes, longer when it
+/// downloads Ghidra.
 #[tauri::command]
-async fn re_install(state: State<'_, AppState>) -> Result<Value, String> {
+async fn re_install(state: State<'_, AppState>, reinstall: bool) -> Result<Value, String> {
     use std::sync::atomic::Ordering;
     if RE_INSTALLING.swap(true, Ordering::SeqCst) {
         return Err("An install is already running.".into());
     }
-    let result = re_cli(&state, "install").await;
+    let result = re_cli(
+        &state,
+        if reinstall {
+            "install --reinstall"
+        } else {
+            "install"
+        },
+    )
+    .await;
     RE_INSTALLING.store(false, Ordering::SeqCst);
     result
 }
@@ -602,7 +611,9 @@ async fn re_install(state: State<'_, AppState>) -> Result<Value, String> {
 async fn re_cli(state: &AppState, action: &str) -> Result<Value, String> {
     let cli = state.cli()?;
     let state_dir = state.state_dir.clone();
-    let args = vec!["re".to_string(), action.to_string(), "--json".to_string()];
+    let mut args = vec!["re".to_string()];
+    args.extend(action.split(' ').map(str::to_string));
+    args.push("--json".to_string());
     tauri::async_runtime::spawn_blocking(move || {
         let out = backend::run_cli(&cli, &args, &state_dir)?;
         serde_json::from_str(&out).map_err(|e| format!("could not read the REA status: {e}"))

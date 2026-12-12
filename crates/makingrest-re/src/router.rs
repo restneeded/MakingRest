@@ -1,6 +1,6 @@
 //! The high level tools the model sees, and how each one is answered.
 
-use crate::backends::{self, Backends};
+use crate::backends::Backends;
 use crate::catalog::{Catalog, Family, ToolInfo, map_args};
 use crate::crash::{self, CrashAnalysis, Site};
 use crate::crashlogs::{self, LogQuery};
@@ -356,7 +356,7 @@ impl ReToolkit {
         let probe = probe::probe(&path)?;
         let backends = inner
             .backends
-            .get_or_insert_with(|| backends::detect(&self.cfg.overrides))
+            .get_or_insert_with(|| self.cfg.detect_backends())
             .clone();
         inner.families.extend(probe.families.iter().copied());
         inner.last_target = Some(path.clone());
@@ -549,10 +549,20 @@ impl ReToolkit {
         cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
         let path = resolve(workdir, str_arg(args, "path")?);
-        let address = args["address"].as_str().map(str::to_string);
-        let function = args["function"].as_str().map(str::to_string);
+        let mut address = args["address"].as_str().map(str::to_string);
+        let mut function = args["function"].as_str().map(str::to_string);
         if address.is_none() && function.is_none() {
             return Err("re_decompile needs `address` or `function`".into());
+        }
+        // An exported name is turned into its address here, from the local export table:
+        // no lookup round trip, and no ambiguity with an import stub of the same name.
+        if address.is_none()
+            && let Some(name) = &function
+            && let Ok(pe) = Pe::open(&path)
+            && let Some((_, rva)) = pe.exports().into_iter().find(|(n, _)| n == name)
+        {
+            address = Some(format!("{:#x}", pe.image_base + u64::from(rva)));
+            function = None;
         }
         let tools: &[&str] = match args["view"].as_str().unwrap_or("pseudocode") {
             "pseudocode" => PSEUDOCODE_TOOLS,
@@ -1268,7 +1278,7 @@ impl ReToolkit {
     fn server_command(&self, inner: &mut Inner) -> Result<ServerCommand, String> {
         let backends = inner
             .backends
-            .get_or_insert_with(|| backends::detect(&self.cfg.overrides))
+            .get_or_insert_with(|| self.cfg.detect_backends())
             .clone();
         let mut cmd = match &self.cfg.server {
             Some(cmd) => cmd.clone(),
@@ -1530,7 +1540,17 @@ impl ReToolkit {
             return Err(format!("{} failed: {}{hint}", tool.name, clip(&text, 1200)));
         }
         let payload = result_payload(&result);
-        let (mut out, capped) = self.spilled_with(inner, label, &payload);
+        let (lean, trimmed) = lean_evidence(&payload);
+        let (mut out, capped) = self.spilled_with(inner, label, &lean);
+        // The provenance left out of the lean view stays on disk, a handle away.
+        if trimmed
+            && capped.handle.is_none()
+            && let Ok((handle, path, bytes)) = self.spill.keep(label, &payload)
+        {
+            let kept = bytes.saturating_sub(lean.to_string().len());
+            self.note_spill(inner, &handle, &path, label, bytes, kept);
+            out["full"] = json!(handle);
+        }
         if let Some(map) = out.as_object_mut() {
             map.insert("via".into(), json!(tool.name));
         }
@@ -1834,6 +1854,41 @@ fn next_steps(probe: &Probe, rea: bool, engine: bool) -> Vec<String> {
 
 /// The useful part of an MCP tool result: `structuredContent` when present, otherwise
 /// the text content, parsed as JSON when it is JSON.
+/// The parts of a REA Evidence record that answer the question. The rest (analysis
+/// profile, provider selection, environment, evidence links) is provenance: often more
+/// than half the record, the same on every call, and of no use for the next step.
+const EVIDENCE_KEEP: &[&str] = &[
+    "operation",
+    "evidence_id",
+    "confidence",
+    "authority",
+    "provider",
+    "subject",
+    "normalized_result",
+    "raw_result",
+    "limitations",
+    "locations",
+    "error",
+];
+
+/// A REA Evidence record without its provenance, and whether anything was left out.
+/// Other values pass through unchanged.
+fn lean_evidence(payload: &Value) -> (Value, bool) {
+    let Some(map) = payload.as_object() else {
+        return (payload.clone(), false);
+    };
+    if !map.contains_key("normalized_result") {
+        return (payload.clone(), false);
+    }
+    let lean: serde_json::Map<String, Value> = map
+        .iter()
+        .filter(|(k, v)| EVIDENCE_KEEP.contains(&k.as_str()) && !v.is_null())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let trimmed = lean.len() < map.len();
+    (Value::Object(lean), trimmed)
+}
+
 fn result_payload(result: &Value) -> Value {
     if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
         return structured.clone();
@@ -2019,6 +2074,41 @@ mod tests {
         );
         assert_eq!(f.kit.stats().server_requests, 0);
         let _ = f.exe;
+    }
+
+    #[test]
+    fn evidence_records_lose_their_provenance_but_keep_it_on_disk() {
+        let record = json!({
+            "operation": "procedure_pseudo_code",
+            "evidence_id": "ev_1",
+            "normalized_result": "int f() { return 0; }",
+            "analysis_profile": {"parameters": {"loader": "auto"}},
+            "provider_selection": {"candidates": ["ghidra", "ida"]},
+            "environment": null,
+        });
+        let (lean, trimmed) = lean_evidence(&record);
+        assert!(trimmed);
+        assert_eq!(
+            lean,
+            json!({"operation": "procedure_pseudo_code", "evidence_id": "ev_1", "normalized_result": "int f() { return 0; }"})
+        );
+        let plain = json!({"rows": [1, 2]});
+        assert_eq!(lean_evidence(&plain), (plain.clone(), false));
+    }
+
+    #[test]
+    fn an_exported_name_is_decompiled_by_its_local_address() {
+        let f = fixture(true, 4096);
+        let (ok, out) = call(
+            &f,
+            "re_decompile",
+            json!({"path": "game.exe", "function": "UpdateTick"}),
+        );
+        assert!(ok, "{out}");
+        assert_eq!(
+            out["result"]["normalized_result"]["arguments"],
+            json!({"procedure": "0x140001010"})
+        );
     }
 
     #[test]

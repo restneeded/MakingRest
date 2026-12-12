@@ -20,12 +20,17 @@ pub enum ReAction {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Install or update the pinned REA (the rea-agents npm package) in the managed
-    /// folder. Needs Node.js 20 or newer and access to the npm registry.
+    /// Set up everything reverse engineering needs in MakingRest's tools folder: the
+    /// pinned REA (the rea-agents npm package), a portable Node.js if none new enough is
+    /// installed, and Ghidra with the JDK it runs on if no native engine is found. Each
+    /// download is pinned and checked against its SHA-256.
     Install {
         /// Print the final status as JSON, and npm's output only on failure.
         #[arg(long)]
         json: bool,
+        /// Reinstall REA even when the pinned version is already there.
+        #[arg(long)]
+        reinstall: bool,
         #[arg(long)]
         state_dir: Option<PathBuf>,
         #[arg(long)]
@@ -36,37 +41,30 @@ pub enum ReAction {
 #[cfg(feature = "re")]
 pub fn cmd_re(action: ReAction) -> Result<ExitCode, String> {
     use makingrest_tools::re::setup;
-    let (json, state_dir, config_flag, install) = match action {
+    let (json, state_dir, config_flag, install, reinstall) = match action {
         ReAction::Status {
             json,
             state_dir,
             config,
-        } => (json, state_dir, config, false),
+        } => (json, state_dir, config, false, false),
         ReAction::Install {
             json,
+            reinstall,
             state_dir,
             config,
-        } => (json, state_dir, config, true),
+        } => (json, state_dir, config, true, reinstall),
     };
     let state_dir = crate::state_dir_or_default(state_dir)?;
     let (config, _) = crate::load_config(config_flag, &state_dir)?;
     let dir = install_dir(&config);
     let overrides = overrides(&config);
     let status = if install {
-        if !json {
-            println!(
-                "installing {}@{} into {}",
-                makingrest_tools::re::REA_PACKAGE,
-                makingrest_tools::re::REA_VERSION,
-                dir.display()
-            );
-        }
         let mut progress = |line: &str| {
             if !json && !line.trim().is_empty() {
                 eprintln!("  {line}");
             }
         };
-        setup::install(&dir, &overrides, &mut progress, &|| false)?
+        setup::install(&dir, &overrides, reinstall, &mut progress, &|| false)?
     } else {
         setup::status(&dir, &overrides)
     };
@@ -120,6 +118,22 @@ fn print_status(s: &makingrest_tools::re::setup::SetupStatus) {
         println!("  engines  none found");
     } else {
         println!("  engines  {}", engines.join(", "));
+    }
+    if let Some(java) = &s.java_home {
+        println!("  jdk      {}", java.display());
+    }
+    for c in &s.components {
+        let state = match (&c.installed, c.needed) {
+            (Some(v), false) => format!("{v} installed"),
+            (Some(v), true) => format!("{v} installed, install updates it to {}", c.version),
+            (None, true) => format!(
+                "install adds {} ({} MB)",
+                c.version,
+                c.download_bytes.div_ceil(1_000_000)
+            ),
+            (None, false) => "not needed".into(),
+        };
+        println!("  {:<8} {} {state}", c.id, c.name);
     }
     for problem in &s.problems {
         println!("  problem: {problem}");
@@ -190,6 +204,7 @@ fn overrides(config: &Config) -> makingrest_tools::re::Overrides {
         ida: section.ida.clone(),
         hopper: section.hopper.clone(),
         kuna: section.kuna.clone(),
+        tools: install_dir(config).parent().map(Path::to_path_buf),
     }
 }
 

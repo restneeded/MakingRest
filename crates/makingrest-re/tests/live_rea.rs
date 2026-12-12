@@ -81,8 +81,17 @@ fn the_toolkit_drives_the_installed_rea() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = ReConfig::new(dir.path().join("scratch"));
     cfg.memory_db = Some(dir.path().join("memory.db"));
+    let engine = cfg.detect_backends().native_provider();
     let kit = ReToolkit::new(cfg);
-    let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evals/re-toolpack/bin/game.dll");
+    // A small real DLL that every Windows machine has; the eval's stub has no code
+    // Ghidra maps.
+    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from);
+    let binary = system
+        .map(|r| r.join("System32").join("version.dll"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evals/re-toolpack/bin/game.dll")
+        });
     let run = |name: &str, args: Value| {
         let start = Instant::now();
         let out = kit.call(name, &args, dir.path(), &never);
@@ -90,17 +99,30 @@ fn the_toolkit_drives_the_installed_rea() {
             "{name} ok={} {} ms: {}",
             out.ok,
             start.elapsed().as_millis(),
-            makingrest_re::clip(&out.content, 600)
+            makingrest_re::clip(&out.content, 1200)
         );
         out
     };
     let discovered = run("re_discover_tools", json!({"family": "native", "limit": 8}));
     assert!(discovered.ok, "{}", discovered.content);
-    run("re_inspect", json!({"path": binary, "view": "rea"}));
-    run(
+    run("re_probe", json!({"path": binary}));
+    let decompiled = run(
         "re_decompile",
-        json!({"path": binary, "address": "0x140001010"}),
+        json!({"path": binary, "function": "GetFileVersionInfoSizeW"}),
     );
+    if engine.is_some() && binary.ends_with("version.dll") {
+        assert!(decompiled.ok, "{}", decompiled.content);
+        // The whole answer, to see what the model gets.
+        let _ = std::fs::write(
+            std::env::temp_dir().join("makingrest-live-decompile.json"),
+            &decompiled.content,
+        );
+        let callers = run(
+            "re_decompile",
+            json!({"path": binary, "function": "GetFileVersionInfoSizeW", "view": "callees"}),
+        );
+        assert!(callers.ok, "{}", callers.content);
+    }
     println!("stats {:?}", kit.stats());
     assert!(kit.stats().server_starts == 1);
 }
