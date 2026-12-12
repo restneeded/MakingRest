@@ -25,3 +25,5 @@ Each case runs in a new git repository as its own `makingrest run`, with a new s
 The gate passes when at least `--min-pass` of the cases pass (0.8 by default). With `--baseline <earlier report.json>`, it also fails when a case that passed in the baseline fails now. The exit code is 0 when the gate passes, so a release script can stop on it.
 
 A new case should be small, run in a few minutes, and test one thing the agent must do well. Run `--validate` before adding it.
+
+`re-toolpack/` is different: an offline eval of the reverse engineering tools with no model and no `eval.json`, so `makingrest eval` skips it. `cargo test` runs it; see its README.

@@ -604,12 +604,69 @@ pub(crate) mod tests {
     /// access violation reading 0x18, or, with `in_ntdll`, faulting in ntdll called from
     /// game.dll.
     pub fn synth_dump(code: u32, in_ntdll: bool) -> Vec<u8> {
-        let fault = if in_ntdll {
+        synth(&Synth {
+            code,
+            in_ntdll,
+            ..Synth::default()
+        })
+    }
+
+    /// What a synthetic dump holds.
+    pub struct Synth {
+        pub code: u32,
+        /// The fault is in ntdll, called from game.dll at `return_rva`.
+        pub in_ntdll: bool,
+        pub fault_rva: u64,
+        /// The return address in game.dll on top of the stack.
+        pub return_rva: u64,
+        pub game_size: u32,
+        pub game_timestamp: u32,
+    }
+
+    impl Default for Synth {
+        fn default() -> Self {
+            Self {
+                code: 0xC000_0005,
+                in_ntdll: false,
+                fault_rva: 0x1a2b3c,
+                return_rva: 0x1a2b3c + 0x40,
+                game_size: 0x40_0000,
+                game_timestamp: 0x6512_3456,
+            }
+        }
+    }
+
+    /// The dumps of the offline eval in `evals/re-toolpack`. Their game.dll is the eval's
+    /// `bin/game.dll` (`tiny_pe`): same timestamp (none), faults inside `UpdateTick`.
+    pub fn eval_dumps() -> Vec<(&'static str, Vec<u8>)> {
+        let base = Synth {
+            fault_rva: 0x1024,
+            return_rva: 0x1060,
+            game_size: 0x2000,
+            game_timestamp: 0,
+            ..Synth::default()
+        };
+        vec![
+            ("access-violation.dmp", synth(&base)),
+            (
+                "heap-corruption.dmp",
+                synth(&Synth {
+                    code: 0xC000_0374,
+                    in_ntdll: true,
+                    ..base
+                }),
+            ),
+        ]
+    }
+
+    pub fn synth(spec: &Synth) -> Vec<u8> {
+        let code = spec.code;
+        let fault = if spec.in_ntdll {
             NTDLL_BASE + 0x9f2c4
         } else {
-            GAME_BASE + 0x1a2b3c
+            GAME_BASE + spec.fault_rva
         };
-        let caller = GAME_BASE + 0x1a2b3c + 0x40;
+        let caller = GAME_BASE + spec.return_rva;
         // A stack whose first slot is a return address into game.dll, so the walker
         // finds a caller frame by scanning.
         let stack_base = 0x0000_00e0_0000_0000u64;
@@ -639,9 +696,9 @@ pub(crate) mod tests {
         let game = SynthModule::new(
             Endian::Little,
             GAME_BASE,
-            0x40_0000,
+            spec.game_size,
             &game_name,
-            0x6512_3456,
+            spec.game_timestamp,
             0,
             None,
         );
@@ -788,6 +845,34 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .contains("not a readable minidump")
         );
+    }
+
+    /// The eval's dumps and binary are made by these generators; this keeps the files in
+    /// the repository the same as what the generators make now.
+    #[test]
+    fn eval_fixtures_are_current() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evals/re-toolpack");
+        let mut files: Vec<(std::path::PathBuf, Vec<u8>)> = eval_dumps()
+            .into_iter()
+            .map(|(name, bytes)| (root.join("dumps").join(name), bytes))
+            .collect();
+        files.push((
+            root.join("bin").join("game.dll"),
+            crate::probe::tests::tiny_pe(false),
+        ));
+        let write = std::env::var_os("MAKINGREST_WRITE_FIXTURES").is_some();
+        for (path, bytes) in files {
+            if write {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, &bytes).unwrap();
+            }
+            let on_disk = std::fs::read(&path).unwrap_or_default();
+            assert!(
+                on_disk == bytes,
+                "{} is out of date; rewrite it with MAKINGREST_WRITE_FIXTURES=1 cargo test -p makingrest-re eval_fixtures",
+                path.display()
+            );
+        }
     }
 
     #[test]
