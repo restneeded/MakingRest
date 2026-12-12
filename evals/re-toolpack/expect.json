@@ -1,0 +1,48 @@
+{
+  "about": "Offline checks of the reverse engineering toolpack. No model, no network, no REA install: REA is played by the in-process mock server with a catalog the size of the real one.",
+  "schema": {
+    "max_tool_definition_bytes": 11000,
+    "min_reduction_vs_full_catalog": 200,
+    "max_scoped_listing_bytes": 16000
+  },
+  "routing": {
+    "extra_catalog_tools": 220,
+    "warm_calls": 50,
+    "max_first_call_ms": 3000,
+    "max_warm_call_ms": 25,
+    "max_server_requests_per_warm_call": 1,
+    "max_model_calls_for_a_crash_diagnosis": 2
+  },
+  "binary": "bin/game.dll",
+  "crashes": [
+    {
+      "dump": "dumps/access-violation.dmp",
+      "code": "0xc0000005",
+      "exception_name": "EXCEPTION_ACCESS_VIOLATION",
+      "meaning_contains": "null pointer",
+      "faulting_module": "game.dll",
+      "blamed_module": "game.dll",
+      "rva": "0x1024",
+      "nearest_export": "UpdateTick+0x14",
+      "signature": "game.dll+0x1024:c0000005",
+      "max_summary_bytes": 2500
+    },
+    {
+      "dump": "dumps/heap-corruption.dmp",
+      "code": "0xc0000374",
+      "exception_name": "STATUS_HEAP_CORRUPTION",
+      "meaning_contains": "heap corruption",
+      "faulting_module": "ntdll.dll",
+      "blamed_module": "game.dll",
+      "rva": "0x105f",
+      "nearest_export": "UpdateTick+0x4f",
+      "signature": "game.dll+0x105f:c0000374",
+      "max_summary_bytes": 2500
+    }
+  ],
+  "persistence": {
+    "runs": 3,
+    "root_cause": "Player::inventory is read before the save finishes loading",
+    "struct": ["Player", "+0x18 Inventory* inventory"]
+  }
+}
