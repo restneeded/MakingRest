@@ -106,6 +106,14 @@ const PERSON_MESSAGE_CHARS: usize = 1_500;
 /// Thrash guard: this many compactions within `THRASH_WINDOW` steps stops the run.
 const THRASH_LIMIT: usize = 3;
 const THRASH_WINDOW: u32 = 10;
+/// Open failures tracked at once. The oldest are dropped from the working list when a
+/// new one arrives; their memory records stay in the store. Without a cap a long run of
+/// distinct failing commands grows the compaction brief until compacting cannot free
+/// enough room.
+const MAX_OPEN_FAILURES: usize = 20;
+/// Open failures, and attempts per failure, that a compaction brief lists.
+const BRIEF_FAILURES: usize = 8;
+const BRIEF_ATTEMPTS: usize = 3;
 /// Output from a check kept in the log and shown to the model.
 const CHECK_OUTPUT_LOGGED: usize = 4_000;
 const CHECK_OUTPUT_SHOWN: usize = 1_500;
@@ -3396,13 +3404,21 @@ impl<'a> Supervisor<'a> {
                 open.fingerprint = fp.as_str().to_string();
                 open.seq = seq;
             }
-            None => self.state.open_failures.push(OpenFailure {
-                key: key.to_string(),
-                record: id.0,
-                fingerprint: fp.as_str().to_string(),
-                seq,
-                attempts: Vec::new(),
-            }),
+            None => {
+                self.state.open_failures.push(OpenFailure {
+                    key: key.to_string(),
+                    record: id.0,
+                    fingerprint: fp.as_str().to_string(),
+                    seq,
+                    attempts: Vec::new(),
+                });
+                let extra = self
+                    .state
+                    .open_failures
+                    .len()
+                    .saturating_sub(MAX_OPEN_FAILURES);
+                self.state.open_failures.drain(..extra);
+            }
         }
         if let Some((record, count)) = linked {
             self.event(
@@ -4121,13 +4137,28 @@ impl<'a> Supervisor<'a> {
             }
         }
         if !self.state.open_failures.is_empty() {
-            text.push_str("\n\nStill failing:");
-            for f in &self.state.open_failures {
+            text.push_str("\n\nStill failing, most recent last:");
+            let open = &self.state.open_failures;
+            let hidden = open.len().saturating_sub(BRIEF_FAILURES);
+            if hidden > 0 {
+                text.push_str(&format!(
+                    "\n- ({hidden} older failures are not listed; they are in memory)"
+                ));
+            }
+            for f in &open[hidden..] {
                 text.push_str(&format!("\n- `{}` (memory #{})", f.key, f.record));
                 if !f.attempts.is_empty() {
-                    let tried: Vec<&str> =
-                        f.attempts.iter().map(|a| a.description.as_str()).collect();
-                    text.push_str(&format!(". Tried since: {}", tried.join("; ")));
+                    let skip = f.attempts.len().saturating_sub(BRIEF_ATTEMPTS);
+                    let tried: Vec<&str> = f.attempts[skip..]
+                        .iter()
+                        .map(|a| a.description.as_str())
+                        .collect();
+                    let more = if skip > 0 {
+                        format!(" ({skip} earlier not shown)")
+                    } else {
+                        String::new()
+                    };
+                    text.push_str(&format!(". Tried since{more}: {}", tried.join("; ")));
                 }
             }
         }
@@ -4952,6 +4983,43 @@ mod tests {
         let after = &model.requests()[2];
         assert!(after.messages[1].text().contains(goal));
         assert!(matches!(report.outcome, Outcome::ContextExhausted { .. }));
+    }
+
+    #[test]
+    fn a_compaction_brief_lists_only_the_most_recent_failures() {
+        let mut h = Harness::new();
+        let filler: String = (0..800).map(|i| format!("filler line {i}\n")).collect();
+        fs_write(&h.path("big.txt"), &filler);
+        let goal = "keep going after many distinct failures";
+        let mut steps = Vec::new();
+        for i in 0..30 {
+            steps.push(call(
+                "shell",
+                json!({"command": format!("echo distinct failure number {i} && exit 3")}),
+            ));
+        }
+        for _ in 0..4 {
+            steps.push(call("read_file", json!({"path": "big.txt"})));
+        }
+        let mut model = script(Value::Array(steps));
+        let mut tight = settings();
+        let base = estimate_request(
+            &[
+                Message::system(supervised_system_prompt(&h.ctx.workdir)),
+                Message::user(goal),
+            ],
+            &[h.tools.specs(), runtime_specs(false)].concat(),
+        );
+        tight.compact_at_tokens = base + 3_000;
+        h.start(&mut model, GoalContract::new(goal, 40, 600), tight);
+
+        let compactions = h.events(EventKind::Compaction);
+        let last = compactions.last().expect("a compaction happened");
+        let brief = last["messages"][0].as_str().unwrap();
+        let listed = brief.matches("\n- `").count();
+        assert!(listed <= BRIEF_FAILURES, "{listed} failures listed:\n{brief}");
+        assert!(brief.contains("older failures are not listed"), "{brief}");
+        assert!(brief.contains("distinct failure number 29"), "{brief}");
     }
 
     fn fs_write(path: &Path, text: &str) {
