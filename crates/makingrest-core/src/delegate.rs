@@ -25,6 +25,9 @@ pub const ASK_TOOL: &str = "ask_planner";
 pub const PLANNER_QUESTIONS: u32 = 3;
 /// Most characters of `git diff` shown to the planner.
 const DIFF_CHARS: usize = 6_000;
+/// The diff shown when the executor's checks passed: enough to review, since a passing
+/// handoff rarely needs the whole change read line by line by the larger model.
+const DIFF_CHARS_PASSED: usize = 2_500;
 /// Most characters of the planner's advice passed on to the executor.
 const ADVICE_CHARS: usize = 4_000;
 /// Most characters of a failing check's output quoted in a report, from its end.
@@ -173,11 +176,11 @@ pub fn unwrap(event: &Event) -> Option<(u32, Event)> {
 pub fn planner_prompt(desktop: bool) -> String {
     let mut text = String::from(
         "## You are the planner\n\
-         A second, cheaper model, the executor, does the hands-on work. You cannot write or edit files yourself: hand each piece of work to the executor with the delegate tool. You can read files, run shell commands to look around and to test, search memory, and run the checks.\n\
-         1. Look at the goal and the project, then write a short plan with update_plan. Each step should be a piece of work the executor can finish in a few dozen tool calls.\n\
-         2. Delegate one step at a time. The executor sees only the task you write, not this conversation, so name the files, the change, and how to tell it worked, and give checks (shell commands that must exit 0) whenever you can.\n\
-         3. Read each report and look at what changed. Then move on, delegate a fix that says what went wrong, or revise the plan.\n\
-         4. Use the shell only to look and to test, not to change files. The one exception: when a report says the executor's model failed (rate limited or unreachable) rather than the work, and delegating again fails the same way, make the change yourself with the shell instead of giving up.\n\
+         A second, cheaper model, the executor, does the hands-on work: it runs the commands, reads and edits the files, and makes the tool calls. You plan that work and check it. You start with no shell or file tools, only the plan, delegate, memory, and the checks.\n\
+         1. Write a short plan with update_plan. Each step should be a piece of work the executor can finish in a few dozen tool calls. If you need to know more about the project first, make the first step a short look-around task and plan the rest from its report.\n\
+         2. Delegate one step at a time. The executor sees only the task you write, not this conversation, so write it as instructions: the files, the change, the commands and tool calls to make in order, and how to tell it worked. Give checks (shell commands that must exit 0) whenever you can; the runtime runs them.\n\
+         3. Read each report and the diff in it. Then move on, delegate a fix that says what went wrong, or revise the plan.\n\
+         4. When an executor run fails or gets stuck, you get the shell and file tools to find out why. Use them to diagnose, then hand back a narrower task. Change files yourself only when the executor's model keeps failing (rate limited or unreachable) rather than the work.\n\
          When the goal is met, call finish.",
     );
     if desktop {
@@ -476,8 +479,12 @@ impl Report<'_> {
             None => {}
         }
         if let Some(diff) = self.diff.map(str::trim).filter(|d| !d.is_empty()) {
-            text.push_str("\n\nDiff of tracked files (review it before you move on):\n```diff\n");
-            text.push_str(&diff_excerpt(diff));
+            let passed = matches!(self.outcome, "verified" | "finished");
+            text.push_str("\n\nWhat this handoff changed in tracked files (review it before you move on):\n```diff\n");
+            text.push_str(&diff_excerpt_max(
+                diff,
+                if passed { DIFF_CHARS_PASSED } else { DIFF_CHARS },
+            ));
             text.push_str("\n```");
         }
         if self.asked > 0 {
@@ -591,17 +598,53 @@ pub fn advice_note(why: &str, answer: &str) -> String {
 
 /// The start of a diff, cut at a line end, with a note of how much was left out.
 pub fn diff_excerpt(diff: &str) -> String {
+    diff_excerpt_max(diff, DIFF_CHARS)
+}
+
+fn diff_excerpt_max(diff: &str, max: usize) -> String {
     let diff = diff.trim();
-    if diff.chars().count() <= DIFF_CHARS {
+    if diff.chars().count() <= max {
         return diff.to_string();
     }
-    let cut: String = diff.chars().take(DIFF_CHARS).collect();
+    let cut: String = diff.chars().take(max).collect();
     let cut = match cut.rfind('\n') {
         Some(at) => &cut[..at],
         None => cut.as_str(),
     };
     let left = diff.lines().count().saturating_sub(cut.lines().count());
     format!("{cut}\n… {left} more lines of diff not shown")
+}
+
+/// The files of `after` (a `git diff`) whose changes are new or different since
+/// `before`, so a report shows what one handoff did, not every change since the last
+/// commit again.
+pub fn diff_since(before: Option<&str>, after: &str) -> String {
+    let Some(before) = before else {
+        return after.to_string();
+    };
+    let old: std::collections::HashSet<&str> = file_chunks(before).into_iter().collect();
+    file_chunks(after)
+        .into_iter()
+        .filter(|chunk| !old.contains(chunk))
+        .collect()
+}
+
+/// A `git diff` split into one piece per file.
+fn file_chunks(diff: &str) -> Vec<&str> {
+    let mut starts: Vec<usize> = diff
+        .match_indices("diff --git ")
+        .map(|(at, _)| at)
+        .filter(|&at| at == 0 || diff.as_bytes()[at - 1] == b'\n')
+        .collect();
+    if starts.first() != Some(&0) {
+        starts.insert(0, 0);
+    }
+    starts
+        .iter()
+        .zip(starts.iter().skip(1).chain(std::iter::once(&diff.len())))
+        .map(|(&a, &b)| &diff[a..b])
+        .filter(|chunk| !chunk.trim().is_empty())
+        .collect()
 }
 
 /// The plan as the `Plan` event carries it.
@@ -738,6 +781,20 @@ mod tests {
         assert!(broken_check("python -c \"try: x\"", syntax).is_some());
         let failing = "AssertionError: 3 != 4\nFAILED (failures=1)";
         assert!(broken_check("python -m unittest -q", failing).is_none());
+    }
+
+    #[test]
+    fn a_report_shows_only_what_its_handoff_changed() {
+        let a = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n+one\n";
+        let b = "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n+two\n";
+        let a2 = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n+one\n+three\n";
+        let before = format!("{a}{b}");
+        // b.rs is as it was; a.rs changed again and c.rs is new.
+        let c = "diff --git a/c.rs b/c.rs\n+++ b/c.rs\n+four\n";
+        let after = format!("{a2}{b}{c}");
+        assert_eq!(diff_since(Some(&before), &after), format!("{a2}{c}"));
+        assert_eq!(diff_since(Some(&before), &before), "");
+        assert_eq!(diff_since(None, &after), after);
     }
 
     #[test]
