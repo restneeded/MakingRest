@@ -421,7 +421,7 @@ impl Drop for McpClient {
 
 /// Ends a process and, on Windows, the processes it started (a disassembler REA
 /// launched, for example).
-fn kill_tree(child: &mut Child) {
+pub(crate) fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     {
         let mut taskkill = Command::new("taskkill");
