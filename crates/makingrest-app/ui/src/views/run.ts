@@ -230,7 +230,12 @@ export function runView(app: App, id: string): HTMLElement {
       h("div.head-actions",
         h("button.btn.btn-quiet", { onclick: () => api.openFolder(d.run_dir).catch((e) => toast(errorText(e), true)) }, "Open run folder"),
         resumeControls(s, running),
-        running ? h("button.btn.btn-line", { onclick: compact, title: "Summarize the conversation into a short brief at the next step, to free up context" }, "Compact now") : null,
+        running || s.resumable ? h("button.btn.btn-line", {
+          onclick: () => compact(running),
+          title: running
+            ? "Summarize the conversation into a short brief at the next step, to free up context"
+            : "Summarize the conversation into a short brief at the first step after the run is resumed",
+        }, running ? "Compact now" : "Compact on resume") : null,
         running ? h("button.btn.btn-stop", { onclick: stop, disabled: stopping }, stopping ? "Stopping\u2026" : "Stop run", h("span.kbd", "Ctrl+Alt+Backspace")) : null));
     clear(headBox, h("header.head.run-head",
       h("div",
@@ -300,10 +305,12 @@ export function runView(app: App, id: string): HTMLElement {
       sayInput.focus();
     }
   }
-  async function compact() {
+  async function compact(running: boolean) {
     try {
       await api.compact(id);
-      toast("The run compacts its conversation at its next step");
+      toast(running
+        ? "The run compacts its conversation at its next step"
+        : "The run compacts its conversation as soon as you resume it");
     } catch (e) {
       toast(errorText(e), true);
     }
