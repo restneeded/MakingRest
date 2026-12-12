@@ -38,6 +38,22 @@ fn live_path(run_dir: &Path) -> PathBuf {
     run_dir.join("live.json")
 }
 
+fn compact_path(run_dir: &Path) -> PathBuf {
+    run_dir.join("compact.request")
+}
+
+/// Asks the run to compact its conversation at the start of its next step.
+pub fn request_compact(run_dir: &Path) -> Result<(), String> {
+    let path = compact_path(run_dir);
+    fs::write(&path, now_ms().to_string())
+        .map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
+/// True when a compaction was asked for, clearing the request.
+pub fn take_compact_request(run_dir: &Path) -> bool {
+    fs::remove_file(compact_path(run_dir)).is_ok()
+}
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Queues a message for the run. Returns its id.

@@ -138,6 +138,7 @@ export const api = {
   send: (id: string, text: string) => invoke<SendResult>("send_message", { id, text }),
   imagePreview: (path: string) => invoke<string>("image_preview", { path }),
   stop: (id: string) => invoke<string>("stop_run", { id }),
+  compact: (id: string) => invoke<void>("compact_run", { id }),
   windows: () => invoke<{ windows: WindowInfo[] }>("list_windows"),
   memory: (includeInactive: boolean) => invoke<Memory[]>("memory_list", { includeInactive }),
   history: (id: number) => invoke<History[]>("memory_history", { id }),

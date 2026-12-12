@@ -230,6 +230,7 @@ export function runView(app: App, id: string): HTMLElement {
       h("div.head-actions",
         h("button.btn.btn-quiet", { onclick: () => api.openFolder(d.run_dir).catch((e) => toast(errorText(e), true)) }, "Open run folder"),
         resumeControls(s, running),
+        running ? h("button.btn.btn-line", { onclick: compact, title: "Summarize the conversation into a short brief at the next step, to free up context" }, "Compact now") : null,
         running ? h("button.btn.btn-stop", { onclick: stop, disabled: stopping }, stopping ? "Stopping\u2026" : "Stop run", h("span.kbd", "Ctrl+Alt+Backspace")) : null));
     clear(headBox, h("header.head.run-head",
       h("div",
@@ -297,6 +298,14 @@ export function runView(app: App, id: string): HTMLElement {
       sending = false;
       sayBtn.disabled = false;
       sayInput.focus();
+    }
+  }
+  async function compact() {
+    try {
+      await api.compact(id);
+      toast("The run compacts its conversation at its next step");
+    } catch (e) {
+      toast(errorText(e), true);
     }
   }
   async function stop() {
