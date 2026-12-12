@@ -15,6 +15,7 @@ makingrest-models = { path = "crates/makingrest-models" }
 makingrest-tools = { path = "crates/makingrest-tools" }
 makingrest-goal = { path = "crates/makingrest-goal" }
 makingrest-memory = { path = "crates/makingrest-memory" }
+makingrest-re = { path = "crates/makingrest-re" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = "2"

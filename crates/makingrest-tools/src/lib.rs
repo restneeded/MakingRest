@@ -1,5 +1,6 @@
 //! Tools the agent can call: `shell`, `read_file`, `write_file`, `edit_file`, `finish`,
-//! and, when research is on, `web_search` and `web_fetch`.
+//! when research is on, `web_search` and `web_fetch`, and with the `re` feature and RE
+//! mode on, the reverse engineering tools (see the `re` module).
 //!
 //! The file tools only accept paths inside the run's working directory. That check is
 //! lexical: it resolves `.` and `..` but does not follow symbolic links. The shell tool is
@@ -8,6 +9,8 @@
 
 mod files;
 pub mod html;
+#[cfg(feature = "re")]
+pub mod re;
 pub mod research;
 mod shell;
 

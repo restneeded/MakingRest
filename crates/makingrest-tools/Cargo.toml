@@ -11,6 +11,13 @@ publish.workspace = true
 makingrest-models.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
+# The reverse engineering toolpack. Off unless a program asks for it; the CLI and the app
+# turn it on, and the run's RE mode decides whether the model is offered the tools.
+makingrest-re = { workspace = true, optional = true }
+
+[features]
+default = []
+re = ["dep:makingrest-re"]
 
 [dev-dependencies]
 tempfile.workspace = true
