@@ -2003,7 +2003,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "makingrest-app"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "base64 0.22.1",
  "makingrest-control",
@@ -2024,7 +2024,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-cli"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2042,7 +2042,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-control"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "makingrest-perception",
  "serde",
@@ -2053,7 +2053,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-core"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "base64 0.22.1",
  "dirs",
@@ -2071,7 +2071,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-goal"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "makingrest-tools",
  "rusqlite",
@@ -2082,14 +2082,14 @@ dependencies = [
 
 [[package]]
 name = "makingrest-helper"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "windows 0.101.0",
 ]
 
 [[package]]
 name = "makingrest-memory"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "regex",
  "rusqlite",
@@ -2101,7 +2101,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-models"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "keyring",
  "serde",
@@ -2113,7 +2113,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-perception"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "image",
  "png",
@@ -2125,7 +2125,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-tools"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "makingrest-models",
  "serde_json",
