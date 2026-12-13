@@ -25,7 +25,7 @@ The model needs to support tool calls. MakingRest works only through tools.
 | `orcarouter` | OrcaRouter | `ORCAROUTER_API_KEY` | `https://api.orcarouter.ai/v1` |
 | `silkcompute` | Silk Compute | `SILK_API_KEY` | `https://api.silkcompute.com` |
 | `venice` | Venice | `VENICE_API_KEY` | `https://api.venice.ai/api/v1` |
-| `uncensoredai` | Uncensored AI | `UNCENSOREDAI_API_KEY` | `https://xpasfhcxsldtjymqemey.functions.supabase.co/functions/v1/uncensoredlm-api/v1` |
+| `uncensuredai` | UncensuredAI | `UNCENSURED_API_KEY` | `https://uncensuredai.com/v1` |
 | `azure` | Azure OpenAI | `AZURE_OPENAI_API_KEY` | none, set `AZURE_OPENAI_ENDPOINT` |
 | `xai` | xAI | `XAI_API_KEY` | `https://api.x.ai/v1` |
 | `groq` | Groq | `GROQ_API_KEY` | `https://api.groq.com/openai/v1` |
@@ -133,7 +133,7 @@ include_venice_system_prompt = false
 enable_web_search = "auto"
 ```
 
-**Uncensored AI.** `--model uncensoredai:uncensored-lm`, or `uncensoredai:uncensored-lm-respectful` for the style without profanity. It speaks OpenAI chat completions with a bearer key (`uai-live_...`) from `UNCENSOREDAI_API_KEY`, and lists its models at `GET <base>/models`. Its models are text only with a 32,768 token window. It charges one credit (5 cents) per request rather than per token, and an agent run makes many requests, so it suits a planner or a short task better than a long executor run. Its documentation does not mention tool calling; if a run gets no tool calls back, use it where tools matter less. A 402 reply means the key is out of credits.
+**UncensuredAI.** `--model uncensuredai:<model>`, for example `uncensuredai:glm-5.3-flash-abliterated`, `uncensuredai:deepseek-v4.1-flash-abliterated` or `uncensuredai:kimi-k3.1-pro-abliterated`. It speaks OpenAI chat completions at `https://uncensuredai.com/v1` with a bearer key from `UNCENSURED_API_KEY`, bills prepaid credit per million tokens, and lists the models your key can use at `GET https://uncensuredai.com/v1/models`. Tool calling, images and context windows depend on the model, so set the real window in `[models."uncensuredai:<model>"]` if the 128,000 token guess is wrong.
 
 Venice adds and retires models often, so read the current ids from `GET https://api.venice.ai/api/v1/models` rather than from a list. Unknown hosted models are treated as taking images with a 128,000 token window, which fits most Venice text models. Set the real window in `[models."venice:<model>"]` if you want more (see Capabilities below).
 
