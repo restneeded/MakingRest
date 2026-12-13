@@ -452,6 +452,9 @@ struct RunState {
     /// Shell and file calls the planner may still make before it must delegate again.
     #[serde(default)]
     hands_on_left: u32,
+    /// Check lists already refused once for passing before any work; the planner meant them.
+    #[serde(default)]
+    passing_checks_allowed: Vec<String>,
 }
 
 /// The system prompt for supervised runs.
@@ -471,6 +474,10 @@ pub fn supervised_system_prompt(workdir: &Path) -> String {
         std::env::consts::OS,
     )
 }
+
+/// Tools the planner always has. The rest of the toolbox (the shell and file tools) is
+/// held back until an executor run struggles.
+const PLANNER_KEEPS: &[&str] = &["finish", "web_search", "web_fetch"];
 
 /// Shell and file calls a planner gets after an executor run struggles, to diagnose
 /// before it hands the work back.
@@ -969,9 +976,17 @@ impl<'a> Supervisor<'a> {
             specs.retain(|s| !EXECUTOR_ONLY.contains(&s.name.as_str()));
             // The executor runs the commands and tool calls. The planner plans them, and
             // gets the shell and file tools only to unblock an executor that struggled.
-            hands_on_names = specs.iter().map(|s| s.name.clone()).collect();
-            if !state.planner_hands_on {
-                held = std::mem::take(&mut specs);
+            // The planner keeps finish and web research; the shell and file tools wait
+            // until an executor struggles.
+            let (hands, kept): (Vec<ToolSpec>, Vec<ToolSpec>) = std::mem::take(&mut specs)
+                .into_iter()
+                .partition(|s| !PLANNER_KEEPS.contains(&s.name.as_str()));
+            hands_on_names = hands.iter().map(|s| s.name.clone()).collect();
+            specs = kept;
+            if state.planner_hands_on {
+                specs.extend(hands);
+            } else {
+                held = hands;
             }
         }
         specs.extend(runtime_specs(!contract.criteria.is_empty()));
@@ -1955,6 +1970,10 @@ impl<'a> Supervisor<'a> {
             self.answer(step, call, false, &problem, json!({}))?;
             return Ok(None);
         }
+        if let Some(problem) = self.checks_already_pass(&ask.checks) {
+            self.answer(step, call, false, &problem, json!({}))?;
+            return Ok(None);
+        }
         let mut number = self.state.delegations.len() as u32 + 1;
         let mut child_id = format!("{}-x{number}", self.run_id);
         while self.tasks.run(&child_id)?.is_some() {
@@ -2495,6 +2514,34 @@ impl<'a> Supervisor<'a> {
             self.state.checks_tried.push(command.clone());
         }
         Ok(None)
+    }
+
+    /// A task whose checks all pass before it starts would end as verified without the
+    /// executor doing anything. It is refused once, so the planner writes checks that show
+    /// the work was done; handed out again with the same checks, it goes through.
+    fn checks_already_pass(&mut self, checks: &[String]) -> Option<String> {
+        if checks.is_empty() {
+            return None;
+        }
+        let key = checks.join("\n");
+        if self.state.passing_checks_allowed.contains(&key) {
+            return None;
+        }
+        let timeout = Duration::from_secs(self.settings.verify_timeout_secs.clamp(1, 60));
+        let all_pass = checks.iter().all(|command| {
+            let verifier = makingrest_goal::Verifier::Command {
+                command: command.clone(),
+                expect_exit: 0,
+            };
+            run_verifier(&verifier, &self.ctx.workdir, timeout).is_ok_and(|v| v.passed)
+        });
+        if !all_pass {
+            return None;
+        }
+        self.state.passing_checks_allowed.push(key);
+        Some(
+            "not handed out: every check for this task already passes, so the executor would end at once as verified without doing anything. Give checks that fail now and pass only once the work is done (for example a test, a build, or a search for the new code), or leave checks out for a look-around task. Hand it out again with the same checks only if they are what you mean.".to_string(),
+        )
     }
 
     fn finish_delegation(
@@ -5938,6 +5985,8 @@ mod tests {
             let planner_tools = tool_names(&planner, request);
             assert!(planner_tools.contains(&"delegate".to_string()));
             assert!(planner_tools.contains(&"update_plan".to_string()));
+            // Without finish a planner told to call it loops forever.
+            assert!(planner_tools.contains(&"finish".to_string()));
             for hands_on in ["read_file", "write_file", "shell"] {
                 assert!(!planner_tools.contains(&hands_on.to_string()), "{hands_on}");
             }
@@ -6039,6 +6088,32 @@ mod tests {
                 .join("\n")
                 .contains("You now also have the shell and file tools")
         );
+    }
+
+    #[test]
+    fn a_task_whose_checks_already_pass_is_refused_once() {
+        let mut h = Harness::new();
+        let contract = GoalContract::new("look around", 30, 600);
+        let passing = if cfg!(windows) { "exit 0" } else { "true" };
+        let task = json!({"task": "Survey the project.", "checks": [passing]});
+        let mut planner = script(json!([
+            call("delegate", task.clone()),
+            call("delegate", task),
+            call("finish", json!({"summary": "surveyed"})),
+        ]));
+        let mut executor = script(json!([call("finish", json!({"summary": "looked"}))]));
+        h.start_planning(&mut planner, &mut executor, contract);
+        let results: Vec<Value> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .filter(|r| r["name"] == "delegate")
+            .cloned()
+            .collect();
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert_eq!(results[0]["ok"], false);
+        assert!(results[0]["content"].as_str().unwrap().contains("already passes"));
+        // Handed out again with the same checks, the planner means them.
+        assert!(results[1]["content"].as_str().unwrap().contains("Executor run 1"));
     }
 
     #[test]
