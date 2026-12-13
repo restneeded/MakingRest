@@ -111,6 +111,10 @@ fn arguments(
     if launch.re {
         args.push("--re".into());
     }
+    if launch.compact_at > 0 {
+        args.push("--compact-at".into());
+        args.push(launch.compact_at.to_string().into());
+    }
     if let Some(config) = config {
         args.push("--config".into());
         args.push(config.clone().into());
@@ -192,6 +196,7 @@ mod tests {
             planner_spec: Some("openrouter:big".into()),
             project: "demo".into(),
             re: false,
+            compact_at: 64_000,
         };
         let args: Vec<String> = arguments(&launch, std::path::Path::new("state"), None)
             .into_iter()
@@ -209,6 +214,7 @@ mod tests {
         assert_eq!(after("--run-id"), "r1-x2");
         assert_eq!(after("--executor-of"), "r1");
         assert_eq!(after("--max-time"), "600s");
+        assert_eq!(after("--compact-at"), "64000");
         assert!(args.contains(&"--no-executor".to_string()));
         assert!(!args.contains(&"--config".to_string()));
     }

@@ -2279,6 +2279,7 @@ impl<'a> Supervisor<'a> {
                         planner_spec: self.settings.model_spec.clone(),
                         project: self.settings.project.clone(),
                         re: self.settings.re,
+                        compact_at: self.settings.compact_at_tokens,
                     })
                 });
             match started {
