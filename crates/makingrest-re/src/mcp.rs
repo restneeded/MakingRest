@@ -430,7 +430,9 @@ pub(crate) fn kill_tree(child: &mut Child) {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         no_window(&mut taskkill);
-        let _ = taskkill.status();
+        // Started, not waited for: on some Windows builds taskkill takes a minute to give
+        // up, and the server should not hold a stop up that long.
+        let _ = taskkill.spawn();
     }
     let _ = child.kill();
     let _ = child.wait();

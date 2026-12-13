@@ -22,6 +22,7 @@ use crate::registry::ProviderSettings;
 use crate::{
     Capabilities, Claude, ClaudeThinking, ContentPart, Effort, LiveDelta, Message, ModelError,
     ModelProvider, ModelRequest, ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage,
+    tool_choice_refused,
 };
 use serde_json::{Map, Value, json};
 
@@ -42,6 +43,8 @@ pub struct Anthropic {
     stream: bool,
     prompt_cache: bool,
     capabilities: Capabilities,
+    /// Send `tool_choice: {type: "any"}` when tools are on offer and thinking is off.
+    require_tool: bool,
 }
 
 impl Anthropic {
@@ -77,6 +80,7 @@ impl Anthropic {
             stream: settings.stream,
             prompt_cache: settings.prompt_cache,
             capabilities,
+            require_tool: false,
         }
     }
 
@@ -170,6 +174,10 @@ impl Anthropic {
                 .map(|t| json!({ "name": t.name, "description": t.description, "input_schema": t.parameters }))
                 .collect();
             body["tools"] = Value::Array(tools);
+            // The API refuses a forced tool choice while extended thinking is on.
+            if self.require_tool && body.get("thinking").is_none() {
+                body["tool_choice"] = json!({ "type": "any" });
+            }
         }
         merge_extra(&mut body, &self.extra_body);
         body
@@ -232,6 +240,10 @@ impl ModelProvider for Anthropic {
         self.complete_live(request, &mut |_| {})
     }
 
+    fn require_tool_calls(&mut self, on: bool) {
+        self.require_tool = on;
+    }
+
     fn complete_live(
         &mut self,
         request: &ModelRequest,
@@ -242,6 +254,13 @@ impl ModelProvider for Anthropic {
             body["stream"] = json!(true);
         }
         let reply = match self.send(&body, live) {
+            Err(error) if body.get("tool_choice").is_some() && tool_choice_refused(&error) => {
+                self.require_tool = false;
+                if let Some(map) = body.as_object_mut() {
+                    map.remove("tool_choice");
+                }
+                self.send(&body, live)?
+            }
             Err(error) if thinking_mismatch(&error) => {
                 // The reasoning sent back no longer matches the conversation, because an
                 // earlier message changed or another model wrote it. The API takes the

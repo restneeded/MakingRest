@@ -16,7 +16,7 @@ use crate::media::{mime_from_url, parse_data_url};
 use crate::registry::ProviderSettings;
 use crate::{
     Capabilities, ContentPart, Message, ModelError, ModelProvider, ModelRequest, ModelResponse,
-    Reasoning, ReasoningFormat, Role, ToolCall, Usage,
+    Reasoning, ReasoningFormat, Role, ToolCall, Usage, tool_choice_refused,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -58,6 +58,8 @@ pub struct Gemini {
     thinking_budget: Option<u32>,
     max_output_tokens: Option<u32>,
     capabilities: Capabilities,
+    /// Send `toolConfig` with mode `ANY` when tools are on offer.
+    require_tool: bool,
 }
 
 impl Gemini {
@@ -80,6 +82,7 @@ impl Gemini {
             thinking_budget: settings.thinking_budget,
             max_output_tokens: settings.max_output_tokens,
             capabilities: settings.capabilities,
+            require_tool: false,
         }
     }
 
@@ -140,6 +143,9 @@ impl Gemini {
                 })
                 .collect();
             body["tools"] = json!([{ "functionDeclarations": declarations }]);
+            if self.require_tool {
+                body["toolConfig"] = json!({ "functionCallingConfig": { "mode": "ANY" } });
+            }
         }
         let mut generation = Map::new();
         if let Some(limit) = self.max_output_tokens {
@@ -243,11 +249,28 @@ impl ModelProvider for Gemini {
 
     fn complete(&mut self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
         let body = self.request_body(request);
-        let reply = self.http.post_json(&self.url, &body)?;
-        parse_response(&reply).map_err(|e| match e {
+        let answer = self
+            .http
+            .post_json(&self.url, &body)
+            .and_then(|reply| parse_response(&reply));
+        let answer = match answer {
+            Err(error) if body.get("toolConfig").is_some() && tool_choice_refused(&error) => {
+                self.require_tool = false;
+                let body = self.request_body(request);
+                self.http
+                    .post_json(&self.url, &body)
+                    .and_then(|reply| parse_response(&reply))
+            }
+            other => other,
+        };
+        answer.map_err(|e| match e {
             ModelError::Rejected(m) => ModelError::Rejected(self.http.scrub(&m)),
             other => other,
         })
+    }
+
+    fn require_tool_calls(&mut self, on: bool) {
+        self.require_tool = on;
     }
 }
 

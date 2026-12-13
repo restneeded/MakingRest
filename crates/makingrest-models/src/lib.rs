@@ -325,6 +325,31 @@ impl ModelError {
     }
 }
 
+/// The server refused the request because of the tool choice setting, so it should go
+/// again without one.
+pub(crate) fn tool_choice_refused(error: &ModelError) -> bool {
+    let text = match error {
+        ModelError::Http {
+            status: 400 | 422,
+            body,
+            ..
+        } => body,
+        ModelError::Rejected(message) => message,
+        _ => return false,
+    };
+    let text = text.to_ascii_lowercase();
+    [
+        "tool_choice",
+        "tool choice",
+        "toolconfig",
+        "tool_config",
+        "function_calling_config",
+        "functioncallingconfig",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
+}
+
 impl fmt::Display for ModelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -406,6 +431,14 @@ pub trait ModelProvider {
         Capabilities::default()
     }
     fn complete(&mut self, request: &ModelRequest) -> Result<ModelResponse, ModelError>;
+
+    /// Asks the provider to make every reply that has tools on offer a tool call, when the
+    /// API can say so. A run that ends with a `finish` tool loses nothing by it, and a
+    /// reply with no tool call costs a whole request for nothing. Providers that cannot
+    /// say it ignore this, and a provider whose server refuses it turns it off by itself.
+    fn require_tool_calls(&mut self, on: bool) {
+        let _ = on;
+    }
 
     /// `complete`, passing pieces of the reply to `live` as they arrive when the provider
     /// streams. Providers that do not stream answer the same way `complete` does.

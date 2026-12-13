@@ -6,8 +6,10 @@ use makingrest_models::ToolSpec;
 use serde_json::{Value, json};
 use std::fs;
 
-/// Files longer than this are cut off when read.
-const READ_CAP: usize = 256 * 1024;
+/// The most lines one `read_file` call returns.
+const READ_LINES: usize = 800;
+/// The most characters one `read_file` call returns, however few the lines.
+const READ_CHARS: usize = 40_000;
 
 fn path_property() -> Value {
     json!({ "type": "string", "description": "Path relative to the working directory." })
@@ -16,25 +18,83 @@ fn path_property() -> Value {
 pub struct ReadFile;
 
 impl ReadFile {
+    /// Reads a window of lines: from `offset` (1 based, default 1), at most `limit` lines
+    /// (default and most `READ_LINES`) and `READ_CHARS` characters. The file is streamed,
+    /// so a large one is never held in memory whole. When the window does not reach the
+    /// end, a last line says which lines were shown and where to go on.
     fn run(ctx: &ToolContext, args: &Value) -> Result<String, String> {
+        use std::io::{BufRead, BufReader, Read};
         let requested = string_arg(args, "path")?;
         let path = resolve_in_workdir(&ctx.workdir, requested)?;
-        let bytes = fs::read(&path).map_err(|e| format!("could not read `{requested}`: {e}"))?;
-        if bytes.iter().take(8192).any(|b| *b == 0) {
+        let number = |key: &str| {
+            args.get(key)
+                .and_then(Value::as_u64)
+                .map(|n| n.max(1) as usize)
+        };
+        let offset = number("offset").unwrap_or(1);
+        let limit = number("limit").unwrap_or(READ_LINES).min(READ_LINES);
+        let open =
+            || fs::File::open(&path).map_err(|e| format!("could not read `{requested}`: {e}"));
+        let mut probe = [0u8; 8192];
+        let probed = open()?
+            .read(&mut probe)
+            .map_err(|e| format!("could not read `{requested}`: {e}"))?;
+        if probe[..probed].contains(&0) {
+            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             return Err(format!(
-                "`{requested}` looks like a binary file ({} bytes)",
-                bytes.len()
+                "`{requested}` looks like a binary file ({size} bytes)"
             ));
         }
-        if bytes.len() > READ_CAP {
-            let mut text = String::from_utf8_lossy(&bytes[..READ_CAP]).into_owned();
+        let mut reader = BufReader::new(open()?);
+        let mut text = String::new();
+        let mut line = Vec::new();
+        let mut total = 0usize;
+        let mut last_shown = 0usize;
+        let mut cut_chars = false;
+        loop {
+            line.clear();
+            let n = reader
+                .read_until(b'\n', &mut line)
+                .map_err(|e| format!("could not read `{requested}`: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            total += 1;
+            if total < offset || total >= offset + limit || cut_chars {
+                continue;
+            }
+            let piece = String::from_utf8_lossy(&line);
+            if text.len() + piece.len() > READ_CHARS {
+                cut_chars = true;
+                if last_shown < offset {
+                    // One line longer than the whole window, such as minified code.
+                    let head: String = piece.chars().take(READ_CHARS).collect();
+                    text.push_str(&head);
+                    text.push_str(&format!(
+                        "\n[line {total} is cut off at {READ_CHARS} characters]\n"
+                    ));
+                    last_shown = total;
+                }
+                continue;
+            }
+            text.push_str(&piece);
+            last_shown = total;
+        }
+        if total > 0 && offset > total {
+            return Err(format!(
+                "`{requested}` has {total} lines, so there is nothing from line {offset}"
+            ));
+        }
+        if last_shown < total {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
             text.push_str(&format!(
-                "\n[cut off: showed {READ_CAP} of {} bytes]",
-                bytes.len()
+                "[showed lines {offset}-{last_shown} of {total}. Read on with offset {}.]",
+                last_shown + 1
             ));
-            return Ok(text);
         }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(text)
     }
 }
 
@@ -46,10 +106,17 @@ impl Tool for ReadFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: self.name().into(),
-            description:
-                "Read a text file from the working directory. Files over 256 KiB are cut off."
-                    .into(),
-            parameters: object_schema(json!({ "path": path_property() }), &["path"]),
+            description: format!(
+                "Read a text file from the working directory, at most {READ_LINES} lines at a time. A longer file ends with a line that says where to go on. Use offset and limit to read just the part you need."
+            ),
+            parameters: object_schema(
+                json!({
+                    "path": path_property(),
+                    "offset": { "type": "integer", "description": "First line to read, counted from 1. Default 1." },
+                    "limit": { "type": "integer", "description": format!("Most lines to read, at most {READ_LINES}.") }
+                }),
+                &["path"],
+            ),
         }
     }
 
@@ -183,6 +250,43 @@ impl Tool for EditFile {
 mod tests {
     use crate::{ToolContext, Toolbox};
     use std::fs;
+
+    #[test]
+    fn a_long_file_is_read_a_window_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path());
+        let tools = Toolbox::standard();
+        let text: String = (1..=2000).map(|i| format!("line {i}\n")).collect();
+        fs::write(dir.path().join("long.txt"), &text).unwrap();
+        let first = tools.call(&ctx, "read_file", r#"{"path": "long.txt"}"#);
+        assert!(first.ok);
+        assert!(first.content.starts_with("line 1\n"));
+        assert!(first.content.contains("line 800\n"));
+        assert!(!first.content.contains("line 801\n"));
+        assert!(
+            first
+                .content
+                .ends_with("[showed lines 1-800 of 2000. Read on with offset 801.]")
+        );
+        let part = tools.call(
+            &ctx,
+            "read_file",
+            r#"{"path": "long.txt", "offset": 1995, "limit": 10}"#,
+        );
+        assert_eq!(
+            part.content,
+            "line 1995\nline 1996\nline 1997\nline 1998\nline 1999\nline 2000\n"
+        );
+        let past = tools.call(&ctx, "read_file", r#"{"path": "long.txt", "offset": 3000}"#);
+        assert!(!past.ok);
+        assert!(past.content.contains("has 2000 lines"));
+        // One huge line is cut, not sent whole.
+        fs::write(dir.path().join("min.js"), "x".repeat(200_000)).unwrap();
+        let min = tools.call(&ctx, "read_file", r#"{"path": "min.js"}"#);
+        assert!(min.ok);
+        assert!(min.content.len() < 41_000);
+        assert!(min.content.contains("line 1 is cut off"));
+    }
 
     fn setup() -> (tempfile::TempDir, ToolContext, Toolbox) {
         let dir = tempfile::tempdir().unwrap();
