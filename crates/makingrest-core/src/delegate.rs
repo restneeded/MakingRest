@@ -344,6 +344,32 @@ pub fn parse_delegate(args: &Value, plan_len: usize) -> Result<DelegateArgs, Str
 /// Only failures of the check itself count: a program that is not installed, a module run
 /// with `-m` that is missing, or a syntax error in the check's own code. A failing test,
 /// or a missing file the task is meant to create, is what a check is for.
+/// A mistake in how a check is written that makes it fail however good the work is, seen
+/// without running it. Checks run through PowerShell on Windows, so a check that starts
+/// `powershell -Command "..."` with a `$` inside the double quotes has its variables
+/// replaced by the outer shell before the inner one runs.
+pub fn check_pitfall(command: &str) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let lower = command.to_ascii_lowercase();
+    let inner_shell = ["powershell", "pwsh"].iter().any(|s| lower.contains(s));
+    if !inner_shell {
+        return None;
+    }
+    let at = lower.find("-command \"").or_else(|| lower.find("-c \""))?;
+    let quoted = &command[at..];
+    let body_start = quoted.find('"').map_or(quoted.len(), |i| i + 1);
+    let body = &quoted[body_start..];
+    let body = &body[..body.find('"').unwrap_or(body.len())];
+    let expands = body.char_indices().any(|(i, c)| {
+        c == '$' && body[i + 1..].starts_with(|n: char| n.is_ascii_alphabetic() || n == '_' || n == '(')
+    });
+    expands.then(|| {
+        "it starts PowerShell inside PowerShell with `$` inside double quotes, so the outer shell replaces the variables before the inner one sees them. Write the check as plain PowerShell without the extra `powershell -Command`, or put the inner code in single quotes".to_string()
+    })
+}
+
 pub fn broken_check(command: &str, output: &str) -> Option<String> {
     let lower = output.to_lowercase();
     // `python -m pytest` with no pytest installed.
@@ -659,6 +685,21 @@ pub fn plan_event(plan: &[PlanStep], why: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_nested_powershell_with_variables_in_double_quotes_is_caught() {
+        let bad = r#"powershell -NoProfile -Command "$l = Get-Content a.log -Tail 400; if ($l -match 'ok') { exit 0 } else { exit 1 }""#;
+        let fine = r#"powershell -NoProfile -Command 'Test-Path out.txt'"#;
+        let plain = "$l = Get-Content a.log; if ($l -match 'ok') { exit 0 } else { exit 1 }";
+        if cfg!(windows) {
+            assert!(check_pitfall(bad).unwrap().contains("outer shell"));
+        } else {
+            assert!(check_pitfall(bad).is_none());
+        }
+        assert!(check_pitfall(fine).is_none());
+        assert!(check_pitfall(plain).is_none());
+        assert!(check_pitfall(r#"pwsh -c "Write-Output hi""#).is_none());
+    }
     use super::*;
     use crate::eventlog::InMemoryEventLog;
 

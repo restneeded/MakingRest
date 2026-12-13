@@ -141,6 +141,8 @@ executor_effort = "low"
 executor_max_steps = 40                   # most steps for one handoff
 ```
 
+A run is told when three quarters of its step budget is used and again with three steps left; an executor is asked then to finish with a handoff: what is done, what is not, and the exact next step. An executor that changed files, or saw a check pass, in its last five steps gets half its budget again (at least five steps) once, instead of being cut off mid piece. A planner that spends four steps in a row only planning, noting, and searching is told to hand the next step out. Before a task is handed out, a check that cannot pass as written is refused with the reason, such as `powershell -Command "..."` with `$` variables inside the double quotes, which the outer shell replaces before the inner one runs.
+
 `--no-executor` runs one model for a single run even when the config names an executor. A resume rebuilds the same executor (`--executor` replaces it). If the process is killed while the executor works, the resumed planner is told the handoff was interrupted, the step goes back to pending, and the files the executor changed are still there for the planner to look at.
 
 Splitting the work is not always cheaper. Each model keeps its own prompt cache, so a planner that reads a lot and an executor that starts from scratch on every handoff can spend more than one model at a lower effort. Try both on your own goals.
@@ -285,6 +287,8 @@ path = "memory.db"
 Tokens are estimated as one per four characters of text, plus four per message, 1000 per image, and the tool definitions once. When the provider reports how many tokens the last request used, the larger of the two numbers counts.
 
 Before that, once the conversation passes 60% of the limit, old tool output is shortened to its start and end and old memory briefings are dropped, in one batch that frees at least 15% of the limit. The last 16 messages are never touched. Doing it in batches keeps the provider's prompt cache hitting between them.
+
+When a provider refuses a request because of its pictures, the run does not end. If the refusal names limits (how many pictures, how many pixels, how many KB), the newest pictures are kept within them, shrunk to JPEG; otherwise, or if that is refused too, the run goes on without pictures and reads windows as text. What was learned is kept per model in `model_quirks.json` in the state folder, so the next run of that model sends what it takes from the start. Delete the file to forget it.
 
 Every reply that has tools on offer is asked to be a tool call (`tool_choice` on OpenAI style servers, `any` on Claude when extended thinking is off, `ANY` on Gemini), since `finish` is a tool and a reply with nothing to do costs a whole request. A server that refuses the setting gets the request again without it, and the run stops sending it. A reply to a message from you can still be plain text.
 
