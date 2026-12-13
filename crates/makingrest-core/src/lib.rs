@@ -3,6 +3,7 @@
 //! contract with memory, checkpoints, stuck detection, and compaction.
 
 pub mod agent;
+pub mod audit;
 pub mod delegate;
 pub mod desktop;
 pub mod draft;

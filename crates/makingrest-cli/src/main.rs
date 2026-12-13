@@ -117,6 +117,18 @@ enum Command {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
+    /// Show where a run's tokens and steps went: cache use, replies with no tool call,
+    /// repeated memory, how executors ended, and the tools that sent the most text.
+    Audit {
+        /// Run id, as printed when the run started.
+        #[arg(long)]
+        run: String,
+        /// Print the numbers as JSON.
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
     /// List runs, newest first.
     Runs {
         #[arg(long)]
@@ -505,6 +517,11 @@ fn main() -> ExitCode {
             json,
             state_dir,
         } => cmd_log(&run, json, state_dir),
+        Command::Audit {
+            run,
+            json,
+            state_dir,
+        } => cmd_audit(&run, json, state_dir),
         Command::Runs { state_dir } => cmd_runs(state_dir),
         Command::Providers { state_dir, config } => cmd_providers(state_dir, config),
         Command::Keys { action } => cmd_keys(action),
@@ -2192,6 +2209,23 @@ fn cmd_log(run_id: &str, json: bool, state_dir: Option<PathBuf>) -> Result<ExitC
     }
     for event in read_events(&path).map_err(|e| e.to_string())? {
         println!("{}", describe::line(&event));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_audit(run: &str, json: bool, state_dir: Option<PathBuf>) -> Result<ExitCode, String> {
+    let state_dir = state_dir_or_default(state_dir)?;
+    let path = paths::events_path(&state_dir, run);
+    if !path.exists() {
+        return Err(format!("no run {run} under {}", state_dir.display()));
+    }
+    let events = read_events(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let audit = makingrest_core::audit::audit(&events);
+    if json {
+        let text = serde_json::to_string_pretty(&audit).map_err(|e| e.to_string())?;
+        println!("{text}");
+    } else {
+        print!("{}", audit.render());
     }
     Ok(ExitCode::SUCCESS)
 }

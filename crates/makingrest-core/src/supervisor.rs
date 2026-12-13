@@ -240,6 +240,9 @@ impl DiskBudget {
     }
 }
 
+/// A handoff this close in words to one that failed is refused once.
+const REPEAT_JACCARD: f64 = 0.8;
+
 /// The last warning comes with this many steps left.
 const BUDGET_LAST_STEPS: u32 = 3;
 /// Progress this many steps before the budget runs out earns an executor its extension.
@@ -542,6 +545,9 @@ struct RunState {
     /// Planner steps in a row that only planned, noted, or searched.
     #[serde(default)]
     bookkeeping_streak: u32,
+    /// Failed handoffs a near copy was already refused against once.
+    #[serde(default)]
+    repeats_refused: Vec<u32>,
 }
 
 /// The system prompt for supervised runs.
@@ -909,6 +915,8 @@ struct Supervisor<'a> {
     image_limit: Option<crate::quirks::ImageLimit>,
     /// Requests sent again after the provider refused their images, this step.
     image_retries: u32,
+    /// Requests sent again after the provider said they were too long, this step.
+    length_retries: u32,
     /// Where `model_quirks.json` lives, when the run has a state folder.
     quirks_dir: Option<PathBuf>,
     /// The step of the last trim of old output.
@@ -1295,6 +1303,11 @@ impl<'a> Supervisor<'a> {
             .as_deref()
             .map(|dir| crate::quirks::load(dir, services.model.name()))
             .unwrap_or_default();
+        let mut settings = settings;
+        if let Some(window) = known.context_window {
+            settings.compact_at_tokens =
+                compaction_threshold(settings.compact_at_tokens, Some(window as usize));
+        }
         Self {
             model: services.model,
             desktop: services.desktop,
@@ -1338,6 +1351,7 @@ impl<'a> Supervisor<'a> {
             text_only: known.no_images,
             image_limit: known.image_limit,
             image_retries: 0,
+            length_retries: 0,
             quirks_dir,
             trimmed_at: 0,
             answering_person: false,
@@ -1964,6 +1978,7 @@ impl<'a> Supervisor<'a> {
             let response = match response {
                 Ok(response) => {
                     self.image_retries = 0;
+                    self.length_retries = 0;
                     response
                 }
                 Err(_) if self.stop_requested() => return Ok(Self::stopped()),
@@ -1971,6 +1986,14 @@ impl<'a> Supervisor<'a> {
                     let message = error.to_string();
                     if self.recover_from_images(&message)? {
                         // The same step again, with pictures the model takes.
+                        self.steps -= 1;
+                        continue;
+                    }
+                    if crate::quirks::too_long(&message) && self.length_retries == 0 {
+                        self.length_retries += 1;
+                        if let Some(end) = self.shrink_to_window(&message)? {
+                            return Ok(end);
+                        }
                         self.steps -= 1;
                         continue;
                     }
@@ -2245,18 +2268,17 @@ impl<'a> Supervisor<'a> {
             self.answer(step, call, false, &problem, json!({}))?;
             return Ok(None);
         }
+        if let Some(problem) = self.repeats_a_failure(&ask.task) {
+            self.answer(step, call, false, &problem, json!({}))?;
+            return Ok(None);
+        }
         let mut number = self.state.delegations.len() as u32 + 1;
         let mut child_id = format!("{}-x{number}", self.run_id);
         while self.tasks.run(&child_id)?.is_some() {
             number += 1;
             child_id = format!("{}-x{number}", self.run_id);
         }
-        let cap = self
-            .settings
-            .executor_max_steps
-            .unwrap_or(DEFAULT_EXECUTOR_STEPS)
-            .max(1);
-        let max_steps = ask.max_steps.map_or(cap, |n| n.min(cap));
+        let max_steps = self.handoff_budget(ask.max_steps);
         let mut contract = GoalContract::new(
             delegate::executor_goal(&ask.task, &self.contract.goal),
             max_steps,
@@ -2378,6 +2400,12 @@ impl<'a> Supervisor<'a> {
             .saturating_sub(PERSON_MESSAGES_KEPT);
         self.state.person_messages.drain(..extra);
         self.finish_delegation(number, label, report.steps, child_state.tokens)?;
+        if matches!(report.outcome, Outcome::Verified { .. })
+            && let (Some(dir), Some(executor)) = (self.quirks_dir.as_deref(), self.executor.as_deref())
+        {
+            let steps = report.steps;
+            crate::quirks::update(dir, executor.name(), |q| q.note_executor_steps(steps));
+        }
         let status = if done {
             StepStatus::Done
         } else {
@@ -4650,6 +4678,69 @@ impl<'a> Supervisor<'a> {
         Ok(true)
     }
 
+    /// After a provider said a request was longer than the model takes: the window it
+    /// names, or three quarters of what was sent, becomes the compaction limit for this
+    /// run and is kept for the next, and the conversation is compacted now.
+    fn shrink_to_window(&mut self, message: &str) -> Result<Option<Outcome>, SupervisorError> {
+        let sent = self.estimate_tokens();
+        let window = crate::quirks::window_in(message)
+            .map(|w| w as usize)
+            .unwrap_or(sent * 3 / 4)
+            .max(1_000);
+        self.settings.compact_at_tokens =
+            compaction_threshold(self.settings.compact_at_tokens, Some(window));
+        if let Some(dir) = self.quirks_dir.as_deref() {
+            let model = self.model.name().to_string();
+            crate::quirks::update(dir, &model, |q| {
+                let known = q.context_window.unwrap_or(u32::MAX);
+                q.context_window = Some(known.min(window as u32));
+            });
+        }
+        self.event(
+            EventKind::ModelError,
+            json!({"step": self.steps, "message": flatten(message, 300), "retrying": true, "window": window}),
+        )?;
+        self.maybe_compact(true)
+    }
+
+    /// A handoff that is nearly the same task as one that failed in this run is refused
+    /// once with what happened then, so the planner changes something before trying again.
+    fn repeats_a_failure(&mut self, task: &str) -> Option<String> {
+        let failed = self.state.delegations.iter().rev().find(|d| {
+            let failed = d.outcome.as_deref().is_some_and(|o| {
+                !matches!(o, "verified" | "finished" | "stopped" | "not_run")
+            });
+            failed && makingrest_memory::token_jaccard(&d.task, task) >= REPEAT_JACCARD
+        })?;
+        if self.state.repeats_refused.contains(&failed.number) {
+            return None;
+        }
+        let (number, outcome, steps) = (
+            failed.number,
+            failed.outcome.clone().unwrap_or_default(),
+            failed.steps,
+        );
+        self.state.repeats_refused.push(number);
+        Some(format!(
+            "not handed out: executor run {number} was given nearly the same task and ended {outcome} after {steps} steps. Change something first: a smaller piece, another approach, or what it needs to know from that report. Sent again as it is, it goes through."
+        ))
+    }
+
+    /// The step budget for a handoff: what the planner asked for, within the configured
+    /// cap. With no cap configured, the cap grows to fit what the executor model's
+    /// verified runs needed before.
+    fn handoff_budget(&self, asked: Option<u32>) -> u32 {
+        let configured = self.settings.executor_max_steps;
+        let mut cap = configured.unwrap_or(DEFAULT_EXECUTOR_STEPS).max(1);
+        if configured.is_none()
+            && let (Some(dir), Some(executor)) = (self.quirks_dir.as_deref(), self.executor.as_deref())
+            && let Some(learned) = crate::quirks::load(dir, executor.name()).learned_budget(cap)
+        {
+            cap = learned;
+        }
+        asked.map_or(cap, |n| n.min(cap))
+    }
+
     /// Steps left in this session's budget.
     fn steps_left(&self) -> u32 {
         self.contract
@@ -5566,6 +5657,171 @@ mod tests {
         let report = run_shy(&mut h2, &mut again);
         assert!(matches!(report.outcome, Outcome::Finished { .. }));
         assert_eq!(again.refused, 0);
+    }
+
+    #[test]
+    fn a_handoff_that_repeats_a_failed_one_is_refused_once() {
+        let mut h = Harness::new();
+        let contract = GoalContract::new("create done.txt", 30, 600);
+        let task = json!({"task": "Create done.txt containing yes.", "checks": [file_exists_check()]});
+        let mut planner = script(json!([
+            call("delegate", task.clone()),
+            call("delegate", task.clone()),
+            call("delegate", task),
+            call("finish", json!({"summary": "gave up"})),
+        ]));
+        let mut executor = script(json!([
+            call("read_file", json!({"path": "a.txt"})),
+            call("read_file", json!({"path": "b.txt"})),
+            call("read_file", json!({"path": "c.txt"})),
+            call("read_file", json!({"path": "d.txt"})),
+        ]));
+        let services = Services {
+            model: &mut planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut executor),
+            planner: None,
+            launcher: None,
+        };
+        let mut s = settings();
+        s.executor_max_steps = Some(2);
+        start_run(services, "run-1", contract, &[], s).unwrap();
+        let results: Vec<Value> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .filter(|r| r["name"] == "delegate")
+            .cloned()
+            .collect();
+        assert_eq!(results.len(), 3, "{results:?}");
+        assert_eq!(results[0]["outcome"], "step_budget");
+        let refused = results[1]["content"].as_str().unwrap();
+        assert!(refused.contains("executor run 1 was given nearly the same task"), "{refused}");
+        // Sent again as it is, it goes through.
+        assert!(results[2]["content"].as_str().unwrap().contains("Executor run 2"));
+    }
+
+    /// A provider whose window is smaller than the run thinks: the first request over
+    /// `window` tokens is refused as too long.
+    struct Cramped {
+        inner: FakeModel,
+        window: usize,
+        refused: u32,
+    }
+
+    impl ModelProvider for Cramped {
+        fn name(&self) -> &str {
+            "cramped:model"
+        }
+        fn capabilities(&self) -> makingrest_models::Capabilities {
+            makingrest_models::Capabilities::default()
+        }
+        fn complete(
+            &mut self,
+            request: &ModelRequest,
+        ) -> Result<makingrest_models::ModelResponse, makingrest_models::ModelError> {
+            let size: usize = request
+                .messages
+                .iter()
+                .map(crate::tokens::estimate_message)
+                .sum();
+            if size > self.window {
+                self.refused += 1;
+                return Err(makingrest_models::ModelError::Http {
+                    status: 400,
+                    body: format!(
+                        "This model's maximum context length is {} tokens. However, your messages resulted in {size} tokens.",
+                        self.window
+                    ),
+                    retry_after: None,
+                });
+            }
+            self.inner.complete(request)
+        }
+    }
+
+    #[test]
+    fn a_request_too_long_for_the_model_is_compacted_and_the_window_remembered() {
+        let mut h = Harness::new();
+        std::fs::write(h.path("big.txt"), "word ".repeat(30_000)).unwrap();
+        let mut steps = vec![call("read_file", json!({"path": "big.txt"}))];
+        steps.push(call("finish", json!({"summary": "read"})));
+        let mut model = Cramped {
+            inner: script(Value::Array(steps)),
+            window: 6_000,
+            refused: 0,
+        };
+        let mut s = settings();
+        s.run_dir = Some(h.path("state/runs/run-1"));
+        let services = Services {
+            model: &mut model,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: None,
+            planner: None,
+            launcher: None,
+        };
+        let report = start_run(services, "run-1", GoalContract::new("read", 10, 600), &[], s).unwrap();
+        assert!(matches!(report.outcome, Outcome::Finished { .. }), "{report:?}");
+        assert_eq!(model.refused, 1);
+        assert_eq!(h.events(EventKind::Compaction).len(), 1);
+        let known = crate::quirks::load(&h.path("state"), "cramped:model");
+        assert_eq!(known.context_window, Some(6_000));
+    }
+
+    #[test]
+    fn verified_handoffs_teach_the_executor_budget() {
+        let mut h = Harness::new();
+        let state = h.path("state");
+        std::fs::create_dir_all(&state).unwrap();
+        crate::quirks::update(&state, "fake", |q| {
+            for steps in [50, 50, 50, 50, 50] {
+                q.note_executor_steps(steps);
+            }
+        });
+        let mut s = settings();
+        s.run_dir = Some(h.path("state/runs/run-1"));
+        let contract = GoalContract::new("create done.txt", 30, 600);
+        let mut planner = plan_and_delegate();
+        let mut executor = script(json!([
+            call("write_file", json!({"path": "done.txt", "content": "yes"})),
+            call("finish", json!({"summary": "made it"})),
+        ]));
+        let services = Services {
+            model: &mut planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut executor),
+            planner: None,
+            launcher: None,
+        };
+        start_run(services, "run-1", contract, &[], s).unwrap();
+        let known = crate::quirks::load(&state, "fake");
+        assert_eq!(known.executor_steps.len(), 6);
+        assert!(*known.executor_steps.last().unwrap() <= 2);
+        // Four in five of the runs needed 50 steps, so the cap of 40 grows to 63.
+        assert_eq!(known.learned_budget(DEFAULT_EXECUTOR_STEPS), Some(63));
     }
 
     #[test]
