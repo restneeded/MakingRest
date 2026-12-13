@@ -1116,6 +1116,12 @@ impl<'a> Supervisor<'a> {
         self.prior_elapsed + self.session_start.elapsed()
     }
 
+    /// Time spent since this session began. The time limit counts only this, like the
+    /// step budget, so a resumed run gets its full time again instead of ending at once.
+    fn session_elapsed(&self) -> Duration {
+        self.session_start.elapsed()
+    }
+
     fn max_wall(&self) -> Duration {
         Duration::from_secs(self.contract.max_wall_secs)
     }
@@ -1614,7 +1620,7 @@ impl<'a> Supervisor<'a> {
             if self.steps.saturating_sub(self.session_step_base) >= self.contract.max_steps {
                 return Ok(Outcome::StepBudgetExhausted);
             }
-            if self.elapsed() >= self.max_wall() {
+            if self.session_elapsed() >= self.max_wall() {
                 return Ok(Outcome::WallClockExhausted);
             }
             // Compact first, so a message taken now goes into the new conversation rather
@@ -1639,7 +1645,7 @@ impl<'a> Supervisor<'a> {
             };
             let budget = Budget {
                 max_steps: self.contract.max_steps,
-                max_wall: self.max_wall().saturating_sub(self.prior_elapsed),
+                max_wall: self.max_wall(),
             };
             let signals: Vec<StopSignal> = self
                 .stop
@@ -1918,7 +1924,7 @@ impl<'a> Supervisor<'a> {
         {
             ask.checks = self.state.plan[n as usize - 1].checks.clone();
         }
-        let remaining = self.max_wall().saturating_sub(self.elapsed());
+        let remaining = self.max_wall().saturating_sub(self.session_elapsed());
         if remaining.is_zero() {
             self.answer(
                 step,
@@ -2133,7 +2139,7 @@ impl<'a> Supervisor<'a> {
             self.answer(step, call, false, &problem, json!({}))?;
             return Ok(None);
         }
-        let remaining = self.max_wall().saturating_sub(self.elapsed());
+        let remaining = self.max_wall().saturating_sub(self.session_elapsed());
         if remaining.is_zero() {
             self.answer(
                 step,
@@ -2274,7 +2280,7 @@ impl<'a> Supervisor<'a> {
             }
             // Each executor has the time left as its own limit. A minute past the
             // planner's budget, one that is still going is stuck, and is asked to stop.
-            let overdue = self.elapsed() > self.max_wall() + Duration::from_secs(60);
+            let overdue = self.session_elapsed() > self.max_wall() + Duration::from_secs(60);
             if !stopped && (overdue || self.stop_requested()) {
                 stopped = true;
                 for child in children.iter_mut() {
@@ -3822,7 +3828,7 @@ impl<'a> Supervisor<'a> {
         };
         let budget = Budget {
             max_steps: self.contract.max_steps,
-            max_wall: self.max_wall().saturating_sub(self.prior_elapsed),
+            max_wall: self.max_wall(),
         };
         let signals: Vec<StopSignal> = self
             .stop
@@ -5399,6 +5405,43 @@ mod tests {
         let mut model = script(writes(10));
         let fourth = h.resume(&mut model, None);
         assert_eq!(fourth.steps, 10);
+    }
+
+    #[test]
+    fn a_resumed_run_gets_its_time_limit_again() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("keep going", 2, 600);
+        contract.add_command(file_exists_check(), 0);
+        let mut model = script(writes(10));
+        let first = h.start(&mut model, contract, settings());
+        assert_eq!(first.outcome, Outcome::StepBudgetExhausted);
+
+        // As if the first session had run for longer than the whole 600 second limit.
+        let mut events = h.log.events().to_vec();
+        let last = events.len() - 1;
+        for event in &mut events[..last] {
+            event.at_ms = event.at_ms.saturating_sub(700_000);
+        }
+        let mut model = script(writes(10));
+        let services = Services {
+            model: &mut model,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: None,
+            planner: None,
+            launcher: None,
+        };
+        let second = resume_run(services, "run-1", &events, settings(), None, None).unwrap();
+        // It works on for its two steps instead of ending at once on the time limit.
+        assert_eq!(second.outcome, Outcome::StepBudgetExhausted);
+        assert_eq!(second.steps, 4);
     }
 
     impl Harness {
