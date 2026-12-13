@@ -160,6 +160,14 @@ pub const PRESETS: &[Preset] = &[
         "Venice",
     ),
     preset(
+        "uncensoredai",
+        OpenAiCompat,
+        Some("https://xpasfhcxsldtjymqemey.functions.supabase.co/functions/v1/uncensoredlm-api/v1"),
+        Some("UNCENSOREDAI_API_KEY"),
+        true,
+        "Uncensored AI",
+    ),
+    preset(
         "azure",
         AzureOpenai,
         None,
@@ -658,6 +666,19 @@ mod tests {
             req.body["venice_parameters"]["include_venice_system_prompt"],
             false
         );
+    }
+
+    #[test]
+    fn uncensoredai_is_openai_compatible() {
+        let r = resolve_with(
+            "uncensoredai:uncensored-lm",
+            "",
+            &[("UNCENSOREDAI_API_KEY", "uai-test")],
+        )
+        .unwrap();
+        assert_eq!(r.settings.base_url, "https://xpasfhcxsldtjymqemey.functions.supabase.co/functions/v1/uncensoredlm-api/v1");
+        assert_eq!(r.model, "uncensored-lm");
+        assert!(resolve_with("uncensoredai:uncensored-lm", "", &[]).is_err());
     }
 
     #[test]
