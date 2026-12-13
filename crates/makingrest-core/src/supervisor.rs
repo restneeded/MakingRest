@@ -449,6 +449,9 @@ struct RunState {
     /// The planner has its shell and file tools: an executor run failed or got stuck.
     #[serde(default)]
     planner_hands_on: bool,
+    /// Shell and file calls the planner may still make before it must delegate again.
+    #[serde(default)]
+    hands_on_left: u32,
 }
 
 /// The system prompt for supervised runs.
@@ -468,6 +471,10 @@ pub fn supervised_system_prompt(workdir: &Path) -> String {
         std::env::consts::OS,
     )
 }
+
+/// Shell and file calls a planner gets after an executor run struggles, to diagnose
+/// before it hands the work back.
+const PLANNER_HANDS_ON_CALLS: u32 = 6;
 
 fn runtime_specs(with_checks: bool) -> Vec<ToolSpec> {
     let mut specs = vec![ToolSpec {
@@ -653,6 +660,12 @@ struct Supervisor<'a> {
     specs: Vec<ToolSpec>,
     /// The planner's shell and file tools, held back until an executor struggles.
     held: Vec<ToolSpec>,
+    /// The tools that count against the planner's hands-on calls.
+    hands_on_names: std::collections::HashSet<String>,
+    /// Every distinct action this session has taken that worked.
+    seen_actions: std::collections::HashSet<String>,
+    /// This step took a successful action it had not taken before.
+    step_learned: bool,
     steps: u32,
     /// The step count when this session began. The step budget counts only the steps
     /// taken since then, so a resumed run gets a fresh budget.
@@ -951,10 +964,12 @@ impl<'a> Supervisor<'a> {
         let mut specs = services.tools.specs();
         specs.retain(|s| s.name != VERIFY_TOOL && s.name != NOTE_TOOL && s.name != SEARCH_TOOL);
         let mut held = Vec::new();
+        let mut hands_on_names = std::collections::HashSet::new();
         if planner {
             specs.retain(|s| !EXECUTOR_ONLY.contains(&s.name.as_str()));
             // The executor runs the commands and tool calls. The planner plans them, and
             // gets the shell and file tools only to unblock an executor that struggled.
+            hands_on_names = specs.iter().map(|s| s.name.clone()).collect();
             if !state.planner_hands_on {
                 held = std::mem::take(&mut specs);
             }
@@ -966,12 +981,10 @@ impl<'a> Supervisor<'a> {
             specs.extend(delegate::planner_specs());
             prompt.push_str("\n\n");
             prompt.push_str(&delegate::planner_prompt(services.desktop.is_some()));
-            // Side by side work needs a repository to copy and merge, and one screen
-            // cannot be shared.
-            if services.launcher.is_some()
-                && services.desktop.is_none()
-                && is_git_repo(&services.ctx.workdir)
-            {
+            // Side by side work needs a repository to copy and merge. The screen is not
+            // shared: side by side executors run without the mouse and keyboard, and
+            // desktop work goes through delegate.
+            if services.launcher.is_some() && is_git_repo(&services.ctx.workdir) {
                 specs.push(parallel::spec());
                 prompt.push('\n');
                 prompt.push_str(&parallel::prompt_note());
@@ -1055,6 +1068,9 @@ impl<'a> Supervisor<'a> {
             system,
             specs,
             held,
+            hands_on_names,
+            seen_actions: Default::default(),
+            step_learned: false,
             steps: 0,
             session_step_base: 0,
             tool_calls: 0,
@@ -2080,6 +2096,8 @@ impl<'a> Supervisor<'a> {
         self.set_step_status(ask.step, status, label)?;
         if !done && !matches!(report.outcome, Outcome::Stopped { .. }) {
             self.hands_on(label);
+        } else if done {
+            self.state.hands_on_left = 0;
         }
         self.answer(
             step,
@@ -2402,7 +2420,9 @@ impl<'a> Supervisor<'a> {
         }
         let all_done =
             summaries.iter().all(ChildSummary::done) && children.iter().all(|c| c.error.is_none());
-        if !all_done {
+        if all_done {
+            self.state.hands_on_left = 0;
+        } else {
             let failed = outcomes
                 .iter()
                 .find(|o| !matches!(o.as_str(), "verified" | "finished"))
@@ -2432,13 +2452,17 @@ impl<'a> Supervisor<'a> {
     /// Gives the planner its shell and file tools after an executor run ended as `outcome`
     /// without finishing the work. Once per run; the tool list then stays as it is.
     fn hands_on(&mut self, outcome: &str) {
+        self.state.hands_on_left = PLANNER_HANDS_ON_CALLS;
         if self.held.is_empty() {
+            self.pending_notes.push(format!(
+                "The executor run ended as {outcome} without finishing. You have {PLANNER_HANDS_ON_CALLS} shell and file calls to find out why, then delegate a narrower task."
+            ));
             return;
         }
         self.specs.append(&mut self.held);
         self.state.planner_hands_on = true;
         self.pending_notes.push(format!(
-            "The executor run ended as {outcome} without finishing. You now also have the shell and file tools, to find out what is blocking it: read the failing output, look at the files, run a command. Then hand back a narrower task that says what to fix. Leave the editing to the executor."
+            "The executor run ended as {outcome} without finishing. You now also have the shell and file tools, for {PLANNER_HANDS_ON_CALLS} calls, to find out what is blocking it: read the failing output, look at the files, run a command. Then hand back a narrower task that says what you found and what to fix. Do not do the work yourself: after those calls the tools are refused until another executor run struggles."
         ));
     }
 
@@ -3099,6 +3123,24 @@ impl<'a> Supervisor<'a> {
         let description = describe_call(&call.name, &args);
         let criterion = self.current_criterion()?;
 
+        // The planner diagnoses with a few calls and hands the work back; it does not
+        // take the work over.
+        if self.executor.is_some() && self.hands_on_names.contains(&call.name) {
+            if self.state.hands_on_left == 0 {
+                self.answer(
+                    step,
+                    call,
+                    false,
+                    &format!(
+                        "refused: you have used your {PLANNER_HANDS_ON_CALLS} shell and file calls. Delegate a narrower task now, with what you found and what to fix; the executor does the work."
+                    ),
+                    json!({"refused": true, "hands_on": 0}),
+                )?;
+                return Ok(());
+            }
+            self.state.hands_on_left -= 1;
+        }
+
         // An identical repeat of an action this run has already tried twice without it
         // working is refused here, before it costs a step. This is the loop breaker: it
         // does not wait for the stuck signals, which need several steps to notice.
@@ -3241,6 +3283,11 @@ impl<'a> Supervisor<'a> {
         }
         let refused = extra["refused"] == true;
         let seq = self.answer(step, call, result.ok, &result.content, extra.clone())?;
+        // A successful action the run has not taken before brings new information, which
+        // is progress even when nothing on disk or on screen changes (reading, surveying).
+        if result.ok && self.seen_actions.insert(key.clone()) {
+            self.step_learned = true;
+        }
         if kind == Some(ActionKind::Desktop) || refused || extra["stopped"] == true {
             self.event(
                 EventKind::Desktop,
@@ -3658,7 +3705,8 @@ impl<'a> Supervisor<'a> {
             .desktop
             .as_deref_mut()
             .and_then(DesktopSession::probe_hash);
-        self.state.stuck.note_step(&tree, screen.as_deref());
+        let learned = std::mem::take(&mut self.step_learned);
+        self.state.stuck.note_step(&tree, screen.as_deref(), learned);
         let criterion = self.current_criterion()?;
         match self
             .state
@@ -5994,6 +6042,57 @@ mod tests {
     }
 
     #[test]
+    fn after_a_failed_handoff_the_planner_gets_a_few_calls_not_the_work() {
+        let mut h = Harness::new();
+        let contract = GoalContract::new("create done.txt", 30, 600);
+        let mut calls = vec![
+            call(
+                "update_plan",
+                json!({"steps": [{"title": "Create done.txt", "checks": [file_exists_check()]}]}),
+            ),
+            call("delegate", json!({"task": "Create done.txt containing yes.", "step": 1})),
+        ];
+        for n in 0..7 {
+            calls.push(call("read_file", json!({"path": format!("look{n}.txt")})));
+        }
+        calls.push(call("finish", json!({"summary": "gave up"})));
+        let mut planner = script(json!(calls));
+        let mut executor = script(json!([
+            call("read_file", json!({"path": "missing.txt"})),
+            call("read_file", json!({"path": "other.txt"})),
+        ]));
+        let mut s = settings();
+        s.executor_max_steps = Some(2);
+        let services = Services {
+            model: &mut planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut executor),
+            planner: None,
+            launcher: None,
+        };
+        start_run(services, "run-1", contract, &[], s).unwrap();
+        let reads: Vec<Value> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .filter(|r| r["name"] == "read_file")
+            .cloned()
+            .collect();
+        // The executor's two reads are wrapped in its own events; these are the planner's.
+        assert_eq!(reads.len(), 7, "{reads:?}");
+        assert!(reads[..6].iter().all(|r| r["refused"].is_null()));
+        assert_eq!(reads[6]["refused"], true);
+        assert!(reads[6]["content"].as_str().unwrap().contains("Delegate a narrower task"));
+    }
+
+    #[test]
     fn a_handoff_cut_off_by_a_kill_is_settled_when_the_planner_resumes() {
         let mut h = Harness::new();
         let mut contract = GoalContract::new("create done.txt", 2, 600);
@@ -6157,8 +6256,8 @@ mod tests {
             call(
                 "delegate_parallel",
                 json!({"tasks": [
-                    {"task": "Make line two of a.txt upper case.", "step": 1},
-                    {"task": "Create c.txt.", "step": 2},
+                    {"task": "Make line two of a.txt upper case.", "step": 1, "owns": ["a.txt"]},
+                    {"task": "Create c.txt.", "step": 2, "owns": ["c.txt"]},
                 ]})
             ),
             call("finish", json!({"summary": "both done"})),
@@ -6250,8 +6349,9 @@ mod tests {
             call(
                 "delegate_parallel",
                 json!({"tasks": [
-                    {"task": "Upper case it."},
-                    {"task": "Make it a digit."},
+                    // Executors that stray outside what they own still collide at merge.
+                    {"task": "Upper case it.", "owns": ["a.txt"]},
+                    {"task": "Make it a digit.", "owns": ["b.txt"]},
                 ]})
             ),
             call("finish", json!({"summary": "tried"})),
