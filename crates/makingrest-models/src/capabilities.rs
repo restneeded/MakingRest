@@ -234,6 +234,10 @@ fn builtin_shape(kind: ProviderKind, model: &str, local: bool) -> Capabilities {
         let window = if has("grok-4") { 256_000 } else { 131_072 };
         return caps(images, reasoning, window, 8_192);
     }
+    // Uncensored AI's models: text only, a 32,768 token window.
+    if m.starts_with("uncensored-lm") {
+        return caps(false, false, 32_768, 4_096);
+    }
     if has("deepseek") {
         let reasoning = has("reasoner") || has("r1");
         return caps(false, reasoning, 128_000, 8_192);
@@ -383,6 +387,15 @@ impl Claude {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncensored_lm_is_text_only_with_a_small_window() {
+        for model in ["uncensored-lm", "uncensored-lm-respectful"] {
+            let c = builtin(ProviderKind::OpenAiCompat, model, false);
+            assert!(!c.images);
+            assert_eq!(c.context_window, 32_768);
+        }
+    }
 
     #[test]
     fn free_and_local_models_cost_nothing_and_others_have_no_guessed_price() {
