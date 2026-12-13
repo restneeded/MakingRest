@@ -160,12 +160,12 @@ pub const PRESETS: &[Preset] = &[
         "Venice",
     ),
     preset(
-        "uncensoredai",
+        "uncensuredai",
         OpenAiCompat,
-        Some("https://xpasfhcxsldtjymqemey.functions.supabase.co/functions/v1/uncensoredlm-api/v1"),
-        Some("UNCENSOREDAI_API_KEY"),
+        Some("https://uncensuredai.com/v1"),
+        Some("UNCENSURED_API_KEY"),
         true,
-        "Uncensored AI",
+        "UncensuredAI",
     ),
     preset(
         "azure",
@@ -669,16 +669,16 @@ mod tests {
     }
 
     #[test]
-    fn uncensoredai_is_openai_compatible() {
+    fn uncensuredai_is_openai_compatible() {
         let r = resolve_with(
-            "uncensoredai:uncensored-lm",
+            "uncensuredai:glm-5.3-flash-abliterated",
             "",
-            &[("UNCENSOREDAI_API_KEY", "uai-test")],
+            &[("UNCENSURED_API_KEY", "u-test")],
         )
         .unwrap();
-        assert_eq!(r.settings.base_url, "https://xpasfhcxsldtjymqemey.functions.supabase.co/functions/v1/uncensoredlm-api/v1");
-        assert_eq!(r.model, "uncensored-lm");
-        assert!(resolve_with("uncensoredai:uncensored-lm", "", &[]).is_err());
+        assert_eq!(r.settings.base_url, "https://uncensuredai.com/v1");
+        assert_eq!(r.model, "glm-5.3-flash-abliterated");
+        assert!(resolve_with("uncensuredai:glm-5.3-flash-abliterated", "", &[]).is_err());
     }
 
     #[test]
