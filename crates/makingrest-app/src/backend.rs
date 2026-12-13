@@ -275,7 +275,10 @@ pub fn run_args(req: &StartRequest) -> Result<Vec<String>, String> {
 pub struct ResumeRequest {
     pub run: String,
     pub model: Option<String>,
+    /// Turn control on, or with `no_allow_control` off. With neither the run keeps the
+    /// control it had.
     pub allow_control: bool,
+    pub no_allow_control: bool,
     /// Step limit for the resumed session. Empty keeps the run's stored limit.
     pub max_steps: Option<u32>,
 }
@@ -329,6 +332,8 @@ pub fn resume_args(req: &ResumeRequest) -> Result<Vec<String>, String> {
     }
     if req.allow_control {
         args.push("--allow-control".into());
+    } else if req.no_allow_control {
+        args.push("--no-allow-control".into());
     }
     if let Some(steps) = req.max_steps {
         if steps == 0 {
@@ -1299,6 +1304,23 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn resume_can_turn_control_off() {
+        let off = resume_args(&ResumeRequest {
+            run: "20261207T143100Z-3f2a".into(),
+            no_allow_control: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(off.contains(&"--no-allow-control".to_string()));
+        let keep = resume_args(&ResumeRequest {
+            run: "20261207T143100Z-3f2a".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!keep.iter().any(|a| a.contains("allow-control")));
+    }
+
     #[test]
     fn resume_needs_a_real_run_id() {
         let ok = resume_args(&ResumeRequest {

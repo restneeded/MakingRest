@@ -19,6 +19,9 @@ pub struct FakeWindow {
     pub info: WindowInfo,
     /// What has been typed into the window's text field.
     pub text: String,
+    /// Text the window draws itself, on the desktop, the way a game draws its menus.
+    /// A window with drawn text exposes no accessibility tree beyond itself.
+    pub drawn: Vec<crate::TextLine>,
 }
 
 impl FakeWindow {
@@ -35,6 +38,7 @@ impl FakeWindow {
                 owner: None,
             },
             text: String::new(),
+            drawn: Vec::new(),
         }
     }
 
@@ -73,6 +77,8 @@ struct State {
     selected_all: bool,
     screen: Rect,
     monitors: Vec<Monitor>,
+    /// The window the last capture was of, for read_text.
+    last_captured: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -287,6 +293,10 @@ impl Desktop for FakeDesktop {
     }
 
     fn capture(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError> {
+        self.state.borrow_mut().last_captured = match target {
+            CaptureTarget::Window(id) => Some(*id),
+            _ => None,
+        };
         let s = self.state.borrow();
         let frame = Self::draw(&s);
         let area = match target {
@@ -380,6 +390,30 @@ impl Desktop for FakeDesktop {
         }
     }
 
+    fn read_text(&mut self, _frame: &Frame) -> Result<Vec<crate::TextLine>, ControlError> {
+        let s = self.state.borrow();
+        let Some(w) = s
+            .last_captured
+            .and_then(|id| s.windows.iter().find(|w| w.info.id == id))
+        else {
+            return Ok(Vec::new());
+        };
+        let origin = w.info.bounds;
+        Ok(w
+            .drawn
+            .iter()
+            .map(|line| crate::TextLine {
+                text: line.text.clone(),
+                bounds: Rect::new(
+                    line.bounds.x - origin.x,
+                    line.bounds.y - origin.y,
+                    line.bounds.width,
+                    line.bounds.height,
+                ),
+            })
+            .collect())
+    }
+
     fn ui_tree(&mut self, window: u64, _limits: TreeLimits) -> Result<UiNode, ControlError> {
         let s = self.state.borrow();
         let w = s
@@ -387,6 +421,16 @@ impl Desktop for FakeDesktop {
             .iter()
             .find(|w| w.info.id == window)
             .ok_or_else(|| ControlError::NotFound(format!("window {window}")))?;
+        if !w.drawn.is_empty() {
+            return Ok(UiNode {
+                role: "window".into(),
+                name: w.info.title.clone(),
+                bounds: Some(w.info.bounds),
+                enabled: true,
+                focused: s.foreground == Some(window),
+                ..UiNode::default()
+            });
+        }
         Ok(UiNode {
             role: "window".into(),
             name: w.info.title.clone(),

@@ -335,6 +335,22 @@ impl Guard {
         self.desktop.ui_tree(window, limits)
     }
 
+    /// Reads the text an approved window shows, with its place on the desktop. Covering
+    /// windows that are not approved are blanked out first, as in a screenshot.
+    pub fn read_text(&mut self, window: u64) -> Result<Vec<crate::TextLine>, ControlError> {
+        let capture = self.capture(&CaptureTarget::Window(window))?;
+        let area = capture.area;
+        let lines = self.desktop.read_text(&capture.frame)?;
+        Ok(lines
+            .into_iter()
+            .map(|mut line| {
+                line.bounds.x += area.x;
+                line.bounds.y += area.y;
+                line
+            })
+            .collect())
+    }
+
     pub fn focus(&mut self, window: u64) -> Result<(), ControlError> {
         self.check_stop()?;
         if !self.scope.allow_control {

@@ -146,8 +146,10 @@ export const api = {
   draft: (id: string) => invoke<{ draft: DraftView | null; stamp: string }>("run_draft", { id }),
   screenshot: (id: string, name: string) => invoke<string>("screenshot", { id, name }),
   start: (request: StartRequest) => invoke<string>("start_run", { request }),
-  resume: (run: string, allowControl: boolean, maxSteps?: number) =>
-    invoke<string>("resume_run", { request: { run, allow_control: allowControl, max_steps: maxSteps } }),
+  // control: true turns the mouse and keyboard on, false turns them off, null keeps
+  // what the run had.
+  resume: (run: string, control: boolean | null, maxSteps?: number) =>
+    invoke<string>("resume_run", { request: { run, allow_control: control === true, no_allow_control: control === false, max_steps: maxSteps } }),
   send: (id: string, text: string) => invoke<SendResult>("send_message", { id, text }),
   imagePreview: (path: string) => invoke<string>("image_preview", { path }),
   stop: (id: string) => invoke<string>("stop_run", { id }),

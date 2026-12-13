@@ -377,9 +377,10 @@ impl DesktopSession {
             ),
             spec(
                 UI_TREE_TOOL,
-                "Read the accessibility tree of an approved window: buttons, text boxes, menus, and their text and state. Each element gets an id such as e7 that click, type_text, and scroll accept. Use find to list only elements whose name, id, role, or text contains a phrase.",
+                "Read the accessibility tree of an approved window: buttons, text boxes, menus, and their text and state. Each element gets an id such as e7 that click, type_text, and scroll accept. Use find to list only elements whose name, id, role, or text contains a phrase. Games and other apps that draw their own interface have no tree, so for them the text on screen is read instead and listed as text elements you can click the same way.",
                 json!({
                     "window": window,
+                    "read_text": {"type": "boolean", "description": "Also read the text drawn on screen, even when the window has a tree. It is read anyway when the tree is nearly empty."},
                     "find": {"type": "string", "description": "Only list elements matching this text, ignoring case."},
                     "max_depth": {"type": "integer", "description": "How deep to read, 1 to 25. Default 12."}
                 }),
@@ -1194,6 +1195,29 @@ impl DesktopSession {
         self.elements.clear();
         let mut lines = Vec::new();
         let mut shown = 0usize;
+        // Apps that draw their own interface, such as games, expose a window and little
+        // else. Their text is read off the screen instead.
+        let named = tree
+            .walk()
+            .into_iter()
+            .skip(1)
+            .filter(|(_, n)| !n.name.is_empty() || n.value.as_deref().is_some_and(|v| !v.is_empty()))
+            .count();
+        let want_text = args.get("read_text").and_then(Value::as_bool) == Some(true) || named <= 1;
+        let mut read = 0usize;
+        let mut read_note = None;
+        let screen_text = if want_text {
+            match self.guard.read_text(window.id) {
+                Ok(found) => found,
+                Err(ControlError::Stopped) => return Err(ControlError::Stopped),
+                Err(e) => {
+                    read_note = Some(format!("Text on screen could not be read: {e}"));
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
         for (depth, node) in tree.walk() {
             let id = self.elements.len() + 1;
             let label = describe_node(node);
@@ -1228,10 +1252,37 @@ impl DesktopSession {
             };
             lines.push(format!("{indent}[e{id}] {label}"));
         }
+        for line in screen_text {
+            let id = self.elements.len() + 1;
+            let label = format!("text \"{}\" (read off the screen)", flatten(&line.text, 120));
+            self.elements.push(Element {
+                window: window.id,
+                bounds: Some(line.bounds),
+                label: label.clone(),
+                role: "text".into(),
+                name: line.text.clone(),
+            });
+            if find
+                .as_ref()
+                .is_some_and(|f| !line.text.to_lowercase().contains(f.as_str()))
+            {
+                continue;
+            }
+            shown += 1;
+            read += 1;
+            let indent = if find.is_some() { "" } else { "  " };
+            lines.push(format!("{indent}[e{id}] {label}"));
+        }
+        if want_text && read == 0 && read_note.is_none() && find.is_none() {
+            read_note = Some("No text was found on screen. Take a screenshot to see it.".into());
+        }
+        if let Some(note) = read_note {
+            lines.push(note);
+        }
         let mut text = format!(
             "UI tree of \"{}\" ({} elements read{}):\n{}",
             window.title,
-            tree.count(),
+            tree.count() + read,
             match &find {
                 Some(f) => format!(", {shown} match \"{f}\""),
                 None => String::new(),
@@ -1648,6 +1699,56 @@ mod tests {
         assert!(!s.call("click", &json!({"element": "nothing like this"})).ok);
         assert!(s.call("click", &json!({"element": "done"})).ok);
         assert_eq!(fake.closed(), vec![(1, "hello helper!".to_string())]);
+    }
+
+    #[test]
+    fn a_game_without_a_tree_is_read_off_the_screen_and_clicked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = FakeWindow::new(1, "Game", Rect::new(100, 100, 800, 600));
+        game.drawn = vec![
+            makingrest_control::TextLine {
+                text: "Join server".into(),
+                bounds: Rect::new(300, 400, 120, 20),
+            },
+            makingrest_control::TextLine {
+                text: "Quit".into(),
+                bounds: Rect::new(300, 450, 40, 20),
+            },
+        ];
+        let fake = FakeDesktop::new(vec![game]);
+        let scope = Scope {
+            approvals: vec![Approval::Title("game".into())],
+            allow_control: true,
+            ..Default::default()
+        };
+        let mut s = DesktopSession::new(
+            Box::new(fake.clone()),
+            DesktopSettings::new(scope),
+            StopSignal::new(),
+            dir.path().join("screens"),
+            dir.path(),
+            true,
+        );
+        let tree = s.call("ui_tree", &json!({}));
+        assert!(tree.ok, "{}", tree.content);
+        assert!(
+            tree.content
+                .contains("[e2] text \"Join server\" (read off the screen)"),
+            "{}",
+            tree.content
+        );
+        let found = s.call("ui_tree", &json!({"find": "quit"}));
+        assert!(found.content.contains("[e3] text \"Quit\""), "{}", found.content);
+        assert!(!found.content.contains("Join server"));
+        let click = s.call("click", &json!({"element": "join server"}));
+        assert!(click.ok, "{}", click.content);
+        assert!(
+            fake.actions()
+                .iter()
+                .any(|a| matches!(a, Action::Click { x: 360, y: 410, .. })),
+            "{:?}",
+            fake.actions()
+        );
     }
 
     #[test]

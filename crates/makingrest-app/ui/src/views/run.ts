@@ -264,11 +264,12 @@ export function runView(app: App, id: string): HTMLElement {
       oninput: (e: Event) => { resumeLimit = (e.target as HTMLInputElement).value; },
     });
     return [h("label.resume-limit", h("span", "Step limit"), input),
-      h("button.btn.btn-line", { onclick: () => resume(false) }, "Resume"),
-      h("button.btn.btn-line", { onclick: () => resume(true) }, "Resume with control")];
+      h("button.btn.btn-line", { onclick: () => resume(null), title: "Keeps the mouse and keyboard control the run had" }, "Resume"),
+      h("button.btn.btn-line", { onclick: () => resume(true) }, "With control"),
+      h("button.btn.btn-line", { onclick: () => resume(false) }, "Without control")];
   }
 
-  async function resume(control: boolean) {
+  async function resume(control: boolean | null) {
     const text = resumeLimit.trim();
     const steps = text ? parseInt(text) : undefined;
     if (text && (!Number.isFinite(steps) || (steps as number) < 1)) {
