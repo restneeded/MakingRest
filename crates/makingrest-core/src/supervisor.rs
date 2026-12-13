@@ -74,7 +74,7 @@ use makingrest_tools::{ToolContext, Toolbox, resolve_in_workdir};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -86,6 +86,17 @@ pub const SEARCH_TOOL: &str = "memory_search";
 const MAX_IDLE_REPLIES: u32 = 2;
 const NUDGE: &str = "Your last reply had no tool call. Use a tool to make progress, or call finish with a short summary if you believe the goal is met.";
 /// Sent after a plain reply to the person, so the next model call has a user turn to answer.
+/// The nudge, with what the model just wrote when it said what it meant to do next, since
+/// a reply with no tool call is most often a step announced and not taken.
+fn nudge(text: &str) -> String {
+    let said = flatten(text.trim(), 200);
+    if said.is_empty() {
+        NUDGE.to_string()
+    } else {
+        format!("{NUDGE} You wrote: \"{said}\". If that names your next step, make that tool call now.")
+    }
+}
+
 const CHAT_NUDGE: &str = "Carry on with the goal. Use a tool to make progress, or call finish with a short summary if it is met.";
 /// Most characters of an action or check quoted in a memory briefing's heading, so the
 /// heading does not eat the step budget.
@@ -455,6 +466,10 @@ struct RunState {
     /// Check lists already refused once for passing before any work; the planner meant them.
     #[serde(default)]
     passing_checks_allowed: Vec<String>,
+    /// Records already put in front of the model in this conversation. A briefing does
+    /// not show them again until a compaction starts the conversation over.
+    #[serde(default)]
+    briefed: Vec<u64>,
 }
 
 /// The system prompt for supervised runs.
@@ -618,6 +633,136 @@ fn is_test_command(command: &str) -> bool {
 }
 
 /// What kind of action a tool call is, for memory. None for read only tools.
+/// Whether a "do not repeat" line is about this action. Such a line names a failed
+/// approach, so it only helps before something like that approach: the same fingerprint,
+/// or a description that shares enough words with it. Other lines pass.
+fn bears_on(item: &BriefingItem, description: &str) -> bool {
+    if item.stance != Stance::ForbidsApproach || item.exact {
+        return true;
+    }
+    let body = &item.record.body;
+    let about = format!(
+        "{} {} {}",
+        body.context,
+        body.note,
+        body.attempted_fix.as_deref().unwrap_or("")
+    );
+    makingrest_memory::token_jaccard(&about, description) >= BEARS_ON_JACCARD
+        || makingrest_memory::token_jaccard(&body.context, description) >= BEARS_ON_JACCARD
+}
+
+/// The share of words a failure and an action must have in common for the failure's
+/// "do not repeat" line to be shown before the action.
+const BEARS_ON_JACCARD: f64 = 0.3;
+
+/// Programs and cmdlets that only read, list, or print.
+const READ_ONLY_PROGRAMS: &[&str] = &[
+    "get-content", "gc", "cat", "type", "more", "head", "tail", "less",
+    "get-childitem", "gci", "ls", "dir", "tree",
+    "select-string", "sls", "grep", "rg", "findstr", "ag",
+    "test-path", "get-item", "gi", "get-itemproperty", "resolve-path", "split-path", "join-path",
+    "get-filehash", "get-acl", "get-location", "pwd", "gl",
+    "measure-object", "measure", "select-object", "select", "where-object", "where", "?",
+    "sort-object", "sort", "group-object", "format-table", "ft", "format-list", "fl",
+    "format-wide", "out-string", "convertto-json", "convertfrom-json",
+    "get-unique", "uniq", "wc", "cut", "jq", "file", "stat", "du", "df",
+    "echo", "write-output", "write-host", "printf", "set-location", "cd", "sl", "push-location",
+    "pop-location", "get-process", "ps", "tasklist", "get-service", "get-command", "gcm",
+    "where.exe", "which", "whoami", "hostname", "get-date", "date", "get-volume",
+    "get-psdrive", "env", "printenv", "true", "nl", "od", "xxd", "hexdump", "strings",
+    "sha256sum", "md5sum",
+];
+
+/// Words that mean a command writes somewhere, wherever they appear in it, such as inside
+/// a script block.
+const WRITER_WORDS: &[&str] = &[
+    "set-", "add-content", "out-file", "remove-", "new-", "copy-", "move-", "rename-",
+    "start-", "stop-", "invoke-", "clear-", "export-", "tee", "rm ", "del ", "mkdir",
+];
+
+/// Git subcommands that only read.
+const READ_ONLY_GIT: &[&str] = &[
+    "status", "log", "diff", "show", "blame", "branch", "rev-parse", "ls-files", "grep",
+    "describe", "remote", "shortlog", "cat-file", "ls-tree", "reflog",
+];
+
+/// Whether a shell command only reads: every statement and every stage of every pipeline
+/// starts with a reading program, and nothing is redirected into a file. Anything the
+/// check does not know counts as a change, so a briefing is never skipped by mistake on
+/// a command that writes.
+fn is_read_only_command(command: &str) -> bool {
+    let command = command.trim();
+    if command.is_empty() {
+        return false;
+    }
+    // A redirect into a file writes, `2>&1` and `>$null` do not.
+    let unredirected = command
+        .replace("2>&1", " ")
+        .replace(">$null", " ")
+        .replace("> $null", " ")
+        .replace(">/dev/null", " ")
+        .replace("> /dev/null", " ")
+        .replace("2>nul", " ")
+        .replace(">nul", " ");
+    if unredirected.contains('>') || command.contains("$(") || command.contains('`') {
+        return false;
+    }
+    let lower = command.to_ascii_lowercase();
+    // `Set-Location` is the one `set-` cmdlet that only moves.
+    let lower = lower.replace("set-location", "cd");
+    if WRITER_WORDS.iter().any(|w| lower.contains(w)) {
+        return false;
+    }
+    let statements = unredirected
+        .split([';', '\n'])
+        .flat_map(|s| s.split("&&"))
+        .flat_map(|s| s.split("||"))
+        .flat_map(|s| s.split('|'));
+    let mut any = false;
+    for stage in statements {
+        let words: Vec<&str> = stage.split_whitespace().collect();
+        let Some(first) = words.first() else {
+            continue;
+        };
+        any = true;
+        let program = first
+            .trim_start_matches(['&', '(', '.'])
+            .trim_matches(['"', '\''])
+            .to_ascii_lowercase();
+        let program = program
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(".exe")
+            .to_string();
+        let reads = if program == "git" {
+            words
+                .iter()
+                .skip(1)
+                .find(|w| !w.starts_with('-'))
+                .is_some_and(|sub| READ_ONLY_GIT.contains(&sub.to_ascii_lowercase().as_str()))
+                // `git branch -d` and `git remote add` change things.
+                && !words.iter().any(|w| {
+                    matches!(*w, "-d" | "-D" | "-m" | "-M" | "add" | "remove" | "rm" | "set-url" | "--delete")
+                })
+        } else {
+            READ_ONLY_PROGRAMS.contains(&program.as_str())
+        };
+        if !reads {
+            return false;
+        }
+        // `-exec` and `-delete` turn `find` into a writer, `sed -i` edits in place, and
+        // `ForEach-Object` can run anything, so look inside it too.
+        if words
+            .iter()
+            .any(|w| matches!(w.to_ascii_lowercase().as_str(), "-delete" | "-exec" | "-i" | "--in-place"))
+        {
+            return false;
+        }
+    }
+    any
+}
+
 fn classify(name: &str, args: &Value) -> Option<ActionKind> {
     match name {
         "shell" if is_test_command(str_arg(args, "command")) => Some(ActionKind::Test),
@@ -684,6 +829,10 @@ struct Supervisor<'a> {
     consult: Option<(String, Briefing)>,
     /// Tokens the provider reported for the last request, prompt plus reply.
     reported_tokens: usize,
+    /// `read_file` arguments, with the hash of what they returned and the step.
+    reads: HashMap<String, (u64, u32)>,
+    /// The step of the last trim of old output.
+    trimmed_at: u32,
     /// The last message the model saw came from the person, so a plain text reply is an
     /// answer to them rather than a missed tool call.
     answering_person: bool,
@@ -1096,6 +1245,8 @@ impl<'a> Supervisor<'a> {
             pending_notes: Vec::new(),
             consult: None,
             reported_tokens: 0,
+            reads: HashMap::new(),
+            trimmed_at: 0,
             answering_person: false,
         }
     }
@@ -1410,6 +1561,7 @@ impl<'a> Supervisor<'a> {
                     // Phase 7 found it shown three steps running in the config key
                     // scenario; see docs/memory-v2-results.md.
                     !self.recently_shown(id, step)
+                        && !self.state.briefed.contains(&id.0)
                         && (item.stance == Stance::ForbidsApproach
                             || !(self.state.in_card.contains(&id.0) || self.learned(id)))
                 })
@@ -1420,6 +1572,9 @@ impl<'a> Supervisor<'a> {
             .state
             .budget
             .render(&fresh, heading, max_tokens, max_records);
+        self.state
+            .briefed
+            .extend(rendered.rows.iter().map(|(id, _)| id.0));
         self.state
             .shown
             .retain(|(_, s)| step.saturating_sub(*s) < BRIEFING_REPEAT_STEPS);
@@ -1671,7 +1826,11 @@ impl<'a> Supervisor<'a> {
             let step = self.steps;
             self.step_screen = None;
             prune_screenshots(&mut self.messages);
+            self.trim_old_output()?;
 
+            // Every reply should be a tool call, since `finish` is one. A plain answer is
+            // only right when the person has just said something.
+            self.model.require_tool_calls(!self.answering_person);
             let request = ModelRequest {
                 messages: self.messages.clone(),
                 tools: self.specs.clone(),
@@ -1822,7 +1981,7 @@ impl<'a> Supervisor<'a> {
                 if self.state.idle_replies >= MAX_IDLE_REPLIES {
                     return Ok(Outcome::ModelStopped { last_text: text });
                 }
-                self.say("runtime", NUDGE.into())?;
+                self.say("runtime", nudge(&text))?;
                 self.save()?;
                 continue;
             }
@@ -3255,10 +3414,13 @@ impl<'a> Supervisor<'a> {
             classify(&call.name, &args)
         };
         let repeated = self.state.recent.iter().any(|a| a.key == key);
-        let risky = matches!(
-            kind,
-            Some(ActionKind::Edit | ActionKind::Command | ActionKind::Desktop)
-        );
+        // A command that only reads changes nothing, so there is nothing to warn about.
+        let reads_only = call.name == "shell" && is_read_only_command(str_arg(&args, "command"));
+        let risky = !reads_only
+            && matches!(
+                kind,
+                Some(ActionKind::Edit | ActionKind::Command | ActionKind::Desktop)
+            );
         let first_touch = match args.get("path").and_then(Value::as_str) {
             Some(path) if !path.trim().is_empty() => self.touch_path(path)?,
             _ => false,
@@ -3273,6 +3435,7 @@ impl<'a> Supervisor<'a> {
                 self.memory.briefing(&query)?,
                 &self.done_actions(&description),
             );
+            briefing.items.retain(|item| bears_on(item, &description));
             self.show_briefing(
                 &briefing,
                 &format!(
@@ -3332,7 +3495,9 @@ impl<'a> Supervisor<'a> {
             self.step_screen = after.clone();
         }
         let refused = extra["refused"] == true;
-        let seq = self.answer(step, call, result.ok, &result.content, extra.clone())?;
+        let unchanged = self.unchanged_read(step, call, &result);
+        let shown = unchanged.as_deref().unwrap_or(&result.content);
+        let seq = self.answer(step, call, result.ok, shown, extra.clone())?;
         // A successful action the run has not taken before brings new information, which
         // is progress even when nothing on disk or on screen changes (reading, surveying).
         if result.ok && self.seen_actions.insert(key.clone()) {
@@ -4279,6 +4444,63 @@ impl<'a> Supervisor<'a> {
         estimate_request(&self.messages, &self.specs).max(self.reported_tokens)
     }
 
+    /// For a `read_file` that returns exactly what an earlier read in this conversation
+    /// returned, a short note in place of the same text again. The earlier output must
+    /// still be whole: nothing was trimmed or compacted since.
+    fn unchanged_read(
+        &mut self,
+        step: u32,
+        call: &ToolCall,
+        result: &makingrest_tools::ToolResult,
+    ) -> Option<String> {
+        if call.name != "read_file" || !result.ok || result.content.len() < UNCHANGED_READ_MIN {
+            return None;
+        }
+        let key = call.arguments.trim().to_string();
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            result.content.hash(&mut h);
+            h.finish()
+        };
+        match self.reads.get(&key) {
+            Some(&(seen, at)) if seen == hash && at > self.trimmed_at => Some(format!(
+                "[unchanged since you read it at step {at}: the content shown then is still current]"
+            )),
+            _ => {
+                self.reads.insert(key, (hash, step));
+                None
+            }
+        }
+    }
+
+    /// Trims old tool output once the conversation is past `TRIM_AT_SHARE` of the
+    /// compaction limit, so a run reaches a full compaction later, or never.
+    fn trim_old_output(&mut self) -> Result<(), SupervisorError> {
+        let limit = self.settings.compact_at_tokens;
+        if limit == 0 {
+            return Ok(());
+        }
+        let before = self.estimate_tokens();
+        if (before as f64) < limit as f64 * TRIM_AT_SHARE {
+            return Ok(());
+        }
+        // About four characters to a token, as `tokens` counts them.
+        let min_chars = (limit as f64 * TRIM_MIN_SHARE * 4.0) as usize;
+        let freed = trim_output(&mut self.messages, min_chars);
+        if freed > 0 {
+            self.trimmed_at = self.steps;
+            // The provider's last count was for the longer conversation.
+            self.reported_tokens = self.reported_tokens.saturating_sub(freed.div_ceil(4));
+            let after = self.estimate_tokens();
+            self.event(
+                EventKind::Memory,
+                json!({"step": self.steps, "action": "output_trimmed", "chars": freed, "tokens_before": before, "tokens_after": after}),
+            )?;
+        }
+        Ok(())
+    }
+
     /// A short brief that stands in for the conversation after a reset.
     fn brief(&self, header: &str, include_recent: bool) -> Result<String, SupervisorError> {
         let mut text = format!("{header}\n\n{}", self.goal_message()?);
@@ -4476,6 +4698,8 @@ impl<'a> Supervisor<'a> {
         let mut texts = vec![brief];
         // The reset drops what was shown, so nothing counts as recently shown now.
         self.state.shown.clear();
+        self.reads.clear();
+        self.state.briefed.clear();
         let budget = self.settings.memory.budgets.stuck;
         let carried = self.carry(InjectionPhase::Stuck, budget)?;
         let room = budget.saturating_sub(carried.tokens());
@@ -4600,12 +4824,150 @@ fn prune_screenshots(messages: &mut [Message]) {
     }
 }
 
+/// Old output is trimmed once the conversation passes this share of the compaction limit.
+const TRIM_AT_SHARE: f64 = 0.6;
+/// A trim only happens when it frees at least this share of the compaction limit, so the
+/// conversation changes in a few large steps and the provider's prompt cache keeps
+/// hitting in between, not a little every step.
+const TRIM_MIN_SHARE: f64 = 0.15;
+/// The most recent messages are never trimmed.
+const TRIM_KEEP_RECENT: usize = 16;
+/// Tool output up to this many characters is left alone.
+const TRIM_MIN_CHARS: usize = 2_000;
+const TRIM_HEAD: usize = 700;
+const TRIM_TAIL: usize = 500;
+/// Reads shorter than this are sent again whole: the note would save little.
+const UNCHANGED_READ_MIN: usize = 400;
+const BRIEFING_DROPPED: &str = "[an older memory briefing was removed to save context]";
+
+/// What trimming would leave of one old message, or None to leave it as it is.
+fn trimmed(message: &Message) -> Option<Vec<ContentPart>> {
+    if message.has_images() {
+        return None;
+    }
+    let text = message.text();
+    match message.role {
+        Role::User if text.starts_with("Memory briefing") => {
+            Some(vec![ContentPart::Text(BRIEFING_DROPPED.into())])
+        }
+        Role::Tool if text.chars().count() > TRIM_MIN_CHARS => {
+            let total = text.chars().count();
+            let head: String = text.chars().take(TRIM_HEAD).collect();
+            let tail: String = text.chars().skip(total - TRIM_TAIL).collect();
+            let cut = total - TRIM_HEAD - TRIM_TAIL;
+            Some(vec![ContentPart::Text(format!(
+                "{head}\n[... {cut} characters of this older output were removed to save context. Run the tool again if you need them ...]\n{tail}"
+            ))])
+        }
+        _ => None,
+    }
+}
+
+/// Shortens large tool output and drops memory briefings in all but the last
+/// `TRIM_KEEP_RECENT` messages, when that frees at least `min_chars` characters. Returns
+/// the characters freed, 0 when nothing changed. Reasoning from the first changed message
+/// on is dropped, for the reason `prune_screenshots` gives.
+fn trim_output(messages: &mut [Message], min_chars: usize) -> usize {
+    let end = messages.len().saturating_sub(TRIM_KEEP_RECENT);
+    // The system message and the goal stay as they are.
+    let start = 2.min(end);
+    let plan: Vec<(usize, Vec<ContentPart>)> = (start..end)
+        .filter_map(|i| trimmed(&messages[i]).map(|content| (i, content)))
+        .collect();
+    let freed: usize = plan
+        .iter()
+        .map(|(i, content)| {
+            let before = messages[*i].text().chars().count();
+            let after: usize = content
+                .iter()
+                .map(|part| match part {
+                    ContentPart::Text(t) => t.chars().count(),
+                    ContentPart::ImageUrl(_) => 0,
+                })
+                .sum();
+            before.saturating_sub(after)
+        })
+        .sum();
+    if plan.is_empty() || freed < min_chars.max(1) {
+        return 0;
+    }
+    let first = plan[0].0;
+    for (i, content) in plan {
+        messages[i].content = content;
+    }
+    for message in &mut messages[first..] {
+        message.reasoning = None;
+    }
+    freed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::eventlog::InMemoryEventLog;
     use makingrest_models::{FakeModel, FakeStep};
     use std::path::PathBuf;
+
+    #[test]
+    fn read_only_commands_are_told_apart_from_writers() {
+        for reads in [
+            "Get-Content src/main.rs -Tail 40",
+            "Set-Location H:/x; Get-ChildItem tools | Select-Object Name",
+            "git status && git diff --stat",
+            "rg -n foo src | head -20",
+            "Select-String -Path a.log -Pattern err 2>&1",
+            "cat a.txt > /dev/null",
+        ] {
+            assert!(is_read_only_command(reads), "{reads}");
+        }
+        for writes in [
+            "Get-Content a | Set-Content b",
+            "cat a > b",
+            "python build.py",
+            "git commit -m x",
+            "git branch -D old",
+            "Get-ChildItem | ForEach-Object { Remove-Item $_ }",
+            "find . -name '*.tmp' -delete",
+            "sed -i s/a/b/ f",
+            "echo $(rm -rf x)",
+            "",
+        ] {
+            assert!(!is_read_only_command(writes), "{writes}");
+        }
+    }
+
+    #[test]
+    fn old_output_is_trimmed_in_one_batch_and_recent_output_is_kept() {
+        let big = "x".repeat(10_000);
+        let mut messages = vec![Message::system("sys"), Message::user("goal")];
+        for i in 0..30 {
+            messages.push(Message::assistant(None, vec![]));
+            messages.push(Message::tool_result(format!("c{i}"), big.clone()));
+        }
+        messages.push(Message::user("Memory briefing for `x`:\n- note"));
+        // Asking for more than there is to free changes nothing.
+        let mut same = messages.clone();
+        assert_eq!(trim_output(&mut same, 10_000_000), 0);
+        assert_eq!(same, messages);
+        let freed = trim_output(&mut messages, 1_000);
+        assert!(freed > 100_000);
+        let total = messages.len();
+        // The last messages are whole, the old ones say how to see the rest.
+        assert_eq!(messages[total - 2].text().len(), 10_000);
+        assert!(messages[3].text().contains("were removed to save context"));
+        assert!(messages[3].text().len() < 1_500);
+        assert_eq!(messages[1].text(), "goal");
+        // Trimming again finds nothing new to free.
+        assert_eq!(trim_output(&mut messages, 1_000), 0);
+    }
+
+    #[test]
+    fn the_nudge_quotes_a_step_the_model_announced() {
+        let text = nudge("Now I will delegate the parser fix.");
+        assert!(text.starts_with(NUDGE));
+        assert!(text.contains("You wrote: \"Now I will delegate the parser fix.\""));
+        assert_eq!(nudge("  "), NUDGE);
+    }
 
     fn screenshot_turns(count: usize) -> Vec<Message> {
         let mut messages = vec![Message::system("sys")];
@@ -5148,8 +5510,9 @@ mod tests {
         fs_write(&h.path("big.txt"), &filler);
         let goal = "read big.txt and keep this exact goal sentence";
         let mut steps = Vec::new();
-        for _ in 0..10 {
-            steps.push(call("read_file", json!({"path": "big.txt"})));
+        // A different window each time, so no read is answered as unchanged.
+        for i in 0..10 {
+            steps.push(call("read_file", json!({"path": "big.txt", "offset": i + 1})));
         }
         let mut model = script(Value::Array(steps));
         let mut tight = settings();

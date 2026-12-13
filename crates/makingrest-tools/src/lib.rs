@@ -9,6 +9,7 @@
 
 mod files;
 pub mod html;
+pub mod killtree;
 #[cfg(feature = "re")]
 pub mod re;
 pub mod research;
@@ -26,8 +27,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(120);
-/// Shell output kept per stream. Longer output keeps its start and its end.
-pub const DEFAULT_OUTPUT_CAP: usize = 64 * 1024;
+/// Shell output kept per stream. Longer output keeps its start and its end. Everything
+/// kept is sent to the model and stays in the conversation, so this is small: a command
+/// that prints more is better narrowed with a filter than read whole.
+pub const DEFAULT_OUTPUT_CAP: usize = 16 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ToolContext {

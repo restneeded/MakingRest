@@ -290,24 +290,8 @@ fn run_prepared(
     })
 }
 
-#[cfg(windows)]
 fn kill_tree(child: &mut Child) {
-    let _ = Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &child.id().to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = child.kill();
-}
-
-#[cfg(not(windows))]
-fn kill_tree(child: &mut Child) {
-    let _ = Command::new("kill")
-        .args(["-KILL", &format!("-{}", child.id())])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = child.kill();
+    crate::killtree::kill_tree(child);
 }
 
 #[derive(Debug, Default)]

@@ -10,7 +10,7 @@ use crate::http::{HeaderValue, Http, Secret, merge_extra};
 use crate::registry::{ProviderKind, ProviderSettings, ReasoningPassback};
 use crate::{
     Capabilities, ContentPart, Effort, Message, ModelError, ModelProvider, ModelRequest,
-    ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage,
+    ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage, tool_choice_refused,
 };
 use serde_json::{Map, Value, json};
 
@@ -30,6 +30,8 @@ pub struct OpenAiCompatible {
     /// `reasoning_effort`, or OpenRouter's `reasoning.effort`, when the config sets one.
     effort: Option<(&'static str, &'static str)>,
     capabilities: Capabilities,
+    /// Send `tool_choice: "required"` when tools are on offer.
+    require_tool: bool,
 }
 
 impl OpenAiCompatible {
@@ -76,6 +78,7 @@ impl OpenAiCompatible {
                 .effort
                 .map(|e| (effort_field(&settings.provider), openai_effort(e))),
             capabilities: settings.capabilities,
+            require_tool: false,
         }
     }
 
@@ -96,6 +99,9 @@ impl OpenAiCompatible {
         );
         if let Some(limit) = self.max_tokens {
             body[self.max_tokens_field] = json!(limit);
+        }
+        if self.require_tool && !request.tools.is_empty() {
+            body["tool_choice"] = json!("required");
         }
         match self.effort {
             Some(("reasoning", level)) => body["reasoning"] = json!({ "effort": level }),
@@ -119,11 +125,29 @@ impl ModelProvider for OpenAiCompatible {
 
     fn complete(&mut self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
         let body = self.request_body(request);
-        let reply = self.http.post_json(&self.url, &body)?;
-        parse_response(&reply).map_err(|e| match e {
+        let answer = self
+            .http
+            .post_json(&self.url, &body)
+            .and_then(|reply| parse_response(&reply));
+        let answer = match answer {
+            Err(error) if body.get("tool_choice").is_some() && tool_choice_refused(&error) => {
+                // This server does not take a tool choice. Stop sending it and go again.
+                self.require_tool = false;
+                let body = self.request_body(request);
+                self.http
+                    .post_json(&self.url, &body)
+                    .and_then(|reply| parse_response(&reply))
+            }
+            other => other,
+        };
+        answer.map_err(|e| match e {
             ModelError::Rejected(m) => ModelError::Rejected(self.http.scrub(&m)),
             other => other,
         })
+    }
+
+    fn require_tool_calls(&mut self, on: bool) {
+        self.require_tool = on;
     }
 }
 
@@ -456,6 +480,30 @@ mod tests {
         );
         assert!(response.message.reasoning.is_none());
         assert_eq!(provider.name(), "openrouter:test/model");
+    }
+
+    #[test]
+    fn a_forced_tool_call_is_dropped_for_good_when_the_server_refuses_it() {
+        let reply = json!({"choices": [{"message": {"content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "finish", "arguments": "{}"}}]}}]}).to_string();
+        let refused =
+            json!({"error": {"message": "tool_choice 'required' is not supported"}}).to_string();
+        let (base, seen) = serve(vec![(400, refused), (200, reply.clone()), (200, reply)]);
+        let mut provider = OpenAiCompatible::new("m", settings("uncensuredai", &base));
+        provider.require_tool_calls(true);
+        let request = sample_request();
+        provider.complete(&request).unwrap();
+        assert_eq!(seen.recv().unwrap().body["tool_choice"], "required");
+        assert!(seen.recv().unwrap().body.get("tool_choice").is_none());
+        provider.complete(&request).unwrap();
+        assert!(seen.recv().unwrap().body.get("tool_choice").is_none());
+        // No tools on offer, no tool choice, even when asked for.
+        let mut fresh = OpenAiCompatible::new("m", settings("uncensuredai", &base));
+        fresh.require_tool_calls(true);
+        let bare = ModelRequest {
+            messages: vec![Message::user("go")],
+            tools: vec![],
+        };
+        assert!(fresh.request_body(&bare).get("tool_choice").is_none());
     }
 
     #[test]
