@@ -240,6 +240,21 @@ impl DiskBudget {
     }
 }
 
+/// The last warning comes with this many steps left.
+const BUDGET_LAST_STEPS: u32 = 3;
+/// Progress this many steps before the budget runs out earns an executor its extension.
+const PROGRESS_WINDOW: u32 = 5;
+/// Planner tools that do not move the work forward on their own.
+const BOOKKEEPING_TOOLS: &[&str] = &[
+    "update_plan",
+    "memory_note",
+    "memory_search",
+    "web_search",
+    "web_fetch",
+];
+/// Planner steps of only those tools before the planner is told to delegate.
+const BOOKKEEPING_STREAK: u32 = 4;
+
 /// The disk budget is measured every this many steps.
 const DISK_CHECK_EVERY: u32 = 5;
 /// Most files the disk measure looks at.
@@ -515,6 +530,18 @@ struct RunState {
     /// The model was told the run passed the disk warning.
     #[serde(default)]
     disk_warned: bool,
+    /// The last step that changed files or the screen, or saw a check pass.
+    #[serde(default)]
+    last_progress: u32,
+    /// The executor run was given its one extension of the step budget.
+    #[serde(default)]
+    budget_extended: bool,
+    /// Step budget warnings already given, by steps left when given.
+    #[serde(default)]
+    budget_warned: Vec<u32>,
+    /// Planner steps in a row that only planned, noted, or searched.
+    #[serde(default)]
+    bookkeeping_streak: u32,
 }
 
 /// The system prompt for supervised runs.
@@ -876,6 +903,14 @@ struct Supervisor<'a> {
     reported_tokens: usize,
     /// `read_file` arguments, with the hash of what they returned and the step.
     reads: HashMap<String, (u64, u32)>,
+    /// The model was found not to take images: none are sent for the rest of the run.
+    text_only: bool,
+    /// Limits the provider put on the images in one request.
+    image_limit: Option<crate::quirks::ImageLimit>,
+    /// Requests sent again after the provider refused their images, this step.
+    image_retries: u32,
+    /// Where `model_quirks.json` lives, when the run has a state folder.
+    quirks_dir: Option<PathBuf>,
     /// The step of the last trim of old output.
     trimmed_at: u32,
     /// The last message the model saw came from the person, so a plain text reply is an
@@ -1251,6 +1286,15 @@ impl<'a> Supervisor<'a> {
             );
         }
         let system = Message::system(prompt);
+        let quirks_dir = settings
+            .run_dir
+            .as_deref()
+            .and_then(crate::quirks::state_dir_of)
+            .map(Path::to_path_buf);
+        let known = quirks_dir
+            .as_deref()
+            .map(|dir| crate::quirks::load(dir, services.model.name()))
+            .unwrap_or_default();
         Self {
             model: services.model,
             desktop: services.desktop,
@@ -1291,6 +1335,10 @@ impl<'a> Supervisor<'a> {
             consult: None,
             reported_tokens: 0,
             reads: HashMap::new(),
+            text_only: known.no_images,
+            image_limit: known.image_limit,
+            image_retries: 0,
+            quirks_dir,
             trimmed_at: 0,
             answering_person: false,
         }
@@ -1850,7 +1898,9 @@ impl<'a> Supervisor<'a> {
             if self.stop_requested() {
                 return Ok(Self::stopped());
             }
-            if self.steps.saturating_sub(self.session_step_base) >= self.contract.max_steps {
+            if self.steps.saturating_sub(self.session_step_base) >= self.contract.max_steps
+                && !self.extend_budget()?
+            {
                 return Ok(Outcome::StepBudgetExhausted);
             }
             if self.session_elapsed() >= self.max_wall() {
@@ -1875,6 +1925,10 @@ impl<'a> Supervisor<'a> {
             if let Some(end) = self.check_disk()? {
                 return Ok(end);
             }
+            self.warn_budget();
+            // Notes from before the request, such as a budget warning, go with it.
+            self.flush_notes()?;
+            self.fit_images_to_model();
 
             // Every reply should be a tool call, since `finish` is one. A plain answer is
             // only right when the person has just said something.
@@ -1908,12 +1962,19 @@ impl<'a> Supervisor<'a> {
             )?;
             drop(draft);
             let response = match response {
-                Ok(response) => response,
+                Ok(response) => {
+                    self.image_retries = 0;
+                    response
+                }
                 Err(_) if self.stop_requested() => return Ok(Self::stopped()),
                 Err(error) => {
-                    return Ok(Outcome::ModelFailed {
-                        message: error.to_string(),
-                    });
+                    let message = error.to_string();
+                    if self.recover_from_images(&message)? {
+                        // The same step again, with pictures the model takes.
+                        self.steps -= 1;
+                        continue;
+                    }
+                    return Ok(Outcome::ModelFailed { message });
                 }
             };
             let price = self.model.capabilities().price;
@@ -2087,6 +2148,7 @@ impl<'a> Supervisor<'a> {
                 self.flush_notes()?;
                 return Ok(outcome);
             }
+            self.note_bookkeeping(&calls);
             self.flush_notes()?;
             if let Some(outcome) = self.after_step(step)? {
                 return Ok(outcome);
@@ -2712,6 +2774,11 @@ impl<'a> Supervisor<'a> {
     fn broken_checks(&mut self, checks: &[String]) -> Result<Option<String>, SupervisorError> {
         let timeout = Duration::from_secs(self.settings.verify_timeout_secs.clamp(1, 60));
         for command in checks {
+            if let Some(why) = delegate::check_pitfall(command) {
+                return Ok(Some(format!(
+                    "not handed out: the check `{command}` cannot pass as written, because {why}. Fix the check, then hand the task out again."
+                )));
+            }
             if self.state.checks_tried.contains(command) {
                 continue;
             }
@@ -2955,6 +3022,7 @@ impl<'a> Supervisor<'a> {
                 None => {
                     let was_open = task.status == TaskStatus::Open;
                     if was_open {
+                        self.state.last_progress = self.steps;
                         self.tasks.set_task_status(
                             &self.run_id,
                             task.id,
@@ -3547,6 +3615,9 @@ impl<'a> Supervisor<'a> {
         }
         let after = self.probe(&call.name, &args, kind);
         let changed = matches!((&before, &after), (Some(a), Some(b)) if a != b);
+        if result.ok && changed {
+            self.state.last_progress = step;
+        }
         if let Some(hash) = extra["screen_hash"].as_str() {
             self.step_screen = Some(hash.to_string());
         } else if kind == Some(ActionKind::Desktop) && after.is_some() {
@@ -4502,6 +4573,174 @@ impl<'a> Supervisor<'a> {
         estimate_request(&self.messages, &self.specs).max(self.reported_tokens)
     }
 
+    /// Sets the desktop's image switch for this run's model and keeps the conversation's
+    /// pictures within what the model takes: none for a text only model, and the newest
+    /// few, shrunk, for one with limits.
+    fn fit_images_to_model(&mut self) {
+        let takes = self.model.capabilities().images && !self.text_only;
+        if let Some(desktop) = self.desktop.as_deref_mut() {
+            desktop.set_images(takes);
+        }
+        if !takes {
+            strip_images(&mut self.messages, 0);
+        } else if let Some(limit) = self.image_limit {
+            fit_images(&mut self.messages, limit);
+        }
+    }
+
+    /// After a provider refused a request because of its images: the first time, with the
+    /// limits the refusal names, the pictures are cut down to them; otherwise, or if that
+    /// is refused too, the run goes on without images. What was learned is kept for the
+    /// next run of the same model. True when the request should be sent again.
+    fn recover_from_images(&mut self, message: &str) -> Result<bool, SupervisorError> {
+        let has_images = self.messages.iter().any(Message::has_images);
+        if !has_images || !crate::quirks::refused_images(message) || self.image_retries >= 2 {
+            return Ok(false);
+        }
+        self.image_retries += 1;
+        let model = self.model.name().to_string();
+        let limit = crate::quirks::image_limit_in(message);
+        let (what, learned) = match limit {
+            Some(limit) if self.image_retries == 1 && self.image_limit.is_none() => {
+                self.image_limit = Some(limit);
+                fit_images(&mut self.messages, limit);
+                (
+                    format!(
+                        "kept to {} pictures of at most {} pixels and {} KB",
+                        limit.max_images,
+                        limit.max_side,
+                        limit.max_bytes / 1024
+                    ),
+                    crate::quirks::ModelQuirks {
+                        image_limit: Some(limit),
+                        ..Default::default()
+                    },
+                )
+            }
+            _ => {
+                self.text_only = true;
+                strip_images(&mut self.messages, 0);
+                if let Some(desktop) = self.desktop.as_deref_mut() {
+                    desktop.set_images(false);
+                }
+                self.pending_notes.push(
+                    "This model does not take the pictures sent so far, so screenshots are saved but no longer shown to you. Read windows with ui_tree instead.".into(),
+                );
+                (
+                    "dropped: the model takes none".to_string(),
+                    crate::quirks::ModelQuirks {
+                        no_images: true,
+                        ..Default::default()
+                    },
+                )
+            }
+        };
+        if let Some(dir) = self.quirks_dir.as_deref() {
+            crate::quirks::update(dir, &model, |q| {
+                q.no_images |= learned.no_images;
+                if learned.image_limit.is_some() {
+                    q.image_limit = learned.image_limit;
+                }
+            });
+        }
+        self.event(
+            EventKind::ModelError,
+            json!({"step": self.steps, "message": flatten(message, 300), "retrying": true, "images": what}),
+        )?;
+        Ok(true)
+    }
+
+    /// Steps left in this session's budget.
+    fn steps_left(&self) -> u32 {
+        self.contract
+            .max_steps
+            .saturating_sub(self.steps.saturating_sub(self.session_step_base))
+    }
+
+    /// Tells the model when three quarters of the step budget is used and when three
+    /// steps are left, once each, so it wraps up on purpose instead of being cut off. An
+    /// executor is asked for a handoff the planner can pick up from.
+    fn warn_budget(&mut self) {
+        let max = self.contract.max_steps;
+        if max < 8 {
+            return;
+        }
+        // The step being started counts as used.
+        let left = self.steps_left() + 1;
+        let quarter = max.div_ceil(4);
+        let executor = self.settings.executor_of.is_some();
+        let note = if left == BUDGET_LAST_STEPS {
+            if executor {
+                format!(
+                    "Step budget: {left} steps left, this one included. Finish now. If the piece is not done, call finish anyway with a handoff for the planner: what is done, what is not, and the exact next step."
+                )
+            } else {
+                format!(
+                    "Step budget: {left} steps left, this one included. Finish now: call finish with what is done and what is left."
+                )
+            }
+        } else if left == quarter && quarter > BUDGET_LAST_STEPS && !self.state.budget_extended {
+            format!(
+                "Step budget: {} of {max} steps used. Finish this piece within the {left} left; skip anything it does not need.",
+                max - left
+            )
+        } else {
+            return;
+        };
+        if self.state.budget_warned.contains(&left) {
+            return;
+        }
+        self.state.budget_warned.push(left);
+        self.pending_notes.push(note);
+    }
+
+    /// When an executor run reaches its step budget while still making progress, it gets
+    /// half as many steps again, once: cutting it off would throw the progress away and
+    /// make the planner hand the same work out again. True when the budget was extended.
+    fn extend_budget(&mut self) -> Result<bool, SupervisorError> {
+        if self.settings.executor_of.is_none()
+            || self.state.budget_extended
+            || self.steps.saturating_sub(self.state.last_progress) > PROGRESS_WINDOW
+            || self.state.last_progress == 0
+        {
+            return Ok(false);
+        }
+        let more = (self.contract.max_steps / 2).max(5);
+        self.contract.max_steps += more;
+        self.state.budget_extended = true;
+        self.state.budget_warned.clear();
+        self.event(
+            EventKind::Memory,
+            json!({"step": self.steps, "action": "budget_extended", "steps": more}),
+        )?;
+        self.pending_notes.push(format!(
+            "Step budget: the last steps made progress, so you have {more} more steps, once. Finish the piece; do not start anything new."
+        ));
+        Ok(true)
+    }
+
+    /// A planner that only plans, notes, and searches for several steps in a row is told
+    /// to hand the next piece out.
+    fn note_bookkeeping(&mut self, calls: &[ToolCall]) {
+        if self.executor.is_none() || calls.is_empty() {
+            return;
+        }
+        let only_bookkeeping = calls
+            .iter()
+            .all(|c| BOOKKEEPING_TOOLS.contains(&c.name.as_str()));
+        if !only_bookkeeping {
+            self.state.bookkeeping_streak = 0;
+            return;
+        }
+        self.state.bookkeeping_streak += 1;
+        if self.state.bookkeeping_streak >= BOOKKEEPING_STREAK {
+            self.state.bookkeeping_streak = 0;
+            self.pending_notes.push(format!(
+                "You have spent {BOOKKEEPING_STREAK} steps planning, noting, and searching without handing work out. Delegate the next plan step now, or call finish if the goal is met."
+            ));
+        }
+    }
+
     /// Measures how much the run has added to the working folder, every
     /// `DISK_CHECK_EVERY` steps. Past the warning, the model is told once, with the
     /// biggest files written since the run started; past the limit, the run is paused.
@@ -4949,6 +5188,72 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
+const IMAGE_DROPPED: &str = "[a picture was removed: the model does not take it]";
+
+/// Replaces every picture but the newest `keep` with a note. Reasoning from the first
+/// changed message on is dropped, for the reason `prune_screenshots` gives.
+fn strip_images(messages: &mut [Message], keep: usize) {
+    let mut seen = 0usize;
+    let mut first = None;
+    for i in (0..messages.len()).rev() {
+        for part in messages[i].content.iter_mut().rev() {
+            if matches!(part, ContentPart::ImageUrl(_)) {
+                seen += 1;
+                if seen > keep {
+                    *part = ContentPart::Text(IMAGE_DROPPED.into());
+                    first = Some(i);
+                }
+            }
+        }
+    }
+    if let Some(first) = first {
+        for message in &mut messages[first..] {
+            message.reasoning = None;
+        }
+    }
+}
+
+/// Keeps the newest `limit.max_images` pictures and shrinks each one that is bigger than
+/// the limit allows, as a JPEG.
+fn fit_images(messages: &mut [Message], limit: crate::quirks::ImageLimit) {
+    strip_images(messages, limit.max_images);
+    for message in messages.iter_mut() {
+        for part in &mut message.content {
+            let ContentPart::ImageUrl(url) = part else {
+                continue;
+            };
+            if let Some(smaller) = shrink_data_url(url, limit) {
+                *url = smaller;
+            }
+        }
+    }
+}
+
+/// A data URL within the limit, or None when it already is or cannot be read.
+fn shrink_data_url(url: &str, limit: crate::quirks::ImageLimit) -> Option<String> {
+    use base64::Engine;
+    let (_, data) = url.split_once(";base64,")?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+    let frame = makingrest_perception::Frame::from_image_bytes(&bytes).ok()?;
+    let fits = frame.width <= limit.max_side
+        && frame.height <= limit.max_side
+        && bytes.len() <= limit.max_bytes;
+    if fits {
+        return None;
+    }
+    let (small, _) = frame.fit_within(limit.max_side, limit.max_side);
+    let mut quality = 80u8;
+    let mut encoded = small.to_jpeg(quality).ok()?;
+    while encoded.len() > limit.max_bytes && quality > 30 {
+        quality -= 15;
+        encoded = small.to_jpeg(quality).ok()?;
+    }
+    Some(format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&encoded)
+    ))
+}
+
 /// Old output is trimmed once the conversation passes this share of the compaction limit.
 const TRIM_AT_SHARE: f64 = 0.6;
 /// A trim only happens when it frees at least this share of the compaction limit, so the
@@ -5032,6 +5337,236 @@ mod tests {
     use crate::eventlog::InMemoryEventLog;
     use makingrest_models::{FakeModel, FakeStep};
     use std::path::PathBuf;
+
+    #[test]
+    fn an_executor_is_warned_before_its_budget_ends_and_gets_one_extension_for_progress() {
+        let mut h = Harness::new();
+        let mut steps = Vec::new();
+        for i in 0..40 {
+            steps.push(call(
+                "write_file",
+                json!({"path": format!("f{i}.txt"), "content": format!("{i}")}),
+            ));
+        }
+        let mut model = script(Value::Array(steps));
+        let mut s = settings();
+        s.executor_of = Some(ExecutorOf {
+            run: "planner".into(),
+            number: 1,
+            planner: None,
+        });
+        let report = h.start(&mut model, GoalContract::new("write files", 20, 600), s);
+        assert!(
+            matches!(report.outcome, Outcome::StepBudgetExhausted),
+            "{report:?}"
+        );
+        // 20 steps, then 10 more for the progress, once.
+        assert_eq!(report.steps, 30);
+        let extended = h
+            .events(EventKind::Memory)
+            .iter()
+            .filter(|m| m["action"] == "budget_extended")
+            .count();
+        assert_eq!(extended, 1);
+        let said: Vec<String> = h
+            .events(EventKind::UserMessage)
+            .iter()
+            .filter_map(|m| m["text"].as_str().map(str::to_string))
+            .collect();
+        assert!(
+            said.iter()
+                .any(|t| t.contains("Step budget: 15 of 20 steps used")),
+            "{said:?}"
+        );
+        assert!(
+            said.iter()
+                .any(|t| t.contains("3 steps left") && t.contains("handoff"))
+        );
+        assert!(said.iter().any(|t| t.contains("10 more steps, once")));
+    }
+
+    #[test]
+    fn a_run_without_an_executor_gets_no_extension() {
+        let mut h = Harness::new();
+        let steps: Vec<Value> = (0..20)
+            .map(|i| {
+                call(
+                    "write_file",
+                    json!({"path": format!("f{i}.txt"), "content": "x"}),
+                )
+            })
+            .collect();
+        let mut model = script(Value::Array(steps));
+        let report = h.start(
+            &mut model,
+            GoalContract::new("write files", 10, 600),
+            settings(),
+        );
+        assert!(matches!(report.outcome, Outcome::StepBudgetExhausted));
+        assert_eq!(report.steps, 10);
+    }
+
+    /// A provider that refuses pictures as UncensuredAI does: more than three, or any
+    /// bigger than 512 pixels, or, when `none`, any picture at all.
+    struct PictureShy {
+        inner: FakeModel,
+        none: bool,
+        refused: u32,
+    }
+
+    impl ModelProvider for PictureShy {
+        fn name(&self) -> &str {
+            "shy:model"
+        }
+        fn capabilities(&self) -> makingrest_models::Capabilities {
+            makingrest_models::Capabilities {
+                images: true,
+                ..Default::default()
+            }
+        }
+        fn complete(
+            &mut self,
+            request: &ModelRequest,
+        ) -> Result<makingrest_models::ModelResponse, makingrest_models::ModelError> {
+            use base64::Engine;
+            let urls: Vec<&String> = request
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .filter_map(|p| match p {
+                    ContentPart::ImageUrl(u) => Some(u),
+                    _ => None,
+                })
+                .collect();
+            let too_big = urls.iter().any(|u| {
+                let data = u.split_once(";base64,").unwrap().1;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .unwrap();
+                let f = makingrest_perception::Frame::from_image_bytes(&bytes).unwrap();
+                f.width > 512 || f.height > 512
+            });
+            if !urls.is_empty() && (self.none || urls.len() > 3 || too_big) {
+                self.refused += 1;
+                let body = if self.none {
+                    "This model does not support image input".to_string()
+                } else {
+                    "Photos require GLM 5.3 Flash: up to 3 inline JPEG or PNG images, each at most 128 KB and 512 by 512 pixels.".to_string()
+                };
+                return Err(makingrest_models::ModelError::Http {
+                    status: 400,
+                    body,
+                    retry_after: None,
+                });
+            }
+            self.inner.complete(request)
+        }
+    }
+
+    fn goal_pictures(count: usize) -> Vec<crate::agent::GoalImage> {
+        use base64::Engine;
+        let frame =
+            makingrest_perception::Frame::new(900, 700, vec![120u8; 900 * 700 * 4]).unwrap();
+        let png = frame.to_png().unwrap();
+        let url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        );
+        (0..count)
+            .map(|i| crate::agent::GoalImage {
+                label: format!("p{i}.png"),
+                url: url.clone(),
+                file: None,
+            })
+            .collect()
+    }
+
+    fn run_shy(h: &mut Harness, shy: &mut PictureShy) -> SupervisedReport {
+        let mut s = settings();
+        s.run_dir = Some(h.path("state/runs/run-1"));
+        let services = Services {
+            model: shy,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: None,
+            planner: None,
+            launcher: None,
+        };
+        start_run(
+            services,
+            "run-1",
+            GoalContract::new("look", 5, 600),
+            &goal_pictures(5),
+            s,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn pictures_a_provider_limits_are_cut_down_and_the_limit_is_remembered() {
+        let mut h = Harness::new();
+        let mut shy = PictureShy {
+            inner: script(json!([call("finish", json!({"summary": "seen"}))])),
+            none: false,
+            refused: 0,
+        };
+        let report = run_shy(&mut h, &mut shy);
+        assert!(
+            matches!(report.outcome, Outcome::Finished { .. }),
+            "{report:?}"
+        );
+        assert_eq!(shy.refused, 1);
+        let known = crate::quirks::load(&h.path("state"), "shy:model");
+        assert_eq!(
+            known.image_limit,
+            Some(crate::quirks::ImageLimit {
+                max_images: 3,
+                max_side: 512,
+                max_bytes: 128 * 1024
+            })
+        );
+        assert!(!known.no_images);
+    }
+
+    #[test]
+    fn a_model_that_takes_no_pictures_goes_on_without_them_and_the_next_run_knows() {
+        let mut h = Harness::new();
+        let mut shy = PictureShy {
+            inner: script(json!([call("finish", json!({"summary": "read it"}))])),
+            none: true,
+            refused: 0,
+        };
+        let report = run_shy(&mut h, &mut shy);
+        assert!(
+            matches!(report.outcome, Outcome::Finished { .. }),
+            "{report:?}"
+        );
+        assert_eq!(shy.refused, 1);
+        assert!(crate::quirks::load(&h.path("state"), "shy:model").no_images);
+        // The next run of the same model sends no pictures at all.
+        let mut h2 = Harness::new();
+        std::fs::create_dir_all(h2.path("state")).unwrap();
+        std::fs::copy(
+            h.path("state").join(crate::quirks::QUIRKS_FILE),
+            h2.path("state").join(crate::quirks::QUIRKS_FILE),
+        )
+        .unwrap();
+        let mut again = PictureShy {
+            inner: script(json!([call("finish", json!({"summary": "read it"}))])),
+            none: true,
+            refused: 0,
+        };
+        let report = run_shy(&mut h2, &mut again);
+        assert!(matches!(report.outcome, Outcome::Finished { .. }));
+        assert_eq!(again.refused, 0);
+    }
 
     #[test]
     fn a_run_that_fills_the_disk_is_warned_then_paused() {

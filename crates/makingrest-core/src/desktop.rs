@@ -364,6 +364,16 @@ impl DesktopSession {
         text
     }
 
+    /// Whether screenshots are shown to the model. A planner and its executor share the
+    /// session but may be different models, so each run sets this for its own.
+    pub fn set_images(&mut self, on: bool) {
+        self.images = on;
+    }
+
+    pub fn images(&self) -> bool {
+        self.images
+    }
+
     pub fn handles(&self, name: &str) -> bool {
         LOOK_TOOLS.contains(&name) || (self.allow_control() && ACTION_TOOLS.contains(&name))
     }

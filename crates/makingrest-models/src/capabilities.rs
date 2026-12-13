@@ -234,6 +234,12 @@ fn builtin_shape(kind: ProviderKind, model: &str, local: bool) -> Capabilities {
         let window = if has("grok-4") { 256_000 } else { 131_072 };
         return caps(images, reasoning, window, 8_192);
     }
+    // UncensuredAI's models: only GLM Flash takes pictures there.
+    if has("abliterated") {
+        let images = has("glm") && has("flash");
+        let reasoning = has("kimi") || has("deepseek") || has("qwen");
+        return caps(images, reasoning, 128_000, 8_192);
+    }
     if has("deepseek") {
         let reasoning = has("reasoner") || has("r1");
         return caps(false, reasoning, 128_000, 8_192);
@@ -435,6 +441,31 @@ mod tests {
 
         let vision = builtin(ProviderKind::OpenAiCompat, "llama3.2-vision", true);
         assert!(vision.images);
+        // UncensuredAI: only GLM Flash takes pictures.
+        assert!(
+            builtin(
+                ProviderKind::OpenAiCompat,
+                "glm-5.3-flash-abliterated",
+                false
+            )
+            .images
+        );
+        assert!(
+            !builtin(
+                ProviderKind::OpenAiCompat,
+                "qwen4-35b-a3b-abliterated",
+                false
+            )
+            .images
+        );
+        assert!(
+            !builtin(
+                ProviderKind::OpenAiCompat,
+                "kimi-k3.1-pro-abliterated",
+                false
+            )
+            .images
+        );
 
         let routed = builtin(ProviderKind::OpenAiCompat, "stealth/tinsel-alpha", false);
         assert!(routed.images && routed.tools);
