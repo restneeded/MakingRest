@@ -15,6 +15,9 @@ use crate::{
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
 
+/// Runs whose memory injections are kept for the stats; older ones are dropped.
+pub const INJECTION_RUNS_KEPT: usize = 100;
+
 /// Longest trigger, action, and reason, in characters (docs/memory-v2.md, data model).
 pub const TRIGGER_CHARS: usize = 140;
 pub const ACTION_CHARS: usize = 240;
@@ -479,7 +482,35 @@ impl SqliteStore {
         report.retired.extend(global.retired);
         report.capped += global.capped;
         report.core += global.core;
+        self.compact_storage()?;
         Ok(Some(report))
+    }
+
+    /// Keeps the database file small. The `injections` table gains a row every time a
+    /// record is shown, and only recent runs are ever read back, so rows of runs before
+    /// the newest `INJECTION_RUNS_KEPT` are dropped. When most of the file is free pages
+    /// after that, it is rewritten.
+    pub fn compact_storage(&mut self) -> Result<(), MemoryError> {
+        self.conn
+            .execute(
+                "DELETE FROM injections WHERE run_id NOT IN (
+                    SELECT run_id FROM injections GROUP BY run_id
+                    ORDER BY MAX(rowid) DESC LIMIT ?1)",
+                params![INJECTION_RUNS_KEPT as i64],
+            )
+            .map_err(backend)?;
+        let pages: i64 = self
+            .conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .map_err(backend)?;
+        let free: i64 = self
+            .conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .map_err(backend)?;
+        if pages > 256 && free * 4 > pages {
+            self.conn.execute_batch("VACUUM").map_err(backend)?;
+        }
+        Ok(())
     }
 
     /// The tier 1 sweep over one project's records (`Some`) or the global records

@@ -9,6 +9,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Checkpoints kept per run.
+pub const CHECKPOINTS_KEPT: usize = 20;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS runs (
   run_id TEXT PRIMARY KEY,
@@ -501,6 +504,8 @@ impl TaskStore {
             .map_err(db)
     }
 
+    /// Adds a checkpoint and keeps only the newest `CHECKPOINTS_KEPT` of the run, plus
+    /// the newest one with a git commit.
     pub fn add_checkpoint(
         &self,
         run_id: &str,
@@ -522,7 +527,19 @@ impl TaskStore {
                 ],
             )
             .map_err(db)?;
-        Ok(self.conn.last_insert_rowid() as u64)
+        let id = self.conn.last_insert_rowid() as u64;
+        // Only the newest checkpoints are read back, and the newest one with a commit is
+        // what a rollback goes to. Older ones are dropped so a long run does not keep
+        // hundreds of full state snapshots.
+        self.conn
+            .execute(
+                "DELETE FROM checkpoints WHERE run_id = ?1
+                   AND id NOT IN (SELECT id FROM checkpoints WHERE run_id = ?1 ORDER BY id DESC LIMIT ?2)
+                   AND id IS NOT (SELECT MAX(id) FROM checkpoints WHERE run_id = ?1 AND git_commit IS NOT NULL)",
+                params![run_id, CHECKPOINTS_KEPT as i64],
+            )
+            .map_err(db)?;
+        Ok(id)
     }
 
     /// Checkpoints in the order they were taken.
@@ -681,6 +698,16 @@ mod tests {
         assert_eq!(checkpoints.len(), 2);
         assert_eq!(checkpoints[1].task, Some(1));
         assert_eq!(checkpoints[1].git_commit.as_deref(), Some("abc123"));
+        // Many more: only the newest are kept, and the last one with a commit stays.
+        for seq in 0..50 {
+            store
+                .add_checkpoint("r1", None, 100 + seq, &json!({}), None)
+                .unwrap();
+        }
+        let kept = store.checkpoints("r1").unwrap();
+        assert_eq!(kept.len(), CHECKPOINTS_KEPT + 1);
+        assert_eq!(kept[0].git_commit.as_deref(), Some("abc123"));
+        assert_eq!(kept.last().unwrap().event_seq, 149);
         assert_eq!(checkpoints[0].snapshot["tree"], "a");
     }
 }

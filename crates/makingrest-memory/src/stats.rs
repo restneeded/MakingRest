@@ -177,4 +177,34 @@ mod tests {
         let one = store.health(Some(&project)).unwrap();
         assert_eq!(one.total, 1);
     }
+
+    #[test]
+    fn only_the_newest_runs_keep_their_injection_rows() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let a = store
+            .record(failure(Scope::Project("demo".into()), "fp:a"))
+            .unwrap();
+        let runs = crate::tidy::INJECTION_RUNS_KEPT + 5;
+        for n in 0..runs {
+            store
+                .log_injection(
+                    &format!("run-{n}"),
+                    1,
+                    crate::InjectionPhase::Step,
+                    &[(a, 5)],
+                )
+                .unwrap();
+        }
+        store.compact_storage().unwrap();
+        assert!(store.injections_for_run("run-0").unwrap().is_empty());
+        assert!(store.injections_for_run("run-4").unwrap().is_empty());
+        assert_eq!(store.injections_for_run("run-5").unwrap().len(), 1);
+        assert_eq!(
+            store
+                .injections_for_run(&format!("run-{}", runs - 1))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }

@@ -1203,6 +1203,10 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         project_id: Some(project_id),
         memory: memory_capture(&config.memory)?,
         compact_at_tokens: compact_threshold(args.compact_at, &config, capabilities.context_window),
+        disk: makingrest_core::supervisor::DiskBudget::from_gb(
+            config.run.disk_warn_gb,
+            config.run.disk_stop_gb,
+        ),
         verify_timeout_secs: args.verify_timeout.as_secs().max(1),
         git_checkpoints: args.git_checkpoints,
         model_spec: Some(stored_spec),
@@ -1239,6 +1243,22 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         }
         _ => None,
     };
+    if let Some(keep) = config.run.keep_runs.filter(|&n| n > 0) {
+        let store = TaskStore::open(&state_dir.join(GOALS_DB)).ok();
+        // A run that can still be resumed is kept, however old.
+        let removed = paths::prune_runs(&state_dir, keep as usize, |id| {
+            store
+                .as_ref()
+                .and_then(|s| s.run(id).ok().flatten())
+                .is_some_and(|r| !r.status.is_done())
+        });
+        if !removed.is_empty() {
+            eprintln!(
+                "removed {} old run folders (keep_runs = {keep})",
+                removed.len()
+            );
+        }
+    }
     let log_path = paths::events_path(&state_dir, &run_id);
     let log = JsonlEventLog::create(&log_path).map_err(|e| e.to_string())?;
     eprintln!("run {run_id}");
@@ -1657,7 +1677,11 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
     };
     if let Some(d) = settings.desktop.as_mut() {
         // The run keeps the control it had unless a flag says otherwise.
-        d.scope.allow_control = resumed_control(d.scope.allow_control, args.allow_control, args.no_allow_control);
+        d.scope.allow_control = resumed_control(
+            d.scope.allow_control,
+            args.allow_control,
+            args.no_allow_control,
+        );
     } else if args.allow_control {
         return Err(
             "this run was started without a desktop scope, so there is nothing to control".into(),

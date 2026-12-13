@@ -74,7 +74,7 @@ The judge is `--judge-model`, or the run's own model when it is a real one that 
 
 Manual checks are not supported, and a goal file that uses one is refused. Budgets are steps and wall clock time only (`--max-steps`, `--max-time`). There is no money budget.
 
-Each time a check passes for the first time, the runtime takes a checkpoint: a snapshot of the task list, a hash of the working folder, and the run state, plus a git commit when `--git-checkpoints` is on. Checkpoints are in `goals.db` in the state folder.
+Each time a check passes for the first time, the runtime takes a checkpoint: a snapshot of the task list, a hash of the working folder, and the run state, plus a git commit when `--git-checkpoints` is on. Checkpoints are in `goals.db` in the state folder; each run keeps its newest 20, plus the newest one with a git commit. New files over 20 MB, and dumps, archives, and disk images over 1 MB, are left out of git checkpoints and snapshots, so a run's output never ends up in the repository's history, and a rollback leaves them where they are.
 
 ## Resuming a run
 
@@ -343,7 +343,7 @@ Each run gets `runs/<run id>/events.jsonl` in that folder. The task store and ch
 {"seq":4,"at_ms":1796741068123,"kind":"tool_result","data":{"step":1,"id":"fake_1_0","name":"write_file","ok":true,"content":"wrote 5 bytes to hello.txt"}}
 ```
 
-Event kinds are `run_started`, `user_message`, `model_message`, `tool_call`, `tool_result`, `model_error`, `run_ended`, `run_resumed`, `verification`, `checkpoint`, `memory`, `stuck`, `compaction`, and `desktop`. A `desktop` event is written for every mouse or keyboard action and for every refusal, with the reason. Messages the runtime adds, such as check reports and memory briefings, are `user_message` events from `runtime`. A `model_message` includes any reasoning the model returned with the reply. Each line is flushed to disk before the next step, so the log is readable after a crash. Images attached with `--image` are logged by name and size only. Screenshots are saved as PNG files in `runs/<run id>/screens` and logged by path, so a resumed run shows the model the same pictures.
+Event kinds are `run_started`, `user_message`, `model_message`, `tool_call`, `tool_result`, `model_error`, `run_ended`, `run_resumed`, `verification`, `checkpoint`, `memory`, `stuck`, `compaction`, and `desktop`. A `desktop` event is written for every mouse or keyboard action and for every refusal, with the reason. Messages the runtime adds, such as check reports and memory briefings, are `user_message` events from `runtime`. A `model_message` includes any reasoning the model returned with the reply. Each line is written out before the next step, so the log is readable after the process is killed; it is forced onto the disk at once for starts, ends, resumes, checkpoints, and compactions, and otherwise at most every two seconds. Images attached with `--image` are logged by name and size only. Screenshots are saved as JPEG files, at the size the model saw, in `runs/<run id>/screens` and logged by path, so a resumed run shows the model the same pictures.
 
 To read a log:
 
@@ -470,12 +470,17 @@ git_checkpoints = false
 when_stuck = "normal"         # early, normal, or patient
 monitor = "primary"           # primary, all, or a stable monitor id
 research = true               # web_search and web_fetch; false turns them off
+disk_warn_gb = 5              # tell the model once a run has added this much; 0 is off
+disk_stop_gb = 50             # pause the run once it has added this much; 0 is off
+keep_runs = 0                 # keep only the newest run folders; 0 keeps them all
 
 [compaction]
 compact_at = 256000
 ```
 
 Checks given with `--verify` or `--visual` replace the default checks for that run, and `--no-default-checks` skips them. Windows or apps given with `--window` or `--process` replace the default ones. `--no-allow-control` turns control off for one run when the default turns it on. `when_stuck` sets how soon a run counts as stuck: `early` changes course after fewer repeats, `patient` waits longer.
+
+Every five steps the run measures how much it has added to the working folder. Past `disk_warn_gb` the model is told once, with the biggest files written since the run started. Past `disk_stop_gb` the run is paused with the same list; make room or raise the limit, then resume it. With `keep_runs`, starting a run removes the folders of older runs beyond that many, except runs that can still be resumed; an executor's folder goes with its planner's.
 
 ## The desktop app
 

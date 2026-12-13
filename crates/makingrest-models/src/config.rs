@@ -132,6 +132,15 @@ pub struct RunSection {
     pub monitor: Option<String>,
     /// Give the model `web_search` and `web_fetch`. On unless this is `false`.
     pub research: Option<bool>,
+    /// Tell the model once the run has added this many gigabytes to the working folder.
+    /// Default 5. 0 turns the warning off.
+    pub disk_warn_gb: Option<u64>,
+    /// Pause the run once it has added this many gigabytes to the working folder, so it
+    /// can be resumed after making room. Default 50. 0 turns the limit off.
+    pub disk_stop_gb: Option<u64>,
+    /// Keep only this many of the newest run folders, removing older finished ones when a
+    /// run starts. Default 0, which keeps every run.
+    pub keep_runs: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]

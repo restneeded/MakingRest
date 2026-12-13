@@ -92,7 +92,7 @@ pub fn diff(dir: &Path) -> Result<String, GitError> {
 /// Commits everything in the working tree and returns the commit id. When there is
 /// nothing to commit it returns the current commit instead of making an empty one.
 pub fn commit_checkpoint(dir: &Path, message: &str) -> Result<String, GitError> {
-    git(dir, &["add", "-A"])?;
+    add_all(dir, &[], &[])?;
     let nothing_staged = Command::new("git")
         .args(["diff", "--cached", "--quiet"])
         .current_dir(dir)
@@ -137,12 +137,7 @@ pub fn snapshot(dir: &Path, message: &str) -> Result<String, GitError> {
     ];
     let result = (|| {
         let (top, _) = repo_root(dir)?;
-        git_with(
-            &top,
-            &["-c", "core.autocrlf=false", "add", "-A"],
-            &env,
-            None,
-        )?;
+        add_all(&top, &["-c", "core.autocrlf=false"], &env)?;
         let tree = git_with(&top, &["write-tree"], &env, None)?;
         let parent = git(&top, &["rev-parse", "--verify", "-q", "HEAD"]).ok();
         let mut args = vec!["commit-tree", tree.as_str(), "-m", message];
@@ -242,8 +237,71 @@ pub fn apply_patch(dir: &Path, patch: &str) -> Result<(), GitError> {
 
 /// Puts the working tree back to `commit`, dropping later changes and untracked files.
 pub fn rollback_to(dir: &Path, commit: &str) -> Result<(), GitError> {
+    // Big new files were never in a checkpoint, so a rollback leaves them where they are
+    // instead of deleting what it cannot bring back.
+    let kept = kept_out(dir)?;
     git(dir, &["reset", "-q", "--hard", commit])?;
-    git(dir, &["clean", "-q", "-fd"])?;
+    let mut args = vec!["clean", "-q", "-fd"];
+    for path in &kept {
+        args.extend(["-e", path.as_str()]);
+    }
+    git(dir, &args)?;
+    Ok(())
+}
+
+/// New files over this size are left out of checkpoints and snapshots.
+pub const SNAPSHOT_FILE_MAX: u64 = 20 * 1024 * 1024;
+/// New files with these extensions are left out once they pass `SNAPSHOT_ARCHIVE_MAX`:
+/// memory dumps, archives, and disk images, which a run makes as output, not as work.
+const ARCHIVE_EXTENSIONS: &[&str] = &[
+    "dmp", "mdmp", "hdmp", "zip", "7z", "rar", "tar", "gz", "tgz", "xz", "bz2", "zst", "iso",
+    "vhd", "vhdx", "img", "cab", "msi",
+];
+const SNAPSHOT_ARCHIVE_MAX: u64 = 1024 * 1024;
+
+/// Whether a new file of this name and size stays out of checkpoints.
+pub fn too_big_to_snapshot(path: &str, size: u64) -> bool {
+    let extension = Path::new(path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    size > SNAPSHOT_FILE_MAX
+        || (size > SNAPSHOT_ARCHIVE_MAX && ARCHIVE_EXTENSIONS.contains(&extension.as_str()))
+}
+
+/// Untracked, unignored files under `dir` that `too_big_to_snapshot` keeps out, as paths
+/// relative to `dir` with forward slashes.
+pub fn kept_out(dir: &Path) -> Result<Vec<String>, GitError> {
+    let listed = git(dir, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    Ok(listed
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .filter(|p| {
+            std::fs::metadata(dir.join(p))
+                .map(|m| too_big_to_snapshot(p, m.len()))
+                .unwrap_or(false)
+        })
+        .map(str::to_string)
+        .collect())
+}
+
+/// `git add -A`, leaving out new files that are too big to snapshot. Without this a run
+/// that writes a large dump or log would copy it into the repository's objects at every
+/// checkpoint, where it stays even after the file is deleted.
+fn add_all(dir: &Path, config: &[&str], env: &[(&str, &std::ffi::OsStr)]) -> Result<(), GitError> {
+    let kept = kept_out(dir)?;
+    let mut args: Vec<&str> = config.to_vec();
+    args.extend(["add", "-A"]);
+    if kept.is_empty() {
+        git_with(dir, &args, env, None)?;
+        return Ok(());
+    }
+    let mut pathspecs = String::from(".\0");
+    for path in &kept {
+        pathspecs.push_str(&format!(":(exclude,literal){path}\0"));
+    }
+    args.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
+    git_with(dir, &args, env, Some(&pathspecs))?;
     Ok(())
 }
 
@@ -281,6 +339,33 @@ mod tests {
         rollback_to(path, &first).unwrap();
         assert_eq!(fs::read_to_string(path.join("a.txt")).unwrap(), "first");
         assert!(!path.join("junk.txt").exists());
+    }
+
+    #[test]
+    fn big_new_files_stay_out_of_checkpoints_and_survive_a_rollback() {
+        let Some(dir) = repo() else {
+            eprintln!("git is not available, skipping");
+            return;
+        };
+        let path = dir.path();
+        fs::write(path.join("a.txt"), "first").unwrap();
+        fs::create_dir_all(path.join("dumps")).unwrap();
+        fs::write(path.join("dumps/crash.dmp"), vec![1u8; 2 * 1024 * 1024]).unwrap();
+        fs::write(path.join("small.zip"), vec![1u8; 100]).unwrap();
+        let first = commit_checkpoint(path, "checkpoint").unwrap();
+        let committed = git(path, &["ls-tree", "-r", "--name-only", &first]).unwrap();
+        assert!(committed.contains("a.txt"));
+        assert!(committed.contains("small.zip"));
+        assert!(!committed.contains("crash.dmp"), "{committed}");
+        let snap = snapshot(path, "snap").unwrap();
+        let snapped = git(path, &["ls-tree", "-r", "--name-only", &snap]).unwrap();
+        assert!(!snapped.contains("crash.dmp"), "{snapped}");
+        fs::write(path.join("junk.txt"), "junk").unwrap();
+        rollback_to(path, &first).unwrap();
+        assert!(path.join("dumps/crash.dmp").exists());
+        assert!(!path.join("junk.txt").exists());
+        assert!(too_big_to_snapshot("x.bin", SNAPSHOT_FILE_MAX + 1));
+        assert!(!too_big_to_snapshot("x.bin", SNAPSHOT_FILE_MAX));
     }
 
     #[test]

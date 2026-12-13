@@ -29,6 +29,7 @@ fn settings() -> SupervisorSettings {
         project_id: None,
         memory: MemoryCapture::default(),
         compact_at_tokens: COMPACT_AT,
+        disk: Default::default(),
         verify_timeout_secs: 60,
         git_checkpoints: false,
         model_spec: None,

@@ -750,6 +750,7 @@ pub fn cmd_drive(args: DriveArgs) -> Result<ExitCode, String> {
         project_id: None,
         memory: crate::memory_capture(&config.memory)?,
         compact_at_tokens: makingrest_core::tokens::DEFAULT_COMPACT_AT,
+        disk: Default::default(),
         verify_timeout_secs: 60,
         git_checkpoints: false,
         model_spec: None,

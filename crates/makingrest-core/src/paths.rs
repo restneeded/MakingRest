@@ -58,6 +58,43 @@ pub fn is_executor_run(state_dir: &Path, run_id: &str) -> bool {
     run_dir(state_dir, run_id).join(EXECUTOR_MARK).is_file()
 }
 
+/// Removes the folders of runs older than the newest `keep`, except those `keep_run` says
+/// to keep (a run that can still be resumed, say). Executor runs a planner started in
+/// processes of their own go with their planner and do not count. Returns the removed
+/// run ids, oldest first.
+pub fn prune_runs(state_dir: &Path, keep: usize, keep_run: impl Fn(&str) -> bool) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(runs_dir(state_dir)) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    ids.sort();
+    let (executors, planners): (Vec<String>, Vec<String>) = ids
+        .into_iter()
+        .partition(|id| is_executor_run(state_dir, id));
+    let old = planners.len().saturating_sub(keep);
+    let mut removed = Vec::new();
+    for id in &planners[..old] {
+        if keep_run(id) {
+            continue;
+        }
+        if std::fs::remove_dir_all(run_dir(state_dir, id)).is_err() {
+            continue;
+        }
+        for executor in &executors {
+            let mark = run_dir(state_dir, executor).join(EXECUTOR_MARK);
+            if std::fs::read_to_string(&mark).is_ok_and(|planner| planner.trim() == id) {
+                let _ = std::fs::remove_dir_all(run_dir(state_dir, executor));
+            }
+        }
+        removed.push(id.clone());
+    }
+    removed
+}
+
 pub fn events_path(state_dir: &Path, run_id: &str) -> PathBuf {
     run_dir(state_dir, run_id).join("events.jsonl")
 }
@@ -114,6 +151,33 @@ pub fn desktop_dir() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn old_runs_are_pruned_with_their_executors_and_kept_ones_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        for id in [
+            "20260101T000000Z-a",
+            "20260102T000000Z-b",
+            "20260103T000000Z-c",
+            "20260104T000000Z-d",
+        ] {
+            std::fs::create_dir_all(run_dir(state, id)).unwrap();
+        }
+        let exec = "20260101T000000Z-a-x1";
+        std::fs::create_dir_all(run_dir(state, exec)).unwrap();
+        std::fs::write(
+            run_dir(state, exec).join(EXECUTOR_MARK),
+            "20260101T000000Z-a",
+        )
+        .unwrap();
+        let removed = prune_runs(state, 2, |id| id.ends_with("-b"));
+        assert_eq!(removed, ["20260101T000000Z-a"]);
+        assert!(!run_dir(state, exec).exists());
+        assert!(run_dir(state, "20260102T000000Z-b").exists());
+        assert!(run_dir(state, "20260104T000000Z-d").exists());
+        assert!(prune_runs(state, 0, |_| true).is_empty());
+    }
     use super::*;
 
     #[test]

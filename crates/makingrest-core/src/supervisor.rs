@@ -46,7 +46,7 @@ use crate::replay::replay;
 use crate::stuck::{EXECUTOR_LADDER, Ladder, Rung, StuckConfig, StuckSignal, StuckState};
 use crate::tokens::{compaction_threshold, estimate_request};
 use crate::usage::{TokenTotals, totals_from_events};
-use crate::worktree::{file_hash, tree_hash};
+use crate::worktree::{file_hash, largest_since, tree_hash, tree_size};
 use makingrest_control::StopSignal;
 use makingrest_goal::{
     GoalContract, RunStatus, StoreError, TaskStatus, TaskStore, Verdict, Verifier, add_worktree,
@@ -77,7 +77,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub const VERIFY_TOOL: &str = "verify";
 pub const NOTE_TOOL: &str = "memory_note";
@@ -204,7 +204,46 @@ pub struct SupervisorSettings {
     /// caller sets it from the state folder and the run id.
     #[serde(skip)]
     pub run_dir: Option<PathBuf>,
+    /// How much the run may add to the working folder.
+    #[serde(default)]
+    pub disk: DiskBudget,
 }
+
+/// How much a run may add to its working folder before the model is told, and before the
+/// run is paused. A run that writes dumps, captures, or archives in a loop can otherwise
+/// fill a drive. 0 turns a limit off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskBudget {
+    pub warn_bytes: u64,
+    pub stop_bytes: u64,
+}
+
+pub const GIB: u64 = 1024 * 1024 * 1024;
+
+impl Default for DiskBudget {
+    fn default() -> Self {
+        Self {
+            warn_bytes: 5 * GIB,
+            stop_bytes: 50 * GIB,
+        }
+    }
+}
+
+impl DiskBudget {
+    /// From gigabyte settings, with the defaults where none is set.
+    pub fn from_gb(warn: Option<u64>, stop: Option<u64>) -> Self {
+        let default = Self::default();
+        Self {
+            warn_bytes: warn.map_or(default.warn_bytes, |gb| gb.saturating_mul(GIB)),
+            stop_bytes: stop.map_or(default.stop_bytes, |gb| gb.saturating_mul(GIB)),
+        }
+    }
+}
+
+/// The disk budget is measured every this many steps.
+const DISK_CHECK_EVERY: u32 = 5;
+/// Most files the disk measure looks at.
+const DISK_FILES_MAX: usize = 200_000;
 
 /// Where an executor's run belongs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -470,6 +509,12 @@ struct RunState {
     /// not show them again until a compaction starts the conversation over.
     #[serde(default)]
     briefed: Vec<u64>,
+    /// Bytes in the working folder when the run started, and when (ms since the epoch).
+    #[serde(default)]
+    disk_start: Option<(u64, u64)>,
+    /// The model was told the run passed the disk warning.
+    #[serde(default)]
+    disk_warned: bool,
 }
 
 /// The system prompt for supervised runs.
@@ -1827,6 +1872,9 @@ impl<'a> Supervisor<'a> {
             self.step_screen = None;
             prune_screenshots(&mut self.messages);
             self.trim_old_output()?;
+            if let Some(end) = self.check_disk()? {
+                return Ok(end);
+            }
 
             // Every reply should be a tool call, since `finish` is one. A plain answer is
             // only right when the person has just said something.
@@ -2372,6 +2420,16 @@ impl<'a> Supervisor<'a> {
             )),
         };
         let trees = std::path::absolute(&trees).unwrap_or(trees);
+        // Worktrees an earlier session of this run left when it was killed take room
+        // and would collide with the new ones.
+        if let Ok(entries) = std::fs::read_dir(&trees) {
+            for entry in entries.filter_map(Result::ok) {
+                let path = entry.path();
+                if remove_worktree(&top, &path).is_err() {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
+        }
         let cap = self
             .settings
             .executor_max_steps
@@ -4444,6 +4502,62 @@ impl<'a> Supervisor<'a> {
         estimate_request(&self.messages, &self.specs).max(self.reported_tokens)
     }
 
+    /// Measures how much the run has added to the working folder, every
+    /// `DISK_CHECK_EVERY` steps. Past the warning, the model is told once, with the
+    /// biggest files written since the run started; past the limit, the run is paused.
+    fn check_disk(&mut self) -> Result<Option<Outcome>, SupervisorError> {
+        let budget = self.settings.disk;
+        if budget.warn_bytes == 0 && budget.stop_bytes == 0 {
+            return Ok(None);
+        }
+        let workdir = self.ctx.workdir.clone();
+        let Some((start, since_ms)) = self.state.disk_start else {
+            let (_, bytes) = tree_size(&workdir, DISK_FILES_MAX);
+            self.state.disk_start = Some((bytes, crate::eventlog::now_ms()));
+            return Ok(None);
+        };
+        if self.steps % DISK_CHECK_EVERY != 0 {
+            return Ok(None);
+        }
+        let (_, bytes) = tree_size(&workdir, DISK_FILES_MAX);
+        let added = bytes.saturating_sub(start);
+        let over_stop = budget.stop_bytes > 0 && added >= budget.stop_bytes;
+        let over_warn = budget.warn_bytes > 0 && added >= budget.warn_bytes;
+        if !over_stop && (!over_warn || self.state.disk_warned) {
+            return Ok(None);
+        }
+        let since = UNIX_EPOCH + Duration::from_millis(since_ms);
+        let biggest: Vec<String> = largest_since(&workdir, since, 5, DISK_FILES_MAX)
+            .into_iter()
+            .map(|(path, size)| format!("{path} ({})", human_bytes(size)))
+            .collect();
+        let listed = if biggest.is_empty() {
+            String::new()
+        } else {
+            format!(" The biggest files written since it started: {}.", biggest.join(", "))
+        };
+        self.event(
+            EventKind::Memory,
+            json!({"step": self.steps, "action": "disk_budget", "added_bytes": added, "stopped": over_stop}),
+        )?;
+        if over_stop {
+            return Ok(Some(Outcome::Stopped {
+                reason: format!(
+                    "the run has added {} to the working folder, past the limit of {}.{listed} Make room, or raise disk_stop_gb under [run], then resume.",
+                    human_bytes(added),
+                    human_bytes(budget.stop_bytes)
+                ),
+            }));
+        }
+        self.state.disk_warned = true;
+        self.pending_notes.push(format!(
+            "Disk: this run has added {} to the working folder.{listed} Write only what the goal needs, keep big outputs small or delete them when done, and do not repeat large dumps or captures. The run is paused at {}.",
+            human_bytes(added),
+            human_bytes(budget.stop_bytes)
+        ));
+        Ok(None)
+    }
+
     /// For a `read_file` that returns exactly what an earlier read in this conversation
     /// returned, a short note in place of the same text again. The earlier output must
     /// still be whole: nothing was trimmed or compacted since.
@@ -4824,6 +4938,17 @@ fn prune_screenshots(messages: &mut [Message]) {
     }
 }
 
+/// A size such as `3.2 GB` or `640 MB`.
+fn human_bytes(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB as f64 {
+        format!("{:.1} GB", b / GIB as f64)
+    } else {
+        format!("{:.0} MB", (b / MB).max(1.0))
+    }
+}
+
 /// Old output is trimmed once the conversation passes this share of the compaction limit.
 const TRIM_AT_SHARE: f64 = 0.6;
 /// A trim only happens when it frees at least this share of the compaction limit, so the
@@ -4907,6 +5032,39 @@ mod tests {
     use crate::eventlog::InMemoryEventLog;
     use makingrest_models::{FakeModel, FakeStep};
     use std::path::PathBuf;
+
+    #[test]
+    fn a_run_that_fills_the_disk_is_warned_then_paused() {
+        let mut h = Harness::new();
+        let blob = "x".repeat(50_000);
+        let mut steps = Vec::new();
+        for i in 0..14 {
+            steps.push(call(
+                "write_file",
+                json!({"path": format!("out/dump{i}.bin"), "content": blob}),
+            ));
+        }
+        let mut model = script(Value::Array(steps));
+        let mut tight = settings();
+        tight.disk = DiskBudget {
+            warn_bytes: 1_000,
+            stop_bytes: 400_000,
+        };
+        let report = h.start(&mut model, GoalContract::new("write dumps", 30, 600), tight);
+        let Outcome::Stopped { reason } = &report.outcome else {
+            panic!("{report:?}");
+        };
+        assert!(reason.contains("past the limit"), "{reason}");
+        assert!(reason.contains("out/dump"), "{reason}");
+        let told = h
+            .events(EventKind::UserMessage)
+            .iter()
+            .filter(|m| m["text"].as_str().unwrap_or("").starts_with("Disk: this run has added"))
+            .count();
+        assert_eq!(told, 1);
+        assert_eq!(human_bytes(3 * GIB / 2), "1.5 GB");
+        assert_eq!(human_bytes(10), "1 MB");
+    }
 
     #[test]
     fn read_only_commands_are_told_apart_from_writers() {
@@ -5133,6 +5291,7 @@ mod tests {
             project_id: None,
             memory: MemoryCapture::default(),
             compact_at_tokens: 256_000,
+            disk: Default::default(),
             verify_timeout_secs: 60,
             git_checkpoints: false,
             model_spec: None,

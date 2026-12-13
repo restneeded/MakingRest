@@ -7,8 +7,10 @@
 //! stable answer.
 
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 const SKIP_DIRS: [&str; 7] = [
@@ -37,16 +39,136 @@ pub fn tree_hash(root: &Path) -> String {
 }
 
 /// Hash of one file's bytes, or None when it cannot be read. Used to tell whether an edit
-/// changed anything.
+/// changed anything. The file is read in pieces, so a large one is not held in memory.
 pub fn file_hash(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
     Some(
-        Sha256::digest(&bytes)
+        digest_file(path)?
             .iter()
             .take(8)
             .map(|b| format!("{b:02x}"))
             .collect(),
     )
+}
+
+fn digest_file(path: &Path) -> Option<[u8; 32]> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(hasher.finalize().into())
+}
+
+/// Content digests by path, with the size and modification time they were taken at. The
+/// fingerprint runs after every step, and most files have not changed since the last one,
+/// so it reads only the files whose size or time moved.
+type DigestCache = HashMap<PathBuf, (u64, u128, [u8; 32])>;
+static DIGESTS: Mutex<Option<DigestCache>> = Mutex::new(None);
+/// The cache is dropped and rebuilt past this many entries.
+const DIGESTS_MAX: usize = 100_000;
+
+fn cached_digest(path: &Path, len: u64, modified: u128) -> Option<[u8; 32]> {
+    let mut guard = DIGESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(HashMap::new);
+    if let Some(&(l, m, digest)) = cache.get(path)
+        && l == len
+        && m == modified
+        && modified != 0
+    {
+        return Some(digest);
+    }
+    let digest = digest_file(path)?;
+    if cache.len() >= DIGESTS_MAX {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), (len, modified, digest));
+    Some(digest)
+}
+
+/// The `n` biggest files under `root` modified at or after `since`, `.git` left out, as
+/// paths relative to `root` with their sizes, biggest first. Looks at most at
+/// `max_files` files.
+pub fn largest_since(
+    root: &Path,
+    since: std::time::SystemTime,
+    n: usize,
+    max_files: usize,
+) -> Vec<(String, u64)> {
+    let mut found: Vec<(String, u64)> = Vec::new();
+    let mut seen = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if entry.file_name() != ".git" {
+                    stack.push(entry.path());
+                }
+                continue;
+            }
+            seen += 1;
+            if seen > max_files {
+                break;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.modified().is_ok_and(|m| m >= since) {
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                found.push((rel, meta.len()));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    found.truncate(n);
+    found
+}
+
+/// The number of files and their total size under `root`, build and tool folders
+/// included except `.git`, up to `max_files` files. Reads no content.
+pub fn tree_size(root: &Path, max_files: usize) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if entry.file_name() != ".git" {
+                    stack.push(entry.path());
+                }
+            } else if kind.is_file() {
+                files += 1;
+                bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if files >= max_files {
+                    return (files, bytes);
+                }
+            }
+        }
+    }
+    (files, bytes)
 }
 
 fn walk(root: &Path, dir: &Path, hasher: &mut Sha256, count: &mut usize) {
@@ -82,16 +204,18 @@ fn walk(root: &Path, dir: &Path, hasher: &mut Sha256, count: &mut usize) {
                 continue;
             };
             hasher.update(meta.len().to_le_bytes());
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
             if meta.len() <= MAX_CONTENT_BYTES {
-                if let Ok(bytes) = fs::read(&path) {
-                    hasher.update(&bytes);
+                if let Some(digest) = cached_digest(&path, meta.len(), modified) {
+                    hasher.update(digest);
                 }
-            } else if let Ok(modified) = meta.modified() {
-                let secs = modified
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                hasher.update(secs.to_le_bytes());
+            } else {
+                hasher.update(modified.to_le_bytes());
             }
         }
     }
@@ -114,5 +238,45 @@ mod tests {
         assert_ne!(first, tree_hash(dir.path()));
         assert!(file_hash(&dir.path().join("a.txt")).is_some());
         assert!(file_hash(&dir.path().join("missing.txt")).is_none());
+    }
+
+    #[test]
+    fn a_rewrite_with_the_same_size_still_changes_the_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        fs::write(&file, "aaaa").unwrap();
+        let first = tree_hash(dir.path());
+        // Same length, new content, and a later time, as an editor would leave it.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&file, "bbbb").unwrap();
+        assert_ne!(first, tree_hash(dir.path()));
+        assert_eq!(tree_hash(dir.path()), tree_hash(dir.path()));
+    }
+
+    #[test]
+    fn the_biggest_new_files_are_listed_first() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("old.bin"), vec![0u8; 5000]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let since = std::time::SystemTime::now() - std::time::Duration::from_millis(5);
+        fs::create_dir_all(dir.path().join("out")).unwrap();
+        fs::write(dir.path().join("out/big.bin"), vec![0u8; 3000]).unwrap();
+        fs::write(dir.path().join("small.txt"), "x").unwrap();
+        let found = largest_since(dir.path(), since, 5, 100);
+        assert_eq!(found[0], ("out/big.bin".to_string(), 3000));
+        assert!(!found.iter().any(|(p, _)| p == "old.bin"));
+        assert_eq!(largest_since(dir.path(), since, 1, 100).len(), 1);
+    }
+
+    #[test]
+    fn tree_size_counts_files_and_bytes_but_not_git() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.bin"), vec![0u8; 1000]).unwrap();
+        fs::create_dir_all(dir.path().join("out/deep")).unwrap();
+        fs::write(dir.path().join("out/deep/b.bin"), vec![0u8; 500]).unwrap();
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        fs::write(dir.path().join(".git/pack"), vec![0u8; 9999]).unwrap();
+        assert_eq!(tree_size(dir.path(), 100), (2, 1500));
+        assert_eq!(tree_size(dir.path(), 1).0, 1);
     }
 }
