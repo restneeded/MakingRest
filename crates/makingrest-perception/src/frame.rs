@@ -207,6 +207,31 @@ impl Frame {
         Ok(out)
     }
 
+    /// Encodes the frame as a JPEG at `quality` (1 to 100), with no alpha. A screenshot is
+    /// several times smaller this way than as a PNG, on disk and on the wire.
+    pub fn to_jpeg(&self, quality: u8) -> Result<Vec<u8>, PerceptionError> {
+        if self.is_empty() {
+            return Err(PerceptionError::BadFrame("the frame is empty".into()));
+        }
+        let rgb: Vec<u8> = self
+            .rgba
+            .chunks_exact(4)
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        let mut out = Vec::new();
+        let encoder =
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
+        image::ImageEncoder::write_image(
+            encoder,
+            &rgb,
+            self.width,
+            self.height,
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| PerceptionError::Image(e.to_string()))?;
+        Ok(out)
+    }
+
     /// Decodes a PNG, JPEG, GIF, or WebP image, found by its first bytes and not by its
     /// name. A GIF gives its first frame. A JPEG with a camera rotation is turned upright.
     pub fn from_image_bytes(bytes: &[u8]) -> Result<Self, PerceptionError> {

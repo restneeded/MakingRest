@@ -4,7 +4,7 @@
 //! crate.
 
 use base64::Engine;
-use makingrest_core::eventlog::{EventKind, read_events};
+use makingrest_core::eventlog::{Event, EventKind, read_events_from, scan_events};
 use makingrest_core::usage::{RoleTokens, TokenStats, role_totals, stats_from_events};
 use makingrest_core::{draft, inbox, paths};
 use makingrest_goal::{RunStatus, TaskStatus, TaskStore};
@@ -505,25 +505,100 @@ pub fn open_tasks(state_dir: &Path) -> Option<TaskStore> {
         .flatten()
 }
 
+/// What the run list needs from a run's log, kept so the list does not read every log
+/// again on every refresh.
+#[derive(Debug, Clone, Default)]
+struct LogFacts {
+    started: Option<Event>,
+    ended: Option<Event>,
+    steps: u64,
+    tool_calls: u64,
+    last_event_ms: u64,
+    tokens: TokenStats,
+    roles: Vec<RoleTokens>,
+}
+
+/// Facts by log path, with the size and modification time they were read at.
+type FactsCache = HashMap<PathBuf, (u64, u128, LogFacts)>;
+static FACTS: std::sync::Mutex<Option<FactsCache>> = std::sync::Mutex::new(None);
+
+/// Reads the facts of one log. Tool results and messages, most of a long log, are skipped
+/// without being parsed, since nothing in the summary comes from them.
+fn log_facts(path: &Path) -> LogFacts {
+    let stamp = fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().map(|t| to_ms(t) as u128).unwrap_or(0)));
+    if let Some((len, modified)) = stamp {
+        let guard = FACTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((l, m, facts)) = guard.as_ref().and_then(|c| c.get(path))
+            && *l == len
+            && *m == modified
+        {
+            return facts.clone();
+        }
+    }
+    let tool_calls = std::cell::Cell::new(0u64);
+    let last_ms = std::cell::Cell::new(0u64);
+    let mut events: Vec<Event> = Vec::new();
+    let heavy = |kind: &str| matches!(kind, "tool_result" | "user_message" | "tool_call");
+    let _ = scan_events(
+        path,
+        0,
+        |outer, inner| {
+            if outer == "tool_call" {
+                tool_calls.set(tool_calls.get() + 1);
+            }
+            !heavy(outer) && !heavy(inner)
+        },
+        |event| {
+            last_ms.set(event.at_ms);
+            events.push(event);
+        },
+    );
+    let facts = LogFacts {
+        started: events
+            .iter()
+            .find(|e| e.kind == EventKind::RunStarted)
+            .cloned(),
+        ended: events
+            .iter()
+            .rev()
+            .find(|e| e.kind == EventKind::RunEnded)
+            .cloned(),
+        steps: events
+            .iter()
+            .filter(|e| e.kind == EventKind::ModelMessage)
+            .count() as u64,
+        tool_calls: tool_calls.get(),
+        // A skipped event can be the last one; the file's own time stands in for it then.
+        last_event_ms: last_ms.get().max(stamp.map_or(0, |(_, m)| m as u64)),
+        tokens: stats_from_events(&events),
+        roles: role_totals(&events),
+    };
+    if let Some((len, modified)) = stamp {
+        let mut guard = FACTS.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = guard.get_or_insert_with(HashMap::new);
+        if cache.len() > 2_000 {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), (len, modified, facts.clone()));
+    }
+    facts
+}
+
 pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bool) -> RunSummary {
-    let events = read_events(&paths::events_path(state_dir, id)).unwrap_or_default();
-    let started = events.iter().find(|e| e.kind == EventKind::RunStarted);
+    let facts = log_facts(&paths::events_path(state_dir, id));
+    let started = facts.started.as_ref();
     let field = |key: &str| {
         started
             .and_then(|e| e.data[key].as_str())
             .unwrap_or("")
             .to_string()
     };
-    let ended = events.iter().rev().find(|e| e.kind == EventKind::RunEnded);
-    let steps = events
-        .iter()
-        .filter(|e| e.kind == EventKind::ModelMessage)
-        .count() as u64;
-    let tool_calls = events
-        .iter()
-        .filter(|e| e.kind == EventKind::ToolCall)
-        .count() as u64;
-    let last_event_ms = events.last().map(|e| e.at_ms).unwrap_or(0);
+    let ended = facts.ended.as_ref();
+    let steps = facts.steps;
+    let tool_calls = facts.tool_calls;
+    let last_event_ms = facts.last_event_ms;
     let record = tasks.and_then(|t| t.run(id).ok().flatten());
     let checks = tasks.and_then(|t| t.tasks(id).ok()).unwrap_or_default();
     let mut summary = RunSummary {
@@ -546,11 +621,11 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
         resumable: false,
         max_steps: None,
         live,
-        tokens: stats_from_events(&events),
+        tokens: facts.tokens.clone(),
         executor: started
             .and_then(|e| e.data["executor"].as_str())
             .map(str::to_string),
-        roles: role_totals(&events),
+        roles: facts.roles.clone(),
     };
     match record {
         Some(record) => {
@@ -615,10 +690,9 @@ pub struct EventOut {
 }
 
 pub fn events_from(state_dir: &Path, id: &str, from_seq: u64) -> Vec<EventOut> {
-    read_events(&paths::events_path(state_dir, id))
+    read_events_from(&paths::events_path(state_dir, id), from_seq)
         .unwrap_or_default()
         .into_iter()
-        .filter(|e| e.seq >= from_seq)
         .map(|e| {
             let mut data = e.data;
             // The raw reasoning blocks are for sending back to the provider, often

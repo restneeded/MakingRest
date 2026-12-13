@@ -3,11 +3,13 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What kind of thing happened in a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,13 +136,30 @@ impl EventLog for InMemoryEventLog {
     }
 }
 
-/// Event log stored as JSON lines in a file. Each append is written, flushed, and synced
-/// before it returns.
+/// Event log stored as JSON lines in a file. Each append is written and flushed to the
+/// operating system before it returns, which is all a killed process needs. Forcing it
+/// onto the disk as well, which only a power cut needs, happens for the events a resume
+/// depends on and otherwise at most every `SYNC_EVERY`.
 #[derive(Debug)]
 pub struct JsonlEventLog {
     path: PathBuf,
     file: File,
     next_seq: u64,
+    synced: Instant,
+}
+
+const SYNC_EVERY: Duration = Duration::from_secs(2);
+
+/// Events written to the disk at once, not on the next timed sync.
+fn sync_now(kind: EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::RunStarted
+            | EventKind::RunEnded
+            | EventKind::RunResumed
+            | EventKind::Checkpoint
+            | EventKind::Compaction
+    )
 }
 
 impl JsonlEventLog {
@@ -158,13 +177,15 @@ impl JsonlEventLog {
             path: path.to_path_buf(),
             file,
             next_seq: 0,
+            synced: Instant::now(),
         })
     }
 
     /// Opens an existing log to keep appending to it.
     pub fn open(path: &Path) -> Result<Self, EventLogError> {
-        let events = read_events(path)?;
-        let next_seq = events.last().map_or(0, |e| e.seq + 1);
+        // Only the last sequence number is needed, so nothing is kept but the count.
+        let mut next_seq = 0;
+        scan_events(path, 0, |_, _| true, |event| next_seq = event.seq + 1)?;
         let file = OpenOptions::new()
             .append(true)
             .open(path)
@@ -173,6 +194,7 @@ impl JsonlEventLog {
             path: path.to_path_buf(),
             file,
             next_seq,
+            synced: Instant::now(),
         })
     }
 
@@ -196,8 +218,11 @@ impl EventLog for JsonlEventLog {
         self.file
             .write_all(line.as_bytes())
             .and_then(|()| self.file.flush())
-            .and_then(|()| self.file.sync_data())
             .map_err(|e| io_error(&self.path, e))?;
+        if sync_now(kind) || self.synced.elapsed() >= SYNC_EVERY {
+            self.file.sync_data().map_err(|e| io_error(&self.path, e))?;
+            self.synced = Instant::now();
+        }
         self.next_seq += 1;
         Ok(seq)
     }
@@ -207,10 +232,7 @@ impl EventLog for JsonlEventLog {
     }
 
     fn read_from(&self, seq: u64) -> Result<Vec<Event>, EventLogError> {
-        Ok(read_events(&self.path)?
-            .into_iter()
-            .filter(|e| e.seq >= seq)
-            .collect())
+        read_events_from(&self.path, seq)
     }
 }
 
@@ -218,26 +240,162 @@ impl EventLog for JsonlEventLog {
 /// the end and not valid JSON) is skipped, since that is what a crash during append leaves.
 /// Any other bad line is an error.
 pub fn read_events(path: &Path) -> Result<Vec<Event>, EventLogError> {
-    let text = fs::read_to_string(path).map_err(|e| io_error(path, e))?;
-    let ends_cleanly = text.is_empty() || text.ends_with('\n');
-    let lines: Vec<&str> = text.split('\n').collect();
+    read_events_from(path, 0)
+}
+
+/// Where the reading of each log last stopped: the next sequence number and the byte it
+/// starts at. A window that refreshes a long run reads only what was added since.
+static RESUME_AT: Mutex<Option<HashMap<PathBuf, (u64, u64)>>> = Mutex::new(None);
+
+/// The events with `seq >= from`, read from where an earlier read of the same log ended
+/// when it ended at or before `from`.
+pub fn read_events_from(path: &Path, from: u64) -> Result<Vec<Event>, EventLogError> {
     let mut events = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        if line.trim().is_empty() {
+    scan_events(path, from, |_, _| true, |event| events.push(event))?;
+    Ok(events)
+}
+
+/// The two kinds on a line without parsing it: the event's own and, for an `executor`
+/// event, the wrapped one, which is the last `"kind":"` on the line because `kind` sorts
+/// last in the wrapper and the wrapper is the last field of the event. A quote inside a
+/// string is escaped, so these markers only ever match real keys.
+fn line_kinds(line: &str) -> (&str, &str) {
+    const MARK: &str = "\"kind\":\"";
+    let kind_at = |at: usize| {
+        let rest = &line[at + MARK.len()..];
+        &rest[..rest.find('"').unwrap_or(0)]
+    };
+    let outer = line.find(MARK).map_or("", kind_at);
+    let inner = if outer == "executor" {
+        line.rfind(MARK).map_or("", kind_at)
+    } else {
+        ""
+    };
+    (outer, inner)
+}
+
+/// The sequence number at the start of a line, `{"seq":N,`, without parsing the rest.
+fn line_seq(line: &str) -> Option<u64> {
+    let rest = line.strip_prefix("{\"seq\":")?;
+    let end = rest.find(|c: char| !c.is_ascii_digit())?;
+    rest[..end].parse().ok()
+}
+
+/// Streams the events with `seq >= from` to `each`, parsing only the lines `wanted` says
+/// yes to, given the line's kinds (see `line_kinds`). The file is read a line at a time.
+pub fn scan_events(
+    path: &Path,
+    from: u64,
+    wanted: impl Fn(&str, &str) -> bool,
+    mut each: impl FnMut(Event),
+) -> Result<(), EventLogError> {
+    let mut resume_at = None;
+    if from > 0 {
+        let guard = RESUME_AT.lock().unwrap_or_else(|e| e.into_inner());
+        resume_at = guard
+            .as_ref()
+            .and_then(|m| m.get(path))
+            .copied()
+            .filter(|&(next, _)| next <= from);
+    }
+    if let Some(at) = resume_at {
+        match scan_from(path, from, Some(at), &wanted, &mut each)? {
+            true => return Ok(()),
+            // The file is not the one the saved place was for. Read it from the start.
+            false => {}
+        }
+    }
+    scan_from(path, from, None, &wanted, &mut each).map(|_| ())
+}
+
+/// One pass of `scan_events`, from a saved place when given. False when the line at that
+/// place is not the event it should be, before anything was passed on.
+fn scan_from(
+    path: &Path,
+    from: u64,
+    resume_at: Option<(u64, u64)>,
+    wanted: &impl Fn(&str, &str) -> bool,
+    each: &mut impl FnMut(Event),
+) -> Result<bool, EventLogError> {
+    let mut file = File::open(path).map_err(|e| io_error(path, e))?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut start = 0u64;
+    let mut expect = None;
+    if let Some((next, at)) = resume_at {
+        if at > len {
+            return Ok(false);
+        }
+        start = at;
+        expect = Some(next);
+    }
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| io_error(path, e))?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut offset = start;
+    let mut number = 0usize;
+    let mut resume = None;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| io_error(path, e))?;
+        if n == 0 {
+            break;
+        }
+        number += 1;
+        let complete = line.ends_with('\n');
+        let text = line.trim();
+        if text.is_empty() {
+            offset += n as u64;
             continue;
         }
-        match serde_json::from_str::<Event>(line) {
-            Ok(event) => events.push(event),
-            Err(_) if !ends_cleanly && index == lines.len() - 1 => break,
+        let quick = line_seq(text);
+        if let Some(next) = expect.take()
+            && quick != Some(next)
+        {
+            return Ok(false);
+        }
+        if quick.is_some_and(|seq| seq < from) {
+            offset += n as u64;
+            if complete {
+                resume = Some((quick.unwrap_or(0) + 1, offset));
+            }
+            continue;
+        }
+        let (outer, inner) = line_kinds(text);
+        if quick.is_some() && complete && !wanted(outer, inner) {
+            offset += n as u64;
+            resume = Some((quick.unwrap_or(0) + 1, offset));
+            continue;
+        }
+        match serde_json::from_str::<Event>(text) {
+            Ok(event) => {
+                offset += n as u64;
+                if complete {
+                    resume = Some((event.seq + 1, offset));
+                }
+                if event.seq >= from {
+                    each(event);
+                }
+            }
+            // A last line cut off mid write is what a crash during append leaves.
+            Err(_) if !complete => break,
             Err(e) => {
                 return Err(EventLogError::Corrupt {
-                    line: index + 1,
+                    line: number,
                     message: e.to_string(),
                 });
             }
         }
     }
-    Ok(events)
+    if let Some(resume) = resume {
+        let mut guard = RESUME_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() > 4_096 {
+            map.clear();
+        }
+        map.insert(path.to_path_buf(), resume);
+    }
+    Ok(true)
 }
 
 fn io_error(path: &Path, e: std::io::Error) -> EventLogError {
@@ -299,6 +457,58 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(first_line.contains(r#""kind":"run_started""#));
+    }
+
+    #[test]
+    fn reading_on_picks_up_only_new_events_and_survives_a_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let mut log = JsonlEventLog::create(&path).unwrap();
+        for i in 0..5 {
+            log.append(EventKind::ToolResult, json!({"content": format!("r{i}")}))
+                .unwrap();
+        }
+        assert_eq!(read_events(&path).unwrap().len(), 5);
+        log.append(EventKind::ModelMessage, json!({"text": "new"}))
+            .unwrap();
+        let fresh = read_events_from(&path, 5).unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].data["text"], "new");
+        assert!(read_events_from(&path, 6).unwrap().is_empty());
+        // A different log at the same path is read from its start.
+        drop(log);
+        fs::remove_file(&path).unwrap();
+        let mut other = JsonlEventLog::create(&path).unwrap();
+        for i in 0..8 {
+            other
+                .append(EventKind::UserMessage, json!({"text": format!("u{i}")}))
+                .unwrap();
+        }
+        let seven = read_events_from(&path, 6).unwrap();
+        assert_eq!(seven.len(), 2);
+        assert_eq!(seven[0].seq, 6);
+        assert_eq!(JsonlEventLog::open(&path).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn lines_are_sorted_by_kind_without_parsing_them() {
+        let wrapped = r#"{"seq":4,"at_ms":1,"kind":"executor","data":{"data":{"content":"say \"kind\":\"x\""},"executor":1,"kind":"tool_result"}}"#;
+        assert_eq!(line_kinds(wrapped), ("executor", "tool_result"));
+        assert_eq!(line_seq(wrapped), Some(4));
+        let plain = r#"{"seq":12,"at_ms":1,"kind":"model_message","data":{}}"#;
+        assert_eq!(line_kinds(plain), ("model_message", ""));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        fs::write(&path, format!("{wrapped}\n{plain}\n")).unwrap();
+        let mut kept = Vec::new();
+        scan_events(
+            &path,
+            0,
+            |outer, inner| inner != "tool_result" && outer != "tool_result",
+            |e| kept.push(e.seq),
+        )
+        .unwrap();
+        assert_eq!(kept, vec![12]);
     }
 
     #[test]

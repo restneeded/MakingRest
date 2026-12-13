@@ -58,6 +58,7 @@ fn settings() -> SupervisorSettings {
             ..MemoryCapture::default()
         },
         compact_at_tokens: 256_000,
+        disk: Default::default(),
         verify_timeout_secs: 60,
         git_checkpoints: false,
         model_spec: None,

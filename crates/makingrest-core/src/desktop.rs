@@ -112,18 +112,28 @@ pub struct ScreenImage {
     pub path: PathBuf,
     /// `Frame::screen_hash` of what was captured, for stuck detection and memory.
     pub hash: String,
-    pub png: Vec<u8>,
+    /// The encoded picture: a JPEG for screenshots, as saved at `path`.
+    pub bytes: Vec<u8>,
 }
 
 impl ScreenImage {
     pub fn data_url(&self) -> String {
         use base64::Engine;
+        let mime = if self.bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            "image/jpeg"
+        } else {
+            "image/png"
+        };
         format!(
-            "data:image/png;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(&self.png)
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&self.bytes)
         )
     }
 }
+
+/// JPEG quality for screenshots: text stays readable, and a 1280 pixel wide screenshot
+/// is usually around 100 KB.
+const SCREENSHOT_QUALITY: u8 = 80;
 
 /// What a desktop tool hands back.
 #[derive(Debug, Clone, PartialEq)]
@@ -237,7 +247,9 @@ fn highest_number(dir: &Path) -> u32 {
                 .filter_map(Result::ok)
                 .filter_map(|e| {
                     let name = e.file_name().to_string_lossy().to_string();
-                    let stem = name.strip_suffix(".png")?;
+                    let stem = name
+                        .strip_suffix(".png")
+                        .or_else(|| name.strip_suffix(".jpg"))?;
                     stem.rsplit('-').next()?.parse::<u32>().ok()
                 })
                 .max()
@@ -557,6 +569,12 @@ impl DesktopSession {
         self.screens.join(format!("{kind}-{:04}.png", self.counter))
     }
 
+    /// Where the next screenshot shown to the model is saved, as a JPEG.
+    fn next_shot_path(&mut self, kind: &str) -> PathBuf {
+        self.counter += 1;
+        self.screens.join(format!("{kind}-{:04}.jpg", self.counter))
+    }
+
     /// The approved window a tool means: by title, or the front most approved one.
     fn pick(&mut self, title: Option<&str>) -> Result<WindowInfo, ControlError> {
         self.guard.pick_window(title)
@@ -714,9 +732,9 @@ impl DesktopSession {
         let (max_w, max_h) = self.settings.max_image;
         let (small, scale) = frame.fit_within(max_w, max_h);
         let png = small
-            .to_png()
+            .to_jpeg(SCREENSHOT_QUALITY)
             .map_err(|e| ControlError::Failed(e.to_string()))?;
-        let path = self.next_path("screen");
+        let path = self.next_shot_path("screen");
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| ControlError::Failed(format!("could not save the screenshot: {e}")))?;
@@ -771,7 +789,7 @@ impl DesktopSession {
             image: self.images.then(|| ScreenImage {
                 path: path.clone(),
                 hash: hash.clone(),
-                png,
+                bytes: png,
             }),
             extra: json!({
                 "screenshot": path.display().to_string(),
@@ -1201,7 +1219,9 @@ impl DesktopSession {
             .walk()
             .into_iter()
             .skip(1)
-            .filter(|(_, n)| !n.name.is_empty() || n.value.as_deref().is_some_and(|v| !v.is_empty()))
+            .filter(|(_, n)| {
+                !n.name.is_empty() || n.value.as_deref().is_some_and(|v| !v.is_empty())
+            })
             .count();
         let want_text = args.get("read_text").and_then(Value::as_bool) == Some(true) || named <= 1;
         let mut read = 0usize;
@@ -1254,7 +1274,10 @@ impl DesktopSession {
         }
         for line in screen_text {
             let id = self.elements.len() + 1;
-            let label = format!("text \"{}\" (read off the screen)", flatten(&line.text, 120));
+            let label = format!(
+                "text \"{}\" (read off the screen)",
+                flatten(&line.text, 120)
+            );
             self.elements.push(Element {
                 window: window.id,
                 bounds: Some(line.bounds),
@@ -1594,7 +1617,8 @@ mod tests {
         assert!(shot.ok, "{}", shot.content);
         let image = shot.image.expect("an image for the model");
         assert!(image.path.is_file());
-        assert!(image.data_url().starts_with("data:image/png;base64,"));
+        assert!(image.data_url().starts_with("data:image/jpeg;base64,"));
+        assert_eq!(image.path.extension().unwrap(), "jpg");
         assert_eq!(shot.extra["scale"], 1.0);
         let click = s.call("click", &json!({"x": 50, "y": 60}));
         assert!(click.ok, "{}", click.content);
@@ -1738,7 +1762,11 @@ mod tests {
             tree.content
         );
         let found = s.call("ui_tree", &json!({"find": "quit"}));
-        assert!(found.content.contains("[e3] text \"Quit\""), "{}", found.content);
+        assert!(
+            found.content.contains("[e3] text \"Quit\""),
+            "{}",
+            found.content
+        );
         assert!(!found.content.contains("Join server"));
         let click = s.call("click", &json!({"element": "join server"}));
         assert!(click.ok, "{}", click.content);

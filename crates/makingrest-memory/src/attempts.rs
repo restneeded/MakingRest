@@ -33,6 +33,20 @@ pub const NO_EFFECT_LIMIT: u32 = 2;
 /// Most attempts kept in the ledger. The oldest are dropped first; records in the store
 /// keep the full history.
 pub const LEDGER_MAX: usize = 400;
+/// Most characters of an attempt's description and error kept in the ledger. The ledger
+/// is saved with the run state after every step, so a long command or error would be
+/// written again and again; the key still tells attempts apart exactly.
+pub const LEDGER_TEXT_MAX: usize = 300;
+
+fn clip(text: &str) -> String {
+    if text.chars().count() <= LEDGER_TEXT_MAX {
+        text.to_string()
+    } else {
+        let mut cut: String = text.chars().take(LEDGER_TEXT_MAX).collect();
+        cut.push('…');
+        cut
+    }
+}
 
 /// What happened when an action ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,7 +279,7 @@ impl Ledger {
             None => {
                 self.entries.push(AttemptEntry::new(
                     key.to_string(),
-                    description.to_string(),
+                    clip(description),
                     criterion,
                     step,
                 ));
@@ -273,7 +287,7 @@ impl Ledger {
             }
         };
         let entry = &mut self.entries[index];
-        entry.description = description.to_string();
+        entry.description = clip(description);
         entry.criterion = criterion;
         entry.last_step = step;
         entry.tries += 1;
@@ -290,7 +304,7 @@ impl Ledger {
                 entry.record = Some(id);
             }
             if let Some(text) = error {
-                entry.error = Some(text.to_string());
+                entry.error = Some(clip(text));
             }
         }
         // Keep the newest attempts when the ledger is full.
