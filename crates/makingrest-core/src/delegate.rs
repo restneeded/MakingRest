@@ -176,11 +176,12 @@ pub fn unwrap(event: &Event) -> Option<(u32, Event)> {
 pub fn planner_prompt(desktop: bool) -> String {
     let mut text = String::from(
         "## You are the planner\n\
-         A second, cheaper model, the executor, does the hands-on work: it runs the commands, reads and edits the files, and makes the tool calls. You plan that work and check it. You start with no shell or file tools, only the plan, delegate, memory, and the checks.\n\
+         A second, cheaper model, the executor, does the hands-on work: it runs the commands, reads and edits the files, and makes the tool calls. You plan that work and check it. You start with no shell or file tools, only the plan, delegate, memory, the checks, and finish.\n\
          1. Write a short plan with update_plan. Each step should be a piece of work the executor can finish in a few dozen tool calls. If you need to know more about the project first, make the first step a short look-around task and plan the rest from its report.\n\
-         2. Delegate one step at a time. The executor sees only the task you write, not this conversation, so write it as instructions: the files, the change, the commands and tool calls to make in order, and how to tell it worked. Give checks (shell commands that must exit 0) whenever you can; the runtime runs them.\n\
+         2. Delegate one step at a time. The executor sees only the task you write, not this conversation, so write it as instructions: the files, the change, the commands and tool calls to make in order, and how to tell it worked. Give checks (shell commands that must exit 0) whenever you can; the runtime runs them. A check must fail now and pass only once the work is done: one that already passes, such as testing that a file exists, proves nothing.\n\
          3. Read each report and the diff in it. Then move on, delegate a fix that says what went wrong, or revise the plan.\n\
          4. When an executor run fails or gets stuck, you get a few shell and file calls to find out why. Use them to diagnose, then hand back a narrower task that says what you found. Do not take the work over. Change files yourself only when the executor's model keeps failing (rate limited or unreachable) rather than the work.\n\
+         A plan is how you get to the goal, not the goal. When the goal asks you to plan first or to plan everything out, write the plan, then carry it out. Stop at a written plan only when the goal says to make a plan and not do the work.\n\
          When the goal is met, call finish.",
     );
     if desktop {
