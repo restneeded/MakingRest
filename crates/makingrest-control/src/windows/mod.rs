@@ -15,6 +15,7 @@ mod capture;
 mod identify;
 mod input;
 mod names;
+mod ocr;
 mod uia;
 
 use crate::stop::HotkeyWatch;
@@ -394,6 +395,10 @@ impl Desktop for WindowsDesktop {
 
     fn ui_tree(&mut self, window: u64, limits: TreeLimits) -> Result<UiNode, ControlError> {
         self.uia()?.tree(hwnd(window), limits)
+    }
+
+    fn read_text(&mut self, frame: &crate::Frame) -> Result<Vec<crate::TextLine>, ControlError> {
+        ocr::read(frame)
     }
 
     fn identify(&mut self, duration: std::time::Duration) -> Result<(), ControlError> {

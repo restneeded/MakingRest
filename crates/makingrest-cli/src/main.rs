@@ -323,10 +323,13 @@ struct ResumeArgs {
     max_time: Option<Duration>,
     #[arg(long)]
     compact_at: Option<u64>,
-    /// Let the agent use the mouse and keyboard again, in the windows the run approved.
-    /// Control is never carried over from the earlier session on its own.
-    #[arg(long)]
+    /// Let the agent use the mouse and keyboard, in the windows the run approved, even if
+    /// the earlier session could not. Without a flag the run keeps what it had.
+    #[arg(long, conflicts_with = "no_allow_control")]
     allow_control: bool,
+    /// Do not let the agent use the mouse and keyboard, even if the earlier session could.
+    #[arg(long)]
+    no_allow_control: bool,
     /// Judge for visual checks, replacing the stored one.
     #[arg(long)]
     judge_model: Option<String>,
@@ -793,6 +796,12 @@ fn memory_path(state_dir: &Path, config: &Config) -> PathBuf {
         Some(path) => state_dir.join(path),
         None => state_dir.join(MEMORY_DB),
     }
+}
+
+/// Whether a resumed run may use the mouse and keyboard: a flag decides, and without one
+/// the run keeps what its earlier session had.
+fn resumed_control(had: bool, allow: bool, deny: bool) -> bool {
+    if deny { false } else { allow || had }
 }
 
 /// The token count at which runs compact: `--compact-at`, then the config file, then the
@@ -1458,6 +1467,7 @@ fn cmd_say(args: SayArgs) -> Result<ExitCode, String> {
         max_time: None,
         compact_at: None,
         allow_control: false,
+        no_allow_control: false,
         judge_model: None,
         research: false,
         no_research: false,
@@ -1646,8 +1656,8 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
         config.run.research.unwrap_or(true)
     };
     if let Some(d) = settings.desktop.as_mut() {
-        // Control has to be asked for again on every resume.
-        d.scope.allow_control = args.allow_control;
+        // The run keeps the control it had unless a flag says otherwise.
+        d.scope.allow_control = resumed_control(d.scope.allow_control, args.allow_control, args.no_allow_control);
     } else if args.allow_control {
         return Err(
             "this run was started without a desktop scope, so there is nothing to control".into(),
@@ -2323,6 +2333,14 @@ fn read_key(provider: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resumed_run_keeps_its_control_unless_told() {
+        assert!(resumed_control(true, false, false));
+        assert!(!resumed_control(false, false, false));
+        assert!(resumed_control(false, true, false));
+        assert!(!resumed_control(true, false, true));
+    }
 
     #[test]
     fn memory_off_turns_off_capture_and_curation() {

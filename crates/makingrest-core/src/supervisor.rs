@@ -995,7 +995,9 @@ impl<'a> Supervisor<'a> {
             // The planner hands desktop work to the executor, so it gets no desktop tools.
             specs.extend(delegate::planner_specs());
             prompt.push_str("\n\n");
-            prompt.push_str(&delegate::planner_prompt(services.desktop.is_some()));
+            prompt.push_str(&delegate::planner_prompt(
+                services.desktop.as_deref().map(DesktopSession::allow_control),
+            ));
             // Side by side work needs a repository to copy and merge. The screen is not
             // shared: side by side executors run without the mouse and keyboard, and
             // desktop work goes through delegate.

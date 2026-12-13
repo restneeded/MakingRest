@@ -173,7 +173,9 @@ pub fn unwrap(event: &Event) -> Option<(u32, Event)> {
 }
 
 /// The prompt section that tells the planner how to work.
-pub fn planner_prompt(desktop: bool) -> String {
+/// `desktop` is None without a screen, else whether executors may use the mouse and
+/// keyboard.
+pub fn planner_prompt(desktop: Option<bool>) -> String {
     let mut text = String::from(
         "## You are the planner\n\
          A second, cheaper model, the executor, does the hands-on work: it runs the commands, reads and edits the files, and makes the tool calls. You plan that work and check it. You start with no shell or file tools, only the plan, delegate, memory, the checks, and finish.\n\
@@ -184,8 +186,10 @@ pub fn planner_prompt(desktop: bool) -> String {
          A plan is how you get to the goal, not the goal. When the goal asks you to plan first or to plan everything out, write the plan, then carry it out. Stop at a written plan only when the goal says to make a plan and not do the work.\n\
          When the goal is met, call finish.",
     );
-    if desktop {
-        text.push_str("\nThe executor can see and use the approved windows; you cannot.");
+    match desktop {
+        Some(true) => text.push_str("\nThe executor can see the approved windows and use them with the mouse and keyboard; you cannot. For a game or another app that draws its own interface, tell it to use ui_tree, which reads the text on screen and lists it as elements it can click, and screenshots."),
+        Some(false) => text.push_str("\nThe executor can see the approved windows but cannot use the mouse or keyboard in this run: it cannot click, type, or press keys in an app. Do not hand out tasks that need that. If the goal needs it, finish and say the run should be resumed with control."),
+        None => {}
     }
     text
 }

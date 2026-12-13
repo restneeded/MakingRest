@@ -232,6 +232,16 @@ pub struct Capture {
     pub method: String,
 }
 
+/// A line of text read off the screen by text recognition, for windows such as games
+/// that draw their own interface and expose no accessibility tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextLine {
+    pub text: String,
+    /// Where the line sits: in frame pixels from `Control::read_text`, on the desktop
+    /// from the guard.
+    pub bounds: Rect,
+}
+
 /// One element of a window's accessibility tree.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiNode {
@@ -365,6 +375,12 @@ pub trait Desktop {
     fn capture(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError>;
     fn perform(&mut self, action: &Action) -> Result<(), ControlError>;
     fn ui_tree(&mut self, window: u64, limits: TreeLimits) -> Result<UiNode, ControlError>;
+    /// Reads the text in a captured frame with the system's text recognition.
+    fn read_text(&mut self, _frame: &Frame) -> Result<Vec<TextLine>, ControlError> {
+        Err(ControlError::Unsupported(
+            "text recognition is not available on this backend".into(),
+        ))
+    }
     /// Asks a window to close, the way its close button would. Apps may still ask to save.
     fn close_window(&mut self, window: u64) -> Result<(), ControlError>;
     /// Whether the lock screen is up. Input then goes to the lock screen, so the guard
