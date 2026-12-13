@@ -7,7 +7,8 @@
 //!   steps while working on the same check.
 //! * No progress: neither the working tree hash nor, when the run can see the screen, the
 //!   screen hash of the approved window has changed for `no_progress_steps` steps while a
-//!   check is still open.
+//!   check is still open, and no step took a successful action it had not taken before
+//!   (so reading and surveying count as progress).
 //! * Too many steps on one check: more than twice the median of the checks already
 //!   passed in this run (once at least two have passed), or `criterion_step_cap`.
 //!
@@ -125,14 +126,15 @@ impl StuckState {
         self.note_failure(step, criterion, &last);
     }
 
-    /// Called once per step with the current working tree hash and, when the run can see
-    /// the screen, the screen hash. A step counts as unchanged only when both match the
-    /// previous step.
-    pub fn note_step(&mut self, tree_hash: &str, screen_hash: Option<&str>) {
+    /// Called once per step with the current working tree hash, the screen hash when the
+    /// run can see the screen, and whether the step took a successful action it had not
+    /// taken before. A step counts as unchanged only when both hashes match the previous
+    /// step and it learned nothing new.
+    pub fn note_step(&mut self, tree_hash: &str, screen_hash: Option<&str>, learned: bool) {
         self.criterion_steps += 1;
         let tree_same = self.last_tree.as_deref() == Some(tree_hash);
         let screen_same = screen_hash.is_none_or(|s| self.last_screen.as_deref() == Some(s));
-        if tree_same && screen_same {
+        if tree_same && screen_same && !learned {
             self.unchanged_steps += 1;
         } else {
             self.unchanged_steps = 0;
@@ -329,9 +331,9 @@ mod tests {
     fn no_progress_and_step_limits_fire() {
         let config = StuckConfig::default();
         let mut state = StuckState::default();
-        state.note_step("a", None);
+        state.note_step("a", None, false);
         for _ in 0..5 {
-            state.note_step("a", None);
+            state.note_step("a", None, false);
         }
         assert_eq!(
             state.check(6, 1, &config),
@@ -341,13 +343,13 @@ mod tests {
         let mut state = StuckState::default();
         for (steps, tree) in [(4, "x"), (6, "y")] {
             for n in 0..steps {
-                state.note_step(&format!("{tree}{n}"), None);
+                state.note_step(&format!("{tree}{n}"), None, false);
             }
             state.criterion_verified();
         }
         assert_eq!(state.step_limit(&config), 12);
         for n in 0..13 {
-            state.note_step(&format!("z{n}"), None);
+            state.note_step(&format!("z{n}"), None, false);
         }
         assert_eq!(
             state.check(30, 3, &config),
@@ -363,14 +365,33 @@ mod tests {
         let config = StuckConfig::default();
         let mut state = StuckState::default();
         for n in 0..8 {
-            state.note_step("same tree", Some(&format!("screen {n}")));
+            state.note_step("same tree", Some(&format!("screen {n}")), false);
         }
         assert_eq!(state.check(8, 1, &config), None);
         for _ in 0..6 {
-            state.note_step("same tree", Some("still"));
+            state.note_step("same tree", Some("still"), false);
         }
         assert_eq!(
             state.check(14, 1, &config),
+            Some(StuckSignal::NoProgress { steps: 5 })
+        );
+    }
+
+    #[test]
+    fn reading_something_new_counts_as_progress() {
+        let config = StuckConfig::default();
+        let mut state = StuckState::default();
+        // A read-only survey: nothing changes, but every step learns something new.
+        for _ in 0..10 {
+            state.note_step("same tree", None, true);
+        }
+        assert_eq!(state.check(10, 1, &config), None);
+        // Going over the same ground again is not progress.
+        for _ in 0..5 {
+            state.note_step("same tree", None, false);
+        }
+        assert_eq!(
+            state.check(15, 1, &config),
             Some(StuckSignal::NoProgress { steps: 5 })
         );
     }

@@ -164,7 +164,7 @@ impl ChildSummary {
 /// What the planner's prompt says when it can hand out work side by side.
 pub fn prompt_note() -> String {
     format!(
-        "Work side by side when you can: if two to {MAX_PARALLEL} plan steps touch different files and neither needs the other's result, hand them out in one {PARALLEL_TOOL} call rather than one delegate call after another. They then run at the same time, which is faster. Each executor works in its own copy of the repository, and their changes are merged into the working tree when all are done. Changes to the same lines cannot both be merged, so split the work by file, and use delegate for a step that needs an earlier step's result. Each piece is checked on its own, so run the goal's checks afterwards."
+        "Work side by side when you can: if two to {MAX_PARALLEL} plan steps touch different files and neither needs the other's result, hand them out in one {PARALLEL_TOOL} call rather than one delegate call after another. They then run at the same time, which is faster. Be surgical: give each task `owns`, the files or folders it alone may change, and never let two tasks own the same file or a folder and something inside it (the call is refused if they do). Each executor works in its own copy of the repository, and their changes are merged into the working tree when all are done. Use delegate for a step that needs an earlier step's result or the mouse and keyboard; side by side executors cannot use the screen. Each piece is checked on its own, so run the goal's checks afterwards."
     )
 }
 
@@ -185,11 +185,12 @@ pub fn spec() -> ToolSpec {
                         "type": "object",
                         "properties": {
                             "task": {"type": "string", "description": "The work, written for someone who has not seen this conversation."},
+                            "owns": {"type": "array", "items": {"type": "string"}, "description": "The files or folders, relative to the working directory, that only this task may change. No two tasks may overlap."},
                             "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that must exit 0 for this piece to count as done."},
                             "step": {"type": "integer", "description": "The plan step this carries out, counted from 1."},
                             "max_steps": {"type": "integer", "description": "Most model calls this executor may make."}
                         },
-                        "required": ["task"]
+                        "required": ["task", "owns"]
                     }
                 }
             },
@@ -217,9 +218,45 @@ pub fn parse_parallel(args: &Value, plan_len: usize) -> Result<Vec<DelegateArgs>
         ));
     }
     let mut asks = Vec::new();
+    let mut claims: Vec<(usize, String, String)> = Vec::new();
     for (i, item) in items.iter().enumerate() {
-        let ask = delegate::parse_delegate(item, plan_len)
+        let mut ask = delegate::parse_delegate(item, plan_len)
             .map_err(|message| format!("task {}: {message}", i + 1))?;
+        let owns: Vec<String> = item
+            .get("owns")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        if owns.is_empty() {
+            return Err(format!(
+                "task {}: give `owns`, the files or folders only this task may change, so the tasks cannot collide",
+                i + 1
+            ));
+        }
+        for path in &owns {
+            let key = claim_key(path).ok_or_else(|| {
+                format!(
+                    "task {}: `{path}` is not a file or folder inside the working directory; name the parts this task changes",
+                    i + 1
+                )
+            })?;
+            if let Some((j, other, _)) = claims
+                .iter()
+                .find(|(j, _, k)| *j != i && claims_overlap(k, &key))
+            {
+                return Err(format!(
+                    "tasks {} and {} overlap: `{other}` and `{path}`. Split the work so no file is owned twice, or hand the overlapping part out with delegate after the others",
+                    j + 1,
+                    i + 1
+                ));
+            }
+            claims.push((i, path.clone(), key));
+        }
+        ask.task = format!(
+            "{}\n\nYou own only these files and folders: {}. Other executors are working on the rest of the project at the same time, so do not change anything outside them. If the task needs a change elsewhere, say so in your report instead.",
+            ask.task,
+            owns.join(", ")
+        );
         if let Some(step) = ask.step
             && asks.iter().any(|a: &DelegateArgs| a.step == Some(step))
         {
@@ -228,6 +265,29 @@ pub fn parse_parallel(args: &Value, plan_len: usize) -> Result<Vec<DelegateArgs>
         asks.push(ask);
     }
     Ok(asks)
+}
+
+/// A claimed path in a form that compares: forward slashes, lower case, no `./`, no
+/// trailing slash, cut at the first wildcard. None for the whole tree or a path that
+/// leaves it.
+fn claim_key(path: &str) -> Option<String> {
+    let mut p = path.trim().replace('\\', "/").to_lowercase();
+    if let Some(at) = p.find(['*', '?', '[']) {
+        p.truncate(at);
+    }
+    let parts: Vec<&str> = p
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    if parts.is_empty() || parts.contains(&"..") || p.starts_with('/') || p.contains(':') {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+/// Whether two claims touch: the same path, or one inside the other.
+fn claims_overlap(a: &str, b: &str) -> bool {
+    a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
 
 /// Where an executor works inside its worktree: the same place the planner's working
@@ -247,10 +307,33 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn side_by_side_tasks_must_own_separate_paths() {
+        let task = |owns: Value| json!({"task": "work", "owns": owns});
+        let ok = json!({"tasks": [task(json!(["src/ui"])), task(json!(["src\\net\\client.cpp", "docs/net.md"]))]});
+        let asks = parse_parallel(&ok, 0).unwrap();
+        assert!(asks[0].task.contains("You own only these files and folders: src/ui."));
+        // A folder and a file inside it, in another spelling, overlap.
+        let inside = json!({"tasks": [task(json!(["src/UI/"])), task(json!(["./src/ui/menu.cpp"]))]});
+        assert!(parse_parallel(&inside, 0).unwrap_err().contains("overlap"));
+        let same = json!({"tasks": [task(json!(["a.cpp"])), task(json!(["b.cpp", "a.cpp"]))]});
+        assert!(parse_parallel(&same, 0).unwrap_err().contains("tasks 1 and 2 overlap"));
+        // A glob claims its folder.
+        let glob = json!({"tasks": [task(json!(["src/*.cpp"])), task(json!(["src/main.cpp"]))]});
+        assert!(parse_parallel(&glob, 0).is_err());
+        // Prefixes of names are not folders.
+        let names = json!({"tasks": [task(json!(["src/net"])), task(json!(["src/network"]))]});
+        assert!(parse_parallel(&names, 0).is_ok());
+        for bad in [json!([]), json!(["."]), json!(["../x"]), json!(["C:/x"])] {
+            let t = json!({"tasks": [task(bad), task(json!(["b"]))]});
+            assert!(parse_parallel(&t, 0).is_err());
+        }
+    }
+
+    #[test]
     fn tasks_are_read_and_checked() {
         let two = json!({"tasks": [
-            {"task": "Write a.txt", "step": 1},
-            {"task": "Write b.txt", "checks": ["test -f b.txt"], "step": 2},
+            {"task": "Write a.txt", "step": 1, "owns": ["a.txt"]},
+            {"task": "Write b.txt", "checks": ["test -f b.txt"], "step": 2, "owns": ["b.txt"]},
         ]});
         let asks = parse_parallel(&two, 2).unwrap();
         assert_eq!(asks.len(), 2);
@@ -264,13 +347,13 @@ mod tests {
         );
         let many = json!({"tasks": [{"task": "a"}, {"task": "b"}, {"task": "c"}, {"task": "d"}]});
         assert!(parse_parallel(&many, 0).unwrap_err().contains("at most 3"));
-        let blank = json!({"tasks": [{"task": "a"}, {"task": " "}]});
+        let blank = json!({"tasks": [{"task": "a", "owns": ["a"]}, {"task": " ", "owns": ["b"]}]});
         assert!(
             parse_parallel(&blank, 0)
                 .unwrap_err()
                 .starts_with("task 2:")
         );
-        let same = json!({"tasks": [{"task": "a", "step": 1}, {"task": "b", "step": 1}]});
+        let same = json!({"tasks": [{"task": "a", "step": 1, "owns": ["a"]}, {"task": "b", "step": 1, "owns": ["b"]}]});
         assert!(parse_parallel(&same, 1).unwrap_err().contains("step 1"));
         assert!(parse_parallel(&json!({}), 0).is_err());
     }

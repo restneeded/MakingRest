@@ -180,7 +180,7 @@ pub fn planner_prompt(desktop: bool) -> String {
          1. Write a short plan with update_plan. Each step should be a piece of work the executor can finish in a few dozen tool calls. If you need to know more about the project first, make the first step a short look-around task and plan the rest from its report.\n\
          2. Delegate one step at a time. The executor sees only the task you write, not this conversation, so write it as instructions: the files, the change, the commands and tool calls to make in order, and how to tell it worked. Give checks (shell commands that must exit 0) whenever you can; the runtime runs them.\n\
          3. Read each report and the diff in it. Then move on, delegate a fix that says what went wrong, or revise the plan.\n\
-         4. When an executor run fails or gets stuck, you get the shell and file tools to find out why. Use them to diagnose, then hand back a narrower task. Change files yourself only when the executor's model keeps failing (rate limited or unreachable) rather than the work.\n\
+         4. When an executor run fails or gets stuck, you get a few shell and file calls to find out why. Use them to diagnose, then hand back a narrower task that says what you found. Do not take the work over. Change files yourself only when the executor's model keeps failing (rate limited or unreachable) rather than the work.\n\
          When the goal is met, call finish.",
     );
     if desktop {
