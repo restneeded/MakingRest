@@ -45,6 +45,9 @@ pub struct ExecutorLaunch {
     /// RE mode, so the executor gets the reverse engineering tools and shares the
     /// planner's evidence store.
     pub re: bool,
+    /// The planner's compaction limit in tokens, so a limit set for this run alone
+    /// reaches the executor too. The executor lowers it to fit its own model's window.
+    pub compact_at: usize,
 }
 
 /// Starts executor runs in their own processes. The command line provides it.
