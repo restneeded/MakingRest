@@ -95,7 +95,10 @@ export interface StartRequest {
   executor?: string; no_executor?: boolean;
 }
 export interface Defaults {
-  model: string | null; executor: string | null; allow_control: boolean; apps: string[]; windows: string[]; full_desktop: boolean;
+  model: string | null; executor: string | null;
+  /** How hard each model thinks: low, medium, high, xhigh, or max. Null leaves it to the model. */
+  effort: string | null; executor_effort: string | null;
+  allow_control: boolean; apps: string[]; windows: string[]; full_desktop: boolean;
   checks: string[]; visual_checks: string[]; max_steps: number | null; max_time: string | null;
   git_checkpoints: boolean; compact_at: number | null; when_stuck: "early" | "normal" | "patient"; monitor: string;
   /** True keeps web_search and web_fetch away from the model. Research is on by default. */
@@ -150,7 +153,9 @@ export const api = {
   // what the run had.
   resume: (run: string, control: boolean | null, maxSteps?: number) =>
     invoke<string>("resume_run", { request: { run, allow_control: control === true, no_allow_control: control === false, max_steps: maxSteps } }),
-  send: (id: string, text: string) => invoke<SendResult>("send_message", { id, text }),
+  /** With `executor`, the message goes to that executor of the planner's run. */
+  send: (id: string, text: string, executor?: number) =>
+    invoke<SendResult>("send_message", { id, text, executor: executor ?? null }),
   imagePreview: (path: string) => invoke<string>("image_preview", { path }),
   stop: (id: string) => invoke<string>("stop_run", { id }),
   compact: (id: string) => invoke<void>("compact_run", { id }),

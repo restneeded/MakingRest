@@ -110,7 +110,7 @@ The executor can lean on the planner in two ways, each a single call to the plan
 
 * The planner gives each handoff `max_steps`, the steps it gets before the planner checks in, sized to its plan; left out, it is `executor_max_steps`. When they are used, the planner is shown the executor's work and answers CONTINUE, with how many more steps and what to finish next (CONTINUE 15: ...), or STOP. CONTINUE gives the executor those steps with the planner's words, or half its first budget (at least five) when no number is named; STOP ends the run and the planner gets its report. There is no limit on check-ins. Without an answer from the planner, an executor that made progress in its last five steps gets one more stretch.
 
-**The run view.** The planner's chat comes first, with its phases on top. Each executor gets a chat of its own below it, with its own plan on top, marked as it works: two executors working side by side are two chats. The `delegate` call in the planner's chat links to the chats it started, and a chat folds once its executor reports.
+**The run view.** The planner's chat comes first, with its phases on top. Each executor gets a chat of its own below it, with its own plan on top, marked as it works: two executors working side by side are two chats. Every chat is a pane of its own: its plan stays on top while its steps scroll under it, and the bar along its bottom sets its height (a double click puts it back). The planner's pane fills the column until the first executor starts; after that the column scrolls to reach each pane. Each executor's pane has its own message box, which goes to that executor alone; the box under the planner's chat goes to the planner. The `delegate` call in the planner's chat links to the chats it started, and a chat closes to its head once its executor ends; a click on the head opens it again.
 
 The advice shows in the run view under the executor's step, and its tokens count as the planner's. The report the planner gets when a handoff ends includes the end of each failing check's output and the diff of tracked files, so it can see what is still wrong and review the change before moving on.
 
@@ -130,7 +130,7 @@ While they work, the planner copies their events into its own log, so the run vi
 
 Stop stops the executors too. A run that resumes after its process was killed asks any executors still going to stop and removes their worktrees. Executor runs started this way have their own folder under `runs`, marked with an `executor_of` file, and run lists leave them out. Live drafts of their replies are not shown; their steps appear as each one finishes.
 
-`delegate_parallel` is not offered outside a git repository, or when the run uses the desktop, since there is only one screen.
+Several `delegate` calls in one reply go out together, side by side, as if they were one `delegate_parallel` call; its result answers the first of them, and the others say so. `delegate_parallel` is not offered outside a git repository, or when the run uses the desktop, since there is only one screen. Without it, delegate calls run one after another.
 
 Tokens are counted per role: `makingrest run` and `resume` print a line for the planner and one for the executor, the run view's token card splits them, and `makingrest runs` counts both.
 
@@ -140,7 +140,7 @@ Set it up once in the config file instead of on every run:
 [roles]
 planner = "anthropic:claude-opus-5-5"     # used when --model is not given
 executor = "anthropic:claude-haiku-5-5"   # turns planning on for every run
-planner_effort = "high"
+planner_effort = "high"                   # the run's model, also when it hands nothing off
 executor_effort = "low"
 executor_max_steps = 40                   # steps before a check-in, when the planner names none
 ```
@@ -160,7 +160,7 @@ makingrest say <run id> "use tabs, not spaces"
 makingrest status --run <run id>
 ```
 
-`say` drops your message in the run's `inbox` folder. A run that is going reads it at the start of its next step and sees it as a message from you, so it can change course or answer a question in a short reply. A run that is not going, including one that finished or was stopped, is continued with your message as a follow up, with a fresh step budget (`--max-steps` sets it). Add `--no-resume` to only queue the message. Because the inbox is a folder, the same works from the app, the command line, or a run started by either.
+`say` drops your message in the run's `inbox` folder. A message sent from an executor's pane in the app goes to that executor's own inbox: its run folder when it works side by side in a process of its own, or `executors/x<n>` inside the planner's run folder when it runs in the planner's process. A run that is going reads it at the start of its next step and sees it as a message from you, so it can change course or answer a question in a short reply. A run that is not going, including one that finished or was stopped, is continued with your message as a follow up, with a fresh step budget (`--max-steps` sets it). Add `--no-resume` to only queue the message. Because the inbox is a folder, the same works from the app, the command line, or a run started by either.
 
 `status` shows whether the run is going, its steps, its tokens, and any messages still waiting to be read.
 

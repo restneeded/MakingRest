@@ -34,6 +34,14 @@ pub fn inbox_dir(run_dir: &Path) -> PathBuf {
     run_dir.join("inbox")
 }
 
+/// Where messages to executor `number` of a planner's run wait, when that executor runs
+/// inside the planner's process and shares its run folder. Use it as the run folder for
+/// `push`, `pending`, and `take`. An executor in a process of its own has a run folder,
+/// and an inbox, of its own.
+pub fn executor_box(planner_run_dir: &Path, number: u32) -> PathBuf {
+    planner_run_dir.join("executors").join(format!("x{number}"))
+}
+
 fn live_path(run_dir: &Path) -> PathBuf {
     run_dir.join("live.json")
 }

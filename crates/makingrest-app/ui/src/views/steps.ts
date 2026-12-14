@@ -59,6 +59,8 @@ interface Handoff {
   trail: HTMLElement | null;
   /** The line in the planner's chat that opens it. */
   link: HTMLElement | null;
+  /** Its message box, closed once it has ended. */
+  input: HTMLTextAreaElement | null;
 }
 
 /** The pending call the Now line talks about. `executor` is set when an executor runs it. */
@@ -137,8 +139,13 @@ export class Timeline {
   private filter: "all" | "steps" | "problems" = "steps";
 
   /** `nested` is an executor's timeline. `chats`, for the planner's, is where each
-   *  executor's chat goes; without it they sit under the calls that started them. */
-  constructor(private readonly nested = false, private readonly chats: HTMLElement | null = null) {
+   *  executor's chat goes; without it they sit under the calls that started them. `say`
+   *  sends the person's message to one executor. */
+  constructor(
+    private readonly nested = false,
+    private readonly chats: HTMLElement | null = null,
+    private readonly say: ((executor: number, text: string) => Promise<void>) | null = null,
+  ) {
     this.el = h(nested ? "div.timeline.nested" : "div.timeline");
   }
 
@@ -400,7 +407,15 @@ export class Timeline {
     let handoff = this.handoffs.get(number);
     if (!handoff) handoff = this.openHandoff(number);
     if (inner.kind === "run_started") handoff.model = String(inner.data.model || "");
-    if (inner.kind === "run_ended") handoff.end = String(inner.data.end || "");
+    // A finished executor's chat closes by itself; its head stays, to open it again.
+    if (inner.kind === "run_ended") {
+      handoff.end = String(inner.data.end || "");
+      handoff.setOpen(false);
+      if (handoff.input) {
+        handoff.input.disabled = true;
+        handoff.input.placeholder = "This executor has ended. Message the planner instead.";
+      }
+    }
     const trail = handoff.trail;
     const follow = !trail || trail.scrollHeight - trail.scrollTop - trail.clientHeight < 48;
     handoff.timeline.add(inner);
@@ -430,19 +445,48 @@ export class Timeline {
       // A chat of its own, below the planner's.
       const planBox = h("div.plan-box");
       const trail = h("div.trail.exec-trail", timeline.el);
-      // A pane of its own: its head folds and opens it, its trail scrolls on its own.
-      const el = h("div.card.exec-chat.open");
+      // A pane of its own: its head folds and opens it, its plan stays on top, its trail
+      // scrolls on its own, and the bar at its bottom sets its height.
+      const el = h("div.card.pane.exec-chat.open");
       const setOpen = (open: boolean) => { el.classList.toggle("open", open); };
       const bar = h("button.exec-head", {
         type: "button", title: "Open or fold this executor's chat",
         onclick: () => setOpen(!el.classList.contains("open")),
       }, head);
-      el.append(bar, h("div.exec-body", planBox, trail));
+      // Its own message box: what is typed here goes to this executor alone.
+      let input: HTMLTextAreaElement | null = null;
+      let composer: HTMLElement | null = null;
+      if (this.say) {
+        const say = this.say;
+        const send = async () => {
+          const text = input!.value.trim();
+          if (!text || input!.disabled) return;
+          input!.disabled = true;
+          try {
+            await say(number, text);
+            input!.value = "";
+          } catch {
+            // The message stays in the box; the error was shown.
+          } finally {
+            input!.disabled = !!this.handoffs.get(number)?.end;
+          }
+        };
+        input = h("textarea.say-input", {
+          rows: "1", spellcheck: "true",
+          placeholder: `Message executor ${number}. It reads this at its next step.`,
+          onkeydown: (e: KeyboardEvent) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); }
+          },
+        }) as HTMLTextAreaElement;
+        composer = h("div.composer.exec-composer", input,
+          h("button.btn.btn-dark", { type: "button", onclick: () => void send() }, "Send"));
+      }
+      el.append(bar, h("div.exec-body", planBox, trail, composer), paneGrip(el));
       const link = h("button.handoff-link", {
         type: "button", title: "Show this executor's chat",
         onclick: () => { setOpen(true); el.scrollIntoView({ behavior: "smooth", block: "nearest" }); },
       });
-      handoff = { number, task, model: "", end: null, timeline, el, setOpen, head, planBox, planKey: "", trail, link };
+      handoff = { number, task, model: "", end: null, timeline, el, setOpen, head, planBox, planKey: "", trail, link, input };
       this.chats.append(el);
       this.chats.classList.add("has-chats");
       if (slot) {
@@ -456,7 +500,7 @@ export class Timeline {
     } else {
       const el = h("details.handoff", { open: true }, h("summary", head), timeline.el) as HTMLDetailsElement;
       const setOpen = (open: boolean) => { el.open = open; };
-      handoff = { number, task, model: "", end: null, timeline, el, setOpen, head, planBox: null, planKey: "", trail: null, link: null };
+      handoff = { number, task, model: "", end: null, timeline, el, setOpen, head, planBox: null, planKey: "", trail: null, link: null, input: null };
       if (slot) {
         const last = slot.handoffs[slot.handoffs.length - 1];
         (last ? last.el : slot.el).after(el);
@@ -581,6 +625,43 @@ export function nowLine(opts: {
   }
   return h("div.now", h("span.now-dot"), h("span.now-step", `Step ${opts.step + 1}`),
     h("span.now-what", "Waiting for the model"), opts.lastEventMs ? h("span.now-time", since(opts.lastEventMs)) : null);
+}
+
+/** A bar along the bottom of a chat pane that sets its height when dragged. `key`
+ *  keeps the height between visits. */
+export function paneGrip(pane: HTMLElement, key?: string): HTMLElement {
+  const MIN = 140;
+  if (key) {
+    const saved = Number(localStorage.getItem(key) || 0);
+    if (saved >= MIN) pane.style.height = `${saved}px`;
+  }
+  const grip = h("div.pane-grip", { title: "Drag to resize this chat" });
+  grip.addEventListener("pointerdown", (e: PointerEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = pane.getBoundingClientRect().height;
+    grip.setPointerCapture(e.pointerId);
+    grip.classList.add("dragging");
+    const move = (m: PointerEvent) => {
+      pane.style.height = `${Math.max(MIN, Math.round(startH + m.clientY - startY))}px`;
+    };
+    const up = () => {
+      grip.classList.remove("dragging");
+      grip.removeEventListener("pointermove", move);
+      grip.removeEventListener("pointerup", up);
+      grip.removeEventListener("pointercancel", up);
+      if (key) localStorage.setItem(key, String(Math.round(pane.getBoundingClientRect().height)));
+    };
+    grip.addEventListener("pointermove", move);
+    grip.addEventListener("pointerup", up);
+    grip.addEventListener("pointercancel", up);
+  });
+  // A double click goes back to the default height.
+  grip.addEventListener("dblclick", () => {
+    pane.style.height = "";
+    if (key) localStorage.removeItem(key);
+  });
+  return grip;
 }
 
 const PLAN_MARK: Record<string, string> = { pending: "○", running: "…", done: "✓", failed: "✗", skipped: "–" };

@@ -1517,6 +1517,19 @@ impl<'a> Supervisor<'a> {
         Duration::from_secs(self.contract.max_wall_secs)
     }
 
+    /// Where the person's messages to this run wait. An executor inside the planner's
+    /// process shares its run folder, so it has a box of its own there; the planner's
+    /// messages stay the planner's.
+    fn message_box(&self) -> Option<PathBuf> {
+        let dir = self.settings.run_dir.clone()?;
+        match &self.settings.executor_of {
+            Some(of) if dir.file_name().is_some_and(|n| n.to_string_lossy() == of.run) => {
+                Some(inbox::executor_box(&dir, of.number))
+            }
+            _ => Some(dir),
+        }
+    }
+
     /// Adds a user message from the runtime, logged first so a resume sees it too.
     fn say(&mut self, from: &str, text: String) -> Result<(), SupervisorError> {
         self.event(EventKind::UserMessage, json!({"from": from, "text": text}))?;
@@ -1527,7 +1540,7 @@ impl<'a> Supervisor<'a> {
     /// Brings the messages the person queued into the conversation. Each is logged
     /// first, so a resume sees it too.
     fn take_messages(&mut self) -> Result<(), SupervisorError> {
-        let Some(dir) = self.settings.run_dir.clone() else {
+        let Some(dir) = self.message_box() else {
             return Ok(());
         };
         let queued = inbox::take(&dir);
@@ -2347,7 +2360,28 @@ impl<'a> Supervisor<'a> {
 
             let mut claim: Option<(u64, String)> = None;
             let mut ended: Option<Outcome> = None;
+            // Several delegate calls in one reply are work to run at once: they go out
+            // side by side as one handoff, in place of the first of them.
+            let together = self.delegates_together(&calls);
             for call in &calls {
+                if let Some(merged) = &together
+                    && call.name == DELEGATE_TOOL
+                    && call.id != merged.id
+                    && ended.is_none()
+                {
+                    self.log_call(step, call)?;
+                    self.answer(
+                        step,
+                        call,
+                        true,
+                        &format!(
+                            "handed out side by side with the other delegate calls in this reply: the result of call {} covers this one",
+                            merged.id
+                        ),
+                        json!({"together_with": merged.id}),
+                    )?;
+                    continue;
+                }
                 if claim.is_some() || ended.is_some() {
                     self.answer(
                         step,
@@ -2378,7 +2412,10 @@ impl<'a> Supervisor<'a> {
                     SEARCH_TOOL => self.search_tool(step, call)?,
                     PLAN_TOOL if self.executor.is_some() => self.plan_tool(step, call)?,
                     DELEGATE_TOOL if self.executor.is_some() => {
-                        ended = self.delegate_tool(step, call)?;
+                        ended = match &together {
+                            Some(merged) => self.delegate_parallel_tool(step, merged)?,
+                            None => self.delegate_tool(step, call)?,
+                        };
                     }
                     ASK_TOOL if self.planner.is_some() => self.ask_tool(step, call)?,
                     delegate::MARK_TOOL if self.settings.executor_of.is_some() => {
@@ -2806,6 +2843,30 @@ impl<'a> Supervisor<'a> {
 
     /// `delegate_parallel`: two or more executor runs at once, each in its own worktree
     /// and process, merged back into the working tree when all have ended.
+    /// The delegate calls of one reply as one side by side handoff, when the reply has two
+    /// or more and side by side work is offered. It carries the first call's id.
+    fn delegates_together(&self, calls: &[ToolCall]) -> Option<ToolCall> {
+        if self.executor.is_none()
+            || self.launcher.is_none()
+            || !self.specs.iter().any(|s| s.name == PARALLEL_TOOL)
+        {
+            return None;
+        }
+        let delegates: Vec<&ToolCall> = calls.iter().filter(|c| c.name == DELEGATE_TOOL).collect();
+        if delegates.len() < 2 {
+            return None;
+        }
+        let tasks: Vec<Value> = delegates
+            .iter()
+            .map(|c| serde_json::from_str::<Value>(&c.arguments).ok().filter(Value::is_object))
+            .collect::<Option<_>>()?;
+        Some(ToolCall {
+            id: delegates[0].id.clone(),
+            name: PARALLEL_TOOL.into(),
+            arguments: json!({ "tasks": tasks }).to_string(),
+        })
+    }
+
     fn delegate_parallel_tool(
         &mut self,
         step: u32,
@@ -7834,6 +7895,49 @@ mod tests {
     }
 
     #[test]
+    fn an_executor_reads_its_own_messages_and_leaves_the_planner_s() {
+        let mut h = Harness::new();
+        let run_dir = h.path("run-1");
+        inbox::push(&run_dir, "planner, check the docs too").unwrap();
+        inbox::push(&inbox::executor_box(&run_dir, 1), "executor, use tabs").unwrap();
+        let mut planner = script(json!([
+            call("delegate", json!({"task": "Write a.txt."})),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        let mut executor = script(json!([
+            call("write_file", json!({"path": "a.txt", "content": "a"})),
+            call("finish", json!({"summary": "made a"})),
+        ]));
+        let services = Services {
+            model: &mut planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut executor),
+            planner: None,
+            launcher: None,
+        };
+        let mut s = settings();
+        s.run_dir = Some(run_dir.clone());
+        start_run(services, "run-1", GoalContract::new("a file", 30, 600), &[], s).unwrap();
+        let heard = |m: &FakeModel| -> String {
+            (0..m.requests().len()).flat_map(|i| user_texts(m, i)).collect::<Vec<_>>().join("\n")
+        };
+        let executor_heard = heard(&executor);
+        assert!(executor_heard.contains("executor, use tabs"), "{executor_heard}");
+        assert!(!executor_heard.contains("planner, check the docs"));
+        let planner_heard = heard(&planner);
+        assert!(planner_heard.contains("planner, check the docs too"));
+        assert!(!planner_heard.contains("executor, use tabs"));
+    }
+
+    #[test]
     fn a_message_continues_a_finished_run_as_a_follow_up() {
         let mut h = Harness::new();
         let mut model = script(json!([call("finish", json!({"summary": "done"}))]));
@@ -8497,6 +8601,60 @@ mod tests {
                 .all(|d| d.outcome.as_deref() == Some("finished"))
         );
         assert_eq!(state.delegations[0].tokens.input, 100);
+    }
+
+    #[test]
+    fn several_delegate_calls_in_one_reply_go_out_side_by_side() {
+        let mut h = Harness::new();
+        if !git_repo(&h, &[("a.txt", "a\n"), ("b.txt", "b\n")]) {
+            eprintln!("git is not available, skipping");
+            return;
+        }
+        let state = tempfile::tempdir().unwrap();
+        let launcher = FakeLauncher {
+            writes: vec![("a.txt", "A\n"), ("b.txt", "B\n"), ("c.txt", "C\n")],
+            logs: state.path().to_path_buf(),
+            launched: Default::default(),
+        };
+        let handoff = |file: &str| {
+            json!({"name": "delegate", "arguments": {
+                "task": format!("Rewrite {file} in upper case."), "step": 1, "owns": [file], "checks": ["exit 1"],
+                "detail": format!("{file} is one fixture of three; nothing else reads it, so change only {file}."),
+                "actions": [format!("In {file}, turn the line upper case"), format!("In {file}, keep the newline at the end")]}})
+        };
+        let mut planner = script(json!([
+            call(
+                "update_plan",
+                json!({"brief": "Three plain text files in a test repository. Each holds one short line ending in a newline; nothing reads them but the checks.", "steps": [
+                    {"title": "Fixtures", "detail": "Upper case a, b, and c, side by side."},
+                ]})
+            ),
+            {"tool_calls": [handoff("a.txt"), handoff("b.txt"), handoff("c.txt")]},
+            call("finish", json!({"summary": "all three done"})),
+        ]));
+        let report = run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
+        assert!(matches!(report.outcome, Outcome::Finished { .. }), "{:?}", report.outcome);
+
+        // All three went out at once, each to its own executor.
+        let launched = launcher.launched.borrow();
+        assert_eq!(launched.len(), 3);
+        assert!(launched[2].goal.contains("Rewrite c.txt"));
+        assert!(launched[0].goal.contains("Now, at the same time:"));
+        drop(launched);
+        let results = h.events(EventKind::ToolResult);
+        let together = results.iter().find(|r| r["name"] == "delegate_parallel").unwrap();
+        assert_eq!(together["ok"], true, "{together}");
+        assert!(together["content"].as_str().unwrap().contains("Task 3: Rewrite c.txt"));
+        let rest: Vec<_> = results.iter().filter(|r| r["name"] == "delegate").collect();
+        assert_eq!(rest.len(), 2);
+        assert!(rest.iter().all(|r| r["content"].as_str().unwrap().contains("handed out side by side")));
+        assert!(!results.iter().any(|r| r["content"].as_str().unwrap_or("").contains("skipped")));
+        // Every call the planner made was answered, so its next request is well formed.
+        let answered: Vec<String> = results.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+        for call in h.events(EventKind::ToolCall) {
+            assert!(answered.contains(&call["id"].as_str().unwrap().to_string()));
+        }
+        assert_eq!(std::fs::read_to_string(h.path("c.txt")).unwrap(), "C\n");
     }
 
     #[test]
