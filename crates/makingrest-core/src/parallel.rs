@@ -164,13 +164,6 @@ impl ChildSummary {
     }
 }
 
-/// What the planner's prompt says when it can hand out work side by side.
-pub fn prompt_note() -> String {
-    format!(
-        "Work side by side whenever you can; it is how the goal gets done fast and well. Split each phase into two to {MAX_PARALLEL} pieces that own separate files, each with its own small, precise plan, and hand them out in one {PARALLEL_TOOL} call rather than one delegate call after another. They then run at the same time, and each executor keeps a plan short enough to do well. Be surgical: never let two tasks own the same file or a folder and something inside it (the call is refused if they do). Each executor works in its own copy of the repository, and their changes are merged into the working tree when all are done. Use delegate for work that cannot be split, that needs an earlier piece's result, or that needs the mouse and keyboard; side by side executors cannot use the screen. Each piece is checked on its own, so run the goal's checks afterwards."
-    )
-}
-
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: PARALLEL_TOOL.into(),

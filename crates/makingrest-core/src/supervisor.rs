@@ -591,6 +591,9 @@ struct RunState {
     /// Step budget warnings already given, by steps left when given.
     #[serde(default)]
     budget_warned: Vec<u32>,
+    /// The planner's hands-on calls refused since its last handoff.
+    #[serde(default)]
+    hands_on_refused: u32,
     /// Times this executor's planner checked in at the end of its step budget.
     #[serde(default)]
     check_ins: u32,
@@ -611,13 +614,32 @@ struct RunState {
 
 /// The system prompt for supervised runs.
 pub fn supervised_system_prompt(workdir: &Path) -> String {
+    system_prompt(workdir, false)
+}
+
+/// The system prompt, for a run that works with its own hands or, with `planner`, for a
+/// planner that leads executors and only plans, reads, and checks.
+fn system_prompt(workdir: &Path, planner: bool) -> String {
     let shell = makingrest_tools::shell_name();
+    let (who, how, failing) = if planner {
+        (
+            "You are MakingRest's planner. You lead a team of executor agents toward one goal on this computer, without a person watching. You are the team's lead engineer and its reviewer: you decide what gets built and how the work is split, you brief each executor so well that it cannot go wrong, and you check every piece before you trust it. You do none of the hands-on work yourself.",
+            "File paths are relative to the working directory.",
+            "hand out a fix",
+        )
+    } else {
+        (
+            "You are MakingRest, an agent working toward one goal on this computer without a person watching.",
+            "Use the tools to do the work. File paths are relative to the working directory, and the file tools cannot reach outside it.",
+            "you keep working",
+        )
+    };
     format!(
-        "You are MakingRest, an agent working toward one goal on this computer without a person watching.\n\n\
+        "{who}\n\n\
          Working directory: {}\n\
          Operating system: {}. The shell tool runs {shell}.\n\n\
-         Use the tools to do the work. File paths are relative to the working directory, and the file tools cannot reach outside it.\n\
-         The goal comes with checks that the runtime runs itself. Calling finish is a claim that the goal is met: the runtime then runs every open check, and the run only ends when they all pass. If a check fails you will see its output, and you keep working. You can run the checks at any time with the verify tool.\n\
+         {how}\n\
+         The goal comes with checks that the runtime runs itself. Calling finish is a claim that the goal is met: the runtime then runs every open check, and the run only ends when they all pass. If a check fails you will see its output, and you {failing}. You can run the checks at any time with the verify tool.\n\
          {MEMORY_FRAMING}\n\
          The runtime refuses an exact repeat of an approach that memory is confident does not work. When that happens, try something different.\n\
          When you learn something worth keeping, such as a fix that worked or a fact about this project, save it with memory_note. To look up what memory knows about something, such as how this project runs its tests, use memory_search.\n\
@@ -627,11 +649,16 @@ pub fn supervised_system_prompt(workdir: &Path) -> String {
     )
 }
 
-/// Tools the planner always has. The rest of the toolbox (the shell and file tools) is
-/// held back until an executor run struggles.
-/// `shell` is kept for commands that only read; any other command waits, like the file
-/// tools that write, until an executor run struggles.
+/// The toolbox tools a planner has. `shell` runs only commands that only read. Anything
+/// else in the toolbox, and any tool it was not offered, is refused.
 const PLANNER_KEEPS: &[&str] = &["finish", "web_search", "web_fetch", "read_file", "shell"];
+
+/// The shell tool as the planner is offered it.
+const PLANNER_SHELL: &str = "Run a command that only reads, to look at the project and check executors' work: ls, cat, rg, git status, git diff, git log, and the like. A command that writes, builds, installs, or runs the project is refused: hand that work to an executor.";
+
+/// Refused hands-on calls since the planner's last handoff before it is reminded, in
+/// full, of what it is for.
+const HANDS_ON_REMINDER: u32 = 2;
 
 
 fn runtime_specs(with_checks: bool) -> Vec<ToolSpec> {
@@ -946,8 +973,6 @@ struct Supervisor<'a> {
     messages: Vec<Message>,
     system: Message,
     specs: Vec<ToolSpec>,
-    /// The tools the planner may never call: everything that writes.
-    hands_on_names: std::collections::HashSet<String>,
     /// Every distinct action this session has taken that worked.
     seen_actions: std::collections::HashSet<String>,
     /// This step took a successful action it had not taken before.
@@ -1281,34 +1306,35 @@ impl<'a> Supervisor<'a> {
         let planner = services.executor.is_some();
         let mut specs = services.tools.specs();
         specs.retain(|s| s.name != VERIFY_TOOL && s.name != NOTE_TOOL && s.name != SEARCH_TOOL);
-        let mut hands_on_names = std::collections::HashSet::new();
         if planner {
-            specs.retain(|s| !EXECUTOR_ONLY.contains(&s.name.as_str()));
-            // The executor runs the commands and tool calls. The planner plans them and
+            // The executors run the commands and tool calls. The planner plans them and
             // checks the work: it keeps finish, web research, read_file, and the shell for
             // commands that only read, for as many steps as it likes. It never writes.
-            let (hands, kept): (Vec<ToolSpec>, Vec<ToolSpec>) = std::mem::take(&mut specs)
-                .into_iter()
-                .partition(|s| !PLANNER_KEEPS.contains(&s.name.as_str()));
-            hands_on_names = hands.iter().map(|s| s.name.clone()).collect();
-            specs = kept;
+            specs.retain(|s| {
+                !EXECUTOR_ONLY.contains(&s.name.as_str()) && PLANNER_KEEPS.contains(&s.name.as_str())
+            });
+            for spec in &mut specs {
+                if spec.name == "shell" {
+                    spec.description = PLANNER_SHELL.to_string();
+                }
+            }
         }
         specs.extend(runtime_specs(!contract.criteria.is_empty()));
-        let mut prompt = supervised_system_prompt(&services.ctx.workdir);
+        let mut prompt = system_prompt(&services.ctx.workdir, planner);
         if planner {
             // The planner hands desktop work to the executor, so it gets no desktop tools.
             specs.extend(delegate::planner_specs());
-            prompt.push_str("\n\n");
-            prompt.push_str(&delegate::planner_prompt(
-                services.desktop.as_deref().map(DesktopSession::allow_control),
-            ));
             // Side by side work needs a repository to copy and merge. The screen is not
             // shared: side by side executors run without the mouse and keyboard, and
             // desktop work goes through delegate.
-            if services.launcher.is_some() && is_git_repo(&services.ctx.workdir) {
+            let side_by_side = services.launcher.is_some() && is_git_repo(&services.ctx.workdir);
+            prompt.push_str("\n\n");
+            prompt.push_str(&delegate::planner_prompt(
+                services.desktop.as_deref().map(DesktopSession::allow_control),
+                side_by_side,
+            ));
+            if side_by_side {
                 specs.push(parallel::spec());
-                prompt.push('\n');
-                prompt.push_str(&parallel::prompt_note());
             }
         } else if let Some(desktop) = services.desktop.as_deref() {
             specs.extend(desktop.specs());
@@ -1407,7 +1433,6 @@ impl<'a> Supervisor<'a> {
             messages: vec![system.clone()],
             system,
             specs,
-            hands_on_names,
             seen_actions: Default::default(),
             step_learned: false,
             steps: 0,
@@ -2563,6 +2588,7 @@ impl<'a> Supervisor<'a> {
             owns: ask.owns.clone(),
             ..Delegation::default()
         });
+        self.state.hands_on_refused = 0;
         self.set_step_status(ask.step, StepStatus::Running, "delegated")?;
         self.save()?;
 
@@ -2854,6 +2880,7 @@ impl<'a> Supervisor<'a> {
                 owns: ask.owns.clone(),
                 ..Delegation::default()
             });
+            self.state.hands_on_refused = 0;
             self.set_step_status(ask.step, StepStatus::Running, "delegated side by side")?;
             let mut child = Child {
                 number,
@@ -3804,18 +3831,34 @@ impl<'a> Supervisor<'a> {
         let description = describe_call(&call.name, &args);
         let criterion = self.current_criterion()?;
 
-        // The planner diagnoses with a few calls and hands the work back; it does not
-        // take the work over.
-        // Reading files and running commands that only read is how the planner checks the
-        // executor's work, so those are never counted.
+        // The planner never does hands-on work: it may call only the tools it was offered,
+        // and the shell only for commands that only read. Everything else, including the
+        // file and desktop tools it was not given, is refused.
         let writing_shell = call.name == "shell" && !is_read_only_command(str_arg(&args, "command"));
-        if self.executor.is_some() && (self.hands_on_names.contains(&call.name) || writing_shell) {
-            let content = "refused: executors make the changes. You can read files and run commands that only read (ls, cat, rg, git status, git diff, git log) as much as you like, to plan and to check their work; hand out anything that writes, builds, or runs the project.";
+        let offered = self.specs.iter().any(|s| s.name == call.name);
+        if self.executor.is_some() && (!offered || writing_shell) {
+            self.state.hands_on_refused += 1;
+            let what = if writing_shell {
+                "that command changes things or runs the project".to_string()
+            } else {
+                format!("`{}` is not one of your tools", call.name)
+            };
+            let content = format!(
+                "refused: {what}. You are the planner and never do hands-on work; every such call is refused. Hand it to an executor: {}. Your own tools only plan, read, and check: update_plan, read_file, the shell for commands that only read (ls, cat, rg, git status, git diff, git log), verify, memory, web research, and finish.",
+                self.handoff_tools()
+            );
+            if self.state.hands_on_refused >= HANDS_ON_REMINDER {
+                self.state.hands_on_refused = 0;
+                self.pending_notes.push(format!(
+                    "Stop trying to do the work yourself: your last {HANDS_ON_REMINDER} hands-on calls were refused, and every one will be. Your next call should hand that work out: {}. Give each executor `task`, `owns`, `detail`, `actions`, `checks`, and `max_steps`; then read its report and check its work.",
+                    self.handoff_tools()
+                ));
+            }
             self.answer(
                 step,
                 call,
                 false,
-                content,
+                &content,
                 json!({"refused": true}),
             )?;
             return Ok(());
@@ -5230,6 +5273,15 @@ impl<'a> Supervisor<'a> {
         ))
     }
 
+    /// How this planner hands work out, for its reminders.
+    fn handoff_tools(&self) -> String {
+        if self.specs.iter().any(|s| s.name == PARALLEL_TOOL) {
+            format!("{PARALLEL_TOOL} for two or more pieces at once, each to its own executor, or {DELEGATE_TOOL} for one")
+        } else {
+            format!("{DELEGATE_TOOL}, one piece to one executor")
+        }
+    }
+
     /// The steps an executor gets before its planner checks in on it: what the planner
     /// gave the handoff, or the configured number.
     fn handoff_budget(&self, asked: Option<u32>) -> u32 {
@@ -6272,6 +6324,9 @@ mod tests {
             call("read_file", json!({"path": "notes.txt"})),
             call("shell", json!({"command": "git status"})),
             call("shell", json!({"command": "echo x > made.txt"})),
+            // Tools it was never given are refused too, not run behind its back.
+            call("write_file", json!({"path": "made.txt", "content": "x"})),
+            call("apply_patch", json!({"patch": "x"})),
             call("finish", json!({"summary": "looked"})),
         ]));
         let mut executor = script(json!([]));
@@ -6279,9 +6334,29 @@ mod tests {
         let results: Vec<Value> = h.events(EventKind::ToolResult).into_iter().cloned().collect();
         assert!(results[0]["content"].as_str().unwrap().contains("hello"));
         assert!(results[1]["refused"].is_null(), "{:?}", results[1]);
-        assert_eq!(results[2]["refused"], true);
-        assert!(results[2]["content"].as_str().unwrap().contains("executors make the changes"));
+        for refused in &results[2..5] {
+            assert_eq!(refused["refused"], true, "{refused:?}");
+            let said = refused["content"].as_str().unwrap();
+            assert!(said.contains("You are the planner and never do hands-on work"), "{said}");
+            assert!(said.contains("Hand it to an executor: delegate"), "{said}");
+        }
+        assert!(results[3]["content"].as_str().unwrap().contains("`write_file` is not one of your tools"));
         assert!(!h.path("made.txt").exists());
+        // After two refusals it is reminded in full what it is for.
+        assert!(
+            h.user_texts_all()
+                .iter()
+                .any(|t| t.contains("Stop trying to do the work yourself")),
+        );
+        // It is told its role, its tools, and that its shell only reads.
+        let system = planner.requests()[0].messages[0].text();
+        assert!(system.contains("You are MakingRest's planner"), "{system}");
+        assert!(system.contains("## Your role") && system.contains("## Rules that do not bend"));
+        assert!(system.contains("- delegate: hands one piece to one executor. Your main tool."));
+        let shell = &planner.requests()[0].tools.iter().find(|t| t.name == "shell").unwrap().description;
+        assert!(shell.starts_with("Run a command that only reads"), "{shell}");
+        let names = tool_names(&planner, 0);
+        assert!(!names.contains(&"write_file".to_string()) && !names.contains(&"edit_file".to_string()));
     }
 
     #[test]
