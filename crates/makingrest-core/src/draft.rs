@@ -34,6 +34,10 @@ pub struct DraftView {
     /// run's own model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<u32>,
+    /// The planner is answering an executor's question, rather than the executor writing
+    /// its own step.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub consult: bool,
 }
 
 pub fn draft_path(run_dir: &Path) -> PathBuf {
@@ -75,11 +79,18 @@ impl Draft {
         self
     }
 
+    /// Marks the draft as the planner answering an executor.
+    pub fn consulting(mut self) -> Self {
+        self.view.consult = true;
+        self
+    }
+
     /// Starts over, for a new try after an error.
     pub fn restart(&mut self) {
         self.view = DraftView {
             step: self.view.step,
             executor: self.view.executor,
+            consult: self.view.consult,
             ..DraftView::default()
         };
         self.dirty = true;

@@ -351,15 +351,18 @@ export class Timeline {
       this.ghost = null;
       return;
     }
-    // A finished step's card replaces the draft for it.
-    if (this.cards.has(draft.step)) {
+    // A finished step's card replaces the draft for it. The planner answering a question
+    // writes during the executor's step, so its draft stays.
+    if (!draft.consult && this.cards.has(draft.step)) {
       this.ghost?.remove();
       this.ghost = null;
       return;
     }
     const tail = (text: string, n: number) => (text.length > n ? "…" + text.slice(-n) : text);
     const ghost = h("div.step-card.live.cat-step",
-      h("div.step-head", h("span.step-num", `Step ${draft.step}`), h("span.step-meta", "writing…")),
+      draft.consult
+        ? h("div.step-head", h("span.step-num", "The planner"), h("span.step-meta", "answering…"))
+        : h("div.step-head", h("span.step-num", `Step ${draft.step}`), h("span.step-meta", "writing…")),
       draft.thinking ? h("div.live-thinking", tail(draft.thinking, 700)) : null,
       draft.text ? h("div.step-text", tail(draft.text, 1500)) : null,
       draft.tools.length ? h("div.calls", draft.tools.map((t, i) => h("div.call-line.pending",
@@ -637,6 +640,7 @@ export function nowLine(opts: {
     const what = draft.tools.length
       ? [`Writing a ${draft.tools[draft.tools.length - 1]} call`, draft.tool_input_chars ? `${count(draft.tool_input_chars)} characters so far` : ""]
       : draft.text ? ["Writing", last(draft.text)] : ["Thinking", last(draft.thinking)];
+    if (draft.consult) what[0] = draft.text ? "The planner is answering" : "The planner is thinking";
     return h("div.now", h("span.now-dot"), who(draft.executor), h("span.now-step", `Step ${draft.step}`),
       h("span.now-what", what[0]), what[1] ? h("span.now-detail", what[1]) : null);
   }

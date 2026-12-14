@@ -5081,6 +5081,12 @@ impl<'a> Supervisor<'a> {
             return Ok(None);
         };
         let price = planner.capabilities().price;
+        // Streamed like every other model call. A reply sent whole goes quiet while the
+        // planner thinks, and a long quiet is what providers and proxies cut off as a
+        // timeout. Streaming also shows the answer being written.
+        let mut draft = Draft::new(self.settings.run_dir.as_deref(), step)
+            .for_executor(self.settings.executor_of.as_ref().map(|e| e.number))
+            .consulting();
         let reply = complete_with_retry(
             planner,
             &request,
@@ -5089,8 +5095,9 @@ impl<'a> Supervisor<'a> {
             self.session_start,
             budget,
             &stop,
-            None,
+            Some(&mut draft),
         )?;
+        drop(draft);
         match reply {
             Ok(response) => {
                 let answer = response.message.text().trim().to_string();
@@ -9521,7 +9528,9 @@ mod tests {
                 .contains("You are the executor")
         );
 
-        // The planner was asked in one message with no tools, and it saw the task.
+        // The planner was asked in one message with no tools, and it saw the task. The
+        // question streamed, as every model call does, so a long think is not cut off.
+        assert_eq!(planner.streamed()[1], true);
         let consult = &planner.requests()[1];
         assert!(consult.tools.is_empty());
         assert_eq!(consult.messages.len(), 1);

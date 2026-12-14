@@ -1510,16 +1510,36 @@ impl ReToolkit {
         arguments: Value,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
+        // Opening analyzes the whole program, which takes far longer than any other call.
+        let timeout = if tool == "open_binary" {
+            self.cfg.open_timeout
+        } else {
+            self.cfg.call_timeout
+        };
         for attempt in 0..2 {
             self.ensure_client(inner, cancel)?;
             let client = inner.client.as_mut().expect("client started");
             inner.stats.server_requests += 1;
-            match client.call_tool(tool, arguments.clone(), self.cfg.call_timeout, cancel) {
+            match client.call_tool(tool, arguments.clone(), timeout, cancel) {
                 Ok(result) => return Ok(result),
                 Err(McpError::Closed(tail)) if attempt == 0 => {
                     inner.client = None;
                     inner.opened.clear();
                     let _ = tail;
+                }
+                Err(McpError::Timeout { secs, .. }) => {
+                    // REA is still working on the call it was given up on, and the next
+                    // call would wait behind it and time out too. A fresh server answers.
+                    inner.client = None;
+                    inner.opened.clear();
+                    let what = if tool == "open_binary" {
+                        "Opening analyzes the whole program, and a large one can take longer: try again, and if it keeps timing out raise [re] open_timeout_secs."
+                    } else {
+                        "It reopens the binary on the next call. Ask for less at once (one function, a smaller range, less detail), or try again."
+                    };
+                    return Err(format!(
+                        "REA did not answer {tool} within {secs}s, so the REA server was restarted rather than left busy with it. {what}"
+                    ));
                 }
                 Err(e) => return Err(e.to_string()),
             }
@@ -2280,6 +2300,39 @@ mod tests {
         let (ok, out) = call(&f, "re_call", json!({"tool": "echo", "arguments": "path=game.exe"}));
         assert!(!ok);
         assert!(out.as_str().unwrap().contains("not JSON"), "{out}");
+    }
+
+    #[test]
+    fn a_call_that_times_out_restarts_the_server_instead_of_queuing_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ReConfig::new(dir.path().join("scratch"));
+        cfg.install_dir = dir.path().join("no-rea");
+        cfg.call_timeout = Duration::from_millis(300);
+        // Opening a binary gets far longer than any other call.
+        assert_eq!(cfg.open_timeout, Duration::from_secs(1200));
+        cfg.server = Some(ServerCommand {
+            program: dir.path().join("missing-server"),
+            ..ServerCommand::default()
+        });
+        let mut client = MockServer::new(MockServer::sample_tools()).connect();
+        client.initialize(Duration::from_secs(5), &never).unwrap();
+        let kit = ReToolkit::connected(cfg, client);
+        kit.lock().opened.insert(dir.path().join("game.exe"));
+
+        let out = kit.call(
+            "re_call",
+            &json!({"tool": "sleep", "arguments": {"ms": 3000}}),
+            dir.path(),
+            &never,
+        );
+        assert!(!out.ok);
+        assert!(out.content.contains("did not answer sleep"), "{}", out.content);
+        assert!(out.content.contains("restarted"), "{}", out.content);
+        // The busy server is gone, so the next call starts a fresh one and opens the
+        // binary again instead of waiting behind the abandoned call.
+        let inner = kit.lock();
+        assert!(inner.client.is_none());
+        assert!(inner.opened.is_empty());
     }
 
     #[test]

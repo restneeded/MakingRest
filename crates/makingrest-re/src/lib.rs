@@ -50,6 +50,9 @@ pub struct ReConfig {
     pub max_output_bytes: usize,
     /// Longest one REA call may take. Decompiling a large function can be slow.
     pub call_timeout: Duration,
+    /// Longest opening a binary may take. REA analyzes the whole program then, which for
+    /// a large one takes far longer than any other call.
+    pub open_timeout: Duration,
     /// Longest the server may take to start and answer `initialize`.
     pub start_timeout: Duration,
     /// Also tell REA which tool families to load (`REA_MCP_TOOL_FAMILIES`). The
@@ -73,6 +76,7 @@ impl ReConfig {
             overrides: Overrides::default(),
             max_output_bytes: spill::DEFAULT_CAP_BYTES,
             call_timeout: Duration::from_secs(180),
+            open_timeout: Duration::from_secs(1200),
             start_timeout: Duration::from_secs(90),
             server_side_families: false,
             run_id: None,

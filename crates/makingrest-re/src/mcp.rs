@@ -82,6 +82,8 @@ pub struct McpClient {
     closed: bool,
     /// The server said its tool list changed, so a cached list is stale.
     pub tools_changed: bool,
+    /// The server reported progress on the call being waited for.
+    progressed: bool,
     /// Lines from the server that were not JSON.
     pub noise_lines: u64,
     /// `serverInfo` from `initialize`.
@@ -130,6 +132,7 @@ impl McpClient {
             stderr_log: None,
             closed: false,
             tools_changed: false,
+            progressed: false,
             noise_lines: 0,
             server_info: Value::Null,
         }
@@ -260,8 +263,17 @@ impl McpClient {
         }
         let id = self.next_id;
         self.next_id += 1;
+        // Asks the server to report progress on a tool call. A server that does keeps the
+        // call alive: the time limit counts from its last report, not from the start.
+        let mut params = params;
+        if method == "tools/call"
+            && let Some(map) = params.as_object_mut()
+        {
+            map.insert("_meta".into(), json!({"progressToken": id}));
+        }
         self.write(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
-        let deadline = Instant::now() + timeout;
+        let mut deadline = Instant::now() + timeout;
+        self.progressed = false;
         loop {
             if cancel() {
                 self.cancel_request(id, "stopped by the run");
@@ -280,6 +292,9 @@ impl McpClient {
                 Ok(Incoming::Message(message)) => {
                     if let Some(answer) = self.handle(message, id)? {
                         return answer;
+                    }
+                    if std::mem::take(&mut self.progressed) {
+                        deadline = Instant::now() + timeout;
                     }
                 }
                 Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => {
@@ -319,6 +334,11 @@ impl McpClient {
             (Some(method), None) => {
                 if method == "notifications/tools/list_changed" {
                     self.tools_changed = true;
+                }
+                if method == "notifications/progress"
+                    && message["params"]["progressToken"].as_u64() == Some(id)
+                {
+                    self.progressed = true;
                 }
                 Ok(None)
             }
@@ -477,6 +497,28 @@ mod tests {
             .unwrap();
         assert_eq!(result["content"][0]["text"], "hi");
         assert!(client.noise_lines >= 1, "the mock prints one line of noise");
+    }
+
+    #[test]
+    fn a_call_that_reports_progress_is_not_cut_off() {
+        let server = MockServer::new(MockServer::sample_tools());
+        let mut client = server.connect();
+        client.initialize(Duration::from_secs(5), &never).unwrap();
+        // 1.2 s of work with a 400 ms limit: it answers, since it keeps saying it is busy.
+        let slept = client
+            .call_tool(
+                "sleep",
+                json!({"ms": 1200, "progress": true}),
+                Duration::from_millis(400),
+                &never,
+            )
+            .unwrap();
+        assert_eq!(slept["content"][0]["text"], "slept");
+        // The same work without reports is cut off at the limit.
+        let silent = client
+            .call_tool("sleep", json!({"ms": 1200}), Duration::from_millis(400), &never)
+            .unwrap_err();
+        assert!(matches!(silent, McpError::Timeout { .. }), "{silent:?}");
     }
 
     #[test]

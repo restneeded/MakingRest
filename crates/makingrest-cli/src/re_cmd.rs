@@ -225,6 +225,9 @@ pub fn re_config(
     if let Some(secs) = section.call_timeout_secs {
         cfg.call_timeout = std::time::Duration::from_secs(secs.max(5));
     }
+    if let Some(secs) = section.open_timeout_secs {
+        cfg.open_timeout = std::time::Duration::from_secs(secs.max(30));
+    }
     cfg.server_side_families = section.server_side_families.unwrap_or(false);
     cfg.log_dirs = section.log_dirs.clone();
     cfg.memory_db = memory_db.map(Path::to_path_buf);
