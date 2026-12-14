@@ -14,7 +14,7 @@ mod verify;
 pub use contract::{ContractError, Criterion, GoalContract, Verifier};
 pub use git::{
     GitError, add_worktree, apply_patch, changed_files, commit_checkpoint, diff, diff_commits,
-    is_git_repo, remove_worktree, repo_root, rollback_to, snapshot,
+    init_repo, is_git_repo, remove_worktree, repo_root, rollback_to, snapshot,
 };
 pub use store::{Checkpoint, Claim, RunRecord, RunStatus, StoreError, Task, TaskStatus, TaskStore};
 pub use verify::{Verdict, VerifyError, run_verifier};

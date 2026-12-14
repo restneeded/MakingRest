@@ -363,7 +363,7 @@ pub fn unwrap(event: &Event) -> Option<(u32, Event)> {
 pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
     let handoff = if side_by_side {
         format!(
-            "- delegate_parallel: your main tool. Hands two to {max} pieces out at once, each to its own executor in its own copy of the repository, so they work at the same time; their changes are merged into the working tree when all are done.\n\
+            "- delegate_parallel: your main tool. Hands two to {max} pieces out at once, each to its own executor, so they work at the same time: in a git repository each gets its own copy and the changes are merged back when all are done; elsewhere they share the project folder, each inside its own area. Several delegate calls in one reply also go out together like this.\n\
              - delegate: hands one piece to one executor, for work that cannot be split, that needs an earlier piece's result, or that needs the screen (executors side by side cannot use it).\n",
             max = crate::parallel::MAX_PARALLEL
         )
