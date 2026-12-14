@@ -255,7 +255,11 @@ const COUPLED: &str = "files that change together:";
 /// The files or folders an executor's goal says it owns, from the area line the runtime
 /// adds to its task.
 fn goal_area(goal: &str) -> Vec<String> {
-    for marker in ["This step's area is: ", "You own only these files and folders: "] {
+    for marker in [
+        "Your area is: ",
+        "This step's area is: ",
+        "You own only these files and folders: ",
+    ] {
         if let Some(at) = goal.find(marker) {
             let rest = &goal[at + marker.len()..];
             let end = rest.find(". ").or_else(|| rest.find(".\n")).unwrap_or(rest.len());
@@ -281,6 +285,10 @@ fn bare_task(task: &str) -> &str {
         "\n\nAbout the project, for every executor",
         "\n\nWhy this step, and how it fits",
         "\n\nYour plan for this step",
+        "\n\nYour area is",
+        "\n\nThis is part of phase",
+        "\n\nWhy this work, and how it fits",
+        "\n\nYour plan, in order",
     ]
         .iter()
         .filter_map(|m| task.find(m))
@@ -304,17 +312,6 @@ const REPEAT_JACCARD: f64 = 0.8;
 const BUDGET_LAST_STEPS: u32 = 3;
 /// Progress this many steps before the budget runs out earns an executor its extension.
 const PROGRESS_WINDOW: u32 = 5;
-/// Planner tools that do not move the work forward on their own.
-const BOOKKEEPING_TOOLS: &[&str] = &[
-    "update_plan",
-    "memory_note",
-    "memory_search",
-    "web_search",
-    "web_fetch",
-    "read_file",
-];
-/// Planner steps of only those tools before the planner is told to delegate.
-const BOOKKEEPING_STREAK: u32 = 4;
 
 /// The disk budget is measured every this many steps.
 const DISK_CHECK_EVERY: u32 = 5;
@@ -572,12 +569,6 @@ struct RunState {
     /// are not run again before the next one.
     #[serde(default)]
     checks_tried: Vec<String>,
-    /// The planner has its shell and file tools: an executor run failed or got stuck.
-    #[serde(default)]
-    planner_hands_on: bool,
-    /// Shell and file calls the planner may still make before it must delegate again.
-    #[serde(default)]
-    hands_on_left: u32,
     /// Check lists already refused once for passing before any work; the planner meant them.
     #[serde(default)]
     passing_checks_allowed: Vec<String>,
@@ -600,15 +591,22 @@ struct RunState {
     /// Step budget warnings already given, by steps left when given.
     #[serde(default)]
     budget_warned: Vec<u32>,
-    /// Planner steps in a row that only planned, noted, or searched.
+    /// Times this executor's planner checked in at the end of its step budget.
     #[serde(default)]
-    bookkeeping_streak: u32,
+    check_ins: u32,
+    /// The step budget this executor run was handed, before any check-in added to it.
+    #[serde(default)]
+    first_budget: u32,
     /// Failed handoffs a near copy was already refused against once.
     #[serde(default)]
     repeats_refused: Vec<u32>,
     /// What every executor is told about the project before its step.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     plan_brief: String,
+    /// Phases (0 for none) a lone handoff was already sent back for once, to be split
+    /// side by side.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lone_refused: Vec<u32>,
 }
 
 /// The system prompt for supervised runs.
@@ -635,9 +633,6 @@ pub fn supervised_system_prompt(workdir: &Path) -> String {
 /// tools that write, until an executor run struggles.
 const PLANNER_KEEPS: &[&str] = &["finish", "web_search", "web_fetch", "read_file", "shell"];
 
-/// Shell and file calls a planner gets after an executor run struggles, to diagnose
-/// before it hands the work back.
-const PLANNER_HANDS_ON_CALLS: u32 = 6;
 
 fn runtime_specs(with_checks: bool) -> Vec<ToolSpec> {
     let mut specs = vec![ToolSpec {
@@ -951,9 +946,7 @@ struct Supervisor<'a> {
     messages: Vec<Message>,
     system: Message,
     specs: Vec<ToolSpec>,
-    /// The planner's shell and file tools, held back until an executor struggles.
-    held: Vec<ToolSpec>,
-    /// The tools that count against the planner's hands-on calls.
+    /// The tools the planner may never call: everything that writes.
     hands_on_names: std::collections::HashSet<String>,
     /// Every distinct action this session has taken that worked.
     seen_actions: std::collections::HashSet<String>,
@@ -1052,6 +1045,24 @@ pub fn start_run(
             "executor_of": sup.settings.executor_of,
         }),
     )?;
+    // An executor's plan, from its handoff, is its own plan: shown, and marked as it works.
+    if sup.settings.executor_of.is_some() {
+        sup.state.plan = delegate::goal_actions(&sup.contract.goal)
+            .into_iter()
+            .map(|action| PlanStep {
+                title: action,
+                detail: String::new(),
+                checks: Vec::new(),
+                owns: Vec::new(),
+                actions: Vec::new(),
+                needs: Vec::new(),
+                status: StepStatus::Pending,
+            })
+            .collect();
+        if !sup.state.plan.is_empty() {
+            sup.event(EventKind::Plan, delegate::plan_event(&sup.state.plan, "handoff"))?;
+        }
+    }
     let goal_text = sup.goal_message()?;
     let image_files: Vec<String> = images
         .iter()
@@ -1270,24 +1281,17 @@ impl<'a> Supervisor<'a> {
         let planner = services.executor.is_some();
         let mut specs = services.tools.specs();
         specs.retain(|s| s.name != VERIFY_TOOL && s.name != NOTE_TOOL && s.name != SEARCH_TOOL);
-        let mut held = Vec::new();
         let mut hands_on_names = std::collections::HashSet::new();
         if planner {
             specs.retain(|s| !EXECUTOR_ONLY.contains(&s.name.as_str()));
             // The executor runs the commands and tool calls. The planner plans them and
             // checks the work: it keeps finish, web research, read_file, and the shell for
-            // commands that only read. Writing files and other commands wait until an
-            // executor struggles.
+            // commands that only read, for as many steps as it likes. It never writes.
             let (hands, kept): (Vec<ToolSpec>, Vec<ToolSpec>) = std::mem::take(&mut specs)
                 .into_iter()
                 .partition(|s| !PLANNER_KEEPS.contains(&s.name.as_str()));
             hands_on_names = hands.iter().map(|s| s.name.clone()).collect();
             specs = kept;
-            if state.planner_hands_on {
-                specs.extend(hands);
-            } else {
-                held = hands;
-            }
         }
         specs.extend(runtime_specs(!contract.criteria.is_empty()));
         let mut prompt = supervised_system_prompt(&services.ctx.workdir);
@@ -1315,6 +1319,11 @@ impl<'a> Supervisor<'a> {
             specs.extend(delegate::executor_specs());
             prompt.push_str("\n\n");
             prompt.push_str(&delegate::executor_prompt());
+        }
+        if settings.executor_of.is_some() {
+            specs.push(delegate::mark_spec());
+            prompt.push_str("\n\n");
+            prompt.push_str(&delegate::mark_prompt());
         }
         if settings.re {
             let parallel = specs.iter().any(|s| s.name == parallel::PARALLEL_TOOL);
@@ -1398,7 +1407,6 @@ impl<'a> Supervisor<'a> {
             messages: vec![system.clone()],
             system,
             specs,
-            held,
             hands_on_names,
             seen_actions: Default::default(),
             step_learned: false,
@@ -2100,7 +2108,7 @@ impl<'a> Supervisor<'a> {
                 return Ok(Self::stopped());
             }
             if self.steps.saturating_sub(self.session_step_base) >= self.contract.max_steps
-                && !self.extend_budget()?
+                && !self.check_in()?
             {
                 return Ok(Outcome::StepBudgetExhausted);
             }
@@ -2343,6 +2351,9 @@ impl<'a> Supervisor<'a> {
                         ended = self.delegate_tool(step, call)?;
                     }
                     ASK_TOOL if self.planner.is_some() => self.ask_tool(step, call)?,
+                    delegate::MARK_TOOL if self.settings.executor_of.is_some() => {
+                        self.mark_tool(step, call)?;
+                    }
                     PARALLEL_TOOL if self.executor.is_some() && self.launcher.is_some() => {
                         ended = self.delegate_parallel_tool(step, call)?;
                     }
@@ -2358,7 +2369,6 @@ impl<'a> Supervisor<'a> {
                 self.flush_notes()?;
                 return Ok(outcome);
             }
-            self.note_bookkeeping(&calls);
             self.flush_notes()?;
             if let Some(outcome) = self.after_step(step)? {
                 return Ok(outcome);
@@ -2381,28 +2391,18 @@ impl<'a> Supervisor<'a> {
                     .map(str::trim)
                     .filter(|b| !b.is_empty())
                     .map_or_else(|| self.state.plan_brief.clone(), str::to_string);
-                let mut vague = delegate::vague_steps(&plan);
-                vague.extend(delegate::brief_problem(&plan, &brief));
-                if side_by_side && !vague.is_empty() {
-                    let message = format!(
-                        "plan not saved: it is too vague to hand out to a team. {}. Brief the executors as you would new colleagues who know nothing of this project: the plan's `brief` for all of them, and for each step its own `owns`, `detail`, concrete `actions`, and checks. Keep each step lean, and split a step that owns much of the project into steps for each area. Only a first look-around step that changes nothing may leave these out.",
-                        vague.join("; ")
-                    );
-                    self.answer(step, call, false, &message, json!({"vague": vague.len()}))?;
-                    return Ok(());
-                }
-                let mut content = format!("The plan has {} steps.", plan.len());
+                let mut content = format!("The plan has {} phases.", plan.len());
                 for warning in self.coupling_warnings(&plan) {
                     content.push_str(&format!(" Warning: {warning}."));
                 }
-                let together = parallel::independent_steps(&plan);
-                if side_by_side && !together.is_empty() {
-                    let list: Vec<String> = together.iter().map(u32::to_string).collect();
-                    content.push_str(&format!(
-                        " Steps {} are ready and own separate files: hand them out together in one {PARALLEL_TOOL} call, so they run at the same time.",
-                        list.join(", ")
-                    ));
+                if brief.chars().count() < delegate::MIN_PLAN_BRIEF_CHARS {
+                    content.push_str(" Add `brief` before you hand out work: what every executor is told first about the project, its layout, its conventions, and what the areas share.");
                 }
+                content.push_str(if side_by_side {
+                    " Carry out a phase by splitting it into pieces that own separate files and handing them all out in one delegate_parallel call, each with its own `owns`, `detail`, `actions`, and checks."
+                } else {
+                    " Carry out a phase by handing it out with its own `owns`, `detail`, `actions`, and checks."
+                });
                 self.state.plan = plan;
                 self.state.plan_brief = brief.chars().take(PLAN_BRIEF_CHARS).collect();
                 self.event(
@@ -2415,6 +2415,48 @@ impl<'a> Supervisor<'a> {
                 self.answer(step, call, false, &message, json!({}))?;
             }
         }
+        Ok(())
+    }
+
+    /// Handles `mark_step`: an executor marks steps of its own plan.
+    fn mark_tool(&mut self, step: u32, call: &ToolCall) -> Result<(), SupervisorError> {
+        self.log_call(step, call)?;
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        let status = match args.get("status").and_then(Value::as_str) {
+            None => Some(StepStatus::Done),
+            Some(text) => StepStatus::parse(text),
+        };
+        let mut numbers: Vec<u32> = args
+            .get("steps")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_u64).map(|n| n as u32).collect())
+            .unwrap_or_default();
+        numbers.extend(args.get("step").and_then(Value::as_u64).map(|n| n as u32));
+        let len = self.state.plan.len();
+        let problem = if len == 0 {
+            Some("you have no plan to mark: your task came without one".to_string())
+        } else if status.is_none() {
+            Some("status is one of done, failed, skipped, running, or pending".to_string())
+        } else if numbers.is_empty() {
+            Some("give `steps`, the step numbers to mark".to_string())
+        } else {
+            numbers
+                .iter()
+                .find(|&&n| n == 0 || n as usize > len)
+                .map(|n| format!("your plan has steps 1 to {len}, not {n}"))
+        };
+        if let Some(problem) = problem {
+            self.answer(step, call, false, &problem, json!({}))?;
+            return Ok(());
+        }
+        let status = status.unwrap_or(StepStatus::Done);
+        for n in &numbers {
+            self.state.plan[*n as usize - 1].status = status;
+        }
+        self.event(EventKind::Plan, delegate::plan_event(&self.state.plan, "executor"))?;
+        let done = self.state.plan.iter().filter(|s| s.settled()).count();
+        let content = format!("Marked. {done} of {len} steps of your plan are settled.");
+        self.answer(step, call, true, &content, json!({}))?;
         Ok(())
     }
 
@@ -2452,10 +2494,10 @@ impl<'a> Supervisor<'a> {
                 return Ok(None);
             }
         };
-        if ask.checks.is_empty()
-            && let Some(n) = ask.step
-        {
-            ask.checks = self.state.plan[n as usize - 1].checks.clone();
+        self.complete_handoff(&mut ask);
+        if let Some(problem) = self.vague_handoffs(std::slice::from_ref(&ask)) {
+            self.answer(step, call, false, &problem, json!({}))?;
+            return Ok(None);
         }
         let remaining = self.max_wall().saturating_sub(self.session_elapsed());
         if remaining.is_zero() {
@@ -2480,28 +2522,22 @@ impl<'a> Supervisor<'a> {
             self.answer(step, call, false, &problem, json!({}))?;
             return Ok(None);
         }
-        if let Some(problem) = self.could_go_side_by_side(ask.step) {
+        if let Some(problem) = self.could_go_side_by_side(&ask) {
             self.answer(step, call, false, &problem, json!({}))?;
             return Ok(None);
         }
-        if let Some(plan) = self.step_plan(ask.step) {
+        if let Some(plan) = self.executor_plan(&ask) {
             ask.task = format!("{}\n\n{plan}", ask.task);
         }
         if let Some(brief) = self.team_brief(&[]) {
             ask.task = format!("{}\n\n{brief}", ask.task);
         }
-        // The step's own files keep the executor in its area.
-        if let Some(owns) = ask
-            .step
-            .and_then(|n| self.state.plan.get(n as usize - 1))
-            .map(|s| s.owns.clone())
-            .filter(|o| !o.is_empty())
-        {
-            ask.owns = owns.clone();
+        // Its own files keep the executor in its area.
+        if !ask.owns.is_empty() {
             ask.task = format!(
-                "{}\n\nThis step's area is: {}. Keep your changes inside it; if the task needs a change elsewhere, make only that one and say so in your report.",
+                "{}\n\nYour area is: {}. Keep your changes inside it; if the task needs a change elsewhere, make only that one and say so in your report.",
                 ask.task,
-                owns.join(", ")
+                ask.owns.join(", ")
             );
         }
         let mut number = self.state.delegations.len() as u32 + 1;
@@ -2510,7 +2546,7 @@ impl<'a> Supervisor<'a> {
             number += 1;
             child_id = format!("{}-x{number}", self.run_id);
         }
-        let max_steps = self.handoff_budget(ask.max_steps);
+        let max_steps = self.handoff_budget();
         let mut contract = GoalContract::new(
             delegate::executor_goal(&ask.task, &self.contract.goal),
             max_steps,
@@ -2641,9 +2677,7 @@ impl<'a> Supervisor<'a> {
         };
         self.set_step_status(ask.step, status, label)?;
         if !done && !matches!(report.outcome, Outcome::Stopped { .. }) {
-            self.hands_on(label);
-        } else if done {
-            self.state.hands_on_left = 0;
+            self.after_failed_handoff(label);
         }
         self.answer(
             step,
@@ -2713,11 +2747,11 @@ impl<'a> Supervisor<'a> {
         };
         let mut asks = asks;
         for ask in &mut asks {
-            if ask.checks.is_empty()
-                && let Some(n) = ask.step
-            {
-                ask.checks = self.state.plan[n as usize - 1].checks.clone();
-            }
+            self.complete_handoff(ask);
+        }
+        if let Some(problem) = self.vague_handoffs(&asks) {
+            self.answer(step, call, false, &problem, json!({}))?;
+            return Ok(None);
         }
         let all_checks: Vec<String> = asks.iter().flat_map(|a| a.checks.clone()).collect();
         if let Some(problem) = self.broken_checks(&all_checks)? {
@@ -2769,7 +2803,7 @@ impl<'a> Supervisor<'a> {
                 }
             }
         }
-        let cap = self.handoff_budget(None);
+        let cap = self.handoff_budget();
 
         struct Child {
             number: u32,
@@ -2784,17 +2818,19 @@ impl<'a> Supervisor<'a> {
             error: Option<String>,
         }
         let mut children: Vec<Child> = Vec::new();
-        let areas: Vec<(Option<u32>, Vec<String>)> =
-            asks.iter().map(|a| (a.step, a.owns.clone())).collect();
+        let areas: Vec<(String, Vec<String>)> = asks
+            .iter()
+            .map(|a| (clip_line(bare_task(&a.task), 80), a.owns.clone()))
+            .collect();
         // Each task's checks were filled in from its plan step before the pre-flight.
         for (index, mut ask) in asks.into_iter().enumerate() {
-            let beside: Vec<(Option<u32>, Vec<String>)> = areas
+            let beside: Vec<(String, Vec<String>)> = areas
                 .iter()
                 .enumerate()
                 .filter(|(j, _)| *j != index)
                 .map(|(_, a)| a.clone())
                 .collect();
-            if let Some(plan) = self.step_plan(ask.step) {
+            if let Some(plan) = self.executor_plan(&ask) {
                 ask.task = format!("{}\n\n{plan}", ask.task);
             }
             if let Some(brief) = self.team_brief(&beside) {
@@ -2841,7 +2877,7 @@ impl<'a> Supervisor<'a> {
                         parent_run: self.run_id.clone(),
                         goal: delegate::executor_goal(&ask.task, &self.contract.goal),
                         checks: ask.checks.clone(),
-                        max_steps: ask.max_steps.map_or(cap, |n| n.min(cap)),
+                        max_steps: cap,
                         max_secs: remaining.as_secs().max(1),
                         workdir: child_workdir,
                         executor_spec: self.settings.executor_spec.clone(),
@@ -2961,6 +2997,7 @@ impl<'a> Supervisor<'a> {
         let mut reports = Vec::new();
         let mut numbers = Vec::new();
         let mut outcomes = Vec::new();
+        let mut failed_phases: Vec<u32> = Vec::new();
         for (i, child) in children.iter().enumerate() {
             let summary = &summaries[i];
             let label = match (&child.error, &summary.end) {
@@ -3027,24 +3064,26 @@ impl<'a> Supervisor<'a> {
             }
             self.finish_delegation(child.number, label, summary.steps, summary.tokens)?;
             self.note_summary(child.number, summary.detail.as_deref());
+            // Several executors may share a phase: it is done only when none failed.
             let status = if summary.done() {
                 StepStatus::Done
             } else {
+                failed_phases.extend(child.step);
                 StepStatus::Failed
             };
-            self.set_step_status(child.step, status, label)?;
+            if status == StepStatus::Failed || !child.step.is_some_and(|n| failed_phases.contains(&n)) {
+                self.set_step_status(child.step, status, label)?;
+            }
         }
         let all_done =
             summaries.iter().all(ChildSummary::done) && children.iter().all(|c| c.error.is_none());
-        if all_done {
-            self.state.hands_on_left = 0;
-        } else {
+        if !all_done {
             let failed = outcomes
                 .iter()
                 .find(|o| !matches!(o.as_str(), "verified" | "finished"))
                 .cloned()
                 .unwrap_or_else(|| "not done".into());
-            self.hands_on(&failed);
+            self.after_failed_handoff(&failed);
         }
         let content = format!(
             "{} executor runs worked side by side, each in its own copy of the repository.\n\n{}\n\nEach piece was checked in its own copy, not together with the others. Look at the working tree and run the checks before you finish.",
@@ -3065,22 +3104,12 @@ impl<'a> Supervisor<'a> {
         Ok(None)
     }
 
-    /// Gives the planner its shell and file tools after an executor run ended as `outcome`
-    /// without finishing the work. Once per run; the tool list then stays as it is.
-    fn hands_on(&mut self, outcome: &str) {
-        self.state.hands_on_left = PLANNER_HANDS_ON_CALLS;
-        self.state.planner_hands_on = true;
-        if self.held.is_empty() {
-            self.pending_notes.push(format!(
-                "The executor run ended as {outcome} without finishing. {} You have {PLANNER_HANDS_ON_CALLS} shell commands beyond reading to find out why, then delegate a narrower task.",
-                split_hint(outcome)
-            ));
-            return;
-        }
-        self.specs.append(&mut self.held);
-        self.state.planner_hands_on = true;
+    /// Tells the planner how to follow up an executor run that ended as `outcome` without
+    /// finishing the work: look into it by reading, then hand out a narrower plan. The
+    /// planner never takes the work over.
+    fn after_failed_handoff(&mut self, outcome: &str) {
         self.pending_notes.push(format!(
-            "The executor run ended as {outcome} without finishing. {} You now also have any shell command and the other tools, for {PLANNER_HANDS_ON_CALLS} calls, to find out what is blocking it: run the failing command, try a fix. Reading stays free. Then hand back a narrower task that says what you found and what to fix. Do not do the work yourself: after those calls they are refused until another executor run struggles.",
+            "The executor run ended as {outcome} without finishing. {} Read the files it touched and run commands that only read to find out why, then hand out a narrower plan that says what you found and what to fix. You do not write files or run commands that change anything; executors do.",
             split_hint(outcome)
         ));
     }
@@ -3782,24 +3811,15 @@ impl<'a> Supervisor<'a> {
         // executor's work, so those are never counted.
         let writing_shell = call.name == "shell" && !is_read_only_command(str_arg(&args, "command"));
         if self.executor.is_some() && (self.hands_on_names.contains(&call.name) || writing_shell) {
-            if self.state.hands_on_left == 0 {
-                let content = if self.state.planner_hands_on {
-                    format!(
-                        "refused: you have used your {PLANNER_HANDS_ON_CALLS} calls beyond reading. You can still read files and run commands that only read. Delegate a narrower task now, with what you found and what to fix; the executor does the work."
-                    )
-                } else {
-                    "refused: the executor makes the changes. You can read files and run commands that only read (ls, cat, rg, git status, git diff, git log) to check its work; delegate anything that writes, builds, or runs the project.".to_string()
-                };
-                self.answer(
-                    step,
-                    call,
-                    false,
-                    &content,
-                    json!({"refused": true, "hands_on": 0}),
-                )?;
-                return Ok(());
-            }
-            self.state.hands_on_left -= 1;
+            let content = "refused: executors make the changes. You can read files and run commands that only read (ls, cat, rg, git status, git diff, git log) as much as you like, to plan and to check their work; hand out anything that writes, builds, or runs the project.";
+            self.answer(
+                step,
+                call,
+                false,
+                content,
+                json!({"refused": true}),
+            )?;
+            return Ok(());
         }
 
         // An identical repeat of an action this run has already tried twice without it
@@ -5037,7 +5057,7 @@ impl<'a> Supervisor<'a> {
     /// What every executor is told about the rest of the team: what earlier handoffs got
     /// done and where, so it builds on that instead of redoing it, and who is working on
     /// which files at the same time, so it stays out of their way.
-    fn team_brief(&self, beside: &[(Option<u32>, Vec<String>)]) -> Option<String> {
+    fn team_brief(&self, beside: &[(String, Vec<String>)]) -> Option<String> {
         let mut lines = Vec::new();
         let done: Vec<&Delegation> = self
             .state
@@ -5047,10 +5067,7 @@ impl<'a> Supervisor<'a> {
             .collect();
         let skip = done.len().saturating_sub(TEAM_BRIEF_DONE);
         for d in done.into_iter().skip(skip) {
-            let what = d
-                .step
-                .and_then(|n| self.state.plan.get(n as usize - 1))
-                .map_or_else(|| clip_line(&d.task, 80), |s| s.title.clone());
+            let what = clip_line(bare_task(&d.task), 80);
             let area = if d.owns.is_empty() {
                 String::new()
             } else {
@@ -5064,10 +5081,7 @@ impl<'a> Supervisor<'a> {
             lines.push(format!("- Done{area}: {what}{said}"));
         }
         let mut now = Vec::new();
-        for (step, owns) in beside {
-            let what = step
-                .and_then(|n| self.state.plan.get(n as usize - 1))
-                .map_or("another task".to_string(), |s| s.title.clone());
+        for (what, owns) in beside {
             if owns.is_empty() {
                 now.push(format!("- Now, at the same time: {what}"));
             } else {
@@ -5109,60 +5123,122 @@ impl<'a> Supervisor<'a> {
         }
     }
 
-    /// The plan's brief, and a plan step's briefing and actions, as its executor's own
-    /// plan. The brief goes to every executor, with a step or without.
-    fn step_plan(&self, step: Option<u32>) -> Option<String> {
+    /// What a handoff leaves out comes from the phase it names: its owns, briefing,
+    /// actions, and checks, when the phase has them.
+    fn complete_handoff(&self, ask: &mut delegate::DelegateArgs) {
+        let Some(phase) = ask.step.and_then(|n| self.state.plan.get(n as usize - 1)) else {
+            return;
+        };
+        if ask.owns.is_empty() {
+            ask.owns = phase.owns.clone();
+        }
+        if ask.detail.is_empty() {
+            ask.detail = phase.detail.clone();
+        }
+        if ask.actions.is_empty() {
+            ask.actions = phase.actions.clone();
+        }
+        if ask.checks.is_empty() {
+            ask.checks = phase.checks.clone();
+        }
+    }
+
+    /// Why handoffs are too vague to send, when side by side work is offered: each
+    /// executor must get a precise plan of its own. A look-around before any work is
+    /// handed out, with no area and no actions, may go as it is.
+    fn vague_handoffs(&self, asks: &[delegate::DelegateArgs]) -> Option<String> {
+        if !self.specs.iter().any(|s| s.name == PARALLEL_TOOL) {
+            return None;
+        }
+        let mut problems = Vec::new();
+        for (i, ask) in asks.iter().enumerate() {
+            let look_around = ask.owns.is_empty()
+                && ask.actions.is_empty()
+                && self.state.delegations.is_empty()
+                && asks.len() == 1;
+            if look_around {
+                continue;
+            }
+            let found = delegate::vague_handoff(ask, &self.state.plan_brief);
+            if found.is_empty() {
+                continue;
+            }
+            let found = found.join("; ");
+            problems.push(if asks.len() > 1 {
+                format!("task {}: {found}", i + 1)
+            } else {
+                found
+            });
+        }
+        (!problems.is_empty()).then(|| {
+            format!(
+                "not handed out: an executor's plan is too vague. {}. Brief each executor as you would a new colleague who knows nothing of this project: the plan's `brief` (update_plan) for all of them, and in each handoff its own `owns`, `detail`, concrete `actions`, and checks. Keep each one lean, and split work that owns much of the project into several executors side by side. Only a first look-around that changes nothing may leave these out.",
+                problems.join(". ")
+            )
+        })
+    }
+
+    /// The plan's brief, and a handoff's briefing and actions, as its executor's own
+    /// plan. The brief goes to every executor.
+    fn executor_plan(&self, ask: &delegate::DelegateArgs) -> Option<String> {
         let mut text = String::new();
         if !self.state.plan_brief.is_empty() {
             text.push_str("About the project, for every executor on it:\n");
             text.push_str(&self.state.plan_brief);
             text.push_str("\n\n");
         }
-        let Some(s) = step.and_then(|n| self.state.plan.get(n as usize - 1)) else {
-            return (!text.is_empty()).then(|| text.trim_end().to_string());
-        };
-        if !s.detail.is_empty() {
-            text.push_str("Why this step, and how it fits:\n");
-            text.push_str(&s.detail);
+        if let Some((n, phase)) = ask
+            .step
+            .and_then(|n| self.state.plan.get(n as usize - 1).map(|p| (n, p)))
+        {
+            text.push_str(&format!(
+                "This is part of phase {n} of the planner's plan: {}.\n\n",
+                phase.title
+            ));
+        }
+        if !ask.detail.is_empty() {
+            text.push_str("Why this work, and how it fits:\n");
+            text.push_str(&ask.detail);
             text.push_str("\n\n");
         }
-        if !s.actions.is_empty() {
-            text.push_str("Your plan for this step, in order:");
-            for (i, action) in s.actions.iter().enumerate() {
+        if !ask.actions.is_empty() {
+            text.push_str(delegate::PLAN_MARKER);
+            for (i, action) in ask.actions.iter().enumerate() {
                 text.push_str(&format!("\n{}. {action}", i + 1));
             }
         }
-        Some(text.trim_end().to_string())
+        let text = text.trim_end().to_string();
+        (!text.is_empty()).then_some(text)
     }
 
-    /// A single handoff of a plan step while other ready steps own separate files is
-    /// refused, so the planner hands them out together. A step that truly needs another's
-    /// result says so in `needs`, and is then not ready until that one is done.
-    fn could_go_side_by_side(&mut self, step: Option<u32>) -> Option<String> {
-        let n = step?;
+    /// A lone handoff, when side by side work is offered, is sent back once per phase, so
+    /// the planner splits it into pieces that run at the same time. Sent again, it goes.
+    /// A first look-around goes at once.
+    fn could_go_side_by_side(&mut self, ask: &delegate::DelegateArgs) -> Option<String> {
         if !self.specs.iter().any(|s| s.name == PARALLEL_TOOL) {
             return None;
         }
-        let together = parallel::independent_steps(&self.state.plan);
-        if !together.contains(&n) {
+        if ask.owns.is_empty() && ask.actions.is_empty() && self.state.delegations.is_empty() {
             return None;
         }
-        let list: Vec<String> = together.iter().map(u32::to_string).collect();
+        let key = ask.step.unwrap_or(0);
+        if self.state.lone_refused.contains(&key) {
+            return None;
+        }
+        self.state.lone_refused.push(key);
         Some(format!(
-            "not handed out: steps {} are all ready and own separate files. Hand them out together in one {PARALLEL_TOOL} call so they run at the same time; each task can be just {{\"step\": N}}. If one of them truly needs another's result, add that to its `needs` with update_plan first.",
-            list.join(", ")
+            "not handed out yet: this is one executor alone. If the work splits into pieces that own separate files, hand them out together in one {PARALLEL_TOOL} call, each with its own small plan, so they run at the same time and each stays lean. If it truly cannot be split, needs an earlier piece's result, or needs the mouse and keyboard, call delegate again with it and it goes."
         ))
     }
 
-    /// The step budget for a handoff: what the planner asked for, within the configured
-    /// cap.
-    fn handoff_budget(&self, asked: Option<u32>) -> u32 {
-        let cap = self
-            .settings
+    /// The steps an executor gets before its planner checks in on it: the configured
+    /// number. The planner does not set it; it decides at each check-in whether the
+    /// executor keeps going.
+    fn handoff_budget(&self) -> u32 {
+        self.settings
             .executor_max_steps
             .unwrap_or(DEFAULT_EXECUTOR_STEPS)
-            .max(1);
-        asked.map_or(cap, |n| n.clamp(1, cap))
+            .max(1)
     }
 
     /// Steps left in this session's budget.
@@ -5187,14 +5263,18 @@ impl<'a> Supervisor<'a> {
         let note = if left == BUDGET_LAST_STEPS {
             if executor {
                 format!(
-                    "Step budget: {left} steps left, this one included. Finish now. If the piece is not done, call finish anyway with a handoff for the planner: what is done, what is not, and the exact next step."
+                    "Step budget: {left} steps left, this one included. Then your planner checks in on what you have done and decides whether you keep going, so keep to your plan and mark the steps you finish."
                 )
             } else {
                 format!(
                     "Step budget: {left} steps left, this one included. Finish now: call finish with what is done and what is left."
                 )
             }
-        } else if left == quarter && quarter > BUDGET_LAST_STEPS && !self.state.budget_extended {
+        } else if left == quarter
+            && quarter > BUDGET_LAST_STEPS
+            && !self.state.budget_extended
+            && !executor
+        {
             format!(
                 "Step budget: {} of {max} steps used. Finish this piece within the {left} left; skip anything it does not need.",
                 max - left
@@ -5209,54 +5289,85 @@ impl<'a> Supervisor<'a> {
         self.pending_notes.push(note);
     }
 
-    /// When an executor run reaches its step budget while still making progress, it gets
-    /// half as many steps again, once: cutting it off would throw the progress away and
-    /// make the planner hand the same work out again. True when the budget was extended.
-    fn extend_budget(&mut self) -> Result<bool, SupervisorError> {
-        if self.settings.executor_of.is_none()
-            || self.state.budget_extended
-            || self.steps.saturating_sub(self.state.last_progress) > PROGRESS_WINDOW
-            || self.state.last_progress == 0
-        {
+    /// When an executor run reaches its step budget, its planner checks in: it reads what
+    /// the executor has done and decides whether it can keep going on its own. Each yes
+    /// gives it another stretch of steps with the planner's word on what to finish; a no
+    /// ends the run, and the planner gets its report. Without an answer from the planner,
+    /// a run still making progress gets one stretch. True when the budget grew.
+    fn check_in(&mut self) -> Result<bool, SupervisorError> {
+        if self.settings.executor_of.is_none() {
             return Ok(false);
         }
-        let more = (self.contract.max_steps / 2).max(5);
-        self.contract.max_steps += more;
-        self.state.budget_extended = true;
-        self.state.budget_warned.clear();
+        if self.state.first_budget == 0 {
+            self.state.first_budget = self.contract.max_steps;
+        }
+        let stretch = (self.state.first_budget / 2).max(5);
+        let used = self.steps.saturating_sub(self.session_step_base);
+        let why = format!(
+            "The executor has used its {used} steps on this task{}. Check in on it: decide whether it can keep going on its own. Start your reply with CONTINUE or STOP. With CONTINUE, say in a sentence or two what it should finish next, and it gets {stretch} more steps. With STOP, say why: its run ends, and you get its report to hand out the rest as narrower work.",
+            match self.state.check_ins {
+                0 => String::new(),
+                n => format!(", after {n} check-in{} that let it go on", if n == 1 { "" } else { "s" }),
+            }
+        );
+        let step = self.steps;
+        let answer = self.consult_planner(step, &why, None)?;
+        let verdict = answer.as_deref().map(|a| {
+            let head: String = a.trim_start().chars().take(40).collect::<String>().to_uppercase();
+            if head.starts_with("STOP") || (head.contains("STOP") && !head.contains("CONTINUE")) {
+                Some(false)
+            } else if head.contains("CONTINUE") {
+                Some(true)
+            } else {
+                None
+            }
+        });
+        let go_on = match verdict.flatten() {
+            Some(go) => go,
+            // No clear word from the planner: a run still making progress gets one stretch.
+            None => {
+                !self.state.budget_extended
+                    && self.state.last_progress != 0
+                    && self.steps.saturating_sub(self.state.last_progress) <= PROGRESS_WINDOW
+            }
+        };
         self.event(
             EventKind::Memory,
-            json!({"step": self.steps, "action": "budget_extended", "steps": more}),
+            json!({
+                "step": self.steps,
+                "action": "check_in",
+                "go_on": go_on,
+                "by_planner": verdict.flatten().is_some(),
+                "steps": if go_on { stretch } else { 0 },
+            }),
         )?;
-        self.pending_notes.push(format!(
-            "Step budget: the last steps made progress, so you have {more} more steps, once. Finish the piece; do not start anything new."
-        ));
-        Ok(true)
-    }
-
-    /// A planner that only plans, notes, and searches for several steps in a row is told
-    /// to hand the next piece out.
-    fn note_bookkeeping(&mut self, calls: &[ToolCall]) {
-        if self.executor.is_none() || calls.is_empty() {
-            return;
+        if !go_on {
+            return Ok(false);
         }
-        let only_bookkeeping = calls.iter().all(|c| {
-            BOOKKEEPING_TOOLS.contains(&c.name.as_str())
-                || (c.name == "shell"
-                    && serde_json::from_str::<Value>(&c.arguments)
-                        .is_ok_and(|a| is_read_only_command(str_arg(&a, "command"))))
+        self.contract.max_steps += stretch;
+        self.state.check_ins += 1;
+        self.state.budget_extended = true;
+        self.state.budget_warned.clear();
+        let guidance = answer
+            .as_deref()
+            .map(|a| {
+                let a = a.trim_start();
+                let rest = a
+                    .strip_prefix("CONTINUE")
+                    .or_else(|| a.strip_prefix("Continue"))
+                    .unwrap_or(a);
+                rest.trim_start_matches([':', '.', ',', '-', ' ', '\n']).trim().to_string()
+            })
+            .filter(|g| !g.is_empty());
+        self.pending_notes.push(match guidance {
+            Some(g) => format!(
+                "Step budget: your planner checked in and gives you {stretch} more steps. It says: {g}"
+            ),
+            None => format!(
+                "Step budget: you have {stretch} more steps, since the last steps made progress. Finish your plan; do not start anything outside it."
+            ),
         });
-        if !only_bookkeeping {
-            self.state.bookkeeping_streak = 0;
-            return;
-        }
-        self.state.bookkeeping_streak += 1;
-        if self.state.bookkeeping_streak >= BOOKKEEPING_STREAK {
-            self.state.bookkeeping_streak = 0;
-            self.pending_notes.push(format!(
-                "You have spent {BOOKKEEPING_STREAK} steps planning, noting, searching, and reading without handing work out. Delegate the next plan step now, or call finish if the goal is met."
-            ));
-        }
+        Ok(true)
     }
 
     /// Measures how much the run has added to the working folder, every
@@ -5857,7 +5968,7 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn an_executor_is_warned_before_its_budget_ends_and_gets_one_extension_for_progress() {
+    fn without_its_planner_an_executor_gets_one_stretch_for_progress() {
         let mut h = Harness::new();
         let mut steps = Vec::new();
         for i in 0..40 {
@@ -5880,27 +5991,79 @@ mod tests {
         );
         // 20 steps, then 10 more for the progress, once.
         assert_eq!(report.steps, 30);
-        let extended = h
+        let check_ins: Vec<Value> = h
             .events(EventKind::Memory)
-            .iter()
-            .filter(|m| m["action"] == "budget_extended")
-            .count();
-        assert_eq!(extended, 1);
-        let said: Vec<String> = h
-            .events(EventKind::UserMessage)
-            .iter()
-            .filter_map(|m| m["text"].as_str().map(str::to_string))
+            .into_iter()
+            .filter(|m| m["action"] == "check_in")
+            .cloned()
             .collect();
+        assert_eq!(check_ins.len(), 2);
+        assert_eq!(check_ins[0]["go_on"], true);
+        assert_eq!(check_ins[0]["by_planner"], false);
+        assert_eq!(check_ins[1]["go_on"], false);
+        let said = h.user_texts_all();
+        // An executor is not told to wrap up early; it is told the planner checks in.
+        assert!(!said.iter().any(|t| t.contains("15 of 20 steps used")), "{said:?}");
+        assert!(said.iter().any(|t| t.contains("3 steps left") && t.contains("checks in")));
+        assert!(said.iter().any(|t| t.contains("10 more steps, since the last steps made progress")));
+    }
+
+    #[test]
+    fn at_its_budget_the_planner_checks_in_and_lets_the_executor_go_on() {
+        let mut h = Harness::new();
+        let contract = GoalContract::new("create done.txt", 30, 600);
+        let mut planner = script(json!([
+            call("delegate", json!({"task": "Write two notes, then done.txt.", "checks": [file_exists_check()]})),
+            {"text": "CONTINUE: the notes are written; now write done.txt and finish."},
+            call("finish", json!({"summary": "done"})),
+        ]));
+        let mut executor = script(json!([
+            call("write_file", json!({"path": "n1.txt", "content": "1"})),
+            call("write_file", json!({"path": "n2.txt", "content": "2"})),
+            call("write_file", json!({"path": "done.txt", "content": "yes"})),
+            call("finish", json!({"summary": "wrote done.txt"})),
+        ]));
+        let mut s = settings();
+        s.executor_max_steps = Some(2);
+        let services = Services {
+            model: &mut planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut executor),
+            planner: None,
+            launcher: None,
+        };
+        start_run(services, "run-1", contract, &[], s).unwrap();
+        let handoff = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .find(|r| r["name"] == "delegate")
+            .unwrap()
+            .clone();
+        assert_eq!(handoff["ok"], true, "{handoff:?}");
+        assert_eq!(handoff["executor_steps"], 4);
+        let check_in = executor_events(&h, EventKind::Memory)
+            .into_iter()
+            .find(|m| m["action"] == "check_in")
+            .unwrap();
+        assert_eq!(check_in["go_on"], true);
+        assert_eq!(check_in["by_planner"], true);
+        assert_eq!(check_in["steps"], 5);
+        let told = user_texts(&executor, 2).join("\n");
         assert!(
-            said.iter()
-                .any(|t| t.contains("Step budget: 15 of 20 steps used")),
-            "{said:?}"
+            told.contains("your planner checked in and gives you 5 more steps. It says: the notes are written; now write done.txt and finish."),
+            "{told}"
         );
-        assert!(
-            said.iter()
-                .any(|t| t.contains("3 steps left") && t.contains("handoff"))
-        );
-        assert!(said.iter().any(|t| t.contains("10 more steps, once")));
+        // The planner was asked with the executor's work in front of it.
+        let advice = executor_events(&h, EventKind::Advice);
+        assert!(advice[0]["why"].as_str().unwrap().contains("used its 2 steps"));
     }
 
     #[test]
@@ -6103,7 +6266,7 @@ mod tests {
         assert!(results[0]["content"].as_str().unwrap().contains("hello"));
         assert!(results[1]["refused"].is_null(), "{:?}", results[1]);
         assert_eq!(results[2]["refused"], true);
-        assert!(results[2]["content"].as_str().unwrap().contains("the executor makes the changes"));
+        assert!(results[2]["content"].as_str().unwrap().contains("executors make the changes"));
         assert!(!h.path("made.txt").exists());
     }
 
@@ -6112,10 +6275,13 @@ mod tests {
         let mut h = Harness::new();
         let contract = GoalContract::new("create done.txt", 30, 600);
         let task = json!({"task": "Create done.txt containing yes.", "checks": [file_exists_check()]});
+        // Each executor run reaches its budget, and the planner checks in and stops it.
         let mut planner = script(json!([
             call("delegate", task.clone()),
+            {"text": "STOP: it only reads files that do not exist."},
             call("delegate", task.clone()),
             call("delegate", task),
+            {"text": "STOP: still reading."},
             call("finish", json!({"summary": "gave up"})),
         ]));
         let mut executor = script(json!([
@@ -7644,6 +7810,14 @@ mod tests {
             start_run(services, "run-1", contract, &[], s).unwrap()
         }
 
+        /// What the runtime and the person told the run, in order.
+        fn user_texts_all(&self) -> Vec<String> {
+            self.events(EventKind::UserMessage)
+                .iter()
+                .filter_map(|m| m["text"].as_str().map(str::to_string))
+                .collect()
+        }
+
         fn plan_statuses(&self) -> Vec<Vec<String>> {
             self.events(EventKind::Plan)
                 .iter()
@@ -7839,7 +8013,7 @@ mod tests {
     }
 
     #[test]
-    fn after_a_failed_handoff_the_planner_gets_a_few_calls_not_the_work() {
+    fn after_a_failed_handoff_the_planner_reads_but_never_writes() {
         let mut h = Harness::new();
         let contract = GoalContract::new("create done.txt", 30, 600);
         let mut calls = vec![
@@ -7848,12 +8022,15 @@ mod tests {
                 json!({"steps": [{"title": "Create done.txt", "checks": [file_exists_check()]}]}),
             ),
             call("delegate", json!({"task": "Create done.txt containing yes.", "step": 1})),
+            json!({"text": "STOP: it reads files that are not there."}),
         ];
-        for n in 0..7 {
+        for n in 0..3 {
             calls.push(call("shell", json!({"command": format!("echo x > look{n}.txt")})));
         }
-        // Reading is never counted.
-        calls.push(call("read_file", json!({"path": "plain.txt"})));
+        // Reading is never limited.
+        for _ in 0..6 {
+            calls.push(call("read_file", json!({"path": "plain.txt"})));
+        }
         calls.push(call("finish", json!({"summary": "gave up"})));
         let mut planner = script(json!(calls));
         let mut executor = script(json!([
@@ -7881,14 +8058,15 @@ mod tests {
         start_run(services, "run-1", contract, &[], s).unwrap();
         let results: Vec<Value> = h.events(EventKind::ToolResult).into_iter().cloned().collect();
         let writes: Vec<&Value> = results.iter().filter(|r| r["name"] == "shell").collect();
-        assert_eq!(writes.len(), 7, "{writes:?}");
-        assert!(writes[..6].iter().all(|r| r["refused"].is_null()));
-        assert_eq!(writes[6]["refused"], true);
-        assert!(writes[6]["content"].as_str().unwrap().contains("Delegate a narrower task"));
-        // The executor's reads are wrapped in its own events; this is the planner's.
-        let read = results.iter().find(|r| r["name"] == "read_file").unwrap();
-        assert!(read["refused"].is_null());
-        assert_eq!(read["ok"], true);
+        assert_eq!(writes.len(), 3, "{writes:?}");
+        assert!(writes.iter().all(|r| r["refused"] == true));
+        assert!(!h.path("look0.txt").exists());
+        // The executor's reads are wrapped in its own events; these are the planner's.
+        let reads: Vec<&Value> = results.iter().filter(|r| r["name"] == "read_file").collect();
+        assert_eq!(reads.len(), 6);
+        assert!(reads.iter().all(|r| r["ok"] == true));
+        let said = h.user_texts_all();
+        assert!(said.iter().any(|t| t.contains("Read the files it touched")), "{said:?}");
     }
 
     #[test]
@@ -8051,21 +8229,18 @@ mod tests {
             call(
                 "update_plan",
                 json!({"brief": "Two plain text files in a test repository. Each file holds short lines ending in a newline; nothing reads them but the checks.", "steps": [
-                    {"title": "Change a", "owns": ["a.txt"], "checks": ["exit 1"], "detail": "a.txt is the first fixture; the second line must read TWO for the later check.", "actions": [
-                        "In a.txt, change line two from two to TWO",
-                        "In a.txt, leave line one exactly as it is",
-                    ]},
-                    {"title": "Add c", "owns": ["c.txt"], "checks": ["exit 1"], "detail": "c.txt is new; it sits beside a.txt and shares nothing with it, so write only c.txt.", "actions": [
-                        "Create c.txt holding the single line c",
-                        "In c.txt, end the line with a newline",
-                    ]},
+                    {"title": "Fixtures", "detail": "Change a and add c, side by side."},
                 ]})
             ),
             call(
                 "delegate_parallel",
                 json!({"tasks": [
-                    {"task": "Make line two of a.txt upper case.", "step": 1},
-                    {"task": "Create c.txt.", "step": 2, "owns": ["c.txt"]},
+                    {"task": "Make line two of a.txt upper case.", "step": 1, "owns": ["a.txt"], "checks": ["exit 1"],
+                        "detail": "a.txt is the first fixture; the second line must read TWO for the later check.",
+                        "actions": ["In a.txt, change line two from two to TWO", "In a.txt, leave line one exactly as it is"]},
+                    {"task": "Create c.txt.", "step": 1, "owns": ["c.txt"], "checks": ["exit 1"],
+                        "detail": "c.txt is new; it sits beside a.txt and shares nothing with it, so write only c.txt.",
+                        "actions": ["Create c.txt holding the single line c", "In c.txt, end the line with a newline"]},
                 ]})
             ),
             call("finish", json!({"summary": "both done"})),
@@ -8098,17 +8273,18 @@ mod tests {
         assert_eq!(launched[0].run_id, "run-1-x1");
         assert_eq!(launched[1].number, 2);
         assert!(launched[0].goal.contains("Make line two"));
-        // The first task took its area from its plan step, and each executor is told
-        // who works beside it.
+        // Each executor is told its area and who works beside it.
         assert!(launched[0].goal.contains("You own only these files and folders: a.txt."));
-        // Each executor got its step's actions as its own plan.
-        assert!(launched[0].goal.contains("Your plan for this step, in order:\n1. In a.txt, change line two"));
+        // Each executor got its own plan, and both share the planner's phase.
+        assert!(launched[0].goal.contains("Your plan, in order:\n1. In a.txt, change line two"));
         assert!(launched[1].goal.contains("2. In c.txt, end the line with a newline"));
-        // Every executor is briefed on the project and on why its step exists.
+        assert_eq!(delegate::goal_actions(&launched[1].goal).len(), 2);
+        assert!(launched[0].goal.contains("This is part of phase 1 of the planner's plan: Fixtures."));
+        // Every executor is briefed on the project and on why its work exists.
         assert!(launched[0].goal.contains("About the project, for every executor on it:\nTwo plain text files"));
-        assert!(launched[1].goal.contains("Why this step, and how it fits:\nc.txt is new"));
-        assert!(launched[0].goal.contains("Now, at the same time: Add c, which owns c.txt"));
-        assert!(launched[1].goal.contains("Now, at the same time: Change a, which owns a.txt"));
+        assert!(launched[1].goal.contains("Why this work, and how it fits:\nc.txt is new"));
+        assert!(launched[0].goal.contains("Now, at the same time: Create c.txt., which owns c.txt"));
+        assert!(launched[1].goal.contains("Now, at the same time: Make line two of a.txt upper case., which owns a.txt"));
 
         // Both changes are in the working tree, the work in progress is still there, and
         // the worktrees are gone.
@@ -8138,7 +8314,7 @@ mod tests {
         assert!(content.contains("+TWO"));
         let ended = executor_events(&h, EventKind::RunEnded);
         assert_eq!(ended.len(), 2);
-        assert_eq!(h.plan_statuses().last().unwrap(), &vec!["done", "done"]);
+        assert_eq!(h.plan_statuses().last().unwrap(), &vec!["done"]);
         let state: RunState =
             serde_json::from_value(h.tasks.run("run-1").unwrap().unwrap().state).unwrap();
         assert_eq!(state.delegations.len(), 2);
@@ -8174,12 +8350,10 @@ mod tests {
                 ]})
         };
         let mut planner = script(json!([
+            briefed(&["Fixtures"]),
             call(
                 "delegate_parallel",
-                json!({"tasks": [
-                    {"task": "Change a.", "owns": ["a.txt"]},
-                    {"task": "Add c.", "owns": ["c.txt"]},
-                ]})
+                json!({"tasks": [xtask("Change a.", "a.txt"), xtask("Add c.", "c.txt")]})
             ),
             // A later plan that splits a.txt and b.txt across side by side steps is warned.
             call("update_plan", json!({
@@ -8211,7 +8385,8 @@ mod tests {
         let plan = h
             .events(EventKind::ToolResult)
             .into_iter()
-            .find(|r| r["name"] == "update_plan")
+            .filter(|r| r["name"] == "update_plan")
+            .last()
             .unwrap()
             .clone();
         let said = plan["content"].as_str().unwrap();
@@ -8234,7 +8409,7 @@ mod tests {
     }
 
     #[test]
-    fn a_vague_plan_is_refused_and_independent_steps_go_out_together() {
+    fn phases_may_be_broad_but_each_executor_plan_must_be_precise() {
         let mut h = Harness::new();
         if !git_repo(&h, &[("a.txt", "a\n")]) {
             eprintln!("git is not available, skipping");
@@ -8242,48 +8417,75 @@ mod tests {
         }
         let state = tempfile::tempdir().unwrap();
         let launcher = FakeLauncher {
-            writes: vec![],
+            writes: vec![("a.txt", "A\n"), ("b.txt", "b\n")],
             logs: state.path().to_path_buf(),
             launched: Default::default(),
         };
-        let precise = |title: &str, owns: &[&str], needs: &[u32]| {
-            json!({"title": title, "owns": owns, "needs": needs, "checks": ["exit 1"], "detail": format!("The {title} area stands alone; later steps call its entry point by name."), "actions": [
-                format!("In {}, add the {title} module with its public entry point", owns[0]),
-                format!("In {}, cover the entry point with one unit test", owns[0]),
-            ]})
-        };
-        let owned = json!({"brief": "A Rust program in src: a parser and a renderer, joined in main.rs. Each module exposes one pub fn run(input: &str) -> String.", "steps": [
-            {"title": "Look around"},
-            precise("parser", &["src/parser"], &[]),
-            precise("renderer", &["src/render"], &[]),
-            precise("wiring", &["src/main.rs"], &[2, 3]),
-        ]});
         let mut planner = script(json!([
+            // Broad phases are the planner's own business.
             call("update_plan", json!({"steps": [{"title": "Look around"}, {"title": "Build everything"}]})),
-            call("update_plan", json!({"steps": [{"title": "Build it", "owns": ["."]}]})),
-            call("update_plan", json!({"steps": [{"title": "Parser", "owns": ["src/parser"], "actions": ["do it", "In src/parser/mod.rs, write the tokenizer"]}]})),
-            call("update_plan", json!({"steps": [
-                precise("a", &["src/a"], &[]), precise("b", &["src/b"], &[1]), precise("c", &["src/c"], &[2]),
+            // A handoff without a plan of its own, or before the team has a brief, is refused.
+            call("delegate_parallel", json!({"tasks": [
+                {"task": "Do a", "owns": ["a.txt"]},
+                {"task": "Do b", "owns": ["b.txt"], "actions": ["do it", "In b.txt, write the second line"]},
             ]})),
-            call("update_plan", json!({"steps": owned["steps"].clone()})),
-            call("update_plan", owned),
-            call("delegate", json!({"step": 2})),
+            briefed(&["Look around", "Build everything"]),
+            // A precise plan handed out alone is sent back once, to be split.
+            call("delegate", xtask("Write a.", "a.txt")),
+            call("delegate_parallel", json!({"tasks": [xtask("Write a.", "a.txt"), xtask("Write b.", "b.txt")]})),
             call("finish", json!({"summary": "-"})),
         ]));
         run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
         let results: Vec<Value> = h.events(EventKind::ToolResult).into_iter().cloned().collect();
         let text = |i: usize| results[i]["content"].as_str().unwrap().to_string();
-        assert_eq!(results[0]["ok"], false);
-        assert!(text(0).contains("step 2 (\"Build everything\") has no `owns`"), "{}", text(0));
-        assert!(text(1).contains("whole project"));
-        assert!(text(2).contains("\"do it\" is too vague"), "{}", text(2));
-        assert!(text(2).contains("no check"));
-        assert!(text(3).contains("no two of its steps can ever run at the same time"), "{}", text(3));
-        assert!(text(4).contains("the plan needs `brief`"), "{}", text(4));
-        assert_eq!(results[5]["ok"], true, "{}", text(5));
-        assert!(text(5).contains("Steps 2, 3 are ready and own separate files"), "{}", text(5));
-        // Handed out alone, a step that could go side by side is refused, every time.
-        assert!(text(6).contains("not handed out: steps 2, 3"), "{}", text(6));
+        assert_eq!(results[0]["ok"], true, "{}", text(0));
+        assert!(text(0).contains("Add `brief` before you hand out work"), "{}", text(0));
+        assert_eq!(results[1]["ok"], false);
+        assert!(text(1).contains("task 1: it needs `detail`"), "{}", text(1));
+        assert!(text(1).contains("needs `actions`"));
+        assert!(text(1).contains("\"do it\" is too vague"), "{}", text(1));
+        assert!(text(1).contains("the plan needs `brief`"));
+        assert_eq!(results[2]["ok"], true);
+        assert!(text(3).contains("not handed out yet: this is one executor alone"), "{}", text(3));
+        assert_eq!(results[4]["ok"], true, "{}", text(4));
+        assert_eq!(launcher.launched.borrow().len(), 2);
+    }
+
+    #[test]
+    fn an_executor_gets_its_own_plan_and_marks_it() {
+        let mut h = Harness::new();
+        let contract = GoalContract::new("a file", 30, 600);
+        let mut task = xtask("Create done.txt.", "done.txt");
+        task["step"] = json!(1);
+        task["checks"] = json!([file_exists_check()]);
+        let mut planner = script(json!([
+            call("update_plan", json!({"steps": [{"title": "Write the files"}]})),
+            call("delegate", task),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        let mut executor = script(json!([
+            call("mark_step", json!({"steps": [1], "status": "running"})),
+            call("write_file", json!({"path": "done.txt", "content": "done\n"})),
+            call("mark_step", json!({"steps": [1, 2]})),
+            call("finish", json!({"summary": "made a"})),
+        ]));
+        h.start_planning(&mut planner, &mut executor, contract);
+        assert!(tool_names(&executor, 0).contains(&"mark_step".to_string()));
+        assert!(!tool_names(&planner, 0).contains(&"mark_step".to_string()));
+        let asked = user_texts(&executor, 0).join("\n");
+        assert!(asked.contains("This is part of phase 1 of the planner's plan: Write the files."), "{asked}");
+        assert!(asked.contains("Your plan, in order:\n1. In done.txt, write the change"), "{asked}");
+        // The executor's plan is shown from the handoff on, and marked as it works.
+        let plans = executor_events(&h, EventKind::Plan);
+        let statuses: Vec<Vec<&str>> = plans
+            .iter()
+            .map(|p| p["steps"].as_array().unwrap().iter().map(|s| s["status"].as_str().unwrap()).collect())
+            .collect();
+        assert_eq!(plans[0]["why"], "handoff");
+        assert_eq!(statuses[0], vec!["pending", "pending"]);
+        assert_eq!(statuses.last().unwrap(), &vec!["done", "done"]);
+        // The planner's own plan is apart from it.
+        assert_eq!(h.plan_statuses().last().unwrap(), &vec!["done"]);
     }
 
     #[test]
@@ -8308,10 +8510,10 @@ mod tests {
         h.start_planning(&mut planner, &mut executor, contract);
         let first = user_texts(&executor, 0).join("\n");
         assert!(!first.contains("The team:"), "{first}");
-        assert!(first.contains("This step's area is: a.txt."));
+        assert!(first.contains("Your area is: a.txt."));
         let second = user_texts(&executor, executor.requests().len() - 1).join("\n");
         assert!(
-            second.contains("- Done in a.txt: Write a: a.txt holds the shared name list"),
+            second.contains("- Done in a.txt: Create a.txt.: a.txt holds the shared name list"),
             "{second}"
         );
     }
@@ -8330,13 +8532,11 @@ mod tests {
             launched: Default::default(),
         };
         let mut planner = script(json!([
+            briefed(&["Fixtures"]),
             call(
                 "delegate_parallel",
-                json!({"tasks": [
-                    // Executors that stray outside what they own still collide at merge.
-                    {"task": "Upper case it.", "owns": ["a.txt"]},
-                    {"task": "Make it a digit.", "owns": ["b.txt"]},
-                ]})
+                // Executors that stray outside what they own still collide at merge.
+                json!({"tasks": [xtask("Upper case it.", "a.txt"), xtask("Make it a digit.", "b.txt")]})
             ),
             call("finish", json!({"summary": "tried"})),
         ]));
@@ -8376,6 +8576,25 @@ mod tests {
         let names = tool_names(&planner, 0);
         assert!(names.contains(&"delegate".to_string()));
         assert!(!names.contains(&"delegate_parallel".to_string()));
+    }
+
+    /// A precise executor plan for a side by side or delegate task.
+    fn xtask(task: &str, owns: &str) -> Value {
+        json!({"task": task, "owns": [owns], "checks": ["exit 1"],
+            "detail": format!("{owns} is one of the fixture files; nothing else reads it but the checks."),
+            "actions": [
+                format!("In {owns}, write the change this task names on its own line"),
+                format!("In {owns}, keep the trailing newline after the last line"),
+            ]})
+    }
+
+    /// The planner's phases with a brief, so its handoffs may go out.
+    fn briefed(phases: &[&str]) -> Value {
+        let steps: Vec<Value> = phases.iter().map(|t| json!({"title": t})).collect();
+        call("update_plan", json!({
+            "brief": "Fixture files in a test repository, each a few short lines ending in a newline; only the checks read them, and no code depends on their contents.",
+            "steps": steps,
+        }))
     }
 
     fn executor_events(h: &Harness, kind: EventKind) -> Vec<Value> {

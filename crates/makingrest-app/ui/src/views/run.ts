@@ -84,7 +84,9 @@ export function runView(app: App, id: string): HTMLElement {
   page.append(bar, body);
 
   const headBox = h("div");
-  const steps = new Timeline();
+  // Each executor's chat goes below the planner's, one per executor run.
+  const chats = h("div.exec-chats");
+  const steps = new Timeline(false, chats);
   const timeline = steps.el;
   // Which rows show, kept between runs and sessions.
   type Filter = "all" | "steps" | "problems";
@@ -120,10 +122,10 @@ export function runView(app: App, id: string): HTMLElement {
   let planOpen = true;
   let planKey = "";
   function renderPlan() {
-    const key = JSON.stringify(steps.plan);
+    const key = JSON.stringify(steps.plan) + (chats.childElementCount ? "+" : "");
     if (key === planKey) return;
     planKey = key;
-    const panel = planPanel(steps.plan) as HTMLDetailsElement | null;
+    const panel = planPanel(steps.plan, chats.childElementCount ? "Planner's plan" : "Plan") as HTMLDetailsElement | null;
     if (panel) {
       panel.open = planOpen;
       panel.addEventListener("toggle", () => { planOpen = panel.open; });
@@ -151,8 +153,11 @@ export function runView(app: App, id: string): HTMLElement {
   const memBox = h("div");
   const outputBox = h("div");
   side.append(contextBox, checksBox, shotsBox, memBox, outputBox);
+  const trailTitle = h("h3", "Steps and chat");
   body.append(headBox, h("div.grid-2",
-    h("div.card.trail-card", h("div.card-head", h("h3", "Steps and chat"), filterBox), nowBox, planBox, trail, composer),
+    h("div.chats",
+      h("div.card.trail-card", h("div.card-head", trailTitle, filterBox), nowBox, planBox, trail, composer),
+      chats),
     side));
 
   let nextSeq = 0;
@@ -417,6 +422,7 @@ export function runView(app: App, id: string): HTMLElement {
       if (!running) stopping = false;
       renderHead(d);
       clear(contextBox, contextCard(d.summary.tokens, running, d.summary.roles || []));
+      trailTitle.textContent = chats.childElementCount ? "Planner chat" : "Steps and chat";
       renderPlan();
       clear(queuedBox, d.queued.map((q) => h("div.chat.you.waiting", h("div.bubble",
         h("div.who", "You \u00b7 waiting for the next step"), h("div.text", q.text)))));

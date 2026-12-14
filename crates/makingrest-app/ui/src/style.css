@@ -331,6 +331,28 @@ details.more[open] summary::before { content: '\2212'; }
 .jump-latest[hidden] { display: none; }
 .jump-latest::after { content: " \2193"; }
 .run-page .grid-2 > .stack { min-height: 0; overflow: auto; padding-right: 2px; }
+/* The planner's chat on top, each executor's chat below it. Alone, the planner's chat fills
+   the column; with executors, the column scrolls and each chat scrolls inside itself. */
+.chats { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.run-page .grid-2 > .chats { align-self: stretch; min-height: 0; overflow: auto; padding-right: 2px; }
+.chats > .trail-card { flex: 1 0 auto; min-height: 0; height: 100%; }
+.chats:has(> .exec-chats.has-chats) > .trail-card { flex: 0 0 auto; height: 62vh; min-height: 320px; }
+.exec-chats { display: flex; flex-direction: column; gap: 14px; }
+.exec-chats:empty { display: none; }
+.exec-chat { padding: 0; overflow: hidden; border-left: 3px solid var(--line-2); }
+.exec-chat.working { border-left-color: var(--ink-2); }
+.exec-chat.bad { border-left-color: var(--err); }
+.exec-head { list-style: none; cursor: pointer; display: flex; gap: 10px; align-items: baseline; padding: 12px 18px; border-bottom: 1px solid var(--line); min-width: 0; }
+.exec-head::-webkit-details-marker { display: none; }
+.exec-chat:not([open]) > .exec-head { border-bottom: 0; }
+.exec-head .handoff-who { font-size: 11px; }
+.exec-chat.bad .handoff-state { color: var(--err); }
+.exec-trail { max-height: 56vh; padding: 6px 0; }
+.handoff-link { display: flex; gap: 10px; align-items: baseline; width: calc(100% - 22px); margin: 4px 0 8px 22px; padding: 5px 10px; font: inherit; font-size: 12px; color: var(--mute); text-align: left; background: var(--bg-2); border: 0; border-left: 2px solid var(--line-2); cursor: pointer; min-width: 0; }
+.handoff-link:hover { color: var(--ink); }
+.handoff-link.bad { border-left-color: var(--err); }
+.handoff-link.bad .handoff-state { color: var(--err); }
+.handoff-arrow { flex: none; }
 .resume-limit { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--ink-3); }
 .resume-limit input { width: 84px; padding: 7px 10px; }
 

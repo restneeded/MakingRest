@@ -2,9 +2,10 @@
 // it said, and each tool call with its result on one line, so following a run means
 // reading down the cards rather than matching calls to results across separate rows.
 //
-// When the run's model plans and hands work to an executor, each `delegate` call gets the
-// executor's own timeline right under it, open while it works and folded once it reports.
-// A `delegate_parallel` call gets one such timeline per executor, side by side in time.
+// When the run's model plans and hands work to executors, the planner's timeline is its own
+// chat, and each executor gets a chat of its own below it, with its own plan on top: two
+// executors working side by side are two chats. The `delegate` call in the planner's chat
+// links to the chats it started.
 import type { DraftView, PlanStep, RunEvent } from "../api";
 import { h, clear, short, duration, count, dollars } from "../dom";
 
@@ -38,16 +39,24 @@ interface StepCard {
   slots: CallSlot[];
 }
 
-/** One executor run, shown under the `delegate` call that started it. */
+/** One executor run: its own chat, linked from the call that started it. */
 interface Handoff {
   number: number;
-  /** The task, shown when one call started several executors. */
+  /** What the planner asked it to do, in a line. */
   task: string;
   model: string;
   end: string | null;
   timeline: Timeline;
+  /** Its chat: a card of its own below the planner's, or nested under the call. */
   el: HTMLDetailsElement;
   head: HTMLElement;
+  /** Its plan, on top of its chat. */
+  planBox: HTMLElement | null;
+  planKey: string;
+  /** Its scrolling trail, which follows the newest step until scrolled up. */
+  trail: HTMLElement | null;
+  /** The line in the planner's chat that opens it. */
+  link: HTMLElement | null;
 }
 
 /** The pending call the Now line talks about. `executor` is set when an executor runs it. */
@@ -123,9 +132,17 @@ export class Timeline {
   /** The plan as the newest plan event has it, when the run has one. */
   plan: PlanStep[] | null = null;
 
-  /** `nested` is an executor's timeline inside the planner's. */
-  constructor(private readonly nested = false) {
+  private filter: "all" | "steps" | "problems" = "steps";
+
+  /** `nested` is an executor's timeline. `chats`, for the planner's, is where each
+   *  executor's chat goes; without it they sit under the calls that started them. */
+  constructor(private readonly nested = false, private readonly chats: HTMLElement | null = null) {
     this.el = h(nested ? "div.timeline.nested" : "div.timeline");
+  }
+
+  /** The executors' runs, oldest first, for the plans panel. */
+  executors(): { number: number; task: string; end: string | null; plan: PlanStep[] | null }[] {
+    return [...this.handoffs.values()].map((x) => ({ number: x.number, task: x.task, end: x.end, plan: x.timeline.plan }));
   }
 
   reset() {
@@ -137,6 +154,7 @@ export class Timeline {
     this.lastStep = 0;
     this.plan = null;
     clear(this.el);
+    if (this.chats) clear(this.chats);
   }
 
   get empty(): boolean {
@@ -151,7 +169,9 @@ export class Timeline {
   }
 
   setFilter(filter: "all" | "steps" | "problems") {
+    this.filter = filter;
     this.el.dataset.filter = filter;
+    for (const handoff of this.handoffs.values()) handoff.timeline.setFilter(filter);
   }
 
   /** The newest call that has started and has no result yet. During a handoff, the
@@ -204,7 +224,7 @@ export class Timeline {
         if (!slot.ok) {
           slot.card.el.classList.add("has-error", "problem");
         }
-        // Once the executors have reported, their steps fold away under the planner's flow.
+        // Once the executors have reported, their chats fold away.
         for (const handoff of slot.handoffs) {
           handoff.el.open = false;
           this.paintHandoff(handoff);
@@ -379,8 +399,11 @@ export class Timeline {
     if (!handoff) handoff = this.openHandoff(number);
     if (inner.kind === "run_started") handoff.model = String(inner.data.model || "");
     if (inner.kind === "run_ended") handoff.end = String(inner.data.end || "");
+    const trail = handoff.trail;
+    const follow = !trail || trail.scrollHeight - trail.scrollTop - trail.clientHeight < 48;
     handoff.timeline.add(inner);
     this.paintHandoff(handoff);
+    if (trail && follow) trail.scrollTop = trail.scrollHeight;
   }
 
   private openHandoff(number: number): Handoff {
@@ -395,32 +418,77 @@ export class Timeline {
     }
     const timeline = new Timeline(true);
     timeline.setReasoningOpen(this.reasoningOpen);
+    timeline.setFilter(this.filter);
     const head = h("span.handoff-head");
-    const el = h("details.handoff", { open: true }, h("summary", head), timeline.el) as HTMLDetailsElement;
-    const task = slot && slot.name === "delegate_parallel" ? String(slot.args.tasks[slot.handoffs.length]?.task ?? "") : "";
-    const handoff: Handoff = { number, task, model: "", end: null, timeline, el, head };
-    this.handoffs.set(number, handoff);
-    if (slot) {
-      const last = slot.handoffs[slot.handoffs.length - 1];
-      (last ? last.el : slot.el).after(el);
-      slot.handoffs.push(handoff);
-      if (slot.ok !== null) el.open = false;
+    let task = "";
+    if (slot && slot.name === "delegate_parallel") task = String(slot.args.tasks[slot.handoffs.length]?.task ?? "");
+    else if (slot) task = String(slot.args?.task ?? "");
+    let handoff: Handoff;
+    if (this.chats && !this.nested) {
+      // A chat of its own, below the planner's.
+      const planBox = h("div.plan-box");
+      const trail = h("div.trail.exec-trail", timeline.el);
+      const el = h("details.card.exec-chat", { open: true },
+        h("summary.exec-head", head), planBox, trail) as HTMLDetailsElement;
+      const link = h("button.handoff-link", {
+        type: "button", title: "Show this executor's chat",
+        onclick: () => { el.open = true; el.scrollIntoView({ behavior: "smooth", block: "start" }); },
+      });
+      handoff = { number, task, model: "", end: null, timeline, el, head, planBox, planKey: "", trail, link };
+      this.chats.append(el);
+      this.chats.classList.add("has-chats");
+      if (slot) {
+        const last = slot.handoffs[slot.handoffs.length - 1];
+        (last?.link ?? slot.el).after(link);
+        slot.handoffs.push(handoff);
+        if (slot.ok !== null) el.open = false;
+      } else {
+        this.put(h("div.cat-step", link));
+      }
     } else {
-      this.put(h("div.cat-step", el));
+      const el = h("details.handoff", { open: true }, h("summary", head), timeline.el) as HTMLDetailsElement;
+      handoff = { number, task, model: "", end: null, timeline, el, head, planBox: null, planKey: "", trail: null, link: null };
+      if (slot) {
+        const last = slot.handoffs[slot.handoffs.length - 1];
+        (last ? last.el : slot.el).after(el);
+        slot.handoffs.push(handoff);
+        if (slot.ok !== null) el.open = false;
+      } else {
+        this.put(h("div.cat-step", el));
+      }
     }
+    this.handoffs.set(number, handoff);
     return handoff;
   }
 
   private paintHandoff(handoff: Handoff) {
     const steps = handoff.timeline.lastStep;
     const state = handoff.end ? handoff.end.replace(/_/g, " ") : "working";
-    handoff.el.classList.toggle("bad", !!handoff.end && handoff.end !== "verified" && handoff.end !== "finished");
-    handoff.el.classList.toggle("problem", handoff.el.classList.contains("bad"));
-    clear(handoff.head,
-      h("span.handoff-who", `Executor run ${handoff.number}`),
+    const bad = !!handoff.end && handoff.end !== "verified" && handoff.end !== "finished";
+    handoff.el.classList.toggle("bad", bad);
+    handoff.el.classList.toggle("problem", bad);
+    handoff.el.classList.toggle("working", !handoff.end);
+    const parts = () => [
+      h("span.handoff-who", `Executor ${handoff.number}`),
       handoff.task ? h("span.handoff-task", short(handoff.task, 90)) : null,
       handoff.model ? h("span.handoff-model", handoff.model) : null,
-      h("span.handoff-state", `${state} · ${steps} step${steps === 1 ? "" : "s"}`));
+      h("span.handoff-state", `${state} · ${steps} step${steps === 1 ? "" : "s"}`)];
+    clear(handoff.head, ...parts());
+    if (handoff.link) {
+      handoff.link.classList.toggle("bad", bad);
+      clear(handoff.link, h("span.handoff-arrow", "\u2193"), ...parts());
+    }
+    if (handoff.planBox) {
+      const key = JSON.stringify(handoff.timeline.plan);
+      if (key !== handoff.planKey) {
+        handoff.planKey = key;
+        const box = handoff.planBox;
+        const was = box.querySelector("details") as HTMLDetailsElement | null;
+        const panel = planPanel(handoff.timeline.plan, "Its plan") as HTMLDetailsElement | null;
+        if (panel && was) panel.open = was.open;
+        clear(box, panel);
+      }
+    }
   }
 
   private slot(step: unknown, id: unknown): CallSlot | null {
@@ -508,12 +576,12 @@ export function nowLine(opts: {
 
 const PLAN_MARK: Record<string, string> = { pending: "○", running: "…", done: "✓", failed: "✗", skipped: "–" };
 
-/** The planner's plan, pinned under the Now line. */
-export function planPanel(plan: PlanStep[] | null): HTMLElement | null {
+/** A plan pinned on top of its chat: the planner's phases, or an executor's own plan. */
+export function planPanel(plan: PlanStep[] | null, title = "Plan"): HTMLElement | null {
   if (!plan || !plan.length) return null;
   const done = plan.filter((s) => s.status === "done" || s.status === "skipped").length;
   return h("details.plan", { open: true },
-    h("summary.plan-head", h("span.plan-title", "Plan"), h("span.plan-count", `${done} of ${plan.length} done`)),
+    h("summary.plan-head", h("span.plan-title", title), h("span.plan-count", `${done} of ${plan.length} done`)),
     h("ol.plan-steps", plan.map((s) => h(`li.plan-step.${s.status}`, { title: [s.detail, ...(s.checks || [])].filter(Boolean).join("\n") },
       h("span.plan-mark", PLAN_MARK[s.status] || "○"), h("span.plan-text", s.title)))));
 }
