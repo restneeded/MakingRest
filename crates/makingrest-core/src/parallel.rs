@@ -192,7 +192,8 @@ pub fn spec() -> ToolSpec {
                             "detail": {"type": "string", "description": "Its briefing, as for a new colleague: why this work exists, how it connects to the other areas (what it uses and what uses it), the conventions to follow, and what to avoid."},
                             "actions": {"type": "array", "items": {"type": "string"}, "description": "Its plan: two to eight concrete changes in order, each naming the file and the function, type, or section, and exactly what to add or change. Shown to the person as the executor's plan."},
                             "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that must exit 0 for this piece to count as done."},
-                            "step": {"type": "integer", "description": "The phase of your plan this is part of, counted from 1. Several tasks may share a phase."}
+                            "step": {"type": "integer", "description": "The phase of your plan this is part of, counted from 1. Several tasks may share a phase."},
+                            "max_steps": {"type": "integer", "description": "The steps this executor gets before you check in on it, sized to its plan. When they are used, you see its work and decide whether it keeps going. Left out, the configured number."}
                         },
                         "required": []
                     }
