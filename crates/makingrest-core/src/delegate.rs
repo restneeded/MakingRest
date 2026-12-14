@@ -178,6 +178,9 @@ pub fn vague_handoff(ask: &DelegateArgs, brief: &str) -> Vec<String> {
     problems
 }
 
+/// The most steps a planner may give one handoff, or one check-in, at a time.
+pub const MAX_HANDOFF_STEPS: u32 = 500;
+
 /// The line in an executor's goal that starts its plan.
 pub const PLAN_MARKER: &str = "Your plan, in order:";
 
@@ -231,6 +234,8 @@ pub struct DelegateArgs {
     pub task: String,
     pub checks: Vec<String>,
     pub step: Option<u32>,
+    /// The steps the executor gets before its planner checks in on it.
+    pub max_steps: Option<u32>,
     /// The files or folders the task alone may change.
     pub owns: Vec<String>,
     /// The executor's briefing: why this work exists and how it fits.
@@ -314,7 +319,7 @@ pub fn planner_prompt(desktop: Option<bool>) -> String {
          1. Write your plan with update_plan: the phases of the whole goal, in order, a line or two each. It is your plan and may stay broad; it shows the person where the run is. Add `brief`, what every executor is told first: what the project is and how it is laid out, the conventions its code follows, and the names, signatures, and formats the areas share. If you need to know more about the project first, hand out a short look-around that changes nothing, and plan from its report.\n\
          2. Carry out a phase by handing it to executors, each with its own precise plan. Divide the phase into areas that own separate files, and hand all of them out at once, in one side by side call when that is offered; delegate alone only work that cannot be split. Each handoff names the phase as `step` and gives: `task`, what it does in a line; `owns`, the few files or folders it alone changes; `detail`, its briefing as for a new colleague (why the work exists, how it connects to the other areas, what it uses and what uses it, the conventions to follow, what to avoid); `actions`, its plan, two to eight concrete changes in order, each naming the file, the function or section, and exactly what to add or change (\"In src/net/client.rs, add `fn connect(addr: &str) -> Result<Conn>` that opens a TCP stream with a 5 second timeout\", not \"add networking\"); and `checks`, shell commands that must exit 0 once it is done. A check must fail now and pass only once the work is done: one that already passes, such as testing that a file exists, proves nothing. When the areas share something (a type, a function signature, a file format), write it word for word into each plan that uses it, or settle it in an earlier handoff. Hand out the piece that joins the areas after them. The executor sees only what you write, not this conversation.\n\
          3. Read each report and the diff in it. When the report or the checks leave doubt, open the files it changed and see the work yourself; do not take its word for it. Then move on, delegate a fix that says what went wrong, or revise the plan.\n\
-         4. You never write files or run commands that change anything: plan, read, and check as long as you need, and hand out all the work. When an executor reaches its step budget, you are asked whether it can keep going on its own; say CONTINUE with what it should finish, or STOP when it is going in circles or the piece was too big. When a run fails or stops, read what it did to find out why, then hand out a narrower plan that says what you found.\n\
+         4. You never write files or run commands that change anything: plan, read, and check as long as you need, and hand out all the work. Give each handoff `max_steps`, the steps it gets before you check in, sized to its plan. When they are used, you are shown its work and asked whether it can keep going on its own: say CONTINUE with how many more steps and what it should finish, or STOP when it is going in circles or the piece was too big. When a run fails or stops, read what it did to find out why, then hand out a narrower plan that says what you found.\n\
          A plan is how you get to the goal, not the goal. When the goal asks you to plan first or to plan everything out, write the plan, then carry it out. Stop at a written plan only when the goal says to make a plan and not do the work.\n\
          When the goal is met, call finish.",
     );
@@ -365,7 +370,8 @@ pub fn planner_specs() -> Vec<ToolSpec> {
                     "detail": {"type": "string", "description": "Its briefing, as for a new colleague: why this work exists, how it connects to the other areas (what it uses and what uses it), the conventions to follow, and what to avoid."},
                     "actions": {"type": "array", "items": {"type": "string"}, "description": "Its plan: two to eight concrete changes in order, each naming the file and the function, type, or section, and exactly what to add or change. Shown to the person as the executor's plan."},
                     "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands, run in the working directory, that must exit 0 for the work to count as done."},
-                    "step": {"type": "integer", "description": "The phase of your plan this is part of, counted from 1."}
+                    "step": {"type": "integer", "description": "The phase of your plan this is part of, counted from 1."},
+                    "max_steps": {"type": "integer", "description": "The steps this executor gets before you check in on it, sized to its plan. When they are used, you see its work and decide whether it keeps going. Left out, the configured number."}
                 },
                 "required": []
             }),
@@ -498,6 +504,10 @@ pub fn parse_delegate(args: &Value, plan_len: usize) -> Result<DelegateArgs, Str
         task: task.to_string(),
         checks: strings(&args["checks"]),
         step,
+        max_steps: args
+            .get("max_steps")
+            .and_then(Value::as_u64)
+            .map(|n| n.clamp(1, MAX_HANDOFF_STEPS as u64) as u32),
         owns: strings(&args["owns"]),
         detail: clip(
             args.get("detail").and_then(Value::as_str).unwrap_or(""),
@@ -1051,6 +1061,7 @@ mod tests {
         assert_eq!(args.task, "Add a test");
         assert_eq!(args.checks, vec!["cargo test"]);
         assert_eq!(args.step, Some(2));
+        assert_eq!(args.max_steps, Some(10));
         assert!(parse_delegate(&json!({"task": ""}), 3).is_err());
         assert!(parse_delegate(&json!({"task": "x", "step": 4}), 3).is_err());
         assert!(parse_delegate(&json!({"task": "x", "step": 1}), 0).is_err());

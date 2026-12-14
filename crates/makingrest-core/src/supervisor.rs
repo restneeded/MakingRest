@@ -2546,7 +2546,7 @@ impl<'a> Supervisor<'a> {
             number += 1;
             child_id = format!("{}-x{number}", self.run_id);
         }
-        let max_steps = self.handoff_budget();
+        let max_steps = self.handoff_budget(ask.max_steps);
         let mut contract = GoalContract::new(
             delegate::executor_goal(&ask.task, &self.contract.goal),
             max_steps,
@@ -2803,7 +2803,6 @@ impl<'a> Supervisor<'a> {
                 }
             }
         }
-        let cap = self.handoff_budget();
 
         struct Child {
             number: u32,
@@ -2877,7 +2876,7 @@ impl<'a> Supervisor<'a> {
                         parent_run: self.run_id.clone(),
                         goal: delegate::executor_goal(&ask.task, &self.contract.goal),
                         checks: ask.checks.clone(),
-                        max_steps: cap,
+                        max_steps: self.handoff_budget(ask.max_steps),
                         max_secs: remaining.as_secs().max(1),
                         workdir: child_workdir,
                         executor_spec: self.settings.executor_spec.clone(),
@@ -5231,14 +5230,13 @@ impl<'a> Supervisor<'a> {
         ))
     }
 
-    /// The steps an executor gets before its planner checks in on it: the configured
-    /// number. The planner does not set it; it decides at each check-in whether the
-    /// executor keeps going.
-    fn handoff_budget(&self) -> u32 {
-        self.settings
-            .executor_max_steps
+    /// The steps an executor gets before its planner checks in on it: what the planner
+    /// gave the handoff, or the configured number.
+    fn handoff_budget(&self, asked: Option<u32>) -> u32 {
+        asked
+            .or(self.settings.executor_max_steps)
             .unwrap_or(DEFAULT_EXECUTOR_STEPS)
-            .max(1)
+            .clamp(1, delegate::MAX_HANDOFF_STEPS)
     }
 
     /// Steps left in this session's budget.
@@ -5301,10 +5299,10 @@ impl<'a> Supervisor<'a> {
         if self.state.first_budget == 0 {
             self.state.first_budget = self.contract.max_steps;
         }
-        let stretch = (self.state.first_budget / 2).max(5);
+        let fallback = (self.state.first_budget / 2).max(5);
         let used = self.steps.saturating_sub(self.session_step_base);
         let why = format!(
-            "The executor has used its {used} steps on this task{}. Check in on it: decide whether it can keep going on its own. Start your reply with CONTINUE or STOP. With CONTINUE, say in a sentence or two what it should finish next, and it gets {stretch} more steps. With STOP, say why: its run ends, and you get its report to hand out the rest as narrower work.",
+            "The executor has used the {used} steps you gave it for this task{}. Check in on it: decide whether it can keep going on its own. Start your reply with CONTINUE and the number of steps it gets next, such as CONTINUE 15, or with STOP. With CONTINUE, say in a sentence or two what it should finish next; without a number it gets {fallback}. With STOP, say why: its run ends, and you get its report to hand out the rest as narrower work.",
             match self.state.check_ins {
                 0 => String::new(),
                 n => format!(", after {n} check-in{} that let it go on", if n == 1 { "" } else { "s" }),
@@ -5322,6 +5320,17 @@ impl<'a> Supervisor<'a> {
                 None
             }
         });
+        // The steps the planner named after CONTINUE, if it named any.
+        let named = answer.as_deref().and_then(|a| {
+            let head: String = a.trim_start().chars().take(40).collect();
+            head.split(|c: char| !c.is_ascii_digit())
+                .find(|d| !d.is_empty())
+                .and_then(|d| d.parse::<u32>().ok())
+        });
+        let stretch = named
+            .filter(|_| verdict.flatten() == Some(true))
+            .unwrap_or(fallback)
+            .clamp(1, delegate::MAX_HANDOFF_STEPS);
         let go_on = match verdict.flatten() {
             Some(go) => go,
             // No clear word from the planner: a run still making progress gets one stretch.
@@ -5356,7 +5365,11 @@ impl<'a> Supervisor<'a> {
                     .strip_prefix("CONTINUE")
                     .or_else(|| a.strip_prefix("Continue"))
                     .unwrap_or(a);
-                rest.trim_start_matches([':', '.', ',', '-', ' ', '\n']).trim().to_string()
+                rest.trim_start_matches(|c: char| {
+                    c.is_ascii_digit() || matches!(c, ':' | '.' | ',' | '-' | ' ' | '\n')
+                })
+                .trim()
+                .to_string()
             })
             .filter(|g| !g.is_empty());
         self.pending_notes.push(match guidance {
@@ -6013,8 +6026,8 @@ mod tests {
         let mut h = Harness::new();
         let contract = GoalContract::new("create done.txt", 30, 600);
         let mut planner = script(json!([
-            call("delegate", json!({"task": "Write two notes, then done.txt.", "checks": [file_exists_check()]})),
-            {"text": "CONTINUE: the notes are written; now write done.txt and finish."},
+            call("delegate", json!({"task": "Write two notes, then done.txt.", "checks": [file_exists_check()], "max_steps": 2})),
+            {"text": "CONTINUE 3: the notes are written; now write done.txt and finish."},
             call("finish", json!({"summary": "done"})),
         ]));
         let mut executor = script(json!([
@@ -6024,7 +6037,7 @@ mod tests {
             call("finish", json!({"summary": "wrote done.txt"})),
         ]));
         let mut s = settings();
-        s.executor_max_steps = Some(2);
+        s.executor_max_steps = Some(40);
         let services = Services {
             model: &mut planner,
             tools: &h.tools,
@@ -6055,15 +6068,16 @@ mod tests {
             .unwrap();
         assert_eq!(check_in["go_on"], true);
         assert_eq!(check_in["by_planner"], true);
-        assert_eq!(check_in["steps"], 5);
+        // The planner set the budget, and named the stretch at its check-in.
+        assert_eq!(check_in["steps"], 3);
         let told = user_texts(&executor, 2).join("\n");
         assert!(
-            told.contains("your planner checked in and gives you 5 more steps. It says: the notes are written; now write done.txt and finish."),
+            told.contains("your planner checked in and gives you 3 more steps. It says: the notes are written; now write done.txt and finish."),
             "{told}"
         );
         // The planner was asked with the executor's work in front of it.
         let advice = executor_events(&h, EventKind::Advice);
-        assert!(advice[0]["why"].as_str().unwrap().contains("used its 2 steps"));
+        assert!(advice[0]["why"].as_str().unwrap().contains("used the 2 steps you gave it"));
     }
 
     #[test]
