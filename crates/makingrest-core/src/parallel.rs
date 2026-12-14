@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 pub const PARALLEL_TOOL: &str = "delegate_parallel";
 /// Most executor runs at once.
-pub const MAX_PARALLEL: usize = 3;
+pub const MAX_PARALLEL: usize = 5;
 
 /// What an executor run started in its own process needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,13 +187,13 @@ pub fn spec() -> ToolSpec {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "task": {"type": "string", "description": "The work, written for someone who has not seen this conversation."},
+                            "task": {"type": "string", "description": "The work, written for someone who has not seen this conversation. May be left out when step is given: the step's title and actions are sent."},
                             "owns": {"type": "array", "items": {"type": "string"}, "description": "The files or folders, relative to the working directory, that only this task may change. No two tasks may overlap. Left out, the plan step's owns are used."},
                             "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that must exit 0 for this piece to count as done."},
                             "step": {"type": "integer", "description": "The plan step this carries out, counted from 1."},
                             "max_steps": {"type": "integer", "description": "Most model calls this executor may make."}
                         },
-                        "required": ["task"]
+                        "required": []
                     }
                 }
             },
@@ -294,14 +294,14 @@ pub(crate) fn claims_overlap(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
 
-/// Pending plan steps, counted from 1, that own separate files and could be handed out
-/// at once: the first waiting step with `owns`, then each later one that overlaps none
-/// chosen so far, up to MAX_PARALLEL. Empty when fewer than two qualify.
+/// Ready plan steps, counted from 1, that own separate files and could be handed out at
+/// once: the first ready step with `owns`, then each later one that overlaps none chosen
+/// so far, up to MAX_PARALLEL. Empty when fewer than two qualify.
 pub fn independent_steps(plan: &[delegate::PlanStep]) -> Vec<u32> {
     let mut chosen: Vec<u32> = Vec::new();
     let mut claimed: Vec<String> = Vec::new();
     for (i, step) in plan.iter().enumerate() {
-        if step.status != delegate::StepStatus::Pending || step.owns.is_empty() {
+        if !delegate::ready(plan, i) || step.owns.is_empty() {
             continue;
         }
         let keys: Vec<String> = step.owns.iter().filter_map(|p| claim_key(p)).collect();
@@ -381,8 +381,9 @@ mod tests {
                 .unwrap_err()
                 .contains("use delegate")
         );
-        let many = json!({"tasks": [{"task": "a"}, {"task": "b"}, {"task": "c"}, {"task": "d"}]});
-        assert!(parse_parallel(&many, 0).unwrap_err().contains("at most 3"));
+        let many: Vec<Value> = (0..=MAX_PARALLEL).map(|i| json!({"task": i.to_string()})).collect();
+        let many = json!({ "tasks": many });
+        assert!(parse_parallel(&many, 0).unwrap_err().contains(&format!("at most {MAX_PARALLEL}")));
         let blank = json!({"tasks": [{"task": "a", "owns": ["a"]}, {"task": " ", "owns": ["b"]}]});
         assert!(
             parse_parallel(&blank, 0)
