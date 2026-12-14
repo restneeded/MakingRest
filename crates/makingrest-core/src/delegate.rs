@@ -55,7 +55,7 @@ pub enum StepStatus {
 }
 
 impl StepStatus {
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         Some(match text {
             "pending" => Self::Pending,
             "running" => Self::Running,
@@ -90,7 +90,7 @@ pub struct PlanStep {
 }
 
 impl PlanStep {
-    fn settled(&self) -> bool {
+    pub(crate) fn settled(&self) -> bool {
         matches!(self.status, StepStatus::Done | StepStatus::Skipped)
     }
 }
@@ -107,133 +107,96 @@ pub fn ready(plan: &[PlanStep], index: usize) -> bool {
             .all(|n| plan.get(*n as usize - 1).is_some_and(PlanStep::settled))
 }
 
-/// Whether step `a` needs step `b`, directly or through others. Indexes count from 0.
-fn depends_on(plan: &[PlanStep], a: usize, b: usize) -> bool {
-    let mut seen = vec![false; plan.len()];
-    let mut stack = vec![a];
-    while let Some(i) = stack.pop() {
-        for n in &plan[i].needs {
-            let j = *n as usize - 1;
-            if j == b {
-                return true;
-            }
-            if j < plan.len() && !seen[j] {
-                seen[j] = true;
-                stack.push(j);
-            }
-        }
-    }
-    false
-}
-
-/// Whether two waiting steps could ever run side by side: neither needs the other and
-/// their files do not overlap.
-fn could_pair(plan: &[PlanStep], a: usize, b: usize) -> bool {
-    if depends_on(plan, a, b) || depends_on(plan, b, a) {
-        return false;
-    }
-    let keys = |s: &PlanStep| -> Vec<String> {
-        s.owns
-            .iter()
-            .filter_map(|p| crate::parallel::claim_key(p))
-            .collect()
-    };
-    let (ka, kb) = (keys(&plan[a]), keys(&plan[b]));
-    !ka.is_empty()
-        && !kb.is_empty()
-        && !ka
-            .iter()
-            .any(|x| kb.iter().any(|y| crate::parallel::claims_overlap(x, y)))
-}
-
-/// A lean step's action is at least this long: long enough to name a file and a change.
+/// An action in an executor's plan is at least this long: long enough to name a file and
+/// a change.
 pub const MIN_ACTION_CHARS: usize = 25;
-/// A lean step has at most this many actions; more is two steps.
+/// A lean executor plan has at most this many actions; more is two executors.
 pub const MAX_LEAN_ACTIONS: usize = 8;
-/// A step's briefing, its `detail`, is at least this long.
+/// An executor's briefing, its `detail`, is at least this long.
 pub const MIN_STEP_BRIEF_CHARS: usize = 60;
 /// The plan's `brief` for every executor is at least this long.
 pub const MIN_PLAN_BRIEF_CHARS: usize = 120;
 
-/// A lean step owns at most this many files or folders.
+/// A lean executor plan owns at most this many files or folders.
 pub const MAX_STEP_OWNS: usize = 6;
 
-/// What makes a plan too vague to hand out side by side: a waiting step that does not
-/// say which files it changes or claims the whole project or too much of it, that has no
-/// concrete actions or no check, and a plan of three or more waiting steps of which no
-/// two could ever run at the same time. The first step may be a look-around with no
-/// `owns`, actions, or check while nothing is done yet.
-pub fn vague_steps(plan: &[PlanStep]) -> Vec<String> {
-    let started = plan.iter().any(|s| s.status != StepStatus::Pending);
+/// What makes an executor's plan too vague to hand out: no area, or the whole project or
+/// too much of it; no briefing; too few, too many, or vague actions; no check; and no
+/// brief about the project for the whole team. The planner's own plan, its phases, may be
+/// as broad as it likes: the precision goes into each handoff.
+pub fn vague_handoff(ask: &DelegateArgs, brief: &str) -> Vec<String> {
     let mut problems = Vec::new();
-    for (i, step) in plan.iter().enumerate() {
-        if step.status != StepStatus::Pending {
-            continue;
-        }
-        let n = i + 1;
-        if step.owns.is_empty() {
-            if i > 0 || started {
-                problems.push(format!("step {n} (\"{}\") has no `owns`", step.title));
-            }
-            continue;
-        }
-        if let Some(broad) = step
-            .owns
-            .iter()
-            .find(|p| crate::parallel::claim_key(p).is_none())
-        {
-            problems.push(format!(
-                "step {n} owns `{broad}`, which is the whole project or outside it"
-            ));
-        } else if step.owns.len() > MAX_STEP_OWNS {
-            problems.push(format!(
-                "step {n} owns {} paths; a lean step owns {MAX_STEP_OWNS} or fewer",
-                step.owns.len()
-            ));
-        }
-        if step.detail.chars().count() < MIN_STEP_BRIEF_CHARS {
-            problems.push(format!(
-                "step {n} (\"{}\") needs `detail`, its executor's briefing: why the step exists, how it connects to the other areas (what it uses and what uses it), the conventions to follow, and what to avoid",
-                step.title
-            ));
-        }
-        if step.actions.len() > MAX_LEAN_ACTIONS {
-            problems.push(format!(
-                "step {n} has {} actions; a lean step has {MAX_LEAN_ACTIONS} or fewer, so split it into steps for separate files",
-                step.actions.len()
-            ));
-        } else if step.actions.len() < 2 {
-            problems.push(format!(
-                "step {n} (\"{}\") needs `actions`: two or more concrete changes in order, each naming the file and what to add or change in it",
-                step.title
-            ));
-        } else if let Some(short) = step
-            .actions
-            .iter()
-            .find(|a| a.chars().count() < MIN_ACTION_CHARS)
-        {
-            problems.push(format!(
-                "step {n}'s action \"{short}\" is too vague: name the file, the function or section, and the change"
-            ));
-        }
-        if step.checks.is_empty() {
-            problems.push(format!("step {n} has no check"));
-        }
-    }
-    let waiting: Vec<usize> = (0..plan.len())
-        .filter(|&i| plan[i].status == StepStatus::Pending && !plan[i].owns.is_empty())
-        .collect();
-    if waiting.len() >= 3
-        && !waiting
-            .iter()
-            .enumerate()
-            .any(|(x, &a)| waiting[x + 1..].iter().any(|&b| could_pair(plan, a, b)))
-    {
+    if ask.owns.is_empty() {
         problems.push(
-            "no two of its steps can ever run at the same time, because each needs another or shares files with it. Divide the work by area so that steps own separate files and need only the steps that truly come first".to_string(),
+            "it has no `owns`, the few files or folders only this executor changes".to_string(),
+        );
+    } else if let Some(broad) = ask
+        .owns
+        .iter()
+        .find(|p| crate::parallel::claim_key(p).is_none())
+    {
+        problems.push(format!(
+            "it owns `{broad}`, which is the whole project or outside it"
+        ));
+    } else if ask.owns.len() > MAX_STEP_OWNS {
+        problems.push(format!(
+            "it owns {} paths; a lean executor plan owns {MAX_STEP_OWNS} or fewer",
+            ask.owns.len()
+        ));
+    }
+    if ask.detail.chars().count() < MIN_STEP_BRIEF_CHARS {
+        problems.push(
+            "it needs `detail`, the executor's briefing: why this work exists, how it connects to the other areas (what it uses and what uses it), the conventions to follow, and what to avoid".to_string(),
+        );
+    }
+    if ask.actions.len() > MAX_LEAN_ACTIONS {
+        problems.push(format!(
+            "it has {} actions; a lean executor plan has {MAX_LEAN_ACTIONS} or fewer, so split it into executors for separate files",
+            ask.actions.len()
+        ));
+    } else if ask.actions.len() < 2 {
+        problems.push(
+            "it needs `actions`, the executor's plan: two or more concrete changes in order, each naming the file and what to add or change in it".to_string(),
+        );
+    } else if let Some(short) = ask
+        .actions
+        .iter()
+        .find(|a| a.chars().count() < MIN_ACTION_CHARS)
+    {
+        problems.push(format!(
+            "its action \"{short}\" is too vague: name the file, the function or section, and the change"
+        ));
+    }
+    if ask.checks.is_empty() {
+        problems.push("it has no check".to_string());
+    }
+    if brief.trim().chars().count() < MIN_PLAN_BRIEF_CHARS {
+        problems.push(
+            "the plan needs `brief` (update_plan), what every executor is told first: what the project is and how it is laid out, the conventions its code follows, and the names, signatures, and formats the areas share".to_string(),
         );
     }
     problems
+}
+
+/// The line in an executor's goal that starts its plan.
+pub const PLAN_MARKER: &str = "Your plan, in order:";
+
+/// The actions of the plan the runtime wrote into an executor's goal, in order.
+pub fn goal_actions(goal: &str) -> Vec<String> {
+    let Some(at) = goal.find(PLAN_MARKER) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in goal[at + PLAN_MARKER.len()..].lines().skip(1) {
+        let Some((n, rest)) = line.split_once(". ") else {
+            break;
+        };
+        if n.trim().parse::<u32>().is_err() {
+            break;
+        }
+        out.push(rest.trim().to_string());
+    }
+    out
 }
 
 /// One piece of work handed to the executor.
@@ -268,9 +231,12 @@ pub struct DelegateArgs {
     pub task: String,
     pub checks: Vec<String>,
     pub step: Option<u32>,
-    pub max_steps: Option<u32>,
-    /// The files or folders the task alone may change, when it runs side by side.
+    /// The files or folders the task alone may change.
     pub owns: Vec<String>,
+    /// The executor's briefing: why this work exists and how it fits.
+    pub detail: String,
+    /// The executor's plan: concrete changes, in order.
+    pub actions: Vec<String>,
 }
 
 /// The executor's events, written into the planner's log.
@@ -345,10 +311,10 @@ pub fn planner_prompt(desktop: Option<bool>) -> String {
         "## You are the planner\n\
          You orchestrate a team of executors. A second, cheaper model, the executor, does the hands-on work, and several can run at once, each in its own area of the project. Your job is that they never do each other's work or undo it, and that each one's work helps the rest: give every piece its own files, settle what the pieces share (names, function signatures, file formats, where things live) before you split the work, in a short first step or written into each task, and hand out the step that joins the pieces after them. Every executor is told what the team has done so far and who is working on what at the same time.\n\
          The executor does the hands-on work: it runs the commands, reads and edits the files, and makes the tool calls. You plan that work and check it. Besides the plan, delegate, memory, the checks, and finish, you have read_file and the shell for commands that only read (ls, cat, rg, git status, git diff, git log), to look at the project and check what the executor did. Anything that writes, builds, or runs the project goes to the executor.\n\
-         1. Write a precise plan with update_plan, so that several executors work at once, each on its own small plan. First divide the project into areas that own separate files. Then give each step: `owns`, the few files or folders it alone changes; `actions`, its executor's plan, the concrete changes in order, each naming the file, the function or section, and exactly what to add or change (\"In src/net/client.rs, add `fn connect(addr: &str) -> Result<Conn>` that opens a TCP stream with a 5 second timeout\", not \"add networking\"); `checks` that pass only once it is done; and `needs`, the earlier steps whose results it truly uses, left out when it can start now. A step whose title needs \"and\" is two steps. When the areas share something (a type, a function signature, a file format, a folder layout), write it into each step's actions word for word, or make settling it the first step that the others need, so pieces written at the same time fit together. Put the step that joins the areas up last, needing them. If you need to know more about the project first, make the first step a short look-around task and plan the rest from its report.\n\
-         2. Hand out every step that is ready at once: when two or more are ready and own separate files, in one side by side call, when that is offered; delegate alone only the one ready step. A step handed out with its number gets its actions as its executor's plan, and the task may be left out. The executor sees only the task and actions you write, not this conversation, so write it as instructions: the files, the change, the commands and tool calls to make in order, and how to tell it worked. Give checks (shell commands that must exit 0) whenever you can; the runtime runs them. A check must fail now and pass only once the work is done: one that already passes, such as testing that a file exists, proves nothing.\n\
+         1. Write your plan with update_plan: the phases of the whole goal, in order, a line or two each. It is your plan and may stay broad; it shows the person where the run is. Add `brief`, what every executor is told first: what the project is and how it is laid out, the conventions its code follows, and the names, signatures, and formats the areas share. If you need to know more about the project first, hand out a short look-around that changes nothing, and plan from its report.\n\
+         2. Carry out a phase by handing it to executors, each with its own precise plan. Divide the phase into areas that own separate files, and hand all of them out at once, in one side by side call when that is offered; delegate alone only work that cannot be split. Each handoff names the phase as `step` and gives: `task`, what it does in a line; `owns`, the few files or folders it alone changes; `detail`, its briefing as for a new colleague (why the work exists, how it connects to the other areas, what it uses and what uses it, the conventions to follow, what to avoid); `actions`, its plan, two to eight concrete changes in order, each naming the file, the function or section, and exactly what to add or change (\"In src/net/client.rs, add `fn connect(addr: &str) -> Result<Conn>` that opens a TCP stream with a 5 second timeout\", not \"add networking\"); and `checks`, shell commands that must exit 0 once it is done. A check must fail now and pass only once the work is done: one that already passes, such as testing that a file exists, proves nothing. When the areas share something (a type, a function signature, a file format), write it word for word into each plan that uses it, or settle it in an earlier handoff. Hand out the piece that joins the areas after them. The executor sees only what you write, not this conversation.\n\
          3. Read each report and the diff in it. When the report or the checks leave doubt, open the files it changed and see the work yourself; do not take its word for it. Then move on, delegate a fix that says what went wrong, or revise the plan.\n\
-         4. When an executor run runs out of steps, the piece was too big: split it and hand out the first part. When it fails or gets stuck, you get a few shell commands that are not only reads to find out why. Use them to diagnose, then hand back a narrower task that says what you found. Do not take the work over. Change files yourself only when the executor's model keeps failing (rate limited or unreachable) rather than the work.\n\
+         4. You never write files or run commands that change anything: plan, read, and check as long as you need, and hand out all the work. When an executor reaches its step budget, you are asked whether it can keep going on its own; say CONTINUE with what it should finish, or STOP when it is going in circles or the piece was too big. When a run fails or stops, read what it did to find out why, then hand out a narrower plan that says what you found.\n\
          A plan is how you get to the goal, not the goal. When the goal asks you to plan first or to plan everything out, write the plan, then carry it out. Stop at a written plan only when the goal says to make a plan and not do the work.\n\
          When the goal is met, call finish.",
     );
@@ -364,7 +330,7 @@ pub fn planner_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: PLAN_TOOL.into(),
-            description: "Write down or revise the plan. Send the whole list of steps each time, in order. Each step is one small, precise piece of work for one executor: the files it owns, its actions (the executor's plan, concrete and in order), its checks, and the earlier steps it needs. Mark steps done or skipped as you decide; delegate marks the step it carries out as running, then done or failed.".into(),
+            description: "Write down or revise your plan: the phases of the whole goal, in order. It may be broad; the precise plans go to the executors when you hand a phase out. Send the whole list each time. Mark phases done or skipped as you decide; a handoff marks the phase it names as running, then done or failed.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -373,32 +339,33 @@ pub fn planner_specs() -> Vec<ToolSpec> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "title": {"type": "string", "description": "What the step does, in a few words."},
-                                "detail": {"type": "string", "description": "Its executor's briefing, as you would brief a new colleague: why this step exists, how it connects to the other areas (what it uses and what uses it), the conventions to follow, and what to avoid."},
-                                "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that exit 0 once the step is done."},
-                                "owns": {"type": "array", "items": {"type": "string"}, "description": "The few files or folders, relative to the working directory, that only this step changes. Steps that own separate files run side by side."},
-                                "actions": {"type": "array", "items": {"type": "string"}, "description": "The executor's own plan for this step: the concrete changes in order, each naming the file and the function, type, or section, and exactly what to add or change. Sent to the executor as its plan."},
-                                "needs": {"type": "array", "items": {"type": "integer"}, "description": "Earlier steps whose results this one needs. Leave it out when the step can start now; steps that need nothing and own separate files run at the same time."},
+                                "title": {"type": "string", "description": "The phase, in a few words."},
+                                "detail": {"type": "string", "description": "What the phase achieves and how, as broad as you like."},
+                                "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that exit 0 once the phase is done. Handoffs for the phase that give no checks get these."},
+                                "owns": {"type": "array", "items": {"type": "string"}, "description": "Optional: the files or folders the phase changes."},
+                                "needs": {"type": "array", "items": {"type": "integer"}, "description": "Earlier phases whose results this one needs."},
                                 "status": {"type": "string", "enum": ["pending", "running", "done", "failed", "skipped"]}
                             },
                             "required": ["title"]
                         }
                     },
-                    "brief": {"type": "string", "description": "What every executor is told before its step: what the project is and how it is laid out, the conventions its code follows, and the names, signatures, and formats the areas share. Left out, the last brief stays."}
+                    "brief": {"type": "string", "description": "What every executor is told before its own plan: what the project is and how it is laid out, the conventions its code follows, and the names, signatures, and formats the areas share. Left out, the last brief stays."}
                 },
                 "required": ["steps"]
             }),
         },
         ToolSpec {
             name: DELEGATE_TOOL.into(),
-            description: "Hand one piece of work to the executor, a cheaper model with the file, shell, and research tools. It sees only what you write here, so make the task stand on its own: what to change, in which files, and what done looks like. Give checks whenever you can: the executor keeps working until they pass. Returns a report of how it went and which files changed. For independent pieces in different files, delegate_parallel runs them at the same time, when it is offered.".into(),
+            description: "Hand one piece of work to an executor, a cheaper model with the file, shell, and research tools, with its own precise plan. It sees only what you write here: its area, its briefing, its actions in order, and its checks. The executor keeps working until the checks pass. Returns a report of how it went and which files changed. For pieces in separate files, delegate_parallel runs them at the same time, when it is offered.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "task": {"type": "string", "description": "The work, written for someone who has not seen this conversation. May be left out when step is given: the step's title and actions are sent."},
+                    "task": {"type": "string", "description": "What this executor does, in a line."},
+                    "owns": {"type": "array", "items": {"type": "string"}, "description": "The few files or folders, relative to the working directory, that only this executor changes."},
+                    "detail": {"type": "string", "description": "Its briefing, as for a new colleague: why this work exists, how it connects to the other areas (what it uses and what uses it), the conventions to follow, and what to avoid."},
+                    "actions": {"type": "array", "items": {"type": "string"}, "description": "Its plan: two to eight concrete changes in order, each naming the file and the function, type, or section, and exactly what to add or change. Shown to the person as the executor's plan."},
                     "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands, run in the working directory, that must exit 0 for the work to count as done."},
-                    "step": {"type": "integer", "description": "The plan step this carries out, counted from 1."},
-                    "max_steps": {"type": "integer", "description": "Most model calls the executor may make on this piece of work."}
+                    "step": {"type": "integer", "description": "The phase of your plan this is part of, counted from 1."}
                 },
                 "required": []
             }),
@@ -531,11 +498,16 @@ pub fn parse_delegate(args: &Value, plan_len: usize) -> Result<DelegateArgs, Str
         task: task.to_string(),
         checks: strings(&args["checks"]),
         step,
-        max_steps: args
-            .get("max_steps")
-            .and_then(Value::as_u64)
-            .map(|n| n.clamp(1, u32::MAX as u64) as u32),
-        owns: Vec::new(),
+        owns: strings(&args["owns"]),
+        detail: clip(
+            args.get("detail").and_then(Value::as_str).unwrap_or(""),
+            MAX_DETAIL_CHARS,
+        ),
+        actions: strings(&args["actions"])
+            .into_iter()
+            .take(MAX_STEP_ACTIONS)
+            .map(|a| clip(&a.replace('\n', " "), MAX_DETAIL_CHARS))
+            .collect(),
     })
 }
 
@@ -651,17 +623,6 @@ pub fn broken_check(command: &str, output: &str) -> Option<String> {
         return Some("the shell cannot parse the check".into());
     }
     None
-}
-
-/// What the plan's `brief` lacks, if anything, for a plan of two or more waiting steps.
-pub fn brief_problem(plan: &[PlanStep], brief: &str) -> Option<String> {
-    let waiting = plan
-        .iter()
-        .filter(|s| s.status == StepStatus::Pending && !s.owns.is_empty())
-        .count();
-    (waiting >= 2 && brief.trim().chars().count() < MIN_PLAN_BRIEF_CHARS).then(|| {
-        "the plan needs `brief`, what every executor is told before its step: what the project is and how it is laid out, the conventions its code follows, and the names, signatures, and formats the areas share".to_string()
-    })
 }
 
 /// The goal the executor's run gets.
@@ -795,6 +756,31 @@ pub fn executor_prompt() -> String {
         "## You are the executor\n\
          A planner model handed you this task. It knows the whole goal and the plan; you see only your task. If something about the task is unclear, or you are unsure which of two approaches it wants, ask it with {ASK_TOOL} instead of guessing. Each question costs a call to a larger model, so you get {PLANNER_QUESTIONS} for this task: ask when it matters, not to confirm what you can check yourself. When you finish, the planner reads your summary and looks at what changed."
     )
+}
+
+/// The tool an executor marks its own plan with.
+pub const MARK_TOOL: &str = "mark_step";
+
+/// What an executor is told about its plan, and the tool it marks it with.
+pub fn mark_prompt() -> String {
+    format!(
+        "## Your plan\nWhen your task comes with a plan, it is listed under \"Your plan so far\" and the person watches it. Work through it in order, and mark each step done with {MARK_TOOL} in the same reply as your next call, or failed or skipped with a word why in your report."
+    )
+}
+
+pub fn mark_spec() -> ToolSpec {
+    ToolSpec {
+        name: MARK_TOOL.into(),
+        description: "Mark steps of your plan done, failed, or skipped. Send it alongside your other calls.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "steps": {"type": "array", "items": {"type": "integer"}, "description": "Step numbers, counted from 1."},
+                "status": {"type": "string", "enum": ["done", "failed", "skipped", "running", "pending"], "description": "Left out, done."}
+            },
+            "required": ["steps"]
+        }),
+    }
 }
 
 pub fn executor_specs() -> Vec<ToolSpec> {
@@ -953,73 +939,64 @@ mod tests {
     }
 
     #[test]
-    fn plans_must_be_precise_and_divided_by_area() {
-        let act = vec![
-            "In src/x.rs, add fn load() that reads the config file".to_string(),
-            "In src/x.rs, call load() from start() before the loop".to_string(),
-        ];
-        let step = |title: &str, owns: &[&str], needs: &[u32]| PlanStep {
-            title: title.into(),
-            detail: "The loader feeds start(); keep the config format the CLI already writes.".into(),
-            checks: vec!["cargo test".into()],
-            owns: owns.iter().map(|s| s.to_string()).collect(),
-            actions: act.clone(),
-            needs: needs.to_vec(),
-            status: StepStatus::Pending,
-        };
-        let mut look = step("look", &[], &[]);
-        look.actions.clear();
-        look.checks.clear();
-        let plan = vec![
-            look.clone(),
-            step("ui", &["src/ui"], &[]),
-            step("net", &["src/net"], &[]),
-            step("join", &["src/main.rs"], &[2, 3]),
-        ];
-        assert!(vague_steps(&plan).is_empty(), "{:?}", vague_steps(&plan));
-        assert_eq!(crate::parallel::independent_steps(&plan), vec![2, 3]);
-        // Step 4 is not ready until 2 and 3 are done.
-        assert!(!ready(&plan, 3));
-        let mut done = plan.clone();
-        done[1].status = StepStatus::Done;
-        done[2].status = StepStatus::Done;
-        assert!(ready(&done, 3));
+    fn a_phased_plan_is_free_but_each_executor_plan_is_precise() {
+        // The planner's phases need no area, actions, or checks.
+        let phases = parse_plan(&json!({"steps": [
+            {"title": "Look around"},
+            {"title": "Build the networking and the menus"},
+            {"title": "Join it up", "needs": [2]},
+        ]}))
+        .unwrap();
+        assert_eq!(phases.len(), 3);
+        assert!(!ready(&phases, 2));
 
-        // No area, the whole project, too many paths.
-        let broad = vec![step("all", &["./"], &[]), step("more", &[], &[])];
-        assert_eq!(vague_steps(&broad).len(), 2, "{:?}", vague_steps(&broad));
-        let many = vec![step("x", &["a", "b", "c", "d", "e", "f", "g"], &[])];
-        assert!(vague_steps(&many)[0].contains("owns 7 paths"));
-        // No actions, vague actions, no check.
-        let mut thin = step("thin", &["src/a"], &[]);
-        thin.actions = vec!["add networking".into(), "In src/a/lib.rs, export the client".into()];
-        thin.checks.clear();
-        let problems = vague_steps(&[thin]);
-        assert!(problems[0].contains("\"add networking\" is too vague"), "{problems:?}");
-        assert!(problems[1].contains("no check"));
-        let mut bare = step("bare", &["src/a"], &[]);
-        bare.actions.clear();
-        assert!(vague_steps(&[bare])[0].contains("needs `actions`"));
-        // No briefing for its executor, or too much for one step.
-        let mut unbriefed = step("unbriefed", &["src/a"], &[]);
-        unbriefed.detail = "do the loader".into();
-        assert!(vague_steps(&[unbriefed])[0].contains("needs `detail`"));
-        let mut fat = step("fat", &["src/a"], &[]);
-        fat.actions = (0..9).map(|i| format!("In src/a/lib.rs, add helper number {i}")).collect();
-        assert!(vague_steps(&[fat])[0].contains("has 9 actions"));
-        // Two or more areas need a brief for the whole team.
-        assert!(brief_problem(&plan, "").unwrap().contains("needs `brief`"));
-        assert!(brief_problem(&plan, &"A Rust CLI. ".repeat(12)).is_none());
-        // A chain where nothing can run at the same time is refused.
-        let chain = vec![
-            step("a", &["src/a"], &[]),
-            step("b", &["src/b"], &[1]),
-            step("c", &["src/c"], &[2]),
-        ];
-        assert!(vague_steps(&chain)[0].contains("no two of its steps"));
-        // Steps whose areas overlap are not handed out together.
-        let nested = vec![step("ui", &["src"], &[]), step("menu", &["src/ui/menu.rs"], &[])];
-        assert!(crate::parallel::independent_steps(&nested).is_empty());
+        let brief = "A Rust CLI. ".repeat(12);
+        let good = json!({
+            "task": "Add the config loader",
+            "owns": ["src/config.rs"],
+            "detail": "The loader feeds start(); keep the config format the CLI already writes.",
+            "actions": [
+                "In src/config.rs, add fn load() that reads the config file",
+                "In src/config.rs, return the defaults when the file is missing",
+            ],
+            "checks": ["cargo test config"],
+            "step": 2,
+        });
+        let ask = parse_delegate(&good, 3).unwrap();
+        assert_eq!(ask.owns, vec!["src/config.rs"]);
+        assert_eq!(ask.actions.len(), 2);
+        assert!(vague_handoff(&ask, &brief).is_empty(), "{:?}", vague_handoff(&ask, &brief));
+        // No brief for the team.
+        assert!(vague_handoff(&ask, "")[0].contains("needs `brief`"));
+
+        let with = |key: &str, value: Value| {
+            let mut v = good.clone();
+            v[key] = value;
+            vague_handoff(&parse_delegate(&v, 3).unwrap(), &brief)
+        };
+        assert!(with("owns", json!([]))[0].contains("no `owns`"));
+        assert!(with("owns", json!(["./"]))[0].contains("whole project"));
+        assert!(with("owns", json!(["a", "b", "c", "d", "e", "f", "g"]))[0].contains("owns 7 paths"));
+        assert!(with("detail", json!("do the loader"))[0].contains("needs `detail`"));
+        assert!(with("actions", json!(["In src/config.rs, add fn load()"]))[0].contains("needs `actions`"));
+        let vague = with("actions", json!(["add config", "In src/config.rs, export load()"]));
+        assert!(vague[0].contains("\"add config\" is too vague"), "{vague:?}");
+        let fat: Vec<String> = (0..9).map(|i| format!("In src/config.rs, add helper number {i}")).collect();
+        assert!(with("actions", json!(fat))[0].contains("has 9 actions"));
+        assert!(with("checks", json!([]))[0].contains("no check"));
+    }
+
+    #[test]
+    fn an_executor_goal_carries_its_plan() {
+        let goal = executor_goal(
+            &format!("Add the loader\n\n{PLAN_MARKER}\n1. In src/config.rs, add load()\n2. In src/main.rs, call it\n\nThe team: alone."),
+            "Build the tool",
+        );
+        assert_eq!(
+            goal_actions(&goal),
+            vec!["In src/config.rs, add load()", "In src/main.rs, call it"]
+        );
+        assert!(goal_actions("Add the loader").is_empty());
     }
 
     #[test]
@@ -1074,7 +1051,6 @@ mod tests {
         assert_eq!(args.task, "Add a test");
         assert_eq!(args.checks, vec!["cargo test"]);
         assert_eq!(args.step, Some(2));
-        assert_eq!(args.max_steps, Some(10));
         assert!(parse_delegate(&json!({"task": ""}), 3).is_err());
         assert!(parse_delegate(&json!({"task": "x", "step": 4}), 3).is_err());
         assert!(parse_delegate(&json!({"task": "x", "step": 1}), 0).is_err());

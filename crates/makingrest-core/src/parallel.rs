@@ -167,7 +167,7 @@ impl ChildSummary {
 /// What the planner's prompt says when it can hand out work side by side.
 pub fn prompt_note() -> String {
     format!(
-        "Work side by side whenever you can; it is how the goal gets done fast. Plan for it: split the work into lean steps that touch different files, so that two to {MAX_PARALLEL} of them are ready at once, and hand those out in one {PARALLEL_TOOL} call rather than one delegate call after another. They then run at the same time. Be surgical: give each task `owns`, the files or folders it alone may change, and never let two tasks own the same file or a folder and something inside it (the call is refused if they do). Each executor works in its own copy of the repository, and their changes are merged into the working tree when all are done. Use delegate for a step that needs an earlier step's result or the mouse and keyboard; side by side executors cannot use the screen. Each piece is checked on its own, so run the goal's checks afterwards."
+        "Work side by side whenever you can; it is how the goal gets done fast and well. Split each phase into two to {MAX_PARALLEL} pieces that own separate files, each with its own small, precise plan, and hand them out in one {PARALLEL_TOOL} call rather than one delegate call after another. They then run at the same time, and each executor keeps a plan short enough to do well. Be surgical: never let two tasks own the same file or a folder and something inside it (the call is refused if they do). Each executor works in its own copy of the repository, and their changes are merged into the working tree when all are done. Use delegate for work that cannot be split, that needs an earlier piece's result, or that needs the mouse and keyboard; side by side executors cannot use the screen. Each piece is checked on its own, so run the goal's checks afterwards."
     )
 }
 
@@ -187,11 +187,12 @@ pub fn spec() -> ToolSpec {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "task": {"type": "string", "description": "The work, written for someone who has not seen this conversation. May be left out when step is given: the step's title and actions are sent."},
-                            "owns": {"type": "array", "items": {"type": "string"}, "description": "The files or folders, relative to the working directory, that only this task may change. No two tasks may overlap. Left out, the plan step's owns are used."},
+                            "task": {"type": "string", "description": "What this executor does, in a line."},
+                            "owns": {"type": "array", "items": {"type": "string"}, "description": "The few files or folders, relative to the working directory, that only this executor changes. No two tasks may overlap."},
+                            "detail": {"type": "string", "description": "Its briefing, as for a new colleague: why this work exists, how it connects to the other areas (what it uses and what uses it), the conventions to follow, and what to avoid."},
+                            "actions": {"type": "array", "items": {"type": "string"}, "description": "Its plan: two to eight concrete changes in order, each naming the file and the function, type, or section, and exactly what to add or change. Shown to the person as the executor's plan."},
                             "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that must exit 0 for this piece to count as done."},
-                            "step": {"type": "integer", "description": "The plan step this carries out, counted from 1."},
-                            "max_steps": {"type": "integer", "description": "Most model calls this executor may make."}
+                            "step": {"type": "integer", "description": "The phase of your plan this is part of, counted from 1. Several tasks may share a phase."}
                         },
                         "required": []
                     }
@@ -261,11 +262,6 @@ pub fn parse_parallel(args: &Value, plan_len: usize) -> Result<Vec<DelegateArgs>
             ask.task,
             owns.join(", ")
         );
-        if let Some(step) = ask.step
-            && asks.iter().any(|a: &DelegateArgs| a.step == Some(step))
-        {
-            return Err(format!("two tasks carry out plan step {step}"));
-        }
         asks.push(ask);
     }
     Ok(asks)
@@ -390,8 +386,9 @@ mod tests {
                 .unwrap_err()
                 .starts_with("task 2:")
         );
+        // Several executors may share one phase of the planner's plan.
         let same = json!({"tasks": [{"task": "a", "step": 1, "owns": ["a"]}, {"task": "b", "step": 1, "owns": ["b"]}]});
-        assert!(parse_parallel(&same, 1).unwrap_err().contains("step 1"));
+        assert_eq!(parse_parallel(&same, 1).unwrap().len(), 2);
         assert!(parse_parallel(&json!({}), 0).is_err());
     }
 
