@@ -251,13 +251,23 @@ fn split_hint(outcome: &str) -> &'static str {
 
 /// A handoff's task without what the runtime added to it: the team brief and the area.
 fn bare_task(task: &str) -> &str {
-    let cut = ["\n\nThe team:", "\n\nThis step's area", "\n\nYou own only"]
+    let cut = [
+        "\n\nThe team:",
+        "\n\nThis step's area",
+        "\n\nYou own only",
+        "\n\nAbout the project, for every executor",
+        "\n\nWhy this step, and how it fits",
+        "\n\nYour plan for this step",
+    ]
         .iter()
         .filter_map(|m| task.find(m))
         .min()
         .unwrap_or(task.len());
     &task[..cut]
 }
+
+/// Characters of the plan's brief kept and sent to each executor.
+const PLAN_BRIEF_CHARS: usize = 3_000;
 
 /// Finished handoffs listed in each executor's team brief, newest last.
 const TEAM_BRIEF_DONE: usize = 8;
@@ -573,9 +583,9 @@ struct RunState {
     /// Failed handoffs a near copy was already refused against once.
     #[serde(default)]
     repeats_refused: Vec<u32>,
-    /// A single handoff was refused once because steps could run side by side.
-    #[serde(default)]
-    side_by_side_hinted: bool,
+    /// What every executor is told about the project before its step.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    plan_brief: String,
 }
 
 /// The system prompt for supervised runs.
@@ -2218,10 +2228,17 @@ impl<'a> Supervisor<'a> {
         match delegate::parse_plan(&args) {
             Ok(plan) => {
                 let side_by_side = self.specs.iter().any(|s| s.name == PARALLEL_TOOL);
-                let vague = delegate::vague_steps(&plan);
+                let brief = args
+                    .get("brief")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                    .map_or_else(|| self.state.plan_brief.clone(), str::to_string);
+                let mut vague = delegate::vague_steps(&plan);
+                vague.extend(delegate::brief_problem(&plan, &brief));
                 if side_by_side && !vague.is_empty() {
                     let message = format!(
-                        "plan not saved: it is too vague to hand out side by side. {}. Give every step `owns`, the few files or folders it alone changes, and split a step that owns much of the project into steps for each area. Only a first look-around step that changes nothing may leave `owns` out.",
+                        "plan not saved: it is too vague to hand out to a team. {}. Brief the executors as you would new colleagues who know nothing of this project: the plan's `brief` for all of them, and for each step its own `owns`, `detail`, concrete `actions`, and checks. Keep each step lean, and split a step that owns much of the project into steps for each area. Only a first look-around step that changes nothing may leave these out.",
                         vague.join("; ")
                     );
                     self.answer(step, call, false, &message, json!({"vague": vague.len()}))?;
@@ -2232,11 +2249,12 @@ impl<'a> Supervisor<'a> {
                 if side_by_side && !together.is_empty() {
                     let list: Vec<String> = together.iter().map(u32::to_string).collect();
                     content.push_str(&format!(
-                        " Steps {} own separate files: unless one needs another's result, hand them out together in one {PARALLEL_TOOL} call, so they run at the same time.",
+                        " Steps {} are ready and own separate files: hand them out together in one {PARALLEL_TOOL} call, so they run at the same time.",
                         list.join(", ")
                     ));
                 }
                 self.state.plan = plan;
+                self.state.plan_brief = brief.chars().take(PLAN_BRIEF_CHARS).collect();
                 self.event(
                     EventKind::Plan,
                     delegate::plan_event(&self.state.plan, "planner"),
@@ -2275,7 +2293,8 @@ impl<'a> Supervisor<'a> {
         call: &ToolCall,
     ) -> Result<Option<Outcome>, SupervisorError> {
         self.log_call(step, call)?;
-        let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        let mut args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        self.fill_task_from_step(&mut args);
         let mut ask = match delegate::parse_delegate(&args, self.state.plan.len()) {
             Ok(ask) => ask,
             Err(message) => {
@@ -2314,6 +2333,9 @@ impl<'a> Supervisor<'a> {
         if let Some(problem) = self.could_go_side_by_side(ask.step) {
             self.answer(step, call, false, &problem, json!({}))?;
             return Ok(None);
+        }
+        if let Some(plan) = self.step_plan(ask.step) {
+            ask.task = format!("{}\n\n{plan}", ask.task);
         }
         if let Some(brief) = self.team_brief(&[]) {
             ask.task = format!("{}\n\n{brief}", ask.task);
@@ -2504,6 +2526,7 @@ impl<'a> Supervisor<'a> {
         // A task for a plan step that does not say what it owns owns the step's area.
         if let Some(tasks) = args.get_mut("tasks").and_then(Value::as_array_mut) {
             for task in tasks {
+                self.fill_task_from_step(task);
                 let has_owns = task
                     .get("owns")
                     .and_then(Value::as_array)
@@ -2621,6 +2644,9 @@ impl<'a> Supervisor<'a> {
                 .filter(|(j, _)| *j != index)
                 .map(|(_, a)| a.clone())
                 .collect();
+            if let Some(plan) = self.step_plan(ask.step) {
+                ask.task = format!("{}\n\n{plan}", ask.task);
+            }
             if let Some(brief) = self.team_brief(&beside) {
                 ask.task = format!("{}\n\n{brief}", ask.task);
             }
@@ -4913,22 +4939,66 @@ impl<'a> Supervisor<'a> {
         Some(text)
     }
 
-    /// A single handoff of a plan step while other waiting steps own separate files is
-    /// refused once, so the planner hands them out together. Sent again, it goes through:
-    /// the others may need this one's result.
+    /// A delegate or side by side task that names a plan step but no task gets the
+    /// step's title as its task; the actions follow from `step_plan`.
+    fn fill_task_from_step(&self, args: &mut Value) {
+        let empty = args
+            .get("task")
+            .and_then(Value::as_str)
+            .is_none_or(|t| t.trim().is_empty());
+        let title = args
+            .get("step")
+            .and_then(Value::as_u64)
+            .and_then(|n| self.state.plan.get((n as usize).wrapping_sub(1)))
+            .map(|s| s.title.clone());
+        if empty
+            && let (Some(title), Some(object)) = (title, args.as_object_mut())
+        {
+            object.insert("task".into(), json!(title));
+        }
+    }
+
+    /// The plan's brief, and a plan step's briefing and actions, as its executor's own
+    /// plan. The brief goes to every executor, with a step or without.
+    fn step_plan(&self, step: Option<u32>) -> Option<String> {
+        let mut text = String::new();
+        if !self.state.plan_brief.is_empty() {
+            text.push_str("About the project, for every executor on it:\n");
+            text.push_str(&self.state.plan_brief);
+            text.push_str("\n\n");
+        }
+        let Some(s) = step.and_then(|n| self.state.plan.get(n as usize - 1)) else {
+            return (!text.is_empty()).then(|| text.trim_end().to_string());
+        };
+        if !s.detail.is_empty() {
+            text.push_str("Why this step, and how it fits:\n");
+            text.push_str(&s.detail);
+            text.push_str("\n\n");
+        }
+        if !s.actions.is_empty() {
+            text.push_str("Your plan for this step, in order:");
+            for (i, action) in s.actions.iter().enumerate() {
+                text.push_str(&format!("\n{}. {action}", i + 1));
+            }
+        }
+        Some(text.trim_end().to_string())
+    }
+
+    /// A single handoff of a plan step while other ready steps own separate files is
+    /// refused, so the planner hands them out together. A step that truly needs another's
+    /// result says so in `needs`, and is then not ready until that one is done.
     fn could_go_side_by_side(&mut self, step: Option<u32>) -> Option<String> {
         let n = step?;
-        if self.state.side_by_side_hinted || !self.specs.iter().any(|s| s.name == PARALLEL_TOOL) {
+        if !self.specs.iter().any(|s| s.name == PARALLEL_TOOL) {
             return None;
         }
         let together = parallel::independent_steps(&self.state.plan);
         if !together.contains(&n) {
             return None;
         }
-        self.state.side_by_side_hinted = true;
         let list: Vec<String> = together.iter().map(u32::to_string).collect();
         Some(format!(
-            "not handed out yet: steps {} are all waiting and own separate files. Hand them out together in one {PARALLEL_TOOL} call so they run at the same time. If the others need this step's result first, send this delegate again and it goes through.",
+            "not handed out: steps {} are all ready and own separate files. Hand them out together in one {PARALLEL_TOOL} call so they run at the same time; each task can be just {{\"step\": N}}. If one of them truly needs another's result, add that to its `needs` with update_plan first.",
             list.join(", ")
         ))
     }
@@ -7829,7 +7899,16 @@ mod tests {
         let mut planner = script(json!([
             call(
                 "update_plan",
-                json!({"steps": [{"title": "Change a", "owns": ["a.txt"]}, {"title": "Add c", "owns": ["c.txt"]}]})
+                json!({"brief": "Two plain text files in a test repository. Each file holds short lines ending in a newline; nothing reads them but the checks.", "steps": [
+                    {"title": "Change a", "owns": ["a.txt"], "checks": ["exit 1"], "detail": "a.txt is the first fixture; the second line must read TWO for the later check.", "actions": [
+                        "In a.txt, change line two from two to TWO",
+                        "In a.txt, leave line one exactly as it is",
+                    ]},
+                    {"title": "Add c", "owns": ["c.txt"], "checks": ["exit 1"], "detail": "c.txt is new; it sits beside a.txt and shares nothing with it, so write only c.txt.", "actions": [
+                        "Create c.txt holding the single line c",
+                        "In c.txt, end the line with a newline",
+                    ]},
+                ]})
             ),
             call(
                 "delegate_parallel",
@@ -7871,6 +7950,12 @@ mod tests {
         // The first task took its area from its plan step, and each executor is told
         // who works beside it.
         assert!(launched[0].goal.contains("You own only these files and folders: a.txt."));
+        // Each executor got its step's actions as its own plan.
+        assert!(launched[0].goal.contains("Your plan for this step, in order:\n1. In a.txt, change line two"));
+        assert!(launched[1].goal.contains("2. In c.txt, end the line with a newline"));
+        // Every executor is briefed on the project and on why its step exists.
+        assert!(launched[0].goal.contains("About the project, for every executor on it:\nTwo plain text files"));
+        assert!(launched[1].goal.contains("Why this step, and how it fits:\nc.txt is new"));
         assert!(launched[0].goal.contains("Now, at the same time: Add c, which owns c.txt"));
         assert!(launched[1].goal.contains("Now, at the same time: Change a, which owns a.txt"));
 
@@ -7967,27 +8052,44 @@ mod tests {
             logs: state.path().to_path_buf(),
             launched: Default::default(),
         };
-        let owned = json!({"steps": [
+        let precise = |title: &str, owns: &[&str], needs: &[u32]| {
+            json!({"title": title, "owns": owns, "needs": needs, "checks": ["exit 1"], "detail": format!("The {title} area stands alone; later steps call its entry point by name."), "actions": [
+                format!("In {}, add the {title} module with its public entry point", owns[0]),
+                format!("In {}, cover the entry point with one unit test", owns[0]),
+            ]})
+        };
+        let owned = json!({"brief": "A Rust program in src: a parser and a renderer, joined in main.rs. Each module exposes one pub fn run(input: &str) -> String.", "steps": [
             {"title": "Look around"},
-            {"title": "Build the parser", "owns": ["src/parser"]},
-            {"title": "Build the renderer", "owns": ["src/render"]},
-            {"title": "Wire them up", "owns": ["src/parser", "src/main.rs"]},
+            precise("parser", &["src/parser"], &[]),
+            precise("renderer", &["src/render"], &[]),
+            precise("wiring", &["src/main.rs"], &[2, 3]),
         ]});
         let mut planner = script(json!([
             call("update_plan", json!({"steps": [{"title": "Look around"}, {"title": "Build everything"}]})),
             call("update_plan", json!({"steps": [{"title": "Build it", "owns": ["."]}]})),
+            call("update_plan", json!({"steps": [{"title": "Parser", "owns": ["src/parser"], "actions": ["do it", "In src/parser/mod.rs, write the tokenizer"]}]})),
+            call("update_plan", json!({"steps": [
+                precise("a", &["src/a"], &[]), precise("b", &["src/b"], &[1]), precise("c", &["src/c"], &[2]),
+            ]})),
+            call("update_plan", json!({"steps": owned["steps"].clone()})),
             call("update_plan", owned),
-            call("delegate", json!({"task": "Write the parser.", "step": 2})),
+            call("delegate", json!({"step": 2})),
             call("finish", json!({"summary": "-"})),
         ]));
         run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
         let results: Vec<Value> = h.events(EventKind::ToolResult).into_iter().cloned().collect();
+        let text = |i: usize| results[i]["content"].as_str().unwrap().to_string();
         assert_eq!(results[0]["ok"], false);
-        assert!(results[0]["content"].as_str().unwrap().contains("step 2 (\"Build everything\") has no `owns`"));
-        assert!(results[1]["content"].as_str().unwrap().contains("whole project"));
-        assert_eq!(results[2]["ok"], true);
-        assert!(results[2]["content"].as_str().unwrap().contains("Steps 2, 3 own separate files"), "{}", results[2]["content"]);
-        assert!(results[3]["content"].as_str().unwrap().contains("not handed out yet: steps 2, 3"));
+        assert!(text(0).contains("step 2 (\"Build everything\") has no `owns`"), "{}", text(0));
+        assert!(text(1).contains("whole project"));
+        assert!(text(2).contains("\"do it\" is too vague"), "{}", text(2));
+        assert!(text(2).contains("no check"));
+        assert!(text(3).contains("no two of its steps can ever run at the same time"), "{}", text(3));
+        assert!(text(4).contains("the plan needs `brief`"), "{}", text(4));
+        assert_eq!(results[5]["ok"], true, "{}", text(5));
+        assert!(text(5).contains("Steps 2, 3 are ready and own separate files"), "{}", text(5));
+        // Handed out alone, a step that could go side by side is refused, every time.
+        assert!(text(6).contains("not handed out: steps 2, 3"), "{}", text(6));
     }
 
     #[test]
