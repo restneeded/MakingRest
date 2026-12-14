@@ -331,24 +331,25 @@ details.more[open] summary::before { content: '\2212'; }
 .jump-latest[hidden] { display: none; }
 .jump-latest::after { content: " \2193"; }
 .run-page .grid-2 > .stack { min-height: 0; overflow: auto; padding-right: 2px; }
-/* The planner's chat on top, each executor's chat below it, every one a pane of its own.
-   A pane's plan sits above its trail, so it never scrolls away; the trail scrolls on its
-   own and does not hand the wheel to the column at its ends. Alone, the planner's pane
-   fills the column. With executors, every pane has a height (dragged with the bar at its
-   bottom) and the column scrolls to reach them. A closed executor pane is just its head. */
-.chats { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.run-page .grid-2 > .chats { align-self: stretch; min-height: 0; overflow: hidden; }
-.run-page .grid-2 > .chats.has-exec { overflow-y: auto; padding-right: 2px; }
+/* The planner's chat on top, each executor's chat below it, every one a card of its own
+   laid out the same way: head, Now line, plan, steps, message box. A card's plan sits
+   above its steps, so it never scrolls away; only the steps scroll, inside the card.
+   Every chat has a height of its own, set by dragging the bar along its bottom; the
+   chats stack down the page and the page scrolls as any page does. */
+.run-page { height: auto; }
+.run-page > .page.wide { flex: none; }
+.run-page .grid-2 { grid-template-rows: auto; }
+.run-page .grid-2 > .stack { overflow: visible; min-height: auto; }
+.chats { display: flex; flex-direction: column; gap: 18px; min-width: 0; align-self: start; }
 .pane { position: relative; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
-.pane .trail { flex: 1 1 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.pane .trail { flex: 1 1 0; min-height: 0; overflow-y: auto; }
 .pane .plan-box, .pane > .card-head, .pane .now-box, .pane .composer { flex: none; }
 .pane .plan-box { max-height: 40%; overflow-y: auto; }
-.chats > .trail-card { flex: 1 1 0; min-height: 240px; }
-.chats.has-exec > .trail-card { flex: none; height: 68vh; }
-.exec-chats { display: flex; flex-direction: column; gap: 12px; flex: none; }
+.chats > .trail-card { flex: none; height: 80vh; min-height: 160px; }
+.exec-chats { display: flex; flex-direction: column; gap: 18px; flex: none; }
 .exec-chats:empty { display: none; }
 .exec-chat { flex: none; padding: 0; border-left: 3px solid var(--line-2); }
-.exec-chat.open { height: 62vh; }
+.exec-chat.open { height: 78vh; }
 .exec-chat:not(.open) { height: auto !important; }
 .exec-chat.working { border-left-color: var(--ink-2); }
 .exec-chat.bad { border-left-color: var(--err); }
@@ -361,12 +362,12 @@ details.more[open] summary::before { content: '\2212'; }
 .exec-body { display: none; flex: 1 1 0; min-height: 0; flex-direction: column; }
 .exec-chat.open > .exec-body { display: flex; }
 .exec-trail { padding: 6px 0; }
-.pane-grip { flex: none; height: 9px; cursor: ns-resize; border-top: 1px solid var(--line); background: var(--bg-2); touch-action: none; }
-.pane-grip::after { content: ""; display: block; width: 36px; height: 3px; margin: 3px auto 0; border-radius: 2px; background: var(--line-2); }
+.pane-grip { flex: none; height: 16px; cursor: ns-resize; border-top: 1px solid var(--line); background: var(--bg-2); touch-action: none; user-select: none; display: flex; align-items: center; justify-content: center; }
+.pane-grip::after { content: ""; display: block; width: 56px; height: 5px; border-radius: 3px; background: var(--ink-3); opacity: .55; }
+.pane-grip:hover::after, .pane-grip.dragging::after { opacity: 1; }
+body.pane-dragging, body.pane-dragging * { cursor: ns-resize !important; user-select: none !important; }
 .pane-grip:hover, .pane-grip.dragging { background: var(--line); }
 .exec-chat:not(.open) > .pane-grip { display: none; }
-.chats:not(.has-exec) > .trail-card > .pane-grip { display: none; }
-.chats:not(.has-exec) > .trail-card { height: auto !important; }
 .exec-composer { padding: 8px 12px; }
 .exec-composer .say-input { min-height: 36px; padding: 7px 10px; }
 .handoff-link { display: flex; gap: 10px; align-items: baseline; width: calc(100% - 22px); margin: 4px 0 8px 22px; padding: 5px 10px; font: inherit; font-size: 12px; color: var(--mute); text-align: left; background: var(--bg-2); border: 0; border-left: 2px solid var(--line-2); cursor: pointer; min-width: 0; }

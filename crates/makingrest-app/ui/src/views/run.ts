@@ -348,10 +348,20 @@ export function runView(app: App, id: string): HTMLElement {
     const running = !!s && (s.live || s.status === "running");
     // A run that died mid reply can leave its draft behind.
     steps.showDraft(running ? draft : null);
-    clear(nowBox, s ? nowLine({
-      running, stopping, status: s.status, detail: s.detail, pending: running ? steps.running() : null,
-      draft: running ? draft : null, lastEventMs: steps.lastEventMs, step: steps.lastStep,
-    }) : null);
+    // The planner's Now line is about the planner. While executors work, it says it waits
+    // on them; what each one is doing is on its own chat's Now line.
+    const pending = running ? steps.running() : null;
+    const working = steps.working();
+    const handingOff = chats.childElementCount > 0 && pending?.executor !== undefined && working.length > 0;
+    clear(nowBox, !s ? null : handingOff
+      ? h("div.now", h("span.now-dot"), h("span.now-what",
+          working.length === 1 ? `Waiting on executor ${working[0]}` : `Waiting on executors ${working.join(", ")}`),
+          h("span.now-detail", "Each one's progress is in its own chat below."))
+      : nowLine({
+          running, stopping, status: s.status, detail: s.detail, pending,
+          draft: running && !draft?.executor ? draft : null, lastEventMs: steps.lastEventMs, step: steps.lastStep,
+        }));
+    steps.paintNows(running, stopping, running ? draft : null);
     if (trailFollow) scrollToLatest();
     showJump();
   }
@@ -434,6 +444,7 @@ export function runView(app: App, id: string): HTMLElement {
       clear(contextBox, contextCard(d.summary.tokens, running, d.summary.roles || []));
       trailTitle.textContent = chats.childElementCount ? "Planner chat" : "Steps and chat";
       column.classList.toggle("has-exec", chats.childElementCount > 0);
+      page.classList.toggle("has-exec", chats.childElementCount > 0);
       renderPlan();
       clear(queuedBox, d.queued.map((q) => h("div.chat.you.waiting", h("div.bubble",
         h("div.who", "You \u00b7 waiting for the next step"), h("div.text", q.text)))));
