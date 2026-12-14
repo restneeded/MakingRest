@@ -350,6 +350,24 @@ async fn memory_projects(
     memory_view::memory_projects(&state.state_dir)
 }
 
+/// Deletes all memory. Refused while a run is going, since the run has the database open.
+#[tauri::command]
+async fn memory_wipe(state: State<'_, AppState>) -> Result<String, String> {
+    let going: Vec<String> = fs::read_dir(paths::runs_dir(&state.state_dir))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|id| state.live(id))
+        .collect();
+    if let Some(id) = going.first() {
+        return Err(format!(
+            "Run {id} is going and uses memory. Stop it, then clean memory."
+        ));
+    }
+    backend::memory_wipe(&state.state_dir)
+}
+
 /// Pin, unpin, retire, restore, delete, or purge a record.
 #[tauri::command]
 async fn memory_update(state: State<'_, AppState>, id: u64, op: String) -> Result<String, String> {
@@ -666,6 +684,7 @@ pub fn run_app() {
             memory_add,
             memory_projects,
             memory_update,
+            memory_wipe,
             memory_set_scope,
             memory_edit,
             memory_merge,

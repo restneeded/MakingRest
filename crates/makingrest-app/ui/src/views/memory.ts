@@ -332,7 +332,12 @@ export function memoryView(_app: App): HTMLElement {
     h("header.head",
       h("div", h("div.label", "Living memory"), h("h1", "What it ", h("em", "remembers")),
         h("p.lede", "Lessons, facts, and preferences that runs wrote down or you added. Notes gain confidence when they hold up and lose it when they mislead.")),
-      h("div.head-actions", h("button.btn.btn-line", { onclick: () => { selected = null; if (tab === "review" || tab === "run") { tab = "project"; show(); } else { renderList(); clear(detail, addForm()); } } }, "Add a note"))),
+      h("div.head-actions",
+        h("button.btn.btn-line", { onclick: () => { selected = null; if (tab === "review" || tab === "run") { tab = "project"; show(); } else { renderList(); clear(detail, addForm()); } } }, "Add a note"),
+        h("button.btn.btn-quiet", { title: "Delete every memory record, so runs start with no memory", onclick: async () => {
+          if (!window.confirm("Clean memory?\n\nThis deletes every record: lessons, facts, preferences, project cards, and notes you added, for all projects. It cannot be undone.")) return;
+          try { toast(await api.memoryWipe()); selected = null; clear(detail); await load(); } catch (e) { toast(errorText(e), true); }
+        } }, "Clean memory"))),
     tabs, bar,
     h("div.mem-layout", list, detail));
   load();

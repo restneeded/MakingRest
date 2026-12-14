@@ -160,6 +160,7 @@ export const api = {
   addMemory: (text: string, kind: string, project?: string) => invoke<string>("memory_add", { text, kind, project }),
   memoryProjects: () => invoke<MemoryProject[]>("memory_projects"),
   memoryUpdate: (id: number, op: MemoryOp) => invoke<string>("memory_update", { id, op }),
+  memoryWipe: () => invoke<string>("memory_wipe"),
   memoryScope: (id: number, scope: string) => invoke<void>("memory_set_scope", { id, scope }),
   memoryEdit: (id: number, trigger: string, action: string) => invoke<void>("memory_edit", { id, trigger, action }),
   memoryMerge: (keep: number, other: number) => invoke<void>("memory_merge", { keep, other }),
