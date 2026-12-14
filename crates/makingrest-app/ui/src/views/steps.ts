@@ -61,6 +61,8 @@ interface Handoff {
   link: HTMLElement | null;
   /** Its message box, closed once it has ended. */
   input: HTMLTextAreaElement | null;
+  /** Its own Now line: what this executor is doing right now. */
+  now: HTMLElement | null;
 }
 
 /** The pending call the Now line talks about. `executor` is set when an executor runs it. */
@@ -185,6 +187,24 @@ export class Timeline {
 
   /** The newest call that has started and has no result yet. During a handoff, the
    *  executor's own running call when it has one. */
+  /** The executors still working, by number. */
+  working(): number[] {
+    return [...this.handoffs.values()].filter((x) => !x.end).map((x) => x.number);
+  }
+
+  /** Paints each executor chat's own Now line from its own calls and its own draft. */
+  paintNows(running: boolean, stopping: boolean, draft: DraftView | null) {
+    for (const x of this.handoffs.values()) {
+      if (!x.now) continue;
+      if (x.end || !running) { clear(x.now); continue; }
+      clear(x.now, nowLine({
+        running, stopping, status: "running", detail: null, pending: x.timeline.running(),
+        draft: draft && draft.executor === x.number ? { ...draft, executor: undefined } : null,
+        lastEventMs: x.timeline.lastEventMs, step: x.timeline.lastStep,
+      }));
+    }
+  }
+
   running(): Running | null {
     let found: CallSlot | null = null;
     for (const slot of this.slots.values()) {
@@ -444,6 +464,7 @@ export class Timeline {
     if (this.chats && !this.nested) {
       // A chat of its own, below the planner's.
       const planBox = h("div.plan-box");
+      const now = h("div.now-box");
       const trail = h("div.trail.exec-trail", timeline.el);
       // A pane of its own: its head folds and opens it, its plan stays on top, its trail
       // scrolls on its own, and the bar at its bottom sets its height.
@@ -481,12 +502,13 @@ export class Timeline {
         composer = h("div.composer.exec-composer", input,
           h("button.btn.btn-dark", { type: "button", onclick: () => void send() }, "Send"));
       }
-      el.append(bar, h("div.exec-body", planBox, trail, composer), paneGrip(el));
+      // Laid out like the planner's chat: head, Now line, plan, steps, message box.
+      el.append(bar, h("div.exec-body", now, planBox, trail, composer), paneGrip(el));
       const link = h("button.handoff-link", {
         type: "button", title: "Show this executor's chat",
         onclick: () => { setOpen(true); el.scrollIntoView({ behavior: "smooth", block: "nearest" }); },
       });
-      handoff = { number, task, model: "", end: null, timeline, el, setOpen, head, planBox, planKey: "", trail, link, input };
+      handoff = { number, task, model: "", end: null, timeline, el, setOpen, head, planBox, planKey: "", trail, link, input, now };
       this.chats.append(el);
       this.chats.classList.add("has-chats");
       if (slot) {
@@ -500,7 +522,7 @@ export class Timeline {
     } else {
       const el = h("details.handoff", { open: true }, h("summary", head), timeline.el) as HTMLDetailsElement;
       const setOpen = (open: boolean) => { el.open = open; };
-      handoff = { number, task, model: "", end: null, timeline, el, setOpen, head, planBox: null, planKey: "", trail: null, link: null, input: null };
+      handoff = { number, task, model: "", end: null, timeline, el, setOpen, head, planBox: null, planKey: "", trail: null, link: null, input: null, now: null };
       if (slot) {
         const last = slot.handoffs[slot.handoffs.length - 1];
         (last ? last.el : slot.el).after(el);
@@ -630,23 +652,25 @@ export function nowLine(opts: {
 /** A bar along the bottom of a chat pane that sets its height when dragged. `key`
  *  keeps the height between visits. */
 export function paneGrip(pane: HTMLElement, key?: string): HTMLElement {
-  const MIN = 140;
+  const MIN = 120;
   if (key) {
     const saved = Number(localStorage.getItem(key) || 0);
     if (saved >= MIN) pane.style.height = `${saved}px`;
   }
-  const grip = h("div.pane-grip", { title: "Drag to resize this chat" });
+  const grip = h("div.pane-grip", { title: "Drag to make this chat taller or shorter. Double click for the usual height." });
   grip.addEventListener("pointerdown", (e: PointerEvent) => {
     e.preventDefault();
     const startY = e.clientY;
     const startH = pane.getBoundingClientRect().height;
     grip.setPointerCapture(e.pointerId);
     grip.classList.add("dragging");
+    document.body.classList.add("pane-dragging");
     const move = (m: PointerEvent) => {
       pane.style.height = `${Math.max(MIN, Math.round(startH + m.clientY - startY))}px`;
     };
     const up = () => {
       grip.classList.remove("dragging");
+      document.body.classList.remove("pane-dragging");
       grip.removeEventListener("pointermove", move);
       grip.removeEventListener("pointerup", up);
       grip.removeEventListener("pointercancel", up);
