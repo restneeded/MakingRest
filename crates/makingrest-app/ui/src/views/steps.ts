@@ -51,6 +51,8 @@ interface Handoff {
   el: HTMLElement;
   /** Opens or folds its chat. */
   setOpen: (open: boolean) => void;
+  /** Takes its chat out of the column, or puts it back. */
+  show: (shown: boolean) => void;
   head: HTMLElement;
   /** Its plan, on top of its chat. */
   planBox: HTMLElement | null;
@@ -443,10 +445,12 @@ export class Timeline {
     let handoff = this.handoffs.get(number);
     if (!handoff) handoff = this.openHandoff(number);
     if (inner.kind === "run_started") handoff.model = String(inner.data.model || "");
-    // A finished executor's chat closes by itself; its head stays, to open it again.
+    // A finished executor's chat goes away by itself. The line in the planner's chat
+    // that started it brings it back.
     if (inner.kind === "run_ended") {
       handoff.end = String(inner.data.end || "");
       handoff.setOpen(false);
+      handoff.show(false);
       if (handoff.input) {
         handoff.input.disabled = true;
         handoff.input.placeholder = "This executor has ended. Message the planner instead.";
@@ -486,6 +490,12 @@ export class Timeline {
       // scrolls on its own, and the bar at its bottom sets its height.
       const el = h("div.card.pane.exec-chat.open");
       const setOpen = (open: boolean) => { el.classList.toggle("open", open); };
+      const show = (shown: boolean) => { el.classList.toggle("gone", !shown); };
+      // Once its executor has ended, its chat can be put away again by hand.
+      const close = h("button.exec-close", {
+        type: "button", title: "Put this chat away. Its line in the planner's chat brings it back.",
+        onclick: () => show(false),
+      }, "\u00d7");
       const bar = h("button.exec-head", {
         type: "button", title: "Open or fold this executor's chat",
         onclick: () => setOpen(!el.classList.contains("open")),
@@ -519,12 +529,12 @@ export class Timeline {
           h("button.btn.btn-dark", { type: "button", onclick: () => void send() }, "Send"));
       }
       // Laid out like the planner's chat: head, Now line, plan, steps, message box.
-      el.append(bar, h("div.exec-body", now, planBox, trail, composer), paneGrip(el));
+      el.append(bar, close, h("div.exec-body", now, planBox, trail, composer), paneGrip(el));
       const link = h("button.handoff-link", {
         type: "button", title: "Show this executor's chat",
-        onclick: () => { setOpen(true); el.scrollIntoView({ behavior: "smooth", block: "nearest" }); },
+        onclick: () => { show(true); setOpen(true); el.scrollIntoView({ behavior: "smooth", block: "nearest" }); },
       });
-      handoff = { number, task, model: "", end: null, timeline, el, setOpen, head, planBox, planKey: "", trail, link, input, now };
+      handoff = { number, task, model: "", end: null, timeline, el, setOpen, show, head, planBox, planKey: "", trail, link, input, now };
       this.chats.append(el);
       this.chats.classList.add("has-chats");
       if (slot) {
@@ -538,7 +548,8 @@ export class Timeline {
     } else {
       const el = h("details.handoff", { open: true }, h("summary", head), timeline.el) as HTMLDetailsElement;
       const setOpen = (open: boolean) => { el.open = open; };
-      handoff = { number, task, model: "", end: null, timeline, el, setOpen, head, planBox: null, planKey: "", trail: null, link: null, input: null, now: null };
+      const show = (_shown: boolean) => {};
+      handoff = { number, task, model: "", end: null, timeline, el, setOpen, show, head, planBox: null, planKey: "", trail: null, link: null, input: null, now: null };
       if (slot) {
         const last = slot.handoffs[slot.handoffs.length - 1];
         (last ? last.el : slot.el).after(el);
@@ -559,6 +570,7 @@ export class Timeline {
     handoff.el.classList.toggle("bad", bad);
     handoff.el.classList.toggle("problem", bad);
     handoff.el.classList.toggle("working", !handoff.end);
+    handoff.el.classList.toggle("ended", !!handoff.end);
     const parts = () => [
       h("span.handoff-who", `Executor ${handoff.number}`),
       handoff.task ? h("span.handoff-task", short(handoff.task, 90)) : null,

@@ -347,7 +347,12 @@ details.more[open] summary::before { content: '\2212'; }
 .pane .plan-box { max-height: 40%; overflow-y: auto; }
 .chats > .trail-card { flex: none; height: 80vh; min-height: 160px; }
 .exec-chats { display: flex; flex-direction: column; gap: 18px; flex: none; }
-.exec-chats:empty { display: none; }
+.exec-chats:empty, .exec-chats:not(:has(> .exec-chat:not(.gone))) { display: none; }
+.exec-chat.gone { display: none; }
+.exec-close { display: none; position: absolute; top: 4px; right: 8px; z-index: 1; width: 28px; height: 28px; padding: 0; font: inherit; font-size: 18px; line-height: 1; color: var(--mute); background: none; border: 0; cursor: pointer; }
+.exec-close:hover { color: var(--ink); }
+.exec-chat.ended > .exec-close { display: block; }
+.exec-chat.ended > .exec-head { padding-right: 44px; }
 .exec-chat { flex: none; padding: 0; border-left: 3px solid var(--line-2); }
 .exec-chat.open { height: 78vh; }
 .exec-chat:not(.open) { height: auto !important; }
