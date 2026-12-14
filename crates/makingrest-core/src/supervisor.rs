@@ -3088,10 +3088,13 @@ impl<'a> Supervisor<'a> {
     /// `delegate_parallel`: two or more executor runs at once, each in its own worktree
     /// and process, merged back into the working tree when all have ended.
     /// The delegate calls of one reply as one side by side handoff, when the reply has two
-    /// or more and side by side work is offered. It carries the first call's id.
+    /// or more and side by side work is offered. It carries the first call's id. On a run
+    /// with the desktop they stay apart and run one after another: only an executor that
+    /// `delegate` runs gets the screen, so only one ever has the mouse and keyboard.
     fn delegates_together(&self, calls: &[ToolCall]) -> Option<ToolCall> {
         if self.executor.is_none()
             || self.launcher.is_none()
+            || self.desktop.is_some()
             || !self.specs.iter().any(|s| s.name == PARALLEL_TOOL)
         {
             return None;
@@ -5709,7 +5712,9 @@ impl<'a> Supervisor<'a> {
     /// the planner splits it into pieces that run at the same time. Sent again, it goes.
     /// A first look-around goes at once.
     fn could_go_side_by_side(&mut self, ask: &delegate::DelegateArgs) -> Option<String> {
-        if !self.specs.iter().any(|s| s.name == PARALLEL_TOOL) {
+        // On a run with the desktop, delegate is how work gets the screen, one executor at
+        // a time, so a lone handoff is not sent back to be split.
+        if !self.specs.iter().any(|s| s.name == PARALLEL_TOOL) || self.desktop.is_some() {
             return None;
         }
         if ask.owns.is_empty() && ask.actions.is_empty() && self.state.delegations.is_empty() {
@@ -9267,6 +9272,73 @@ mod tests {
     }
 
     #[test]
+    fn on_the_desktop_two_delegate_calls_run_one_after_another_never_side_by_side() {
+        let mut h = Harness::new();
+        let (mut desktop, _fake) = fake_session(h.dir.path());
+        let state = tempfile::tempdir().unwrap();
+        let launcher = FakeLauncher {
+            writes: vec![("a.txt", "A\n"), ("b.txt", "B\n")],
+            logs: state.path().to_path_buf(),
+            launched: Default::default(),
+        };
+        let mut planner = script(json!([
+            briefed(&["Fill the form", "Save the record"]),
+            {"tool_calls": [
+                {"name": "delegate", "arguments": passing(xtask("Type the name into the helper's form.", "a.txt"), "a.txt")},
+                {"name": "delegate", "arguments": passing(xtask("Press Save in the helper and note it.", "b.txt"), "b.txt")},
+            ]},
+            call("finish", json!({"summary": "both done"})),
+        ]));
+        let mut executor = script(json!([
+            call("write_file", json!({"path": "a.txt", "content": "a"})),
+            call("finish", json!({"summary": "typed it"})),
+            call("write_file", json!({"path": "b.txt", "content": "b"})),
+            call("finish", json!({"summary": "saved it"})),
+        ]));
+        let services = Services {
+            model: &mut planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: Some(&mut desktop),
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut executor),
+            planner: None,
+            launcher: Some(&launcher),
+        };
+        let mut s = settings();
+        s.desktop = Some(desktop_settings());
+        start_run(services, "run-1", GoalContract::new("fill and save", 30, 600), &[], s).unwrap();
+
+        // No executor was started in a process of its own, where it would have no screen.
+        assert!(launcher.launched.borrow().is_empty());
+        let results = h.events(EventKind::ToolResult);
+        assert!(!results.iter().any(|r| r["name"] == "delegate_parallel"));
+        let handoffs: Vec<_> = results.iter().filter(|r| r["name"] == "delegate").collect();
+        assert_eq!(handoffs.len(), 2);
+        assert!(handoffs.iter().all(|r| r["ok"] == true), "{handoffs:?}");
+        // The second began only after the first had ended.
+        let seq_of = |number: u64, kind: &str| {
+            h.log
+                .events()
+                .iter()
+                .find(|e| {
+                    e.kind == EventKind::Executor
+                        && e.data["executor"] == number
+                        && e.data["kind"] == kind
+                })
+                .map(|e| e.seq)
+                .unwrap()
+        };
+        assert!(seq_of(1, "run_ended") < seq_of(2, "run_started"));
+        assert!(h.path("a.txt").exists() && h.path("b.txt").exists());
+    }
+
+    #[test]
     fn with_checkpoints_on_a_folder_without_git_becomes_a_repository() {
         let mut h = Harness::new();
         // A temp folder may sit inside a repository on some machines.
@@ -9347,6 +9419,17 @@ mod tests {
         assert!(content.contains("side by side in the project folder"), "{content}");
         assert!(content.contains("its changes are already there"));
         assert!(!h.path("run").join("worktrees").exists());
+    }
+
+    /// A task whose check passes once `file` exists.
+    fn passing(mut task: Value, file: &str) -> Value {
+        let check = if cfg!(windows) {
+            format!("if (Test-Path {file}) {{ exit 0 }} else {{ exit 1 }}")
+        } else {
+            format!("test -f {file}")
+        };
+        task["checks"] = json!([check]);
+        task
     }
 
     /// A precise executor plan for a side by side or delegate task.

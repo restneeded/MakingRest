@@ -419,7 +419,7 @@ pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
          - A plan is how you reach the goal, not the goal. When the goal asks you to plan first, write the plan, then carry it out. Stop at a written plan only when the goal says to make a plan and not do the work."
     );
     match desktop {
-        Some(true) => text.push_str("\n\n## The screen\nExecutors can see the approved windows and use them with the mouse and keyboard; you cannot. For a game or another app that draws its own interface, tell it to use ui_tree, which reads the text on screen and lists it as elements it can click, and screenshots."),
+        Some(true) => text.push_str("\n\n## The screen\nExecutors can see the approved windows and use them with the mouse and keyboard; you cannot. There is one screen, so only one executor uses it at a time: hand screen work out with delegate, one piece after another, never in delegate_parallel, whose executors get no screen at all. Several delegate calls in one reply run one after another. For a game or another app that draws its own interface, tell it to use ui_tree, which reads the text on screen and lists it as elements it can click, and screenshots."),
         Some(false) => text.push_str("\n\n## The screen\nExecutors can see the approved windows but cannot use the mouse or keyboard in this run: it cannot click, type, or press keys in an app. Do not hand out tasks that need that. If the goal needs it, finish and say the run should be resumed with control."),
         None => {}
     }
@@ -785,7 +785,7 @@ impl Report<'_> {
             text.push_str(&clip(detail, SUMMARY_CHARS));
         }
         match self.outcome {
-            "model_failed" => text.push_str("\n\nThe executor's model failed, not the work: the provider turned the requests away, so nothing was tried. Delegating again may fail the same way. Try once more, and if it fails again, make the change yourself with the shell."),
+            "model_failed" => text.push_str("\n\nThe executor's model failed, not the work: the provider turned the requests away, so nothing was tried. Delegating again may fail the same way. Hand it out once more; if it fails again, finish and say the executor's model is not answering, with what is left to do."),
             "step_budget" | "wall_clock" | "stuck" | "model_stopped" | "context_exhausted" => text.push_str("\n\nThe work is not done. Read the failing output and the diff below, work out what is still wrong, then delegate a narrower task that names it and says how to fix it. Leave the editing to the executor."),
             _ => {}
         }
