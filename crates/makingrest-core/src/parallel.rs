@@ -167,7 +167,7 @@ impl ChildSummary {
 /// What the planner's prompt says when it can hand out work side by side.
 pub fn prompt_note() -> String {
     format!(
-        "Work side by side when you can: if two to {MAX_PARALLEL} plan steps touch different files and neither needs the other's result, hand them out in one {PARALLEL_TOOL} call rather than one delegate call after another. They then run at the same time, which is faster. Be surgical: give each task `owns`, the files or folders it alone may change, and never let two tasks own the same file or a folder and something inside it (the call is refused if they do). Each executor works in its own copy of the repository, and their changes are merged into the working tree when all are done. Use delegate for a step that needs an earlier step's result or the mouse and keyboard; side by side executors cannot use the screen. Each piece is checked on its own, so run the goal's checks afterwards."
+        "Work side by side whenever you can; it is how the goal gets done fast. Plan for it: split the work into lean steps that touch different files, so that two to {MAX_PARALLEL} of them are ready at once, and hand those out in one {PARALLEL_TOOL} call rather than one delegate call after another. They then run at the same time. Be surgical: give each task `owns`, the files or folders it alone may change, and never let two tasks own the same file or a folder and something inside it (the call is refused if they do). Each executor works in its own copy of the repository, and their changes are merged into the working tree when all are done. Use delegate for a step that needs an earlier step's result or the mouse and keyboard; side by side executors cannot use the screen. Each piece is checked on its own, so run the goal's checks afterwards."
     )
 }
 
@@ -188,12 +188,12 @@ pub fn spec() -> ToolSpec {
                         "type": "object",
                         "properties": {
                             "task": {"type": "string", "description": "The work, written for someone who has not seen this conversation."},
-                            "owns": {"type": "array", "items": {"type": "string"}, "description": "The files or folders, relative to the working directory, that only this task may change. No two tasks may overlap."},
+                            "owns": {"type": "array", "items": {"type": "string"}, "description": "The files or folders, relative to the working directory, that only this task may change. No two tasks may overlap. Left out, the plan step's owns are used."},
                             "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that must exit 0 for this piece to count as done."},
                             "step": {"type": "integer", "description": "The plan step this carries out, counted from 1."},
                             "max_steps": {"type": "integer", "description": "Most model calls this executor may make."}
                         },
-                        "required": ["task", "owns"]
+                        "required": ["task"]
                     }
                 }
             },
@@ -255,6 +255,7 @@ pub fn parse_parallel(args: &Value, plan_len: usize) -> Result<Vec<DelegateArgs>
             }
             claims.push((i, path.clone(), key));
         }
+        ask.owns = owns.clone();
         ask.task = format!(
             "{}\n\nYou own only these files and folders: {}. Other executors are working on the rest of the project at the same time, so do not change anything outside them. If the task needs a change elsewhere, say so in your report instead.",
             ask.task,
@@ -273,7 +274,7 @@ pub fn parse_parallel(args: &Value, plan_len: usize) -> Result<Vec<DelegateArgs>
 /// A claimed path in a form that compares: forward slashes, lower case, no `./`, no
 /// trailing slash, cut at the first wildcard. None for the whole tree or a path that
 /// leaves it.
-fn claim_key(path: &str) -> Option<String> {
+pub(crate) fn claim_key(path: &str) -> Option<String> {
     let mut p = path.trim().replace('\\', "/").to_lowercase();
     if let Some(at) = p.find(['*', '?', '[']) {
         p.truncate(at);
@@ -289,8 +290,40 @@ fn claim_key(path: &str) -> Option<String> {
 }
 
 /// Whether two claims touch: the same path, or one inside the other.
-fn claims_overlap(a: &str, b: &str) -> bool {
+pub(crate) fn claims_overlap(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+}
+
+/// Pending plan steps, counted from 1, that own separate files and could be handed out
+/// at once: the first waiting step with `owns`, then each later one that overlaps none
+/// chosen so far, up to MAX_PARALLEL. Empty when fewer than two qualify.
+pub fn independent_steps(plan: &[delegate::PlanStep]) -> Vec<u32> {
+    let mut chosen: Vec<u32> = Vec::new();
+    let mut claimed: Vec<String> = Vec::new();
+    for (i, step) in plan.iter().enumerate() {
+        if step.status != delegate::StepStatus::Pending || step.owns.is_empty() {
+            continue;
+        }
+        let keys: Vec<String> = step.owns.iter().filter_map(|p| claim_key(p)).collect();
+        if keys.len() != step.owns.len() {
+            continue;
+        }
+        if keys
+            .iter()
+            .any(|k| claimed.iter().any(|c| claims_overlap(c, k)))
+        {
+            continue;
+        }
+        claimed.extend(keys);
+        chosen.push(i as u32 + 1);
+        if chosen.len() == MAX_PARALLEL {
+            break;
+        }
+    }
+    if chosen.len() < 2 {
+        chosen.clear();
+    }
+    chosen
 }
 
 /// Where an executor works inside its worktree: the same place the planner's working

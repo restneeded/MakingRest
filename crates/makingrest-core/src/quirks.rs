@@ -25,39 +25,6 @@ pub struct ModelQuirks {
     /// The context window the provider reported when a request was too long.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
-    /// Steps the model's last verified executor runs took, oldest first.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub executor_steps: Vec<u32>,
-}
-
-/// Verified executor runs remembered per model.
-pub const EXECUTOR_HISTORY: usize = 20;
-/// Runs needed before the history changes the step budget.
-pub const EXECUTOR_HISTORY_MIN: usize = 5;
-
-impl ModelQuirks {
-    /// Adds the steps of a verified executor run, keeping the newest few.
-    pub fn note_executor_steps(&mut self, steps: u32) {
-        self.executor_steps.push(steps);
-        let extra = self.executor_steps.len().saturating_sub(EXECUTOR_HISTORY);
-        self.executor_steps.drain(..extra);
-    }
-
-    /// The step budget the history suggests for a handoff: a quarter more than four in
-    /// five verified runs needed, never below `cap` and at most twice it. None until there
-    /// is enough history, or when `cap` is already enough.
-    pub fn learned_budget(&self, cap: u32) -> Option<u32> {
-        if self.executor_steps.len() < EXECUTOR_HISTORY_MIN {
-            return None;
-        }
-        let mut sorted = self.executor_steps.clone();
-        sorted.sort_unstable();
-        let at = (sorted.len() * 4 / 5).min(sorted.len() - 1);
-        let wanted = (sorted[at] * 5)
-            .div_ceil(4)
-            .clamp(cap, cap.saturating_mul(2));
-        (wanted > cap).then_some(wanted)
-    }
 }
 
 /// Limits on the pictures one request may carry.
@@ -252,25 +219,6 @@ mod tests {
         assert!(!load(dir.path(), "x:other").no_images);
         let run = dir.path().join("runs").join("r1");
         assert_eq!(state_dir_of(&run), Some(dir.path()));
-    }
-
-    #[test]
-    fn the_step_budget_follows_what_verified_runs_needed() {
-        let mut q = ModelQuirks::default();
-        for steps in [30, 35, 38, 44, 50] {
-            assert_eq!(q.learned_budget(40), None);
-            q.note_executor_steps(steps);
-        }
-        // Four in five needed 50 or fewer: 50 and a quarter is 63.
-        assert_eq!(q.learned_budget(40), Some(63));
-        // Never more than twice the cap, and nothing when the cap is enough.
-        assert_eq!(q.learned_budget(20), Some(40));
-        assert_eq!(q.learned_budget(70), None);
-        for _ in 0..30 {
-            q.note_executor_steps(10);
-        }
-        assert_eq!(q.executor_steps.len(), EXECUTOR_HISTORY);
-        assert_eq!(q.learned_budget(40), None);
     }
 
     #[test]
