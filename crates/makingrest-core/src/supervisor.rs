@@ -319,6 +319,39 @@ const DISK_CHECK_EVERY: u32 = 5;
 /// Most files the disk measure looks at.
 const DISK_FILES_MAX: usize = 200_000;
 
+/// What a planner said when it checked in on an executor: go on (`Some(true)`) or stop
+/// (`Some(false)`), or `None` when its answer opens with neither; the steps it named after
+/// CONTINUE; and its words on what to do next.
+fn read_check_in(answer: &str) -> (Option<bool>, Option<u32>, Option<String>) {
+    let answer = answer.trim_start();
+    // Planners often open with bold or a heading.
+    let bare = answer.trim_start_matches(['*', '#', '_', '`', ' ']);
+    let head: String = bare.chars().take(40).collect::<String>().to_uppercase();
+    let verdict = if head.starts_with("STOP") || (head.contains("STOP") && !head.contains("CONTINUE")) {
+        Some(false)
+    } else if head.contains("CONTINUE") {
+        Some(true)
+    } else {
+        None
+    };
+    let named = head
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|d| !d.is_empty())
+        .and_then(|d| d.parse::<u32>().ok())
+        .filter(|_| verdict == Some(true));
+    let rest = ["CONTINUE", "Continue", "continue"]
+        .iter()
+        .find_map(|word| bare.strip_prefix(word))
+        .unwrap_or(bare);
+    let guidance = rest
+        .trim_start_matches(|c: char| {
+            c.is_ascii_digit() || matches!(c, ':' | '.' | ',' | '-' | ' ' | '\n' | '*' | '_')
+        })
+        .trim()
+        .to_string();
+    (verdict, named, (!guidance.is_empty()).then_some(guidance))
+}
+
 /// Where an executor's run belongs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutorOf {
@@ -607,6 +640,9 @@ struct RunState {
     /// The step budget this executor run was handed, before any check-in added to it.
     #[serde(default)]
     first_budget: u32,
+    /// Times this executor's planner let it go on when the stuck ladder would end it.
+    #[serde(default)]
+    stuck_check_ins: u32,
     /// Failed handoffs a near copy was already refused against once.
     #[serde(default)]
     repeats_refused: Vec<u32>,
@@ -670,6 +706,8 @@ const HANDS_ON_REMINDER: u32 = 2;
 /// Replies an executor makes without marking its plan before it is shown the plan as the
 /// person sees it and asked to mark where it is.
 const MARK_REMINDER: u32 = 3;
+/// Times an executor's planner may let it go on after the stuck ladder would end it.
+const STUCK_CHECK_INS: u32 = 2;
 
 
 fn runtime_specs(with_checks: bool) -> Vec<ToolSpec> {
@@ -4976,6 +5014,24 @@ impl<'a> Supervisor<'a> {
         };
         let number = self.state.ladder.taken;
         self.state.stuck.cool_down(step, &self.settings.stuck);
+        // An executor is not ended by the runtime alone: its planner checks in first.
+        if rung == Rung::Stop
+            && self.settings.executor_of.is_some()
+            && let Some(detail) = self.stuck_check_in(step, &signal)?
+        {
+            self.event(
+                EventKind::Stuck,
+                json!({
+                    "step": step,
+                    "signal": signal.label(),
+                    "description": signal.to_string(),
+                    "rung": "planner_check_in",
+                    "rung_number": number,
+                    "detail": detail,
+                }),
+            )?;
+            return Ok(None);
+        }
         let detail = match rung {
             Rung::Consult => self.rung_consult(&signal)?,
             Rung::Forbid => self.rung_forbid(&signal)?,
@@ -5051,6 +5107,7 @@ impl<'a> Supervisor<'a> {
         step: u32,
         why: &str,
         question: Option<&str>,
+        purpose: &str,
     ) -> Result<Option<String>, SupervisorError> {
         if self.planner.is_none() {
             return Ok(None);
@@ -5098,10 +5155,18 @@ impl<'a> Supervisor<'a> {
         } else {
             (None, None)
         };
+        let plan: Vec<String> = self
+            .state
+            .plan
+            .iter()
+            .enumerate()
+            .map(|(index, s)| format!("{}. {} [{}]", index + 1, s.title, s.status.as_str()))
+            .collect();
         let prompt = delegate::Consult {
             goal: &self.contract.goal,
             why,
             question,
+            plan: &plan,
             recent: &recent,
             failures: &failures,
             changed: changed.as_deref(),
@@ -5157,6 +5222,7 @@ impl<'a> Supervisor<'a> {
                     json!({
                         "step": step,
                         "why": why,
+                        "purpose": purpose,
                         "question": question,
                         "answer": answer,
                         "model": model,
@@ -5176,6 +5242,7 @@ impl<'a> Supervisor<'a> {
                     json!({
                         "step": step,
                         "why": why,
+                        "purpose": purpose,
                         "question": question,
                         "model": model,
                         "error": error.to_string(),
@@ -5209,7 +5276,7 @@ impl<'a> Supervisor<'a> {
             return Ok(());
         }
         let question = question.to_string();
-        match self.consult_planner(step, "the executor asked a question", Some(&question))? {
+        match self.consult_planner(step, "the executor asked a question", Some(&question), "question")? {
             Some(answer) => {
                 self.state.planner_questions += 1;
                 let content = delegate::advice_note("your question", &answer);
@@ -5238,7 +5305,7 @@ impl<'a> Supervisor<'a> {
         // Memory first: it is free, and its note goes to the executor with the advice.
         let consulted = self.rung_consult(signal)?;
         let why = format!("the executor looks stuck: {signal}");
-        match self.consult_planner(step, &why, None)? {
+        match self.consult_planner(step, &why, None, "stuck")? {
             Some(answer) => {
                 self.pending_notes.push(format!(
                     "The runtime also asked the planner, which knows the whole goal. Follow its advice unless what you see says it is wrong.\n{}",
@@ -5255,6 +5322,80 @@ impl<'a> Supervisor<'a> {
                 ))
             }
         }
+    }
+
+    /// Before the stuck ladder ends an executor's run, its planner checks in, as it does at
+    /// the end of the step budget. It may let the executor go on with its word on what to
+    /// do differently, up to `STUCK_CHECK_INS` times; the next time the executor looks
+    /// stuck it is asked again. Returns what happened when the run goes on.
+    fn stuck_check_in(
+        &mut self,
+        step: u32,
+        signal: &StuckSignal,
+    ) -> Result<Option<String>, SupervisorError> {
+        if self.planner.is_none() {
+            return Ok(None);
+        }
+        if self.state.stuck_check_ins >= STUCK_CHECK_INS {
+            self.event(
+                EventKind::Memory,
+                json!({
+                    "step": step,
+                    "action": "stuck_check_in",
+                    "go_on": false,
+                    "by_planner": false,
+                    "detail": format!("The planner already let it go on {STUCK_CHECK_INS} times after it looked stuck, and it is stuck again, so its run ends."),
+                }),
+            )?;
+            return Ok(None);
+        }
+        let why = format!(
+            "The executor looks stuck: {signal}. It has had memory's notes, your advice, and a push to try another way, and its run is about to end. Check in on it: decide whether it can still finish this task. Start your reply with CONTINUE or STOP. With CONTINUE, say in a sentence or two exactly what it should do differently; you may also give it a number of steps, such as CONTINUE 10. With STOP, say why: its run ends, and you get its report to hand out the rest as narrower work."
+        );
+        let answer = self.consult_planner(step, &why, None, "stuck_check_in")?;
+        let (verdict, named, guidance) = answer.as_deref().map_or((None, None, None), read_check_in);
+        let go_on = verdict == Some(true);
+        let detail = match verdict {
+            Some(true) => "The planner checked in and let it go on with new directions.".to_string(),
+            Some(false) => "The planner checked in and stopped it.".to_string(),
+            None if answer.is_some() => {
+                "The planner's answer said neither CONTINUE nor STOP, so its run ends.".to_string()
+            }
+            None => "The planner could not answer, so its run ends.".to_string(),
+        };
+        let mut steps = 0;
+        if go_on && let Some(named) = named {
+            let named = named.clamp(1, delegate::MAX_HANDOFF_STEPS);
+            steps = named.saturating_sub(self.steps_left());
+            self.contract.max_steps += steps;
+        }
+        self.event(
+            EventKind::Memory,
+            json!({
+                "step": step,
+                "action": "stuck_check_in",
+                "go_on": go_on,
+                "by_planner": verdict.is_some(),
+                "steps": steps,
+                "limit": self.contract.max_steps,
+                "detail": detail,
+            }),
+        )?;
+        if !go_on {
+            return Ok(None);
+        }
+        self.state.stuck_check_ins += 1;
+        // The next time it looks stuck, the ladder comes back here.
+        self.state.ladder.taken = self.state.ladder.taken.saturating_sub(1);
+        self.pending_notes.push(match guidance {
+            Some(g) => format!(
+                "Your planner checked in because you looked stuck ({signal}) and lets you go on. Stop what you have been doing and do this instead: {g}"
+            ),
+            None => format!(
+                "Your planner checked in because you looked stuck ({signal}) and lets you go on. Stop repeating what you have been doing; say in one sentence why it did not work, then take a clearly different approach."
+            ),
+        });
+        Ok(Some(detail))
     }
 
     fn rung_consult(&mut self, signal: &StuckSignal) -> Result<String, SupervisorError> {
@@ -5876,36 +6017,27 @@ impl<'a> Supervisor<'a> {
             }
         );
         let step = self.steps;
-        let answer = self.consult_planner(step, &why, None)?;
-        let verdict = answer.as_deref().map(|a| {
-            let head: String = a.trim_start().chars().take(40).collect::<String>().to_uppercase();
-            if head.starts_with("STOP") || (head.contains("STOP") && !head.contains("CONTINUE")) {
-                Some(false)
-            } else if head.contains("CONTINUE") {
-                Some(true)
-            } else {
-                None
-            }
-        });
-        // The steps the planner named after CONTINUE, if it named any.
-        let named = answer.as_deref().and_then(|a| {
-            let head: String = a.trim_start().chars().take(40).collect();
-            head.split(|c: char| !c.is_ascii_digit())
-                .find(|d| !d.is_empty())
-                .and_then(|d| d.parse::<u32>().ok())
-        });
+        let answer = self.consult_planner(step, &why, None, "check_in")?;
+        let (verdict, named, guidance) = answer.as_deref().map_or((None, None, None), read_check_in);
         let stretch = named
-            .filter(|_| verdict.flatten() == Some(true))
+            .filter(|_| verdict == Some(true))
             .unwrap_or(fallback)
             .clamp(1, delegate::MAX_HANDOFF_STEPS);
-        let go_on = match verdict.flatten() {
-            Some(go) => go,
-            // No clear word from the planner: a run still making progress gets one stretch.
-            None => {
-                !self.state.budget_extended
-                    && self.state.last_progress != 0
-                    && self.steps.saturating_sub(self.state.last_progress) <= PROGRESS_WINDOW
-            }
+        let progressing = !self.state.budget_extended
+            && self.state.last_progress != 0
+            && self.steps.saturating_sub(self.state.last_progress) <= PROGRESS_WINDOW;
+        // No clear word from the planner: a run still making progress gets one stretch.
+        let go_on = verdict.unwrap_or(progressing);
+        let unclear = if answer.is_some() {
+            "The planner's answer said neither CONTINUE nor STOP"
+        } else {
+            "The planner could not answer"
+        };
+        let detail = match (verdict, go_on) {
+            (Some(true), _) => format!("After {used} steps the planner checked in and gave it {stretch} more."),
+            (Some(false), _) => format!("After {used} steps the planner checked in and stopped it."),
+            (None, true) => format!("After {used} steps: {unclear}, so the runtime gave it {stretch} more, since its last steps made progress."),
+            (None, false) => format!("After {used} steps: {unclear}, and its last steps made no progress, so its run ends."),
         };
         self.event(
             EventKind::Memory,
@@ -5913,8 +6045,11 @@ impl<'a> Supervisor<'a> {
                 "step": self.steps,
                 "action": "check_in",
                 "go_on": go_on,
-                "by_planner": verdict.flatten().is_some(),
+                "by_planner": verdict.is_some(),
                 "steps": if go_on { stretch } else { 0 },
+                "used": used,
+                "limit": if go_on { self.contract.max_steps + stretch } else { self.contract.max_steps },
+                "detail": detail,
             }),
         )?;
         if !go_on {
@@ -5924,21 +6059,6 @@ impl<'a> Supervisor<'a> {
         self.state.check_ins += 1;
         self.state.budget_extended = true;
         self.state.budget_warned.clear();
-        let guidance = answer
-            .as_deref()
-            .map(|a| {
-                let a = a.trim_start();
-                let rest = a
-                    .strip_prefix("CONTINUE")
-                    .or_else(|| a.strip_prefix("Continue"))
-                    .unwrap_or(a);
-                rest.trim_start_matches(|c: char| {
-                    c.is_ascii_digit() || matches!(c, ':' | '.' | ',' | '-' | ' ' | '\n')
-                })
-                .trim()
-                .to_string()
-            })
-            .filter(|g| !g.is_empty());
         self.pending_notes.push(match guidance {
             Some(g) => format!(
                 "Step budget: your planner checked in and gives you {stretch} more steps. It says: {g}"
@@ -9704,6 +9824,7 @@ mod tests {
                 json!({"task": "Make the check pass.", "checks": ["exit 1"]})
             ),
             {"text": "Stop rewriting flag.txt: that check can never pass."},
+            {"text": "STOP: the check is `exit 1`, which nothing the executor does can pass."},
             call("finish", json!({"summary": "the check cannot pass"})),
         ]));
         let mut steps = Vec::new();
@@ -9748,9 +9869,17 @@ mod tests {
             .collect();
         assert_eq!(rungs, vec!["ask_planner", "forbid", "try_another", "stop"]);
         let advice = executor_events(&h, EventKind::Advice);
-        assert_eq!(advice.len(), 1);
+        assert_eq!(advice.len(), 2);
         assert!(advice[0]["question"].is_null());
         assert!(advice[0]["why"].as_str().unwrap().contains("looks stuck"));
+        // The runtime did not end it alone: the planner checked in and said stop.
+        assert_eq!(advice[1]["purpose"], "stuck_check_in");
+        let check_in = executor_events(&h, EventKind::Memory)
+            .into_iter()
+            .find(|m| m["action"] == "stuck_check_in")
+            .unwrap();
+        assert_eq!(check_in["go_on"], false);
+        assert_eq!(check_in["by_planner"], true);
 
         // The advice reached the executor.
         let told = executor
@@ -9775,5 +9904,103 @@ mod tests {
                 .unwrap()
                 .starts_with("Executor run 1 ended as stuck")
         );
+    }
+
+    #[test]
+    fn a_stuck_executor_goes_on_when_its_planner_checks_in_and_says_so() {
+        let mut h = Harness::new();
+        let contract = GoalContract::new("make the check pass", 300, 600);
+        let mut planner = script(json!([
+            call(
+                "delegate",
+                json!({"task": "Make the check pass.", "checks": ["exit 1"]})
+            ),
+            {"text": "Look at the check before writing again."},
+            {"text": "**CONTINUE 40** Write flag.txt once more with the content `ok`, then verify."},
+            {"text": "STOP: it is going in circles."},
+            call("finish", json!({"summary": "the check cannot pass"})),
+        ]));
+        let mut steps = Vec::new();
+        for _ in 0..150 {
+            steps.push(call(
+                "write_file",
+                json!({"path": "flag.txt", "content": "try"}),
+            ));
+            steps.push(call("verify", json!({})));
+        }
+        let mut executor = script(Value::Array(steps));
+        let mut s = settings();
+        s.model_spec = Some("fake:planner.json".into());
+        s.executor_spec = Some("fake:executor.json".into());
+        s.executor_max_steps = Some(300);
+        let services = Services {
+            model: &mut planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut executor),
+            planner: None,
+            launcher: None,
+        };
+        let report = start_run(services, "run-1", contract, &[], s).unwrap();
+        assert!(
+            matches!(report.outcome, Outcome::Finished { .. }),
+            "{:?}",
+            report.outcome
+        );
+        let rungs: Vec<String> = executor_events(&h, EventKind::Stuck)
+            .iter()
+            .map(|e| e["rung"].as_str().unwrap().to_string())
+            .collect();
+        // Where the ladder would have ended it, the planner let it go on; the next time
+        // it looked stuck the planner was asked again, and stopped it.
+        assert_eq!(
+            rungs,
+            vec!["ask_planner", "forbid", "try_another", "planner_check_in", "stop"]
+        );
+        let check_ins: Vec<Value> = executor_events(&h, EventKind::Memory)
+            .into_iter()
+            .filter(|m| m["action"] == "stuck_check_in")
+            .collect();
+        assert_eq!(check_ins.len(), 2);
+        assert_eq!(check_ins[0]["go_on"], true);
+        assert_eq!(check_ins[0]["by_planner"], true);
+        assert_eq!(check_ins[1]["go_on"], false);
+        let told = executor
+            .requests()
+            .iter()
+            .flat_map(|r| r.messages.iter())
+            .any(|m| {
+                m.text().contains("lets you go on")
+                    && m.text().contains("Write flag.txt once more with the content `ok`")
+            });
+        assert!(told);
+        assert_eq!(
+            h.tasks.run("run-1-x1").unwrap().unwrap().status,
+            RunStatus::Stuck
+        );
+    }
+
+    #[test]
+    fn a_check_in_answer_is_read_through_bold_and_casing() {
+        assert_eq!(
+            read_check_in("**CONTINUE 12** Finish the parser."),
+            (Some(true), Some(12), Some("Finish the parser.".into()))
+        );
+        assert_eq!(read_check_in("## STOP\nIt cannot pass.").0, Some(false));
+        assert_eq!(
+            read_check_in("Continue: write the tests."),
+            (Some(true), None, Some("write the tests.".into()))
+        );
+        let unclear = read_check_in("It has done 3 of 5 steps.");
+        assert_eq!(unclear.0, None);
+        assert_eq!(unclear.1, None);
+        assert_eq!(unclear.2.as_deref(), Some("It has done 3 of 5 steps."));
     }
 }

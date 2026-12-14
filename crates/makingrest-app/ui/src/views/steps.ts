@@ -314,6 +314,15 @@ export class Timeline {
         return this.row(e, "runtime", "", d.task ? `Checkpoint after check #${d.task}` : "Checkpoint at the start",
           d.git_commit ? h("div.text.mono", `git ${String(d.git_commit).slice(0, 10)}`) : null);
       case "memory": {
+        // The planner checking in on an executor at the end of its steps, or before the
+        // stuck ladder ends it: always shown, since it decides whether the executor goes on.
+        if (d.action === "check_in" || d.action === "stuck_check_in") {
+          const when = d.action === "check_in" ? "at its step limit" : "because it looked stuck";
+          const verdict = d.go_on ? (d.steps ? `goes on, ${d.steps} more steps` : "goes on") : "stopped";
+          return this.row(e, "chat", d.go_on ? ".advice" : ".advice.bad.problem", `Planner check-in ${when}: ${verdict}`,
+            d.detail ? h("div.text", String(d.detail)) : null,
+            d.go_on && d.limit ? h("div.text", `Step limit now ${d.limit}.`) : null);
+        }
         const ids = d.record ? `#${d.record}` : (d.records || []).map((r: number) => `#${r}`).join(" ");
         return this.row(e, "memory", "", `Memory: ${String(d.action || "").replace(/_/g, " ")} ${ids}`,
           d.context ? h("div.text", short(String(d.context), 300)) : null);
@@ -325,7 +334,11 @@ export class Timeline {
           return this.row(e, "runtime", ".bad.problem", "The planner could not answer",
             h("div.text", asked), h("div.text", short(String(d.error), 300)));
         }
-        return this.row(e, "chat", ".advice", d.question ? "Asked the planner" : "The planner stepped in",
+        const title = d.question ? "Asked the planner"
+          : d.purpose === "check_in" ? "The planner checked in at the step limit"
+          : d.purpose === "stuck_check_in" ? "The planner checked in before ending it as stuck"
+          : "The planner stepped in";
+        return this.row(e, "chat", ".advice", title,
           h("div.text.advice-why", asked), h("div.text.advice-answer", String(d.answer || "")));
       }
       case "stuck":
