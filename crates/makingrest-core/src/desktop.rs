@@ -11,12 +11,17 @@
 //! fixed time, so a quick click is not padded out and a slow app is still given the time
 //! it needs. A whole sequence of actions can go out in one call with `desktop_batch`,
 //! which is what makes a multi step task on a window cost one round trip to the model
-//! instead of one per click.
+//! instead of one per click. Once the screen has settled, an action shows the model a
+//! fresh screenshot of the window, so acting and looking cost one round trip, not two.
 //!
 //! Tools: `screenshot`, `ui_tree`, `list_windows`, `click`, `type_text`, `press_key`,
 //! `scroll`, `drag`, `hover`, `focus_window`, `wait_for_screen`, `desktop_batch`,
-//! `close_window`, and `open_browser`. Mouse and keyboard tools are only offered when
-//! control is allowed.
+//! `close_window`, `open_browser`, and `open_app`. Mouse and keyboard tools are only
+//! offered when control is allowed.
+//!
+//! The model reaches the screen through these tools and no other way: a shell command
+//! or a script that drives the mouse, the keyboard, or windows is refused before it runs
+//! (`drives_the_screen`), because it would act outside the windows the person approved.
 
 use makingrest_control::{
     Action, Approval, Capture, CaptureTarget, ControlError, Desktop, Guard, MouseButton, Rect,
@@ -44,6 +49,7 @@ pub const WAIT_TOOL: &str = "wait_for_screen";
 pub const BATCH_TOOL: &str = "desktop_batch";
 pub const CLOSE_TOOL: &str = "close_window";
 pub const BROWSER_TOOL: &str = "open_browser";
+pub const APP_TOOL: &str = "open_app";
 
 /// Tools that change the desktop. The rest only look.
 pub const ACTION_TOOLS: [&str; 9] = [
@@ -57,13 +63,31 @@ pub const ACTION_TOOLS: [&str; 9] = [
     BATCH_TOOL,
     CLOSE_TOOL,
 ];
-const LOOK_TOOLS: [&str; 5] = [
+const LOOK_TOOLS: [&str; 6] = [
     SCREENSHOT_TOOL,
     UI_TREE_TOOL,
     LIST_WINDOWS_TOOL,
     WAIT_TOOL,
     BROWSER_TOOL,
+    APP_TOOL,
 ];
+/// Tools after which the model is shown the settled window without asking for it.
+const LOOK_AFTER: [&str; 9] = [
+    CLICK_TOOL,
+    TYPE_TOOL,
+    KEY_TOOL,
+    SCROLL_TOOL,
+    DRAG_TOOL,
+    HOVER_TOOL,
+    FOCUS_TOOL,
+    BATCH_TOOL,
+    WAIT_TOOL,
+];
+/// What a model without desktop tools is told, so it does not try to reach the screen
+/// some other way.
+pub const NO_SCREEN_PROMPT: &str = "Desktop: you have no desktop tools here, because no windows were approved for this run, or because you work side by side with other executors, who get no screen. Never write or run a script or a shell command that moves the mouse, presses keys, finds, focuses, or resizes windows, or captures the screen (pyautogui, pynput, pywinauto, SendKeys, user32 calls such as SetCursorPos or SendInput, AutoHotkey, and the like): the runtime refuses it before it runs. If the work needs the screen, do the rest, and say in your report, or when you finish, which part needs it.";
+/// How long `open_app` waits for the program's first window.
+const APP_WINDOW_WAIT: Duration = Duration::from_secs(30);
 
 /// Screenshots are shrunk to fit this box before the model sees them. Most models that
 /// take images work best at about a megapixel, and text stays readable at this size.
@@ -230,6 +254,8 @@ pub struct DesktopSession {
     elements: Vec<Element>,
     counter: u32,
     browsers: Vec<(Child, PathBuf)>,
+    /// Programs `open_app` started, closed when the session shuts down.
+    apps: Vec<Child>,
     last_hash: Option<String>,
     last_file: Option<PathBuf>,
     probe_at: Option<Probe>,
@@ -305,6 +331,7 @@ impl DesktopSession {
             view: None,
             elements: Vec::new(),
             browsers: Vec::new(),
+            apps: Vec::new(),
             last_hash: None,
             last_file: None,
             probe_at: None,
@@ -341,11 +368,17 @@ impl DesktopSession {
     /// A paragraph for the system prompt.
     pub fn prompt(&self) -> String {
         let mut text = format!(
-            "Desktop: you can see {}. Take a screenshot to look. Coordinates you give to click, scroll, hover, and drag are pixels in your most recent screenshot; the runtime maps them to the screen. ui_tree lists accessible elements with ids like e7 that click, type_text, hover, and scroll accept instead of coordinates, which is more reliable when an element is listed. When an app is loading or animating, wait_for_screen returns as soon as the window stops changing.",
+            "Desktop: you have desktop tools, and you can see {}. Take a screenshot to look. Coordinates you give to click, scroll, hover, and drag are pixels in your most recent screenshot; the runtime maps them to the screen. ui_tree lists accessible elements with ids like e7 that click, type_text, hover, and scroll accept instead of coordinates, which is more reliable when an element is listed. When an app is loading or animating, wait_for_screen returns as soon as the window stops changing. To run a program you built in the working directory, such as a game, start it with open_app: its window is then approved for this run. open_browser does the same for a web page.\n\
+             These tools are the only way to the screen. Never write or run a script or a shell command that moves the mouse, presses keys, finds, focuses, or resizes windows, or captures the screen (pyautogui, pynput, pywinauto, SendKeys, user32 calls such as SetCursorPos or SendInput, AutoHotkey, and the like): the runtime refuses it before it runs, and it costs a step.",
             self.guard.scope().describe()
         );
         if self.allow_control() {
-            text.push_str(" You may use the mouse and keyboard, but only inside those windows. Actions elsewhere are refused and logged. The person can stop the run at any time. When you already know a whole sequence of actions, send them together with desktop_batch instead of one call per action; that is the difference between a form filled in one step and one step per field. After acting, look before acting again: a screenshot or ui_tree shows what really happened.");
+            text.push_str(" You may use the mouse and keyboard, but only inside those windows. Actions elsewhere are refused and logged. The person can stop the run at any time. When you already know a whole sequence of actions, send them together with desktop_batch instead of one call per action; that is the difference between a form filled in one step and one step per field.");
+            if self.images {
+                text.push_str(" After each action the runtime waits for the window to settle and shows you a fresh screenshot of it, so you do not need to take one yourself; look at it before acting again. Give look: false on an action when you do not need to see the result.");
+            } else {
+                text.push_str(" After acting, read the window again with ui_tree before acting again: it shows what really happened.");
+            }
         } else {
             text.push_str(" Mouse and keyboard control is off for this run, so you can look but not click or type.");
         }
@@ -426,11 +459,21 @@ impl DesktopSession {
                 json!({"url": {"type": "string", "description": "An http(s) URL or a path to an .html file in the working directory."}}),
                 &["url"],
             ),
+            spec(
+                APP_TOOL,
+                "Start a program from the working directory, such as a game or an app you built, and approve its window for this run so you can look at it and use it. Use this instead of starting it from the shell, whose windows are not approved. The program is closed when the run ends.",
+                json!({
+                    "path": {"type": "string", "description": "The program's path inside the working directory, such as target/release/game.exe."},
+                    "args": {"type": "array", "items": {"type": "string"}, "description": "Arguments to start it with."}
+                }),
+                &["path"],
+            ),
         ];
         if self.allow_control() {
             let element = json!({"type": "string", "description": "An element id from the last ui_tree, such as e7, or its exact role or name, such as \"Done\". Used instead of x and y."});
             let x = json!({"type": "integer", "description": "Pixels from the left of the last screenshot."});
             let y = json!({"type": "integer", "description": "Pixels from the top of the last screenshot."});
+            let look = json!({"type": "boolean", "description": "Whether to be shown a screenshot of the window once the action has settled. Default true."});
             specs.extend([
                 spec(
                     CLICK_TOOL,
@@ -438,38 +481,39 @@ impl DesktopSession {
                     json!({
                         "x": x, "y": y, "element": element,
                         "button": {"type": "string", "enum": ["left", "right", "middle"]},
-                        "double": {"type": "boolean", "description": "Double click."}
+                        "double": {"type": "boolean", "description": "Double click."},
+                        "look": look
                     }),
                     &[],
                 ),
                 spec(
                     TYPE_TOOL,
                     "Type text into an approved window. With element, that element is clicked first so the text goes into it. Newlines press Enter.",
-                    json!({"text": {"type": "string"}, "element": element, "window": window}),
+                    json!({"text": {"type": "string"}, "element": element, "window": window, "look": look}),
                     &["text"],
                 ),
                 spec(
                     KEY_TOOL,
                     "Press a key or a combination in an approved window, such as enter, tab, esc, ctrl+a, ctrl+s, or alt+f4. Combinations that switch windows (alt+tab, the Windows key) are refused.",
-                    json!({"keys": {"type": "string"}, "window": window}),
+                    json!({"keys": {"type": "string"}, "window": window, "look": look}),
                     &["keys"],
                 ),
                 spec(
                     SCROLL_TOOL,
                     "Scroll with the mouse wheel at a point in the last screenshot or over an element. dy is notches down (negative is up), dx is notches right.",
-                    json!({"x": x, "y": y, "element": element, "dy": {"type": "integer"}, "dx": {"type": "integer"}}),
+                    json!({"x": x, "y": y, "element": element, "dy": {"type": "integer"}, "dx": {"type": "integer"}, "look": look}),
                     &[],
                 ),
                 spec(
                     DRAG_TOOL,
                     "Press the left button at one point of the last screenshot, move to another, and release.",
-                    json!({"from_x": {"type": "integer"}, "from_y": {"type": "integer"}, "to_x": {"type": "integer"}, "to_y": {"type": "integer"}}),
+                    json!({"from_x": {"type": "integer"}, "from_y": {"type": "integer"}, "to_x": {"type": "integer"}, "to_y": {"type": "integer"}, "look": look}),
                     &["from_x", "from_y", "to_x", "to_y"],
                 ),
                 spec(
                     HOVER_TOOL,
                     "Move the pointer over a point or an element without pressing anything, so a tooltip or a hover menu appears.",
-                    json!({"x": x, "y": y, "element": element}),
+                    json!({"x": x, "y": y, "element": element, "look": look}),
                     &[],
                 ),
                 spec(
@@ -489,14 +533,15 @@ impl DesktopSession {
                                 "additionalProperties": false
                             }
                         },
-                        "window": window
+                        "window": window,
+                        "look": look
                     }),
                     &["actions"],
                 ),
                 spec(
                     FOCUS_TOOL,
                     "Bring an approved window to the front and give it keyboard focus, as clicking its title bar would. Use it before press_key when the window may not be in front.",
-                    json!({"window": window}),
+                    json!({"window": window, "look": look}),
                     &[],
                 ),
                 spec(
@@ -518,6 +563,7 @@ impl DesktopSession {
             LIST_WINDOWS_TOOL => self.list_windows(),
             WAIT_TOOL => self.wait_for_screen(str_arg(args, "window")),
             BROWSER_TOOL => self.open_browser(str_arg(args, "url").unwrap_or("")),
+            APP_TOOL => self.open_app(args),
             CLICK_TOOL | TYPE_TOOL | KEY_TOOL | SCROLL_TOOL | DRAG_TOOL | HOVER_TOOL
             | FOCUS_TOOL | BATCH_TOOL | CLOSE_TOOL
                 if !self.allow_control() =>
@@ -537,7 +583,38 @@ impl DesktopSession {
             CLOSE_TOOL => self.close(str_arg(args, "window")),
             other => Err(ControlError::NotFound(format!("no desktop tool named `{other}`"))),
         };
-        result.unwrap_or_else(DesktopReply::error)
+        let mut reply = result.unwrap_or_else(DesktopReply::error);
+        if reply.ok
+            && !self.batching
+            && LOOK_AFTER.contains(&name)
+            && args.get("look").and_then(Value::as_bool) != Some(false)
+        {
+            self.look_after(&mut reply, str_arg(args, "window"));
+        }
+        reply
+    }
+
+    /// Shows the model the settled window after an action, in the same reply, so it does
+    /// not spend a round trip asking for a screenshot. Without images, or when the window
+    /// cannot be captured (it closed), the reply stays as it was.
+    fn look_after(&mut self, reply: &mut DesktopReply, title: Option<&str>) {
+        if !self.images {
+            return;
+        }
+        let Ok(shot) = self.screenshot_of(title, None) else {
+            return;
+        };
+        if let Some(at) = reply.content.rfind("Take a screenshot to") {
+            reply.content.truncate(at);
+        }
+        let done = reply.content.trim_end().to_string();
+        reply.content = format!("{done}\nThe window now: {}", shot.content);
+        reply.image = shot.image;
+        if let (Some(into), Some(from)) = (reply.extra.as_object_mut(), shot.extra.as_object()) {
+            for (key, value) in from {
+                into.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
     }
 
     /// `screenshot`, with an optional region of the last screenshot to zoom into.
@@ -1374,8 +1451,88 @@ impl DesktopSession {
         }
     }
 
-    /// Closes browsers this session started and removes their profiles.
+    /// Starts a program from the working directory and approves its windows, so the model
+    /// can look at and use what it built without approving it by hand. Only programs
+    /// inside the working directory may be started this way.
+    fn open_app(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
+        let path = app_path(str_arg(args, "path").unwrap_or(""), &self.workdir)
+            .map_err(ControlError::Failed)?;
+        let arguments: Vec<String> = args
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let folder = path.parent().unwrap_or(&self.workdir).to_path_buf();
+        let child = std::process::Command::new(&path)
+            .args(&arguments)
+            .current_dir(&folder)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                ControlError::Failed(format!("could not start {}: {e}", path.display()))
+            })?;
+        let pid = child.id();
+        self.apps.push(child);
+        self.guard.approve(Approval::Process(pid));
+        let deadline = Instant::now() + APP_WINDOW_WAIT;
+        loop {
+            let found = self
+                .guard
+                .approved_windows()?
+                .into_iter()
+                .find(|w| w.process_id == pid);
+            if let Some(w) = found {
+                let title = w.title.clone();
+                let mut reply = DesktopReply {
+                    ok: true,
+                    content: format!(
+                        "Started {} and its window \"{title}\" is approved for this run. Name it with window: \"{title}\" in other desktop tools. It is closed when the run ends.",
+                        path.display()
+                    ),
+                    image: None,
+                    extra: json!({"app_pid": pid, "app": path.display().to_string()}),
+                };
+                let _ = self.wait_for_screen(Some(&title));
+                self.look_after(&mut reply, Some(&title));
+                return Ok(reply);
+            }
+            let exited = self
+                .apps
+                .last_mut()
+                .and_then(|c| c.try_wait().ok().flatten());
+            if let Some(status) = exited {
+                return Err(ControlError::Failed(format!(
+                    "{} exited ({status}) before it showed a window. If it hands off to another program, that program's windows are not approved",
+                    path.display()
+                )));
+            }
+            if Instant::now() > deadline {
+                return Err(ControlError::Failed(format!(
+                    "{} started but showed no window within {} seconds. It keeps running until the run ends",
+                    path.display(),
+                    APP_WINDOW_WAIT.as_secs()
+                )));
+            }
+            if self.guard.stop_signal().is_stopped() {
+                return Err(ControlError::Stopped);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// Closes browsers and programs this session started and removes the browsers'
+    /// profiles.
     pub fn shutdown(&mut self) {
+        for mut child in self.apps.drain(..) {
+            makingrest_tools::killtree::kill_tree(&mut child);
+            let _ = child.wait();
+        }
         for (mut child, profile) in self.browsers.drain(..) {
             let _ = child.kill();
             let _ = child.wait();
@@ -1476,6 +1633,129 @@ fn browser_url(given: &str, workdir: &Path) -> Result<String, String> {
     })
 }
 
+/// The program `open_app` may start: a file inside the working directory, and on
+/// Windows an .exe, since a script would start some other program whose windows are not
+/// the one approved.
+fn app_path(given: &str, workdir: &Path) -> Result<PathBuf, String> {
+    let given = given.trim();
+    if given.is_empty() {
+        return Err("open_app needs the path of a program inside the working directory".into());
+    }
+    let path = makingrest_tools::resolve_in_workdir(workdir, given)?;
+    if !path.is_file() {
+        return Err(format!("{} is not a file. Build it first", path.display()));
+    }
+    if cfg!(windows)
+        && !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return Err(format!(
+            "{} is not an .exe. open_app starts programs; to look at a web page use open_browser",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+/// Names, in lowercase, that only show up in code that drives the screen from outside
+/// the desktop tools: input libraries, window and input calls, and automation programs.
+const SCREEN_DRIVERS: &[&str] = &[
+    "pyautogui",
+    "pydirectinput",
+    "pynput",
+    "pywinauto",
+    "pyscreeze",
+    "autoit",
+    "autohotkey",
+    "xdotool",
+    "nircmd",
+    "robotjs",
+    "@nut-tree",
+    "sendkeys",
+    "appactivate",
+    "sendinput",
+    "setcursorpos",
+    "mouse_event",
+    "keybd_event",
+    "setforegroundwindow",
+    "copyfromscreen",
+    "imagegrab",
+    "win32gui",
+    "uiautomationclient",
+    "system.windows.automation",
+    "import uiautomation",
+    "import keyboard",
+    "import mouse",
+    "from keyboard import",
+    "from mouse import",
+    "import mss",
+    "from mss import",
+];
+
+/// Script files a command may run, by extension. Their text is read for screen drivers.
+const SCRIPT_EXTENSIONS: &[&str] = &[
+    "py", "pyw", "ps1", "psm1", "js", "mjs", "cjs", "ts", "vbs", "vbe", "wsf", "bat", "cmd",
+    "rb", "pl", "sh", "ahk", "au3",
+];
+
+/// Largest script read when looking for screen drivers.
+const SCRIPT_READ_MAX: u64 = 2 * 1024 * 1024;
+
+/// Whether a shell command drives the screen, by itself or by running a script file in
+/// the working directory that does. Returns what gave it away. Writing such code is
+/// allowed, since a project may be about it; running it is not, because it acts outside
+/// the windows the person approved.
+pub fn drives_the_screen(command: &str, workdir: &Path) -> Option<String> {
+    if let Some(found) = screen_driver_in(command) {
+        return Some(format!("the command uses {found}"));
+    }
+    for word in command.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | ';' | '&' | '|')) {
+        let word = word.trim_start_matches('&').trim();
+        let word = word
+            .strip_prefix("./")
+            .or_else(|| word.strip_prefix(".\\"))
+            .unwrap_or(word);
+        let Some((_, ext)) = word.rsplit_once('.') else {
+            continue;
+        };
+        let ext = ext.to_ascii_lowercase();
+        if !SCRIPT_EXTENSIONS.contains(&ext.as_str()) {
+            continue;
+        }
+        if ext == "ahk" || ext == "au3" {
+            return Some(format!("it runs {word}, an automation script"));
+        }
+        let path = if Path::new(word).is_absolute() {
+            PathBuf::from(word)
+        } else {
+            workdir.join(word)
+        };
+        let small = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= SCRIPT_READ_MAX);
+        if !small {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if let Some(found) = screen_driver_in(&String::from_utf8_lossy(&bytes)) {
+            return Some(format!("it runs {word}, which uses {found}"));
+        }
+    }
+    None
+}
+
+/// The first screen driver named in some text, matched as a whole word.
+fn screen_driver_in(text: &str) -> Option<&'static str> {
+    let lower = text.to_lowercase();
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    SCREEN_DRIVERS.iter().copied().find(|name| {
+        lower.match_indices(name).any(|(at, _)| {
+            !word(lower[..at].chars().next_back()) && !word(lower[at + name.len()..].chars().next())
+        })
+    })
+}
+
 #[cfg(windows)]
 fn launch_browser(url: &str, profile: &Path) -> Result<Child, ControlError> {
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -1555,7 +1835,8 @@ mod tests {
         assert!(act.handles("hover"));
         assert!(act.handles("focus_window"));
         assert!(act.handles("desktop_batch"));
-        assert_eq!(act.specs().len(), 14);
+        assert_eq!(act.specs().len(), 15);
+        assert!(look.handles("open_app"));
         assert!(act.prompt().contains("windows titled \"helper\""));
     }
 
@@ -1822,5 +2103,75 @@ mod tests {
         assert!(browser_url("../secret.html", dir.path()).is_err());
         assert!(browser_url("missing.html", dir.path()).is_err());
         assert!(browser_url("", dir.path()).is_err());
+    }
+
+    #[test]
+    fn an_action_shows_the_settled_window_unless_told_not_to() {
+        let (mut s, _, _dir) = session(true);
+        assert!(s.call("screenshot", &json!({})).ok);
+        let click = s.call("click", &json!({"x": 50, "y": 60}));
+        assert!(click.ok, "{}", click.content);
+        assert!(click.image.is_some(), "an action shows the window after it");
+        assert!(click.content.contains("The window now: Screenshot of window"), "{}", click.content);
+        assert!(!click.content.contains("Take a screenshot"), "{}", click.content);
+        assert!(click.extra["screenshot"].is_string());
+        let quiet = s.call("click", &json!({"x": 50, "y": 60, "look": false}));
+        assert!(quiet.ok && quiet.image.is_none(), "{}", quiet.content);
+        // A batch shows the window once, at the end.
+        let batch = s.call(
+            "desktop_batch",
+            &json!({"actions": [
+                {"tool": "press_key", "arguments": {"keys": "tab"}},
+                {"tool": "press_key", "arguments": {"keys": "tab"}},
+            ]}),
+        );
+        assert!(batch.ok && batch.image.is_some(), "{}", batch.content);
+        // A model without images is not sent pictures it cannot read.
+        s.set_images(false);
+        let blind = s.call("press_key", &json!({"keys": "tab"}));
+        assert!(blind.ok && blind.image.is_none(), "{}", blind.content);
+        assert!(s.prompt().contains("ui_tree before acting again"));
+    }
+
+    #[test]
+    fn scripts_that_drive_the_screen_are_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path();
+        assert!(drives_the_screen("python -c \"import pyautogui; pyautogui.click(5, 5)\"", work).is_some());
+        assert!(drives_the_screen("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('hi')", work).is_some());
+        assert!(drives_the_screen("(New-Object -ComObject WScript.Shell).AppActivate('Notepad')", work).is_some());
+        assert!(drives_the_screen("pip install pynput", work).is_some());
+        assert!(drives_the_screen("AutoHotkey.exe go.ahk", work).is_some());
+        std::fs::write(work.join("helper.py"), "import time\nimport keyboard\nkeyboard.write('x')\n").unwrap();
+        std::fs::write(work.join("click.ps1"), "$sig = '[DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int x, int y);'\n").unwrap();
+        std::fs::write(work.join("build.py"), "import subprocess\nsubprocess.run(['cargo', 'build'])\n").unwrap();
+        let why = drives_the_screen("python helper.py --fast", work).expect("helper.py types keys");
+        assert!(why.contains("helper.py") && why.contains("import keyboard"), "{why}");
+        assert!(drives_the_screen("powershell -File .\\click.ps1", work).is_some());
+        assert!(drives_the_screen("& ./click.ps1", work).is_some());
+        // Ordinary work, and names that only contain a driver's name, pass.
+        assert!(drives_the_screen("python build.py", work).is_none());
+        assert!(drives_the_screen("cargo test -p makingrest-control", work).is_none());
+        assert!(drives_the_screen("python -c \"import keyboard_layout\"", work).is_none());
+        assert!(drives_the_screen("python missing.py", work).is_none());
+        assert!(drives_the_screen("Start-Process notepad", work).is_none());
+    }
+
+    #[test]
+    fn open_app_starts_only_programs_in_the_workdir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "hi").unwrap();
+        assert!(app_path("", dir.path()).is_err());
+        assert!(app_path("missing.exe", dir.path()).unwrap_err().contains("not a file"));
+        assert!(app_path("../outside.exe", dir.path()).is_err());
+        if cfg!(windows) {
+            assert!(app_path("notes.txt", dir.path()).unwrap_err().contains("not an .exe"));
+            std::fs::write(dir.path().join("game.exe"), "MZ").unwrap();
+            assert!(app_path("game.exe", dir.path()).is_ok());
+        }
+        // A missing program is an error the model can act on, not a crash.
+        let (mut s, _, _d) = session(false);
+        let r = s.call("open_app", &json!({"path": "nothing.exe"}));
+        assert!(!r.ok, "{}", r.content);
     }
 }
