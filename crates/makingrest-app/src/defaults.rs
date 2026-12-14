@@ -50,6 +50,9 @@ pub struct Defaults {
     pub capture_self_admissions: bool,
     pub capture_corrections: bool,
     pub capture_wins: bool,
+    /// Read the project's manifests into memory on its first run and when they change,
+    /// from `[memory] scan_project`. On by default.
+    pub scan_project: bool,
     /// low, normal, or high, which scale all five budgets, or custom when the file has
     /// numbers of its own. Saving custom leaves the numbers alone.
     pub memory_budget: String,
@@ -83,6 +86,7 @@ impl Default for Defaults {
             capture_self_admissions: true,
             capture_corrections: true,
             capture_wins: true,
+            scan_project: true,
             memory_budget: "normal".into(),
             re_mode: false,
         }
@@ -162,6 +166,7 @@ pub fn read(state_dir: &Path) -> Result<Defaults, String> {
         capture_self_admissions: config.memory.capture_self_admissions != Some(false),
         capture_corrections: config.memory.capture_corrections != Some(false),
         capture_wins: config.memory.capture_wins != Some(false),
+        scan_project: config.memory.scan_project != Some(false),
         memory_budget: budget_level(&config.memory),
         re_mode: config.re.enabled == Some(true),
     })
@@ -286,6 +291,7 @@ pub fn apply(raw: &str, d: &Defaults) -> Result<String, String> {
         off(memory, "capture_self_admissions", d.capture_self_admissions);
         off(memory, "capture_corrections", d.capture_corrections);
         off(memory, "capture_wins", d.capture_wins);
+        off(memory, "scan_project", d.scan_project);
         let curate = d.memory_curate.trim();
         if !matches!(curate, "off" | "rules" | "balanced" | "model") {
             return Err(format!(
@@ -478,6 +484,14 @@ path = \"mem.db\"",
         let saved = save(dir.path(), &d).unwrap();
         assert_eq!(saved.memory_curate, "rules");
         assert!(!saved.capture_wins);
+        assert!(saved.scan_project);
+        let no_scan = Defaults {
+            scan_project: false,
+            ..Default::default()
+        };
+        let text = apply("", &no_scan).unwrap();
+        assert_eq!(Config::parse(&text).unwrap().memory.scan_project, Some(false));
+        assert!(!save(dir.path(), &no_scan).unwrap().scan_project);
         assert_eq!(saved.memory_budget, "low");
     }
 

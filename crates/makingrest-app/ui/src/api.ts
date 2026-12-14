@@ -106,6 +106,8 @@ export interface Defaults {
   memory_enabled: boolean;
   memory_curate: "off" | "rules" | "balanced" | "model";
   capture_self_admissions: boolean; capture_corrections: boolean; capture_wins: boolean;
+  /** Read the project's files into memory on its first run and when they change. */
+  scan_project: boolean;
   /** low, normal, and high scale all five budgets. custom means the file has its own numbers. */
   memory_budget: "low" | "normal" | "high" | "custom";
   /** Runs get the reverse engineering tools. Off by default. */

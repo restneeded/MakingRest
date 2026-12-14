@@ -228,7 +228,7 @@ The ladder is the slow path. The fast path is the ledger, and it does not wait f
 
 ## Memory v2
 
-**Clean memory.** The Memory tab's Clean memory button deletes the whole memory database with its journal files: every lesson, fact, preference, project card, and note, for all projects. It asks first, and it is refused while a run is going. Runs then start with no memory and build it up again.
+**Clean memory.** The Memory tab's Clean memory button deletes the whole memory database with its journal files: every lesson, fact, preference, project card, and note, for all projects. It asks first, and it is refused while a run is going. Runs then start with no memory and build it up again. The one thing a run writes before its first step is a scan of the project's manifests (Cargo.toml, package.json, and the like): the languages, build and test commands, and layout, as facts on the project card. That is new, from the project's own files, not something kept from before; Settings, Memory, "Read the project's files into memory" turns it off (`[memory] scan_project = false`).
 
 **Memory and the team.** An executor's memory is about its own task: its briefings are looked up with the task the planner wrote, not the project brief, team news, and plan the runtime adds to it, its own files count as touched from the start, and the notes it leaves quote only that task. When a side by side executor had to change files outside its area, memory keeps a fact that those files change together, once per pair, and a later plan that would hand them to steps running at the same time is warned.
 
@@ -326,7 +326,7 @@ With `--re` on `run` or `resume`, `enabled = true` under `[re]`, or the switch i
 * `re_crash_analyze` reads a minidump locally: exception code and meaning, faulting module, base, and RVA, the crashing thread, top frames as module and RVA, registers, and the main modules. A fault inside Windows or the C runtime is blamed on the first calling frame outside them. The signature (module, RVA, exception code) is saved, so a repeat says how often it was seen and what it was diagnosed as.
 * `re_crash_correlate` explains a crash site in one call: the RVA and the next frames in that module mapped onto the local binary, REA's pseudocode and the disassembly around the faulting instruction, the callers, and the struct layouts, offsets, and earlier crashes saved for that binary. It says when the local binary is a different build.
 * `re_evidence` saves symbols, struct layouts, offsets, findings, and crash root causes against a binary's hash, lists them, and reads large results back by handle. They survive compaction, are shared with parallel executors, and are shown to later runs.
-* `re_discover_tools` and `re_call` reach REA's other tools, a family at a time.
+* `re_discover_tools` and `re_call` reach REA's other tools, a family at a time. `re_call` opens the binary its call names in REA first for native and .NET tools, as the other tools do, takes the tool's arguments as an object, as JSON text, or set beside `tool`, and says so plainly when they cannot be read.
 
 Large results are written to `re` in the run folder and the model gets an outline with a handle (`rs_...`) instead. REA's own tool list is never sent to the model.
 
