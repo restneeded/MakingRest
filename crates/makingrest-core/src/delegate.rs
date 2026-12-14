@@ -507,6 +507,52 @@ fn needs(value: &Value, index: usize) -> Result<Vec<u32>, String> {
     Ok(out)
 }
 
+/// Checks as the planner wrote them, each made runnable where it can be without asking:
+/// see [`plain_check`].
+fn check_strings(value: &Value) -> Vec<String> {
+    strings(value).into_iter().map(|c| plain_check(&c)).collect()
+}
+
+/// A check written as `powershell -Command "..."` with variables inside the double
+/// quotes, unwrapped to the code inside. Checks already run through PowerShell, where the
+/// outer shell would fill in the variables before the inner one ran, so the check could
+/// never pass; run as plain PowerShell it does what was meant. Anything that cannot be
+/// unwrapped cleanly (more after the closing quote, quotes or escapes inside) is left as
+/// written, for [`check_pitfall`] to explain.
+pub fn plain_check(command: &str) -> String {
+    if check_pitfall(command).is_none() {
+        return command.to_string();
+    }
+    let lower = command.to_ascii_lowercase();
+    let Some(at) = lower.find("-command \"").or_else(|| lower.find("-c \"")) else {
+        return command.to_string();
+    };
+    let mut prefix = command[..at].split_whitespace();
+    let program = prefix
+        .next()
+        .unwrap_or("")
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let shell = matches!(
+        program.trim_end_matches(".exe"),
+        "powershell" | "pwsh"
+    );
+    if !shell || command[..at].contains(['"', '\'', '`']) {
+        return command.to_string();
+    }
+    let open = command[at..].find('"').map_or(command.len(), |i| at + i + 1);
+    let rest = command[open..].trim_end();
+    let Some(body) = rest.strip_suffix('"') else {
+        return command.to_string();
+    };
+    if body.contains(['"', '`']) || body.trim().is_empty() {
+        return command.to_string();
+    }
+    body.trim().to_string()
+}
+
 fn strings(value: &Value) -> Vec<String> {
     value
         .as_array()
@@ -559,7 +605,7 @@ pub fn parse_plan(args: &Value) -> Result<Vec<PlanStep>, String> {
                     item.get("detail").and_then(Value::as_str).unwrap_or(""),
                     MAX_DETAIL_CHARS,
                 ),
-                checks: strings(&item["checks"]),
+                checks: check_strings(&item["checks"]),
                 owns: strings(&item["owns"]),
                 actions: strings(&item["actions"])
                     .into_iter()
@@ -597,7 +643,7 @@ pub fn parse_delegate(args: &Value, plan_len: usize) -> Result<DelegateArgs, Str
     }
     Ok(DelegateArgs {
         task: task.to_string(),
-        checks: strings(&args["checks"]),
+        checks: check_strings(&args["checks"]),
         step,
         max_steps: args
             .get("max_steps")
@@ -1138,6 +1184,36 @@ mod tests {
         assert!(check_pitfall(fine).is_none());
         assert!(check_pitfall(plain).is_none());
         assert!(check_pitfall(r#"pwsh -c "Write-Output hi""#).is_none());
+    }
+
+    #[test]
+    fn a_nested_powershell_check_is_unwrapped_instead_of_refused() {
+        let nested = r#"powershell -NoProfile -Command "if (!(Test-Path internal/ARCHITECTURE.md)) { exit 1 }; $h=Get-ChildItem internal/include/arc/*.h; if ($h.Count -lt 6) { exit 1 }; Select-String -Path internal/include/arc/*.h -Pattern 'namespace arc' -Quiet""#;
+        let inner = "if (!(Test-Path internal/ARCHITECTURE.md)) { exit 1 }; $h=Get-ChildItem internal/include/arc/*.h; if ($h.Count -lt 6) { exit 1 }; Select-String -Path internal/include/arc/*.h -Pattern 'namespace arc' -Quiet";
+        let ask = parse_delegate(&json!({"task": "Write the headers", "checks": [nested]}), 0).unwrap();
+        if cfg!(windows) {
+            assert_eq!(ask.checks, vec![inner.to_string()]);
+            // What comes out passes the pitfall check, so the handoff goes out first time.
+            assert!(check_pitfall(&ask.checks[0]).is_none());
+            assert_eq!(
+                plain_check(r#"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -ExecutionPolicy Bypass -c "$x = 1; exit $x""#),
+                "$x = 1; exit $x"
+            );
+            // Plan steps' checks get the same.
+            let plan = parse_plan(&json!({"steps": [{"title": "a", "checks": [nested]}]})).unwrap();
+            assert_eq!(plan[0].checks, vec![inner.to_string()]);
+        } else {
+            assert_eq!(ask.checks, vec![nested.to_string()]);
+        }
+        // Left alone: no variables, single quotes, or more after the closing quote.
+        for keep in [
+            r#"pwsh -c "Write-Output hi""#,
+            r#"powershell -NoProfile -Command 'Test-Path out.txt'"#,
+            r#"powershell -Command "$a = 1" ; echo done"#,
+            r#"powershell -Command "$a = \"x\"""#,
+        ] {
+            assert_eq!(plain_check(keep), keep, "{keep}");
+        }
     }
     use super::*;
     use crate::eventlog::InMemoryEventLog;
