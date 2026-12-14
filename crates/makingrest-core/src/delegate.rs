@@ -55,6 +55,16 @@ pub enum StepStatus {
 }
 
 impl StepStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }
+    }
+
     pub(crate) fn parse(text: &str) -> Option<Self> {
         Some(match text {
             "pending" => Self::Pending,
@@ -915,14 +925,14 @@ pub const MARK_TOOL: &str = "mark_step";
 /// What an executor is told about its plan, and the tool it marks it with.
 pub fn mark_prompt() -> String {
     format!(
-        "## Your plan\nWhen your task comes with a plan, it is listed under \"Your plan so far\" and the person watches it. Work through it in order, and mark each step done with {MARK_TOOL} in the same reply as your next call, or failed or skipped with a word why in your report."
+        "## Your plan\nWhen your task comes with a plan, it is listed under \"Your plan so far\" and the person watches it. Work through it in order and keep it true to where you are: when you start a step, mark it running with {MARK_TOOL}, and when you finish one, mark it done, in the same reply as your next call. Marking a later step settles the ones before it as done. Mark a step failed or skipped with a word why in your report."
     )
 }
 
 pub fn mark_spec() -> ToolSpec {
     ToolSpec {
         name: MARK_TOOL.into(),
-        description: "Mark steps of your plan done, failed, or skipped. Send it alongside your other calls.".into(),
+        description: "Mark where you are in your plan: the step you start as running, the ones you finish as done, or failed or skipped. Marking a later step settles the earlier open ones as done. Send it alongside your other calls.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
