@@ -191,7 +191,7 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
       row("Checks to run every time", "Commands that must succeed in the work folder before a run counts as done, such as npm test. Leave empty to trust the model.", listEditor(d.checks, "cargo test")),
       row("Check the result by looking at the screen", "After the work is done, a screenshot is compared with what you describe here.",
         sw(() => visualOn, (v) => { visualOn = v; if (v && !d.visual_checks.length) d.visual_checks.push(""); renderVisual(); }), visualBox),
-      row("Save a git checkpoint after each step", "In a git folder, every step can be rolled back if it goes wrong.", sw(() => d.git_checkpoints, (v) => (d.git_checkpoints = v)))),
+      row("Save a git checkpoint after each step", "Every step can be rolled back if it goes wrong. A folder that is not a git repository is made into one when the run starts.", sw(() => d.git_checkpoints, (v) => (d.git_checkpoints = v)))),
     h("section",
       h("div.section-title", h("span.num", "IV"), h("h2", "Research")),
       row("Let it search the web and read pages", "The model gets web_search and web_fetch, so it can look things up while it works. Search needs no key. A Tavily or Brave key under Keys gives better results.",

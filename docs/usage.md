@@ -31,7 +31,7 @@ Options:
 * `--verify-timeout` is the longest one check may run. The default is `10m`.
 * `--project <name>` names the memory scope for the run. It defaults to the name of the working folder.
 * `--compact-at <tokens>` sets when the conversation is compacted. See [Compaction](#compaction).
-* `--git-checkpoints` commits the working folder at the start and each time a check passes. It needs a git repository, and it is what lets a stuck run roll back.
+* `--git-checkpoints` commits the working folder at the start and each time a check passes, and is what lets a stuck run roll back. A folder that is not a git repository is made into one (`git init`) when the run starts, unless it is the top folder of a drive.
 * `--state-dir` changes where run data is kept.
 * `--quiet` stops events being printed while the run goes.
 * `--window <title>`, `--process <exe>`, `--full-screen`, `--allow-control`, `--visual "<description>"`, and `--judge-model` are the desktop options. See [Seeing and driving the desktop](#seeing-and-driving-the-desktop).
@@ -96,7 +96,7 @@ A run can split the work between two models: a stronger one that plans and check
 makingrest run --goal "add a --json flag to the export command" --verify "cargo test"   --model anthropic:claude-opus-5-5 --executor anthropic:claude-haiku-5-5
 ```
 
-With an executor, the run's model is the planner. It never writes: it keeps `read_file`, the shell for commands that only read, the checks, memory, and web research, for as many steps as it likes, and every change goes to an executor. Its system prompt casts it as the team's lead engineer and reviewer, lists its tools and what each is for, walks through how it works (understand, plan, split and brief, hand out, check, steer, finish), shows one executor's plan done well, and ends with the rules that do not bend. A call to any tool it was not offered, such as `write_file` or a desktop action, and a shell command that writes, is refused with what to hand out instead; after two refusals since its last handoff it is reminded in full that its next call should hand the work out. It gets two more tools:
+With an executor, the run's model is the planner. It never writes: it keeps `read_file`, the shell for commands that only read, the checks, memory, and web research, for as many steps as it likes, and every change goes to an executor. Its system prompt casts it as the team's lead engineer and reviewer, lists its tools and what each is for, walks through how it works (understand, plan, split and brief, hand out, check, steer, finish), shows one executor's plan done well, and ends with the rules that do not bend. A call to any tool it was not offered, such as `write_file` or a desktop action, and a shell command that writes, is refused with what to hand out instead. A command reads when every stage of it, and of every script block and `$( )` inside it, starts with a program that only reads (`Get-ChildItem`, `Select-String`, `rg`, `git log`, `ForEach-Object` with a block, and the like), nothing is redirected into a file, and no .NET method is called; quoted text, such as a search pattern, is never mistaken for a command; after two refusals since its last handoff it is reminded in full that its next call should hand the work out. It gets two more tools:
 
 * `update_plan` writes the planner's own plan down: the phases of the goal, in order, as broad as it likes, and the `brief` every executor is told first. The run view pins it on top of the planner's chat and marks each phase as it goes.
 * `delegate` hands one piece of work to an executor with its own precise plan. The executor sees only what the planner wrote for it, plus the goal it belongs to, not the planner's conversation. Each handoff runs as a full run of its own: its own checks (the ones the planner gave, or the plan step's), memory, stuck ladder, and step limit. When it ends, the planner gets a report of how it ended, the executor's summary, which checks passed, and which files changed (`git status`, in a git repository), and decides what comes next.
@@ -118,10 +118,10 @@ The executor's events go into the planner's log, so `makingrest log` and the run
 
 ### Several executors at once
 
-In a git repository, the planner also gets `delegate_parallel`. It hands two or three independent pieces of work to executors that run at the same time. Each executor:
+The planner also gets `delegate_parallel`. It hands two to five independent pieces of work to executors that run at the same time. Each executor:
 
 * runs as a `makingrest run` process of its own
-* works in its own git worktree, made from a snapshot of the working tree, so it sees your uncommitted changes and new files too
+* in a git repository, works in its own git worktree, made from a snapshot of the working tree, so it sees your uncommitted changes and new files too; in any other folder, works in the folder itself, inside its own area
 * gets its own checks, step limit, and planner to ask
 
 The snapshot goes through a temporary index. Your index, HEAD, and branches are not touched, and the worktrees sit in the run's folder in the state folder.
@@ -130,7 +130,7 @@ While they work, the planner copies their events into its own log, so the run vi
 
 Stop stops the executors too. A run that resumes after its process was killed asks any executors still going to stop and removes their worktrees. Executor runs started this way have their own folder under `runs`, marked with an `executor_of` file, and run lists leave them out. Live drafts of their replies are not shown; their steps appear as each one finishes.
 
-Several `delegate` calls in one reply go out together, side by side, as if they were one `delegate_parallel` call; its result answers the first of them, and the others say so. `delegate_parallel` is not offered outside a git repository, or when the run uses the desktop, since there is only one screen. Without it, delegate calls run one after another.
+Several `delegate` calls in one reply go out together, side by side, as if they were one `delegate_parallel` call; its result answers the first of them, and the others say so. In a git repository each side by side executor works in a copy of it, and the changes are merged back when all are done. In any other folder they all work in the folder itself at the same time, each inside its own area, which the areas being apart keeps from clashing.
 
 Tokens are counted per role: `makingrest run` and `resume` print a line for the planner and one for the executor, the run view's token card splits them, and `makingrest runs` counts both.
 

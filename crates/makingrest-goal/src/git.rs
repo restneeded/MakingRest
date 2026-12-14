@@ -77,6 +77,11 @@ pub fn is_git_repo(dir: &Path) -> bool {
     git(dir, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|out| out == "true")
 }
 
+/// Makes `dir` a git repository of its own.
+pub fn init_repo(dir: &Path) -> Result<(), GitError> {
+    git(dir, &["init", "-q"]).map(|_| ())
+}
+
 /// The working tree's changes against the last commit, one file per line, as
 /// `git status --short` prints them.
 pub fn changed_files(dir: &Path) -> Result<String, GitError> {

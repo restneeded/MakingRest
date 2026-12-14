@@ -47,6 +47,21 @@ fn only_run_id(state: &Path) -> String {
     runs[0].clone()
 }
 
+/// A precise handoff that makes `<name>.txt`, for plan step a = 1 or b = 2.
+fn handoff(name: &str) -> Value {
+    let step = if name == "a" { 1 } else { 2 };
+    json!({
+        "task": format!("Create {name}.txt containing {name}."),
+        "step": step,
+        "owns": [format!("{name}.txt")],
+        "detail": format!("{name}.txt is one of two fixture files; only the checks read it, so write nothing else."),
+        "actions": [
+            format!("Create {name}.txt in the folder's top"),
+            format!("In {name}.txt, write the single line {name}"),
+        ],
+    })
+}
+
 #[test]
 fn a_planner_hands_off_two_steps_across_a_resume() {
     let work = tempfile::tempdir().unwrap();
@@ -59,19 +74,16 @@ fn a_planner_hands_off_two_steps_across_a_resume() {
         serde_json::to_string(&json!([
             call(
                 "update_plan",
-                json!({"steps": [
+                json!({"brief": "Two plain text files in an empty test folder. Each holds one short line; nothing reads them but the checks, and b.txt is made only after a.txt.", "steps": [
                     {"title": "Make a.txt", "checks": [exists_check("a.txt")]},
                     {"title": "Make b.txt", "checks": [exists_check("b.txt")]},
                 ]})
             ),
-            call(
-                "delegate",
-                json!({"task": "Create a.txt containing a.", "step": 1})
-            ),
-            call(
-                "delegate",
-                json!({"task": "Create b.txt containing b.", "step": 2})
-            ),
+            // A lone handoff is sent back once, in case it splits; sent again, it goes.
+            call("delegate", handoff("a")),
+            call("delegate", handoff("a")),
+            call("delegate", handoff("b")),
+            call("delegate", handoff("b")),
             call("finish", json!({"summary": "both files are there"})),
         ]))
         .unwrap(),
@@ -106,7 +118,7 @@ fn a_planner_hands_off_two_steps_across_a_resume() {
             "--verify",
             &b,
             "--max-steps",
-            "2",
+            "3",
             "--workdir",
             work.path().to_str().unwrap(),
         ],
