@@ -968,6 +968,8 @@ pub struct Consult<'a> {
     /// Why the planner is asked: the executor's question, or that it is stuck.
     pub why: &'a str,
     pub question: Option<&'a str>,
+    /// The executor's plan as it has marked it, one line a step.
+    pub plan: &'a [String],
     /// The executor's recent actions, newest first.
     pub recent: &'a [String],
     /// Failures that are still open, each with its error.
@@ -982,6 +984,13 @@ impl Consult<'_> {
             "You are the planner of a run. You handed a task to the executor, a cheaper model, and it needs your help. You cannot call tools here: answer from what is below. Be concrete and short: say what to do next, naming the files, commands, or change, and what to stop doing if it is going in circles. If the task as written cannot work, say so plainly and say what the executor should do instead.\n\n",
         );
         text.push_str(&format!("## The executor's task\n{}\n\n", self.goal.trim()));
+        if !self.plan.is_empty() {
+            text.push_str("## Its plan, as it has marked it\n");
+            for line in self.plan {
+                text.push_str(&format!("{line}\n"));
+            }
+            text.push('\n');
+        }
         text.push_str(&format!("## Why you are asked\n{}\n", self.why.trim()));
         if let Some(question) = self.question.map(str::trim).filter(|q| !q.is_empty()) {
             text.push_str(&format!("\n## Its question\n{question}\n"));
@@ -1390,6 +1399,7 @@ mod tests {
             goal: "Fix the parser.\n\nThis is part of a larger goal: ship 1.0",
             why: "the executor asked a question",
             question: Some("Should empty input be an error?"),
+            plan: &["1. Read the parser [done]".to_string(), "2. Fix empty input [running]".to_string()],
             recent: &recent,
             failures: &failures,
             changed: Some(" M src/parser.rs"),
@@ -1398,6 +1408,7 @@ mod tests {
         .prompt();
         assert!(text.contains("You cannot call tools here"));
         assert!(text.contains("Fix the parser."));
+        assert!(text.contains("## Its plan, as it has marked it\n1. Read the parser [done]\n2. Fix empty input [running]\n"));
         assert!(text.contains("## Its question\nShould empty input be an error?"));
         assert!(text.contains("- shell: cargo test (failed)"));
         assert!(text.contains("- verify #1: cargo test: assertion failed"));
@@ -1407,6 +1418,7 @@ mod tests {
             goal: "Fix the parser.",
             why: "the executor looks stuck",
             question: None,
+            plan: &[],
             recent: &[],
             failures: &[],
             changed: None,
@@ -1414,6 +1426,7 @@ mod tests {
         }
         .prompt();
         assert!(!stuck.contains("## Its question"));
+        assert!(!stuck.contains("## Its plan"));
         assert!(!stuck.contains("## Diff"));
     }
 }
