@@ -1633,6 +1633,9 @@ impl<'a> Supervisor<'a> {
             specs.extend(desktop.specs());
             prompt.push_str("\n\n");
             prompt.push_str(&desktop.prompt());
+        } else {
+            prompt.push_str("\n\n");
+            prompt.push_str(crate::desktop::NO_SCREEN_PROMPT);
         }
         if services.planner.is_some() {
             specs.extend(delegate::executor_specs());
@@ -4380,6 +4383,29 @@ impl<'a> Supervisor<'a> {
             return Ok(());
         }
 
+        // The screen is reached through the desktop tools, which act only inside the
+        // windows the person approved. A command that drives the mouse, keyboard, or
+        // windows itself, or runs a script that does, is refused before it runs.
+        if call.name == "shell" {
+            let command = str_arg(&args, "command");
+            let git = command.trim_start().to_ascii_lowercase().starts_with("git ");
+            if !git
+                && !is_read_only_command(command)
+                && let Some(why) = crate::desktop::drives_the_screen(command, &self.ctx.workdir)
+            {
+                let content = self.screen_script_refusal(&why);
+                self.answer(
+                    step,
+                    call,
+                    false,
+                    &content,
+                    json!({"refused": true, "screen_script": why}),
+                )?;
+                self.remember(step, key, description, false);
+                return Ok(());
+            }
+        }
+
         // An identical repeat of an action this run has already tried twice without it
         // working is refused here, before it costs a step. This is the loop breaker: it
         // does not wait for the stuck signals, which need several steps to notice.
@@ -5930,6 +5956,25 @@ impl<'a> Supervisor<'a> {
     }
 
     /// How this planner hands work out, for its reminders.
+    /// What a model is told when it tries to drive the screen from a script: which tools
+    /// do that here, or that it has no screen and must say so instead.
+    fn screen_script_refusal(&self, why: &str) -> String {
+        let way = match self.desktop.as_deref() {
+            Some(d) if d.allow_control() => {
+                "Use your desktop tools instead: screenshot and ui_tree to look; click, type_text, press_key, scroll, drag, and desktop_batch to act; focus_window and wait_for_screen; open_app to start a program you built and open_browser for a web page. They act only inside the windows the person approved."
+            }
+            Some(_) => {
+                "Use your desktop tools to look: screenshot and ui_tree. This run may not use the mouse or keyboard, so do not try to; say in your report, or when you finish, that the work needs a run with control allowed."
+            }
+            None => {
+                "You have no desktop tools here, and must not reach the screen another way. Do the parts that need no screen, and say in your report, or when you finish, which parts need the screen."
+            }
+        };
+        format!(
+            "refused: {why}. Scripts and commands that drive the mouse, the keyboard, windows, or the screen are never run. {way}"
+        )
+    }
+
     fn handoff_tools(&self) -> String {
         if self.specs.iter().any(|s| s.name == PARALLEL_TOOL) {
             format!("{PARALLEL_TOOL} for two or more pieces at once, each to its own executor, or {DELEGATE_TOOL} for one")
@@ -10002,5 +10047,34 @@ mod tests {
         assert_eq!(unclear.0, None);
         assert_eq!(unclear.1, None);
         assert_eq!(unclear.2.as_deref(), Some("It has done 3 of 5 steps."));
+    }
+
+    #[test]
+    fn a_script_that_drives_the_screen_is_refused_before_it_runs() {
+        let mut h = Harness::new();
+        std::fs::write(h.path("helper.py"), "import pyautogui\npyautogui.click(10, 10)\n").unwrap();
+        let contract = GoalContract::new("click the button in the app", 40, 600);
+        let mut model = script(json!([
+            call("shell", json!({"command": "python helper.py"})),
+            call("shell", json!({"command": "python -c \"from pynput.mouse import Controller\""})),
+            call("finish", json!({"summary": "needs the screen"})),
+        ]));
+        h.start(&mut model, contract, settings());
+        let system = model.requests()[0].messages[0].text();
+        assert!(system.contains("you have no desktop tools here"), "{system}");
+        let refused: Vec<Value> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .filter(|r| r["name"] == "shell")
+            .cloned()
+            .collect();
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        for r in &refused {
+            assert_eq!(r["refused"], true, "{r:?}");
+            assert!(r["screen_script"].is_string(), "{r:?}");
+            let content = r["content"].as_str().unwrap();
+            assert!(content.contains("never run") && content.contains("no desktop tools"), "{content}");
+        }
+        assert!(refused[0]["content"].as_str().unwrap().contains("helper.py"));
     }
 }
