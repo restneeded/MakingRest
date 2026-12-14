@@ -68,6 +68,9 @@ pub struct ReSection {
     pub max_output_bytes: Option<usize>,
     /// Longest one REA call may take, in seconds. Default 180.
     pub call_timeout_secs: Option<u64>,
+    /// Longest opening a binary in REA may take, in seconds: it analyzes the whole
+    /// program. Default 1200.
+    pub open_timeout_secs: Option<u64>,
     /// Also ask REA to load only the probed target's tool families. Default off.
     pub server_side_families: Option<bool>,
     /// Folders where an app or game writes its own logs, read by `re_crash_logs`.

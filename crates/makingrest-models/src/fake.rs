@@ -45,6 +45,8 @@ pub struct FakeModel {
     steps: Vec<FakeStep>,
     next: usize,
     requests: Vec<ModelRequest>,
+    /// For each request, whether it came through `complete_live`.
+    streamed: Vec<bool>,
 }
 
 impl FakeModel {
@@ -53,7 +55,13 @@ impl FakeModel {
             steps,
             next: 0,
             requests: Vec::new(),
+            streamed: Vec::new(),
         }
+    }
+
+    /// For each request so far, whether it was sent to stream, as the live view needs.
+    pub fn streamed(&self) -> &[bool] {
+        &self.streamed
     }
 
     /// Reads a script: a JSON array of steps such as
@@ -106,6 +114,7 @@ impl ModelProvider for FakeModel {
 
     fn complete(&mut self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
         self.requests.push(request.clone());
+        self.streamed.push(false);
         let step = self
             .steps
             .get(self.next)
@@ -113,6 +122,19 @@ impl ModelProvider for FakeModel {
             .ok_or(ModelError::ScriptExhausted)?;
         self.next += 1;
         Ok(response(step, self.next))
+    }
+
+    fn complete_live(
+        &mut self,
+        request: &ModelRequest,
+        live: &mut dyn FnMut(crate::LiveDelta),
+    ) -> Result<ModelResponse, ModelError> {
+        let _ = live;
+        let reply = self.complete(request);
+        if let Some(last) = self.streamed.last_mut() {
+            *last = true;
+        }
+        reply
     }
 }
 

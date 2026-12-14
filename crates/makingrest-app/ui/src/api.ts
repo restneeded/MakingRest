@@ -68,6 +68,8 @@ export interface DraftView {
   step: number; thinking: string; text: string; tools: string[]; tool_input_chars: number; updated_ms: number;
   /** Set while an executor writes: which handed off piece of work. */
   executor?: number;
+  /** The planner is answering that executor's question. */
+  consult?: boolean;
 }
 export interface Queued { id: string; at_ms: number; text: string; }
 export interface SendResult { queued: boolean; continued: boolean; }
