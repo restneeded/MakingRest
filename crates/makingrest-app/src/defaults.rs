@@ -5,6 +5,7 @@
 
 use crate::backend::{config_path, load_config};
 use makingrest_core::MemoryBudgets;
+use makingrest_models::Effort;
 use makingrest_models::config::{Config, MemorySection};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -21,6 +22,11 @@ pub struct Defaults {
     /// A cheaper model the run's model hands the work to, from `[roles] executor`. Set,
     /// the default model plans and this one does the hands-on work.
     pub executor: Option<String>,
+    /// How hard the run's model thinks, from `[roles] planner_effort`: low, medium, high,
+    /// xhigh, or max. None leaves it to the model and provider entries.
+    pub effort: Option<String>,
+    /// How hard the executor thinks, from `[roles] executor_effort`.
+    pub executor_effort: Option<String>,
     pub allow_control: bool,
     pub apps: Vec<String>,
     pub windows: Vec<String>,
@@ -57,6 +63,8 @@ impl Default for Defaults {
         Defaults {
             model: None,
             executor: None,
+            effort: None,
+            executor_effort: None,
             allow_control: false,
             apps: Vec::new(),
             windows: Vec::new(),
@@ -127,6 +135,8 @@ pub fn read(state_dir: &Path) -> Result<Defaults, String> {
     Ok(Defaults {
         model: config.default_model,
         executor: config.roles.executor,
+        effort: config.roles.planner_effort.map(|e| e.as_str().to_string()),
+        executor_effort: config.roles.executor_effort.map(|e| e.as_str().to_string()),
         allow_control: run.allow_control.unwrap_or(false),
         apps: run.apps,
         windows: run.windows,
@@ -243,11 +253,24 @@ pub fn apply(raw: &str, d: &Defaults) -> Result<String, String> {
         );
     }
     set_int(section(&mut doc, "compaction")?, "compact_at", d.compact_at);
-    set_str(
-        section(&mut doc, "roles")?,
-        "executor",
-        d.executor.as_deref(),
-    );
+    {
+        let roles = section(&mut doc, "roles")?;
+        set_str(roles, "executor", d.executor.as_deref());
+        for (key, effort) in [
+            ("planner_effort", &d.effort),
+            ("executor_effort", &d.executor_effort),
+        ] {
+            let effort = effort.as_deref().map(str::trim).filter(|e| !e.is_empty());
+            if let Some(e) = effort
+                && Effort::parse(e).is_none()
+            {
+                return Err(format!(
+                    "Effort must be low, medium, high, xhigh, or max, not `{e}`."
+                ));
+            }
+            set_str(roles, key, effort.map(|e| Effort::parse(e).unwrap().as_str()));
+        }
+    }
     {
         let memory = section(&mut doc, "memory")?;
         // Memory, capture, and curation are on by default, so only the off states are
@@ -456,6 +479,35 @@ path = \"mem.db\"",
         assert_eq!(saved.memory_curate, "rules");
         assert!(!saved.capture_wins);
         assert_eq!(saved.memory_budget, "low");
+    }
+
+    #[test]
+    fn effort_for_each_model_writes_its_role_key_and_reads_back() {
+        let raw = "[roles]\nexecutor = \"anthropic:claude-haiku-5-5\"\n";
+        let d = Defaults {
+            executor: Some("anthropic:claude-haiku-5-5".into()),
+            effort: Some("High".into()),
+            executor_effort: Some("low".into()),
+            ..Default::default()
+        };
+        let text = apply(raw, &d).unwrap();
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(config.roles.planner_effort, Some(Effort::High));
+        assert_eq!(config.roles.executor_effort, Some(Effort::Low));
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = save(dir.path(), &d).unwrap();
+        assert_eq!(saved.effort.as_deref(), Some("high"));
+        assert_eq!(saved.executor_effort.as_deref(), Some("low"));
+
+        // The model's own default writes nothing.
+        let cleared = apply(&text, &Defaults { executor: d.executor.clone(), ..Default::default() }).unwrap();
+        let config = Config::parse(&cleared).unwrap();
+        assert_eq!(config.roles.planner_effort, None);
+        assert_eq!(config.roles.executor_effort, None);
+
+        let bad = Defaults { effort: Some("extreme".into()), ..Default::default() };
+        assert!(apply("", &bad).unwrap_err().contains("extreme"));
     }
 
     #[test]

@@ -232,12 +232,14 @@ struct SendResult {
 }
 
 /// Sends a message to a run. A run that is going reads it at its next step. A run that
-/// has ended or stopped is continued with it, as a follow up.
+/// has ended or stopped is continued with it, as a follow up. With `executor`, the message
+/// goes to that executor of the planner's run instead, which reads it at its next step.
 #[tauri::command]
 async fn send_message(
     state: State<'_, AppState>,
     id: String,
     text: String,
+    executor: Option<u32>,
 ) -> Result<SendResult, String> {
     if !backend::valid_run_id(&id) {
         return Err(format!("`{id}` is not a run id"));
@@ -245,6 +247,13 @@ async fn send_message(
     let run_dir = paths::run_dir(&state.state_dir, &id);
     if !paths::events_path(&state.state_dir, &id).is_file() {
         return Err(format!("There is no run `{id}`."));
+    }
+    if let Some(number) = executor {
+        inbox::push(&backend::executor_inbox(&state.state_dir, &id, number), &text)?;
+        return Ok(SendResult {
+            queued: true,
+            continued: false,
+        });
     }
     inbox::push(&run_dir, &text)?;
     let live = {

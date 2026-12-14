@@ -1,6 +1,6 @@
 import { api, DraftView, RoleTokens, RunDetail, Task, TokenStats } from "../api";
 import { runMemoryCard } from "./memory";
-import { Timeline, nowLine, planPanel } from "./steps";
+import { Timeline, nowLine, paneGrip, planPanel } from "./steps";
 import { h, clear, status, short, when, duration, toast, errorText, count, costText } from "../dom";
 import type { App } from "../main";
 
@@ -86,7 +86,15 @@ export function runView(app: App, id: string): HTMLElement {
   const headBox = h("div");
   // Each executor's chat goes below the planner's, one per executor run.
   const chats = h("div.exec-chats");
-  const steps = new Timeline(false, chats);
+  const steps = new Timeline(false, chats, async (executor, text) => {
+    try {
+      await api.send(id, text, executor);
+      toast(`Sent to executor ${executor}. It reads it at its next step.`);
+    } catch (e) {
+      toast(errorText(e), true);
+      throw e; // keeps the text in the executor's box
+    }
+  });
   const timeline = steps.el;
   // Which rows show, kept between runs and sessions.
   type Filter = "all" | "steps" | "problems";
@@ -154,11 +162,13 @@ export function runView(app: App, id: string): HTMLElement {
   const outputBox = h("div");
   side.append(contextBox, checksBox, shotsBox, memBox, outputBox);
   const trailTitle = h("h3", "Steps and chat");
-  body.append(headBox, h("div.grid-2",
-    h("div.chats",
-      h("div.card.trail-card", h("div.card-head", trailTitle, filterBox), nowBox, planBox, trail, composer),
-      chats),
-    side));
+  // The planner's chat is a pane: its plan stays on top while its trail scrolls, and the
+  // bar at its bottom sets its height once executors' chats are below it.
+  const plannerPane = h("div.card.trail-card.pane",
+    h("div.card-head", trailTitle, filterBox), nowBox, planBox, trail, composer);
+  plannerPane.append(paneGrip(plannerPane, "plannerPaneHeight"));
+  const column = h("div.chats", plannerPane, chats);
+  body.append(headBox, h("div.grid-2", column, side));
 
   let nextSeq = 0;
   let timer = 0;
@@ -423,6 +433,7 @@ export function runView(app: App, id: string): HTMLElement {
       renderHead(d);
       clear(contextBox, contextCard(d.summary.tokens, running, d.summary.roles || []));
       trailTitle.textContent = chats.childElementCount ? "Planner chat" : "Steps and chat";
+      column.classList.toggle("has-exec", chats.childElementCount > 0);
       renderPlan();
       clear(queuedBox, d.queued.map((q) => h("div.chat.you.waiting", h("div.bubble",
         h("div.who", "You \u00b7 waiting for the next step"), h("div.text", q.text)))));

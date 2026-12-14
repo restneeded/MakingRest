@@ -740,6 +740,18 @@ pub fn run_stamp(state_dir: &Path, id: &str) -> String {
     )
 }
 
+/// Where a message to executor `number` of run `id` goes: the run folder of an executor
+/// working side by side in a process of its own, or its box inside the planner's run
+/// folder when it runs in the planner's process.
+pub fn executor_inbox(state_dir: &Path, id: &str, number: u32) -> PathBuf {
+    let own = format!("{id}-x{number}");
+    if paths::is_executor_run(state_dir, &own) {
+        paths::run_dir(state_dir, &own)
+    } else {
+        inbox::executor_box(&paths::run_dir(state_dir, id), number)
+    }
+}
+
 /// The run folders of the executors a planner's run started in processes of their own,
 /// for `delegate_parallel`. Only a run that has made worktrees has any, so other runs
 /// cost one folder check.

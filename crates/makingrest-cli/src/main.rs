@@ -1129,7 +1129,7 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         effort: if is_executor {
             config.roles.executor_effort
         } else {
-            config.roles.planner_effort.filter(|_| planning)
+            config.roles.planner_effort
         },
     };
     let parsed = parse_model_spec(&spec)?;
@@ -1649,11 +1649,10 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
     if let Some(e) = &args.executor {
         settings.executor_spec = Some(storable_spec(&parse_model_spec(e)?, e)?);
     }
-    let planning = settings.executor_spec.is_some();
     let overrides = Overrides {
         base_url: args.base_url.clone(),
         api_key_env: args.api_key_env.clone(),
-        effort: config.roles.planner_effort.filter(|_| planning),
+        effort: config.roles.planner_effort,
     };
     let mut model = build_model(parsed, &config, &overrides, skip)?;
     let mut executor = match &settings.executor_spec {

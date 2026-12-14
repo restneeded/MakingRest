@@ -86,8 +86,8 @@ pub struct RolesSection {
     /// The executor, as a spec. Setting it turns planning on for every run, unless the
     /// run is started with `--no-executor`.
     pub executor: Option<String>,
-    /// Effort for the planner, which wins over the effort in the provider and model
-    /// entries. Applies only when the run has an executor.
+    /// Effort for the run's model, the planner when the run hands work off. It wins over
+    /// the effort in the provider and model entries.
     pub planner_effort: Option<Effort>,
     /// Effort for the executor.
     pub executor_effort: Option<Effort>,

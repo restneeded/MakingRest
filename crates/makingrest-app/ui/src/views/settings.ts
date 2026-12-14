@@ -91,6 +91,26 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
     onChange: (spec) => { d.executor = spec || null; },
   }).el;
 
+  // How hard each model thinks. The model's own default writes nothing.
+  const effortPicker = (get: () => string | null, set: (v: string | null) => void) => {
+    const box = h("div.seg");
+    const render = () => {
+      const b = (v: string | null, text: string, tip: string) =>
+        h(`button${get() === v ? ".on" : ""}`, { type: "button", title: tip, onclick: () => { set(v); render(); } }, text);
+      clear(box,
+        b(null, "Model default", "Send no effort; the model or provider entry decides"),
+        b("low", "Low", "Fastest and cheapest, least thinking"),
+        b("medium", "Medium", "Some thinking"),
+        b("high", "High", "Thinks carefully"),
+        b("xhigh", "Extra high", "Thinks longer still"),
+        b("max", "Max", "As much thinking as the model allows"));
+    };
+    render();
+    return box;
+  };
+  const effort = effortPicker(() => d.effort, (v) => { d.effort = v; });
+  const executorEffort = effortPicker(() => d.executor_effort, (v) => { d.executor_effort = v; });
+
   // Apps it may control: typed names plus a picker of what is open now.
   const appsBox = h("div");
   const renderApps = () => clear(appsBox, listEditor(d.apps, "notepad.exe"),
@@ -155,7 +175,9 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
     h("section",
       h("div.section-title", h("span.num", "I"), h("h2", "Model")),
       row("Default model", "The model a run uses unless you pick another one for that run. Models that still need a key say so.", model),
-      row("Executor", "A cheaper model to hand the hands-on work to. With one set, the model above plans: it looks around, writes a plan, and delegates each piece to this one, then checks the result.", executor)),
+      row("Effort", "How hard the model above thinks on each step. With an executor set, this is the planner's effort. Higher effort is slower and costs more. Models without an effort setting ignore it, and OpenAI style providers stop at high.", effort),
+      row("Executor", "A cheaper model to hand the hands-on work to. With one set, the model above plans: it looks around, writes a plan, and delegates each piece to this one, then checks the result.", executor),
+      row("Executor effort", "How hard the executor thinks on each step. Used only when an executor is set.", executorEffort)),
     h("section",
       h("div.section-title", h("span.num", "II"), h("h2", "Your computer")),
       row("Let it use the mouse and keyboard", "Off means it can look at the screen but never clicks or types. On, it acts only inside the apps below. Ctrl+Alt+Backspace stops it at any time.",
