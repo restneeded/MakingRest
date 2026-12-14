@@ -591,6 +591,9 @@ struct RunState {
     /// Step budget warnings already given, by steps left when given.
     #[serde(default)]
     budget_warned: Vec<u32>,
+    /// Files this executor run changed, for ticking its plan off as it works.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    plan_changed: Vec<String>,
     /// The planner's hands-on calls refused since its last handoff.
     #[serde(default)]
     hands_on_refused: u32,
@@ -1084,7 +1087,8 @@ pub fn start_run(
                 status: StepStatus::Pending,
             })
             .collect();
-        if !sup.state.plan.is_empty() {
+        if let Some(first) = sup.state.plan.first_mut() {
+            first.status = StepStatus::Running;
             sup.event(EventKind::Plan, delegate::plan_event(&sup.state.plan, "handoff"))?;
         }
     }
@@ -1940,6 +1944,7 @@ impl<'a> Supervisor<'a> {
             desktop.shutdown();
         }
         self.debrief()?;
+        self.settle_plan(&outcome)?;
         self.capture_at_end(&outcome)?;
         self.save()?;
         let elapsed = self.elapsed();
@@ -2443,6 +2448,78 @@ impl<'a> Supervisor<'a> {
         Ok(())
     }
 
+    /// Ticks an executor's plan off as it works, so the person sees it move even when the
+    /// executor does not mark it: a step whose named files have all been changed is
+    /// done, and the first step not settled is the one running. The executor's own marks
+    /// win: a step it marked is not touched again here.
+    fn tick_plan(&mut self, path: &str) -> Result<(), SupervisorError> {
+        if self.settings.executor_of.is_none() || self.state.plan.is_empty() {
+            return Ok(());
+        }
+        let changed = delegate::norm_path(path);
+        if !self.state.plan_changed.contains(&changed) {
+            self.state.plan_changed.push(changed);
+        }
+        let before = self.state.plan.clone();
+        for step in &mut self.state.plan {
+            if !matches!(step.status, StepStatus::Pending | StepStatus::Running) {
+                continue;
+            }
+            let files = delegate::action_files(&step.title);
+            if !files.is_empty()
+                && files.iter().all(|f| {
+                    self.state
+                        .plan_changed
+                        .iter()
+                        .any(|c| delegate::same_file(c, f))
+                })
+            {
+                step.status = StepStatus::Done;
+            }
+        }
+        self.point_plan();
+        if self.state.plan != before {
+            self.event(EventKind::Plan, delegate::plan_event(&self.state.plan, "progress"))?;
+        }
+        Ok(())
+    }
+
+    /// Marks the first step that is not settled as the one running, and no other.
+    fn point_plan(&mut self) {
+        let mut first = true;
+        for step in &mut self.state.plan {
+            match step.status {
+                StepStatus::Pending | StepStatus::Running if first => {
+                    step.status = StepStatus::Running;
+                    first = false;
+                }
+                StepStatus::Running => step.status = StepStatus::Pending,
+                _ => {}
+            }
+        }
+    }
+
+    /// At the end of an executor's run, its plan shows how it ended: all done when the
+    /// run finished or passed its checks, and the step it was on failed otherwise.
+    fn settle_plan(&mut self, outcome: &Outcome) -> Result<(), SupervisorError> {
+        if self.settings.executor_of.is_none() || self.state.plan.is_empty() {
+            return Ok(());
+        }
+        let done = matches!(outcome, Outcome::Verified { .. } | Outcome::Finished { .. });
+        let before = self.state.plan.clone();
+        for step in &mut self.state.plan {
+            match step.status {
+                StepStatus::Pending | StepStatus::Running if done => step.status = StepStatus::Done,
+                StepStatus::Running => step.status = StepStatus::Failed,
+                _ => {}
+            }
+        }
+        if self.state.plan != before {
+            self.event(EventKind::Plan, delegate::plan_event(&self.state.plan, "ended"))?;
+        }
+        Ok(())
+    }
+
     /// Handles `mark_step`: an executor marks steps of its own plan.
     fn mark_tool(&mut self, step: u32, call: &ToolCall) -> Result<(), SupervisorError> {
         self.log_call(step, call)?;
@@ -2477,6 +2554,9 @@ impl<'a> Supervisor<'a> {
         let status = status.unwrap_or(StepStatus::Done);
         for n in &numbers {
             self.state.plan[*n as usize - 1].status = status;
+        }
+        if status != StepStatus::Running {
+            self.point_plan();
         }
         self.event(EventKind::Plan, delegate::plan_event(&self.state.plan, "executor"))?;
         let done = self.state.plan.iter().filter(|s| s.settled()).count();
@@ -4005,6 +4085,9 @@ impl<'a> Supervisor<'a> {
         let changed = matches!((&before, &after), (Some(a), Some(b)) if a != b);
         if result.ok && changed {
             self.state.last_progress = step;
+            if let Some(path) = args.get("path").and_then(Value::as_str) {
+                self.tick_plan(path)?;
+            }
         }
         if let Some(hash) = extra["screen_hash"].as_str() {
             self.step_screen = Some(hash.to_string());
@@ -8541,6 +8624,46 @@ mod tests {
     }
 
     #[test]
+    fn an_executor_plan_ticks_off_as_its_files_change_without_marks() {
+        let mut h = Harness::new();
+        let contract = GoalContract::new("two files", 30, 600);
+        let mut planner = script(json!([
+            call("delegate", json!({"task": "Write a and b.", "actions": [
+                "In a.txt, write the first fixture line",
+                "In notes/b.txt, write the second fixture line",
+                "Report what was written in both files",
+            ]})),
+            call("delegate", json!({"task": "Write c.", "actions": [
+                "In c.txt, write the third fixture line",
+                "In d.txt, write the fourth fixture line",
+            ]})),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        let mut executor = script(json!([
+            call("write_file", json!({"path": "a.txt", "content": "a"})),
+            call("write_file", json!({"path": "notes/b.txt", "content": "b"})),
+            call("finish", json!({"summary": "wrote a and b"})),
+            // The second executor changes c.txt, then stops before d.txt.
+            call("write_file", json!({"path": "c.txt", "content": "c"})),
+        ]));
+        h.start_planning(&mut planner, &mut executor, contract);
+        let statuses: Vec<Vec<String>> = executor_events(&h, EventKind::Plan)
+            .iter()
+            .map(|p| p["steps"].as_array().unwrap().iter().map(|s| s["status"].as_str().unwrap().to_string()).collect())
+            .collect();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(statuses[0], s(&["running", "pending", "pending"]));
+        assert_eq!(statuses[1], s(&["done", "running", "pending"]));
+        assert_eq!(statuses[2], s(&["done", "done", "running"]));
+        // Finishing settles the rest.
+        assert_eq!(statuses[3], s(&["done", "done", "done"]));
+        // A run that ends without finishing shows the step it was on as failed.
+        assert_eq!(statuses[4], s(&["running", "pending"]));
+        assert_eq!(statuses[5], s(&["done", "running"]));
+        assert_eq!(statuses.last().unwrap(), &s(&["done", "failed"]));
+    }
+
+    #[test]
     fn an_executor_gets_its_own_plan_and_marks_it() {
         let mut h = Harness::new();
         let contract = GoalContract::new("a file", 30, 600);
@@ -8571,7 +8694,7 @@ mod tests {
             .map(|p| p["steps"].as_array().unwrap().iter().map(|s| s["status"].as_str().unwrap()).collect())
             .collect();
         assert_eq!(plans[0]["why"], "handoff");
-        assert_eq!(statuses[0], vec!["pending", "pending"]);
+        assert_eq!(statuses[0], vec!["running", "pending"]);
         assert_eq!(statuses.last().unwrap(), &vec!["done", "done"]);
         // The planner's own plan is apart from it.
         assert_eq!(h.plan_statuses().last().unwrap(), &vec!["done"]);

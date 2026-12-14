@@ -184,6 +184,55 @@ pub const MAX_HANDOFF_STEPS: u32 = 500;
 /// The line in an executor's goal that starts its plan.
 pub const PLAN_MARKER: &str = "Your plan, in order:";
 
+/// A path in a form that compares: forward slashes, lower case, no leading `./`.
+pub fn norm_path(path: &str) -> String {
+    let p = path.trim().replace('\\', "/").to_ascii_lowercase();
+    p.trim_start_matches("./").trim_end_matches('/').to_string()
+}
+
+/// The files an action names, such as `src/config.rs` in "In src/config.rs, add load()".
+/// A word counts when it has a folder in it or ends in a short extension of letters.
+pub fn action_files(action: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for word in action.split_whitespace() {
+        let word = word.trim_matches(|c: char| {
+            matches!(c, '`' | '"' | '\'' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}')
+        });
+        let word = word.trim_end_matches('.');
+        if word.is_empty() || word.contains("::") || word.contains("://") || word.contains('(') {
+            continue;
+        }
+        let last = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        let ext_ok = last.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                // Not an abbreviation such as "e.g".
+                && !(stem.len() == 1 && ext.len() == 1)
+                && (1..=6).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                && ext.chars().any(|c| c.is_ascii_alphabetic())
+        });
+        let folder = (word.contains('/') || word.contains('\\'))
+            && word.chars().any(|c| c.is_ascii_alphabetic());
+        if ext_ok || folder {
+            let p = norm_path(word);
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Whether a changed file is one an action names, either way round, since the planner
+/// may name a file by its path from the project's top or by a shorter path.
+pub fn same_file(changed: &str, named: &str) -> bool {
+    changed == named
+        || changed.ends_with(&format!("/{named}"))
+        || named.ends_with(&format!("/{changed}"))
+        || (named.ends_with('/') && changed.starts_with(named))
+        || changed.starts_with(&format!("{named}/"))
+}
+
 /// The actions of the plan the runtime wrote into an executor's goal, in order.
 pub fn goal_actions(goal: &str) -> Vec<String> {
     let Some(at) = goal.find(PLAN_MARKER) else {
@@ -1040,6 +1089,19 @@ mod tests {
         let fat: Vec<String> = (0..9).map(|i| format!("In src/config.rs, add helper number {i}")).collect();
         assert!(with("actions", json!(fat))[0].contains("has 9 actions"));
         assert!(with("checks", json!([]))[0].contains("no check"));
+    }
+
+    #[test]
+    fn an_action_names_its_files() {
+        assert_eq!(
+            action_files("In src/config.rs, add `pub fn load(path: &Path)` that reads Config.toml."),
+            vec!["src/config.rs", "config.toml"]
+        );
+        assert_eq!(action_files("In `src\\net\\client.rs`, call Config::default()"), vec!["src/net/client.rs"]);
+        assert!(action_files("Bump the version to 1.2 and add e.g. a test").is_empty());
+        assert!(same_file("crates/app/src/config.rs", "src/config.rs"));
+        assert!(same_file("src/ui/menu.rs", "src/ui"));
+        assert!(!same_file("src/config.rs", "src/main.rs"));
     }
 
     #[test]
