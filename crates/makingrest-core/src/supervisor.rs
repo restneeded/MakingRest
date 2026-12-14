@@ -249,9 +249,32 @@ fn split_hint(outcome: &str) -> &'static str {
     }
 }
 
+/// The context prefix of a memory fact about files that change together.
+const COUPLED: &str = "files that change together:";
+
+/// The files or folders an executor's goal says it owns, from the area line the runtime
+/// adds to its task.
+fn goal_area(goal: &str) -> Vec<String> {
+    for marker in ["This step's area is: ", "You own only these files and folders: "] {
+        if let Some(at) = goal.find(marker) {
+            let rest = &goal[at + marker.len()..];
+            let end = rest.find(". ").or_else(|| rest.find(".\n")).unwrap_or(rest.len());
+            return rest[..end]
+                .trim_end_matches('.')
+                .split(", ")
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
 /// A handoff's task without what the runtime added to it: the team brief and the area.
 fn bare_task(task: &str) -> &str {
     let cut = [
+        "\n\nThis is one part of a larger goal",
         "\n\nThe team:",
         "\n\nThis step's area",
         "\n\nYou own only",
@@ -1635,7 +1658,7 @@ impl<'a> Supervisor<'a> {
     ) -> Result<Rendered, SupervisorError> {
         let open = self.state.open_failures.last().cloned();
         let criterion = self.current_criterion()?;
-        let mut text = self.contract.goal.clone();
+        let mut text = self.memory_focus().to_string();
         if let Some(task) = self
             .tasks
             .tasks(&self.run_id)?
@@ -1657,23 +1680,147 @@ impl<'a> Supervisor<'a> {
         Ok(self.render_fresh(&briefing, BRIEFING_HEADER, max_tokens, max_records))
     }
 
-    /// A retrieval query for this run: its scope, platform, and the paths touched lately.
+    /// A retrieval query for this run: its scope, platform, the paths touched lately, and
+    /// for an executor with an area, the files it owns.
     fn memory_query(&self, text: String, fingerprint: Option<Fingerprint>) -> Query {
         let step = self.steps;
+        let mut paths: Vec<String> = self
+            .state
+            .touched
+            .iter()
+            .filter(|(_, s)| step.saturating_sub(*s) < TOUCHED_STEPS)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for owned in goal_area(&self.contract.goal) {
+            if !paths.contains(&owned) {
+                paths.push(owned);
+            }
+        }
         Query {
             text,
             fingerprint,
             scope: Some(self.scope.clone()),
             platform: Some(self.platform),
-            paths: self
-                .state
-                .touched
-                .iter()
-                .filter(|(_, s)| step.saturating_sub(*s) < TOUCHED_STEPS)
-                .map(|(p, _)| p.clone())
-                .collect(),
+            paths,
             ..Query::default()
         }
+    }
+
+    /// What memory is about in this run: the goal, or for an executor its own task,
+    /// without the project brief, team news, and plan the runtime added to it. Those are
+    /// the same for every executor and would drown the task in retrieval and in notes.
+    fn memory_focus(&self) -> &str {
+        if self.settings.executor_of.is_some() {
+            bare_task(&self.contract.goal)
+        } else {
+            &self.contract.goal
+        }
+    }
+
+    /// Keeps what a side by side merge showed: the files an executor had to change
+    /// outside its area change together with its area. Recorded once per pair, so later
+    /// plans keep them in one step.
+    fn remember_coupling(&mut self, owns: &[String], strays: &[String]) -> Result<(), SupervisorError> {
+        if owns.is_empty() || strays.is_empty() {
+            return Ok(());
+        }
+        let context = format!("{COUPLED} {} | {}", owns.join(", "), strays.join(", "));
+        if self.coupled_files()?.iter().any(|(a, b)| {
+            a.join(", ") == owns.join(", ") && b.join(", ") == strays.join(", ")
+        }) {
+            return Ok(());
+        }
+        let body = RecordBody {
+            kind: RecordKind::Fact,
+            source: Source::Runtime,
+            scope: self.scope.clone(),
+            platforms: Vec::new(),
+            fingerprint: None,
+            context,
+            error: None,
+            note: format!(
+                "Changing {} also needed changes to {}. Give them to the same plan step, or make one step need the other; do not split them across executors working at the same time.",
+                owns.join(", "),
+                strays.join(", ")
+            ),
+            attempted_fix: None,
+            outcome: FixOutcome::Untried,
+            evidence: vec![Evidence::Run(self.run_id.clone())],
+            linked: Vec::new(),
+            meta: RecordMeta::new(Origin::RuntimeFailure),
+        };
+        let id = self.memory.record(body)?;
+        self.event(
+            EventKind::Memory,
+            json!({"step": self.steps, "action": "coupling_recorded", "record": id.0, "owns": owns, "also": strays}),
+        )?;
+        Ok(())
+    }
+
+    /// Files earlier runs found change together, from memory: pairs of path lists.
+    fn coupled_files(&self) -> Result<Vec<(Vec<String>, Vec<String>)>, SupervisorError> {
+        let query = Query {
+            text: COUPLED.to_string(),
+            scope: Some(self.scope.clone()),
+            kinds: vec![RecordKind::Fact],
+            max_records: 50,
+            max_tokens: 20_000,
+            ..Query::default()
+        };
+        let split = |s: &str| -> Vec<String> {
+            s.split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        Ok(self
+            .memory
+            .query(&query)?
+            .into_iter()
+            .filter_map(|r| {
+                let rest = r.body.context.strip_prefix(COUPLED)?;
+                let (a, b) = rest.split_once(" | ")?;
+                Some((split(a), split(b)))
+            })
+            .collect())
+    }
+
+    /// Warnings for a plan that hands files known to change together to steps that would
+    /// run at the same time.
+    fn coupling_warnings(&self, plan: &[delegate::PlanStep]) -> Vec<String> {
+        let together = parallel::independent_steps(plan);
+        if together.len() < 2 {
+            return Vec::new();
+        }
+        let Ok(pairs) = self.coupled_files() else {
+            return Vec::new();
+        };
+        let covers = |step: u32, paths: &[String]| -> bool {
+            let owns: Vec<String> = plan[step as usize - 1]
+                .owns
+                .iter()
+                .filter_map(|p| parallel::claim_key(p))
+                .collect();
+            paths.iter().filter_map(|p| parallel::claim_key(p)).any(|k| {
+                owns.iter().any(|o| parallel::claims_overlap(o, &k))
+            })
+        };
+        let mut out = Vec::new();
+        for (a, b) in pairs {
+            for &x in &together {
+                for &y in &together {
+                    if x != y && covers(x, &a) && covers(y, &b) {
+                        out.push(format!(
+                            "memory says {} and {} change together, but steps {x} and {y} would split them across executors working at the same time; put them in one step, or make one need the other",
+                            a.join(", "),
+                            b.join(", ")
+                        ));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Whether the model followed a record often enough in this run to have learned it.
@@ -2245,6 +2392,9 @@ impl<'a> Supervisor<'a> {
                     return Ok(());
                 }
                 let mut content = format!("The plan has {} steps.", plan.len());
+                for warning in self.coupling_warnings(&plan) {
+                    content.push_str(&format!(" Warning: {warning}."));
+                }
                 let together = parallel::independent_steps(&plan);
                 if side_by_side && !together.is_empty() {
                     let list: Vec<String> = together.iter().map(u32::to_string).collect();
@@ -2850,6 +3000,7 @@ impl<'a> Supervisor<'a> {
                 })
                 .collect();
             let strays = delegate::outside_area(&changed, &owns);
+            self.remember_coupling(&owns, &strays)?;
             let crosswork = if strays.is_empty() {
                 String::new()
             } else {
@@ -4545,8 +4696,8 @@ impl<'a> Supervisor<'a> {
         let action = ActionDescriptor {
             kind: ActionKind::Verifier,
             summary: match &open {
-                Some(o) => format!("{} {}", self.contract.goal, o.key),
-                None => self.contract.goal.clone(),
+                Some(o) => format!("{} {}", self.memory_focus(), o.key),
+                None => self.memory_focus().to_string(),
             },
             fingerprint: open
                 .as_ref()
@@ -4675,7 +4826,7 @@ impl<'a> Supervisor<'a> {
             error: None,
             note: redact(&format!(
                 "Working on \"{}\", {path} did not get check #{criterion} to pass.",
-                self.contract.goal
+                clip_line(self.memory_focus(), 200)
             ))
             .as_str()
             .to_string(),
@@ -8014,6 +8165,14 @@ mod tests {
             logs: state.path().to_path_buf(),
             launched: Default::default(),
         };
+        let step = |title: &str, owns: &str| {
+            json!({"title": title, "owns": [owns], "checks": ["exit 1"],
+                "detail": format!("{owns} is one of the fixture files; nothing else reads it yet."),
+                "actions": [
+                    format!("In {owns}, replace the single line with its upper case form"),
+                    format!("In {owns}, keep the trailing newline after the line"),
+                ]})
+        };
         let mut planner = script(json!([
             call(
                 "delegate_parallel",
@@ -8022,6 +8181,11 @@ mod tests {
                     {"task": "Add c.", "owns": ["c.txt"]},
                 ]})
             ),
+            // A later plan that splits a.txt and b.txt across side by side steps is warned.
+            call("update_plan", json!({
+                "brief": "Fixture files in a test repository, each one short line ending in a newline; only the checks read them, and no code depends on their contents.",
+                "steps": [step("Upper a", "a.txt"), step("Upper b", "b.txt")],
+            })),
             call("finish", json!({"summary": "done"})),
         ]));
         run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
@@ -8037,6 +8201,36 @@ mod tests {
             "{content}"
         );
         assert_eq!(content.matches("CROSSWORK").count(), 1);
+        // The coupling is remembered, and the next plan that splits it is warned.
+        let recorded = h
+            .events(EventKind::Memory)
+            .into_iter()
+            .filter(|m| m["action"] == "coupling_recorded")
+            .count();
+        assert_eq!(recorded, 1);
+        let plan = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .find(|r| r["name"] == "update_plan")
+            .unwrap()
+            .clone();
+        let said = plan["content"].as_str().unwrap();
+        assert_eq!(plan["ok"], true, "{said}");
+        assert!(
+            said.contains("Warning: memory says a.txt and b.txt change together, but steps 1 and 2"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn an_executor_s_memory_is_about_its_own_task_and_area() {
+        let task = "Add the parser.\n\nAbout the project, for every executor on it:\nA CLI.\n\nThis step's area is: src/parser, src/lexer.rs. Keep your changes inside it.\n\nThe team: you are one of several.";
+        let goal = delegate::executor_goal(task, "Build the tool");
+        assert_eq!(bare_task(&goal), "Add the parser.");
+        assert_eq!(goal_area(&goal), vec!["src/parser", "src/lexer.rs"]);
+        let side = "Change a.\n\nYou own only these files and folders: a.txt. Other executors are working.";
+        assert_eq!(goal_area(side), vec!["a.txt"]);
+        assert!(goal_area("Build the tool").is_empty());
     }
 
     #[test]

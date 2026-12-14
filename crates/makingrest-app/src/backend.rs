@@ -965,6 +965,36 @@ pub fn open_memory(state_dir: &Path) -> Result<Option<SqliteStore>, String> {
         .map_err(|e| format!("could not open {}: {e}", path.display()))
 }
 
+/// Deletes the memory database with its journal files, so the next run starts with no
+/// memory at all. The caller makes sure no run is going.
+pub fn memory_wipe(state_dir: &Path) -> Result<String, String> {
+    let config = load_config(state_dir).unwrap_or_default();
+    let path = memory_path(state_dir, &config);
+    if !path.exists() {
+        return Ok("Memory was already empty.".into());
+    }
+    let records = memory_list(state_dir, true).map(|r| r.len()).unwrap_or(0);
+    let mut files = vec![path.clone()];
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = path.clone().into_os_string();
+        name.push(suffix);
+        files.push(PathBuf::from(name));
+    }
+    for file in files.iter().filter(|f| f.exists()) {
+        fs::remove_file(file).map_err(|e| {
+            format!(
+                "could not delete {}: {e}. If a run is going, stop it, then try again.",
+                file.display()
+            )
+        })?;
+    }
+    Ok(match records {
+        0 => "Memory wiped.".to_string(),
+        1 => "Memory wiped: 1 record removed.".to_string(),
+        n => format!("Memory wiped: {n} records removed."),
+    })
+}
+
 pub fn memory_list(state_dir: &Path, include_inactive: bool) -> Result<Vec<MemoryOut>, String> {
     let Some(store) = open_memory(state_dir)? else {
         return Ok(Vec::new());
@@ -1192,6 +1222,42 @@ pub fn model_suggestions(state_dir: &Path, recent: &[RunSummary]) -> Vec<String>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn wiping_memory_removes_the_database_and_its_journals() {
+        let state = tempfile::tempdir().unwrap();
+        assert_eq!(memory_wipe(state.path()).unwrap(), "Memory was already empty.");
+        let path = state.path().join(MEMORY_DB);
+        {
+            let mut store = SqliteStore::open(&path).unwrap();
+            makingrest_memory::MemoryStore::record(
+                &mut store,
+                makingrest_memory::RecordBody {
+                    kind: makingrest_memory::RecordKind::Fact,
+                    source: makingrest_memory::Source::Human,
+                    scope: makingrest_memory::Scope::Global,
+                    platforms: vec![],
+                    fingerprint: None,
+                    context: "the build".into(),
+                    error: None,
+                    note: "use cargo build --release".into(),
+                    attempted_fix: None,
+                    outcome: makingrest_memory::FixOutcome::Untried,
+                    evidence: vec![],
+                    linked: vec![],
+                    meta: makingrest_memory::RecordMeta::new(makingrest_memory::Origin::Note),
+                },
+            )
+            .unwrap();
+        }
+        let mut wal = path.clone().into_os_string();
+        wal.push("-wal");
+        std::fs::write(&wal, b"x").unwrap();
+        let said = memory_wipe(state.path()).unwrap();
+        assert_eq!(said, "Memory wiped: 1 record removed.");
+        assert!(!path.exists());
+        assert!(!PathBuf::from(wal).exists());
+    }
 
     #[test]
     fn the_memory_list_names_projects_instead_of_showing_ids() {

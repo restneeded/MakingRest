@@ -224,6 +224,10 @@ The ladder is the slow path. The fast path is the ledger, and it does not wait f
 
 ## Memory v2
 
+**Clean memory.** The Memory tab's Clean memory button deletes the whole memory database with its journal files: every lesson, fact, preference, project card, and note, for all projects. It asks first, and it is refused while a run is going. Runs then start with no memory and build it up again.
+
+**Memory and the team.** An executor's memory is about its own task: its briefings are looked up with the task the planner wrote, not the project brief, team news, and plan the runtime adds to it, its own files count as touched from the start, and the notes it leaves quote only that task. When a side by side executor had to change files outside its area, memory keeps a fact that those files change together, once per pair, and a later plan that would hand them to steps running at the same time is warned.
+
 Memory v2 keeps memory short and checked. The design is in [memory-v2.md](memory-v2.md) and the measured results in [memory-v2-results.md](memory-v2-results.md).
 
 What changes for a run:
