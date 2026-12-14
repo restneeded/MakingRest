@@ -76,7 +76,50 @@ pub struct PlanStep {
     /// Shell commands that show the step is done.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<String>,
+    /// The files or folders only this step changes. Steps that own separate files can
+    /// run side by side.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owns: Vec<String>,
     pub status: StepStatus,
+}
+
+/// A lean step owns at most this many files or folders.
+pub const MAX_STEP_OWNS: usize = 6;
+
+/// What makes a plan too vague to hand out side by side: a waiting step that does not
+/// say which files it changes, or that claims the whole project or too much of it. The
+/// first step may leave `owns` out while nothing is done yet, as a look-around that
+/// changes nothing.
+pub fn vague_steps(plan: &[PlanStep]) -> Vec<String> {
+    let started = plan.iter().any(|s| s.status != StepStatus::Pending);
+    let mut problems = Vec::new();
+    for (i, step) in plan.iter().enumerate() {
+        if step.status != StepStatus::Pending {
+            continue;
+        }
+        let n = i + 1;
+        if step.owns.is_empty() {
+            if i > 0 || started {
+                problems.push(format!("step {n} (\"{}\") has no `owns`", step.title));
+            }
+            continue;
+        }
+        if let Some(broad) = step
+            .owns
+            .iter()
+            .find(|p| crate::parallel::claim_key(p).is_none())
+        {
+            problems.push(format!(
+                "step {n} owns `{broad}`, which is the whole project or outside it"
+            ));
+        } else if step.owns.len() > MAX_STEP_OWNS {
+            problems.push(format!(
+                "step {n} owns {} paths; a lean step owns {MAX_STEP_OWNS} or fewer",
+                step.owns.len()
+            ));
+        }
+    }
+    problems
 }
 
 /// One piece of work handed to the executor.
@@ -97,6 +140,12 @@ pub struct Delegation {
     /// The git worktree it worked in, when it ran beside others with `delegate_parallel`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
+    /// The files or folders it was given, when it had an area.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub owns: Vec<String>,
+    /// What it said it did, short, for the executors that come after it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 /// What the planner asked for in a `delegate` call.
@@ -106,6 +155,8 @@ pub struct DelegateArgs {
     pub checks: Vec<String>,
     pub step: Option<u32>,
     pub max_steps: Option<u32>,
+    /// The files or folders the task alone may change, when it runs side by side.
+    pub owns: Vec<String>,
 }
 
 /// The executor's events, written into the planner's log.
@@ -178,11 +229,12 @@ pub fn unwrap(event: &Event) -> Option<(u32, Event)> {
 pub fn planner_prompt(desktop: Option<bool>) -> String {
     let mut text = String::from(
         "## You are the planner\n\
-         A second, cheaper model, the executor, does the hands-on work: it runs the commands, reads and edits the files, and makes the tool calls. You plan that work and check it. You start with no shell or file tools, only the plan, delegate, memory, the checks, and finish.\n\
-         1. Write a short plan with update_plan. Each step should be a piece of work the executor can finish in a few dozen tool calls. If you need to know more about the project first, make the first step a short look-around task and plan the rest from its report.\n\
-         2. Delegate one step at a time. The executor sees only the task you write, not this conversation, so write it as instructions: the files, the change, the commands and tool calls to make in order, and how to tell it worked. Give checks (shell commands that must exit 0) whenever you can; the runtime runs them. A check must fail now and pass only once the work is done: one that already passes, such as testing that a file exists, proves nothing.\n\
-         3. Read each report and the diff in it. Then move on, delegate a fix that says what went wrong, or revise the plan.\n\
-         4. When an executor run fails or gets stuck, you get a few shell and file calls to find out why. Use them to diagnose, then hand back a narrower task that says what you found. Do not take the work over. Change files yourself only when the executor's model keeps failing (rate limited or unreachable) rather than the work.\n\
+         You orchestrate a team of executors. A second, cheaper model, the executor, does the hands-on work, and several can run at once, each in its own area of the project. Your job is that they never do each other's work or undo it, and that each one's work helps the rest: give every piece its own files, settle what the pieces share (names, function signatures, file formats, where things live) before you split the work, in a short first step or written into each task, and hand out the step that joins the pieces after them. Every executor is told what the team has done so far and who is working on what at the same time.\n\
+         The executor does the hands-on work: it runs the commands, reads and edits the files, and makes the tool calls. You plan that work and check it. Besides the plan, delegate, memory, the checks, and finish, you have read_file and the shell for commands that only read (ls, cat, rg, git status, git diff, git log), to look at the project and check what the executor did. Anything that writes, builds, or runs the project goes to the executor.\n\
+         1. Write a lean plan with update_plan. Each step is one focused change with one purpose: `owns`, the few files or folders it alone changes; what to change in them; and a check that shows it is done. A step whose title needs \"and\" is two steps, and a step that owns half the project is several. Small steps finish fast, fail cheaply, and let you check the work between handoffs. Divide the project into areas, give each step its own area, and keep steps in different areas independent, so they can run at the same time; put a step that joins them up after them. If you need to know more about the project first, make the first step a short look-around task and plan the rest from its report.\n\
+         2. Hand out every step that is ready: independent ones together, side by side, when that is offered, and the rest one at a time. The executor sees only the task you write, not this conversation, so write it as instructions: the files, the change, the commands and tool calls to make in order, and how to tell it worked. Give checks (shell commands that must exit 0) whenever you can; the runtime runs them. A check must fail now and pass only once the work is done: one that already passes, such as testing that a file exists, proves nothing.\n\
+         3. Read each report and the diff in it. When the report or the checks leave doubt, open the files it changed and see the work yourself; do not take its word for it. Then move on, delegate a fix that says what went wrong, or revise the plan.\n\
+         4. When an executor run runs out of steps, the piece was too big: split it and hand out the first part. When it fails or gets stuck, you get a few shell commands that are not only reads to find out why. Use them to diagnose, then hand back a narrower task that says what you found. Do not take the work over. Change files yourself only when the executor's model keeps failing (rate limited or unreachable) rather than the work.\n\
          A plan is how you get to the goal, not the goal. When the goal asks you to plan first or to plan everything out, write the plan, then carry it out. Stop at a written plan only when the goal says to make a plan and not do the work.\n\
          When the goal is met, call finish.",
     );
@@ -198,7 +250,7 @@ pub fn planner_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: PLAN_TOOL.into(),
-            description: "Write down or revise the plan. Send the whole list of steps each time, in order. Each step is one piece of work for the executor. Mark steps done or skipped as you decide; delegate marks the step it carries out as running, then done or failed.".into(),
+            description: "Write down or revise the plan. Send the whole list of steps each time, in order. Each step is one small, focused piece of work for the executor: one change, the files it owns, one check. Mark steps done or skipped as you decide; delegate marks the step it carries out as running, then done or failed.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -210,6 +262,7 @@ pub fn planner_specs() -> Vec<ToolSpec> {
                                 "title": {"type": "string", "description": "What the step does, in a few words."},
                                 "detail": {"type": "string", "description": "Files and approach, if worth writing down."},
                                 "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that exit 0 once the step is done."},
+                                "owns": {"type": "array", "items": {"type": "string"}, "description": "The few files or folders, relative to the working directory, that only this step changes. Steps that own separate files run side by side."},
                                 "status": {"type": "string", "enum": ["pending", "running", "done", "failed", "skipped"]}
                             },
                             "required": ["title"]
@@ -299,6 +352,7 @@ pub fn parse_plan(args: &Value) -> Result<Vec<PlanStep>, String> {
                     MAX_DETAIL_CHARS,
                 ),
                 checks: strings(&item["checks"]),
+                owns: strings(&item["owns"]),
                 status,
             })
         })
@@ -335,7 +389,51 @@ pub fn parse_delegate(args: &Value, plan_len: usize) -> Result<DelegateArgs, Str
             .get("max_steps")
             .and_then(Value::as_u64)
             .map(|n| n.clamp(1, u32::MAX as u64) as u32),
+        owns: Vec::new(),
     })
+}
+
+/// Files a patch touches, relative to the repository's top: the `b/` side of each
+/// `diff --git` line, or the `a/` side for a deleted file.
+pub fn patch_files(patch: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for line in patch.lines() {
+        let Some(rest) = line.strip_prefix("diff --git a/") else {
+            continue;
+        };
+        let file = match rest.split_once(" b/") {
+            Some((_, b)) => b,
+            None => rest,
+        };
+        let file = file.trim().trim_matches('"').to_string();
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    files
+}
+
+/// The files in `changed` (relative to the working directory) that lie outside every
+/// path in `owns`.
+pub fn outside_area(changed: &[String], owns: &[String]) -> Vec<String> {
+    let keys: Vec<String> = owns
+        .iter()
+        .filter_map(|p| crate::parallel::claim_key(p))
+        .collect();
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    changed
+        .iter()
+        .filter(|file| {
+            crate::parallel::claim_key(file).is_none_or(|f| {
+                !keys
+                    .iter()
+                    .any(|k| f == *k || f.starts_with(&format!("{k}/")))
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 /// Why a check cannot pass whatever the executor does, judged from what it printed when
@@ -685,6 +783,39 @@ pub fn plan_event(plan: &[PlanStep], why: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_patch_names_its_files_and_strays_are_found() {
+        let patch = "diff --git a/src/ui/menu.rs b/src/ui/menu.rs\n--- a/src/ui/menu.rs\n+++ b/src/ui/menu.rs\ndiff --git a/README.md b/README.md\n";
+        let files = patch_files(patch);
+        assert_eq!(files, vec!["src/ui/menu.rs", "README.md"]);
+        assert_eq!(outside_area(&files, &["src/UI/".to_string()]), vec!["README.md"]);
+        assert!(outside_area(&files, &["src/ui".into(), "README.md".into()]).is_empty());
+        // No area, nothing to compare against.
+        assert!(outside_area(&files, &[]).is_empty());
+    }
+
+    #[test]
+    fn plans_without_areas_are_vague() {
+        let step = |title: &str, owns: &[&str]| PlanStep {
+            title: title.into(),
+            detail: String::new(),
+            checks: vec![],
+            owns: owns.iter().map(|s| s.to_string()).collect(),
+            status: StepStatus::Pending,
+        };
+        let plan = vec![step("look", &[]), step("ui", &["src/ui"]), step("net", &["src/net"])];
+        assert!(vague_steps(&plan).is_empty());
+        assert_eq!(crate::parallel::independent_steps(&plan), vec![2, 3]);
+        let broad = vec![step("all", &["./"]), step("more", &[])];
+        let problems = vague_steps(&broad);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        let many = vec![step("x", &["a", "b", "c", "d", "e", "f", "g"])];
+        assert!(vague_steps(&many)[0].contains("owns 7 paths"));
+        // Steps whose areas overlap are not handed out together.
+        let nested = vec![step("ui", &["src"]), step("menu", &["src/ui/menu.rs"])];
+        assert!(crate::parallel::independent_steps(&nested).is_empty());
+    }
 
     #[test]
     fn a_nested_powershell_with_variables_in_double_quotes_is_caught() {

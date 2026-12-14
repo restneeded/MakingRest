@@ -240,6 +240,30 @@ impl DiskBudget {
     }
 }
 
+/// What the planner is told about a handoff that ran out of steps.
+fn split_hint(outcome: &str) -> &'static str {
+    if outcome == "step_budget" {
+        "It ran out of steps, so the piece was too big: split it, and hand out the first part with what this run got done."
+    } else {
+        ""
+    }
+}
+
+/// A handoff's task without what the runtime added to it: the team brief and the area.
+fn bare_task(task: &str) -> &str {
+    let cut = ["\n\nThe team:", "\n\nThis step's area", "\n\nYou own only"]
+        .iter()
+        .filter_map(|m| task.find(m))
+        .min()
+        .unwrap_or(task.len());
+    &task[..cut]
+}
+
+/// Finished handoffs listed in each executor's team brief, newest last.
+const TEAM_BRIEF_DONE: usize = 8;
+/// Characters of a handoff's report kept for the team brief.
+const TEAM_SUMMARY_CHARS: usize = 240;
+
 /// A handoff this close in words to one that failed is refused once.
 const REPEAT_JACCARD: f64 = 0.8;
 
@@ -254,6 +278,7 @@ const BOOKKEEPING_TOOLS: &[&str] = &[
     "memory_search",
     "web_search",
     "web_fetch",
+    "read_file",
 ];
 /// Planner steps of only those tools before the planner is told to delegate.
 const BOOKKEEPING_STREAK: u32 = 4;
@@ -548,6 +573,9 @@ struct RunState {
     /// Failed handoffs a near copy was already refused against once.
     #[serde(default)]
     repeats_refused: Vec<u32>,
+    /// A single handoff was refused once because steps could run side by side.
+    #[serde(default)]
+    side_by_side_hinted: bool,
 }
 
 /// The system prompt for supervised runs.
@@ -570,7 +598,9 @@ pub fn supervised_system_prompt(workdir: &Path) -> String {
 
 /// Tools the planner always has. The rest of the toolbox (the shell and file tools) is
 /// held back until an executor run struggles.
-const PLANNER_KEEPS: &[&str] = &["finish", "web_search", "web_fetch"];
+/// `shell` is kept for commands that only read; any other command waits, like the file
+/// tools that write, until an executor run struggles.
+const PLANNER_KEEPS: &[&str] = &["finish", "web_search", "web_fetch", "read_file", "shell"];
 
 /// Shell and file calls a planner gets after an executor run struggles, to diagnose
 /// before it hands the work back.
@@ -1211,10 +1241,10 @@ impl<'a> Supervisor<'a> {
         let mut hands_on_names = std::collections::HashSet::new();
         if planner {
             specs.retain(|s| !EXECUTOR_ONLY.contains(&s.name.as_str()));
-            // The executor runs the commands and tool calls. The planner plans them, and
-            // gets the shell and file tools only to unblock an executor that struggled.
-            // The planner keeps finish and web research; the shell and file tools wait
-            // until an executor struggles.
+            // The executor runs the commands and tool calls. The planner plans them and
+            // checks the work: it keeps finish, web research, read_file, and the shell for
+            // commands that only read. Writing files and other commands wait until an
+            // executor struggles.
             let (hands, kept): (Vec<ToolSpec>, Vec<ToolSpec>) = std::mem::take(&mut specs)
                 .into_iter()
                 .partition(|s| !PLANNER_KEEPS.contains(&s.name.as_str()));
@@ -2187,14 +2217,23 @@ impl<'a> Supervisor<'a> {
         let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
         match delegate::parse_plan(&args) {
             Ok(plan) => {
+                let side_by_side = self.specs.iter().any(|s| s.name == PARALLEL_TOOL);
+                let vague = delegate::vague_steps(&plan);
+                if side_by_side && !vague.is_empty() {
+                    let message = format!(
+                        "plan not saved: it is too vague to hand out side by side. {}. Give every step `owns`, the few files or folders it alone changes, and split a step that owns much of the project into steps for each area. Only a first look-around step that changes nothing may leave `owns` out.",
+                        vague.join("; ")
+                    );
+                    self.answer(step, call, false, &message, json!({"vague": vague.len()}))?;
+                    return Ok(());
+                }
                 let mut content = format!("The plan has {} steps.", plan.len());
-                let waiting = plan
-                    .iter()
-                    .filter(|s| s.status == StepStatus::Pending)
-                    .count();
-                if waiting >= 2 && self.specs.iter().any(|s| s.name == PARALLEL_TOOL) {
+                let together = parallel::independent_steps(&plan);
+                if side_by_side && !together.is_empty() {
+                    let list: Vec<String> = together.iter().map(u32::to_string).collect();
                     content.push_str(&format!(
-                        " {waiting} are still to do. Hand out the ones that touch different files and do not need each other's results together, in one {PARALLEL_TOOL} call, so they run at the same time."
+                        " Steps {} own separate files: unless one needs another's result, hand them out together in one {PARALLEL_TOOL} call, so they run at the same time.",
+                        list.join(", ")
                     ));
                 }
                 self.state.plan = plan;
@@ -2272,6 +2311,27 @@ impl<'a> Supervisor<'a> {
             self.answer(step, call, false, &problem, json!({}))?;
             return Ok(None);
         }
+        if let Some(problem) = self.could_go_side_by_side(ask.step) {
+            self.answer(step, call, false, &problem, json!({}))?;
+            return Ok(None);
+        }
+        if let Some(brief) = self.team_brief(&[]) {
+            ask.task = format!("{}\n\n{brief}", ask.task);
+        }
+        // The step's own files keep the executor in its area.
+        if let Some(owns) = ask
+            .step
+            .and_then(|n| self.state.plan.get(n as usize - 1))
+            .map(|s| s.owns.clone())
+            .filter(|o| !o.is_empty())
+        {
+            ask.owns = owns.clone();
+            ask.task = format!(
+                "{}\n\nThis step's area is: {}. Keep your changes inside it; if the task needs a change elsewhere, make only that one and say so in your report.",
+                ask.task,
+                owns.join(", ")
+            );
+        }
         let mut number = self.state.delegations.len() as u32 + 1;
         let mut child_id = format!("{}-x{number}", self.run_id);
         while self.tasks.run(&child_id)?.is_some() {
@@ -2292,6 +2352,7 @@ impl<'a> Supervisor<'a> {
             run_id: child_id.clone(),
             task: ask.task.clone(),
             step: ask.step,
+            owns: ask.owns.clone(),
             ..Delegation::default()
         });
         self.set_step_status(ask.step, StepStatus::Running, "delegated")?;
@@ -2400,12 +2461,7 @@ impl<'a> Supervisor<'a> {
             .saturating_sub(PERSON_MESSAGES_KEPT);
         self.state.person_messages.drain(..extra);
         self.finish_delegation(number, label, report.steps, child_state.tokens)?;
-        if matches!(report.outcome, Outcome::Verified { .. })
-            && let (Some(dir), Some(executor)) = (self.quirks_dir.as_deref(), self.executor.as_deref())
-        {
-            let steps = report.steps;
-            crate::quirks::update(dir, executor.name(), |q| q.note_executor_steps(steps));
-        }
+        self.note_summary(number, report.outcome.detail());
         let status = if done {
             StepStatus::Done
         } else {
@@ -2444,7 +2500,27 @@ impl<'a> Supervisor<'a> {
         call: &ToolCall,
     ) -> Result<Option<Outcome>, SupervisorError> {
         self.log_call(step, call)?;
-        let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        let mut args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        // A task for a plan step that does not say what it owns owns the step's area.
+        if let Some(tasks) = args.get_mut("tasks").and_then(Value::as_array_mut) {
+            for task in tasks {
+                let has_owns = task
+                    .get("owns")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                let plan_owns = task
+                    .get("step")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| self.state.plan.get((n as usize).wrapping_sub(1)))
+                    .map(|s| s.owns.clone())
+                    .filter(|o| !o.is_empty());
+                if !has_owns
+                    && let (Some(owns), Some(task)) = (plan_owns, task.as_object_mut())
+                {
+                    task.insert("owns".into(), json!(owns));
+                }
+            }
+        }
         let asks = match parallel::parse_parallel(&args, self.state.plan.len()) {
             Ok(asks) => asks,
             Err(message) => {
@@ -2520,11 +2596,7 @@ impl<'a> Supervisor<'a> {
                 }
             }
         }
-        let cap = self
-            .settings
-            .executor_max_steps
-            .unwrap_or(DEFAULT_EXECUTOR_STEPS)
-            .max(1);
+        let cap = self.handoff_budget(None);
 
         struct Child {
             number: u32,
@@ -2539,8 +2611,19 @@ impl<'a> Supervisor<'a> {
             error: Option<String>,
         }
         let mut children: Vec<Child> = Vec::new();
+        let areas: Vec<(Option<u32>, Vec<String>)> =
+            asks.iter().map(|a| (a.step, a.owns.clone())).collect();
         // Each task's checks were filled in from its plan step before the pre-flight.
-        for ask in asks {
+        for (index, mut ask) in asks.into_iter().enumerate() {
+            let beside: Vec<(Option<u32>, Vec<String>)> = areas
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != index)
+                .map(|(_, a)| a.clone())
+                .collect();
+            if let Some(brief) = self.team_brief(&beside) {
+                ask.task = format!("{}\n\n{brief}", ask.task);
+            }
             let mut number = self.state.delegations.len() as u32 + 1;
             let mut run_id = format!("{}-x{number}", self.run_id);
             while self.tasks.run(&run_id)?.is_some()
@@ -2557,6 +2640,7 @@ impl<'a> Supervisor<'a> {
                 task: ask.task.clone(),
                 step: ask.step,
                 worktree: Some(tree.to_string_lossy().into_owned()),
+                owns: ask.owns.clone(),
                 ..Delegation::default()
             });
             self.set_step_status(ask.step, StepStatus::Running, "delegated side by side")?;
@@ -2724,8 +2808,33 @@ impl<'a> Supervisor<'a> {
                 person: &[],
             }
             .text();
+            let owns = self
+                .state
+                .delegations
+                .iter()
+                .find(|d| d.number == child.number)
+                .map(|d| d.owns.clone())
+                .unwrap_or_default();
+            let changed: Vec<String> = delegate::patch_files(patch)
+                .into_iter()
+                .map(|f| {
+                    f.strip_prefix(&format!("{}/", prefix.trim_end_matches('/')))
+                        .map(str::to_string)
+                        .unwrap_or(f)
+                })
+                .collect();
+            let strays = delegate::outside_area(&changed, &owns);
+            let crosswork = if strays.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\nCROSSWORK: it changed files outside its area ({}): {}. Check they do not clash with the work of the executor that owns them.",
+                    owns.join(", "),
+                    strays.join(", ")
+                )
+            };
             text = format!(
-                "Task {}: {}\n{text}\n{merge}",
+                "Task {}: {}\n{text}\n{merge}{crosswork}",
                 i + 1,
                 clip_line(&child.task, 120)
             );
@@ -2740,6 +2849,7 @@ impl<'a> Supervisor<'a> {
                 )?;
             }
             self.finish_delegation(child.number, label, summary.steps, summary.tokens)?;
+            self.note_summary(child.number, summary.detail.as_deref());
             let status = if summary.done() {
                 StepStatus::Done
             } else {
@@ -2782,16 +2892,19 @@ impl<'a> Supervisor<'a> {
     /// without finishing the work. Once per run; the tool list then stays as it is.
     fn hands_on(&mut self, outcome: &str) {
         self.state.hands_on_left = PLANNER_HANDS_ON_CALLS;
+        self.state.planner_hands_on = true;
         if self.held.is_empty() {
             self.pending_notes.push(format!(
-                "The executor run ended as {outcome} without finishing. You have {PLANNER_HANDS_ON_CALLS} shell and file calls to find out why, then delegate a narrower task."
+                "The executor run ended as {outcome} without finishing. {} You have {PLANNER_HANDS_ON_CALLS} shell commands beyond reading to find out why, then delegate a narrower task.",
+                split_hint(outcome)
             ));
             return;
         }
         self.specs.append(&mut self.held);
         self.state.planner_hands_on = true;
         self.pending_notes.push(format!(
-            "The executor run ended as {outcome} without finishing. You now also have the shell and file tools, for {PLANNER_HANDS_ON_CALLS} calls, to find out what is blocking it: read the failing output, look at the files, run a command. Then hand back a narrower task that says what you found and what to fix. Do not do the work yourself: after those calls the tools are refused until another executor run struggles."
+            "The executor run ended as {outcome} without finishing. {} You now also have any shell command and the other tools, for {PLANNER_HANDS_ON_CALLS} calls, to find out what is blocking it: run the failing command, try a fix. Reading stays free. Then hand back a narrower task that says what you found and what to fix. Do not do the work yourself: after those calls they are refused until another executor run struggles.",
+            split_hint(outcome)
         ));
     }
 
@@ -3488,15 +3601,23 @@ impl<'a> Supervisor<'a> {
 
         // The planner diagnoses with a few calls and hands the work back; it does not
         // take the work over.
-        if self.executor.is_some() && self.hands_on_names.contains(&call.name) {
+        // Reading files and running commands that only read is how the planner checks the
+        // executor's work, so those are never counted.
+        let writing_shell = call.name == "shell" && !is_read_only_command(str_arg(&args, "command"));
+        if self.executor.is_some() && (self.hands_on_names.contains(&call.name) || writing_shell) {
             if self.state.hands_on_left == 0 {
+                let content = if self.state.planner_hands_on {
+                    format!(
+                        "refused: you have used your {PLANNER_HANDS_ON_CALLS} calls beyond reading. You can still read files and run commands that only read. Delegate a narrower task now, with what you found and what to fix; the executor does the work."
+                    )
+                } else {
+                    "refused: the executor makes the changes. You can read files and run commands that only read (ls, cat, rg, git status, git diff, git log) to check its work; delegate anything that writes, builds, or runs the project.".to_string()
+                };
                 self.answer(
                     step,
                     call,
                     false,
-                    &format!(
-                        "refused: you have used your {PLANNER_HANDS_ON_CALLS} shell and file calls. Delegate a narrower task now, with what you found and what to fix; the executor does the work."
-                    ),
+                    &content,
                     json!({"refused": true, "hands_on": 0}),
                 )?;
                 return Ok(());
@@ -4710,7 +4831,7 @@ impl<'a> Supervisor<'a> {
             let failed = d.outcome.as_deref().is_some_and(|o| {
                 !matches!(o, "verified" | "finished" | "stopped" | "not_run")
             });
-            failed && makingrest_memory::token_jaccard(&d.task, task) >= REPEAT_JACCARD
+            failed && makingrest_memory::token_jaccard(bare_task(&d.task), bare_task(task)) >= REPEAT_JACCARD
         })?;
         if self.state.repeats_refused.contains(&failed.number) {
             return None;
@@ -4726,19 +4847,101 @@ impl<'a> Supervisor<'a> {
         ))
     }
 
-    /// The step budget for a handoff: what the planner asked for, within the configured
-    /// cap. With no cap configured, the cap grows to fit what the executor model's
-    /// verified runs needed before.
-    fn handoff_budget(&self, asked: Option<u32>) -> u32 {
-        let configured = self.settings.executor_max_steps;
-        let mut cap = configured.unwrap_or(DEFAULT_EXECUTOR_STEPS).max(1);
-        if configured.is_none()
-            && let (Some(dir), Some(executor)) = (self.quirks_dir.as_deref(), self.executor.as_deref())
-            && let Some(learned) = crate::quirks::load(dir, executor.name()).learned_budget(cap)
-        {
-            cap = learned;
+    /// Keeps what a finished handoff said it did, short, for the team brief.
+    fn note_summary(&mut self, number: u32, detail: Option<&str>) {
+        if let (Some(d), Some(detail)) = (
+            self.state.delegations.iter_mut().find(|d| d.number == number),
+            detail.filter(|t| !t.trim().is_empty()),
+        ) {
+            d.summary = Some(clip_line(detail, TEAM_SUMMARY_CHARS));
         }
-        asked.map_or(cap, |n| n.min(cap))
+    }
+
+    /// What every executor is told about the rest of the team: what earlier handoffs got
+    /// done and where, so it builds on that instead of redoing it, and who is working on
+    /// which files at the same time, so it stays out of their way.
+    fn team_brief(&self, beside: &[(Option<u32>, Vec<String>)]) -> Option<String> {
+        let mut lines = Vec::new();
+        let done: Vec<&Delegation> = self
+            .state
+            .delegations
+            .iter()
+            .filter(|d| matches!(d.outcome.as_deref(), Some("verified" | "finished")))
+            .collect();
+        let skip = done.len().saturating_sub(TEAM_BRIEF_DONE);
+        for d in done.into_iter().skip(skip) {
+            let what = d
+                .step
+                .and_then(|n| self.state.plan.get(n as usize - 1))
+                .map_or_else(|| clip_line(&d.task, 80), |s| s.title.clone());
+            let area = if d.owns.is_empty() {
+                String::new()
+            } else {
+                format!(" in {}", d.owns.join(", "))
+            };
+            let said = d
+                .summary
+                .as_deref()
+                .map(|s| format!(": {s}"))
+                .unwrap_or_default();
+            lines.push(format!("- Done{area}: {what}{said}"));
+        }
+        let mut now = Vec::new();
+        for (step, owns) in beside {
+            let what = step
+                .and_then(|n| self.state.plan.get(n as usize - 1))
+                .map_or("another task".to_string(), |s| s.title.clone());
+            if owns.is_empty() {
+                now.push(format!("- Now, at the same time: {what}"));
+            } else {
+                now.push(format!(
+                    "- Now, at the same time: {what}, which owns {}",
+                    owns.join(", ")
+                ));
+            }
+        }
+        if lines.is_empty() && now.is_empty() {
+            return None;
+        }
+        let mut text = String::from(
+            "The team: you are one of several executors on this goal. Build on what is done rather than redoing it, and leave files that others own alone.",
+        );
+        for line in lines.iter().chain(&now) {
+            text.push('\n');
+            text.push_str(line);
+        }
+        Some(text)
+    }
+
+    /// A single handoff of a plan step while other waiting steps own separate files is
+    /// refused once, so the planner hands them out together. Sent again, it goes through:
+    /// the others may need this one's result.
+    fn could_go_side_by_side(&mut self, step: Option<u32>) -> Option<String> {
+        let n = step?;
+        if self.state.side_by_side_hinted || !self.specs.iter().any(|s| s.name == PARALLEL_TOOL) {
+            return None;
+        }
+        let together = parallel::independent_steps(&self.state.plan);
+        if !together.contains(&n) {
+            return None;
+        }
+        self.state.side_by_side_hinted = true;
+        let list: Vec<String> = together.iter().map(u32::to_string).collect();
+        Some(format!(
+            "not handed out yet: steps {} are all waiting and own separate files. Hand them out together in one {PARALLEL_TOOL} call so they run at the same time. If the others need this step's result first, send this delegate again and it goes through.",
+            list.join(", ")
+        ))
+    }
+
+    /// The step budget for a handoff: what the planner asked for, within the configured
+    /// cap.
+    fn handoff_budget(&self, asked: Option<u32>) -> u32 {
+        let cap = self
+            .settings
+            .executor_max_steps
+            .unwrap_or(DEFAULT_EXECUTOR_STEPS)
+            .max(1);
+        asked.map_or(cap, |n| n.clamp(1, cap))
     }
 
     /// Steps left in this session's budget.
@@ -4816,9 +5019,12 @@ impl<'a> Supervisor<'a> {
         if self.executor.is_none() || calls.is_empty() {
             return;
         }
-        let only_bookkeeping = calls
-            .iter()
-            .all(|c| BOOKKEEPING_TOOLS.contains(&c.name.as_str()));
+        let only_bookkeeping = calls.iter().all(|c| {
+            BOOKKEEPING_TOOLS.contains(&c.name.as_str())
+                || (c.name == "shell"
+                    && serde_json::from_str::<Value>(&c.arguments)
+                        .is_ok_and(|a| is_read_only_command(str_arg(&a, "command"))))
+        });
         if !only_bookkeeping {
             self.state.bookkeeping_streak = 0;
             return;
@@ -4827,7 +5033,7 @@ impl<'a> Supervisor<'a> {
         if self.state.bookkeeping_streak >= BOOKKEEPING_STREAK {
             self.state.bookkeeping_streak = 0;
             self.pending_notes.push(format!(
-                "You have spent {BOOKKEEPING_STREAK} steps planning, noting, and searching without handing work out. Delegate the next plan step now, or call finish if the goal is met."
+                "You have spent {BOOKKEEPING_STREAK} steps planning, noting, searching, and reading without handing work out. Delegate the next plan step now, or call finish if the goal is met."
             ));
         }
     }
@@ -5660,6 +5866,27 @@ mod tests {
     }
 
     #[test]
+    fn a_planner_reads_and_runs_read_only_commands_but_writing_commands_go_to_the_executor() {
+        let mut h = Harness::new();
+        std::fs::write(h.path("notes.txt"), "hello").unwrap();
+        let contract = GoalContract::new("look", 30, 600);
+        let mut planner = script(json!([
+            call("read_file", json!({"path": "notes.txt"})),
+            call("shell", json!({"command": "git status"})),
+            call("shell", json!({"command": "echo x > made.txt"})),
+            call("finish", json!({"summary": "looked"})),
+        ]));
+        let mut executor = script(json!([]));
+        h.start_planning(&mut planner, &mut executor, contract);
+        let results: Vec<Value> = h.events(EventKind::ToolResult).into_iter().cloned().collect();
+        assert!(results[0]["content"].as_str().unwrap().contains("hello"));
+        assert!(results[1]["refused"].is_null(), "{:?}", results[1]);
+        assert_eq!(results[2]["refused"], true);
+        assert!(results[2]["content"].as_str().unwrap().contains("the executor makes the changes"));
+        assert!(!h.path("made.txt").exists());
+    }
+
+    #[test]
     fn a_handoff_that_repeats_a_failed_one_is_refused_once() {
         let mut h = Harness::new();
         let contract = GoalContract::new("create done.txt", 30, 600);
@@ -5781,47 +6008,6 @@ mod tests {
         assert_eq!(h.events(EventKind::Compaction).len(), 1);
         let known = crate::quirks::load(&h.path("state"), "cramped:model");
         assert_eq!(known.context_window, Some(6_000));
-    }
-
-    #[test]
-    fn verified_handoffs_teach_the_executor_budget() {
-        let mut h = Harness::new();
-        let state = h.path("state");
-        std::fs::create_dir_all(&state).unwrap();
-        crate::quirks::update(&state, "fake", |q| {
-            for steps in [50, 50, 50, 50, 50] {
-                q.note_executor_steps(steps);
-            }
-        });
-        let mut s = settings();
-        s.run_dir = Some(h.path("state/runs/run-1"));
-        let contract = GoalContract::new("create done.txt", 30, 600);
-        let mut planner = plan_and_delegate();
-        let mut executor = script(json!([
-            call("write_file", json!({"path": "done.txt", "content": "yes"})),
-            call("finish", json!({"summary": "made it"})),
-        ]));
-        let services = Services {
-            model: &mut planner,
-            tools: &h.tools,
-            ctx: &h.ctx,
-            log: &mut h.log,
-            tasks: &mut h.tasks,
-            memory: &mut h.memory,
-            desktop: None,
-            judge: None,
-            reflector: None,
-            stop: None,
-            executor: Some(&mut executor),
-            planner: None,
-            launcher: None,
-        };
-        start_run(services, "run-1", contract, &[], s).unwrap();
-        let known = crate::quirks::load(&state, "fake");
-        assert_eq!(known.executor_steps.len(), 6);
-        assert!(*known.executor_steps.last().unwrap() <= 2);
-        // Four in five of the runs needed 50 steps, so the cap of 40 grows to 63.
-        assert_eq!(known.learned_budget(DEFAULT_EXECUTOR_STEPS), Some(63));
     }
 
     #[test]
@@ -7296,14 +7482,15 @@ mod tests {
         assert!(h.path("done.txt").exists());
 
         // The planner plans and delegates; the executor runs the tools. While every
-        // handoff succeeds the planner never gets the shell or file tools.
+        // handoff succeeds the planner can read but never gets the tools that write.
         for request in 0..planner.requests().len() {
             let planner_tools = tool_names(&planner, request);
             assert!(planner_tools.contains(&"delegate".to_string()));
             assert!(planner_tools.contains(&"update_plan".to_string()));
             // Without finish a planner told to call it loops forever.
             assert!(planner_tools.contains(&"finish".to_string()));
-            for hands_on in ["read_file", "write_file", "shell"] {
+            assert!(planner_tools.contains(&"read_file".to_string()));
+            for hands_on in ["write_file", "edit_file"] {
                 assert!(!planner_tools.contains(&hands_on.to_string()), "{hands_on}");
             }
         }
@@ -7394,16 +7581,14 @@ mod tests {
         assert_eq!(answer["outcome"], "step_budget");
         assert!(answer["content"].as_str().unwrap().contains("not passing"));
         assert_eq!(h.plan_statuses().last().unwrap(), &vec!["failed"]);
-        // The failed handoff gives the planner its file tools, and says why.
-        assert!(!tool_names(&planner, 1).contains(&"read_file".to_string()));
+        // The planner can read from the start; the failed handoff gives it commands
+        // beyond reading, says why, and asks for a smaller piece.
+        assert!(tool_names(&planner, 1).contains(&"read_file".to_string()));
         let after = planner.requests().len() - 1;
         assert!(tool_names(&planner, after).contains(&"read_file".to_string()));
         assert!(!tool_names(&planner, after).contains(&"write_file".to_string()));
-        assert!(
-            user_texts(&planner, after)
-                .join("\n")
-                .contains("You now also have the shell and file tools")
-        );
+        let told = user_texts(&planner, after).join("\n");
+        assert!(told.contains("ran out of steps, so the piece was too big"), "{told}");
     }
 
     #[test]
@@ -7444,14 +7629,17 @@ mod tests {
             call("delegate", json!({"task": "Create done.txt containing yes.", "step": 1})),
         ];
         for n in 0..7 {
-            calls.push(call("read_file", json!({"path": format!("look{n}.txt")})));
+            calls.push(call("shell", json!({"command": format!("echo x > look{n}.txt")})));
         }
+        // Reading is never counted.
+        calls.push(call("read_file", json!({"path": "plain.txt"})));
         calls.push(call("finish", json!({"summary": "gave up"})));
         let mut planner = script(json!(calls));
         let mut executor = script(json!([
             call("read_file", json!({"path": "missing.txt"})),
             call("read_file", json!({"path": "other.txt"})),
         ]));
+        std::fs::write(h.path("plain.txt"), "plain").unwrap();
         let mut s = settings();
         s.executor_max_steps = Some(2);
         let services = Services {
@@ -7470,17 +7658,16 @@ mod tests {
             launcher: None,
         };
         start_run(services, "run-1", contract, &[], s).unwrap();
-        let reads: Vec<Value> = h
-            .events(EventKind::ToolResult)
-            .into_iter()
-            .filter(|r| r["name"] == "read_file")
-            .cloned()
-            .collect();
-        // The executor's two reads are wrapped in its own events; these are the planner's.
-        assert_eq!(reads.len(), 7, "{reads:?}");
-        assert!(reads[..6].iter().all(|r| r["refused"].is_null()));
-        assert_eq!(reads[6]["refused"], true);
-        assert!(reads[6]["content"].as_str().unwrap().contains("Delegate a narrower task"));
+        let results: Vec<Value> = h.events(EventKind::ToolResult).into_iter().cloned().collect();
+        let writes: Vec<&Value> = results.iter().filter(|r| r["name"] == "shell").collect();
+        assert_eq!(writes.len(), 7, "{writes:?}");
+        assert!(writes[..6].iter().all(|r| r["refused"].is_null()));
+        assert_eq!(writes[6]["refused"], true);
+        assert!(writes[6]["content"].as_str().unwrap().contains("Delegate a narrower task"));
+        // The executor's reads are wrapped in its own events; this is the planner's.
+        let read = results.iter().find(|r| r["name"] == "read_file").unwrap();
+        assert!(read["refused"].is_null());
+        assert_eq!(read["ok"], true);
     }
 
     #[test]
@@ -7642,12 +7829,12 @@ mod tests {
         let mut planner = script(json!([
             call(
                 "update_plan",
-                json!({"steps": [{"title": "Change a"}, {"title": "Add c"}]})
+                json!({"steps": [{"title": "Change a", "owns": ["a.txt"]}, {"title": "Add c", "owns": ["c.txt"]}]})
             ),
             call(
                 "delegate_parallel",
                 json!({"tasks": [
-                    {"task": "Make line two of a.txt upper case.", "step": 1, "owns": ["a.txt"]},
+                    {"task": "Make line two of a.txt upper case.", "step": 1},
                     {"task": "Create c.txt.", "step": 2, "owns": ["c.txt"]},
                 ]})
             ),
@@ -7681,6 +7868,11 @@ mod tests {
         assert_eq!(launched[0].run_id, "run-1-x1");
         assert_eq!(launched[1].number, 2);
         assert!(launched[0].goal.contains("Make line two"));
+        // The first task took its area from its plan step, and each executor is told
+        // who works beside it.
+        assert!(launched[0].goal.contains("You own only these files and folders: a.txt."));
+        assert!(launched[0].goal.contains("Now, at the same time: Add c, which owns c.txt"));
+        assert!(launched[1].goal.contains("Now, at the same time: Change a, which owns a.txt"));
 
         // Both changes are in the working tree, the work in progress is still there, and
         // the worktrees are gone.
@@ -7721,6 +7913,111 @@ mod tests {
                 .all(|d| d.outcome.as_deref() == Some("finished"))
         );
         assert_eq!(state.delegations[0].tokens.input, 100);
+    }
+
+    #[test]
+    fn changes_outside_an_executors_area_are_reported_as_crosswork() {
+        let mut h = Harness::new();
+        if !git_repo(&h, &[("a.txt", "a\n"), ("b.txt", "b\n")]) {
+            eprintln!("git is not available, skipping");
+            return;
+        }
+        let state = tempfile::tempdir().unwrap();
+        // The first executor owns a.txt but writes b.txt.
+        let launcher = FakeLauncher {
+            writes: vec![("b.txt", "B\n"), ("c.txt", "c\n")],
+            logs: state.path().to_path_buf(),
+            launched: Default::default(),
+        };
+        let mut planner = script(json!([
+            call(
+                "delegate_parallel",
+                json!({"tasks": [
+                    {"task": "Change a.", "owns": ["a.txt"]},
+                    {"task": "Add c.", "owns": ["c.txt"]},
+                ]})
+            ),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
+        let result = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .find(|r| r["name"] == "delegate_parallel")
+            .unwrap()
+            .clone();
+        let content = result["content"].as_str().unwrap();
+        assert!(
+            content.contains("CROSSWORK: it changed files outside its area (a.txt): b.txt"),
+            "{content}"
+        );
+        assert_eq!(content.matches("CROSSWORK").count(), 1);
+    }
+
+    #[test]
+    fn a_vague_plan_is_refused_and_independent_steps_go_out_together() {
+        let mut h = Harness::new();
+        if !git_repo(&h, &[("a.txt", "a\n")]) {
+            eprintln!("git is not available, skipping");
+            return;
+        }
+        let state = tempfile::tempdir().unwrap();
+        let launcher = FakeLauncher {
+            writes: vec![],
+            logs: state.path().to_path_buf(),
+            launched: Default::default(),
+        };
+        let owned = json!({"steps": [
+            {"title": "Look around"},
+            {"title": "Build the parser", "owns": ["src/parser"]},
+            {"title": "Build the renderer", "owns": ["src/render"]},
+            {"title": "Wire them up", "owns": ["src/parser", "src/main.rs"]},
+        ]});
+        let mut planner = script(json!([
+            call("update_plan", json!({"steps": [{"title": "Look around"}, {"title": "Build everything"}]})),
+            call("update_plan", json!({"steps": [{"title": "Build it", "owns": ["."]}]})),
+            call("update_plan", owned),
+            call("delegate", json!({"task": "Write the parser.", "step": 2})),
+            call("finish", json!({"summary": "-"})),
+        ]));
+        run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
+        let results: Vec<Value> = h.events(EventKind::ToolResult).into_iter().cloned().collect();
+        assert_eq!(results[0]["ok"], false);
+        assert!(results[0]["content"].as_str().unwrap().contains("step 2 (\"Build everything\") has no `owns`"));
+        assert!(results[1]["content"].as_str().unwrap().contains("whole project"));
+        assert_eq!(results[2]["ok"], true);
+        assert!(results[2]["content"].as_str().unwrap().contains("Steps 2, 3 own separate files"), "{}", results[2]["content"]);
+        assert!(results[3]["content"].as_str().unwrap().contains("not handed out yet: steps 2, 3"));
+    }
+
+    #[test]
+    fn each_executor_hears_what_the_team_has_done() {
+        let mut h = Harness::new();
+        let contract = GoalContract::new("two files", 30, 600);
+        let mut planner = script(json!([
+            call("update_plan", json!({"steps": [
+                {"title": "Write a", "owns": ["a.txt"]},
+                {"title": "Write b", "owns": ["b.txt"]},
+            ]})),
+            call("delegate", json!({"task": "Create a.txt.", "step": 1})),
+            call("delegate", json!({"task": "Create b.txt.", "step": 2})),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        let mut executor = script(json!([
+            call("write_file", json!({"path": "a.txt", "content": "a"})),
+            call("finish", json!({"summary": "a.txt holds the shared name list"})),
+            call("write_file", json!({"path": "b.txt", "content": "b"})),
+            call("finish", json!({"summary": "made b"})),
+        ]));
+        h.start_planning(&mut planner, &mut executor, contract);
+        let first = user_texts(&executor, 0).join("\n");
+        assert!(!first.contains("The team:"), "{first}");
+        assert!(first.contains("This step's area is: a.txt."));
+        let second = user_texts(&executor, executor.requests().len() - 1).join("\n");
+        assert!(
+            second.contains("- Done in a.txt: Write a: a.txt holds the shared name list"),
+            "{second}"
+        );
     }
 
     #[test]
