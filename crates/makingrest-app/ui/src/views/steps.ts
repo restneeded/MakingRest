@@ -47,8 +47,10 @@ interface Handoff {
   model: string;
   end: string | null;
   timeline: Timeline;
-  /** Its chat: a card of its own below the planner's, or nested under the call. */
-  el: HTMLDetailsElement;
+  /** Its chat: a pane of its own below the planner's, or nested under the call. */
+  el: HTMLElement;
+  /** Opens or folds its chat. */
+  setOpen: (open: boolean) => void;
   head: HTMLElement;
   /** Its plan, on top of its chat. */
   planBox: HTMLElement | null;
@@ -226,7 +228,7 @@ export class Timeline {
         }
         // Once the executors have reported, their chats fold away.
         for (const handoff of slot.handoffs) {
-          handoff.el.open = false;
+          handoff.setOpen(false);
           this.paintHandoff(handoff);
         }
         this.paint(slot);
@@ -428,31 +430,38 @@ export class Timeline {
       // A chat of its own, below the planner's.
       const planBox = h("div.plan-box");
       const trail = h("div.trail.exec-trail", timeline.el);
-      const el = h("details.card.exec-chat", { open: true },
-        h("summary.exec-head", head), planBox, trail) as HTMLDetailsElement;
+      // A pane of its own: its head folds and opens it, its trail scrolls on its own.
+      const el = h("div.card.exec-chat.open");
+      const setOpen = (open: boolean) => { el.classList.toggle("open", open); };
+      const bar = h("button.exec-head", {
+        type: "button", title: "Open or fold this executor's chat",
+        onclick: () => setOpen(!el.classList.contains("open")),
+      }, head);
+      el.append(bar, h("div.exec-body", planBox, trail));
       const link = h("button.handoff-link", {
         type: "button", title: "Show this executor's chat",
-        onclick: () => { el.open = true; el.scrollIntoView({ behavior: "smooth", block: "start" }); },
+        onclick: () => { setOpen(true); el.scrollIntoView({ behavior: "smooth", block: "nearest" }); },
       });
-      handoff = { number, task, model: "", end: null, timeline, el, head, planBox, planKey: "", trail, link };
+      handoff = { number, task, model: "", end: null, timeline, el, setOpen, head, planBox, planKey: "", trail, link };
       this.chats.append(el);
       this.chats.classList.add("has-chats");
       if (slot) {
         const last = slot.handoffs[slot.handoffs.length - 1];
         (last?.link ?? slot.el).after(link);
         slot.handoffs.push(handoff);
-        if (slot.ok !== null) el.open = false;
+        if (slot.ok !== null) setOpen(false);
       } else {
         this.put(h("div.cat-step", link));
       }
     } else {
       const el = h("details.handoff", { open: true }, h("summary", head), timeline.el) as HTMLDetailsElement;
-      handoff = { number, task, model: "", end: null, timeline, el, head, planBox: null, planKey: "", trail: null, link: null };
+      const setOpen = (open: boolean) => { el.open = open; };
+      handoff = { number, task, model: "", end: null, timeline, el, setOpen, head, planBox: null, planKey: "", trail: null, link: null };
       if (slot) {
         const last = slot.handoffs[slot.handoffs.length - 1];
         (last ? last.el : slot.el).after(el);
         slot.handoffs.push(handoff);
-        if (slot.ok !== null) el.open = false;
+        if (slot.ok !== null) setOpen(false);
       } else {
         this.put(h("div.cat-step", el));
       }
