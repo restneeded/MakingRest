@@ -595,6 +595,9 @@ struct RunState {
     /// Files this executor run changed, for ticking its plan off as it works.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     plan_changed: Vec<String>,
+    /// An executor's replies since it last marked its plan.
+    #[serde(default)]
+    replies_since_mark: u32,
     /// The planner's hands-on calls refused since its last handoff.
     #[serde(default)]
     hands_on_refused: u32,
@@ -663,6 +666,10 @@ const PLANNER_SHELL: &str = "Run a command that only reads, to look at the proje
 /// Refused hands-on calls since the planner's last handoff before it is reminded, in
 /// full, of what it is for.
 const HANDS_ON_REMINDER: u32 = 2;
+
+/// Replies an executor makes without marking its plan before it is shown the plan as the
+/// person sees it and asked to mark where it is.
+const MARK_REMINDER: u32 = 3;
 
 
 fn runtime_specs(with_checks: bool) -> Vec<ToolSpec> {
@@ -2680,6 +2687,7 @@ impl<'a> Supervisor<'a> {
                 self.flush_notes()?;
                 return Ok(outcome);
             }
+            self.remind_to_mark(calls.iter().any(|c| c.name == delegate::MARK_TOOL));
             self.flush_notes()?;
             if let Some(outcome) = self.after_step(step)? {
                 return Ok(outcome);
@@ -2765,6 +2773,32 @@ impl<'a> Supervisor<'a> {
         Ok(())
     }
 
+    /// Keeps an executor's plan true to where it is: after a few replies with no mark, it
+    /// is shown its plan as the person sees it and asked to mark the step it is on.
+    fn remind_to_mark(&mut self, marked: bool) {
+        if self.settings.executor_of.is_none() || self.state.plan.is_empty() {
+            return;
+        }
+        if marked || self.state.plan.iter().all(|s| s.settled()) {
+            self.state.replies_since_mark = 0;
+            return;
+        }
+        self.state.replies_since_mark += 1;
+        if self.state.replies_since_mark < MARK_REMINDER {
+            return;
+        }
+        self.state.replies_since_mark = 0;
+        let mut text = String::from("Your plan, as the person watching sees it now:");
+        for (index, step) in self.state.plan.iter().enumerate() {
+            text.push_str(&format!("\n{}. {} [{}]", index + 1, step.title, step.status.as_str()));
+        }
+        text.push_str(&format!(
+            "\nIf that is not where you are, call {} alongside your next call: the steps you finished as done, and the step you are on as running. Marking a later step settles the ones before it as done.",
+            delegate::MARK_TOOL
+        ));
+        self.pending_notes.push(text);
+    }
+
     /// Marks the first step that is not settled as the one running, and no other.
     fn point_plan(&mut self) {
         let mut first = true;
@@ -2833,8 +2867,25 @@ impl<'a> Supervisor<'a> {
             return Ok(());
         }
         let status = status.unwrap_or(StepStatus::Done);
-        for n in &numbers {
-            self.state.plan[*n as usize - 1].status = status;
+        // The plan is worked in order, so a step marked as reached settles the earlier
+        // ones still open as done: an executor that marks only where it is keeps the
+        // whole plan right.
+        let forward = matches!(
+            status,
+            StepStatus::Done | StepStatus::Running | StepStatus::Skipped
+        );
+        let first = numbers.iter().copied().min().unwrap_or(1) as usize - 1;
+        for (index, step) in self.state.plan.iter_mut().enumerate() {
+            if numbers.contains(&(index as u32 + 1)) {
+                step.status = status;
+            } else if forward
+                && index < first
+                && matches!(step.status, StepStatus::Pending | StepStatus::Running)
+            {
+                step.status = StepStatus::Done;
+            } else if status == StepStatus::Running && step.status == StepStatus::Running {
+                step.status = StepStatus::Pending;
+            }
         }
         if status != StepStatus::Running {
             self.point_plan();
@@ -9206,6 +9257,44 @@ mod tests {
         assert_eq!(statuses.last().unwrap(), &vec!["done", "done"]);
         // The planner's own plan is apart from it.
         assert_eq!(h.plan_statuses().last().unwrap(), &vec!["done"]);
+    }
+
+    #[test]
+    fn an_executor_that_forgets_to_mark_is_reminded_and_one_mark_puts_the_plan_right() {
+        let mut h = Harness::new();
+        let contract = GoalContract::new("a file", 30, 600);
+        let mut task = xtask("Create done.txt.", "done.txt");
+        task["checks"] = json!([file_exists_check()]);
+        let mut planner = script(json!([
+            call("delegate", task),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        let mut executor = script(json!([
+            call("write_file", json!({"path": "a.txt", "content": "a"})),
+            call("write_file", json!({"path": "b.txt", "content": "b"})),
+            call("write_file", json!({"path": "c.txt", "content": "c"})),
+            // Says only where it is now.
+            call("mark_step", json!({"steps": [2], "status": "running"})),
+            call("write_file", json!({"path": "done.txt", "content": "done\n"})),
+            call("finish", json!({"summary": "made done.txt"})),
+        ]));
+        h.start_planning(&mut planner, &mut executor, contract);
+        // Three replies with no mark, then it is shown the plan and asked where it is.
+        let before = user_texts(&executor, 2).join("\n");
+        assert!(!before.contains("as the person watching sees it"), "{before}");
+        let reminded = user_texts(&executor, 3).join("\n");
+        assert!(reminded.contains("Your plan, as the person watching sees it now:\n1. "), "{reminded}");
+        assert!(reminded.contains("[running]"), "{reminded}");
+        // Marking step 2 as running settles step 1 as done, and step 2 is the one on.
+        let plans = executor_events(&h, EventKind::Plan);
+        let marked = plans.iter().find(|p| p["why"] == "executor").unwrap();
+        let statuses: Vec<&str> = marked["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(statuses, vec!["done", "running"]);
     }
 
     #[test]
