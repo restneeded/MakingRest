@@ -223,10 +223,13 @@ pub struct ProviderEntry {
     /// How hard the model thinks: low, medium, high, xhigh, or max. Sent to Anthropic as
     /// `output_config.effort` and to OpenAI style reasoning models as `reasoning_effort`.
     pub effort: Option<Effort>,
-    /// Stream replies. On by default for Anthropic. Turn it off for a proxy that cannot.
+    /// Stream replies. On by default for every provider, so a reply that takes minutes is
+    /// not cut off. Turn it off for a proxy that cannot.
     pub stream: Option<bool>,
     /// Ask Anthropic to cache the repeated start of each request. On by default.
     pub prompt_cache: Option<bool>,
+    /// Longest a request may take, in seconds. A streamed reply may run longer: this is
+    /// then the longest it may go quiet. Default 300.
     pub timeout_secs: Option<u64>,
     /// Capability overrides for every model of this provider.
     #[serde(default)]

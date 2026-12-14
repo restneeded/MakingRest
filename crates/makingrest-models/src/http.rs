@@ -52,6 +52,9 @@ pub(crate) struct Http {
     /// Values scrubbed from error text on top of the secret headers, such as the bare
     /// key inside a `Bearer` header.
     secrets: Vec<Secret>,
+    /// The longest a plain request may take in all. A streamed reply has no such limit:
+    /// it may run as long as the model writes, and only this long a silence cuts it.
+    timeout: Duration,
 }
 
 impl fmt::Debug for Http {
@@ -65,12 +68,14 @@ impl Http {
     pub(crate) fn new(timeout: Duration, headers: Vec<(String, HeaderValue)>) -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(20))
-            .timeout(timeout)
+            .timeout_read(timeout)
+            .timeout_write(timeout)
             .build();
         Self {
             agent,
             headers,
             secrets: Vec::new(),
+            timeout,
         }
     }
 
@@ -98,7 +103,7 @@ impl Http {
     /// own error message when it gave one.
     pub(crate) fn post_json(&self, url: &str, body: &Value) -> Result<Value, ModelError> {
         let text = self
-            .send(url, body)?
+            .send(url, body, Some(self.timeout))?
             .into_string()
             .map_err(|e| ModelError::Transport(format!("reading the response: {e}")))?;
         serde_json::from_str(&text).map_err(|e| {
@@ -108,20 +113,39 @@ impl Http {
 
     /// Posts `body` and reads the reply as server sent events, passing each event's name
     /// and JSON data to `on_event` as it arrives. Data that is not JSON is skipped.
+    ///
+    /// The reply may go on as long as the model writes; only a silence as long as the
+    /// timeout cuts it. A server that ignores `stream` and answers with one JSON reply is
+    /// read anyway: that reply is returned instead of events.
     pub(crate) fn post_stream(
         &self,
         url: &str,
         body: &Value,
         on_event: &mut dyn FnMut(&str, Value) -> Result<(), ModelError>,
-    ) -> Result<(), ModelError> {
-        let reader = BufReader::new(self.send(url, body)?.into_reader());
+    ) -> Result<Option<Value>, ModelError> {
+        let reader = BufReader::new(self.send(url, body, None)?.into_reader());
         let mut event = String::new();
         let mut data = String::new();
+        // Set when the first line of the reply is plain JSON rather than an event.
+        let mut plain: Option<String> = None;
+        let mut started = false;
         for line in reader.lines() {
             let line = line.map_err(|e| {
                 ModelError::Transport(self.scrub(&format!("reading the stream: {e}")))
             })?;
+            if let Some(text) = plain.as_mut() {
+                text.push('\n');
+                text.push_str(&line);
+                continue;
+            }
             let line = line.strip_suffix('\r').unwrap_or(&line);
+            if !started && !line.trim().is_empty() {
+                started = true;
+                if line.trim_start().starts_with('{') {
+                    plain = Some(line.to_string());
+                    continue;
+                }
+            }
             if line.is_empty() {
                 if !data.is_empty()
                     && let Ok(value) = serde_json::from_str::<Value>(&data)
@@ -144,11 +168,29 @@ impl Http {
         {
             on_event(&event, value)?;
         }
-        Ok(())
+        match plain {
+            Some(text) => serde_json::from_str(&text).map(Some).map_err(|e| {
+                ModelError::BadResponse(format!(
+                    "response is not JSON ({e}): {}",
+                    self.scrub(&text)
+                ))
+            }),
+            None => Ok(None),
+        }
     }
 
-    fn send(&self, url: &str, body: &Value) -> Result<ureq::Response, ModelError> {
+    /// Sends `body`. `overall` caps the whole exchange; without it only a silence as long
+    /// as the timeout ends it.
+    fn send(
+        &self,
+        url: &str,
+        body: &Value,
+        overall: Option<Duration>,
+    ) -> Result<ureq::Response, ModelError> {
         let mut request = self.agent.post(url).set("Content-Type", "application/json");
+        if let Some(limit) = overall {
+            request = request.timeout(limit);
+        }
         for (name, value) in &self.headers {
             request = request.set(name, value.as_str());
         }
@@ -384,5 +426,45 @@ mod tests {
         assert_eq!(arguments_object(r#"{"a":1}"#), json!({"a": 1}));
         assert_eq!(arguments_object("not json"), json!({}));
         assert_eq!(arguments_object("[1]"), json!({}));
+    }
+
+    #[test]
+    fn a_stream_may_outlast_the_timeout_as_long_as_it_keeps_talking() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            // Read the whole request, body `{}` included, so closing leaves nothing unread
+            // (which would reset the connection instead of ending it).
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !request.ends_with(b"\r\n\r\n{}") {
+                match socket.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = socket.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            // Five pieces 300ms apart: 1.5s in all, against a 1s timeout.
+            for i in 0..5 {
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = socket.write_all(format!("data: {{\"n\":{i}}}\n\n").as_bytes());
+                let _ = socket.flush();
+            }
+            let _ = socket.shutdown(std::net::Shutdown::Write);
+        });
+        let http = Http::new(Duration::from_secs(1), Vec::new());
+        let mut seen = Vec::new();
+        let plain = http
+            .post_stream(&format!("http://{addr}/"), &json!({}), &mut |_, data| {
+                seen.push(data["n"].as_u64().unwrap());
+                Ok(())
+            })
+            .unwrap();
+        assert!(plain.is_none());
+        assert_eq!(seen, vec![0, 1, 2, 3, 4]);
     }
 }

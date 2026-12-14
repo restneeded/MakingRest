@@ -281,10 +281,13 @@ impl Anthropic {
     fn send(&self, body: &Value, live: &mut dyn FnMut(LiveDelta)) -> Result<Value, ModelError> {
         if body.get("stream") == Some(&json!(true)) {
             let mut message = StreamedMessage::default();
-            self.http.post_stream(&self.url, body, &mut |event, data| {
+            let plain = self.http.post_stream(&self.url, body, &mut |event, data| {
                 message.add(event, data, live)
             })?;
-            message.finish()
+            match plain {
+                Some(reply) => Ok(reply),
+                None => message.finish(),
+            }
         } else {
             self.http.post_json(&self.url, body)
         }
