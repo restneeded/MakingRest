@@ -190,11 +190,10 @@ pub fn specs() -> Vec<ReSpec> {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "tool": {"type": "string"},
-                    "arguments": {"type": "object", "description": "The tool's own arguments, as re_discover_tools shows them."},
+                    "tool": {"type": "string", "description": "The REA tool's exact name."},
+                    "arguments": {"type": "object", "description": "The tool's own arguments as a JSON object, keyed as re_discover_tools shows them, such as {\"path\": \"game.exe\", \"address\": \"0x140001000\"}."},
                 },
                 "required": ["tool"],
-                "additionalProperties": false,
             }),
         },
         ReSpec {
@@ -740,10 +739,7 @@ impl ReToolkit {
                 tool.family.as_str()
             ));
         }
-        let mut arguments = args.get("arguments").cloned().unwrap_or(json!({}));
-        if !arguments.is_object() {
-            return Err("`arguments` must be an object".into());
-        }
+        let mut arguments = call_arguments(args)?;
         // Relative paths in common path arguments start at the working directory.
         if let Some(map) = arguments.as_object_mut() {
             for key in ["path", "executable", "artifact_path", "binary_path", "file"] {
@@ -762,11 +758,25 @@ impl ReToolkit {
             .or_else(|| inner.last_target.clone());
         if let Some(path) = named.filter(|p| p.exists()) {
             inner.current = self.target_hash(inner, &path);
+            // A native tool works on the program REA has open, so open it first, as the
+            // other tools do. Without it REA has nothing loaded, and a call can sit until
+            // the timeout. If opening fails, the call still goes, and REA says why.
+            if tool.name != "open_binary" && matches!(tool.family, Family::Native | Family::Dotnet) {
+                let _ = self.ensure_open(inner, &path, cancel);
+            }
         }
-        self.call_tool(inner, &format!("re_call:{name}"), &tool, arguments, cancel)
+        let opening = (tool.name == "open_binary")
+            .then(|| arguments["path"].as_str().map(PathBuf::from))
+            .flatten();
+        let out = self.call_tool(inner, &format!("re_call:{name}"), &tool, arguments, cancel)?;
+        if let Some(path) = opening {
+            inner.opened.insert(path);
+        }
+        Ok(out)
     }
 
     // ---- REA plumbing --------------------------------------------------------------
+
 
     // ---- crash diagnosis -----------------------------------------------------------
 
@@ -1889,6 +1899,31 @@ fn lean_evidence(payload: &Value) -> (Value, bool) {
     (Value::Object(lean), trimmed)
 }
 
+/// The REA tool's own arguments from a `re_call`: the `arguments` object, or the same
+/// sent as JSON text, which models often do for an open object. Keys a model put beside
+/// `tool` instead of inside `arguments` are taken in too, so they are not lost.
+fn call_arguments(args: &Value) -> Result<Value, String> {
+    let mut arguments = match args.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::String(text)) if text.trim().is_empty() => json!({}),
+        Some(Value::String(text)) => serde_json::from_str::<Value>(text).map_err(|e| {
+            format!("`arguments` must be an object of the tool's own arguments; the text sent is not JSON ({e})")
+        })?,
+        Some(other) => other.clone(),
+    };
+    let Some(map) = arguments.as_object_mut() else {
+        return Err("`arguments` must be an object of the tool's own arguments".into());
+    };
+    if let Some(outer) = args.as_object() {
+        for (key, value) in outer {
+            if key != "tool" && key != "arguments" && !map.contains_key(key) {
+                map.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(arguments)
+}
+
 fn result_payload(result: &Value) -> Value {
     if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
         return structured.clone();
@@ -2212,6 +2247,39 @@ mod tests {
         let (ok, missing) = call(&f, "re_evidence", json!({"handle": "rs_000000000000"}));
         assert!(!ok);
         assert!(missing.as_str().unwrap().contains("no stored result"));
+    }
+
+    #[test]
+    fn re_call_takes_arguments_as_text_or_beside_the_tool_and_opens_the_binary_first() {
+        let f = fixture(true, 8192);
+        call(&f, "re_probe", json!({"path": "game.exe"}));
+        // Arguments sent as JSON text, as models often do.
+        let (ok, out) = call(
+            &f,
+            "re_call",
+            json!({"tool": "procedure_pseudo_code", "arguments": "{\"path\": \"game.exe\", \"procedure\": \"0x140001010\"}"}),
+        );
+        assert!(ok, "{out}");
+        let sent = &out["result"]["normalized_result"]["arguments"];
+        assert_eq!(sent["procedure"], "0x140001010");
+        assert!(Path::new(sent["path"].as_str().unwrap()).is_absolute());
+        // REA had the program open before the call, as the other tools make sure.
+        let opened = f.kit.lock().opened.clone();
+        assert!(opened.iter().any(|p| p.ends_with("game.exe")), "{opened:?}");
+
+        // Arguments put beside `tool` are not lost.
+        let (ok, out) = call(
+            &f,
+            "re_call",
+            json!({"tool": "procedure_pseudo_code", "path": "game.exe", "procedure": "0x140001020"}),
+        );
+        assert!(ok, "{out}");
+        assert_eq!(out["result"]["normalized_result"]["arguments"]["procedure"], "0x140001020");
+
+        // Text that is not JSON gets a plain answer, not silence.
+        let (ok, out) = call(&f, "re_call", json!({"tool": "echo", "arguments": "path=game.exe"}));
+        assert!(!ok);
+        assert!(out.as_str().unwrap().contains("not JSON"), "{out}");
     }
 
     #[test]

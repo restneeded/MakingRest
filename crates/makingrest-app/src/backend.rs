@@ -1000,10 +1000,19 @@ pub fn memory_wipe(state_dir: &Path) -> Result<String, String> {
             )
         })?;
     }
-    Ok(match records {
+    let removed = match records {
         0 => "Memory wiped.".to_string(),
         1 => "Memory wiped: 1 record removed.".to_string(),
         n => format!("Memory wiped: {n} records removed."),
+    };
+    // The next run of a project reads its files again and notes what it finds, which
+    // looks like memory coming back. Say so, and where to turn it off.
+    Ok(if config.memory.scan_project == Some(false) {
+        removed
+    } else {
+        format!(
+            "{removed} The next run of a project reads its files again (languages, build and test commands); turn that off in Settings, Memory."
+        )
     })
 }
 
@@ -1266,7 +1275,8 @@ mod tests {
         wal.push("-wal");
         std::fs::write(&wal, b"x").unwrap();
         let said = memory_wipe(state.path()).unwrap();
-        assert_eq!(said, "Memory wiped: 1 record removed.");
+        assert!(said.starts_with("Memory wiped: 1 record removed."), "{said}");
+        assert!(said.contains("reads its files again"), "{said}");
         assert!(!path.exists());
         assert!(!PathBuf::from(wal).exists());
     }

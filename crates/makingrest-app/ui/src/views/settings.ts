@@ -207,6 +207,8 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
         sw(() => d.capture_corrections, (v) => (d.capture_corrections = v))),
       row("Keep what worked", "Fixes and approaches that still held at the end of a run become notes.",
         sw(() => d.capture_wins, (v) => (d.capture_wins = v))),
+      row("Read the project's files into memory", "On a project's first run, and when its manifests change, the run reads them (Cargo.toml, package.json, and the like) and notes the languages, build and test commands, and layout. After Clean memory this is what the next run starts with. Off, a run starts with nothing it did not learn itself.",
+        sw(() => d.scan_project !== false, (v) => (d.scan_project = v))),
       row("How much memory a run sees", "Scales every memory budget together. Less leaves more room for the work, more gives runs more past notes.", budget)),
     h("section",
       h("div.section-title", h("span.num", "VI"), h("h2", "Focus")),
