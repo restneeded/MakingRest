@@ -5,12 +5,17 @@
 //! Reasoning: OpenRouter returns `reasoning_details` (sometimes encrypted) and asks for it
 //! back on later turns. Other servers return plain `reasoning` or `reasoning_content`
 //! text. Both are kept on the message. What is sent back is set by `reasoning_passback`.
+//!
+//! Replies stream as server sent events when `stream` is on, so a long reply is not cut
+//! off by a gateway that drops a connection that stays quiet for minutes. The chunks are
+//! put back together into the reply a plain request returns.
 
 use crate::http::{HeaderValue, Http, Secret, merge_extra};
 use crate::registry::{ProviderKind, ProviderSettings, ReasoningPassback};
 use crate::{
-    Capabilities, ContentPart, Effort, Message, ModelError, ModelProvider, ModelRequest,
-    ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage, tool_choice_refused,
+    Capabilities, ContentPart, Effort, LiveDelta, Message, ModelError, ModelProvider,
+    ModelRequest, ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage,
+    tool_choice_refused,
 };
 use serde_json::{Map, Value, json};
 
@@ -32,6 +37,9 @@ pub struct OpenAiCompatible {
     capabilities: Capabilities,
     /// Send `tool_choice: "required"` when tools are on offer.
     require_tool: bool,
+    stream: bool,
+    /// Ask for the token counts at the end of a stream. Off once a server refuses it.
+    stream_usage: bool,
 }
 
 impl OpenAiCompatible {
@@ -79,6 +87,8 @@ impl OpenAiCompatible {
                 .map(|e| (effort_field(&settings.provider), openai_effort(e))),
             capabilities: settings.capabilities,
             require_tool: false,
+            stream: settings.stream,
+            stream_usage: true,
         }
     }
 
@@ -108,6 +118,12 @@ impl OpenAiCompatible {
             Some((field, level)) => body[field] = json!(level),
             None => {}
         }
+        if self.stream {
+            body["stream"] = json!(true);
+            if self.stream_usage {
+                body["stream_options"] = json!({ "include_usage": true });
+            }
+        }
         // The config file's own fields win over the effort setting.
         merge_extra(&mut body, &self.extra_body);
         body
@@ -124,30 +140,284 @@ impl ModelProvider for OpenAiCompatible {
     }
 
     fn complete(&mut self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
-        let body = self.request_body(request);
-        let answer = self
-            .http
-            .post_json(&self.url, &body)
-            .and_then(|reply| parse_response(&reply));
-        let answer = match answer {
-            Err(error) if body.get("tool_choice").is_some() && tool_choice_refused(&error) => {
-                // This server does not take a tool choice. Stop sending it and go again.
-                self.require_tool = false;
-                let body = self.request_body(request);
-                self.http
-                    .post_json(&self.url, &body)
-                    .and_then(|reply| parse_response(&reply))
+        self.complete_live(request, &mut |_| {})
+    }
+
+    fn require_tool_calls(&mut self, on: bool) {
+        self.require_tool = on;
+    }
+
+    fn complete_live(
+        &mut self,
+        request: &ModelRequest,
+        live: &mut dyn FnMut(LiveDelta),
+    ) -> Result<ModelResponse, ModelError> {
+        let mut tries = 0;
+        let answer = loop {
+            tries += 1;
+            let body = self.request_body(request);
+            match self.send(&body, live) {
+                // This server does not take the usage request on a stream, or a tool
+                // choice. Stop sending it and go again.
+                Err(error)
+                    if tries < 3
+                        && body.get("stream_options").is_some()
+                        && refused(&error, "stream_options") =>
+                {
+                    self.stream_usage = false;
+                }
+                Err(error)
+                    if tries < 3
+                        && body.get("tool_choice").is_some()
+                        && tool_choice_refused(&error) =>
+                {
+                    self.require_tool = false;
+                }
+                other => break other,
             }
-            other => other,
         };
         answer.map_err(|e| match e {
             ModelError::Rejected(m) => ModelError::Rejected(self.http.scrub(&m)),
             other => other,
         })
     }
+}
 
-    fn require_tool_calls(&mut self, on: bool) {
-        self.require_tool = on;
+impl OpenAiCompatible {
+    fn send(
+        &self,
+        body: &Value,
+        live: &mut dyn FnMut(LiveDelta),
+    ) -> Result<ModelResponse, ModelError> {
+        let reply = if body.get("stream") == Some(&json!(true)) {
+            let mut chat = StreamedChat::default();
+            let plain = self
+                .http
+                .post_stream(&self.url, body, &mut |_, data| chat.add(&data, live))?;
+            match plain {
+                Some(reply) => reply,
+                None => chat.finish()?,
+            }
+        } else {
+            self.http.post_json(&self.url, body)?
+        };
+        parse_response(&reply)
+    }
+}
+
+/// Whether `error` is a server refusing a request field named `word`.
+fn refused(error: &ModelError, word: &str) -> bool {
+    match error {
+        ModelError::Http {
+            status: 400 | 422,
+            body,
+            ..
+        } => body.to_ascii_lowercase().contains(word),
+        ModelError::Rejected(message) => message.to_ascii_lowercase().contains(word),
+        _ => false,
+    }
+}
+
+/// A streamed `/chat/completions` reply put back together into the JSON a plain request
+/// returns.
+#[derive(Default)]
+struct StreamedChat {
+    text: String,
+    reasoning: String,
+    details: Vec<Value>,
+    /// Each tool call as `{id, type, function: {name, arguments}}`, by its index.
+    calls: Vec<Value>,
+    finish: Option<Value>,
+    usage: Option<Value>,
+}
+
+impl StreamedChat {
+    fn add(&mut self, data: &Value, live: &mut dyn FnMut(LiveDelta)) -> Result<(), ModelError> {
+        if let Some(error) = data.get("error").filter(|e| !e.is_null()) {
+            return Err(stream_error(error));
+        }
+        if let Some(usage) = data.get("usage").filter(|u| u.is_object()) {
+            self.usage = Some(usage.clone());
+        }
+        let Some(choice) = data.get("choices").and_then(|c| c.get(0)) else {
+            return Ok(());
+        };
+        if let Some(reason) = choice.get("finish_reason").filter(|r| !r.is_null()) {
+            self.finish = Some(reason.clone());
+        }
+        let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else {
+            return Ok(());
+        };
+        if let Some(piece) = delta.get("content").and_then(Value::as_str)
+            && !piece.is_empty()
+        {
+            self.text.push_str(piece);
+            live(LiveDelta::Text(piece.to_string()));
+        }
+        // Servers name the reasoning text one way or the other, and some send both.
+        if let Some(piece) = ["reasoning", "reasoning_content"]
+            .iter()
+            .find_map(|key| delta.get(*key).and_then(Value::as_str))
+            .filter(|piece| !piece.is_empty())
+        {
+            self.reasoning.push_str(piece);
+            live(LiveDelta::Thinking(piece.to_string()));
+        }
+        if let Some(Value::Array(items)) = delta.get("reasoning_details") {
+            for item in items {
+                self.add_detail(item);
+            }
+        }
+        if let Some(Value::Array(calls)) = delta.get("tool_calls") {
+            for call in calls {
+                let slot = self.slot(call);
+                let entry = &mut self.calls[slot];
+                if let Some(id) = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    entry["id"] = json!(id);
+                }
+                if let Some(name) = call
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    && entry["function"]["name"] == ""
+                {
+                    entry["function"]["name"] = json!(name);
+                    live(LiveDelta::ToolStart(name.to_string()));
+                }
+                match call.pointer("/function/arguments") {
+                    Some(Value::String(piece)) if !piece.is_empty() => {
+                        let mut arguments = entry["function"]["arguments"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        arguments.push_str(piece);
+                        entry["function"]["arguments"] = json!(arguments);
+                        live(LiveDelta::ToolInput(piece.clone()));
+                    }
+                    Some(whole @ Value::Object(_)) => {
+                        entry["function"]["arguments"] = json!(whole.to_string());
+                        live(LiveDelta::ToolInput(whole.to_string()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Where a piece of a tool call goes: its `index`, or else the call with its id, or
+    /// else the call being written.
+    fn slot(&mut self, call: &Value) -> usize {
+        let id = call
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        let index = match call.get("index").and_then(Value::as_u64) {
+            Some(index) => usize::try_from(index).unwrap_or(0),
+            None => match id {
+                Some(id) => self
+                    .calls
+                    .iter()
+                    .position(|c| c["id"] == id)
+                    .unwrap_or(self.calls.len()),
+                None => self.calls.len().saturating_sub(1),
+            },
+        };
+        while self.calls.len() <= index {
+            self.calls.push(json!({
+                "id": "",
+                "type": "function",
+                "function": { "name": "", "arguments": "" },
+            }));
+        }
+        index
+    }
+
+    /// OpenRouter streams `reasoning_details` in pieces. A piece with the `index` of one
+    /// already seen, or with no index after one of the same type, adds to its text.
+    fn add_detail(&mut self, item: &Value) {
+        let same = self.details.iter().rposition(|seen| {
+            seen.get("type") == item.get("type")
+                && match (seen.get("index"), item.get("index")) {
+                    (Some(a), Some(b)) => a == b,
+                    (_, None) => true,
+                    (None, Some(_)) => false,
+                }
+        });
+        let Some(seen) = same.and_then(|i| self.details.get_mut(i)) else {
+            self.details.push(item.clone());
+            return;
+        };
+        let (Value::Object(seen), Value::Object(item)) = (seen, item) else {
+            return;
+        };
+        for (key, value) in item {
+            match (seen.get_mut(key), value) {
+                (Some(Value::String(text)), Value::String(more))
+                    if matches!(key.as_str(), "text" | "summary" | "data") =>
+                {
+                    text.push_str(more);
+                }
+                (_, Value::Null) => {}
+                (_, value) => {
+                    seen.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Result<Value, ModelError> {
+        let Some(reason) = self.finish else {
+            return Err(ModelError::Transport(
+                "the reply stream ended before the reply was complete".into(),
+            ));
+        };
+        let mut message = json!({
+            "role": "assistant",
+            "content": if self.text.is_empty() { Value::Null } else { json!(self.text) },
+        });
+        let calls: Vec<Value> = self
+            .calls
+            .into_iter()
+            .filter(|call| call["function"]["name"] != "")
+            .collect();
+        if !calls.is_empty() {
+            message["tool_calls"] = Value::Array(calls);
+        }
+        if !self.reasoning.is_empty() {
+            message["reasoning"] = json!(self.reasoning);
+        }
+        if !self.details.is_empty() {
+            message["reasoning_details"] = Value::Array(self.details);
+        }
+        let mut reply = json!({ "choices": [{ "message": message, "finish_reason": reason }] });
+        if let Some(usage) = self.usage {
+            reply["usage"] = usage;
+        }
+        Ok(reply)
+    }
+}
+
+/// An error sent in the middle of a stream. It has no HTTP status of its own, so one in
+/// its `code` is used when there is one, which keeps "try again" errors retried.
+fn stream_error(error: &Value) -> ModelError {
+    let message = crate::http::error_text(error).unwrap_or_else(|| "no message given".into());
+    let status = error
+        .get("code")
+        .and_then(|code| code.as_u64().or_else(|| code.as_str()?.parse().ok()))
+        .and_then(|code| u16::try_from(code).ok())
+        .or_else(|| (error.get("type").and_then(Value::as_str) == Some("server_error")).then_some(500));
+    match status {
+        Some(status @ (408 | 429 | 500..=599)) => ModelError::Http {
+            status,
+            body: message,
+            retry_after: None,
+        },
+        _ => ModelError::Rejected(message),
     }
 }
 
@@ -777,5 +1047,107 @@ mod tests {
             parse_response(&json!({})),
             Err(ModelError::BadResponse(_))
         ));
+    }
+
+    fn streaming(provider: &str, base: &str) -> OpenAiCompatible {
+        let mut s = settings(provider, base);
+        s.stream = true;
+        OpenAiCompatible::new("test/model", s)
+    }
+
+    fn chunks(events: &[Value]) -> String {
+        let mut out: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
+
+    #[test]
+    fn a_streamed_reply_is_put_back_together_and_shown_as_it_arrives() {
+        let stream = chunks(&[
+            json!({"choices": [{"index": 0, "delta": {"role": "assistant", "reasoning": "Look ", "reasoning_details": [{"type": "reasoning.text", "text": "Look ", "index": 0}]}}]}),
+            json!({"choices": [{"index": 0, "delta": {"reasoning": "first.", "reasoning_details": [{"type": "reasoning.text", "text": "first.", "signature": "sig", "index": 0}]}}]}),
+            json!({"choices": [{"index": 0, "delta": {"content": "Reading "}}]}),
+            json!({"choices": [{"index": 0, "delta": {"content": "now."}}]}),
+            json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": ""}}]}}]}),
+            json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\"path\":"}}]}}]}),
+            json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\"a\"}"}}]}}]}),
+            json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 1, "id": "call_2", "function": {"name": "list_dir", "arguments": "{}"}}]}}]}),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+            json!({"choices": [], "usage": {"prompt_tokens": 50, "completion_tokens": 9, "cost": 0.00002}}),
+        ]);
+        let (base, seen) = serve(vec![(200, stream)]);
+        let mut provider = streaming("openrouter", &base);
+        let mut shown = Vec::new();
+        let reply = provider
+            .complete_live(&sample_request(), &mut |delta| shown.push(delta))
+            .unwrap();
+        let body = seen.recv().unwrap().body;
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+
+        assert_eq!(reply.message.text(), "Reading now.");
+        assert_eq!(reply.message.tool_calls.len(), 2);
+        assert_eq!(reply.message.tool_calls[0].id, "call_1");
+        assert_eq!(reply.message.tool_calls[0].arguments, r#"{"path":"a"}"#);
+        assert_eq!(reply.message.tool_calls[1].name, "list_dir");
+        let reasoning = reply.message.reasoning.unwrap();
+        assert_eq!(reasoning.text.as_deref(), Some("Look first."));
+        // OpenRouter's pieces become the one detail it wants back, signature and all.
+        assert_eq!(reasoning.blocks.len(), 1);
+        assert_eq!(reasoning.blocks[0]["text"], "Look first.");
+        assert_eq!(reasoning.blocks[0]["signature"], "sig");
+        assert_eq!(reply.finish_reason.as_deref(), Some("tool_calls"));
+        let usage = reply.usage.unwrap();
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (50, 9));
+        assert_eq!(usage.cost_micros, Some(20));
+        assert_eq!(
+            shown,
+            vec![
+                LiveDelta::Thinking("Look ".into()),
+                LiveDelta::Thinking("first.".into()),
+                LiveDelta::Text("Reading ".into()),
+                LiveDelta::Text("now.".into()),
+                LiveDelta::ToolStart("read_file".into()),
+                LiveDelta::ToolInput("{\"path\":".into()),
+                LiveDelta::ToolInput("\"a\"}".into()),
+                LiveDelta::ToolStart("list_dir".into()),
+                LiveDelta::ToolInput("{}".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_server_that_refuses_the_usage_option_or_ignores_streaming_still_answers() {
+        let refusal = json!({"error": {"message": "Unrecognized request argument supplied: stream_options"}});
+        let (base, seen) = serve(vec![(400, refusal.to_string()), (200, tool_reply())]);
+        let mut provider = streaming("azure-like", &base);
+        let reply = provider.complete(&sample_request()).unwrap();
+        assert!(seen.recv().unwrap().body.get("stream_options").is_some());
+        let again = seen.recv().unwrap().body;
+        assert_eq!(again["stream"], true);
+        assert!(again.get("stream_options").is_none());
+        // The second server answered with one plain JSON reply, which is read as such.
+        assert_eq!(reply.message.tool_calls[0].name, "write_file");
+    }
+
+    #[test]
+    fn a_broken_or_failed_stream_can_be_tried_again() {
+        let cut = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"}}]}\n\n".to_string();
+        let upstream = chunks(&[
+            json!({"choices": [{"index": 0, "delta": {"content": "x"}}]}),
+            json!({"error": {"code": 502, "message": "upstream went away"}}),
+        ]);
+        let invalid = chunks(&[json!({"error": {"code": 400, "message": "bad request"}})]);
+        let (base, _seen) = serve(vec![(200, cut), (200, upstream), (200, invalid)]);
+        let mut provider = streaming("openrouter", &base);
+        let first = provider.complete(&sample_request()).unwrap_err();
+        assert!(matches!(first, ModelError::Transport(_)), "{first:?}");
+        assert!(first.is_retryable());
+        let second = provider.complete(&sample_request()).unwrap_err();
+        assert!(matches!(second, ModelError::Http { status: 502, .. }), "{second:?}");
+        assert!(second.is_retryable());
+        let third = provider.complete(&sample_request()).unwrap_err();
+        assert!(matches!(third, ModelError::Rejected(_)), "{third:?}");
+        assert!(!third.is_retryable());
     }
 }

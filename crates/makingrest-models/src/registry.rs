@@ -520,7 +520,7 @@ pub fn resolve(
             reasoning_passback: entry.reasoning_passback.unwrap_or_default(),
             thinking_budget: model_entry.thinking_budget.or(entry.thinking_budget),
             effort: overrides.effort.or(model_entry.effort).or(entry.effort),
-            stream: entry.stream.unwrap_or(kind == ProviderKind::Anthropic),
+            stream: entry.stream.unwrap_or(true),
             prompt_cache: entry.prompt_cache.unwrap_or(true),
             max_output_tokens,
             timeout: Duration::from_secs(entry.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS)),
@@ -616,6 +616,8 @@ mod tests {
         let r = resolve_with("venice:qwen-4-max", "", &[("VENICE_API_KEY", "v-test")]).unwrap();
         assert_eq!(r.settings.kind, ProviderKind::OpenAiCompat);
         assert_eq!(r.settings.base_url, "https://api.venice.ai/api/v1");
+        // Every provider streams unless the config turns it off.
+        assert!(r.settings.stream);
         assert_eq!(r.model, "qwen-4-max");
         assert_eq!(
             r.settings.extra_body["venice_parameters"]["include_venice_system_prompt"],

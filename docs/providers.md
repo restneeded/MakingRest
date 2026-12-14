@@ -97,12 +97,18 @@ thinking_budget = 8000
 
 The budget is added to the reply limit, so the visible reply keeps its room.
 
-Replies stream, so the run view can show a reply while it is written, and the start of each request is marked for Anthropic's prompt cache, which makes the repeated part of every turn much cheaper. Turn either off for a proxy that cannot take it:
+The start of each request is marked for Anthropic's prompt cache, which makes the repeated part of every turn much cheaper. Turn it off for a proxy that cannot take it:
 
 ```
 [providers.anthropic]
-stream = false
 prompt_cache = false
+```
+
+**Streaming.** Every provider's replies stream by default: Anthropic's as message events, OpenAI style providers' with `"stream": true`, and Gemini's from `streamGenerateContent`. The run view shows a reply while it is written, and a long reply is not lost: many gateways drop a connection that stays quiet for a couple of minutes, which cuts off a plain request to a model that thinks for a long time. A streamed reply may run as long as the model keeps writing; `timeout_secs` (default 300) is then the longest it may go quiet. OpenAI style requests also ask for the token counts at the end of the stream (`stream_options`), and stop asking if the server refuses that. A server that ignores `stream` and answers in one piece still works. Turn streaming off for a proxy that cannot take it:
+
+```
+[providers.lab]
+stream = false
 ```
 
 **Gemini.** `--model gemini:gemini-2.5-flash`. Tool schemas are trimmed to the JSON Schema keywords Gemini accepts. `thinking_budget` works here too and also asks for thought summaries, which go in the log.
@@ -162,6 +168,7 @@ kind = "openai_compat"
 base_url = "http://10.0.0.5:8000/v1"
 api_key_env = "LAB_API_KEY"
 default_model = "qwen3-32b"
+# Longest a request may take; for a streamed reply, the longest it may go quiet.
 timeout_secs = 300
 headers = { "X-Team" = "infra" }
 # Header values read from environment variables, for anything secret.

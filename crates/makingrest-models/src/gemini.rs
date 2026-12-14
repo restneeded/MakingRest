@@ -10,13 +10,15 @@
 //!   `additionalProperties` are removed.
 //! * Thinking models attach a `thoughtSignature` to parts, and the signature must come
 //!   back on the same part. The whole parts array of a reply is kept and resent as is.
+//! * Replies stream from `streamGenerateContent` as server sent events when `stream` is
+//!   on. Each event carries the next parts; text parts are joined back together.
 
 use crate::http::{HeaderValue, Http, Secret, arguments_object, merge_extra};
 use crate::media::{mime_from_url, parse_data_url};
 use crate::registry::ProviderSettings;
 use crate::{
-    Capabilities, ContentPart, Message, ModelError, ModelProvider, ModelRequest, ModelResponse,
-    Reasoning, ReasoningFormat, Role, ToolCall, Usage, tool_choice_refused,
+    Capabilities, ContentPart, LiveDelta, Message, ModelError, ModelProvider, ModelRequest,
+    ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage, tool_choice_refused,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -53,6 +55,8 @@ const SCHEMA_KEYS: &[&str] = &[
 pub struct Gemini {
     label: String,
     url: String,
+    /// `streamGenerateContent`, used when `stream` is on.
+    stream_url: Option<String>,
     http: Http,
     extra_body: Map<String, Value>,
     thinking_budget: Option<u32>,
@@ -77,6 +81,12 @@ impl Gemini {
         Self {
             label: format!("{}:{model}", settings.provider),
             url: format!("{}/models/{path_model}:generateContent", settings.base_url),
+            stream_url: settings.stream.then(|| {
+                format!(
+                    "{}/models/{path_model}:streamGenerateContent?alt=sse",
+                    settings.base_url
+                )
+            }),
             http: Http::new(settings.timeout, headers).with_secret(settings.api_key.as_ref()),
             extra_body: settings.extra_body,
             thinking_budget: settings.thinking_budget,
@@ -248,18 +258,24 @@ impl ModelProvider for Gemini {
     }
 
     fn complete(&mut self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+        self.complete_live(request, &mut |_| {})
+    }
+
+    fn require_tool_calls(&mut self, on: bool) {
+        self.require_tool = on;
+    }
+
+    fn complete_live(
+        &mut self,
+        request: &ModelRequest,
+        live: &mut dyn FnMut(LiveDelta),
+    ) -> Result<ModelResponse, ModelError> {
         let body = self.request_body(request);
-        let answer = self
-            .http
-            .post_json(&self.url, &body)
-            .and_then(|reply| parse_response(&reply));
-        let answer = match answer {
+        let answer = match self.send(&body, live) {
             Err(error) if body.get("toolConfig").is_some() && tool_choice_refused(&error) => {
                 self.require_tool = false;
                 let body = self.request_body(request);
-                self.http
-                    .post_json(&self.url, &body)
-                    .and_then(|reply| parse_response(&reply))
+                self.send(&body, live)
             }
             other => other,
         };
@@ -268,9 +284,133 @@ impl ModelProvider for Gemini {
             other => other,
         })
     }
+}
 
-    fn require_tool_calls(&mut self, on: bool) {
-        self.require_tool = on;
+impl Gemini {
+    fn send(
+        &self,
+        body: &Value,
+        live: &mut dyn FnMut(LiveDelta),
+    ) -> Result<ModelResponse, ModelError> {
+        let reply = match &self.stream_url {
+            Some(url) => {
+                let mut content = StreamedContent::default();
+                let plain = self
+                    .http
+                    .post_stream(url, body, &mut |_, data| content.add(&data, live))?;
+                match plain {
+                    Some(reply) => reply,
+                    None => content.finish()?,
+                }
+            }
+            None => self.http.post_json(&self.url, body)?,
+        };
+        parse_response(&reply)
+    }
+}
+
+/// A streamed `generateContent` reply put back together into the JSON a plain request
+/// returns.
+#[derive(Default)]
+struct StreamedContent {
+    parts: Vec<Value>,
+    finish: Option<Value>,
+    usage: Option<Value>,
+    feedback: Option<Value>,
+}
+
+impl StreamedContent {
+    fn add(&mut self, data: &Value, live: &mut dyn FnMut(LiveDelta)) -> Result<(), ModelError> {
+        if let Some(error) = data.get("error").filter(|e| !e.is_null()) {
+            let message =
+                crate::http::error_text(error).unwrap_or_else(|| "no message given".into());
+            let status = error
+                .get("code")
+                .and_then(Value::as_u64)
+                .and_then(|code| u16::try_from(code).ok());
+            return Err(match status {
+                Some(status @ (429 | 500..=599)) => ModelError::Http {
+                    status,
+                    body: message,
+                    retry_after: None,
+                },
+                _ => ModelError::Rejected(message),
+            });
+        }
+        if let Some(usage) = data.get("usageMetadata") {
+            self.usage = Some(usage.clone());
+        }
+        if let Some(feedback) = data.get("promptFeedback") {
+            self.feedback = Some(feedback.clone());
+        }
+        let Some(candidate) = data.get("candidates").and_then(|c| c.get(0)) else {
+            return Ok(());
+        };
+        if let Some(reason) = candidate.get("finishReason").filter(|r| !r.is_null()) {
+            self.finish = Some(reason.clone());
+        }
+        let Some(parts) = candidate["content"]["parts"].as_array() else {
+            return Ok(());
+        };
+        for part in parts {
+            let thought = part.get("thought").and_then(Value::as_bool) == Some(true);
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                if !text.is_empty() {
+                    live(if thought {
+                        LiveDelta::Thinking(text.to_string())
+                    } else {
+                        LiveDelta::Text(text.to_string())
+                    });
+                }
+                // The next piece of the same text joins the part before it, unless that
+                // part is already closed by its signature.
+                if let Some(last) = self.parts.last_mut()
+                    && let Some(so_far) = last.get("text").and_then(Value::as_str)
+                    && (last.get("thought").and_then(Value::as_bool) == Some(true)) == thought
+                    && last.get("thoughtSignature").is_none()
+                {
+                    last["text"] = json!(format!("{so_far}{text}"));
+                    if let Some(signature) = part.get("thoughtSignature") {
+                        last["thoughtSignature"] = signature.clone();
+                    }
+                    continue;
+                }
+            }
+            if let Some(call) = part.get("functionCall") {
+                if let Some(name) = call.get("name").and_then(Value::as_str) {
+                    live(LiveDelta::ToolStart(name.to_string()));
+                }
+                if let Some(args) = call.get("args") {
+                    live(LiveDelta::ToolInput(args.to_string()));
+                }
+            }
+            self.parts.push(part.clone());
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Value, ModelError> {
+        let Some(reason) = self.finish else {
+            if self.parts.is_empty()
+                && let Some(feedback) = self.feedback
+            {
+                // A blocked prompt comes back with feedback and no candidates.
+                return Ok(json!({ "promptFeedback": feedback }));
+            }
+            return Err(ModelError::Transport(
+                "the reply stream ended before the reply was complete".into(),
+            ));
+        };
+        let mut reply = json!({
+            "candidates": [{
+                "content": { "role": "model", "parts": self.parts },
+                "finishReason": reason,
+            }],
+        });
+        if let Some(usage) = self.usage {
+            reply["usageMetadata"] = usage;
+        }
+        Ok(reply)
     }
 }
 
@@ -584,5 +724,47 @@ mod tests {
         assert_eq!(parts[0]["functionCall"]["id"], "fc_1");
         let user = user_parts(&[ContentPart::ImageUrl("https://x/y.jpg".into())]);
         assert_eq!(user[0]["fileData"]["mimeType"], "image/jpeg");
+    }
+
+    #[test]
+    fn a_streamed_reply_comes_from_the_stream_endpoint_and_is_joined_back() {
+        let events = [
+            json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "Think", "thought": true}]}}]}),
+            json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "ing.", "thought": true, "thoughtSignature": "sig"}]}}]}),
+            json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "Hello "}]}}]}),
+            json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "there."}]}}]}),
+            json!({"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "finish", "args": {"summary": "ok"}}}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 3}}),
+        ];
+        let stream: String = events.iter().map(|e| format!("data: {e}\r\n\r\n")).collect();
+        let (base, seen) = serve(vec![(200, stream)]);
+        let mut settings =
+            ProviderSettings::new("gemini", ProviderKind::Gemini, format!("{base}/v1beta"))
+                .with_key("g-key");
+        settings.stream = true;
+        let mut gemini = Gemini::new("gemini-test", settings);
+        let mut shown = Vec::new();
+        let reply = gemini
+            .complete_live(
+                &ModelRequest {
+                    messages: vec![Message::user("hi")],
+                    tools: vec![],
+                },
+                &mut |delta| shown.push(delta),
+            )
+            .unwrap();
+        assert_eq!(
+            seen.recv().unwrap().target(),
+            "/v1beta/models/gemini-test:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(reply.message.text(), "Hello there.");
+        assert_eq!(reply.message.tool_calls[0].name, "finish");
+        let reasoning = reply.message.reasoning.unwrap();
+        assert_eq!(reasoning.text.as_deref(), Some("Thinking."));
+        assert_eq!(reasoning.blocks[0]["thoughtSignature"], "sig");
+        assert_eq!(reply.finish_reason.as_deref(), Some("STOP"));
+        assert_eq!(reply.usage.unwrap().completion_tokens, 3);
+        assert_eq!(shown[0], LiveDelta::Thinking("Think".into()));
+        assert_eq!(shown[3], LiveDelta::Text("there.".into()));
+        assert_eq!(shown[4], LiveDelta::ToolStart("finish".into()));
     }
 }
