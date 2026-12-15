@@ -464,14 +464,17 @@ export class Timeline {
   }
 
   private openHandoff(number: number): Handoff {
-    // The newest handoff call with room for another executor run: a delegate call with
-    // none yet, or a delegate_parallel call with fewer than it has tasks.
+    // The handoff call with room for another executor run: a delegate call with none
+    // yet, or a delegate_parallel call with fewer than it has tasks. It is the first such
+    // call of the newest step, since several delegate calls in one reply start their
+    // executors in the order they were written.
     let slot: CallSlot | null = null;
     for (const s of this.slots.values()) {
       if (s.ok !== null) continue;
-      if (s.name === "delegate" && !s.handoffs.length) slot = s;
       const tasks = Array.isArray(s.args?.tasks) ? s.args.tasks : [];
-      if (s.name === "delegate_parallel" && s.handoffs.length < tasks.length) slot = s;
+      const room = (s.name === "delegate" && !s.handoffs.length)
+        || (s.name === "delegate_parallel" && s.handoffs.length < tasks.length);
+      if (room && (!slot || s.step > slot.step)) slot = s;
     }
     const timeline = new Timeline(true);
     timeline.setReasoningOpen(this.reasoningOpen);

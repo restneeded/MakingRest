@@ -706,6 +706,9 @@ const HANDS_ON_REMINDER: u32 = 2;
 /// Replies an executor makes without marking its plan before it is shown the plan as the
 /// person sees it and asked to mark where it is.
 const MARK_REMINDER: u32 = 3;
+
+/// Most files of an executor's plan whose state is taken around each of its commands.
+const PLAN_FILES_WATCHED: usize = 40;
 /// Times an executor's planner may let it go on after the stuck ladder would end it.
 const STUCK_CHECK_INS: u32 = 2;
 
@@ -2782,6 +2785,59 @@ impl<'a> Supervisor<'a> {
     /// executor does not mark it: a step whose named files have all been changed is
     /// done, and the first step not settled is the one running. The executor's own marks
     /// win: a step it marked is not touched again here.
+    /// The files the open steps of an executor's plan name, with a hash of each as it is
+    /// now ("missing" when it does not exist), so a command's changes to them can be seen.
+    fn plan_file_hashes(&self) -> Vec<(String, String)> {
+        if self.settings.executor_of.is_none() {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, String)> = Vec::new();
+        for step in &self.state.plan {
+            if !matches!(step.status, StepStatus::Pending | StepStatus::Running) {
+                continue;
+            }
+            for file in delegate::action_files(&step.title) {
+                if out.len() >= PLAN_FILES_WATCHED || out.iter().any(|(f, _)| *f == file) {
+                    continue;
+                }
+                let Ok(path) = resolve_in_workdir(&self.ctx.workdir, &file) else {
+                    continue;
+                };
+                if path.is_dir() {
+                    continue;
+                }
+                out.push((file, file_hash(&path).unwrap_or_else(|| "missing".into())));
+            }
+        }
+        out
+    }
+
+    /// Ticks the plan for the files in `before` that a command changed.
+    fn tick_plan_files(&mut self, before: &[(String, String)]) -> Result<(), SupervisorError> {
+        let changed: Vec<&String> = before
+            .iter()
+            .filter(|(file, hash)| {
+                let now = resolve_in_workdir(&self.ctx.workdir, file)
+                    .ok()
+                    .and_then(|p| file_hash(&p))
+                    .unwrap_or_else(|| "missing".into());
+                now != *hash
+            })
+            .map(|(file, _)| file)
+            .collect();
+        let Some((last, rest)) = changed.split_last() else {
+            return Ok(());
+        };
+        for file in rest {
+            let file = delegate::norm_path(file);
+            if !self.state.plan_changed.contains(&file) {
+                self.state.plan_changed.push(file);
+            }
+        }
+        let last = (*last).clone();
+        self.tick_plan(&last)
+    }
+
     fn tick_plan(&mut self, path: &str) -> Result<(), SupervisorError> {
         if self.settings.executor_of.is_none() || self.state.plan.is_empty() {
             return Ok(());
@@ -4516,6 +4572,14 @@ impl<'a> Supervisor<'a> {
         }
 
         let before = self.probe(&call.name, &args, kind);
+        // A command can change the files an executor's plan names as well as an edit can:
+        // a formatter, a generator, a script. Their state before it runs tells afterwards
+        // which steps it moved on.
+        let plan_files = if kind == Some(ActionKind::Command) {
+            self.plan_file_hashes()
+        } else {
+            Vec::new()
+        };
         let (result, image, extra) = if on_desktop {
             let object = if args.is_object() {
                 args.clone()
@@ -4551,6 +4615,7 @@ impl<'a> Supervisor<'a> {
                 self.tick_plan(path)?;
             }
         }
+        self.tick_plan_files(&plan_files)?;
         if let Some(hash) = extra["screen_hash"].as_str() {
             self.step_screen = Some(hash.to_string());
         } else if kind == Some(ActionKind::Desktop) && after.is_some() {
@@ -10076,5 +10141,73 @@ mod tests {
             assert!(content.contains("never run") && content.contains("no desktop tools"), "{content}");
         }
         assert!(refused[0]["content"].as_str().unwrap().contains("helper.py"));
+    }
+
+    #[test]
+    fn an_executor_in_a_process_of_its_own_keeps_its_plan() {
+        let mut h = Harness::new();
+        let task = format!(
+            "Make the files.\n\n{}\n1. In a.txt, write a\n2. In b.txt, write b\n3. In c.txt, write c",
+            crate::delegate::PLAN_MARKER
+        );
+        let contract = GoalContract::new(crate::delegate::executor_goal(&task, "letters"), 30, 600);
+        let mut s = settings();
+        s.executor_of = Some(ExecutorOf {
+            run: "planner-run".into(),
+            number: 2,
+            planner: None,
+        });
+        let mut model = script(json!([
+            call("write_file", json!({"path": "a.txt", "content": "a"})),
+            call("mark_step", json!({"steps": [2], "status": "running"})),
+            call("write_file", json!({"path": "b.txt", "content": "b"})),
+            call("write_file", json!({"path": "c.txt", "content": "c"})),
+            call("finish", json!({"summary": "made them"})),
+        ]));
+        h.start(&mut model, contract, s);
+        let tools: Vec<String> = model.requests()[0].tools.iter().map(|t| t.name.clone()).collect();
+        assert!(tools.contains(&"mark_step".to_string()), "{tools:?}");
+        let statuses = h.plan_statuses();
+        eprintln!("{statuses:?}");
+        assert_eq!(statuses.first().unwrap(), &vec!["running", "pending", "pending"]);
+        assert_eq!(statuses.last().unwrap(), &vec!["done", "done", "done"]);
+    }
+
+    #[test]
+    fn a_plan_moves_on_when_a_command_changes_the_files_it_names() {
+        let mut h = Harness::new();
+        std::fs::write(h.path("a.txt"), "a\n").unwrap();
+        let task = format!(
+            "Make the files.\n\n{}\n1. In a.txt, write A\n2. In b.txt, write B",
+            crate::delegate::PLAN_MARKER
+        );
+        let contract = GoalContract::new(crate::delegate::executor_goal(&task, "letters"), 30, 600);
+        let mut s = settings();
+        s.executor_of = Some(ExecutorOf {
+            run: "planner-run".into(),
+            number: 1,
+            planner: None,
+        });
+        // It never marks its plan and never uses the file tools: it works in the shell.
+        let mut model = script(json!([
+            call("shell", json!({"command": "echo A > a.txt"})),
+            call("shell", json!({"command": "echo B > b.txt"})),
+            call("finish", json!({"summary": "made them"})),
+        ]));
+        h.start(&mut model, contract, s);
+        let progress: Vec<Vec<String>> = h
+            .events(EventKind::Plan)
+            .iter()
+            .filter(|p| p["why"] == "progress")
+            .map(|p| {
+                p["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["status"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(progress, vec![vec!["done", "running"], vec!["done", "done"]], "{progress:?}");
     }
 }
