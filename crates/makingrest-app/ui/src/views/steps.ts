@@ -9,6 +9,12 @@
 import type { DraftView, PlanStep, RunEvent } from "../api";
 import { h, clear, short, duration, count, dollars } from "../dom";
 
+/** Reads the whole of a long tool result when its call is opened; the run view sets it.
+ *  A page of events carries only the start of each result, so a long run's output is
+ *  not all held here at once. */
+let readResult: ((seq: number) => Promise<string | null>) | null = null;
+export function setResultReader(read: typeof readResult) { readResult = read; }
+
 /** What a row is about, for the filters. */
 type Category = "step" | "chat" | "check" | "runtime" | "memory" | "milestone";
 
@@ -21,7 +27,14 @@ interface CallSlot {
   startedMs: number | null;
   endedMs: number | null;
   ok: boolean | null;
+  /** The result as the page of events carried it: a preview when it is long. */
   result: string;
+  /** How long the whole result is, when `result` is only its start. */
+  resultChars: number;
+  /** The event the result is in, to read the whole of it when the call is opened. */
+  resultSeq: number;
+  /** The whole result, once read, while the call is open. */
+  full: string | null;
   desktop: any | null;
   /** The executor runs a `delegate` or `delegate_parallel` call started. */
   handoffs: Handoff[];
@@ -141,6 +154,11 @@ export class Timeline {
   plan: PlanStep[] | null = null;
 
   private filter: "all" | "steps" | "problems" = "steps";
+  /** Set while a long run's history is read in. Executor chats are then neither measured
+   *  nor repainted for every event, which made opening a long run lay the page out again
+   *  for each of thousands of events; `finishLoading` does it once at the end. */
+  loading = false;
+  private unpainted = new Set<Handoff>();
 
   /** `nested` is an executor's timeline. `chats`, for the planner's, is where each
    *  executor's chat goes; without it they sit under the calls that started them. `say`
@@ -159,6 +177,7 @@ export class Timeline {
   }
 
   reset() {
+    this.unpainted.clear();
     this.cards.clear();
     this.slots.clear();
     this.handoffs.clear();
@@ -245,11 +264,15 @@ export class Timeline {
       case "tool_result": {
         const slot = this.slot(d.step, d.id);
         if (!slot) {
+          const more = Number(d.content_chars) > 0 ? `\n[${count(Number(d.content_chars))} characters in all]` : "";
           return this.row(e, "step", d.ok === false ? ".bad.problem" : "", `${d.ok === false ? "Error" : "Result"} ${d.name || ""}`,
-            h("pre", String(d.content || "")));
+            h("pre", String(d.content || "") + more));
         }
         slot.ok = d.ok !== false;
         slot.result = String(d.content ?? "");
+        slot.resultChars = Number(d.content_chars) || 0;
+        slot.resultSeq = e.seq;
+        slot.full = null;
         slot.endedMs = e.at_ms;
         if (slot.startedMs === null) slot.startedMs = e.at_ms;
         if (!slot.ok) {
@@ -425,9 +448,10 @@ export class Timeline {
         body) as HTMLDetailsElement;
       const slot: CallSlot = {
         key: `${step}:${c.id}`, step, name: c.name, args, rawArgs: String(c.arguments ?? ""),
-        startedMs: null, endedMs: null, ok: null, result: "", desktop: null, handoffs: [], el: details, state, gist, body, card,
+        startedMs: null, endedMs: null, ok: null, result: "", resultChars: 0, resultSeq: 0, full: null, desktop: null, handoffs: [], el: details, state, gist, body, card,
       };
-      details.addEventListener("toggle", () => { if (details.open) this.fill(slot); });
+      // A closed call lets go of a whole result it read; a preview stays.
+      details.addEventListener("toggle", () => { if (details.open) this.fill(slot); else slot.full = null; });
       card.slots.push(slot);
       this.slots.set(slot.key, slot);
       callsBox.append(details);
@@ -459,11 +483,28 @@ export class Timeline {
         handoff.input.placeholder = "This executor has ended. Message the planner instead.";
       }
     }
+    handoff.timeline.loading = this.loading;
+    if (this.loading) {
+      handoff.timeline.add(inner);
+      this.unpainted.add(handoff);
+      return;
+    }
     const trail = handoff.trail;
     const follow = !trail || trail.scrollHeight - trail.scrollTop - trail.clientHeight < 48;
     handoff.timeline.add(inner);
     this.paintHandoff(handoff);
     if (trail && follow) trail.scrollTop = trail.scrollHeight;
+  }
+
+  /** Ends `loading`: paints each executor chat that took events meanwhile, once, and
+   *  shows its newest. */
+  finishLoading() {
+    this.loading = false;
+    for (const handoff of this.unpainted) {
+      this.paintHandoff(handoff);
+      if (handoff.trail) handoff.trail.scrollTop = handoff.trail.scrollHeight;
+    }
+    this.unpainted.clear();
   }
 
   private openHandoff(number: number): Handoff {
@@ -631,7 +672,21 @@ export class Timeline {
       slot.desktop?.action ? h("div.hint", short(String(slot.desktop.action), 300)) : null,
       slot.desktop?.reason ? h("div.hint", String(slot.desktop.reason)) : null,
       h("div.call-sec", slot.ok === null ? "No result yet" : slot.ok ? "Result" : "Error"),
-      slot.ok === null ? null : h(`pre${slot.ok ? "" : ".bad"}`, slot.result || "(empty)"));
+      slot.ok === null ? null : h(`pre${slot.ok ? "" : ".bad"}`, this.resultText(slot)));
+  }
+
+  /** The result to show in an open call. A preview is shown at once and the whole result
+   *  read in the background, then the call filled again if it is still open. */
+  private resultText(slot: CallSlot): string {
+    if (slot.full !== null) return slot.full || "(empty)";
+    if (slot.resultChars <= slot.result.length || !readResult) return slot.result || "(empty)";
+    const seq = slot.resultSeq;
+    readResult(seq).then((text) => {
+      if (text === null || slot.resultSeq !== seq || !slot.el.open) return;
+      slot.full = text;
+      this.fill(slot);
+    }).catch(() => {});
+    return `${slot.result}\n… reading the rest (${count(slot.resultChars)} characters)`;
   }
 
   private row(e: RunEvent, cat: Category, cls: string, kind: string, ...body: any[]) {
@@ -639,7 +694,11 @@ export class Timeline {
   }
 
   private put(el: HTMLElement) {
-    this.el.querySelector(":scope > .empty")?.remove();
+    // The waiting notice is only ever the first row. Looking just there keeps adding a
+    // row from searching every row before it, which a long run has thousands of.
+    const first = this.el.firstElementChild;
+    if (first?.classList.contains("empty")) first.remove();
+    if (this.loading) el.classList.add("quiet");
     if (this.ghost) this.el.insertBefore(el, this.ghost);
     else this.el.append(el);
   }

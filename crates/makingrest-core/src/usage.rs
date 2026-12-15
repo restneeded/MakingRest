@@ -54,7 +54,7 @@ impl TokenTotals {
     }
 
     /// Adds a usage object from the log: tokens and cost.
-    fn add_logged(&mut self, usage: &serde_json::Value) {
+    pub(crate) fn add_logged(&mut self, usage: &serde_json::Value) {
         let (Some(input), Some(output)) = (
             number(usage, "prompt_tokens"),
             number(usage, "completion_tokens"),
@@ -230,99 +230,163 @@ pub struct RoleTokens {
 /// executor has its executor runs' replies in its log as `Executor` events; those are
 /// counted under `executor`. The model name comes from the latest start or resume.
 pub fn role_totals(events: &[Event]) -> Vec<RoleTokens> {
-    let delegated = events.iter().any(|e| e.kind == EventKind::Executor);
-    let own_role = if delegated { "planner" } else { "model" };
-    let mut out: Vec<RoleTokens> = Vec::new();
-    let mut add = |role: &str, model: &str, usage: &serde_json::Value| {
-        if number(usage, "prompt_tokens").is_none() || number(usage, "completion_tokens").is_none()
-        {
-            return;
-        }
-        let index = match out.iter().position(|r| r.role == role && r.model == model) {
-            Some(index) => index,
-            None => {
-                out.push(RoleTokens {
-                    role: role.to_string(),
-                    model: model.to_string(),
-                    totals: TokenTotals::default(),
-                });
-                out.len() - 1
-            }
-        };
-        out[index].totals.add_logged(usage);
-    };
-    let mut model = String::new();
-    let mut executor_models: Vec<(u32, String)> = Vec::new();
-    for event in events {
+    let mut fold = UsageFold::default();
+    events.iter().for_each(|e| fold.add(e));
+    fold.roles()
+}
+
+/// Totals plus the size of the conversation at the last point the log shows it.
+pub fn stats_from_events(events: &[Event]) -> TokenStats {
+    let mut fold = UsageFold::default();
+    events.iter().for_each(|e| fold.add(e));
+    fold.stats()
+}
+
+/// Whose spend a role entry is, before it is known whether the run handed work off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spender {
+    /// The run's own model: `planner` if it handed work off, else `model`.
+    Own,
+    Executor,
+    /// The planner answering an executor.
+    Planner,
+}
+
+/// `stats_from_events` and `role_totals` taken in one event at a time, so a log can be
+/// followed as it grows without keeping its events. The window summarizing a long run
+/// uses it, reading only the lines written since it last looked.
+#[derive(Debug, Clone, Default)]
+pub struct UsageFold {
+    stats: TokenStats,
+    model: String,
+    executor_models: Vec<(u32, String)>,
+    delegated: bool,
+    roles: Vec<(Spender, String, TokenTotals)>,
+}
+
+impl UsageFold {
+    pub fn add(&mut self, event: &Event) {
+        let d = &event.data;
         match event.kind {
-            EventKind::RunStarted | EventKind::RunResumed => {
-                if let Some(name) = event.data["model"].as_str() {
-                    model = name.to_string();
+            EventKind::RunStarted => {
+                self.stats.compact_at = number(d, "compact_at_tokens");
+                self.stats.context_limit = number(d, "context_window");
+                if let Some(name) = d["model"].as_str() {
+                    self.model = name.to_string();
                 }
             }
-            EventKind::ModelMessage => add(own_role, &model, &event.data["usage"]),
+            EventKind::RunResumed => {
+                if let Some(name) = d["model"].as_str() {
+                    self.model = name.to_string();
+                }
+            }
+            EventKind::ModelMessage => {
+                self.stats.totals.add_logged(&d["usage"]);
+                if let Some(tokens) = number(&d["context"], "tokens") {
+                    self.stats.context_tokens = tokens;
+                }
+                if let Some(limit) = number(&d["context"], "limit") {
+                    self.stats.context_limit = Some(limit);
+                }
+                if let Some(at) = number(&d["context"], "compact_at") {
+                    self.stats.compact_at = Some(at);
+                }
+                let model = self.model.clone();
+                self.spend(Spender::Own, &model, &d["usage"]);
+            }
+            EventKind::Compaction => {
+                if let Some(after) = number(d, "after_tokens") {
+                    self.stats.context_tokens = after;
+                }
+            }
+            EventKind::Memory if d["action"] == "injected" => {
+                let tokens = number(d, "tokens").unwrap_or(0);
+                let memory = &mut self.stats.memory;
+                let slot = match d["phase"].as_str() {
+                    Some("start") => &mut memory.start,
+                    Some("step") => &mut memory.step,
+                    Some("stuck") => &mut memory.stuck,
+                    Some("compaction") => &mut memory.compaction,
+                    Some("pull") => &mut memory.pull,
+                    _ => return,
+                };
+                *slot += tokens;
+                memory.injections += 1;
+            }
             EventKind::Executor => {
+                self.delegated = true;
                 let Some((number, inner)) = crate::delegate::unwrap(event) else {
-                    continue;
+                    return;
                 };
                 match inner.kind {
                     EventKind::RunStarted => {
                         let name = inner.data["model"].as_str().unwrap_or("").to_string();
-                        executor_models.retain(|(n, _)| *n != number);
-                        executor_models.push((number, name));
+                        self.executor_models.retain(|(n, _)| *n != number);
+                        self.executor_models.push((number, name));
                     }
                     EventKind::ModelMessage => {
-                        let name = executor_models
+                        let name = self
+                            .executor_models
                             .iter()
                             .find(|(n, _)| *n == number)
                             .map_or("", |(_, m)| m.as_str())
                             .to_string();
-                        add("executor", &name, &inner.data["usage"]);
+                        self.spend(Spender::Executor, &name, &inner.data["usage"]);
                     }
                     // The planner answering an executor's question is the planner's spend.
-                    EventKind::Advice => add("planner", &model, &inner.data["usage"]),
+                    EventKind::Advice => {
+                        let model = self.model.clone();
+                        self.spend(Spender::Planner, &model, &inner.data["usage"]);
+                    }
                     _ => {}
                 }
             }
             _ => {}
         }
     }
-    out
-}
 
-/// Totals plus the size of the conversation at the last point the log shows it.
-pub fn stats_from_events(events: &[Event]) -> TokenStats {
-    let mut stats = TokenStats {
-        totals: totals_from_events(events),
-        memory: memory_tokens_from_events(events),
-        ..TokenStats::default()
-    };
-    for event in events {
-        match event.kind {
-            EventKind::RunStarted => {
-                stats.compact_at = number(&event.data, "compact_at_tokens");
-                stats.context_limit = number(&event.data, "context_window");
+    fn spend(&mut self, who: Spender, model: &str, usage: &serde_json::Value) {
+        if number(usage, "prompt_tokens").is_none() || number(usage, "completion_tokens").is_none()
+        {
+            return;
+        }
+        match self.roles.iter_mut().find(|(w, m, _)| *w == who && m == model) {
+            Some((_, _, totals)) => totals.add_logged(usage),
+            None => {
+                let mut totals = TokenTotals::default();
+                totals.add_logged(usage);
+                self.roles.push((who, model.to_string(), totals));
             }
-            EventKind::ModelMessage => {
-                if let Some(tokens) = number(&event.data["context"], "tokens") {
-                    stats.context_tokens = tokens;
-                }
-                if let Some(limit) = number(&event.data["context"], "limit") {
-                    stats.context_limit = Some(limit);
-                }
-                if let Some(at) = number(&event.data["context"], "compact_at") {
-                    stats.compact_at = Some(at);
-                }
-            }
-            EventKind::Compaction => {
-                if let Some(after) = number(&event.data, "after_tokens") {
-                    stats.context_tokens = after;
-                }
-            }
-            _ => {}
         }
     }
-    stats
+
+    pub fn stats(&self) -> TokenStats {
+        self.stats.clone()
+    }
+
+    /// As `role_totals` gives them. The run's own spend is named once it is known
+    /// whether it handed work off, and the planner's own replies and its answers to
+    /// executors land in one entry when they are the same model.
+    pub fn roles(&self) -> Vec<RoleTokens> {
+        let own = if self.delegated { "planner" } else { "model" };
+        let mut out: Vec<RoleTokens> = Vec::new();
+        for (who, model, totals) in &self.roles {
+            let role = match who {
+                Spender::Own => own,
+                Spender::Executor => "executor",
+                Spender::Planner => "planner",
+            };
+            match out.iter_mut().find(|r| r.role == role && &r.model == model) {
+                Some(r) => r.totals.merge(totals),
+                None => out.push(RoleTokens {
+                    role: role.to_string(),
+                    model: model.clone(),
+                    totals: *totals,
+                }),
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]

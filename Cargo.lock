@@ -2096,6 +2096,7 @@ dependencies = [
  "makingrest-goal",
  "makingrest-memory",
  "makingrest-models",
+ "makingrest-perception",
  "makingrest-tools",
  "serde",
  "serde_json",

@@ -63,6 +63,8 @@ export interface RunDetail {
   draft: DraftView | null;
   /** Pass to `watch` to wait for the next change. */
   stamp: string;
+  /** More events follow these: a long run is read a page at a time. */
+  more?: boolean;
 }
 export interface DraftView {
   step: number; thinking: string; text: string; tools: string[]; tool_input_chars: number; updated_ms: number;
@@ -151,7 +153,10 @@ export const api = {
   /** Resolves with the run's new stamp once something changes, or after about 15 seconds. */
   watch: (id: string, stamp: string) => invoke<string>("watch_run", { id, stamp }),
   draft: (id: string) => invoke<{ draft: DraftView | null; stamp: string }>("run_draft", { id }),
-  screenshot: (id: string, name: string) => invoke<string>("screenshot", { id, name }),
+  /** One event's data with the whole of a tool result, for a call that was opened. */
+  eventData: (id: string, seq: number) => invoke<any | null>("event_data", { id, seq }),
+  /** A screenshot as a data URL, shrunk to at most `maxWidth` pixels wide. */
+  screenshot: (id: string, name: string, maxWidth?: number) => invoke<string>("screenshot", { id, name, maxWidth }),
   start: (request: StartRequest) => invoke<string>("start_run", { request }),
   // control: true turns the mouse and keyboard on, false turns them off, null keeps
   // what the run had.

@@ -4,8 +4,10 @@
 //! crate.
 
 use base64::Engine;
-use makingrest_core::eventlog::{Event, EventKind, read_events_from, scan_events};
-use makingrest_core::usage::{RoleTokens, TokenStats, role_totals, stats_from_events};
+use makingrest_core::eventlog::{
+    Event, EventKind, read_events_from, read_events_page,
+};
+use makingrest_core::usage::{RoleTokens, TokenStats};
 use makingrest_core::{draft, inbox, paths};
 use makingrest_goal::{RunStatus, TaskStatus, TaskStore};
 use makingrest_memory::{
@@ -37,6 +39,33 @@ const QUIET_AFTER_MS: u64 = 120_000;
 /// Windows flag that keeps a console program from opening a console window.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Windows flags that let a run outlive the window that started it: a process group of
+/// its own, so nothing sent to the window's group reaches it, and out of the window's job,
+/// which may be set to end every process in it when the window closes.
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+#[cfg(windows)]
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+/// Starts a program that should keep running after the app closes, such as a run. A job
+/// that does not allow leaving it refuses the first try; the program then starts inside
+/// it, as before.
+pub fn spawn_detached(command: &mut Command) -> std::io::Result<std::process::Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            // Access denied: the job the app is in does not let processes leave it.
+            Err(e) if e.raw_os_error() == Some(5) => {
+                command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    command.spawn()
+}
 
 pub fn to_ms(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
@@ -416,8 +445,9 @@ pub fn launch(
     if let Some(dir) = workdir {
         command.current_dir(dir);
     }
-    let mut child = command
-        .spawn()
+    // The run belongs to its own process, not the window: closing the app, or the app
+    // crashing, leaves it running, and opening the app again finds it.
+    let mut child = spawn_detached(&mut command)
         .map_err(|e| format!("could not start {}: {e}", cli.display()))?;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -518,8 +548,8 @@ struct LogFacts {
     roles: Vec<RoleTokens>,
 }
 
-/// Facts by log path, with the size and modification time they were read at.
-type FactsCache = HashMap<PathBuf, (u64, u128, LogFacts)>;
+/// Each log's reader, by path, with what it has read so far.
+type FactsCache = HashMap<PathBuf, FactsReader>;
 static FACTS: std::sync::Mutex<Option<FactsCache>> = std::sync::Mutex::new(None);
 
 /// Reads the facts of one log. Tool results and messages, most of a long log, are skipped
@@ -528,62 +558,108 @@ fn log_facts(path: &Path) -> LogFacts {
     let stamp = fs::metadata(path)
         .ok()
         .map(|m| (m.len(), m.modified().map(|t| to_ms(t) as u128).unwrap_or(0)));
-    if let Some((len, modified)) = stamp {
-        let guard = FACTS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((l, m, facts)) = guard.as_ref().and_then(|c| c.get(path))
-            && *l == len
-            && *m == modified
-        {
-            return facts.clone();
+    let mut guard = FACTS.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(HashMap::new);
+    if let Some(entry) = cache.get(path)
+        && stamp.is_some()
+        && entry.stamp == stamp
+    {
+        return entry.facts.clone();
+    }
+    if cache.len() > 2_000 {
+        cache.clear();
+    }
+    let entry = cache
+        .entry(path.to_path_buf())
+        .or_insert_with(|| FactsReader::new(path));
+    // A log shorter than what was read of it is a new log at the same path.
+    if stamp.is_none_or(|(len, _)| len < entry.tail.offset()) {
+        *entry = FactsReader::new(path);
+    }
+    entry.read_on(stamp);
+    entry.facts.clone()
+}
+
+/// What a run's log says so far, kept per log and brought up to date by reading only the
+/// lines written since. A live run's log grows every few seconds and the window asks for
+/// its summary each time, so it is never read from the start again, and no event is
+/// kept: only the start and end events and running totals.
+struct FactsReader {
+    tail: makingrest_core::parallel::LogTail,
+    stamp: Option<(u64, u128)>,
+    started: Option<Event>,
+    ended: Option<Event>,
+    steps: u64,
+    tool_calls: u64,
+    last_ms: u64,
+    usage: makingrest_core::usage::UsageFold,
+    facts: LogFacts,
+}
+
+impl FactsReader {
+    fn new(path: &Path) -> Self {
+        Self {
+            tail: makingrest_core::parallel::LogTail::new(path.to_path_buf()),
+            stamp: None,
+            started: None,
+            ended: None,
+            steps: 0,
+            tool_calls: 0,
+            last_ms: 0,
+            usage: Default::default(),
+            facts: LogFacts::default(),
         }
     }
-    let tool_calls = std::cell::Cell::new(0u64);
-    let last_ms = std::cell::Cell::new(0u64);
-    let mut events: Vec<Event> = Vec::new();
-    let heavy = |kind: &str| matches!(kind, "tool_result" | "user_message" | "tool_call");
-    let _ = scan_events(
-        path,
-        0,
-        |outer, inner| {
-            if outer == "tool_call" {
-                tool_calls.set(tool_calls.get() + 1);
-            }
-            !heavy(outer) && !heavy(inner)
-        },
-        |event| {
-            last_ms.set(event.at_ms);
-            events.push(event);
-        },
-    );
-    let facts = LogFacts {
-        started: events
-            .iter()
-            .find(|e| e.kind == EventKind::RunStarted)
-            .cloned(),
-        ended: events
-            .iter()
-            .rev()
-            .find(|e| e.kind == EventKind::RunEnded)
-            .cloned(),
-        steps: events
-            .iter()
-            .filter(|e| e.kind == EventKind::ModelMessage)
-            .count() as u64,
-        tool_calls: tool_calls.get(),
-        // A skipped event can be the last one; the file's own time stands in for it then.
-        last_event_ms: last_ms.get().max(stamp.map_or(0, |(_, m)| m as u64)),
-        tokens: stats_from_events(&events),
-        roles: role_totals(&events),
-    };
-    if let Some((len, modified)) = stamp {
-        let mut guard = FACTS.lock().unwrap_or_else(|e| e.into_inner());
-        let cache = guard.get_or_insert_with(HashMap::new);
-        if cache.len() > 2_000 {
-            cache.clear();
-        }
-        cache.insert(path.to_path_buf(), (len, modified, facts.clone()));
+
+    fn read_on(&mut self, stamp: Option<(u64, u128)>) {
+        let mut tool_calls = 0u64;
+        // Only what the summary needs is parsed: a step's reply for its tokens, the
+        // start, resume, and end, memory injections, compactions, and an executor's
+        // start, replies, and the planner's answers to it. Tool calls are only counted.
+        let (mut started, mut ended) = (self.started.take(), self.ended.take());
+        let (mut steps, mut last_ms) = (self.steps, self.last_ms);
+        let usage = &mut self.usage;
+        self.tail.read_new_each(
+            |outer, inner| {
+                if outer == "tool_call" {
+                    tool_calls += 1;
+                }
+                matches!(
+                    outer,
+                    "run_started"
+                        | "run_resumed"
+                        | "run_ended"
+                        | "model_message"
+                        | "memory"
+                        | "compaction"
+                ) || (outer == "executor"
+                    && matches!(inner, "run_started" | "model_message" | "advice"))
+            },
+            |event| {
+                last_ms = event.at_ms;
+                usage.add(&event);
+                match event.kind {
+                    EventKind::RunStarted if started.is_none() => started = Some(event),
+                    EventKind::RunEnded => ended = Some(event),
+                    EventKind::ModelMessage => steps += 1,
+                    _ => {}
+                }
+            },
+        );
+        (self.started, self.ended, self.steps, self.last_ms) = (started, ended, steps, last_ms);
+        self.tool_calls += tool_calls;
+        self.stamp = stamp;
+        self.facts = LogFacts {
+            started: self.started.clone(),
+            ended: self.ended.clone(),
+            steps: self.steps,
+            tool_calls: self.tool_calls,
+            // A skipped event can be the last one; the file's own time stands in for it.
+            last_event_ms: self.last_ms.max(stamp.map_or(0, |(_, m)| m as u64)),
+            tokens: self.usage.stats(),
+            roles: self.usage.roles(),
+        };
     }
-    facts
 }
 
 pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bool) -> RunSummary {
@@ -666,20 +742,83 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
 }
 
 /// Cuts long strings in an event so the window gets a readable amount.
+///
+/// A call's `arguments` are JSON written as a string. Cutting that string would leave
+/// JSON the window cannot read, so it would lose the call's label (the path, the
+/// command) and the tasks of a side by side handoff. Their long values are cut inside
+/// the JSON instead, which stays whole.
 pub fn trim_value(value: &mut Value) {
     match value {
-        Value::String(text) if text.chars().count() > MAX_FIELD => {
-            let cut: String = text.chars().take(MAX_FIELD).collect();
-            *text = format!(
-                "{cut}\n[{} more characters in the log]",
-                text.chars().count() - MAX_FIELD
-            );
-        }
+        Value::String(text) => cut_text(text, MAX_FIELD),
         Value::Array(items) => items.iter_mut().for_each(trim_value),
-        Value::Object(map) => map.values_mut().for_each(trim_value),
+        Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                if key == "arguments"
+                    && let Value::String(text) = item
+                    && text.chars().count() > MAX_FIELD
+                    && let Ok(mut parsed) = serde_json::from_str::<Value>(text)
+                {
+                    trim_value(&mut parsed);
+                    *text = parsed.to_string();
+                    continue;
+                }
+                trim_value(item);
+            }
+        }
         _ => {}
     }
 }
+
+fn cut_text(text: &mut String, max: usize) {
+    let count = text.chars().count();
+    if count > max {
+        let cut: String = text.chars().take(max).collect();
+        *text = format!("{cut}\n[{} more characters in the log]", count - max);
+    }
+}
+
+/// How much of a tool's result a page of events carries. The rest is read when the call
+/// is opened (`event_data`), so a long run's output, most of its log, is not all held in
+/// the window at once.
+pub const RESULT_PREVIEW: usize = 600;
+
+/// Cuts a tool result to its preview, noting how long it really is in `content_chars`.
+fn preview_result(data: &mut Value) {
+    if let Some(Value::String(content)) = data.get_mut("content") {
+        let count = content.chars().count();
+        if count > RESULT_PREVIEW {
+            *content = content.chars().take(RESULT_PREVIEW).collect();
+            data["content_chars"] = Value::from(count as u64);
+        }
+    }
+}
+
+/// One event's data with the window's usual cuts but the whole of a tool result up to
+/// `MAX_RESULT`, for a call the person opened. None when the run has no such event.
+pub fn event_data(state_dir: &Path, id: &str, seq: u64) -> Option<Value> {
+    let mut found = None;
+    let _ = makingrest_core::eventlog::scan_events_while(
+        &paths::events_path(state_dir, id),
+        seq,
+        |_, _| true,
+        |event| {
+            if event.seq == seq {
+                found = Some(event);
+            }
+            false
+        },
+    );
+    let mut data = found?.data;
+    for pointer in ["/content", "/data/content"] {
+        if let Some(Value::String(text)) = data.pointer_mut(pointer) {
+            cut_text(text, MAX_RESULT);
+        }
+    }
+    Some(data)
+}
+
+/// Longest tool result shown when a call is opened.
+const MAX_RESULT: usize = 60_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EventOut {
@@ -693,29 +832,53 @@ pub fn events_from(state_dir: &Path, id: &str, from_seq: u64) -> Vec<EventOut> {
     read_events_from(&paths::events_path(state_dir, id), from_seq)
         .unwrap_or_default()
         .into_iter()
-        .map(|e| {
-            let mut data = e.data;
-            // The raw reasoning blocks are for sending back to the provider, often
-            // encrypted, and as long again as the reasoning text the window shows.
-            if let Some(reasoning) = data.get_mut("reasoning").and_then(Value::as_object_mut) {
-                reasoning.remove("blocks");
-            }
-            // The same inside an executor's event.
-            if let Some(reasoning) = data
-                .pointer_mut("/data/reasoning")
-                .and_then(Value::as_object_mut)
-            {
-                reasoning.remove("blocks");
-            }
-            trim_value(&mut data);
-            EventOut {
-                seq: e.seq,
-                at_ms: e.at_ms,
-                kind: serde_json::to_value(e.kind).unwrap_or(Value::Null),
-                data,
-            }
-        })
+        .map(event_out)
         .collect()
+}
+
+/// Events shown in the window: at most this many go over in one read, so opening a run
+/// that has gone on for hours hands the window pages it can take in turn rather than the
+/// whole log at once.
+pub const EVENTS_PER_READ: usize = 1_500;
+
+/// A page of events from `from_seq` on, and whether there are more after it.
+pub fn events_page(state_dir: &Path, id: &str, from_seq: u64) -> (Vec<EventOut>, bool) {
+    let (events, more) =
+        read_events_page(&paths::events_path(state_dir, id), from_seq, EVENTS_PER_READ)
+            .unwrap_or_default();
+    (events.into_iter().map(event_out).collect(), more)
+}
+
+fn event_out(e: Event) -> EventOut {
+    let mut data = e.data;
+    // The raw reasoning blocks are for sending back to the provider, often
+    // encrypted, and as long again as the reasoning text the window shows.
+    if let Some(reasoning) = data.get_mut("reasoning").and_then(Value::as_object_mut) {
+        reasoning.remove("blocks");
+    }
+    // The same inside an executor's event.
+    if let Some(reasoning) = data
+        .pointer_mut("/data/reasoning")
+        .and_then(Value::as_object_mut)
+    {
+        reasoning.remove("blocks");
+    }
+    // A tool's result goes over as a preview, its own or inside an executor's event.
+    if e.kind == EventKind::ToolResult {
+        preview_result(&mut data);
+    } else if e.kind == EventKind::Executor
+        && data["kind"] == "tool_result"
+        && let Some(inner) = data.get_mut("data")
+    {
+        preview_result(inner);
+    }
+    trim_value(&mut data);
+    EventOut {
+        seq: e.seq,
+        at_ms: e.at_ms,
+        kind: serde_json::to_value(e.kind).unwrap_or(Value::Null),
+        data,
+    }
 }
 
 /// A short string that changes whenever there is something new to show for a run: an
@@ -848,9 +1011,24 @@ pub fn screens_of(state_dir: &Path, id: &str) -> Vec<String> {
     names.into_iter().map(|(_, n)| n).collect()
 }
 
-/// A screenshot as a data URL. The name must be a plain file name in the run's screens
-/// folder.
-pub fn screenshot(state_dir: &Path, id: &str, name: &str) -> Result<String, String> {
+/// Widest a screenshot is sent to the window at: the run view never shows one larger.
+pub const SHOT_MAX_WIDTH: u32 = 1600;
+/// JPEG quality of a screenshot made smaller for the window.
+const SHOT_QUALITY: u8 = 82;
+
+/// A screenshot as a data URL, at most `max_width` pixels wide (and never wider than
+/// `SHOT_MAX_WIDTH`). The name must be a plain file name in the run's screens folder.
+///
+/// A check frame is saved as a full resolution PNG, which on a large monitor is ten
+/// megabytes or more, and as a data URL in the window it is a third larger again and is
+/// decoded at full size even to draw a thumbnail. So anything larger than asked for is
+/// shrunk and sent as a JPEG; a screenshot already small enough goes as it is.
+pub fn screenshot(
+    state_dir: &Path,
+    id: &str,
+    name: &str,
+    max_width: Option<u32>,
+) -> Result<String, String> {
     if !valid_run_id(id) || name.contains(['/', '\\']) || name.contains("..") || name.is_empty() {
         return Err("not a screenshot of this run".into());
     }
@@ -861,10 +1039,32 @@ pub fn screenshot(state_dir: &Path, id: &str, name: &str) -> Result<String, Stri
     } else {
         "image/png"
     };
-    Ok(format!(
-        "data:{mime};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    ))
+    let width = max_width.unwrap_or(SHOT_MAX_WIDTH).clamp(64, SHOT_MAX_WIDTH);
+    let encoded = match shrink_image(&bytes, width) {
+        Some(jpeg) => format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(jpeg)
+        ),
+        None => format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        ),
+    };
+    Ok(encoded)
+}
+
+/// The picture as a JPEG at most `width` wide, or None when it is already that small
+/// and is best sent as it is (or cannot be read, in which case the window shows what it
+/// can of the original).
+fn shrink_image(bytes: &[u8], width: u32) -> Option<Vec<u8>> {
+    use makingrest_perception::Frame;
+    let frame = Frame::from_image_bytes(bytes).ok()?;
+    if frame.width <= width {
+        return None;
+    }
+    let height = ((frame.height as u64 * width as u64) / frame.width as u64).max(1) as u32;
+    let (small, _) = frame.fit_within(width, height);
+    small.to_jpeg(SHOT_QUALITY).ok()
 }
 
 // ----- memory -----
@@ -1547,6 +1747,74 @@ mod tests {
     }
 
     #[test]
+    fn a_long_result_goes_as_a_preview_and_whole_when_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let id = "20261207T143100Z-3f2e";
+        let events = paths::events_path(state, id);
+        fs::create_dir_all(events.parent().unwrap()).unwrap();
+        let long = "x".repeat(10_000);
+        let args = json!({"path": "src/main.rs", "content": "y".repeat(9_000)}).to_string();
+        let lines = [
+            json!({"seq": 0, "at_ms": 1, "kind": "tool_call", "data": {"step": 1, "id": "c1", "name": "write_file", "arguments": args}}),
+            json!({"seq": 1, "at_ms": 2, "kind": "tool_result", "data": {"step": 1, "id": "c1", "ok": true, "content": long}}),
+            json!({"seq": 2, "at_ms": 3, "kind": "executor", "data": {"executor": 1, "kind": "tool_result",
+                "data": {"step": 1, "id": "c9", "ok": true, "content": long}}}),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        fs::write(&events, text).unwrap();
+        let shown = events_from(state, id, 0);
+        // The arguments are still JSON the window can read, with the long value cut.
+        let shown_args: Value = serde_json::from_str(shown[0].data["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(shown_args["path"], "src/main.rs");
+        assert!(shown_args["content"].as_str().unwrap().len() < 5_000);
+        assert_eq!(shown[1].data["content"].as_str().unwrap().len(), RESULT_PREVIEW);
+        assert_eq!(shown[1].data["content_chars"], 10_000);
+        assert_eq!(shown[2].data["data"]["content"].as_str().unwrap().len(), RESULT_PREVIEW);
+        assert_eq!(shown[2].data["data"]["content_chars"], 10_000);
+        // Opened, the whole result is read from the log.
+        assert_eq!(event_data(state, id, 1).unwrap()["content"].as_str().unwrap(), long);
+        assert_eq!(event_data(state, id, 2).unwrap()["data"]["content"].as_str().unwrap(), long);
+        assert!(event_data(state, id, 9).is_none());
+    }
+
+    #[test]
+    fn a_summary_follows_a_growing_log_without_reading_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let id = "20261207T143100Z-3f2f";
+        let events = paths::events_path(state, id);
+        fs::create_dir_all(events.parent().unwrap()).unwrap();
+        let usage = json!({"prompt_tokens": 100, "completion_tokens": 10});
+        let mut text = format!(
+            "{}\n{}\n",
+            json!({"seq": 0, "at_ms": 1000, "kind": "run_started", "data": {"goal": "g", "model": "m"}}),
+            json!({"seq": 1, "at_ms": 1100, "kind": "model_message", "data": {"step": 1, "usage": usage}}),
+        );
+        fs::write(&events, &text).unwrap();
+        let first = summarize(state, id, None, true);
+        assert_eq!(first.steps, 1);
+        assert_eq!(first.tokens.totals.input, 100);
+        text.push_str(&format!(
+            "{}\n{}\n{}\n",
+            json!({"seq": 2, "at_ms": 1200, "kind": "tool_call", "data": {"step": 1, "id": "a", "name": "shell"}}),
+            json!({"seq": 3, "at_ms": 1300, "kind": "executor", "data": {"executor": 1, "kind": "model_message", "data": {"step": 1, "usage": usage}}}),
+            json!({"seq": 4, "at_ms": 1400, "kind": "model_message", "data": {"step": 2, "usage": usage}}),
+        ));
+        fs::write(&events, &text).unwrap();
+        let later = summarize(state, id, None, true);
+        assert_eq!(later.steps, 2);
+        assert_eq!(later.tool_calls, 1);
+        assert_eq!(later.tokens.totals.input, 200);
+        let roles: Vec<(&str, u64)> = later.roles.iter().map(|r| (r.role.as_str(), r.totals.input)).collect();
+        assert_eq!(roles, [("planner", 200), ("executor", 100)]);
+        // A log written again from the start, shorter, is read afresh.
+        fs::write(&events, format!("{}\n", json!({"seq": 0, "at_ms": 5, "kind": "run_started", "data": {"goal": "new"}}))).unwrap();
+        let fresh = summarize(state, id, None, true);
+        assert_eq!((fresh.goal.as_str(), fresh.steps), ("new", 0));
+    }
+
+    #[test]
     fn the_stamp_changes_with_new_events_drafts_and_messages_and_wakes_a_wait() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path();
@@ -1675,11 +1943,33 @@ mod tests {
         fs::write(screens.join("screen-0001.png"), [1u8, 2, 3]).unwrap();
         assert_eq!(screens_of(dir.path(), id), ["screen-0001.png"]);
         assert_eq!(
-            screenshot(dir.path(), id, "screen-0001.png").unwrap(),
+            screenshot(dir.path(), id, "screen-0001.png", None).unwrap(),
             "data:image/png;base64,AQID"
         );
-        assert!(screenshot(dir.path(), id, "..\\goals.db").is_err());
-        assert!(screenshot(dir.path(), "../x", "a.png").is_err());
+        assert!(screenshot(dir.path(), id, "..\\goals.db", None).is_err());
+        assert!(screenshot(dir.path(), "../x", "a.png", None).is_err());
+    }
+
+    #[test]
+    fn a_large_screenshot_is_sent_shrunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "20261207T143100Z-3f2a";
+        let screens = paths::run_dir(dir.path(), id).join("screens");
+        fs::create_dir_all(&screens).unwrap();
+        let big = makingrest_perception::Frame::solid(2400, 1200, [40, 80, 120, 255]);
+        big.save(&screens.join("check-0001.png")).unwrap();
+        let decode = |url: String| {
+            let b64 = url.split_once(',').unwrap().1.to_string();
+            let bytes = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+            makingrest_perception::Frame::from_image_bytes(&bytes).unwrap()
+        };
+        let thumb = screenshot(dir.path(), id, "check-0001.png", Some(192)).unwrap();
+        assert!(thumb.starts_with("data:image/jpeg;base64,"));
+        let frame = decode(thumb);
+        assert_eq!((frame.width, frame.height), (192, 96));
+        // The large view is capped too.
+        let main = decode(screenshot(dir.path(), id, "check-0001.png", None).unwrap());
+        assert_eq!(main.width, SHOT_MAX_WIDTH);
     }
 
     #[test]
@@ -1690,5 +1980,18 @@ mod tests {
         assert_eq!(saved.default_model.as_deref(), Some("ollama:llama3.2"));
         assert!(saved.config_exists);
         assert!(saved.providers.iter().any(|p| p.name == "openrouter"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_detached_program_starts_and_writes_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.txt");
+        let file = fs::File::create(&out).unwrap();
+        let mut command = Command::new("cmd");
+        command.args(["/C", "echo detached"]).stdout(file).stdin(Stdio::null());
+        let status = spawn_detached(&mut command).unwrap().wait().unwrap();
+        assert!(status.success());
+        assert!(fs::read_to_string(&out).unwrap().contains("detached"));
     }
 }

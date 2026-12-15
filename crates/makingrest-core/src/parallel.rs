@@ -72,7 +72,9 @@ pub trait ExecutorProcess {
 pub struct LogTail {
     path: PathBuf,
     offset: u64,
-    partial: String,
+    /// The bytes of a line still being written. Kept as bytes, since a read can end in
+    /// the middle of a character.
+    partial: Vec<u8>,
 }
 
 impl LogTail {
@@ -80,33 +82,70 @@ impl LogTail {
         Self {
             path,
             offset: 0,
-            partial: String::new(),
+            partial: Vec::new(),
         }
     }
 
     /// The events written since the last call. A line still being written waits for the
     /// next call. A missing file reads as nothing yet.
     pub fn read_new(&mut self) -> Vec<Event> {
+        self.read_new_where(|_, _| true)
+    }
+
+    /// How far into the file it has read, in bytes.
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// `read_new`, parsing only the lines `wanted` accepts. It is given each new line's
+    /// kind and, for an executor's event, the kind it wraps, read without parsing the
+    /// line, so a reader that needs a few kinds passes over the rest for almost nothing.
+    pub fn read_new_where(&mut self, wanted: impl FnMut(&str, &str) -> bool) -> Vec<Event> {
+        let mut events = Vec::new();
+        self.read_new_each(wanted, |event| events.push(event));
+        events
+    }
+
+    /// `read_new_where`, handing each event to `each` as it is read. The file is read a
+    /// block at a time, so a long log read for the first time is never all in memory.
+    pub fn read_new_each(
+        &mut self,
+        mut wanted: impl FnMut(&str, &str) -> bool,
+        mut each: impl FnMut(Event),
+    ) {
+        const BLOCK: u64 = 1 << 20;
         let Ok(mut file) = std::fs::File::open(&self.path) else {
-            return Vec::new();
+            return;
         };
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return Vec::new();
+            return;
         }
-        let mut bytes = Vec::new();
-        let Ok(read) = file.read_to_end(&mut bytes) else {
-            return Vec::new();
-        };
-        self.offset += read as u64;
-        self.partial.push_str(&String::from_utf8_lossy(&bytes));
-        let mut events = Vec::new();
-        while let Some(end) = self.partial.find('\n') {
-            let line: String = self.partial.drain(..=end).collect();
-            if let Ok(event) = serde_json::from_str::<Event>(line.trim()) {
-                events.push(event);
+        loop {
+            let read = match (&mut file).take(BLOCK).read_to_end(&mut self.partial) {
+                Ok(0) | Err(_) => return,
+                Ok(read) => read,
+            };
+            self.offset += read as u64;
+            let mut start = 0;
+            while let Some(end) = self.partial[start..].iter().position(|&b| b == b'\n') {
+                let line = self.partial[start..start + end].trim_ascii();
+                let parse = match std::str::from_utf8(line) {
+                    Ok(text) => {
+                        let (outer, inner) = crate::eventlog::line_kinds(text);
+                        wanted(outer, inner)
+                    }
+                    Err(_) => true,
+                };
+                if parse && let Ok(event) = serde_json::from_slice::<Event>(line) {
+                    each(event);
+                }
+                start += end + 1;
+            }
+            self.partial.drain(..start);
+            if self.partial.capacity() > 2 * BLOCK as usize && self.partial.len() < BLOCK as usize {
+                self.partial.shrink_to(BLOCK as usize);
             }
         }
-        events
     }
 }
 
@@ -126,13 +165,21 @@ pub struct ChildSummary {
 
 impl ChildSummary {
     pub fn from_events(events: &[Event]) -> Self {
-        let mut summary = ChildSummary {
-            tokens: crate::usage::totals_from_events(events),
-            ..ChildSummary::default()
-        };
+        let mut summary = ChildSummary::default();
         for event in events {
-            let d = &event.data;
-            match event.kind {
+            summary.add(event);
+        }
+        summary
+    }
+
+    /// Takes in one more of its events. The planner follows an executor this way, a
+    /// line at a time, so it keeps this summary and not every event the executor wrote,
+    /// which on a long piece of work is a great deal of tool output.
+    pub fn add(&mut self, event: &Event) {
+        let summary = self;
+        let d = &event.data;
+        match event.kind {
+                EventKind::ModelMessage => summary.tokens.add_logged(&d["usage"]),
                 EventKind::RunEnded => {
                     summary.end = d["end"].as_str().map(str::to_string);
                     summary.detail = d["detail"].as_str().map(str::to_string);
@@ -154,9 +201,7 @@ impl ChildSummary {
                     summary.asked += 1;
                 }
                 _ => {}
-            }
         }
-        summary
     }
 
     pub fn done(&self) -> bool {
@@ -419,6 +464,40 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].seq, 1);
         assert!(tail.read_new().is_empty());
+
+        // A read that ends inside a character keeps it whole.
+        let text = serde_json::to_string(&Event {
+            seq: 2,
+            at_ms: 0,
+            kind: EventKind::ModelMessage,
+            data: json!({"text": "caf\u{e9} \u{2192} done"}),
+        })
+        .unwrap();
+        let bytes = text.as_bytes();
+        let cut = text.find('\u{e9}').unwrap() + 1;
+        file.write_all(&bytes[..cut]).unwrap();
+        file.flush().unwrap();
+        assert!(tail.read_new().is_empty());
+        file.write_all(&bytes[cut..]).unwrap();
+        file.write_all(b"\n").unwrap();
+        file.flush().unwrap();
+        let got = tail.read_new();
+        assert_eq!(got[0].data["text"], "caf\u{e9} \u{2192} done");
+
+        // A line longer than one block of reading, and lines skipped unparsed.
+        let long = serde_json::to_string(&Event {
+            seq: 3,
+            at_ms: 0,
+            kind: EventKind::ToolResult,
+            data: json!({"content": "z".repeat(3 << 20)}),
+        })
+        .unwrap();
+        writeln!(file, "{long}\n{}", event(4)).unwrap();
+        file.flush().unwrap();
+        let mut seen = Vec::new();
+        tail.read_new_each(|outer, _| outer != "tool_result", |e| seen.push(e.seq));
+        assert_eq!(seen, [4]);
+        assert!(tail.partial.capacity() <= 1 << 20);
     }
 
     #[test]

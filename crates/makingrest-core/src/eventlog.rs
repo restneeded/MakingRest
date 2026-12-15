@@ -97,6 +97,31 @@ pub trait EventLog {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// The events from `seq` on, one at a time, until `each` answers false. A log on disk
+    /// reads only as far as that, rather than parsing the rest of a long log into memory.
+    fn scan_from(
+        &self,
+        seq: u64,
+        each: &mut dyn FnMut(Event) -> bool,
+    ) -> Result<(), EventLogError> {
+        for event in self.read_from(seq)? {
+            if !each(event) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The first event at or after `seq`.
+    fn first_from(&self, seq: u64) -> Result<Option<Event>, EventLogError> {
+        let mut found = None;
+        self.scan_from(seq, &mut |event| {
+            found = Some(event);
+            false
+        })?;
+        Ok(found)
+    }
 }
 
 /// Event log that lives in memory only. Used in tests.
@@ -234,6 +259,14 @@ impl EventLog for JsonlEventLog {
     fn read_from(&self, seq: u64) -> Result<Vec<Event>, EventLogError> {
         read_events_from(&self.path, seq)
     }
+
+    fn scan_from(
+        &self,
+        seq: u64,
+        each: &mut dyn FnMut(Event) -> bool,
+    ) -> Result<(), EventLogError> {
+        scan_events_while(&self.path, seq, |_, _| true, each)
+    }
 }
 
 /// Reads every event in a log file. A last line that was cut off mid write (no newline at
@@ -255,11 +288,30 @@ pub fn read_events_from(path: &Path, from: u64) -> Result<Vec<Event>, EventLogEr
     Ok(events)
 }
 
+/// At most `max` events from sequence number `from` on, and whether it stopped because it
+/// had that many, in which case there may be more. A window showing a long run reads it a
+/// page at a time this way, so no one read hands it the whole log at once. The place
+/// after the page is remembered, so reading the next page does not start the file over.
+pub fn read_events_page(
+    path: &Path,
+    from: u64,
+    max: usize,
+) -> Result<(Vec<Event>, bool), EventLogError> {
+    let mut events = Vec::new();
+    let max = max.max(1);
+    scan_events_while(path, from, |_, _| true, |event| {
+        events.push(event);
+        events.len() < max
+    })?;
+    let full = events.len() >= max;
+    Ok((events, full))
+}
+
 /// The two kinds on a line without parsing it: the event's own and, for an `executor`
 /// event, the wrapped one, which is the last `"kind":"` on the line because `kind` sorts
 /// last in the wrapper and the wrapper is the last field of the event. A quote inside a
 /// string is escaped, so these markers only ever match real keys.
-fn line_kinds(line: &str) -> (&str, &str) {
+pub(crate) fn line_kinds(line: &str) -> (&str, &str) {
     const MARK: &str = "\"kind\":\"";
     let kind_at = |at: usize| {
         let rest = &line[at + MARK.len()..];
@@ -289,6 +341,19 @@ pub fn scan_events(
     wanted: impl Fn(&str, &str) -> bool,
     mut each: impl FnMut(Event),
 ) -> Result<(), EventLogError> {
+    scan_events_while(path, from, wanted, |event| {
+        each(event);
+        true
+    })
+}
+
+/// `scan_events`, stopping after the first event `each` answers false for.
+pub fn scan_events_while(
+    path: &Path,
+    from: u64,
+    wanted: impl Fn(&str, &str) -> bool,
+    mut each: impl FnMut(Event) -> bool,
+) -> Result<(), EventLogError> {
     let mut resume_at = None;
     if from > 0 {
         let guard = RESUME_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -315,7 +380,7 @@ fn scan_from(
     from: u64,
     resume_at: Option<(u64, u64)>,
     wanted: &impl Fn(&str, &str) -> bool,
-    each: &mut impl FnMut(Event),
+    each: &mut impl FnMut(Event) -> bool,
 ) -> Result<bool, EventLogError> {
     let mut file = File::open(path).map_err(|e| io_error(path, e))?;
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -373,8 +438,8 @@ fn scan_from(
                 if complete {
                     resume = Some((event.seq + 1, offset));
                 }
-                if event.seq >= from {
-                    each(event);
+                if event.seq >= from && !each(event) {
+                    break;
                 }
             }
             // A last line cut off mid write is what a crash during append leaves.
@@ -488,6 +553,30 @@ mod tests {
         assert_eq!(seven.len(), 2);
         assert_eq!(seven[0].seq, 6);
         assert_eq!(JsonlEventLog::open(&path).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn a_long_log_is_read_a_page_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let mut log = JsonlEventLog::create(&path).unwrap();
+        for i in 0..10 {
+            log.append(EventKind::ToolResult, json!({"content": format!("r{i}")}))
+                .unwrap();
+        }
+        let (first, more) = read_events_page(&path, 0, 4).unwrap();
+        assert_eq!(first.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        assert!(more);
+        let (second, more) = read_events_page(&path, 4, 4).unwrap();
+        assert_eq!(second.first().map(|e| e.seq), Some(4));
+        assert!(more);
+        let (last, more) = read_events_page(&path, 8, 4).unwrap();
+        assert_eq!(last.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![8, 9]);
+        assert!(!more);
+        // Reading on from a page's end picks up where it stopped.
+        let (rest, _) = read_events_page(&path, 3, 100).unwrap();
+        assert_eq!(rest.len(), 7);
+        assert_eq!(read_events_from(&path, 0).unwrap().len(), 10);
     }
 
     #[test]

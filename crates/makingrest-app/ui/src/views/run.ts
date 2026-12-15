@@ -1,19 +1,22 @@
 import { api, DraftView, RoleTokens, RunDetail, Task, TokenStats } from "../api";
 import { runMemoryCard } from "./memory";
-import { Timeline, nowLine, paneGrip, planPanel } from "./steps";
+import { Timeline, nowLine, paneGrip, planPanel, setResultReader } from "./steps";
 import { h, clear, status, short, when, duration, toast, errorText, count, costText } from "../dom";
 import type { App } from "../main";
 
-// Screenshots are data URLs of a few hundred kilobytes each, so only the most recent
-// ones are kept. A Map keeps insertion order, so the first key is the oldest.
+// Screenshots come as data URLs, shrunk by the backend to the size they are shown at:
+// thumbnails are a few kilobytes and the large view at most 1600 pixels wide. Only the
+// most recent are kept. A Map keeps insertion order, so the first key is the oldest.
 const shotCache = new Map<string, string>();
-const SHOT_CACHE_MAX = 40;
+const SHOT_CACHE_MAX = 30;
+/** Width thumbnails are asked for at: twice what the strip draws, for sharp screens. */
+const THUMB_WIDTH = 192;
 
-async function shot(id: string, name: string): Promise<string> {
-  const key = `${id}/${name}`;
+async function shot(id: string, name: string, maxWidth?: number): Promise<string> {
+  const key = `${id}/${name}/${maxWidth ?? "full"}`;
   const cached = shotCache.get(key);
   if (cached !== undefined) return cached;
-  const src = await api.screenshot(id, name);
+  const src = await api.screenshot(id, name, maxWidth);
   shotCache.set(key, src);
   while (shotCache.size > SHOT_CACHE_MAX) shotCache.delete(shotCache.keys().next().value!);
   return src;
@@ -86,6 +89,14 @@ export function runView(app: App, id: string): HTMLElement {
   const headBox = h("div");
   // Each executor's chat goes below the planner's, one per executor run.
   const chats = h("div.exec-chats");
+  // A call opened in this run reads its whole result from the log. An executor's result
+  // is inside the event that carries it.
+  setResultReader(async (seq) => {
+    const data = await api.eventData(id, seq);
+    if (!data) return null;
+    const content = data.kind === "tool_result" && data.data ? data.data.content : data.content;
+    return content === undefined || content === null ? null : String(content);
+  });
   const steps = new Timeline(false, chats, async (executor, text) => {
     try {
       await api.send(id, text, executor);
@@ -215,7 +226,7 @@ export function runView(app: App, id: string): HTMLElement {
       h("div.shot-cap", h("span.mono", selected), h("span", follow ? "following the latest" : h("button.btn.btn-quiet", { onclick: () => { follow = true; lastScreens = ""; renderShots(screens); } }, "Follow latest"))),
       h("div.shots", thumbs.map((n) => {
         const img = h("img", { alt: n });
-        shot(id, n).then((src) => img.setAttribute("src", src)).catch(() => {});
+        shot(id, n, THUMB_WIDTH).then((src) => img.setAttribute("src", src)).catch(() => {});
         return h(`button${n === selected ? ".on" : ""}`, { title: n, onclick: () => { selected = n; follow = n === screens[screens.length - 1]; lastScreens = ""; renderShots(screens); } }, img);
       })));
     const src = await shot(id, selected!).catch(() => "");
@@ -286,13 +297,14 @@ export function runView(app: App, id: string): HTMLElement {
 
   async function resume(control: boolean | null) {
     const text = resumeLimit.trim();
-    const steps = text ? parseInt(text) : undefined;
-    if (text && (!Number.isFinite(steps) || (steps as number) < 1)) {
+    // Not named steps: that is the run's timeline, which is reset below.
+    const limit = text ? parseInt(text) : undefined;
+    if (text && (!Number.isFinite(limit) || (limit as number) < 1)) {
       toast("The step limit must be a whole number of at least 1", true);
       return;
     }
     try {
-      await api.resume(id, control, steps);
+      await api.resume(id, control, limit);
       toast("Run resumed");
       app.refreshSide();
       generation++; nextSeq = 0; steps.reset(); planKey = ""; trailFollow = true; barKey = ""; void poll();
@@ -365,8 +377,12 @@ export function runView(app: App, id: string): HTMLElement {
     if (trailFollow) scrollToLatest();
     showJump();
   }
-  // Elapsed times on the Now line move on their own.
-  const ticker = window.setInterval(() => { if (detail) renderLive(); }, 1000);
+  // Elapsed times on the Now line move on their own, but only for a run that is going and
+  // a window someone can see; anything else is redrawn when a poll brings news.
+  const ticker = window.setInterval(() => {
+    const s = detail?.summary;
+    if (s && !document.hidden && (s.live || s.status === "running")) renderLive();
+  }, 1000);
 
   // One poll at a time. A poll asked for while one is in flight runs right after it, so
   // two polls never read from the same sequence number and add the same rows twice.
@@ -375,6 +391,8 @@ export function runView(app: App, id: string): HTMLElement {
   let left = false;
   // Bumped when the timeline starts over, so a reply to an older request is dropped.
   let generation = 0;
+  /** Events added before the window is let go to draw. */
+  const LOAD_SLICE = 250;
   async function poll() {
     if (left) return;
     clearTimeout(timer);
@@ -428,11 +446,21 @@ export function runView(app: App, id: string): HTMLElement {
       detail = d;
       stamp = d.stamp;
       draft = d.draft;
+      // A long run arrives a page at a time. Its events are added in slices with the
+      // window let go between them, so it stays responsive and draws as it fills in.
+      if (d.more || d.events.length > LOAD_SLICE) steps.loading = true;
+      let added = 0;
       for (const e of d.events) {
         if (e.seq < nextSeq) continue;
         steps.add(e);
         nextSeq = e.seq + 1;
+        if (++added % LOAD_SLICE === 0) {
+          await new Promise((done) => setTimeout(done, 0));
+          if (left) return false;
+          if (asked !== generation) { again = true; return false; }
+        }
       }
+      if (!d.more && steps.loading) steps.finishLoading();
       if (steps.empty) {
         if (!timeline.querySelector(":scope > .empty")) {
           timeline.prepend(h("div.empty", h("div.big", "Waiting for the first step"), "The model is being called."));
@@ -443,6 +471,7 @@ export function runView(app: App, id: string): HTMLElement {
       renderHead(d);
       clear(contextBox, contextCard(d.summary.tokens, running, d.summary.roles || []));
       trailTitle.textContent = chats.childElementCount ? "Planner chat" : "Steps and chat";
+      if (d.more) trailTitle.textContent += ` \u00b7 loading, ${nextSeq.toLocaleString()} events so far`;
       column.classList.toggle("has-exec", chats.childElementCount > 0);
       page.classList.toggle("has-exec", chats.childElementCount > 0);
       renderPlan();
@@ -454,6 +483,8 @@ export function runView(app: App, id: string): HTMLElement {
       clear(checksBox, checksCard(d.tasks));
       renderShots(d.screens);
       renderLive();
+      // Read the next page straight away; memory and the output wait for the last one.
+      if (d.more) { again = true; return true; }
       const mem = await api.memoryRun(id).catch(() => null);
       if (left) return false;
       clear(memBox, runMemoryCard(mem, d.memory));

@@ -183,7 +183,9 @@ textarea.code { font-family: var(--mono); font-size: 12.5px; min-height: 340px; 
 .status.verified, .status.finished { color: var(--ink); }
 .status.verified::before, .status.finished::before { background: var(--ink); }
 .status.running { color: var(--ink); }
-.status.running::before { background: var(--ink); animation: pulse 1.2s ease-in-out infinite; }
+/* The app draws without the GPU, so anything that moves forever moves in two steps, a
+   blink, rather than being redrawn sixty times a second. */
+.status.running::before { background: var(--ink); animation: pulse 1.2s steps(2, jump-none) infinite; }
 .status.stuck, .status.failed { color: var(--err); }
 .status.stuck::before, .status.failed::before { background: var(--err); }
 .status.open::before { background: transparent; border: 1px solid var(--mute); }
@@ -208,6 +210,10 @@ td .sub { display: block; font-family: var(--sans); font-size: 12px; color: var(
 .meta { display: flex; flex-wrap: wrap; gap: 8px 26px; margin-top: 14px; font-size: 13px; color: var(--ink-3); }
 .meta span b { font-weight: 500; color: var(--mute); margin-right: 6px; font-size: 11px; letter-spacing: .16em; text-transform: uppercase; }
 .timeline { display: flex; flex-direction: column; }
+/* A long run has thousands of rows. Those off screen are not laid out or painted until
+   they scroll into view, and rows read in from its history do not each animate in. */
+.timeline > .step-card:not(.live), .timeline > .ev { content-visibility: auto; contain-intrinsic-size: auto 96px; }
+.timeline > .quiet { animation: none; }
 .ev { display: grid; grid-template-columns: 46px minmax(0, 1fr); gap: 12px; padding: 12px 18px; border-bottom: 1px solid var(--line); animation: rise .25s var(--ease); }
 .ev:last-child { border-bottom: 0; }
 .ev .seq { font-family: var(--mono); font-size: 11px; color: var(--mute); padding-top: 3px; }
@@ -236,7 +242,7 @@ td .sub { display: block; font-family: var(--sans); font-size: 12px; color: var(
 .note .k { display: flex; justify-content: space-between; margin-bottom: 4px; }
 .lightbox { position: fixed; inset: 0; background: color-mix(in srgb, var(--bg) 92%, transparent); display: flex; align-items: center; justify-content: center; z-index: 100; cursor: zoom-out; padding: 40px; animation: rise .2s var(--ease); }
 .lightbox img { max-width: 100%; max-height: 100%; box-shadow: var(--shadow); border: 1px solid var(--line-2); }
-.stopbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 48px; background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(12px); border-bottom: 1px solid var(--line); }
+.stopbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 48px; background: var(--bg); border-bottom: 1px solid var(--line); }
 
 /* ---------- memory ---------- */
 .mem-layout { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(320px, 1fr); gap: 24px; align-items: start; }
@@ -439,7 +445,7 @@ dl.kv.tok { font-size: 13px; margin: 2px 0 0; }
 
 .now-box:empty { display: none; }
 .now { display: flex; align-items: baseline; gap: 10px; padding: 10px 18px; border-bottom: 1px solid var(--line); background: var(--bg-2); font-size: 13px; min-width: 0; }
-.now-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ink); flex: none; align-self: center; animation: beat 1.4s ease-in-out infinite; }
+.now-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ink); flex: none; align-self: center; animation: beat 1.4s steps(2, jump-none) infinite; }
 .now.idle .now-dot { background: var(--mute); animation: none; }
 .now-step { font-family: var(--mono); font-size: 11.5px; color: var(--mute); flex: none; }
 .now-what { font-weight: 600; color: var(--ink); flex: none; }
@@ -450,7 +456,7 @@ dl.kv.tok { font-size: 13px; margin: 2px 0 0; }
 .step-card { padding: 12px 18px 10px; border-bottom: 1px solid var(--line); animation: rise .25s var(--ease); }
 .step-card:last-child { border-bottom: 0; }
 .step-card.live { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
-.step-card.live .step-meta { animation: beat 1.4s ease-in-out infinite; }
+.step-card.live .step-meta { animation: beat 1.4s steps(2, jump-none) infinite; }
 .step-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 4px; }
 .step-num { font-size: 10.5px; letter-spacing: .18em; text-transform: uppercase; font-weight: 700; color: var(--ink-2); }
 .step-card.has-error .step-num { color: var(--err); }
@@ -474,7 +480,7 @@ dl.kv.tok { font-size: 13px; margin: 2px 0 0; }
 .call-line { display: flex; gap: 10px; align-items: baseline; padding: 4px 8px; margin: 0 -8px; border-radius: 2px; cursor: pointer; min-width: 0; font-size: 13px; }
 .call-line:hover { background: var(--bg-2); }
 .call-state { font-family: var(--mono); width: 12px; flex: none; color: var(--ink-3); text-align: center; }
-.call.pending .call-state { animation: beat 1.4s ease-in-out infinite; }
+.call.pending .call-state { animation: beat 1.4s steps(2, jump-none) infinite; }
 .call.bad .call-state, .call.bad .call-gist { color: var(--err); }
 .call-name { font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--ink); flex: none; }
 .call-label { font-family: var(--mono); font-size: 12px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 0 1 auto; }
@@ -496,7 +502,7 @@ dl.kv.tok { font-size: 13px; margin: 2px 0 0; }
 .handoff.bad { border-left-color: var(--err); }
 .handoff > summary { list-style: none; cursor: pointer; display: flex; gap: 10px; align-items: baseline; padding: 4px 10px; font-size: 12px; color: var(--mute); min-width: 0; }
 .handoff > summary::-webkit-details-marker { display: none; }
-.handoff > summary::before { content: "B8"; font-size: 10px; transition: transform .15s var(--ease); }
+.handoff > summary::before { content: "\25B8"; font-size: 10px; transition: transform .15s var(--ease); }
 .handoff[open] > summary::before { transform: rotate(90deg); }
 .handoff-head { display: flex; gap: 10px; align-items: baseline; min-width: 0; }
 .handoff-who { font-size: 10.5px; letter-spacing: .14em; text-transform: uppercase; font-weight: 700; color: var(--ink-2); flex: none; }
@@ -520,7 +526,7 @@ dl.kv.tok { font-size: 13px; margin: 2px 0 0; }
 .plan-mark { font-family: var(--mono); width: 12px; flex: none; text-align: center; }
 .plan-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .plan-step.running { color: var(--ink); font-weight: 600; }
-.plan-step.running .plan-mark { animation: beat 1.4s ease-in-out infinite; }
+.plan-step.running .plan-mark { animation: beat 1.4s steps(2, jump-none) infinite; }
 .plan-step.done, .plan-step.skipped { color: var(--mute); }
 .plan-step.skipped .plan-text { text-decoration: line-through; }
 .plan-step.failed, .plan-step.failed .plan-mark { color: var(--err); }

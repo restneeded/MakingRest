@@ -101,6 +101,8 @@ struct RunDetail {
     draft: Option<draft::DraftView>,
     /// Pass to `watch_run` to wait for the next change.
     stamp: String,
+    /// More events follow the ones sent: read again from after the last one.
+    more: bool,
 }
 
 #[tauri::command]
@@ -116,11 +118,13 @@ async fn run_detail(
     // Taken first, so a change made while the rest is read still wakes the next wait.
     let stamp = backend::run_stamp(dir, &id);
     let tasks = backend::open_tasks(dir);
+    let (events, more) = backend::events_page(dir, &id, from_seq);
     Ok(RunDetail {
         stamp,
+        more,
         draft: backend::draft_of(dir, &id),
         summary: backend::summarize(dir, &id, tasks.as_ref(), state.live(&id)),
-        events: backend::events_from(dir, &id, from_seq),
+        events,
         tasks: backend::tasks_of(tasks.as_ref(), &id),
         screens: backend::screens_of(dir, &id),
         memory: backend::memory_for_run(dir, &id),
@@ -174,8 +178,22 @@ async fn screenshot(
     state: State<'_, AppState>,
     id: String,
     name: String,
+    max_width: Option<u32>,
 ) -> Result<String, String> {
-    backend::screenshot(&state.state_dir, &id, &name)
+    backend::screenshot(&state.state_dir, &id, &name, max_width)
+}
+
+/// One event's data with the whole of a tool result, for a call the person opened.
+#[tauri::command]
+async fn event_data(
+    state: State<'_, AppState>,
+    id: String,
+    seq: u64,
+) -> Result<Option<serde_json::Value>, String> {
+    if !backend::valid_run_id(&id) {
+        return Err(format!("`{id}` is not a run id"));
+    }
+    Ok(backend::event_data(&state.state_dir, &id, seq))
 }
 
 #[tauri::command]
@@ -682,6 +700,7 @@ pub fn run_app() {
             watch_run,
             run_draft,
             screenshot,
+            event_data,
             start_run,
             resume_run,
             send_message,

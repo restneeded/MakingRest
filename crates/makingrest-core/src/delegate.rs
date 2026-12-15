@@ -342,6 +342,20 @@ impl EventLog for ExecutorLog<'_> {
             })
             .collect())
     }
+
+    fn scan_from(
+        &self,
+        seq: u64,
+        each: &mut dyn FnMut(Event) -> bool,
+    ) -> Result<(), EventLogError> {
+        let executor = self.executor;
+        self.parent.scan_from(seq, &mut |e| {
+            match unwrap(&e).filter(|(n, _)| *n == executor) {
+                Some((_, inner)) => each(inner),
+                None => true,
+            }
+        })
+    }
 }
 
 /// The data of an `Executor` event that carries executor `number`'s own event.

@@ -791,6 +791,14 @@ impl EventLog for EchoLog {
     fn read_from(&self, seq: u64) -> Result<Vec<Event>, EventLogError> {
         self.inner.read_from(seq)
     }
+
+    fn scan_from(
+        &self,
+        seq: u64,
+        each: &mut dyn FnMut(Event) -> bool,
+    ) -> Result<(), EventLogError> {
+        self.inner.scan_from(seq, each)
+    }
 }
 
 /// Opens the task store and memory for a state folder.

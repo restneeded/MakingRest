@@ -979,21 +979,16 @@ fn outside_quotes(text: &str) -> String {
 }
 
 /// The files an executor wrote or edited, from the tool calls in its events.
-fn written_paths(events: &[Event]) -> Vec<String> {
-    let mut paths: Vec<String> = Vec::new();
-    for event in events.iter().filter(|e| e.kind == EventKind::ToolCall) {
-        if !matches!(event.data["name"].as_str(), Some("write_file" | "edit_file")) {
-            continue;
-        }
-        let args: Value = serde_json::from_str(event.data["arguments"].as_str().unwrap_or(""))
-            .unwrap_or(Value::Null);
-        if let Some(path) = args["path"].as_str()
-            && !paths.iter().any(|p| p == path)
-        {
-            paths.push(path.replace('\\', "/"));
-        }
+/// The file a write_file or edit_file call names.
+fn written_path(event: &Event) -> Option<String> {
+    if event.kind != EventKind::ToolCall
+        || !matches!(event.data["name"].as_str(), Some("write_file" | "edit_file"))
+    {
+        return None;
     }
-    paths
+    let args: Value =
+        serde_json::from_str(event.data["arguments"].as_str().unwrap_or("")).unwrap_or(Value::Null);
+    args["path"].as_str().map(|p| p.replace('\\', "/"))
 }
 
 /// Whether text calls a .NET method: `.Name(` or `::Name(`.
@@ -3387,7 +3382,10 @@ impl<'a> Supervisor<'a> {
             workdir: PathBuf,
             process: Option<Box<dyn parallel::ExecutorProcess>>,
             tail: Option<LogTail>,
-            events: Vec<Event>,
+            /// What its events say so far, kept instead of the events themselves.
+            summary: ChildSummary,
+            /// The files its write_file and edit_file calls named.
+            written: Vec<String>,
             error: Option<String>,
         }
         let mut children: Vec<Child> = Vec::new();
@@ -3443,7 +3441,8 @@ impl<'a> Supervisor<'a> {
                 workdir: child_workdir.clone(),
                 process: None,
                 tail: None,
-                events: Vec::new(),
+                summary: ChildSummary::default(),
+                written: Vec::new(),
                 error: None,
             };
             let copied = match (&repo, &tree) {
@@ -3492,11 +3491,16 @@ impl<'a> Supervisor<'a> {
                 }
                 if let Some(tail) = child.tail.as_mut() {
                     for event in tail.read_new() {
+                        child.summary.add(&event);
+                        if let Some(path) = written_path(&event)
+                            && !child.written.contains(&path)
+                        {
+                            child.written.push(path);
+                        }
                         self.log.append(
                             EventKind::Executor,
-                            delegate::wrap(child.number, event.kind, event.data.clone()),
+                            delegate::wrap(child.number, event.kind, event.data),
                         )?;
-                        child.events.push(event);
                     }
                 }
             }
@@ -3521,7 +3525,7 @@ impl<'a> Supervisor<'a> {
         // Merge what they did, the finished ones first, then report in task order.
         let summaries: Vec<ChildSummary> = children
             .iter()
-            .map(|c| ChildSummary::from_events(&c.events))
+            .map(|c| c.summary.clone())
             .collect();
         let mut order: Vec<usize> = (0..children.len()).collect();
         order.sort_by_key(|&i| !summaries[i].done());
@@ -3621,7 +3625,7 @@ impl<'a> Supervisor<'a> {
             let changed: Vec<String> = if repo.is_some() {
                 delegate::patch_files(patch)
             } else {
-                written_paths(&child.events)
+                child.written.clone()
             }
                 .into_iter()
                 .map(|f| {
@@ -5248,9 +5252,7 @@ impl<'a> Supervisor<'a> {
         for (key, seq) in open {
             let error = self
                 .log
-                .read_from(seq)?
-                .into_iter()
-                .next()
+                .first_from(seq)?
                 .and_then(|e| {
                     ["content", "output"]
                         .iter()
