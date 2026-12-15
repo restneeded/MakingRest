@@ -197,6 +197,15 @@ pub fn spec() -> ToolSpec {
     }
 }
 
+/// What an executor working side by side is told about its area. It goes after its
+/// plan, as a lone executor's area does, so the plan comes first in what it reads.
+pub fn area_text(owns: &[String]) -> String {
+    format!(
+        "You own only these files and folders: {}. Other executors are working on the rest of the project at the same time, so do not change anything outside them. If the task needs a change elsewhere, say so in your report instead.",
+        owns.join(", ")
+    )
+}
+
 /// Reads a `delegate_parallel` call.
 pub fn parse_parallel(args: &Value, plan_len: usize) -> Result<Vec<DelegateArgs>, String> {
     let Some(items) = args.get("tasks").and_then(Value::as_array) else {
@@ -250,12 +259,7 @@ pub fn parse_parallel(args: &Value, plan_len: usize) -> Result<Vec<DelegateArgs>
             }
             claims.push((i, path.clone(), key));
         }
-        ask.owns = owns.clone();
-        ask.task = format!(
-            "{}\n\nYou own only these files and folders: {}. Other executors are working on the rest of the project at the same time, so do not change anything outside them. If the task needs a change elsewhere, say so in your report instead.",
-            ask.task,
-            owns.join(", ")
-        );
+        ask.owns = owns;
         asks.push(ask);
     }
     Ok(asks)
@@ -337,7 +341,7 @@ mod tests {
         let task = |owns: Value| json!({"task": "work", "owns": owns});
         let ok = json!({"tasks": [task(json!(["src/ui"])), task(json!(["src\\net\\client.cpp", "docs/net.md"]))]});
         let asks = parse_parallel(&ok, 0).unwrap();
-        assert!(asks[0].task.contains("You own only these files and folders: src/ui."));
+        assert_eq!(asks[0].owns, vec!["src/ui"]);
         // A folder and a file inside it, in another spelling, overlap.
         let inside = json!({"tasks": [task(json!(["src/UI/"])), task(json!(["./src/ui/menu.cpp"]))]});
         assert!(parse_parallel(&inside, 0).unwrap_err().contains("overlap"));

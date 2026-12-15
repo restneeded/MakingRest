@@ -3409,6 +3409,7 @@ impl<'a> Supervisor<'a> {
             if let Some(brief) = self.team_brief(&beside) {
                 ask.task = format!("{}\n\n{brief}", ask.task);
             }
+            ask.task = format!("{}\n\n{}", ask.task, parallel::area_text(&ask.owns));
             let mut number = self.state.delegations.len() as u32 + 1;
             let mut run_id = format!("{}-x{number}", self.run_id);
             while self.tasks.run(&run_id)?.is_some()
@@ -6010,6 +6011,12 @@ impl<'a> Supervisor<'a> {
             text.push_str("\n\n");
         }
         if !ask.actions.is_empty() {
+            // Said here, beside the plan, as well as in the system prompt: an executor
+            // reads its task more closely than its standing instructions.
+            text.push_str(&format!(
+                "Keep this plan marked as you work: call {} with the step you start as running and each step you finish as done, in the same reply as your next call. The person watching sees it.\n",
+                delegate::MARK_TOOL
+            ));
             text.push_str(delegate::PLAN_MARKER);
             for (i, action) in ask.actions.iter().enumerate() {
                 text.push_str(&format!("\n{}. {action}", i + 1));
@@ -9203,6 +9210,12 @@ mod tests {
         assert!(launched[0].goal.contains("Make line two"));
         // Each executor is told its area and who works beside it.
         assert!(launched[0].goal.contains("You own only these files and folders: a.txt."));
+        // It is told to mark its plan right above the plan, and reads the plan before its
+        // area, as an executor working alone does.
+        let goal = &launched[0].goal;
+        let plan_at = goal.find("Keep this plan marked as you work: call mark_step").expect(goal);
+        assert!(goal[plan_at..].starts_with("Keep this plan marked") && goal.contains("next call. The person watching sees it.\nYour plan, in order:\n1. "), "{goal}");
+        assert!(plan_at < goal.find("You own only these files").unwrap(), "{goal}");
         // Each executor got its own plan, and both share the planner's phase.
         assert!(launched[0].goal.contains("Your plan, in order:\n1. In a.txt, change line two"));
         assert!(launched[1].goal.contains("2. In c.txt, end the line with a newline"));

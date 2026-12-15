@@ -925,7 +925,7 @@ pub const MARK_TOOL: &str = "mark_step";
 /// What an executor is told about its plan, and the tool it marks it with.
 pub fn mark_prompt() -> String {
     format!(
-        "## Your plan\nWhen your task comes with a plan, it is listed under \"Your plan so far\" and the person watches it. Work through it in order and keep it true to where you are: when you start a step, mark it running with {MARK_TOOL}, and when you finish one, mark it done, in the same reply as your next call. Marking a later step settles the ones before it as done. Mark a step failed or skipped with a word why in your report."
+        "## Your plan\nWhen your task comes with a plan, it is listed under \"Your plan, in order\" (after a fresh start, under \"Your plan so far\", with how each step stands) and the person watches it. Work through it in order and keep it true to where you are: when you start a step, mark it running with {MARK_TOOL}, and when you finish one, mark it done, in the same reply as your next call. Marking a later step settles the ones before it as done. Mark a step failed or skipped with a word why in your report."
     )
 }
 
