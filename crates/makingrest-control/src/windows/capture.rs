@@ -1,10 +1,11 @@
 //! Screen capture on Windows.
 //!
 //! * Monitor and region captures use DXGI desktop duplication, with GDI `BitBlt` as the
-//!   fallback. The D3D11 device, the duplication object, and the staging texture for each
-//!   output are created once and reused, because building them costs far more than
-//!   copying the pixels does. A duplication is rebuilt when Windows says it was lost,
-//!   which happens when the display changes or a full screen app takes over.
+//!   fallback. A D3D11 device is kept for each graphics adapter, because building one
+//!   costs far more than copying the pixels does. The duplication and its staging
+//!   texture are made for one capture and released straight after, so nothing holds
+//!   video memory or the output between captures, and only the pixels asked for are
+//!   copied out of it.
 //! * Window captures ask the window to draw itself with `PrintWindow`, so a window that
 //!   other windows cover is still captured. A window that will not draw falls back to the
 //!   screen pixels where it sits.
@@ -57,7 +58,10 @@ const MAX_PIXELS: u64 = 16_384 * 16_384;
 /// their screen or recording it while a run is going. It is created for a capture and
 /// released straight after.
 pub(crate) struct Capturer {
-    device: Option<(ID3D11Device, ID3D11DeviceContext)>,
+    /// A device for each graphics adapter, by the adapter's LUID. Desktop duplication
+    /// needs a device made on the adapter the monitor is attached to, so on a machine
+    /// whose monitors hang off two adapters one device cannot serve both.
+    devices: Vec<(i64, ID3D11Device, ID3D11DeviceContext)>,
     /// The last frame, so a repeat capture of the same area can answer without touching
     /// the screen again when nothing has changed since.
     last: Option<(Rect, std::time::Instant, Frame)>,
@@ -72,7 +76,7 @@ const FRAME_REUSE: Duration = Duration::from_millis(120);
 impl Capturer {
     pub(crate) fn new() -> Self {
         Self {
-            device: None,
+            devices: Vec::new(),
             last: None,
         }
     }
@@ -189,7 +193,6 @@ impl Capturer {
         {
             return Ok(frame.clone());
         }
-        let mut out = Frame::solid(area.width, area.height, [0, 0, 0, 255]);
         let mut covered = 0u64;
         let mut wanted: Vec<(IDXGIAdapter1, IDXGIOutput1, Rect)> = Vec::new();
         unsafe {
@@ -223,49 +226,63 @@ impl Capturer {
         if wanted.is_empty() {
             return Err("no monitor output covers that area".into());
         }
+        // One monitor holding the whole area, the usual case, gives the frame as it is
+        // read. Only an area across monitors is put together from pieces.
+        let mut out: Option<Frame> = None;
+        let single = wanted.len() == 1;
         for (adapter, output, bounds) in wanted {
             let Some(part) = bounds.intersect(&area) else {
                 continue;
             };
-            let frame = self.frame_of(&adapter, &output, bounds)?;
             let local = Rect::new(
                 part.x - bounds.x,
                 part.y - bounds.y,
                 part.width,
                 part.height,
             );
-            let piece = frame.crop(local).map_err(|e| e.to_string())?;
-            blit(
-                &mut out,
-                &piece,
-                (part.x - area.x) as u32,
-                (part.y - area.y) as u32,
-            );
+            let piece = self.frame_of(&adapter, &output, bounds, local)?;
+            if single && piece.width == area.width && piece.height == area.height {
+                out = Some(piece);
+            } else {
+                let whole = out
+                    .get_or_insert_with(|| Frame::solid(area.width, area.height, [0, 0, 0, 255]));
+                blit(
+                    whole,
+                    &piece,
+                    (part.x - area.x) as u32,
+                    (part.y - area.y) as u32,
+                );
+            }
             covered += part.width as u64 * part.height as u64;
         }
-        if covered == 0 {
+        let Some(out) = out.filter(|_| covered > 0) else {
             return Err("no monitor output covers that area".into());
-        }
+        };
         self.last = Some((area, std::time::Instant::now(), out.clone()));
         Ok(out)
     }
 
-    /// The current frame of one output.
+    /// The pixels of `part`, in the output's own coordinates, from one output's current
+    /// frame.
     fn frame_of(
         &mut self,
         adapter: &IDXGIAdapter1,
         output: &IDXGIOutput1,
         bounds: Rect,
+        part: Rect,
     ) -> Result<Frame, String> {
-        let (device, context) = match &self.device {
-            Some(pair) => pair.clone(),
+        let luid = unsafe { adapter.GetDesc1() }
+            .map(|d| ((d.AdapterLuid.HighPart as i64) << 32) | d.AdapterLuid.LowPart as i64)
+            .map_err(|e| format!("GetDesc1: {e}"))?;
+        let (device, context) = match self.devices.iter().find(|(l, ..)| *l == luid) {
+            Some((_, device, context)) => (device.clone(), context.clone()),
             None => {
-                let pair = create_device(adapter)?;
-                self.device = Some(pair.clone());
-                pair
+                let (device, context) = create_device(adapter)?;
+                self.devices.push((luid, device.clone(), context.clone()));
+                (device, context)
             }
         };
-        OutputDuplication::new(device, context, output)?.frame(bounds)
+        OutputDuplication::new(device, context, output)?.frame(bounds, part)
     }
 }
 
@@ -331,10 +348,10 @@ impl OutputDuplication {
     /// The first frame a fresh duplication hands out is sometimes black, before the
     /// desktop has been composited into it, so a black frame is retried before it is
     /// taken as a real black screen.
-    fn frame(&self, bounds: Rect) -> Result<Frame, String> {
+    fn frame(&self, bounds: Rect, part: Rect) -> Result<Frame, String> {
         let mut last = "no frame was read".to_string();
         for _ in 0..BLACK_FRAME_TRIES {
-            match self.acquire_and_read(bounds) {
+            match self.acquire_and_read(bounds, part) {
                 Ok(frame) => return Ok(frame),
                 Err(e) => last = e,
             }
@@ -342,7 +359,7 @@ impl OutputDuplication {
         Err(last)
     }
 
-    fn acquire_and_read(&self, bounds: Rect) -> Result<Frame, String> {
+    fn acquire_and_read(&self, bounds: Rect, part: Rect) -> Result<Frame, String> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         let mut tries = 0;
@@ -363,22 +380,24 @@ impl OutputDuplication {
                 Err(e) => return Err(format!("AcquireNextFrame: {e}")),
             }
         }
-        let result = self.read(&resource, bounds);
+        let result = self.read(&resource, bounds, part);
         let _ = unsafe { self.duplication.ReleaseFrame() };
-        let frame = result.map_err(|e| e.message)?;
-        if frame
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|p| p[..3] == [0, 0, 0])
-        {
+        let (frame, black) = result.map_err(|e| e.message)?;
+        if black {
             return Err("the duplicated frame was all black".into());
         }
         Ok(frame)
     }
 
-    fn read(&self, resource: &Option<IDXGIResource>, bounds: Rect) -> Result<Frame, FrameError> {
+    /// The pixels of `part`, and whether the whole output's frame is black. The whole
+    /// frame is looked at in mapped memory, where it already is, but only `part` is
+    /// copied out, so a window's capture does not cost a full screen of memory.
+    fn read(
+        &self,
+        resource: &Option<IDXGIResource>,
+        bounds: Rect,
+        part: Rect,
+    ) -> Result<(Frame, bool), FrameError> {
         unsafe {
             let texture: ID3D11Texture2D = resource
                 .as_ref()
@@ -408,17 +427,32 @@ impl OutputDuplication {
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(|e| FrameError::from(format!("Map: {e}")))?;
             let (w, h) = (desc.Width.min(bounds.width), desc.Height.min(bounds.height));
-            let mut bgra = Vec::with_capacity((w * h * 4) as usize);
             let base = mapped.pData as *const u8;
-            for row in 0..h as usize {
-                let line = std::slice::from_raw_parts(
-                    base.add(row * mapped.RowPitch as usize),
-                    (w * 4) as usize,
-                );
-                bgra.extend_from_slice(line);
-            }
+            let pitch = mapped.RowPitch as usize;
+            let line = |row: usize, from: usize, pixels: usize| {
+                std::slice::from_raw_parts(base.add(row * pitch + from * 4), pixels * 4)
+            };
+            let black = (0..h as usize).all(|row| {
+                line(row, 0, w as usize)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| p[..3] == [0, 0, 0])
+            });
+            let copied = part.intersect(&Rect::new(0, 0, w, h)).map(|r| {
+                let mut bgra = Vec::with_capacity(r.width as usize * r.height as usize * 4);
+                for row in r.y as usize..r.y as usize + r.height as usize {
+                    bgra.extend_from_slice(line(row, r.x as usize, r.width as usize));
+                }
+                (r, bgra)
+            });
             self.context.Unmap(&staging, 0);
-            Frame::new(w, h, bgra_to_rgba(bgra)).map_err(|e| FrameError::from(e.to_string()))
+            let (r, bgra) = copied.ok_or_else(|| {
+                FrameError::from(format!("{part} is outside the {w}x{h} frame of the monitor"))
+            })?;
+            let frame = Frame::new(r.width, r.height, bgra_to_rgba(bgra))
+                .map_err(|e| FrameError::from(e.to_string()))?;
+            Ok((frame, black))
         }
     }
 }
