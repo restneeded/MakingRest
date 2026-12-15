@@ -69,7 +69,16 @@ fn digest_file(path: &Path) -> Option<[u8; 32]> {
 /// Content digests by path, with the size and modification time they were taken at. The
 /// fingerprint runs after every step, and most files have not changed since the last one,
 /// so it reads only the files whose size or time moved.
-type DigestCache = HashMap<PathBuf, (u64, u128, [u8; 32])>;
+///
+/// A file's time only moves in ticks of the system clock, so a file rewritten at the same
+/// size within one tick of being read keeps the time it was read at. A digest taken while
+/// the file's time was that close to the clock is not trusted later, and the file is read
+/// again; one entry holds the digest and whether it can be trusted.
+type DigestCache = HashMap<PathBuf, (u64, u128, [u8; 32], bool)>;
+/// How close to now a file's time must be for its digest to be read again next time. The
+/// system clock ticks every 16 ms or less, and file systems that keep coarser times (FAT
+/// keeps two seconds) are covered too.
+const RACY_NANOS: u128 = 3_000_000_000;
 static DIGESTS: Mutex<Option<DigestCache>> = Mutex::new(None);
 /// The cache is dropped and rebuilt past this many entries.
 const DIGESTS_MAX: usize = 100_000;
@@ -77,18 +86,25 @@ const DIGESTS_MAX: usize = 100_000;
 fn cached_digest(path: &Path, len: u64, modified: u128) -> Option<[u8; 32]> {
     let mut guard = DIGESTS.lock().unwrap_or_else(|e| e.into_inner());
     let cache = guard.get_or_insert_with(HashMap::new);
-    if let Some(&(l, m, digest)) = cache.get(path)
+    if let Some(&(l, m, digest, trusted)) = cache.get(path)
+        && trusted
         && l == len
         && m == modified
         && modified != 0
     {
         return Some(digest);
     }
+    // Read before the file is: a write that lands while it is read is then also too close.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let digest = digest_file(path)?;
     if cache.len() >= DIGESTS_MAX {
         cache.clear();
     }
-    cache.insert(path.to_path_buf(), (len, modified, digest));
+    let trusted = modified != 0 && now >= modified && now - modified > RACY_NANOS;
+    cache.insert(path.to_path_buf(), (len, modified, digest, trusted));
     Some(digest)
 }
 
