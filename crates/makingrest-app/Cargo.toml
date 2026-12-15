@@ -30,6 +30,12 @@ base64.workspace = true
 toml_edit = "0.23"
 ureq.workspace = true
 
+# The window asks WebView2 to use less memory while it is minimized. The versions are the
+# ones Tauri itself is built on.
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
+
 [features]
 # The reverse engineering toolpack is built in; RE mode decides at run time whether a run
 # gets the tools. Build with --no-default-features to leave it out.

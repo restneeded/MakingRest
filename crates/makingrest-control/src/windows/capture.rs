@@ -64,7 +64,10 @@ pub(crate) struct Capturer {
     devices: Vec<(i64, ID3D11Device, ID3D11DeviceContext)>,
     /// The last frame, so a repeat capture of the same area can answer without touching
     /// the screen again when nothing has changed since.
-    last: Option<(Rect, std::time::Instant, Frame)>,
+    ///
+    /// It lets go of itself once it is too old to reuse: a full screen frame is tens of
+    /// megabytes, and between steps the model thinks for seconds at a time.
+    last: KeptFrame,
 }
 
 /// How long a kept frame may be reused as "the screen has not changed" before the
@@ -77,7 +80,7 @@ impl Capturer {
     pub(crate) fn new() -> Self {
         Self {
             devices: Vec::new(),
-            last: None,
+            last: KeptFrame::default(),
         }
     }
 
@@ -187,11 +190,8 @@ impl Capturer {
     /// need a new duplication, and asking for a second one within a few milliseconds
     /// costs far more than it tells.
     fn dxgi_capture(&mut self, area: Rect) -> Result<Frame, String> {
-        if let Some((kept_area, at, frame)) = &self.last
-            && *kept_area == area
-            && at.elapsed() < FRAME_REUSE
-        {
-            return Ok(frame.clone());
+        if let Some(frame) = self.last.fresh(area) {
+            return Ok(frame);
         }
         let mut covered = 0u64;
         let mut wanted: Vec<(IDXGIAdapter1, IDXGIOutput1, Rect)> = Vec::new();
@@ -258,7 +258,7 @@ impl Capturer {
         let Some(out) = out.filter(|_| covered > 0) else {
             return Err("no monitor output covers that area".into());
         };
-        self.last = Some((area, std::time::Instant::now(), out.clone()));
+        self.last.keep(area, out.clone());
         Ok(out)
     }
 
@@ -283,6 +283,42 @@ impl Capturer {
             }
         };
         OutputDuplication::new(device, context, output)?.frame(bounds, part)
+    }
+}
+
+/// The last frame and when it was taken, emptied by a short lived thread once it is too
+/// old to reuse.
+#[derive(Default)]
+struct KeptFrame(std::sync::Arc<std::sync::Mutex<Option<(Rect, std::time::Instant, Frame)>>>);
+
+impl KeptFrame {
+    fn fresh(&self, area: Rect) -> Option<Frame> {
+        let kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match kept.as_ref() {
+            Some((at_area, at, frame)) if *at_area == area && at.elapsed() < FRAME_REUSE => {
+                Some(frame.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn keep(&self, area: Rect, frame: Frame) {
+        let at = std::time::Instant::now();
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((area, at, frame));
+        let slot = std::sync::Arc::downgrade(&self.0);
+        let _ = std::thread::Builder::new()
+            .name("capture-forget".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                std::thread::sleep(FRAME_REUSE);
+                if let Some(slot) = slot.upgrade() {
+                    let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    // A newer frame taken since keeps its own time.
+                    if kept.as_ref().is_some_and(|(_, t, _)| *t == at) {
+                        *kept = None;
+                    }
+                }
+            });
     }
 }
 

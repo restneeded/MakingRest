@@ -732,6 +732,25 @@ impl SqliteStore {
         self.get_all(ids)
     }
 
+    /// How many active and flagged records each project has, by project id, counted in
+    /// the store rather than by loading every record.
+    pub fn live_counts_by_project(
+        &self,
+    ) -> Result<std::collections::HashMap<String, usize>, MemoryError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT project_id, count(*) FROM records WHERE status IN ('active', 'flagged') AND project_id IS NOT NULL GROUP BY project_id",
+            )
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map(params![], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+            })
+            .map_err(backend)?;
+        rows.collect::<Result<_, _>>().map_err(backend)
+    }
+
     /// Records written or checked during a run, found through their `run` evidence.
     pub fn records_for_run(&self, run_id: &str) -> Result<Vec<MemoryRecord>, MemoryError> {
         let ids = self.ids(
