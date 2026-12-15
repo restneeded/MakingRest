@@ -4,9 +4,7 @@
 //! crate.
 
 use base64::Engine;
-use makingrest_core::eventlog::{
-    Event, EventKind, read_events_from, read_events_page,
-};
+use makingrest_core::eventlog::{Event, EventKind, read_events_page};
 use makingrest_core::usage::{RoleTokens, TokenStats};
 use makingrest_core::{draft, inbox, paths};
 use makingrest_goal::{RunStatus, TaskStatus, TaskStore};
@@ -831,7 +829,7 @@ pub struct EventOut {
 /// Every event from `from_seq` on, for tests; the window reads a page at a time.
 #[cfg(test)]
 pub fn events_from(state_dir: &Path, id: &str, from_seq: u64) -> Vec<EventOut> {
-    read_events_from(&paths::events_path(state_dir, id), from_seq)
+    makingrest_core::eventlog::read_events_from(&paths::events_path(state_dir, id), from_seq)
         .unwrap_or_default()
         .into_iter()
         .map(event_out)
