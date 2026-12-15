@@ -5,6 +5,38 @@
 ; is done by installer\path.ps1, which keeps the other entries and their %VARIABLES% as
 ; they are.
 
+; A run started from the app keeps going when the app closes, so the CLI can still be
+; running when a new version is installed, and Windows does not let a running program be
+; overwritten. It does let one be renamed: a program in use is moved aside to
+; NAME.old-N.exe, the run goes on with it, and the new one is written in its place. Copies
+; moved aside by an earlier install are deleted once nothing runs them.
+!macro MAKINGREST_SET_ASIDE NAME
+  Push $R9
+  Delete "$INSTDIR\bin\${NAME}.old-*.exe"
+  IfFileExists "$INSTDIR\bin\${NAME}.exe" 0 set_aside_done_${NAME}
+  ClearErrors
+  Delete "$INSTDIR\bin\${NAME}.exe"
+  IfErrors 0 set_aside_done_${NAME}
+  StrCpy $R9 0
+  set_aside_next_${NAME}:
+    IntOp $R9 $R9 + 1
+    IfFileExists "$INSTDIR\bin\${NAME}.old-$R9.exe" set_aside_next_${NAME}
+    ClearErrors
+    Rename "$INSTDIR\bin\${NAME}.exe" "$INSTDIR\bin\${NAME}.old-$R9.exe"
+    IfErrors 0 set_aside_moved_${NAME}
+    DetailPrint "${NAME}.exe is in use and could not be moved aside"
+    Goto set_aside_done_${NAME}
+  set_aside_moved_${NAME}:
+    DetailPrint "${NAME}.exe is in use by a run, so it was moved aside to ${NAME}.old-$R9.exe"
+  set_aside_done_${NAME}:
+  Pop $R9
+!macroend
+
+!macro NSIS_HOOK_PREINSTALL
+  !insertmacro MAKINGREST_SET_ASIDE "makingrest"
+  !insertmacro MAKINGREST_SET_ASIDE "makingrest-helper"
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
   DetailPrint "Adding $INSTDIR\bin to your PATH"
   nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\installer\path.ps1" -Action Add -Dir "$INSTDIR\bin"'
@@ -12,6 +44,8 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  Delete "$INSTDIR\bin\makingrest.old-*.exe"
+  Delete "$INSTDIR\bin\makingrest-helper.old-*.exe"
   DetailPrint "Removing $INSTDIR\bin from your PATH"
   nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\installer\path.ps1" -Action Remove -Dir "$INSTDIR\bin"'
   Pop $0
