@@ -6,6 +6,7 @@ pub mod agent;
 pub mod audit;
 pub mod delegate;
 pub mod desktop;
+pub mod desktop_args;
 pub mod draft;
 pub mod eventlog;
 pub mod inbox;

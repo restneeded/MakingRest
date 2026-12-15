@@ -19,10 +19,19 @@
 //! `close_window`, `open_browser`, and `open_app`. Mouse and keyboard tools are only
 //! offered when control is allowed.
 //!
+//! Calls are read forgivingly (`desktop_args`): a model that learned computer use on
+//! another convention, with `coordinate: [x, y]`, xdotool key names, or a single
+//! `computer` tool, is understood instead of being told its call is wrong.
+//!
+//! A screenshot lists the window's clickable elements with their ids and where they sit
+//! in the image, so the model can click by id straight from what it was shown, without
+//! reading the tree first.
+//!
 //! The model reaches the screen through these tools and no other way: a shell command
 //! or a script that drives the mouse, the keyboard, or windows is refused before it runs
 //! (`drives_the_screen`), because it would act outside the windows the person approved.
 
+use crate::desktop_args;
 use makingrest_control::{
     Action, Approval, Capture, CaptureTarget, ControlError, Desktop, Guard, MouseButton, Rect,
     Scope, StopSignal, TreeLimits, UiNode, WindowInfo,
@@ -108,6 +117,33 @@ const WAIT_POLL: Duration = Duration::from_millis(200);
 const MIN_ZOOM: u32 = 96;
 /// Most actions one `desktop_batch` call may run.
 const BATCH_MAX: usize = 20;
+/// Most clickable elements a screenshot lists. The rest are a ui_tree find away.
+const LISTED_ELEMENTS: usize = 30;
+/// What is read of a window's tree to list its clickable elements with a screenshot.
+const LISTING_LIMITS: TreeLimits = TreeLimits {
+    max_depth: 14,
+    max_nodes: 400,
+    max_value_chars: 120,
+};
+/// Roles a person acts on. A screenshot lists these, and leaves out layout and labels.
+const CLICKABLE: [&str; 16] = [
+    "button",
+    "split button",
+    "check box",
+    "radio button",
+    "combo box",
+    "edit",
+    "document",
+    "hyperlink",
+    "list item",
+    "menu item",
+    "tab item",
+    "tree item",
+    "slider",
+    "spinner",
+    "data item",
+    "header item",
+];
 
 /// Desktop options saved with the run, so a resume gets the same scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,19 +404,31 @@ impl DesktopSession {
     /// A paragraph for the system prompt.
     pub fn prompt(&self) -> String {
         let mut text = format!(
-            "Desktop: you have desktop tools, and you can see {}. Take a screenshot to look. Coordinates you give to click, scroll, hover, and drag are pixels in your most recent screenshot; the runtime maps them to the screen. ui_tree lists accessible elements with ids like e7 that click, type_text, hover, and scroll accept instead of coordinates, which is more reliable when an element is listed. When an app is loading or animating, wait_for_screen returns as soon as the window stops changing. To run a program you built in the working directory, such as a game, start it with open_app: its window is then approved for this run. open_browser does the same for a web page.\n\
-             These tools are the only way to the screen. Never write or run a script or a shell command that moves the mouse, presses keys, finds, focuses, or resizes windows, or captures the screen (pyautogui, pynput, pywinauto, SendKeys, user32 calls such as SetCursorPos or SendInput, AutoHotkey, and the like): the runtime refuses it before it runs, and it costs a step.",
+            "Desktop: you have desktop tools, and you can see {}.",
             self.guard.scope().describe()
         );
         if self.allow_control() {
-            text.push_str(" You may use the mouse and keyboard, but only inside those windows. Actions elsewhere are refused and logged. The person can stop the run at any time. When you already know a whole sequence of actions, send them together with desktop_batch instead of one call per action; that is the difference between a form filled in one step and one step per field.");
+            text.push_str(" You may use the mouse and keyboard, but only inside those windows. Actions elsewhere are refused and logged, and the person can stop the run at any time.\n\
+                 How to use the screen, in as few calls as you can:\n\
+                 - Look: screenshot shows the window and lists its clickable elements with ids and where they are, such as [e7] button \"Save\" at (412, 88).");
             if self.images {
-                text.push_str(" After each action the runtime waits for the window to settle and shows you a fresh screenshot of it, so you do not need to take one yourself; look at it before acting again. Give look: false on an action when you do not need to see the result.");
+                text.push_str(" After every action you are shown the window again, with that list, once it has settled. So do not take a screenshot after acting: decide from what the action showed you. Give look: false on an action when you do not need to see the result.");
             } else {
-                text.push_str(" After acting, read the window again with ui_tree before acting again: it shows what really happened.");
+                text.push_str(" This model does not take images, so read the list, and after acting call ui_tree or screenshot again to see what happened.");
             }
+            text.push_str("\n\
+                 - Click: click {\"element\": \"e7\"} is the most reliable. Otherwise click {\"x\": 412, \"y\": 88}, in the pixels of the last full screenshot (not the screen's own pixels). Right and double clicks: {\"button\": \"right\"}, {\"clicks\": 2}.\n\
+                 - Type: type_text {\"element\": \"e4\", \"text\": \"hello\"} clicks the field and types into it; without element it types where the focus is. A newline in text presses Enter.\n\
+                 - Keys: press_key {\"keys\": \"ctrl+s\"}. Several in order: {\"keys\": \"tab tab enter\"}. The same key again: {\"keys\": \"down\", \"repeat\": 5}.\n\
+                 - Several actions you are sure of go in one desktop_batch: {\"actions\": [{\"tool\": \"click\", \"arguments\": {\"element\": \"e4\"}}, {\"tool\": \"type_text\", \"arguments\": {\"text\": \"hi\"}}, {\"tool\": \"press_key\", \"arguments\": {\"keys\": \"enter\"}}]}. Each step waits for the window to settle before the next, so a menu a click opens is there for the next click. That is one call for a whole form instead of one per field.\n\
+                 - Small text: screenshot with x, y, width, and height zooms into part of the last screenshot so you can read it. Clicks still use the full screenshot's pixels.\n\
+                 - An element the list left out: ui_tree {\"find\": \"Save\"} searches the whole window. Games and apps that draw their own interface have no elements; click them by x and y, or ui_tree reads their text off the screen.\n\
+                 - Loading or animating: wait_for_screen returns once the window is still.\n\
+                 - A program you built in the working directory, such as a game: open_app {\"path\": \"target/release/game.exe\"} starts it and approves its window. open_browser does the same for a web page.\n\
+                 These tools are the only way to the screen. Never write or run a script or a shell command that moves the mouse, presses keys, finds, focuses, or resizes windows, or captures the screen (pyautogui, pynput, pywinauto, SendKeys, user32 calls such as SetCursorPos or SendInput, AutoHotkey, and the like): the runtime refuses it before it runs, and it costs a step.");
         } else {
-            text.push_str(" Mouse and keyboard control is off for this run, so you can look but not click or type.");
+            text.push_str(" Mouse and keyboard control is off for this run, so you can look but not click or type. screenshot shows a window and lists its elements; screenshot with x, y, width, and height zooms in to read small text; ui_tree {\"find\": \"...\"} searches a window's elements and text; wait_for_screen waits for it to stop changing. open_app starts a program you built in the working directory and open_browser a web page, each with its window approved for this run.\n\
+                 These tools are the only way to the screen. Never write or run a script or a shell command that moves the mouse, presses keys, finds, focuses, or resizes windows, or captures the screen (pyautogui, pynput, pywinauto, SendKeys, user32 calls such as SetCursorPos or SendInput, AutoHotkey, and the like): the runtime refuses it before it runs, and it costs a step.");
         }
         match &self.guard.scope().monitor {
             makingrest_control::MonitorChoice::All => {}
@@ -392,7 +440,7 @@ impl DesktopSession {
             ),
         }
         if !self.images {
-            text.push_str(" This model does not take images, so screenshots are saved but not shown to you. Use ui_tree to read windows.");
+            text.push_str(" This model does not take images, so screenshots are saved but not shown to you; the elements they list are.");
         }
         text
     }
@@ -407,12 +455,22 @@ impl DesktopSession {
         self.images
     }
 
+    /// Whether a tool call is for the desktop, under our names or another convention's.
     pub fn handles(&self, name: &str) -> bool {
-        LOOK_TOOLS.contains(&name) || (self.allow_control() && ACTION_TOOLS.contains(&name))
+        match desktop_args::tool_name(name) {
+            Some(tool) => {
+                LOOK_TOOLS.contains(&tool) || (self.allow_control() && ACTION_TOOLS.contains(&tool))
+            }
+            // A single `computer` tool, whose action says what it does.
+            None => desktop_args::is_desktop_name(name),
+        }
     }
 
     pub fn is_action(name: &str) -> bool {
-        ACTION_TOOLS.contains(&name)
+        match desktop_args::tool_name(name) {
+            Some(tool) => ACTION_TOOLS.contains(&tool),
+            None => desktop_args::is_desktop_name(name),
+        }
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {
@@ -477,11 +535,11 @@ impl DesktopSession {
             specs.extend([
                 spec(
                     CLICK_TOOL,
-                    "Click inside an approved window, at a point in the last screenshot or on an element from ui_tree.",
+                    "Click inside an approved window: on an element id from the last screenshot or ui_tree, such as e7, or at x and y in the pixels of the last full screenshot.",
                     json!({
                         "x": x, "y": y, "element": element,
                         "button": {"type": "string", "enum": ["left", "right", "middle"]},
-                        "double": {"type": "boolean", "description": "Double click."},
+                        "clicks": {"type": "integer", "description": "2 for a double click, 3 for a triple click. Default 1."},
                         "look": look
                     }),
                     &[],
@@ -494,8 +552,12 @@ impl DesktopSession {
                 ),
                 spec(
                     KEY_TOOL,
-                    "Press a key or a combination in an approved window, such as enter, tab, esc, ctrl+a, ctrl+s, or alt+f4. Combinations that switch windows (alt+tab, the Windows key) are refused.",
-                    json!({"keys": {"type": "string"}, "window": window, "look": look}),
+                    "Press a key or a combination in an approved window, such as enter, tab, esc, ctrl+a, ctrl+s, or alt+f4. Several presses in order are separated by spaces, such as \"tab tab enter\". Combinations that switch windows (alt+tab, the Windows key) are refused.",
+                    json!({
+                        "keys": {"type": "string", "description": "A key, a combination such as ctrl+s, or several separated by spaces."},
+                        "repeat": {"type": "integer", "description": "Press them this many times, such as 5 for down five times. Default 1."},
+                        "window": window, "look": look
+                    }),
                     &["keys"],
                 ),
                 spec(
@@ -518,7 +580,7 @@ impl DesktopSession {
                 ),
                 spec(
                     BATCH_TOOL,
-                    "Run several desktop actions in one call, in order. Use it when you already know the whole sequence, such as click a field, type, press Tab, type again. Each step is checked against the approved windows like any other action, and the batch stops at the first step that is refused. It takes up to 20 steps.",
+                    "Run several desktop actions in one call, in order, such as click a field, type, press Tab, type again. Each step waits for the window to settle before the next, so a menu or dialog a step opens is there for the step after it. Each step is checked against the approved windows like any other action, and the batch stops at the first step that fails. It takes up to 20 steps, and you are shown the window once at the end.",
                     json!({
                         "actions": {
                             "type": "array",
@@ -526,7 +588,7 @@ impl DesktopSession {
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "tool": {"type": "string", "enum": ["click", "type_text", "press_key", "scroll", "drag", "hover"]},
+                                    "tool": {"type": "string", "enum": ["click", "type_text", "press_key", "scroll", "drag", "hover", "focus_window", "wait_for_screen"]},
                                     "arguments": {"type": "object", "description": "The arguments that tool takes, without its window."}
                                 },
                                 "required": ["tool", "arguments"],
@@ -557,6 +619,15 @@ impl DesktopSession {
 
     /// Runs a desktop tool. Errors come back as a failed reply so the model can adjust.
     pub fn call(&mut self, name: &str, args: &Value) -> DesktopReply {
+        let read = match desktop_args::read_call(name, args) {
+            Some(Ok(read)) => Some(read),
+            Some(Err(why)) => return DesktopReply::error(ControlError::Failed(why)),
+            None => None,
+        };
+        let (name, args): (&str, &Value) = match &read {
+            Some((tool, read)) => (tool, read),
+            None => (name, args),
+        };
         let result = match name {
             SCREENSHOT_TOOL => self.screenshot_tool(args),
             UI_TREE_TOOL => self.ui_tree(args),
@@ -831,19 +902,27 @@ impl DesktopSession {
         let hash = capture.frame.screen_hash();
         self.last_hash = Some(hash.clone());
         self.last_file = Some(path.clone());
-        self.view = Some(View {
-            window: window.as_ref().map(|w| w.id),
-            area: capture.area,
-            shown,
-            scale,
-            width: small.width,
-            height: small.height,
-        });
         let what = match &window {
             Some(w) => format!("window \"{}\"", w.title),
             None => "the desktop".into(),
         };
         let zoomed = shown != capture.area;
+        // A zoomed image is for reading. Clicks keep the full screenshot's pixels, so the
+        // model never has to remember which image its coordinates belong to.
+        let full = if zoomed {
+            self.view
+        } else {
+            let view = View {
+                window: window.as_ref().map(|w| w.id),
+                area: capture.area,
+                shown,
+                scale,
+                width: small.width,
+                height: small.height,
+            };
+            self.view = Some(view);
+            Some(view)
+        };
         let size = if scale < 1.0 {
             format!(
                 "{}x{} pixels, shrunk from {}x{}",
@@ -853,12 +932,16 @@ impl DesktopSession {
             format!("{}x{} pixels", small.width, small.height)
         };
         let mut content = if zoomed {
+            let full = full.expect("a zoom needs a screenshot first");
+            let (left, top) = self.to_view(full, shown.x, shown.y).unwrap_or((0, 0));
+            let (right, bottom) = self
+                .to_view(full, shown.right() - 1, shown.bottom() - 1)
+                .unwrap_or((full.width as i64, full.height as i64));
+            let per = full.scale / scale;
             format!(
-                "Zoomed screenshot of {what}, the part of the last screenshot from ({}, {}) to ({}, {}): {size}. Click coordinates now refer to this zoomed image. Saved as {}.",
-                shown.x - origin.0,
-                shown.y - origin.1,
-                shown.right() - origin.0,
-                shown.bottom() - origin.1,
+                "Zoomed view of {what}, the part of the last screenshot from ({left}, {top}) to ({right}, {bottom}): {size}. It is for reading: clicks still use the pixels of the full screenshot, which is {}x{}. A point (a, b) in this view is ({left} + a x {per:.3}, {top} + b x {per:.3}) there. Saved as {}.",
+                full.width,
+                full.height,
                 path.display()
             )
         } else {
@@ -868,7 +951,19 @@ impl DesktopSession {
             )
         };
         if !self.images {
-            content.push_str(" This model does not take images, so the picture is not shown. Use ui_tree to read the window.");
+            content.push_str(" This model does not take images, so the picture is not shown. Use the elements below, or ui_tree, to read the window.");
+        }
+        if !zoomed && let Some(w) = &window {
+            match self.list_clickable(w.id) {
+                Ok(Some(list)) => {
+                    content.push('\n');
+                    content.push_str(&list);
+                }
+                Ok(None) => {}
+                Err(ControlError::Stopped) => return Err(ControlError::Stopped),
+                // The picture is still worth showing when the tree cannot be read.
+                Err(_) => {}
+            }
         }
         Ok(DesktopReply {
             ok: true,
@@ -899,6 +994,82 @@ impl DesktopSession {
             return (now.bounds.x, now.bounds.y);
         }
         (area.x, area.y)
+    }
+
+    /// Where a desktop point is in a screenshot's pixels, or None when it is outside it.
+    fn to_view(&mut self, view: View, x: i32, y: i32) -> Option<(i64, i64)> {
+        let (origin_x, origin_y) = self.origin_of(view.area, view.window);
+        let offset = (view.shown.x - view.area.x, view.shown.y - view.area.y);
+        let vx = ((x - origin_x - offset.0) as f64 * view.scale).round() as i64;
+        let vy = ((y - origin_y - offset.1) as f64 * view.scale).round() as i64;
+        (vx >= 0 && vy >= 0 && vx < view.width as i64 && vy < view.height as i64)
+            .then_some((vx, vy))
+    }
+
+    /// Numbers a window's elements in tree order, which is how `e7` style ids are made.
+    /// ui_tree and the screenshot listing both number this way, so an id means the same
+    /// element in either while the window has not changed.
+    fn index_tree(&mut self, window: u64, tree: &UiNode) {
+        self.elements.clear();
+        for (_, node) in tree.walk() {
+            self.elements.push(Element {
+                window,
+                bounds: node.bounds,
+                label: describe_node(node),
+                role: node.role.clone(),
+                name: node.name.clone(),
+            });
+        }
+    }
+
+    /// The clickable elements of a window that show in the last screenshot, with their
+    /// ids and where they are in it, so the model can act on what it was just shown
+    /// without reading the tree first. None for a window with no such elements, such as
+    /// a game that draws its own interface.
+    fn list_clickable(&mut self, window: u64) -> Result<Option<String>, ControlError> {
+        let Some(view) = self.view else {
+            return Ok(None);
+        };
+        let tree = self.guard.ui_tree(window, LISTING_LIMITS)?;
+        self.index_tree(window, &tree);
+        let mut lines = Vec::new();
+        let mut more = 0usize;
+        for (index, (_, node)) in tree.walk().into_iter().enumerate() {
+            if !CLICKABLE.contains(&node.role.as_str()) {
+                continue;
+            }
+            let Some(bounds) = node.bounds.filter(|b| !b.is_empty()) else {
+                continue;
+            };
+            let (cx, cy) = bounds.center();
+            let Some((x, y)) = self.to_view(view, cx, cy) else {
+                continue;
+            };
+            if lines.len() >= LISTED_ELEMENTS {
+                more += 1;
+                continue;
+            }
+            let mut label = describe_node(node);
+            if let Some(at) = label.find(" id=") {
+                // The automation id is for ui_tree's find; here it is noise.
+                let end = label[at + 1..].find(' ').map_or(label.len(), |e| at + 1 + e);
+                label.replace_range(at..end, "");
+            }
+            lines.push(format!("[e{}] {label} at ({x}, {y})", index + 1));
+        }
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let mut text = format!(
+            "Clickable here, by id or by point:\n{}",
+            lines.join("\n")
+        );
+        if more > 0 {
+            text.push_str(&format!(
+                "\n({more} more not listed. ui_tree with find searches them all.)"
+            ));
+        }
+        Ok(Some(text))
     }
 
     fn list_windows(&mut self) -> Result<DesktopReply, ControlError> {
@@ -942,8 +1113,25 @@ impl DesktopSession {
             ));
         };
         if x < 0 || y < 0 || x >= view.width as i64 || y >= view.height as i64 {
+            // A point inside the window's own size, but past the shrunk image, is most
+            // likely in the screen's pixels rather than the screenshot's.
+            let full_size = view.scale < 1.0
+                && x >= 0
+                && y >= 0
+                && (x as f64) < view.width as f64 / view.scale
+                && (y as f64) < view.height as f64 / view.scale;
+            let hint = if full_size {
+                format!(
+                    ". It looks like a point in the screen's own pixels: the screenshot was shrunk to {:.0}%, so that point is ({}, {}) in it. Give points in the screenshot's pixels, or click an element by id",
+                    view.scale * 100.0,
+                    (x as f64 * view.scale).round(),
+                    (y as f64 * view.scale).round()
+                )
+            } else {
+                ". Give a point inside it, or click an element by id".to_string()
+            };
             return Err(ControlError::Refused(format!(
-                "({x}, {y}) is outside the last screenshot, which is {}x{} and covers only the approved area",
+                "({x}, {y}) is outside the last screenshot, which is {}x{} and covers only the approved area{hint}",
                 view.width, view.height
             )));
         }
@@ -968,7 +1156,8 @@ impl DesktopSession {
         if let Some(i) = index {
             return self.elements.get(i).ok_or_else(|| {
                 ControlError::NotFound(format!(
-                    "element `{id}` is not in the last ui_tree listing. Run ui_tree again"
+                    "element `{id}` is not in the last listing, which has {} elements. Take a screenshot or run ui_tree for current ids",
+                    self.elements.len()
                 ))
             });
         }
@@ -978,8 +1167,18 @@ impl DesktopSession {
             .find(|e| e.role.eq_ignore_ascii_case(&phrase) || e.name.to_lowercase() == phrase)
             .or_else(|| on_screen().find(|e| e.name.to_lowercase().contains(&phrase)))
             .ok_or_else(|| {
+                let names: Vec<String> = on_screen()
+                    .filter(|e| !e.name.trim().is_empty())
+                    .take(8)
+                    .map(|e| format!("\"{}\"", flatten(&e.name, 40)))
+                    .collect();
+                let listed = if names.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Elements it has include {}.", names.join(", "))
+                };
                 ControlError::NotFound(format!(
-                    "no element in the last ui_tree listing matches `{id}`. Run ui_tree again, or use an id such as e7"
+                    "no element in the last listing matches `{id}`.{listed} Use an id such as e7 from the last screenshot, or ui_tree with find"
                 ))
             })
     }
@@ -1036,7 +1235,7 @@ impl DesktopSession {
         let count = if args.get("double").and_then(Value::as_bool) == Some(true) {
             2
         } else {
-            1
+            int_arg(args, "clicks").unwrap_or(1).clamp(1, 3) as u32
         };
         let action = Action::Click {
             x,
@@ -1151,17 +1350,36 @@ impl DesktopSession {
     }
 
     fn press_key(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
-        let keys = str_arg(args, "keys")
-            .ok_or_else(|| ControlError::Failed("press_key needs keys".into()))?;
+        let keys = str_arg(args, "keys").ok_or_else(|| {
+            ControlError::Failed("press_key needs keys, such as \"enter\" or \"ctrl+s\"".into())
+        })?;
+        let presses = desktop_args::key_presses(keys).map_err(ControlError::Failed)?;
+        let repeat = int_arg(args, "repeat").unwrap_or(1).max(1) as usize;
+        let total = presses.len() * repeat;
+        if total > desktop_args::MAX_PRESSES {
+            return Err(ControlError::Failed(format!(
+                "that is {total} key presses, and one press_key call makes at most {}",
+                desktop_args::MAX_PRESSES
+            )));
+        }
         let title = str_arg(args, "window");
         let window = self.pick(title)?.id;
-        self.guard.perform(
-            &Action::Key {
-                combo: keys.to_string(),
-            },
-            Some(window),
-        )?;
-        Ok(self.done(format!("Pressed {keys}"), title))
+        for _ in 0..repeat {
+            for combo in &presses {
+                self.guard.perform(
+                    &Action::Key {
+                        combo: combo.clone(),
+                    },
+                    Some(window),
+                )?;
+            }
+        }
+        let what = if repeat > 1 {
+            format!("Pressed {keys} {repeat} times")
+        } else {
+            format!("Pressed {keys}")
+        };
+        Ok(self.done(what, title))
     }
 
     fn scroll(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
@@ -1239,13 +1457,25 @@ impl DesktopSession {
             let arguments = step.get("arguments").unwrap_or(&Value::Null);
             if !matches!(
                 tool,
-                CLICK_TOOL | TYPE_TOOL | KEY_TOOL | SCROLL_TOOL | DRAG_TOOL | HOVER_TOOL
+                CLICK_TOOL
+                    | TYPE_TOOL
+                    | KEY_TOOL
+                    | SCROLL_TOOL
+                    | DRAG_TOOL
+                    | HOVER_TOOL
+                    | FOCUS_TOOL
+                    | WAIT_TOOL
             ) {
                 self.batching = false;
                 return Err(ControlError::Failed(format!(
-                    "step {} names `{tool}`, which desktop_batch cannot run. It takes click, type_text, press_key, scroll, drag, and hover",
+                    "step {} names `{tool}`, which desktop_batch cannot run. It takes click, type_text, press_key, scroll, drag, hover, focus_window, and wait_for_screen",
                     index + 1
                 )));
+            }
+            // The step before may have opened a menu or a dialog; this one should find it.
+            if index > 0 && tool != WAIT_TOOL {
+                self.invalidate_probe();
+                self.settle(str_arg(args, "window"));
             }
             let reply = self.call(tool, arguments);
             let what = reply.content.trim_end_matches('.').to_string();
@@ -1297,7 +1527,7 @@ impl DesktopSession {
         };
         let tree = self.guard.ui_tree(window.id, limits)?;
         let find = str_arg(args, "find").map(str::to_lowercase);
-        self.elements.clear();
+        self.index_tree(window.id, &tree);
         let mut lines = Vec::new();
         let mut shown = 0usize;
         // Apps that draw their own interface, such as games, expose a window and little
@@ -1325,16 +1555,9 @@ impl DesktopSession {
         } else {
             Vec::new()
         };
-        for (depth, node) in tree.walk() {
-            let id = self.elements.len() + 1;
+        for (index, (depth, node)) in tree.walk().into_iter().enumerate() {
+            let id = index + 1;
             let label = describe_node(node);
-            self.elements.push(Element {
-                window: window.id,
-                bounds: node.bounds,
-                label: label.clone(),
-                role: node.role.clone(),
-                name: node.name.clone(),
-            });
             let matches = find.as_ref().is_none_or(|f| {
                 [
                     &node.name,
@@ -2130,7 +2353,7 @@ mod tests {
         s.set_images(false);
         let blind = s.call("press_key", &json!({"keys": "tab"}));
         assert!(blind.ok && blind.image.is_none(), "{}", blind.content);
-        assert!(s.prompt().contains("ui_tree before acting again"));
+        assert!(s.prompt().contains("call ui_tree or screenshot again"));
     }
 
     #[test]
@@ -2173,5 +2396,141 @@ mod tests {
         let (mut s, _, _d) = session(false);
         let r = s.call("open_app", &json!({"path": "nothing.exe"}));
         assert!(!r.ok, "{}", r.content);
+    }
+
+    fn keys_pressed(fake: &FakeDesktop) -> Vec<String> {
+        fake.actions()
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Key { combo } => Some(combo),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_screenshot_lists_what_can_be_clicked_and_its_ids_work_at_once() {
+        let (mut s, fake, _dir) = session(true);
+        let shot = s.call("screenshot", &json!({}));
+        assert!(shot.ok, "{}", shot.content);
+        // The Done button is at (410, 360) and 80x30 on the desktop, in a window whose
+        // corner is at (100, 100) and which is shown at full size.
+        assert!(
+            shot.content.contains("Clickable here, by id or by point:"),
+            "{}",
+            shot.content
+        );
+        assert!(
+            shot.content.contains("[e3] button \"Done\" at (350, 275)"),
+            "{}",
+            shot.content
+        );
+        assert!(shot.content.contains("[e2] edit \"Text\""), "{}", shot.content);
+        assert!(!shot.content.contains("id=done"), "{}", shot.content);
+        // No ui_tree first: the id from the screenshot is enough.
+        let typed = s.call("type_text", &json!({"element": "e2", "text": "hi"}));
+        assert!(typed.ok, "{}", typed.content);
+        assert_eq!(fake.text_of(1), "hi");
+        // The window shown after the action lists them again.
+        assert!(typed.content.contains("Clickable here"), "{}", typed.content);
+        // ui_tree numbers the elements the same way.
+        let tree = s.call("ui_tree", &json!({"find": "done"}));
+        assert!(tree.content.contains("[e3] button \"Done\""), "{}", tree.content);
+        // An id that is not there says what is.
+        let missing = s.call("click", &json!({"element": "Save"}));
+        assert!(!missing.ok);
+        assert!(missing.content.contains("\"Done\""), "{}", missing.content);
+    }
+
+    #[test]
+    fn a_zoom_is_for_reading_and_clicks_keep_the_full_screenshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDesktop::new(vec![FakeWindow::new(
+            1,
+            "MakingRest Helper",
+            Rect::new(100, 100, 400, 300),
+        )]);
+        let scope = Scope {
+            approvals: vec![Approval::Title("helper".into())],
+            allow_control: true,
+            ..Default::default()
+        };
+        let mut settings = DesktopSettings::new(scope);
+        settings.max_image = (200, 150);
+        let mut s = DesktopSession::new(
+            Box::new(fake.clone()),
+            settings,
+            StopSignal::new(),
+            dir.path().join("screens"),
+            dir.path(),
+            true,
+        );
+        let shot = s.call("screenshot", &json!({}));
+        assert!(shot.content.contains("200x150 pixels, shrunk from 400x300"), "{}", shot.content);
+        let zoom = s.call("screenshot", &json!({"x": 0, "y": 0, "width": 100, "height": 75}));
+        assert!(zoom.ok, "{}", zoom.content);
+        assert!(
+            zoom.content.contains("clicks still use the pixels of the full screenshot, which is 200x150"),
+            "{}",
+            zoom.content
+        );
+        assert!(zoom.content.contains("(0 + a x 0.500, 0 + b x 0.500)"), "{}", zoom.content);
+        // (50, 40) in the half size screenshot is (100, 80) into the window.
+        let click = s.call("click", &json!({"x": 50, "y": 40, "look": false}));
+        assert!(click.ok, "{}", click.content);
+        let last = fake.actions().into_iter().rev().find(|a| matches!(a, Action::Click { .. }));
+        assert!(matches!(last, Some(Action::Click { x: 200, y: 180, .. })), "{last:?}");
+        // A point in the screen's own pixels is caught and explained, not clicked.
+        let wrong = s.call("click", &json!({"x": 350, "y": 250}));
+        assert!(!wrong.ok);
+        assert!(
+            wrong.content.contains("shrunk to 50%, so that point is (175, 125)"),
+            "{}",
+            wrong.content
+        );
+    }
+
+    #[test]
+    fn keys_go_in_order_and_other_conventions_are_understood() {
+        let (mut s, fake, _dir) = session(true);
+        assert!(s.call("screenshot", &json!({})).ok);
+        let keys = s.call("press_key", &json!({"keys": "tab tab enter", "look": false}));
+        assert!(keys.ok, "{}", keys.content);
+        assert_eq!(keys_pressed(&fake), vec!["tab", "tab", "enter"]);
+        let downs = s.call("press_key", &json!({"keys": "down", "repeat": 3, "look": false}));
+        assert!(downs.ok, "{}", downs.content);
+        assert_eq!(keys_pressed(&fake).len(), 6);
+        // A typo anywhere presses nothing, and so does a runaway repeat.
+        assert!(!s.call("press_key", &json!({"keys": "tab banana"})).ok);
+        assert!(!s.call("press_key", &json!({"keys": "down", "repeat": 51})).ok);
+        assert_eq!(keys_pressed(&fake).len(), 6);
+
+        // The single tool convention, and names from it, reach the same actions.
+        assert!(s.handles("computer") && s.handles("left_click") && s.handles("double_click"));
+        assert!(DesktopSession::is_action("left_click"));
+        assert!(!DesktopSession::is_action("take_screenshot"));
+        let click = s.call(
+            "computer",
+            &json!({"action": "left_click", "coordinate": [50, 60], "look": false}),
+        );
+        assert!(click.ok, "{}", click.content);
+        let key = s.call("computer", &json!({"action": "key", "text": "Return", "look": false}));
+        assert!(key.ok, "{}", key.content);
+        assert_eq!(keys_pressed(&fake).last().map(String::as_str), Some("Return"));
+        let wrong = s.call("computer", &json!({"action": "dance"}));
+        assert!(!wrong.ok && wrong.content.contains("not a desktop action"), "{}", wrong.content);
+
+        // Batch steps written flat, with waits and focus between them.
+        let batch = s.call(
+            "desktop_batch",
+            &json!({"actions": [
+                {"action": "left_click", "coordinate": [50, 60]},
+                {"type": "focus_window"},
+                {"action": "type", "text": "abc"},
+                {"tool": "wait_for_screen", "arguments": {}},
+            ]}),
+        );
+        assert!(batch.ok, "{}", batch.content);
+        assert!(batch.content.contains("Did 4 actions"), "{}", batch.content);
     }
 }
