@@ -70,12 +70,34 @@ pub fn test_key(state_dir: &Path, provider: &str) -> Result<TestResult, String> 
     let store = keys::system_store();
     let source = keys::key_source(&var, provider, store.as_ref(), &env_var);
     let env = keys::lookup(&config, store.as_ref(), &env_var);
-    let Some(key) = env(&var) else {
+    let github = provider == keys::GITHUB_SERVICE.0;
+    let key = env(&var).or_else(|| {
+        github
+            .then(|| {
+                env_var("GH_TOKEN")
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(makingrest_tools::github::gh_cli_token)
+            })
+            .flatten()
+    });
+    let Some(key) = key else {
         return Ok(TestResult {
             ok: false,
             message: "No key is set yet.".into(),
         });
     };
+    if github {
+        return Ok(match makingrest_tools::github::check_token(&key) {
+            Ok(login) => TestResult {
+                ok: true,
+                message: format!("The token works. It signs in as {login}."),
+            },
+            Err(why) => TestResult {
+                ok: false,
+                message: format!("The token did not work: {why}."),
+            },
+        });
+    }
     if keys::SEARCH_SERVICES
         .iter()
         .any(|(name, _)| *name == provider)

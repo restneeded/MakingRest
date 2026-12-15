@@ -43,6 +43,10 @@ pub struct Defaults {
     pub monitor: String,
     /// Keep web_search and web_fetch away from the model. Research is on by default.
     pub no_research: bool,
+    /// Keep the git tools and `github` away from the model. On by default.
+    pub no_git: bool,
+    /// Let runs push branches and write to GitHub. Off by default.
+    pub github_writes: bool,
     /// Use memory at all. On by default.
     pub memory_enabled: bool,
     /// off, rules, balanced, or model.
@@ -81,6 +85,8 @@ impl Default for Defaults {
             when_stuck: "normal".into(),
             monitor: "primary".into(),
             no_research: false,
+            no_git: false,
+            github_writes: false,
             memory_enabled: true,
             memory_curate: "balanced".into(),
             capture_self_admissions: true,
@@ -157,6 +163,8 @@ pub fn read(state_dir: &Path) -> Result<Defaults, String> {
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| "primary".into()),
         no_research: run.research == Some(false),
+        no_git: run.git == Some(false),
+        github_writes: run.github_writes == Some(true),
         memory_enabled: config.memory.enabled != Some(false),
         memory_curate: config
             .memory
@@ -248,6 +256,13 @@ pub fn apply(raw: &str, d: &Defaults) -> Result<String, String> {
         } else {
             run.remove("research");
         }
+        // Git is on unless the file says false, so only the off state is written.
+        if d.no_git {
+            run["git"] = value(false);
+        } else {
+            run.remove("git");
+        }
+        set_flag(run, "github_writes", d.github_writes);
         let stuck = d.when_stuck.trim();
         set_str(run, "when_stuck", (stuck != "normal").then_some(stuck));
         let monitor = d.monitor.trim();
@@ -383,6 +398,27 @@ mod tests {
         assert_eq!(config.run, Default::default());
         assert!(!back.contains("[run]"));
         assert!(back.contains("[providers.work]"));
+    }
+
+    #[test]
+    fn git_is_on_and_github_writes_off_unless_the_file_says_otherwise() {
+        let plain = Defaults::default();
+        let text = apply("", &plain).unwrap();
+        assert!(!text.contains("git =") && !text.contains("github_writes"), "{text}");
+        let config = Config::parse(&text).unwrap();
+        assert_eq!((config.run.git, config.run.github_writes), (None, None));
+        let changed = Defaults {
+            no_git: true,
+            github_writes: true,
+            ..Default::default()
+        };
+        let config = Config::parse(&apply("", &changed).unwrap()).unwrap();
+        assert_eq!((config.run.git, config.run.github_writes), (Some(false), Some(true)));
+        let dir = tempfile::tempdir().unwrap();
+        let saved = save(dir.path(), &changed).unwrap();
+        assert!(saved.no_git && saved.github_writes);
+        let back = save(dir.path(), &plain).unwrap();
+        assert!(!back.no_git && !back.github_writes);
     }
 
     #[test]

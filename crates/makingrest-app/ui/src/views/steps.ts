@@ -102,6 +102,13 @@ export function callLabel(name: string, args: any): string {
   if (name === "update_plan" && Array.isArray(args?.steps)) {
     return `${args.steps.length} step${args.steps.length === 1 ? "" : "s"}: ${args.steps.map((s: any) => s?.title).filter(Boolean).join("; ")}`.slice(0, 160);
   }
+  if (name === "github") {
+    return short([args?.action, args?.number ? `#${args.number}` : "", pick("title", "query", "path", "ref", "repo")].filter(Boolean).join(" "), 160);
+  }
+  if (name.startsWith("git_")) {
+    const paths = Array.isArray(args?.paths) ? args.paths.join(", ") : "";
+    return short([args?.action, pick("message", "name", "base", "ref", "path", "grep", "branch"), paths].filter(Boolean).join(" "), 160);
+  }
   const named = pick("command", "path", "query", "url", "task", "question", "summary", "note", "text", "app", "title", "key", "target");
   if (named) return short(named, 160);
   if (name === "verify" && args?.task !== undefined) return `check #${args.task}`;

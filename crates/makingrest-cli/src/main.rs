@@ -590,6 +590,22 @@ fn load_config(flag: Option<PathBuf>, state_dir: &Path) -> Result<(Config, PathB
     Ok((config, path))
 }
 
+/// Whether `dir` is inside a git work tree.
+fn in_git_repo(dir: &std::path::Path) -> bool {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.output()
+        .is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"true"))
+}
+
 fn env_var(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
@@ -1255,7 +1271,12 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         run_dir: Some(run_dir.clone()),
     };
     let toolbox = re_cmd::add_tools(
-        toolbox(&config, settings.research),
+        toolbox(
+            &config,
+            settings.research,
+            settings.git_checkpoints || in_git_repo(&workdir),
+            settings.executor_of.is_some(),
+        ),
         &config,
         settings.re,
         memory.path(),
@@ -1387,19 +1408,33 @@ fn known_window(window: u32) -> Option<usize> {
     (window > 0).then_some(window as usize)
 }
 
-/// The tools for a run: the standard set, plus research when it is on. The search keys
-/// come from the environment or the saved keys, and either may be missing.
-fn toolbox(config: &Config, research: bool) -> Toolbox {
-    let toolbox = Toolbox::standard();
-    if !research {
-        return toolbox;
-    }
+/// The tools for a run: the standard set, plus research and git when they are on. Keys
+/// come from the environment or the saved keys, and any may be missing. Git is only
+/// offered where it can work (`in_git`): a folder in a git repository, or one that git
+/// checkpoints make into one. An executor working side by side (`side_by_side`) works in
+/// a copy of the project that is merged back as a diff, so it gets no commits, branch
+/// changes, or pushes.
+fn toolbox(config: &Config, research: bool, in_git: bool, side_by_side: bool) -> Toolbox {
+    let mut toolbox = Toolbox::standard();
     let store = keys::system_store();
     let lookup = keys::lookup(config, store.as_ref(), &env_var);
-    toolbox.with_research(ResearchKeys {
-        brave: lookup("BRAVE_API_KEY"),
-        tavily: lookup("TAVILY_API_KEY"),
-    })
+    if research {
+        toolbox = toolbox.with_research(ResearchKeys {
+            brave: lookup("BRAVE_API_KEY"),
+            tavily: lookup("TAVILY_API_KEY"),
+        });
+    }
+    if in_git && config.run.git != Some(false) {
+        let token = lookup(keys::GITHUB_SERVICE.1)
+            .or_else(|| env_var("GH_TOKEN").filter(|t| !t.trim().is_empty()))
+            .or_else(makingrest_tools::github::gh_cli_token);
+        toolbox = toolbox.with_git(
+            !side_by_side,
+            token,
+            config.run.github_writes == Some(true),
+        );
+    }
+    toolbox
 }
 
 /// 12345 as `12.3k`, 1234567 as `1.23M`.
@@ -1755,7 +1790,12 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
         settings.re = re_cmd::wanted(args.re, args.no_re, &config);
     }
     let toolbox = re_cmd::add_tools(
-        toolbox(&config, settings.research),
+        toolbox(
+            &config,
+            settings.research,
+            settings.git_checkpoints || in_git_repo(&record.workdir),
+            settings.executor_of.is_some(),
+        ),
         &config,
         settings.re,
         memory.path(),
@@ -2519,10 +2559,36 @@ mod tests {
     #[test]
     fn research_follows_the_flag_and_the_config() {
         let config = Config::default();
-        assert!(!toolbox(&config, false).names().contains(&"web_search"));
-        let with = toolbox(&config, true);
+        assert!(!toolbox(&config, false, false, false).names().contains(&"web_search"));
+        let with = toolbox(&config, true, false, false);
         assert!(with.names().contains(&"web_search"));
         assert!(with.names().contains(&"web_fetch"));
+    }
+
+    #[test]
+    fn git_tools_follow_the_config_the_folder_and_the_role() {
+        let mut config = Config::default();
+        assert!(!toolbox(&config, false, false, false).names().contains(&"git_status"));
+        let names = toolbox(&config, false, true, false).names();
+        assert!(names.contains(&"git_commit") && names.contains(&"github"));
+        // Pushing is off unless the config turns it on.
+        assert!(!names.contains(&"git_push"));
+        let side = toolbox(&config, false, true, true).names();
+        assert!(side.contains(&"git_diff") && !side.contains(&"git_commit"));
+        config.run.github_writes = Some(true);
+        assert!(toolbox(&config, false, true, false).names().contains(&"git_push"));
+        assert!(!toolbox(&config, false, true, true).names().contains(&"git_push"));
+        config.run.git = Some(false);
+        let none = toolbox(&config, false, true, false).names();
+        assert!(!none.iter().any(|n| n.starts_with("git")));
+        let repo = tempfile::tempdir().unwrap();
+        assert!(!in_git_repo(repo.path()));
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .status()
+            .unwrap();
+        assert!(in_git_repo(repo.path()));
     }
 
     #[test]

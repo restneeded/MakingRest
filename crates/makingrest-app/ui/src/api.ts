@@ -79,16 +79,17 @@ export interface History { at_ms: number; change: string; reason: string; }
 export interface Provider {
   name: string; kind: string; base_url: string | null; api_key_env: string | null; key_set: boolean;
   /** env, saved, missing, or none. The key itself never reaches the window. */
-  key_source: "env" | "saved" | "missing" | "none"; from_config: boolean; about: string;
+  key_source: "env" | "saved" | "missing" | "none" | "gh"; from_config: boolean; about: string;
 }
 export interface Settings {
   state_dir: string; config_path: string; config_from_env: boolean; config_exists: boolean; raw: string;
   parse_error: string | null; default_model: string | null; compact_at: number | null; memory_path: string;
   memory_path_set: boolean; models: string[]; providers: Provider[]; key_store: string; can_save_keys: boolean;
   search_keys: SearchKey[];
+  github_key: SearchKey;
 }
 export interface SearchKey {
-  name: string; label: string; api_key_env: string; key_set: boolean; key_source: "env" | "saved" | "missing"; about: string;
+  name: string; label: string; api_key_env: string; key_set: boolean; key_source: "env" | "saved" | "missing" | "gh"; about: string;
 }
 export interface StartRequest {
   goal?: string; goal_file?: string; model?: string; workdir: string; project?: string;
@@ -107,6 +108,8 @@ export interface Defaults {
   git_checkpoints: boolean; compact_at: number | null; when_stuck: "early" | "normal" | "patient"; monitor: string;
   /** True keeps web_search and web_fetch away from the model. Research is on by default. */
   no_research: boolean;
+  no_git: boolean;
+  github_writes: boolean;
   memory_enabled: boolean;
   memory_curate: "off" | "rules" | "balanced" | "model";
   capture_self_admissions: boolean; capture_corrections: boolean; capture_wins: boolean;

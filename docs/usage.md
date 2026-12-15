@@ -314,9 +314,30 @@ If compacting would happen a third time within ten steps, or the brief alone is 
 * `verify` runs the open checks now. It is only offered when the goal has checks.
 * `memory_note` saves a lesson, fact, failure, or preference to memory.
 * `web_search` and `web_fetch`, the research tools, are on by default. `web_search` finds pages and needs no key: it uses DuckDuckGo, or Tavily or Brave Search when a key for one is saved or set as `TAVILY_API_KEY` or `BRAVE_API_KEY` (Tavily first, then Brave, then DuckDuckGo, and a failing key falls through to the next). `web_fetch` reads a page and returns its text without scripts, menus, and footers, cut to a length the model chooses and pageable with `start`. It reads HTML, plain text, and JSON, and says plainly when a page is a PDF or needs JavaScript. Turn research off with `research = false` under `[run]`, `--no-research` on `run` or `resume`, or the switch in Settings.
+* The git tools and `github` are on by default; see [Git and GitHub](#git-and-github) below.
 * The desktop tools, on a run with `--window` or `--full-screen`, are in [the next section](#seeing-and-driving-the-desktop).
 
 The file tools refuse paths outside the working directory. The shell tool is not sandboxed. It runs as you, with your permissions. Point runs at a folder you are happy for it to change, and do not run it with a real model against anything you cannot afford to lose.
+
+### Git and GitHub
+
+In a git repository a run gets:
+
+* `git_status`: the branch, how far it is ahead of or behind its upstream, and what is changed, staged, or new.
+* `git_diff`: unstaged changes, or `staged`, or against a `base` ref or range such as `main...HEAD`, narrowed to `paths`, or as `stat` for files and line counts only.
+* `git_log`: recent commits as hash, date, author, and subject, for a `ref`, a `path`, or commits whose message has `grep` in it.
+* `git_show`: one commit with its diff, or a file as it was at a commit.
+* `git_branch`: list branches, create one and switch to it, or switch.
+* `git_commit`: commit what is staged, or stage `paths` or `all` first. It uses the git identity set on your computer and runs the repository's hooks.
+* `github`: the repository the `origin` remote points at, or any as `owner/name`. It lists and reads issues and pull requests with their comments, a pull request's files, reviews, and diff, CI results for a pull request or commit, files at any ref, and searches code and issues.
+
+Git runs directly, with no shell in between, so a commit message or a path is never read as a command. Git never prompts. A ref that looks like an option, or a path outside the working directory, is refused.
+
+GitHub works without a token for public repositories, at GitHub's low anonymous rate limit. A token lets runs read private repositories and search code. It is read from `GITHUB_TOKEN` or `GH_TOKEN`, then a token saved under Keys in the app (saved in Windows Credential Manager like the other keys), then the `gh` command line's sign-in if you have used `gh auth login`. A GitHub Enterprise server is used when `GITHUB_API_URL` names its API, such as `https://github.example.com/api/v3`.
+
+Writing to GitHub is off by default, because it acts in public under your account. With `github_writes = true` under `[run]`, or **Let it push and post on GitHub** in Settings, runs also get `git_push` and the `github` actions that comment, open issues, and open pull requests. `git_push` pushes a branch with the credentials git already has on your computer and sets its upstream. It refuses force pushes and refuses to push to the default branch (main, master, or whatever the remote calls its default), so the way to land work is a branch and a pull request.
+
+In a folder that is not a git repository, and does not become one through git checkpoints, none of these are offered, so they cost nothing there. A planner has the read only git tools and `github`. Executors that work side by side get no `git_commit`, branch changes, or `git_push`, because each works in a copy of the project that is merged back as a diff; the planner or a lone executor commits afterwards. Turn all of it off with `git = false` under `[run]` or the switch in Settings.
 
 ## Reverse engineering mode
 
@@ -492,6 +513,8 @@ git_checkpoints = false
 when_stuck = "normal"         # early, normal, or patient
 monitor = "primary"           # primary, all, or a stable monitor id
 research = true               # web_search and web_fetch; false turns them off
+git = true                    # the git tools and github; false turns them off
+github_writes = false         # true lets runs push branches, comment, and open issues and pull requests
 disk_warn_gb = 5              # tell the model once a run has added this much; 0 is off
 disk_stop_gb = 50             # pause the run once it has added this much; 0 is off
 keep_runs = 0                 # keep only the newest run folders; 0 keeps them all
@@ -512,7 +535,7 @@ MakingRest also comes as a Windows app. It is a window over the same files the C
 * **Run view.** Steps, tool calls, and results stream in as the run goes, and what the model says in words and what you type show as chat bubbles. A message box at the bottom sends your message to the run, or continues it if it has ended. Beside the trail are how full the context window is and the tokens burned, the checks and whether each has passed, the screenshots the agent took (click one to see it full size), and the memory notes the run wrote. **Stop run** asks the run to stop the same way `makingrest stop --run <id>` and Ctrl+Alt+Backspace do. A stopped, stuck, or interrupted run shows **Resume**, which keeps the mouse and keyboard control the run had, and **With control** and **Without control** to change it.
 * **Runs.** Every run in the state folder, newest first, with tabs for running, needs a look, and done.
 * **Memory.** Search and filter the living memory, see a note's confidence, track record, and history, and add a note by hand. Notes added here go through `makingrest memory --add`, so they start at the same 80 percent confidence.
-* **Settings.** Three tabs. **Defaults** is what every run starts with, in plain words, saved to the `[run]` section of `config.toml` (see Run defaults above): the default model, whether it may use the mouse and keyboard, the apps it may control, checks to run every time, checking the result by looking at the screen, git checkpoints, when to summarize long conversations, what to do when stuck, and limits. Memory has its own section with the on switch, how much tidying runs, what gets captured, and how much memory a run sees. **Keys** has a row per provider with a masked field and Save, Remove, and Test buttons. Saved keys go to Windows Credential Manager, and the window only learns whether each key is set. A second card holds the optional Tavily and Brave search keys for the research tools. **Advanced** has the provider list with kinds and base URLs, where files live, and an editor for `config.toml`, checked with the same parser the CLI uses before it is saved.
+* **Settings.** Three tabs. **Defaults** is what every run starts with, in plain words, saved to the `[run]` section of `config.toml` (see Run defaults above): the default model, whether it may use the mouse and keyboard, the apps it may control, checks to run every time, checking the result by looking at the screen, git checkpoints, git and GitHub and whether runs may push and post there, when to summarize long conversations, what to do when stuck, and limits. Memory has its own section with the on switch, how much tidying runs, what gets captured, and how much memory a run sees. **Keys** has a row per provider with a masked field and Save, Remove, and Test buttons. Saved keys go to Windows Credential Manager, and the window only learns whether each key is set. A second card holds the optional Tavily and Brave search keys for the research tools, and a third the optional GitHub token; its Test says which account it signs in as. **Advanced** has the provider list with kinds and base URLs, where files live, and an editor for `config.toml`, checked with the same parser the CLI uses before it is saved.
 
 Runs started from the app are launched through the `makingrest` CLI with their output written to a file, so a run behaves exactly as it does in a terminal and keeps going if the window is closed, or if the app is ended from Task Manager.
 

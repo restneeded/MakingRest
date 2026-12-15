@@ -138,14 +138,18 @@ pub fn system_store() -> Box<dyn KeyStore> {
 pub const SEARCH_SERVICES: [(&str, &str); 2] =
     [("brave", "BRAVE_API_KEY"), ("tavily", "TAVILY_API_KEY")];
 
+/// The GitHub token for the `github` tool and its name in the key store. `GH_TOKEN`, which
+/// the `gh` command line uses, is read too.
+pub const GITHUB_SERVICE: (&str, &str) = ("github", "GITHUB_TOKEN");
+
 /// The key variable each provider uses, from the presets and the config file. The search
-/// services for the research tools are listed too.
+/// services for the research tools, and GitHub, are listed too.
 pub fn key_vars(config: &Config) -> BTreeMap<String, String> {
     let mut vars: BTreeMap<String, String> = PRESETS
         .iter()
         .filter_map(|p| Some((p.name.to_string(), p.api_key_env?.to_string())))
         .collect();
-    for (name, var) in SEARCH_SERVICES {
+    for (name, var) in SEARCH_SERVICES.into_iter().chain([GITHUB_SERVICE]) {
         vars.entry(name.to_string())
             .or_insert_with(|| var.to_string());
     }
