@@ -100,6 +100,9 @@ pub fn line(event: &Event) -> String {
         EventKind::Verification => {
             let result = if d["passed"] == true {
                 "passed".to_string()
+            } else if d["trigger"] == "start" {
+                // Before the first step a check is meant to fail.
+                "not passing yet, as expected before the work".to_string()
             } else if d["visual"].is_object() {
                 format!("FAILED ({})", shorten(str_field(d, "output"), 160))
             } else if d["timed_out"] == true {

@@ -46,7 +46,7 @@ A check is a command that runs in the working folder, in the same shell the shel
 makingrest run --goal "Make the tests pass" --verify "cargo test" --model <provider>:<model> --workdir <project>
 ```
 
-The model's `finish` call is only a claim. When it calls `finish`, the runtime runs every open check. If one fails, the model sees the output and keeps working. The run ends as verified only when all of them pass. The model can also call `verify` to run the checks at any time. The checks run once before the first step too, so the starting failure is on record, and a goal whose checks already pass ends right away.
+The model's `finish` call is only a claim. When it calls `finish`, the runtime runs every open check. If one fails, the model sees the output and keeps working. The run ends as verified only when all of them pass. The model can also call `verify` to run the checks at any time. The checks run once before the first step too, and a goal whose checks already pass ends right away. A check failing then is expected, since the work is what makes it pass, so it is shown as not passing yet rather than as a failure. Memory still keeps it, so it learns what made the check pass and which attempts did not; a check that fails after the work has started is reported as a failure.
 
 A goal file has this shape:
 

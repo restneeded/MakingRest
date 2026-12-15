@@ -308,8 +308,11 @@ export class Timeline {
           h("div.text", String(d.message || "")));
       case "verification": {
         const passed = d.passed === true;
-        const what = passed ? "passed" : d.timed_out ? "failed, timed out" : d.visual ? "failed" : `failed, exit ${d.exit_code}`;
-        return this.row(e, "check", passed ? ".good" : ".bad.problem", `Check #${d.task ?? ""} ${what}`,
+        // Before the first step a check is meant to fail: the work is what makes it pass.
+        const baseline = !passed && d.trigger === "start";
+        const what = passed ? "passed" : baseline ? "not passing yet, as expected before the work"
+          : d.timed_out ? "failed, timed out" : d.visual ? "failed" : `failed, exit ${d.exit_code}`;
+        return this.row(e, "check", passed ? ".good" : baseline ? "" : ".bad.problem", `Check #${d.task ?? ""} ${what}`,
           h("div.text", String(d.check || "")), !passed && d.output ? h("pre", String(d.output)) : null);
       }
       case "checkpoint":
