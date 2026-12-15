@@ -3903,6 +3903,11 @@ impl<'a> Supervisor<'a> {
 
     /// Runs the checks. Checks that already passed are skipped unless `include_verified`
     /// is set. Returns whether every check now passes and a report for the model.
+    ///
+    /// The run before the first step (`trigger` "start") is the baseline: a check is meant
+    /// to fail then, since the work is what makes it pass, so that failure is reported as
+    /// not passing yet, not as a failure. It is still kept, so memory learns what made the
+    /// check pass and which attempts did not.
     fn verify(
         &mut self,
         trigger: &str,
@@ -3912,6 +3917,7 @@ impl<'a> Supervisor<'a> {
         let timeout = Duration::from_secs(self.settings.verify_timeout_secs);
         let mut lines = Vec::new();
         let mut all = true;
+        let baseline = trigger == "start";
         for task in self.tasks.tasks(&self.run_id)? {
             if task.status == TaskStatus::Verified && !include_verified {
                 lines.push(format!("#{} {}: passed earlier", task.id, task.description));
@@ -4009,7 +4015,6 @@ impl<'a> Supervisor<'a> {
                         task.id,
                         &tail(&output, CHECK_OUTPUT_LOGGED),
                     )?;
-                    let id = self.record_failure(&key, task.id, fp, &output, seq, &checked)?;
                     let how = if visual {
                         "visual check".to_string()
                     } else if verdict.timed_out {
@@ -4019,6 +4024,17 @@ impl<'a> Supervisor<'a> {
                             .exit_code
                             .map_or("did not run".to_string(), |c| format!("exit code {c}"))
                     };
+                    let id =
+                        self.record_failure(&key, task.id, fp, &output, seq, &checked, baseline)?;
+                    if baseline {
+                        lines.push(format!(
+                            "#{} {}: not passing yet ({how}), expected before the work\n{}",
+                            task.id,
+                            task.description,
+                            tail(&output, CHECK_OUTPUT_SHOWN)
+                        ));
+                        continue;
+                    }
                     lines.push(format!(
                         "#{} {}: FAILED ({how}, memory {id})\n{}",
                         task.id,
@@ -4736,7 +4752,7 @@ impl<'a> Supervisor<'a> {
                 result.content.clone()
             };
             failure_record =
-                Some(self.record_failure(&description, criterion, fp, &text, seq, &checked)?);
+                Some(self.record_failure(&description, criterion, fp, &text, seq, &checked, false)?);
         } else if kind.is_some() {
             self.resolve_failure(&description, seq)?;
         }
@@ -4812,6 +4828,7 @@ impl<'a> Supervisor<'a> {
         error: &str,
         seq: u64,
         checked: &[RecordId],
+        baseline: bool,
     ) -> Result<RecordId, SupervisorError> {
         let step = self.steps;
         let signature = error_signature(error);
@@ -4830,7 +4847,11 @@ impl<'a> Supervisor<'a> {
             EventKind::Memory,
             json!({
                 "step": step,
-                "action": match captured { Captured::New(_) => "failure_recorded", Captured::Repeat(_) => "failure_repeated" },
+                "action": match captured {
+                    _ if baseline => "check_not_passing_yet",
+                    Captured::New(_) => "failure_recorded",
+                    Captured::Repeat(_) => "failure_repeated",
+                },
                 "record": id.0,
                 "fingerprint": fp.as_str(),
                 "context": key,
@@ -10209,5 +10230,36 @@ mod tests {
             })
             .collect();
         assert_eq!(progress, vec![vec!["done", "running"], vec!["done", "done"]], "{progress:?}");
+    }
+
+    #[test]
+    fn a_check_failing_before_the_work_is_not_a_memory_failure() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("write the file", 40, 600);
+        contract.add_command(file_exists_check(), 0);
+        let mut model = script(json!([
+            call("verify", json!({})),
+            call("write_file", json!({"path": "done.txt", "content": "done\n"})),
+            call("finish", json!({"summary": "wrote it"})),
+        ]));
+        h.start(&mut model, contract, settings());
+        let first = user_texts(&model, 0).join("\n");
+        assert!(first.contains("not passing yet") && first.contains("expected before the work"), "{first}");
+        assert!(!first.contains("FAILED"), "{first}");
+        // Only the failure after the run started working is reported as a failure; the
+        // one before is kept as the check not passing yet.
+        let actions: Vec<String> = h
+            .events(EventKind::Memory)
+            .iter()
+            .filter_map(|m| m["action"].as_str())
+            .filter(|a| a.starts_with("failure_") || *a == "check_not_passing_yet")
+            .map(str::to_string)
+            .collect();
+        assert_eq!(actions.len(), 2, "{actions:?}");
+        assert_eq!(actions[0], "check_not_passing_yet");
+        assert!(actions[1].starts_with("failure_"), "{actions:?}");
+        let verifications = h.events(EventKind::Verification);
+        assert_eq!(verifications[0]["trigger"], "start");
+        assert_eq!(verifications[0]["passed"], false);
     }
 }
