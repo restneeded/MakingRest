@@ -38,28 +38,45 @@ impl Key {
     }
 
     fn parse(name: &str) -> Option<Key> {
-        let lower = name.trim().to_ascii_lowercase();
+        // `{ENTER}` and `<enter>`, as SendKeys and some models write keys.
+        let name = name.trim();
+        let name = name
+            .strip_prefix('{')
+            .and_then(|n| n.strip_suffix('}'))
+            .or_else(|| name.strip_prefix('<').and_then(|n| n.strip_suffix('>')))
+            .filter(|n| n.chars().count() > 1)
+            .unwrap_or(name);
+        let lower = name.trim().to_ascii_lowercase().replace(' ', "_");
         let key = match lower.as_str() {
-            "ctrl" | "control" | "ctl" => Key::Ctrl,
-            "shift" => Key::Shift,
-            "alt" | "option" => Key::Alt,
-            "win" | "windows" | "meta" | "super" | "cmd" | "command" => Key::Meta,
-            "enter" | "return" => Key::Enter,
-            "tab" => Key::Tab,
+            "ctrl" | "control" | "ctl" | "control_l" | "control_r" | "ctrl_l" | "ctrl_r"
+            | "lctrl" | "rctrl" | "lcontrol" | "rcontrol" => Key::Ctrl,
+            "shift" | "shift_l" | "shift_r" | "lshift" | "rshift" => Key::Shift,
+            "alt" | "option" | "alt_l" | "alt_r" | "lalt" | "ralt" | "altgr" => Key::Alt,
+            "win" | "windows" | "meta" | "super" | "cmd" | "command" | "super_l" | "super_r"
+            | "meta_l" | "meta_r" | "lwin" | "rwin" | "win_l" | "win_r" => Key::Meta,
+            "enter" | "return" | "kp_enter" | "numpad_enter" | "linefeed" => Key::Enter,
+            "tab" | "iso_left_tab" => Key::Tab,
             "esc" | "escape" => Key::Escape,
-            "backspace" | "back" => Key::Backspace,
-            "delete" | "del" => Key::Delete,
-            "insert" | "ins" => Key::Insert,
-            "home" => Key::Home,
-            "end" => Key::End,
-            "pageup" | "page_up" | "pgup" => Key::PageUp,
-            "pagedown" | "page_down" | "pgdn" => Key::PageDown,
-            "up" | "arrowup" | "arrow_up" => Key::Up,
-            "down" | "arrowdown" | "arrow_down" => Key::Down,
-            "left" | "arrowleft" | "arrow_left" => Key::Left,
-            "right" | "arrowright" | "arrow_right" => Key::Right,
-            "space" | "spacebar" => Key::Space,
-            "menu" | "apps" | "contextmenu" => Key::Menu,
+            "backspace" | "back" | "back_space" | "bksp" | "bs" => Key::Backspace,
+            "delete" | "del" | "kp_delete" => Key::Delete,
+            "insert" | "ins" | "kp_insert" => Key::Insert,
+            "home" | "kp_home" => Key::Home,
+            "end" | "kp_end" => Key::End,
+            "pageup" | "page_up" | "pgup" | "prior" | "kp_prior" | "kp_page_up" => Key::PageUp,
+            "pagedown" | "page_down" | "pgdn" | "next" | "kp_next" | "kp_page_down" => {
+                Key::PageDown
+            }
+            "up" | "arrowup" | "arrow_up" | "up_arrow" | "uparrow" | "kp_up" => Key::Up,
+            "down" | "arrowdown" | "arrow_down" | "down_arrow" | "downarrow" | "kp_down" => {
+                Key::Down
+            }
+            "left" | "arrowleft" | "arrow_left" | "left_arrow" | "leftarrow" | "kp_left" => {
+                Key::Left
+            }
+            "right" | "arrowright" | "arrow_right" | "right_arrow" | "rightarrow"
+            | "kp_right" => Key::Right,
+            "space" | "spacebar" | "space_bar" => Key::Space,
+            "menu" | "apps" | "contextmenu" | "context_menu" => Key::Menu,
             "plus" => Key::Char('+'),
             "minus" => Key::Char('-'),
             _ => {
@@ -125,6 +142,20 @@ impl fmt::Display for KeyCombo {
 /// Parses `ctrl+shift+s`, `Enter`, or `alt+f4`. Parts are split on `+`, so the plus key
 /// itself is written `plus`, as in `ctrl+plus`.
 pub fn parse_combo(text: &str) -> Result<KeyCombo, String> {
+    // `ctrl-s` and `Ctrl-Shift-S`, as editors write combinations: dashes are read as
+    // pluses when what comes before the first one is a modifier.
+    let dashed;
+    let text = match text.split_once('-') {
+        Some((first, _))
+            if !text.contains('+')
+                && Key::parse(first).is_some_and(|k| k.is_modifier())
+                && text.split('-').all(|p| !p.trim().is_empty()) =>
+        {
+            dashed = text.replace('-', "+");
+            dashed.as_str()
+        }
+        _ => text,
+    };
     let parts: Vec<&str> = text.split('+').map(str::trim).collect();
     if text.trim().is_empty() || parts.iter().any(|p| p.is_empty()) {
         return Err(format!(
@@ -172,6 +203,17 @@ mod tests {
         assert!(parse_combo("a+b").is_err());
         assert!(parse_combo("ctrl+banana").is_err());
         assert!(parse_combo("f25").is_err());
+        // Names other tools use for the same keys.
+        assert_eq!(parse_combo("Return").unwrap().key, Key::Enter);
+        assert_eq!(parse_combo("KP_Enter").unwrap().key, Key::Enter);
+        assert_eq!(parse_combo("{ENTER}").unwrap().key, Key::Enter);
+        assert_eq!(parse_combo("<esc>").unwrap().key, Key::Escape);
+        assert_eq!(parse_combo("Prior").unwrap().key, Key::PageUp);
+        assert_eq!(parse_combo("BackSpace").unwrap().key, Key::Backspace);
+        assert_eq!(parse_combo("Control_L+c").unwrap(), parse_combo("ctrl+c").unwrap());
+        assert_eq!(parse_combo("Ctrl-Shift-S").unwrap(), parse_combo("ctrl+shift+s").unwrap());
+        assert_eq!(parse_combo("-").unwrap().key, Key::Char('-'));
+        assert_eq!(parse_combo("{").unwrap().key, Key::Char('{'));
         // Order and repeats do not matter.
         assert_eq!(
             parse_combo("alt+ctrl+ctrl+backspace").unwrap(),
