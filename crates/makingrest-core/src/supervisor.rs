@@ -694,7 +694,18 @@ fn system_prompt(workdir: &Path, planner: bool) -> String {
 
 /// The toolbox tools a planner has. `shell` runs only commands that only read. Anything
 /// else in the toolbox, and any tool it was not offered, is refused.
-const PLANNER_KEEPS: &[&str] = &["finish", "web_search", "web_fetch", "read_file", "shell"];
+const PLANNER_KEEPS: &[&str] = &[
+    "finish",
+    "web_search",
+    "web_fetch",
+    "read_file",
+    "shell",
+    "git_status",
+    "git_diff",
+    "git_log",
+    "git_show",
+    "github",
+];
 
 /// The shell tool as the planner is offered it.
 const PLANNER_SHELL: &str = "Run a command that only reads, to look at the project and check executors' work: ls, cat, rg, git status, git diff, git log, and the like. A command that writes, builds, installs, or runs the project is refused: hand that work to an executor.";

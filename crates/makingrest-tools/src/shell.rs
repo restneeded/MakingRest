@@ -206,6 +206,26 @@ pub fn run_shell_until(
     result
 }
 
+/// Runs `program` with `args` straight, with no shell in between, so nothing in an
+/// argument is read as shell syntax. Output, timeout and cancelling work as for a shell
+/// command.
+pub fn run_program(
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    cwd: &Path,
+    timeout: Duration,
+    output_cap: usize,
+    cancel: Option<&Cancel>,
+) -> io::Result<ShellOutput> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    run_prepared(&mut cmd, cwd, timeout, output_cap, cancel)
+}
+
 fn run_prepared(
     cmd: &mut Command,
     cwd: &Path,

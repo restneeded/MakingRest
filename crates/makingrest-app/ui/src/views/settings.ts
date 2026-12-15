@@ -193,9 +193,13 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
         sw(() => visualOn, (v) => { visualOn = v; if (v && !d.visual_checks.length) d.visual_checks.push(""); renderVisual(); }), visualBox),
       row("Save a git checkpoint after each step", "Every step can be rolled back if it goes wrong. A folder that is not a git repository is made into one when the run starts.", sw(() => d.git_checkpoints, (v) => (d.git_checkpoints = v)))),
     h("section",
-      h("div.section-title", h("span.num", "IV"), h("h2", "Research")),
+      h("div.section-title", h("span.num", "IV"), h("h2", "Research and code")),
       row("Let it search the web and read pages", "The model gets web_search and web_fetch, so it can look things up while it works. Search needs no key. A Tavily or Brave key under Keys gives better results.",
-        sw(() => !d.no_research, (v) => (d.no_research = !v)))),
+        sw(() => !d.no_research, (v) => (d.no_research = !v))),
+      row("Let it use git and GitHub", "In a git repository the model gets git tools to see changes, read history, and commit, and a github tool to read issues, pull requests, and CI results. A GitHub token under Keys lets it see private repositories.",
+        sw(() => !d.no_git, (v) => (d.no_git = !v))),
+      row("Let it push and post on GitHub", "Pushes its own branches, never main, and comments, opens issues, and opens pull requests in your name. These are public, so leave this off unless you want runs to do it.",
+        sw(() => d.github_writes, (v) => (d.github_writes = v)))),
     h("section",
       h("div.section-title", h("span.num", "V"), h("h2", "Memory")),
       row("Remember what worked", "It keeps notes on what worked and what did not, and checks them against new results. Off, runs neither read nor write memory.",
@@ -286,6 +290,7 @@ function sourceText(p: Provider, store: string): { text: string; cls: string } {
     case "env": return { text: `Set by ${p.api_key_env}`, cls: "ok" };
     case "saved": return { text: `Saved in ${store}`, cls: "ok" };
     case "none": return { text: "No key needed", cls: "" };
+    case "gh": return { text: "From your gh sign-in", cls: "ok" };
     default: return LOCAL.includes(p.name) ? { text: "Optional", cls: "" } : { text: "Not set", cls: "missing" };
   }
 }
@@ -305,7 +310,14 @@ function keysTab(s: Settings, done: (s: Settings) => void): HTMLElement {
     h("div.card", s.search_keys.map((k) => keyRow({
       name: k.name, kind: "search", base_url: null, api_key_env: k.api_key_env, key_set: k.key_set,
       key_source: k.key_source, from_config: false, about: k.label,
-    }, s, done, k.about))));
+    }, s, done, k.about))),
+    h("div.section-title", { style: "margin-top:14px" }, h("h2", "GitHub")),
+    h("p.mute", { style: "max-width:760px" },
+      "Optional. Runs get git and GitHub tools either way; a token lets them see private repositories. Saved the same way as the keys above."),
+    h("div.card", keyRow({
+      name: s.github_key.name, kind: "github", base_url: null, api_key_env: s.github_key.api_key_env, key_set: s.github_key.key_set,
+      key_source: s.github_key.key_source, from_config: false, about: s.github_key.label,
+    }, s, done, s.github_key.about)));
 }
 
 function keyRow(p: Provider, s: Settings, done: (s: Settings) => void, note?: string): HTMLElement {

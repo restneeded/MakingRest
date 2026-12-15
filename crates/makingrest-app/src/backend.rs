@@ -828,6 +828,8 @@ pub struct EventOut {
     pub data: Value,
 }
 
+/// Every event from `from_seq` on, for tests; the window reads a page at a time.
+#[cfg(test)]
 pub fn events_from(state_dir: &Path, id: &str, from_seq: u64) -> Vec<EventOut> {
     read_events_from(&paths::events_path(state_dir, id), from_seq)
         .unwrap_or_default()
@@ -1304,6 +1306,8 @@ pub struct Settings {
     pub can_save_keys: bool,
     /// The optional search keys for the research tools.
     pub search_keys: Vec<SearchKeyOut>,
+    /// The optional GitHub token for the `github` tool.
+    pub github_key: SearchKeyOut,
 }
 
 /// A search service the research tools can use with a key. Search works without one.
@@ -1313,7 +1317,7 @@ pub struct SearchKeyOut {
     pub label: String,
     pub api_key_env: String,
     pub key_set: bool,
-    /// `env`, `saved`, or `missing`.
+    /// `env`, `saved`, `missing`, or for GitHub `gh`, the `gh` command line's sign-in.
     pub key_source: String,
     pub about: String,
 }
@@ -1345,6 +1349,26 @@ fn search_keys(store: &dyn keys::KeyStore) -> Vec<SearchKeyOut> {
         })
     })
     .collect()
+}
+
+/// Where the `github` tool's token comes from: GITHUB_TOKEN or GH_TOKEN, the saved one,
+/// or the `gh` command line's sign-in.
+fn github_key(store: &dyn keys::KeyStore) -> SearchKeyOut {
+    let (name, var) = keys::GITHUB_SERVICE;
+    let source = keys::key_source(var, name, store, &crate::keys::env_var);
+    let source = match source {
+        keys::KeySource::Missing if crate::keys::env_var("GH_TOKEN").is_some_and(|t| !t.trim().is_empty()) => "env",
+        keys::KeySource::Missing if makingrest_tools::github::gh_cli_token().is_some() => "gh",
+        other => crate::keys::source_name(other),
+    };
+    SearchKeyOut {
+        name: name.into(),
+        label: "GitHub".into(),
+        api_key_env: var.into(),
+        key_set: source != "missing",
+        key_source: source.into(),
+        about: "Lets runs read private repositories and, when allowed under Defaults, push branches, comment, and open issues and pull requests. A fine grained token for the repositories you want is safest. Without one, public repositories can still be read, and a `gh auth login` sign-in is used if there is one.".into(),
+    }
 }
 
 pub fn settings(state_dir: &Path) -> Settings {
@@ -1394,6 +1418,7 @@ pub fn settings(state_dir: &Path) -> Settings {
         key_store: store.describe().to_string(),
         can_save_keys: store.can_save(),
         search_keys: search_keys(store.as_ref()),
+        github_key: github_key(store.as_ref()),
     }
 }
 

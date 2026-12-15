@@ -1,6 +1,7 @@
 //! Tools the agent can call: `shell`, `read_file`, `write_file`, `edit_file`, `finish`,
-//! when research is on, `web_search` and `web_fetch`, and with the `re` feature and RE
-//! mode on, the reverse engineering tools (see the `re` module).
+//! when research is on, `web_search` and `web_fetch`, when git is on, the git tools and
+//! `github` (see the `git` and `github` modules), and with the `re` feature and RE mode
+//! on, the reverse engineering tools (see the `re` module).
 //!
 //! The file tools only accept paths inside the run's working directory. That check is
 //! lexical: it resolves `.` and `..` but does not follow symbolic links. The shell tool is
@@ -8,16 +9,20 @@
 //! directory, so point runs at a directory you are willing to let it change.
 
 mod files;
+pub mod git;
+pub mod github;
 pub mod html;
 pub mod killtree;
 #[cfg(feature = "re")]
 pub mod re;
 pub mod research;
 mod shell;
+#[cfg(test)]
+mod testserver;
 
 pub use files::{EditFile, ReadFile, WriteFile};
 pub use research::{ResearchKeys, WebFetch, WebSearch};
-pub use shell::{ShellOutput, ShellTool, run_shell, run_shell_until, shell_name};
+pub use shell::{ShellOutput, ShellTool, run_program, run_shell, run_shell_until, shell_name};
 
 use makingrest_models::ToolSpec;
 use serde_json::{Value, json};
@@ -176,6 +181,17 @@ impl Toolbox {
         self
     }
 
+    /// Adds the git tools and `github`. `can_commit` gives commits and branch changes,
+    /// left out for an executor working in a copy that is merged back as a diff.
+    /// `github_writes` gives `git_push` and GitHub's comment, issue, and pull request
+    /// actions, which act in public under the person's account.
+    pub fn with_git(mut self, can_commit: bool, github_token: Option<String>, github_writes: bool) -> Self {
+        self.tools.extend(git::tools(can_commit, github_writes));
+        self.tools
+            .push(Box::new(github::GitHub::new(github_token, github_writes)));
+        self
+    }
+
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.tools.iter().map(|tool| tool.spec()).collect()
     }
@@ -228,6 +244,10 @@ pub fn resolve_in_workdir(workdir: &Path, requested: &str) -> Result<PathBuf, St
             "path `{requested}` is outside the working directory"
         ))
     }
+}
+
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
+    normalize(path)
 }
 
 fn normalize(path: &Path) -> PathBuf {

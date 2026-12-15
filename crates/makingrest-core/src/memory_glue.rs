@@ -652,7 +652,12 @@ impl CaptureState {
         if changed {
             self.last_change_step = step;
         }
-        if ok && matches!(tool, "read_file" | "web_fetch" | "web_search") {
+        if ok
+            && matches!(
+                tool,
+                "read_file" | "web_fetch" | "web_search" | "git_show" | "git_diff" | "git_log" | "github"
+            )
+        {
             self.sources.push(SourceText {
                 step,
                 tool: tool.to_string(),

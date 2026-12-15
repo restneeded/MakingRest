@@ -135,6 +135,11 @@ pub struct RunSection {
     pub monitor: Option<String>,
     /// Give the model `web_search` and `web_fetch`. On unless this is `false`.
     pub research: Option<bool>,
+    /// Give the model the git tools and `github`. On unless this is `false`.
+    pub git: Option<bool>,
+    /// Let the model push branches and comment, open issues, and open pull requests on
+    /// GitHub, which act in public under the person's account. Off unless `true`.
+    pub github_writes: Option<bool>,
     /// Tell the model once the run has added this many gigabytes to the working folder.
     /// Default 5. 0 turns the warning off.
     pub disk_warn_gb: Option<u64>,
