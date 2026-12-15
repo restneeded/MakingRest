@@ -4,7 +4,7 @@
 //! Tauri. See "Settings, UI, and CLI" in docs/memory-v2.md.
 
 use crate::backend::{MemoryOut, open_memory, project_names};
-use makingrest_core::eventlog::{EventKind, read_events};
+use makingrest_core::eventlog::{EventKind, scan_events};
 use makingrest_core::paths;
 use makingrest_memory::{
     CardLayout, CardSection, InjectionPhase, MemoryStore, PlatformTag, RecordId, RecordStatus,
@@ -365,12 +365,20 @@ pub struct RunMemoryOut {
 /// What memory did in one run: tokens by phase from the event log, the records shown
 /// with their outcome, and each candidate with what became of it.
 pub fn memory_run(state_dir: &Path, run_id: &str) -> Result<RunMemoryOut, String> {
-    let events = read_events(&paths::events_path(state_dir, run_id)).unwrap_or_default();
-    let memory_events: Vec<&Value> = events
-        .iter()
-        .filter(|e| e.kind == EventKind::Memory)
-        .map(|e| &e.data)
-        .collect();
+    // Only the memory events are parsed: the rest of a long log is passed over line by
+    // line, since this runs every time the run view refreshes.
+    let mut memory_data: Vec<Value> = Vec::new();
+    let _ = scan_events(
+        &paths::events_path(state_dir, run_id),
+        0,
+        |outer, _| outer == "memory",
+        |e| {
+            if e.kind == EventKind::Memory {
+                memory_data.push(e.data);
+            }
+        },
+    );
+    let memory_events: Vec<&Value> = memory_data.iter().collect();
     let mut by_phase: HashMap<String, (u64, u64)> = HashMap::new();
     let mut fates: HashMap<i64, (String, Option<u64>)> = HashMap::new();
     let mut staged: Vec<&Value> = Vec::new();

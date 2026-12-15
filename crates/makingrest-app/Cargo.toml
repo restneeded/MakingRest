@@ -22,6 +22,7 @@ makingrest-control.workspace = true
 makingrest-goal.workspace = true
 makingrest-memory.workspace = true
 makingrest-models.workspace = true
+makingrest-perception.workspace = true
 makingrest-tools.workspace = true
 serde.workspace = true
 serde_json.workspace = true

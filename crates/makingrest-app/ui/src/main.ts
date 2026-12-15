@@ -107,7 +107,9 @@ async function boot() {
   window.addEventListener("unhandledrejection", (e) => toast(String(e.reason), true));
   app.go({ view: "new" });
   refreshSide();
-  setInterval(refreshSide, 5000);
+  // A hidden window has nobody to show the counts to; it catches up when shown again.
+  setInterval(() => { if (!document.hidden) refreshSide(); }, 5000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshSide(); });
 }
 
 boot();
