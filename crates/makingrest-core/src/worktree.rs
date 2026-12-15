@@ -9,7 +9,7 @@
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
@@ -74,19 +74,32 @@ fn digest_file(path: &Path) -> Option<[u8; 32]> {
 /// size within one tick of being read keeps the time it was read at. A digest taken while
 /// the file's time was that close to the clock is not trusted later, and the file is read
 /// again; one entry holds the digest and whether it can be trusted.
-type DigestCache = HashMap<PathBuf, (u64, u128, [u8; 32], bool)>;
+///
+/// Entries are keyed by a hash of the path rather than the path itself, which keeps an
+/// entry under a hundred bytes. Two paths with the same hash would also need the same
+/// size and time to be mistaken for each other.
+type DigestCache = HashMap<u64, (u64, u128, [u8; 32], bool)>;
 /// How close to now a file's time must be for its digest to be read again next time. The
 /// system clock ticks every 16 ms or less, and file systems that keep coarser times (FAT
 /// keeps two seconds) are covered too.
 const RACY_NANOS: u128 = 3_000_000_000;
 static DIGESTS: Mutex<Option<DigestCache>> = Mutex::new(None);
-/// The cache is dropped and rebuilt past this many entries.
-const DIGESTS_MAX: usize = 100_000;
+/// The cache is dropped and rebuilt past this many entries: two full work folders.
+const DIGESTS_MAX: usize = 2 * MAX_FILES;
+
+fn path_key(path: &Path) -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    // A fixed hasher, so a path's key is the same for the life of the process.
+    let mut hasher = std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().build_hasher();
+    hasher.write(path.as_os_str().as_encoded_bytes());
+    hasher.finish()
+}
 
 fn cached_digest(path: &Path, len: u64, modified: u128) -> Option<[u8; 32]> {
     let mut guard = DIGESTS.lock().unwrap_or_else(|e| e.into_inner());
     let cache = guard.get_or_insert_with(HashMap::new);
-    if let Some(&(l, m, digest, trusted)) = cache.get(path)
+    let key = path_key(path);
+    if let Some(&(l, m, digest, trusted)) = cache.get(&key)
         && trusted
         && l == len
         && m == modified
@@ -104,7 +117,7 @@ fn cached_digest(path: &Path, len: u64, modified: u128) -> Option<[u8; 32]> {
         cache.clear();
     }
     let trusted = modified != 0 && now >= modified && now - modified > RACY_NANOS;
-    cache.insert(path.to_path_buf(), (len, modified, digest, trusted));
+    cache.insert(key, (len, modified, digest, trusted));
     Some(digest)
 }
 

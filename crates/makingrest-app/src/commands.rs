@@ -738,6 +738,49 @@ pub fn run_app() {
             re_status,
             re_install,
         ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Resized(_) = event {
+                let minimized = window.is_minimized().unwrap_or(false);
+                if MINIMIZED.swap(minimized, std::sync::atomic::Ordering::Relaxed) != minimized {
+                    use tauri::Manager;
+                    if let Some(view) = window.app_handle().get_webview_window(window.label()) {
+                        memory_target(&view, minimized);
+                    }
+                }
+            }
+        })
         .run(tauri::generate_context!())
         .expect("MakingRest could not open its window");
 }
+
+/// Whether the window was minimized when last seen.
+static MINIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells WebView2 how much memory the window may keep. While it is minimized nobody sees
+/// it, so it is asked to hold as little as it can: it drops caches and lets go of what it
+/// does not need, and takes it back when shown again.
+#[cfg(windows)]
+fn memory_target(view: &tauri::WebviewWindow, low: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        ICoreWebView2_19,
+    };
+    use windows_core::Interface;
+    let _ = view.with_webview(move |webview| unsafe {
+        let Ok(core) = webview.controller().CoreWebView2() else {
+            return;
+        };
+        // An older WebView2 runtime does not have the setting, and is left as it is.
+        if let Ok(core) = core.cast::<ICoreWebView2_19>() {
+            let level = if low {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            };
+            let _ = core.SetMemoryUsageTargetLevel(level);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn memory_target(_view: &tauri::WebviewWindow, _low: bool) {}

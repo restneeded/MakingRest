@@ -46,16 +46,13 @@ pub fn memory_projects(state_dir: &Path) -> Result<Vec<ProjectOut>, String> {
     let Some(store) = open_memory(state_dir)? else {
         return Ok(Vec::new());
     };
-    let live = store.all(false).map_err(err)?;
+    let counts = store.live_counts_by_project().map_err(err)?;
     let mut out: Vec<ProjectOut> = store
         .projects()
         .map_err(err)?
         .into_iter()
         .map(|p| ProjectOut {
-            records: live
-                .iter()
-                .filter(|r| r.project_id.as_deref() == Some(p.id.as_str()))
-                .count(),
+            records: counts.get(&p.id).copied().unwrap_or(0),
             paths: p
                 .paths
                 .split(',')

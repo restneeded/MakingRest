@@ -126,6 +126,8 @@ The planner also gets `delegate_parallel`. It hands two to five independent piec
 
 The snapshot goes through a temporary index. Your index, HEAD, and branches are not touched, and the worktrees sit in the run's folder in the state folder.
 
+The executors think side by side but take turns running their checks, so two builds or test runs never go at once and the machine needs the memory of one, not five. The turn is a lock on `checks.lock` in the planner's run folder. A check that waits longer than its own time limit plus half a minute runs anyway, and an executor that is killed lets go of the turn.
+
 While they work, the planner copies their events into its own log, so the run view shows each executor under the call with its task and follows it live. When all have ended, each one's changes are applied to the working tree in turn, finished runs first. If a change no longer applies because an earlier one touched the same lines, none of it is applied. Its patch is saved in the run's folder, the planner's report says so, and the planner can hand out a task that makes the change again. Each piece was checked in its own copy, so the planner is told to run the checks on the combined tree before it finishes.
 
 Stop stops the executors too. A run that resumes after its process was killed asks any executors still going to stop and removes their worktrees. Executor runs started this way have their own folder under `runs`, marked with an `executor_of` file, and run lists leave them out. Live drafts of their replies are not shown; their steps appear as each one finishes.
@@ -514,7 +516,7 @@ MakingRest also comes as a Windows app. It is a window over the same files the C
 
 Runs started from the app are launched through the `makingrest` CLI with their output written to a file, so a run behaves exactly as it does in a terminal and keeps going if the window is closed, or if the app is ended from Task Manager.
 
-The window is kept light. It draws without the graphics card, so it holds no video memory of its own, and nothing on it animates smoothly forever: what blinks to show a run is working blinks in two steps. Screenshots come to it at the size they are shown at, thumbnails as small JPEGs and the large view at most 1,600 pixels wide, while the full size picture stays on disk. A tool's result comes as its first 600 characters, and the rest is read from the log when you open the call. The run list and the context card follow a live run's log by reading only what was written since they last looked. Dark theme is the default, with a light theme one click away at the bottom of the sidebar.
+The window is kept light. While it is minimized it asks WebView2 to hold as little memory as it can, and takes it back when shown. It draws without the graphics card, so it holds no video memory of its own, and nothing on it animates smoothly forever: what blinks to show a run is working blinks in two steps. Screenshots come to it at the size they are shown at, thumbnails as small JPEGs and the large view at most 1,600 pixels wide, while the full size picture stays on disk. A tool's result comes as its first 600 characters, and the rest is read from the log when you open the call. The run list and the context card follow a live run's log by reading only what was written since they last looked. Dark theme is the default, with a light theme one click away at the bottom of the sidebar.
 
 ### Installing on Windows
 

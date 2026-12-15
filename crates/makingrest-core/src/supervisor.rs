@@ -2292,7 +2292,8 @@ impl<'a> Supervisor<'a> {
             } else if self.state.capture.held_since_verified(criterion) {
                 (true, "nothing changed since it passed")
             } else if let Verifier::Command { .. } = &task.verifier {
-                let passed = run_verifier(&task.verifier, &self.ctx.workdir, timeout)
+                let passed = self
+                    .run_check(&task.verifier, timeout)
                     .map(|v| v.passed)
                     .unwrap_or(false);
                 (passed, "ran again at run end")
@@ -3739,7 +3740,7 @@ impl<'a> Supervisor<'a> {
                 command: command.clone(),
                 expect_exit: 0,
             };
-            let Ok(verdict) = run_verifier(&verifier, &self.ctx.workdir, timeout) else {
+            let Ok(verdict) = self.run_check(&verifier, timeout) else {
                 continue;
             };
             let output = redact(&verdict.output).as_str().to_string();
@@ -3773,7 +3774,7 @@ impl<'a> Supervisor<'a> {
                 command: command.clone(),
                 expect_exit: 0,
             };
-            run_verifier(&verifier, &self.ctx.workdir, timeout).is_ok_and(|v| v.passed)
+            self.run_check(&verifier, timeout).is_ok_and(|v| v.passed)
         });
         if !all_pass {
             return None;
@@ -3933,7 +3934,8 @@ impl<'a> Supervisor<'a> {
             let (verdict, visual_detail) = if visual {
                 self.run_visual(&task.verifier)
             } else {
-                let verdict = run_verifier(&task.verifier, &self.ctx.workdir, timeout)
+                let verdict = self
+                    .run_check(&task.verifier, timeout)
                     .unwrap_or_else(|e| Verdict {
                         passed: false,
                         exit_code: None,
@@ -4055,6 +4057,25 @@ impl<'a> Supervisor<'a> {
 
     /// Runs a visual check: gets the frame, loads the reference, and asks the judge.
     /// Problems such as a missing file or no screen access fail the check with a reason.
+    /// Runs a command check once it is this run's turn. Executors working side by side
+    /// share one turn, so their builds and test runs do not all go at once.
+    fn run_check(
+        &self,
+        verifier: &Verifier,
+        timeout: Duration,
+    ) -> Result<Verdict, makingrest_goal::VerifyError> {
+        let _turn = self.settings.run_dir.as_ref().map(|dir| {
+            let planner = self.settings.executor_of.as_ref().map(|e| e.run.as_str());
+            // Waiting longer than one check may take means something is wrong with the
+            // other run, and this one goes ahead.
+            crate::checkturn::take(
+                &crate::checkturn::lock_path(dir, planner),
+                timeout + Duration::from_secs(30),
+            )
+        });
+        run_verifier(verifier, &self.ctx.workdir, timeout)
+    }
+
     fn run_visual(&mut self, verifier: &Verifier) -> (Verdict, Value) {
         let start = Instant::now();
         let result = self.visual_outcome(verifier);

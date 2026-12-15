@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod audit;
+pub mod checkturn;
 pub mod delegate;
 pub mod desktop;
 pub mod desktop_args;
