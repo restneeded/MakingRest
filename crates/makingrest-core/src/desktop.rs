@@ -852,11 +852,13 @@ impl DesktopSession {
         title: Option<&str>,
         region: Option<Rect>,
     ) -> Result<DesktopReply, ControlError> {
-        let (capture, window) = self.capture(title)?;
+        let (mut capture, window) = self.capture(title)?;
         // Where the window sits now, which is where the points of this image land.
         let origin = self.origin_of(capture.area, window.as_ref().map(|w| w.id));
+        let hash = capture.frame.screen_hash();
         let (shown, frame) = match region {
-            None => (capture.area, capture.frame.clone()),
+            // The capture is not needed after this, so its frame is moved, not copied.
+            None => (capture.area, std::mem::take(&mut capture.frame)),
             Some(wanted) => {
                 let area = capture.area;
                 let requested = Rect::new(
@@ -888,7 +890,8 @@ impl DesktopSession {
             }
         };
         let (max_w, max_h) = self.settings.max_image;
-        let (small, scale) = frame.fit_within(max_w, max_h);
+        let (frame_w, frame_h) = (frame.width, frame.height);
+        let (small, scale) = frame.fit_into(max_w, max_h);
         let png = small
             .to_jpeg(SCREENSHOT_QUALITY)
             .map_err(|e| ControlError::Failed(e.to_string()))?;
@@ -899,7 +902,6 @@ impl DesktopSession {
         }
         std::fs::write(&path, &png)
             .map_err(|e| ControlError::Failed(format!("could not save the screenshot: {e}")))?;
-        let hash = capture.frame.screen_hash();
         self.last_hash = Some(hash.clone());
         self.last_file = Some(path.clone());
         let what = match &window {
@@ -926,7 +928,7 @@ impl DesktopSession {
         let size = if scale < 1.0 {
             format!(
                 "{}x{} pixels, shrunk from {}x{}",
-                small.width, small.height, frame.width, frame.height
+                small.width, small.height, frame_w, frame_h
             )
         } else {
             format!("{}x{} pixels", small.width, small.height)

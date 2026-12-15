@@ -81,7 +81,7 @@ impl std::fmt::Display for Rect {
 }
 
 /// A captured or loaded image as raw RGBA bytes, row by row from the top.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
@@ -353,6 +353,15 @@ impl Frame {
             height,
             rgba,
         }
+    }
+
+    /// `fit_within`, taking the frame, so one that already fits is handed back as it is
+    /// instead of copied.
+    pub fn fit_into(self, max_width: u32, max_height: u32) -> (Self, f64) {
+        if self.width <= max_width && self.height <= max_height {
+            return (self, 1.0);
+        }
+        self.fit_within(max_width, max_height)
     }
 
     /// Shrinks the frame so it fits inside `max_width` by `max_height`, keeping its
