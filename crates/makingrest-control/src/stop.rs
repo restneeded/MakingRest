@@ -17,6 +17,9 @@ pub const STOP_HOTKEY: &str = "ctrl+alt+backspace";
 pub struct StopSignal {
     flag: Arc<AtomicBool>,
     file: Option<PathBuf>,
+    /// A wider switch this one also follows, for a part of a run that can be stopped
+    /// on its own: stopping the whole stops the part, never the other way round.
+    parent: Option<Arc<StopSignal>>,
 }
 
 impl StopSignal {
@@ -34,6 +37,15 @@ impl StopSignal {
         self.file.as_deref()
     }
 
+    /// A switch of its own, set by `file`, that also stops when this one does.
+    pub fn child(&self, file: impl Into<PathBuf>) -> Self {
+        Self {
+            flag: Arc::default(),
+            file: Some(file.into()),
+            parent: Some(Arc::new(self.clone())),
+        }
+    }
+
     pub fn request(&self) {
         self.flag.store(true, Ordering::SeqCst);
     }
@@ -48,7 +60,7 @@ impl StopSignal {
             self.flag.store(true, Ordering::SeqCst);
             return true;
         }
-        false
+        self.parent.as_ref().is_some_and(|p| p.is_stopped())
     }
 
     /// Listens for the stop hotkey until the returned guard is dropped. Returns None on
@@ -99,5 +111,20 @@ mod tests {
         std::fs::write(&file, "").unwrap();
         assert!(by_file.is_stopped());
         assert!(crate::parse_combo(STOP_HOTKEY).is_ok());
+    }
+
+    #[test]
+    fn a_child_stops_alone_or_with_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = StopSignal::new().with_file(dir.path().join("stop"));
+        let child_file = dir.path().join("x1-stop");
+        let child = parent.child(&child_file);
+        std::fs::write(&child_file, "").unwrap();
+        assert!(child.is_stopped());
+        assert!(!parent.is_stopped());
+        let other = parent.child(dir.path().join("x2-stop"));
+        assert!(!other.is_stopped());
+        parent.request();
+        assert!(other.is_stopped());
     }
 }

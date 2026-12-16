@@ -907,12 +907,7 @@ pub fn run_stamp(state_dir: &Path, id: &str) -> String {
 /// working side by side in a process of its own, or its box inside the planner's run
 /// folder when it runs in the planner's process.
 pub fn executor_inbox(state_dir: &Path, id: &str, number: u32) -> PathBuf {
-    let own = format!("{id}-x{number}");
-    if paths::is_executor_run(state_dir, &own) {
-        paths::run_dir(state_dir, &own)
-    } else {
-        inbox::executor_box(&paths::run_dir(state_dir, id), number)
-    }
+    inbox::executor_folder(state_dir, id, number)
 }
 
 /// The run folders of the executors a planner's run started in processes of their own,

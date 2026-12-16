@@ -31,7 +31,7 @@ use std::process::{Child, ExitCode};
 use std::time::{Duration, Instant};
 
 /// Name of the stop file in a run folder. `makingrest stop` creates it.
-pub const STOP_FILE: &str = "stop";
+pub const STOP_FILE: &str = paths::STOP_FILE;
 /// Judge spec prefix for a judge that replays a recording.
 const RECORDED_PREFIX: &str = "recorded:";
 /// Text the drive demo types into the helper.
@@ -403,7 +403,11 @@ pub fn cmd_capture(args: CaptureArgs) -> Result<ExitCode, String> {
 
 // ----- stop -----
 
-pub fn cmd_stop(run_id: &str, state_dir: Option<PathBuf>) -> Result<ExitCode, String> {
+pub fn cmd_stop(
+    run_id: &str,
+    executor: Option<u32>,
+    state_dir: Option<PathBuf>,
+) -> Result<ExitCode, String> {
     if !valid_run_id(run_id) {
         return Err(format!("`{run_id}` is not a run id"));
     }
@@ -411,6 +415,13 @@ pub fn cmd_stop(run_id: &str, state_dir: Option<PathBuf>) -> Result<ExitCode, St
     let dir = paths::run_dir(&state_dir, run_id);
     if !dir.is_dir() {
         return Err(format!("no run `{run_id}` under {}", state_dir.display()));
+    }
+    if let Some(number) = executor {
+        makingrest_core::inbox::stop_executor(&state_dir, run_id, number)?;
+        println!(
+            "asked executor {number} of run {run_id} to stop. It stops before its next step, and the planner goes on"
+        );
+        return Ok(ExitCode::SUCCESS);
     }
     let file = dir.join(STOP_FILE);
     fs::write(&file, "stop\n").map_err(|e| format!("could not write {}: {e}", file.display()))?;

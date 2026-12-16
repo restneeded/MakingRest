@@ -190,6 +190,10 @@ enum Command {
     Stop {
         #[arg(long)]
         run: String,
+        /// Stop only this executor of the planner's run. The planner goes on, told that
+        /// you stopped it.
+        #[arg(long)]
+        executor: Option<u32>,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
@@ -532,7 +536,11 @@ fn main() -> ExitCode {
         Command::VerifyVisual(args) => desktop_cmd::cmd_verify_visual(args),
         Command::Say(args) => cmd_say(args),
         Command::Status { run, state_dir } => cmd_status(&run, state_dir),
-        Command::Stop { run, state_dir } => desktop_cmd::cmd_stop(&run, state_dir),
+        Command::Stop {
+            run,
+            executor,
+            state_dir,
+        } => desktop_cmd::cmd_stop(&run, executor, state_dir),
         Command::Re { action } => re_cmd::cmd_re(action),
     };
     match result {

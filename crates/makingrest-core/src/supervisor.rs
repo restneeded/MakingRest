@@ -694,6 +694,9 @@ fn system_prompt(workdir: &Path, planner: bool) -> String {
 
 /// The toolbox tools a planner has. `shell` runs only commands that only read. Anything
 /// else in the toolbox, and any tool it was not offered, is refused.
+/// Added to the report of an executor run the person stopped on its own.
+const PERSON_STOPPED: &str = "\n\nThe person stopped this executor run while it worked; the rest of the run goes on. What it changed before it stopped is kept. Do not hand the same task out again as it was: look at what it did, then go on another way, give the work a different shape, or leave it out.";
+
 const PLANNER_KEEPS: &[&str] = &[
     "finish",
     "web_search",
@@ -3130,23 +3133,46 @@ impl<'a> Supervisor<'a> {
             number,
             planner: self.settings.model_spec.clone(),
         });
+        // Its own stop switch, in its box in the run folder, so the person can stop this
+        // executor and leave the planner going. Stopping the run stops it too.
+        let own_stop = self.settings.run_dir.as_deref().map(|dir| {
+            let file = inbox::executor_box(dir, number).join(crate::paths::STOP_FILE);
+            let _ = std::fs::remove_file(&file);
+            file
+        });
+        let child_stop = match (&self.stop, &own_stop) {
+            (Some(stop), Some(file)) => Some(stop.child(file)),
+            (None, Some(file)) => Some(StopSignal::new().with_file(file)),
+            (stop, None) => stop.clone(),
+        };
+        // A command it runs is cut short by its own stop as well as the run's.
+        let mut child_ctx = self.ctx.clone();
+        if let Some(stop) = child_stop.clone() {
+            child_ctx.cancel = Some(makingrest_tools::Cancel::new(move || stop.is_stopped()));
+        }
         let mut log = ExecutorLog::new(&mut *self.log, number);
         let services = Services {
             model: executor,
             tools: self.tools,
-            ctx: self.ctx,
+            ctx: &child_ctx,
             log: &mut log,
             tasks: &mut *self.tasks,
             memory: &mut *self.memory,
             desktop: self.desktop.as_deref_mut(),
             judge: None,
             reflector: None,
-            stop: self.stop.clone(),
+            stop: child_stop,
             executor: None,
             planner: Some(&mut *self.model),
             launcher: None,
         };
         let result = start_run(services, &child_id, contract, &[], settings);
+        // Stopped by its own switch while the run goes on: the person stopped this one.
+        let person_stopped = matches!(&result, Ok(r) if matches!(r.outcome, Outcome::Stopped { .. }))
+            && !self.stop_requested();
+        if let Some(file) = &own_stop {
+            let _ = std::fs::remove_file(file);
+        }
         let report = match result {
             Ok(report) => report,
             Err(SupervisorError::Setup(message)) => {
@@ -3189,7 +3215,7 @@ impl<'a> Supervisor<'a> {
             report.outcome,
             Outcome::Verified { .. } | Outcome::Finished { .. }
         );
-        let content = Report {
+        let mut content = Report {
             number,
             outcome: label,
             detail: report.outcome.detail(),
@@ -3201,6 +3227,9 @@ impl<'a> Supervisor<'a> {
             person: &child_state.person_messages,
         }
         .text();
+        if person_stopped {
+            content.push_str(PERSON_STOPPED);
+        }
         for said in &child_state.person_messages {
             self.state.person_messages.push(said.clone());
         }
@@ -3234,7 +3263,7 @@ impl<'a> Supervisor<'a> {
                 "tokens": child_state.tokens,
             }),
         )?;
-        if matches!(report.outcome, Outcome::Stopped { .. }) || self.stop_requested() {
+        if self.stop_requested() {
             return Ok(Some(Self::stopped()));
         }
         Ok(None)
@@ -3399,6 +3428,10 @@ impl<'a> Supervisor<'a> {
             /// The files its write_file and edit_file calls named.
             written: Vec<String>,
             error: Option<String>,
+            /// The stop file in its run folder.
+            stop_file: Option<PathBuf>,
+            /// The person stopped it on its own, with its stop file.
+            person_stopped: bool,
         }
         let mut children: Vec<Child> = Vec::new();
         let areas: Vec<(String, Vec<String>)> = asks
@@ -3456,6 +3489,8 @@ impl<'a> Supervisor<'a> {
                 summary: ChildSummary::default(),
                 written: Vec::new(),
                 error: None,
+                stop_file: None,
+                person_stopped: false,
             };
             let copied = match (&repo, &tree) {
                 (Some((top, _, base)), Some(tree)) => add_worktree(top, tree, base),
@@ -3482,7 +3517,9 @@ impl<'a> Supervisor<'a> {
                 });
             match started {
                 Ok(process) => {
-                    child.tail = Some(LogTail::new(process.events_path()));
+                    let events = process.events_path();
+                    child.stop_file = events.parent().map(|d| d.join(crate::paths::STOP_FILE));
+                    child.tail = Some(LogTail::new(events));
                     child.process = Some(process);
                 }
                 Err(e) => child.error = Some(e),
@@ -3500,6 +3537,16 @@ impl<'a> Supervisor<'a> {
                     && !process.finished()
                 {
                     going = true;
+                    // Its stop file, written while the planner has not asked for a stop,
+                    // is the person stopping this one. Asking it here as well ends the
+                    // process if it does not stop by itself.
+                    if !stopped
+                        && !child.person_stopped
+                        && child.stop_file.as_ref().is_some_and(|f| f.exists())
+                    {
+                        child.person_stopped = true;
+                        process.stop();
+                    }
                 }
                 if let Some(tail) = child.tail.as_mut() {
                     for event in tail.read_new() {
@@ -3517,6 +3564,17 @@ impl<'a> Supervisor<'a> {
                 }
             }
             if !going {
+                // One that stopped and ended between two looks was stopped by the person
+                // too, when the planner asked none to stop.
+                if !stopped {
+                    for child in children.iter_mut() {
+                        if child.summary.end.as_deref() == Some("stopped")
+                            && child.stop_file.as_ref().is_some_and(|f| f.exists())
+                        {
+                            child.person_stopped = true;
+                        }
+                    }
+                }
                 break;
             }
             // Each executor has the time left as its own limit. A minute past the
@@ -3658,9 +3716,10 @@ impl<'a> Supervisor<'a> {
                 )
             };
             text = format!(
-                "Task {}: {}\n{text}\n{merge}{crosswork}",
+                "Task {}: {}\n{text}\n{merge}{crosswork}{}",
                 i + 1,
-                clip_line(&child.task, 120)
+                clip_line(&child.task, 120),
+                if child.person_stopped { PERSON_STOPPED } else { "" }
             );
             reports.push(text);
             numbers.push(child.number);
@@ -3687,12 +3746,13 @@ impl<'a> Supervisor<'a> {
         }
         let all_done =
             summaries.iter().all(ChildSummary::done) && children.iter().all(|c| c.error.is_none());
-        if !all_done {
-            let failed = outcomes
-                .iter()
-                .find(|o| !matches!(o.as_str(), "verified" | "finished"))
-                .cloned()
-                .unwrap_or_else(|| "not done".into());
+        // One the person stopped is not a failure to look into.
+        let failed = children
+            .iter()
+            .zip(&outcomes)
+            .find(|(c, o)| !c.person_stopped && !matches!(o.as_str(), "verified" | "finished"))
+            .map(|(_, o)| o.clone());
+        if !all_done && let Some(failed) = failed {
             self.after_failed_handoff(&failed);
         }
         let content = if repo.is_some() {
@@ -8565,6 +8625,64 @@ mod tests {
     }
 
     #[test]
+    fn the_person_can_stop_one_executor_and_the_planner_goes_on() {
+        let mut h = Harness::new();
+        let run_dir = h.path("run-1");
+        let stop = StopSignal::new().with_file(run_dir.join(crate::paths::STOP_FILE));
+        let for_cancel = stop.clone();
+        h.ctx.cancel = Some(makingrest_tools::Cancel::new(move || for_cancel.is_stopped()));
+        let sleep = if cfg!(windows) { "Start-Sleep -Seconds 30" } else { "sleep 30" };
+        let mut planner = script(json!([
+            call("delegate", json!({"task": "Write a.txt."})),
+            call("finish", json!({"summary": "went on without it"})),
+        ]));
+        let mut executor = script(json!([
+            call("shell", json!({"command": sleep})),
+            call("finish", json!({"summary": "never"})),
+        ]));
+        let box_dir = inbox::executor_box(&run_dir, 1);
+        let pressing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(900));
+            std::fs::create_dir_all(&box_dir).unwrap();
+            std::fs::write(box_dir.join(crate::paths::STOP_FILE), "").unwrap();
+        });
+        let started = Instant::now();
+        let services = Services {
+            model: &mut planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: Some(stop),
+            executor: Some(&mut executor),
+            planner: None,
+            launcher: None,
+        };
+        let mut s = settings();
+        s.run_dir = Some(run_dir.clone());
+        let report = start_run(services, "run-1", GoalContract::new("a file", 30, 600), &[], s).unwrap();
+        pressing.join().unwrap();
+        assert!(matches!(report.outcome, Outcome::Finished { .. }), "{:?}", report.outcome);
+        assert!(started.elapsed() < Duration::from_secs(20), "took {:?}", started.elapsed());
+        // The executor's command was cut short, and it took one step.
+        assert_eq!(executor.requests().len(), 1);
+        let told = user_texts(&planner, 1).join("\n");
+        let results = h.events(EventKind::ToolResult);
+        let handoff = results.iter().find(|r| r["name"] == "delegate").unwrap();
+        let content = handoff["content"].as_str().unwrap();
+        assert!(content.contains("The person stopped this executor run"), "{content}");
+        assert_eq!(handoff["outcome"], "stopped");
+        assert!(!told.contains("without finishing"), "{told}");
+        // The run's own stop file was never written, and the executor's is cleared.
+        assert!(!run_dir.join(crate::paths::STOP_FILE).exists());
+        assert!(!inbox::executor_box(&run_dir, 1).join(crate::paths::STOP_FILE).exists());
+    }
+
+    #[test]
     fn a_plain_answer_to_the_person_is_not_a_missed_tool_call() {
         let mut h = Harness::new();
         let mut model = script(json!([
@@ -9141,6 +9259,98 @@ mod tests {
             Ok(Box::new(Ended(path)))
         }
         fn stop_run(&self, _run_id: &str) {}
+    }
+
+    /// Stands in for two executor processes: the first finishes, the second is stopped by
+    /// the person through the stop file in its own run folder.
+    struct StoppedLauncher {
+        state: PathBuf,
+        launched: std::cell::Cell<usize>,
+    }
+
+    impl crate::parallel::Launcher for StoppedLauncher {
+        fn launch(
+            &self,
+            launch: &crate::parallel::ExecutorLaunch,
+        ) -> Result<Box<dyn crate::parallel::ExecutorProcess>, String> {
+            let i = self.launched.get();
+            self.launched.set(i + 1);
+            let dir = self.state.join(&launch.run_id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("events.jsonl");
+            let mut log = crate::eventlog::JsonlEventLog::create(&path).unwrap();
+            log.append(EventKind::RunStarted, json!({"goal": launch.goal})).unwrap();
+            let end = if i == 0 {
+                std::fs::write(launch.workdir.join("a.txt"), "A\n").unwrap();
+                json!({"end": "finished", "detail": "wrote a.txt", "steps": 2})
+            } else {
+                std::fs::write(dir.join(crate::paths::STOP_FILE), "").unwrap();
+                json!({"end": "stopped", "detail": "stopped", "steps": 1})
+            };
+            log.append(EventKind::RunEnded, end).unwrap();
+            Ok(Box::new(Ended(path)))
+        }
+        fn stop_run(&self, _run_id: &str) {}
+    }
+
+    #[test]
+    fn a_side_by_side_executor_the_person_stops_is_reported_as_theirs() {
+        let mut h = Harness::new();
+        let state = tempfile::tempdir().unwrap();
+        let launcher = StoppedLauncher {
+            state: state.path().to_path_buf(),
+            launched: Default::default(),
+        };
+        let mut executor = script(json!([]));
+        let mut planner = script(json!([
+            call(
+                "update_plan",
+                json!({"brief": "Two plain text files in a test folder. Each holds one short line ending in a newline; nothing reads them but the checks.", "steps": [
+                    {"title": "Fixtures", "detail": "Write a and b, side by side."},
+                ]})
+            ),
+            call(
+                "delegate_parallel",
+                json!({"tasks": [
+                    {"task": "Make a.txt hold the line A.", "step": 1, "owns": ["a.txt"], "checks": ["exit 1"],
+                        "detail": "a.txt is a fixture on its own; nothing else reads it, so write only a.txt.",
+                        "actions": ["Create a.txt holding the single line A", "In a.txt, end the line with a newline"]},
+                    {"task": "Make b.txt hold the line B.", "step": 1, "owns": ["b.txt"], "checks": ["exit 1"],
+                        "detail": "b.txt is a fixture on its own; nothing else reads it, so write only b.txt.",
+                        "actions": ["Create b.txt holding the single line B", "In b.txt, end the line with a newline"]},
+                ]})
+            ),
+            call("finish", json!({"summary": "a is done"})),
+        ]));
+        let services = Services {
+            model: &mut planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut executor),
+            planner: None,
+            launcher: Some(&launcher),
+        };
+        let mut s = settings();
+        s.model_spec = Some("fake:planner.json".into());
+        s.executor_spec = Some("fake:executor.json".into());
+        s.run_dir = Some(state.path().join("run-1"));
+        let report = start_run(services, "run-1", GoalContract::new("two files", 20, 600), &[], s).unwrap();
+        assert!(matches!(report.outcome, Outcome::Finished { .. }), "{:?}", report.outcome);
+        assert_eq!(launcher.launched.get(), 2, "{:?}", h.events(EventKind::ToolResult));
+        let results = h.events(EventKind::ToolResult);
+        let together = results.iter().find(|r| r["name"] == "delegate_parallel").unwrap();
+        let content = together["content"].as_str().unwrap();
+        let (first, second) = content.split_once("Task 2:").unwrap();
+        assert!(!first.contains("The person stopped"), "{content}");
+        assert!(second.contains("The person stopped this executor run"), "{content}");
+        assert!(!user_texts(&planner, 2).join("\n").contains("without finishing"));
     }
 
     fn run_parallel(

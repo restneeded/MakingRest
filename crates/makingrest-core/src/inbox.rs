@@ -42,6 +42,26 @@ pub fn executor_box(planner_run_dir: &Path, number: u32) -> PathBuf {
     planner_run_dir.join("executors").join(format!("x{number}"))
 }
 
+/// The folder of executor `number` of planner run `run`, for its messages and its stop
+/// file: its own run folder when it runs in a process of its own, else its box in the
+/// planner's folder.
+pub fn executor_folder(state_dir: &Path, run: &str, number: u32) -> PathBuf {
+    let own = format!("{run}-x{number}");
+    if crate::paths::is_executor_run(state_dir, &own) {
+        crate::paths::run_dir(state_dir, &own)
+    } else {
+        executor_box(&crate::paths::run_dir(state_dir, run), number)
+    }
+}
+
+/// Asks executor `number` of planner run `run` to stop, leaving the planner going.
+pub fn stop_executor(state_dir: &Path, run: &str, number: u32) -> Result<(), String> {
+    let dir = executor_folder(state_dir, run, number);
+    fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let file = dir.join(crate::paths::STOP_FILE);
+    fs::write(&file, "stop\n").map_err(|e| format!("could not write {}: {e}", file.display()))
+}
+
 fn live_path(run_dir: &Path) -> PathBuf {
     run_dir.join("live.json")
 }

@@ -52,6 +52,9 @@ pub fn run_dir(state_dir: &Path, run_id: &str) -> PathBuf {
 /// this file in its folder, holding the planner's run id. Lists of runs leave such runs
 /// out, because the planner's run shows them.
 pub const EXECUTOR_MARK: &str = "executor_of";
+/// The file in a run's folder that asks it to stop, which `makingrest stop` and the
+/// app's Stop buttons write.
+pub const STOP_FILE: &str = "stop";
 
 /// Whether `run_id` is an executor run that a planner started in a process of its own.
 pub fn is_executor_run(state_dir: &Path, run_id: &str) -> bool {
