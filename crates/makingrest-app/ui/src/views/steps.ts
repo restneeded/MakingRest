@@ -78,6 +78,10 @@ interface Handoff {
   input: HTMLTextAreaElement | null;
   /** Its own Now line: what this executor is doing right now. */
   now: HTMLElement | null;
+  /** Stops this executor alone, shown while it works in a live run. */
+  stopBtn: HTMLButtonElement | null;
+  /** Its stop was asked for and it has not ended yet. */
+  stopping: boolean;
 }
 
 /** The pending call the Now line talks about. `executor` is set when an executor runs it. */
@@ -169,11 +173,13 @@ export class Timeline {
 
   /** `nested` is an executor's timeline. `chats`, for the planner's, is where each
    *  executor's chat goes; without it they sit under the calls that started them. `say`
-   *  sends the person's message to one executor. */
+   *  sends the person's message to one executor, and `halt` stops one, leaving the
+   *  planner and the others going. */
   constructor(
     private readonly nested = false,
     private readonly chats: HTMLElement | null = null,
     private readonly say: ((executor: number, text: string) => Promise<void>) | null = null,
+    private readonly halt: ((executor: number) => Promise<void>) | null = null,
   ) {
     this.el = h(nested ? "div.timeline.nested" : "div.timeline");
   }
@@ -223,10 +229,15 @@ export class Timeline {
   /** Paints each executor chat's own Now line from its own calls and its own draft. */
   paintNows(running: boolean, stopping: boolean, draft: DraftView | null) {
     for (const x of this.handoffs.values()) {
+      if (x.stopBtn) {
+        x.stopBtn.hidden = !!x.end || !running || stopping;
+        x.stopBtn.disabled = x.stopping;
+        x.stopBtn.textContent = x.stopping ? "Stopping\u2026" : "Stop";
+      }
       if (!x.now) continue;
       if (x.end || !running) { clear(x.now); continue; }
       clear(x.now, nowLine({
-        running, stopping, status: "running", detail: null, pending: x.timeline.running(),
+        running, stopping: stopping || x.stopping, status: "running", detail: null, pending: x.timeline.running(),
         draft: draft && draft.executor === x.number ? { ...draft, executor: undefined } : null,
         lastEventMs: x.timeline.lastEventMs, step: x.timeline.lastStep,
       }));
@@ -554,6 +565,29 @@ export class Timeline {
         type: "button", title: "Open or fold this executor's chat",
         onclick: () => setOpen(!el.classList.contains("open")),
       }, head);
+      // Stops this executor alone. The planner hears that you stopped it and goes on.
+      let stopBtn: HTMLButtonElement | null = null;
+      if (this.halt) {
+        const halt = this.halt;
+        stopBtn = h("button.btn.btn-line.exec-stop", {
+          type: "button", hidden: true,
+          title: "Stop this executor only. What it changed so far is kept, and the planner goes on without it.",
+          onclick: async () => {
+            const x = this.handoffs.get(number);
+            if (!x || x.stopping || x.end) return;
+            x.stopping = true;
+            stopBtn!.disabled = true;
+            stopBtn!.textContent = "Stopping\u2026";
+            try {
+              await halt(number);
+            } catch {
+              x.stopping = false;
+              stopBtn!.disabled = false;
+              stopBtn!.textContent = "Stop";
+            }
+          },
+        }, "Stop") as HTMLButtonElement;
+      }
       // Its own message box: what is typed here goes to this executor alone.
       let input: HTMLTextAreaElement | null = null;
       let composer: HTMLElement | null = null;
@@ -583,12 +617,12 @@ export class Timeline {
           h("button.btn.btn-dark", { type: "button", onclick: () => void send() }, "Send"));
       }
       // Laid out like the planner's chat: head, Now line, plan, steps, message box.
-      el.append(bar, close, h("div.exec-body", now, planBox, trail, composer), paneGrip(el));
+      el.append(bar, ...(stopBtn ? [stopBtn] : []), close, h("div.exec-body", now, planBox, trail, composer), paneGrip(el));
       const link = h("button.handoff-link", {
         type: "button", title: "Show this executor's chat",
         onclick: () => { show(true); setOpen(true); el.scrollIntoView({ behavior: "smooth", block: "nearest" }); },
       });
-      handoff = { number, task, model: "", end: null, timeline, el, setOpen, show, head, planBox, planKey: "", trail, link, input, now };
+      handoff = { number, task, model: "", end: null, timeline, el, setOpen, show, head, planBox, planKey: "", trail, link, input, now, stopBtn, stopping: false };
       this.chats.append(el);
       this.chats.classList.add("has-chats");
       if (slot) {
@@ -603,7 +637,7 @@ export class Timeline {
       const el = h("details.handoff", { open: true }, h("summary", head), timeline.el) as HTMLDetailsElement;
       const setOpen = (open: boolean) => { el.open = open; };
       const show = (_shown: boolean) => {};
-      handoff = { number, task, model: "", end: null, timeline, el, setOpen, show, head, planBox: null, planKey: "", trail: null, link: null, input: null, now: null };
+      handoff = { number, task, model: "", end: null, timeline, el, setOpen, show, head, planBox: null, planKey: "", trail: null, link: null, input: null, now: null, stopBtn: null, stopping: false };
       if (slot) {
         const last = slot.handoffs[slot.handoffs.length - 1];
         (last ? last.el : slot.el).after(el);
@@ -625,6 +659,7 @@ export class Timeline {
     handoff.el.classList.toggle("problem", bad);
     handoff.el.classList.toggle("working", !handoff.end);
     handoff.el.classList.toggle("ended", !!handoff.end);
+    if (handoff.end && handoff.stopBtn) handoff.stopBtn.hidden = true;
     const parts = () => [
       h("span.handoff-who", `Executor ${handoff.number}`),
       handoff.task ? h("span.handoff-task", short(handoff.task, 90)) : null,

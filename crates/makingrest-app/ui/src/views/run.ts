@@ -105,6 +105,13 @@ export function runView(app: App, id: string): HTMLElement {
       toast(errorText(e), true);
       throw e; // keeps the text in the executor's box
     }
+  }, async (executor) => {
+    try {
+      toast(await api.stop(id, executor) || `Asked executor ${executor} to stop`);
+    } catch (e) {
+      toast(errorText(e), true);
+      throw e;
+    }
   });
   const timeline = steps.el;
   // Which rows show, kept between runs and sessions.

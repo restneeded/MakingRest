@@ -321,13 +321,21 @@ async fn send_message(
 }
 
 /// Asks a run to stop with `makingrest stop`, the same switch the CLI and the hotkey use.
+/// With `executor`, only that executor of the run stops, and its planner goes on.
 #[tauri::command]
-async fn stop_run(state: State<'_, AppState>, id: String) -> Result<String, String> {
+async fn stop_run(
+    state: State<'_, AppState>,
+    id: String,
+    executor: Option<u32>,
+) -> Result<String, String> {
     if !backend::valid_run_id(&id) {
         return Err(format!("`{id}` is not a run id"));
     }
     let cli = state.cli()?;
-    let args = ["stop".to_string(), "--run".into(), id];
+    let mut args = vec!["stop".to_string(), "--run".into(), id];
+    if let Some(number) = executor {
+        args.extend(["--executor".into(), number.to_string()]);
+    }
     let dir = state.state_dir.clone();
     tauri::async_runtime::spawn_blocking(move || backend::run_cli(&cli, &args, &dir))
         .await
