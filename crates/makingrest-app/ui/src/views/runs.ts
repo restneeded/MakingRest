@@ -70,7 +70,7 @@ export function runsView(app: App): HTMLElement {
         h("td", String(r.steps)),
         tokenCell(r),
         memoryCell(r),
-        h("td", status(isActive(r) ? "running" : r.status), r.resumable && !isActive(r) ? h("span.sub", "can resume") : null))))));
+        h("td", status(isActive(r) ? "running" : r.status), r.resumable && !isActive(r) && r.status !== "finished" && r.status !== "verified" ? h("span.sub", "can resume") : null))))));
   }
 
   async function load() {

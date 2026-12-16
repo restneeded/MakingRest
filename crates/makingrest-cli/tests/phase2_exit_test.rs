@@ -199,9 +199,15 @@ fn failing_test_is_recorded_survives_a_kill_and_ends_verified() {
     assert!(log_text.contains("check #1 (claim): passed"), "{log_text}");
     assert!(log_text.contains("run ended: verified"), "{log_text}");
 
-    // A finished run cannot be resumed again.
+    // A finished run can be resumed again, to carry it on: it goes back to the model
+    // rather than ending at once on its passing check. The script has no replies left.
     let again = run(&["resume", "--run", &run_id, "--quiet"], state.path());
-    assert_eq!(again.status.code(), Some(1), "{}", shown(&again));
+    assert_ne!(again.status.code(), Some(1), "{}", shown(&again));
+    assert!(
+        String::from_utf8_lossy(&again.stdout).contains("no scripted replies left"),
+        "{}",
+        shown(&again)
+    );
 }
 
 #[test]

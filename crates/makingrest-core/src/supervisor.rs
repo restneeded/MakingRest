@@ -1504,12 +1504,10 @@ pub fn resume_run(
         .run_dir
         .as_deref()
         .map_or(0, |dir| inbox::pending(dir).len());
-    if record.status.is_done() && queued == 0 {
-        return Err(SupervisorError::Setup(format!(
-            "run `{run_id}` already ended as {}. Send it a message with `makingrest say` to continue it.",
-            record.status.as_str()
-        )));
-    }
+    // A run that ended done, resumed with no message, is one the person wants carried on:
+    // it goes on rather than ending again as soon as its checks pass.
+    let reopened = record.status.is_done() && queued == 0;
+    let carry_on = queued > 0 || reopened;
     if settings.run_dir.as_deref().is_some_and(inbox::is_live) {
         return Err(SupervisorError::Setup(format!(
             "run `{run_id}` is running right now. Send it a message with `makingrest say` instead."
@@ -1571,7 +1569,7 @@ pub fn resume_run(
     if sup.contract.criteria.is_empty() {
         if let Some(claim) = &open_claim {
             sup.tasks.settle_claim(claim.id, "accepted")?;
-            if queued == 0 {
+            if !carry_on {
                 early = Some(Outcome::Finished {
                     summary: claim.summary.clone(),
                 });
@@ -1583,18 +1581,26 @@ pub fn resume_run(
             sup.tasks
                 .settle_claim(claim.id, if all { "accepted" } else { "rejected" })?;
         }
-        if all && queued == 0 {
+        if all && !carry_on {
             early = Some(Outcome::Verified {
                 summary: open_claim.map_or_else(
                     || "Every check passed when the run was resumed.".to_string(),
                     |c| c.summary,
                 ),
             });
-        } else {
+        } else if !reopened {
             sup.pending_notes.push(format!(
                 "This run was stopped and has now been resumed. The runtime ran the checks again.\n{report}"
             ));
+        } else {
+            sup.pending_notes.push(format!("The runtime ran the checks again.\n{report}"));
         }
+    }
+    if reopened {
+        sup.pending_notes.push(format!(
+            "The person resumed this run after it ended as {}, so they want it carried on. Look over the goal and the work as it stands: finish what is left undone, fix what is wrong or weak, and finish again when the work is truly done.",
+            record.status.as_str()
+        ));
     }
     if early.is_none() {
         sup.flush_notes()?;
@@ -8815,10 +8821,6 @@ mod tests {
         );
         assert!(matches!(first.outcome, Outcome::Finished { .. }));
 
-        // Without a message, an ended run stays ended.
-        let mut idle = script(json!([]));
-        assert!(h.try_resume(&mut idle, in_run_dir(&h)).is_err());
-
         inbox::push(&h.path("rd"), "also write notes.txt").unwrap();
         let mut model = script(json!([
             call(
@@ -8842,6 +8844,31 @@ mod tests {
         );
         // The step budget is fresh for the follow up.
         assert_eq!(second.steps, 3);
+    }
+
+    #[test]
+    fn a_finished_run_resumed_without_a_message_carries_on() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("make done.txt", 10, 600);
+        contract.add_command(file_exists_check(), 0);
+        let mut model = script(json!([
+            call("write_file", json!({"path": "done.txt", "content": "x"})),
+            call("finish", json!({"summary": "made it"})),
+        ]));
+        let first = h.start(&mut model, contract, in_run_dir(&h));
+        assert!(matches!(first.outcome, Outcome::Verified { .. }), "{:?}", first.outcome);
+
+        // Its check passes, but a resume by the person does not end it at once.
+        let mut model = script(json!([
+            call("write_file", json!({"path": "more.txt", "content": "more"})),
+            call("finish", json!({"summary": "and more"})),
+        ]));
+        let again = h.try_resume(&mut model, in_run_dir(&h)).unwrap();
+        assert!(matches!(again.outcome, Outcome::Verified { .. }), "{:?}", again.outcome);
+        assert!(h.path("more.txt").exists());
+        let told = user_texts(&model, 0).join("\n");
+        assert!(told.contains("The person resumed this run after it ended as verified"), "{told}");
+        assert!(!told.contains("This run was stopped"), "{told}");
     }
 
     #[test]
