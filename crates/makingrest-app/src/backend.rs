@@ -720,7 +720,8 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
             {
                 summary.executor = Some(spec.to_string());
             }
-            summary.resumable = !record.status.is_done() && !live;
+            // A finished run can be resumed too, to carry it on.
+            summary.resumable = !live;
             summary.max_steps = Some(record.contract.max_steps);
             summary.status = match record.status {
                 RunStatus::Running
