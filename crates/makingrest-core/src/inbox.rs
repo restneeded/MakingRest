@@ -82,6 +82,30 @@ pub fn take_compact_request(run_dir: &Path) -> bool {
     fs::remove_file(compact_path(run_dir)).is_ok()
 }
 
+fn executor_model_path(run_dir: &Path) -> PathBuf {
+    run_dir.join("executor_model.request")
+}
+
+/// Asks a running planner to hand its work to executors on the model `spec` from its
+/// next handoff on.
+pub fn request_executor_model(run_dir: &Path, spec: &str) -> Result<(), String> {
+    let path = executor_model_path(run_dir);
+    fs::write(&path, spec).map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
+/// The executor model asked for, clearing the request.
+pub fn take_executor_model(run_dir: &Path) -> Option<String> {
+    let path = executor_model_path(run_dir);
+    let spec = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    Some(spec.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Drops a request no running planner took, so it cannot undo a later change.
+pub fn clear_executor_model(run_dir: &Path) {
+    let _ = fs::remove_file(executor_model_path(run_dir));
+}
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Queues a message for the run. Returns its id.

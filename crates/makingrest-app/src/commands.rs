@@ -343,6 +343,26 @@ async fn stop_run(
         .map(|out| out.trim().to_string())
 }
 
+/// Changes the model a planner's run hands its work to, with `makingrest set-executor`:
+/// a running run takes it at its next handoff, a stopped one when it is resumed.
+#[tauri::command]
+async fn set_executor(state: State<'_, AppState>, id: String, model: String) -> Result<String, String> {
+    if !backend::valid_run_id(&id) {
+        return Err(format!("`{id}` is not a run id"));
+    }
+    let model = model.trim().to_string();
+    if !model.contains(':') {
+        return Err("The executor needs the form provider:model, such as anthropic:claude-haiku-5-5.".into());
+    }
+    let cli = state.cli()?;
+    let args = vec!["set-executor".to_string(), "--run".into(), id, "--model".into(), model];
+    let dir = state.state_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || backend::run_cli(&cli, &args, &dir))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|out| out.trim().to_string())
+}
+
 /// Asks a running run to compact its conversation at the start of its next step.
 #[tauri::command]
 async fn compact_run(state: State<'_, AppState>, id: String) -> Result<(), String> {
@@ -713,6 +733,7 @@ pub fn run_app() {
             resume_run,
             send_message,
             stop_run,
+            set_executor,
             compact_run,
             list_windows,
             memory_list,

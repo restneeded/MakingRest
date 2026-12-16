@@ -1251,6 +1251,9 @@ struct Supervisor<'a> {
     reflector: Option<&'a mut dyn ModelProvider>,
     /// The executor. With one, this run's model is the planner.
     executor: Option<&'a mut dyn ModelProvider>,
+    /// The executor the person changed to during this session, used in place of
+    /// `executor` from then on.
+    own_executor: Option<Box<dyn ModelProvider>>,
     /// The planner, when this run is an executor's.
     planner: Option<&'a mut dyn ModelProvider>,
     launcher: Option<&'a dyn Launcher>,
@@ -1720,6 +1723,7 @@ impl<'a> Supervisor<'a> {
             judge: services.judge,
             reflector: services.reflector,
             executor: services.executor,
+            own_executor: None,
             planner: services.planner,
             launcher: services.launcher,
             stop: services.stop,
@@ -1963,6 +1967,51 @@ impl<'a> Supervisor<'a> {
             EventKind::ToolCall,
             json!({"step": step, "id": call.id, "name": call.name, "arguments": call.arguments}),
         )
+    }
+
+    /// Takes a change of executor model the person asked for (`makingrest set-executor`
+    /// or the app) while the run went. Executors started from now on run on it, in this
+    /// process and side by side, and a resume keeps it.
+    fn take_executor_change(&mut self) -> Result<(), SupervisorError> {
+        if self.settings.executor_of.is_some() || self.executor.is_none() {
+            return Ok(());
+        }
+        let Some(spec) = self
+            .settings
+            .run_dir
+            .as_deref()
+            .and_then(inbox::take_executor_model)
+        else {
+            return Ok(());
+        };
+        let made = match self.launcher {
+            Some(launcher) => launcher.executor_model(&spec),
+            None => Err("this run cannot change its executor while it goes".into()),
+        };
+        match made {
+            Ok(model) => {
+                let name = model.name().to_string();
+                self.own_executor = Some(model);
+                self.settings.executor_spec = Some(spec.clone());
+                let stored = serde_json::to_value(&self.settings)
+                    .map_err(|e| SupervisorError::Setup(e.to_string()))?;
+                self.tasks.save_settings(&self.run_id, &stored)?;
+                self.event(
+                    EventKind::Settings,
+                    json!({"executor": spec, "model": name, "step": self.steps}),
+                )?;
+                self.pending_notes.push(format!(
+                    "The person changed the executor model to {name}. Executors you hand work to from now on run on it; one already working keeps its model."
+                ));
+            }
+            Err(error) => {
+                self.event(
+                    EventKind::Settings,
+                    json!({"executor": spec, "error": error, "step": self.steps}),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn save(&mut self) -> Result<(), SupervisorError> {
@@ -2474,6 +2523,7 @@ impl<'a> Supervisor<'a> {
                 return Ok(end);
             }
             self.take_messages()?;
+            self.take_executor_change()?;
             self.steps += 1;
             let step = self.steps;
             self.step_screen = None;
@@ -3029,6 +3079,7 @@ impl<'a> Supervisor<'a> {
         call: &ToolCall,
     ) -> Result<Option<Outcome>, SupervisorError> {
         self.log_call(step, call)?;
+        self.take_executor_change()?;
         let mut args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
         self.fill_task_from_step(&mut args);
         let mut ask = match delegate::parse_delegate(&args, self.state.plan.len()) {
@@ -3117,8 +3168,12 @@ impl<'a> Supervisor<'a> {
         } else {
             None
         };
-        let Some(executor) = self.executor.as_deref_mut() else {
-            return Ok(None);
+        let executor: &mut dyn ModelProvider = match self.own_executor.as_deref_mut() {
+            Some(own) => own,
+            None => match self.executor.as_deref_mut() {
+                Some(e) => e,
+                None => return Ok(None),
+            },
         };
         let window = executor.capabilities().context_window as usize;
         let window = (window > 0).then_some(window);
@@ -3304,6 +3359,7 @@ impl<'a> Supervisor<'a> {
         call: &ToolCall,
     ) -> Result<Option<Outcome>, SupervisorError> {
         self.log_call(step, call)?;
+        self.take_executor_change()?;
         let mut args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
         // A task for a plan step that does not say what it owns owns the step's area.
         if let Some(tasks) = args.get_mut("tasks").and_then(Value::as_array_mut) {
@@ -9351,6 +9407,109 @@ mod tests {
         assert!(!first.contains("The person stopped"), "{content}");
         assert!(second.contains("The person stopped this executor run"), "{content}");
         assert!(!user_texts(&planner, 2).join("\n").contains("without finishing"));
+    }
+
+    /// Launches nothing, and makes the executor the person changes to.
+    struct SwapLauncher {
+        next: std::cell::RefCell<Option<FakeModel>>,
+        asked: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl crate::parallel::Launcher for SwapLauncher {
+        fn launch(
+            &self,
+            _launch: &crate::parallel::ExecutorLaunch,
+        ) -> Result<Box<dyn crate::parallel::ExecutorProcess>, String> {
+            Err("not in this test".into())
+        }
+        fn stop_run(&self, _run_id: &str) {}
+        fn executor_model(&self, spec: &str) -> Result<Box<dyn ModelProvider>, String> {
+            self.asked.borrow_mut().push(spec.to_string());
+            match self.next.borrow_mut().take() {
+                Some(model) => Ok(Box::new(model)),
+                None => Err(format!("no model {spec}")),
+            }
+        }
+    }
+
+    #[test]
+    fn the_person_changes_the_executor_and_the_next_handoff_uses_it() {
+        let mut h = Harness::new();
+        let exists = |name: &str| {
+            if cfg!(windows) {
+                format!("if (Test-Path {name}) {{ exit 0 }} else {{ exit 1 }}")
+            } else {
+                format!("test -f {name}")
+            }
+        };
+        let handoff = |name: &str, step: u32| {
+            json!({
+                "task": format!("Create {name}.txt containing {name}."),
+                "step": step,
+                "owns": [format!("{name}.txt")],
+                "detail": format!("{name}.txt is one of two fixture files; only the checks read it, so write nothing else."),
+                "actions": [format!("Create {name}.txt in the folder's top"), format!("In {name}.txt, write the single line {name}")],
+            })
+        };
+        // A lone handoff is sent back once, in case it splits; sent again, it goes.
+        let mut planner = script(json!([
+            call("update_plan", json!({"brief": "Two plain text files in an empty test folder. Each holds one short line; nothing reads them but the checks, and b.txt is made only after a.txt.", "steps": [
+                {"title": "Make a.txt", "checks": [exists("a.txt")]},
+                {"title": "Make b.txt", "checks": [exists("b.txt")]},
+            ]})),
+            call("delegate", handoff("a", 1)),
+            call("delegate", handoff("a", 1)),
+            call("delegate", handoff("b", 2)),
+            call("delegate", handoff("b", 2)),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        // The first executor writes a.txt and, as the window would while it works, asks
+        // for another executor.
+        let mut first = script(json!([
+            call("write_file", json!({"path": "a.txt", "content": "a"})),
+            call("write_file", json!({"path": "rd/executor_model.request", "content": "fake:second.json"})),
+            call("finish", json!({"summary": "made a"})),
+        ]));
+        let second = script(json!([
+            call("write_file", json!({"path": "b.txt", "content": "b"})),
+            call("finish", json!({"summary": "made b"})),
+        ]));
+        let mut s = in_run_dir(&h);
+        s.executor_spec = Some("fake:first.json".into());
+        let launcher = SwapLauncher {
+            next: std::cell::RefCell::new(Some(second)),
+            asked: Default::default(),
+        };
+        let services = Services {
+            model: &mut planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut first),
+            planner: None,
+            launcher: Some(&launcher),
+        };
+        let report = start_run(services, "run-1", GoalContract::new("two files", 30, 600), &[], s).unwrap();
+        assert!(matches!(report.outcome, Outcome::Finished { .. }), "{:?}", report.outcome);
+        assert_eq!(*launcher.asked.borrow(), vec!["fake:second.json".to_string()], "{:?}", h.events(EventKind::ToolResult));
+        // The first executor did only the first handoff; the second made b.txt.
+        assert_eq!(first.requests().len(), 3);
+        assert_eq!(std::fs::read_to_string(h.path("b.txt")).unwrap_or_default(), "b", "{:?}", h.events(EventKind::ToolResult));
+        let changed = h.events(EventKind::Settings);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0]["executor"], "fake:second.json");
+        // A resume builds the new one.
+        let stored = h.tasks.run("run-1").unwrap().unwrap().settings;
+        assert_eq!(stored["executor_spec"], "fake:second.json");
+        let told = (0..planner.requests().len()).flat_map(|i| user_texts(&planner, i)).collect::<Vec<_>>().join("\n");
+        assert!(told.contains("The person changed the executor model"), "{told}");
+        assert!(!h.path("rd/executor_model.request").exists());
     }
 
     fn run_parallel(

@@ -15,6 +15,8 @@ pub struct ProcessLauncher {
     pub state_dir: PathBuf,
     /// The config file the planner read, so its executors read the same one.
     pub config: Option<PathBuf>,
+    /// The config itself, for an executor model the person changes to during the run.
+    pub models: makingrest_models::config::Config,
 }
 
 impl Launcher for ProcessLauncher {
@@ -62,6 +64,13 @@ impl Launcher for ProcessLauncher {
         if run_dir.is_dir() {
             let _ = fs::write(run_dir.join(crate::desktop_cmd::STOP_FILE), "");
         }
+    }
+
+    fn executor_model(
+        &self,
+        spec: &str,
+    ) -> Result<Box<dyn makingrest_models::ModelProvider>, String> {
+        crate::build_executor(spec, &self.models, 0)
     }
 }
 

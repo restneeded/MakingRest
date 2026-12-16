@@ -55,6 +55,15 @@ pub trait Launcher {
     fn launch(&self, launch: &ExecutorLaunch) -> Result<Box<dyn ExecutorProcess>, String>;
     /// Asks a run started by an earlier process, which may still be going, to stop.
     fn stop_run(&self, run_id: &str);
+    /// Makes the model for executors run inside the planner's process, when the person
+    /// changes the executor during a run.
+    fn executor_model(
+        &self,
+        spec: &str,
+    ) -> Result<Box<dyn makingrest_models::ModelProvider>, String> {
+        let _ = spec;
+        Err("this run cannot change its executor while it goes".into())
+    }
 }
 
 /// An executor run going in another process.

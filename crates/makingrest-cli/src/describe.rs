@@ -170,6 +170,14 @@ pub fn line(event: &Event) -> String {
             };
             format!("desktop {}: {state}", str_field(d, "tool"))
         }
+        EventKind::Settings => match d["error"].as_str() {
+            Some(error) => format!(
+                "executor not changed to {}: {}",
+                str_field(d, "executor"),
+                shorten(error, 160)
+            ),
+            None => format!("executor changed to {}", str_field(d, "model")),
+        },
         EventKind::Compaction => format!(
             "context reset ({}): about {} tokens down to {}",
             str_field(d, "reason").replace('_', " "),
