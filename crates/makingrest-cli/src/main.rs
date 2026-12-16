@@ -186,6 +186,19 @@ enum Command {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
+    /// Change the model a planner's run hands its work to. A running run takes it at its
+    /// next handoff; a stopped one uses it when it is resumed.
+    SetExecutor {
+        #[arg(long)]
+        run: String,
+        /// The executor model, as <provider>:<model>.
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
     /// Ask a running run to stop before its next step or desktop action.
     Stop {
         #[arg(long)]
@@ -535,6 +548,12 @@ fn main() -> ExitCode {
         Command::Drive(args) => desktop_cmd::cmd_drive(args),
         Command::VerifyVisual(args) => desktop_cmd::cmd_verify_visual(args),
         Command::Say(args) => cmd_say(args),
+        Command::SetExecutor {
+            run,
+            model,
+            config,
+            state_dir,
+        } => cmd_set_executor(&run, &model, config, state_dir),
         Command::Status { run, state_dir } => cmd_status(&run, state_dir),
         Command::Stop {
             run,
@@ -1352,6 +1371,7 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
     let launcher = launch::ProcessLauncher {
         state_dir: state_dir.clone(),
         config: Some(config_file.clone()).filter(|p| p.is_file()),
+        models: config.clone(),
     };
     let mut ctx = ToolContext::new(workdir);
     ctx.shell_timeout = args.shell_timeout;
@@ -1644,6 +1664,62 @@ fn print_debrief(state_dir: &Path, run_id: &str) {
     }
 }
 
+/// `set-executor`: changes the executor of a planner's run, now or for its resume.
+fn cmd_set_executor(
+    run: &str,
+    model: &str,
+    config: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+) -> Result<ExitCode, String> {
+    if !valid_run_id(run) {
+        return Err(format!("`{run}` is not a run id"));
+    }
+    let state_dir = state_dir_or_default(state_dir)?;
+    let (config, _) = load_config(config, &state_dir)?;
+    let tasks = TaskStore::open(&state_dir.join(GOALS_DB)).map_err(|e| e.to_string())?;
+    let record = tasks
+        .run(run)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no run `{run}` under {}", state_dir.display()))?;
+    let mut settings: SupervisorSettings = serde_json::from_value(record.settings.clone())
+        .map_err(|e| format!("the stored settings for this run are not readable: {e}"))?;
+    if let Some(of) = &settings.executor_of {
+        return Err(format!(
+            "`{run}` is an executor of run {}. Change the executor on that run",
+            of.run
+        ));
+    }
+    if settings.executor_spec.is_none() {
+        return Err(format!(
+            "run `{run}` does all its work with one model and hands nothing to an executor"
+        ));
+    }
+    let spec = storable_spec(&parse_model_spec(model)?, model)?;
+    // Built once here, so a model without a key or tool calls is refused now rather
+    // than in the middle of the run.
+    let built = build_executor(&spec, &config, 0)?;
+    let run_dir = paths::run_dir(&state_dir, run);
+    if inbox::is_live(&run_dir) {
+        inbox::request_executor_model(&run_dir, &spec)?;
+        println!(
+            "run {run} hands its work to {} from its next handoff. An executor already working keeps its model",
+            built.name()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    inbox::clear_executor_model(&run_dir);
+    settings.executor_spec = Some(spec);
+    let stored = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
+    tasks
+        .save_settings(run, &stored)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "run {run} is not going. It hands its work to {} when it is resumed",
+        built.name()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
     if !valid_run_id(&args.run) {
         return Err(format!("`{}` is not a run id", args.run));
@@ -1832,6 +1908,7 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
         launcher: Some(&launch::ProcessLauncher {
             state_dir: state_dir.clone(),
             config: Some(config_file.clone()).filter(|p| p.is_file()),
+            models: config.clone(),
         }),
     };
     let report = resume_run(

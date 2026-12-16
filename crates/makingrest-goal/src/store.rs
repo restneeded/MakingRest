@@ -370,6 +370,17 @@ impl TaskStore {
         Ok(())
     }
 
+    /// Replaces the stored settings, for example when the person changes the executor.
+    pub fn save_settings(&self, run_id: &str, settings: &Value) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "UPDATE runs SET settings = ?1, updated_at = ?2 WHERE run_id = ?3",
+                params![settings.to_string(), now_ms(), run_id],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
     /// Replaces the stored contract, for example when a resume sets a new step limit.
     pub fn save_contract(&self, run_id: &str, contract: &Value) -> Result<(), StoreError> {
         self.conn

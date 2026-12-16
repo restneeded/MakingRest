@@ -714,6 +714,12 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
             }
             summary.project = Some(record.project.clone());
             summary.detail = record.detail.clone();
+            // The stored executor, which the person may have changed since the start.
+            if summary.executor.is_some()
+                && let Some(spec) = record.settings["executor_spec"].as_str()
+            {
+                summary.executor = Some(spec.to_string());
+            }
             summary.resumable = !record.status.is_done() && !live;
             summary.max_steps = Some(record.contract.max_steps);
             summary.status = match record.status {

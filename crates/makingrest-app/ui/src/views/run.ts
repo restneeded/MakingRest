@@ -2,6 +2,8 @@ import { api, DraftView, RoleTokens, RunDetail, Task, TokenStats } from "../api"
 import { runMemoryCard } from "./memory";
 import { Timeline, nowLine, paneGrip, planPanel, setResultReader } from "./steps";
 import { h, clear, status, short, when, duration, toast, errorText, count, costText } from "../dom";
+import { modelPicker } from "../model-picker";
+import type { Provider } from "../api";
 import type { App } from "../main";
 
 // Screenshots come as data URLs, shrunk by the backend to the size they are shown at:
@@ -244,6 +246,47 @@ export function runView(app: App, id: string): HTMLElement {
     });
   }
 
+  // The executor can be changed while the run goes or while it is stopped. The picker is
+  // made once and put back into the head each time it is drawn, so it stays open while
+  // the head redraws for new steps.
+  let pickerProviders: Provider[] = [];
+  let pickerSuggestions: string[] = [];
+  let executorShown = "";
+  let changingExecutor = false;
+  const executorPick = modelPicker({
+    value: "",
+    providers: () => pickerProviders,
+    suggestions: () => pickerSuggestions,
+    extra: () => [executorShown],
+    onChange: (spec) => void changeExecutor(spec),
+  });
+  executorPick.el.classList.add("exec-model-pick");
+  let pickerLoaded = false;
+  function loadPicker() {
+    if (pickerLoaded) return;
+    pickerLoaded = true;
+    Promise.all([api.models(), api.settings()]).then(([models, settings]) => {
+      pickerSuggestions = models;
+      pickerProviders = settings.providers;
+      executorPick.update();
+    }).catch(() => { pickerLoaded = false; });
+  }
+  async function changeExecutor(spec: string) {
+    if (!spec || spec === executorShown || changingExecutor) { executorPick.set(executorShown); return; }
+    changingExecutor = true;
+    try {
+      toast(await api.setExecutor(id, spec) || "Executor changed");
+      executorShown = spec;
+      barKey = "";
+      if (detail) { detail.summary.executor = spec; renderHead(detail); }
+    } catch (e) {
+      executorPick.set(executorShown);
+      toast(errorText(e), true);
+    } finally {
+      changingExecutor = false;
+    }
+  }
+
   // The bar is only rebuilt when what it shows changes, so the step limit box keeps its
   // focus and what the person is typing while the page polls.
   let barKey = "";
@@ -276,10 +319,22 @@ export function runView(app: App, id: string): HTMLElement {
         h("h1", s.goal || "Untitled run"),
         h("div.meta",
           h("span", h("b", s.executor ? "Planner" : "Model"), s.model || "?"),
-          s.executor ? h("span", h("b", "Executor"), s.executor) : null,
+          s.executor ? executorMeta(s.executor, running || s.resumable) : null,
           h("span", h("b", "Folder"), s.workdir || "?"),
           s.project ? h("span", h("b", "Memory scope"), s.project) : null,
           s.detail ? h("span", h("b", "Note"), short(s.detail, 160)) : null))));
+  }
+
+  /** The executor in the head: a picker while it can still change, else its name. */
+  function executorMeta(executor: string, changeable: boolean): HTMLElement {
+    if (!changeable) return h("span", h("b", "Executor"), executor);
+    loadPicker();
+    if (executor !== executorShown && !changingExecutor) {
+      executorShown = executor;
+      executorPick.set(executor);
+    }
+    return h("span.exec-model", { title: "Change the executor. A running run hands its next work to it; a stopped one uses it when resumed." },
+      h("b", "Executor"), executorPick.el);
   }
 
   // Resume lets the person set the step limit for the resumed session, prefilled with

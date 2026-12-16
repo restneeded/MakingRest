@@ -50,6 +50,9 @@ pub enum EventKind {
     /// planner's `usage`. It sits inside an `Executor` event, and its tokens count as the
     /// planner's.
     Advice,
+    /// The person changed a setting of the run while it went: `executor` is the model
+    /// executors run on from the next handoff.
+    Settings,
 }
 
 /// One line of the log.

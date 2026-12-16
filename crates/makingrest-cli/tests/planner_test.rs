@@ -157,3 +157,103 @@ fn a_planner_hands_off_two_steps_across_a_resume() {
     // Executor runs live inside the planner's run, not as runs of their own.
     assert_eq!(only_run_id(state.path()), run_id);
 }
+
+#[test]
+fn a_stopped_run_resumes_with_the_executor_it_was_changed_to() {
+    let work = tempfile::tempdir().unwrap();
+    let scripts = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let planner = scripts.path().join("planner.json");
+    let first = scripts.path().join("first.json");
+    let second = scripts.path().join("second.json");
+    fs::write(
+        &planner,
+        serde_json::to_string(&json!([
+            call(
+                "update_plan",
+                json!({"brief": "Two plain text files in an empty test folder. Each holds one short line; nothing reads them but the checks, and b.txt is made only after a.txt.", "steps": [
+                    {"title": "Make a.txt", "checks": [exists_check("a.txt")]},
+                    {"title": "Make b.txt", "checks": [exists_check("b.txt")]},
+                ]})
+            ),
+            call("delegate", handoff("a")),
+            call("delegate", handoff("a")),
+            call("delegate", handoff("b")),
+            call("delegate", handoff("b")),
+            call("finish", json!({"summary": "both files are there"})),
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &first,
+        serde_json::to_string(&json!([
+            call("write_file", json!({"path": "a.txt", "content": "a"})),
+            call("finish", json!({"summary": "made a.txt"})),
+            call("write_file", json!({"path": "b.txt", "content": "from the first"})),
+            call("finish", json!({"summary": "made b.txt"})),
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    // A fake script resumes after the replies the run already used, so the new one
+    // starts with two it skips.
+    fs::write(
+        &second,
+        serde_json::to_string(&json!([
+            {"text": "skipped"},
+            {"text": "skipped"},
+            call("write_file", json!({"path": "b.txt", "content": "from the second"})),
+            call("finish", json!({"summary": "made b.txt"})),
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let planner_spec = format!("fake:{}", planner.display());
+    let first_spec = format!("fake:{}", first.display());
+    let second_spec = format!("fake:{}", second.display());
+    let a = exists_check("a.txt");
+    let b = exists_check("b.txt");
+    let out = makingrest(
+        &[
+            "run", "--goal", "make a.txt and b.txt", "--model", &planner_spec,
+            "--executor", &first_spec, "--verify", &a, "--verify", &b,
+            "--max-steps", "3", "--workdir", work.path().to_str().unwrap(),
+        ],
+        state.path(),
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", shown(&out));
+    let run_id = only_run_id(state.path());
+
+    let changed = makingrest(
+        &["set-executor", "--run", &run_id, "--model", &second_spec],
+        state.path(),
+    );
+    assert!(changed.status.success(), "{}", shown(&changed));
+    assert!(
+        String::from_utf8_lossy(&changed.stdout).contains("when it is resumed"),
+        "{}",
+        shown(&changed)
+    );
+    // Changed again and back: the last change is the one the resume uses.
+    let other = makingrest(&["set-executor", "--run", &run_id, "--model", "fake"], state.path());
+    assert!(other.status.success(), "{}", shown(&other));
+    let back = makingrest(&["set-executor", "--run", &run_id, "--model", &second_spec], state.path());
+    assert!(back.status.success(), "{}", shown(&back));
+
+    let resumed = makingrest(
+        &["resume", "--run", &run_id, "--max-steps", "5"],
+        state.path(),
+    );
+    assert!(resumed.status.success(), "{}", shown(&resumed));
+    assert_eq!(
+        fs::read_to_string(work.path().join("b.txt")).unwrap(),
+        "from the second"
+    );
+
+    let unknown = makingrest(
+        &["set-executor", "--run", "20200101T000000Z-0000", "--model", &second_spec],
+        state.path(),
+    );
+    assert!(!unknown.status.success());
+}

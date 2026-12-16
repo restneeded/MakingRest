@@ -358,6 +358,11 @@ details.more[open] summary::before { content: '\2212'; }
 .exec-close { display: none; position: absolute; top: 4px; right: 8px; z-index: 1; width: 28px; height: 28px; padding: 0; font: inherit; font-size: 18px; line-height: 1; color: var(--mute); background: none; border: 0; cursor: pointer; }
 .exec-close:hover { color: var(--ink); }
 .exec-chat.ended > .exec-close { display: block; }
+.exec-model { display: inline-flex; align-items: center; gap: 6px; }
+.exec-model-pick { width: auto; }
+.exec-model-pick .picker-btn { width: auto; padding: 2px 8px; font-size: 13px; color: var(--ink-2); }
+.exec-model-pick .picker-pop { right: auto; width: 440px; max-height: 60vh; }
+.exec-model > b { margin-right: 0; }
 .exec-stop { position: absolute; top: 6px; right: 10px; z-index: 1; padding: 3px 10px; font-size: 12px; }
 .exec-stop[hidden] { display: none; }
 .exec-chat.working:has(> .exec-stop:not([hidden])) > .exec-head { padding-right: 96px; }

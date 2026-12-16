@@ -169,6 +169,8 @@ export const api = {
   send: (id: string, text: string, executor?: number) =>
     invoke<SendResult>("send_message", { id, text, executor: executor ?? null }),
   imagePreview: (path: string) => invoke<string>("image_preview", { path }),
+  /** Changes the executor model of a planner's run: now when it is going, else for its resume. */
+  setExecutor: (id: string, model: string) => invoke<string>("set_executor", { id, model }),
   /** Stops the run, or with `executor` only that executor of it. */
   stop: (id: string, executor?: number) => invoke<string>("stop_run", { id, executor: executor ?? null }),
   compact: (id: string) => invoke<void>("compact_run", { id }),

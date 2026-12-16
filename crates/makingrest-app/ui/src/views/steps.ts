@@ -390,6 +390,11 @@ export class Timeline {
       case "stuck":
         return this.row(e, "runtime", ".bad.problem", `Stuck, rung ${d.rung_number ?? ""}: ${String(d.rung || "").replace(/_/g, " ")}`,
           h("div.text", [d.description, d.detail].filter(Boolean).join(". ")));
+      case "settings":
+        return d.error
+          ? this.row(e, "runtime", ".bad.problem", `Executor not changed to ${d.executor ?? "?"}`, h("div.text", String(d.error)))
+          : this.row(e, "milestone", "", `Executor changed to ${d.model || d.executor || "?"}`,
+            h("div.text", "Work handed out from here on runs on it."));
       case "compaction":
         return this.row(e, "runtime", "", `Context reset: ${String(d.reason || "").replace(/_/g, " ")}`,
           h("div.text", `About ${count(d.before_tokens ?? 0)} tokens down to ${count(d.after_tokens ?? 0)}`));
