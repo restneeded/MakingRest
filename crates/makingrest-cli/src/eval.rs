@@ -278,6 +278,11 @@ pub struct CaseResult {
     pub delegated: bool,
     /// The run handed out work side by side, with delegate_parallel.
     pub side_by_side: bool,
+    /// The most memory the run's own process held, in bytes, where it can be read.
+    pub peak_bytes: Option<u64>,
+    /// The most memory the run's process and its executor processes held together, in
+    /// bytes, sampled while it went. Programs the run started, such as tests, are left out.
+    pub peak_tree_bytes: Option<u64>,
 }
 
 /// Reads what a finished run did from its log.
@@ -360,9 +365,18 @@ fn run_case(case: &Case, settings: &RunSettings, root: &Path) -> Result<CaseResu
         .spawn()
         .map_err(|e| format!("cannot start {}: {e}", settings.exe.display()))?;
     let limit = crate::parse_duration(&case.max_time).unwrap_or(Duration::from_secs(600)) + GRACE;
+    let exe_name = settings
+        .exe
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut peak_tree: Option<u64> = None;
     loop {
         if child.try_wait().map_err(|e| e.to_string())?.is_some() {
             break;
+        }
+        if let Some(now) = makingrest_tools::killtree::tree_working_set(child.id(), &exe_name) {
+            peak_tree = Some(peak_tree.unwrap_or(0).max(now));
         }
         if started.elapsed() > limit {
             let _ = child.kill();
@@ -376,8 +390,11 @@ fn run_case(case: &Case, settings: &RunSettings, root: &Path) -> Result<CaseResu
         run_id: run_id.clone(),
         seconds: started.elapsed().as_secs_f64(),
         end: "no end in the log".into(),
+        peak_bytes: makingrest_tools::killtree::peak_working_set(&child),
+        peak_tree_bytes: peak_tree,
         ..Default::default()
     };
+    drop(child);
     let checks = run_checks(&work, &case.checks);
     result.passed = checks.iter().all(|c| c.passed);
     result.checks = checks.into_iter().map(|c| (c.command, c.passed)).collect();
@@ -412,6 +429,14 @@ fn baseline_passes(path: &Path) -> Result<Vec<String>, String> {
         .filter(|c| c["passed"] == true)
         .filter_map(|c| c["name"].as_str().map(str::to_string))
         .collect())
+}
+
+fn megabytes(bytes: Option<u64>) -> Option<f64> {
+    bytes.map(|b| (b as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0)
+}
+
+fn megabytes_text(bytes: Option<u64>) -> String {
+    megabytes(bytes).map_or_else(|| "?".into(), |mb| format!("{mb:.0} MB"))
 }
 
 fn cost_of(totals: &usage::TokenTotals) -> String {
@@ -452,6 +477,8 @@ fn report_json(
             "seconds": (r.seconds * 10.0).round() / 10.0,
             "delegated": r.delegated,
             "side_by_side": r.side_by_side,
+            "peak_mb": megabytes(r.peak_bytes),
+            "peak_with_executors_mb": megabytes(r.peak_tree_bytes),
         })).collect::<Vec<_>>(),
     })
 }
@@ -476,8 +503,10 @@ fn report_markdown(results: &[CaseResult], passed_gate: bool, worse: &[String]) 
             worse.join(", ")
         ));
     }
-    md.push_str("| Case | Result | Run ended | Replies | Tokens | Cost | Seconds | Handed off |\n");
-    md.push_str("|---|---|---|---|---|---|---|---|\n");
+    md.push_str(
+        "| Case | Result | Run ended | Replies | Tokens | Cost | Seconds | Handed off | Peak memory |\n",
+    );
+    md.push_str("|---|---|---|---|---|---|---|---|---|\n");
     for r in results {
         let handed = if r.side_by_side {
             "side by side"
@@ -487,14 +516,15 @@ fn report_markdown(results: &[CaseResult], passed_gate: bool, worse: &[String]) 
             "no"
         };
         md.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {:.0} | {handed} |\n",
+            "| {} | {} | {} | {} | {} | {} | {:.0} | {handed} | {} |\n",
             r.name,
             if r.passed { "pass" } else { "fail" },
             r.end,
             r.totals.requests,
             r.totals.input + r.totals.output,
             cost_of(&r.totals),
-            r.seconds
+            r.seconds,
+            megabytes_text(r.peak_tree_bytes.or(r.peak_bytes)),
         ));
     }
     md
@@ -564,13 +594,14 @@ pub fn cmd_eval(args: EvalArgs) -> Result<ExitCode, String> {
     for case in &cases {
         let result = run_case(case, &settings, &root)?;
         println!(
-            "  {:<22} {}  {} replies, {} tokens, {}, {:.0}s{}",
+            "  {:<22} {}  {} replies, {} tokens, {}, {:.0}s, {} peak{}",
             result.name,
             if result.passed { "pass" } else { "FAIL" },
             result.totals.requests,
             result.totals.input + result.totals.output,
             cost_of(&result.totals),
             result.seconds,
+            megabytes_text(result.peak_tree_bytes.or(result.peak_bytes)),
             if result.side_by_side {
                 ", side by side"
             } else {

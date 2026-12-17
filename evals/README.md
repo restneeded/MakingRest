@@ -20,7 +20,7 @@ Run them with a model:
 makingrest eval --model openrouter:nvidia/nemotron-3-ultra-550b-a55b:free --executor openrouter:nvidia/nemotron-3.5-lightning:free
 ```
 
-Each case runs in a new git repository as its own `makingrest run`, with a new state folder for the whole eval, so memory from your own runs does not help. After each run, the eval runs the checks again itself instead of trusting the run. It prints one line per case, then writes `report.json` and `report.md`.
+Each case runs in a new git repository as its own `makingrest run`, with a new state folder for the whole eval, so memory from your own runs does not help. After each run, the eval runs the checks again itself instead of trusting the run. It prints one line per case, then writes `report.json` and `report.md`. Each case's line and report entry include the replies, tokens, cost and time it took, and the most memory it held: the run's process plus any executor processes it started, sampled while it went. Programs the run started, such as tests, do not count.
 
 The gate passes when at least `--min-pass` of the cases pass (0.8 by default). With `--baseline <earlier report.json>`, it also fails when a case that passed in the baseline fails now. The exit code is 0 when the gate passes, so a release script can stop on it.
 

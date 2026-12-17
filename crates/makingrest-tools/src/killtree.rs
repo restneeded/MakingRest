@@ -6,6 +6,38 @@
 
 use std::process::Child;
 
+/// The memory a process tree holds now: the working sets, in bytes, of `root` and of
+/// every process under it whose program file is named `exe` (case ignored), such as the
+/// executor processes a planner starts. Other programs in the tree, such as test runs,
+/// are left out. `None` where this cannot be read.
+pub fn tree_working_set(root: u32, exe: &str) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        Some(windows_tree::tree_working_set(root, exe))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (root, exe);
+        None
+    }
+}
+
+/// The most memory `child` held at once, in bytes, as the system counts it. It can be
+/// read after the child has exited, until the `Child` is dropped. `None` where this
+/// cannot be read.
+pub fn peak_working_set(child: &Child) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        windows_tree::peak_of(child.as_raw_handle())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = child;
+        None
+    }
+}
+
 /// Ends `child` and everything it started, then waits for it.
 pub fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
@@ -24,15 +56,24 @@ pub fn kill_tree(child: &mut Child) {
 #[cfg(windows)]
 mod windows_tree {
     use std::collections::{HashMap, HashSet};
-    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
+    };
 
     /// Parent process id by process id, for every process running now.
     fn parents() -> HashMap<u32, u32> {
+        table().into_iter().map(|(pid, (ppid, _))| (pid, ppid)).collect()
+    }
+
+    /// Parent process id and program file name by process id, for every process running
+    /// now.
+    fn table() -> HashMap<u32, (u32, String)> {
         let mut map = HashMap::new();
         // SAFETY: plain Win32 calls on a snapshot handle this function owns and closes.
         unsafe {
@@ -45,7 +86,15 @@ mod windows_tree {
             };
             if Process32FirstW(snapshot, &mut entry).is_ok() {
                 loop {
-                    map.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                    let name = &entry.szExeFile;
+                    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                    map.insert(
+                        entry.th32ProcessID,
+                        (
+                            entry.th32ParentProcessID,
+                            String::from_utf16_lossy(&name[..len]),
+                        ),
+                    );
                     if Process32NextW(snapshot, &mut entry).is_err() {
                         break;
                     }
@@ -76,6 +125,44 @@ mod windows_tree {
         order
     }
 
+    fn counters(handle: HANDLE) -> Option<PROCESS_MEMORY_COUNTERS> {
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `counters` is a properly sized buffer that lives through the call.
+        unsafe { GetProcessMemoryInfo(handle, &mut counters, counters.cb) }
+            .ok()
+            .map(|_| counters)
+    }
+
+    pub(crate) fn peak_of(raw: std::os::windows::io::RawHandle) -> Option<u64> {
+        counters(HANDLE(raw)).map(|c| c.PeakWorkingSetSize as u64)
+    }
+
+    pub(crate) fn tree_working_set(root: u32, exe: &str) -> u64 {
+        let table = table();
+        let parents: HashMap<u32, u32> = table.iter().map(|(&p, (pp, _))| (p, *pp)).collect();
+        tree(root, &parents)
+            .into_iter()
+            .filter(|pid| {
+                *pid == root
+                    || table
+                        .get(pid)
+                        .is_some_and(|(_, name)| name.eq_ignore_ascii_case(exe))
+            })
+            .filter_map(|pid| {
+                // SAFETY: the handle is opened here, used once, and closed.
+                unsafe {
+                    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+                    let size = counters(handle).map(|c| c.WorkingSetSize as u64);
+                    let _ = CloseHandle(handle);
+                    size
+                }
+            })
+            .sum()
+    }
+
     pub(crate) fn kill(root: u32) {
         for pid in tree(root, &parents()) {
             // SAFETY: the handle is opened here, used once, and closed.
@@ -91,6 +178,13 @@ mod windows_tree {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn this_process_reports_the_memory_it_holds() {
+            let me = std::process::id();
+            let now = tree_working_set(me, "no-such-program.exe");
+            assert!(now > 1024 * 1024, "{now}");
+        }
 
         #[test]
         fn descendants_come_before_their_parents() {
