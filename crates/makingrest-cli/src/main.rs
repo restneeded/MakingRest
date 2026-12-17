@@ -323,6 +323,10 @@ struct RunArgs {
     /// The planner's model, which answers this executor's questions.
     #[arg(long, hide = true, requires = "executor_of")]
     planner: Option<String>,
+    /// A file or folder another executor working beside this one owns, which the file
+    /// tools leave alone.
+    #[arg(long, hide = true, requires = "executor_of")]
+    keep_out: Vec<String>,
 }
 
 #[derive(Args)]
@@ -1376,6 +1380,7 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
     let mut ctx = ToolContext::new(workdir);
     ctx.shell_timeout = args.shell_timeout;
     ctx.cancel = Some(cancel_on(&stop));
+    ctx.keep_out = args.keep_out.clone();
     let mut echo = EchoLog {
         inner: log,
         quiet: args.quiet,

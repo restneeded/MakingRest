@@ -45,6 +45,9 @@ pub struct ToolContext {
     /// Asked while a long tool call runs. When it says yes, the call is cut short, so a
     /// person who stops the run does not wait for a slow command to finish.
     pub cancel: Option<Cancel>,
+    /// Files and folders, relative to `workdir`, that other executors working beside
+    /// this one own. `write_file` and `edit_file` leave them alone.
+    pub keep_out: Vec<String>,
 }
 
 impl ToolContext {
@@ -54,7 +57,29 @@ impl ToolContext {
             shell_timeout: DEFAULT_SHELL_TIMEOUT,
             output_cap: DEFAULT_OUTPUT_CAP,
             cancel: None,
+            keep_out: Vec::new(),
         }
+    }
+
+    /// Refuses a change to `path` (resolved) when another executor working beside this
+    /// one owns it. Upper and lower case count as the same, as on Windows.
+    pub fn check_keep_out(&self, path: &Path, requested: &str) -> Result<(), String> {
+        let key = |p: &Path| -> Vec<String> {
+            normalize(p)
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+                .collect()
+        };
+        let target = key(path);
+        for area in &self.keep_out {
+            let owned = key(&self.workdir.join(area.trim_end_matches(['/', '\\'])));
+            if !owned.is_empty() && target.starts_with(&owned) {
+                return Err(format!(
+                    "`{requested}` belongs to another executor working beside you at the same time ({area}); changing it here would clash with its work. Leave it, and if your task needs a change there, say so in your report."
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -295,6 +320,14 @@ mod tests {
         assert!(resolve_in_workdir(root, "../escape.txt").is_err());
         assert!(resolve_in_workdir(root, "a/../../escape.txt").is_err());
         assert!(resolve_in_workdir(root, "").is_err());
+        let mut ctx = ToolContext::new(root);
+        ctx.keep_out = vec!["report.py".into(), "pkg/".into()];
+        let at = |p: &str| ctx.check_keep_out(&resolve_in_workdir(root, p).unwrap(), p);
+        assert!(at("report.py").is_err());
+        assert!(at("Report.PY").is_err());
+        assert!(at("pkg/m.py").is_err());
+        assert!(at("cli.py").is_ok());
+        assert!(at("report.py.bak").is_ok());
         let other = tempfile::tempdir().unwrap();
         let outside = other.path().join("x.txt");
         assert!(resolve_in_workdir(root, outside.to_str().unwrap()).is_err());

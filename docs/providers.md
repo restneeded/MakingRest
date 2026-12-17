@@ -104,7 +104,7 @@ The start of each request is marked for Anthropic's prompt cache, which makes th
 prompt_cache = false
 ```
 
-**Streaming.** Every provider's replies stream by default: Anthropic's as message events, OpenAI style providers' with `"stream": true`, and Gemini's from `streamGenerateContent`. The run view shows a reply while it is written, and a long reply is not lost: many gateways drop a connection that stays quiet for a couple of minutes, which cuts off a plain request to a model that thinks for a long time. A streamed reply may run as long as the model keeps writing; `timeout_secs` (default 300) is then the longest it may go quiet. OpenAI style requests also ask for the token counts at the end of the stream (`stream_options`), and stop asking if the server refuses that. A server that ignores `stream` and answers in one piece still works. Turn streaming off for a proxy that cannot take it:
+**Streaming.** Every provider's replies stream by default: Anthropic's as message events, OpenAI style providers' with `"stream": true`, and Gemini's from `streamGenerateContent`. The run view shows a reply while it is written, and a long reply is not lost: many gateways drop a connection that stays quiet for a couple of minutes, which cuts off a plain request to a model that thinks for a long time. A streamed reply may run as long as the model keeps writing; `timeout_secs` (default 300) is then the longest it may go quiet. Keep-alive notes (`: OPENROUTER PROCESSING`), blank lines and bare spaces count as quiet: a request stuck in a provider's queue sends them for as long as it waits, and the call ends when they have gone on for `timeout_secs`, to be tried again. OpenAI style requests also ask for the token counts at the end of the stream (`stream_options`), and stop asking if the server refuses that. A server that ignores `stream` and answers in one piece still works. Turn streaming off for a proxy that cannot take it:
 
 ```
 [providers.lab]
@@ -259,7 +259,7 @@ Reasoning from one provider is never sent to another. `makingrest log` marks rep
 
 ## Errors and retries
 
-A 429, any 5xx (including Anthropic's 529), or a network failure is retried. A model call gets three attempts in all, or after a 429 up to ten, for as long as the waits add up to three minutes or less: free and shared model pools often turn requests away for a minute or two. Before each retry, MakingRest waits as long as the provider asked, if it asked:
+A 429, any 5xx (including Anthropic's 529), or a network failure is retried. A model call gets three attempts in all, or after a 429 up to ten, for as long as the waits add up to three minutes or less: free and shared model pools often turn requests away for a minute or two. A 429 that names a quota for the whole day, such as OpenRouter's `free-models-per-day`, is not retried: waiting minutes does not lift it, so the run ends at once and says so. Before each retry, MakingRest waits as long as the provider asked, if it asked:
 
 * a `Retry-After` header, as a number of seconds or an HTTP date,
 * a `retry-after-ms` header, which OpenAI and Azure send and which wins because it is more precise,

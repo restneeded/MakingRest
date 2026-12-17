@@ -311,7 +311,24 @@ impl ModelError {
     pub fn is_retryable(&self) -> bool {
         match self {
             ModelError::Transport(_) => true,
-            ModelError::Http { status, .. } => *status == 429 || *status >= 500,
+            ModelError::Http { status: 429, .. } => !self.daily_limit(),
+            ModelError::Http { status, .. } => *status >= 500,
+            _ => false,
+        }
+    }
+
+    /// Whether a rate limit is a quota for the whole day, such as OpenRouter's
+    /// `free-models-per-day`, which waiting a few minutes does not lift.
+    pub fn daily_limit(&self) -> bool {
+        match self {
+            ModelError::Http {
+                status: 429, body, ..
+            } => {
+                let body = body.to_ascii_lowercase();
+                ["per-day", "per day", "perday", "daily"]
+                    .iter()
+                    .any(|w| body.contains(w))
+            }
             _ => false,
         }
     }
@@ -531,4 +548,18 @@ mod tests {
         assert!(shown.contains("HTTP 401"));
         assert!(shown.contains("check that the API key"));
     }
+
+    #[test]
+    fn a_daily_quota_is_not_waited_out() {
+        let limit = |body: &str| ModelError::Http {
+            status: 429,
+            body: body.into(),
+            retry_after: None,
+        };
+        assert!(limit("Rate limit exceeded: free-models-per-minute").is_retryable());
+        let daily = limit("Rate limit exceeded: free-models-per-day-high-balance.");
+        assert!(daily.daily_limit());
+        assert!(!daily.is_retryable());
+    }
+
 }

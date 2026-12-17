@@ -37,6 +37,58 @@ struct Prepared {
 /// statement ran a program that failed, 1 when a cmdlet failed, and 0 when it worked,
 /// even if an earlier program in the command failed.
 #[cfg(any(windows, test))]
+/// Turns `a && b` and `a || b`, which Windows PowerShell 5.1 cannot parse, into
+/// `a; if ($?) { b }` and `a; if (-not $?) { b }`. Only operators outside quotes,
+/// brackets, and braces count; a command with a here-string is left as it is. Models
+/// write `cd folder && command` out of habit, and each one failed before this.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn chain_for_classic(command: &str) -> String {
+    if command.contains("@'") || command.contains("@\"") {
+        return command.to_string();
+    }
+    let mut parts: Vec<(&str, String)> = Vec::new();
+    let mut current = String::new();
+    let (mut single, mut double, mut depth) = (false, false, 0i32);
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '`' if double => {
+                current.push(c);
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+                continue;
+            }
+            '(' | '{' | '[' if !single && !double => depth += 1,
+            ')' | '}' | ']' if !single && !double => depth -= 1,
+            '&' | '|' if !single && !double && depth == 0 && chars.peek() == Some(&c) => {
+                chars.next();
+                let op = if c == '&' { "&&" } else { "||" };
+                parts.push((op, std::mem::take(&mut current)));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    if parts.is_empty() || single || double || depth != 0 {
+        return command.to_string();
+    }
+    parts.push(("", current));
+    // Built from the end, so a failure stops the rest of the chain.
+    let mut tail = parts
+        .last()
+        .map(|(_, s)| s.trim().to_string())
+        .unwrap_or_default();
+    for i in (0..parts.len() - 1).rev() {
+        let test = if parts[i].0 == "&&" { "$?" } else { "-not $?" };
+        tail = format!("{}; if ({test}) {{ {tail} }}", parts[i].1.trim());
+    }
+    tail
+}
+
 fn powershell_script(command: &str) -> String {
     format!(
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$ProgressPreference = 'SilentlyContinue'\n{command}\n$__mr_ok = $?\nif ($__mr_ok) {{ exit 0 }}\nif ($LASTEXITCODE) {{ exit $LASTEXITCODE }}\nexit 1\n"
@@ -117,7 +169,7 @@ fn syntax_note() -> &'static str {
         if powershell().modern {
             " Use PowerShell syntax, not bash or cmd: there are no `<<` heredocs (write a file with a here-string, @'...'@ | Set-Content -Encoding utf8 path, with the closing '@ at the start of its line). `&&` and `||` work. `ls` and `dir` take no `-la` or `/b`; read_file lists a folder for less."
         } else {
-            " Use PowerShell syntax, not bash or cmd: there are no `<<` heredocs (write a file with a here-string, @'...'@ | Set-Content -Encoding utf8 path, with the closing '@ at the start of its line) and no `&&` (use `;` or `if ($?) { ... }`). `ls` and `dir` take no `-la` or `/b`; read_file lists a folder for less."
+            " Use PowerShell syntax, not bash or cmd: there are no `<<` heredocs (write a file with a here-string, @'...'@ | Set-Content -Encoding utf8 path, with the closing '@ at the start of its line). `&&` and `||` between commands work; the runtime turns them into `if ($?) { ... }`. Commands already run in the working directory, so there is no need to `cd` into it. `ls` and `dir` take no `-la` or `/b`; read_file lists a folder for less."
         }
     }
     #[cfg(not(windows))]
@@ -140,7 +192,12 @@ fn shell_command(command: &str) -> io::Result<Prepared> {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
-        bytes.extend_from_slice(powershell_script(command).as_bytes());
+        let command = if powershell().modern {
+            command.to_string()
+        } else {
+            chain_for_classic(command)
+        };
+        bytes.extend_from_slice(powershell_script(&command).as_bytes());
         std::fs::write(&path, bytes)?;
         let mut cmd = Command::new(&powershell().program);
         // ExecutionPolicy Bypass applies to this process only, so scripts the agent writes
@@ -448,13 +505,34 @@ impl Tool for ShellTool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn and_and_or_chains_are_rewritten_for_windows_powershell() {
+        assert_eq!(
+            chain_for_classic("cd work && python -m unittest"),
+            "cd work; if ($?) { python -m unittest }"
+        );
+        assert_eq!(
+            chain_for_classic("a && b || c"),
+            "a; if ($?) { b; if (-not $?) { c } }"
+        );
+        // Inside quotes, brackets, and here-strings it is not an operator.
+        for kept in [
+            "Write-Output 'a && b'",
+            "python -c \"print(1 if a && b else 2)\"",
+            "if ($x) { a && b }",
+            "@'\na && b\n'@ | Set-Content f",
+            "plain command",
+        ] {
+            assert_eq!(chain_for_classic(kept), kept);
+        }
+    }
+
     #[cfg(windows)]
     #[test]
-    fn powershell_7_is_used_when_installed_and_chains_with_and() {
-        if !powershell().modern {
-            return;
+    fn commands_chain_with_and_in_either_powershell() {
+        if powershell().modern {
+            assert_eq!(shell_name(), "PowerShell 7 (pwsh)");
         }
-        assert_eq!(shell_name(), "PowerShell 7 (pwsh)");
         let dir = std::env::temp_dir();
         let both = run_shell(
             "Write-Output a && Write-Output b",
