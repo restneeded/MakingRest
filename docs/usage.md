@@ -213,7 +213,7 @@ makingrest debrief --run <run id>     # what the run learned and what it suggest
 
 ### When a run is stuck
 
-Stuck is measured, not guessed: the same failure three times within ten steps, no change to the working folder for five steps (and, on a run that can see the screen, no change to the approved window either), or too many steps on one check (40, or twice the median of the checks already passed). When a signal fires, the runtime climbs one rung and waits three steps before the next:
+Stuck is measured, not guessed: the same failure three times within ten steps, no change to the working folder for five steps (and, on a run that can see the screen, no change to the approved window either), or too many steps on one check (40, 25 when stuck early, 70 when patient, or twice the median of the checks already passed). That last one does not apply to an executor: its step budget bounds it, and its planner checks in when the budget is used. When a signal fires, the runtime climbs one rung and waits three steps before the next:
 
 1. Consult memory about the failure and show what it finds.
 2. Forbid: approaches that memory is confident do not work (confidence 0.6 or more) are refused if the model repeats them exactly.

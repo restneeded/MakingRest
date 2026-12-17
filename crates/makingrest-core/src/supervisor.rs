@@ -5465,6 +5465,12 @@ impl<'a> Supervisor<'a> {
             .stuck
             .check(step, criterion, &self.settings.stuck)
         {
+            // An executor's steps are bounded by its budget, and its planner checks in when
+            // they are used. The cap on steps per check is set for whole runs (25 when stuck
+            // early), so it only ended executors long before their budget.
+            Some(StuckSignal::TooManySteps { .. }) if self.settings.executor_of.is_some() => {
+                Ok(None)
+            }
             Some(signal) => self.climb(step, signal),
             None => Ok(None),
         }
@@ -7381,6 +7387,64 @@ mod tests {
         // The planner was asked with the executor's work in front of it.
         let advice = executor_events(&h, EventKind::Advice);
         assert!(advice[0]["why"].as_str().unwrap().contains("used the 2 steps you gave it"));
+    }
+
+    #[test]
+    fn the_cap_on_steps_per_check_does_not_end_an_executor_before_its_budget() {
+        let mut h = Harness::new();
+        let contract = GoalContract::new("create done.txt", 40, 600);
+        let mut planner = script(json!([
+            call(
+                "delegate",
+                json!({"task": "Write six notes, then done.txt.", "checks": [file_exists_check()]})
+            ),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        let mut steps: Vec<Value> = (0..6)
+            .map(|i| {
+                call(
+                    "write_file",
+                    json!({"path": format!("n{i}.txt"), "content": "x"}),
+                )
+            })
+            .collect();
+        steps.push(call("write_file", json!({"path": "done.txt", "content": "yes"})));
+        steps.push(call("finish", json!({"summary": "wrote done.txt"})));
+        let mut executor = script(Value::Array(steps));
+        let mut s = settings();
+        // Stuck early caps a check at a few steps; the executor's budget is far more.
+        s.stuck.criterion_step_cap = 3;
+        s.executor_max_steps = Some(20);
+        let services = Services {
+            model: &mut planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut executor),
+            planner: None,
+            launcher: None,
+        };
+        start_run(services, "run-1", contract, &[], s).unwrap();
+        assert!(executor_events(&h, EventKind::Stuck).is_empty());
+        assert!(
+            executor_events(&h, EventKind::Memory)
+                .iter()
+                .all(|m| m["action"] != "stuck_check_in")
+        );
+        let handoff = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .find(|r| r["name"] == "delegate")
+            .unwrap()
+            .clone();
+        assert_eq!(handoff["ok"], true, "{handoff:?}");
+        assert!(h.ctx.workdir.join("done.txt").exists());
     }
 
     #[test]
