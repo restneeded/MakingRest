@@ -208,5 +208,11 @@ fn learn_then_avoid_baseline() {
         second.memory
     );
     assert!(second.memory.total() > first.memory.total());
-    assert!(second.input_tokens > first.input_tokens);
+    // Memory costs input on each request. The second run takes a step fewer, and the
+    // system prompt is sent with every step, so its total can come out lower: the cost
+    // shows per step.
+    assert!(
+        second.input_tokens as f64 / second.steps as f64
+            > first.input_tokens as f64 / first.steps as f64
+    );
 }

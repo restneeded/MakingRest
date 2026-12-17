@@ -150,7 +150,8 @@ impl ToolResult {
     }
 }
 
-pub trait Tool {
+/// Tools are shared between threads, so calls that only read can run at the same time.
+pub trait Tool: Send + Sync {
     fn name(&self) -> &'static str;
     fn spec(&self) -> ToolSpec;
     fn call(&self, ctx: &ToolContext, args: &Value) -> ToolResult;
