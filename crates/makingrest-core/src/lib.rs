@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod audit;
+pub mod checkmemo;
 pub mod checkturn;
 pub mod delegate;
 pub mod desktop;
