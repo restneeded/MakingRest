@@ -124,6 +124,10 @@ fn arguments(
         args.push("--compact-at".into());
         args.push(launch.compact_at.to_string().into());
     }
+    for path in &launch.keep_out {
+        args.push("--keep-out".into());
+        args.push(path.clone().into());
+    }
     if let Some(config) = config {
         args.push("--config".into());
         args.push(config.clone().into());
@@ -206,6 +210,7 @@ mod tests {
             project: "demo".into(),
             re: false,
             compact_at: 64_000,
+            keep_out: vec!["report.py".into()],
         };
         let args: Vec<String> = arguments(&launch, std::path::Path::new("state"), None)
             .into_iter()
@@ -222,6 +227,7 @@ mod tests {
         assert_eq!(after("--planner"), "openrouter:big");
         assert_eq!(after("--run-id"), "r1-x2");
         assert_eq!(after("--executor-of"), "r1");
+        assert_eq!(after("--keep-out"), "report.py");
         assert_eq!(after("--max-time"), "600s");
         assert_eq!(after("--compact-at"), "64000");
         assert!(args.contains(&"--no-executor".to_string()));

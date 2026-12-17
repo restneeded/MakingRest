@@ -51,8 +51,7 @@ use makingrest_control::StopSignal;
 use makingrest_goal::{
     GoalContract, RunStatus, StoreError, TaskStatus, TaskStore, Verdict, Verifier, add_worktree,
     apply_patch, changed_files, commit_checkpoint, diff as git_diff, diff_commits, init_repo,
-    is_git_repo,
-    remove_worktree, repo_root, rollback_to, run_verifier, snapshot,
+    is_git_repo, patch_is_applied, remove_worktree, repo_root, rollback_to, run_verifier, snapshot,
 };
 use makingrest_memory::Verdict as AttemptVerdict;
 use makingrest_memory::{
@@ -886,6 +885,17 @@ fn bears_on(item: &BriefingItem, description: &str) -> bool {
     );
     makingrest_memory::token_jaccard(&about, description) >= BEARS_ON_JACCARD
         || makingrest_memory::token_jaccard(&body.context, description) >= BEARS_ON_JACCARD
+}
+
+/// Whether a failed tool call's output shows the model's own slip in calling it, not
+/// something about the project: an argument left out, or a command the shell could not
+/// parse. One executor's syntax mistakes filled memory with nine records of them.
+fn own_slip(output: &str) -> bool {
+    let start = output.trim_start();
+    (start.starts_with("missing ") && start.contains(" argument `"))
+        || output.contains("ParserError")
+        || output.contains("ParseException")
+        || output.contains("is not a valid statement separator")
 }
 
 /// The unchanged read of the same thing, counted from the first repeat, from which on it
@@ -3165,6 +3175,8 @@ impl<'a> Supervisor<'a> {
         self.log_call(step, call)?;
         self.take_executor_change()?;
         let mut args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        let unpacked = delegate::unpack_task_fields(&mut args);
+        self.note_unpacked(&unpacked);
         self.fill_task_from_step(&mut args);
         let mut ask = match delegate::parse_delegate(&args, self.state.plan.len()) {
             Ok(ask) => ask,
@@ -3496,6 +3508,15 @@ impl<'a> Supervisor<'a> {
         }
         // A task for a plan step that does not say what it owns owns the step's area.
         if let Some(tasks) = args.get_mut("tasks").and_then(Value::as_array_mut) {
+            let mut unpacked = Vec::new();
+            for task in tasks.iter_mut() {
+                for key in delegate::unpack_task_fields(task) {
+                    if !unpacked.contains(&key) {
+                        unpacked.push(key);
+                    }
+                }
+            }
+            self.note_unpacked(&unpacked);
             for task in tasks {
                 self.fill_task_from_step(task);
                 let has_owns = task
@@ -3663,6 +3684,14 @@ impl<'a> Supervisor<'a> {
                 ask.task = format!("{}\n\n{brief}", ask.task);
             }
             ask.task = format!("{}\n\n{}", ask.task, parallel::area_text(&ask.owns));
+            // The others' areas, which its file tools leave alone: told to keep to its
+            // own, executors still redid the others' work.
+            let mut keep_out: Vec<String> = Vec::new();
+            for path in beside.iter().flat_map(|(_, owns)| owns) {
+                if !ask.owns.contains(path) && !keep_out.contains(path) {
+                    keep_out.push(path.clone());
+                }
+            }
             let mut number = self.state.delegations.len() as u32 + 1;
             let mut run_id = format!("{}-x{number}", self.run_id);
             while self.tasks.run(&run_id)?.is_some()
@@ -3723,6 +3752,7 @@ impl<'a> Supervisor<'a> {
                         project: self.settings.project.clone(),
                         re: self.settings.re,
                         compact_at: self.settings.compact_at_tokens,
+                        keep_out: keep_out.clone(),
                     })
                 });
             match started {
@@ -3833,6 +3863,11 @@ impl<'a> Supervisor<'a> {
                     Ok(()) => (
                         patch,
                         "Its changes were applied to the working tree.".into(),
+                    ),
+                    // Another executor made the same changes and they were applied first.
+                    Err(_) if patch_is_applied(&workdir, &patch) => (
+                        patch,
+                        "Its changes were already in the working tree: an executor before it in this list made the same ones. Nothing more to apply, and nothing to hand out again.".into(),
                     ),
                     Err(e) => {
                         let saved = self
@@ -5058,8 +5093,21 @@ impl<'a> Supervisor<'a> {
             } else {
                 result.content.clone()
             };
-            failure_record =
-                Some(self.record_failure(&description, criterion, fp, &text, seq, &checked, false)?);
+            if own_slip(&text) {
+                // A slip in how the tool was called teaches nothing about the project, so
+                // memory keeps none, but the stuck detector still counts it.
+                self.state.stuck.note_failure(step, criterion, fp.as_str());
+            } else {
+                failure_record = Some(self.record_failure(
+                    &description,
+                    criterion,
+                    fp,
+                    &text,
+                    seq,
+                    &checked,
+                    false,
+                )?);
+            }
         } else if kind.is_some() {
             self.resolve_failure(&description, seq)?;
         }
@@ -6219,6 +6267,19 @@ impl<'a> Supervisor<'a> {
 
     /// A delegate or side by side task that names a plan step but no task gets the
     /// step's title as its task; the actions follow from `step_plan`.
+    /// Tells the planner, once it has looked at the result, that fields it wrote into its
+    /// task text were taken out of it, so it gives them on their own next time.
+    fn note_unpacked(&mut self, fields: &[&str]) {
+        if fields.is_empty() {
+            return;
+        }
+        let names: Vec<String> = fields.iter().map(|f| format!("`{f}`")).collect();
+        self.pending_notes.push(format!(
+            "The runtime took {} out of the lines of your task text and gave them to the executor as fields. Next time give each as its own argument, not inside `task`.",
+            names.join(", ")
+        ));
+    }
+
     fn fill_task_from_step(&self, args: &mut Value) {
         let empty = args
             .get("task")
@@ -9887,6 +9948,9 @@ mod tests {
         assert!(launched[0].goal.contains("Make line two"));
         // Each executor is told its area and who works beside it.
         assert!(launched[0].goal.contains("You own only these files and folders: a.txt."));
+        // And its file tools are kept out of the other's area.
+        assert_eq!(launched[0].keep_out, vec!["c.txt"]);
+        assert_eq!(launched[1].keep_out, vec!["a.txt"]);
         // It is told to mark its plan right above the plan, and reads the plan before its
         // area, as an executor working alone does.
         let goal = &launched[0].goal;
@@ -10350,6 +10414,31 @@ mod tests {
         assert!(said.starts_with("Executor run 1 ended"), "{said}");
         let calls = h.events(EventKind::ToolCall);
         assert_eq!(calls.iter().filter(|c| c["id"] == first["id"]).count(), 1);
+    }
+
+    #[test]
+    fn a_slip_in_calling_a_tool_is_not_kept_as_a_failure() {
+        assert!(own_slip("missing string argument `command`"));
+        assert!(own_slip(
+            "exit code 1\n\nstderr:\nThe token '&&' is not a valid statement separator in this version.\n    + CategoryInfo          : ParserError: (:) [], ParentContainsErrorRecordException"
+        ));
+        assert!(!own_slip("exit code 1\n\nstderr:\nCALC_MODE is not set. Run the tests with: python check.py"));
+        assert!(!own_slip("could not read `a.py` as text: The system cannot find the file specified."));
+
+        let mut h = Harness::new();
+        let mut model = script(json!([
+            call("shell", json!({})),
+            call("shell", json!({})),
+            call("finish", json!({"summary": "-"})),
+        ]));
+        h.start(&mut model, GoalContract::new("slip", 10, 60), settings());
+        assert!(
+            !h.events(EventKind::Memory)
+                .iter()
+                .any(|m| m["action"] == "failure_recorded" || m["action"] == "failure_repeated"),
+            "{:?}",
+            h.events(EventKind::Memory)
+        );
     }
 
     #[test]

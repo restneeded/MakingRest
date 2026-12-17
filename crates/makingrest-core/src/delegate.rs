@@ -189,6 +189,100 @@ pub fn vague_handoff(ask: &DelegateArgs, brief: &str, needs_brief: bool) -> Vec<
     problems
 }
 
+/// The handoff fields a model may write into its `task` text instead of giving them on
+/// their own.
+const TASK_TEXT_FIELDS: [&str; 6] = ["step", "owns", "detail", "actions", "checks", "max_steps"];
+
+/// Takes handoff fields a model wrote as lines of its `task` text, such as
+/// `owns: ["calc/ops.py"]`, `detail: ...`, or `actions:` with a numbered list below it,
+/// out into fields of their own, leaving the lines above them as the task. A field the
+/// handoff already gives is kept as it is. Returns the names of the fields taken out.
+pub fn unpack_task_fields(args: &mut Value) -> Vec<&'static str> {
+    let Some(task) = args.get("task").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let mut head: Vec<&str> = Vec::new();
+    let mut fields: Vec<(&'static str, Vec<String>)> = Vec::new();
+    for line in task.lines() {
+        let trimmed = line.trim_start().trim_start_matches(['*', '-', ' ']);
+        let key = TASK_TEXT_FIELDS.into_iter().find(|key| {
+            trimmed
+                .get(..key.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(key))
+                && trimmed[key.len()..].trim_start_matches('*').starts_with(':')
+        });
+        match (key, fields.last_mut()) {
+            (Some(key), _) => {
+                let rest = trimmed[key.len()..].trim_start_matches('*');
+                // `**Owns:**`: the bold may close after the colon.
+                let value = rest[1..].trim_start_matches('*').trim();
+                fields.push((key, vec![value.to_string()]));
+            }
+            (None, Some((_, lines))) => lines.push(line.trim().to_string()),
+            (None, None) => head.push(line),
+        }
+    }
+    let head = head.join("\n").trim().to_string();
+    if head.is_empty() || !fields.iter().any(|(key, _)| !matches!(*key, "step" | "max_steps")) {
+        return Vec::new();
+    }
+    let Some(object) = args.as_object_mut() else {
+        return Vec::new();
+    };
+    let mut taken = Vec::new();
+    for (key, lines) in fields {
+        if object.get(key).is_some_and(|v| !v.is_null()) {
+            continue;
+        }
+        let value = match key {
+            "step" | "max_steps" => lines[0].parse::<u64>().ok().map(Value::from),
+            "detail" => Some(lines.join("\n").trim().to_string())
+                .filter(|d| !d.is_empty())
+                .map(Value::String),
+            _ => Some(text_list(key, &lines)).filter(|l| !l.is_empty()).map(|l| json!(l)),
+        };
+        if let Some(value) = value {
+            object.insert(key.to_string(), value);
+            taken.push(key);
+        }
+    }
+    if !taken.is_empty() {
+        object.insert("task".into(), Value::String(head));
+    }
+    taken
+}
+
+/// A list written as text: a JSON array, items on the lines below it (with or without
+/// bullets or numbers), or, for `owns`, names separated by commas.
+fn text_list(key: &str, lines: &[String]) -> Vec<String> {
+    let mut items = Vec::new();
+    let first = lines[0].trim();
+    if first.starts_with('[')
+        && let Ok(list) = serde_json::from_str::<Vec<String>>(first)
+    {
+        items.extend(list);
+    } else if key == "owns" {
+        items.extend(
+            first
+                .split(',')
+                .map(|p| p.trim().trim_matches(['`', '"', '\'']).to_string())
+                .filter(|p| !p.is_empty()),
+        );
+    } else if !first.is_empty() {
+        items.push(first.to_string());
+    }
+    for line in &lines[1..] {
+        let item = line
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .trim_start_matches(['.', ')', '-', '*', ' '])
+            .trim();
+        if !item.is_empty() {
+            items.push(item.to_string());
+        }
+    }
+    items
+}
+
 /// Puts back together a handoff a model split over several entries of a `tasks` list:
 /// one entry with the task, the next with its `owns` and `detail`, another with its
 /// `actions`. An entry that repeats an earlier entry's `task` word for word, or has no
@@ -1586,6 +1680,38 @@ mod tests {
             inferred_owns("Fix two bugs: pager.py rounds down", &[]),
             vec!["pager.py"]
         );
+    }
+
+    #[test]
+    fn fields_written_into_the_task_text_are_taken_out() {
+        // As one model wrote a whole handoff into `task`.
+        let mut args = json!({"task": "Add power function to calc/ops.py and make tests pass\nstep: 1\nowns: [\"calc/ops.py\"]\ndetail: The project is a small Python module.\nIts lint wants docstrings.\nactions:\n1. In calc/ops.py, add power(a, b).\n2. In calc/ops.py, give it a docstring.\nchecks:\n- python check.py test_power\nmax_steps: 10"});
+        let taken = unpack_task_fields(&mut args);
+        assert_eq!(taken, vec!["step", "owns", "detail", "actions", "checks", "max_steps"]);
+        assert_eq!(args["task"], "Add power function to calc/ops.py and make tests pass");
+        assert_eq!(args["owns"], json!(["calc/ops.py"]));
+        assert_eq!(args["detail"], "The project is a small Python module.\nIts lint wants docstrings.");
+        assert_eq!(
+            args["actions"],
+            json!(["In calc/ops.py, add power(a, b).", "In calc/ops.py, give it a docstring."])
+        );
+        assert_eq!(args["checks"], json!(["python check.py test_power"]));
+        assert_eq!(args["step"], 1);
+        assert_eq!(args["max_steps"], 10);
+
+        // Bold markdown keys, names separated by commas, and a field given on its own.
+        let mut args = json!({"task": "Rename it\n**Owns:** cli.py, report.py\n**Detail:** keep the old name out", "detail": "given"});
+        assert_eq!(unpack_task_fields(&mut args), vec!["owns"]);
+        assert_eq!(args["owns"], json!(["cli.py", "report.py"]));
+        assert_eq!(args["detail"], "given");
+        assert_eq!(args["task"], "Rename it");
+
+        // Plain prose, and a task that is all fields, stay as they are.
+        let mut args = json!({"task": "Fix the pager: it shows one page too few"});
+        assert!(unpack_task_fields(&mut args).is_empty());
+        let mut args = json!({"task": "owns: a.py\ndetail: x"});
+        assert!(unpack_task_fields(&mut args).is_empty());
+        assert_eq!(args["task"], "owns: a.py\ndetail: x");
     }
 
     #[test]

@@ -3,9 +3,35 @@
 
 use crate::ModelError;
 use serde_json::Value;
+use std::cell::Cell;
 use std::fmt;
-use std::io::{BufRead, BufReader};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::io::{BufRead, BufReader, Read};
+use std::rc::Rc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// A stream reader that gives up once `limit` has passed since the reply last said
+/// something: the stream loop sets `last_data` on each line that is more than filler.
+struct Watched<R> {
+    inner: R,
+    last_data: Rc<Cell<Instant>>,
+    limit: Duration,
+}
+
+impl<R: Read> Read for Watched<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.last_data.get().elapsed() > self.limit {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.inner.read(buf)
+    }
+}
+
+fn no_reply(limit: Duration) -> String {
+    format!(
+        "no reply after {}s: the provider sent nothing, or only keep-alive notes or blank space",
+        limit.as_secs()
+    )
+}
 
 const MAX_ERROR_CHARS: usize = 2000;
 
@@ -46,6 +72,7 @@ impl HeaderValue {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Http {
     agent: ureq::Agent,
     headers: Vec<(String, HeaderValue)>,
@@ -123,7 +150,57 @@ impl Http {
         body: &Value,
         on_event: &mut dyn FnMut(&str, Value) -> Result<(), ModelError>,
     ) -> Result<Option<Value>, ModelError> {
-        let reader = BufReader::new(self.send(url, body, None)?.into_reader());
+        // The stream is read on a thread of its own and its events come over a channel,
+        // so waiting gives up after `timeout` with no event whatever the connection does:
+        // live calls sat for ten minutes on connections whose reads never timed out. A
+        // reader left behind ends when its connection does, or at its next event.
+        enum Piece {
+            Event(String, Value),
+            End(Result<Option<Value>, ModelError>),
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let http = self.clone();
+        let (url, body) = (url.to_string(), body.clone());
+        std::thread::spawn(move || {
+            let events = tx.clone();
+            let result = http.read_stream(&url, &body, &mut |event, value| {
+                events
+                    .send(Piece::Event(event.to_string(), value))
+                    .map_err(|_| ModelError::Transport("the call was given up".into()))
+            });
+            let _ = tx.send(Piece::End(result));
+        });
+        loop {
+            match rx.recv_timeout(self.timeout) {
+                Ok(Piece::Event(event, value)) => on_event(&event, value)?,
+                Ok(Piece::End(result)) => return result,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(ModelError::Transport(no_reply(self.timeout)));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(ModelError::Transport("the stream reader stopped".into()));
+                }
+            }
+        }
+    }
+
+    /// Reads a streamed reply, passing each event on as it comes.
+    fn read_stream(
+        &self,
+        url: &str,
+        body: &Value,
+        on_event: &mut dyn FnMut(&str, Value) -> Result<(), ModelError>,
+    ) -> Result<Option<Value>, ModelError> {
+        // Comment lines (`: OPENROUTER PROCESSING`), blank lines and bare spaces keep the
+        // connection open while the request waits upstream, so the read timeout never
+        // fires on them. Waiting longer than the timeout with nothing but these ends the
+        // call, as a silence would: free models' calls sat on them for over ten minutes.
+        let last_data = Rc::new(Cell::new(Instant::now()));
+        let reader = BufReader::new(Watched {
+            inner: self.send(url, body, None)?.into_reader(),
+            last_data: last_data.clone(),
+            limit: self.timeout,
+        });
         let mut event = String::new();
         let mut data = String::new();
         // Set when the first line of the reply is plain JSON rather than an event.
@@ -131,7 +208,11 @@ impl Http {
         let mut started = false;
         for line in reader.lines() {
             let line = line.map_err(|e| {
-                ModelError::Transport(self.scrub(&format!("reading the stream: {e}")))
+                ModelError::Transport(if e.kind() == std::io::ErrorKind::TimedOut {
+                    no_reply(self.timeout)
+                } else {
+                    self.scrub(&format!("reading the stream: {e}"))
+                })
             })?;
             if let Some(text) = plain.as_mut() {
                 text.push('\n');
@@ -139,6 +220,12 @@ impl Http {
                 continue;
             }
             let line = line.strip_suffix('\r').unwrap_or(&line);
+            if line.starts_with(':') {
+                continue;
+            }
+            if !line.trim().is_empty() {
+                last_data.set(Instant::now());
+            }
             if !started && !line.trim().is_empty() {
                 started = true;
                 if line.trim_start().starts_with('{') {
@@ -426,6 +513,142 @@ mod tests {
         assert_eq!(arguments_object(r#"{"a":1}"#), json!({"a": 1}));
         assert_eq!(arguments_object("not json"), json!({}));
         assert_eq!(arguments_object("[1]"), json!({}));
+    }
+
+    #[test]
+    fn a_stream_of_keep_alive_notes_alone_ends_at_the_timeout() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !request.ends_with(b"\r\n\r\n{}") {
+                match socket.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = socket.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            // A note every 200ms for 3s, against a 1s timeout.
+            for _ in 0..15 {
+                std::thread::sleep(Duration::from_millis(200));
+                if socket.write_all(b": OPENROUTER PROCESSING\n\n").is_err() {
+                    return;
+                }
+                let _ = socket.flush();
+            }
+        });
+        let http = Http::new(Duration::from_secs(1), Vec::new());
+        let started = std::time::Instant::now();
+        let error = http
+            .post_stream(&format!("http://{addr}/"), &json!({}), &mut |_, _| Ok(()))
+            .unwrap_err();
+        assert!(
+            matches!(&error, ModelError::Transport(m) if m.contains("keep-alive")),
+            "{error:?}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(2500));
+    }
+
+    #[test]
+    fn a_stream_of_bare_spaces_ends_at_the_timeout() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !request.ends_with(b"\r\n\r\n{}") {
+                match socket.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = socket.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            // A space every 200ms for 3s and never a line break, against a 1s timeout.
+            for _ in 0..15 {
+                std::thread::sleep(Duration::from_millis(200));
+                if socket.write_all(b" ").is_err() {
+                    return;
+                }
+                let _ = socket.flush();
+            }
+        });
+        let http = Http::new(Duration::from_secs(1), Vec::new());
+        let started = std::time::Instant::now();
+        let error = http
+            .post_stream(&format!("http://{addr}/"), &json!({}), &mut |_, _| Ok(()))
+            .unwrap_err();
+        assert!(
+            matches!(&error, ModelError::Transport(m) if m.contains("blank space")),
+            "{error:?}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(2500));
+    }
+
+    #[test]
+    fn a_reply_that_never_starts_ends_at_the_timeout() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf);
+            // No answer at all for 4s, against a 1s timeout.
+            std::thread::sleep(Duration::from_secs(4));
+        });
+        let http = Http::new(Duration::from_secs(1), Vec::new());
+        let started = std::time::Instant::now();
+        let error = http
+            .post_stream(&format!("http://{addr}/"), &json!({}), &mut |_, _| Ok(()))
+            .unwrap_err();
+        assert!(matches!(error, ModelError::Transport(_)), "{error:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(2500),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_stream_that_goes_silent_ends_at_the_timeout() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !request.ends_with(b"\r\n\r\n{}") {
+                match socket.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = socket.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+            );
+            let _ = socket.flush();
+            // Then nothing for 4s, against a 1s timeout.
+            std::thread::sleep(Duration::from_secs(4));
+        });
+        let http = Http::new(Duration::from_secs(1), Vec::new());
+        let started = std::time::Instant::now();
+        let result = http.post_stream(&format!("http://{addr}/"), &json!({}), &mut |_, _| Ok(()));
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(2500),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

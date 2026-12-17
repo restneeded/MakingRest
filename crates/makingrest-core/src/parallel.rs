@@ -48,6 +48,8 @@ pub struct ExecutorLaunch {
     /// The planner's compaction limit in tokens, so a limit set for this run alone
     /// reaches the executor too. The executor lowers it to fit its own model's window.
     pub compact_at: usize,
+    /// What the executors beside it own, which its file tools leave alone.
+    pub keep_out: Vec<String>,
 }
 
 /// Starts executor runs in their own processes. The command line provides it.

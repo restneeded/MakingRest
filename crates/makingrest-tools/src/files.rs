@@ -170,6 +170,7 @@ impl WriteFile {
         let requested = string_arg(args, "path")?;
         let content = string_arg(args, "content")?;
         let path = resolve_in_workdir(&ctx.workdir, requested)?;
+        ctx.check_keep_out(&path, requested)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("could not create folders for `{requested}`: {e}"))?;
@@ -223,6 +224,7 @@ impl EditFile {
             return Err("`old_text` must not be empty".into());
         }
         let path = resolve_in_workdir(&ctx.workdir, requested)?;
+        ctx.check_keep_out(&path, requested)?;
         let text = fs::read_to_string(&path)
             .map_err(|e| format!("could not read `{requested}` as text: {e}"))?;
         // Models write line breaks as \n. In a file with Windows line breaks (\r\n), the

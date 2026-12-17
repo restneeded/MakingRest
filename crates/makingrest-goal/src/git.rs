@@ -33,6 +33,18 @@ fn git_with(
     env: &[(&str, &std::ffi::OsStr)],
     input: Option<&str>,
 ) -> Result<String, GitError> {
+    // Only the end: `git status --short` lines start with a space that is part of the
+    // status code.
+    git_raw(dir, args, env, input).map(|out| out.trim_end().to_string())
+}
+
+/// `git_with`, with its output exactly as git wrote it.
+fn git_raw(
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &std::ffi::OsStr)],
+    input: Option<&str>,
+) -> Result<String, GitError> {
     use std::io::Write;
     use std::process::Stdio;
     let mut command = Command::new("git");
@@ -60,9 +72,7 @@ fn git_with(
     }
     .map_err(|e| GitError(format!("could not run git: {e}")))?;
     if out.status.success() {
-        // Only the end: `git status --short` lines start with a space that is part of
-        // the status code.
-        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr);
         Err(GitError(format!(
@@ -209,12 +219,14 @@ pub fn diff_commits(dir: &Path, from: &str, to: &str) -> Result<String, GitError
         ":/",
     ];
     args.extend(CACHE_PATHS);
-    let patch = git(dir, &args)?;
-    // The helper trims the end, and a patch must end with a line break.
-    Ok(if patch.is_empty() {
-        patch
+    // As git wrote it: trimming the end would take the line break of the last line,
+    // and with it the `\r` of a file with Windows line breaks, so the patch no longer
+    // fits that file.
+    let patch = git_raw(dir, &args, &[], None)?;
+    Ok(if patch.trim().is_empty() {
+        String::new()
     } else {
-        patch + "\n"
+        patch
     })
 }
 
@@ -238,6 +250,32 @@ pub fn apply_patch(dir: &Path, patch: &str) -> Result<(), GitError> {
         Some(patch),
     )
     .map(|_| ())
+}
+
+/// Whether the working tree already holds every change in `patch`, as when two executors
+/// made the same change: the patch can be taken back out cleanly.
+pub fn patch_is_applied(dir: &Path, patch: &str) -> bool {
+    if patch.trim().is_empty() {
+        return true;
+    }
+    let Ok((top, _)) = repo_root(dir) else {
+        return false;
+    };
+    git_with(
+        &top,
+        &[
+            "-c",
+            "core.autocrlf=false",
+            "apply",
+            "--check",
+            "--reverse",
+            "--whitespace=nowarn",
+            "-",
+        ],
+        &[],
+        Some(patch),
+    )
+    .is_ok()
 }
 
 /// Puts the working tree back to `commit`, dropping later changes and untracked files.
@@ -427,6 +465,40 @@ mod tests {
 
         remove_worktree(main, &tree).unwrap();
         assert!(!tree.exists());
+    }
+
+    #[test]
+    fn a_patch_ending_in_a_file_with_windows_line_breaks_applies() {
+        let Some(dir) = repo() else {
+            eprintln!("git is not available, skipping");
+            return;
+        };
+        let main = dir.path();
+        // The file the patch ends with has Windows line breaks, and its last change is
+        // in its last lines, so the patch ends inside it.
+        fs::write(main.join("a.py"), "x = 1\n").unwrap();
+        fs::write(main.join("z.py"), "one\r\ntwo\r\nthree\r\n").unwrap();
+        commit_checkpoint(main, "start").unwrap();
+        let base = snapshot(main, "base").unwrap();
+        let copies = tempfile::tempdir().unwrap();
+        let tree = copies.path().join("x1");
+        add_worktree(main, &tree, &base).unwrap();
+        fs::write(tree.join("a.py"), "x = 2\n").unwrap();
+        fs::write(tree.join("z.py"), "one\r\ntwo\r\nTHREE\r\n").unwrap();
+        let done = snapshot(&tree, "done").unwrap();
+        let patch = diff_commits(main, &base, &done).unwrap();
+        assert!(patch.ends_with("+THREE\r\n"), "{patch:?}");
+        assert!(!patch_is_applied(main, &patch));
+        apply_patch(main, &patch).unwrap();
+        // The same changes again, as a second executor that did the same work would send.
+        assert!(apply_patch(main, &patch).is_err());
+        assert!(patch_is_applied(main, &patch));
+        assert_eq!(
+            fs::read(main.join("z.py")).unwrap(),
+            b"one\r\ntwo\r\nTHREE\r\n"
+        );
+        assert_eq!(fs::read_to_string(main.join("a.py")).unwrap(), "x = 2\n");
+        remove_worktree(main, &tree).unwrap();
     }
 
     #[test]
