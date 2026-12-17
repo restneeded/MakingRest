@@ -1204,6 +1204,8 @@ fn print_outcome(report: &SupervisedReport, run_id: &str, max_steps: u32) -> Exi
 }
 
 fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
+    // A shell starts while the run sets up, so the first command and check do not wait.
+    makingrest_tools::warm_shell();
     let state_dir = state_dir_or_default(args.state_dir.clone())?;
     let (config, config_file) = load_config(args.config.clone(), &state_dir)?;
     apply_run_defaults(&mut args, &config.run)?;
@@ -1778,6 +1780,7 @@ fn cmd_set_executor(
 }
 
 fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
+    makingrest_tools::warm_shell();
     if !valid_run_id(&args.run) {
         return Err(format!("`{}` is not a run id", args.run));
     }

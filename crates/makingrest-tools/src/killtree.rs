@@ -53,6 +53,31 @@ pub fn kill_tree(child: &mut Child) {
     let _ = child.kill();
 }
 
+/// The processes under `root` now, not counting `root`. Empty where this cannot be read.
+pub fn descendants(root: u32) -> std::collections::HashSet<u32> {
+    #[cfg(windows)]
+    {
+        windows_tree::descendants(root)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        std::collections::HashSet::new()
+    }
+}
+
+/// Ends `child` and everything it started, except the processes in `spare` and the ones
+/// they started, then waits for it. Programs an earlier command left running in the
+/// background, such as a server, are spared this way when a later one is stopped.
+pub fn kill_tree_sparing(child: &mut Child, spare: &std::collections::HashSet<u32>) {
+    #[cfg(windows)]
+    windows_tree::kill_sparing(child.id(), spare);
+    #[cfg(not(windows))]
+    let _ = spare;
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 #[cfg(windows)]
 mod windows_tree {
     use std::collections::{HashMap, HashSet};
@@ -161,6 +186,30 @@ mod windows_tree {
                 }
             })
             .sum()
+    }
+
+    pub(crate) fn descendants(root: u32) -> HashSet<u32> {
+        tree(root, &parents())
+            .into_iter()
+            .filter(|&pid| pid != root)
+            .collect()
+    }
+
+    /// Like `kill`, but leaves out the spared processes and everything under them.
+    pub(crate) fn kill_sparing(root: u32, spare: &HashSet<u32>) {
+        let parents: HashMap<u32, u32> = parents()
+            .into_iter()
+            .filter(|(pid, _)| !spare.contains(pid))
+            .collect();
+        for pid in tree(root, &parents) {
+            // SAFETY: the handle is opened here, used once, and closed.
+            unsafe {
+                if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                    let _ = TerminateProcess(handle, 1);
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
     }
 
     pub(crate) fn kill(root: u32) {

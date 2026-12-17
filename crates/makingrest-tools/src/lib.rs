@@ -13,6 +13,8 @@ pub mod git;
 pub mod github;
 pub mod html;
 pub mod killtree;
+#[cfg(windows)]
+mod pshost;
 #[cfg(feature = "re")]
 pub mod re;
 pub mod research;
@@ -22,7 +24,9 @@ mod testserver;
 
 pub use files::{EditFile, ReadFile, WriteFile};
 pub use research::{ResearchKeys, WebFetch, WebSearch};
-pub use shell::{ShellOutput, ShellTool, run_program, run_shell, run_shell_until, shell_name};
+pub use shell::{
+    ShellOutput, ShellTool, run_program, run_shell, run_shell_until, shell_name, warm as warm_shell,
+};
 
 use makingrest_models::ToolSpec;
 use serde_json::{Value, json};
