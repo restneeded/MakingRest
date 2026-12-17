@@ -678,7 +678,7 @@ fn system_prompt(workdir: &Path, planner: bool) -> String {
         (
             "You are MakingRest, an agent working toward one goal on this computer without a person watching.",
             "Use the tools to do the work. File paths are relative to the working directory, and the file tools cannot reach outside it.",
-            "you keep working",
+            "keep working",
         )
     };
     format!(
@@ -686,6 +686,7 @@ fn system_prompt(workdir: &Path, planner: bool) -> String {
          Working directory: {}\n\
          Operating system: {}. The shell tool runs {shell}.\n\n\
          {how}\n\
+         Calls that do not depend on each other, such as reading several files, go in one reply: the runtime runs them together. Keep the text of a reply to a line or two on what you are doing next; your work is in the calls.\n\
          The goal comes with checks that the runtime runs itself. Calling finish is a claim that the goal is met: the runtime then runs every open check, and the run only ends when they all pass. If a check fails you will see its output, and you {failing}. You can run the checks at any time with the verify tool.\n\
          {MEMORY_FRAMING}\n\
          The runtime refuses an exact repeat of an approach that memory is confident does not work. When that happens, try something different.\n\
@@ -904,6 +905,18 @@ const REREAD_NUDGE_AT: u32 = 3;
 
 /// Vague handoffs refused in a row before the next one goes out as it is.
 const VAGUE_REFUSALS: u32 = 2;
+/// Tools whose calls only read and take long enough to be worth running side by side
+/// when a reply asks for several. The shell is left out: a read-only command is quick
+/// in the shell kept running, and several at once would each wait for a new one.
+const PREFETCH_TOOLS: &[&str] = &[
+    "read_file",
+    "git_status",
+    "git_diff",
+    "git_log",
+    "git_show",
+    "web_search",
+    "web_fetch",
+];
 
 /// The share of words a failure and an action must have in common for the failure's
 /// "do not repeat" line to be shown before the action.
@@ -1287,6 +1300,12 @@ struct Supervisor<'a> {
     stop: Option<StopSignal>,
     /// Screenshots to show the model with the next runtime message.
     pending_images: Vec<ScreenImage>,
+    /// Results of the calls in the current reply that only read, run at the same time
+    /// before the reply's calls are handled in order. Keyed by call id.
+    prefetched: HashMap<String, makingrest_tools::ToolResult>,
+    /// The tool and arguments of the last handoff refused as too vague. The planner may
+    /// answer with only what it lacked, and the rest is taken from here.
+    refused_handoff: Option<(&'static str, Value)>,
     /// Screen hash seen during the current step, added to memory evidence.
     step_screen: Option<String>,
     tools: &'a Toolbox,
@@ -1770,6 +1789,8 @@ impl<'a> Supervisor<'a> {
             launcher: services.launcher,
             stop: services.stop,
             pending_images: Vec::new(),
+            prefetched: HashMap::new(),
+            refused_handoff: None,
             step_screen: None,
             tools: services.tools,
             ctx: services.ctx,
@@ -2784,6 +2805,7 @@ impl<'a> Supervisor<'a> {
             // Several delegate calls in one reply are work to run at once: they go out
             // side by side as one handoff, in place of the first of them.
             let together = self.delegates_together(&calls);
+            self.prefetch(&calls);
             for call in &calls {
                 if let Some(merged) = &together
                     && call.name == DELEGATE_TOOL
@@ -3187,6 +3209,7 @@ impl<'a> Supervisor<'a> {
         self.log_call(step, call)?;
         self.take_executor_change()?;
         let mut args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        self.fill_from_refused(DELEGATE_TOOL, &mut args);
         let unpacked = delegate::unpack_task_fields(&mut args);
         self.note_unpacked(&unpacked);
         self.fill_task_from_step(&mut args);
@@ -3205,9 +3228,11 @@ impl<'a> Supervisor<'a> {
         if let Some(problem) = self.vague_handoffs(std::slice::from_ref(&ask))
             && let Some(problem) = self.refuse_vague(problem)
         {
+            self.refused_handoff = Some((DELEGATE_TOOL, args));
             self.answer(step, call, false, &problem, json!({}))?;
             return Ok(None);
         }
+        self.refused_handoff = None;
         self.state.vague_streak = 0;
         let remaining = self.max_wall().saturating_sub(self.session_elapsed());
         if remaining.is_zero() {
@@ -3478,6 +3503,7 @@ impl<'a> Supervisor<'a> {
         call: &ToolCall,
     ) -> Result<Option<Outcome>, SupervisorError> {
         let mut args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        self.fill_from_refused(PARALLEL_TOOL, &mut args);
         // A handoff split over several entries is put back together, rather than sent
         // back: a model that split it once tends to send the same split again.
         let mut folded = Vec::new();
@@ -3590,9 +3616,11 @@ impl<'a> Supervisor<'a> {
         if let Some(problem) = self.vague_handoffs(&asks)
             && let Some(problem) = self.refuse_vague(problem)
         {
+            self.refused_handoff = Some((PARALLEL_TOOL, args));
             self.answer(step, call, false, &problem, json!({}))?;
             return Ok(None);
         }
+        self.refused_handoff = None;
         self.state.vague_streak = 0;
         let all_checks: Vec<String> = asks.iter().flat_map(|a| a.checks.clone()).collect();
         if let Some(problem) = self.broken_checks(&all_checks)? {
@@ -4794,6 +4822,43 @@ impl<'a> Supervisor<'a> {
         self.cross_check(&briefing, succeeded, true, observed, seq, fixed_since)
     }
 
+    /// Runs the calls at the start of a reply that only read (files, git, the web) at
+    /// the same time, so a model that asks for several at once waits for the slowest
+    /// rather than for all of them in turn. Their results are handed out in order as the
+    /// calls are handled, with every check and record as before. Only the calls before
+    /// the first one that may change something are run early, so none of them reads
+    /// what an earlier call in the reply was meant to change.
+    fn prefetch(&mut self, calls: &[ToolCall]) {
+        self.prefetched.clear();
+        let reads: Vec<&ToolCall> = calls
+            .iter()
+            .take_while(|c| {
+                PREFETCH_TOOLS.contains(&c.name.as_str())
+                    && self.specs.iter().any(|s| s.name == c.name)
+                    && !self.desktop.as_deref().is_some_and(|d| d.handles(&c.name))
+            })
+            .collect();
+        if reads.len() < 2 {
+            return;
+        }
+        let (tools, ctx) = (self.tools, self.ctx);
+        let results: Vec<(String, makingrest_tools::ToolResult)> = std::thread::scope(|scope| {
+            let running: Vec<_> = reads
+                .iter()
+                .map(|call| {
+                    scope.spawn(move || {
+                        (
+                            call.id.clone(),
+                            tools.call(ctx, &call.name, &call.arguments),
+                        )
+                    })
+                })
+                .collect();
+            running.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        self.prefetched.extend(results);
+    }
+
     fn run_tool(&mut self, step: u32, call: &ToolCall) -> Result<(), SupervisorError> {
         self.log_call(step, call)?;
         let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
@@ -4994,11 +5059,11 @@ impl<'a> Supervisor<'a> {
             };
             (result, reply.image, reply.extra)
         } else {
-            (
-                self.tools.call(self.ctx, &call.name, &call.arguments),
-                None,
-                json!({}),
-            )
+            let result = match self.prefetched.remove(&call.id) {
+                Some(result) => result,
+                None => self.tools.call(self.ctx, &call.name, &call.arguments),
+            };
+            (result, None, json!({}))
         };
         if !result.ok && !on_desktop && self.stop_requested() {
             // The stop cut the call short. That says nothing about the action, so it is
@@ -6406,6 +6471,71 @@ impl<'a> Supervisor<'a> {
         None
     }
 
+    /// Fills a handoff sent with no `task` from the one just refused as too vague, so the
+    /// planner can answer a refusal with only what was missing: the fields it sends
+    /// replace those of the refused handoff, and the rest are kept. For
+    /// `delegate_parallel` each entry of `tasks` fills the refused entry in its place.
+    fn fill_from_refused(&mut self, tool: &'static str, args: &mut Value) {
+        let Some((was, old)) = &self.refused_handoff else {
+            return;
+        };
+        if *was != tool {
+            return;
+        }
+        fn fill(new: &mut Value, old: &Value) -> bool {
+            let has_task = new
+                .get("task")
+                .and_then(Value::as_str)
+                .is_some_and(|t| !t.trim().is_empty());
+            let (false, Some(new), Some(old)) = (has_task, new.as_object_mut(), old.as_object())
+            else {
+                return false;
+            };
+            for (key, value) in old {
+                new.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+            true
+        }
+        let filled = if tool == DELEGATE_TOOL {
+            fill(args, old)
+        } else {
+            let old_tasks = old.get("tasks").and_then(Value::as_array);
+            if let Some(object) = args.as_object_mut()
+                && let Some(old_tasks) = old_tasks
+            {
+                for (key, value) in old.as_object().into_iter().flatten() {
+                    if key != "tasks" {
+                        object.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
+                }
+                let tasks = object
+                    .entry("tasks")
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                match tasks.as_array_mut() {
+                    Some(tasks) if tasks.is_empty() => {
+                        *tasks = old_tasks.clone();
+                        true
+                    }
+                    Some(tasks) if tasks.len() == old_tasks.len() => {
+                        let mut any = false;
+                        for (new, old) in tasks.iter_mut().zip(old_tasks) {
+                            any |= fill(new, old);
+                        }
+                        any
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        };
+        if filled {
+            self.pending_notes.push(format!(
+                "The runtime took the fields you left out of this {tool} call from the handoff it refused just before."
+            ));
+        }
+    }
+
     /// Whether the whole job is one executor's: one handoff that owns one path, with no
     /// plan or a plan of one phase that owns one path. Such work has no team to brief and
     /// nothing to split, so asking for either only costs the planner a call.
@@ -6452,7 +6582,7 @@ impl<'a> Supervisor<'a> {
         }
         (!problems.is_empty()).then(|| {
             format!(
-                "not handed out: an executor's plan is too vague. {}. Brief each executor as you would a new colleague who knows nothing of this project: the plan's `brief` (update_plan) for all of them, and in each handoff its own `owns`, `detail`, concrete `actions`, and checks. Keep each one lean, and split work that owns much of the project into several executors side by side. Only a first look-around that changes nothing may leave these out.",
+                "not handed out: an executor's plan is too vague. {}. Brief each executor as you would a new colleague who knows nothing of this project: the plan's `brief` (update_plan) for all of them, and in each handoff its own `owns`, `detail`, concrete `actions`, and checks. Keep each one lean, and split work that owns much of the project into several executors side by side. Only a first look-around that changes nothing may leave these out. To fix this, send the same call again with only the fields to add or change, and no `task` (with delegate_parallel, each task's fields in its place in `tasks`): the runtime keeps the rest of this handoff.",
                 problems.join(". ")
             )
         })
@@ -7664,6 +7794,38 @@ mod tests {
         let report = run_shy(&mut h2, &mut again);
         assert!(matches!(report.outcome, Outcome::Finished { .. }));
         assert_eq!(again.refused, 0);
+    }
+
+    #[test]
+    fn reads_asked_for_together_are_answered_in_order_and_none_runs_before_a_write() {
+        let mut h = Harness::new();
+        for (name, text) in [("a.txt", "alpha"), ("b.txt", "bravo"), ("c.txt", "old")] {
+            std::fs::write(h.path(name), text).unwrap();
+        }
+        let contract = GoalContract::new("look", 30, 600);
+        let read = |path: &str| json!({"name": "read_file", "arguments": {"path": path}});
+        let mut model = script(json!([
+            {"tool_calls": [read("a.txt"), read("b.txt"), read("missing.txt")]},
+            {"tool_calls": [
+                read("a.txt"),
+                {"name": "write_file", "arguments": {"path": "c.txt", "content": "new"}},
+                read("c.txt"),
+            ]},
+            call("finish", json!({"summary": "read"})),
+        ]));
+        h.start(&mut model, contract, settings());
+        let results: Vec<String> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .filter(|r| r["name"] == "read_file")
+            .map(|r| r["content"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(results.len(), 5, "{results:?}");
+        assert!(results[0].contains("alpha"), "{results:?}");
+        assert!(results[1].contains("bravo"), "{results:?}");
+        assert!(!results[2].contains("alpha") && !results[2].contains("bravo"), "{results:?}");
+        // The read after the write sees what the write put there.
+        assert!(results[4].contains("new"), "{results:?}");
     }
 
     #[test]
@@ -10633,6 +10795,50 @@ mod tests {
             .into_iter()
             .any(|m| m["text"].as_str().unwrap_or("").contains("handed that work out as it was"));
         assert!(told);
+    }
+
+    #[test]
+    fn a_refused_handoff_is_fixed_by_sending_only_what_it_lacked() {
+        let mut h = Harness::new();
+        if !git_repo(&h, &[("stats.py", "x\n")]) {
+            eprintln!("git is not available, skipping");
+            return;
+        }
+        let state = tempfile::tempdir().unwrap();
+        let launcher = FakeLauncher {
+            writes: vec![],
+            logs: state.path().to_path_buf(),
+            launched: Default::default(),
+        };
+        let mut planner = script(json!([
+            call("delegate", json!({"task": "Implement stats.py so test_stats.py passes. Do not edit test_stats.py."})),
+            call("delegate", json!({
+                "detail": "stats.py is the module under test; test_stats.py says what mean and median return.",
+                "actions": ["In stats.py, add mean(values) returning the average", "In stats.py, add median(values) returning the middle value"],
+                "checks": ["exit 1"],
+            })),
+            call("finish", json!({"summary": "-"})),
+        ]));
+        run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
+        let results: Vec<Value> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .filter(|r| r["name"] == "delegate")
+            .cloned()
+            .collect();
+        let text = |i: usize| results[i]["content"].as_str().unwrap().to_string();
+        assert!(text(0).starts_with("not handed out"), "{}", text(0));
+        assert!(text(0).contains("only the fields to add or change"), "{}", text(0));
+        assert!(text(1).starts_with("Executor run 1 ended"), "{}", text(1));
+        let started = h
+            .events(EventKind::Executor)
+            .into_iter()
+            .find(|e| e["kind"] == "run_started")
+            .cloned()
+            .expect("the executor started");
+        let goal = started.to_string();
+        assert!(goal.contains("Implement stats.py"), "{goal}");
+        assert!(goal.contains("add median(values)"), "{goal}");
     }
 
     #[test]
