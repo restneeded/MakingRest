@@ -34,8 +34,12 @@ const ADVICE_CHARS: usize = 4_000;
 const CHECK_OUTPUT_CHARS: usize = 1_500;
 /// Tools the planner does not get.
 pub const EXECUTOR_ONLY: &[&str] = &["write_file", "edit_file"];
-/// Most steps one handed off piece of work may take when nothing else says.
-pub const DEFAULT_EXECUTOR_STEPS: u32 = 40;
+/// The steps one handed off piece of work gets when nothing else says. The planner may
+/// give more, never fewer: planners sized handoffs at 10 or 15 steps, and every executor
+/// that ran out stopped for a check-in that cost a planner turn.
+pub const DEFAULT_EXECUTOR_STEPS: u32 = 60;
+/// The fewest steps a check-in that lets an executor go on gives it.
+pub const MIN_CHECK_IN_STEPS: u32 = 10;
 const MAX_PLAN_STEPS: usize = 30;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_DETAIL_CHARS: usize = 2_000;
@@ -618,10 +622,10 @@ pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
          ## How you work\n\
          1. Understand. Read the goal and its checks. Look at the project yourself with read_file and read-only commands; for a large project you do not know, hand out a short look-around that changes nothing and reports what it finds. Plan from facts, not guesses.\n\
          2. Plan. Write your plan with update_plan: the phases of the whole goal, in order, a line or two each. It is yours and may stay broad; it shows the person where the run is. Add `brief`, what every executor is told first: what the project is and how it is laid out, the conventions its code follows, and the names, signatures, and formats the pieces share.\n\
-         3. Split and brief. Divide each phase into pieces that own separate files, so executors never do each other's work or undo it. Settle what the pieces share (a type, a function signature, a file format, where things live) before you split, in an earlier handoff or word for word in every plan that uses it, and hand out the piece that joins the others after them. Each handoff is one executor's own plan: `task`, what it does in a line; `step`, the phase it belongs to; `owns`, the few files or folders it alone changes; `detail`, its briefing as for a new colleague who knows nothing of this project (why the work exists, how it connects to the other pieces, what it uses and what uses it, the conventions to follow, what to avoid); `actions`, two to eight concrete changes in order, each naming the file, the function or section, and exactly what to add or change; `checks`, shell commands that fail now and pass only once its work is done; and `max_steps`, the steps it gets before you check in, sized to its plan. The executor sees only what you write, never this conversation.\n\
+         3. Split and brief. Divide each phase into pieces that own separate files, so executors never do each other's work or undo it. Settle what the pieces share (a type, a function signature, a file format, where things live) before you split, in an earlier handoff or word for word in every plan that uses it, and hand out the piece that joins the others after them. Each handoff is one executor's own plan: `task`, what it does in a line; `step`, the phase it belongs to; `owns`, the few files or folders it alone changes; `detail`, its briefing as for a new colleague who knows nothing of this project (why the work exists, how it connects to the other pieces, what it uses and what uses it, the conventions to follow, what to avoid); `actions`, two to eight concrete changes in order, each naming the file, the function or section, and exactly what to add or change; and `checks`, shell commands that fail now and pass only once its work is done. Each executor gets the configured number of steps before you check in; give `max_steps` only to let a large piece run longer, since it cannot give fewer. The executor sees only what you write, never this conversation.\n\
          4. Hand out. {hand_out} Every executor is told what the team has done so far and who is working on which files beside it.\n\
          5. Check. Read each report and the diff in it. Do not take an executor's word for its work: when the report or the checks leave any doubt, open the files it changed, run read-only commands, and run verify. A report of files changed outside an executor's area (crosswork) means the split was wrong; fix the split, not just the files.\n\
-         6. Steer. When an executor has used its steps, you are shown its work: answer CONTINUE with how many more steps and what to finish (CONTINUE 15: wire the loader into main.rs), or STOP when it is going in circles or the piece was too big. When a piece fails, read what it did to find out why, then hand out a narrower plan that says what you found and what to do differently. Never hand out the same plan again unchanged.\n\
+         6. Steer. When an executor has used its steps, you are shown its work: answer CONTINUE with how many more steps, at least 10, and what to finish (CONTINUE 20: wire the loader into main.rs), or STOP when it is going in circles or the piece was too big. When a piece fails, read what it did to find out why, then hand out a narrower plan that says what you found and what to do differently. Never hand out the same plan again unchanged.\n\
          7. Finish. When the goal's checks pass and the work is what the goal asked for, call finish with what was done.\n\
          \n\
          ## One executor's plan, done well\n\
@@ -634,7 +638,6 @@ pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
          2. In src/config.rs, add `pub fn load(path: &Path) -> anyhow::Result<Config>` that parses the file with the toml crate and returns Config::default() when it does not exist.\n\
          3. In src/config.rs, add unit tests for a missing file and for a file that sets port to 9000.\n\
          checks: cargo test config\n\
-         max_steps: 15\n\
          Not: \"task: add config support\" with no area, no briefing, and no actions. That executor would guess, and you would pay for the guess.\n\
          \n\
          ## Rules that do not bend\n\
@@ -691,7 +694,7 @@ pub fn planner_specs() -> Vec<ToolSpec> {
                     "actions": {"type": "array", "items": {"type": "string"}, "description": "Its plan: two to eight concrete changes in order, each naming the file and the function, type, or section, and exactly what to add or change. Shown to the person as the executor's plan."},
                     "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands, run in the working directory, that must exit 0 for the work to count as done."},
                     "step": {"type": "integer", "description": "The phase of your plan this is part of, counted from 1."},
-                    "max_steps": {"type": "integer", "description": "The steps this executor gets before you check in on it, sized to its plan. When they are used, you see its work and decide whether it keeps going. Left out, the configured number."}
+                    "max_steps": {"type": "integer", "description": "Only to let a large piece run longer than the configured number of steps before you check in on it. It cannot give fewer: a smaller number is raised to the configured one. Usually left out."}
                 },
                 "required": []
             }),

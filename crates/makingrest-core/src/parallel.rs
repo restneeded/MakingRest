@@ -242,7 +242,7 @@ pub fn spec() -> ToolSpec {
                             "actions": {"type": "array", "items": {"type": "string"}, "description": "Its plan: two to eight concrete changes in order, each naming the file and the function, type, or section, and exactly what to add or change. Shown to the person as the executor's plan."},
                             "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that must exit 0 for this piece to count as done."},
                             "step": {"type": "integer", "description": "The phase of your plan this is part of, counted from 1. Several tasks may share a phase."},
-                            "max_steps": {"type": "integer", "description": "The steps this executor gets before you check in on it, sized to its plan. When they are used, you see its work and decide whether it keeps going. Left out, the configured number."}
+                            "max_steps": {"type": "integer", "description": "Only to let a large piece run longer than the configured number of steps before you check in on it. It cannot give fewer: a smaller number is raised to the configured one. Usually left out."}
                         },
                         "required": []
                     }

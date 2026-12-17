@@ -98,8 +98,8 @@ pub struct RolesSection {
     pub planner_effort: Option<Effort>,
     /// Effort for the executor.
     pub executor_effort: Option<Effort>,
-    /// Most steps one piece of handed off work may take, unless the planner asks for
-    /// fewer. Default 40.
+    /// The steps one piece of handed off work gets before its planner checks in. The
+    /// planner may give a piece more, never fewer. Default 60.
     pub executor_max_steps: Option<u32>,
 }
 
