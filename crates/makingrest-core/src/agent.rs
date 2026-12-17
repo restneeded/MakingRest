@@ -16,21 +16,29 @@ const MAX_IDLE_REPLIES: u32 = 2;
 /// Attempts per model call when the error is retryable (network, 5xx).
 const MAX_MODEL_ATTEMPTS: u32 = 3;
 /// Attempts when the provider says it is rate limited (HTTP 429). Free and shared model
-/// pools often turn requests away for a minute or so, so these wait longer and try more.
-const MAX_RATE_LIMIT_ATTEMPTS: u32 = 5;
+/// pools often turn requests away for a minute or two, so these wait longer and try more.
+const MAX_RATE_LIMIT_ATTEMPTS: u32 = 10;
+/// The most time one model call spends waiting out rate limits before the run gives up.
+/// Providers such as OpenRouter answer a busy free model with a `Retry-After` of a few
+/// seconds again and again, so a count of attempts alone gave up after 20 seconds.
+const RATE_LIMIT_PATIENCE: Duration = Duration::from_secs(180);
 /// The longest wait a provider's `Retry-After` can ask for. Longer requests are cut to
 /// this, so one rate limit cannot stall a run for minutes.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 
 /// How long to wait before attempt `attempt + 1`: what the provider asked for, capped,
-/// or else 2, 4, 8 seconds and so on, and 5, 10, 20, 40 seconds after a rate limit.
+/// or else 2, 4, 8 seconds and so on, and 5, 10, 20, 40 seconds after a rate limit. After
+/// a second rate limit in a row the wait is at least that backoff, even when the provider
+/// asks for less, since asking again that soon was already turned away.
 pub(crate) fn retry_wait(error: &ModelError, attempt: u32) -> Duration {
+    let rate_backoff = || Duration::from_secs(5 * 2u64.pow(attempt.saturating_sub(1).min(8)));
     match error.retry_after() {
-        Some(asked) => asked.min(MAX_RETRY_WAIT),
-        None if rate_limited(error) => {
-            Duration::from_secs(5 * 2u64.pow(attempt.saturating_sub(1))).min(MAX_RETRY_WAIT)
+        Some(asked) if rate_limited(error) && attempt > 1 => {
+            asked.max(rate_backoff()).min(MAX_RETRY_WAIT)
         }
-        None => Duration::from_secs(2u64.pow(attempt)),
+        Some(asked) => asked.min(MAX_RETRY_WAIT),
+        None if rate_limited(error) => rate_backoff().min(MAX_RETRY_WAIT),
+        None => Duration::from_secs(2u64.pow(attempt.min(8))),
     }
 }
 
@@ -309,6 +317,7 @@ pub(crate) fn complete_with_retry(
     mut draft: Option<&mut Draft>,
 ) -> Result<Result<ModelResponse, ModelError>, EventLogError> {
     let mut attempt = 1;
+    let mut waited = Duration::ZERO;
     loop {
         if attempt > 1
             && let Some(draft) = draft.as_deref_mut()
@@ -324,8 +333,11 @@ pub(crate) fn complete_with_retry(
             Err(error) => {
                 let wait = retry_wait(&error, attempt);
                 let time_left = budget.max_wall.saturating_sub(start.elapsed());
-                let retrying =
-                    error.is_retryable() && attempt < max_attempts(&error) && wait < time_left;
+                let patient = !rate_limited(&error) || waited + wait <= RATE_LIMIT_PATIENCE;
+                let retrying = error.is_retryable()
+                    && attempt < max_attempts(&error)
+                    && patient
+                    && wait < time_left;
                 log.append(
                     EventKind::ModelError,
                     json!({
@@ -340,6 +352,7 @@ pub(crate) fn complete_with_retry(
                 if !retrying || !sleep_unless(wait, stop) {
                     return Ok(Err(error));
                 }
+                waited += wait;
                 attempt += 1;
             }
         }
@@ -538,6 +551,22 @@ mod tests {
         assert_eq!(retry_wait(&http(None), 4), Duration::from_secs(40));
         assert_eq!(retry_wait(&http(None), 5), MAX_RETRY_WAIT);
         assert_eq!(max_attempts(&http(None)), MAX_RATE_LIMIT_ATTEMPTS);
+        // A provider that keeps asking for 5 seconds gets the growing backoff after the
+        // first wait, so ten attempts span minutes, not 20 seconds.
+        let short = || http(Some(Duration::from_secs(5)));
+        assert_eq!(retry_wait(&short(), 1), Duration::from_secs(5));
+        assert_eq!(retry_wait(&short(), 2), Duration::from_secs(10));
+        assert_eq!(retry_wait(&short(), 3), Duration::from_secs(20));
+        let spread: Duration = (1..MAX_RATE_LIMIT_ATTEMPTS)
+            .map(|a| retry_wait(&short(), a))
+            .scan(Duration::ZERO, |total, w| {
+                *total += w;
+                Some(*total)
+            })
+            .take_while(|total| *total <= RATE_LIMIT_PATIENCE)
+            .last()
+            .unwrap();
+        assert!(spread >= Duration::from_secs(120), "{spread:?}");
         let server = ModelError::Http {
             status: 503,
             body: String::new(),

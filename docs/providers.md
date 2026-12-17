@@ -47,7 +47,7 @@ A key is looked up in this order:
 1. The provider's environment variable, such as `OPENROUTER_API_KEY`.
 2. The key saved for that provider in Windows Credential Manager, as a generic credential named `MakingRest/<provider>`, such as `MakingRest/openrouter`.
 
-So an environment variable always wins, and the CLI and the desktop app find the same keys. Keys are never written to the config file.
+So an environment variable always wins, and the CLI and the desktop app find the same keys. Keys are never written to the config file. With `MAKINGREST_KEY_STORE=none` set, the saved keys are not read, and only environment variables count; the command-line tests set it so a key saved on the machine does not change what they see.
 
 The easiest way is the app: Settings, Keys. Paste the key, press Save, then Test. The window only ever learns whether a key is set and where it came from. It never gets the key back.
 
@@ -113,7 +113,7 @@ stream = false
 
 **Gemini.** `--model gemini:gemini-2.5-flash`. Tool schemas are trimmed to the JSON Schema keywords Gemini accepts. `thinking_budget` works here too and also asks for thought summaries, which go in the log.
 
-**OpenRouter.** `--model openrouter:<vendor>/<model>`, for example `openrouter:anthropic/claude-sonnet-4.5` or `openrouter:stealth/tinsel-alpha`. OpenRouter returns reasoning as `reasoning_details`, which MakingRest sends back on the following turns. Free and stealth models may log prompts on the provider side, so do not send anything private to them.
+**OpenRouter.** `--model openrouter:<vendor>/<model>`, for example `openrouter:anthropic/claude-sonnet-4.5` or `openrouter:stealth/tinsel-alpha`. OpenRouter returns reasoning as `reasoning_details`, which MakingRest sends back as described under reasoning below. Free and stealth models may log prompts on the provider side, so do not send anything private to them.
 
 **OrcaRouter.** `--model orcarouter:<vendor>/<model>`, using the model ids OrcaRouter lists. It speaks the OpenAI chat API, so it works like any OpenAI compatible provider. Costs show only when you set a price for the model (see Costs), because MakingRest reads a reported cost only from OpenRouter's format.
 
@@ -251,7 +251,7 @@ A model the table does not know is treated differently depending on where it run
 
 Some models return their reasoning along with the reply, and some of them want it back on the next turn, especially while tool calls are going on. MakingRest keeps it on the assistant message, writes it to the event log with the reply, and resends it in the provider's own format:
 
-* OpenRouter and other OpenAI compatible servers: the `reasoning_details` array goes back unchanged. Plain `reasoning` or `reasoning_content` text is logged. It is sent back as `reasoning_content` only when the provider has `reasoning_passback = "content"`, which some servers want for thinking with tool calls. `reasoning_passback = "none"` sends nothing back.
+* OpenRouter and other OpenAI compatible servers: the `reasoning_details` array of the latest reply goes back unchanged. Older replies send back only the blocks the provider checks, those with a signature or encrypted data; plain reasoning text from them stays behind, since an open model can think tens of thousands of tokens in one reply and every later request would carry them. Plain `reasoning` or `reasoning_content` text is logged. It is sent back as `reasoning_content` only when the provider has `reasoning_passback = "content"`, which some servers want for thinking with tool calls. `reasoning_passback = "none"` sends nothing back.
 * Anthropic: `thinking` and `redacted_thinking` blocks, signatures included, go back with the rest of the assistant turn exactly as received.
 * Gemini: parts carrying a `thoughtSignature` go back exactly as received, so each signature stays on its part.
 
@@ -259,12 +259,12 @@ Reasoning from one provider is never sent to another. `makingrest log` marks rep
 
 ## Errors and retries
 
-A 429, any 5xx (including Anthropic's 529), or a network failure is retried. A model call gets three attempts in all. Before each retry, MakingRest waits as long as the provider asked, if it asked:
+A 429, any 5xx (including Anthropic's 529), or a network failure is retried. A model call gets three attempts in all, or after a 429 up to ten, for as long as the waits add up to three minutes or less: free and shared model pools often turn requests away for a minute or two. Before each retry, MakingRest waits as long as the provider asked, if it asked:
 
 * a `Retry-After` header, as a number of seconds or an HTTP date,
 * a `retry-after-ms` header, which OpenAI and Azure send and which wins because it is more precise,
 * or, for Gemini, the `retryDelay` in the `RetryInfo` detail of the error body.
 
-A wait longer than 60 seconds is cut to 60. Without any of these, the wait is 2 seconds, then 4. If the wait would run past the run's time budget, the run ends instead of waiting. The `model_error` event records the wait the provider asked for and the wait used, and `makingrest log` shows it, as in `retrying in 7.0s`.
+A wait longer than 60 seconds is cut to 60. Without any of these, the wait is 2 seconds, then 4, or after a 429, 5, 10, 20, 40, then 60 seconds. After a second 429 in a row the wait is at least that backoff even when the provider asks for less, since OpenRouter asks for 5 seconds again and again while a free model is busy. If the wait would run past the run's time budget, the run ends instead of waiting. The `model_error` event records the wait the provider asked for and the wait used, and `makingrest log` shows it, as in `retrying in 7.0s`.
 
 A 401 or 403 ends the run and the message says to check the key. Other 4xx errors end the run with the provider's own message.

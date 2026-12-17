@@ -12,6 +12,7 @@ fn makingrest() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_makingrest"));
     command
         .env_remove("OPENROUTER_API_KEY")
+        .env("MAKINGREST_KEY_STORE", "none")
         .env_remove("MAKINGREST_CONFIG")
         .env_remove("MAKINGREST_HOME");
     command

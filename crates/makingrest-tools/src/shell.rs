@@ -115,9 +115,9 @@ fn syntax_note() -> &'static str {
     #[cfg(windows)]
     {
         if powershell().modern {
-            " Use PowerShell syntax, not bash: there are no `<<` heredocs (write a file with a here-string, @'...'@ | Set-Content -Encoding utf8 path, with the closing '@ at the start of its line). `&&` and `||` work."
+            " Use PowerShell syntax, not bash or cmd: there are no `<<` heredocs (write a file with a here-string, @'...'@ | Set-Content -Encoding utf8 path, with the closing '@ at the start of its line). `&&` and `||` work. `ls` and `dir` take no `-la` or `/b`; read_file lists a folder for less."
         } else {
-            " Use PowerShell syntax, not bash: there are no `<<` heredocs (write a file with a here-string, @'...'@ | Set-Content -Encoding utf8 path, with the closing '@ at the start of its line) and no `&&` (use `;` or `if ($?) { ... }`)."
+            " Use PowerShell syntax, not bash or cmd: there are no `<<` heredocs (write a file with a here-string, @'...'@ | Set-Content -Encoding utf8 path, with the closing '@ at the start of its line) and no `&&` (use `;` or `if ($?) { ... }`). `ls` and `dir` take no `-la` or `/b`; read_file lists a folder for less."
         }
     }
     #[cfg(not(windows))]

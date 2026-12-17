@@ -16,6 +16,7 @@ fn makingrest(args: &[&str], state: &Path, cwd: &Path) -> Output {
         .arg(state)
         .current_dir(cwd)
         .env_remove("OPENROUTER_API_KEY")
+        .env("MAKINGREST_KEY_STORE", "none")
         .env_remove("OPENROUTER_BASE_URL")
         .env_remove("MAKINGREST_CONFIG")
         .env_remove("MAKINGREST_HOME")

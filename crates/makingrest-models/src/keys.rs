@@ -3,7 +3,9 @@
 //! A key is looked up in this order: the provider's environment variable, then the key
 //! saved for that provider in the system key store. On Windows the store is Credential
 //! Manager, with one generic credential per provider named `MakingRest/<provider>`.
-//! Elsewhere there is no store yet, so keys come from the environment only.
+//! Elsewhere there is no store yet, so keys come from the environment only. With
+//! `MAKINGREST_KEY_STORE=none` set, keys come from the environment only everywhere: the
+//! command-line tests use it so that keys saved on the machine do not change what they see.
 //!
 //! Keys never go into the config file, logs, or run files. Nothing here prints one.
 
@@ -121,8 +123,11 @@ mod windows_store {
     }
 }
 
-/// The key store for this platform.
+/// The key store for this platform, or none when `MAKINGREST_KEY_STORE` is `none`.
 pub fn system_store() -> Box<dyn KeyStore> {
+    if std::env::var("MAKINGREST_KEY_STORE").is_ok_and(|v| v == "none") {
+        return Box::new(EnvOnly);
+    }
     #[cfg(windows)]
     {
         Box::new(windows_store::CredentialManager)

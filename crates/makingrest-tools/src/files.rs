@@ -10,6 +10,41 @@ use std::fs;
 const READ_LINES: usize = 800;
 /// The most characters one `read_file` call returns, however few the lines.
 const READ_CHARS: usize = 40_000;
+/// The most names `read_file` lists for a folder.
+const LIST_ENTRIES: usize = 200;
+
+/// The names in a folder, folders first and marked with `/`, one per line. Reading a
+/// folder as a file fails on Windows with "Access is denied", which models took to mean
+/// the folder was off limits, and a shell listing costs many more tokens than this.
+fn list_folder(requested: &str, path: &std::path::Path) -> Result<String, String> {
+    let entries =
+        fs::read_dir(path).map_err(|e| format!("could not list the folder `{requested}`: {e}"))?;
+    let mut folders = Vec::new();
+    let mut files = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".git" {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            folders.push(format!("{name}/"));
+        } else {
+            files.push(name);
+        }
+    }
+    folders.sort();
+    files.sort();
+    let total = folders.len() + files.len();
+    if total == 0 {
+        return Ok(format!("`{requested}` is an empty folder."));
+    }
+    let names: Vec<String> = folders.into_iter().chain(files).take(LIST_ENTRIES).collect();
+    let mut text = format!("`{requested}` is a folder. It holds:\n{}", names.join("\n"));
+    if total > LIST_ENTRIES {
+        text.push_str(&format!("\n[and {} more]", total - LIST_ENTRIES));
+    }
+    Ok(text)
+}
 
 fn path_property() -> Value {
     json!({ "type": "string", "description": "Path relative to the working directory." })
@@ -31,6 +66,9 @@ impl ReadFile {
                 .and_then(Value::as_u64)
                 .map(|n| n.max(1) as usize)
         };
+        if path.is_dir() {
+            return list_folder(requested, &path);
+        }
         let offset = number("offset").unwrap_or(1);
         let limit = number("limit").unwrap_or(READ_LINES).min(READ_LINES);
         let open =
@@ -107,7 +145,7 @@ impl Tool for ReadFile {
         ToolSpec {
             name: self.name().into(),
             description: format!(
-                "Read a text file from the working directory, at most {READ_LINES} lines at a time. A longer file ends with a line that says where to go on. Use offset and limit to read just the part you need."
+                "Read a text file from the working directory, at most {READ_LINES} lines at a time. A longer file ends with a line that says where to go on. Use offset and limit to read just the part you need. Given a folder, it lists the names in it."
             ),
             parameters: object_schema(
                 json!({
@@ -250,6 +288,28 @@ impl Tool for EditFile {
 mod tests {
     use crate::{ToolContext, Toolbox};
     use std::fs;
+
+    #[test]
+    fn reading_a_folder_lists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path());
+        let tools = Toolbox::standard();
+        fs::create_dir_all(dir.path().join("tests/fixtures")).unwrap();
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        fs::write(dir.path().join("tests/test_b.py"), "b").unwrap();
+        fs::write(dir.path().join("tests/test_a.py"), "a").unwrap();
+        let listed = tools.call(&ctx, "read_file", r#"{"path": "tests/"}"#);
+        assert!(listed.ok, "{}", listed.content);
+        assert_eq!(
+            listed.content,
+            "`tests/` is a folder. It holds:\nfixtures/\ntest_a.py\ntest_b.py"
+        );
+        let root = tools.call(&ctx, "read_file", r#"{"path": "."}"#);
+        assert!(root.content.contains("tests/") && !root.content.contains(".git"), "{}", root.content);
+        fs::create_dir_all(dir.path().join("empty")).unwrap();
+        let empty = tools.call(&ctx, "read_file", r#"{"path": "empty"}"#);
+        assert_eq!(empty.content, "`empty` is an empty folder.");
+    }
 
     #[test]
     fn a_long_file_is_read_a_window_at_a_time() {

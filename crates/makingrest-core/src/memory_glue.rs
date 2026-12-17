@@ -579,6 +579,7 @@ impl CaptureState {
             .entries()
             .iter()
             .filter(|e| e.criterion == criterion && e.effects > 0 && e.failures == 0)
+            .filter(|e| !only_reads(&e.description))
             .collect();
         if entries.is_empty() {
             return;
@@ -1323,9 +1324,56 @@ pub(crate) fn curate_run_end(
     Ok(out)
 }
 
+/// Whether an action, as the ledger describes it, only looked: read a file, searched, or
+/// ran a command that changes nothing. Such actions run without failing, so the ledger
+/// counts them as having worked, but they are not what made a check pass, and a win that
+/// says "this worked: read_file a; read_file b" teaches nothing.
+fn only_reads(description: &str) -> bool {
+    if let Some(command) = description.strip_prefix("shell: ") {
+        return crate::supervisor::is_read_only_command(command);
+    }
+    matches!(
+        description.split_whitespace().next().unwrap_or(""),
+        "read_file"
+            | "memory_search"
+            | "web_search"
+            | "web_fetch"
+            | "git_status"
+            | "git_diff"
+            | "git_log"
+            | "git_show"
+            | "screenshot"
+            | "ui_tree"
+            | "update_plan"
+            | "mark_step"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_win_names_what_changed_things_not_what_was_read() {
+        use makingrest_memory::Verdict;
+        let mut ledger = Ledger::default();
+        let note = |ledger: &mut Ledger, key: &str, step| {
+            ledger.note(key, key, 1, step, Verdict::Worked, None, None, None);
+        };
+        note(&mut ledger, "read_file calc/ops.py", 1);
+        note(&mut ledger, "shell: git status", 2);
+        let mut state = CaptureState::default();
+        state.on_check_failed(1, 1);
+        state.on_check_passed(3, 9, 1, "python check.py", &ledger);
+        assert!(state.pending_wins.is_empty(), "{:?}", state.pending_wins);
+        note(&mut ledger, "edit_file calc/ops.py: replace \"a\" with \"b\"", 4);
+        state.on_check_failed(5, 1);
+        state.on_check_passed(6, 12, 1, "python check.py", &ledger);
+        assert_eq!(state.pending_wins.len(), 1);
+        let action = &state.pending_wins[0].action;
+        assert!(action.starts_with("this worked: edit_file calc/ops.py"), "{action}");
+        assert!(!action.contains("read_file"), "{action}");
+    }
 
     #[test]
     fn the_event_counts_the_whole_text() {

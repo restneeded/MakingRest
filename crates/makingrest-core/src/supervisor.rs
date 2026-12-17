@@ -653,6 +653,11 @@ struct RunState {
     /// side by side.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lone_refused: Vec<u32>,
+    /// Handoffs refused in a row as too vague. After `VAGUE_REFUSALS` the next one goes
+    /// out as it is: a model that cannot give the fields asked for sent the same handoff
+    /// back nineteen times rather than add them.
+    #[serde(default)]
+    vague_streak: u32,
 }
 
 /// The system prompt for supervised runs.
@@ -864,12 +869,15 @@ fn is_test_command(command: &str) -> bool {
 /// What kind of action a tool call is, for memory. None for read only tools.
 /// Whether a "do not repeat" line is about this action. Such a line names a failed
 /// approach, so it only helps before something like that approach: the same fingerprint,
-/// or a description that shares enough words with it. Other lines pass.
+/// or a description that shares enough words with it. A failure is held to the same test
+/// unless it matched the action's fingerprint. Lessons, facts, and the like pass.
 fn bears_on(item: &BriefingItem, description: &str) -> bool {
-    if item.stance != Stance::ForbidsApproach || item.exact {
+    let body = &item.record.body;
+    // A failure found by its words alone can share nothing with the action but the
+    // tool: `shell: ls -la` failing in PowerShell was shown before `python check.py`.
+    if item.exact || (item.stance != Stance::ForbidsApproach && body.kind != RecordKind::Failure) {
         return true;
     }
-    let body = &item.record.body;
     let about = format!(
         "{} {} {}",
         body.context,
@@ -879,6 +887,13 @@ fn bears_on(item: &BriefingItem, description: &str) -> bool {
     makingrest_memory::token_jaccard(&about, description) >= BEARS_ON_JACCARD
         || makingrest_memory::token_jaccard(&body.context, description) >= BEARS_ON_JACCARD
 }
+
+/// The unchanged read of the same thing, counted from the first repeat, from which on it
+/// gets only a note to move on rather than its text.
+const REREAD_NUDGE_AT: u32 = 3;
+
+/// Vague handoffs refused in a row before the next one goes out as it is.
+const VAGUE_REFUSALS: u32 = 2;
 
 /// The share of words a failure and an action must have in common for the failure's
 /// "do not repeat" line to be shown before the action.
@@ -916,7 +931,7 @@ const READ_ONLY_GIT: &[&str] = &[
 /// program, nothing is redirected into a file, and no .NET method is called. Quoted text is
 /// data, except a `$( )` inside double quotes, which runs. Anything the check does not
 /// know counts as a change, so a command that writes is never let through as a reader.
-fn is_read_only_command(command: &str) -> bool {
+pub(crate) fn is_read_only_command(command: &str) -> bool {
     let command = command.trim();
     if command.is_empty() {
         return false;
@@ -1291,8 +1306,10 @@ struct Supervisor<'a> {
     consult: Option<(String, Briefing)>,
     /// Tokens the provider reported for the last request, prompt plus reply.
     reported_tokens: usize,
-    /// `read_file` arguments, with the hash of what they returned and the step.
-    reads: HashMap<String, (u64, u32)>,
+    /// `read_file` arguments, with the hash of what they returned, the step the whole
+    /// text was last shown, whether the last read got the short "unchanged" note, and how
+    /// many times in a row they were read unchanged.
+    reads: HashMap<String, (u64, u32, bool, u32)>,
     /// The model was found not to take images: none are sent for the rest of the run.
     text_only: bool,
     /// Limits the provider put on the images in one request.
@@ -1308,6 +1325,11 @@ struct Supervisor<'a> {
     /// The last message the model saw came from the person, so a plain text reply is an
     /// answer to them rather than a missed tool call.
     answering_person: bool,
+    /// The id of the last call answered and whether it succeeded, so a step can tell
+    /// whether a handoff earlier in the same reply went out.
+    last_answer: Option<(String, bool)>,
+    /// The handoff being handled was let through after vague refusals.
+    vague_let_through: bool,
     scope: Scope,
     platform: PlatformTag,
     /// The project card in the system message.
@@ -1663,7 +1685,9 @@ impl<'a> Supervisor<'a> {
             prompt.push_str("\n\n");
             prompt.push_str(&delegate::executor_prompt());
         }
-        if settings.executor_of.is_some() {
+        // Marking is for a task that came with a plan. Offered without one, models called
+        // it anyway and were told there was nothing to mark.
+        if settings.executor_of.is_some() && contract.goal.contains(delegate::PLAN_MARKER) {
             specs.push(delegate::mark_spec());
             prompt.push_str("\n\n");
             prompt.push_str(&delegate::mark_prompt());
@@ -1769,6 +1793,8 @@ impl<'a> Supervisor<'a> {
             quirks_dir,
             trimmed_at: 0,
             answering_person: false,
+            last_answer: None,
+            vague_let_through: false,
         }
     }
 
@@ -1965,7 +1991,15 @@ impl<'a> Supervisor<'a> {
         self.messages
             .push(Message::tool_outcome(&call.id, content, ok));
         self.tool_calls += 1;
+        self.last_answer = Some((call.id.clone(), ok));
         Ok(seq)
+    }
+
+    /// Whether the last call answered is `id` and it failed.
+    fn answered_badly(&self, id: &str) -> bool {
+        self.last_answer
+            .as_ref()
+            .is_some_and(|(last, ok)| last == id && !ok)
     }
 
     fn log_call(&mut self, step: u32, call: &ToolCall) -> Result<u64, SupervisorError> {
@@ -2265,6 +2299,7 @@ impl<'a> Supervisor<'a> {
                     // scenario; see docs/memory-v2-results.md.
                     !self.recently_shown(id, step)
                         && !self.state.briefed.contains(&id.0)
+                        && !restates_own_failure(&item.record.body, &self.run_id)
                         && (item.stance == Stance::ForbidsApproach
                             || !(self.state.in_card.contains(&id.0) || self.learned(id)))
                 })
@@ -2721,6 +2756,9 @@ impl<'a> Supervisor<'a> {
 
             let mut claim: Option<(u64, String)> = None;
             let mut ended: Option<Outcome> = None;
+            // A handoff in this reply that did not go out or did not get its work done.
+            // A finish in the same reply would claim work that was never done.
+            let mut handoff_failed: Option<String> = None;
             // Several delegate calls in one reply are work to run at once: they go out
             // side by side as one handoff, in place of the first of them.
             let together = self.delegates_together(&calls);
@@ -2731,15 +2769,45 @@ impl<'a> Supervisor<'a> {
                     && ended.is_none()
                 {
                     self.log_call(step, call)?;
+                    if handoff_failed.as_deref() == Some(merged.id.as_str()) {
+                        self.answer(
+                            step,
+                            call,
+                            false,
+                            &format!(
+                                "not done: the delegate calls in this reply went out as one handoff, and the result of call {} says why it did not get the work done. Hand this work out again once that is fixed.",
+                                merged.id
+                            ),
+                            json!({"together_with": merged.id}),
+                        )?;
+                    } else {
+                        self.answer(
+                            step,
+                            call,
+                            true,
+                            &format!(
+                                "handed out side by side with the other delegate calls in this reply: the result of call {} covers this one",
+                                merged.id
+                            ),
+                            json!({"together_with": merged.id}),
+                        )?;
+                    }
+                    continue;
+                }
+                if call.name == "finish"
+                    && claim.is_none()
+                    && ended.is_none()
+                    && let Some(failed) = &handoff_failed
+                {
+                    self.log_call(step, call)?;
                     self.answer(
                         step,
                         call,
-                        true,
+                        false,
                         &format!(
-                            "handed out side by side with the other delegate calls in this reply: the result of call {} covers this one",
-                            merged.id
+                            "not checked: the handoff in call {failed} earlier in this reply did not get its work done, so the goal is not met yet. Read that result, hand the work out again, and finish once it is done."
                         ),
-                        json!({"together_with": merged.id}),
+                        json!({}),
                     )?;
                     continue;
                 }
@@ -2773,10 +2841,14 @@ impl<'a> Supervisor<'a> {
                     SEARCH_TOOL => self.search_tool(step, call)?,
                     PLAN_TOOL if self.executor.is_some() => self.plan_tool(step, call)?,
                     DELEGATE_TOOL if self.executor.is_some() => {
+                        let handoff = together.as_ref().unwrap_or(call);
                         ended = match &together {
                             Some(merged) => self.delegate_parallel_tool(step, merged)?,
                             None => self.delegate_tool(step, call)?,
                         };
+                        if self.answered_badly(&handoff.id) {
+                            handoff_failed = Some(handoff.id.clone());
+                        }
                     }
                     ASK_TOOL if self.planner.is_some() => self.ask_tool(step, call)?,
                     delegate::MARK_TOOL if self.settings.executor_of.is_some() => {
@@ -2784,6 +2856,9 @@ impl<'a> Supervisor<'a> {
                     }
                     PARALLEL_TOOL if self.executor.is_some() && self.launcher.is_some() => {
                         ended = self.delegate_parallel_tool(step, call)?;
+                        if self.answered_badly(&call.id) {
+                            handoff_failed = Some(call.id.clone());
+                        }
                     }
                     _ => self.run_tool(step, call)?,
                 }
@@ -2824,10 +2899,13 @@ impl<'a> Supervisor<'a> {
                 for warning in self.coupling_warnings(&plan) {
                     content.push_str(&format!(" Warning: {warning}."));
                 }
-                if brief.chars().count() < delegate::MIN_PLAN_BRIEF_CHARS {
+                let lone = Self::lone_plan(&plan);
+                if !lone && brief.chars().count() < delegate::MIN_PLAN_BRIEF_CHARS {
                     content.push_str(" Add `brief` before you hand out work: what every executor is told first about the project, its layout, its conventions, and what the areas share.");
                 }
-                content.push_str(if side_by_side {
+                content.push_str(if lone {
+                    " Hand it out with delegate, with its own `owns`, `detail`, `actions`, and checks."
+                } else if side_by_side {
                     " Carry out a phase by splitting it into pieces that own separate files and handing them all out in one delegate_parallel call, each with its own `owns`, `detail`, `actions`, and checks."
                 } else {
                     " Carry out a phase by handing it out with its own `owns`, `detail`, `actions`, and checks."
@@ -3096,10 +3174,17 @@ impl<'a> Supervisor<'a> {
             }
         };
         self.complete_handoff(&mut ask);
-        if let Some(problem) = self.vague_handoffs(std::slice::from_ref(&ask)) {
+        if let Some(owns) = Self::better_owns(&ask.owns, &ask.task, &ask.actions) {
+            ask.owns = owns;
+        }
+        self.vague_let_through = false;
+        if let Some(problem) = self.vague_handoffs(std::slice::from_ref(&ask))
+            && let Some(problem) = self.refuse_vague(problem)
+        {
             self.answer(step, call, false, &problem, json!({}))?;
             return Ok(None);
         }
+        self.state.vague_streak = 0;
         let remaining = self.max_wall().saturating_sub(self.session_elapsed());
         if remaining.is_zero() {
             self.answer(
@@ -3123,7 +3208,11 @@ impl<'a> Supervisor<'a> {
             self.answer(step, call, false, &problem, json!({}))?;
             return Ok(None);
         }
-        if let Some(problem) = self.could_go_side_by_side(&ask) {
+        // A handoff the runtime just let through as it was is not sent back again to be
+        // split: that only starts the planner's refusals over.
+        if !self.vague_let_through
+            && let Some(problem) = self.could_go_side_by_side(&ask)
+        {
             self.answer(step, call, false, &problem, json!({}))?;
             return Ok(None);
         }
@@ -3364,9 +3453,47 @@ impl<'a> Supervisor<'a> {
         step: u32,
         call: &ToolCall,
     ) -> Result<Option<Outcome>, SupervisorError> {
+        let mut args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        // A handoff split over several entries is put back together, rather than sent
+        // back: a model that split it once tends to send the same split again.
+        let mut folded = Vec::new();
+        if let Some(tasks) = args.get_mut("tasks").and_then(Value::as_array_mut) {
+            folded = delegate::merge_split_tasks(tasks);
+        }
+        // One task, as sent or once put back together, is a plain handoff. Refusing it
+        // sent one model round the same call twenty times.
+        if let Some([only]) = args.get("tasks").and_then(Value::as_array).map(Vec::as_slice)
+            && only.is_object()
+        {
+            if !folded.is_empty() {
+                self.pending_notes.push(format!(
+                    "The runtime put the entries of your {PARALLEL_TOOL} tasks back together into one handoff and gave it to one executor with delegate. Next time give a handoff its task, owns, detail, actions, and checks in one entry."
+                ));
+            }
+            // The planner chose to hand it out, so it is not sent back to be split.
+            let phase = only.get("step").and_then(Value::as_u64).unwrap_or(0) as u32;
+            if !self.state.lone_refused.contains(&phase) {
+                self.state.lone_refused.push(phase);
+            }
+            let lone = ToolCall {
+                id: call.id.clone(),
+                name: DELEGATE_TOOL.into(),
+                arguments: only.to_string(),
+            };
+            return self.delegate_tool(step, &lone);
+        }
         self.log_call(step, call)?;
         self.take_executor_change()?;
-        let mut args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        if !folded.is_empty() {
+            let list: Vec<String> = folded
+                .iter()
+                .map(|(from, into)| format!("{from} into {into}"))
+                .collect();
+            self.pending_notes.push(format!(
+                "The runtime put entries of your {PARALLEL_TOOL} tasks together that were one handoff split apart ({}). Next time give each handoff its task, owns, detail, actions, and checks in one entry.",
+                list.join(", ")
+            ));
+        }
         // A task for a plan step that does not say what it owns owns the step's area.
         if let Some(tasks) = args.get_mut("tasks").and_then(Value::as_array_mut) {
             for task in tasks {
@@ -3384,6 +3511,24 @@ impl<'a> Supervisor<'a> {
                 if !has_owns
                     && let (Some(owns), Some(task)) = (plan_owns, task.as_object_mut())
                 {
+                    task.insert("owns".into(), json!(owns));
+                }
+                // Still none, or the whole project: the files the task names. Each task
+                // names its file far more often than it gives a usable `owns`.
+                let strings = |key: &str| -> Vec<String> {
+                    task.get(key)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                };
+                let text = task.get("task").and_then(Value::as_str).unwrap_or("").to_string();
+                if let (Some(owns), Some(task)) = (
+                    Self::better_owns(&strings("owns"), &text, &strings("actions")),
+                    task.as_object_mut(),
+                ) {
                     task.insert("owns".into(), json!(owns));
                 }
             }
@@ -3409,10 +3554,13 @@ impl<'a> Supervisor<'a> {
         for ask in &mut asks {
             self.complete_handoff(ask);
         }
-        if let Some(problem) = self.vague_handoffs(&asks) {
+        if let Some(problem) = self.vague_handoffs(&asks)
+            && let Some(problem) = self.refuse_vague(problem)
+        {
             self.answer(step, call, false, &problem, json!({}))?;
             return Ok(None);
         }
+        self.state.vague_streak = 0;
         let all_checks: Vec<String> = asks.iter().flat_map(|a| a.checks.clone()).collect();
         if let Some(problem) = self.broken_checks(&all_checks)? {
             self.answer(step, call, false, &problem, json!({}))?;
@@ -6108,6 +6256,57 @@ impl<'a> Supervisor<'a> {
         }
     }
 
+    /// The files a handoff should own in place of what it gave: those its task and actions
+    /// name, when it gave none or claimed the whole project (one planner gave the project
+    /// folder's full path). `None` to keep what it gave.
+    fn better_owns(owns: &[String], task: &str, actions: &[String]) -> Option<Vec<String>> {
+        let unusable = owns.is_empty()
+            || owns
+                .iter()
+                .any(|p| crate::parallel::claim_key(p).is_none());
+        if !unusable {
+            return None;
+        }
+        let named = delegate::inferred_owns(task, actions);
+        (!named.is_empty()).then_some(named)
+    }
+
+    /// What to do with handoffs found too vague: refuse them, returning the refusal, or,
+    /// after `VAGUE_REFUSALS` refusals in a row, let them go as they are, with a note on
+    /// what they lacked, returning `None`. The refusal is advice on briefing executors
+    /// well; a planner that cannot follow it still has work to hand out.
+    fn refuse_vague(&mut self, problem: String) -> Option<String> {
+        if self.state.vague_streak < VAGUE_REFUSALS {
+            self.state.vague_streak += 1;
+            return Some(problem);
+        }
+        self.state.vague_streak = 0;
+        self.vague_let_through = true;
+        self.pending_notes.push(format!(
+            "The runtime handed that work out as it was, after refusing it {VAGUE_REFUSALS} times as too vague. The executor has less to go on, so read its report closely. What it lacked: {}",
+            problem
+                .strip_prefix("not handed out: an executor's plan is too vague. ")
+                .unwrap_or(&problem)
+                .split(". Brief each executor")
+                .next()
+                .unwrap_or("")
+        ));
+        None
+    }
+
+    /// Whether the whole job is one executor's: one handoff that owns one path, with no
+    /// plan or a plan of one phase that owns one path. Such work has no team to brief and
+    /// nothing to split, so asking for either only costs the planner a call.
+    fn lone_work(plan: &[delegate::PlanStep], asks: &[delegate::DelegateArgs]) -> bool {
+        (plan.is_empty() || Self::lone_plan(plan)) && asks.len() == 1 && asks[0].owns.len() == 1
+    }
+
+    /// Whether a plan is one phase that owns one path. A phase that names no paths may
+    /// still split.
+    fn lone_plan(plan: &[delegate::PlanStep]) -> bool {
+        plan.len() == 1 && plan[0].owns.len() == 1
+    }
+
     /// Why handoffs are too vague to send, when side by side work is offered: each
     /// executor must get a precise plan of its own. A look-around before any work is
     /// handed out, with no area and no actions, may go as it is.
@@ -6124,7 +6323,11 @@ impl<'a> Supervisor<'a> {
             if look_around {
                 continue;
             }
-            let found = delegate::vague_handoff(ask, &self.state.plan_brief);
+            let found = delegate::vague_handoff(
+                ask,
+                &self.state.plan_brief,
+                !Self::lone_work(&self.state.plan, asks),
+            );
             if found.is_empty() {
                 continue;
             }
@@ -6192,6 +6395,10 @@ impl<'a> Supervisor<'a> {
             return None;
         }
         if ask.owns.is_empty() && ask.actions.is_empty() && self.state.delegations.is_empty() {
+            return None;
+        }
+        // One file cannot be split into pieces that own separate files.
+        if ask.owns.len() == 1 {
             return None;
         }
         let key = ask.step.unwrap_or(0);
@@ -6422,16 +6629,21 @@ impl<'a> Supervisor<'a> {
 
     /// For a `read_file` that returns exactly what an earlier read in this conversation
     /// returned, a short note in place of the same text again. The earlier output must
-    /// still be whole: nothing was trimmed or compacted since.
+    /// still be whole: nothing was trimmed or compacted since. Asked again right after
+    /// the note, the read gets the whole text once more: one model read the same two
+    /// files eight times running, each time told they were unchanged. From the
+    /// `REREAD_NUDGE_AT`th unchanged read on, it gets only a firm note to move on, since
+    /// another model then read one file twelve times, half of them in full.
     fn unchanged_read(
         &mut self,
         step: u32,
         call: &ToolCall,
         result: &makingrest_tools::ToolResult,
     ) -> Option<String> {
-        if call.name != "read_file" || !result.ok || result.content.len() < UNCHANGED_READ_MIN {
+        if call.name != "read_file" || !result.ok {
             return None;
         }
+        let short = result.content.len() < UNCHANGED_READ_MIN;
         let key = call.arguments.trim().to_string();
         let hash = {
             use std::hash::{Hash, Hasher};
@@ -6440,11 +6652,27 @@ impl<'a> Supervisor<'a> {
             h.finish()
         };
         match self.reads.get(&key) {
-            Some(&(seen, at)) if seen == hash && at > self.trimmed_at => Some(format!(
-                "[unchanged since you read it at step {at}: the content shown then is still current]"
-            )),
+            Some(&(seen, at, stubbed, repeats)) if seen == hash && at > self.trimmed_at => {
+                let repeats = repeats + 1;
+                if repeats >= REREAD_NUDGE_AT {
+                    // However short the text, reading it over and over is a loop to break.
+                    self.reads.insert(key, (hash, at, true, repeats));
+                    Some(format!(
+                        "[you have now read this {} times and it has not changed; its whole text is in your read at step {at}. Stop rereading it: use what it says and go on with the work]",
+                        repeats + 1
+                    ))
+                } else if !stubbed && !short {
+                    self.reads.insert(key, (hash, at, true, repeats));
+                    Some(format!(
+                        "[unchanged since you read it at step {at}: the content shown then is still current]"
+                    ))
+                } else {
+                    self.reads.insert(key, (hash, step, false, repeats));
+                    None
+                }
+            }
             _ => {
-                self.reads.insert(key, (hash, step));
+                self.reads.insert(key, (hash, step, false, 0));
                 None
             }
         }
@@ -6889,7 +7117,8 @@ const TRIM_KEEP_RECENT: usize = 16;
 const TRIM_MIN_CHARS: usize = 2_000;
 const TRIM_HEAD: usize = 700;
 const TRIM_TAIL: usize = 500;
-/// Reads shorter than this are sent again whole: the note would save little.
+/// Reads shorter than this are sent again whole, until they become a loop: the
+/// "unchanged" note would save little.
 const UNCHANGED_READ_MIN: usize = 400;
 const BRIEFING_DROPPED: &str = "[an older memory briefing was removed to save context]";
 
@@ -6952,6 +7181,24 @@ fn trim_output(messages: &mut [Message], min_chars: usize) -> usize {
         message.reasoning = None;
     }
     freed
+}
+
+/// Whether a record only restates a failure this run, its planner, or one of its executors
+/// already saw and has not yet tried to fix, such as a check not passing before the work.
+/// The model has that failure in front of it, so a briefing that shows it again only
+/// costs tokens. Once a fix has been tried, the record says something new and may be shown.
+fn restates_own_failure(body: &RecordBody, run_id: &str) -> bool {
+    let related = |other: &str| {
+        other == run_id
+            || other.starts_with(&format!("{run_id}-x"))
+            || run_id.starts_with(&format!("{other}-x"))
+    };
+    body.kind == RecordKind::Failure
+        && body.outcome == FixOutcome::Untried
+        && body
+            .evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::Run(r) if related(r)))
 }
 
 #[cfg(test)]
@@ -9699,6 +9946,42 @@ mod tests {
     }
 
     #[test]
+    fn delegate_calls_that_went_out_as_a_refused_handoff_are_told_so_and_a_finish_waits() {
+        let mut h = Harness::new();
+        if !git_repo(&h, &[("a.txt", "a\n"), ("b.txt", "b\n")]) {
+            eprintln!("git is not available, skipping");
+            return;
+        }
+        let state = tempfile::tempdir().unwrap();
+        let launcher = FakeLauncher {
+            writes: vec![("a.txt", "A\n"), ("b.txt", "B\n")],
+            logs: state.path().to_path_buf(),
+            launched: Default::default(),
+        };
+        // The first handoff has no `owns`, so the handoff they make together is refused.
+        let mut planner = script(json!([
+            {"tool_calls": [
+                {"name": "delegate", "arguments": {"task": "Add power to a.txt."}},
+                {"name": "delegate", "arguments": xtask("Write b.", "b.txt")},
+                {"name": "finish", "arguments": {"summary": "both done"}},
+            ]},
+            call("finish", json!({"summary": "-"})),
+        ]));
+        run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
+        assert!(launcher.launched.borrow().is_empty());
+        let results: Vec<Value> = h.events(EventKind::ToolResult).into_iter().cloned().collect();
+        let first = results.iter().find(|r| r["name"] == "delegate_parallel").unwrap();
+        assert_eq!(first["ok"], false, "{first}");
+        let second = results.iter().find(|r| r["name"] == "delegate").unwrap();
+        assert_eq!(second["ok"], false, "{second}");
+        let said = second["content"].as_str().unwrap();
+        assert!(said.starts_with("not done:") && !said.contains("covers this one"), "{said}");
+        let finish = results.iter().find(|r| r["name"] == "finish").unwrap();
+        assert_eq!(finish["ok"], false, "{finish}");
+        assert!(finish["content"].as_str().unwrap().starts_with("not checked:"), "{finish}");
+    }
+
+    #[test]
     fn several_delegate_calls_in_one_reply_go_out_side_by_side() {
         let mut h = Harness::new();
         if !git_repo(&h, &[("a.txt", "a\n"), ("b.txt", "b\n")]) {
@@ -9855,8 +10138,13 @@ mod tests {
                 {"task": "Do b", "owns": ["b.txt"], "actions": ["do it", "In b.txt, write the second line"]},
             ]})),
             briefed(&["Look around", "Build everything"]),
-            // A precise plan handed out alone is sent back once, to be split.
-            call("delegate", xtask("Write a.", "a.txt")),
+            // A precise plan over several files handed out alone is sent back once, to be
+            // split.
+            call("delegate", {
+                let mut both = xtask("Write a and b.", "a.txt");
+                both["owns"] = json!(["a.txt", "b.txt"]);
+                both
+            }),
             call("delegate_parallel", json!({"tasks": [xtask("Write a.", "a.txt"), xtask("Write b.", "b.txt")]})),
             call("finish", json!({"summary": "-"})),
         ]));
@@ -9874,6 +10162,259 @@ mod tests {
         assert!(text(3).contains("not handed out yet: this is one executor alone"), "{}", text(3));
         assert_eq!(results[4]["ok"], true, "{}", text(4));
         assert_eq!(launcher.launched.borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_failure_found_by_words_alone_must_share_more_than_the_tool() {
+        let item = |kind, context: &str, note: &str, stance, exact| BriefingItem {
+            record: makingrest_memory::MemoryRecord {
+                id: RecordId(1),
+                body: RecordBody {
+                    kind,
+                    source: Source::Runtime,
+                    scope: Scope::Global,
+                    platforms: vec![],
+                    fingerprint: None,
+                    context: context.into(),
+                    error: None,
+                    note: note.into(),
+                    attempted_fix: None,
+                    outcome: FixOutcome::Untried,
+                    evidence: vec![],
+                    linked: vec![],
+                    meta: RecordMeta::new(Origin::RuntimeFailure),
+                },
+                confidence: makingrest_memory::Confidence::new(0.5),
+                confirmations: 0,
+                contradictions: 0,
+                feedback: Default::default(),
+                status: makingrest_memory::RecordStatus::Active,
+                superseded_by: None,
+                created_at: std::time::SystemTime::UNIX_EPOCH,
+                updated_at: std::time::SystemTime::UNIX_EPOCH,
+                project_id: None,
+                ckey: None,
+                pinned: false,
+                distinct_runs: 1,
+                last_used_at: None,
+                tokens: 0,
+            },
+            stance,
+            exact,
+        };
+        let action = "shell: python check.py";
+        let ls = |exact| {
+            item(
+                RecordKind::Failure,
+                "shell: ls -la",
+                "`shell: ls -la` failed: Get-ChildItem : A parameter cannot be found that matches parameter name 'la'.",
+                Stance::WarnsOfFailure,
+                exact,
+            )
+        };
+        assert!(!bears_on(&ls(false), action));
+        // The same fingerprint always bears on it.
+        assert!(bears_on(&ls(true), action));
+        let check = item(
+            RecordKind::Failure,
+            "shell: python check.py",
+            "`shell: python check.py` failed: failing tests",
+            Stance::WarnsOfFailure,
+            false,
+        );
+        assert!(bears_on(&check, action));
+        let fact = item(RecordKind::Fact, "tests", "tests/: tests at the project root", Stance::Informs, false);
+        assert!(bears_on(&fact, action));
+    }
+
+    #[test]
+    fn a_briefing_leaves_out_a_failure_this_run_saw_and_has_not_tried_to_fix() {
+        let body = |kind, outcome, run: &str| RecordBody {
+            kind,
+            source: Source::Runtime,
+            scope: Scope::Global,
+            platforms: vec![],
+            fingerprint: None,
+            context: "verify #1".into(),
+            error: None,
+            note: "`verify #1` failed".into(),
+            attempted_fix: None,
+            outcome,
+            evidence: vec![Evidence::Event(3), Evidence::Run(run.into())],
+            linked: vec![],
+            meta: RecordMeta::new(Origin::RuntimeFailure),
+        };
+        let open = |run| body(RecordKind::Failure, FixOutcome::Untried, run);
+        // The planner's own, its executor's, and the planner's seen from the executor.
+        assert!(restates_own_failure(&open("r1"), "r1"));
+        assert!(restates_own_failure(&open("r1-x2"), "r1"));
+        assert!(restates_own_failure(&open("r1"), "r1-x2"));
+        // Another run's failure, or one with a fix tried, or a lesson, says something new.
+        assert!(!restates_own_failure(&open("r0"), "r1"));
+        assert!(!restates_own_failure(&open("r10"), "r1"));
+        assert!(!restates_own_failure(
+            &body(RecordKind::Failure, FixOutcome::Failed, "r1"),
+            "r1"
+        ));
+        assert!(!restates_own_failure(
+            &body(RecordKind::Lesson, FixOutcome::Untried, "r1"),
+            "r1"
+        ));
+    }
+
+    #[test]
+    fn a_handoff_that_claims_the_whole_project_owns_the_files_it_names() {
+        let named = |owns: &[&str]| {
+            let owns: Vec<String> = owns.iter().map(|s| s.to_string()).collect();
+            Supervisor::better_owns(&owns, "Add --top N to wordcount.py. Do not change test_wordcount.py.", &[])
+        };
+        let want = Some(vec!["wordcount.py".to_string()]);
+        assert_eq!(named(&[]), want);
+        assert_eq!(named(&["C:/work/add-cli-flag/work"]), want);
+        assert_eq!(named(&["."]), want);
+        assert_eq!(named(&["src/cli.py"]), None);
+        assert_eq!(
+            Supervisor::better_owns(&[], "Make it faster", &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_read_asked_for_again_after_the_unchanged_note_gets_the_text() {
+        let mut h = Harness::new();
+        let text: String = (1..=60).map(|i| format!("line {i} of the pager\n")).collect();
+        std::fs::write(h.path("pager.py"), &text).unwrap();
+        let read = || call("read_file", json!({"path": "pager.py"}));
+        let mut model = script(json!([read(), read(), read(), read(), read(), call("finish", json!({"summary": "-"}))]));
+        h.start(&mut model, GoalContract::new("read", 10, 60), settings());
+        let reads: Vec<String> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .filter(|r| r["name"] == "read_file")
+            .map(|r| r["content"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(reads.len(), 5);
+        assert!(reads[0].starts_with("line 1"));
+        assert!(reads[1].starts_with("[unchanged since you read it at step 1"), "{}", reads[1]);
+        assert!(reads[2].starts_with("line 1"), "{}", reads[2]);
+        // From then on the text is not sent again, only a note to move on.
+        assert!(reads[3].starts_with("[you have now read this 4 times"), "{}", reads[3]);
+        assert!(reads[3].contains("read at step 3"), "{}", reads[3]);
+        assert!(reads[4].starts_with("[you have now read this 5 times"), "{}", reads[4]);
+
+        // A short file is sent whole each time, until rereading it becomes a loop.
+        let mut h = Harness::new();
+        std::fs::write(h.path("report.py"), "from inventory import calc_total\n").unwrap();
+        let read = || call("read_file", json!({"path": "report.py"}));
+        let mut model = script(json!([read(), read(), read(), read(), call("finish", json!({"summary": "-"}))]));
+        h.start(&mut model, GoalContract::new("read", 10, 60), settings());
+        let reads: Vec<String> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .filter(|r| r["name"] == "read_file")
+            .map(|r| r["content"].as_str().unwrap().to_string())
+            .collect();
+        assert!(reads[..3].iter().all(|r| r.starts_with("from inventory")), "{reads:?}");
+        assert!(reads[3].starts_with("[you have now read this 4 times"), "{}", reads[3]);
+    }
+
+    #[test]
+    fn one_task_handed_out_side_by_side_goes_to_one_executor() {
+        let mut h = Harness::new();
+        if !git_repo(&h, &[("wordcount.py", "x\n")]) {
+            eprintln!("git is not available, skipping");
+            return;
+        }
+        let state = tempfile::tempdir().unwrap();
+        let launcher = FakeLauncher {
+            writes: vec![],
+            logs: state.path().to_path_buf(),
+            launched: Default::default(),
+        };
+        // How one model sent it: the task in one entry, the rest in the next, with a step
+        // number and no plan.
+        let mut planner = script(json!([
+            call("delegate_parallel", json!({"tasks": [
+                {"task": "Add --top N to wordcount.py"},
+                {"step": 1, "owns": ["wordcount.py"], "checks": ["exit 1"],
+                 "detail": "wordcount.py is the whole program; test_wordcount.py says how --top behaves.",
+                 "actions": ["In wordcount.py, add a --top option to the argument parser", "In wordcount.py, print the N most common words when --top is given"]},
+            ]})),
+            call("finish", json!({"summary": "-"})),
+        ]));
+        run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
+        let results: Vec<Value> = h.events(EventKind::ToolResult).into_iter().cloned().collect();
+        let first = &results[0];
+        assert_eq!(first["name"], "delegate", "{first}");
+        let said = first["content"].as_str().unwrap();
+        assert!(said.starts_with("Executor run 1 ended"), "{said}");
+        let calls = h.events(EventKind::ToolCall);
+        assert_eq!(calls.iter().filter(|c| c["id"] == first["id"]).count(), 1);
+    }
+
+    #[test]
+    fn a_vague_handoff_sent_again_and_again_goes_out_on_the_third_try() {
+        let mut h = Harness::new();
+        if !git_repo(&h, &[("stats.py", "x\n")]) {
+            eprintln!("git is not available, skipping");
+            return;
+        }
+        let state = tempfile::tempdir().unwrap();
+        let launcher = FakeLauncher {
+            writes: vec![],
+            logs: state.path().to_path_buf(),
+            launched: Default::default(),
+        };
+        let vague = || call("delegate", json!({"task": "Implement stats.py so test_stats.py passes. Do not edit test_stats.py."}));
+        let mut planner = script(json!([vague(), vague(), vague(), call("finish", json!({"summary": "-"}))]));
+        run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
+        let results: Vec<Value> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .filter(|r| r["name"] == "delegate")
+            .cloned()
+            .collect();
+        let text = |i: usize| results[i]["content"].as_str().unwrap().to_string();
+        assert!(text(0).starts_with("not handed out"), "{}", text(0));
+        // The owns came from the file the task names, so that is not what it lacks.
+        assert!(!text(0).contains("no `owns`"), "{}", text(0));
+        assert!(text(1).starts_with("not handed out"), "{}", text(1));
+        assert!(text(2).starts_with("Executor run 1 ended"), "{}", text(2));
+        let told = h
+            .events(EventKind::UserMessage)
+            .into_iter()
+            .any(|m| m["text"].as_str().unwrap_or("").contains("handed that work out as it was"));
+        assert!(told);
+    }
+
+    #[test]
+    fn one_executor_s_work_on_one_file_goes_out_without_a_brief_or_a_bounce() {
+        let mut h = Harness::new();
+        if !git_repo(&h, &[("a.txt", "a\n")]) {
+            eprintln!("git is not available, skipping");
+            return;
+        }
+        let state = tempfile::tempdir().unwrap();
+        let launcher = FakeLauncher {
+            writes: vec![("a.txt", "A\n")],
+            logs: state.path().to_path_buf(),
+            launched: Default::default(),
+        };
+        let mut planner = script(json!([
+            call("update_plan", json!({"steps": [{"title": "Write a", "owns": ["a.txt"]}]})),
+            call("delegate", xtask("Write a.", "a.txt")),
+            call("finish", json!({"summary": "-"})),
+        ]));
+        run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
+        let results: Vec<Value> = h.events(EventKind::ToolResult).into_iter().cloned().collect();
+        let text = |i: usize| results[i]["content"].as_str().unwrap().to_string();
+        assert_eq!(results[0]["ok"], true, "{}", text(0));
+        assert!(!text(0).contains("brief"), "{}", text(0));
+        assert!(!text(0).contains("delegate_parallel"), "{}", text(0));
+        // It went out at once: the executor ran, rather than the handoff being sent back.
+        assert!(text(1).starts_with("Executor run 1 ended"), "{}", text(1));
+        let planner_calls = h.events(EventKind::ModelMessage).len();
+        assert_eq!(planner_calls, 3);
     }
 
     #[test]

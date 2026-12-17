@@ -132,9 +132,10 @@ pub const MAX_STEP_OWNS: usize = 6;
 
 /// What makes an executor's plan too vague to hand out: no area, or the whole project or
 /// too much of it; no briefing; too few, too many, or vague actions; no check; and no
-/// brief about the project for the whole team. The planner's own plan, its phases, may be
-/// as broad as it likes: the precision goes into each handoff.
-pub fn vague_handoff(ask: &DelegateArgs, brief: &str) -> Vec<String> {
+/// brief about the project for the whole team, when there is a team (`needs_brief`). The
+/// planner's own plan, its phases, may be as broad as it likes: the precision goes into
+/// each handoff.
+pub fn vague_handoff(ask: &DelegateArgs, brief: &str, needs_brief: bool) -> Vec<String> {
     let mut problems = Vec::new();
     if ask.owns.is_empty() {
         problems.push(
@@ -180,12 +181,77 @@ pub fn vague_handoff(ask: &DelegateArgs, brief: &str) -> Vec<String> {
     if ask.checks.is_empty() {
         problems.push("it has no check".to_string());
     }
-    if brief.trim().chars().count() < MIN_PLAN_BRIEF_CHARS {
+    if needs_brief && brief.trim().chars().count() < MIN_PLAN_BRIEF_CHARS {
         problems.push(
             "the plan needs `brief` (update_plan), what every executor is told first: what the project is and how it is laid out, the conventions its code follows, and the names, signatures, and formats the areas share".to_string(),
         );
     }
     problems
+}
+
+/// Puts back together a handoff a model split over several entries of a `tasks` list:
+/// one entry with the task, the next with its `owns` and `detail`, another with its
+/// `actions`. An entry that repeats an earlier entry's `task` word for word, or has no
+/// `task` at all, is folded into that earlier entry: fields it lacks are filled in, and
+/// lists are joined without repeats. Returns the 1-based numbers of the entries folded,
+/// each with the entry it went into, numbered as the model sent them.
+pub fn merge_split_tasks(tasks: &mut Vec<Value>) -> Vec<(usize, usize)> {
+    let mut kept: Vec<(usize, Value)> = Vec::new();
+    let mut folded = Vec::new();
+    for (i, task) in std::mem::take(tasks).into_iter().enumerate() {
+        let Value::Object(fields) = task else {
+            kept.push((i + 1, task));
+            continue;
+        };
+        let text = fields
+            .get("task")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+        let into = match &text {
+            Some(t) => kept.iter().position(|(_, k)| {
+                k.get("task").and_then(Value::as_str).map(str::trim) == Some(t.as_str())
+            }),
+            None if !kept.is_empty() => Some(kept.len() - 1),
+            None => None,
+        };
+        let Some(into) = into else {
+            kept.push((i + 1, Value::Object(fields)));
+            continue;
+        };
+        folded.push((i + 1, kept[into].0));
+        let Some(target) = kept[into].1.as_object_mut() else {
+            continue;
+        };
+        for (key, value) in fields {
+            match (target.get_mut(&key), value) {
+                (Some(Value::Array(have)), Value::Array(more)) => {
+                    for item in more {
+                        if !have.contains(&item) {
+                            have.push(item);
+                        }
+                    }
+                }
+                (Some(have), value) => {
+                    let empty = match have {
+                        Value::Null => true,
+                        Value::String(s) => s.trim().is_empty(),
+                        Value::Array(a) => a.is_empty(),
+                        _ => false,
+                    };
+                    if empty {
+                        *have = value;
+                    }
+                }
+                (None, value) => {
+                    target.insert(key, value);
+                }
+            }
+        }
+    }
+    *tasks = kept.into_iter().map(|(_, t)| t).collect();
+    folded
 }
 
 /// The most steps a planner may give one handoff, or one check-in, at a time.
@@ -231,6 +297,47 @@ pub fn action_files(action: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The files a handoff that gives no `owns` is about: those named in its task's first
+/// sentence and first in each action ("In cli.py, ..."), or every file it names when
+/// those name none. Of these, the ones that are not tests, or the tests when there is
+/// nothing else. "Implement stats.py so test_stats.py passes" owns stats.py, and "Update
+/// cli.py to use inventory.py's total_price" owns cli.py alone, not the module it uses.
+/// At most `MAX_STEP_OWNS` files.
+pub fn inferred_owns(task: &str, actions: &[String]) -> Vec<String> {
+    let first_sentence = task
+        .split(['\n', ':'])
+        .next()
+        .unwrap_or(task)
+        .split(". ")
+        .next()
+        .unwrap_or(task);
+    let mut named = action_files(first_sentence);
+    for action in actions {
+        if let Some(file) = action_files(action).into_iter().next()
+            && !named.contains(&file)
+        {
+            named.push(file);
+        }
+    }
+    if named.is_empty() {
+        named = action_files(task);
+    }
+    let is_test = |path: &str| {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        name.starts_with("test_")
+            || name.starts_with("test.")
+            || name.contains("_test.")
+            || name.contains(".test.")
+            || name.contains(".spec.")
+            || path.starts_with("tests/")
+            || path.contains("/tests/")
+    };
+    let code: Vec<String> = named.iter().filter(|p| !is_test(p)).cloned().collect();
+    let mut owns = if code.is_empty() { named } else { code };
+    owns.truncate(MAX_STEP_OWNS);
+    owns
 }
 
 /// Whether a changed file is one an action names, either way round, since the planner
@@ -653,17 +760,17 @@ pub fn parse_delegate(args: &Value, plan_len: usize) -> Result<DelegateArgs, Str
     if task.is_empty() {
         return Err("delegate needs `task`: the work, written so it stands on its own".into());
     }
-    let step = args.get("step").and_then(Value::as_u64).map(|n| n as u32);
+    // A step number with no plan at all says nothing, so it is left out rather than
+    // refused: the handoff stands on its own.
+    let step = args
+        .get("step")
+        .and_then(Value::as_u64)
+        .map(|n| n as u32)
+        .filter(|_| plan_len > 0);
     if let Some(n) = step
         && (n == 0 || n as usize > plan_len)
     {
-        return Err(if plan_len == 0 {
-            format!(
-                "there is no plan yet, so there is no step {n}. Write one with update_plan, or leave step out"
-            )
-        } else {
-            format!("the plan has steps 1 to {plan_len}, not {n}")
-        });
+        return Err(format!("the plan has steps 1 to {plan_len}, not {n}"));
     }
     Ok(DelegateArgs {
         task: task.to_string(),
@@ -1149,14 +1256,14 @@ mod tests {
         let ask = parse_delegate(&good, 3).unwrap();
         assert_eq!(ask.owns, vec!["src/config.rs"]);
         assert_eq!(ask.actions.len(), 2);
-        assert!(vague_handoff(&ask, &brief).is_empty(), "{:?}", vague_handoff(&ask, &brief));
+        assert!(vague_handoff(&ask, &brief, true).is_empty(), "{:?}", vague_handoff(&ask, &brief, true));
         // No brief for the team.
-        assert!(vague_handoff(&ask, "")[0].contains("needs `brief`"));
+        assert!(vague_handoff(&ask, "", true)[0].contains("needs `brief`"));
 
         let with = |key: &str, value: Value| {
             let mut v = good.clone();
             v[key] = value;
-            vague_handoff(&parse_delegate(&v, 3).unwrap(), &brief)
+            vague_handoff(&parse_delegate(&v, 3).unwrap(), &brief, true)
         };
         assert!(with("owns", json!([]))[0].contains("no `owns`"));
         assert!(with("owns", json!(["./"]))[0].contains("whole project"));
@@ -1269,7 +1376,7 @@ mod tests {
     }
 
     #[test]
-    fn a_delegate_call_needs_a_task_and_a_step_the_plan_has() {
+    fn a_delegate_call_needs_a_task_and_a_step_the_plan_has_if_any() {
         let args = parse_delegate(
             &json!({"task": " Add a test ", "checks": ["cargo test"], "step": 2, "max_steps": 10}),
             3,
@@ -1281,7 +1388,9 @@ mod tests {
         assert_eq!(args.max_steps, Some(10));
         assert!(parse_delegate(&json!({"task": ""}), 3).is_err());
         assert!(parse_delegate(&json!({"task": "x", "step": 4}), 3).is_err());
-        assert!(parse_delegate(&json!({"task": "x", "step": 1}), 0).is_err());
+        // With no plan, a step number says nothing and is left out.
+        let planless = parse_delegate(&json!({"task": "x", "step": 1}), 0).unwrap();
+        assert_eq!(planless.step, None);
     }
 
     #[test]
@@ -1442,5 +1551,65 @@ mod tests {
         assert!(!stuck.contains("## Its question"));
         assert!(!stuck.contains("## Its plan"));
         assert!(!stuck.contains("## Diff"));
+    }
+
+    #[test]
+    fn a_handoff_without_owns_owns_the_code_files_it_names() {
+        assert_eq!(
+            inferred_owns(
+                "Implement stats.py mean(), median() to pass all test_stats.py tests. Do not edit test_stats.py.",
+                &[]
+            ),
+            vec!["stats.py"]
+        );
+        assert_eq!(
+            inferred_owns("Fix the failing test", &["In tests/test_io.py, fix the fixture path".into()]),
+            vec!["tests/test_io.py"]
+        );
+        assert!(inferred_owns("Make it faster", &[]).is_empty());
+        // The file the task is about, not the module it uses.
+        assert_eq!(
+            inferred_owns(
+                "Update cli.py to use inventory.total_price instead of inventory.calc_total. cli.py imports inventory.py and calls it.",
+                &[]
+            ),
+            vec!["cli.py"]
+        );
+        assert_eq!(
+            inferred_owns(
+                "Finish the rename",
+                &["In report.py, import total_price from inventory.py".into()]
+            ),
+            vec!["report.py"]
+        );
+        assert_eq!(
+            inferred_owns("Fix two bugs: pager.py rounds down", &[]),
+            vec!["pager.py"]
+        );
+    }
+
+    #[test]
+    fn a_handoff_split_over_several_entries_is_put_back_together() {
+        // How one model sent a single handoff: the task, then its area and briefing
+        // under the same task, then its actions with no task at all.
+        let mut tasks = vec![
+            json!({"task": "Add modulo to calc/ops.py"}),
+            json!({"task": "Add modulo to calc/ops.py", "owns": ["calc/ops.py"], "detail": "why"}),
+            json!({"actions": ["In calc/ops.py, add modulo", "Run python check.py"], "checks": ["python check.py"]}),
+            json!({"task": "Write the docs", "owns": ["README.md"]}),
+            json!({"task": "Write the docs", "owns": ["README.md", "docs/"]}),
+        ];
+        let folded = merge_split_tasks(&mut tasks);
+        assert_eq!(folded, vec![(2, 1), (3, 1), (5, 4)]);
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0]["owns"], json!(["calc/ops.py"]));
+        assert_eq!(tasks[0]["detail"], "why");
+        assert_eq!(tasks[0]["actions"].as_array().unwrap().len(), 2);
+        assert_eq!(tasks[0]["checks"], json!(["python check.py"]));
+        assert_eq!(tasks[1]["owns"], json!(["README.md", "docs/"]));
+        // Separate tasks are left alone.
+        let mut apart = vec![json!({"task": "a", "owns": ["a"]}), json!({"task": "b", "owns": ["b"]})];
+        assert!(merge_split_tasks(&mut apart).is_empty());
+        assert_eq!(apart.len(), 2);
     }
 }
