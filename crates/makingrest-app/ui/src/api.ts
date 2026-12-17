@@ -65,6 +65,11 @@ export interface RunDetail {
   stamp: string;
   /** More events follow these: a long run is read a page at a time. */
   more?: boolean;
+  /** Read with a tail: how many earlier events were left out. */
+  skipped?: number;
+  /** With `skipped`, the earlier events the newest part needs: the plan, and each
+   *  still working executor's start and plan. */
+  context?: RunEvent[];
 }
 export interface DraftView {
   step: number; thinking: string; text: string; tools: string[]; tool_input_chars: number; updated_ms: number;
@@ -152,7 +157,8 @@ export const api = {
   },
   overview: () => invoke<Overview>("overview"),
   runs: () => invoke<RunSummary[]>("list_runs"),
-  run: (id: string, fromSeq: number) => invoke<RunDetail>("run_detail", { id, fromSeq }),
+  /** `tail` with `fromSeq` 0 reads only the newest that many events, from the end. */
+  run: (id: string, fromSeq: number, tail?: number) => invoke<RunDetail>("run_detail", { id, fromSeq, tail: tail ?? null }),
   /** Resolves with the run's new stamp once something changes, or after about 15 seconds. */
   watch: (id: string, stamp: string) => invoke<string>("watch_run", { id, stamp }),
   draft: (id: string) => invoke<{ draft: DraftView | null; stamp: string }>("run_draft", { id }),

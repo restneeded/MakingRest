@@ -162,7 +162,9 @@ export function runView(app: App, id: string): HTMLElement {
   }
   const jump = h("button.btn.jump-latest", { type: "button", hidden: true, onclick: () => { trailFollow = true; scrollToLatest(true); showJump(); } }, "Jump to latest");
   const queuedBox = h("div.queued");
-  const trail = h("div.trail", timeline, queuedBox, jump);
+  // Above the timeline: that a long run was opened at its newest part, and the way to the rest.
+  const skippedBox = h("div");
+  const trail = h("div.trail", skippedBox, timeline, queuedBox, jump);
   const side = h("div.stack");
   const contextBox = h("div");
   // Chat box. Messages go to the run the way the person typed them, and a run that has
@@ -391,7 +393,7 @@ export function runView(app: App, id: string): HTMLElement {
       await api.resume(id, control, limit);
       toast("Run resumed");
       app.refreshSide();
-      generation++; nextSeq = 0; steps.reset(); planKey = ""; trailFollow = true; barKey = ""; headKey = ""; void poll();
+      startOver();
     } catch (e) {
       toast(errorText(e), true);
     }
@@ -473,6 +475,19 @@ export function runView(app: App, id: string): HTMLElement {
   let inFlight = false;
   let again = false;
   let left = false;
+  /** Reads the run again from the start of what is shown. */
+  function startOver() {
+    generation++; nextSeq = 0; steps.reset(); clear(skippedBox); planKey = ""; trailFollow = true; barKey = ""; headKey = ""; void poll();
+  }
+  // A long run opens at its newest events, read from the end of its log, so it shows at
+  // once however long it has gone on. The whole run is a click away.
+  const OPEN_TAIL = 3000;
+  let wholeRun = false;
+  function showSkipped(skipped: number, shown: number) {
+    clear(skippedBox, h("div.notice.skipped",
+      h("span", `Showing the newest ${shown.toLocaleString()} of ${(skipped + shown).toLocaleString()} events, so this long run opens quickly. `),
+      h("button.btn.btn-line", { type: "button", onclick: () => { wholeRun = true; startOver(); } }, "Load the whole run")));
+  }
   // Bumped when the timeline starts over, so a reply to an older request is dropped.
   let generation = 0;
   /** Events added before the window is let go to draw. */
@@ -525,7 +540,7 @@ export function runView(app: App, id: string): HTMLElement {
     try {
       const asked = generation;
       const changesAsked = executorChanges;
-      const d = await api.run(id, nextSeq);
+      const d = await api.run(id, nextSeq, nextSeq === 0 && !wholeRun ? OPEN_TAIL : undefined);
       if (left) return false;
       if (asked !== generation) { again = true; return false; }
       // Read before a change made here ended: what the person picked is newer.
@@ -538,6 +553,12 @@ export function runView(app: App, id: string): HTMLElement {
       // A long run arrives a page at a time. Its events are added in slices with the
       // window let go between them, so it stays responsive and draws as it fills in.
       if (d.more || d.events.length > LOAD_SLICE) steps.loading = true;
+      // Opened at the newest part: the plan and the open executors from before it first.
+      if (nextSeq === 0 && d.skipped) {
+        for (const e of d.context ?? []) steps.add(e);
+        nextSeq = d.skipped;
+        showSkipped(d.skipped, d.events.length);
+      }
       let added = 0;
       for (const e of d.events) {
         if (e.seq < nextSeq) continue;

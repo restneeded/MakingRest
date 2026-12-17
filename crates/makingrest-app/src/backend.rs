@@ -4,7 +4,7 @@
 //! crate.
 
 use base64::Engine;
-use makingrest_core::eventlog::{Event, EventKind, read_events_page};
+use makingrest_core::eventlog::{Event, EventKind, read_events_page, read_events_tail};
 use makingrest_core::usage::{RoleTokens, TokenStats};
 use makingrest_core::{draft, inbox, paths};
 use makingrest_goal::{RunStatus, TaskStatus, TaskStore};
@@ -578,12 +578,55 @@ fn log_facts(path: &Path) -> LogFacts {
     entry.facts.clone()
 }
 
+/// The events from before `before` that the part of a run from `before` on needs to be
+/// shown by itself: the newest plan, and for each executor still working at `before`, its
+/// start and newest plan. In order.
+pub fn run_context(state_dir: &Path, id: &str, before: u64) -> Vec<EventOut> {
+    let path = paths::events_path(state_dir, id);
+    let _ = log_facts(&path);
+    let guard = FACTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(reader) = guard.as_ref().and_then(|c| c.get(&path)) else {
+        return Vec::new();
+    };
+    let mut events: Vec<Event> = Vec::new();
+    if let Some(plan) = reader.plan.as_ref().filter(|p| p.seq < before) {
+        events.push(plan.clone());
+    }
+    for facts in reader.executors.values() {
+        let Some(start) = facts.start.as_ref().filter(|s| s.seq < before) else {
+            continue;
+        };
+        if facts.ended_seq.is_some_and(|end| end < before) {
+            continue;
+        }
+        events.push(start.clone());
+        if let Some(plan) = facts.plan.as_ref().filter(|p| p.seq < before) {
+            events.push(plan.clone());
+        }
+    }
+    events.sort_by_key(|e| e.seq);
+    events.into_iter().map(event_out).collect()
+}
+
+/// The newest `max` events of a run, read from the end of its log.
+pub fn events_tail(state_dir: &Path, id: &str, max: usize) -> Vec<EventOut> {
+    read_events_tail(&paths::events_path(state_dir, id), max)
+        .unwrap_or_default()
+        .into_iter()
+        .map(event_out)
+        .collect()
+}
+
 /// What a run's log says so far, kept per log and brought up to date by reading only the
 /// lines written since. A live run's log grows every few seconds and the window asks for
 /// its summary each time, so it is never read from the start again, and no event is
 /// kept: only the start and end events and running totals.
 struct FactsReader {
     tail: makingrest_core::parallel::LogTail,
+    /// The newest plan, and for each executor its start, newest plan, and end: what the
+    /// newest part of a long run needs to be shown without the rest (`run_context`).
+    plan: Option<Event>,
+    executors: std::collections::BTreeMap<u32, ExecutorFacts>,
     stamp: Option<(u64, u128)>,
     started: Option<Event>,
     ended: Option<Event>,
@@ -594,10 +637,19 @@ struct FactsReader {
     facts: LogFacts,
 }
 
+#[derive(Default)]
+struct ExecutorFacts {
+    start: Option<Event>,
+    plan: Option<Event>,
+    ended_seq: Option<u64>,
+}
+
 impl FactsReader {
     fn new(path: &Path) -> Self {
         Self {
             tail: makingrest_core::parallel::LogTail::new(path.to_path_buf()),
+            plan: None,
+            executors: Default::default(),
             stamp: None,
             started: None,
             ended: None,
@@ -617,6 +669,7 @@ impl FactsReader {
         let (mut started, mut ended) = (self.started.take(), self.ended.take());
         let (mut steps, mut last_ms) = (self.steps, self.last_ms);
         let usage = &mut self.usage;
+        let (plan, executors) = (&mut self.plan, &mut self.executors);
         self.tail.read_new_each(
             |outer, inner| {
                 if outer == "tool_call" {
@@ -630,16 +683,34 @@ impl FactsReader {
                         | "model_message"
                         | "memory"
                         | "compaction"
+                        | "plan"
                 ) || (outer == "executor"
-                    && matches!(inner, "run_started" | "model_message" | "advice"))
+                    && matches!(
+                        inner,
+                        "run_started" | "model_message" | "advice" | "plan" | "run_ended"
+                    ))
             },
             |event| {
                 last_ms = event.at_ms;
                 usage.add(&event);
+                if event.kind == EventKind::Executor
+                    && let Some((number, inner)) = makingrest_core::delegate::unwrap(&event)
+                {
+                    let facts = executors.entry(number).or_default();
+                    match inner.kind {
+                        EventKind::RunStarted if facts.start.is_none() => {
+                            facts.start = Some(event.clone())
+                        }
+                        EventKind::Plan => facts.plan = Some(event.clone()),
+                        EventKind::RunEnded => facts.ended_seq = Some(event.seq),
+                        _ => {}
+                    }
+                }
                 match event.kind {
                     EventKind::RunStarted if started.is_none() => started = Some(event),
                     EventKind::RunEnded => ended = Some(event),
                     EventKind::ModelMessage => steps += 1,
+                    EventKind::Plan => *plan = Some(event),
                     _ => {}
                 }
             },
@@ -743,7 +814,33 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
                 .map(str::to_string);
         }
     }
+    // A run that stopped without ending, after which its process wrote down a crash.
+    if matches!(summary.status.as_str(), "interrupted" | "not ended")
+        && let Some(note) = crash_note(&paths::run_dir(state_dir, id), last_event_ms)
+    {
+        summary.detail = Some(note);
+    }
     summary
+}
+
+/// The newest crash the run's process wrote down (`crash.txt`), in a line, when it came
+/// after the run's last event. Older crashes were followed by a resume.
+fn crash_note(run_dir: &Path, last_event_ms: u64) -> Option<String> {
+    let path = run_dir.join("crash.txt");
+    let modified = fs::metadata(&path).ok()?.modified().ok().map(to_ms)?;
+    if modified + 2_000 < last_event_ms {
+        return None;
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    let last = text.trim_end().rsplit("\n\n").next()?;
+    let line = last.lines().next()?;
+    // The line starts with the time in milliseconds.
+    let line = line.split_once(' ').map_or(line, |(_, rest)| rest);
+    Some(format!(
+        "{}. The details are in {}.",
+        line.chars().take(300).collect::<String>().trim_end_matches('.'),
+        path.display()
+    ))
 }
 
 /// Cuts long strings in an event so the window gets a readable amount.
@@ -1801,6 +1898,59 @@ mod tests {
         assert_eq!(event_data(state, id, 1).unwrap()["content"].as_str().unwrap(), long);
         assert_eq!(event_data(state, id, 2).unwrap()["data"]["content"].as_str().unwrap(), long);
         assert!(event_data(state, id, 9).is_none());
+    }
+
+    #[test]
+    fn the_newest_part_of_a_run_comes_with_the_plan_and_open_executors_from_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let id = "20261207T143100Z-3f30";
+        let events = paths::events_path(state, id);
+        fs::create_dir_all(events.parent().unwrap()).unwrap();
+        let x = |seq: u64, n: u32, kind: &str, data: Value| {
+            json!({"seq": seq, "at_ms": seq, "kind": "executor", "data": {"executor": n, "kind": kind, "data": data}})
+        };
+        let mut lines = vec![
+            json!({"seq": 0, "at_ms": 0, "kind": "run_started", "data": {"goal": "g", "model": "m"}}),
+            json!({"seq": 1, "at_ms": 1, "kind": "plan", "data": {"steps": [{"title": "old"}]}}),
+            x(2, 1, "run_started", json!({"goal": "first piece", "model": "e"})),
+            x(3, 1, "run_ended", json!({"end": "verified"})),
+            x(4, 2, "run_started", json!({"goal": "second piece", "model": "e"})),
+            x(5, 2, "plan", json!({"steps": [{"title": "its step"}]})),
+            json!({"seq": 6, "at_ms": 6, "kind": "plan", "data": {"steps": [{"title": "new"}]}}),
+        ];
+        for seq in 7..2007u64 {
+            lines.push(x(seq, 2, "tool_call", json!({"step": 1, "id": seq.to_string(), "name": "shell"})));
+        }
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        fs::write(&events, text).unwrap();
+        let tail = events_tail(state, id, 500);
+        assert_eq!(tail.len(), 500);
+        assert_eq!(tail[0].seq, 1507);
+        let context = run_context(state, id, tail[0].seq);
+        let seqs: Vec<u64> = context.iter().map(|e| e.seq).collect();
+        // The newest plan, and executor 2's start and plan; executor 1 had ended.
+        assert_eq!(seqs, [4, 5, 6]);
+        assert_eq!(context[2].data["steps"][0]["title"], "new");
+        // Nothing comes before the very start.
+        assert!(run_context(state, id, 0).is_empty());
+    }
+
+    #[test]
+    fn a_run_that_stopped_after_a_crash_says_what_crashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let id = "20261207T143100Z-3f31";
+        let events = paths::events_path(state, id);
+        fs::create_dir_all(events.parent().unwrap()).unwrap();
+        fs::write(&events, format!("{}\n", json!({"seq": 0, "at_ms": 1000, "kind": "run_started", "data": {"goal": "g"}}))).unwrap();
+        assert_eq!(summarize(state, id, None, false).detail, None);
+        let note = "1 MakingRest 0.0.8 crashed in thread makingrest at src\\x.rs:4: boom\nstack\n\n";
+        fs::write(paths::run_dir(state, id).join("crash.txt"), note).unwrap();
+        let summary = summarize(state, id, None, false);
+        assert_eq!(summary.status, "not ended");
+        let detail = summary.detail.unwrap();
+        assert!(detail.starts_with("MakingRest 0.0.8 crashed in thread makingrest at src\\x.rs:4: boom. The details are in"), "{detail}");
     }
 
     #[test]

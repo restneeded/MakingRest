@@ -310,6 +310,55 @@ pub fn read_events_page(
     Ok((events, full))
 }
 
+/// The last `max` events of a log, found by reading the file backwards from its end, so
+/// the newest part of a long run costs the same however long the run has gone on.
+/// A line cut off mid write at the end is left out, as when reading forwards.
+pub fn read_events_tail(path: &Path, max: usize) -> Result<Vec<Event>, EventLogError> {
+    let max = max.max(1);
+    let mut file = File::open(path).map_err(|e| io_error(path, e))?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    // Where the last `max` lines begin: just after the newline that ends the line
+    // before them. The newline that ends the last line does not count.
+    const CHUNK: u64 = 64 * 1024;
+    let mut start = 0u64;
+    let mut end = len;
+    let mut seen = 0usize;
+    let mut buf = vec![0u8; CHUNK as usize];
+    'back: while end > 0 {
+        let from = end.saturating_sub(CHUNK);
+        let n = (end - from) as usize;
+        file.seek(SeekFrom::Start(from))
+            .map_err(|e| io_error(path, e))?;
+        std::io::Read::read_exact(&mut file, &mut buf[..n]).map_err(|e| io_error(path, e))?;
+        for i in (0..n).rev() {
+            let at = from + i as u64;
+            if buf[i] == b'\n' && at + 1 < len {
+                seen += 1;
+                if seen == max {
+                    start = at + 1;
+                    break 'back;
+                }
+            }
+        }
+        end = from;
+    }
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| io_error(path, e))?;
+    let mut events = Vec::new();
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|e| io_error(path, e))?;
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        // A broken line is skipped: this is for showing, and the rest still is.
+        if let Ok(event) = serde_json::from_str::<Event>(text) {
+            events.push(event);
+        }
+    }
+    Ok(events)
+}
+
 /// The two kinds on a line without parsing it: the event's own and, for an `executor`
 /// event, the wrapped one, which is the last `"kind":"` on the line because `kind` sorts
 /// last in the wrapper and the wrapper is the last field of the event. A quote inside a
@@ -492,6 +541,35 @@ mod tests {
         let tail = log.read_from(1).unwrap();
         assert_eq!(tail.len(), 1);
         assert_eq!(tail[0].kind, EventKind::ToolCall);
+    }
+
+    #[test]
+    fn the_tail_of_a_log_is_its_newest_events_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        {
+            let mut log = JsonlEventLog::create(&path).unwrap();
+            for i in 0..5000 {
+                // Long lines, so the tail spans several of the chunks read backwards.
+                log.append(EventKind::ToolResult, json!({"i": i, "pad": "x".repeat(i % 97)}))
+                    .unwrap();
+            }
+        }
+        let tail = read_events_tail(&path, 1200).unwrap();
+        assert_eq!(tail.len(), 1200);
+        assert_eq!(tail[0].seq, 3800);
+        assert_eq!(tail.last().unwrap().seq, 4999);
+        assert!(tail.windows(2).all(|w| w[1].seq == w[0].seq + 1));
+        assert_eq!(read_events_tail(&path, 9000).unwrap().len(), 5000);
+        // A last line cut off mid write is left out.
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"seq\":5000,\"at_ms\":1,\"ki").unwrap();
+        let cut = read_events_tail(&path, 10).unwrap();
+        assert_eq!(cut.len(), 9);
+        assert_eq!(cut.last().unwrap().seq, 4999);
+        let empty = dir.path().join("empty.jsonl");
+        fs::write(&empty, "").unwrap();
+        assert!(read_events_tail(&empty, 10).unwrap().is_empty());
     }
 
     #[test]

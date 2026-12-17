@@ -150,6 +150,14 @@ function argsView(name: string, args: any, raw: string): HTMLElement {
   return text && text !== "{}" ? h("pre", text) : h("div.hint", "No arguments.");
 }
 
+/** Rows kept in the page for the run's own timeline and for each executor's. */
+const ROWS_KEPT = 1500;
+const NESTED_ROWS_KEPT = 500;
+/** Rows a finished executor's chat keeps in the page. */
+const ENDED_ROWS_KEPT = 100;
+/** Rows `Show earlier` puts back at a time. */
+const EARLIER_BATCH = 500;
+
 export class Timeline {
   readonly el: HTMLElement;
   private cards = new Map<number, StepCard>();
@@ -170,6 +178,12 @@ export class Timeline {
    *  for each of thousands of events; `finishLoading` does it once at the end. */
   loading = false;
   private unpainted = new Set<Handoff>();
+  /** Rows taken out of the page, oldest first, once it held more than `keep`. A run with
+   *  tens of thousands of events made the window slow to lay out and to update. They are
+   *  still kept up to date, and `Show earlier` puts them back. */
+  private hidden: HTMLElement[] = [];
+  private keep: number;
+  private earlier: HTMLElement | null = null;
 
   /** `nested` is an executor's timeline. `chats`, for the planner's, is where each
    *  executor's chat goes; without it they sit under the calls that started them. `say`
@@ -182,6 +196,7 @@ export class Timeline {
     private readonly halt: ((executor: number) => Promise<void>) | null = null,
   ) {
     this.el = h(nested ? "div.timeline.nested" : "div.timeline");
+    this.keep = nested ? NESTED_ROWS_KEPT : ROWS_KEPT;
   }
 
   /** The executors' runs, oldest first, for the plans panel. */
@@ -195,6 +210,9 @@ export class Timeline {
     this.slots.clear();
     this.handoffs.clear();
     this.ghost = null;
+    this.hidden = [];
+    this.earlier = null;
+    this.keep = this.nested ? NESTED_ROWS_KEPT : ROWS_KEPT;
     this.lastEventMs = 0;
     this.lastStep = 0;
     this.plan = null;
@@ -203,13 +221,14 @@ export class Timeline {
   }
 
   get empty(): boolean {
-    return !this.el.querySelector(".step-card, .ev, .chat");
+    return !this.hidden.length && !this.el.querySelector(".step-card, .ev, .chat");
   }
 
   /** Opens or closes every reasoning section, including those of steps still to come. */
   setReasoningOpen(open: boolean) {
     this.reasoningOpen = open;
     this.el.querySelectorAll<HTMLDetailsElement>("details.reasoning").forEach((d) => { d.open = open; });
+    for (const row of this.hidden) row.querySelectorAll<HTMLDetailsElement>("details.reasoning").forEach((d) => { d.open = open; });
     for (const handoff of this.handoffs.values()) handoff.timeline.setReasoningOpen(open);
   }
 
@@ -498,11 +517,17 @@ export class Timeline {
     const inner: RunEvent = { seq: e.seq, at_ms: e.at_ms, kind: String(d.kind || ""), data: d.data || {} };
     let handoff = this.handoffs.get(number);
     if (!handoff) handoff = this.openHandoff(number);
-    if (inner.kind === "run_started") handoff.model = String(inner.data.model || "");
+    if (inner.kind === "run_started") {
+      handoff.model = String(inner.data.model || "");
+      // Opened at a run's newest part, the call that handed this out may be left out.
+      if (!handoff.task) handoff.task = String(inner.data.goal || "").split("\n")[0];
+    }
     // A finished executor's chat goes away by itself. The line in the planner's chat
     // that started it brings it back.
     if (inner.kind === "run_ended") {
       handoff.end = String(inner.data.end || "");
+      // Put away, so it keeps only its last rows in the page; the rest are a click away.
+      handoff.timeline.shrink(ENDED_ROWS_KEPT);
       handoff.setOpen(false);
       handoff.show(false);
       if (handoff.input) {
@@ -752,6 +777,53 @@ export class Timeline {
     if (this.loading) el.classList.add("quiet");
     if (this.ghost) this.el.insertBefore(el, this.ghost);
     else this.el.append(el);
+    this.trim();
+  }
+
+  /** Keeps at most `rows` rows in the page from here on. */
+  shrink(rows: number) {
+    this.keep = Math.min(this.keep, rows);
+    this.trim();
+  }
+
+  /** Takes the oldest rows out of the page while it holds more than `keep`. */
+  private trim() {
+    let rows = this.el.childElementCount - (this.earlier ? 1 : 0) - (this.ghost ? 1 : 0);
+    if (rows <= this.keep) return;
+    // Taken out in batches, so the button is not redrawn for every new row.
+    const target = this.keep - Math.floor(this.keep / 10);
+    while (rows > target) {
+      const first = this.earlier ? this.earlier.nextElementSibling : this.el.firstElementChild;
+      if (!first || first === this.ghost) break;
+      first.remove();
+      this.hidden.push(first as HTMLElement);
+      rows--;
+    }
+    this.paintEarlier();
+  }
+
+  /** The button at the top that puts the rows taken out back, a batch at a time. */
+  private paintEarlier() {
+    if (!this.hidden.length) {
+      this.earlier?.remove();
+      this.earlier = null;
+      return;
+    }
+    if (!this.earlier) {
+      this.earlier = h("button.btn.btn-line.earlier-rows", {
+        type: "button",
+        onclick: () => {
+          const back = this.hidden.splice(Math.max(0, this.hidden.length - EARLIER_BATCH));
+          // Shown on purpose, so they stay until the run is opened again.
+          this.keep += back.length;
+          this.earlier!.after(...back);
+          this.paintEarlier();
+        },
+      });
+      this.el.prepend(this.earlier);
+    }
+    const n = this.hidden.length;
+    this.earlier.textContent = `Show ${Math.min(n, EARLIER_BATCH).toLocaleString()} earlier rows (${n.toLocaleString()} hidden)`;
   }
 }
 
