@@ -529,7 +529,77 @@ enum MemoryAction {
     Import { file: PathBuf },
 }
 
+/// Stack for the thread the CLI's work runs on. A planner runs each `delegate` executor
+/// inside its own call, and the reverse engineering tools walk the nested JSON a
+/// decompiler sends, so one thread holds several runs' frames at once. The main thread's
+/// 1 MB on Windows can run out, which ends the process at once with nothing in the log.
+/// The memory is only reserved; pages are used as the stack grows.
+const WORK_STACK: usize = 64 * 1024 * 1024;
+
+/// The folder of the run this process works on, once it is known, for `crash.txt`.
+static RUN_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Name of the note a crash leaves in the run folder.
+const CRASH_NOTE: &str = "crash.txt";
+
+/// Notes where this process's run lives, so a crash can be written down there.
+fn note_run_dir(dir: &Path) {
+    let _ = RUN_DIR.set(dir.to_path_buf());
+}
+
+/// Writes a panic into the run folder as well as to the terminal, so a run that stopped
+/// without ending says why: the app shows it, and it outlasts a closed window.
+fn install_crash_note() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dir) = RUN_DIR.get() {
+            let message = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "a panic with no message".into());
+            let at = info
+                .location()
+                .map(|l| format!("{}:{}", l.file(), l.line()))
+                .unwrap_or_default();
+            let thread = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string();
+            let note = format!(
+                "{} MakingRest {} crashed in thread {thread} at {at}: {message}\n{}\n\n",
+                makingrest_core::eventlog::now_ms(),
+                env!("CARGO_PKG_VERSION"),
+                std::backtrace::Backtrace::force_capture()
+            );
+            use std::io::Write;
+            if let Ok(mut file) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(CRASH_NOTE))
+            {
+                let _ = file.write_all(note.as_bytes());
+            }
+        }
+        usual(info);
+    }));
+}
+
 fn main() -> ExitCode {
+    install_crash_note();
+    let work = std::thread::Builder::new()
+        .name("makingrest".into())
+        .stack_size(WORK_STACK)
+        .spawn(cli_main);
+    match work {
+        Ok(handle) => handle.join().unwrap_or(ExitCode::FAILURE),
+        // Without a thread of its own it runs here, on the smaller stack.
+        Err(_) => cli_main(),
+    }
+}
+
+fn cli_main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Run(args) => cmd_run(*args),
@@ -1311,6 +1381,7 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         None => paths::new_run_id(),
     };
     let run_dir = paths::run_dir(&state_dir, &run_id);
+    note_run_dir(&run_dir);
     let goal_images = store_goal_images(&run_dir, &args.images)?;
     let images = goal_images
         .iter()
@@ -1823,6 +1894,7 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
         ));
     }
     settings.run_dir = Some(run_dir.clone());
+    note_run_dir(&run_dir);
     let spec = args
         .model
         .clone()

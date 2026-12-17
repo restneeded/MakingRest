@@ -103,6 +103,12 @@ struct RunDetail {
     stamp: String,
     /// More events follow the ones sent: read again from after the last one.
     more: bool,
+    /// When only the newest part of the run was sent (`tail`), the events before it that
+    /// were left out, which is also the first one sent.
+    skipped: u64,
+    /// With `skipped`, the earlier events the newest part needs to make sense: the plan,
+    /// and the start and plan of each executor still working.
+    context: Vec<backend::EventOut>,
 }
 
 #[tauri::command]
@@ -110,6 +116,7 @@ async fn run_detail(
     state: State<'_, AppState>,
     id: String,
     from_seq: u64,
+    tail: Option<u32>,
 ) -> Result<RunDetail, String> {
     if !backend::valid_run_id(&id) {
         return Err(format!("`{id}` is not a run id"));
@@ -118,10 +125,29 @@ async fn run_detail(
     // Taken first, so a change made while the rest is read still wakes the next wait.
     let stamp = backend::run_stamp(dir, &id);
     let tasks = backend::open_tasks(dir);
-    let (events, more) = backend::events_page(dir, &id, from_seq);
+    // Opening a run reads only its newest part when asked, from the end of the log,
+    // rather than all of it a page at a time.
+    let (events, more, skipped, context) = match tail {
+        Some(max) if from_seq == 0 => {
+            let events = backend::events_tail(dir, &id, max.max(1) as usize);
+            let skipped = events.first().map_or(0, |e| e.seq);
+            let context = if skipped > 0 {
+                backend::run_context(dir, &id, skipped)
+            } else {
+                Vec::new()
+            };
+            (events, false, skipped, context)
+        }
+        _ => {
+            let (events, more) = backend::events_page(dir, &id, from_seq);
+            (events, more, 0, Vec::new())
+        }
+    };
     Ok(RunDetail {
         stamp,
         more,
+        skipped,
+        context,
         draft: backend::draft_of(dir, &id),
         summary: backend::summarize(dir, &id, tasks.as_ref(), state.live(&id)),
         events,
