@@ -236,6 +236,13 @@ fn shell_command(command: &str) -> io::Result<Prepared> {
     }
 }
 
+/// Starts a shell in the background for the first command to use, where shells are kept
+/// running (PowerShell on Windows). Elsewhere it does nothing.
+pub fn warm() {
+    #[cfg(windows)]
+    crate::pshost::warm(powershell().program.clone());
+}
+
 /// Runs one shell command in `cwd` and waits up to `timeout`.
 pub fn run_shell(
     command: &str,
@@ -258,6 +265,21 @@ pub fn run_shell_until(
         command: mut cmd,
         script,
     } = shell_command(command)?;
+    // A PowerShell kept running takes the same script, without starting one each time.
+    #[cfg(windows)]
+    if let Some(path) = &script
+        && let Some(result) = crate::pshost::run(
+            &powershell().program,
+            path,
+            cwd,
+            timeout,
+            output_cap,
+            cancel,
+        )
+    {
+        let _ = std::fs::remove_file(path);
+        return result;
+    }
     let result = run_prepared(&mut cmd, cwd, timeout, output_cap, cancel);
     if let Some(path) = script {
         let _ = std::fs::remove_file(path);
@@ -379,14 +401,66 @@ struct Captured {
     total: usize,
 }
 
-/// Reads a stream to the end, keeping roughly the first three quarters of `cap` bytes and
-/// the last quarter, with a note about what was left out.
+/// Keeps roughly the first three quarters of `cap` bytes of a stream and the last
+/// quarter, with a note about what was left out.
+pub(crate) struct Capper {
+    head_cap: usize,
+    tail_cap: usize,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    total: usize,
+}
+
+impl Capper {
+    pub(crate) fn new(cap: usize) -> Self {
+        let tail_cap = cap / 4;
+        Self {
+            head_cap: cap - tail_cap,
+            tail_cap,
+            head: Vec::new(),
+            tail: Vec::new(),
+            total: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, mut chunk: &[u8]) {
+        self.total += chunk.len();
+        if self.head.len() < self.head_cap {
+            let take = (self.head_cap - self.head.len()).min(chunk.len());
+            self.head.extend_from_slice(&chunk[..take]);
+            chunk = &chunk[take..];
+        }
+        if !chunk.is_empty() {
+            self.tail.extend_from_slice(chunk);
+            if self.tail.len() > self.tail_cap * 2 {
+                let cut = self.tail.len() - self.tail_cap;
+                self.tail.drain(..cut);
+            }
+        }
+    }
+
+    /// The text kept, and how many bytes the stream had in all.
+    pub(crate) fn finish(mut self) -> (String, usize) {
+        if self.tail.len() > self.tail_cap {
+            let cut = self.tail.len() - self.tail_cap;
+            self.tail.drain(..cut);
+        }
+        let kept = self.head.len() + self.tail.len();
+        let mut text = String::from_utf8_lossy(&self.head).into_owned();
+        if kept < self.total {
+            text.push_str(&format!(
+                "\n[... {} bytes left out ...]\n",
+                self.total - kept
+            ));
+        }
+        text.push_str(&String::from_utf8_lossy(&self.tail));
+        (text, self.total)
+    }
+}
+
+/// Reads a stream to the end, keeping it as `Capper` does.
 fn capture<R: Read>(mut reader: R, cap: usize) -> Captured {
-    let tail_cap = cap / 4;
-    let head_cap = cap - tail_cap;
-    let mut head = Vec::new();
-    let mut tail: Vec<u8> = Vec::new();
-    let mut total = 0usize;
+    let mut capper = Capper::new(cap);
     let mut buf = [0u8; 8192];
     loop {
         let n = match reader.read(&mut buf) {
@@ -395,31 +469,9 @@ fn capture<R: Read>(mut reader: R, cap: usize) -> Captured {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        total += n;
-        let mut chunk = &buf[..n];
-        if head.len() < head_cap {
-            let take = (head_cap - head.len()).min(chunk.len());
-            head.extend_from_slice(&chunk[..take]);
-            chunk = &chunk[take..];
-        }
-        if !chunk.is_empty() {
-            tail.extend_from_slice(chunk);
-            if tail.len() > tail_cap * 2 {
-                let cut = tail.len() - tail_cap;
-                tail.drain(..cut);
-            }
-        }
+        capper.push(&buf[..n]);
     }
-    if tail.len() > tail_cap {
-        let cut = tail.len() - tail_cap;
-        tail.drain(..cut);
-    }
-    let kept = head.len() + tail.len();
-    let mut text = String::from_utf8_lossy(&head).into_owned();
-    if kept < total {
-        text.push_str(&format!("\n[... {} bytes left out ...]\n", total - kept));
-    }
-    text.push_str(&String::from_utf8_lossy(&tail));
+    let (text, total) = capper.finish();
     Captured { text, total }
 }
 
