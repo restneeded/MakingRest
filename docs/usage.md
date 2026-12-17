@@ -118,7 +118,7 @@ The executor model shows in the run's heading, and while the run is going or can
 
 The advice shows in the run view under the executor's step, and its tokens count as the planner's. The report the planner gets when a handoff ends includes the end of each failing check's output and the diff of tracked files, so it can see what is still wrong and review the change before moving on.
 
-The executor's events go into the planner's log, so `makingrest log` and the run view show the whole run in one place. In the app each executor run sits under the `delegate` call that started it, open while it works and folded once it reports, and the Now line follows the executor while it runs. A message you send while the executor works reaches the executor at its next step, and the planner sees it in the report.
+The executor's events go into the planner's log, so `makingrest log` and the run view show the whole run in one place. In the app each executor run sits under the `delegate` call that started it, open while it works and folded once it reports, and the Now line follows the executor while it runs. The planner waits while a handoff is out, so an executor still shown as working when the planner takes its next step, the run is resumed, or the run ends is marked stopped without a report and put away: its process ended before it could log its end. A message you send while the executor works reaches the executor at its next step, and the planner sees it in the report.
 
 ### Several executors at once
 

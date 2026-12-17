@@ -706,6 +706,18 @@ impl FactsReader {
                         _ => {}
                     }
                 }
+                // The planner waits while a handoff is out: its next step, a resume, or
+                // the run's end means every executor has stopped, logged or not.
+                if matches!(
+                    event.kind,
+                    EventKind::ModelMessage | EventKind::RunResumed | EventKind::RunEnded
+                ) {
+                    for facts in executors.values_mut() {
+                        if facts.start.is_some() && facts.ended_seq.is_none() {
+                            facts.ended_seq = Some(event.seq);
+                        }
+                    }
+                }
                 match event.kind {
                     EventKind::RunStarted if started.is_none() => started = Some(event),
                     EventKind::RunEnded => ended = Some(event),
@@ -1932,6 +1944,17 @@ mod tests {
         // The newest plan, and executor 2's start and plan; executor 1 had ended.
         assert_eq!(seqs, [4, 5, 6]);
         assert_eq!(context[2].data["steps"][0]["title"], "new");
+        // An executor that never logged its end, after which the planner took a step, is
+        // not brought along as working.
+        let mut more: String = fs::read_to_string(&events).unwrap();
+        more.push_str(&format!(
+            "{}\n{}\n",
+            json!({"seq": 2007, "at_ms": 2007, "kind": "model_message", "data": {"step": 2}}),
+            json!({"seq": 2008, "at_ms": 2008, "kind": "tool_call", "data": {"step": 2, "id": "z", "name": "read_file"}}),
+        ));
+        fs::write(&events, more).unwrap();
+        let later: Vec<u64> = run_context(state, id, 2008).iter().map(|e| e.seq).collect();
+        assert_eq!(later, [6]);
         // Nothing comes before the very start.
         assert!(run_context(state, id, 0).is_empty());
     }
