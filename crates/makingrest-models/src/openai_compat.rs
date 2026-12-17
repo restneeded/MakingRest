@@ -446,10 +446,15 @@ pub fn request_body(
     request: &ModelRequest,
     passback: ReasoningPassback,
 ) -> Value {
+    let latest = request
+        .messages
+        .iter()
+        .rposition(|m| m.role == Role::Assistant);
     let messages: Vec<Value> = request
         .messages
         .iter()
-        .map(|m| message_json(m, passback))
+        .enumerate()
+        .map(|(i, m)| message_json(m, passback, Some(i) == latest))
         .collect();
     let mut body = json!({ "messages": messages });
     if let Some(model) = model {
@@ -491,7 +496,23 @@ fn content_json(parts: &[ContentPart]) -> Value {
     Value::Array(parts)
 }
 
-fn message_json(message: &Message, passback: ReasoningPassback) -> Value {
+/// Whether a `reasoning_details` block has to go back with an older reply: it is signed
+/// or encrypted, so the provider checks it. Plain reasoning text is the model's own notes,
+/// which an open model can write tens of thousands of tokens of in one reply; sent back
+/// with every later request, one long think made every call after it that much bigger.
+fn kept_with_older_reply(block: &Value) -> bool {
+    let signed = block
+        .get("signature")
+        .is_some_and(|s| s.as_str().is_some_and(|s| !s.is_empty()));
+    let encrypted = block.get("type").and_then(Value::as_str) == Some("reasoning.encrypted")
+        || block.get("data").is_some_and(|d| !d.is_null());
+    signed || encrypted
+}
+
+/// One message as the chat completions API takes it. `latest` is the most recent reply,
+/// which goes back with all its reasoning; older replies keep only the reasoning blocks a
+/// provider checks.
+fn message_json(message: &Message, passback: ReasoningPassback, latest: bool) -> Value {
     match message.role {
         Role::System => json!({ "role": "system", "content": content_json(&message.content) }),
         Role::User => json!({ "role": "user", "content": content_json(&message.content) }),
@@ -522,7 +543,15 @@ fn message_json(message: &Message, passback: ReasoningPassback) -> Value {
             {
                 match passback {
                     ReasoningPassback::Details if !reasoning.blocks.is_empty() => {
-                        value["reasoning_details"] = Value::Array(reasoning.blocks.clone());
+                        let blocks: Vec<Value> = reasoning
+                            .blocks
+                            .iter()
+                            .filter(|b| latest || kept_with_older_reply(b))
+                            .cloned()
+                            .collect();
+                        if !blocks.is_empty() {
+                            value["reasoning_details"] = Value::Array(blocks);
+                        }
                     }
                     ReasoningPassback::Content => {
                         if let Some(text) = &reasoning.text {
@@ -839,6 +868,44 @@ mod tests {
         assert!(details["messages"][0].get("reasoning_details").is_none());
         let none = request_body(None, &request, ReasoningPassback::None);
         assert!(none["messages"][0].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn older_replies_resend_only_the_reasoning_a_provider_checks() {
+        let reply = |blocks: Vec<Value>| {
+            Message::assistant(None, vec![ToolCall {
+                id: "c".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }])
+            .with_reasoning(Some(Reasoning {
+                format: ReasoningFormat::OpenAiCompat,
+                text: Some("long notes".into()),
+                blocks,
+            }))
+        };
+        let plain = json!({"type": "reasoning.text", "text": "long notes", "format": "unknown", "index": 0});
+        let signed = json!({"type": "reasoning.text", "text": "t", "signature": "sig", "index": 0});
+        let sealed = json!({"type": "reasoning.encrypted", "data": "abc", "index": 1});
+        let request = ModelRequest {
+            messages: vec![
+                Message::user("go"),
+                reply(vec![plain.clone()]),
+                Message::tool_result("c", "x"),
+                reply(vec![signed.clone(), sealed.clone()]),
+                Message::tool_result("c", "y"),
+                reply(vec![plain.clone()]),
+                Message::tool_result("c", "z"),
+            ],
+            tools: vec![],
+        };
+        let body = request_body(None, &request, ReasoningPassback::Details);
+        let m = &body["messages"];
+        // The older plain notes stay behind; signed and encrypted blocks go back.
+        assert!(m[1].get("reasoning_details").is_none(), "{}", m[1]);
+        assert_eq!(m[3]["reasoning_details"], json!([signed, sealed]));
+        // The latest reply goes back whole.
+        assert_eq!(m[5]["reasoning_details"], json!([plain]));
     }
 
     #[test]
