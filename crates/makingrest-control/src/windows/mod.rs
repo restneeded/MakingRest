@@ -369,7 +369,12 @@ impl Desktop for WindowsDesktop {
             if attached {
                 let _ = AttachThreadInput(me, front_thread, false);
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            // The change can take a moment to show; it is looked for until it does, for
+            // up to 50 ms.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+            while GetForegroundWindow() != h && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             if GetForegroundWindow() != h {
                 // Still refused. Lifting the window to the top of the z order is always
                 // allowed, so at least it is no longer covered; a click on it then gives

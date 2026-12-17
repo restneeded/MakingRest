@@ -79,6 +79,8 @@ struct State {
     monitors: Vec<Monitor>,
     /// The window the last capture was of, for read_text.
     last_captured: Option<u64>,
+    /// Element trees read so far.
+    tree_reads: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +111,11 @@ impl FakeDesktop {
             s.screen = s.screen.union(&m.bounds);
         }
         s.monitors = monitors;
+    }
+
+    /// How many element trees have been read.
+    pub fn tree_reads(&self) -> u32 {
+        self.state.borrow().tree_reads
     }
 
     pub fn actions(&self) -> Vec<Action> {
@@ -415,6 +422,7 @@ impl Desktop for FakeDesktop {
     }
 
     fn ui_tree(&mut self, window: u64, _limits: TreeLimits) -> Result<UiNode, ControlError> {
+        self.state.borrow_mut().tree_reads += 1;
         let s = self.state.borrow();
         let w = s
             .windows

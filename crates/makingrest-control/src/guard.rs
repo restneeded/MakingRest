@@ -32,9 +32,10 @@ use serde::{Deserialize, Serialize};
 /// check costs a few system calls, far less than sending the characters, and it is what
 /// stops typing when the person clicks into another window halfway through.
 const TYPE_CHUNK: usize = 16;
-/// How long to wait after raising a covered window before checking what is under the
-/// pointer again.
+/// How long to wait at most, after raising a covered window, for it to be what is under
+/// the pointer. It is checked every `RAISE_POLL_MS`, and is usually there at once.
 const RAISE_SETTLE_MS: u64 = 120;
+const RAISE_POLL_MS: u64 = 10;
 /// What a window that is not approved looks like in a capture.
 const MASK: [u8; 4] = [0, 0, 0, 255];
 
@@ -680,7 +681,12 @@ impl Guard {
             return Ok(all);
         }
         self.desktop.focus(target)?;
-        std::thread::sleep(std::time::Duration::from_millis(RAISE_SETTLE_MS));
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(RAISE_SETTLE_MS);
+        while self.desktop.window_at(x, y)? != Some(target) && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(RAISE_POLL_MS));
+        }
         Ok(Vec::new())
     }
 
