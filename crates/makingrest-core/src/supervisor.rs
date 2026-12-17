@@ -697,11 +697,11 @@ fn system_prompt(workdir: &Path, planner: bool) -> String {
     )
 }
 
-/// The toolbox tools a planner has. `shell` runs only commands that only read. Anything
-/// else in the toolbox, and any tool it was not offered, is refused.
 /// Added to the report of an executor run the person stopped on its own.
 const PERSON_STOPPED: &str = "\n\nThe person stopped this executor run while it worked; the rest of the run goes on. What it changed before it stopped is kept. Do not hand the same task out again as it was: look at what it did, then go on another way, give the work a different shape, or leave it out.";
 
+/// The toolbox tools a planner has. `shell` runs only commands that only read. Anything
+/// else in the toolbox, and any tool it was not offered, is refused.
 const PLANNER_KEEPS: &[&str] = &[
     "finish",
     "web_search",
