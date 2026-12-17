@@ -89,9 +89,11 @@ fn chain_for_classic(command: &str) -> String {
     tail
 }
 
+// Windows PowerShell 5.1 writes `>` and Out-File as UTF-16 and Set-Content as the ANSI
+// code page; files the file tools and other programs then misread. UTF-8 instead.
 fn powershell_script(command: &str) -> String {
     format!(
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$ProgressPreference = 'SilentlyContinue'\n{command}\n$__mr_ok = $?\nif ($__mr_ok) {{ exit 0 }}\nif ($LASTEXITCODE) {{ exit $LASTEXITCODE }}\nexit 1\n"
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$ProgressPreference = 'SilentlyContinue'\nforeach ($__mr_c in 'Out-File', 'Set-Content', 'Add-Content') {{ $PSDefaultParameterValues[\"$($__mr_c):Encoding\"] = 'utf8' }}\n{command}\n$__mr_ok = $?\nif ($__mr_ok) {{ exit 0 }}\nif ($LASTEXITCODE) {{ exit $LASTEXITCODE }}\nexit 1\n"
     )
 }
 
@@ -553,6 +555,26 @@ mod tests {
         .unwrap();
         assert_eq!(stopped.exit_code, Some(3));
         assert!(!stopped.stdout.contains("never"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn files_a_command_writes_are_utf8_not_utf16() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run_shell(
+            "Write-Output 'caf\u{e9} ok' > a.txt; 'second' | Out-File b.txt; Set-Content c.txt 'third'",
+            dir.path(),
+            Duration::from_secs(60),
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, Some(0), "{}", out.stderr);
+        for (name, text) in [("a.txt", "caf\u{e9} ok"), ("b.txt", "second"), ("c.txt", "third")] {
+            let bytes = std::fs::read(dir.path().join(name)).unwrap();
+            assert!(!bytes.contains(&0), "{name}: {bytes:?}");
+            let read = String::from_utf8(bytes).unwrap();
+            assert_eq!(read.trim_start_matches('\u{feff}').trim_end(), text, "{name}");
+        }
     }
 
     #[cfg(windows)]
