@@ -211,14 +211,25 @@ impl Toolbox {
         self
     }
 
-    /// Adds the git tools and `github`. `can_commit` gives commits and branch changes,
-    /// left out for an executor working in a copy that is merged back as a diff.
-    /// `github_writes` gives `git_push` and GitHub's comment, issue, and pull request
-    /// actions, which act in public under the person's account.
-    pub fn with_git(mut self, can_commit: bool, github_token: Option<String>, github_writes: bool) -> Self {
+    /// Adds the git tools, and `github` when there is a token for it. `can_commit` gives
+    /// commits and branch changes, left out for an executor working in a copy that is
+    /// merged back as a diff. `github_writes` gives `git_push` and GitHub's comment,
+    /// issue, and pull request actions, which act in public under the person's account.
+    ///
+    /// Without a token `github` could only read public repositories at a low rate, which
+    /// `web_fetch` does as well, and its description is sent with every request, so it
+    /// is left out.
+    pub fn with_git(
+        mut self,
+        can_commit: bool,
+        github_token: Option<String>,
+        github_writes: bool,
+    ) -> Self {
         self.tools.extend(git::tools(can_commit, github_writes));
-        self.tools
-            .push(Box::new(github::GitHub::new(github_token, github_writes)));
+        if github_token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            self.tools
+                .push(Box::new(github::GitHub::new(github_token, github_writes)));
+        }
         self
     }
 
@@ -312,6 +323,17 @@ pub(crate) fn object_schema(properties: Value, required: &[&str]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_is_offered_only_with_a_token() {
+        let without = Toolbox::standard().with_git(true, None, false);
+        assert!(without.names().contains(&"git_status"));
+        assert!(!without.names().contains(&"github"));
+        let blank = Toolbox::standard().with_git(true, Some("  ".into()), false);
+        assert!(!blank.names().contains(&"github"));
+        let with = Toolbox::standard().with_git(true, Some("t".into()), false);
+        assert!(with.names().contains(&"github"));
+    }
 
     #[test]
     fn paths_stay_inside_the_workdir() {

@@ -1510,9 +1510,15 @@ fn toolbox(config: &Config, research: bool, in_git: bool, side_by_side: bool) ->
         });
     }
     if in_git && config.run.git != Some(false) {
-        let token = lookup(keys::GITHUB_SERVICE.1)
-            .or_else(|| env_var("GH_TOKEN").filter(|t| !t.trim().is_empty()))
-            .or_else(makingrest_tools::github::gh_cli_token);
+        // An executor working side by side does one piece of the work in its own copy; its
+        // planner reads GitHub for the team, so it is not given `github`.
+        let token = if side_by_side {
+            None
+        } else {
+            lookup(keys::GITHUB_SERVICE.1)
+                .or_else(|| env_var("GH_TOKEN").filter(|t| !t.trim().is_empty()))
+                .or_else(makingrest_tools::github::gh_cli_token)
+        };
         toolbox = toolbox.with_git(
             !side_by_side,
             token,
@@ -2758,11 +2764,12 @@ mod tests {
         let mut config = Config::default();
         assert!(!toolbox(&config, false, false, false).names().contains(&"git_status"));
         let names = toolbox(&config, false, true, false).names();
-        assert!(names.contains(&"git_commit") && names.contains(&"github"));
+        assert!(names.contains(&"git_commit"));
         // Pushing is off unless the config turns it on.
         assert!(!names.contains(&"git_push"));
         let side = toolbox(&config, false, true, true).names();
         assert!(side.contains(&"git_diff") && !side.contains(&"git_commit"));
+        assert!(!side.contains(&"github"));
         config.run.github_writes = Some(true);
         assert!(toolbox(&config, false, true, false).names().contains(&"git_push"));
         assert!(!toolbox(&config, false, true, true).names().contains(&"git_push"));
