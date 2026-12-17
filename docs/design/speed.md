@@ -117,3 +117,23 @@ Each phase ends with the full test suite passing, the offline benchmark run agai
 ## Order and what to expect
 
 Phases 1 and 2 are the bulk of it and are safe: they change how often and how quickly the same commands run, not what runs. Phase 3 saves the most model time but changes what models are asked, so it is checked against the evals. Phase 4 is for computer control specifically. Phases 5 and 6 are smaller savings on top.
+
+## What was done
+
+Measured with `makingrest bench` on this machine, Windows PowerShell 5.1, before the work and after the last phase:
+
+| | before | after |
+|---|---|---|
+| a shell command | 677 ms | 19 ms (the first one waits for the PowerShell started at run start, about 0.8 s) |
+| single model run: 8 reads, 8 writes, 8 shell commands | 7.0 s | 0.86 s |
+| planner hands one piece to an executor | 7.5 s | 0.85 s |
+| checks per handoff | 5 run | 2 run, 2 reused |
+| the harness's own work per reply | 6.2 ms | 6.1 ms |
+
+* Phase 0: `makingrest bench`, with fake models, so it measures the harness alone.
+* Phase 1: done as planned.
+* Phase 2: done. The PowerShell takes each command's script over a local connection rather than on its standard input, which stays closed as before. Checks use the same kept PowerShell, since every command already starts from the working directory with the environment it started with; one kept separately would only cost a second start. A timeout ends the command and what it started, and spares programs earlier commands left running.
+* Phase 3: read-only calls at the start of a reply run together (`read_file`, the git read tools, `web_search`, `web_fetch`); `memory_search` and `ui_tree` are runtime tools handled in turn. A refused handoff can be fixed with only the missing fields. The vague handoff refusal already lists every problem at once; the other refusals (broken checks, checks that already pass, a repeat of a failed handoff, work that could go side by side) still come one at a time, since each depends on the one before being settled. No effort default was added: it is a per-model setting the person already has.
+* Phase 4: the fixed waits poll, the element list is read while the picture is encoded and is reused for exactly the same pixels in the same place. Desktop duplication kept open and Windows Graphics Capture were not built: they cannot be tested here without capturing the real screen.
+* Phase 5: `github` only with a token, and never for executors side by side. The read-only git tools were not folded into one: models call them by name often, and a merged tool would need its own description of every mode, which saves little. The planner prompt was left as it is: it holds the handoff rules that cut the refusals, it is the same on every request so the provider's cache holds it, and it can only be judged against the evals, which need a provider.
+* Phase 6: the working folder is walked only when a tool that changes things has run since the last walk, or after 30 seconds. Starting the next request before the bookkeeping, and running calls while the reply streams in, were not done: the stuck signals and memory capture decide what the next request says, so moving them after it would change what models are told.
