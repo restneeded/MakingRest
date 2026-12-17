@@ -284,6 +284,12 @@ export class Timeline {
   add(e: RunEvent) {
     this.lastEventMs = Math.max(this.lastEventMs, e.at_ms);
     const d = e.data || {};
+    // The planner waits while a handoff is out, so its next step, a resume, or the end of
+    // the run means no executor is still working, even one whose process died before it
+    // could log its end.
+    if (!this.nested && (e.kind === "model_message" || e.kind === "run_resumed" || e.kind === "run_ended")) {
+      this.endOpenExecutors();
+    }
     switch (e.kind) {
       case "model_message": return this.addStep(e, d);
       case "executor": return this.addExecutor(e, d);
@@ -524,17 +530,7 @@ export class Timeline {
     }
     // A finished executor's chat goes away by itself. The line in the planner's chat
     // that started it brings it back.
-    if (inner.kind === "run_ended") {
-      handoff.end = String(inner.data.end || "");
-      // Put away, so it keeps only its last rows in the page; the rest are a click away.
-      handoff.timeline.shrink(ENDED_ROWS_KEPT);
-      handoff.setOpen(false);
-      handoff.show(false);
-      if (handoff.input) {
-        handoff.input.disabled = true;
-        handoff.input.placeholder = "This executor has ended. Message the planner instead.";
-      }
-    }
+    if (inner.kind === "run_ended") this.endHandoff(handoff, String(inner.data.end || ""));
     handoff.timeline.loading = this.loading;
     if (this.loading) {
       handoff.timeline.add(inner);
@@ -546,6 +542,29 @@ export class Timeline {
     handoff.timeline.add(inner);
     this.paintHandoff(handoff);
     if (trail && follow) trail.scrollTop = trail.scrollHeight;
+  }
+
+  /** Marks an executor's run ended and puts its chat away. */
+  private endHandoff(handoff: Handoff, end: string) {
+    handoff.end = end || "ended";
+    // Put away, so it keeps only its last rows in the page; the rest are a click away.
+    handoff.timeline.shrink(ENDED_ROWS_KEPT);
+    handoff.setOpen(false);
+    handoff.show(false);
+    if (handoff.input) {
+      handoff.input.disabled = true;
+      handoff.input.placeholder = "This executor has ended. Message the planner instead.";
+    }
+  }
+
+  /** Ends every executor still shown as working, as stopped without a report. */
+  private endOpenExecutors() {
+    for (const handoff of this.handoffs.values()) {
+      if (handoff.end) continue;
+      this.endHandoff(handoff, "stopped without a report");
+      if (this.loading) this.unpainted.add(handoff);
+      else this.paintHandoff(handoff);
+    }
   }
 
   /** Ends `loading`: paints each executor chat that took events meanwhile, once, and
