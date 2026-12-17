@@ -905,6 +905,8 @@ const REREAD_NUDGE_AT: u32 = 3;
 
 /// Vague handoffs refused in a row before the next one goes out as it is.
 const VAGUE_REFUSALS: u32 = 2;
+/// Longest a working folder hash is used again without walking the folder.
+const TREE_KEPT: Duration = Duration::from_secs(30);
 /// Tools whose calls only read and take long enough to be worth running side by side
 /// when a reply asks for several. The shell is left out: a read-only command is quick
 /// in the shell kept running, and several at once would each wait for a new one.
@@ -1306,6 +1308,9 @@ struct Supervisor<'a> {
     /// The tool and arguments of the last handoff refused as too vague. The planner may
     /// answer with only what it lacked, and the rest is taken from here.
     refused_handoff: Option<(&'static str, Value)>,
+    /// The working folder's hash, with the change counter of `checkmemo` and the time it
+    /// was taken. Used again while nothing that changes things has run since.
+    tree_at: Option<(u64, Instant, String)>,
     /// Screen hash seen during the current step, added to memory evidence.
     step_screen: Option<String>,
     tools: &'a Toolbox,
@@ -1791,6 +1796,7 @@ impl<'a> Supervisor<'a> {
             pending_images: Vec::new(),
             prefetched: HashMap::new(),
             refused_handoff: None,
+            tree_at: None,
             step_screen: None,
             tools: services.tools,
             ctx: services.ctx,
@@ -4587,6 +4593,23 @@ impl<'a> Supervisor<'a> {
             .and_then(|r| r.body.fingerprint))
     }
 
+    /// The working folder's hash. Reading every file is the costly part of a step in a
+    /// large project, so the last hash is used again while no tool that changes things
+    /// has run since (the counter `checkmemo` keeps), for up to `TREE_KEPT`, after which
+    /// changes a program in the background made are picked up.
+    fn workdir_tree(&mut self) -> String {
+        let generation = crate::checkmemo::generation();
+        if let Some((kept, at, hash)) = &self.tree_at
+            && *kept == generation
+            && at.elapsed() < TREE_KEPT
+        {
+            return hash.clone();
+        }
+        let hash = tree_hash(&self.ctx.workdir);
+        self.tree_at = Some((generation, Instant::now(), hash.clone()));
+        hash
+    }
+
     /// Hash of what an action can change: the file for edits, the whole tree for shell
     /// commands. None for anything else.
     fn probe(&mut self, name: &str, args: &Value, kind: Option<ActionKind>) -> Option<String> {
@@ -4595,7 +4618,7 @@ impl<'a> Supervisor<'a> {
                 let path = resolve_in_workdir(&self.ctx.workdir, str_arg(args, "path")).ok()?;
                 Some(file_hash(&path).unwrap_or_else(|| "missing".into()))
             }
-            Some(ActionKind::Command) if name == "shell" => Some(tree_hash(&self.ctx.workdir)),
+            Some(ActionKind::Command) if name == "shell" => Some(self.workdir_tree()),
             Some(ActionKind::Desktop) => {
                 let window = args.get("window").and_then(Value::as_str);
                 self.desktop.as_deref_mut()?.probe_window(window)
@@ -5031,11 +5054,16 @@ impl<'a> Supervisor<'a> {
             )?;
         }
 
-        let before = self.probe(&call.name, &args, kind);
+        // A command that only reads cannot change the folder, so it is not walked.
+        let before = if reads_only {
+            None
+        } else {
+            self.probe(&call.name, &args, kind)
+        };
         // A command can change the files an executor's plan names as well as an edit can:
         // a formatter, a generator, a script. Their state before it runs tells afterwards
         // which steps it moved on.
-        let plan_files = if kind == Some(ActionKind::Command) {
+        let plan_files = if kind == Some(ActionKind::Command) && !reads_only {
             self.plan_file_hashes()
         } else {
             Vec::new()
@@ -5074,7 +5102,11 @@ impl<'a> Supervisor<'a> {
         if crate::checkmemo::changes_state(&call.name, reads_only) {
             crate::checkmemo::something_changed();
         }
-        let after = self.probe(&call.name, &args, kind);
+        let after = if reads_only {
+            None
+        } else {
+            self.probe(&call.name, &args, kind)
+        };
         let changed = matches!((&before, &after), (Some(a), Some(b)) if a != b);
         if result.ok && changed {
             self.state.last_progress = step;
@@ -5552,7 +5584,7 @@ impl<'a> Supervisor<'a> {
         if self.contract.criteria.is_empty() {
             return Ok(None);
         }
-        let tree = tree_hash(&self.ctx.workdir);
+        let tree = self.workdir_tree();
         let screen = self
             .desktop
             .as_deref_mut()
