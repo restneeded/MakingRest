@@ -1099,13 +1099,13 @@ fn stuck_config(run: &RunSection) -> Result<StuckConfig, String> {
         Some("early") => StuckConfig {
             repeat_count: 2,
             no_progress_steps: 3,
-            criterion_step_cap: 25,
+            criterion_step_cap: 60,
             ..normal
         },
         Some("patient") => StuckConfig {
             repeat_count: 4,
             no_progress_steps: 8,
-            criterion_step_cap: 70,
+            criterion_step_cap: 200,
             ..normal
         },
         Some(other) => {
