@@ -1305,6 +1305,8 @@ struct Supervisor<'a> {
     seen_actions: std::collections::HashSet<String>,
     /// This step took a successful action it had not taken before.
     step_learned: bool,
+    /// Set when the last check verdict was reused instead of run. See checkmemo.
+    check_reused: std::cell::Cell<bool>,
     steps: u32,
     /// The step count when this session began. The step budget counts only the steps
     /// taken since then, so a resumed run gets a fresh budget.
@@ -1787,6 +1789,7 @@ impl<'a> Supervisor<'a> {
             specs,
             seen_actions: Default::default(),
             step_learned: false,
+            check_reused: std::cell::Cell::new(false),
             steps: 0,
             session_step_base: 0,
             tool_calls: 0,
@@ -3868,7 +3871,10 @@ impl<'a> Supervisor<'a> {
                     format!("Its changes could not be read: {e}."),
                 ),
                 Ok(patch) if patch.trim().is_empty() => (patch, "It changed no files.".into()),
-                Ok(patch) => match apply_patch(&workdir, &patch) {
+                Ok(patch) => match {
+                    crate::checkmemo::something_changed();
+                    apply_patch(&workdir, &patch)
+                } {
                     Ok(()) => (
                         patch,
                         "Its changes were applied to the working tree.".into(),
@@ -4282,6 +4288,9 @@ impl<'a> Supervisor<'a> {
                 "elapsed_ms": verdict.elapsed.as_millis() as u64,
                 "output": tail(&output, CHECK_OUTPUT_LOGGED),
             });
+            if self.check_reused.take() {
+                data["reused"] = json!(true);
+            }
             if visual {
                 data["visual"] = visual_detail;
             }
@@ -4398,7 +4407,26 @@ impl<'a> Supervisor<'a> {
                 timeout + Duration::from_secs(30),
             )
         });
-        run_verifier(verifier, &self.ctx.workdir, timeout)
+        // The same check on the same, unchanged folder gives the same verdict: reuse it
+        // rather than run a build or a test suite again. See checkmemo.
+        let key = match verifier {
+            Verifier::Command { .. } => Some(verifier.describe()),
+            _ => None,
+        };
+        let Some(key) = key else {
+            return run_verifier(verifier, &self.ctx.workdir, timeout);
+        };
+        let tree = crate::checkmemo::fingerprint(&self.ctx.workdir);
+        if let Some(verdict) = crate::checkmemo::reuse(&self.ctx.workdir, &key, &tree) {
+            self.check_reused.set(true);
+            return Ok(verdict);
+        }
+        let generation = crate::checkmemo::generation();
+        let result = run_verifier(verifier, &self.ctx.workdir, timeout);
+        if let Ok(verdict) = &result {
+            crate::checkmemo::keep(&self.ctx.workdir, &key, tree, generation, verdict);
+        }
+        result
     }
 
     fn run_visual(&mut self, verifier: &Verifier) -> (Verdict, Value) {
@@ -4947,6 +4975,10 @@ impl<'a> Supervisor<'a> {
         } else {
             Vec::new()
         };
+        // Anything but a look moves the check verdicts kept so far out of date.
+        if crate::checkmemo::changes_state(&call.name, reads_only) {
+            crate::checkmemo::something_changed();
+        }
         let (result, image, extra) = if on_desktop {
             let object = if args.is_object() {
                 args.clone()
@@ -4973,6 +5005,9 @@ impl<'a> Supervisor<'a> {
             // not written to memory or the ledger as a failure.
             self.answer(step, call, false, &result.content, json!({"stopped": true}))?;
             return Ok(());
+        }
+        if crate::checkmemo::changes_state(&call.name, reads_only) {
+            crate::checkmemo::something_changed();
         }
         let after = self.probe(&call.name, &args, kind);
         let changed = matches!((&before, &after), (Some(a), Some(b)) if a != b);
@@ -5984,6 +6019,7 @@ impl<'a> Supervisor<'a> {
             ));
             return Ok("skipped: no git checkpoint to roll back to".into());
         };
+        crate::checkmemo::something_changed();
         if let Err(e) = rollback_to(&workdir, &commit) {
             self.pending_notes.push(format!(
                 "The run still looks stuck: {signal}. Rolling back to the last checkpoint failed: {e}"

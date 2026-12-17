@@ -72,6 +72,8 @@ The picture comes from `image`, a PNG in the working folder, or else from a capt
 
 The judge is `--judge-model`, or the run's own model when it is a real one that takes images. `--judge-model recorded:<file>` replays verdicts recorded earlier, which is how tests run visual checks without a key. A visual check that has no judge to ask fails and says so.
 
+A check is run once for each state of the working folder. Asked again within two minutes, with the folder's fingerprint unchanged and no tool run since that changes anything (an edit, a command that is not read only, a desktop action, a commit, a merge), the runtime reuses the verdict it has instead of running the command again; the check row in the log says it was reused. That covers the repeats a run makes: the checks of a handoff are tested before it goes out, the executor takes its own baseline, and a planner that finishes right after its executor verified the same checks asks once more. A check that timed out is always run again.
+
 Manual checks are not supported, and a goal file that uses one is refused. Budgets are steps and wall clock time only (`--max-steps`, `--max-time`). There is no money budget.
 
 Each time a check passes for the first time, the runtime takes a checkpoint: a snapshot of the task list, a hash of the working folder, and the run state, plus a git commit when `--git-checkpoints` is on. Checkpoints are in `goals.db` in the state folder; each run keeps its newest 20, plus the newest one with a git commit. New files over 20 MB, and dumps, archives, and disk images over 1 MB, are left out of git checkpoints and snapshots, so a run's output never ends up in the repository's history, and a rollback leaves them where they are.
@@ -469,6 +471,10 @@ cargo build --workspace
 $env:MAKINGREST_HEADED = "1"
 cargo test -p makingrest-cli --test phase3_exit_test -- --ignored
 ```
+
+## Timing the harness
+
+`makingrest bench` times the harness itself, with scripted models that answer at once, so everything it measures is the harness: how long a shell command takes, how many checks ran and how many were reused, the time in each tool, and the harness's own work between replies. It runs a single model scenario and a planner with one executor, on a small project it makes under `bench/` in the state folder (or `--out <folder>`), and needs no provider or key. `--json` prints the numbers as JSON; they are also saved as `report.json` there.
 
 ## Trying a real model
 

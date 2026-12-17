@@ -1,5 +1,6 @@
 //! The `makingrest` command line program.
 
+mod bench;
 mod describe;
 mod desktop_cmd;
 mod eval;
@@ -98,6 +99,9 @@ enum Command {
     Memory(MemoryArgs),
     /// Run the fixed eval goals and say whether the release gate passes.
     Eval(Box<eval::EvalArgs>),
+    /// Time the harness itself, with scripted models that answer at once: tools, checks,
+    /// and its own work between steps. Needs no provider or key.
+    Bench(bench::BenchArgs),
     /// Show what a run learned and the changes it suggests for the project.
     Debrief {
         /// Run id, as printed when the run started.
@@ -530,6 +534,7 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Run(args) => cmd_run(*args),
         Command::Eval(args) => eval::cmd_eval(*args),
+        Command::Bench(args) => bench::cmd_bench(args),
         Command::Resume(args) => cmd_resume(args),
         Command::Memory(args) => cmd_memory(args),
         Command::Debrief { run, state_dir } => cmd_debrief(&run, state_dir),
