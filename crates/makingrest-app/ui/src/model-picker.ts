@@ -14,6 +14,8 @@ export interface PickerOptions {
   /** Specs to show as suggested even when no provider lists them. */
   extra?: () => (string | null | undefined)[];
   onChange: (spec: string) => void;
+  /** Called when the list closes, picked from or not. */
+  onClose?: () => void;
 }
 
 export interface Picker {
@@ -21,6 +23,8 @@ export interface Picker {
   /** Redraw the closed button, for example after the defaults change. */
   update(): void;
   set(value: string): void;
+  /** Whether the list is open, so the page can hold off redrawing around it. */
+  isOpen(): boolean;
 }
 
 const GROUP_SHOWN = 120;
@@ -167,6 +171,7 @@ export function modelPicker(opts: PickerOptions): Picker {
     document.removeEventListener("mousedown", away);
     document.removeEventListener("keydown", keys);
     drawButton();
+    opts.onClose?.();
   }
 
   function away(e: MouseEvent) {
@@ -193,5 +198,6 @@ export function modelPicker(opts: PickerOptions): Picker {
     el: wrap,
     update: drawButton,
     set(v: string) { value = v; drawButton(); },
+    isOpen: () => open,
   };
 }

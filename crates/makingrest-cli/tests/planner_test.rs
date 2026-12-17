@@ -238,8 +238,27 @@ fn a_stopped_run_resumes_with_the_executor_it_was_changed_to() {
     // Changed again and back: the last change is the one the resume uses.
     let other = makingrest(&["set-executor", "--run", &run_id, "--model", "fake"], state.path());
     assert!(other.status.success(), "{}", shown(&other));
+    let stored = || {
+        let tasks = makingrest_goal::TaskStore::open(&state.path().join("goals.db")).unwrap();
+        tasks.run(&run_id).unwrap().unwrap().settings["executor_spec"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(stored(), "fake");
+    // Changed back while the run is going, here a live marker for this test's own
+    // process: stored at once, so the run view shows it and a resume uses it even if the
+    // planner stops before it takes the request.
+    let run_dir = state.path().join("runs").join(&run_id);
+    let live = json!({"pid": std::process::id(), "at_ms": std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64});
+    fs::write(run_dir.join("live.json"), live.to_string()).unwrap();
     let back = makingrest(&["set-executor", "--run", &run_id, "--model", &second_spec], state.path());
     assert!(back.status.success(), "{}", shown(&back));
+    assert!(String::from_utf8_lossy(&back.stdout).contains("next handoff"), "{}", shown(&back));
+    assert_eq!(stored(), second_spec);
+    fs::remove_file(run_dir.join("live.json")).unwrap();
+    fs::remove_file(run_dir.join("executor_model.request")).unwrap();
 
     let resumed = makingrest(
         &["resume", "--run", &run_id, "--max-steps", "5"],
