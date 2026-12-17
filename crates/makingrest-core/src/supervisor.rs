@@ -4792,7 +4792,7 @@ impl<'a> Supervisor<'a> {
             if self.state.hands_on_refused >= HANDS_ON_REMINDER {
                 self.state.hands_on_refused = 0;
                 self.pending_notes.push(format!(
-                    "Stop trying to do the work yourself: your last {HANDS_ON_REMINDER} hands-on calls were refused, and every one will be. Your next call should hand that work out: {}. Give each executor `task`, `owns`, `detail`, `actions`, `checks`, and `max_steps`; then read its report and check its work.",
+                    "Stop trying to do the work yourself: your last {HANDS_ON_REMINDER} hands-on calls were refused, and every one will be. Your next call should hand that work out: {}. Give each executor `task`, `owns`, `detail`, `actions`, and `checks`; then read its report and check its work.",
                     self.handoff_tools()
                 ));
             }
