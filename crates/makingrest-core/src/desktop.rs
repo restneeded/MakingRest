@@ -253,6 +253,21 @@ struct View {
     height: u32,
 }
 
+/// What an element listing was read for. See `DesktopSession::listing`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ListingKey {
+    window: u64,
+    pixels: u64,
+    origin: (i32, i32),
+    width: u32,
+    height: u32,
+}
+
+/// How long a kept element listing is shown again for an unchanged screen. Parts of a
+/// window that are scrolled out of sight are in the tree but not the picture, so a
+/// listing is not kept for long.
+const LISTING_KEPT: Duration = Duration::from_secs(20);
+
 #[derive(Debug, Clone)]
 struct Element {
     window: u64,
@@ -288,6 +303,12 @@ pub struct DesktopSession {
     images: bool,
     view: Option<View>,
     elements: Vec<Element>,
+    /// The last element listing a screenshot showed, with what it was read for: the
+    /// window, the exact pixels, where the window was, and the image size. A screenshot
+    /// of the same pixels in the same place shows it again without reading the tree.
+    listing: Option<(ListingKey, Option<String>, Vec<Element>, Instant)>,
+    /// The exact hash of the screenshot being made, for `listing`.
+    shot_pixels: u64,
     counter: u32,
     browsers: Vec<(Child, PathBuf)>,
     /// Programs `open_app` started, closed when the session shuts down.
@@ -366,6 +387,8 @@ impl DesktopSession {
             images,
             view: None,
             elements: Vec::new(),
+            listing: None,
+            shot_pixels: 0,
             browsers: Vec::new(),
             apps: Vec::new(),
             last_hash: None,
@@ -891,19 +914,15 @@ impl DesktopSession {
         };
         let (max_w, max_h) = self.settings.max_image;
         let (frame_w, frame_h) = (frame.width, frame.height);
-        let (small, scale) = frame.fit_into(max_w, max_h);
-        let png = small
-            .to_jpeg(SCREENSHOT_QUALITY)
-            .map_err(|e| ControlError::Failed(e.to_string()))?;
+        let (small_w, small_h, scale) = frame.fitted_size(max_w, max_h);
+        self.shot_pixels = frame.pixel_key();
+        // The picture is shrunk and encoded on another thread while this one reads the
+        // window's elements, which is the other slow part of a screenshot.
+        let encoding = std::thread::spawn(move || {
+            let (small, _) = frame.fit_into(max_w, max_h);
+            small.to_jpeg(SCREENSHOT_QUALITY)
+        });
         let path = self.next_shot_path("screen");
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| ControlError::Failed(format!("could not save the screenshot: {e}")))?;
-        }
-        std::fs::write(&path, &png)
-            .map_err(|e| ControlError::Failed(format!("could not save the screenshot: {e}")))?;
-        self.last_hash = Some(hash.clone());
-        self.last_file = Some(path.clone());
         let what = match &window {
             Some(w) => format!("window \"{}\"", w.title),
             None => "the desktop".into(),
@@ -919,19 +938,16 @@ impl DesktopSession {
                 area: capture.area,
                 shown,
                 scale,
-                width: small.width,
-                height: small.height,
+                width: small_w,
+                height: small_h,
             };
             self.view = Some(view);
             Some(view)
         };
         let size = if scale < 1.0 {
-            format!(
-                "{}x{} pixels, shrunk from {}x{}",
-                small.width, small.height, frame_w, frame_h
-            )
+            format!("{small_w}x{small_h} pixels, shrunk from {frame_w}x{frame_h}")
         } else {
-            format!("{}x{} pixels", small.width, small.height)
+            format!("{small_w}x{small_h} pixels")
         };
         let mut content = if zoomed {
             let full = full.expect("a zoom needs a screenshot first");
@@ -955,17 +971,30 @@ impl DesktopSession {
         if !self.images {
             content.push_str(" This model does not take images, so the picture is not shown. Use the elements below, or ui_tree, to read the window.");
         }
+        let mut listing = None;
         if !zoomed && let Some(w) = &window {
             match self.list_clickable(w.id) {
-                Ok(Some(list)) => {
-                    content.push('\n');
-                    content.push_str(&list);
-                }
-                Ok(None) => {}
+                Ok(list) => listing = list,
                 Err(ControlError::Stopped) => return Err(ControlError::Stopped),
                 // The picture is still worth showing when the tree cannot be read.
                 Err(_) => {}
             }
+        }
+        let png = encoding
+            .join()
+            .map_err(|_| ControlError::Failed("encoding the screenshot failed".into()))?
+            .map_err(|e| ControlError::Failed(e.to_string()))?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| ControlError::Failed(format!("could not save the screenshot: {e}")))?;
+        }
+        std::fs::write(&path, &png)
+            .map_err(|e| ControlError::Failed(format!("could not save the screenshot: {e}")))?;
+        self.last_hash = Some(hash.clone());
+        self.last_file = Some(path.clone());
+        if let Some(list) = listing {
+            content.push('\n');
+            content.push_str(&list);
         }
         Ok(DesktopReply {
             ok: true,
@@ -1032,6 +1061,27 @@ impl DesktopSession {
         let Some(view) = self.view else {
             return Ok(None);
         };
+        let key = ListingKey {
+            window,
+            pixels: self.shot_pixels,
+            origin: self.origin_of(view.area, view.window),
+            width: view.width,
+            height: view.height,
+        };
+        if let Some((kept, text, elements, at)) = &self.listing
+            && *kept == key
+            && at.elapsed() < LISTING_KEPT
+        {
+            self.elements = elements.clone();
+            return Ok(text.clone());
+        }
+        let text = self.read_clickable(window, view)?;
+        self.listing = Some((key, text.clone(), self.elements.clone(), Instant::now()));
+        Ok(text)
+    }
+
+    /// `list_clickable`, read from the window's tree.
+    fn read_clickable(&mut self, window: u64, view: View) -> Result<Option<String>, ControlError> {
         let tree = self.guard.ui_tree(window, LISTING_LIMITS)?;
         self.index_tree(window, &tree);
         let mut lines = Vec::new();
@@ -2147,6 +2197,26 @@ mod tests {
         assert!(matches!(press, Action::Click { x: 150, y: 160, .. }));
         let outside = s.call("click", &json!({"x": 5000, "y": 60}));
         assert!(!outside.ok);
+    }
+
+    #[test]
+    fn a_screenshot_of_an_unchanged_window_lists_its_elements_without_reading_them_again() {
+        let (mut s, fake, _dir) = session(true);
+        let first = s.call("screenshot", &json!({}));
+        assert!(first.ok, "{}", first.content);
+        assert_eq!(fake.tree_reads(), 1);
+        let again = s.call("screenshot", &json!({}));
+        assert_eq!(fake.tree_reads(), 1, "the same pixels in the same place");
+        let listed = |c: &str| c.split_once('\n').map(|(_, l)| l.to_string());
+        assert_eq!(listed(&first.content), listed(&again.content));
+        assert!(s.call("type_text", &json!({"text": "hi"})).ok);
+        let changed = s.call("screenshot", &json!({}));
+        assert!(changed.ok, "{}", changed.content);
+        assert!(
+            fake.tree_reads() >= 2,
+            "the window changed, so its tree is read again"
+        );
+        assert!(changed.image.unwrap().path.is_file());
     }
 
     #[test]

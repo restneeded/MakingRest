@@ -370,11 +370,38 @@ impl Frame {
         if self.width <= max_width && self.height <= max_height {
             return (self.clone(), 1.0);
         }
+        let (width, height, scale) = self.fitted_size(max_width, max_height);
+        (self.resized(width, height), scale)
+    }
+
+    /// The width, height, and scale `fit_within` gives, without making the image.
+    pub fn fitted_size(&self, max_width: u32, max_height: u32) -> (u32, u32, f64) {
+        if self.width <= max_width && self.height <= max_height {
+            return (self.width, self.height, 1.0);
+        }
         let scale =
             (max_width as f64 / self.width as f64).min(max_height as f64 / self.height as f64);
         let width = ((self.width as f64) * scale).round().max(1.0) as u32;
         let height = ((self.height as f64) * scale).round().max(1.0) as u32;
-        (self.resized(width, height), scale)
+        (width, height, scale)
+    }
+
+    /// A quick hash of every pixel, which changes when any of them does: unlike
+    /// `screen_hash`, which lets tiny changes through. It reads the frame eight bytes at
+    /// a time, several times faster than `exact_hash`; it is for telling frames apart
+    /// within a run, not for keeping.
+    pub fn pixel_key(&self) -> u64 {
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut h = (self.width as u64) << 32 | self.height as u64;
+        let mut words = self.rgba.chunks_exact(8);
+        for word in &mut words {
+            let w = u64::from_le_bytes(word.try_into().expect("eight bytes"));
+            h = (h ^ w).wrapping_mul(K).rotate_left(29);
+        }
+        for &b in words.remainder() {
+            h = (h ^ b as u64).wrapping_mul(K).rotate_left(29);
+        }
+        h ^ (h >> 31)
     }
 
     /// The same 32 by 32 thumbnail as `resized`, read straight out of the frame.
@@ -658,6 +685,24 @@ mod tests {
         assert!((scale - 0.5).abs() < 1e-9);
         let (same, one) = frame.fit_within(10, 10);
         assert_eq!((same.width, one), (4, 1.0));
+    }
+
+    #[test]
+    fn the_pixel_key_tells_apart_frames_one_pixel_apart() {
+        let a = Frame::solid(1280, 800, [10, 20, 30, 255]);
+        let mut b = a.clone();
+        assert_eq!(a.pixel_key(), b.pixel_key());
+        b.fill(Rect::new(640, 400, 1, 1), [11, 20, 30, 255]);
+        assert_ne!(a.pixel_key(), b.pixel_key());
+        assert_ne!(
+            Frame::solid(10, 20, [0, 0, 0, 255]).pixel_key(),
+            Frame::solid(20, 10, [0, 0, 0, 255]).pixel_key()
+        );
+        let (fitted, scale) = a.fit_within(1000, 1000);
+        assert_eq!(
+            a.fitted_size(1000, 1000),
+            (fitted.width, fitted.height, scale)
+        );
     }
 
     #[test]
