@@ -247,18 +247,23 @@ export function runView(app: App, id: string): HTMLElement {
   }
 
   // The executor can be changed while the run goes or while it is stopped. The picker is
-  // made once and put back into the head each time it is drawn, so it stays open while
-  // the head redraws for new steps.
+  // made once and put back into the head each time the head is drawn, which waits while
+  // its list is open.
   let pickerProviders: Provider[] = [];
   let pickerSuggestions: string[] = [];
   let executorShown = "";
   let changingExecutor = false;
+  // Counts changes made here, so a read that left before one ended does not put the
+  // old executor back.
+  let executorChanges = 0;
   const executorPick = modelPicker({
     value: "",
     providers: () => pickerProviders,
     suggestions: () => pickerSuggestions,
     extra: () => [executorShown],
     onChange: (spec) => void changeExecutor(spec),
+    // The head waits while the list is open; draw what it held back.
+    onClose: () => { if (detail) renderHead(detail); },
   });
   executorPick.el.classList.add("exec-model-pick");
   let pickerLoaded = false;
@@ -274,28 +279,55 @@ export function runView(app: App, id: string): HTMLElement {
   async function changeExecutor(spec: string) {
     if (!spec || spec === executorShown || changingExecutor) { executorPick.set(executorShown); return; }
     changingExecutor = true;
+    executorChanges++;
     try {
       toast(await api.setExecutor(id, spec) || "Executor changed");
       executorShown = spec;
-      barKey = "";
-      if (detail) { detail.summary.executor = spec; renderHead(detail); }
+      if (detail) detail.summary.executor = spec;
     } catch (e) {
       executorPick.set(executorShown);
       toast(errorText(e), true);
     } finally {
       changingExecutor = false;
+      executorChanges++;
+      headKey = "";
+      if (detail) renderHead(detail);
     }
   }
 
   // The bar is only rebuilt when what it shows changes, so the step limit box keeps its
   // focus and what the person is typing while the page polls.
   let barKey = "";
+  // The head is drawn apart from the bar, and only when what it shows changes, so the
+  // executor picker in it is not taken out of the page each second while the run goes.
+  let headKey = "";
   function renderHead(d: RunDetail) {
+    renderBar(d);
+    const s = d.summary;
+    const running = s.live || s.status === "running";
+    const key = JSON.stringify([s.goal, s.model, s.executor, s.workdir, s.project, s.detail, s.started_ms, running || s.resumable]);
+    // Not while the picker is open: taking it out of the page would close what the
+    // person is typing into. It is drawn when the list closes.
+    if (key === headKey || executorPick.isOpen()) return;
+    headKey = key;
+    clear(headBox, h("header.head.run-head",
+      h("div",
+        h("div.label", `Run \u00b7 started ${when(s.started_ms)}`),
+        h("h1", s.goal || "Untitled run"),
+        h("div.meta",
+          h("span", h("b", s.executor ? "Planner" : "Model"), s.model || "?"),
+          s.executor ? executorMeta(s.executor, running || s.resumable) : null,
+          h("span", h("b", "Folder"), s.workdir || "?"),
+          s.project ? h("span", h("b", "Memory scope"), s.project) : null,
+          s.detail ? h("span", h("b", "Note"), short(s.detail, 160)) : null))));
+  }
+
+  function renderBar(d: RunDetail) {
     const s = d.summary;
     const running = s.live || s.status === "running";
     const end = running ? Date.now() : s.last_event_ms;
     const key = JSON.stringify([running, s.status, s.id, s.steps, s.tool_calls, duration(end - s.started_ms),
-      s.resumable, s.max_steps, stopping, d.run_dir, s.goal, s.model, s.executor, s.workdir, s.project, s.detail, s.started_ms]);
+      s.resumable, s.max_steps, stopping, d.run_dir]);
     if (key === barKey) return;
     barKey = key;
     clear(bar,
@@ -313,16 +345,6 @@ export function runView(app: App, id: string): HTMLElement {
             : "Summarize the conversation into a short brief at the first step after the run is resumed",
         }, running ? "Compact now" : "Compact on resume") : null,
         running ? h("button.btn.btn-stop", { onclick: stop, disabled: stopping }, stopping ? "Stopping\u2026" : "Stop run", h("span.kbd", "Ctrl+Alt+Backspace")) : null));
-    clear(headBox, h("header.head.run-head",
-      h("div",
-        h("div.label", `Run \u00b7 started ${when(s.started_ms)}`),
-        h("h1", s.goal || "Untitled run"),
-        h("div.meta",
-          h("span", h("b", s.executor ? "Planner" : "Model"), s.model || "?"),
-          s.executor ? executorMeta(s.executor, running || s.resumable) : null,
-          h("span", h("b", "Folder"), s.workdir || "?"),
-          s.project ? h("span", h("b", "Memory scope"), s.project) : null,
-          s.detail ? h("span", h("b", "Note"), short(s.detail, 160)) : null))));
   }
 
   /** The executor in the head: a picker while it can still change, else its name. */
@@ -369,7 +391,7 @@ export function runView(app: App, id: string): HTMLElement {
       await api.resume(id, control, limit);
       toast("Run resumed");
       app.refreshSide();
-      generation++; nextSeq = 0; steps.reset(); planKey = ""; trailFollow = true; barKey = ""; void poll();
+      generation++; nextSeq = 0; steps.reset(); planKey = ""; trailFollow = true; barKey = ""; headKey = ""; void poll();
     } catch (e) {
       toast(errorText(e), true);
     }
@@ -502,9 +524,14 @@ export function runView(app: App, id: string): HTMLElement {
   async function pollOnce(): Promise<boolean> {
     try {
       const asked = generation;
+      const changesAsked = executorChanges;
       const d = await api.run(id, nextSeq);
       if (left) return false;
       if (asked !== generation) { again = true; return false; }
+      // Read before a change made here ended: what the person picked is newer.
+      if ((changesAsked !== executorChanges || changingExecutor) && d.summary.executor && executorShown) {
+        d.summary.executor = executorShown;
+      }
       detail = d;
       stamp = d.stamp;
       draft = d.draft;

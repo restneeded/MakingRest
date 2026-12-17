@@ -2034,6 +2034,11 @@ impl<'a> Supervisor<'a> {
         else {
             return Ok(());
         };
+        // Already the one in use, as after a resume that read the stored settings the
+        // request had already changed: nothing to do, and nothing to tell.
+        if self.settings.executor_spec.as_deref() == Some(spec.as_str()) {
+            return Ok(());
+        }
         let made = match self.launcher {
             Some(launcher) => launcher.executor_model(&spec),
             None => Err("this run cannot change its executor while it goes".into()),
@@ -2055,6 +2060,10 @@ impl<'a> Supervisor<'a> {
                 ));
             }
             Err(error) => {
+                // The request already stored the new spec; put back the one in use.
+                let stored = serde_json::to_value(&self.settings)
+                    .map_err(|e| SupervisorError::Setup(e.to_string()))?;
+                self.tasks.save_settings(&self.run_id, &stored)?;
                 self.event(
                     EventKind::Settings,
                     json!({"executor": spec, "error": error, "step": self.steps}),
@@ -9845,6 +9854,51 @@ mod tests {
         let told = (0..planner.requests().len()).flat_map(|i| user_texts(&planner, i)).collect::<Vec<_>>().join("\n");
         assert!(told.contains("The person changed the executor model"), "{told}");
         assert!(!h.path("rd/executor_model.request").exists());
+    }
+
+    #[test]
+    fn an_executor_change_that_cannot_be_made_or_changes_nothing_leaves_the_run_as_it_was() {
+        for (asked_for, builds) in [("fake:first.json", true), ("fake:broken.json", false)] {
+            let mut h = Harness::new();
+            std::fs::create_dir_all(h.path("rd")).unwrap();
+            std::fs::write(h.path("rd/executor_model.request"), asked_for).unwrap();
+            let mut planner = script(json!([call("finish", json!({"summary": "-"}))]));
+            let mut first = script(json!([]));
+            let mut s = in_run_dir(&h);
+            s.executor_spec = Some("fake:first.json".into());
+            let launcher = SwapLauncher {
+                next: std::cell::RefCell::new(builds.then(|| script(json!([])))),
+                asked: Default::default(),
+            };
+            let services = Services {
+                model: &mut planner,
+                tools: &h.tools,
+                ctx: &h.ctx,
+                log: &mut h.log,
+                tasks: &mut h.tasks,
+                memory: &mut h.memory,
+                desktop: None,
+                judge: None,
+                reflector: None,
+                stop: None,
+                executor: Some(&mut first),
+                planner: None,
+                launcher: Some(&launcher),
+            };
+            start_run(services, "run-1", GoalContract::new("x", 5, 60), &[], s).unwrap();
+            let stored = h.tasks.run("run-1").unwrap().unwrap().settings;
+            assert_eq!(stored["executor_spec"], "fake:first.json", "{asked_for}");
+            assert!(!h.path("rd/executor_model.request").exists());
+            let changed = h.events(EventKind::Settings);
+            if builds {
+                // The one already in use: not built again, and nothing to tell.
+                assert!(launcher.asked.borrow().is_empty());
+                assert!(changed.is_empty(), "{changed:?}");
+            } else {
+                assert_eq!(changed.len(), 1);
+                assert!(changed[0]["error"].as_str().unwrap().contains("no model"));
+            }
+        }
     }
 
     fn run_parallel(

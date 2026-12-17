@@ -1704,6 +1704,13 @@ fn cmd_set_executor(
     // than in the middle of the run.
     let built = build_executor(&spec, &config, 0)?;
     let run_dir = paths::run_dir(&state_dir, run);
+    // Stored at once, live or not, so the run view shows the choice from now on and a
+    // resume uses it, even when the planner stops before it takes the request.
+    settings.executor_spec = Some(spec.clone());
+    let stored = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
+    tasks
+        .save_settings(run, &stored)
+        .map_err(|e| e.to_string())?;
     if inbox::is_live(&run_dir) {
         inbox::request_executor_model(&run_dir, &spec)?;
         println!(
@@ -1713,11 +1720,6 @@ fn cmd_set_executor(
         return Ok(ExitCode::SUCCESS);
     }
     inbox::clear_executor_model(&run_dir);
-    settings.executor_spec = Some(spec);
-    let stored = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
-    tasks
-        .save_settings(run, &stored)
-        .map_err(|e| e.to_string())?;
     println!(
         "run {run} is not going. It hands its work to {} when it is resumed",
         built.name()
