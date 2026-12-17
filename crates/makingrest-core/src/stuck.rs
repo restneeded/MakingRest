@@ -10,7 +10,8 @@
 //!   check is still open, and no step took a successful action it had not taken before
 //!   (so reading and surveying count as progress).
 //! * Too many steps on one check: more than twice the median of the checks already
-//!   passed in this run (once at least two have passed), or `criterion_step_cap`.
+//!   passed in this run (once at least two have passed, and never under half of
+//!   `criterion_step_cap`), or `criterion_step_cap`.
 //!
 //! When a signal fires the runtime climbs one rung. After each rung the signals wait
 //! `cooldown_steps` steps and start counting again, so every rung gets a fair chance
@@ -34,7 +35,7 @@ impl Default for StuckConfig {
             repeat_count: 3,
             repeat_window: 10,
             no_progress_steps: 5,
-            criterion_step_cap: 40,
+            criterion_step_cap: 100,
             cooldown_steps: 3,
         }
     }
@@ -166,7 +167,11 @@ impl StuckState {
             let mut counts = self.verified_step_counts.clone();
             counts.sort_unstable();
             let median = counts[counts.len() / 2];
-            (median * 2).max(1).min(config.criterion_step_cap)
+            // Quick early checks would otherwise leave a hard one a handful of steps.
+            (median * 2)
+                .max(config.criterion_step_cap / 2)
+                .max(1)
+                .min(config.criterion_step_cap)
         } else {
             config.criterion_step_cap
         }
@@ -347,17 +352,35 @@ mod tests {
             }
             state.criterion_verified();
         }
-        assert_eq!(state.step_limit(&config), 12);
-        for n in 0..13 {
+        // Twice the median is 12, but a check always gets half the cap.
+        assert_eq!(state.step_limit(&config), 50);
+        for n in 0..51 {
             state.note_step(&format!("z{n}"), None, false);
         }
         assert_eq!(
-            state.check(30, 3, &config),
+            state.check(70, 3, &config),
             Some(StuckSignal::TooManySteps {
-                steps: 13,
-                limit: 12
+                steps: 51,
+                limit: 50
             })
         );
+
+        // Checks that took longer raise the limit, up to the cap.
+        let mut state = StuckState::default();
+        for (steps, tree) in [(35, "x"), (40, "y")] {
+            for n in 0..steps {
+                state.note_step(&format!("{tree}{n}"), None, false);
+            }
+            state.criterion_verified();
+        }
+        assert_eq!(state.step_limit(&config), 80);
+        for (steps, tree) in [(70, "p"), (90, "q")] {
+            for n in 0..steps {
+                state.note_step(&format!("{tree}{n}"), None, false);
+            }
+            state.criterion_verified();
+        }
+        assert_eq!(state.step_limit(&config), 100);
     }
 
     #[test]
