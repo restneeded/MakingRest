@@ -12,6 +12,96 @@ const READ_LINES: usize = 800;
 const READ_CHARS: usize = 40_000;
 /// The most names `read_file` lists for a folder.
 const LIST_ENTRIES: usize = 200;
+/// The largest UTF-16 file the file tools decode. It is read whole to be decoded.
+const UTF16_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The byte order of UTF-16 text, which Windows PowerShell 5.1 writes for `>` and
+/// `Out-File`. Its zero bytes made such files look binary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Utf16 {
+    Le,
+    Be,
+}
+
+/// Whether `head`, the first bytes of a file, is UTF-16 text: by its byte order mark, or
+/// without one when every other byte is zero and the rest are mostly printable.
+fn utf16_order(head: &[u8]) -> Option<Utf16> {
+    match head {
+        [0xFF, 0xFE, ..] => return Some(Utf16::Le),
+        [0xFE, 0xFF, ..] => return Some(Utf16::Be),
+        _ => {}
+    }
+    let pairs = head.len() / 2;
+    if pairs < 2 {
+        return None;
+    }
+    let printable = |b: u8| b == b'\t' || b == b'\n' || b == b'\r' || (0x20..0x7F).contains(&b);
+    let looks = |zero: usize| {
+        let zeros = head.chunks_exact(2).filter(|p| p[zero] == 0).count();
+        let text = head
+            .chunks_exact(2)
+            .filter(|p| printable(p[1 - zero]))
+            .count();
+        zeros * 10 >= pairs * 9 && text * 10 >= pairs * 9
+    };
+    if looks(1) {
+        Some(Utf16::Le)
+    } else if looks(0) {
+        Some(Utf16::Be)
+    } else {
+        None
+    }
+}
+
+/// UTF-16 bytes as text, without the byte order mark. Whether it had one comes back too.
+fn decode_utf16(bytes: &[u8], order: Utf16) -> (String, bool) {
+    let bom = matches!(
+        (order, bytes),
+        (Utf16::Le, [0xFF, 0xFE, ..]) | (Utf16::Be, [0xFE, 0xFF, ..])
+    );
+    let units: Vec<u16> = bytes[if bom { 2 } else { 0 }..]
+        .chunks_exact(2)
+        .map(|p| match order {
+            Utf16::Le => u16::from_le_bytes([p[0], p[1]]),
+            Utf16::Be => u16::from_be_bytes([p[0], p[1]]),
+        })
+        .collect();
+    (String::from_utf16_lossy(&units), bom)
+}
+
+fn encode_utf16(text: &str, order: Utf16, bom: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() * 2 + 2);
+    if bom {
+        out.extend_from_slice(match order {
+            Utf16::Le => &[0xFF, 0xFE],
+            Utf16::Be => &[0xFE, 0xFF],
+        });
+    }
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&match order {
+            Utf16::Le => unit.to_le_bytes(),
+            Utf16::Be => unit.to_be_bytes(),
+        });
+    }
+    out
+}
+
+/// A UTF-16 file read whole and decoded, refused when it is too large for that.
+fn read_utf16(
+    path: &std::path::Path,
+    requested: &str,
+    order: Utf16,
+) -> Result<(String, bool), String> {
+    let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if size > UTF16_MAX_BYTES {
+        return Err(format!(
+            "`{requested}` is UTF-16 text of {size} bytes, more than the {} MB the file tools decode. Read part of it with a command, such as Get-Content {requested} -TotalCount 200",
+            UTF16_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = fs::read(path).map_err(|e| format!("could not read `{requested}`: {e}"))?;
+    Ok(decode_utf16(&bytes, order))
+}
 
 /// The names in a folder, folders first and marked with `/`, one per line. Reading a
 /// folder as a file fails on Windows with "Access is denied", which models took to mean
@@ -38,7 +128,11 @@ fn list_folder(requested: &str, path: &std::path::Path) -> Result<String, String
     if total == 0 {
         return Ok(format!("`{requested}` is an empty folder."));
     }
-    let names: Vec<String> = folders.into_iter().chain(files).take(LIST_ENTRIES).collect();
+    let names: Vec<String> = folders
+        .into_iter()
+        .chain(files)
+        .take(LIST_ENTRIES)
+        .collect();
     let mut text = format!("`{requested}` is a folder. It holds:\n{}", names.join("\n"));
     if total > LIST_ENTRIES {
         text.push_str(&format!("\n[and {} more]", total - LIST_ENTRIES));
@@ -77,13 +171,20 @@ impl ReadFile {
         let probed = open()?
             .read(&mut probe)
             .map_err(|e| format!("could not read `{requested}`: {e}"))?;
-        if probe[..probed].contains(&0) {
+        let utf16 = utf16_order(&probe[..probed]);
+        if utf16.is_none() && probe[..probed].contains(&0) {
             let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             return Err(format!(
-                "`{requested}` looks like a binary file ({size} bytes)"
+                "`{requested}` is a binary file ({size} bytes), not text, so read_file cannot show it. To see what it is, use re_probe if you have it, or look at its first bytes with a command such as Format-Hex {requested} | Select-Object -First 16"
             ));
         }
-        let mut reader = BufReader::new(open()?);
+        let mut reader: Box<dyn BufRead> = match utf16 {
+            Some(order) => {
+                let (text, _) = read_utf16(&path, requested, order)?;
+                Box::new(std::io::Cursor::new(text.into_bytes()))
+            }
+            None => Box::new(BufReader::new(open()?)),
+        };
         let mut text = String::new();
         let mut line = Vec::new();
         let mut total = 0usize;
@@ -101,7 +202,13 @@ impl ReadFile {
             if total < offset || total >= offset + limit || cut_chars {
                 continue;
             }
-            let piece = String::from_utf8_lossy(&line);
+            let mut piece = String::from_utf8_lossy(&line);
+            // The byte order mark Windows PowerShell puts before UTF-8 is not text.
+            if total == 1
+                && let Some(rest) = piece.strip_prefix('\u{feff}')
+            {
+                piece = rest.to_string().into();
+            }
             if text.len() + piece.len() > READ_CHARS {
                 cut_chars = true;
                 if last_shown < offset {
@@ -225,8 +332,23 @@ impl EditFile {
         }
         let path = resolve_in_workdir(&ctx.workdir, requested)?;
         ctx.check_keep_out(&path, requested)?;
-        let text = fs::read_to_string(&path)
-            .map_err(|e| format!("could not read `{requested}` as text: {e}"))?;
+        // UTF-16 text is decoded, and written back as it was found.
+        let mut head = [0u8; 8192];
+        let probed = {
+            use std::io::Read;
+            fs::File::open(&path)
+                .and_then(|mut f| f.read(&mut head))
+                .map_err(|e| format!("could not read `{requested}`: {e}"))?
+        };
+        let utf16 = utf16_order(&head[..probed]);
+        let (text, bom) = match utf16 {
+            Some(order) => read_utf16(&path, requested, order)?,
+            None => (
+                fs::read_to_string(&path)
+                    .map_err(|e| format!("could not read `{requested}` as text: {e}"))?,
+                false,
+            ),
+        };
         // Models write line breaks as \n. In a file with Windows line breaks (\r\n), the
         // text is matched and replaced with those instead, so the file keeps its style.
         let (old_crlf, new_crlf);
@@ -251,7 +373,11 @@ impl EditFile {
         } else {
             text.replacen(old, new, 1)
         };
-        fs::write(&path, updated).map_err(|e| format!("could not write `{requested}`: {e}"))?;
+        let bytes = match utf16 {
+            Some(order) => encode_utf16(&updated, order, bom),
+            None => updated.into_bytes(),
+        };
+        fs::write(&path, bytes).map_err(|e| format!("could not write `{requested}`: {e}"))?;
         Ok(if count == 1 {
             format!("replaced 1 match in {requested}")
         } else {
@@ -307,7 +433,11 @@ mod tests {
             "`tests/` is a folder. It holds:\nfixtures/\ntest_a.py\ntest_b.py"
         );
         let root = tools.call(&ctx, "read_file", r#"{"path": "."}"#);
-        assert!(root.content.contains("tests/") && !root.content.contains(".git"), "{}", root.content);
+        assert!(
+            root.content.contains("tests/") && !root.content.contains(".git"),
+            "{}",
+            root.content
+        );
         fs::create_dir_all(dir.path().join("empty")).unwrap();
         let empty = tools.call(&ctx, "read_file", r#"{"path": "empty"}"#);
         assert_eq!(empty.content, "`empty` is an empty folder.");
@@ -394,6 +524,69 @@ mod tests {
         let result = tools.call(&ctx, "read_file", r#"{"path": "bin.dat"}"#);
         assert!(!result.ok);
         assert!(result.content.contains("binary"));
+    }
+
+    #[test]
+    fn utf16_text_from_windows_powershell_is_read_and_edited_as_text() {
+        let (dir, ctx, tools) = setup();
+        let utf16 = |text: &str, bom: bool| {
+            let mut out = if bom { vec![0xFF, 0xFE] } else { Vec::new() };
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            out
+        };
+        // What `python check.py > out.txt` writes in Windows PowerShell 5.1.
+        fs::write(
+            dir.path().join("out.txt"),
+            utf16("Ran 3 tests\r\nOK\r\n", true),
+        )
+        .unwrap();
+        let read = tools.call(&ctx, "read_file", r#"{"path": "out.txt"}"#);
+        assert!(read.ok, "{}", read.content);
+        assert!(
+            read.content.contains("Ran 3 tests") && read.content.contains("OK"),
+            "{}",
+            read.content
+        );
+        assert!(!read.content.contains('\u{feff}'));
+        fs::write(
+            dir.path().join("plain.log"),
+            utf16("no mark here\nsecond line\n", false),
+        )
+        .unwrap();
+        let read = tools.call(&ctx, "read_file", r#"{"path": "plain.log", "offset": 2}"#);
+        assert!(
+            read.ok && read.content.contains("second line"),
+            "{}",
+            read.content
+        );
+
+        // An edit keeps the file UTF-16, with its mark.
+        let edit = tools.call(
+            &ctx,
+            "edit_file",
+            r#"{"path": "out.txt", "old_text": "OK", "new_text": "FAILED (errors=1)"}"#,
+        );
+        assert!(edit.ok, "{}", edit.content);
+        assert_eq!(
+            fs::read(dir.path().join("out.txt")).unwrap(),
+            utf16("Ran 3 tests\r\nFAILED (errors=1)\r\n", true)
+        );
+
+        // A real binary is still refused, with what to do instead.
+        fs::write(
+            dir.path().join("tool.exe"),
+            b"MZ\x90\0\x03\0\0\0\x04\0\0\0\xff\xff\0\0",
+        )
+        .unwrap();
+        let read = tools.call(&ctx, "read_file", r#"{"path": "tool.exe"}"#);
+        assert!(!read.ok);
+        assert!(
+            read.content.contains("binary") && read.content.contains("Format-Hex"),
+            "{}",
+            read.content
+        );
     }
 
     #[test]
