@@ -225,6 +225,9 @@ pub fn re_config(
     if let Some(secs) = section.call_timeout_secs {
         cfg.call_timeout = std::time::Duration::from_secs(secs.max(5));
     }
+    if let Some(secs) = section.decompile_timeout_secs {
+        cfg.decompile_timeout = std::time::Duration::from_secs(secs.max(5));
+    }
     if let Some(secs) = section.open_timeout_secs {
         cfg.open_timeout = std::time::Duration::from_secs(secs.max(30));
     }

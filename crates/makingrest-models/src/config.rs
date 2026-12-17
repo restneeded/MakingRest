@@ -66,8 +66,12 @@ pub struct ReSection {
     /// Most bytes of one tool result sent to the model; larger ones are spilled to a file.
     /// Default 6144.
     pub max_output_bytes: Option<usize>,
-    /// Longest one REA call may take, in seconds. Default 180.
+    /// Longest one REA call may take, in seconds, other than opening and decompiling.
+    /// Default 600.
     pub call_timeout_secs: Option<u64>,
+    /// Longest decompiling or analyzing one function in REA may take, in seconds.
+    /// Default 1800.
+    pub decompile_timeout_secs: Option<u64>,
     /// Longest opening a binary in REA may take, in seconds: it analyzes the whole
     /// program. Default 1200.
     pub open_timeout_secs: Option<u64>,

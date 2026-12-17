@@ -36,6 +36,11 @@ const PSEUDOCODE_TOOLS: &[&str] = &[
     "decompile_function",
     "analyze_function",
 ];
+/// Whether the REA tool decompiles or analyzes a function, and so gets the longer limit.
+fn decompiles(tool: &str) -> bool {
+    PSEUDOCODE_TOOLS.contains(&tool) || tool.contains("decompil") || tool.contains("pseudo")
+}
+
 const ASSEMBLY_TOOLS: &[&str] = &[
     "procedure_assembly",
     "read_function_instructions",
@@ -1510,9 +1515,12 @@ impl ReToolkit {
         arguments: Value,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
-        // Opening analyzes the whole program, which takes far longer than any other call.
+        // Opening analyzes the whole program, and decompiling one function can take
+        // minutes too: each has a limit of its own.
         let timeout = if tool == "open_binary" {
             self.cfg.open_timeout
+        } else if decompiles(tool) {
+            self.cfg.decompile_timeout
         } else {
             self.cfg.call_timeout
         };
@@ -1534,8 +1542,10 @@ impl ReToolkit {
                     inner.opened.clear();
                     let what = if tool == "open_binary" {
                         "Opening analyzes the whole program, and a large one can take longer: try again, and if it keeps timing out raise [re] open_timeout_secs."
+                    } else if decompiles(tool) {
+                        "It reopens the binary on the next call. A function this large or tangled may not decompile in time: read its assembly (view `assembly`) or its callees instead, or raise [re] decompile_timeout_secs."
                     } else {
-                        "It reopens the binary on the next call. Ask for less at once (one function, a smaller range, less detail), or try again."
+                        "It reopens the binary on the next call. Ask for less at once (one function, a smaller range, less detail), or try again, or raise [re] call_timeout_secs."
                     };
                     return Err(format!(
                         "REA did not answer {tool} within {secs}s, so the REA server was restarted rather than left busy with it. {what}"
@@ -2333,6 +2343,19 @@ mod tests {
         let inner = kit.lock();
         assert!(inner.client.is_none());
         assert!(inner.opened.is_empty());
+    }
+
+    #[test]
+    fn decompiling_gets_far_longer_than_other_calls() {
+        let cfg = ReConfig::new("scratch");
+        assert_eq!(cfg.decompile_timeout, Duration::from_secs(1800));
+        assert_eq!(cfg.call_timeout, Duration::from_secs(600));
+        for tool in ["procedure_pseudo_code", "decompile_function", "analyze_function", "get_pseudocode"] {
+            assert!(decompiles(tool), "{tool}");
+        }
+        for tool in ["procedure_assembly", "xrefs_to", "list_strings", "open_binary"] {
+            assert!(!decompiles(tool), "{tool}");
+        }
     }
 
     #[test]
