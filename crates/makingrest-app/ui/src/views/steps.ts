@@ -333,7 +333,11 @@ export class Timeline {
         return this.row(e, "milestone", ".goal", from === "user" ? "Goal" : from, h("div.text", text));
       }
       case "run_started":
-        if (this.nested) return;
+        // An executor's own timeline opens with the steps it got before its planner checks in.
+        if (this.nested) {
+          return d.max_steps ? this.row(e, "milestone", "", `Executor started with a step limit of ${d.max_steps}`,
+            h("div.text", "Its planner checks in when they are used.")) : undefined;
+        }
         return this.row(e, "milestone", ".good", "Run started",
           h("div.text", d.executor ? `Planner ${d.model || "?"}, executor ${d.executor}, in ${d.workdir || "?"}` : `Model ${d.model || "?"} in ${d.workdir || "?"}`));
       case "run_resumed":

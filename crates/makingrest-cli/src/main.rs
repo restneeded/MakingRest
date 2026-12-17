@@ -17,7 +17,7 @@ use makingrest_core::inbox;
 use makingrest_core::replay::replay;
 use makingrest_core::stuck::StuckConfig;
 use makingrest_core::{
-    Event, GoalImage, MemoryBudgets, MemoryCapture, Outcome, Services, SupervisedReport,
+    Event, delegate, GoalImage, MemoryBudgets, MemoryCapture, Outcome, Services, SupervisedReport,
     SupervisorSettings, paths, resume_run, start_run, tokens, usage,
 };
 use makingrest_goal::{GoalContract, TaskStore};
@@ -617,8 +617,53 @@ fn config_path(flag: Option<PathBuf>, state_dir: &Path) -> (PathBuf, bool) {
 
 fn load_config(flag: Option<PathBuf>, state_dir: &Path) -> Result<(Config, PathBuf), String> {
     let (path, required) = config_path(flag, state_dir);
+    if let Some(note) = correct_config(&path) {
+        eprintln!("{note}");
+    }
     let config = Config::load(&path, required).map_err(|e| e.to_string())?;
     Ok((config, path))
+}
+
+/// Raises an `executor_max_steps` below the default in the config file to the default.
+/// A handoff gets at least that many steps, so a smaller number only cut every executor
+/// short. The rest of the file, comments included, stays as it was written. Returns what
+/// was changed, to say so.
+fn correct_config(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let corrected = corrected_config_text(&text)?;
+    let temp = path.with_extension("toml.correcting");
+    fs::write(&temp, &corrected.0).ok()?;
+    fs::rename(&temp, path).ok()?;
+    Some(format!(
+        "{}: executor_max_steps was {}, fewer than the {} every executor gets, so it is now {}",
+        path.display(),
+        corrected.1,
+        delegate::DEFAULT_EXECUTOR_STEPS,
+        delegate::DEFAULT_EXECUTOR_STEPS
+    ))
+}
+
+/// The config text with a too small `[roles] executor_max_steps` raised, and the number it
+/// had. None when there is nothing to correct.
+fn corrected_config_text(text: &str) -> Option<(String, i64)> {
+    let mut doc: toml_edit::DocumentMut = text.parse().ok()?;
+    let roles = doc.get_mut("roles")?.as_table_like_mut()?;
+    let value = roles.get_mut("executor_max_steps")?.as_value_mut()?;
+    let was = value.as_integer()?;
+    let floor = i64::from(delegate::DEFAULT_EXECUTOR_STEPS);
+    if was >= floor {
+        return None;
+    }
+    let decor = value.decor().clone();
+    *value = toml_edit::Value::from(floor);
+    *value.decor_mut() = decor;
+    Some((doc.to_string(), was))
+}
+
+/// A run's executor step count, never below the default: a smaller one, from a config
+/// written before handoffs could no longer go under it, only cut every executor short.
+fn executor_steps(configured: Option<u32>) -> Option<u32> {
+    configured.map(|n| n.max(delegate::DEFAULT_EXECUTOR_STEPS))
 }
 
 /// Whether `dir` is inside a git work tree.
@@ -1289,7 +1334,7 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         research: !args.no_research && config.run.research.unwrap_or(true),
         re: re_cmd::wanted(args.re, args.no_re, &config),
         executor_spec: stored_executor,
-        executor_max_steps: config.roles.executor_max_steps,
+        executor_max_steps: executor_steps(config.roles.executor_max_steps),
         executor_of: args
             .executor_of
             .clone()
@@ -1753,6 +1798,7 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
         })?;
     let mut settings: SupervisorSettings = serde_json::from_value(record.settings.clone())
         .map_err(|e| format!("the stored settings for this run are not readable: {e}"))?;
+    settings.executor_max_steps = executor_steps(settings.executor_max_steps);
     let run_dir = paths::run_dir(&state_dir, &args.run);
     // Checked before the stop file is cleared, so a resume cannot undo a stop that a
     // running process has not seen yet.
@@ -2530,6 +2576,48 @@ fn read_key(provider: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_that_gives_executors_too_few_steps_is_corrected_and_the_rest_kept() {
+        let text = "# my setup\n[roles]\nexecutor = \"x:y\"\nexecutor_max_steps = 25   # short\n\n[run]\nmax_steps = 30\n";
+        let (fixed, was) = corrected_config_text(text).unwrap();
+        assert_eq!(was, 25);
+        assert_eq!(
+            fixed,
+            "# my setup\n[roles]\nexecutor = \"x:y\"\nexecutor_max_steps = 60   # short\n\n[run]\nmax_steps = 30\n"
+        );
+        let config = Config::parse(&fixed).unwrap();
+        assert_eq!(config.roles.executor_max_steps, Some(60));
+        assert_eq!(config.run.max_steps, Some(30));
+        for fine in [
+            "[roles]\nexecutor_max_steps = 80\n",
+            "[roles]\nexecutor = \"x:y\"\n",
+            "[run]\nmax_steps = 10\n",
+            "not toml [",
+        ] {
+            assert!(corrected_config_text(fine).is_none(), "{fine}");
+        }
+        assert_eq!(executor_steps(Some(25)), Some(60));
+        assert_eq!(executor_steps(Some(90)), Some(90));
+        assert_eq!(executor_steps(None), None);
+    }
+
+    #[test]
+    fn correcting_the_config_file_rewrites_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[roles]\nexecutor_max_steps = 25\n").unwrap();
+        let note = correct_config(&path).unwrap();
+        assert!(note.contains("was 25") && note.contains("now 60"), "{note}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[roles]\nexecutor_max_steps = 60\n"
+        );
+        assert!(correct_config(&path).is_none());
+        assert!(correct_config(&dir.path().join("missing.toml")).is_none());
+        let (config, _) = load_config(Some(path), dir.path()).unwrap();
+        assert_eq!(config.roles.executor_max_steps, Some(60));
+    }
 
     #[test]
     fn a_resumed_run_keeps_its_control_unless_told() {
