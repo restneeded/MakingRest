@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 pub const PARALLEL_TOOL: &str = "delegate_parallel";
 /// Most executor runs at once.
-pub const MAX_PARALLEL: usize = 5;
+pub const MAX_PARALLEL: usize = 10;
 
 /// What an executor run started in its own process needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +50,8 @@ pub struct ExecutorLaunch {
     pub compact_at: usize,
     /// What the executors beside it own, which its file tools leave alone.
     pub keep_out: Vec<String>,
+    /// What it owns: the only files its file tools change.
+    pub owns: Vec<String>,
 }
 
 /// Starts executor runs in their own processes. The command line provides it.
@@ -239,7 +241,7 @@ pub fn spec() -> ToolSpec {
     ToolSpec {
         name: PARALLEL_TOOL.into(),
         description: format!(
-            "Hand two to {MAX_PARALLEL} independent pieces of work to executors that run at the same time, each in its own copy of the repository. Write each task as you would for delegate. When all are done, their changes are applied to the working tree one after another, and you get one report per task saying how it went and whether its changes applied."
+            "Hand two to {MAX_PARALLEL} independent pieces of work to executors that run at the same time, each in its own copy of the repository. Split as finely as the files allow: more, smaller pieces finish sooner. Write each task as you would for delegate, with its own `owns`; no two tasks own the same file, and each executor can change only the files it owns. When all are done, the changes to each one's own files are applied to the working tree one after another, and you get one report per task saying how it went and whether its changes applied."
         ),
         parameters: json!({
             "type": "object",

@@ -121,9 +121,9 @@ pub fn ready(plan: &[PlanStep], index: usize) -> bool {
             .all(|n| plan.get(*n as usize - 1).is_some_and(PlanStep::settled))
 }
 
-/// An action in an executor's plan is at least this long: long enough to name a file and
-/// a change.
-pub const MIN_ACTION_CHARS: usize = 25;
+/// An action in an executor's plan is at least this long: long enough to name a file, the
+/// function or section, and the exact change.
+pub const MIN_ACTION_CHARS: usize = 30;
 /// A lean executor plan has at most this many actions; more is two executors.
 pub const MAX_LEAN_ACTIONS: usize = 8;
 /// An executor's briefing, its `detail`, is at least this long.
@@ -139,7 +139,12 @@ pub const MAX_STEP_OWNS: usize = 6;
 /// brief about the project for the whole team, when there is a team (`needs_brief`). The
 /// planner's own plan, its phases, may be as broad as it likes: the precision goes into
 /// each handoff.
-pub fn vague_handoff(ask: &DelegateArgs, brief: &str, needs_brief: bool) -> Vec<String> {
+pub fn vague_handoff(
+    ask: &DelegateArgs,
+    brief: &str,
+    needs_brief: bool,
+    screen: bool,
+) -> Vec<String> {
     let mut problems = Vec::new();
     if ask.owns.is_empty() {
         problems.push(
@@ -179,8 +184,31 @@ pub fn vague_handoff(ask: &DelegateArgs, brief: &str, needs_brief: bool) -> Vec<
         .find(|a| a.chars().count() < MIN_ACTION_CHARS)
     {
         problems.push(format!(
-            "its action \"{short}\" is too vague: name the file, the function or section, and the change"
+            "its action \"{short}\" is too vague: name the file, the function or section, and the exact change"
         ));
+    } else if !screen && !ask.owns.is_empty() {
+        // Each action says where its change goes, and it goes inside the executor's own
+        // files: an executor that has to find the place wastes steps, and one that changes
+        // another's file does crosswork. Work on the screen names windows, not files.
+        for (i, action) in ask.actions.iter().enumerate() {
+            let named = action_files(action);
+            if named.is_empty() {
+                problems.push(format!(
+                    "action {} names no file: start it with the file it changes, such as \"In src/config.rs, ...\"",
+                    i + 1
+                ));
+                break;
+            }
+            if !named.iter().any(|f| in_owns(f, &ask.owns)) {
+                problems.push(format!(
+                    "action {} changes {}, outside its `owns` ({}): add the file to `owns`, or give the change to the executor that owns it",
+                    i + 1,
+                    named.join(", "),
+                    ask.owns.join(", ")
+                ));
+                break;
+            }
+        }
     }
     if ask.checks.is_empty() {
         problems.push("it has no check".to_string());
@@ -438,6 +466,17 @@ pub fn inferred_owns(task: &str, actions: &[String]) -> Vec<String> {
     owns
 }
 
+/// Whether a file an action names is inside the files or folders a handoff owns, either
+/// way round, as `same_file` reads names.
+pub fn in_owns(file: &str, owns: &[String]) -> bool {
+    let file = norm_path(file);
+    owns.iter().map(|o| norm_path(o)).any(|o| {
+        same_file(&file, &o)
+            || file.starts_with(&format!("{o}/"))
+            || file.contains(&format!("/{o}/"))
+    })
+}
+
 /// Whether a changed file is one an action names, either way round, since the planner
 /// may name a file by its path from the project's top or by a shorter path.
 pub fn same_file(changed: &str, named: &str) -> bool {
@@ -506,6 +545,9 @@ pub struct DelegateArgs {
     pub detail: String,
     /// The executor's plan: concrete changes, in order.
     pub actions: Vec<String>,
+    /// The files it reads before it starts, so it goes straight to work instead of looking
+    /// around.
+    pub reads: Vec<String>,
 }
 
 /// The executor's events, written into the planner's log.
@@ -592,7 +634,7 @@ pub fn unwrap(event: &Event) -> Option<(u32, Event)> {
 pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
     let handoff = if side_by_side {
         format!(
-            "- delegate_parallel: your main tool. Hands two to {max} pieces out at once, each to its own executor, so they work at the same time: in a git repository each gets its own copy and the changes are merged back when all are done; elsewhere they share the project folder, each inside its own area. Several delegate calls in one reply also go out together like this.\n\
+            "- delegate_parallel: your main tool. Hands two to {max} pieces out at once, each to its own executor, so they work at the same time: in a git repository each gets its own copy and only the changes to its own files are merged back when all are done; elsewhere they share the project folder, each inside its own area. An executor beside others can change only the files it owns. Several delegate calls in one reply also go out together like this.\n\
              - delegate: hands one piece to one executor, for work that cannot be split, that needs an earlier piece's result, or that needs the screen (executors side by side cannot use it).\n",
             max = crate::parallel::MAX_PARALLEL
         )
@@ -600,7 +642,7 @@ pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
         "- delegate: hands one piece to one executor. Your main tool.\n".to_string()
     };
     let hand_out = if side_by_side {
-        "Hand out everything that is ready at once: two or more pieces go in one delegate_parallel call, not one delegate call after another. A lone delegate is sent back once, to be split if it can be."
+        "Hand out everything that is ready at once: two or more pieces go in one delegate_parallel call, not one delegate call after another. Split as finely as the files allow, up to ten executors at once: one file, or a file and its test, per executor is often right, and ten small pieces finish far sooner than three large ones. A lone delegate is sent back once, to be split if it can be."
     } else {
         "Hand the pieces out one after another with delegate, in the order they need each other."
     };
@@ -622,7 +664,7 @@ pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
          ## How you work\n\
          1. Understand. Read the goal and its checks. Look at the project yourself with read_file and read-only commands; for a large project you do not know, hand out a short look-around that changes nothing and reports what it finds. Plan from facts, not guesses.\n\
          2. Plan. Write your plan with update_plan: the phases of the whole goal, in order, a line or two each. It is yours and may stay broad; it shows the person where the run is. Add `brief`, what every executor is told first: what the project is and how it is laid out, the conventions its code follows, and the names, signatures, and formats the pieces share.\n\
-         3. Split and brief. Divide each phase into pieces that own separate files, so executors never do each other's work or undo it. Settle what the pieces share (a type, a function signature, a file format, where things live) before you split, in an earlier handoff or word for word in every plan that uses it, and hand out the piece that joins the others after them. Each handoff is one executor's own plan: `task`, what it does in a line; `step`, the phase it belongs to; `owns`, the few files or folders it alone changes; `detail`, its briefing as for a new colleague who knows nothing of this project (why the work exists, how it connects to the other pieces, what it uses and what uses it, the conventions to follow, what to avoid); `actions`, two to eight concrete changes in order, each naming the file, the function or section, and exactly what to add or change; and `checks`, shell commands that fail now and pass only once its work is done. Each executor gets the configured number of steps before you check in; give `max_steps` only to let a large piece run longer, since it cannot give fewer. The executor sees only what you write, never this conversation.\n\
+         3. Split and brief. Divide each phase into pieces that own separate files, so executors never do each other's work or undo it. Settle what the pieces share (a type, a function signature, a file format, where things live) before you split, in an earlier handoff or word for word in every plan that uses it, and hand out the piece that joins the others after them. Each handoff is one executor's own plan: `task`, what it does in a line; `step`, the phase it belongs to; `owns`, every file or folder it changes, its tests included, and nothing another executor changes; `reads`, the files it needs to read, so it reads them at once and does not search; `detail`, its briefing as for a new colleague who knows nothing of this project (why the work exists, how it connects to the other pieces, what it uses and what uses it, the conventions to follow, what to avoid), with the exact names, signatures, and current lines it needs pasted in, so it does not have to look them up; `actions`, two to eight changes in order, each starting with the file it changes, which must be one it owns, then the function or section, and exactly what to add or change: names, signatures, literal strings, and the code itself where it matters, so each action is one or two tool calls and nothing is left to work out; and `checks`, shell commands that fail now and pass only once its work is done. The more exact the plan, the fewer steps the executor takes: an executor that has to explore, guess a name, or find where a change goes spends steps you could have saved with one line. Each executor gets the configured number of steps before you check in; give `max_steps` only to let a large piece run longer, since it cannot give fewer. The executor sees only what you write, never this conversation.\n\
          4. Hand out. {hand_out} Every executor is told what the team has done so far and who is working on which files beside it.\n\
          5. Check. Read each report and the diff in it. Do not take an executor's word for its work: when the report or the checks leave any doubt, open the files it changed, run read-only commands, and run verify. A report of files changed outside an executor's area (crosswork) means the split was wrong; fix the split, not just the files.\n\
          6. Steer. When an executor has used its steps, you are shown its work: answer CONTINUE with how many more steps, at least 10, and what to finish (CONTINUE 20: wire the loader into main.rs), or STOP when it is going in circles or the piece was too big. When a piece fails, read what it did to find out why, then hand out a narrower plan that says what you found and what to do differently. Never hand out the same plan again unchanged.\n\
@@ -632,17 +674,18 @@ pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
          task: Add the config loader\n\
          step: 2\n\
          owns: src/config.rs\n\
-         detail: The CLI reads its settings once at start. main.rs will call `config::load(path)`; another executor is writing main.rs now against exactly that signature, so keep it. Use the TOML format the README documents. Return the defaults when the file is missing instead of failing. Do not touch main.rs.\n\
+         reads: Cargo.toml, README.md\n\
+         detail: The CLI reads its settings once at start. main.rs will call `config::load(path)`; another executor is writing main.rs now against exactly that signature, so keep it. The README documents the file as TOML with two keys, `port = 8080` and `verbose = false`. Cargo.toml already has toml, serde with derive, and anyhow. Return the defaults when the file is missing instead of failing. Do not touch main.rs.\n\
          actions:\n\
-         1. In src/config.rs, add `pub struct Config {{ pub port: u16, pub verbose: bool }}` with a Default of port 8080 and verbose false.\n\
-         2. In src/config.rs, add `pub fn load(path: &Path) -> anyhow::Result<Config>` that parses the file with the toml crate and returns Config::default() when it does not exist.\n\
-         3. In src/config.rs, add unit tests for a missing file and for a file that sets port to 9000.\n\
+         1. In src/config.rs, add `#[derive(serde::Deserialize, Debug, PartialEq)] #[serde(default)] pub struct Config {{ pub port: u16, pub verbose: bool }}` and `impl Default for Config` giving port 8080 and verbose false.\n\
+         2. In src/config.rs, add `pub fn load(path: &std::path::Path) -> anyhow::Result<Config>`: when the path does not exist return `Ok(Config::default())`, else `Ok(toml::from_str(&std::fs::read_to_string(path)?)?)`.\n\
+         3. In src/config.rs, add `#[cfg(test)] mod tests` with `missing_file_gives_defaults` (loading a path that does not exist equals Config::default()) and `port_is_read` (write `port = 9000` to a temp file, load it, and assert port 9000 and verbose false).\n\
          checks: cargo test config\n\
          Not: \"task: add config support\" with no area, no briefing, and no actions. That executor would guess, and you would pay for the guess.\n\
          \n\
          ## Rules that do not bend\n\
          - You never write, edit, build, install, or run the project. Executors do.\n\
-         - No two executors own the same file, or a folder and something inside it, at the same time.\n\
+         - No two executors own the same file, or a folder and something inside it, at the same time. An executor beside others cannot change a file it does not own, and changes outside its files are not merged, so put every file a piece changes in its `owns`.\n\
          - Every handoff has a check that fails now and passes only once its work is done. One that already passes, such as testing that a file exists, proves nothing.\n\
          - A plan is how you reach the goal, not the goal. When the goal asks you to plan first, write the plan, then carry it out. Stop at a written plan only when the goal says to make a plan and not do the work."
     );
@@ -689,9 +732,10 @@ pub fn planner_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "task": {"type": "string", "description": "What this executor does, in a line."},
-                    "owns": {"type": "array", "items": {"type": "string"}, "description": "The few files or folders, relative to the working directory, that only this executor changes."},
+                    "owns": {"type": "array", "items": {"type": "string"}, "description": "Every file or folder, relative to the working directory, that this executor changes, its tests included, and that no other executor changes."},
                     "detail": {"type": "string", "description": "Its briefing, as for a new colleague: why this work exists, how it connects to the other areas (what it uses and what uses it), the conventions to follow, and what to avoid."},
-                    "actions": {"type": "array", "items": {"type": "string"}, "description": "Its plan: two to eight concrete changes in order, each naming the file and the function, type, or section, and exactly what to add or change. Shown to the person as the executor's plan."},
+                    "actions": {"type": "array", "items": {"type": "string"}, "description": "Its plan: two to eight changes in order, each starting with the file it changes (one it owns), then the function, type, or section, and exactly what to add or change, with names, signatures, and code where it matters, so each is one or two tool calls. Shown to the person as the executor's plan."},
+                    "reads": {"type": "array", "items": {"type": "string"}, "description": "The files it needs to read before it starts, which it reads all at once instead of searching. Put the exact lines it needs in `detail` when they are short."},
                     "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands, run in the working directory, that must exit 0 for the work to count as done."},
                     "step": {"type": "integer", "description": "The phase of your plan this is part of, counted from 1."},
                     "max_steps": {"type": "integer", "description": "Only to let a large piece run longer than the configured number of steps before you check in on it. It cannot give fewer: a smaller number is raised to the configured one. Usually left out."}
@@ -714,6 +758,8 @@ fn clip(text: &str, max: usize) -> String {
 
 /// Most actions kept for one step.
 const MAX_STEP_ACTIONS: usize = 12;
+/// Files a handoff may name for its executor to read first.
+const MAX_READS: usize = 12;
 
 /// A step's `needs`: earlier steps only, so the plan has no cycles.
 fn needs(value: &Value, index: usize) -> Result<Vec<u32>, String> {
@@ -886,6 +932,10 @@ pub fn parse_delegate(args: &Value, plan_len: usize) -> Result<DelegateArgs, Str
             .into_iter()
             .take(MAX_STEP_ACTIONS)
             .map(|a| clip(&a.replace('\n', " "), MAX_DETAIL_CHARS))
+            .collect(),
+        reads: strings(&args["reads"])
+            .into_iter()
+            .take(MAX_READS)
             .collect(),
     })
 }
@@ -1133,7 +1183,7 @@ impl Report<'_> {
 pub fn executor_prompt() -> String {
     format!(
         "## You are the executor\n\
-         A planner model handed you this task. It knows the whole goal and the plan; you see only your task. If something about the task is unclear, or you are unsure which of two approaches it wants, ask it with {ASK_TOOL} instead of guessing. Each question costs a call to a larger model, so you get {PLANNER_QUESTIONS} for this task: ask when it matters, not to confirm what you can check yourself. When you finish, the planner reads your summary and looks at what changed."
+         A planner model handed you this task. It knows the whole goal and the plan; you see only your task. Your plan is meant to be exact, so work fast: read the files it names all in one reply, then make its changes in order, sending calls that do not depend on each other together in one reply. Do not explore the project beyond what a step needs, and do not run your checks over and over: they are run when you call finish. If something about the task is unclear, or you are unsure which of two approaches it wants, ask it with {ASK_TOOL} instead of guessing. Each question costs a call to a larger model, so you get {PLANNER_QUESTIONS} for this task: ask when it matters, not to confirm what you can check yourself. When you finish, the planner reads your summary and looks at what changed."
     )
 }
 
@@ -1307,6 +1357,42 @@ fn file_chunks(diff: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Splits a patch, whose paths are from the repository's top, into the files inside an
+/// executor's `owns` (relative to `prefix`, where the working directory sits in the
+/// repository) and the rest. Returns the patch of its own files, the patch of the rest,
+/// and the rest's file names relative to the working directory. With no `owns`, all of
+/// it is its own.
+pub fn split_patch(patch: &str, owns: &[String], prefix: &str) -> (String, String, Vec<String>) {
+    if owns.is_empty() {
+        return (patch.to_string(), String::new(), Vec::new());
+    }
+    let prefix = prefix.trim_matches('/');
+    let mut mine = String::new();
+    let mut rest = String::new();
+    let mut strays = Vec::new();
+    for chunk in file_chunks(patch) {
+        let files: Vec<String> = patch_files(chunk)
+            .into_iter()
+            .map(|f| match f.strip_prefix(&format!("{prefix}/")) {
+                Some(inside) if !prefix.is_empty() => inside.to_string(),
+                _ => f,
+            })
+            .collect();
+        let outside = outside_area(&files, owns);
+        if outside.is_empty() {
+            mine.push_str(chunk);
+        } else {
+            rest.push_str(chunk);
+            for f in outside {
+                if !strays.contains(&f) {
+                    strays.push(f);
+                }
+            }
+        }
+    }
+    (mine, rest, strays)
+}
+
 /// The plan as the `Plan` event carries it.
 pub fn plan_event(plan: &[PlanStep], why: &str) -> Value {
     json!({"why": why, "steps": plan})
@@ -1324,6 +1410,71 @@ mod tests {
         assert!(outside_area(&files, &["src/ui".into(), "README.md".into()]).is_empty());
         // No area, nothing to compare against.
         assert!(outside_area(&files, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_patch_splits_into_an_executors_own_files_and_the_rest() {
+        let patch = "diff --git a/app/src/ui/menu.rs b/app/src/ui/menu.rs\n--- a/app/src/ui/menu.rs\n+++ b/app/src/ui/menu.rs\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/app/Cargo.lock b/app/Cargo.lock\n--- a/app/Cargo.lock\n+++ b/app/Cargo.lock\n@@ -1 +1 @@\n-x\n+y\n";
+        let (mine, rest, strays) = split_patch(patch, &["src/ui".to_string()], "app");
+        assert!(
+            mine.contains("menu.rs") && !mine.contains("Cargo.lock"),
+            "{mine}"
+        );
+        assert!(
+            rest.contains("Cargo.lock") && !rest.contains("menu.rs"),
+            "{rest}"
+        );
+        assert_eq!(strays, vec!["Cargo.lock"]);
+        let (all, none, _) = split_patch(patch, &[], "app");
+        assert_eq!(all, patch);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn every_action_names_a_file_the_executor_owns() {
+        let brief = "x".repeat(MIN_PLAN_BRIEF_CHARS);
+        let ask = |actions: Value| {
+            parse_delegate(
+                &json!({
+                    "task": "Add the loader",
+                    "owns": ["src/config.rs", "tests/"],
+                    "detail": "d".repeat(MIN_STEP_BRIEF_CHARS),
+                    "actions": actions,
+                    "checks": ["cargo test config"],
+                    "reads": ["src/main.rs"],
+                }),
+                0,
+            )
+            .unwrap()
+        };
+        let good = ask(json!([
+            "In src/config.rs, add pub fn load(path: &Path) -> Result<Config>.",
+            "In tests/config.rs, add a test that loads a file setting port 9000.",
+        ]));
+        assert_eq!(good.reads, vec!["src/main.rs"]);
+        assert!(
+            vague_handoff(&good, &brief, true, false).is_empty(),
+            "{:?}",
+            vague_handoff(&good, &brief, true, false)
+        );
+        let nameless = ask(json!([
+            "In src/config.rs, add pub fn load(path: &Path) -> Result<Config>.",
+            "Add a test that loads a file which sets the port to 9000.",
+        ]));
+        assert!(
+            vague_handoff(&nameless, &brief, true, false)[0].contains("action 2 names no file")
+        );
+        // On the screen, actions name windows rather than files.
+        assert!(vague_handoff(&nameless, &brief, true, true).is_empty());
+        let elsewhere = ask(json!([
+            "In src/config.rs, add pub fn load(path: &Path) -> Result<Config>.",
+            "In src/main.rs, call config::load at the start of main and keep the result.",
+        ]));
+        let found = vague_handoff(&elsewhere, &brief, true, false);
+        assert!(
+            found[0].contains("action 2 changes src/main.rs, outside its `owns`"),
+            "{found:?}"
+        );
     }
 
     #[test]
@@ -1353,14 +1504,14 @@ mod tests {
         let ask = parse_delegate(&good, 3).unwrap();
         assert_eq!(ask.owns, vec!["src/config.rs"]);
         assert_eq!(ask.actions.len(), 2);
-        assert!(vague_handoff(&ask, &brief, true).is_empty(), "{:?}", vague_handoff(&ask, &brief, true));
+        assert!(vague_handoff(&ask, &brief, true, false).is_empty(), "{:?}", vague_handoff(&ask, &brief, true, false));
         // No brief for the team.
-        assert!(vague_handoff(&ask, "", true)[0].contains("needs `brief`"));
+        assert!(vague_handoff(&ask, "", true, false)[0].contains("needs `brief`"));
 
         let with = |key: &str, value: Value| {
             let mut v = good.clone();
             v[key] = value;
-            vague_handoff(&parse_delegate(&v, 3).unwrap(), &brief, true)
+            vague_handoff(&parse_delegate(&v, 3).unwrap(), &brief, true, false)
         };
         assert!(with("owns", json!([]))[0].contains("no `owns`"));
         assert!(with("owns", json!(["./"]))[0].contains("whole project"));

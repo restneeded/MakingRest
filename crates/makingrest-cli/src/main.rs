@@ -345,6 +345,9 @@ struct RunArgs {
     /// tools leave alone.
     #[arg(long, hide = true, requires = "executor_of")]
     keep_out: Vec<String>,
+    /// A file or folder this executor owns. Given any, its file tools change nothing else.
+    #[arg(long, hide = true, requires = "executor_of")]
+    owns: Vec<String>,
 }
 
 #[derive(Args)]
@@ -1549,6 +1552,7 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
     ctx.shell_timeout = args.shell_timeout;
     ctx.cancel = Some(cancel_on(&stop));
     ctx.keep_out = args.keep_out.clone();
+    ctx.only_in = args.owns.clone();
     let mut echo = EchoLog {
         inner: log,
         quiet: args.quiet,

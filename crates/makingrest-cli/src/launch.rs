@@ -132,6 +132,10 @@ fn arguments(
         args.push("--keep-out".into());
         args.push(path.clone().into());
     }
+    for path in &launch.owns {
+        args.push("--owns".into());
+        args.push(path.clone().into());
+    }
     if let Some(config) = config {
         args.push("--config".into());
         args.push(config.clone().into());
@@ -215,6 +219,7 @@ mod tests {
             re: false,
             compact_at: 64_000,
             keep_out: vec!["report.py".into()],
+            owns: vec!["calc.py".into()],
         };
         let args: Vec<String> = arguments(&launch, std::path::Path::new("state"), None)
             .into_iter()
@@ -232,6 +237,7 @@ mod tests {
         assert_eq!(after("--run-id"), "r1-x2");
         assert_eq!(after("--executor-of"), "r1");
         assert_eq!(after("--keep-out"), "report.py");
+        assert_eq!(after("--owns"), "calc.py");
         assert_eq!(after("--max-time"), "600s");
         assert_eq!(after("--compact-at"), "64000");
         assert!(args.contains(&"--no-executor".to_string()));
