@@ -39,6 +39,13 @@ const POOL_SIZE: usize = 2;
 const START_LIMIT: Duration = Duration::from_secs(20);
 /// How long to wait for a command's output to arrive after it has ended.
 const DRAIN_LIMIT: Duration = Duration::from_secs(2);
+/// A host holding more than this after a command, and still after a garbage collection,
+/// is replaced. Windows PowerShell holds about 80 MB after its first command and 100 to
+/// 115 MB after a few hundred, with passing peaks near 150 MB that a collection clears.
+const HOST_MEMORY_LIMIT: u64 = 130 << 20;
+/// Asks a host's .NET to let go of what it no longer uses.
+const COLLECT_SCRIPT: &str =
+    "[System.GC]::Collect()\n[System.GC]::WaitForPendingFinalizers()\n[System.GC]::Collect()\n";
 /// How often a running command is checked for its timeout and a stop.
 const POLL: Duration = Duration::from_millis(25);
 
@@ -179,6 +186,16 @@ fn host_script_path() -> io::Result<PathBuf> {
     Ok(PATH.get_or_init(|| path).clone())
 }
 
+fn collect_script_path() -> io::Result<PathBuf> {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(path) = PATH.get() {
+        return Ok(path.clone());
+    }
+    let path = std::env::temp_dir().join(format!("makingrest-collect-{}.ps1", std::process::id()));
+    std::fs::write(&path, COLLECT_SCRIPT)?;
+    Ok(PATH.get_or_init(|| path).clone())
+}
+
 fn reader_thread(mut stream: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -272,6 +289,24 @@ impl Host {
             next: 0,
             background: HashSet::new(),
         })
+    }
+
+    /// Whether it holds more than `HOST_MEMORY_LIMIT`, even after it is asked to collect
+    /// its garbage. Only a host past the limit is asked, so most commands pay nothing.
+    fn grown(&mut self, cwd: &Path) -> bool {
+        let over = |host: &Host| {
+            killtree::working_set(host.child.id()).is_some_and(|b| b > HOST_MEMORY_LIMIT)
+        };
+        if !over(self) {
+            return false;
+        }
+        let Ok(script) = collect_script_path() else {
+            return true;
+        };
+        match self.run(&script, cwd, Duration::from_secs(10), 4096, None) {
+            Ok((_, true)) => over(self),
+            _ => true,
+        }
     }
 
     fn end(mut self) {
@@ -428,6 +463,13 @@ pub fn run(
     let result = host.run(script, cwd, timeout, output_cap, cancel);
     match result {
         Ok((output, true)) => {
+            if host.grown(cwd) {
+                // A fresh one starts in the background, which a model's next reply
+                // usually gives time for.
+                host.end();
+                warm(program.to_path_buf());
+                return Some(Ok(output));
+            }
             give_back(host);
             // Another host for the next command to start on, if none is idle.
             warm(program.to_path_buf());

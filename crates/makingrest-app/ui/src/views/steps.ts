@@ -157,6 +157,11 @@ const NESTED_ROWS_KEPT = 500;
 const ENDED_ROWS_KEPT = 100;
 /** Rows `Show earlier` puts back at a time. */
 const EARLIER_BATCH = 500;
+/** Rows kept out of the page, ready to be put back, before the oldest are let go. A row
+ *  out of the page still holds its memory, and a run that grows by tens of thousands of
+ *  events while it is watched would otherwise hold every one. */
+const HIDDEN_KEPT = 3000;
+const NESTED_HIDDEN_KEPT = 1000;
 
 export class Timeline {
   readonly el: HTMLElement;
@@ -184,6 +189,12 @@ export class Timeline {
   private hidden: HTMLElement[] = [];
   private keep: number;
   private earlier: HTMLElement | null = null;
+  /** Rows let go for good, past `HIDDEN_KEPT`. */
+  private dropped = 0;
+  /** Set while the person asked for the whole run, so no row is let go. */
+  static keepAll = false;
+  /** Reads the whole run again, for the note on rows let go. */
+  static loadWhole: (() => void) | null = null;
 
   /** `nested` is an executor's timeline. `chats`, for the planner's, is where each
    *  executor's chat goes; without it they sit under the calls that started them. `say`
@@ -211,6 +222,7 @@ export class Timeline {
     this.handoffs.clear();
     this.ghost = null;
     this.hidden = [];
+    this.dropped = 0;
     this.earlier = null;
     this.keep = this.nested ? NESTED_ROWS_KEPT : ROWS_KEPT;
     this.lastEventMs = 0;
@@ -818,12 +830,27 @@ export class Timeline {
       this.hidden.push(first as HTMLElement);
       rows--;
     }
+    const limit = this.nested ? NESTED_HIDDEN_KEPT : HIDDEN_KEPT;
+    if (!Timeline.keepAll && this.hidden.length > limit + Math.floor(limit / 10)) {
+      this.forget(this.hidden.splice(0, this.hidden.length - limit));
+    }
     this.paintEarlier();
+  }
+
+  /** Lets go of rows for good, and of what pointed at them. */
+  private forget(rows: HTMLElement[]) {
+    this.dropped += rows.length;
+    const gone = new Set(rows);
+    for (const [step, card] of this.cards) {
+      if (!gone.has(card.el)) continue;
+      this.cards.delete(step);
+      for (const slot of card.slots) this.slots.delete(slot.key);
+    }
   }
 
   /** The button at the top that puts the rows taken out back, a batch at a time. */
   private paintEarlier() {
-    if (!this.hidden.length) {
+    if (!this.hidden.length && !this.dropped) {
       this.earlier?.remove();
       this.earlier = null;
       return;
@@ -832,6 +859,7 @@ export class Timeline {
       this.earlier = h("button.btn.btn-line.earlier-rows", {
         type: "button",
         onclick: () => {
+          if (!this.hidden.length) { Timeline.loadWhole?.(); return; }
           const back = this.hidden.splice(Math.max(0, this.hidden.length - EARLIER_BATCH));
           // Shown on purpose, so they stay until the run is opened again.
           this.keep += back.length;
@@ -842,7 +870,10 @@ export class Timeline {
       this.el.prepend(this.earlier);
     }
     const n = this.hidden.length;
-    this.earlier.textContent = `Show ${Math.min(n, EARLIER_BATCH).toLocaleString()} earlier rows (${n.toLocaleString()} hidden)`;
+    const let_go = this.dropped ? ` \u00b7 ${this.dropped.toLocaleString()} older let go to save memory` : "";
+    this.earlier.textContent = n
+      ? `Show ${Math.min(n, EARLIER_BATCH).toLocaleString()} earlier rows (${n.toLocaleString()} hidden${let_go})`
+      : `${this.dropped.toLocaleString()} older rows were let go to save memory. Load the whole run to keep them all`;
   }
 }
 

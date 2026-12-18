@@ -808,7 +808,7 @@ fn build_model(
     skip: usize,
 ) -> Result<Box<dyn ModelProvider>, String> {
     Ok(match spec {
-        ModelSpec::FakeDemo if skip == 0 => Box::new(FakeModel::hello_demo()),
+        ModelSpec::FakeDemo if skip == 0 => Box::new(FakeModel::hello_demo().forgetful()),
         ModelSpec::FakeDemo => {
             return Err("the built in fake demo cannot be resumed".into());
         }
@@ -817,7 +817,7 @@ fn build_model(
                 .map_err(|e| format!("could not read fake script {}: {e}", path.display()))?;
             let steps: Vec<FakeStep> = serde_json::from_str(&text)
                 .map_err(|e| format!("fake script is not valid: {e}"))?;
-            Box::new(FakeModel::new(steps.into_iter().skip(skip).collect()))
+            Box::new(FakeModel::new(steps.into_iter().skip(skip).collect()).forgetful())
         }
         ModelSpec::Provider(spec) => {
             let store = keys::system_store();

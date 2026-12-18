@@ -495,12 +495,15 @@ export function runView(app: App, id: string): HTMLElement {
   let left = false;
   /** Reads the run again from the start of what is shown. */
   function startOver() {
+    Timeline.keepAll = wholeRun;
     generation++; nextSeq = 0; steps.reset(); clear(skippedBox); planKey = ""; trailFollow = true; barKey = ""; headKey = ""; void poll();
   }
   // A long run opens at its newest events, read from the end of its log, so it shows at
   // once however long it has gone on. The whole run is a click away.
   const OPEN_TAIL = 3000;
   let wholeRun = false;
+  Timeline.keepAll = false;
+  Timeline.loadWhole = () => { wholeRun = true; startOver(); };
   function showSkipped(skipped: number, shown: number) {
     clear(skippedBox, h("div.notice.skipped",
       h("span", `Showing the newest ${shown.toLocaleString()} of ${(skipped + shown).toLocaleString()} events, so this long run opens quickly. `),

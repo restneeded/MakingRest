@@ -147,7 +147,7 @@ impl LogTail {
         }
         loop {
             let read = match (&mut file).take(BLOCK).read_to_end(&mut self.partial) {
-                Ok(0) | Err(_) => return,
+                Ok(0) | Err(_) => break,
                 Ok(read) => read,
             };
             self.offset += read as u64;
@@ -167,10 +167,11 @@ impl LogTail {
                 start += end + 1;
             }
             self.partial.drain(..start);
-            if self.partial.capacity() > 2 * BLOCK as usize && self.partial.len() < BLOCK as usize {
-                self.partial.shrink_to(BLOCK as usize);
-            }
         }
+        // Between reads it holds only a line still being written, usually nothing. A
+        // block's worth kept for every log followed, as the app does for each run it
+        // lists, came to a gigabyte with a few hundred long runs.
+        self.partial.shrink_to_fit();
     }
 }
 
@@ -522,7 +523,7 @@ mod tests {
         let mut seen = Vec::new();
         tail.read_new_each(|outer, _| outer != "tool_result", |e| seen.push(e.seq));
         assert_eq!(seen, [4]);
-        assert!(tail.partial.capacity() <= 1 << 20);
+        assert_eq!(tail.partial.capacity(), 0);
     }
 
     #[test]

@@ -47,6 +47,9 @@ pub struct FakeModel {
     requests: Vec<ModelRequest>,
     /// For each request, whether it came through `complete_live`.
     streamed: Vec<bool>,
+    /// Whether to keep each request, which tests read back. A script run from the CLI
+    /// does not, so a long scripted run measures the harness rather than the copies.
+    keep: bool,
 }
 
 impl FakeModel {
@@ -56,7 +59,14 @@ impl FakeModel {
             next: 0,
             requests: Vec::new(),
             streamed: Vec::new(),
+            keep: true,
         }
+    }
+
+    /// Keeps no copy of the requests it gets.
+    pub fn forgetful(mut self) -> Self {
+        self.keep = false;
+        self
     }
 
     /// For each request so far, whether it was sent to stream, as the live view needs.
@@ -113,7 +123,9 @@ impl ModelProvider for FakeModel {
     }
 
     fn complete(&mut self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
-        self.requests.push(request.clone());
+        if self.keep {
+            self.requests.push(request.clone());
+        }
         self.streamed.push(false);
         let step = self
             .steps
