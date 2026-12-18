@@ -203,6 +203,20 @@ enum Command {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
+    /// Change the model that runs a run's own conversation: the planner, or the only
+    /// model of a run without an executor. A running run takes it at its next step; a
+    /// stopped one uses it when it is resumed.
+    SetPlanner {
+        #[arg(long)]
+        run: String,
+        /// The model, as <provider>:<model>.
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
     /// Ask a running run to stop before its next step or desktop action.
     Stop {
         #[arg(long)]
@@ -633,6 +647,12 @@ fn cli_main() -> ExitCode {
             config,
             state_dir,
         } => cmd_set_executor(&run, &model, config, state_dir),
+        Command::SetPlanner {
+            run,
+            model,
+            config,
+            state_dir,
+        } => cmd_set_planner(&run, &model, config, state_dir),
         Command::Status { run, state_dir } => cmd_status(&run, state_dir),
         Command::Stop {
             run,
@@ -1150,6 +1170,31 @@ fn build_executor(
         ));
     }
     Ok(model)
+}
+
+/// The run's own model for `spec`, as a planner change during a run makes it: the
+/// planner's effort, tool calls required, and where its window has it compact.
+pub(crate) fn build_planner(
+    spec: &str,
+    config: &Config,
+) -> Result<makingrest_core::parallel::PlannerModel, String> {
+    let overrides = Overrides {
+        effort: config.roles.planner_effort,
+        ..Overrides::default()
+    };
+    let model = build_model(parse_model_spec(spec)?, config, &overrides, 0)?;
+    let capabilities = model.capabilities();
+    if !capabilities.tools {
+        return Err(format!(
+            "{} is not marked as supporting tool calls, which MakingRest needs. If it does, set tools = true under [models.\"{spec}\"] in the config file",
+            model.name()
+        ));
+    }
+    Ok(makingrest_core::parallel::PlannerModel {
+        model,
+        compact_at_tokens: compact_threshold(None, config, capabilities.context_window),
+        context_window: known_window(capabilities.context_window),
+    })
 }
 
 /// How many replies the executors of a run have used, so a resumed fake executor skips
@@ -1852,6 +1897,65 @@ fn cmd_set_executor(
     println!(
         "run {run} is not going. It hands its work to {} when it is resumed",
         built.name()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `set-planner`: changes the model of a run's own conversation, now or for its resume.
+fn cmd_set_planner(
+    run: &str,
+    model: &str,
+    config: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+) -> Result<ExitCode, String> {
+    if !valid_run_id(run) {
+        return Err(format!("`{run}` is not a run id"));
+    }
+    let state_dir = state_dir_or_default(state_dir)?;
+    let (config, _) = load_config(config, &state_dir)?;
+    let tasks = TaskStore::open(&state_dir.join(GOALS_DB)).map_err(|e| e.to_string())?;
+    let record = tasks
+        .run(run)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no run `{run}` under {}", state_dir.display()))?;
+    let mut settings: SupervisorSettings = serde_json::from_value(record.settings.clone())
+        .map_err(|e| format!("the stored settings for this run are not readable: {e}"))?;
+    if let Some(of) = &settings.executor_of {
+        return Err(format!(
+            "`{run}` is an executor of run {}. Change the executor on that run",
+            of.run
+        ));
+    }
+    let role = if settings.executor_spec.is_some() {
+        "plans"
+    } else {
+        "works"
+    };
+    let spec = storable_spec(&parse_model_spec(model)?, model)?;
+    // Built once here, so a model without a key or tool calls is refused now rather
+    // than in the middle of the run.
+    let built = build_planner(&spec, &config)?;
+    let run_dir = paths::run_dir(&state_dir, run);
+    // Stored at once, live or not, so the run view shows the choice and a resume uses it.
+    settings.model_spec = Some(spec.clone());
+    settings.context_window = built.context_window;
+    settings.compact_at_tokens = built.compact_at_tokens;
+    let stored = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
+    tasks
+        .save_settings(run, &stored)
+        .map_err(|e| e.to_string())?;
+    if inbox::is_live(&run_dir) {
+        inbox::request_planner_model(&run_dir, &spec)?;
+        println!(
+            "run {run} {role} on {} from its next step",
+            built.model.name()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    inbox::clear_planner_model(&run_dir);
+    println!(
+        "run {run} is not going. It {role} on {} when it is resumed",
+        built.model.name()
     );
     Ok(ExitCode::SUCCESS)
 }

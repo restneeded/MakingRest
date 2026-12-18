@@ -72,6 +72,10 @@ impl Launcher for ProcessLauncher {
     ) -> Result<Box<dyn makingrest_models::ModelProvider>, String> {
         crate::build_executor(spec, &self.models, 0)
     }
+
+    fn planner_model(&self, spec: &str) -> Result<makingrest_core::parallel::PlannerModel, String> {
+        crate::build_planner(spec, &self.models)
+    }
 }
 
 /// The command line that starts `launch` as a run of its own.

@@ -797,6 +797,10 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
             }
             summary.project = Some(record.project.clone());
             summary.detail = record.detail.clone();
+            // The stored model, which the person may have changed since the start.
+            if let Some(spec) = record.settings["model_spec"].as_str() {
+                summary.model = spec.to_string();
+            }
             // The stored executor, which the person may have changed since the start.
             if summary.executor.is_some()
                 && let Some(spec) = record.settings["executor_spec"].as_str()
