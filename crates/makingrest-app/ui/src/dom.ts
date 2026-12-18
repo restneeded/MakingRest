@@ -105,3 +105,11 @@ export function toast(message: string, isError = false) {
 export function errorText(e: unknown): string {
   return typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e);
 }
+
+/** Text size and spacing, as Settings, Display chose them: factors of the stylesheet's
+ *  one type scale and one spacing scale. */
+export function applyDisplay() {
+  const style = document.documentElement.style;
+  style.setProperty("--text", localStorage.getItem("text-size") || "1");
+  style.setProperty("--space", localStorage.getItem("spacing") || "1");
+}

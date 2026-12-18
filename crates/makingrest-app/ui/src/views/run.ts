@@ -78,7 +78,7 @@ function checksCard(tasks: Task[]): HTMLElement {
           h("div.line1", h("span.desc", t.description || `Check #${t.id}`), status(t.status === "verified" ? "verified" : "open")),
           h("div.cmd", t.check),
           t.attempts ? h("div.hint.mute", `${t.attempts} failed attempt${t.attempts === 1 ? "" : "s"}`) : null,
-          t.status !== "verified" && t.last_output ? h("pre", { style: "margin:4px 0 0;max-height:120px;overflow:auto;font-family:var(--mono);font-size:11.5px;color:var(--mute);white-space:pre-wrap" }, t.last_output) : null))
+          t.status !== "verified" && t.last_output ? h("pre", { style: "margin:calc(4px * var(--space)) 0 0;max-height:120px;overflow:auto;font-family:var(--mono);font-size:calc(11.5px * var(--text));color:var(--mute);white-space:pre-wrap" }, t.last_output) : null))
       : h("div.empty", "This run has no checks. It ends when the model calls finish."));
 }
 
@@ -363,7 +363,7 @@ export function runView(app: App, id: string): HTMLElement {
     if (key === barKey) return;
     barKey = key;
     clear(bar,
-      h("div", { style: "display:flex;gap:18px;align-items:center;min-width:0" },
+      h("div", { style: "display:flex;gap:calc(18px * var(--space));align-items:center;min-width:0" },
         status(running ? "running" : s.status),
         h("span.mono.mute", s.id),
         h("span.mute", `${s.steps} steps \u00b7 ${s.tool_calls} tool calls \u00b7 ${duration(end - s.started_ms)}`)),
@@ -623,7 +623,7 @@ export function runView(app: App, id: string): HTMLElement {
       if (left) return false;
       clear(memBox, runMemoryCard(mem, d.memory));
       clear(outputBox, !running && d.output && d.output.trim()
-        ? h("div.card", h("div.card-head", h("h3", "CLI output"), h("span.label", "last lines")), h("pre", { style: "margin:0;padding:14px 18px;font-family:var(--mono);font-size:12px;white-space:pre-wrap;color:var(--ink-3);max-height:260px;overflow:auto" }, d.output.split("\n").slice(-30).join("\n")))
+        ? h("div.card", h("div.card-head", h("h3", "CLI output"), h("span.label", "last lines")), h("pre", { style: "margin:0;padding:calc(14px * var(--space)) 18px;font-family:var(--mono);font-size:calc(12.5px * var(--text));white-space:pre-wrap;color:var(--ink-3);max-height:260px;overflow:auto" }, d.output.split("\n").slice(-30).join("\n")))
         : null);
       return true;
     } catch (e) {

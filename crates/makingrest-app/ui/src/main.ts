@@ -3,7 +3,7 @@ import "@fontsource/instrument-serif/400-italic.css";
 import "@fontsource-variable/manrope";
 import "./style.css";
 import { api, Overview, RunSummary } from "./api";
-import { h, clear, status, short, toast } from "./dom";
+import { h, clear, status, short, toast, applyDisplay } from "./dom";
 import { newRunView } from "./views/new-run";
 import { runView } from "./views/run";
 import { runsView } from "./views/runs";
@@ -23,6 +23,8 @@ export interface App {
 const root = document.getElementById("app")!;
 const theme = localStorage.getItem("theme") || "dark";
 document.documentElement.dataset.theme = theme;
+applyDisplay();
+
 
 const NAV: [Route["view"], string, string][] = [
   ["new", "I", "New run"],

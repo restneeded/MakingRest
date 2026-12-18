@@ -57,7 +57,7 @@ export function runsView(app: App): HTMLElement {
     const shown = runs.filter(pick[filter]);
     if (!shown.length) {
       clear(table, h("div.empty", h("div.big", runs.length ? "Nothing here" : "No runs yet"),
-        runs.length ? "Try another tab." : h("button.btn.btn-dark", { style: "margin-top:14px", onclick: () => app.go({ view: "new" }) }, "Start a run")));
+        runs.length ? "Try another tab." : h("button.btn.btn-dark", { style: "margin-top:calc(14px * var(--space))", onclick: () => app.go({ view: "new" }) }, "Start a run")));
       return;
     }
     clear(table, h("table.list",
