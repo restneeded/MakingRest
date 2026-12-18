@@ -52,6 +52,9 @@ pub struct ToolContext {
     /// Files and folders, relative to `workdir`, that other executors working beside
     /// this one own. `write_file` and `edit_file` leave them alone.
     pub keep_out: Vec<String>,
+    /// When not empty, the only files and folders, relative to `workdir`, that
+    /// `write_file` and `edit_file` change: an executor working beside others owns these.
+    pub only_in: Vec<String>,
 }
 
 impl ToolContext {
@@ -62,6 +65,7 @@ impl ToolContext {
             output_cap: DEFAULT_OUTPUT_CAP,
             cancel: None,
             keep_out: Vec::new(),
+            only_in: Vec::new(),
         }
     }
 
@@ -75,6 +79,16 @@ impl ToolContext {
                 .collect()
         };
         let target = key(path);
+        let inside = |area: &String| {
+            let owned = key(&self.workdir.join(area.trim_end_matches(['/', '\\'])));
+            !owned.is_empty() && target.starts_with(&owned)
+        };
+        if !self.only_in.is_empty() && !self.only_in.iter().any(inside) {
+            return Err(format!(
+                "`{requested}` is outside the files you own ({}). Other executors are working on the rest of the project at the same time, and changes outside your files are not merged. Leave it, and if your task needs a change there, say so in your report.",
+                self.only_in.join(", ")
+            ));
+        }
         for area in &self.keep_out {
             let owned = key(&self.workdir.join(area.trim_end_matches(['/', '\\'])));
             if !owned.is_empty() && target.starts_with(&owned) {
@@ -355,6 +369,18 @@ mod tests {
         assert!(at("pkg/m.py").is_err());
         assert!(at("cli.py").is_ok());
         assert!(at("report.py.bak").is_ok());
+        // An executor that owns files changes nothing else.
+        let mut mine = ToolContext::new(root);
+        mine.only_in = vec!["cli.py".into(), "tests/".into()];
+        let own = |p: &str| mine.check_keep_out(&resolve_in_workdir(root, p).unwrap(), p);
+        assert!(own("cli.py").is_ok());
+        assert!(own("tests/test_cli.py").is_ok());
+        assert!(
+            own("report.py")
+                .unwrap_err()
+                .contains("outside the files you own")
+        );
+        assert!(own("cli.py.bak").is_err());
         let other = tempfile::tempdir().unwrap();
         let outside = other.path().join("x.txt");
         assert!(resolve_in_workdir(root, outside.to_str().unwrap()).is_err());

@@ -3909,6 +3909,7 @@ impl<'a> Supervisor<'a> {
                         re: self.settings.re,
                         compact_at: self.settings.compact_at_tokens,
                         keep_out: keep_out.clone(),
+                        owns: ask.owns.clone(),
                     })
                 });
             match started {
@@ -3997,6 +3998,10 @@ impl<'a> Supervisor<'a> {
         order.sort_by_key(|&i| !summaries[i].done());
         let mut merges: Vec<(String, String)> =
             vec![(String::new(), String::new()); children.len()];
+        // Changes each one made outside its own files, left out of the working tree, and
+        // where their patch was saved.
+        let mut left_out: Vec<(Vec<String>, Option<PathBuf>)> =
+            vec![(Vec::new(), None); children.len()];
         for &i in &order {
             let child = &children[i];
             if child.error.is_some() {
@@ -4009,6 +4014,29 @@ impl<'a> Supervisor<'a> {
             };
             let patch = snapshot(&child.workdir, "MakingRest: an executor's work")
                 .and_then(|done| diff_commits(top, base, &done));
+            // Only its own files go into the working tree: a change to another's files
+            // would clash with theirs, and one to files nobody owns was nobody's task.
+            let owns = self
+                .state
+                .delegations
+                .iter()
+                .find(|d| d.number == child.number)
+                .map(|d| d.owns.clone())
+                .unwrap_or_default();
+            let patch = patch.map(|full| {
+                let (mine, rest, strays) = delegate::split_patch(&full, &owns, &prefix);
+                if !strays.is_empty() {
+                    let saved = self
+                        .settings
+                        .run_dir
+                        .clone()
+                        .unwrap_or_else(std::env::temp_dir)
+                        .join(format!("{}-outside.patch", child.run_id));
+                    let kept = std::fs::write(&saved, &rest).is_ok().then_some(saved);
+                    left_out[i] = (strays, kept);
+                }
+                mine
+            });
             merges[i] = match patch {
                 Err(e) => (
                     String::new(),
@@ -4108,10 +4136,25 @@ impl<'a> Supervisor<'a> {
                         .unwrap_or(f)
                 })
                 .collect();
-            let strays = delegate::outside_area(&changed, &owns);
+            let (left, saved) = &left_out[i];
+            let strays = if left.is_empty() {
+                delegate::outside_area(&changed, &owns)
+            } else {
+                left.clone()
+            };
             self.remember_coupling(&owns, &strays)?;
             let crosswork = if strays.is_empty() {
                 String::new()
+            } else if !left.is_empty() {
+                format!(
+                    "\nCROSSWORK, NOT MERGED: it changed files outside its area ({}): {}. Those changes were left out of the working tree{}. If they are needed, hand them to the executor that owns those files, or in a later handoff that owns them.",
+                    owns.join(", "),
+                    strays.join(", "),
+                    saved
+                        .as_ref()
+                        .map(|p| format!("; their patch is saved at {}", p.display()))
+                        .unwrap_or_default()
+                )
             } else {
                 format!(
                     "\nCROSSWORK: it changed files outside its area ({}): {}. Check they do not clash with the work of the executor that owns them.",
@@ -6711,6 +6754,7 @@ impl<'a> Supervisor<'a> {
                 ask,
                 &self.state.plan_brief,
                 !Self::lone_work(&self.state.plan, asks),
+                self.desktop.is_some(),
             );
             if found.is_empty() {
                 continue;
@@ -6752,6 +6796,12 @@ impl<'a> Supervisor<'a> {
             text.push_str("Why this work, and how it fits:\n");
             text.push_str(&ask.detail);
             text.push_str("\n\n");
+        }
+        if !ask.reads.is_empty() {
+            text.push_str(&format!(
+                "Read these first, all in one reply, and then start changing files. Read anything else only when a step cannot be done without it: {}\n\n",
+                ask.reads.join(", ")
+            ));
         }
         if !ask.actions.is_empty() {
             // Said here, beside the plan, as well as in the system prompt: an executor
@@ -10693,10 +10743,15 @@ mod tests {
             .clone();
         let content = result["content"].as_str().unwrap();
         assert!(
-            content.contains("CROSSWORK: it changed files outside its area (a.txt): b.txt"),
+            content.contains("CROSSWORK, NOT MERGED: it changed files outside its area (a.txt): b.txt"),
             "{content}"
         );
         assert_eq!(content.matches("CROSSWORK").count(), 1);
+        // Its change to another's file stayed out of the working tree, saved apart; the
+        // second one's own file went in.
+        assert_eq!(std::fs::read_to_string(h.path("b.txt")).unwrap(), "b\n");
+        assert_eq!(std::fs::read_to_string(h.path("c.txt")).unwrap(), "c\n");
+        assert!(content.contains("-outside.patch"), "{content}");
         // The coupling is remembered, and the next plan that splits it is warned.
         let recorded = h
             .events(EventKind::Memory)
@@ -11246,7 +11301,7 @@ mod tests {
     }
 
     #[test]
-    fn changes_to_the_same_lines_cannot_both_land() {
+    fn a_change_to_another_executors_file_is_held_back_instead_of_colliding() {
         let mut h = Harness::new();
         if !git_repo(&h, &[("a.txt", "one\ntwo\n")]) {
             eprintln!("git is not available, skipping");
@@ -11262,14 +11317,15 @@ mod tests {
             briefed(&["Fixtures"]),
             call(
                 "delegate_parallel",
-                // Executors that stray outside what they own still collide at merge.
+                // The second strays into the file the first owns.
                 json!({"tasks": [xtask("Upper case it.", "a.txt"), xtask("Make it a digit.", "b.txt")]})
             ),
             call("finish", json!({"summary": "tried"})),
         ]));
         let run_dir = state.path().join("run");
         run_parallel(&mut h, &launcher, &mut planner, &run_dir);
-        // The first one wins, the second is reported with its patch kept.
+        // The owner's change lands; the stray one is held back with its patch kept, so
+        // the two never collide.
         assert_eq!(
             std::fs::read_to_string(h.path("a.txt")).unwrap(),
             "one\nTWO\n"
@@ -11281,8 +11337,9 @@ mod tests {
             .unwrap()
             .clone();
         let content = result["content"].as_str().unwrap();
-        assert!(content.contains("could NOT be applied"), "{content}");
-        assert!(run_dir.join("run-1-x2.patch").exists());
+        assert!(content.contains("CROSSWORK, NOT MERGED: it changed files outside its area (b.txt): a.txt"), "{content}");
+        assert!(!content.contains("could NOT be applied"), "{content}");
+        assert!(run_dir.join("run-1-x2-outside.patch").exists());
     }
 
     #[test]

@@ -54,10 +54,10 @@ fn handoff(name: &str) -> Value {
         "task": format!("Create {name}.txt containing {name}."),
         "step": step,
         "owns": [format!("{name}.txt")],
-        "detail": format!("{name}.txt is one of two fixture files; only the checks read it, so write nothing else."),
+        "detail": format!("{name}.txt is one of two fixture files in the folder's top; only the checks read it, so write nothing else and touch no other file."),
         "actions": [
-            format!("Create {name}.txt in the folder's top"),
-            format!("In {name}.txt, write the single line {name}"),
+            format!("Create {name}.txt in the top of the working folder"),
+            format!("In {name}.txt, write the single line {name} and nothing else"),
         ],
     })
 }
