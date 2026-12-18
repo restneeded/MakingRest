@@ -389,6 +389,26 @@ async fn set_executor(state: State<'_, AppState>, id: String, model: String) -> 
         .map(|out| out.trim().to_string())
 }
 
+/// Changes the model of a run's own conversation, with `makingrest set-planner`: a
+/// running run takes it at its next step, a stopped one when it is resumed.
+#[tauri::command]
+async fn set_planner(state: State<'_, AppState>, id: String, model: String) -> Result<String, String> {
+    if !backend::valid_run_id(&id) {
+        return Err(format!("`{id}` is not a run id"));
+    }
+    let model = model.trim().to_string();
+    if !model.contains(':') {
+        return Err("The model needs the form provider:model, such as anthropic:claude-sonnet-5-5.".into());
+    }
+    let cli = state.cli()?;
+    let args = vec!["set-planner".to_string(), "--run".into(), id, "--model".into(), model];
+    let dir = state.state_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || backend::run_cli(&cli, &args, &dir))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|out| out.trim().to_string())
+}
+
 /// Asks a running run to compact its conversation at the start of its next step.
 #[tauri::command]
 async fn compact_run(state: State<'_, AppState>, id: String) -> Result<(), String> {
@@ -760,6 +780,7 @@ pub fn run_app() {
             send_message,
             stop_run,
             set_executor,
+            set_planner,
             compact_run,
             list_windows,
             memory_list,

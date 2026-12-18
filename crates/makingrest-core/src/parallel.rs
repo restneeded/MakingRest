@@ -66,6 +66,20 @@ pub trait Launcher {
         let _ = spec;
         Err("this run cannot change its executor while it goes".into())
     }
+    /// Makes the run's own model again, when the person changes the planner during a run.
+    fn planner_model(&self, spec: &str) -> Result<PlannerModel, String> {
+        let _ = spec;
+        Err("this run cannot change its model while it goes".into())
+    }
+}
+
+/// A model the person changed a run's planner to, with what its window allows.
+pub struct PlannerModel {
+    pub model: Box<dyn makingrest_models::ModelProvider>,
+    /// Where the conversation is compacted with this model.
+    pub compact_at_tokens: usize,
+    /// Its context window in tokens, when known.
+    pub context_window: Option<usize>,
 }
 
 /// An executor run going in another process.

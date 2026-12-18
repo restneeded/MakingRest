@@ -248,26 +248,11 @@ export function runView(app: App, id: string): HTMLElement {
     });
   }
 
-  // The executor can be changed while the run goes or while it is stopped. The picker is
-  // made once and put back into the head each time the head is drawn, which waits while
-  // its list is open.
+  // The planner (the only model, without an executor) and the executor can be changed
+  // while the run goes or while it is stopped. Each picker is made once and put back into
+  // the head each time the head is drawn, which waits while a list is open.
   let pickerProviders: Provider[] = [];
   let pickerSuggestions: string[] = [];
-  let executorShown = "";
-  let changingExecutor = false;
-  // Counts changes made here, so a read that left before one ended does not put the
-  // old executor back.
-  let executorChanges = 0;
-  const executorPick = modelPicker({
-    value: "",
-    providers: () => pickerProviders,
-    suggestions: () => pickerSuggestions,
-    extra: () => [executorShown],
-    onChange: (spec) => void changeExecutor(spec),
-    // The head waits while the list is open; draw what it held back.
-    onClose: () => { if (detail) renderHead(detail); },
-  });
-  executorPick.el.classList.add("exec-model-pick");
   let pickerLoaded = false;
   function loadPicker() {
     if (pickerLoaded) return;
@@ -275,27 +260,70 @@ export function runView(app: App, id: string): HTMLElement {
     Promise.all([api.models(), api.settings()]).then(([models, settings]) => {
       pickerSuggestions = models;
       pickerProviders = settings.providers;
-      executorPick.update();
+      planner.pick.update();
+      executor.pick.update();
     }).catch(() => { pickerLoaded = false; });
   }
-  async function changeExecutor(spec: string) {
-    if (!spec || spec === executorShown || changingExecutor) { executorPick.set(executorShown); return; }
-    changingExecutor = true;
-    executorChanges++;
-    try {
-      toast(await api.setExecutor(id, spec) || "Executor changed");
-      executorShown = spec;
-      if (detail) detail.summary.executor = spec;
-    } catch (e) {
-      executorPick.set(executorShown);
-      toast(errorText(e), true);
-    } finally {
-      changingExecutor = false;
-      executorChanges++;
-      headKey = "";
-      if (detail) renderHead(detail);
-    }
+
+  interface Changer {
+    pick: ReturnType<typeof modelPicker>;
+    /** The spec shown, which is what the person picked while a change is under way. */
+    shown: string;
+    busy: boolean;
+    /** Counts changes made here, so a read that left before one ended does not put the
+     *  old model back. */
+    changes: number;
+    meta(label: string, value: string, changeable: boolean, title: string): HTMLElement;
   }
+
+  function changer(send: (spec: string) => Promise<string>, done: string, keep: (spec: string) => void): Changer {
+    const c: Changer = {
+      shown: "",
+      busy: false,
+      changes: 0,
+      pick: modelPicker({
+        value: "",
+        providers: () => pickerProviders,
+        suggestions: () => pickerSuggestions,
+        extra: () => [c.shown],
+        onChange: (spec) => void change(spec),
+        // The head waits while the list is open; draw what it held back.
+        onClose: () => { if (detail) renderHead(detail); },
+      }),
+      meta(label, value, changeable, title) {
+        if (!changeable) return h("span", h("b", label), value || "?");
+        loadPicker();
+        if (value && value !== c.shown && !c.busy) {
+          c.shown = value;
+          c.pick.set(value);
+        }
+        return h("span.exec-model", { title }, h("b", label), c.pick.el);
+      },
+    };
+    c.pick.el.classList.add("exec-model-pick");
+    async function change(spec: string) {
+      if (!spec || spec === c.shown || c.busy) { c.pick.set(c.shown); return; }
+      c.busy = true;
+      c.changes++;
+      try {
+        toast(await send(spec) || done);
+        c.shown = spec;
+        keep(spec);
+      } catch (e) {
+        c.pick.set(c.shown);
+        toast(errorText(e), true);
+      } finally {
+        c.busy = false;
+        c.changes++;
+        headKey = "";
+        if (detail) renderHead(detail);
+      }
+    }
+    return c;
+  }
+
+  const planner = changer((spec) => api.setPlanner(id, spec), "Model changed", (spec) => { if (detail) detail.summary.model = spec; });
+  const executor = changer((spec) => api.setExecutor(id, spec), "Executor changed", (spec) => { if (detail) detail.summary.executor = spec; });
 
   // The bar is only rebuilt when what it shows changes, so the step limit box keeps its
   // focus and what the person is typing while the page polls.
@@ -310,15 +338,17 @@ export function runView(app: App, id: string): HTMLElement {
     const key = JSON.stringify([s.goal, s.model, s.executor, s.workdir, s.project, s.detail, s.started_ms, running || s.resumable]);
     // Not while the picker is open: taking it out of the page would close what the
     // person is typing into. It is drawn when the list closes.
-    if (key === headKey || executorPick.isOpen()) return;
+    if (key === headKey || planner.pick.isOpen() || executor.pick.isOpen()) return;
     headKey = key;
     clear(headBox, h("header.head.run-head",
       h("div",
         h("div.label", `Run \u00b7 started ${when(s.started_ms)}`),
         h("h1", s.goal || "Untitled run"),
         h("div.meta",
-          h("span", h("b", s.executor ? "Planner" : "Model"), s.model || "?"),
-          s.executor ? executorMeta(s.executor, running || s.resumable) : null,
+          planner.meta(s.executor ? "Planner" : "Model", s.model, running || s.resumable,
+            "Change the model of this conversation. A running run uses it from its next step; a stopped one when resumed."),
+          s.executor ? executor.meta("Executor", s.executor, running || s.resumable,
+            "Change the executor. A running run hands its next work to it; a stopped one uses it when resumed.") : null,
           h("span", h("b", "Folder"), s.workdir || "?"),
           s.project ? h("span", h("b", "Memory scope"), s.project) : null,
           s.detail ? h("span", h("b", "Note"), short(s.detail, 160)) : null))));
@@ -347,18 +377,6 @@ export function runView(app: App, id: string): HTMLElement {
             : "Summarize the conversation into a short brief at the first step after the run is resumed",
         }, running ? "Compact now" : "Compact on resume") : null,
         running ? h("button.btn.btn-stop", { onclick: stop, disabled: stopping }, stopping ? "Stopping\u2026" : "Stop run", h("span.kbd", "Ctrl+Alt+Backspace")) : null));
-  }
-
-  /** The executor in the head: a picker while it can still change, else its name. */
-  function executorMeta(executor: string, changeable: boolean): HTMLElement {
-    if (!changeable) return h("span", h("b", "Executor"), executor);
-    loadPicker();
-    if (executor !== executorShown && !changingExecutor) {
-      executorShown = executor;
-      executorPick.set(executor);
-    }
-    return h("span.exec-model", { title: "Change the executor. A running run hands its next work to it; a stopped one uses it when resumed." },
-      h("b", "Executor"), executorPick.el);
   }
 
   // Resume lets the person set the step limit for the resumed session, prefilled with
@@ -539,13 +557,16 @@ export function runView(app: App, id: string): HTMLElement {
   async function pollOnce(): Promise<boolean> {
     try {
       const asked = generation;
-      const changesAsked = executorChanges;
+      const changesAsked = [planner.changes, executor.changes];
       const d = await api.run(id, nextSeq, nextSeq === 0 && !wholeRun ? OPEN_TAIL : undefined);
       if (left) return false;
       if (asked !== generation) { again = true; return false; }
       // Read before a change made here ended: what the person picked is newer.
-      if ((changesAsked !== executorChanges || changingExecutor) && d.summary.executor && executorShown) {
-        d.summary.executor = executorShown;
+      if ((changesAsked[0] !== planner.changes || planner.busy) && planner.shown) {
+        d.summary.model = planner.shown;
+      }
+      if ((changesAsked[1] !== executor.changes || executor.busy) && d.summary.executor && executor.shown) {
+        d.summary.executor = executor.shown;
       }
       detail = d;
       stamp = d.stamp;

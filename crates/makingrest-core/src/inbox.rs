@@ -106,6 +106,30 @@ pub fn clear_executor_model(run_dir: &Path) {
     let _ = fs::remove_file(executor_model_path(run_dir));
 }
 
+fn planner_model_path(run_dir: &Path) -> PathBuf {
+    run_dir.join("planner_model.request")
+}
+
+/// Asks a running run to plan (or, without an executor, do its work) on the model `spec`
+/// from its next step on.
+pub fn request_planner_model(run_dir: &Path, spec: &str) -> Result<(), String> {
+    let path = planner_model_path(run_dir);
+    fs::write(&path, spec).map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
+/// The planner model asked for, clearing the request.
+pub fn take_planner_model(run_dir: &Path) -> Option<String> {
+    let path = planner_model_path(run_dir);
+    let spec = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    Some(spec.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Drops a planner request no running run took.
+pub fn clear_planner_model(run_dir: &Path) {
+    let _ = fs::remove_file(planner_model_path(run_dir));
+}
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Queues a message for the run. Returns its id.

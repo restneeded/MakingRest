@@ -280,6 +280,18 @@ impl UsageFold {
                     self.model = name.to_string();
                 }
             }
+            // The person changed the run's own model while it went.
+            EventKind::Settings if d.get("planner").is_some() => {
+                if let Some(name) = d["model"].as_str() {
+                    self.model = name.to_string();
+                }
+                if let Some(at) = number(d, "compact_at_tokens") {
+                    self.stats.compact_at = Some(at);
+                }
+                if let Some(window) = number(d, "context_window") {
+                    self.stats.context_limit = Some(window);
+                }
+            }
             EventKind::ModelMessage => {
                 self.stats.totals.add_logged(&d["usage"]);
                 if let Some(tokens) = number(&d["context"], "tokens") {

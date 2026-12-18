@@ -1286,8 +1286,34 @@ fn exit_code_of(content: &str) -> Option<i32> {
         .ok()
 }
 
+/// The run's own model: the one it was started with, or one the person changed to
+/// during this session.
+enum ModelSlot<'a> {
+    Given(&'a mut dyn ModelProvider),
+    Changed(Box<dyn ModelProvider>),
+}
+
+impl<'a> std::ops::Deref for ModelSlot<'a> {
+    type Target = dyn ModelProvider + 'a;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            ModelSlot::Given(m) => &**m,
+            ModelSlot::Changed(m) => &**m,
+        }
+    }
+}
+
+impl std::ops::DerefMut for ModelSlot<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            ModelSlot::Given(m) => &mut **m,
+            ModelSlot::Changed(m) => &mut **m,
+        }
+    }
+}
+
 struct Supervisor<'a> {
-    model: &'a mut dyn ModelProvider,
+    model: ModelSlot<'a>,
     reflector: Option<&'a mut dyn ModelProvider>,
     /// The executor. With one, this run's model is the planner.
     executor: Option<&'a mut dyn ModelProvider>,
@@ -1784,7 +1810,7 @@ impl<'a> Supervisor<'a> {
                 compaction_threshold(settings.compact_at_tokens, Some(window as usize));
         }
         Self {
-            model: services.model,
+            model: ModelSlot::Given(services.model),
             desktop: services.desktop,
             judge: services.judge,
             reflector: services.reflector,
@@ -2047,6 +2073,89 @@ impl<'a> Supervisor<'a> {
             EventKind::ToolCall,
             json!({"step": step, "id": call.id, "name": call.name, "arguments": call.arguments}),
         )
+    }
+
+    /// Takes a change of the run's own model the person asked for (`makingrest
+    /// set-planner` or the app) while the run went. The conversation carries on with the
+    /// new model from this step, and a resume keeps it.
+    fn take_planner_change(&mut self) -> Result<(), SupervisorError> {
+        if self.settings.executor_of.is_some() {
+            return Ok(());
+        }
+        let Some(spec) = self
+            .settings
+            .run_dir
+            .as_deref()
+            .and_then(inbox::take_planner_model)
+        else {
+            return Ok(());
+        };
+        let made = match self.launcher {
+            Some(launcher) => launcher.planner_model(&spec),
+            None => Err("this run cannot change its model while it goes".into()),
+        };
+        let role = if self.executor.is_some() {
+            "planner"
+        } else {
+            "model"
+        };
+        match made {
+            Ok(changed) => {
+                let old = self.model.name().to_string();
+                let name = changed.model.name().to_string();
+                self.model = ModelSlot::Changed(changed.model);
+                self.settings.model_spec = Some(spec.clone());
+                self.settings.context_window = changed.context_window;
+                let known = self
+                    .settings
+                    .run_dir
+                    .as_deref()
+                    .and_then(crate::quirks::state_dir_of)
+                    .map(|dir| crate::quirks::load(dir, &name))
+                    .unwrap_or_default();
+                self.settings.compact_at_tokens = match known.context_window {
+                    Some(window) => {
+                        compaction_threshold(changed.compact_at_tokens, Some(window as usize))
+                    }
+                    None => changed.compact_at_tokens,
+                };
+                self.text_only = known.no_images;
+                self.image_limit = known.image_limit;
+                if self.text_only {
+                    strip_images(&mut self.messages, 0);
+                }
+                let stored = serde_json::to_value(&self.settings)
+                    .map_err(|e| SupervisorError::Setup(e.to_string()))?;
+                self.tasks.save_settings(&self.run_id, &stored)?;
+                self.event(
+                    EventKind::Settings,
+                    json!({
+                        "planner": spec,
+                        "model": name,
+                        "role": role,
+                        "compact_at_tokens": self.settings.compact_at_tokens,
+                        "context_window": self.settings.context_window,
+                        "step": self.steps,
+                    }),
+                )?;
+                if name != old {
+                    self.pending_notes.push(format!(
+                        "The person changed the model that runs this conversation from {old} to {name}. Carry on from where the run is."
+                    ));
+                }
+            }
+            Err(error) => {
+                // The request already stored the new spec; put back the one in use.
+                let stored = serde_json::to_value(&self.settings)
+                    .map_err(|e| SupervisorError::Setup(e.to_string()))?;
+                self.tasks.save_settings(&self.run_id, &stored)?;
+                self.event(
+                    EventKind::Settings,
+                    json!({"planner": spec, "role": role, "error": error, "step": self.steps}),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Takes a change of executor model the person asked for (`makingrest set-executor`
@@ -2613,6 +2722,7 @@ impl<'a> Supervisor<'a> {
                 return Ok(end);
             }
             self.take_messages()?;
+            self.take_planner_change()?;
             self.take_executor_change()?;
             self.steps += 1;
             let step = self.steps;
@@ -10071,6 +10181,93 @@ mod tests {
             match self.next.borrow_mut().take() {
                 Some(model) => Ok(Box::new(model)),
                 None => Err(format!("no model {spec}")),
+            }
+        }
+    }
+
+    /// Launches nothing, and makes the planner the person changes to.
+    struct PlannerSwap {
+        next: std::cell::RefCell<Option<FakeModel>>,
+        asked: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl crate::parallel::Launcher for PlannerSwap {
+        fn launch(
+            &self,
+            _launch: &crate::parallel::ExecutorLaunch,
+        ) -> Result<Box<dyn crate::parallel::ExecutorProcess>, String> {
+            Err("not in this test".into())
+        }
+        fn stop_run(&self, _run_id: &str) {}
+        fn planner_model(&self, spec: &str) -> Result<crate::parallel::PlannerModel, String> {
+            self.asked.borrow_mut().push(spec.to_string());
+            match self.next.borrow_mut().take() {
+                Some(model) => Ok(crate::parallel::PlannerModel {
+                    model: Box::new(model),
+                    compact_at_tokens: 12_345,
+                    context_window: Some(20_000),
+                }),
+                None => Err(format!("no model {spec}")),
+            }
+        }
+    }
+
+    #[test]
+    fn the_person_changes_the_runs_own_model_and_its_next_step_uses_it() {
+        for builds in [true, false] {
+            let mut h = Harness::new();
+            // The first model asks for the change, as the window would while it works.
+            let mut first = script(json!([
+                call("write_file", json!({"path": "rd/planner_model.request", "content": "fake:second.json"})),
+                call("finish", json!({"summary": "the first model finished"})),
+            ]));
+            let second = script(json!([
+                call("write_file", json!({"path": "second.txt", "content": "2"})),
+                call("finish", json!({"summary": "the second model finished"})),
+            ]));
+            let mut s = in_run_dir(&h);
+            s.model_spec = Some("fake:first.json".into());
+            let launcher = PlannerSwap {
+                next: std::cell::RefCell::new(builds.then_some(second)),
+                asked: Default::default(),
+            };
+            let services = Services {
+                model: &mut first,
+                tools: &h.tools,
+                ctx: &h.ctx,
+                log: &mut h.log,
+                tasks: &mut h.tasks,
+                memory: &mut h.memory,
+                desktop: None,
+                judge: None,
+                reflector: None,
+                stop: None,
+                executor: None,
+                planner: None,
+                launcher: Some(&launcher),
+            };
+            let report = start_run(services, "run-1", GoalContract::new("g", 10, 600), &[], s).unwrap();
+            assert!(matches!(report.outcome, Outcome::Finished { .. }), "{:?}", report.outcome);
+            assert_eq!(*launcher.asked.borrow(), vec!["fake:second.json".to_string()]);
+            assert!(!h.path("rd/planner_model.request").exists());
+            let changed = h.events(EventKind::Settings);
+            assert_eq!(changed.len(), 1);
+            assert_eq!(changed[0]["planner"], "fake:second.json");
+            let stored = h.tasks.run("run-1").unwrap().unwrap().settings;
+            if builds {
+                // The first model answered once; the rest of the run was the second's.
+                assert_eq!(first.requests().len(), 1);
+                assert!(h.path("second.txt").exists());
+                assert_eq!(changed[0]["compact_at_tokens"], 12_345);
+                assert_eq!(stored["model_spec"], "fake:second.json");
+                assert_eq!(stored["compact_at_tokens"], 12_345);
+                assert_eq!(stored["context_window"], 20_000);
+            } else {
+                // A model that cannot be made leaves the run on the one it had.
+                assert_eq!(first.requests().len(), 2);
+                assert!(!h.path("second.txt").exists());
+                assert!(changed[0]["error"].as_str().unwrap().contains("no model"));
+                assert_eq!(stored["model_spec"], "fake:first.json");
             }
         }
     }
