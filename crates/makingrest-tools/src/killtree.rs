@@ -22,6 +22,20 @@ pub fn tree_working_set(root: u32, exe: &str) -> Option<u64> {
     }
 }
 
+/// The memory `pid` holds now: its working set in bytes. `None` where this cannot be
+/// read.
+pub fn working_set(pid: u32) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        windows_tree::working_set(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// The most memory `child` held at once, in bytes, as the system counts it. It can be
 /// read after the child has exited, until the `Child` is dropped. `None` where this
 /// cannot be read.
@@ -163,6 +177,16 @@ mod windows_tree {
 
     pub(crate) fn peak_of(raw: std::os::windows::io::RawHandle) -> Option<u64> {
         counters(HANDLE(raw)).map(|c| c.PeakWorkingSetSize as u64)
+    }
+
+    pub(crate) fn working_set(pid: u32) -> Option<u64> {
+        // SAFETY: the handle is opened here, used once, and closed.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let size = counters(handle).map(|c| c.WorkingSetSize as u64);
+            let _ = CloseHandle(handle);
+            size
+        }
     }
 
     pub(crate) fn tree_working_set(root: u32, exe: &str) -> u64 {
