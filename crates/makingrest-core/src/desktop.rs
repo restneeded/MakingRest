@@ -111,8 +111,17 @@ const SETTLE_MATCHES: usize = 2;
 const TREE_CHARS: usize = 12_000;
 /// How long `wait_for_screen` waits before giving up.
 const WAIT_FOR_SCREEN: Duration = Duration::from_secs(15);
-/// How often the screen is looked at while waiting for it to settle.
-const WAIT_POLL: Duration = Duration::from_millis(200);
+/// How often the screen is looked at while waiting for it to settle: just past
+/// `PROBE_REUSE`, so every look is a fresh capture, and the screen counts as still once
+/// it has not changed for one of these.
+const WAIT_POLL: Duration = Duration::from_millis(130);
+/// How often a starting program is checked for its first window. Listing windows takes
+/// about a millisecond, so a short poll costs nothing and the model is told sooner.
+const WINDOW_POLL: Duration = Duration::from_millis(40);
+/// How long a new browser window may take to settle on its page's title.
+const TITLE_SETTLE: Duration = Duration::from_millis(800);
+/// How long after clicking a field typing waits for it to take the keyboard focus.
+const FOCUS_WAIT: Duration = Duration::from_millis(60);
 /// A zoomed screenshot is never smaller than this, so it stays readable.
 const MIN_ZOOM: u32 = 96;
 /// Most actions one `desktop_batch` call may run.
@@ -1386,7 +1395,7 @@ impl DesktopSession {
                 },
                 None,
             )?;
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(FOCUS_WAIT);
             window
         } else {
             self.pick(str_arg(args, "window"))?.id
@@ -1701,13 +1710,26 @@ impl DesktopSession {
                 .into_iter()
                 .find(|w| w.process_id == pid);
             if let Some(w) = found {
-                std::thread::sleep(Duration::from_millis(800));
-                let title = self
-                    .guard
-                    .approved_windows()?
-                    .into_iter()
-                    .find(|x| x.id == w.id)
-                    .map_or(w.title, |x| x.title);
+                // The title changes as the page loads; it is read once it has held for a
+                // few polls, rather than after a fixed wait.
+                let started = Instant::now();
+                let mut title = w.title.clone();
+                let mut held = 0;
+                while started.elapsed() < TITLE_SETTLE && held < 4 {
+                    std::thread::sleep(WINDOW_POLL);
+                    let now = self
+                        .guard
+                        .approved_windows()?
+                        .into_iter()
+                        .find(|x| x.id == w.id)
+                        .map_or_else(|| title.clone(), |x| x.title);
+                    if now == title && !now.trim().is_empty() {
+                        held += 1;
+                    } else {
+                        held = 0;
+                        title = now;
+                    }
+                }
                 return Ok(DesktopReply {
                     ok: true,
                     content: format!(
@@ -1722,7 +1744,7 @@ impl DesktopSession {
                     "the browser started but no window appeared within 20 seconds".into(),
                 ));
             }
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(WINDOW_POLL);
         }
     }
 
@@ -1797,7 +1819,7 @@ impl DesktopSession {
             if self.guard.stop_signal().is_stopped() {
                 return Err(ControlError::Stopped);
             }
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(WINDOW_POLL);
         }
     }
 
