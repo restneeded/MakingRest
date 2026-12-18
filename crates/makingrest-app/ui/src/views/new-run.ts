@@ -230,7 +230,7 @@ export function newRunView(app: App): HTMLElement {
     clear(controlNote, d.control === "off"
       ? "It can still see the screen but will not click or type."
       : "Clicks and typing stay inside the apps you approve. Press Ctrl+Alt+Backspace to stop at any time.",
-      d.control !== "off" ? h("div", { style: "margin-top:10px" }, h("button.btn.btn-line", { onclick: pickApps }, "Approve more apps for this run"), appBox) : null);
+      d.control !== "off" ? h("div", { style: "margin-top:calc(10px * var(--space))" }, h("button.btn.btn-line", { onclick: pickApps }, "Approve more apps for this run"), appBox) : null);
   }
   renderControl();
 
@@ -272,7 +272,7 @@ export function newRunView(app: App): HTMLElement {
       ontoggle: (e: Event) => { d.moreOpen = (e.target as HTMLDetailsElement).open; save(); showModelHint(); showExecutorHint(); },
     },
     h("summary", "More options for this run"),
-    h("div.stack.more-body", { style: "gap:20px" },
+    h("div.stack.more-body", { style: "gap:calc(20px * var(--space))" },
       h("div.field", h("div.label", "Model"), modelPick.el, modelHint),
       h("div.field", h("div.label", "Executor"), executorPick.el, executorHint,
         sw("One model does all the work this time", () => d.oneModel, (v) => { d.oneModel = v; showExecutorHint(); })),
@@ -281,7 +281,7 @@ export function newRunView(app: App): HTMLElement {
       h("div.field", h("div.label", "Extra checks for this run"), checksBox,
         h("div.hint", "Commands that must succeed in the work folder before the run counts as done."),
         sw("Skip my default checks this time", () => d.skipDefaultChecks, (v) => (d.skipDefaultChecks = v))),
-      h("div", { style: "display:grid;grid-template-columns:1fr 1fr;gap:12px" },
+      h("div", { style: "display:grid;grid-template-columns:1fr 1fr;gap:calc(12px * var(--space))" },
         h("div.field", h("div.label", "Step limit"), h("input", { type: "number", min: "1", value: d.maxSteps, placeholder: "your default", oninput: (e: Event) => { d.maxSteps = (e.target as HTMLInputElement).value; save(); } })),
         h("div.field", h("div.label", "Time limit"), h("input", { type: "text", value: d.maxTime, placeholder: "for example 30m", oninput: (e: Event) => { d.maxTime = (e.target as HTMLInputElement).value; save(); } }))),
       sw("Read the goal from a goal file instead", () => d.useFile, (v) => { d.useFile = v; renderGoal(); }),

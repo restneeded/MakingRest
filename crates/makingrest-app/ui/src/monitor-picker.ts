@@ -49,5 +49,5 @@ export function monitorPicker(includeDefault: boolean, get: () => string, set: (
 
   api.monitors().then((m) => { monitors = m; render(); }).catch(() => { monitors = []; render(); });
   render();
-  return { element: h("div.stack", { style: "gap:8px" }, h("div.inline", select, identify), note), refresh: render };
+  return { element: h("div.stack", { style: "gap:calc(8px * var(--space))" }, h("div.inline", select, identify), note), refresh: render };
 }

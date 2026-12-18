@@ -1,5 +1,5 @@
 import { api, Defaults, Provider, ReStatus, Settings } from "../api";
-import { h, clear, toast, errorText } from "../dom";
+import { h, clear, toast, errorText, applyDisplay } from "../dom";
 import { LOCAL } from "../models";
 import { modelPicker } from "../model-picker";
 import { monitorPicker } from "../monitor-picker";
@@ -114,7 +114,7 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
   // Apps it may control: typed names plus a picker of what is open now.
   const appsBox = h("div");
   const renderApps = () => clear(appsBox, listEditor(d.apps, "notepad.exe"),
-    h("div", { style: "margin-top:6px" }, h("button.btn.btn-quiet", { onclick: async () => {
+    h("div", { style: "margin-top:calc(6px * var(--space))" }, h("button.btn.btn-quiet", { onclick: async () => {
       try {
         const wins = (await api.windows()).windows.filter((w) => w.title && w.title !== "MakingRest");
         const names = [...new Set(wins.map((w) => w.process_name))].filter((n) => !d.apps.includes(n)).sort();
@@ -171,7 +171,26 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
     }
   } }, "Save defaults");
 
-  return h("div.stack", { style: "gap:34px;max-width:940px" },
+  // Kept in this window only and applied at once, so it needs no Save.
+  const display = (key: string, choices: [string, string][]) => {
+    const box = h("div.seg");
+    const render = () => {
+      const now = localStorage.getItem(key) || "1";
+      clear(box, choices.map(([v, text]) => h(`button${now === v ? ".on" : ""}`, {
+        onclick: () => { localStorage.setItem(key, v); applyDisplay(); render(); },
+      }, text)));
+    };
+    render();
+    return box;
+  };
+
+  return h("div.stack", { style: "gap:calc(34px * var(--space));max-width:940px" },
+    h("section",
+      h("div.section-title", h("span.num", "\u2014"), h("h2", "Display")),
+      row("Text size", "The size of all text in the window. Takes effect at once.",
+        display("text-size", [["0.9", "Small"], ["1", "Default"], ["1.1", "Large"], ["1.25", "Larger"]])),
+      row("Spacing", "How much room there is around and between things. Takes effect at once.",
+        display("spacing", [["0.8", "Compact"], ["1", "Default"], ["1.2", "Roomy"]]))),
     h("section",
       h("div.section-title", h("span.num", "I"), h("h2", "Model")),
       row("Default model", "The model a run uses unless you pick another one for that run. Models that still need a key say so.", model),
@@ -219,7 +238,7 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
       row("Summarize long conversations", "When a run's conversation gets this long, older parts are summarized so it stays on task.", compact),
       row("When it gets stuck", "How soon it stops repeating itself and tries a different approach.", stuck),
       row("Limits", "A run stops after this many steps or this much time. Empty means 50 steps and 30 minutes.",
-        h("div", { style: "display:grid;grid-template-columns:1fr 1fr;gap:10px" },
+        h("div", { style: "display:grid;grid-template-columns:1fr 1fr;gap:calc(10px * var(--space))" },
           h("input", { type: "number", min: "1", placeholder: "50 steps", value: d.max_steps ?? "", oninput: (e: Event) => { const v = parseInt((e.target as HTMLInputElement).value); d.max_steps = Number.isFinite(v) ? v : null; } }),
           h("input", { type: "text", placeholder: "30m", value: d.max_time ?? "", oninput: (e: Event) => { d.max_time = (e.target as HTMLInputElement).value.trim() || null; } })))),
     h("section",
@@ -227,14 +246,14 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
       row("Reverse engineering mode", "Runs get tools to inspect programs, decompile them with REA, and diagnose crash dumps. Off, runs carry none of these tools. A single run can still turn it on with --re.",
         sw(() => d.re_mode, (v) => (d.re_mode = v))),
       row("REA", "The analysis backend for decompiling, with the Ghidra engine and the JDK it runs on. Install fetches the pinned versions once into MakingRest's tools folder in your local app data and checks each download. Crash dumps and the local views work without it.", reCard())),
-    h("div", { style: "display:flex;gap:12px;align-items:center" }, saveBtn, h("span.hint", `Saved to ${s.config_path}`)),
+    h("div", { style: "display:flex;gap:calc(12px * var(--space));align-items:center" }, saveBtn, h("span.hint", `Saved to ${s.config_path}`)),
     status,
   );
 }
 
 // The REA status card. It loads on its own so the rest of the tab does not wait for it.
 function reCard(): HTMLElement {
-  const card = h("div.stack", { style: "gap:8px" }, h("span.hint", "Checking\u2026"));
+  const card = h("div.stack", { style: "gap:calc(8px * var(--space))" }, h("span.hint", "Checking\u2026"));
   let installing = false;
 
   const render = (st: ReStatus | null, error?: string) => {
@@ -256,12 +275,12 @@ function reCard(): HTMLElement {
     const canInstall = st.node_ok || st.components.some((c) => c.id === "node" && c.needed);
     const have = st.components.filter((c) => c.installed).map((c) => `${c.name} ${c.installed}`);
     clear(card,
-      h("div.inline", { style: "gap:10px;align-items:center" }, pill, h("span", `${version} \u00b7 ${node} \u00b7 ${engine}`)),
-      st.problems.length ? h("div.stack", { style: "gap:4px" }, st.problems.map((p) => h("div.hint.err", p))) : null,
-      st.notes.length ? h("div.stack", { style: "gap:4px" }, st.notes.map((n) => h("div.hint", n))) : null,
+      h("div.inline", { style: "gap:calc(10px * var(--space));align-items:center" }, pill, h("span", `${version} \u00b7 ${node} \u00b7 ${engine}`)),
+      st.problems.length ? h("div.stack", { style: "gap:calc(4px * var(--space))" }, st.problems.map((p) => h("div.hint.err", p))) : null,
+      st.notes.length ? h("div.stack", { style: "gap:calc(4px * var(--space))" }, st.notes.map((n) => h("div.hint", n))) : null,
       have.length ? h("div.hint", `Also installed by MakingRest: ${have.join(", ")}`) : null,
       h("div.hint.mono", st.tools_dir),
-      h("div.inline", { style: "gap:8px" }, button(label, true, !canInstall, complete), button("Check again", false)));
+      h("div.inline", { style: "gap:calc(8px * var(--space))" }, button(label, true, !canInstall, complete), button("Check again", false)));
   };
 
   function button(text: string, install: boolean, disabled = false, reinstall = false): HTMLElement {
@@ -299,19 +318,19 @@ function keysTab(s: Settings, done: (s: Settings) => void): HTMLElement {
   const order = ["openrouter", "orcarouter", "silkcompute", "anthropic", "openai", "gemini", "venice", "uncensuredai"];
   const rank = (p: Provider) => { const i = order.indexOf(p.name); return i < 0 ? order.length + (LOCAL.includes(p.name) ? 1 : 0) : i; };
   const rows = s.providers.filter((p) => p.api_key_env).sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
-  return h("div.stack", { style: "gap:18px;max-width:1040px" },
+  return h("div.stack", { style: "gap:calc(18px * var(--space));max-width:1040px" },
     h("p.mute", { style: "max-width:760px" }, s.can_save_keys
       ? `Keys are saved in ${s.key_store} on this computer, never in a file. The app only knows whether a key is set. If an environment variable is set it wins over a saved key. The command line uses the same keys.`
       : "This system has no key store yet, so set each provider's environment variable and restart the app."),
     h("div.card", rows.map((p) => keyRow(p, s, done))),
-    h("div.section-title", { style: "margin-top:14px" }, h("h2", "Search keys")),
+    h("div.section-title", { style: "margin-top:calc(14px * var(--space))" }, h("h2", "Search keys")),
     h("p.mute", { style: "max-width:760px" },
       "Optional. Web search works without any of these. With a key the model gets better results, and the best one you have is used first: Tavily, then Brave, then the free search."),
     h("div.card", s.search_keys.map((k) => keyRow({
       name: k.name, kind: "search", base_url: null, api_key_env: k.api_key_env, key_set: k.key_set,
       key_source: k.key_source, from_config: false, about: k.label,
     }, s, done, k.about))),
-    h("div.section-title", { style: "margin-top:14px" }, h("h2", "GitHub")),
+    h("div.section-title", { style: "margin-top:calc(14px * var(--space))" }, h("h2", "GitHub")),
     h("p.mute", { style: "max-width:760px" },
       "Optional. Runs get git and GitHub tools either way; a token lets them see private repositories. Saved the same way as the keys above."),
     h("div.card", keyRow({
@@ -363,7 +382,7 @@ function keyRow(p: Provider, s: Settings, done: (s: Settings) => void, note?: st
 function advancedTab(app: App, s: Settings, reload: () => void): HTMLElement {
   const editor = h("textarea.code", { spellcheck: "false", value: s.raw || "# MakingRest config\n" }) as HTMLTextAreaElement;
   const err = h("div", s.parse_error ? h("div.notice.err", s.parse_error) : null);
-  return h("div.stack", { style: "gap:40px" },
+  return h("div.stack", { style: "gap:calc(40px * var(--space))" },
     h("section",
       h("div.section-title", h("span.num", "I"), h("h2", "Providers")),
       h("div.card", h("table.list",
@@ -375,24 +394,24 @@ function advancedTab(app: App, s: Settings, reload: () => void): HTMLElement {
           h("td", p.api_key_env ? h("span", h("span.mono", p.api_key_env), h("span.sub", sourceText(p, s.key_store).text)) : h("span.mute", "no key needed")))))))),
     h("section",
       h("div.section-title", h("span.num", "II"), h("h2", "Where things live")),
-      h("dl.kv", { style: "font-size:14px" },
+      h("dl.kv", { style: "font-size:calc(14.5px * var(--text))" },
         h("dt", "Default model"), h("dd.mono", s.default_model || "not set"),
         h("dt", "Memory database"), h("dd.mono", s.memory_path),
         h("dt", "State folder"), h("dd.mono", s.state_dir),
         h("dt", "Config file"), h("dd.mono", s.config_path, h("span.sub", s.config_from_env ? "from MAKINGREST_CONFIG" : s.config_exists ? "exists" : "not created yet")),
         h("dt", "Saved keys"), h("dd", s.key_store),
         h("dt", "CLI"), h("dd.mono", app.overview.cli || "not found")),
-      h("div", { style: "margin-top:16px" },
+      h("div", { style: "margin-top:calc(16px * var(--space))" },
         h("button.btn.btn-line", { onclick: () => api.openFolder(s.state_dir).catch((e) => toast(errorText(e), true)) }, "Open state folder"))),
     h("section",
       h("div.section-title", h("span.num", "III"), h("h2", "config.toml")),
-      h("p.mute", { style: "margin-bottom:14px;max-width:720px" },
+      h("p.mute", { style: "margin-bottom:calc(14px * var(--space));max-width:720px" },
         "The file the app and the command line both read. It is checked before saving, and a key written into it is refused. Sections: default_model, [run], [providers.NAME], [models.\"provider:model\"], [compaction], [memory]."),
       editor, err,
-      h("div", { style: "margin-top:14px;display:flex;gap:10px" },
+      h("div", { style: "margin-top:calc(14px * var(--space));display:flex;gap:calc(10px * var(--space))" },
         h("button.btn.btn-dark", { onclick: async () => {
           try { await api.saveSettings(editor.value); toast("Saved config.toml"); reload(); }
-          catch (e) { clear(err, h("div.notice.err", { style: "margin-top:12px" }, errorText(e))); }
+          catch (e) { clear(err, h("div.notice.err", { style: "margin-top:calc(12px * var(--space))" }, errorText(e))); }
         } }, "Save"),
         h("button.btn.btn-line", { onclick: reload }, "Revert"))),
   );

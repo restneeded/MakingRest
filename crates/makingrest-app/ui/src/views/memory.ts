@@ -23,12 +23,12 @@ const ORIGIN_NAMES: Record<string, string> = {
 function memRow(m: Memory, on: boolean, pick: () => void): HTMLElement {
   return h(`div.mem-item${on ? ".on" : ""}`, { onclick: pick },
     h("div.top",
-      h("span", { style: "display:flex;gap:8px;align-items:center" },
+      h("span", { style: "display:flex;gap:calc(8px * var(--space));align-items:center" },
         h("span.chip", m.kind), m.pinned ? h("span.chip", "pinned") : null, h("span.label", `m${m.id}`)),
-      h("span", { style: "display:flex;gap:10px;align-items:center" },
+      h("span", { style: "display:flex;gap:calc(10px * var(--space));align-items:center" },
         h("span.bar", { title: `${Math.round(m.confidence * 100)}% confident` }, h("i", { style: `width:${Math.round(m.confidence * 100)}%` })),
         m.status !== "active" ? status(m.status) : null)),
-    m.context ? h("div.mute", { style: "font-size:12.5px" }, `When ${short(m.context, 140)}`) : null,
+    m.context ? h("div.mute", { style: "font-size:calc(12.5px * var(--text))" }, `When ${short(m.context, 140)}`) : null,
     h("div.n", m.note || "(no note)"),
     h("div.mem-meta",
       h("span", `${m.confirmations} confirmed in ${m.distinct_runs} ${m.distinct_runs === 1 ? "run" : "runs"}`),
@@ -131,10 +131,10 @@ export function memoryView(_app: App): HTMLElement {
   function editForm(m: Memory, box: HTMLElement) {
     const trigger = h("input", { type: "text", value: m.context, placeholder: "When this applies" }) as HTMLInputElement;
     const action = h("textarea", { rows: "3" }, m.note) as HTMLTextAreaElement;
-    clear(box, h("div.stack", { style: "gap:10px" },
+    clear(box, h("div.stack", { style: "gap:calc(10px * var(--space))" },
       h("div.hint", "Your edit is checked for secrets again and saved as your note at 80% confidence."),
       trigger, action,
-      h("div", { style: "display:flex;gap:8px" },
+      h("div", { style: "display:flex;gap:calc(8px * var(--space))" },
         h("button.btn.btn-dark", { onclick: () => act(() => api.memoryEdit(m.id, trigger.value, action.value), "Saved your edit") }, "Save"),
         h("button.btn.btn-quiet", { onclick: () => clear(box) }, "Cancel"))));
   }
@@ -142,16 +142,16 @@ export function memoryView(_app: App): HTMLElement {
   function moveForm(m: Memory, box: HTMLElement) {
     const to = h("select", scopeOptions()) as HTMLSelectElement;
     to.value = m.project_id || "global";
-    clear(box, h("div", { style: "display:flex;gap:8px;align-items:center" }, to,
+    clear(box, h("div", { style: "display:flex;gap:calc(8px * var(--space));align-items:center" }, to,
       h("button.btn.btn-dark", { onclick: () => act(() => api.memoryScope(m.id, to.value), "Moved") }, "Move"),
       h("button.btn.btn-quiet", { onclick: () => clear(box) }, "Cancel")));
   }
 
   function mergeForm(m: Memory, box: HTMLElement) {
     const other = h("input", { type: "number", min: "1", placeholder: "Number of the other note" }) as HTMLInputElement;
-    clear(box, h("div.stack", { style: "gap:8px" },
+    clear(box, h("div.stack", { style: "gap:calc(8px * var(--space))" },
       h("div.hint", `The other note is folded into m${m.id} and marked as replaced by it.`),
-      h("div", { style: "display:flex;gap:8px;align-items:center" }, other,
+      h("div", { style: "display:flex;gap:calc(8px * var(--space));align-items:center" }, other,
         h("button.btn.btn-dark", { onclick: () => {
           const n = parseInt(other.value);
           if (!Number.isFinite(n)) { toast("Type the other note's number", true); return; }
@@ -166,9 +166,9 @@ export function memoryView(_app: App): HTMLElement {
     const live = m.status === "active" || m.status === "flagged";
     clear(detail, h("div.card",
       h("div.card-head", h("h3", `${m.kind[0].toUpperCase()}${m.kind.slice(1)} m${m.id}`), status(m.status)),
-      h("div.card-pad", h("div.stack", { style: "gap:16px" },
+      h("div.card-pad", h("div.stack", { style: "gap:calc(16px * var(--space))" },
         m.context ? h("div.mute", `When ${m.context}`) : null,
-        h("div", { style: "font-family:var(--ser);font-size:21px;line-height:1.35" }, m.note || "(no note)"),
+        h("div", { style: "font-family:var(--ser);font-size:calc(21px * var(--text));line-height:1.35" }, m.note || "(no note)"),
         h("div.mem-actions",
           op(m, m.pinned ? "unpin" : "pin", m.pinned ? "Unpin" : "Pin"),
           h("button.btn.btn-quiet", { onclick: () => editForm(m, formBox) }, "Edit"),
@@ -197,7 +197,7 @@ export function memoryView(_app: App): HTMLElement {
       hist));
     try {
       const entries = await api.history(m.id);
-      clear(hist, entries.length ? entries.map((e) => h("div.note", h("div.k", h("span.label", e.change.replace(/_/g, " ")), h("span.mute", { style: "font-size:12px" }, when(e.at_ms))), h("div", e.reason)))
+      clear(hist, entries.length ? entries.map((e) => h("div.note", h("div.k", h("span.label", e.change.replace(/_/g, " ")), h("span.mute", { style: "font-size:calc(12.5px * var(--text))" }, when(e.at_ms))), h("div", e.reason)))
         : h("div.empty", "No changes yet."));
     } catch (e) {
       clear(hist, h("div.notice.err", errorText(e)));
@@ -210,7 +210,7 @@ export function memoryView(_app: App): HTMLElement {
     try { card = await api.memoryCard(projectId); } catch (e) { clear(detail, h("div.notice.err", errorText(e))); return; }
     const layout = card.layout.map((s) => ({ ...s }));
     let unused = [...card.unused];
-    const sections = h("div.stack", { style: "gap:6px" });
+    const sections = h("div.stack", { style: "gap:calc(6px * var(--space))" });
     const total = h("span.hint");
     const renderLayout = () => {
       const sum = layout.reduce((n, s) => n + s.quota, 0);
@@ -222,21 +222,21 @@ export function memoryView(_app: App): HTMLElement {
           h("button.btn.btn-quiet", { disabled: i === 0, onclick: () => { [layout[i - 1], layout[i]] = [layout[i], layout[i - 1]]; renderLayout(); } }, "Up"),
           h("button.btn.btn-quiet", { disabled: i === layout.length - 1, onclick: () => { [layout[i + 1], layout[i]] = [layout[i], layout[i + 1]]; renderLayout(); } }, "Down"),
           h("button.btn.btn-quiet", { onclick: () => { unused.push(s.section); layout.splice(i, 1); renderLayout(); } }, "Remove"))),
-        unused.length ? h("div", { style: "display:flex;gap:6px;flex-wrap:wrap" }, unused.map((u) =>
+        unused.length ? h("div", { style: "display:flex;gap:calc(6px * var(--space));flex-wrap:wrap" }, unused.map((u) =>
           h("button.btn.btn-quiet", { onclick: () => { layout.push({ section: u, quota: 60 }); unused = unused.filter((x) => x !== u); renderLayout(); } }, `+ ${SECTION_NAMES[u] || u}`))) : null);
     };
     renderLayout();
     clear(detail, h("div.card",
       h("div.card-head", h("h3", "Project card"), h("span.label", `${card.tokens} of ${card.limit} tokens`)),
-      h("div.card-pad", h("div.stack", { style: "gap:14px" },
+      h("div.card-pad", h("div.stack", { style: "gap:calc(14px * var(--space))" },
         h("div.hint", "This exact text goes into the system message of every run in this project."),
         card.text ? h("pre.card-text", card.text) : h("div.empty", "The card is empty. A scan or a few runs will fill it."),
         card.rows.length ? h("div", card.rows.map((r) => h("div.card-sec",
           h("span", short(r.note, 90)), h("span.mute", `${r.tokens} tokens`),
           h("button.btn.btn-quiet", { onclick: () => act(() => api.memoryUpdate(r.id, r.pinned ? "unpin" : "pin"), "Done").then(cardEditor) }, r.pinned ? "Unpin" : "Pin")))) : null,
-        h("div.section-title", h("h2", { style: "font-size:18px" }, "Sections and quotas")),
+        h("div.section-title", h("h2", { style: "font-size:calc(18px * var(--text))" }, "Sections and quotas")),
         sections, total,
-        h("div", { style: "display:flex;gap:8px" },
+        h("div", { style: "display:flex;gap:calc(8px * var(--space))" },
           h("button.btn.btn-dark", { onclick: async () => {
             try { card = await api.memorySaveLayout(projectId, layout); toast("Saved the card layout"); cardEditor(); } catch (e) { toast(errorText(e), true); }
           } }, "Save layout"),
@@ -252,11 +252,11 @@ export function memoryView(_app: App): HTMLElement {
       reviewCount = r.flagged.length + r.proposals.length + r.contradicted.length + r.misled.length + r.changed_imports.length;
       renderTabs();
       const group = (title: string, help: string, items: HTMLElement[]) => items.length
-        ? [h("div.card-head", h("h3", title), h("span.label", String(items.length))), h("div.hint", { style: "padding:8px 18px" }, help), items] : [];
+        ? [h("div.card-head", h("h3", title), h("span.label", String(items.length))), h("div.hint", { style: "padding:calc(8px * var(--space)) 18px" }, help), items] : [];
       const rows = (ms: Memory[]) => ms.map((m) => memRow(m, m.id === selected, () => { selected = m.id; renderDetail(m); }));
       const parts = [
         ...group("Proposed for every project", "These held up in more than one place. Apply makes them global, with project names taken out.",
-          r.proposals.map((p) => h("div.note", h("div", p.text), h("div.mute", { style: "font-size:12px" }, `m${p.record.id} · ${p.record.scope}`),
+          r.proposals.map((p) => h("div.note", h("div", p.text), h("div.mute", { style: "font-size:calc(12.5px * var(--text))" }, `m${p.record.id} · ${p.record.scope}`),
             h("div.mem-actions",
               h("button.btn.btn-quiet", { onclick: () => act(() => api.memoryProposal(p.record.id, true), "Made global").then(renderReview) }, "Apply"),
               h("button.btn.btn-quiet", { onclick: () => act(() => api.memoryProposal(p.record.id, false), "Dismissed").then(renderReview) }, "Dismiss"))))),
@@ -286,8 +286,8 @@ export function memoryView(_app: App): HTMLElement {
     const project = h("input", { type: "text", value: tab === "project" && current ? current.name : "", placeholder: "Project (empty means every project)" }) as HTMLInputElement;
     return h("div.card",
       h("div.card-head", h("h3", "Add a note"), h("span.label", "starts at 80%")),
-      h("div.card-pad", h("div.stack", { style: "gap:12px" }, text,
-        h("div", { style: "display:grid;grid-template-columns:140px 1fr;gap:10px" }, kindSel, project),
+      h("div.card-pad", h("div.stack", { style: "gap:calc(12px * var(--space))" }, text,
+        h("div", { style: "display:grid;grid-template-columns:140px 1fr;gap:calc(10px * var(--space))" }, kindSel, project),
         h("div", h("button.btn.btn-dark", { onclick: async () => {
           try {
             toast(await api.addMemory(text.value, kindSel.value, project.value) || "Saved");
@@ -351,16 +351,16 @@ export function runMemoryCard(mem: RunMemory | null, written: Memory[]): HTMLEle
   const phases = mem ? mem.phases.filter((p) => p.injections) : [];
   return h("div.card",
     h("div.card-head", h("h3", "Memory"), h("span.label", mem ? `${mem.total_tokens.toLocaleString()} tokens` : "")),
-    phases.length ? h("dl.kv.tok", { style: "padding:12px 18px" }, phases.map((p) => [h("dt", PHASE_NAMES[p.phase] || p.phase), h("dd", `${p.tokens.toLocaleString()} tokens in ${p.injections}`)])) : null,
-    mem && mem.shown.length ? [h("div.card-head", h("h3", { style: "font-size:16px" }, "Shown to the model")),
-      mem.shown.map((s) => h("div.note", h("div.k", h("span.label", `m${s.id} · step ${s.step}`), h("span.mute", { style: "font-size:12px" }, s.outcome)), h("div", short(s.note, 160))))] : null,
-    mem && mem.candidates.length ? [h("div.card-head", h("h3", { style: "font-size:16px" }, "Noticed during the run")),
-      mem.candidates.map((c) => h("div.note", h("div.k", h("span.label", `${c.signal.replace(/_/g, " ")} · step ${c.step}`), h("span.mute", { style: "font-size:12px" }, c.record ? `${c.fate}, m${c.record}` : c.fate)),
+    phases.length ? h("dl.kv.tok", { style: "padding:calc(12px * var(--space)) 18px" }, phases.map((p) => [h("dt", PHASE_NAMES[p.phase] || p.phase), h("dd", `${p.tokens.toLocaleString()} tokens in ${p.injections}`)])) : null,
+    mem && mem.shown.length ? [h("div.card-head", h("h3", { style: "font-size:calc(16px * var(--text))" }, "Shown to the model")),
+      mem.shown.map((s) => h("div.note", h("div.k", h("span.label", `m${s.id} · step ${s.step}`), h("span.mute", { style: "font-size:calc(12.5px * var(--text))" }, s.outcome)), h("div", short(s.note, 160))))] : null,
+    mem && mem.candidates.length ? [h("div.card-head", h("h3", { style: "font-size:calc(16px * var(--text))" }, "Noticed during the run")),
+      mem.candidates.map((c) => h("div.note", h("div.k", h("span.label", `${c.signal.replace(/_/g, " ")} · step ${c.step}`), h("span.mute", { style: "font-size:calc(12.5px * var(--text))" }, c.record ? `${c.fate}, m${c.record}` : c.fate)),
         c.note ? h("div", short(c.note, 160)) : null))] : null,
-    h("div.card-head", h("h3", { style: "font-size:16px" }, "Written down"), h("span.label", String(written.length))),
+    h("div.card-head", h("h3", { style: "font-size:calc(16px * var(--text))" }, "Written down"), h("span.label", String(written.length))),
     written.length
       ? written.map((m) => h("div.note",
-          h("div.k", h("span.label", `${m.kind} m${m.id}`), h("span.mute", { style: "font-size:12px" }, `${Math.round(m.confidence * 100)}%`)),
+          h("div.k", h("span.label", `${m.kind} m${m.id}`), h("span.mute", { style: "font-size:calc(12.5px * var(--text))" }, `${Math.round(m.confidence * 100)}%`)),
           h("div", m.note || m.context)))
       : h("div.empty", "No memory notes from this run yet."));
 }
