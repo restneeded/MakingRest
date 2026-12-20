@@ -189,7 +189,7 @@ fn payload_manifest_resolves_lazily_from_a_temp_install_root() {
 schema = 1
 payload_revision = 2
 [entries.makingrest-wb]
-version = "0.0.8"
+version = "1.0.0"
 kind = "file"
 path = "bin/makingrest-wb.exe"
 entry = "bin/makingrest-wb.exe"
@@ -216,7 +216,7 @@ version = "12.2"
         manifest.to_str().unwrap(),
     ]);
     assert_eq!(out["entries"], 2);
-    assert_eq!(out["payload_version"], "0.0.8+payload.2");
+    assert_eq!(out["payload_version"], "1.0.0+payload.2");
 
     let mut cmd = env.command(&["payload", "path", "ghidra"]);
     cmd.env("MAKINGREST_ROOT", &root);

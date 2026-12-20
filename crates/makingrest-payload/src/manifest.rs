@@ -234,7 +234,7 @@ mod tests {
         entries.insert(
             "wb".into(),
             Entry {
-                version: "0.0.8".into(),
+                version: "1.0.0".into(),
                 protocol: None,
                 kind: EntryKind::File,
                 path: "bin/makingrest-wb.exe".into(),
@@ -252,7 +252,7 @@ mod tests {
         );
         let manifest = Manifest {
             schema: 1,
-            payload_version: "0.0.8+payload.1".into(),
+            payload_version: "1.0.0+payload.1".into(),
             target: "x86_64-pc-windows-msvc".into(),
             generated_at: "2026-12-20T00:00:00Z".into(),
             entries,

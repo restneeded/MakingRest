@@ -44,7 +44,7 @@ try {
     Check 'cargo rustc makingrest-agent'
 
     Step 'Staging the bundled payload'
-    & (Join-Path $root 'scripts\build-payload.ps1') -Root $root -Wb (Join-Path $root 'target\release\makingrest-wb.exe') -Version '0.0.8'
+    & (Join-Path $root 'scripts\build-payload.ps1') -Root $root -Wb (Join-Path $root 'target\release\makingrest-wb.exe') -Version '1.0.0'
     if ($LASTEXITCODE -ne 0) { throw 'build-payload failed' }
 
     Step 'Installing front end packages'

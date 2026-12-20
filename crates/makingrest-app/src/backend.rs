@@ -2075,12 +2075,12 @@ mod tests {
         .unwrap();
         assert_eq!(summarize(state, id, None, false).detail, None);
         let note =
-            "1 MakingRest 0.0.8 crashed in thread makingrest at src\\x.rs:4: boom\nstack\n\n";
+            "1 MakingRest 1.0.0 crashed in thread makingrest at src\\x.rs:4: boom\nstack\n\n";
         fs::write(paths::run_dir(state, id).join("crash.txt"), note).unwrap();
         let summary = summarize(state, id, None, false);
         assert_eq!(summary.status, "not ended");
         let detail = summary.detail.unwrap();
-        assert!(detail.starts_with("MakingRest 0.0.8 crashed in thread makingrest at src\\x.rs:4: boom. The details are in"), "{detail}");
+        assert!(detail.starts_with("MakingRest 1.0.0 crashed in thread makingrest at src\\x.rs:4: boom. The details are in"), "{detail}");
     }
 
     #[test]
