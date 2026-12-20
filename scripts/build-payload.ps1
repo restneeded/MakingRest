@@ -62,6 +62,28 @@ if (Test-Path $builtCheat) {
             Copy-Item -Recurse -Force (Join-Path $from '*') $to
         }
     }
+    $cheatStage = Join-Path $Stage 'tools\cheat-engine'
+    if (Test-Path $cheatStage) {
+        $drop = @(
+            'Cheat Engine.exe', 'cheatengine-i386.exe', 'cheatengine-i386.exe.sig',
+            'cheatengine-x86_64.exe', 'cheatengine-x86_64.exe.sig',
+            'cheatengine-x86_64-SSE4-AVX2.exe', 'cheatengine-x86_64-SSE4-AVX2.exe.sig',
+            'gtutorial-i386.exe', 'gtutorial-x86_64.exe', 'Tutorial-x86_64.exe',
+            'Tutorial-i386.cepack', 'unins000.exe', 'unins000.dat', 'unins000.msg',
+            'windowsrepair.exe', 'ceregreset.exe', 'Kernelmoduleunloader.exe',
+            'DotNetDataCollector32.exe', 'DotNetDataCollector64.exe', 'CheatEngine.chm',
+            'allochook-i386.dll', 'ced3d10hook.dll', 'ced3d9hook.dll', 'd3dhook.dll',
+            'libipt-32.dll', 'libmikmod32.dll', 'lua53-32.dll', 'luaclient-i386.dll',
+            'vehdebug-i386.dll', 'winhook-i386.dll', 'dbk32.cepack',
+            'tcc32-32.dll', 'tcc32-64.dll', 'tcc64-32.dll', 'tcc64-arm64.dll',
+            'tcc32-arm64.dll', 'tcc32-32-linux.dll', 'tcc32-64-linux.dll',
+            'tcc32-arm-linux.dll', 'tcc32-arm64-linux.dll', 'tcc64-32-linux.dll',
+            'tcc64-64-linux.dll', 'tcc64-arm-linux.dll', 'tcc64-arm64-linux.dll',
+            'vmdisk.img', 'vmdisk.img.sig'
+        )
+        foreach ($name in $drop) { Remove-Item -Force (Join-Path $cheatStage $name) -ErrorAction SilentlyContinue }
+        Remove-Item -Recurse -Force (Join-Path $cheatStage 'win32') -ErrorAction SilentlyContinue
+    }
 }
 
 # 3. Pins as JSON, then download/extract every non-built row with a URL.
@@ -210,6 +232,30 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
         if (Test-Path $llvmLib) {
             Get-ChildItem $llvmLib -Force | Where-Object { $_.Name -ne 'clang' } | Remove-Item -Recurse -Force
         }
+    }
+    if ($id -eq 'ghidra') {
+        # Keep headless decompilation and xrefs, drop bundled documentation, sample
+        # language type data, optional extensions, and unused debugger agent data.
+        foreach ($rel in 'docs', 'Ghidra\Debug\Debugger-agent-dbgeng', 'Ghidra\Features\Base\data\typeinfo\golang') {
+            Remove-Item -Recurse -Force (Join-Path $target $rel) -ErrorAction SilentlyContinue
+        }
+        Get-ChildItem (Join-Path $target 'Ghidra\Features\FunctionID\data') -Filter '*.fidbf' -ErrorAction SilentlyContinue | Remove-Item -Force
+        Get-ChildItem (Join-Path $target 'Extensions\Ghidra') -Filter '*.zip' -ErrorAction SilentlyContinue | Remove-Item -Force
+    }
+    if ($id -eq 'jdk') {
+        foreach ($rel in 'lib\src.zip', 'lib\ct.sym') { Remove-Item -Force (Join-Path $target $rel) -ErrorAction SilentlyContinue }
+    }
+    if ($id -eq 'node') {
+        Remove-Item -Recurse -Force (Join-Path $target 'node_modules') -ErrorAction SilentlyContinue
+    }
+    if ($id -eq 'x64dbg') {
+        foreach ($rel in 'release\x32', 'release\translations', 'release\themes', 'pluginsdk') {
+            Remove-Item -Recurse -Force (Join-Path $target $rel) -ErrorAction SilentlyContinue
+        }
+    }
+    if ($id -eq 'dnspyex') {
+        $langs = 'cs', 'de', 'es', 'es-ES', 'fa', 'fr', 'hu', 'it', 'pt-BR', 'pt-PT', 'ru', 'tr', 'uk', 'vi', 'zh-CN'
+        foreach ($lang in $langs) { Remove-Item -Recurse -Force (Join-Path $target "bin\$lang") -ErrorAction SilentlyContinue }
     }
 }
 
