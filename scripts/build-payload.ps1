@@ -87,6 +87,21 @@ function Strip-Prefix($dir, $count) {
     return $current
 }
 
+function Find-7Zip {
+    $candidates = @()
+    $cmd = Get-Command 7z.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $candidates += $cmd.Source }
+    $candidates += @(
+        (Join-Path $env:ProgramFiles '7-Zip\7z.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} '7-Zip\7z.exe'),
+        'C:\Program Files\7-Zip\7z.exe'
+    )
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path $candidate)) { return $candidate }
+    }
+    throw '7-Zip (7z.exe) is needed to unpack raw .xz payload archives'
+}
+
 foreach ($prop in $pins.entries.PSObject.Properties) {
     $id = $prop.Name
     $pin = $prop.Value
@@ -106,6 +121,21 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
     }
     New-Item -ItemType Directory -Force (Split-Path -Parent $target) | Out-Null
     $ext = [IO.Path]::GetExtension($archiveName).ToLower()
+    if ($id -eq 'rea') {
+        # npm packs rea-agents with its bundled dependencies under package/node_modules.
+        $tmp = Join-Path ([IO.Path]::GetTempPath()) ('mr-extract-' + [guid]::NewGuid())
+        New-Item -ItemType Directory -Force $tmp | Out-Null
+        & $sevenZip -xf $archive -C $tmp
+        if ($LASTEXITCODE -ne 0) { throw "tar failed to extract $archive" }
+        $pkg = Join-Path $tmp 'package'
+        if (-not (Test-Path $pkg)) { throw "$archive has no package folder" }
+        $reaTarget = Join-Path $Stage 'tools\rea\node_modules\rea-agents'
+        if (Test-Path $reaTarget) { Remove-Item -Recurse -Force $reaTarget }
+        New-Item -ItemType Directory -Force $reaTarget | Out-Null
+        Copy-Item -Recurse -Force (Join-Path $pkg '*') $reaTarget
+        Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+        continue
+    }
     if ($ext -eq '.zip') {
         $tmp = Join-Path ([IO.Path]::GetTempPath()) ('mr-extract-' + [guid]::NewGuid())
         Expand-Archive -Path $archive -DestinationPath $tmp -Force
@@ -127,6 +157,22 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
             $proc = Start-Process -FilePath $archive -ArgumentList @('/S', "/D=$target") -Wait -PassThru
             if ($proc.ExitCode -ne 0) { throw "$id installer exited $($proc.ExitCode)" }
         }
+    } elseif ($ext -eq '.xz') {
+        # Raw single-file xz (for example frida-inject.exe.xz); bsdtar needs a tar stream.
+        $zip7 = Find-7Zip
+        $tmp = Join-Path ([IO.Path]::GetTempPath()) ('mr-extract-' + [guid]::NewGuid())
+        New-Item -ItemType Directory -Force $tmp | Out-Null
+        & $zip7 x -y "-o$tmp" $archive | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "7-Zip failed to extract $archive" }
+        $file = Get-ChildItem $tmp -File | Select-Object -First 1
+        if (-not $file) { throw "$archive produced no file" }
+        if ($pin.kind -eq 'file') {
+            Copy-Item -Force $file.FullName $target
+        } else {
+            New-Item -ItemType Directory -Force $target | Out-Null
+            Copy-Item -Force $file.FullName (Join-Path $target (Split-Path -Leaf $pin.entry))
+        }
+        Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     } else {
         # .tar.xz / .tar.gz / .xz / .gz: bsdtar in System32 handles all of these.
         if ($pin.kind -eq 'file') {
@@ -143,9 +189,29 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
             }
         }
     }
+    if ($id -eq 'llvm') {
+        # Ship only the driver, linker, and clang resource directory the build helper uses;
+        # the full LLVM install is over 2 GB of extra tools, docs, and python bindings.
+        $llvmBin = Join-Path $target 'bin'
+        Get-ChildItem $llvmBin -File | Where-Object { $_.Name -notin @('clang++.exe', 'lld-link.exe') } | Remove-Item -Force
+        foreach ($sub in 'include', 'libexec', 'share') {
+            Remove-Item -Recurse -Force (Join-Path $target $sub) -ErrorAction SilentlyContinue
+        }
+        $llvmLib = Join-Path $target 'lib'
+        if (Test-Path $llvmLib) {
+            Get-ChildItem $llvmLib -Force | Where-Object { $_.Name -ne 'clang' } | Remove-Item -Recurse -Force
+        }
+    }
 }
 
-# 4. Sign payload executables before hashing.
+# 4. Sysroot headers and import libs from the installed Windows SDK + MSVC tools.
+Step 'Staging the Windows x64 sysroot'
+$sysrootOut = Join-Path $Stage 'sysroot\win-x64'
+$sysrootScript = Join-Path $PSScriptRoot 'build-sysroot.ps1'
+& (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -ExecutionPolicy Bypass -File $sysrootScript -Out $sysrootOut
+if ($LASTEXITCODE -ne 0) { throw 'build-sysroot failed' }
+
+# 5. Sign payload executables before hashing.
 if ($env:MAKINGREST_SIGN_COMMAND) {
     Step 'Signing payload executables'
     $candidates = @()
@@ -159,7 +225,7 @@ if ($env:MAKINGREST_SIGN_COMMAND) {
     }
 }
 
-# 5. Manifest last, so every hash describes the final staged bytes.
+# 6. Manifest last, so every hash describes the final staged bytes.
 Step 'Writing payload manifest'
 $manifestArgs = @('payload', 'manifest', '--pins', $pinsPath, '--stage', $Stage, '--out', (Join-Path $Stage 'manifest.json'), '--version', $Version)
 if ($AllowMissing) { $manifestArgs += '--allow-missing' }

@@ -2,6 +2,7 @@
 // process handle (or reads through the CE/driver root via makingrest-wb) itself.
 #include <windows.h>
 #include <cstdio>
+#include <cstdlib>
 
 int main(int argc, char** argv) {
     DWORD pid = 0;
