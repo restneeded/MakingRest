@@ -1,5 +1,7 @@
 // Internal loader scaffold. The loader — not the harness — injects cheat.dll.
 #include <windows.h>
+#include <cstdlib>
+#include <cwchar>
 
 static bool inject(HANDLE process, const wchar_t* dll) {
     SIZE_T len = (wcslen(dll) + 1) * sizeof(wchar_t);

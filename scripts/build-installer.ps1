@@ -1,10 +1,12 @@
-# Builds the per user Windows installer for MakingRest.
+# Builds the per user Windows installer for MakingRest and the DMA helper installer.
 #
 #   pwsh scripts/build-installer.ps1
 #
-# Steps: build the CLI and the helper in release, install the app's front end packages,
-# then let the Tauri CLI build the app and wrap everything in an NSIS installer. The
-# installer lands in target\release\bundle\nsis.
+# Steps: build the CLI, helper, workbench, app, and static-CRT DMA agent in release,
+# stage the bundled payload, then let the Tauri CLI build the app and wrap it in an NSIS
+# installer. The final two files land in target\installer-output:
+#   MakingRest_<version>_x64-setup.exe             desktop app + CLI + workbench + payload
+#   MakingRest_DMA_Helper_<version>_x64-setup.exe  self-installing agent for the game PC
 #
 # Signing is off for now. To sign later, set MAKINGREST_SIGN_COMMAND to a command Tauri can
 # run on each file, with %1 where the file path goes, for example:
@@ -26,6 +28,11 @@ function Native { $ErrorActionPreference = 'Continue'; $exe, $rest = $args; & $e
 
 Push-Location $root
 try {
+    $versionLine = Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version = "([^"]+)"' | Select-Object -First 1
+    if (-not $versionLine) { throw 'workspace version missing from Cargo.toml' }
+    $version = $versionLine.Matches[0].Groups[1].Value
+    Write-Host "MakingRest $version"
+
     Step 'Building the CLI, helper, workbench, and agent'
     Native cargo build --release --locked -p makingrest-cli -p makingrest-helper -p makingrest-workbench -p makingrest-remote
     Check 'cargo build'
@@ -44,7 +51,7 @@ try {
     Check 'cargo rustc makingrest-agent'
 
     Step 'Staging the bundled payload'
-    & (Join-Path $root 'scripts\build-payload.ps1') -Root $root -Wb (Join-Path $root 'target\release\makingrest-wb.exe') -Version '1.0.0'
+    & (Join-Path $root 'scripts\build-payload.ps1') -Root $root -Wb (Join-Path $root 'target\release\makingrest-wb.exe') -Version $version
     if ($LASTEXITCODE -ne 0) { throw 'build-payload failed' }
 
     Step 'Installing front end packages'
@@ -73,11 +80,27 @@ try {
     $installer = Get-ChildItem (Join-Path $root 'target\release\bundle\nsis') -Filter '*-setup.exe' |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (-not $installer) { throw 'the installer was not produced' }
-    $hash = (Get-FileHash $installer.FullName -Algorithm SHA256).Hash.ToLower()
+    $agent = Join-Path $root 'target\release\makingrest-agent.exe'
+    if (-not (Test-Path $agent)) { throw 'the DMA helper was not produced' }
+
+    # Keep the two delivered installers together and nothing else.
+    $outDir = Join-Path $root 'target\installer-output'
+    if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
+    New-Item -ItemType Directory -Force $outDir | Out-Null
+    $installerOut = Join-Path $outDir "MakingRest_${version}_x64-setup.exe"
+    $agentOut = Join-Path $outDir "MakingRest_DMA_Helper_${version}_x64-setup.exe"
+    Copy-Item -Force $installer.FullName $installerOut
+    Copy-Item -Force $agent $agentOut
+
+    $installerHash = (Get-FileHash $installerOut -Algorithm SHA256).Hash.ToLower()
+    $agentHash = (Get-FileHash $agentOut -Algorithm SHA256).Hash.ToLower()
     Step 'Done'
-    Write-Host "installer $($installer.FullName)"
-    Write-Host ("size      {0:N0} bytes" -f $installer.Length)
-    Write-Host "sha256    $hash"
+    Write-Host "installer  $installerOut"
+    Write-Host ("  size     {0:N0} bytes" -f (Get-Item $installerOut).Length)
+    Write-Host "  sha256   $installerHash"
+    Write-Host "dma helper $agentOut"
+    Write-Host ("  size     {0:N0} bytes" -f (Get-Item $agentOut).Length)
+    Write-Host "  sha256   $agentHash"
 }
 finally {
     Pop-Location

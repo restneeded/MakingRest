@@ -41,7 +41,7 @@ built = true
 version = "2026.05.27"
 kind = "tree"
 path = "tools/x64dbg"
-entry = "tools/x64dbg/release/x64dbg.exe"
+entry = "tools/x64dbg/release/x64/x64dbg.exe"
 source = "bundle"
 url = "https://github.com/x64dbg/x64dbg/releases/download/2026.05.27/snapshot_2026-05-27_12-11.zip"
 archive = "snapshot_2026-05-27_12-11.zip"
@@ -99,7 +99,7 @@ strip = 0
 version = "4.0.0"
 kind = "tree"
 path = "tools/ue4ss"
-entry = "tools/ue4ss/UE4SS.dll"
+entry = "tools/ue4ss/ue4ss/UE4SS.dll"
 source = "bundle"
 url = "https://github.com/UE4SS-RE/RE-UE4SS/releases/download/v4.0.0/UE4SS_v4.0.0.zip"
 archive = "UE4SS_v4.0.0.zip"
@@ -124,6 +124,7 @@ source = "bundle"
 url = "https://github.com/TheHolyOneZ/Zircon-Dumper/releases/download/v0.10.0/zircon-0.10.0-win64.zip"
 archive = "zircon-0.10.0-win64.zip"
 size = 4390563
+strip = 1
 strip = 0
 
 [entries.lief]
@@ -258,7 +259,10 @@ kind = "tree"
 path = "tools/rea"
 entry = "tools/rea/node_modules/rea-agents/scripts/rea.mjs"
 source = "bundle"
-built = true
+url = "https://registry.npmjs.org/rea-agents/-/rea-agents-7.1.0.tgz"
+archive = "rea-agents-7.1.0.tgz"
+sha256 = "a5df17c007fd6a85072a368c9b944f57699185909cdeee690d0ba274cbebf439"
+size = 50907718
 
 [entries.dokany]
 version = "2.3.1.1000"
