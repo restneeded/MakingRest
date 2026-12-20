@@ -120,10 +120,11 @@ pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
                          sources: &[PathBuf],
                          out_path: &Path,
                          overlay: bool,
+                         shared: bool,
                          commands: &mut Vec<BuildCommand>|
      -> WbResult<()> {
         let args = compile_args(
-            &toolchain, &spec, sources, &includes, out_path, mode, overlay,
+            &toolchain, &spec, sources, &includes, out_path, mode, overlay, shared,
         )?;
         let (exit, _log) = toolchain::run_tool(&toolchain.clang, &args)?;
         commands.push(BuildCommand {
@@ -163,7 +164,14 @@ pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
                 .clone()
                 .unwrap_or_else(|| "cheat.dll".into()),
         );
-        build_one("dll", &sources, &dll_path, spec.overlay, &mut commands)?;
+        build_one(
+            "dll",
+            &sources,
+            &dll_path,
+            spec.overlay,
+            true,
+            &mut commands,
+        )?;
         let mut loader_sources = resolve_sources(&spec.loader_sources, &spec_dir)?;
         if loader_sources.is_empty()
             && let Some(staged) =
@@ -188,10 +196,18 @@ pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
             &loader_sources,
             &loader_path,
             spec.overlay,
+            false,
             &mut commands,
         )?;
     } else {
-        build_one("main", &sources, &out_path, spec.overlay, &mut commands)?;
+        build_one(
+            "main",
+            &sources,
+            &out_path,
+            spec.overlay,
+            false,
+            &mut commands,
+        )?;
     }
 
     let manifest = BuildManifest {
@@ -258,6 +274,7 @@ fn resolve_includes(list: &[String], spec_dir: &Path) -> WbResult<Vec<PathBuf>> 
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_args(
     toolchain: &toolchain::Toolchain,
     spec: &BuildSpec,
@@ -266,8 +283,12 @@ fn compile_args(
     output: &Path,
     mode: &str,
     overlay: bool,
+    shared: bool,
 ) -> WbResult<Vec<String>> {
     let mut args: Vec<String> = Vec::new();
+    if shared {
+        args.push("-shared".into());
+    }
     let target = match spec.arch.trim().to_ascii_lowercase().as_str() {
         "" | "x64" | "x86_64" => "x86_64-pc-windows-msvc",
         "arm64" | "aarch64" => "aarch64-pc-windows-msvc",
