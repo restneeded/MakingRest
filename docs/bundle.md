@@ -61,7 +61,7 @@ payload/
   licenses/                           # notices for bundled tools; not a redistribution gate
 ```
 
-`cache/` is **not** in the payload tree. Fetched items, if any are added later, live at `%LOCALAPPDATA%\MakingRest\cache\payload\<payload_version>\<tool>\` and are verified with the same entry hash. `payload_version` is the workspace version plus a payload revision, for example `0.0.8+payload.1` (`VERIFIED` workspace version `0.0.8` at `Cargo.toml:5`).
+`cache/` is **not** in the payload tree. Fetched items, if any are added later, live at `%LOCALAPPDATA%\MakingRest\cache\payload\<payload_version>\<tool>\` and are verified with the same entry hash. `payload_version` is the workspace version plus a payload revision, for example `1.0.0+payload.1` (`VERIFIED` workspace version `1.0.0` at `Cargo.toml:5`).
 
 **Placement decisions**
 
@@ -77,12 +77,12 @@ payload/
 ```json
 {
   "schema": 1,
-  "payload_version": "0.0.8+payload.1",
+  "payload_version": "1.0.0+payload.1",
   "target": "x86_64-pc-windows-msvc",
   "generated_at": "2026-12-20T00:00:00Z",
   "entries": {
     "makingrest-wb": {
-      "version": "0.0.8",
+      "version": "1.0.0",
       "kind": "file",
       "path": "bin/makingrest-wb.exe",
       "bytes": 12345678,
@@ -92,7 +92,7 @@ payload/
       "runtime": []
     },
     "makingrest-agent": {
-      "version": "0.0.8",
+      "version": "1.0.0",
       "protocol": 1,
       "kind": "file",
       "path": "bin/makingrest-agent.exe",
@@ -169,8 +169,8 @@ Every requested row is below. `Verdict` is one word. Download and installed size
 | REA (`rea-agents`) | `7.1.0` | bundle | ~100 MB (I) | ~300 MB (I) | `node.exe tools\rea\node_modules\rea-agents\scripts\rea.mjs`; existing RE mode | Node.js. Package unpacked size 208,246,571 B `VERIFIED` from npm metadata. |
 | Dokany | `2.3.1.1000` | bundle | 8.8 MB x64 MSI (V) | ~20 MB (I) | Installed only when MemProcFS mount mode is chosen; requires elevation | Windows kernel driver. Without it use MemProcFS `vmm.dll` API. |
 | Windows x64 sysroot | mingw-w64/UCRT subset, pinned commit | bundle | ~100 MB (I) | ~350 MB (I) | `-isystem payload\sysroot\win-x64\include`; import libs via manifest `LIB` | None. Needed for the "no tool installed" build promise. |
-| `makingrest-wb` | `0.0.8` workspace | bundle | ~10–20 MB (I) | same | `payload\bin\makingrest-wb.exe <subcommand>` | None; static CRT. |
-| `makingrest-agent` | `0.0.8`, protocol `1` | bundle | ~8–12 MB (I) | same | `payload\bin\makingrest-agent.exe`; copied to paired machine | None; static CRT. |
+| `makingrest-wb` | `1.0.0` workspace | bundle | ~10–20 MB (I) | same | `payload\bin\makingrest-wb.exe <subcommand>` | None; static CRT. |
+| `makingrest-agent` | `1.0.0`, protocol `1` | bundle | ~8–12 MB (I) | same | `payload\bin\makingrest-agent.exe`; copied to paired machine | None; static CRT. |
 
 **Size and invocation notes**
 

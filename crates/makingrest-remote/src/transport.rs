@@ -127,7 +127,7 @@ pub fn connect(
         TypedFailure::new(
             "TlsHandshakeFailed",
             format!("could not start TLS: {e}"),
-            "check both sides are MakingRest 0.0.8 or newer",
+            "check both sides are MakingRest 1.0.0 or newer",
         )
     })?;
     conn.complete_io(&mut sock).map_err(|e| {
