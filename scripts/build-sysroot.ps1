@@ -2,7 +2,8 @@
 # clang/lld needs into the payload sysroot, so `makingrest-wb build` works without a
 # Visual Studio or Windows SDK install on the target machine.
 param(
-    [string]$Out = ''
+    [string]$Out = '',
+    [string]$Clang = ''
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Out) {
@@ -76,4 +77,69 @@ foreach ($pair in $libs) {
         if (Test-Path $path) { Copy-Item -Force $path (Join-Path $libOut $name) }
     }
 }
+
+# Keep only headers reachable from common Windows/C++ includes. The full SDK include
+# tree is ~150 MB; the closure is ~20 MB and still installs every header the bundled
+# clang needs for the cheat templates and normal Win32/D3D/DMA code.
+if (-not $Clang) {
+    $payloadRoot = Split-Path (Split-Path $Out -Parent) -Parent
+    $candidate = Join-Path $payloadRoot 'toolchains\llvm\bin\clang++.exe'
+    if (Test-Path $candidate) { $Clang = $candidate }
+}
+if ($Clang -and (Test-Path $Clang)) {
+    $clangDir = Split-Path (Split-Path $Clang -Parent) -Parent
+    $clangRes = Get-ChildItem (Join-Path $clangDir 'lib\clang') -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($clangRes) {
+        $includes = @(
+            'windows.h', 'windowsx.h', 'winbase.h', 'winuser.h', 'wingdi.h', 'winnt.h', 'winreg.h',
+            'shellapi.h', 'shlwapi.h', 'shlobj.h', 'shlobj_core.h', 'objbase.h', 'ole2.h', 'oleauto.h',
+            'combaseapi.h', 'propidl.h', 'knownfolders.h', 'psapi.h', 'tlhelp32.h', 'winternl.h',
+            'winver.h', 'bcrypt.h', 'wincrypt.h', 'winsock2.h', 'ws2tcpip.h', 'winhttp.h', 'wininet.h',
+            'urlmon.h', 'dbghelp.h', 'imagehlp.h', 'uiautomation.h', 'd3d11.h', 'dxgi.h', 'dxgi1_2.h',
+            'd3d9.h', 'd3dcompiler.h', 'd3dcommon.h', 'dinput.h', 'xinput.h', 'mmdeviceapi.h',
+            'audioclient.h', 'commctrl.h', 'richedit.h', 'dwmapi.h', 'versionhelpers.h',
+            'processthreadsapi.h', 'synchapi.h', 'handleapi.h', 'fileapi.h', 'memoryapi.h',
+            'errhandlingapi.h', 'libloaderapi.h', 'sysinfoapi.h', 'profileapi.h', 'consoleapi.h',
+            'io.h', 'fcntl.h', 'direct.h', 'sys/stat.h', 'tchar.h', 'intrin.h', 'wtypes.h', 'guiddef.h',
+            'initguid.h', 'lmcons.h', 'lmapibuf.h', 'iptypes.h', 'iphlpapi.h', 'mmsystem.h',
+            'setupapi.h', 'cfgmgr32.h', 'devguid.h', 'regstr.h', 'sddl.h', 'aclapi.h', 'accctrl.h',
+            'securitybaseapi.h', 'ntsecapi.h', 'wtsapi32.h', 'userenv.h', 'shcore.h', 'objidl.h',
+            'unknwn.h', 'strsafe.h', 'sal.h', 'cstdio', 'cstdlib', 'cstring', 'cstdint', 'cstddef',
+            'cwchar', 'cmath', 'ctime', 'cstdarg', 'cctype', 'cerrno', 'cassert', 'climits', 'cfloat',
+            'string', 'vector', 'algorithm', 'memory', 'functional', 'unordered_map', 'map', 'set',
+            'deque', 'queue', 'array', 'span', 'optional', 'variant', 'tuple', 'utility', 'limits',
+            'type_traits', 'filesystem', 'fstream', 'sstream', 'iostream', 'iomanip', 'atomic',
+            'thread', 'mutex', 'chrono', 'numeric', 'iterator', 'new', 'exception', 'stdexcept',
+            'typeinfo', 'bitset', 'regex', 'random', 'charconv', 'compare', 'source_location'
+        )
+        $probe = Join-Path ([IO.Path]::GetTempPath()) ('mr-sysroot-' + [guid]::NewGuid() + '.cpp')
+        $dep = "$probe.d"
+        $present = $includes | Where-Object { Test-Path (Join-Path $includeOut ($_ -replace '/', '\')) }
+        Set-Content -Path $probe -Value (($present | ForEach-Object { "#include <$_>" }) -join "`n") -Encoding ascii
+        & $Clang --target=x86_64-pc-windows-msvc -std=c++20 -nostdinc -isystem $includeOut -isystem (Join-Path $clangRes.FullName 'include') -M -MF $dep $probe | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'could not compute the sysroot header closure with the bundled clang' }
+        $depText = (Get-Content $dep -Raw) -replace "\\\r?\n", ' '
+        $prefix = $includeOut.TrimEnd('\').ToLowerInvariant() + '\'
+        $keep = @{}
+        foreach ($token in ($depText -split '\s+')) {
+            if (-not $token) { continue }
+            $path = $token -replace '\\ ', ' '
+            if ($path.ToLowerInvariant().StartsWith($prefix)) { $keep[$path.ToLowerInvariant()] = $true }
+        }
+        Get-ChildItem $includeOut -Recurse -File | Where-Object { -not $keep.ContainsKey($_.FullName.ToLowerInvariant()) } | Remove-Item -Force
+        $removed = $true
+        while ($removed) {
+            $removed = $false
+            $dirs = Get-ChildItem $includeOut -Recurse -Directory | Sort-Object { $_.FullName.Length } -Descending
+            foreach ($dir in $dirs) {
+                if (@(Get-ChildItem $dir.FullName -Force).Count -eq 0) {
+                    Remove-Item -Force $dir.FullName
+                    $removed = $true
+                }
+            }
+        }
+        Remove-Item -Force $probe, $dep -ErrorAction SilentlyContinue
+    }
+}
+
 Write-Host "sysroot staged at $Out"
