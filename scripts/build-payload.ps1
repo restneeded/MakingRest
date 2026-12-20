@@ -151,8 +151,17 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
     } elseif ($ext -eq '.exe') {
         if ($pin.kind -eq 'file') {
             Copy-Item -Force $archive $target
+        } elseif ($id -eq 'llvm') {
+            # Unpack only the compiler, linker, and resource directory. Running the NSIS
+            # installer silently is slower and can run bundled third-party offers.
+            $zip7 = Find-7Zip
+            if (Test-Path $target) { Remove-Item -Recurse -Force $target }
+            New-Item -ItemType Directory -Force $target | Out-Null
+            $major = ($pin.version -split '\.')[0]
+            & $zip7 x -y "-o$target" $archive 'bin\clang++.exe' 'bin\lld-link.exe' "lib\clang\$major\include\*" "lib\clang\$major\lib\windows\clang_rt.builtins-x86_64.lib" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "7-Zip failed to extract $archive" }
         } else {
-            # LLVM's NSIS installer supports /S /D=<dir> for a silent unpack.
+            # Other NSIS installers support /S /D=<dir> for a silent unpack.
             Step "Extracting $id with its installer"
             $proc = Start-Process -FilePath $archive -ArgumentList @('/S', "/D=$target") -Wait -PassThru
             if ($proc.ExitCode -ne 0) { throw "$id installer exited $($proc.ExitCode)" }

@@ -125,7 +125,6 @@ url = "https://github.com/TheHolyOneZ/Zircon-Dumper/releases/download/v0.10.0/zi
 archive = "zircon-0.10.0-win64.zip"
 size = 4390563
 strip = 1
-strip = 0
 
 [entries.lief]
 version = "1.0.0"
