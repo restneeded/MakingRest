@@ -1,0 +1,434 @@
+use makingrest_access::driver::{DriverConfig, DriverIo, DriverRoot};
+use makingrest_access::roots::{MemoryAccess, ModuleInfo, Region, RootInfo};
+use makingrest_access::snapshot::{DiffFilter, Snapshot, diff, snapshot};
+use makingrest_access::value::{decode, encode};
+use makingrest_wbcore::ids::ValueType;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+/// A small in-memory root for snapshot/diff tests.
+struct FakeRoot {
+    base: u64,
+    data: Arc<Mutex<Vec<u8>>>,
+    modules: Vec<ModuleInfo>,
+}
+
+impl MemoryAccess for FakeRoot {
+    fn info(&self) -> RootInfo {
+        RootInfo {
+            kind: "fake".into(),
+            pid: Some(42),
+            writable: true,
+            detail: None,
+        }
+    }
+
+    fn regions(&self) -> Result<Vec<Region>, makingrest_wbcore::TypedFailure> {
+        Ok(vec![Region {
+            base: self.base,
+            size: self.data.lock().unwrap().len() as u64,
+            protection: "rw".into(),
+            state: "commit".into(),
+            kind: "private".into(),
+        }])
+    }
+
+    fn modules(&self) -> Result<Vec<ModuleInfo>, makingrest_wbcore::TypedFailure> {
+        Ok(self.modules.clone())
+    }
+
+    fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>, makingrest_wbcore::TypedFailure> {
+        let data = self.data.lock().unwrap();
+        if addr < self.base || addr >= self.base + data.len() as u64 {
+            return Err(makingrest_wbcore::TypedFailure::read_failed(
+                addr,
+                len,
+                "out of range",
+            ));
+        }
+        let start = (addr - self.base) as usize;
+        let end = (start + len).min(data.len());
+        Ok(data[start..end].to_vec())
+    }
+
+    fn write(&self, addr: u64, bytes: &[u8]) -> Result<(), makingrest_wbcore::TypedFailure> {
+        let mut data = self.data.lock().unwrap();
+        let start = (addr - self.base) as usize;
+        if start + bytes.len() > data.len() {
+            return Err(makingrest_wbcore::TypedFailure::write_failed(
+                addr,
+                "out of range",
+            ));
+        }
+        data[start..start + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+#[test]
+fn snapshot_diff_finds_a_changed_integer_with_module_rva() {
+    let mut bytes = vec![0u8; 128];
+    bytes[16..20].copy_from_slice(&100u32.to_le_bytes());
+    let data = Arc::new(Mutex::new(bytes));
+    let module = ModuleInfo {
+        name: "game.exe".into(),
+        base: 0x1000,
+        size: 0x80,
+        path: "C:\\game.exe".into(),
+    };
+    let root = FakeRoot {
+        base: 0x1000,
+        data: data.clone(),
+        modules: vec![module],
+    };
+    let before = snapshot(&root, "before", Some("abc".into()), None, 1024, 4096).unwrap();
+    assert_eq!(before.regions.len(), 1);
+    assert_eq!(before.bytes, 128);
+
+    // The game changes health 100 -> 85.
+    data.lock().unwrap()[16..20].copy_from_slice(&85u32.to_le_bytes());
+    let after = snapshot(&root, "after", Some("abc".into()), None, 1024, 4096).unwrap();
+    let result = diff(&before, &after, &DiffFilter::default());
+    let change = result
+        .changes
+        .iter()
+        .find(|c| c.address == 0x1010)
+        .expect("health change found");
+    assert_eq!(change.old, 100);
+    assert_eq!(change.new, 85);
+    assert_eq!(change.delta, -15);
+    assert_eq!(change.module.as_deref(), Some("game.exe"));
+    assert_eq!(change.rva, Some(0x10));
+    assert!(result.no_change.is_none());
+    assert_eq!(result.regions_scanned, 1);
+
+    // Identical snapshots return an explicit NoChange, not a false candidate.
+    let again = snapshot(&root, "again", None, None, 1024, 4096).unwrap();
+    let same = diff(&after, &again, &DiffFilter::default());
+    assert!(same.changes.is_empty());
+    let no_change = same.no_change.unwrap();
+    assert_eq!(no_change.regions_scanned, 1);
+    assert_eq!(no_change.bytes_compared, 128);
+}
+
+#[test]
+fn snapshot_can_be_limited_to_one_module() {
+    let data = Arc::new(Mutex::new(vec![0u8; 64]));
+    let root = FakeRoot {
+        base: 0x2000,
+        data,
+        modules: vec![ModuleInfo {
+            name: "mod.dll".into(),
+            base: 0x2000,
+            size: 0x20,
+            path: "mod.dll".into(),
+        }],
+    };
+    let snap = snapshot(&root, "m", None, Some("mod.dll"), 1024, 4096).unwrap();
+    assert_eq!(snap.regions.len(), 1);
+    assert_eq!(snap.regions[0].base, 0x2000);
+    assert!(snap.regions[0].bytes.len() <= 0x20);
+    let err = snapshot(&root, "m", None, Some("missing.dll"), 1024, 4096).unwrap_err();
+    assert_eq!(err.code, "ModuleNotFound");
+    // Snapshot files round-trip bytes.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snap.json");
+    snap.save(&path).unwrap();
+    let loaded = Snapshot::load(&path).unwrap();
+    assert_eq!(loaded, snap);
+}
+
+#[test]
+fn snapshot_bytes_survive_a_diff_through_disk() {
+    let before_data = Arc::new(Mutex::new(vec![0u8; 32]));
+    let root_a = FakeRoot {
+        base: 0x3000,
+        data: before_data.clone(),
+        modules: vec![],
+    };
+    let before = snapshot(&root_a, "b", None, None, 1024, 4096).unwrap();
+    before_data.lock().unwrap()[8..12].copy_from_slice(&7u32.to_le_bytes());
+    let after = snapshot(&root_a, "a", None, None, 1024, 4096).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("before.json");
+    before.save(&path).unwrap();
+    let loaded = Snapshot::load(&path).unwrap();
+    let result = diff(&loaded, &after, &DiffFilter::default());
+    assert!(
+        result
+            .changes
+            .iter()
+            .any(|c| c.address == 0x3008 && c.new == 7)
+    );
+}
+
+struct MockDriverIo {
+    mem: Mutex<HashMap<u64, Vec<u8>>>,
+    writable: bool,
+}
+
+impl DriverIo for MockDriverIo {
+    fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>, String> {
+        let mem = self.mem.lock().unwrap();
+        let Some(bytes) = mem.get(&addr) else {
+            return Err(format!("unmapped 0x{addr:x}"));
+        };
+        Ok(bytes[..len.min(bytes.len())].to_vec())
+    }
+
+    fn write(&self, addr: u64, bytes: &[u8]) -> Result<(), String> {
+        if !self.writable {
+            return Err("read-only".into());
+        }
+        self.mem.lock().unwrap().insert(addr, bytes.to_vec());
+        Ok(())
+    }
+
+    fn writable(&self) -> bool {
+        self.writable
+    }
+}
+
+#[test]
+fn driver_root_reads_writes_and_reports_its_limits() {
+    let mut mem = HashMap::new();
+    mem.insert(0x5000u64, 42u32.to_le_bytes().to_vec());
+    let root = DriverRoot::with_io(
+        Box::new(MockDriverIo {
+            mem: Mutex::new(mem),
+            writable: true,
+        }),
+        7,
+    );
+    assert_eq!(root.info().kind, "driver");
+    assert!(root.info().writable);
+    let raw = root.read_exact(0x5000, 4).unwrap();
+    let decoded = decode(ValueType::U32, &raw).unwrap();
+    assert_eq!(decoded.value, 42);
+    root.write(0x5000, &encode(ValueType::U32, "99").unwrap())
+        .unwrap();
+    let raw = root.read_exact(0x5000, 4).unwrap();
+    assert_eq!(decode(ValueType::U32, &raw).unwrap().value, 99);
+    assert_eq!(root.regions().unwrap_err().code, "Unsupported");
+    assert_eq!(root.modules().unwrap_err().code, "Unsupported");
+    assert_eq!(root.read(0x9000, 4).unwrap_err().code, "ReadFailed");
+
+    let readonly = DriverRoot::with_io(
+        Box::new(MockDriverIo {
+            mem: Mutex::new(HashMap::new()),
+            writable: false,
+        }),
+        7,
+    );
+    assert_eq!(
+        readonly.write(0x5000, &[1]).unwrap_err().code,
+        "DriverWriteUnsupported"
+    );
+    let _ = DriverConfig::default();
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use makingrest_access::roots::process::{ProcessRoot, find_process};
+    use makingrest_wbcore::AddressRef;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, ChildStdin, Command, Stdio};
+
+    struct Fixture {
+        child: Child,
+        stdin: ChildStdin,
+        stdout: BufReader<std::process::ChildStdout>,
+        values: HashMap<String, u64>,
+    }
+
+    impl Fixture {
+        /// Sends one command and waits for the fixture's `OK` reply.
+        fn command(&mut self, line: &str) {
+            writeln!(self.stdin, "{line}").unwrap();
+            self.stdin.flush().unwrap();
+            let mut reply = String::new();
+            for _ in 0..10 {
+                reply.clear();
+                let n = self.stdout.read_line(&mut reply).unwrap();
+                assert!(n > 0, "fixture exited while handling {line}");
+                if reply.trim_start().starts_with("OK") {
+                    return;
+                }
+            }
+            panic!("fixture did not acknowledge {line}");
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = writeln!(self.stdin, "quit");
+            let _ = self.stdin.flush();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn start_fixture() -> Fixture {
+        let exe = env!("CARGO_BIN_EXE_makingrest-target-fixture");
+        let mut child = Command::new(exe)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut values = HashMap::new();
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "fixture exited before READY");
+            let line = line.trim().to_string();
+            if line == "READY" {
+                break;
+            }
+            let mut parts = line.split_whitespace();
+            if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                let parsed = if let Some(hex) = v.strip_prefix("0x") {
+                    u64::from_str_radix(hex, 16).unwrap_or(0)
+                } else {
+                    v.parse::<u64>().unwrap_or(0)
+                };
+                values.insert(k.to_string(), parsed);
+            }
+        }
+        assert!(values.contains_key("PID"), "fixture did not print PID");
+        Fixture {
+            child,
+            stdin,
+            stdout: reader,
+            values,
+        }
+    }
+
+    #[test]
+    fn process_root_reads_writes_regions_modules_and_pointer_chains() {
+        let mut fixture = start_fixture();
+        let pid = fixture.values["PID"] as u32;
+        let root = ProcessRoot::open(pid).unwrap();
+        assert_eq!(root.info().kind, "process");
+        let modules = root.modules().unwrap();
+        let module =
+            makingrest_access::roots::find_module(&modules, "makingrest-target-fixture").unwrap();
+        assert_eq!(module.base, fixture.values["BASE"]);
+
+        let data_va = makingrest_access::roots::module_rva(
+            &modules,
+            "makingrest-target-fixture",
+            fixture.values["DATA_RVA"],
+        )
+        .unwrap();
+        assert_eq!(data_va, fixture.values["DATA"]);
+
+        let read = |rva_key: &str, ty: ValueType| -> Vec<u8> {
+            let va = makingrest_access::roots::module_rva(
+                &modules,
+                "makingrest-target-fixture",
+                fixture.values[rva_key],
+            )
+            .unwrap();
+            let size = ty.fixed_size().unwrap_or(16);
+            root.read_exact(va, size).unwrap()
+        };
+        assert_eq!(
+            decode(ValueType::U32, &read("HEALTH_RVA", ValueType::U32))
+                .unwrap()
+                .value,
+            100
+        );
+        assert_eq!(
+            decode(ValueType::F32, &read("SPEED_RVA", ValueType::F32))
+                .unwrap()
+                .value,
+            12.5
+        );
+        assert_eq!(
+            decode(ValueType::CStr, &read("NAME_RVA", ValueType::CStr))
+                .unwrap()
+                .value,
+            "makingrest"
+        );
+        let wide_va = makingrest_access::roots::module_rva(
+            &modules,
+            "makingrest-target-fixture",
+            fixture.values["WIDE_RVA"],
+        )
+        .unwrap();
+        let wide = root.read(wide_va, 32).unwrap();
+        assert_eq!(decode(ValueType::WStr, &wide).unwrap().value, "fixture");
+
+        // Pointer chain: data+0x10 -> inner, then inner+0x4 = score.
+        let ptr_va = makingrest_access::roots::module_rva(
+            &modules,
+            "makingrest-target-fixture",
+            fixture.values["NEXT_RVA"],
+        )
+        .unwrap();
+        let inner = u64::from_le_bytes(root.read_exact(ptr_va, 8).unwrap().try_into().unwrap());
+        assert_eq!(inner, fixture.values["INNER"]);
+        let score = root.read_exact(inner + 4, 4).unwrap();
+        assert_eq!(decode(ValueType::U32, &score).unwrap().value, 777);
+
+        // AddressRef resolution uses module+RVA.
+        let health_ref =
+            AddressRef::module_rva("makingrest-target-fixture", fixture.values["HEALTH_RVA"]);
+        let health_va = makingrest_access::roots::resolve_address(&root, &health_ref).unwrap();
+        assert_eq!(health_va, fixture.values["DATA"] + 4);
+
+        // Regions include the committed data page, readable.
+        let regions = root.regions().unwrap();
+        let region = regions
+            .iter()
+            .find(|r| r.contains(health_va))
+            .expect("region contains data");
+        assert!(region.readable());
+        assert_eq!(region.state, "commit");
+
+        // Write through the handle, confirm with a second read.
+        root.write(health_va, &85u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            decode(ValueType::U32, &root.read_exact(health_va, 4).unwrap())
+                .unwrap()
+                .value,
+            85
+        );
+
+        // The process itself sees the same bytes: setting health via stdin shows up here.
+        fixture.command("set 120");
+        let v = decode(ValueType::U32, &root.read_exact(health_va, 4).unwrap()).unwrap();
+        assert_eq!(v.value, 120);
+
+        // `touch` calls the writer at the printed RVA.
+        fixture.command("touch");
+        let v = decode(ValueType::U32, &root.read_exact(health_va, 4).unwrap()).unwrap();
+        assert_eq!(v.value, 119);
+        let writer_va = makingrest_access::roots::module_rva(
+            &modules,
+            "makingrest-target-fixture",
+            fixture.values["WRITER_RVA"],
+        )
+        .unwrap();
+        assert_eq!(writer_va, fixture.values["WRITER"]);
+
+        // The process name lookup finds the fixture.
+        assert!(find_process("makingrest-target-fixture").is_ok());
+    }
+
+    #[test]
+    fn wrong_pid_is_process_not_found() {
+        let err = ProcessRoot::open(0xFFF0_0000).unwrap_err();
+        assert_eq!(err.code, "ProcessNotFound", "{err}");
+    }
+
+    #[test]
+    fn open_auto_falls_back_to_the_process_handle_without_ce() {
+        let root = makingrest_access::open_auto(std::process::id()).unwrap();
+        assert!(matches!(root.info().kind.as_str(), "process" | "ce"));
+    }
+}

@@ -136,8 +136,7 @@ pub fn image_limit_in(message: &str) -> Option<ImageLimit> {
             .iter()
             .any(|w| w.starts_with("image") || w.starts_with("photo"))
             && max_images.is_none()
-            && n >= 1.0
-            && n <= 20.0
+            && (1.0..=20.0).contains(&n)
         {
             max_images = Some(n as usize);
         }

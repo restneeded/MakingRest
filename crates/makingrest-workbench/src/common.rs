@@ -1,0 +1,325 @@
+//! Shared helpers for the workbench CLI.
+
+use makingrest_access::roots::MemoryAccess;
+use makingrest_access::{CeClient, CeRoot, DriverConfig, DriverRoot, ProcessRoot};
+use makingrest_bindb::{BinaryDb, FactRecord, FactWrite};
+use makingrest_dma::MemProcFsRoot;
+use makingrest_dma::memprocfs::MemProcFsConfig;
+use makingrest_payload::{Payload, PayloadError};
+use makingrest_wbcore::address::AddressRef;
+use makingrest_wbcore::{
+    BinaryId, Confidence, FactStatus, Source, TypedFailure, WbResult, WorkbenchSession,
+};
+use serde::Serialize;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub fn workbench_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("MAKINGREST_WORKBENCH_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    makingrest_wbcore::workbench_dir()
+}
+
+pub fn session_path() -> PathBuf {
+    workbench_dir().join("session.json")
+}
+
+pub fn snapshot_path(tag: &str) -> PathBuf {
+    workbench_dir().join("snaps").join(format!("{tag}.json"))
+}
+
+pub fn db_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("MAKINGREST_DB").filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
+    makingrest_wbcore::binary_db_path()
+}
+
+pub fn open_db() -> WbResult<BinaryDb> {
+    BinaryDb::open(&db_path())
+}
+
+pub fn load_session() -> WbResult<Option<WorkbenchSession>> {
+    WorkbenchSession::load(&session_path())
+}
+
+pub fn require_session() -> WbResult<WorkbenchSession> {
+    load_session()?.ok_or_else(|| {
+        TypedFailure::new(
+            "SessionMissing",
+            format!("no session at {}", session_path().display()),
+            "run `makingrest-wb session init --pid <pid>` (or --binary <path>) first",
+        )
+    })
+}
+
+pub fn save_session(session: &mut WorkbenchSession) -> WbResult<()> {
+    session.save(&session_path())
+}
+
+pub fn payload() -> WbResult<Payload> {
+    Payload::discover().map_err(payload_error)
+}
+
+pub fn payload_error(e: PayloadError) -> TypedFailure {
+    let fix = e.fix().to_string();
+    TypedFailure::new(e.code(), e.to_string(), fix)
+}
+
+pub fn root_kind(text: &str) -> WbResult<&'static str> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "auto" | "" => Ok("auto"),
+        "process" | "handle" => Ok("process"),
+        "ce" | "cheat-engine" => Ok("ce"),
+        "driver" => Ok("driver"),
+        "dma" => Ok("dma"),
+        other => Err(TypedFailure::invalid_argument(
+            format!("unknown read root `{other}`"),
+            "use --root auto, process, ce, driver, or dma",
+        )),
+    }
+}
+
+/// Opens a read root for `pid`.
+pub fn open_root(kind: &str, pid: u32, dma_root: Option<&Path>) -> WbResult<Box<dyn MemoryAccess>> {
+    let kind = root_kind(kind)?;
+    match kind {
+        "process" => Ok(Box::new(ProcessRoot::open(pid)?)),
+        "ce" => {
+            let client = CeClient::from_env();
+            Ok(Box::new(CeRoot::attach(pid, client)?))
+        }
+        "driver" => Ok(Box::new(DriverRoot::open(pid, &DriverConfig::default())?)),
+        "dma" => {
+            let root = dma_root
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::var_os("MAKINGREST_DMA_ROOT").map(PathBuf::from))
+                .ok_or_else(|| {
+                    TypedFailure::new(
+                        "DmaUnavailable",
+                        "no MemProcFS mount was given for the DMA root",
+                        "pass --dma-root <mount> (for example M:\\) or set [dma] memprocfs_root",
+                    )
+                })?;
+            let config = MemProcFsConfig {
+                root,
+                pid,
+                writable: true,
+                side: "harness".into(),
+                card: "dma".into(),
+            };
+            Ok(Box::new(MemProcFsRoot::open(config)?))
+        }
+        _ => makingrest_access::open_auto(pid),
+    }
+}
+
+pub fn source(command: &str) -> Source {
+    Source::helper(Some(command.to_string()))
+}
+
+pub fn workbench_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_fact(
+    db: &mut BinaryDb,
+    binary_id: &str,
+    kind: &str,
+    key: &str,
+    value: Value,
+    status: FactStatus,
+    confidence: Confidence,
+    evidence: Option<String>,
+) -> WbResult<FactRecord> {
+    db.record_fact(&FactWrite {
+        binary_id: binary_id.to_string(),
+        kind: kind.to_string(),
+        key: key.to_string(),
+        value,
+        status,
+        confidence,
+        source: source(&command_line()),
+        evidence,
+        carried_from: None,
+    })
+}
+
+/// Resolves a binary argument: a 64-char hash, a file path, or the session binary.
+pub fn binary_arg(
+    arg: Option<&str>,
+    session: Option<&WorkbenchSession>,
+) -> WbResult<Option<String>> {
+    match arg {
+        Some(text) => {
+            let t = text.trim();
+            if t.len() == 64 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Ok(Some(t.to_ascii_lowercase()));
+            }
+            let path = Path::new(t);
+            if path.is_file() {
+                return BinaryId::of_file(path).map(|id| Some(id.0)).map_err(|e| {
+                    TypedFailure::new(
+                        "HashFailed",
+                        format!("could not hash {}: {e}", path.display()),
+                        "check file permissions",
+                    )
+                });
+            }
+            Err(TypedFailure::invalid_argument(
+                format!("`{t}` is neither a 64-char SHA-256 nor an existing file"),
+                "pass the binary path or its full SHA-256 hash",
+            ))
+        }
+        None => Ok(session.and_then(|s| s.binary.as_ref().map(|b| b.sha256.clone()))),
+    }
+}
+
+pub fn resolve_pid(pid: Option<u32>, use_session: bool) -> WbResult<u32> {
+    if let Some(pid) = pid {
+        return Ok(pid);
+    }
+    if use_session {
+        let session = require_session()?;
+        if let Some(p) = session.process {
+            return Ok(p.pid);
+        }
+        return Err(TypedFailure::new(
+            "SessionNoProcess",
+            "the session has no target process",
+            "pass --pid <pid> or run `makingrest-wb session attach --pid <pid>`",
+        ));
+    }
+    Err(TypedFailure::invalid_argument(
+        "no target pid was given",
+        "pass --pid <pid> (or --session after `session init`)",
+    ))
+}
+
+/// Resolves `--module`+`--rva` or `--addr` to a virtual address and a stable reference.
+pub fn resolve_address(
+    root: &dyn MemoryAccess,
+    module: Option<&str>,
+    rva: Option<u64>,
+    addr: Option<u64>,
+) -> WbResult<(u64, AddressRef)> {
+    match (module, rva, addr) {
+        (Some(module), Some(rva), _) => {
+            let modules = root.modules()?;
+            if let Some(session) = load_session().ok().flatten()
+                && let Some(binary) = session.binary.as_ref()
+                && let Ok(info) = makingrest_access::roots::find_module(&modules, module)
+                && same_file(&binary.path, &info.path)
+                && let Ok(current) = BinaryId::of_file(Path::new(&info.path))
+                && !current.0.eq_ignore_ascii_case(&binary.sha256)
+            {
+                return Err(TypedFailure::binary_changed(&binary.sha256, &current.0));
+            }
+            let va = makingrest_access::module_rva(&modules, module, rva)?;
+            Ok((va, AddressRef::module_rva(module, rva)))
+        }
+        (None, None, Some(addr)) => Ok((addr, AddressRef::absolute(addr))),
+        (Some(module), None, Some(addr)) => Ok((addr, AddressRef::module_rva(module, addr))),
+        _ => Err(TypedFailure::invalid_argument(
+            "no address was given",
+            "pass --module <name> --rva <hex>, or --addr <hex>",
+        )),
+    }
+}
+
+fn same_file(a: &str, b: &str) -> bool {
+    let canonical = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+    let a = canonical(a);
+    let b = canonical(b);
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+pub fn module_binary_id(module_path: &str) -> Option<String> {
+    let path = Path::new(module_path);
+    if path.is_file() {
+        BinaryId::of_file(path).ok().map(|id| id.0)
+    } else {
+        None
+    }
+}
+
+pub fn print_json<T: Serialize>(value: &T) -> WbResult<()> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| {
+        TypedFailure::new(
+            "EncodeFailed",
+            format!("could not encode output: {e}"),
+            "report this as a bug",
+        )
+    })?;
+    println!("{text}");
+    Ok(())
+}
+
+/// Parses `500ms`, `5s`, `2m`, or `1h`.
+pub fn parse_duration(text: &str) -> Result<Duration, String> {
+    let t = text.trim();
+    let (num, unit) = if let Some(v) = t.strip_suffix("ms") {
+        (v, "ms")
+    } else if let Some(v) = t.strip_suffix('s') {
+        (v, "s")
+    } else if let Some(v) = t.strip_suffix('m') {
+        (v, "m")
+    } else if let Some(v) = t.strip_suffix('h') {
+        (v, "h")
+    } else {
+        (t, "s")
+    };
+    let value: f64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("`{text}` is not a duration, e.g. 500ms, 5s, or 2m"))?;
+    if value < 0.0 {
+        return Err(format!("`{text}` is negative"));
+    }
+    let secs = match unit {
+        "ms" => value / 1000.0,
+        "s" => value,
+        "m" => value * 60.0,
+        "h" => value * 3600.0,
+        _ => value,
+    };
+    Ok(Duration::from_secs_f64(secs))
+}
+
+/// Wraps `std::env::args()` into a readable source command string.
+pub fn command_line() -> String {
+    std::env::args().collect::<Vec<_>>().join(" ")
+}
+
+/// Writes a fact for a successful discovery when the binary is known.
+pub fn record_discovery(
+    binary_id: Option<&str>,
+    kind: &str,
+    key: &str,
+    value: Value,
+    evidence: Option<String>,
+) -> WbResult<Option<i64>> {
+    let Some(binary_id) = binary_id else {
+        return Ok(None);
+    };
+    let mut db = open_db()?;
+    let fact = record_fact(
+        &mut db,
+        binary_id,
+        kind,
+        key,
+        value,
+        FactStatus::Observed,
+        Confidence::Medium,
+        evidence,
+    )?;
+    Ok(Some(fact.id))
+}

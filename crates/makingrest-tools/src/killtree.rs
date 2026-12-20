@@ -96,18 +96,21 @@ pub fn kill_tree_sparing(child: &mut Child, spare: &std::collections::HashSet<u3
 mod windows_tree {
     use std::collections::{HashMap, HashSet};
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
     };
 
     /// Parent process id by process id, for every process running now.
     fn parents() -> HashMap<u32, u32> {
-        table().into_iter().map(|(pid, (ppid, _))| (pid, ppid)).collect()
+        table()
+            .into_iter()
+            .map(|(pid, (ppid, _))| (pid, ppid))
+            .collect()
     }
 
     /// Parent process id and program file name by process id, for every process running

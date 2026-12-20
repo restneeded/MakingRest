@@ -1,0 +1,14 @@
+# Arduino HID line protocol (9600 8N1)
+
+The capture-card fallback writes one ASCII line per action to `[dma] hid_port`:
+
+- `M x y` — move the pointer to absolute capture coordinates (0..width, 0..height)
+- `C x y button` — click (button 1 left, 2 right, 3 middle)
+- `D x1 y1 x2 y2` — press at the first point, move, release
+- `K combo` — key or combination such as `enter`, `ctrl+s`, `shift+tab`
+- `T <hex>` — type UTF-8 text, hex encoded
+- `S x y dx dy` — scroll at a point (wheel notches)
+
+The sketch maps capture coordinates onto its configured screen size and sends absolute
+mouse reports and HID keyboard reports. It is a dumb endpoint: no memory access and no
+agent.

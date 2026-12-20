@@ -136,9 +136,9 @@ impl GitHub {
         };
         let r = format!("/repos/{repo}");
         let n = || {
-            args.get("number")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| format!("`{action}` needs the `number` of the issue or pull request"))
+            args.get("number").and_then(Value::as_u64).ok_or_else(|| {
+                format!("`{action}` needs the `number` of the issue or pull request")
+            })
         };
         let count = args
             .get("n")
@@ -173,7 +173,11 @@ impl GitHub {
             "pulls" => {
                 let q = vec![("state", state), ("per_page", count.to_string())];
                 let pulls = self.get(&format!("{r}/pulls"), &q)?;
-                Ok(lines(&list(&pulls).collect::<Vec<_>>(), "no pull requests", pull_line))
+                Ok(lines(
+                    &list(&pulls).collect::<Vec<_>>(),
+                    "no pull requests",
+                    pull_line,
+                ))
             }
             "pull" => {
                 let number = n()?;
@@ -193,8 +197,11 @@ impl GitHub {
             }
             "pull_diff" => {
                 let number = n()?;
-                self.get_text(&format!("{r}/pulls/{number}"), "application/vnd.github.diff")
-                    .map(|d| clip(&d, ctx.output_cap.max(MAX_BODY) * 2))
+                self.get_text(
+                    &format!("{r}/pulls/{number}"),
+                    "application/vnd.github.diff",
+                )
+                .map(|d| clip(&d, ctx.output_cap.max(MAX_BODY) * 2))
             }
             "checks" => {
                 let sha = match args.get("number").and_then(Value::as_u64) {
@@ -246,7 +253,11 @@ impl GitHub {
                 if action == "search_code" && self.token.is_none() {
                     return Err(format!("searching code {}", no_token()));
                 }
-                let kind = if action == "search_code" { "code" } else { "issues" };
+                let kind = if action == "search_code" {
+                    "code"
+                } else {
+                    "issues"
+                };
                 let q = vec![
                     ("q", format!("{query} repo:{repo}")),
                     ("per_page", count.to_string()),
@@ -254,7 +265,9 @@ impl GitHub {
                 let found = self.get(&format!("/search/{kind}"), &q)?;
                 let items: Vec<&Value> = list(&found["items"]).collect();
                 Ok(if kind == "code" {
-                    lines(&items, "nothing found", |i| i["path"].as_str().unwrap_or("?").to_string())
+                    lines(&items, "nothing found", |i| {
+                        i["path"].as_str().unwrap_or("?").to_string()
+                    })
                 } else {
                     lines(&items, "nothing found", |i| {
                         if i.get("pull_request").is_some() {
@@ -273,7 +286,10 @@ impl GitHub {
                     &format!("{r}/issues/{number}/comments"),
                     json!({ "body": body }),
                 )?;
-                Ok(format!("commented: {}", made["html_url"].as_str().unwrap_or("")))
+                Ok(format!(
+                    "commented: {}",
+                    made["html_url"].as_str().unwrap_or("")
+                ))
             }
             "create_issue" => {
                 let title = text(args, "title").ok_or("an issue needs a `title`")?;
@@ -292,8 +308,7 @@ impl GitHub {
                 let title = text(args, "title").ok_or("a pull request needs a `title`")?;
                 let head = match text(args, "head") {
                     Some(h) => h.to_string(),
-                    None => current_branch(ctx)
-                        .ok_or("HEAD is not on a branch, so give `head`")?,
+                    None => current_branch(ctx).ok_or("HEAD is not on a branch, so give `head`")?,
                 };
                 let base = match text(args, "base") {
                     Some(b) => b.to_string(),
@@ -432,17 +447,25 @@ fn describe(error: ureq::Error, has_token: bool) -> String {
                 .and_then(|t| serde_json::from_str::<Value>(&t).ok())
                 .and_then(|v| v["message"].as_str().map(String::from))
                 .unwrap_or_default();
-            let said = if said.is_empty() { String::new() } else { format!(": {said}") };
+            let said = if said.is_empty() {
+                String::new()
+            } else {
+                format!(": {said}")
+            };
             match code {
                 401 => format!("GitHub refused the token (401){said}"),
                 403 | 429 if limited => format!(
                     "GitHub's rate limit is used up{}",
-                    if has_token { ", try again later" } else { "; a token raises it" }
+                    if has_token {
+                        ", try again later"
+                    } else {
+                        "; a token raises it"
+                    }
                 ),
                 403 => format!("GitHub refused this (403){said}"),
-                404 if !has_token => format!(
-                    "not found (404). A private repository needs a GitHub token{said}"
-                ),
+                404 if !has_token => {
+                    format!("not found (404). A private repository needs a GitHub token{said}")
+                }
                 404 => format!("not found (404), or the token cannot see it{said}"),
                 code => format!("GitHub answered {code}{said}"),
             }
@@ -474,8 +497,14 @@ fn day(value: &Value) -> &str {
 }
 
 fn labels(item: &Value) -> String {
-    let names: Vec<&str> = list(&item["labels"]).filter_map(|l| l["name"].as_str()).collect();
-    if names.is_empty() { String::new() } else { format!(" [{}]", names.join(", ")) }
+    let names: Vec<&str> = list(&item["labels"])
+        .filter_map(|l| l["name"].as_str())
+        .collect();
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", names.join(", "))
+    }
 }
 
 fn issue_line(i: &Value) -> String {
@@ -501,7 +530,11 @@ fn pull_line(p: &Value) -> String {
         p["number"],
         p["title"].as_str().unwrap_or(""),
         p["state"].as_str().unwrap_or("?"),
-        if p["draft"].as_bool() == Some(true) { ", draft" } else { "" },
+        if p["draft"].as_bool() == Some(true) {
+            ", draft"
+        } else {
+            ""
+        },
         p["user"]["login"].as_str().unwrap_or("?"),
         day(&p["updated_at"]),
         labels(p)
@@ -512,8 +545,16 @@ fn show_repo(v: &Value) -> String {
     format!(
         "{} ({}{}): {}\ndefault branch {}, {} stars, {} forks, {} open issues and pull requests\n{}",
         v["full_name"].as_str().unwrap_or("?"),
-        if v["private"].as_bool() == Some(true) { "private" } else { "public" },
-        if v["archived"].as_bool() == Some(true) { ", archived" } else { "" },
+        if v["private"].as_bool() == Some(true) {
+            "private"
+        } else {
+            "public"
+        },
+        if v["archived"].as_bool() == Some(true) {
+            ", archived"
+        } else {
+            ""
+        },
         v["description"].as_str().unwrap_or("no description"),
         v["default_branch"].as_str().unwrap_or("?"),
         v["stargazers_count"].as_u64().unwrap_or(0),
@@ -575,8 +616,16 @@ fn show_reviews(reviews: &Value) -> String {
             format!(
                 "{} {}{}",
                 r["user"]["login"].as_str().unwrap_or("?"),
-                r["state"].as_str().unwrap_or("?").to_lowercase().replace('_', " "),
-                if body.is_empty() { String::new() } else { format!(": {}", clip(body, MAX_BODY)) }
+                r["state"]
+                    .as_str()
+                    .unwrap_or("?")
+                    .to_lowercase()
+                    .replace('_', " "),
+                if body.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", clip(body, MAX_BODY))
+                }
             )
         })
         .collect();
@@ -597,7 +646,10 @@ fn show_checks(sha: &str, runs: &Value, status: &Value) -> String {
         out.push(format!(
             "{result}: {} {}",
             run["name"].as_str().unwrap_or("?"),
-            run["details_url"].as_str().or(run["html_url"].as_str()).unwrap_or("")
+            run["details_url"]
+                .as_str()
+                .or(run["html_url"].as_str())
+                .unwrap_or("")
         ));
     }
     for s in list(&status["statuses"]) {
@@ -642,7 +694,8 @@ fn check_repo(repo: &str) -> Result<String, String> {
         !s.is_empty()
             && s != "."
             && s != ".."
-            && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
     };
     match repo.trim().trim_end_matches(".git").split_once('/') {
         Some((owner, name)) if ok(owner) && ok(name) => Ok(format!("{owner}/{name}")),
@@ -655,8 +708,12 @@ fn origin_repo(ctx: &ToolContext) -> Result<String, String> {
     let url = git(ctx, &["remote", "get-url", "origin"]).map_err(|_| {
         "this folder has no origin remote, so name the repository as `repo`, owner/name".to_string()
     })?;
-    parse_remote(url.trim())
-        .ok_or_else(|| format!("the origin remote `{}` is not a GitHub repository; name one as `repo`", url.trim()))
+    parse_remote(url.trim()).ok_or_else(|| {
+        format!(
+            "the origin remote `{}` is not a GitHub repository; name one as `repo`",
+            url.trim()
+        )
+    })
 }
 
 /// owner/name from a remote URL: https, ssh, or scp style.
@@ -750,23 +807,41 @@ mod tests {
 
         let issues = run(json!({"action": "issues", "repo": "o/r"}));
         assert!(issues.ok, "{}", issues.content);
-        assert_eq!(issues.content, "#3 Crash on start (open, by ana, 1 comments, updated 2026-12-01) [bug]");
+        assert_eq!(
+            issues.content,
+            "#3 Crash on start (open, by ana, 1 comments, updated 2026-12-01) [bug]"
+        );
         let one = run(json!({"action": "issue", "repo": "o/r", "number": 3}));
-        assert!(one.content.contains("It crashes.") && one.content.contains("cy on 2026-12-03:\nSame here"));
+        assert!(
+            one.content.contains("It crashes.")
+                && one.content.contains("cy on 2026-12-03:\nSame here")
+        );
         let pr = run(json!({"action": "pull", "repo": "o/r", "number": 7}));
         assert!(pr.content.contains("fix into main"), "{}", pr.content);
-        assert!(pr.content.contains("modified src/main.rs +2 -1") && pr.content.contains("di approved"));
+        assert!(
+            pr.content.contains("modified src/main.rs +2 -1") && pr.content.contains("di approved")
+        );
         let checks = run(json!({"action": "checks", "repo": "o/r", "number": 7}));
-        assert!(checks.content.contains("failure: test https://ci/1"), "{}", checks.content);
+        assert!(
+            checks.content.contains("failure: test https://ci/1"),
+            "{}",
+            checks.content
+        );
 
         let seen = server.seen.lock().unwrap();
-        assert!(seen.iter().all(|r| r.contains("Bearer t0k") && r.to_lowercase().contains("x-github-api-version")));
+        assert!(
+            seen.iter()
+                .all(|r| r.contains("Bearer t0k")
+                    && r.to_lowercase().contains("x-github-api-version"))
+        );
     }
 
     #[test]
     fn writes_need_permission_and_a_token() {
         let server = serve(vec![(
-            "/repos/o/r/issues/3/comments", 201, "application/json",
+            "/repos/o/r/issues/3/comments",
+            201,
+            "application/json",
             json!({"html_url": "https://github.com/o/r/issues/3#c1"}).to_string(),
         )]);
         let args = json!({"action": "comment", "repo": "o/r", "number": 3, "body": "Fixed in #7"});
@@ -775,20 +850,41 @@ mod tests {
         assert!(!refused.ok && refused.content.contains("turned off"));
         assert!(!off.spec().description.contains("create_pull"));
         let tokenless = GitHub::at(server.base.clone(), None, true);
-        assert!(tokenless.call(&ctx(), &args).content.contains("needs a GitHub token"));
+        assert!(
+            tokenless
+                .call(&ctx(), &args)
+                .content
+                .contains("needs a GitHub token")
+        );
         let on = GitHub::at(server.base.clone(), Some("t".into()), true);
         let made = on.call(&ctx(), &args);
-        assert!(made.ok && made.content.contains("issues/3#c1"), "{}", made.content);
+        assert!(
+            made.ok && made.content.contains("issues/3#c1"),
+            "{}",
+            made.content
+        );
         let posted = server.seen.lock().unwrap().last().unwrap().clone();
         assert!(posted.starts_with("POST ") && posted.contains("Fixed in #7"));
     }
 
     #[test]
     fn errors_say_what_to_do() {
-        let server = serve(vec![("/repos/o/private", 404, "application/json", json!({"message": "Not Found"}).to_string())]);
+        let server = serve(vec![(
+            "/repos/o/private",
+            404,
+            "application/json",
+            json!({"message": "Not Found"}).to_string(),
+        )]);
         let hub = GitHub::at(server.base.clone(), None, false);
         let missing = hub.call(&ctx(), &json!({"action": "repo", "repo": "o/private"}));
-        assert!(!missing.ok && missing.content.contains("private repository needs a GitHub token"), "{}", missing.content);
+        assert!(
+            !missing.ok
+                && missing
+                    .content
+                    .contains("private repository needs a GitHub token"),
+            "{}",
+            missing.content
+        );
         let unknown = hub.call(&ctx(), &json!({"action": "merge", "repo": "o/r"}));
         assert!(unknown.content.contains("unknown action"));
     }

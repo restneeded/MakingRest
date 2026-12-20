@@ -1,0 +1,364 @@
+//! Snapshots and diffs for goal-to-field. A snapshot stores readable, committed regions
+//! (optionally only one module) so a before/after action can be compared without scanning
+//! the entire address space on every step.
+
+use crate::roots::{MemoryAccess, ModuleInfo};
+use makingrest_wbcore::{TypedFailure, WbResult};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Snapshot file schema.
+pub const SNAPSHOT_SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotRegion {
+    pub base: u64,
+    pub size: u64,
+    pub protection: String,
+    pub kind: String,
+    #[serde(with = "hex_bytes")]
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub schema: u32,
+    pub tag: String,
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_id: Option<String>,
+    pub taken_at: u64,
+    pub modules: Vec<ModuleInfo>,
+    pub regions: Vec<SnapshotRegion>,
+    pub bytes: u64,
+    pub truncated: bool,
+}
+
+impl Snapshot {
+    pub fn save(&self, path: &Path) -> WbResult<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                TypedFailure::new(
+                    "SnapshotWriteFailed",
+                    format!("could not create {}: {e}", parent.display()),
+                    "check the workbench folder is writable",
+                )
+            })?;
+        }
+        let text = serde_json::to_string(self).map_err(|e| {
+            TypedFailure::new("SnapshotWriteFailed", e.to_string(), "report this as a bug")
+        })?;
+        std::fs::write(path, text).map_err(|e| {
+            TypedFailure::new(
+                "SnapshotWriteFailed",
+                format!("could not write {}: {e}", path.display()),
+                "check the workbench folder is writable",
+            )
+        })
+    }
+
+    pub fn load(path: &Path) -> WbResult<Self> {
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            TypedFailure::new(
+                "SnapshotReadFailed",
+                format!("could not read snapshot {}: {e}", path.display()),
+                "run `makingrest-wb mem snap` again",
+            )
+        })?;
+        serde_json::from_str(&text).map_err(|e| {
+            TypedFailure::new(
+                "SnapshotInvalid",
+                format!("snapshot {} is not valid JSON: {e}", path.display()),
+                "run `makingrest-wb mem snap` again",
+            )
+        })
+    }
+}
+
+/// Captures readable committed regions. `module` limits capture to one module's range;
+/// `max_region_bytes` clips a single region and `max_total_bytes` stops the snapshot.
+pub fn snapshot(
+    root: &dyn MemoryAccess,
+    tag: &str,
+    binary_id: Option<String>,
+    module: Option<&str>,
+    max_region_bytes: usize,
+    max_total_bytes: usize,
+) -> WbResult<Snapshot> {
+    let modules = root.modules().unwrap_or_default();
+    let range = match module {
+        Some(name) => {
+            let m = crate::roots::find_module(&modules, name)?;
+            Some((m.base, m.base.saturating_add(m.size)))
+        }
+        None => None,
+    };
+    let regions = root.regions()?;
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    let mut truncated = false;
+    for region in regions {
+        if total >= max_total_bytes {
+            truncated = true;
+            break;
+        }
+        if !region.readable() || region.protection.contains("guard") || region.size == 0 {
+            continue;
+        }
+        let (start, end) = match range {
+            Some((lo, hi)) => {
+                let s = region.base.max(lo);
+                let e = region.base.saturating_add(region.size).min(hi);
+                if e <= s {
+                    continue;
+                }
+                (s, e)
+            }
+            None => (region.base, region.base.saturating_add(region.size)),
+        };
+        let mut want = (end - start) as usize;
+        if want > max_region_bytes {
+            want = max_region_bytes;
+            truncated = true;
+        }
+        if total + want > max_total_bytes {
+            want = max_total_bytes - total;
+            truncated = true;
+        }
+        if want == 0 {
+            continue;
+        }
+        let bytes = match root.read(start, want) {
+            Ok(bytes) if !bytes.is_empty() => bytes,
+            _ => continue,
+        };
+        total += bytes.len();
+        out.push(SnapshotRegion {
+            base: start,
+            size: bytes.len() as u64,
+            protection: region.protection,
+            kind: region.kind,
+            bytes,
+        });
+    }
+    Ok(Snapshot {
+        schema: SNAPSHOT_SCHEMA,
+        tag: tag.to_string(),
+        pid: root.info().pid.unwrap_or(0),
+        binary_id,
+        taken_at: makingrest_wbcore::error::now_ms(),
+        modules,
+        regions: out,
+        bytes: total as u64,
+        truncated,
+    })
+}
+
+/// Which changes to report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiffFilter {
+    /// Minimum absolute integer delta. Default 1.
+    #[serde(default = "one")]
+    pub int_delta_min: u64,
+    /// Minimum absolute float difference. Default 0.0001.
+    #[serde(default = "float_eps")]
+    pub float_eps: f32,
+    /// Report pointer-looking values. Default true.
+    #[serde(default = "yes")]
+    pub pointers: bool,
+    /// Maximum results. Default 256.
+    #[serde(default = "max_results")]
+    pub max_results: usize,
+    /// Restrict reporting to one module name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
+}
+
+fn one() -> u64 {
+    1
+}
+fn float_eps() -> f32 {
+    0.0001
+}
+fn yes() -> bool {
+    true
+}
+fn max_results() -> usize {
+    256
+}
+
+impl Default for DiffFilter {
+    fn default() -> Self {
+        Self {
+            int_delta_min: 1,
+            float_eps: 0.0001,
+            pointers: true,
+            max_results: 256,
+            module: None,
+        }
+    }
+}
+
+/// One changed address. Values are interpreted as both u32 and f32 at the same address.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    pub address: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rva: Option<u64>,
+    pub size: u32,
+    pub old: u32,
+    pub new: u32,
+    pub delta: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_f32: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_f32: Option<f32>,
+    pub pointer_like: bool,
+}
+
+/// Returned when two snapshots have no qualifying change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoChange {
+    pub regions_scanned: usize,
+    pub bytes_compared: u64,
+}
+
+/// Result of comparing two snapshots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiffResult {
+    pub changes: Vec<Change>,
+    pub regions_scanned: usize,
+    pub bytes_compared: u64,
+    pub addresses_scanned: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_change: Option<NoChange>,
+}
+
+/// Compares every region present in both snapshots at the same base. Aligned 4-byte
+/// values are filtered by integer delta, float epsilon, and pointer shape.
+pub fn diff(before: &Snapshot, after: &Snapshot, filter: &DiffFilter) -> DiffResult {
+    let module_filter = filter.module.as_deref().map(|s| s.to_ascii_lowercase());
+    let mut changes = Vec::new();
+    let mut regions_scanned = 0usize;
+    let mut bytes_compared = 0u64;
+    let mut addresses_scanned = 0u64;
+    let mut by_base: std::collections::HashMap<u64, &SnapshotRegion> =
+        std::collections::HashMap::new();
+    for r in &after.regions {
+        by_base.insert(r.base, r);
+    }
+    for old_region in &before.regions {
+        let Some(new_region) = by_base.get(&old_region.base) else {
+            continue;
+        };
+        let len = old_region.bytes.len().min(new_region.bytes.len());
+        if len < 4 {
+            continue;
+        }
+        regions_scanned += 1;
+        bytes_compared += len as u64;
+        let old = &old_region.bytes;
+        let new = &new_region.bytes;
+        for off in (0..=len - 4).step_by(4) {
+            addresses_scanned += 1;
+            let ob = &old[off..off + 4];
+            let nb = &new[off..off + 4];
+            if ob == nb {
+                continue;
+            }
+            let old_u = u32::from_le_bytes(ob.try_into().unwrap());
+            let new_u = u32::from_le_bytes(nb.try_into().unwrap());
+            let old_f = f32::from_le_bytes(ob.try_into().unwrap());
+            let new_f = f32::from_le_bytes(nb.try_into().unwrap());
+            let addr = old_region.base + off as u64;
+            if let Some(want) = &module_filter {
+                let name = module_at(&before.modules, addr)
+                    .map(|m| m.name.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if &name != want {
+                    continue;
+                }
+            }
+            let int_delta = (new_u as i64) - (old_u as i64);
+            let int_hit = (int_delta.unsigned_abs()) >= filter.int_delta_min.max(1);
+            let float_hit = old_f.is_finite()
+                && new_f.is_finite()
+                && old_f != new_f
+                && ((new_f - old_f).abs()) >= filter.float_eps;
+            let pointer_like = filter.pointers && looks_like_pointer(old, new, off, len);
+            if !(int_hit || float_hit || pointer_like) {
+                continue;
+            }
+            let module = module_at(&before.modules, addr).cloned();
+            changes.push(Change {
+                address: addr,
+                module: module.as_ref().map(|m| m.name.clone()),
+                rva: module.as_ref().map(|m| addr - m.base),
+                size: 4,
+                old: old_u,
+                new: new_u,
+                delta: int_delta,
+                old_f32: old_f.is_finite().then_some(old_f),
+                new_f32: new_f.is_finite().then_some(new_f),
+                pointer_like,
+            });
+            if changes.len() >= filter.max_results {
+                break;
+            }
+        }
+        if changes.len() >= filter.max_results {
+            break;
+        }
+    }
+    changes.sort_by_key(|c| c.address);
+    let no_change = if changes.is_empty() {
+        Some(NoChange {
+            regions_scanned,
+            bytes_compared,
+        })
+    } else {
+        None
+    };
+    DiffResult {
+        changes,
+        regions_scanned,
+        bytes_compared,
+        addresses_scanned,
+        no_change,
+    }
+}
+
+fn looks_like_pointer(old: &[u8], new: &[u8], off: usize, len: usize) -> bool {
+    if off + 8 > len {
+        return false;
+    }
+    let o = u64::from_le_bytes(old[off..off + 8].try_into().unwrap());
+    let n = u64::from_le_bytes(new[off..off + 8].try_into().unwrap());
+    let plausible = |v: u64| (0x1_0000..=0x0000_7fff_ffff_ffff).contains(&v) && v.is_multiple_of(8);
+    o != n && (plausible(n) || plausible(o))
+}
+
+fn module_at(modules: &[ModuleInfo], addr: u64) -> Option<&ModuleInfo> {
+    modules
+        .iter()
+        .filter(|m| addr >= m.base && addr < m.base.saturating_add(m.size))
+        .max_by_key(|m| m.base)
+}
+
+/// Hex encoding for snapshot bytes (kept in one place so files stay readable).
+mod hex_bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&makingrest_wbcore::ids::hex(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(d)?;
+        makingrest_wbcore::ids::unhex(&text).map_err(serde::de::Error::custom)
+    }
+}

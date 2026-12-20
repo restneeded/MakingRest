@@ -1,0 +1,2 @@
+# Windows.Media.Ocr (Windows 10+). No binaries ship for OCR; Desktop::read_text uses
+# the OS recognizer and returns ControlError::Unsupported when its language pack is absent.

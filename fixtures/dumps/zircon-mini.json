@@ -1,0 +1,30 @@
+{
+  "engine": "unreal",
+  "source": "zircon@0.10.0",
+  "classes": [
+    {
+      "name": "Entity",
+      "size": 48,
+      "fields": [
+        { "name": "vtable", "offset": "0x0", "ty": "ptr", "size": 8 },
+        { "name": "id", "offset": "0x8", "ty": "u32", "size": 4 },
+        { "name": "team", "offset": "0xC", "ty": "u8", "size": 1 }
+      ]
+    },
+    {
+      "name": "Player",
+      "parent": "Entity",
+      "size": 96,
+      "fields": [
+        { "name": "health", "offset": "0x10", "ty": "f32", "size": 4 },
+        { "name": "max_health", "offset": "0x14", "ty": "f32", "size": 4 },
+        { "name": "position", "offset": "0x18", "ty": "Vec3", "size": 12 },
+        { "name": "inventory", "offset": "0x28", "ty": "ptr", "size": 8 },
+        { "name": "name", "offset": "0x30", "ty": "wstr", "size": 0 }
+      ]
+    }
+  ],
+  "enums": [
+    { "name": "ETeam", "values": [["Blue", 0], ["Red", 1]] }
+  ]
+}

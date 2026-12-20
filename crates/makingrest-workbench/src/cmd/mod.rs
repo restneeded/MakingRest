@@ -1,0 +1,15 @@
+//! The workbench subcommands.
+
+pub mod agent;
+pub mod ce;
+pub mod db;
+pub mod dma;
+pub mod dump;
+pub mod launch;
+pub mod mem;
+pub mod mode;
+pub mod payload;
+pub mod session;
+pub mod statics;
+pub mod target;
+pub mod verify;

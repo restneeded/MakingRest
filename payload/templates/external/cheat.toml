@@ -1,0 +1,9 @@
+# MakingRest external cheat scaffold
+# Build with: makingrest-wb build --spec cheat.toml
+mode = "external"
+arch = "x64"
+sources = ["main.cpp"]
+defines = ["WIN32_LEAN_AND_MEAN"]
+output = "cheat.exe"
+# overlay = true
+# libraries = ["user32"]

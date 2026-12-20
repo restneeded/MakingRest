@@ -159,6 +159,13 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
   };
   renderBudget();
 
+  const modeBox = h("div.seg");
+  const renderMode = () => {
+    const b = (v: string, text: string) => h(`button${(d.workbench_mode || "external") === v ? ".on" : ""}`, { type: "button", onclick: () => { d.workbench_mode = v; renderMode(); } }, text);
+    clear(modeBox, b("external", "External"), b("internal", "Internal"), b("dma", "DMA"));
+  };
+  renderMode();
+
   const saveBtn = h("button.btn.btn-dark", { onclick: async () => {
     clear(status);
     const clean = (xs: string[]) => xs.map((x) => x.trim()).filter(Boolean);
@@ -246,6 +253,9 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
       row("Reverse engineering mode", "Runs get tools to inspect programs, decompile them with REA, and diagnose crash dumps. Off, runs carry none of these tools. A single run can still turn it on with --re.",
         sw(() => d.re_mode, (v) => (d.re_mode = v))),
       row("REA", "The analysis backend for decompiling, with the Ghidra engine and the JDK it runs on. Install fetches the pinned versions once into MakingRest's tools folder in your local app data and checks each download. Crash dumps and the local views work without it.", reCard())),
+    h("section",
+      h("div.section-title", h("span.num", "VIII"), h("h2", "Game workbench")),
+      row("Default cheat mode", "External builds a separate EXE, internal builds a DLL plus a loader the model writes, and DMA reads through a card with the paired agent or a capture-card plus Arduino-HID fallback. A single run can override this under More options.", modeBox)),
     h("div", { style: "display:flex;gap:calc(12px * var(--space));align-items:center" }, saveBtn, h("span.hint", `Saved to ${s.config_path}`)),
     status,
   );

@@ -656,7 +656,13 @@ impl CaptureState {
         if ok
             && matches!(
                 tool,
-                "read_file" | "web_fetch" | "web_search" | "git_show" | "git_diff" | "git_log" | "github"
+                "read_file"
+                    | "web_fetch"
+                    | "web_search"
+                    | "git_show"
+                    | "git_diff"
+                    | "git_log"
+                    | "github"
             )
         {
             self.sources.push(SourceText {
@@ -1366,12 +1372,19 @@ mod tests {
         state.on_check_failed(1, 1);
         state.on_check_passed(3, 9, 1, "python check.py", &ledger);
         assert!(state.pending_wins.is_empty(), "{:?}", state.pending_wins);
-        note(&mut ledger, "edit_file calc/ops.py: replace \"a\" with \"b\"", 4);
+        note(
+            &mut ledger,
+            "edit_file calc/ops.py: replace \"a\" with \"b\"",
+            4,
+        );
         state.on_check_failed(5, 1);
         state.on_check_passed(6, 12, 1, "python check.py", &ledger);
         assert_eq!(state.pending_wins.len(), 1);
         let action = &state.pending_wins[0].action;
-        assert!(action.starts_with("this worked: edit_file calc/ops.py"), "{action}");
+        assert!(
+            action.starts_with("this worked: edit_file calc/ops.py"),
+            "{action}"
+        );
         assert!(!action.contains("read_file"), "{action}");
     }
 

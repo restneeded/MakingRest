@@ -142,7 +142,7 @@ fn thousands(value: u64) -> String {
     let digits = value.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -200,7 +200,7 @@ impl Audit {
             ));
         }
         let mut tools: Vec<(&String, &ToolAudit)> = self.tools.iter().collect();
-        tools.sort_by(|a, b| b.1.chars.cmp(&a.1.chars));
+        tools.sort_by_key(|(_, tool)| std::cmp::Reverse(tool.chars));
         if !tools.is_empty() {
             out.push_str("tool output sent to the model, most first:\n");
             for (name, tool) in tools.iter().take(10) {

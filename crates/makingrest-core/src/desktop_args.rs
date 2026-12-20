@@ -11,9 +11,8 @@
 //! `computer` call or a batch step, where they cannot be another tool.
 
 use crate::desktop::{
-    APP_TOOL, BATCH_TOOL, BROWSER_TOOL, CLICK_TOOL, CLOSE_TOOL, DRAG_TOOL, FOCUS_TOOL,
-    HOVER_TOOL, KEY_TOOL, LIST_WINDOWS_TOOL, SCREENSHOT_TOOL, SCROLL_TOOL, TYPE_TOOL,
-    UI_TREE_TOOL, WAIT_TOOL,
+    APP_TOOL, BATCH_TOOL, BROWSER_TOOL, CLICK_TOOL, CLOSE_TOOL, DRAG_TOOL, FOCUS_TOOL, HOVER_TOOL,
+    KEY_TOOL, LIST_WINDOWS_TOOL, SCREENSHOT_TOOL, SCROLL_TOOL, TYPE_TOOL, UI_TREE_TOOL, WAIT_TOOL,
 };
 use makingrest_control::parse_combo;
 use serde_json::{Map, Value, json};
@@ -32,9 +31,7 @@ pub fn tool_name(name: &str) -> Option<&'static str> {
         "click" | "left_click" | "mouse_click" | "right_click" | "middle_click"
         | "double_click" | "triple_click" | "click_element" => CLICK_TOOL,
         "type_text" | "input_text" | "enter_text" | "type_into" => TYPE_TOOL,
-        "press_key" | "press_keys" | "keypress" | "key_press" | "hotkey" | "send_keys" => {
-            KEY_TOOL
-        }
+        "press_key" | "press_keys" | "keypress" | "key_press" | "hotkey" | "send_keys" => KEY_TOOL,
         "scroll" | "mouse_scroll" | "scroll_wheel" => SCROLL_TOOL,
         "drag" | "left_click_drag" | "drag_and_drop" | "mouse_drag" => DRAG_TOOL,
         "hover" | "mouse_move" | "move_mouse" | "mouse_over" => HOVER_TOOL,
@@ -101,10 +98,16 @@ pub fn read_call(name: &str, args: &Value) -> Option<Result<(&'static str, Value
         };
         let mut rest = args.as_object().cloned().unwrap_or_default();
         rest.remove("action");
-        return Some(Ok((tool, arguments(tool, name_presets(action), Value::Object(rest)))));
+        return Some(Ok((
+            tool,
+            arguments(tool, name_presets(action), Value::Object(rest)),
+        )));
     }
     let tool = tool_name(name)?;
-    Some(Ok((tool, arguments(tool, name_presets(name), args.clone()))))
+    Some(Ok((
+        tool,
+        arguments(tool, name_presets(name), args.clone()),
+    )))
 }
 
 /// Arguments a name carries on its own: a right click is a click with the right button.
@@ -148,7 +151,10 @@ fn pair(v: &Value) -> Option<(f64, f64)> {
         Value::Array(a) if a.len() == 2 => Some((num(&a[0])?, num(&a[1])?)),
         Value::Object(o) => Some((num(o.get("x")?)?, num(o.get("y")?)?)),
         Value::String(s) => {
-            let inner = s.trim().trim_start_matches(['(', '[']).trim_end_matches([')', ']']);
+            let inner = s
+                .trim()
+                .trim_start_matches(['(', '['])
+                .trim_end_matches([')', ']']);
             let mut parts = inner.split(',').map(|p| p.trim().parse::<f64>());
             match (parts.next(), parts.next(), parts.next()) {
                 (Some(Ok(x)), Some(Ok(y)), None) => Some((x, y)),
@@ -160,7 +166,9 @@ fn pair(v: &Value) -> Option<(f64, f64)> {
 }
 
 fn take(out: &mut Map<String, Value>, keys: &[&str]) -> Option<Value> {
-    keys.iter().find_map(|k| out.remove(*k)).filter(|v| !v.is_null())
+    keys.iter()
+        .find_map(|k| out.remove(*k))
+        .filter(|v| !v.is_null())
 }
 
 fn set_number(out: &mut Map<String, Value>, key: &str, value: f64) {
@@ -212,7 +220,11 @@ fn element(out: &mut Map<String, Value>) {
     let text = match &found {
         Value::Number(n) => format!("e{n}"),
         Value::String(s) => {
-            let s = s.trim().trim_start_matches('[').trim_end_matches(']').trim();
+            let s = s
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim();
             if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) {
                 format!("e{s}")
             } else {
@@ -242,9 +254,12 @@ fn clicks(out: &mut Map<String, Value>) {
     if out.remove("double_click").and_then(|v| v.as_bool()) == Some(true) {
         out.insert("clicks".into(), json!(2));
     }
-    if let Some(n) = take(out, &["clicks", "click_count", "num_clicks", "count", "times"])
-        .as_ref()
-        .and_then(num)
+    if let Some(n) = take(
+        out,
+        &["clicks", "click_count", "num_clicks", "count", "times"],
+    )
+    .as_ref()
+    .and_then(num)
     {
         set_number(out, "clicks", n.clamp(1.0, 3.0));
     }
@@ -252,7 +267,10 @@ fn clicks(out: &mut Map<String, Value>) {
 
 fn text(out: &mut Map<String, Value>) {
     if !out.get("text").is_some_and(Value::is_string)
-        && let Some(found) = take(out, &["text", "content", "value", "string", "input", "chars"])
+        && let Some(found) = take(
+            out,
+            &["text", "content", "value", "string", "input", "chars"],
+        )
     {
         let found = match found {
             Value::String(s) => s,
@@ -268,7 +286,16 @@ fn text(out: &mut Map<String, Value>) {
 fn keys(out: &mut Map<String, Value>) {
     let found = take(
         out,
-        &["keys", "key", "combo", "hotkey", "shortcut", "keys_to_press", "text", "value"],
+        &[
+            "keys",
+            "key",
+            "combo",
+            "hotkey",
+            "shortcut",
+            "keys_to_press",
+            "text",
+            "value",
+        ],
     );
     let joined = match found {
         Some(Value::String(s)) => s,
@@ -312,8 +339,14 @@ fn notches(v: f64) -> f64 {
 
 fn scroll(out: &mut Map<String, Value>) {
     for (ours, others) in [
-        ("dy", ["scroll_y", "delta_y", "deltaY", "y_delta", "scroll_dy"]),
-        ("dx", ["scroll_x", "delta_x", "deltaX", "x_delta", "scroll_dx"]),
+        (
+            "dy",
+            ["scroll_y", "delta_y", "deltaY", "y_delta", "scroll_dy"],
+        ),
+        (
+            "dx",
+            ["scroll_x", "delta_x", "deltaX", "x_delta", "scroll_dx"],
+        ),
     ] {
         if let Some(n) = out.get(ours).and_then(num) {
             set_number(out, ours, n);
@@ -329,7 +362,15 @@ fn scroll(out: &mut Map<String, Value>) {
     };
     let amount = take(
         out,
-        &["amount", "scroll_amount", "clicks", "notches", "steps", "ticks", "distance"],
+        &[
+            "amount",
+            "scroll_amount",
+            "clicks",
+            "notches",
+            "steps",
+            "ticks",
+            "distance",
+        ],
     )
     .as_ref()
     .and_then(num)
@@ -342,7 +383,10 @@ fn scroll(out: &mut Map<String, Value>) {
         "left" => ("dx", -1.0),
         _ => return,
     };
-    if !out.get(key).is_some_and(|v| v.as_i64().is_some_and(|n| n != 0)) {
+    if !out
+        .get(key)
+        .is_some_and(|v| v.as_i64().is_some_and(|n| n != 0))
+    {
         set_number(out, key, sign * amount.max(1.0));
     }
 }
@@ -446,7 +490,17 @@ fn app(out: &mut Map<String, Value>) {
     if !out.contains_key("path")
         && let Some(path) = take(
             out,
-            &["app", "program", "exe", "executable", "application", "app_path", "file", "command", "name"],
+            &[
+                "app",
+                "program",
+                "exe",
+                "executable",
+                "application",
+                "app_path",
+                "file",
+                "command",
+                "name",
+            ],
         )
     {
         out.insert("path".into(), path);
@@ -500,7 +554,9 @@ fn step(raw: Value) -> Value {
         });
     let args = Value::Object(given.unwrap_or(fields));
     match action_name(&name) {
-        Some(tool) => json!({"tool": tool, "arguments": arguments(tool, name_presets(&name), args)}),
+        Some(tool) => {
+            json!({"tool": tool, "arguments": arguments(tool, name_presets(&name), args)})
+        }
         // Left as it was, so the batch can say which step names a tool it cannot run.
         None => json!({"tool": name, "arguments": args}),
     }
@@ -594,15 +650,23 @@ mod tests {
     use super::*;
 
     fn read(name: &str, args: Value) -> (&'static str, Value) {
-        read_call(name, &args).expect("a desktop call").expect("readable")
+        read_call(name, &args)
+            .expect("a desktop call")
+            .expect("readable")
     }
 
     #[test]
     fn the_one_tool_convention_is_read_as_ours() {
-        let (tool, args) = read("computer", json!({"action": "left_click", "coordinate": [120, 340]}));
+        let (tool, args) = read(
+            "computer",
+            json!({"action": "left_click", "coordinate": [120, 340]}),
+        );
         assert_eq!(tool, "click");
         assert_eq!(args, json!({"x": 120, "y": 340}));
-        let (tool, args) = read("computer", json!({"action": "double_click", "coordinate": "(5, 6)"}));
+        let (tool, args) = read(
+            "computer",
+            json!({"action": "double_click", "coordinate": "(5, 6)"}),
+        );
         assert_eq!(tool, "click");
         assert_eq!(args, json!({"x": 5, "y": 6, "clicks": 2}));
         let (tool, args) = read("computer", json!({"action": "type", "text": "hello"}));
@@ -613,48 +677,116 @@ mod tests {
             "computer",
             json!({"action": "scroll", "coordinate": [10, 20], "scroll_direction": "up", "scroll_amount": 5}),
         );
-        assert_eq!((tool, args), ("scroll", json!({"x": 10, "y": 20, "dy": -5})));
+        assert_eq!(
+            (tool, args),
+            ("scroll", json!({"x": 10, "y": 20, "dy": -5}))
+        );
         let (tool, args) = read(
             "computer",
             json!({"action": "left_click_drag", "start_coordinate": [1, 2], "coordinate": [30, 40]}),
         );
         assert_eq!(
             (tool, args),
-            ("drag", json!({"from_x": 1, "from_y": 2, "to_x": 30, "to_y": 40}))
+            (
+                "drag",
+                json!({"from_x": 1, "from_y": 2, "to_x": 30, "to_y": 40})
+            )
         );
-        let (tool, args) = read("computer", json!({"action": "zoom", "region": [100, 50, 300, 250]}));
+        let (tool, args) = read(
+            "computer",
+            json!({"action": "zoom", "region": [100, 50, 300, 250]}),
+        );
         assert_eq!(
             (tool, args),
-            ("screenshot", json!({"x": 100, "y": 50, "width": 200, "height": 200}))
+            (
+                "screenshot",
+                json!({"x": 100, "y": 50, "width": 200, "height": 200})
+            )
         );
-        let (tool, _) = read("computer", json!({"action": "mouse_move", "coordinate": [1, 1]}));
+        let (tool, _) = read(
+            "computer",
+            json!({"action": "mouse_move", "coordinate": [1, 1]}),
+        );
         assert_eq!(tool, "hover");
         assert!(read_call("computer", &json!({})).unwrap().is_err());
-        assert!(read_call("computer", &json!({"action": "dance"})).unwrap().is_err());
+        assert!(
+            read_call("computer", &json!({"action": "dance"}))
+                .unwrap()
+                .is_err()
+        );
     }
 
     #[test]
     fn other_names_and_argument_shapes_are_read_as_ours() {
-        assert_eq!(read("rightClick", json!({"x": "5", "y": 6.4})), ("click", json!({"button": "right", "x": 5, "y": 6})));
-        assert_eq!(read("click", json!({"element_id": 7})), ("click", json!({"element": "e7"})));
-        assert_eq!(read("click", json!({"element": "[e12]"})), ("click", json!({"element": "e12"})));
-        assert_eq!(read("click", json!({"id": "3", "button": "double"})), ("click", json!({"element": "e3", "clicks": 2})));
-        assert_eq!(read("type_text", json!({"content": "hi", "title": "Notepad"})), ("type_text", json!({"text": "hi", "window": "Notepad"})));
+        assert_eq!(
+            read("rightClick", json!({"x": "5", "y": 6.4})),
+            ("click", json!({"button": "right", "x": 5, "y": 6}))
+        );
+        assert_eq!(
+            read("click", json!({"element_id": 7})),
+            ("click", json!({"element": "e7"}))
+        );
+        assert_eq!(
+            read("click", json!({"element": "[e12]"})),
+            ("click", json!({"element": "e12"}))
+        );
+        assert_eq!(
+            read("click", json!({"id": "3", "button": "double"})),
+            ("click", json!({"element": "e3", "clicks": 2}))
+        );
+        assert_eq!(
+            read("type_text", json!({"content": "hi", "title": "Notepad"})),
+            ("type_text", json!({"text": "hi", "window": "Notepad"}))
+        );
         // A list of keys is one combination when it is modifiers then a key, and a
         // sequence otherwise.
-        assert_eq!(read("keypress", json!({"keys": ["CTRL", "A"]})), ("press_key", json!({"keys": "CTRL+A"})));
-        assert_eq!(read("press_key", json!({"keys": ["tab", "tab", "enter"]})), ("press_key", json!({"keys": "tab tab enter"})));
-        assert_eq!(read("press_key", json!({"key": "Down", "times": 4})), ("press_key", json!({"keys": "Down", "repeat": 4})));
+        assert_eq!(
+            read("keypress", json!({"keys": ["CTRL", "A"]})),
+            ("press_key", json!({"keys": "CTRL+A"}))
+        );
+        assert_eq!(
+            read("press_key", json!({"keys": ["tab", "tab", "enter"]})),
+            ("press_key", json!({"keys": "tab tab enter"}))
+        );
+        assert_eq!(
+            read("press_key", json!({"key": "Down", "times": 4})),
+            ("press_key", json!({"keys": "Down", "repeat": 4}))
+        );
         // Pixels are read as notches.
-        assert_eq!(read("scroll", json!({"x": 1, "y": 1, "scroll_y": 300})), ("scroll", json!({"x": 1, "y": 1, "dy": 3})));
-        assert_eq!(read("scroll", json!({"direction": "down"})), ("scroll", json!({"dy": 3})));
-        assert_eq!(read("drag", json!({"path": [[1, 2], [5, 5], [9, 9]]})), ("drag", json!({"from_x": 1, "from_y": 2, "to_x": 9, "to_y": 9})));
-        assert_eq!(read("launch_app", json!({"app": "build/game.exe", "args": "--windowed --fps 30"})), ("open_app", json!({"path": "build/game.exe", "args": ["--windowed", "--fps", "30"]})));
+        assert_eq!(
+            read("scroll", json!({"x": 1, "y": 1, "scroll_y": 300})),
+            ("scroll", json!({"x": 1, "y": 1, "dy": 3}))
+        );
+        assert_eq!(
+            read("scroll", json!({"direction": "down"})),
+            ("scroll", json!({"dy": 3}))
+        );
+        assert_eq!(
+            read("drag", json!({"path": [[1, 2], [5, 5], [9, 9]]})),
+            (
+                "drag",
+                json!({"from_x": 1, "from_y": 2, "to_x": 9, "to_y": 9})
+            )
+        );
+        assert_eq!(
+            read(
+                "launch_app",
+                json!({"app": "build/game.exe", "args": "--windowed --fps 30"})
+            ),
+            (
+                "open_app",
+                json!({"path": "build/game.exe", "args": ["--windowed", "--fps", "30"]})
+            )
+        );
         // Short words are only read inside a computer call or a batch step.
         assert!(read_call("type", &json!({"text": "x"})).is_none());
         assert!(read_call("wait", &json!({})).is_none());
         assert!(read_call("write_file", &json!({})).is_none());
-        assert!(is_desktop_name("computer") && is_desktop_name("double_click") && !is_desktop_name("key"));
+        assert!(
+            is_desktop_name("computer")
+                && is_desktop_name("double_click")
+                && !is_desktop_name("key")
+        );
     }
 
     #[test]
@@ -681,15 +813,27 @@ mod tests {
             ])
         );
         let (_, bare) = read("desktop_batch", json!([{"action": "wait"}]));
-        assert_eq!(bare["actions"], json!([{"tool": "wait_for_screen", "arguments": {}}]));
+        assert_eq!(
+            bare["actions"],
+            json!([{"tool": "wait_for_screen", "arguments": {}}])
+        );
     }
 
     #[test]
     fn key_sequences_are_split_and_checked_first() {
         assert_eq!(key_presses("ctrl+s").unwrap(), vec!["ctrl+s"]);
-        assert_eq!(key_presses("ctrl + shift + s").unwrap(), vec!["ctrl+shift+s"]);
-        assert_eq!(key_presses("Tab Tab Return").unwrap(), vec!["Tab", "Tab", "Return"]);
-        assert_eq!(key_presses("ctrl+a, ctrl+c").unwrap(), vec!["ctrl+a", "ctrl+c"]);
+        assert_eq!(
+            key_presses("ctrl + shift + s").unwrap(),
+            vec!["ctrl+shift+s"]
+        );
+        assert_eq!(
+            key_presses("Tab Tab Return").unwrap(),
+            vec!["Tab", "Tab", "Return"]
+        );
+        assert_eq!(
+            key_presses("ctrl+a, ctrl+c").unwrap(),
+            vec!["ctrl+a", "ctrl+c"]
+        );
         assert_eq!(key_presses("Page Down").unwrap(), vec!["Page_Down"]);
         assert!(key_presses("tab banana enter").is_err());
         assert!(key_presses("").is_err());

@@ -1,0 +1,278 @@
+# Every payload row. All rows ship (source = "bundle"); licenses are not a gate.
+# `built = true` rows are staged from this repository or built here, not downloaded.
+# `url`/`archive`/`sha256`/`size` describe the download for scripts/build-payload.ps1.
+schema = 1
+payload_revision = 1
+
+[entries.makingrest-wb]
+version = "0.0.8"
+kind = "file"
+path = "bin/makingrest-wb.exe"
+entry = "bin/makingrest-wb.exe"
+source = "bundle"
+built = true
+
+[entries.makingrest-agent]
+version = "0.0.8"
+protocol = 1
+kind = "file"
+path = "bin/makingrest-agent.exe"
+entry = "bin/makingrest-agent.exe"
+source = "bundle"
+built = true
+
+[entries.cheat-engine]
+version = "7.5-mr.1"
+kind = "tree"
+path = "tools/cheat-engine"
+entry = "tools/cheat-engine/makingrest-ce.exe"
+source = "bundle"
+built = true
+
+[entries.cheat-engine-driver]
+version = "7.5-mr.1"
+kind = "tree"
+path = "tools/cheat-engine-driver"
+entry = "tools/cheat-engine-driver/makingrest-dbk.inf"
+source = "bundle"
+built = true
+
+[entries.x64dbg]
+version = "2026.05.27"
+kind = "tree"
+path = "tools/x64dbg"
+entry = "tools/x64dbg/release/x64dbg.exe"
+source = "bundle"
+url = "https://github.com/x64dbg/x64dbg/releases/download/2026.05.27/snapshot_2026-05-27_12-11.zip"
+archive = "snapshot_2026-05-27_12-11.zip"
+size = 31526833
+strip = 0
+
+[entries.ghidra]
+version = "12.2"
+kind = "tree"
+path = "tools/ghidra"
+entry = "tools/ghidra/support/analyzeHeadless.bat"
+source = "bundle"
+url = "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip"
+archive = "ghidra_12.2_PUBLIC_20261016.zip"
+sha256 = "2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67"
+size = 569712708
+strip = 1
+runtime = ["jdk"]
+run = ["tools/jdk/bin/java.exe"]
+
+[entries.frida]
+version = "17.32.1"
+kind = "tree"
+path = "tools/frida"
+entry = "tools/frida/frida-inject.exe"
+source = "bundle"
+url = "https://github.com/frida/frida/releases/download/17.32.1/frida-inject-17.32.1-windows-x86_64.exe.xz"
+archive = "frida-inject-17.32.1-windows-x86_64.exe.xz"
+size = 28424720
+strip = 0
+
+[entries.il2cppdumper]
+version = "6.7.46"
+kind = "tree"
+path = "tools/il2cppdumper"
+entry = "tools/il2cppdumper/Il2CppDumper.exe"
+source = "bundle"
+url = "https://github.com/Perfare/Il2CppDumper/releases/download/v6.7.46/Il2CppDumper-net6-win-v6.7.46.zip"
+archive = "Il2CppDumper-net6-win-v6.7.46.zip"
+size = 788161
+strip = 0
+
+[entries.dnspyex]
+version = "6.6.0"
+kind = "tree"
+path = "tools/dnspyex"
+entry = "tools/dnspyex/dnSpy.Console.exe"
+source = "bundle"
+url = "https://github.com/dnSpyEx/dnSpy/releases/download/v6.6.0/dnSpy-net-win64.zip"
+archive = "dnSpy-net-win64.zip"
+size = 99558585
+strip = 0
+
+[entries.ue4ss]
+version = "4.0.0"
+kind = "tree"
+path = "tools/ue4ss"
+entry = "tools/ue4ss/UE4SS.dll"
+source = "bundle"
+url = "https://github.com/UE4SS-RE/RE-UE4SS/releases/download/v4.0.0/UE4SS_v4.0.0.zip"
+archive = "UE4SS_v4.0.0.zip"
+size = 8758673
+strip = 0
+
+[entries.dumper7]
+version = "7.1.0"
+kind = "file"
+path = "tools/dumper7/Dumper-7.dll"
+entry = "tools/dumper7/Dumper-7.dll"
+source = "bundle"
+url = "https://github.com/Encryqed/Dumper-7/releases/download/v7.1.0/Dumper-7.dll"
+size = 1564672
+
+[entries.zircon]
+version = "0.10.0"
+kind = "tree"
+path = "tools/zircon"
+entry = "tools/zircon/zircon.exe"
+source = "bundle"
+url = "https://github.com/TheHolyOneZ/Zircon-Dumper/releases/download/v0.10.0/zircon-0.10.0-win64.zip"
+archive = "zircon-0.10.0-win64.zip"
+size = 4390563
+strip = 0
+
+[entries.lief]
+version = "1.0.0"
+kind = "tree"
+path = "lib/lief"
+entry = "lib/lief"
+source = "bundle"
+url = "https://github.com/lief-project/LIEF/releases/download/1.0.0/LIEF-rs-MT-x86_64-pc-windows-msvc.zip"
+archive = "LIEF-rs-MT-x86_64-pc-windows-msvc.zip"
+size = 19392064
+strip = 1
+
+[entries.capstone]
+version = "6.0.0-Alpha11"
+kind = "tree"
+path = "lib/capstone"
+entry = "lib/capstone"
+source = "bundle"
+url = "https://github.com/capstone-engine/capstone/releases/download/6.0.0-Alpha11/capstone-6.0.0-Alpha11.tar.xz"
+archive = "capstone-6.0.0-Alpha11.tar.xz"
+size = 5914160
+strip = 1
+
+[entries.detect-it-easy]
+version = "3.10"
+kind = "tree"
+path = "tools/die"
+entry = "tools/die/diec.exe"
+source = "bundle"
+url = "https://github.com/horsicq/Detect-It-Easy/releases/download/Beta/die_win64_portable_3.10_x64.zip"
+archive = "die_win64_portable_3.10_x64.zip"
+size = 21055578
+strip = 0
+
+[entries.llvm]
+version = "21.1.0"
+kind = "tree"
+path = "toolchains/llvm"
+entry = "toolchains/llvm/bin/clang++.exe"
+source = "bundle"
+url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.0/LLVM-21.1.0-win64.exe"
+archive = "LLVM-21.1.0-win64.exe"
+size = 374313757
+strip = 0
+
+[entries.imgui]
+version = "1.93.1"
+kind = "tree"
+path = "lib/imgui"
+entry = "lib/imgui"
+source = "bundle"
+url = "https://github.com/ocornut/imgui/archive/refs/tags/v1.93.1.zip"
+archive = "imgui-1.93.1.zip"
+strip = 1
+
+[entries.memprocfs]
+version = "5.19.7"
+kind = "tree"
+path = "tools/memprocfs"
+entry = "tools/memprocfs/MemProcFS.exe"
+source = "bundle"
+url = "https://github.com/ufrisk/MemProcFS/releases/download/v5.19/MemProcFS_files_and_binaries-win_x64-latest.zip"
+archive = "MemProcFS_files_and_binaries-win_x64-latest.zip"
+size = 6866112
+strip = 0
+
+[entries.leechcore]
+version = "2.23.5"
+kind = "tree"
+path = "tools/leechcore"
+entry = "tools/leechcore/leechcore.dll"
+source = "bundle"
+url = "https://github.com/ufrisk/LeechCore/releases/download/v2.23/LeechCore_files_and_binaries_v2.23.5-win_x64-20261102.zip"
+archive = "LeechCore_files_and_binaries_v2.23.5-win_x64-20261102.zip"
+size = 541899
+strip = 0
+
+[entries.dmalibrary]
+version = "11443de"
+kind = "tree"
+path = "lib/dmalibrary"
+entry = "lib/dmalibrary"
+source = "bundle"
+url = "https://github.com/Metick/DMALibrary/archive/11443de4609909b2ac28c53dbdc0fedfd6396495.zip"
+archive = "DMALibrary-11443de4609909b2ac28c53dbdc0fedfd6396495.zip"
+strip = 1
+
+[entries.dma-templates]
+version = "0.0.8"
+kind = "tree"
+path = "templates/dma"
+entry = "templates/dma/cheat.toml"
+source = "bundle"
+built = true
+
+[entries.ocr]
+version = "win10+"
+kind = "file"
+path = "data/ocr.txt"
+entry = "data/ocr.txt"
+source = "bundle"
+built = true
+
+[entries.node]
+version = "26.15.0"
+kind = "tree"
+path = "tools/node"
+entry = "tools/node/node.exe"
+source = "bundle"
+url = "https://nodejs.org/dist/v26.15.0/node-v26.15.0-win-x64.zip"
+archive = "node-v26.15.0-win-x64.zip"
+sha256 = "879421a4c4fc4c77a55c8e12ac1e1dadb3c4d4a52292d89d86a853468ba97f53"
+size = 41178511
+strip = 1
+
+[entries.jdk]
+version = "25.0.5.1+2"
+kind = "tree"
+path = "tools/jdk"
+entry = "tools/jdk/bin/java.exe"
+source = "bundle"
+url = "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_windows_hotspot_25.0.5.1_2.zip"
+archive = "OpenJDK25U-jdk_x64_windows_hotspot_25.0.5.1_2.zip"
+sha256 = "849d380ab0a64d9098e7d3a2de28beb73841c3b255c8284f019ccd8748c5eb5b"
+size = 141295462
+strip = 1
+
+[entries.rea]
+version = "7.1.0"
+kind = "tree"
+path = "tools/rea"
+entry = "tools/rea/node_modules/rea-agents/scripts/rea.mjs"
+source = "bundle"
+built = true
+
+[entries.dokany]
+version = "2.3.1.1000"
+kind = "file"
+path = "tools/dokany/Dokan_x64.msi"
+entry = "tools/dokany/Dokan_x64.msi"
+source = "bundle"
+url = "https://github.com/dokan-dev/dokany/releases/download/v2.3.1.1000/Dokan_x64.msi"
+size = 9269248
+
+[entries.win-sysroot]
+version = "2026.12"
+kind = "tree"
+path = "sysroot/win-x64"
+entry = "sysroot/win-x64/include"
+source = "bundle"
+built = true

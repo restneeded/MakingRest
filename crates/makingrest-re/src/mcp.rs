@@ -516,7 +516,12 @@ mod tests {
         assert_eq!(slept["content"][0]["text"], "slept");
         // The same work without reports is cut off at the limit.
         let silent = client
-            .call_tool("sleep", json!({"ms": 1200}), Duration::from_millis(400), &never)
+            .call_tool(
+                "sleep",
+                json!({"ms": 1200}),
+                Duration::from_millis(400),
+                &never,
+            )
             .unwrap_err();
         assert!(matches!(silent, McpError::Timeout { .. }), "{silent:?}");
     }

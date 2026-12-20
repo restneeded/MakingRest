@@ -22,6 +22,8 @@ interface Draft {
   skipDefaultChecks: boolean; maxSteps: string; maxTime: string; goalFile: string; useFile: boolean;
   // Empty means the default monitor.
   monitor: string;
+  // Workbench mode for this run (empty means the Settings default) and the agent endpoint.
+  mode: string; agentEndpoint: string;
   // Visual goal images, as paths. Not remembered between visits.
   goalImages: string[];
   // Whether More options is open. Its options are used only when it is.
@@ -32,6 +34,7 @@ function loadBlank(): Draft {
   return {
     goalImages: [],
     goal: "", workdir: "", model: "", control: "default", picked: [], monitor: "", executor: "", oneModel: false,
+    mode: "", agentEndpoint: "",
     extraChecks: [], skipDefaultChecks: false, maxSteps: "", maxTime: "", goalFile: "", useFile: false, moreOpen: false,
   };
 }
@@ -42,6 +45,7 @@ function loadDraft(): Draft {
   return {
     goalImages: [],
     goal: "", workdir: "", model: "", control: "default", picked: [], monitor: "", executor: "", oneModel: false,
+    mode: "", agentEndpoint: "",
     extraChecks: [], skipDefaultChecks: false, maxSteps: "", maxTime: "", goalFile: "", useFile: false, moreOpen: false,
     ...saved,
   };
@@ -108,6 +112,7 @@ export function newRunView(app: App): HTMLElement {
     showModelHint();
     showExecutorHint();
     describeDefaults();
+    renderAgent();
   }).catch((e) => clear(summary, h("span.err", errorText(e))));
 
   // ----- start -----
@@ -117,7 +122,7 @@ export function newRunView(app: App): HTMLElement {
     clear(errorBox);
     // A closed More options panel stands for no changes, so nothing hidden is applied.
     const o: Draft = d.moreOpen ? d : { ...loadBlank(), goal: d.goal, goalFile: d.goalFile, useFile: d.useFile, workdir: d.workdir, goalImages: d.goalImages };
-    const def: Defaults = defaults || { model: null, executor: null, allow_control: false, apps: [], windows: [], full_desktop: false, checks: [], visual_checks: [], max_steps: null, max_time: null, git_checkpoints: false, compact_at: null, when_stuck: "normal", monitor: "primary", no_research: false };
+    const def: Defaults = defaults || { model: null, executor: null, effort: null, executor_effort: null, allow_control: false, apps: [], windows: [], full_desktop: false, checks: [], visual_checks: [], max_steps: null, max_time: null, git_checkpoints: false, compact_at: null, when_stuck: "normal", monitor: "primary", no_research: false, no_git: false, github_writes: false, memory_enabled: true, memory_curate: "balanced", capture_self_admissions: true, capture_corrections: true, capture_wins: true, scan_project: true, memory_budget: "normal", re_mode: false, workbench_mode: "external" };
     const extra = o.extraChecks.map((c) => c.trim()).filter(Boolean);
     const picked = o.control === "off" ? [] : o.picked;
     const request: StartRequest = {
@@ -142,6 +147,7 @@ export function newRunView(app: App): HTMLElement {
       goal_images: d.goalImages,
       executor: o.oneModel ? undefined : o.executor || undefined,
       no_executor: o.oneModel,
+      mode: o.mode || undefined,
     };
     const problem = keyProblem(o.model || defaults?.model || "", providers)
       || (o.oneModel ? "" : keyProblem(o.executor || defaults?.executor || "", providers));
@@ -267,15 +273,75 @@ export function newRunView(app: App): HTMLElement {
 
   const workdirInput = h("input.mono", { type: "text", value: d.workdir, placeholder: "Desktop (default)", oninput: (e: Event) => { d.workdir = (e.target as HTMLInputElement).value; save(); describeDefaults(); } }) as HTMLInputElement;
 
+  const modeSelect = h("select", { onchange: (e: Event) => { d.mode = (e.target as HTMLSelectElement).value; save(); renderAgent(); } }) as HTMLSelectElement;
+  for (const [value, text] of [["", "Use my Settings default"], ["external", "External (separate EXE)"], ["internal", "Internal (DLL + loader)"], ["dma", "DMA (card + paired agent)"]]) {
+    modeSelect.append(h("option", { value }, text));
+  }
+  modeSelect.value = d.mode || "";
+  const agentBox = h("div.field");
+  async function renderAgent() {
+    const effective = d.mode || defaults?.workbench_mode || "external";
+    if (effective !== "dma") { clear(agentBox); return; }
+    const ep = h("input.mono", { type: "text", value: d.agentEndpoint || "", placeholder: "192.168.1.20:43655", oninput: (e: Event) => { d.agentEndpoint = (e.target as HTMLInputElement).value; save(); } }) as HTMLInputElement;
+    const status = h("div.hint", "Checking agent\u2026");
+    const codeBox = h("div.hint.mono");
+    const refresh = async () => {
+      try {
+        const st = await api.agentStatus(ep.value.trim() || undefined);
+        const text = st.reachable
+          ? `Agent ${st.agent_version || "?"} reachable (device ${st.device_id || "?"})`
+          : st.paired
+            ? `ModeUnavailable: DMA agent is ${st.status || "unreachable"}. ${st.fix || st.failure?.fix || "check the game PC and firewall"} See the Agent panel below.`
+            : `ModeUnavailable: DMA needs a paired agent. ${st.failure?.fix || "Copy the agent to the game PC and run it, then pair."} Use the Agent panel below, or set [dma] transport = "card_hid".`;
+        clear(status, text);
+      } catch (e) { clear(status, h("span.err", errorText(e))); }
+    };
+    const copyBtn = h("button.btn.btn-line", { onclick: async () => {
+      try {
+        const r = await api.agentCopy("");
+        clear(status, `Copied to ${r.path} (${r.version}, sha256 ${String(r.sha256).slice(0, 16)}\u2026)`);
+      } catch (e) { clear(status, h("span.err", errorText(e))); }
+    } }, "Copy agent to Desktop");
+    const checkBtn = h("button.btn.btn-line", { onclick: refresh }, "Check");
+    const pairBtn = h("button.btn.btn-line", { onclick: async () => {
+      try {
+        const r = await api.agentPairStart(ep.value.trim());
+        clear(codeBox, `Pair code ${r.code} \u2014 compare on the game PC, then press Confirm here`);
+      } catch (e) { clear(codeBox, h("span.err", errorText(e))); }
+    } }, "Pair");
+    const confirmBtn = h("button.btn.btn-dark", { onclick: async () => {
+      try {
+        const r = await api.agentPairConfirm(ep.value.trim());
+        clear(codeBox, `Paired with ${r.device_id} at ${r.endpoint}`);
+        refresh();
+      } catch (e) { clear(codeBox, h("span.err", errorText(e))); }
+    } }, "Confirm");
+    const unpairBtn = h("button.btn.btn-quiet", { onclick: async () => {
+      try { await api.agentUnpair(ep.value.trim() || undefined); clear(codeBox, "Unpaired"); refresh(); }
+      catch (e) { clear(codeBox, h("span.err", errorText(e))); }
+    } }, "Unpair");
+    clear(agentBox,
+      h("div.label", "Paired agent (game PC)"),
+      h("div.inline", ep, copyBtn, checkBtn),
+      h("div.inline", pairBtn, confirmBtn, unpairBtn),
+      status, codeBox,
+      h("div.hint", "Copy the installer to the game PC, run it there, allow it through the firewall, then pair using the six digits shown on both screens. If you refuse the agent, set [dma] transport = \"card_hid\" with a capture card and Arduino HID."));
+    refresh();
+  }
+  renderAgent();
+
   const more = h("details.more", {
       open: d.moreOpen,
-      ontoggle: (e: Event) => { d.moreOpen = (e.target as HTMLDetailsElement).open; save(); showModelHint(); showExecutorHint(); },
+      ontoggle: (e: Event) => { d.moreOpen = (e.target as HTMLDetailsElement).open; save(); showModelHint(); showExecutorHint(); renderAgent(); },
     },
     h("summary", "More options for this run"),
     h("div.stack.more-body", { style: "gap:calc(20px * var(--space))" },
       h("div.field", h("div.label", "Model"), modelPick.el, modelHint),
       h("div.field", h("div.label", "Executor"), executorPick.el, executorHint,
         sw("One model does all the work this time", () => d.oneModel, (v) => { d.oneModel = v; showExecutorHint(); })),
+      h("div.field", h("div.label", "Cheat mode"), modeSelect,
+        h("div.hint", "External: a separate EXE. Internal: a DLL plus a loader the model writes. DMA: a card read root with the paired agent, or a capture-card plus Arduino-HID fallback.")),
+      agentBox,
       h("div.field", h("div.label", "Mouse and keyboard"), controlSeg, controlNote),
       h("div.field", h("div.label", "Monitor"), monitorPicker(true, () => d.monitor, (v) => { d.monitor = v; save(); }).element),
       h("div.field", h("div.label", "Extra checks for this run"), checksBox,

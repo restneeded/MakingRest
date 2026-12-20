@@ -146,7 +146,8 @@ fn failing_test_is_recorded_survives_a_kill_and_ends_verified() {
     assert!(
         // The check failing before the work is kept as not passing yet; failing again
         // after the early finish, it is the same failure repeated.
-        has_event(&before, "memory", |d| d["action"] == "check_not_passing_yet")
+        has_event(&before, "memory", |d| d["action"]
+            == "check_not_passing_yet")
             && has_event(&before, "memory", |d| d["action"] == "failure_repeated"),
         "the failure should be in memory before the kill"
     );

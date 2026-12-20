@@ -103,6 +103,8 @@ export interface StartRequest {
   no_default_checks?: boolean; no_allow_control?: boolean; monitor?: string;
   goal_images?: string[];
   executor?: string; no_executor?: boolean;
+  /** external, internal, or dma. */
+  mode?: string;
 }
 export interface Defaults {
   model: string | null; executor: string | null;
@@ -124,6 +126,15 @@ export interface Defaults {
   memory_budget: "low" | "normal" | "high" | "custom";
   /** Runs get the reverse engineering tools. Off by default. */
   re_mode: boolean;
+  /** Default cheat mode: external, internal, or dma. */
+  workbench_mode: string;
+}
+export interface AgentStatus {
+  paired: boolean; reachable: boolean;
+  status?: string; endpoint?: string; device_id?: string;
+  agent_version?: string; protocol?: number; stale?: boolean;
+  failure?: { code: string; message: string; fix: string };
+  fix?: string;
 }
 /** What `makingrest re status` reports about REA, the reverse engineering backend. */
 export interface ReStatus {
@@ -210,4 +221,9 @@ export const api = {
   openFolder: (path: string) => invoke<void>("open_folder", { path }),
   reStatus: () => invoke<ReStatus>("re_status"),
   reInstall: (reinstall: boolean) => invoke<ReStatus>("re_install", { reinstall }),
+  agentStatus: (endpoint?: string) => invoke<AgentStatus>("agent_status", { endpoint: endpoint ?? null }),
+  agentCopy: (dest: string) => invoke<{ path: string; version: string; protocol?: number; sha256: string; bytes: number }>("agent_copy", { dest }),
+  agentPairStart: (endpoint: string) => invoke<{ code: string; device_id: string; endpoint: string; agent_version: string }>("agent_pair_start", { endpoint }),
+  agentPairConfirm: (endpoint: string) => invoke<{ paired: boolean; device_id: string; endpoint: string }>("agent_pair_confirm", { endpoint }),
+  agentUnpair: (endpoint?: string) => invoke<{ unpaired: boolean }>("agent_unpair", { endpoint: endpoint ?? null }),
 };

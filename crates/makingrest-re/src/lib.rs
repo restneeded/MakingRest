@@ -111,6 +111,11 @@ impl ReConfig {
     /// What this machine has, looking for managed tools beside this install folder.
     pub fn detect_backends(&self) -> backends::Backends {
         let mut overrides = self.overrides.clone();
+        if let Ok(payload) = makingrest_payload::Payload::discover() {
+            overrides
+                .tools
+                .get_or_insert_with(|| payload.payload_dir().join("tools"));
+        }
         overrides
             .tools
             .get_or_insert_with(|| components::tools_dir(&self.install_dir));

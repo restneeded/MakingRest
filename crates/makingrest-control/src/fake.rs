@@ -406,8 +406,7 @@ impl Desktop for FakeDesktop {
             return Ok(Vec::new());
         };
         let origin = w.info.bounds;
-        Ok(w
-            .drawn
+        Ok(w.drawn
             .iter()
             .map(|line| crate::TextLine {
                 text: line.text.clone(),

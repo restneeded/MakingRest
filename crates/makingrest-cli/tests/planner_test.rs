@@ -190,7 +190,10 @@ fn a_stopped_run_resumes_with_the_executor_it_was_changed_to() {
         serde_json::to_string(&json!([
             call("write_file", json!({"path": "a.txt", "content": "a"})),
             call("finish", json!({"summary": "made a.txt"})),
-            call("write_file", json!({"path": "b.txt", "content": "from the first"})),
+            call(
+                "write_file",
+                json!({"path": "b.txt", "content": "from the first"})
+            ),
             call("finish", json!({"summary": "made b.txt"})),
         ]))
         .unwrap(),
@@ -216,9 +219,21 @@ fn a_stopped_run_resumes_with_the_executor_it_was_changed_to() {
     let b = exists_check("b.txt");
     let out = makingrest(
         &[
-            "run", "--goal", "make a.txt and b.txt", "--model", &planner_spec,
-            "--executor", &first_spec, "--verify", &a, "--verify", &b,
-            "--max-steps", "3", "--workdir", work.path().to_str().unwrap(),
+            "run",
+            "--goal",
+            "make a.txt and b.txt",
+            "--model",
+            &planner_spec,
+            "--executor",
+            &first_spec,
+            "--verify",
+            &a,
+            "--verify",
+            &b,
+            "--max-steps",
+            "3",
+            "--workdir",
+            work.path().to_str().unwrap(),
         ],
         state.path(),
     );
@@ -236,7 +251,10 @@ fn a_stopped_run_resumes_with_the_executor_it_was_changed_to() {
         shown(&changed)
     );
     // Changed again and back: the last change is the one the resume uses.
-    let other = makingrest(&["set-executor", "--run", &run_id, "--model", "fake"], state.path());
+    let other = makingrest(
+        &["set-executor", "--run", &run_id, "--model", "fake"],
+        state.path(),
+    );
     assert!(other.status.success(), "{}", shown(&other));
     let stored = || {
         let tasks = makingrest_goal::TaskStore::open(&state.path().join("goals.db")).unwrap();
@@ -253,9 +271,16 @@ fn a_stopped_run_resumes_with_the_executor_it_was_changed_to() {
     let live = json!({"pid": std::process::id(), "at_ms": std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64});
     fs::write(run_dir.join("live.json"), live.to_string()).unwrap();
-    let back = makingrest(&["set-executor", "--run", &run_id, "--model", &second_spec], state.path());
+    let back = makingrest(
+        &["set-executor", "--run", &run_id, "--model", &second_spec],
+        state.path(),
+    );
     assert!(back.status.success(), "{}", shown(&back));
-    assert!(String::from_utf8_lossy(&back.stdout).contains("next handoff"), "{}", shown(&back));
+    assert!(
+        String::from_utf8_lossy(&back.stdout).contains("next handoff"),
+        "{}",
+        shown(&back)
+    );
     assert_eq!(stored(), second_spec);
     fs::remove_file(run_dir.join("live.json")).unwrap();
     fs::remove_file(run_dir.join("executor_model.request")).unwrap();
@@ -271,7 +296,13 @@ fn a_stopped_run_resumes_with_the_executor_it_was_changed_to() {
     );
 
     let unknown = makingrest(
-        &["set-executor", "--run", "20200101T000000Z-0000", "--model", &second_spec],
+        &[
+            "set-executor",
+            "--run",
+            "20200101T000000Z-0000",
+            "--model",
+            &second_spec,
+        ],
         state.path(),
     );
     assert!(!unknown.status.success());

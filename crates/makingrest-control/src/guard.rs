@@ -199,7 +199,18 @@ impl Guard {
                     .into_iter()
                     .find(|w| w.title.to_lowercase().contains(&needle))
             }
-            None => approved.into_iter().next(),
+            None => {
+                // A click-through overlay does not make a useful default target: pick
+                // the window that actually receives input unless one is named.
+                let mut chosen = None;
+                for w in approved {
+                    if !self.desktop.window_passes_input(w.id).unwrap_or(false) {
+                        chosen = Some(w);
+                        break;
+                    }
+                }
+                chosen
+            }
         };
         found.ok_or_else(|| match title {
             Some(t) if !t.trim().is_empty() => ControlError::NotFound(format!(
@@ -536,7 +547,7 @@ impl Guard {
         let all = self.desktop.windows()?;
         let mut under = Vec::with_capacity(action.points().len());
         for (x, y) in action.points() {
-            under.push(self.desktop.window_at(x, y)?);
+            under.push(self.desktop.window_at_input(x, y)?);
         }
         Ok((all, under))
     }
@@ -562,6 +573,7 @@ impl Guard {
         };
         match all.iter().find(|w| w.id == target) {
             Some(w) if self.scope.approves(w, all) => {}
+            Some(w) if self.desktop.window_passes_input(w.id).unwrap_or(false) => {}
             Some(w) => {
                 return Err(ControlError::Refused(format!(
                     "keyboard focus is on \"{}\", which is not an approved window. Click an approved window first",
@@ -597,14 +609,19 @@ impl Guard {
                 .foreground()?
                 .ok_or_else(|| ControlError::Refused("no window has keyboard focus".into()))?,
         };
-        self.bring_to_front(target)?;
+        // A click-through, no-activate overlay does not steal keyboard input: keys go to
+        // the game underneath, so focus is neither moved nor watched.
+        let pass_through = self.desktop.window_passes_input(target).unwrap_or(false);
+        if !pass_through {
+            self.bring_to_front(target)?;
+        }
         match action {
             Action::TypeText { text } => {
                 let chars: Vec<char> = text.chars().collect();
                 for chunk in chars.chunks(TYPE_CHUNK) {
                     self.check_stop()?;
                     self.check_enabled()?;
-                    if self.desktop.foreground()? != Some(target) {
+                    if !pass_through && self.desktop.foreground()? != Some(target) {
                         return Err(ControlError::Refused(
                             "another window came to the front while typing, so typing stopped"
                                 .into(),
@@ -618,7 +635,7 @@ impl Guard {
             other => {
                 self.check_stop()?;
                 self.check_enabled()?;
-                if self.desktop.foreground()? != Some(target) {
+                if !pass_through && self.desktop.foreground()? != Some(target) {
                     return Err(ControlError::Refused(
                         "another window came to the front, so the keys were not sent".into(),
                     ));
@@ -650,7 +667,7 @@ impl Guard {
         let now = self.desktop.windows()?;
         let all = if now.len() == all.len() { all } else { now };
         for (x, y) in points {
-            let under = self.desktop.window_at(x, y)?;
+            let under = self.desktop.window_at_input(x, y)?;
             self.check_point(&all, x, y, under)?;
         }
         Ok(())
@@ -670,20 +687,35 @@ impl Guard {
             return Ok(Vec::new());
         }
         let all = self.desktop.windows()?;
-        let Some(target) = all
+        let candidates: Vec<u64> = all
             .iter()
-            .find(|w| !w.minimized && w.bounds.contains(x, y) && self.scope.approves(w, &all))
+            .filter(|w| !w.minimized && w.bounds.contains(x, y) && self.scope.approves(w, &all))
             .map(|w| w.id)
-        else {
+            .collect();
+        let mut target = None;
+        for id in candidates {
+            if !self.desktop.window_passes_input(id).unwrap_or(false) {
+                target = Some(id);
+                break;
+            }
+        }
+        if target.is_none() {
+            target = all
+                .iter()
+                .find(|w| !w.minimized && w.bounds.contains(x, y) && self.scope.approves(w, &all))
+                .map(|w| w.id);
+        }
+        let Some(target) = target else {
             return Ok(all);
         };
-        if self.desktop.window_at(x, y)? == Some(target) {
+        if self.desktop.window_at_input(x, y)? == Some(target) {
             return Ok(all);
         }
         self.desktop.focus(target)?;
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(RAISE_SETTLE_MS);
-        while self.desktop.window_at(x, y)? != Some(target) && std::time::Instant::now() < deadline
+        while self.desktop.window_at_input(x, y)? != Some(target)
+            && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(RAISE_POLL_MS));
         }

@@ -1,0 +1,9 @@
+//! Engine dumps: a normalized class/field model plus adapters for external dumpers.
+//! No title-specific structs live in Rust; offsets always carry a source and confidence.
+
+pub mod adapters;
+pub mod import;
+pub mod model;
+
+pub use import::{apply_to_db, import_file, import_json, import_text};
+pub use model::{Class, EngineModel, EnumDef, Field, Method};

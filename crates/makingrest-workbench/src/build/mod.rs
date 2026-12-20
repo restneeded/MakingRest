@@ -1,0 +1,337 @@
+//! `makingrest-wb build --spec cheat.toml`
+
+pub mod manifest;
+pub mod templates;
+pub mod toolchain;
+
+use crate::common;
+use clap::Args;
+use makingrest_wbcore::{BinaryId, TypedFailure, WbResult, now_ms};
+use manifest::{Artifact, BUILD_SCHEMA, BuildCommand, BuildManifest};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+#[derive(Args)]
+pub struct BuildArgs {
+    /// The build spec (cheat.toml).
+    #[arg(long)]
+    pub spec: PathBuf,
+    /// Output directory (default: `<spec dir>/build`).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Accepted for compatibility; output is always JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Title-agnostic build specification.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BuildSpec {
+    /// `external`, `internal`, or `dma`.
+    pub mode: String,
+    pub arch: String,
+    /// Source files for the EXE (external/dma) or the DLL (internal).
+    pub sources: Vec<String>,
+    /// Loader sources for internal mode (the loader injects the DLL).
+    pub loader_sources: Vec<String>,
+    pub includes: Vec<String>,
+    pub defines: Vec<String>,
+    pub libraries: Vec<String>,
+    pub output: Option<String>,
+    pub dll_output: Option<String>,
+    pub loader_output: Option<String>,
+    pub overlay: bool,
+    pub target_memprocfs_root: Option<String>,
+    pub compile_flags: Vec<String>,
+    pub link_flags: Vec<String>,
+}
+
+pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
+    let spec_text = std::fs::read_to_string(&args.spec).map_err(|e| {
+        TypedFailure::new(
+            "BuildSpecInvalid",
+            format!("could not read build spec {}: {e}", args.spec.display()),
+            "pass --spec <cheat.toml>",
+        )
+    })?;
+    let spec: BuildSpec = toml::from_str(&spec_text).map_err(|e| {
+        TypedFailure::new(
+            "BuildSpecInvalid",
+            format!("{} is not a valid build spec: {e}", args.spec.display()),
+            "see payload/templates/*/cheat.toml for the fields",
+        )
+    })?;
+    let spec_dir = args
+        .spec
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let out_dir = args.out.clone().unwrap_or_else(|| spec_dir.join("build"));
+    std::fs::create_dir_all(&out_dir).map_err(|e| {
+        TypedFailure::new(
+            "BuildFailed",
+            format!("could not create {}: {e}", out_dir.display()),
+            "choose a writable --out folder",
+        )
+    })?;
+    let mode = match spec.mode.trim().to_ascii_lowercase().as_str() {
+        "" | "external" => "external",
+        "internal" => "internal",
+        "dma" => "dma",
+        other => {
+            return Err(TypedFailure::invalid_argument(
+                format!("unknown build mode `{other}`"),
+                "set mode = \"external\", \"internal\", or \"dma\"",
+            ));
+        }
+    };
+    let toolchain = toolchain::resolve()?;
+    let payload_dir = toolchain.payload_dir.clone();
+    let template = templates::template_dir(payload_dir.as_deref(), mode);
+
+    let output_name = spec.output.clone().unwrap_or_else(|| match mode {
+        "external" => "cheat.exe".into(),
+        "dma" => "dma-cheat.exe".into(),
+        _ => "cheat.dll".into(),
+    });
+    let out_path = out_dir.join(&output_name);
+    let mut sources = resolve_sources(&spec.sources, &spec_dir)?;
+    if sources.is_empty()
+        && let Some(staged) =
+            templates::stage_template_source(template.as_deref(), "main.cpp", &out_dir)
+    {
+        sources.push(staged);
+    }
+    if sources.is_empty() {
+        return Err(TypedFailure::new(
+            "BuildSpecInvalid",
+            format!("build spec {} lists no sources", args.spec.display()),
+            "add sources = [\"main.cpp\"] or ship payload/templates/<mode>/main.cpp",
+        ));
+    }
+    let includes = resolve_includes(&spec.includes, &spec_dir)?;
+    let mut commands = Vec::new();
+    let mut artifacts = Vec::new();
+
+    let mut build_one = |role: &str,
+                         sources: &[PathBuf],
+                         out_path: &Path,
+                         overlay: bool,
+                         commands: &mut Vec<BuildCommand>|
+     -> WbResult<()> {
+        let args = compile_args(
+            &toolchain, &spec, sources, &includes, out_path, mode, overlay,
+        )?;
+        let (exit, _log) = toolchain::run_tool(&toolchain.clang, &args)?;
+        commands.push(BuildCommand {
+            program: toolchain.clang.to_string_lossy().into_owned(),
+            args,
+            exit,
+        });
+        if !out_path.is_file() {
+            return Err(TypedFailure::new(
+                "BuildOutputMissing",
+                format!(
+                    "{} reported success but did not write {}",
+                    toolchain.clang.display(),
+                    out_path.display()
+                ),
+                "check the compiler command; the spec output path may be wrong",
+            ));
+        }
+        let sha256 = BinaryId::of_file(out_path)
+            .map_err(|e| {
+                TypedFailure::new("HashFailed", e.to_string(), "check output permissions")
+            })?
+            .0;
+        let bytes = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+        artifacts.push(Artifact {
+            role: role.to_string(),
+            path: out_path.to_string_lossy().into_owned(),
+            sha256,
+            bytes,
+        });
+        Ok(())
+    };
+
+    if mode == "internal" {
+        let dll_path = out_dir.join(
+            spec.dll_output
+                .clone()
+                .unwrap_or_else(|| "cheat.dll".into()),
+        );
+        build_one("dll", &sources, &dll_path, spec.overlay, &mut commands)?;
+        let mut loader_sources = resolve_sources(&spec.loader_sources, &spec_dir)?;
+        if loader_sources.is_empty()
+            && let Some(staged) =
+                templates::stage_template_source(template.as_deref(), "loader.cpp", &out_dir)
+        {
+            loader_sources.push(staged);
+        }
+        if loader_sources.is_empty() {
+            return Err(TypedFailure::new(
+                "BuildSpecInvalid",
+                "internal mode needs loader_sources (the loader owns injection)",
+                "add loader_sources = [\"loader.cpp\"] to cheat.toml",
+            ));
+        }
+        let loader_path = out_dir.join(
+            spec.loader_output
+                .clone()
+                .unwrap_or_else(|| "loader.exe".into()),
+        );
+        build_one(
+            "loader",
+            &loader_sources,
+            &loader_path,
+            spec.overlay,
+            &mut commands,
+        )?;
+    } else {
+        build_one("main", &sources, &out_path, spec.overlay, &mut commands)?;
+    }
+
+    let manifest = BuildManifest {
+        schema: BUILD_SCHEMA,
+        mode: mode.to_string(),
+        spec: args.spec.to_string_lossy().into_owned(),
+        toolchain: toolchain.info(),
+        artifacts: artifacts.clone(),
+        commands,
+        built_at: now_ms(),
+    };
+    let manifest_path = BuildManifest::path_in(&out_dir);
+    let text = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| TypedFailure::new("BuildFailed", e.to_string(), "report this as a bug"))?;
+    std::fs::write(&manifest_path, text + "\n").map_err(|e| {
+        TypedFailure::new(
+            "BuildFailed",
+            format!("could not write {}: {e}", manifest_path.display()),
+            "check that the output folder is writable",
+        )
+    })?;
+    common::print_json(&json!({
+        "ok": true,
+        "mode": mode,
+        "out_dir": out_dir,
+        "manifest": manifest_path,
+        "artifacts": artifacts,
+        "commands": manifest.commands,
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn resolve_sources(list: &[String], spec_dir: &Path) -> WbResult<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for item in list {
+        let p = PathBuf::from(item);
+        let abs = if p.is_absolute() { p } else { spec_dir.join(p) };
+        if !abs.is_file() {
+            return Err(TypedFailure::new(
+                "BuildSpecInvalid",
+                format!("source {} does not exist", abs.display()),
+                "fix the sources list in cheat.toml",
+            ));
+        }
+        out.push(abs);
+    }
+    Ok(out)
+}
+
+fn resolve_includes(list: &[String], spec_dir: &Path) -> WbResult<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for item in list {
+        let p = PathBuf::from(item);
+        let abs = if p.is_absolute() { p } else { spec_dir.join(p) };
+        if !abs.is_dir() {
+            return Err(TypedFailure::new(
+                "BuildSpecInvalid",
+                format!("include folder {} does not exist", abs.display()),
+                "fix the includes list in cheat.toml",
+            ));
+        }
+        out.push(abs);
+    }
+    Ok(out)
+}
+
+fn compile_args(
+    toolchain: &toolchain::Toolchain,
+    spec: &BuildSpec,
+    sources: &[PathBuf],
+    includes: &[PathBuf],
+    output: &Path,
+    mode: &str,
+    overlay: bool,
+) -> WbResult<Vec<String>> {
+    let mut args: Vec<String> = Vec::new();
+    let target = match spec.arch.trim().to_ascii_lowercase().as_str() {
+        "" | "x64" | "x86_64" => "x86_64-pc-windows-msvc",
+        "arm64" | "aarch64" => "aarch64-pc-windows-msvc",
+        "x86" | "i686" => "i686-pc-windows-msvc",
+        other => {
+            return Err(TypedFailure::invalid_argument(
+                format!("unknown arch `{other}`"),
+                "use x64, arm64, or x86",
+            ));
+        }
+    };
+    args.push(format!("--target={target}"));
+    args.push("-std=c++20".into());
+    args.push("-O2".into());
+    args.push("-fuse-ld=lld".into());
+    if let Some(lld) = &toolchain.lld_link {
+        args.push(format!("--ld-path={}", lld.display()));
+    }
+    if let Some(sysroot) = &toolchain.sysroot {
+        args.push("-isystem".into());
+        args.push(sysroot.join("include").to_string_lossy().into_owned());
+        args.push("-L".into());
+        args.push(sysroot.join("lib").to_string_lossy().into_owned());
+    }
+    for inc in includes {
+        args.push("-I".into());
+        args.push(inc.to_string_lossy().into_owned());
+    }
+    if overlay {
+        if let Some(imgui) = templates::imgui_include(toolchain.payload_dir.as_deref()) {
+            args.push("-I".into());
+            args.push(imgui.to_string_lossy().into_owned());
+        }
+        if let Some(overlay_dir) = templates::overlay_include(toolchain.payload_dir.as_deref()) {
+            args.push("-I".into());
+            args.push(overlay_dir.to_string_lossy().into_owned());
+        }
+    }
+    if mode == "dma"
+        && let Some(dma) = templates::dma_include(toolchain.payload_dir.as_deref())
+    {
+        args.push("-I".into());
+        args.push(dma.to_string_lossy().into_owned());
+    }
+    for define in &spec.defines {
+        args.push(format!("-D{define}"));
+    }
+    args.extend(spec.compile_flags.iter().cloned());
+    for source in sources {
+        args.push(source.to_string_lossy().into_owned());
+    }
+    args.push("-o".into());
+    args.push(output.to_string_lossy().into_owned());
+    for lib in &spec.libraries {
+        if lib.contains('/') || lib.contains('\\') || lib.ends_with(".lib") {
+            args.push(lib.clone());
+        } else {
+            args.push(format!("-l{lib}"));
+        }
+    }
+    if overlay {
+        args.push("-ld3d11".into());
+        args.push("-ldxgi".into());
+    }
+    args.extend(spec.link_flags.iter().cloned());
+    Ok(args)
+}

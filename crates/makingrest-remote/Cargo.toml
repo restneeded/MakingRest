@@ -1,0 +1,44 @@
+[package]
+name = "makingrest-remote"
+description = "LAN agent for paired game machines: screen, windows, input, launch, and kill over TLS, plus its installer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "makingrest-agent"
+path = "src/bin/makingrest-agent.rs"
+
+[dependencies]
+makingrest-wbcore.workspace = true
+makingrest-control.workspace = true
+makingrest-perception.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+base64.workspace = true
+clap.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+ring = "0.17"
+rcgen = "0.14"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+tempfile.workspace = true

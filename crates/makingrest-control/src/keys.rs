@@ -73,8 +73,9 @@ impl Key {
             "left" | "arrowleft" | "arrow_left" | "left_arrow" | "leftarrow" | "kp_left" => {
                 Key::Left
             }
-            "right" | "arrowright" | "arrow_right" | "right_arrow" | "rightarrow"
-            | "kp_right" => Key::Right,
+            "right" | "arrowright" | "arrow_right" | "right_arrow" | "rightarrow" | "kp_right" => {
+                Key::Right
+            }
             "space" | "spacebar" | "space_bar" => Key::Space,
             "menu" | "apps" | "contextmenu" | "context_menu" => Key::Menu,
             "plus" => Key::Char('+'),
@@ -210,8 +211,14 @@ mod tests {
         assert_eq!(parse_combo("<esc>").unwrap().key, Key::Escape);
         assert_eq!(parse_combo("Prior").unwrap().key, Key::PageUp);
         assert_eq!(parse_combo("BackSpace").unwrap().key, Key::Backspace);
-        assert_eq!(parse_combo("Control_L+c").unwrap(), parse_combo("ctrl+c").unwrap());
-        assert_eq!(parse_combo("Ctrl-Shift-S").unwrap(), parse_combo("ctrl+shift+s").unwrap());
+        assert_eq!(
+            parse_combo("Control_L+c").unwrap(),
+            parse_combo("ctrl+c").unwrap()
+        );
+        assert_eq!(
+            parse_combo("Ctrl-Shift-S").unwrap(),
+            parse_combo("ctrl+shift+s").unwrap()
+        );
         assert_eq!(parse_combo("-").unwrap().key, Key::Char('-'));
         assert_eq!(parse_combo("{").unwrap().key, Key::Char('{'));
         // Order and repeats do not matter.

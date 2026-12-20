@@ -1,0 +1,28 @@
+//! Shared types for the game-cheat workbench.
+//!
+//! Nothing here names a game or a title. Engine family and anti-cheat class are separate
+//! axes; facts about a binary live in the binary DB keyed by its SHA-256. The harness
+//! never injects, hooks, or runs inside the game: these types describe what the harness
+//! read, where it read it, and how sure it is.
+
+pub mod address;
+pub mod error;
+pub mod ids;
+pub mod mode;
+pub mod prompt;
+pub mod session;
+pub mod source;
+pub mod taxonomy;
+pub mod workbench;
+
+pub use address::{AddressRef, PointerPath, parse_hex};
+pub use error::{TypedFailure, WbResult, now_ms};
+pub use ids::{BinaryId, FieldId, ModuleId, Rva, SignatureId, StructId, Va, ValueType};
+pub use mode::Mode;
+pub use prompt::prompt;
+pub use session::{BinaryInfo, ProcessInfo, SESSION_SCHEMA, WorkbenchSession};
+pub use source::{Provenance, Source};
+pub use taxonomy::{AdminStatus, AntiCheatClass, Confidence, EngineFamily, Fact, FactStatus};
+pub use workbench::{
+    CeLifecycle, WorkbenchSettings, binary_db_path, session_path, state_dir, workbench_dir,
+};

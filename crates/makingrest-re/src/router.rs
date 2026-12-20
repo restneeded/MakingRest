@@ -766,7 +766,8 @@ impl ReToolkit {
             // A native tool works on the program REA has open, so open it first, as the
             // other tools do. Without it REA has nothing loaded, and a call can sit until
             // the timeout. If opening fails, the call still goes, and REA says why.
-            if tool.name != "open_binary" && matches!(tool.family, Family::Native | Family::Dotnet) {
+            if tool.name != "open_binary" && matches!(tool.family, Family::Native | Family::Dotnet)
+            {
                 let _ = self.ensure_open(inner, &path, cancel);
             }
         }
@@ -781,7 +782,6 @@ impl ReToolkit {
     }
 
     // ---- REA plumbing --------------------------------------------------------------
-
 
     // ---- crash diagnosis -----------------------------------------------------------
 
@@ -2304,10 +2304,17 @@ mod tests {
             json!({"tool": "procedure_pseudo_code", "path": "game.exe", "procedure": "0x140001020"}),
         );
         assert!(ok, "{out}");
-        assert_eq!(out["result"]["normalized_result"]["arguments"]["procedure"], "0x140001020");
+        assert_eq!(
+            out["result"]["normalized_result"]["arguments"]["procedure"],
+            "0x140001020"
+        );
 
         // Text that is not JSON gets a plain answer, not silence.
-        let (ok, out) = call(&f, "re_call", json!({"tool": "echo", "arguments": "path=game.exe"}));
+        let (ok, out) = call(
+            &f,
+            "re_call",
+            json!({"tool": "echo", "arguments": "path=game.exe"}),
+        );
         assert!(!ok);
         assert!(out.as_str().unwrap().contains("not JSON"), "{out}");
     }
@@ -2336,7 +2343,11 @@ mod tests {
             &never,
         );
         assert!(!out.ok);
-        assert!(out.content.contains("did not answer sleep"), "{}", out.content);
+        assert!(
+            out.content.contains("did not answer sleep"),
+            "{}",
+            out.content
+        );
         assert!(out.content.contains("restarted"), "{}", out.content);
         // The busy server is gone, so the next call starts a fresh one and opens the
         // binary again instead of waiting behind the abandoned call.
@@ -2350,10 +2361,20 @@ mod tests {
         let cfg = ReConfig::new("scratch");
         assert_eq!(cfg.decompile_timeout, Duration::from_secs(1800));
         assert_eq!(cfg.call_timeout, Duration::from_secs(600));
-        for tool in ["procedure_pseudo_code", "decompile_function", "analyze_function", "get_pseudocode"] {
+        for tool in [
+            "procedure_pseudo_code",
+            "decompile_function",
+            "analyze_function",
+            "get_pseudocode",
+        ] {
             assert!(decompiles(tool), "{tool}");
         }
-        for tool in ["procedure_assembly", "xrefs_to", "list_strings", "open_binary"] {
+        for tool in [
+            "procedure_assembly",
+            "xrefs_to",
+            "list_strings",
+            "open_binary",
+        ] {
             assert!(!decompiles(tool), "{tool}");
         }
     }

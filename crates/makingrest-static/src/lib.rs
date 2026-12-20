@@ -1,0 +1,25 @@
+//! Static analysis for the workbench. Nothing here attaches to a target: inspection,
+//! disassembly, signatures, and xrefs read files; `sig find` takes an already-open root.
+
+pub mod die;
+pub mod disasm;
+pub mod ghidra;
+pub mod pe;
+pub mod signature;
+pub mod trace;
+pub mod x64dbg;
+pub mod xref;
+
+pub use die::{DieReport, parse_die_json, run_die};
+pub use disasm::{DisasmReport, InstructionInfo, disasm};
+pub use ghidra::{
+    GhidraFunction, GhidraTool, NoFunctionAtRva, export_all, parse_export, parse_xrefs,
+    run_decompile,
+};
+pub use pe::{Export, ImportDll, PeFile, PeSection, inspect};
+pub use signature::{
+    Signature, find_all, find_unique, make_signature, make_signature_from_file, parse_pattern,
+    scan_live, scan_module, signature_to_hex,
+};
+pub use trace::xref_hint;
+pub use xref::{Xref, call_xrefs, direct_call_xrefs, rip_relative_xrefs};

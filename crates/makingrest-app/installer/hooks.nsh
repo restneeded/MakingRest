@@ -32,21 +32,46 @@
   Pop $R9
 !macroend
 
+!macro MAKINGREST_SET_ASIDE_DIR DIR NAME
+  Push $R9
+  Delete "${DIR}\${NAME}.old-*.exe"
+  IfFileExists "${DIR}\${NAME}.exe" 0 set_aside_dir_done_${NAME}
+  ClearErrors
+  Delete "${DIR}\${NAME}.exe"
+  IfErrors 0 set_aside_dir_done_${NAME}
+  StrCpy $R9 0
+  set_aside_dir_next_${NAME}:
+    IntOp $R9 $R9 + 1
+    IfFileExists "${DIR}\${NAME}.old-$R9.exe" set_aside_dir_next_${NAME}
+    ClearErrors
+    Rename "${DIR}\${NAME}.exe" "${DIR}\${NAME}.old-$R9.exe"
+    IfErrors 0 set_aside_dir_done_${NAME}
+    DetailPrint "${NAME}.exe is in use and could not be moved aside"
+  set_aside_dir_done_${NAME}:
+  Pop $R9
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
   !insertmacro MAKINGREST_SET_ASIDE "makingrest"
   !insertmacro MAKINGREST_SET_ASIDE "makingrest-helper"
+  ; Payload executables can also be running during an upgrade (the workbench helper and
+  ; the hidden stealth Cheat Engine). Move them aside the same way.
+  !insertmacro MAKINGREST_SET_ASIDE_DIR "$INSTDIR\payload\bin" "makingrest-wb"
+  !insertmacro MAKINGREST_SET_ASIDE_DIR "$INSTDIR\payload\tools\cheat-engine" "makingrest-ce"
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
   DetailPrint "Adding $INSTDIR\bin to your PATH"
-  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\installer\path.ps1" -Action Add -Dir "$INSTDIR\bin"'
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\installer\path.ps1" -Action Add -Dir "$INSTDIR\bin"'
   Pop $0
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
   Delete "$INSTDIR\bin\makingrest.old-*.exe"
   Delete "$INSTDIR\bin\makingrest-helper.old-*.exe"
+  Delete "$INSTDIR\payload\bin\makingrest-wb.old-*.exe"
+  Delete "$INSTDIR\payload\tools\cheat-engine\makingrest-ce.old-*.exe"
   DetailPrint "Removing $INSTDIR\bin from your PATH"
-  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\installer\path.ps1" -Action Remove -Dir "$INSTDIR\bin"'
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\installer\path.ps1" -Action Remove -Dir "$INSTDIR\bin"'
   Pop $0
 !macroend

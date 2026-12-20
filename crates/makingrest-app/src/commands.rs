@@ -293,7 +293,10 @@ async fn send_message(
         return Err(format!("There is no run `{id}`."));
     }
     if let Some(number) = executor {
-        inbox::push(&backend::executor_inbox(&state.state_dir, &id, number), &text)?;
+        inbox::push(
+            &backend::executor_inbox(&state.state_dir, &id, number),
+            &text,
+        )?;
         return Ok(SendResult {
             queued: true,
             continued: false,
@@ -372,16 +375,29 @@ async fn stop_run(
 /// Changes the model a planner's run hands its work to, with `makingrest set-executor`:
 /// a running run takes it at its next handoff, a stopped one when it is resumed.
 #[tauri::command]
-async fn set_executor(state: State<'_, AppState>, id: String, model: String) -> Result<String, String> {
+async fn set_executor(
+    state: State<'_, AppState>,
+    id: String,
+    model: String,
+) -> Result<String, String> {
     if !backend::valid_run_id(&id) {
         return Err(format!("`{id}` is not a run id"));
     }
     let model = model.trim().to_string();
     if !model.contains(':') {
-        return Err("The executor needs the form provider:model, such as anthropic:claude-haiku-5-5.".into());
+        return Err(
+            "The executor needs the form provider:model, such as anthropic:claude-haiku-5-5."
+                .into(),
+        );
     }
     let cli = state.cli()?;
-    let args = vec!["set-executor".to_string(), "--run".into(), id, "--model".into(), model];
+    let args = vec![
+        "set-executor".to_string(),
+        "--run".into(),
+        id,
+        "--model".into(),
+        model,
+    ];
     let dir = state.state_dir.clone();
     tauri::async_runtime::spawn_blocking(move || backend::run_cli(&cli, &args, &dir))
         .await
@@ -392,16 +408,28 @@ async fn set_executor(state: State<'_, AppState>, id: String, model: String) -> 
 /// Changes the model of a run's own conversation, with `makingrest set-planner`: a
 /// running run takes it at its next step, a stopped one when it is resumed.
 #[tauri::command]
-async fn set_planner(state: State<'_, AppState>, id: String, model: String) -> Result<String, String> {
+async fn set_planner(
+    state: State<'_, AppState>,
+    id: String,
+    model: String,
+) -> Result<String, String> {
     if !backend::valid_run_id(&id) {
         return Err(format!("`{id}` is not a run id"));
     }
     let model = model.trim().to_string();
     if !model.contains(':') {
-        return Err("The model needs the form provider:model, such as anthropic:claude-sonnet-5-5.".into());
+        return Err(
+            "The model needs the form provider:model, such as anthropic:claude-sonnet-5-5.".into(),
+        );
     }
     let cli = state.cli()?;
-    let args = vec!["set-planner".to_string(), "--run".into(), id, "--model".into(), model];
+    let args = vec![
+        "set-planner".to_string(),
+        "--run".into(),
+        id,
+        "--model".into(),
+        model,
+    ];
     let dir = state.state_dir.clone();
     tauri::async_runtime::spawn_blocking(move || backend::run_cli(&cli, &args, &dir))
         .await
@@ -700,6 +728,154 @@ async fn list_monitors() -> Result<Vec<makingrest_control::Monitor>, String> {
 /// Set while an REA install runs, so a second click does not start another.
 static RE_INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Pending agent pairing attempts, keyed by endpoint, while the code is displayed.
+static AGENT_PAIRING: std::sync::OnceLock<
+    Mutex<HashMap<String, makingrest_remote::PairingAttempt>>,
+> = std::sync::OnceLock::new();
+
+fn wbcore_home(state: &AppState) {
+    if std::env::var_os("MAKINGREST_HOME").is_none() {
+        unsafe {
+            std::env::set_var("MAKINGREST_HOME", &state.state_dir);
+        }
+    }
+}
+
+/// Agent pairing and reachability for the DMA panel.
+#[tauri::command]
+async fn agent_status(
+    state: State<'_, AppState>,
+    endpoint: Option<String>,
+) -> Result<Value, String> {
+    wbcore_home(&state);
+    let pairing =
+        makingrest_remote::client::load_pairing(endpoint.as_deref()).map_err(|e| e.to_string())?;
+    let Some(p) = pairing else {
+        return Ok(serde_json::json!({
+            "paired": false,
+            "reachable": false,
+            "status": "not_installed",
+            "failure": {
+                "code": "AgentUnpaired",
+                "message": "no paired agent is stored on this harness",
+                "fix": "copy the agent to the game PC, run it, then pair with its host:port",
+            },
+        }));
+    };
+    Ok(
+        match makingrest_remote::client::probe_paired(endpoint.as_deref()) {
+            Ok(hello) => {
+                let stale = hello.version != env!("CARGO_PKG_VERSION");
+                serde_json::json!({
+                    "paired": true,
+                    "reachable": true,
+                    "status": if stale { "stale" } else { "paired" },
+                    "endpoint": p.endpoint,
+                    "device_id": p.device_id,
+                    "agent_version": hello.version,
+                    "protocol": hello.protocol,
+                    "stale": stale,
+                })
+            }
+            Err(e) => serde_json::json!({
+                "paired": true,
+                "reachable": false,
+                "status": if e.code == "AgentStale" { "stale" } else if e.code == "AgentTlsPinMismatch" { "pin_mismatch" } else { "unreachable" },
+                "endpoint": p.endpoint,
+                "device_id": p.device_id,
+                "failure": e,
+                "fix": e.fix,
+            }),
+        },
+    )
+}
+
+/// Copies `payload\bin\makingrest-agent.exe` to a folder/drive for the game PC.
+#[tauri::command]
+async fn agent_copy(state: State<'_, AppState>, dest: String) -> Result<Value, String> {
+    wbcore_home(&state);
+    let payload = makingrest_payload::Payload::discover().map_err(|e| e.to_string())?;
+    let resolved = payload
+        .resolve("makingrest-agent")
+        .map_err(|e| e.to_string())?;
+    let target = if dest.trim().is_empty() {
+        desktop_folder()
+    } else {
+        PathBuf::from(dest.trim())
+    };
+    let to = if target.is_dir() || target.to_string_lossy().ends_with('\\') {
+        target.join(makingrest_remote::AGENT_EXE)
+    } else {
+        target
+    };
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+    }
+    fs::copy(&resolved.path, &to).map_err(|e| format!("could not copy {}: {e}", to.display()))?;
+    let bytes = fs::read(&to).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "path": to,
+        "source": resolved.path,
+        "version": resolved.version,
+        "protocol": resolved.protocol,
+        "sha256": makingrest_remote::client::sha256_hex(&bytes),
+        "bytes": bytes.len(),
+    }))
+}
+
+/// Starts pairing and returns the six-digit code to compare on both screens.
+#[tauri::command]
+async fn agent_pair_start(state: State<'_, AppState>, endpoint: String) -> Result<Value, String> {
+    wbcore_home(&state);
+    let attempt = makingrest_remote::client::pair_begin(&endpoint).map_err(|e| e.to_string())?;
+    let value = serde_json::json!({
+        "code": attempt.code,
+        "device_id": attempt.challenge.device_id,
+        "endpoint": attempt.endpoint,
+        "agent_version": attempt.challenge.agent_version,
+    });
+    AGENT_PAIRING
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(attempt.endpoint.clone(), attempt);
+    Ok(value)
+}
+
+/// Confirms the displayed code and waits for the agent-side confirm, then saves pairing.
+#[tauri::command]
+async fn agent_pair_confirm(state: State<'_, AppState>, endpoint: String) -> Result<Value, String> {
+    wbcore_home(&state);
+    let key = makingrest_remote::client::normalize_endpoint(&endpoint);
+    let attempt = AGENT_PAIRING
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key)
+        .ok_or_else(|| "Start pairing first.".to_string())?;
+    attempt
+        .wait_until_paired(Duration::from_secs(120))
+        .map_err(|e| e.to_string())?;
+    let pairing = attempt.save().map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "paired": true,
+        "device_id": pairing.device_id,
+        "endpoint": pairing.endpoint,
+    }))
+}
+
+/// Removes the pairing on both sides.
+#[tauri::command]
+async fn agent_unpair(
+    state: State<'_, AppState>,
+    endpoint: Option<String>,
+) -> Result<Value, String> {
+    wbcore_home(&state);
+    makingrest_remote::client::unpair(endpoint.as_deref()).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({"unpaired": true}))
+}
+
 /// Whether REA, the reverse engineering backend, is ready: `makingrest re status`.
 #[tauri::command]
 async fn re_status(state: State<'_, AppState>) -> Result<Value, String> {
@@ -813,6 +989,11 @@ pub fn run_app() {
             identify_monitors,
             re_status,
             re_install,
+            agent_status,
+            agent_copy,
+            agent_pair_start,
+            agent_pair_confirm,
+            agent_unpair,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Resized(_) = event {

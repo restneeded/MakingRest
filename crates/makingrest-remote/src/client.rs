@@ -1,0 +1,804 @@
+//! Harness-side client: one-shot pairing, version probing, and `RemoteDesktop`, which
+//! implements the existing `Desktop` trait over the paired LAN agent.
+
+use crate::crypto::{TlsIdentity, random_nonce};
+use crate::framing::{self, KIND_HELLO, KIND_REQUEST, KIND_RESPONSE};
+use crate::pin_store::{self, HarnessPairing};
+use crate::protocol::*;
+use crate::sas::code as sas_code;
+use crate::transport::{self, PeerCert, TlsStream};
+use base64::Engine;
+use makingrest_control::{
+    Action, Capture, CaptureTarget, ControlError, Desktop, Frame, Monitor, TextLine, TreeLimits,
+    UiNode, WindowInfo,
+};
+use makingrest_wbcore::{TypedFailure, WbResult};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Appends the default port when the endpoint has none.
+pub fn normalize_endpoint(text: &str) -> String {
+    let t = text
+        .trim()
+        .trim_start_matches("tls://")
+        .trim_end_matches('/');
+    if t.is_empty() {
+        return String::new();
+    }
+    if let Some((_, port)) = t.rsplit_once(':')
+        && !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        return t.to_string();
+    }
+    format!("{t}:{DEFAULT_PORT}")
+}
+
+fn timeout_for(op: &Op) -> Duration {
+    match op {
+        Op::Capture { .. } => Duration::from_secs(15),
+        Op::UiTree { .. } | Op::ReadText { .. } => Duration::from_secs(20),
+        Op::Launch { .. }
+        | Op::StageBegin { .. }
+        | Op::StageChunk { .. }
+        | Op::StageCommit { .. } => Duration::from_secs(60),
+        Op::Ping => Duration::from_secs(3),
+        Op::Focus { .. }
+        | Op::Perform { .. }
+        | Op::CloseWindow { .. }
+        | Op::ApproveWindow { .. }
+        | Op::ReleaseApproval
+        | Op::Identify { .. }
+        | Op::Kill { .. } => Duration::from_secs(5),
+        _ => Duration::from_secs(10),
+    }
+}
+
+fn io_timeout_error(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    )
+}
+
+struct Conn {
+    stream: TlsStream,
+    #[allow(dead_code)]
+    hello: Hello,
+}
+
+/// A `Desktop` backed by the paired LAN agent. No tool schema changes.
+pub struct RemoteDesktop {
+    endpoint: String,
+    pairing: HarnessPairing,
+    identity: TlsIdentity,
+    next_id: AtomicU64,
+    conn: Mutex<Option<Conn>>,
+}
+
+impl RemoteDesktop {
+    /// Opens a connection to the paired agent and verifies the handshake.
+    pub fn connect(endpoint: &str, pairing: HarnessPairing) -> WbResult<Self> {
+        let endpoint = normalize_endpoint(endpoint);
+        let identity = pairing.client_identity()?;
+        let conn = open_connection(&endpoint, &identity, &pairing)?;
+        Ok(Self {
+            endpoint,
+            pairing,
+            identity,
+            next_id: AtomicU64::new(1),
+            conn: Mutex::new(Some(conn)),
+        })
+    }
+
+    /// Connects using the stored pairing (or the one for `endpoint`).
+    pub fn connect_stored(endpoint: Option<&str>) -> WbResult<Self> {
+        let pairing = load_pairing(endpoint)?.ok_or_else(|| {
+            TypedFailure::new(
+                "AgentUnpaired",
+                "no paired agent is stored on this harness",
+                "pair with `makingrest-wb agent pair --endpoint <host:port>` first",
+            )
+        })?;
+        let ep = endpoint
+            .map(normalize_endpoint)
+            .unwrap_or_else(|| pairing.endpoint.clone());
+        Self::connect(&ep, pairing)
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    pub fn pairing(&self) -> &HarnessPairing {
+        &self.pairing
+    }
+
+    /// Sends one request. Read-only ops reconnect and retry once; mutating ops report
+    /// `DeliveredUnknown` after a send failure so the caller can check the game state.
+    pub fn request(&self, op: Op) -> WbResult<Value> {
+        let read_only = !op.is_mutating();
+        let timeout = timeout_for(&op);
+        let mut attempt = 0;
+        loop {
+            let mut guard = self.conn.lock().map_err(|_| {
+                TypedFailure::new(
+                    "AgentConnectionPoisoned",
+                    "the remote connection lock was poisoned",
+                    "reconnect to the agent",
+                )
+            })?;
+            if guard.is_none() {
+                {
+                    let conn = open_connection(&self.endpoint, &self.identity, &self.pairing)?;
+                    *guard = Some(conn)
+                }
+            }
+            let conn = guard.as_mut().expect("just connected");
+            conn.stream.set_read_timeout(Some(timeout));
+            conn.stream.set_write_timeout(Some(timeout));
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            let req = Request {
+                id,
+                device_id: Some(self.pairing.device_id.clone()),
+                op: op.clone(),
+            };
+            if let Err(e) = framing::write_json(&mut conn.stream, KIND_REQUEST, &req) {
+                *guard = None;
+                if !read_only || attempt >= 1 {
+                    return Err(if op.is_mutating() {
+                        TypedFailure::new(
+                            "DeliveredUnknown",
+                            format!(
+                                "{} was sent but the connection failed before a reply ({e}); the action may have happened",
+                                op.name()
+                            ),
+                            "check the game screen or state before retrying, then retry `makingrest-wb`",
+                        )
+                    } else {
+                        TypedFailure::new(
+                            "AgentConnectionFailed",
+                            format!("could not send {} to the agent: {e}", op.name()),
+                            "check the agent is running and the network is up",
+                        )
+                    });
+                }
+                attempt += 1;
+                continue;
+            }
+            let response: Response = match framing::read_json(&mut conn.stream, Some(KIND_RESPONSE))
+            {
+                Ok(response) => response,
+                Err(e) => {
+                    *guard = None;
+                    let timed_out =
+                        matches!(&e, framing::FrameError::Io(io) if io_timeout_error(io));
+                    if !read_only || attempt >= 1 {
+                        return Err(if op.is_mutating() {
+                            TypedFailure::new(
+                                "DeliveredUnknown",
+                                format!(
+                                    "{} was sent but no reply arrived ({}); the action may have happened",
+                                    op.name(),
+                                    if timed_out {
+                                        "timed out"
+                                    } else {
+                                        "connection closed"
+                                    }
+                                ),
+                                "check the game screen or state before retrying",
+                            )
+                        } else {
+                            TypedFailure::new(
+                                if timed_out {
+                                    "Timeout"
+                                } else {
+                                    "AgentConnectionFailed"
+                                },
+                                format!("no reply to {} from the agent: {e}", op.name()),
+                                "check the agent is running and the LAN connection",
+                            )
+                        });
+                    }
+                    attempt += 1;
+                    continue;
+                }
+            };
+            if response.id != id {
+                *guard = None;
+                return Err(TypedFailure::new(
+                    "ResponseMismatch",
+                    format!("agent replied to request {} instead of {id}", response.id),
+                    "reconnect to the agent",
+                ));
+            }
+            return response.into_result().map_err(ErrorBody::into_typed);
+        }
+    }
+
+    pub fn approve_window(&self, window: u64) -> WbResult<Value> {
+        self.request(Op::ApproveWindow { window })
+    }
+
+    pub fn release_approval(&self) -> WbResult<Value> {
+        self.request(Op::ReleaseApproval)
+    }
+
+    /// Stages files under the agent's staging folder. Paths are relative (for example
+    /// `run-1/cheat.exe`). Returns the committed paths.
+    pub fn stage_files(&self, files: &[(String, Vec<u8>)]) -> WbResult<Vec<String>> {
+        let specs: Vec<StageSpec> = files
+            .iter()
+            .map(|(path, bytes)| StageSpec {
+                path: path.clone(),
+                size: bytes.len() as u64,
+                sha256: sha256_hex(bytes),
+            })
+            .collect();
+        self.request(Op::StageBegin { files: specs })?;
+        for (path, bytes) in files {
+            let mut offset = 0usize;
+            if bytes.is_empty() {
+                self.request(Op::StageChunk {
+                    path: path.clone(),
+                    offset: 0,
+                    data: String::new(),
+                })?;
+            }
+            while offset < bytes.len() {
+                let end = (offset + 256 * 1024).min(bytes.len());
+                let data = base64::engine::general_purpose::STANDARD.encode(&bytes[offset..end]);
+                self.request(Op::StageChunk {
+                    path: path.clone(),
+                    offset: offset as u64,
+                    data,
+                })?;
+                offset = end;
+            }
+            self.request(Op::StageCommit { path: path.clone() })?;
+        }
+        Ok(files.iter().map(|(p, _)| p.clone()).collect())
+    }
+
+    /// Launches a staged file on the game machine. Requires an approved window.
+    pub fn launch(&self, path: &str, args: &[String], workdir: Option<&str>) -> WbResult<u32> {
+        let result = self.request(Op::Launch {
+            path: path.to_string(),
+            args: args.to_vec(),
+            workdir: workdir.map(str::to_string),
+        })?;
+        result
+            .get("pid")
+            .and_then(Value::as_u64)
+            .map(|p| p as u32)
+            .ok_or_else(|| {
+                TypedFailure::new(
+                    "AgentBadResult",
+                    "launch reply had no pid",
+                    "update the agent to match the harness",
+                )
+            })
+    }
+
+    pub fn kill(&self, pid: u32) -> WbResult<()> {
+        self.request(Op::Kill { pid })?;
+        Ok(())
+    }
+
+    fn call<T: DeserializeOwned>(&self, op: Op) -> Result<T, ControlError> {
+        let value = self.request(op).map_err(control_error)?;
+        serde_json::from_value(value).map_err(|e| {
+            ControlError::Failed(format!("the agent returned an unexpected result: {e}"))
+        })
+    }
+}
+
+fn control_error(e: TypedFailure) -> ControlError {
+    match e.code.as_str() {
+        "Unsupported" => ControlError::Unsupported(e.message),
+        "Refused" | "ApprovalRequired" | "OutsideApprovedWindow" | "ApprovedWindowGone" => {
+            ControlError::Refused(format!("{} (fix: {})", e.message, e.fix))
+        }
+        "Timeout" | "DeliveredUnknown" => ControlError::Timeout(e.message),
+        "NotFound" | "WindowNotFound" => ControlError::NotFound(e.message),
+        "Gone" => ControlError::Gone(e.message),
+        _ => ControlError::Failed(format!("{}: {} (fix: {})", e.code, e.message, e.fix)),
+    }
+}
+
+impl Desktop for RemoteDesktop {
+    fn backend(&self) -> &str {
+        "remote"
+    }
+
+    fn monitors(&mut self) -> Result<Vec<Monitor>, ControlError> {
+        self.call(Op::Monitors)
+    }
+
+    fn windows(&mut self) -> Result<Vec<WindowInfo>, ControlError> {
+        self.call(Op::Windows)
+    }
+
+    fn window_at(&mut self, x: i32, y: i32) -> Result<Option<u64>, ControlError> {
+        self.call(Op::WindowAt { x, y })
+    }
+
+    fn window_at_input(&mut self, x: i32, y: i32) -> Result<Option<u64>, ControlError> {
+        self.call(Op::WindowAtInput { x, y })
+    }
+
+    fn window_passes_input(&mut self, window: u64) -> Result<bool, ControlError> {
+        self.call(Op::WindowPassesInput { window })
+    }
+
+    fn foreground(&mut self) -> Result<Option<u64>, ControlError> {
+        self.call(Op::Foreground)
+    }
+
+    fn focus(&mut self, window: u64) -> Result<(), ControlError> {
+        self.request(Op::Focus { window })
+            .map(|_| ())
+            .map_err(control_error)
+    }
+
+    fn capture(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError> {
+        let wire: WireCapture = self.call(Op::Capture {
+            target: WireCaptureTarget::from(target),
+        })?;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(&wire.png)
+            .map_err(|e| ControlError::Failed(format!("agent capture base64 is invalid: {e}")))?;
+        let frame = Frame::from_png(&png)
+            .map_err(|e| ControlError::Failed(format!("agent capture PNG is unreadable: {e}")))?;
+        Ok(Capture {
+            frame,
+            area: wire.area,
+            method: wire.method,
+        })
+    }
+
+    fn perform(&mut self, action: &Action) -> Result<(), ControlError> {
+        self.request(Op::Perform {
+            action: action.clone(),
+        })
+        .map(|_| ())
+        .map_err(control_error)
+    }
+
+    fn ui_tree(&mut self, window: u64, limits: TreeLimits) -> Result<UiNode, ControlError> {
+        self.call(Op::UiTree {
+            window,
+            limits: WireTreeLimits::from(&limits),
+        })
+    }
+
+    fn read_text(&mut self, frame: &Frame) -> Result<Vec<TextLine>, ControlError> {
+        let png = frame
+            .to_png()
+            .map_err(|e| ControlError::Failed(format!("could not encode frame: {e}")))?;
+        let png = base64::engine::general_purpose::STANDARD.encode(png);
+        self.call(Op::ReadText { png })
+    }
+
+    fn close_window(&mut self, window: u64) -> Result<(), ControlError> {
+        self.request(Op::CloseWindow { window })
+            .map(|_| ())
+            .map_err(control_error)
+    }
+
+    fn locked(&mut self) -> bool {
+        self.request(Op::Locked)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    fn identify(&mut self, duration: Duration) -> Result<(), ControlError> {
+        self.request(Op::Identify {
+            duration_ms: duration.as_millis().min(u64::MAX as u128) as u64,
+        })
+        .map(|_| ())
+        .map_err(control_error)
+    }
+}
+
+/// A pending pairing attempt. The code is shown on both screens; `confirm` sends the
+/// harness's confirmation, and the agent's UI must confirm too.
+pub struct PairingAttempt {
+    pub endpoint: String,
+    pub identity: TlsIdentity,
+    pub challenge: PairChallenge,
+    pub code: String,
+}
+
+impl PairingAttempt {
+    pub fn device_id(&self) -> &str {
+        &self.challenge.device_id
+    }
+
+    pub fn confirm(&self) -> WbResult<PairStatus> {
+        let (result, _, _) = one_shot(
+            &self.endpoint,
+            &self.identity,
+            Some(&self.challenge.server_cert_fp),
+            Op::PairConfirm {
+                code: self.code.clone(),
+            },
+        )?;
+        parse_value(result)
+    }
+
+    pub fn poll(&self) -> WbResult<PairStatus> {
+        let (result, _, _) = one_shot(
+            &self.endpoint,
+            &self.identity,
+            Some(&self.challenge.server_cert_fp),
+            Op::PairPoll,
+        )?;
+        parse_value(result)
+    }
+
+    /// Handshakes with the agent using this attempt's identity and returns its Hello. The
+    /// connection is not paired yet, so only Ping is sent.
+    pub fn probe_hello(&self) -> WbResult<Hello> {
+        let (_, hello, _) = one_shot(
+            &self.endpoint,
+            &self.identity,
+            Some(&self.challenge.server_cert_fp),
+            Op::Ping,
+        )?;
+        Ok(hello)
+    }
+
+    /// Waits until both sides have confirmed, up to the pairing timeout.
+    pub fn wait_until_paired(&self, timeout: Duration) -> WbResult<PairStatus> {
+        let status = self.confirm()?;
+        if status.paired {
+            return Ok(status);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            std::thread::sleep(Duration::from_millis(50));
+            match self.poll() {
+                Ok(status) if status.paired => return Ok(status),
+                Ok(_) => {}
+                Err(e) if e.code == "PairNotStarted" => {}
+                Err(e) => return Err(e),
+            }
+            if Instant::now() >= deadline {
+                return Err(TypedFailure::new(
+                    "PairTimedOut",
+                    "the agent did not confirm the pairing code in time",
+                    "press Confirm on the game PC's agent window, or run it with --yes, then pair again",
+                ));
+            }
+        }
+    }
+
+    /// Builds and saves the harness-side pairing record after a successful pair.
+    pub fn save(&self) -> WbResult<HarnessPairing> {
+        let pairing = HarnessPairing {
+            device_id: self.challenge.device_id.clone(),
+            endpoint: self.endpoint.clone(),
+            server_cert_der: self.challenge.server_cert_der.clone(),
+            server_fingerprint: self.challenge.server_cert_fp.clone(),
+            client_cert_der: pin_store::encode_der(&self.identity.cert_der),
+            client_key_der: pin_store::encode_der(&self.identity.key_der),
+            client_fingerprint: self.identity.fingerprint.clone(),
+            agent_version: self.challenge.agent_version.clone(),
+            protocol: self.challenge.protocol,
+            paired_at: makingrest_wbcore::error::now_ms(),
+        };
+        pin_store::save_harness_pairing(&pairing)?;
+        Ok(pairing)
+    }
+}
+
+/// Starts pairing: connects unpinned, records the agent's certificate and the six-digit
+/// code, and returns an attempt the UI can display and confirm.
+pub fn pair_begin(endpoint: &str) -> WbResult<PairingAttempt> {
+    let endpoint = normalize_endpoint(endpoint);
+    let identity = TlsIdentity::generate("makingrest-harness")?;
+    let nonce = random_nonce();
+    let op = Op::PairBegin {
+        client_cert_fp: identity.fingerprint.clone(),
+        client_nonce: nonce.clone(),
+        client_cert_der: pin_store::encode_der(&identity.cert_der),
+    };
+    let (result, _hello, peer) = one_shot(&endpoint, &identity, None, op)?;
+    let challenge: PairChallenge = parse_value(result)?;
+    if peer.fingerprint != challenge.server_cert_fp {
+        return Err(TypedFailure::new(
+            "AgentTlsPinMismatch",
+            "the pairing challenge's certificate does not match the TLS connection",
+            "start pairing again; the LAN may be intercepting the connection",
+        ));
+    }
+    let code = sas_code(
+        &challenge.server_cert_fp,
+        &identity.fingerprint,
+        &challenge.server_nonce,
+        &nonce,
+    );
+    Ok(PairingAttempt {
+        endpoint,
+        identity,
+        challenge,
+        code,
+    })
+}
+
+/// Begins pairing, confirms the code immediately, and waits for the agent side to
+/// confirm. Returns the saved pairing and the six-digit code.
+pub fn pair_now(endpoint: &str) -> WbResult<(HarnessPairing, String)> {
+    let attempt = pair_begin(endpoint)?;
+    let code = attempt.code.clone();
+    attempt.wait_until_paired(Duration::from_secs(120))?;
+    let pairing = attempt.save()?;
+    Ok((pairing, code))
+}
+
+/// Loads the stored pairing for an endpoint (or the active one).
+pub fn load_pairing(endpoint: Option<&str>) -> WbResult<Option<HarnessPairing>> {
+    pin_store::load_pairing_for(endpoint)
+}
+
+/// Unpairs: asks the agent to forget this harness, then removes the local pairing file.
+pub fn unpair(endpoint: Option<&str>) -> WbResult<()> {
+    let pairing = load_pairing(endpoint)?.ok_or_else(|| {
+        TypedFailure::new(
+            "AgentUnpaired",
+            "no paired agent is stored on this harness",
+            "nothing to unpair",
+        )
+    })?;
+    let ep = endpoint
+        .map(normalize_endpoint)
+        .unwrap_or_else(|| pairing.endpoint.clone());
+    let desktop = RemoteDesktop::connect(&ep, pairing.clone())?;
+    let result = desktop.request(Op::Unpair);
+    pin_store::remove_harness_pairing(&pairing.device_id)?;
+    result?;
+    Ok(())
+}
+
+/// Handshakes with the paired agent and returns its `Hello`. Used by the target probe.
+pub fn probe_paired(endpoint: Option<&str>) -> WbResult<Hello> {
+    let pairing = load_pairing(endpoint)?.ok_or_else(|| {
+        TypedFailure::new(
+            "AgentUnpaired",
+            "no paired agent is stored on this harness",
+            "pair with `makingrest-wb agent pair --endpoint <host:port>` first",
+        )
+    })?;
+    let ep = endpoint
+        .map(normalize_endpoint)
+        .unwrap_or_else(|| pairing.endpoint.clone());
+    let identity = pairing.client_identity()?;
+    let (stream, peer) = transport::connect(&ep, &identity, Duration::from_secs(3))
+        .map_err(|e| map_connect_error(&ep, e))?;
+    if peer.fingerprint != pairing.server_fingerprint {
+        return Err(TypedFailure::new(
+            "AgentTlsPinMismatch",
+            format!("agent at {ep} presented a different certificate than the paired one"),
+            "unpair and pair again if the game PC was reinstalled or its agent replaced",
+        ));
+    }
+    let (stream, hello) = hello_exchange(
+        stream,
+        &identity,
+        Some(&pairing.device_id),
+        Duration::from_secs(5),
+    )
+    .map_err(|e| map_connect_error(&ep, e))?;
+    drop(stream);
+    if hello.role != "agent" {
+        return Err(TypedFailure::new(
+            "AgentBadHello",
+            format!("peer introduced itself as {}", hello.role),
+            "connect to the MakingRest agent, not another service",
+        ));
+    }
+    if let Some(device) = &hello.device_id
+        && device != &pairing.device_id
+    {
+        return Err(TypedFailure::new(
+            "PairedToOtherHarness",
+            format!(
+                "agent is paired to device {device}, but this harness is {}",
+                pairing.device_id
+            ),
+            "unpair and pair again from this harness",
+        ));
+    }
+    Ok(hello)
+}
+
+fn map_connect_error(endpoint: &str, e: TypedFailure) -> TypedFailure {
+    match e.code.as_str() {
+        "AgentUnreachable" | "TlsHandshakeFailed" | "TlsConfigFailed" => TypedFailure::new(
+            "AgentUnreachable",
+            format!("could not reach the agent at {endpoint}: {}", e.message),
+            "check the agent is running on the game PC, the endpoint is right, and the firewall allows TCP 43655 on private networks",
+        ),
+        _ => e,
+    }
+}
+
+fn open_connection(
+    endpoint: &str,
+    identity: &TlsIdentity,
+    pairing: &HarnessPairing,
+) -> WbResult<Conn> {
+    let (stream, peer) = transport::connect(endpoint, identity, Duration::from_secs(3))
+        .map_err(|e| map_connect_error(endpoint, e))?;
+    if peer.fingerprint != pairing.server_fingerprint {
+        return Err(TypedFailure::new(
+            "AgentTlsPinMismatch",
+            format!("agent at {endpoint} presented a different certificate than the paired one"),
+            "unpair and pair again if the game PC was reinstalled or its agent replaced",
+        ));
+    }
+    let (stream, hello) = hello_exchange(
+        stream,
+        identity,
+        Some(&pairing.device_id),
+        Duration::from_secs(5),
+    )
+    .map_err(|e| map_connect_error(endpoint, e))?;
+    if hello.role != "agent" {
+        return Err(TypedFailure::new(
+            "AgentBadHello",
+            format!("peer introduced itself as {}", hello.role),
+            "connect to the MakingRest agent, not another service",
+        ));
+    }
+    if hello.protocol != PROTOCOL {
+        return Err(TypedFailure::new(
+            "AgentProtocolMismatch",
+            format!(
+                "agent speaks protocol {}, this harness supports {PROTOCOL}",
+                hello.protocol
+            ),
+            format!(
+                "Copy payload\\bin\\makingrest-agent.exe from MakingRest {} on the harness PC to the game PC and run it; if the protocol changed, pair again.",
+                env!("CARGO_PKG_VERSION")
+            ),
+        ));
+    }
+    if hello.version != env!("CARGO_PKG_VERSION") {
+        return Err(TypedFailure::new(
+            "AgentStale",
+            format!(
+                "agent version {} does not match this harness {}",
+                hello.version,
+                env!("CARGO_PKG_VERSION")
+            ),
+            format!(
+                "Copy payload\\bin\\makingrest-agent.exe from MakingRest {} on the harness PC to the game PC and run it; pairing is kept when the protocol is unchanged.",
+                env!("CARGO_PKG_VERSION")
+            ),
+        ));
+    }
+    match &hello.device_id {
+        Some(device) if device != &pairing.device_id => {
+            return Err(TypedFailure::new(
+                "PairedToOtherHarness",
+                format!(
+                    "agent is paired to device {device}, but this harness is {}",
+                    pairing.device_id
+                ),
+                "unpair and pair again from this harness",
+            ));
+        }
+        None => {
+            return Err(TypedFailure::new(
+                "AgentUnpaired",
+                "the agent reports no pairing",
+                "pair again from the harness",
+            ));
+        }
+        _ => {}
+    }
+    // The connection is returned with the peer Hello already exchanged.
+    Ok(Conn { stream, hello })
+}
+
+fn hello_exchange(
+    mut stream: TlsStream,
+    identity: &TlsIdentity,
+    device_id: Option<&str>,
+    timeout: Duration,
+) -> WbResult<(TlsStream, Hello)> {
+    stream.set_read_timeout(Some(timeout));
+    stream.set_write_timeout(Some(timeout));
+    let ours = Hello {
+        protocol: PROTOCOL,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        role: "harness".into(),
+        device_id: device_id.map(str::to_string),
+        cert_fp: identity.fingerprint.clone(),
+        capabilities: vec![],
+    };
+    framing::write_json(&mut stream, KIND_HELLO, &ours).map_err(|e| {
+        TypedFailure::new(
+            "AgentHandshakeFailed",
+            e.to_string(),
+            "reconnect to the agent",
+        )
+    })?;
+    let hello: Hello = framing::read_json(&mut stream, Some(KIND_HELLO)).map_err(|e| {
+        TypedFailure::new(
+            "AgentHandshakeFailed",
+            e.to_string(),
+            "reconnect to the agent",
+        )
+    })?;
+    Ok((stream, hello))
+}
+
+/// Connects, exchanges Hello, sends one request, reads one response, and returns the
+/// result plus the server Hello and certificate.
+fn one_shot(
+    endpoint: &str,
+    identity: &TlsIdentity,
+    expected_server_fp: Option<&str>,
+    op: Op,
+) -> WbResult<(Value, Hello, PeerCert)> {
+    let timeout = timeout_for(&op).max(Duration::from_secs(5));
+    let (stream, peer) = transport::connect(endpoint, identity, Duration::from_secs(3))
+        .map_err(|e| map_connect_error(endpoint, e))?;
+    if let Some(expected) = expected_server_fp
+        && peer.fingerprint != expected
+    {
+        return Err(TypedFailure::new(
+            "AgentTlsPinMismatch",
+            format!("agent at {endpoint} presented a different certificate than the paired one"),
+            "unpair and pair again if the game PC was reinstalled or its agent replaced",
+        ));
+    }
+    let (mut stream, hello) = hello_exchange(stream, identity, None, Duration::from_secs(5))?;
+    stream.set_read_timeout(Some(timeout));
+    stream.set_write_timeout(Some(timeout));
+    let req = Request {
+        id: 1,
+        device_id: None,
+        op,
+    };
+    framing::write_json(&mut stream, KIND_REQUEST, &req).map_err(|e| {
+        TypedFailure::new(
+            "AgentConnectionFailed",
+            e.to_string(),
+            "reconnect to the agent",
+        )
+    })?;
+    let response: Response = framing::read_json(&mut stream, Some(KIND_RESPONSE)).map_err(|e| {
+        TypedFailure::new(
+            "AgentConnectionFailed",
+            e.to_string(),
+            "reconnect to the agent",
+        )
+    })?;
+    let result = response.into_result().map_err(ErrorBody::into_typed)?;
+    Ok((result, hello, peer))
+}
+
+fn parse_value<T: DeserializeOwned>(value: Value) -> WbResult<T> {
+    serde_json::from_value(value).map_err(|e| {
+        TypedFailure::new(
+            "AgentBadResult",
+            format!("agent returned an unexpected result: {e}"),
+            "update the agent to match the harness",
+        )
+    })
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    crate::crypto::hex(&hasher.finalize())
+}

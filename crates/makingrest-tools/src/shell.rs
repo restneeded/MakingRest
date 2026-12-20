@@ -621,11 +621,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.exit_code, Some(0), "{}", out.stderr);
-        for (name, text) in [("a.txt", "caf\u{e9} ok"), ("b.txt", "second"), ("c.txt", "third")] {
+        for (name, text) in [
+            ("a.txt", "caf\u{e9} ok"),
+            ("b.txt", "second"),
+            ("c.txt", "third"),
+        ] {
             let bytes = std::fs::read(dir.path().join(name)).unwrap();
             assert!(!bytes.contains(&0), "{name}: {bytes:?}");
             let read = String::from_utf8(bytes).unwrap();
-            assert_eq!(read.trim_start_matches('\u{feff}').trim_end(), text, "{name}");
+            assert_eq!(
+                read.trim_start_matches('\u{feff}').trim_end(),
+                text,
+                "{name}"
+            );
         }
     }
 

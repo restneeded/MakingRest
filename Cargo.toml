@@ -32,6 +32,15 @@ png = "0.18"
 image = { version = "0.25", default-features = false, features = ["jpeg", "gif", "webp"] }
 makingrest-perception = { path = "crates/makingrest-perception" }
 makingrest-control = { path = "crates/makingrest-control" }
+makingrest-payload = { path = "crates/makingrest-payload" }
+makingrest-wbcore = { path = "crates/makingrest-wbcore" }
+makingrest-bindb = { path = "crates/makingrest-bindb" }
+makingrest-access = { path = "crates/makingrest-access" }
+makingrest-target = { path = "crates/makingrest-target" }
+makingrest-dump = { path = "crates/makingrest-dump" }
+makingrest-static = { path = "crates/makingrest-static" }
+makingrest-remote = { path = "crates/makingrest-remote" }
+makingrest-dma = { path = "crates/makingrest-dma" }
 
 # The bundled SQLite is C code that a debug build would otherwise compile without
 # optimization, which makes memory curation about two and a half times slower in tests

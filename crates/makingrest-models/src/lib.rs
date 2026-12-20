@@ -561,5 +561,4 @@ mod tests {
         assert!(daily.daily_limit());
         assert!(!daily.is_retryable());
     }
-
 }

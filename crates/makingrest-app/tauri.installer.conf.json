@@ -3,6 +3,7 @@
     "resources": {
       "../../target/installer-stage/makingrest.exe": "bin/makingrest.exe",
       "../../target/installer-stage/makingrest-helper.exe": "bin/makingrest-helper.exe",
+      "../../target/installer-stage/payload": "payload",
       "installer/path.ps1": "installer/path.ps1"
     }
   }

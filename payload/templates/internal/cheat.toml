@@ -1,0 +1,9 @@
+# MakingRest internal cheat scaffold
+# The loader injects the DLL; the harness only builds and starts the loader.
+mode = "internal"
+arch = "x64"
+sources = ["main.cpp"]
+loader_sources = ["loader.cpp"]
+defines = ["WIN32_LEAN_AND_MEAN"]
+dll_output = "cheat.dll"
+loader_output = "loader.exe"

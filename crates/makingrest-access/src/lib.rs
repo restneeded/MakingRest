@@ -1,0 +1,20 @@
+//! Read and write target memory through a root. The harness never injects or hooks.
+
+pub mod driver;
+pub mod roots;
+pub mod snapshot;
+pub mod trace;
+pub mod value;
+
+pub use driver::{DriverConfig, DriverRoot};
+pub use roots::ce::{CeClient, CePipeTransport, CeRoot, CeTransport};
+pub use roots::process::ProcessRoot;
+pub use roots::{
+    MemoryAccess, ModuleInfo, Region, RootInfo, find_module, module_rva, open_auto, read_at,
+    read_string, read_value_at, resolve_address, write_at,
+};
+pub use snapshot::{
+    Change, DiffFilter, DiffResult, NoChange, Snapshot, SnapshotRegion, diff, snapshot,
+};
+pub use trace::{TraceOutcome, WriteSite, trace_writer_with_ce};
+pub use value::{DecodedValue, decode, encode, parse_path_offsets};

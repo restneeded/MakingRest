@@ -1,0 +1,32 @@
+# Data-driven engine family hints. These are hints for the model and dump adapters, not
+# title facts. Facts about a specific binary live in the binary DB keyed by SHA-256.
+schema = 1
+
+[[hints]]
+family = "unreal"
+label = "Unreal Engine"
+files = ["Engine", "Binaries", "Content"]
+modules = ["UnrealEngine", "UE4", "UE5"]
+
+[[hints]]
+family = "unity_il2cpp"
+label = "Unity (IL2CPP)"
+files = ["GameAssembly.dll", "UnityPlayer.dll"]
+modules = ["GameAssembly.dll"]
+
+[[hints]]
+family = "unity_mono"
+label = "Unity (Mono)"
+files = ["UnityPlayer.dll", "Managed"]
+modules = ["mono-2.0-bdwgc.dll", "mono.dll"]
+
+[[hints]]
+family = "dotnet"
+label = ".NET / Mono"
+files = ["*.dll"]
+modules = ["coreclr.dll", "clr.dll"]
+
+[[hints]]
+family = "source"
+label = "Source Engine"
+modules = ["engine.dll", "client.dll"]

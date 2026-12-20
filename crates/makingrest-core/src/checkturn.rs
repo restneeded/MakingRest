@@ -87,7 +87,10 @@ mod tests {
             lock_path(&runs.join("r1-x2"), Some("r1")),
             runs.join("r1").join(LOCK_FILE)
         );
-        assert_eq!(lock_path(&runs.join("r1"), None), runs.join("r1").join(LOCK_FILE));
+        assert_eq!(
+            lock_path(&runs.join("r1"), None),
+            runs.join("r1").join(LOCK_FILE)
+        );
     }
 
     #[test]

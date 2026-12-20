@@ -369,6 +369,16 @@ pub trait Desktop {
     fn windows(&mut self) -> Result<Vec<WindowInfo>, ControlError>;
     /// The top level window under a desktop point.
     fn window_at(&mut self, x: i32, y: i32) -> Result<Option<u64>, ControlError>;
+    /// The top level window that would receive mouse input at a point, skipping
+    /// click-through (`WS_EX_TRANSPARENT`) overlays. Backends that cannot tell fall back
+    /// to `window_at`.
+    fn window_at_input(&mut self, x: i32, y: i32) -> Result<Option<u64>, ControlError> {
+        self.window_at(x, y)
+    }
+    /// Whether mouse input on this window passes through to the window beneath it.
+    fn window_passes_input(&mut self, _window: u64) -> Result<bool, ControlError> {
+        Ok(false)
+    }
     fn foreground(&mut self) -> Result<Option<u64>, ControlError>;
     /// Restores and brings a window to the front.
     fn focus(&mut self, window: u64) -> Result<(), ControlError>;
