@@ -37,9 +37,16 @@ fn utf16_order(head: &[u8]) -> Option<Utf16> {
     }
     let printable = |b: u8| b == b'\t' || b == b'\n' || b == b'\r' || (0x20..0x7F).contains(&b);
     let looks = |zero: usize| {
-        let zeros = head.chunks_exact(2).filter(|p| p[zero] == 0).count();
+        let zeros = head
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|p| p[zero] == 0)
+            .count();
         let text = head
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .filter(|p| printable(p[1 - zero]))
             .count();
         zeros * 10 >= pairs * 9 && text * 10 >= pairs * 9
@@ -60,7 +67,9 @@ fn decode_utf16(bytes: &[u8], order: Utf16) -> (String, bool) {
         (Utf16::Le, [0xFF, 0xFE, ..]) | (Utf16::Be, [0xFE, 0xFF, ..])
     );
     let units: Vec<u16> = bytes[if bom { 2 } else { 0 }..]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| match order {
             Utf16::Le => u16::from_le_bytes([p[0], p[1]]),
             Utf16::Be => u16::from_be_bytes([p[0], p[1]]),

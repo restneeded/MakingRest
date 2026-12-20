@@ -1,0 +1,9 @@
+# MakingRest DMA cheat scaffold
+# The game runs on the paired machine; the cheat reads through the DMA card.
+# The harness helper reads [dma] memprocfs_root; the cheat may read target_memprocfs_root.
+mode = "dma"
+arch = "x64"
+sources = ["main.cpp"]
+defines = ["WIN32_LEAN_AND_MEAN"]
+output = "dma-cheat.exe"
+# target_memprocfs_root = "M:\\"

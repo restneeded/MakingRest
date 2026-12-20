@@ -38,6 +38,7 @@ fn settings(project: &str, memory: MemoryCapture) -> SupervisorSettings {
         executor_of: None,
         stuck: StuckConfig::default(),
         run_dir: None,
+        workbench: None,
     }
 }
 

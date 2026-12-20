@@ -1,0 +1,819 @@
+use serde_json::Value;
+#[cfg(windows)]
+use std::collections::HashMap;
+#[cfg(windows)]
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::process::{Child, ChildStdin};
+use std::process::{Command, Stdio};
+
+fn wb_exe() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_makingrest-wb"))
+}
+
+#[cfg(windows)]
+fn fixture_exe() -> PathBuf {
+    let p = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("makingrest-target-fixture.exe");
+    if p.is_file() {
+        return p;
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("target")
+        .join("debug")
+        .join("makingrest-target-fixture.exe")
+}
+
+struct Env {
+    dir: tempfile::TempDir,
+    home: PathBuf,
+    workbench: PathBuf,
+    db: PathBuf,
+}
+
+impl Env {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workbench = dir.path().join("wb");
+        let db = home.join("binary.db");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workbench).unwrap();
+        Self {
+            dir,
+            home,
+            workbench,
+            db,
+        }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(wb_exe());
+        cmd.args(args)
+            .env("MAKINGREST_HOME", &self.home)
+            .env("MAKINGREST_WORKBENCH_DIR", &self.workbench)
+            .env("MAKINGREST_DB", &self.db)
+            .env("PATH", "");
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> (i32, String, String) {
+        let out = self.command(args).output().unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn ok_json(&self, args: &[&str]) -> Value {
+        let (code, stdout, stderr) = self.run(args);
+        assert_eq!(
+            code, 0,
+            "wb {:?} failed\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            args
+        );
+        serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("bad JSON from {:?}: {e}\n{stdout}", args))
+    }
+}
+
+#[cfg(windows)]
+struct Fixture {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+    values: HashMap<String, u64>,
+    path: PathBuf,
+}
+
+#[cfg(windows)]
+impl Fixture {
+    fn start() -> Self {
+        let path = fixture_exe();
+        assert!(path.is_file(), "fixture exe missing: {}", path.display());
+        let mut child = Command::new(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut values = HashMap::new();
+        loop {
+            let mut line = String::new();
+            let n = stdout.read_line(&mut line).unwrap();
+            assert!(n > 0, "fixture exited before READY");
+            let line = line.trim().to_string();
+            if line == "READY" {
+                break;
+            }
+            let mut parts = line.split_whitespace();
+            if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                let parsed = if let Some(hex) = v.strip_prefix("0x") {
+                    u64::from_str_radix(hex, 16).unwrap_or(0)
+                } else {
+                    v.parse().unwrap_or(0)
+                };
+                values.insert(k.to_string(), parsed);
+            }
+        }
+        Self {
+            child,
+            stdin,
+            stdout,
+            values,
+            path,
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.values["PID"] as u32
+    }
+
+    fn command(&mut self, line: &str) {
+        writeln!(self.stdin, "{line}").unwrap();
+        self.stdin.flush().unwrap();
+        for _ in 0..10 {
+            let mut reply = String::new();
+            let n = self.stdout.read_line(&mut reply).unwrap();
+            assert!(n > 0, "fixture exited during {line}");
+            if reply.trim_start().starts_with("OK") {
+                return;
+            }
+        }
+        panic!("fixture did not ack {line}");
+    }
+
+    fn rva(&self, key: &str) -> String {
+        format!("0x{:x}", self.values[key])
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = writeln!(self.stdin, "quit");
+        let _ = self.stdin.flush();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn payload_manifest_resolves_lazily_from_a_temp_install_root() {
+    let env = Env::new();
+    let root = env.dir.path().join("MakingRest");
+    let payload_dir = root.join("payload");
+    std::fs::create_dir_all(payload_dir.join("bin")).unwrap();
+    std::fs::create_dir_all(payload_dir.join("tools/ghidra/support")).unwrap();
+    std::fs::write(payload_dir.join("bin/makingrest-wb.exe"), b"MZ wb").unwrap();
+    std::fs::write(
+        payload_dir.join("tools/ghidra/support/analyzeHeadless.bat"),
+        b"@echo off\n",
+    )
+    .unwrap();
+    std::fs::write(payload_dir.join("tools/ghidra/README.txt"), b"ghidra").unwrap();
+    let pins = env.dir.path().join("pins.toml");
+    std::fs::write(
+        &pins,
+        r#"
+schema = 1
+payload_revision = 2
+[entries.makingrest-wb]
+version = "0.0.8"
+kind = "file"
+path = "bin/makingrest-wb.exe"
+entry = "bin/makingrest-wb.exe"
+built = true
+[entries.ghidra]
+version = "12.2"
+kind = "tree"
+path = "tools/ghidra"
+entry = "tools/ghidra/support/analyzeHeadless.bat"
+version = "12.2"
+"#
+        .replace("version = \"12.2\"\nkind = \"tree\"", "kind = \"tree\""),
+    )
+    .unwrap();
+    let manifest = payload_dir.join("manifest.json");
+    let out = env.ok_json(&[
+        "payload",
+        "manifest",
+        "--pins",
+        pins.to_str().unwrap(),
+        "--stage",
+        payload_dir.to_str().unwrap(),
+        "--out",
+        manifest.to_str().unwrap(),
+    ]);
+    assert_eq!(out["entries"], 2);
+    assert_eq!(out["payload_version"], "0.0.8+payload.2");
+
+    let mut cmd = env.command(&["payload", "path", "ghidra"]);
+    cmd.env("MAKINGREST_ROOT", &root);
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        value["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("analyzeHeadless.bat")
+    );
+    assert!(
+        value["root"].as_str().unwrap().ends_with("tools\\ghidra")
+            || value["root"].as_str().unwrap().contains("tools/ghidra")
+    );
+
+    // Corrupting an unresolved tool does not affect resolving the other, and naming it
+    // yields a typed hash mismatch.
+    std::fs::write(payload_dir.join("tools/ghidra/README.txt"), b"tampered").unwrap();
+    let mut cmd = env.command(&["payload", "verify", "ghidra"]);
+    cmd.env("MAKINGREST_ROOT", &root);
+    let output = cmd.output().unwrap();
+    assert!(!output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "PayloadHashMismatch");
+    assert!(
+        value["error"]["fix"]
+            .as_str()
+            .unwrap()
+            .contains("payload verify")
+    );
+
+    let mut cmd = env.command(&["payload", "verify", "makingrest-wb"]);
+    cmd.env("MAKINGREST_ROOT", &root);
+    let output = cmd.output().unwrap();
+    assert!(output.status.success());
+}
+
+#[test]
+#[cfg(windows)]
+fn session_memory_commands_work_against_the_fixture_target() {
+    let env = Env::new();
+    let fixture = Fixture::start();
+    let pid = fixture.pid().to_string();
+    let module = "makingrest-target-fixture.exe";
+    let data_rva = fixture.rva("DATA_RVA");
+    let health_rva = fixture.rva("HEALTH_RVA");
+    let next_rva = fixture.rva("NEXT_RVA");
+    let exe_path = fixture.path.to_string_lossy().into_owned();
+
+    // Target probe reports the process and keeps exit 0 with unknowns.
+    let probe = env.ok_json(&["target", "probe", "--pid", &pid, "--json"]);
+    assert_eq!(probe["target"]["state"], "ok");
+    assert_eq!(probe["target"]["value"]["pid"], fixture.pid());
+    assert_eq!(probe["arch"]["state"], "ok");
+    assert_eq!(probe["cheat_engine"]["state"], "unavailable");
+    assert_eq!(probe["cheat_engine"]["failure"]["code"], "CeNotRunning");
+
+    // Session init writes the session and records the binary hash.
+    let session = env.ok_json(&["session", "init", "--pid", &pid, "--mode", "external"]);
+    assert_eq!(session["mode"], "external");
+    assert_eq!(session["process"]["pid"], fixture.pid());
+    assert_eq!(session["binary"]["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(session["engine"]["value"], "unknown");
+    assert!(env.workbench.join("session.json").is_file());
+
+    // Read, write, pointer chain, struct, regions, modules, scan (no PATH).
+    let read = env.ok_json(&[
+        "mem",
+        "read",
+        "--session",
+        "--module",
+        module,
+        "--rva",
+        &health_rva,
+        "--type",
+        "u32",
+    ]);
+    assert_eq!(read["value"], 100);
+    assert_eq!(read["bytes"], 4);
+    assert_eq!(read["binary_sha256"], session["binary"]["sha256"]);
+    assert_eq!(read["source"]["tool"], "makingrest-wb");
+
+    let write = env.ok_json(&[
+        "mem",
+        "write",
+        "--pid",
+        &pid,
+        "--module",
+        module,
+        "--rva",
+        &health_rva,
+        "--type",
+        "u32",
+        "--value",
+        "85",
+    ]);
+    assert_eq!(write["written"], 4);
+    assert_eq!(write["readback"]["value"], 85);
+    let read = env.ok_json(&[
+        "mem",
+        "read",
+        "--pid",
+        &pid,
+        "--module",
+        module,
+        "--rva",
+        &health_rva,
+        "--type",
+        "u32",
+    ]);
+    assert_eq!(read["value"], 85);
+
+    let base = format!("{module}+{next_rva}");
+    let ptr = env.ok_json(&[
+        "mem",
+        "ptr",
+        "--pid",
+        &pid,
+        "--base",
+        &base,
+        "--offsets",
+        "0x4",
+        "--type",
+        "u32",
+    ]);
+    assert_eq!(ptr["value"], 777);
+    assert_eq!(ptr["steps"].as_array().unwrap().len(), 2);
+
+    let layout = "health=0x4:u32,speed=0x8:f32";
+    let st = env.ok_json(&[
+        "mem", "struct", "--pid", &pid, "--module", module, "--rva", &data_rva, "--layout", layout,
+    ]);
+    assert_eq!(st["fields"][0]["value"], 85);
+    assert_eq!(st["fields"][1]["value"], 12.5);
+    assert!(
+        env.ok_json(&[
+            "mem",
+            "struct",
+            "--session",
+            "--module",
+            module,
+            "--rva",
+            &data_rva,
+            "--layout",
+            layout
+        ])["ok"]
+            == true
+    );
+
+    let regions = env.ok_json(&["mem", "regions", "--pid", &pid]);
+    assert!(
+        regions["regions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["base"].as_u64().is_some())
+    );
+    let modules = env.ok_json(&["mem", "modules", "--pid", &pid]);
+    assert!(
+        modules["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == module)
+    );
+
+    let scan = env.ok_json(&[
+        "mem",
+        "scan",
+        "--pid",
+        &pid,
+        "--module",
+        module,
+        "--value",
+        "0x12345678",
+        "--type",
+        "u32",
+    ]);
+    assert_eq!(scan["count"], 1);
+    assert_eq!(scan["matches"][0]["rva"], data_rva);
+
+    // Wrong pid is a typed failure with exit 1.
+    let (code, stdout, _) = env.run(&[
+        "mem",
+        "read",
+        "--pid",
+        "4000000000",
+        "--addr",
+        "0x1000",
+        "--type",
+        "u32",
+    ]);
+    assert_eq!(code, 1);
+    let failure: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(failure["error"]["code"], "ProcessNotFound");
+
+    // Session attach to a different binary is not applicable; attach to the same pid works.
+    let attached = env.ok_json(&["session", "attach", "--pid", &pid]);
+    assert_eq!(attached["process"]["pid"], fixture.pid());
+
+    // A session hash that differs from the loaded module blocks module-relative reads.
+    let session_path = env.workbench.join("session.json");
+    let mut stored: Value =
+        serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+    stored["binary"]["sha256"] = "00".repeat(32).into();
+    std::fs::write(
+        &session_path,
+        serde_json::to_string_pretty(&stored).unwrap(),
+    )
+    .unwrap();
+    let (code, stdout, _) = env.run(&[
+        "mem",
+        "read",
+        "--session",
+        "--module",
+        module,
+        "--rva",
+        &health_rva,
+        "--type",
+        "u32",
+    ]);
+    assert_eq!(code, 1);
+    let changed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(changed["error"]["code"], "BinaryChanged");
+    assert!(
+        changed["error"]["fix"]
+            .as_str()
+            .unwrap()
+            .contains("db carry")
+    );
+
+    // Fixture identity/binary path is readable.
+    assert!(Path::new(&exe_path).is_file());
+}
+
+#[test]
+#[cfg(windows)]
+fn snapshots_diff_goal_binding_dump_and_db_commands_work() {
+    let env = Env::new();
+    let mut fixture = Fixture::start();
+    let pid = fixture.pid().to_string();
+    let module = "makingrest-target-fixture.exe";
+    let health_rva = fixture.rva("HEALTH_RVA");
+    let data_rva = fixture.rva("DATA_RVA");
+    env.ok_json(&["session", "init", "--pid", &pid]);
+
+    // Snapshot before, mutate through the fixture's writer, snapshot after.
+    let before = env.ok_json(&[
+        "mem", "snap", "--pid", &pid, "--tag", "before", "--module", module,
+    ]);
+    assert!(before["regions"].as_u64().unwrap() >= 1);
+    fixture.command("touch");
+    let after = env.ok_json(&[
+        "mem", "snap", "--pid", &pid, "--tag", "after", "--module", module,
+    ]);
+    assert!(after["bytes"].as_u64().unwrap() > 0);
+    let diff = env.ok_json(&[
+        "mem", "diff", "--before", "before", "--after", "after", "--module", module,
+    ]);
+    let changes = diff["result"]["changes"].as_array().unwrap();
+    let health_address = fixture.values["HEALTH_RVA"] + fixture.values["BASE"];
+    let health_change = changes
+        .iter()
+        .find(|c| c["address"].as_u64() == Some(health_address))
+        .unwrap_or_else(|| panic!("health change not found in {changes:?}"));
+    assert_eq!(health_change["old"], 100);
+    assert_eq!(health_change["new"], 99);
+    assert_eq!(health_change["delta"], -1);
+    assert_eq!(
+        health_change["rva"].as_u64(),
+        Some(fixture.values["HEALTH_RVA"])
+    );
+
+    // Identical snapshots produce NoChange, not false candidates.
+    env.ok_json(&[
+        "mem", "snap", "--pid", &pid, "--tag", "same", "--module", module,
+    ]);
+    let same = env.ok_json(&[
+        "mem", "diff", "--before", "after", "--after", "same", "--module", module,
+    ]);
+    assert_eq!(same["result"]["changes"].as_array().unwrap().len(), 0);
+    assert!(
+        same["result"]["no_change"]["regions_scanned"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+
+    // Delta-aware goal planning reports changed addresses with no matching struct as Unbound.
+    let unbound = env.ok_json(&[
+        "goal", "plan", "--goal", "health", "--before", "before", "--after", "after", "--module",
+        module,
+    ]);
+    assert!(
+        unbound["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["class"] == "Unbound")
+    );
+    assert!(unbound["diff"]["changes"].as_u64().unwrap() >= 1);
+
+    // Import the engine dump, then plan/bind the goal field.
+    let dump_file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("fixtures")
+        .join("dumps")
+        .join("zircon-mini.json");
+    let imported = env.ok_json(&["dump", "import", "--file", dump_file.to_str().unwrap()]);
+    assert_eq!(imported["engine"], "unreal");
+    assert_eq!(imported["facts_written"], 8);
+    let shown = env.ok_json(&["dump", "show"]);
+    assert!(shown["count"].as_u64().unwrap() >= 8);
+
+    let plan = env.ok_json(&["goal", "plan", "--goal", "health"]);
+    let candidates = plan["candidates"].as_array().unwrap();
+    assert_eq!(candidates[0]["class"], "Player");
+    assert_eq!(candidates[0]["field"], "health");
+    let bind_addr = format!("{module}+{health_rva}");
+    let bound = env.ok_json(&[
+        "goal",
+        "bind",
+        "--struct",
+        "Player",
+        "--field",
+        "health",
+        "--address",
+        &bind_addr,
+        "--evidence",
+        "before,after",
+    ]);
+    assert_eq!(bound["fact"]["status"], "confirmed");
+    assert_eq!(bound["fact"]["value"]["address"]["module"], module);
+    let plan = env.ok_json(&["goal", "plan", "--goal", "health"]);
+    assert_eq!(plan["candidates"][0]["bound"], true);
+    let delta_plan = env.ok_json(&[
+        "goal", "plan", "--goal", "health", "--before", "before", "--after", "after", "--module",
+        module,
+    ]);
+    assert_eq!(delta_plan["candidates"][0]["class"], "Player");
+    assert_eq!(delta_plan["candidates"][0]["field"], "health");
+    assert_eq!(delta_plan["candidates"][0]["delta"], -1);
+
+    // DB brief/find/explain/export/stats.
+    let (code, brief, _) = env.run(&["db", "brief", "--goal", "health", "--max-bytes", "2000"]);
+    assert_eq!(code, 0);
+    assert!(brief.len() <= 2000);
+    assert!(brief.contains("Player::health"), "{brief}");
+    assert!(brief.contains("zircon@0.10.0"), "{brief}");
+    let found = env.ok_json(&["db", "find", "--kind", "field", "--query", "health"]);
+    assert!(found["count"].as_u64().unwrap() >= 1);
+    let health_fact = found["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == "Player::health")
+        .expect("Player::health fact");
+    let fact_id = health_fact["id"].as_i64().unwrap().to_string();
+    let explained = env.ok_json(&["db", "explain", &fact_id]);
+    assert!(!explained["revisions"].as_array().unwrap().is_empty());
+    assert_eq!(explained["revisions"][0]["sources"][0]["tool"], "zircon");
+    let export = env.dir.path().join("export.jsonl");
+    let exported = env.ok_json(&[
+        "db",
+        "export",
+        "--format",
+        "jsonl",
+        "--out",
+        export.to_str().unwrap(),
+    ]);
+    assert!(exported["facts"].as_u64().unwrap() >= 10);
+    let stats = env.ok_json(&["db", "stats"]);
+    assert!(stats["facts"].as_u64().unwrap() >= 10);
+    assert!(stats["by_kind"]["field"].as_u64().unwrap() >= 8);
+    // Import into a fresh DB path via env.
+    let imports = env.ok_json(&["db", "import", "--file", export.to_str().unwrap()]);
+    assert!(imports["report"]["facts"].as_u64().unwrap() >= 10);
+    // Engine fact was recorded by dump import.
+    let found_engine = env.ok_json(&["db", "find", "--kind", "engine", "--query", "unreal"]);
+    assert_eq!(found_engine["count"], 1);
+
+    // Mode guidance differs and stays short.
+    let mode_ext = env.ok_json(&["mode", "show", "--mode", "external"]);
+    let mode_dma = env.ok_json(&["mode", "show", "--mode", "dma"]);
+    assert_ne!(mode_ext["guidance"], mode_dma["guidance"]);
+    assert!(mode_dma["guidance"].as_str().unwrap().contains("DMA mode"));
+
+    // Static inspect on the fixture binary sees a PE; xrefs returns a typed list/hint.
+    let inspect = env.ok_json(&[
+        "static",
+        "inspect",
+        "--binary",
+        &fixture.path.to_string_lossy(),
+    ]);
+    assert_eq!(inspect["inspect"]["arch"], "x64");
+    assert!(inspect["inspect"]["sections"].as_array().unwrap().len() >= 3);
+    let xrefs = env.ok_json(&[
+        "static",
+        "xrefs",
+        "--binary",
+        &fixture.path.to_string_lossy(),
+        "--module",
+        module,
+        "--to",
+        &format!("{module}+{data_rva}"),
+    ]);
+    assert!(xrefs["xrefs"].is_array());
+
+    // DMA probe with no card is an exit-0 typed report; with a fake card it is ok.
+    let dma = env.ok_json(&["dma", "probe", "--json"]);
+    assert_eq!(dma["state"], "unavailable");
+    assert_eq!(dma["failure"]["code"], "CardMissing");
+    let card = env.dir.path().join("card.json");
+    std::fs::write(
+        &card,
+        r#"{"id":"fpga-1","model":"PCILeech","can_write":true}"#,
+    )
+    .unwrap();
+    let dma = env.ok_json(&[
+        "dma",
+        "probe",
+        "--json",
+        "--fake-card",
+        card.to_str().unwrap(),
+    ]);
+    assert_eq!(dma["state"], "ok");
+    assert_eq!(dma["card"]["id"], "fpga-1");
+
+    // CE status without a bridge is a typed failure.
+    let (code, stdout, _) = env.run(&["ce", "status"]);
+    assert_eq!(code, 1);
+    let failure: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(failure["error"]["code"], "CeUnavailable");
+}
+
+#[cfg(windows)]
+fn write_fake_clang(dir: &Path) -> PathBuf {
+    let cmd = dir.join("fake-clang.cmd");
+    let script = r#"@echo off
+setlocal enabledelayedexpansion
+echo %* > "%~dp0args.txt"
+set "prev="
+set "out="
+for %%A in (%*) do (
+  if "!prev!"=="-o" set "out=%%~A"
+  set "prev=%%~A"
+)
+if "%out%"=="" exit /b 3
+copy /Y "%SystemRoot%\System32\where.exe" "%out%" >nul
+exit /b 0
+"#;
+    std::fs::write(&cmd, script).unwrap();
+    cmd
+}
+
+#[test]
+#[cfg(windows)]
+fn build_and_local_launch_use_the_configured_toolchain_and_manifest() {
+    let env = Env::new();
+    let spec_dir = env.dir.path().join("cheat");
+    std::fs::create_dir_all(&spec_dir).unwrap();
+    std::fs::write(spec_dir.join("main.cpp"), b"int main() { return 0; }\n").unwrap();
+    std::fs::write(spec_dir.join("loader.cpp"), b"int main() { return 0; }\n").unwrap();
+    let spec = spec_dir.join("cheat.toml");
+    let source = if cfg!(windows) {
+        write_fake_clang(env.dir.path())
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        // On non-Windows, use a tiny shell wrapper as clang.
+        let sh = env.dir.path().join("fake-clang.sh");
+        std::fs::write(
+            &sh,
+            "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args.txt\"\nprev=''\nout=''\nfor a in \"$@\"; do if [ \"$prev\" = '-o' ]; then out=\"$a\"; fi; prev=\"$a\"; done\n[ -n \"$out\" ] && printf 'fake' > \"$out\"\nexit 0\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&sh).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&sh, p).unwrap();
+        }
+        sh.to_string_lossy().into_owned()
+    };
+    std::fs::write(
+        &spec,
+        r#"
+mode = "external"
+arch = "x64"
+sources = ["main.cpp"]
+defines = ["MAKINGREST_TEST=1"]
+output = "cheat.exe"
+"#,
+    )
+    .unwrap();
+    let sysroot = env.dir.path().join("sysroot");
+    std::fs::create_dir_all(sysroot.join("include")).unwrap();
+    std::fs::create_dir_all(sysroot.join("lib")).unwrap();
+    let mut cmd = env.command(&["build", "--spec", spec.to_str().unwrap()]);
+    cmd.env("MAKINGREST_CLANG", &source)
+        .env("MAKINGREST_SYSROOT", &sysroot);
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "build failed: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let built: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(built["mode"], "external");
+    let artifact = &built["artifacts"][0];
+    assert_eq!(artifact["role"], "main");
+    let exe = PathBuf::from(artifact["path"].as_str().unwrap());
+    assert!(exe.is_file(), "artifact missing: {}", exe.display());
+    let manifest = PathBuf::from(built["manifest"].as_str().unwrap());
+    assert!(manifest.is_file());
+    let args_log = std::fs::read_to_string(env.dir.path().join("args.txt")).unwrap();
+    assert!(args_log.contains("-isystem"), "{args_log}");
+    assert!(
+        args_log.contains(&sysroot.join("include").to_string_lossy().into_owned()),
+        "{args_log}"
+    );
+    assert!(args_log.contains("-fuse-ld=lld"), "{args_log}");
+    assert!(args_log.contains("-DMAKINGREST_TEST=1"), "{args_log}");
+    assert!(args_log.contains("-o"), "{args_log}");
+
+    // Local launch starts the built artifact and returns a pid.
+    let launched = env.ok_json(&[
+        "launch",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--args",
+        "/?",
+    ]);
+    assert_eq!(launched["remote"], false);
+    assert!(launched["pid"].as_u64().unwrap() > 0);
+
+    // Capture-card launch is a typed manual-launch failure.
+    let (code, stdout, _) = env.run(&["launch", "--exe", exe.to_str().unwrap(), "--capture-card"]);
+    assert_eq!(code, 1);
+    let failure: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(failure["error"]["code"], "LaunchUnsupported");
+    assert!(
+        failure["error"]["fix"]
+            .as_str()
+            .unwrap()
+            .contains("started by hand")
+    );
+
+    // Internal mode builds a DLL and a loader; launch picks the loader.
+    let spec_internal = spec_dir.join("internal.toml");
+    std::fs::write(
+        &spec_internal,
+        r#"
+mode = "internal"
+sources = ["main.cpp"]
+loader_sources = ["loader.cpp"]
+dll_output = "cheat.dll"
+loader_output = "loader.exe"
+"#,
+    )
+    .unwrap();
+    let mut cmd = env.command(&[
+        "build",
+        "--spec",
+        spec_internal.to_str().unwrap(),
+        "--out",
+        spec_dir.join("build-internal").to_str().unwrap(),
+    ]);
+    cmd.env("MAKINGREST_CLANG", &source)
+        .env("MAKINGREST_SYSROOT", &sysroot);
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let built: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let roles: Vec<&str> = built["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, vec!["dll", "loader"]);
+    let manifest_internal = built["manifest"].as_str().unwrap();
+    let launched = env.ok_json(&["launch", "--manifest", manifest_internal]);
+    assert!(
+        launched["exe"].as_str().unwrap().ends_with("loader.exe"),
+        "{launched}"
+    );
+}

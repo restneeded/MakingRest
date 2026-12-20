@@ -26,8 +26,8 @@ function Native { $ErrorActionPreference = 'Continue'; $exe, $rest = $args; & $e
 
 Push-Location $root
 try {
-    Step 'Building the CLI and the helper'
-    Native cargo build --release --locked -p makingrest-cli -p makingrest-helper
+    Step 'Building the CLI, helper, workbench, and agent'
+    Native cargo build --release --locked -p makingrest-cli -p makingrest-helper -p makingrest-workbench -p makingrest-remote
     Check 'cargo build'
 
     # The CLI is copied aside before Tauri builds the app, so nothing the app build writes
@@ -37,6 +37,15 @@ try {
     foreach ($exe in 'makingrest.exe', 'makingrest-helper.exe') {
         Copy-Item -Force (Join-Path $root "target\release\$exe") (Join-Path $stage $exe)
     }
+
+    # The agent ships with the static CRT so no VC runtime is needed on the game PC.
+    Step 'Building the agent with the static CRT'
+    Native cargo rustc --release --locked -p makingrest-remote --bin makingrest-agent -- -C target-feature=+crt-static
+    Check 'cargo rustc makingrest-agent'
+
+    Step 'Staging the bundled payload'
+    & (Join-Path $root 'scripts\build-payload.ps1') -Root $root -Wb (Join-Path $root 'target\release\makingrest-wb.exe') -Version '0.0.8'
+    if ($LASTEXITCODE -ne 0) { throw 'build-payload failed' }
 
     Step 'Installing front end packages'
     Push-Location $ui

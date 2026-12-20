@@ -302,10 +302,15 @@ pub fn read_events_page(
 ) -> Result<(Vec<Event>, bool), EventLogError> {
     let mut events = Vec::new();
     let max = max.max(1);
-    scan_events_while(path, from, |_, _| true, |event| {
-        events.push(event);
-        events.len() < max
-    })?;
+    scan_events_while(
+        path,
+        from,
+        |_, _| true,
+        |event| {
+            events.push(event);
+            events.len() < max
+        },
+    )?;
     let full = events.len() >= max;
     Ok((events, full))
 }
@@ -415,12 +420,11 @@ pub fn scan_events_while(
             .copied()
             .filter(|&(next, _)| next <= from);
     }
-    if let Some(at) = resume_at {
-        match scan_from(path, from, Some(at), &wanted, &mut each)? {
-            true => return Ok(()),
-            // The file is not the one the saved place was for. Read it from the start.
-            false => {}
-        }
+    if let Some(at) = resume_at
+        && scan_from(path, from, Some(at), &wanted, &mut each)?
+    {
+        // The line at the saved place is the event it should be; nothing new to read.
+        return Ok(());
     }
     scan_from(path, from, None, &wanted, &mut each).map(|_| ())
 }
@@ -551,8 +555,11 @@ mod tests {
             let mut log = JsonlEventLog::create(&path).unwrap();
             for i in 0..5000 {
                 // Long lines, so the tail spans several of the chunks read backwards.
-                log.append(EventKind::ToolResult, json!({"i": i, "pad": "x".repeat(i % 97)}))
-                    .unwrap();
+                log.append(
+                    EventKind::ToolResult,
+                    json!({"i": i, "pad": "x".repeat(i % 97)}),
+                )
+                .unwrap();
             }
         }
         let tail = read_events_tail(&path, 1200).unwrap();
@@ -646,7 +653,10 @@ mod tests {
                 .unwrap();
         }
         let (first, more) = read_events_page(&path, 0, 4).unwrap();
-        assert_eq!(first.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        assert_eq!(
+            first.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
         assert!(more);
         let (second, more) = read_events_page(&path, 4, 4).unwrap();
         assert_eq!(second.first().map(|e| e.seq), Some(4));

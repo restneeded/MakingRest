@@ -484,7 +484,9 @@ impl OutputDuplication {
             });
             self.context.Unmap(&staging, 0);
             let (r, bgra) = copied.ok_or_else(|| {
-                FrameError::from(format!("{part} is outside the {w}x{h} frame of the monitor"))
+                FrameError::from(format!(
+                    "{part} is outside the {w}x{h} frame of the monitor"
+                ))
             })?;
             let frame = Frame::new(r.width, r.height, bgra_to_rgba(bgra))
                 .map_err(|e| FrameError::from(e.to_string()))?;

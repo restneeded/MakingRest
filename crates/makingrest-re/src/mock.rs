@@ -102,14 +102,20 @@ impl MockServer {
                         std::thread::spawn(move || {
                             let until = std::time::Instant::now() + Duration::from_millis(ms);
                             while let Some(token) = &token {
-                                let left = until.saturating_duration_since(std::time::Instant::now());
+                                let left =
+                                    until.saturating_duration_since(std::time::Instant::now());
                                 if left.is_zero() {
                                     break;
                                 }
                                 std::thread::sleep(left.min(Duration::from_millis(100)));
-                                send(&out, json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": token, "progress": 1}}));
+                                send(
+                                    &out,
+                                    json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": token, "progress": 1}}),
+                                );
                             }
-                            std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
+                            std::thread::sleep(
+                                until.saturating_duration_since(std::time::Instant::now()),
+                            );
                             send(&out, answer);
                         });
                         continue;
@@ -162,7 +168,12 @@ impl MockServer {
         let path = json!({"path": {"type": "string"}});
         vec![
             tool("echo", None, json!({"text": {"type": "string"}}), &["text"]),
-            tool("sleep", None, json!({"ms": {"type": "integer"}, "progress": {"type": "boolean"}}), &[]),
+            tool(
+                "sleep",
+                None,
+                json!({"ms": {"type": "integer"}, "progress": {"type": "boolean"}}),
+                &[],
+            ),
             tool("exit", None, json!({}), &[]),
             tool("fail", None, json!({}), &[]),
             tool("big", None, json!({"items": {"type": "integer"}}), &[]),

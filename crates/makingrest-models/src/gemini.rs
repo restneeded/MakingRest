@@ -735,7 +735,10 @@ mod tests {
             json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "there."}]}}]}),
             json!({"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "finish", "args": {"summary": "ok"}}}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 3}}),
         ];
-        let stream: String = events.iter().map(|e| format!("data: {e}\r\n\r\n")).collect();
+        let stream: String = events
+            .iter()
+            .map(|e| format!("data: {e}\r\n\r\n"))
+            .collect();
         let (base, seen) = serve(vec![(200, stream)]);
         let mut settings =
             ProviderSettings::new("gemini", ProviderKind::Gemini, format!("{base}/v1beta"))

@@ -42,6 +42,78 @@ pub struct Config {
     /// Reverse engineering mode and where its tools live.
     #[serde(default)]
     pub re: ReSection,
+    /// Game-cheat workbench: mode, guidance, and overlay scope. Additive only.
+    #[serde(default)]
+    pub workbench: WorkbenchSection,
+    /// Stealth Cheat Engine lifecycle and driver settings.
+    #[serde(default)]
+    pub cheat_engine: CheatEngineSection,
+    /// Paired LAN agent endpoint and device settings.
+    #[serde(default)]
+    pub remote: RemoteSection,
+    /// DMA card, MemProcFS mount, and capture-card/HID fallback settings.
+    #[serde(default)]
+    pub dma: DmaSection,
+}
+
+/// Game-cheat workbench settings. Every key is optional and additive.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkbenchSection {
+    /// Give runs the workbench guidance and helper env. Default on.
+    pub enabled: Option<bool>,
+    /// `external` (default), `internal`, or `dma`.
+    pub mode: Option<String>,
+    /// Timeout for `verify number`, in milliseconds. Default 5000.
+    pub verify_timeout_ms: Option<u64>,
+    /// An overlay process approved for screenshots and OCR.
+    pub overlay_process: Option<String>,
+}
+
+/// Stealth Cheat Engine settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheatEngineSection {
+    /// `session` (default) keeps the hidden bridge open; `short-lived` closes it before launch.
+    pub lifecycle: Option<String>,
+    /// Read/write root choice: `auto`, `ce`, or `driver`.
+    pub driver: Option<String>,
+    /// The renamed CE DBK service name.
+    pub driver_service: Option<String>,
+    /// Whether the CE window is visible. Default false (hidden).
+    pub visible: Option<bool>,
+}
+
+/// Paired LAN agent settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteSection {
+    /// `host:port` of the paired agent.
+    pub endpoint: Option<String>,
+    /// TCP port for the agent listener. Default 43655.
+    pub port: Option<u16>,
+    /// The paired device id, when selecting a stored pairing explicitly.
+    pub device_id: Option<String>,
+}
+
+/// DMA and capture-card settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DmaSection {
+    /// The MemProcFS mount the harness helper reads (for example `M:\`).
+    pub memprocfs_root: Option<std::path::PathBuf>,
+    /// The MemProcFS mount visible on a paired machine where the cheat is launched.
+    pub target_memprocfs_root: Option<std::path::PathBuf>,
+    /// The DMA device string for MemProcFS (`fpga`, `pcileech`, ...).
+    pub device: Option<String>,
+    /// `agent` (default) or `card_hid` for screen/input.
+    pub transport: Option<String>,
+    /// `paired` (default) launches the cheat on the paired machine; `host` launches locally.
+    pub launch: Option<String>,
+    /// Capture device name for the capture-card fallback.
+    pub capture_device: Option<String>,
+    /// Serial port for the Arduino HID fallback, e.g. `COM4`.
+    pub hid_port: Option<String>,
 }
 
 /// RE mode: the reverse engineering tools and guidance for runs, and the paths of the
@@ -475,5 +547,33 @@ effort = "xhigh"
         let path = dir.path().join("config.toml");
         assert_eq!(Config::load(&path, false).unwrap(), Config::default());
         assert!(Config::load(&path, true).is_err());
+    }
+
+    #[test]
+    fn workbench_sections_parse_and_unknown_keys_are_refused() {
+        let config = Config::parse(
+            "[workbench]\nenabled = true\nmode = \"internal\"\nverify_timeout_ms = 7000\noverlay_process = \"overlay.exe\"\n\
+             [cheat_engine]\nlifecycle = \"short-lived\"\ndriver = \"driver\"\ndriver_service = \"MakingRestDbk\"\nvisible = false\n\
+             [remote]\nendpoint = \"192.168.1.20:43655\"\nport = 43655\ndevice_id = \"abc\"\n\
+             [dma]\nmemprocfs_root = 'M:\\\\'\ntarget_memprocfs_root = 'N:\\\\'\ndevice = \"fpga\"\ntransport = \"card_hid\"\nlaunch = \"host\"\ncapture_device = \"HDMI\"\nhid_port = \"COM4\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.workbench.mode.as_deref(), Some("internal"));
+        assert_eq!(config.workbench.verify_timeout_ms, Some(7000));
+        assert_eq!(
+            config.cheat_engine.lifecycle.as_deref(),
+            Some("short-lived")
+        );
+        assert_eq!(
+            config.cheat_engine.driver_service.as_deref(),
+            Some("MakingRestDbk")
+        );
+        assert_eq!(config.remote.port, Some(43655));
+        assert_eq!(config.dma.transport.as_deref(), Some("card_hid"));
+        assert_eq!(config.dma.launch.as_deref(), Some("host"));
+        assert!(Config::parse("[workbench]\nunknown = 1\n").is_err());
+        assert!(Config::parse("[dma]\nunknown = 1\n").is_err());
+        let empty = Config::parse("").unwrap();
+        assert_eq!(empty.workbench, super::WorkbenchSection::default());
     }
 }

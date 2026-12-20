@@ -1,0 +1,65 @@
+# Data-driven anti-cheat labels. Neither titles nor classes live in Rust code.
+# Each rule matches a loaded module name, device/driver name, or process name (lowercase
+# substrings). `class` is one of: none, user_mode, kernel, dma_aware.
+# The default when no rule matches is `unknown` (a normal value, not an error).
+schema = 1
+
+[[rules]]
+match = "easyanticheat"
+class = "kernel"
+label = "Easy Anti-Cheat"
+fields = ["module", "process"]
+
+[[rules]]
+match = "easyanticheat_eos"
+class = "kernel"
+label = "Easy Anti-Cheat (EOS)"
+fields = ["module", "process"]
+
+[[rules]]
+match = "battleye"
+class = "kernel"
+label = "BattlEye"
+fields = ["module", "driver", "process"]
+
+[[rules]]
+match = "beclient"
+class = "kernel"
+label = "BattlEye"
+fields = ["module", "process"]
+
+[[rules]]
+match = "vgk"
+class = "kernel"
+label = "Riot Vanguard"
+fields = ["driver", "service"]
+
+[[rules]]
+match = "vgc"
+class = "kernel"
+label = "Riot Vanguard"
+fields = ["process", "module"]
+
+[[rules]]
+match = "nprotect"
+class = "kernel"
+label = "nProtect GameGuard"
+fields = ["driver", "module", "process"]
+
+[[rules]]
+match = "xigncode"
+class = "kernel"
+label = "XignCode3"
+fields = ["module", "process"]
+
+[[rules]]
+match = "mhyprot"
+class = "kernel"
+label = "mhyprot"
+fields = ["driver", "service"]
+
+[[rules]]
+match = "tp"
+class = "user_mode"
+label = "TenProtect"
+fields = ["process"]

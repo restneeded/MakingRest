@@ -57,4 +57,3 @@ pub(crate) fn serve(routes: Vec<(&'static str, u16, &'static str, String)>) -> S
     });
     Server { base, seen }
 }
-

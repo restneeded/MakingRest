@@ -207,28 +207,28 @@ impl ChildSummary {
         let summary = self;
         let d = &event.data;
         match event.kind {
-                EventKind::ModelMessage => summary.tokens.add_logged(&d["usage"]),
-                EventKind::RunEnded => {
-                    summary.end = d["end"].as_str().map(str::to_string);
-                    summary.detail = d["detail"].as_str().map(str::to_string);
-                    summary.steps = d["steps"].as_u64().unwrap_or(0) as u32;
+            EventKind::ModelMessage => summary.tokens.add_logged(&d["usage"]),
+            EventKind::RunEnded => {
+                summary.end = d["end"].as_str().map(str::to_string);
+                summary.detail = d["detail"].as_str().map(str::to_string);
+                summary.steps = d["steps"].as_u64().unwrap_or(0) as u32;
+            }
+            EventKind::Verification => {
+                let id = d["task"].as_u64().unwrap_or(0);
+                let line = delegate::CheckLine {
+                    description: d["check"].as_str().unwrap_or("").to_string(),
+                    passed: d["passed"] == true,
+                    output: d["output"].as_str().map(str::to_string),
+                };
+                match summary.checks.iter_mut().find(|(t, _)| *t == id) {
+                    Some((_, old)) => *old = line,
+                    None => summary.checks.push((id, line)),
                 }
-                EventKind::Verification => {
-                    let id = d["task"].as_u64().unwrap_or(0);
-                    let line = delegate::CheckLine {
-                        description: d["check"].as_str().unwrap_or("").to_string(),
-                        passed: d["passed"] == true,
-                        output: d["output"].as_str().map(str::to_string),
-                    };
-                    match summary.checks.iter_mut().find(|(t, _)| *t == id) {
-                        Some((_, old)) => *old = line,
-                        None => summary.checks.push((id, line)),
-                    }
-                }
-                EventKind::ToolResult if d["name"] == delegate::ASK_TOOL && d["ok"] == true => {
-                    summary.asked += 1;
-                }
-                _ => {}
+            }
+            EventKind::ToolResult if d["name"] == delegate::ASK_TOOL && d["ok"] == true => {
+                summary.asked += 1;
+            }
+            _ => {}
         }
     }
 
@@ -305,7 +305,12 @@ pub fn parse_parallel(args: &Value, plan_len: usize) -> Result<Vec<DelegateArgs>
         let owns: Vec<String> = item
             .get("owns")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
             .unwrap_or_default();
         if owns.is_empty() {
             return Err(format!(
@@ -416,10 +421,15 @@ mod tests {
         let asks = parse_parallel(&ok, 0).unwrap();
         assert_eq!(asks[0].owns, vec!["src/ui"]);
         // A folder and a file inside it, in another spelling, overlap.
-        let inside = json!({"tasks": [task(json!(["src/UI/"])), task(json!(["./src/ui/menu.cpp"]))]});
+        let inside =
+            json!({"tasks": [task(json!(["src/UI/"])), task(json!(["./src/ui/menu.cpp"]))]});
         assert!(parse_parallel(&inside, 0).unwrap_err().contains("overlap"));
         let same = json!({"tasks": [task(json!(["a.cpp"])), task(json!(["b.cpp", "a.cpp"]))]});
-        assert!(parse_parallel(&same, 0).unwrap_err().contains("tasks 1 and 2 overlap"));
+        assert!(
+            parse_parallel(&same, 0)
+                .unwrap_err()
+                .contains("tasks 1 and 2 overlap")
+        );
         // A glob claims its folder.
         let glob = json!({"tasks": [task(json!(["src/*.cpp"])), task(json!(["src/main.cpp"]))]});
         assert!(parse_parallel(&glob, 0).is_err());
@@ -448,9 +458,15 @@ mod tests {
                 .unwrap_err()
                 .contains("use delegate")
         );
-        let many: Vec<Value> = (0..=MAX_PARALLEL).map(|i| json!({"task": i.to_string()})).collect();
+        let many: Vec<Value> = (0..=MAX_PARALLEL)
+            .map(|i| json!({"task": i.to_string()}))
+            .collect();
         let many = json!({ "tasks": many });
-        assert!(parse_parallel(&many, 0).unwrap_err().contains(&format!("at most {MAX_PARALLEL}")));
+        assert!(
+            parse_parallel(&many, 0)
+                .unwrap_err()
+                .contains(&format!("at most {MAX_PARALLEL}"))
+        );
         let blank = json!({"tasks": [{"task": "a", "owns": ["a"]}, {"task": " ", "owns": ["b"]}]});
         assert!(
             parse_parallel(&blank, 0)

@@ -240,7 +240,10 @@ impl Toolbox {
         github_writes: bool,
     ) -> Self {
         self.tools.extend(git::tools(can_commit, github_writes));
-        if github_token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        if github_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+        {
             self.tools
                 .push(Box::new(github::GitHub::new(github_token, github_writes)));
         }

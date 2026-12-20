@@ -52,7 +52,9 @@ pub fn spawn_detached(command: &mut Command) -> std::io::Result<std::process::Ch
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+        command.creation_flags(
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+        );
         match command.spawn() {
             Ok(child) => return Ok(child),
             // Access denied: the job the app is in does not let processes leave it.
@@ -117,15 +119,32 @@ pub fn find_cli() -> Option<PathBuf> {
             return Some(path);
         }
     }
+    // Installed layout: MAKINGREST_ROOT points at the install root holding bin\.
+    if let Some(root) = std::env::var_os("MAKINGREST_ROOT").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(root).join("bin").join(&name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
     if let Some(dir) = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
     {
-        for candidate in [dir.join("bin").join(&name), dir.join(&name)] {
+        for candidate in [
+            dir.join("bin").join(&name),
+            dir.join(&name),
+            dir.parent()
+                .map(|p| p.join("bin").join(&name))
+                .unwrap_or_default(),
+        ] {
             if candidate.is_file() {
                 return Some(candidate);
             }
         }
+    }
+    // PATH is a development fallback only, and can be disabled for tests.
+    if std::env::var_os("MAKINGREST_PAYLOAD_ONLY").is_some_and(|v| v == "1") {
+        return None;
     }
     std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
@@ -200,6 +219,8 @@ pub struct StartRequest {
     pub executor: Option<String>,
     /// Let one model do all the work even if the config names an executor.
     pub no_executor: bool,
+    /// Workbench mode for the produced cheat: external, internal, or dma.
+    pub mode: Option<String>,
 }
 
 fn filled(value: &Option<String>) -> Option<&str> {
@@ -292,6 +313,10 @@ pub fn run_args(req: &StartRequest) -> Result<Vec<String>, String> {
     if let Some(monitor) = filled(&req.monitor) {
         args.push("--monitor".into());
         args.push(monitor.into());
+    }
+    if let Some(mode) = filled(&req.mode) {
+        args.push("--mode".into());
+        args.push(mode.into());
     }
     push_each(&mut args, "--goal-image", &req.goal_images);
     Ok(args)
@@ -778,7 +803,7 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
         resumable: false,
         max_steps: None,
         live,
-        tokens: facts.tokens.clone(),
+        tokens: facts.tokens,
         executor: started
             .and_then(|e| e.data["executor"].as_str())
             .map(str::to_string),
@@ -854,7 +879,10 @@ fn crash_note(run_dir: &Path, last_event_ms: u64) -> Option<String> {
     let line = line.split_once(' ').map_or(line, |(_, rest)| rest);
     Some(format!(
         "{}. The details are in {}.",
-        line.chars().take(300).collect::<String>().trim_end_matches('.'),
+        line.chars()
+            .take(300)
+            .collect::<String>()
+            .trim_end_matches('.'),
         path.display()
     ))
 }
@@ -963,9 +991,12 @@ pub const EVENTS_PER_READ: usize = 1_500;
 
 /// A page of events from `from_seq` on, and whether there are more after it.
 pub fn events_page(state_dir: &Path, id: &str, from_seq: u64) -> (Vec<EventOut>, bool) {
-    let (events, more) =
-        read_events_page(&paths::events_path(state_dir, id), from_seq, EVENTS_PER_READ)
-            .unwrap_or_default();
+    let (events, more) = read_events_page(
+        &paths::events_path(state_dir, id),
+        from_seq,
+        EVENTS_PER_READ,
+    )
+    .unwrap_or_default();
     (events.into_iter().map(event_out).collect(), more)
 }
 
@@ -1154,7 +1185,9 @@ pub fn screenshot(
     } else {
         "image/png"
     };
-    let width = max_width.unwrap_or(SHOT_MAX_WIDTH).clamp(64, SHOT_MAX_WIDTH);
+    let width = max_width
+        .unwrap_or(SHOT_MAX_WIDTH)
+        .clamp(64, SHOT_MAX_WIDTH);
     let encoded = match shrink_image(&bytes, width) {
         Some(jpeg) => format!(
             "data:image/jpeg;base64,{}",
@@ -1470,7 +1503,11 @@ fn github_key(store: &dyn keys::KeyStore) -> SearchKeyOut {
     let (name, var) = keys::GITHUB_SERVICE;
     let source = keys::key_source(var, name, store, &crate::keys::env_var);
     let source = match source {
-        keys::KeySource::Missing if crate::keys::env_var("GH_TOKEN").is_some_and(|t| !t.trim().is_empty()) => "env",
+        keys::KeySource::Missing
+            if crate::keys::env_var("GH_TOKEN").is_some_and(|t| !t.trim().is_empty()) =>
+        {
+            "env"
+        }
         keys::KeySource::Missing if makingrest_tools::github::gh_cli_token().is_some() => "gh",
         other => crate::keys::source_name(other),
     };
@@ -1585,7 +1622,10 @@ mod tests {
     #[test]
     fn wiping_memory_removes_the_database_and_its_journals() {
         let state = tempfile::tempdir().unwrap();
-        assert_eq!(memory_wipe(state.path()).unwrap(), "Memory was already empty.");
+        assert_eq!(
+            memory_wipe(state.path()).unwrap(),
+            "Memory was already empty."
+        );
         let path = state.path().join(MEMORY_DB);
         {
             let mut store = SqliteStore::open(&path).unwrap();
@@ -1613,7 +1653,10 @@ mod tests {
         wal.push("-wal");
         std::fs::write(&wal, b"x").unwrap();
         let said = memory_wipe(state.path()).unwrap();
-        assert!(said.starts_with("Memory wiped: 1 record removed."), "{said}");
+        assert!(
+            said.starts_with("Memory wiped: 1 record removed."),
+            "{said}"
+        );
         assert!(said.contains("reads its files again"), "{said}");
         assert!(!path.exists());
         assert!(!PathBuf::from(wal).exists());
@@ -1750,6 +1793,28 @@ mod tests {
             ..Default::default()
         };
         assert!(run_args(&bad_model).is_err());
+    }
+
+    #[test]
+    fn cheat_mode_becomes_a_flag() {
+        let base = StartRequest {
+            goal: Some("x".into()),
+            workdir: ".".into(),
+            ..Default::default()
+        };
+        let args = run_args(&StartRequest {
+            mode: Some("dma".into()),
+            ..base.clone()
+        })
+        .unwrap();
+        let index = args.iter().position(|a| a == "--mode").unwrap();
+        assert_eq!(args[index + 1], "dma");
+        let args = run_args(&StartRequest {
+            mode: Some(" ".into()),
+            ..base
+        })
+        .unwrap();
+        assert!(!args.contains(&"--mode".to_string()));
     }
 
     #[test]
@@ -1903,16 +1968,33 @@ mod tests {
         fs::write(&events, text).unwrap();
         let shown = events_from(state, id, 0);
         // The arguments are still JSON the window can read, with the long value cut.
-        let shown_args: Value = serde_json::from_str(shown[0].data["arguments"].as_str().unwrap()).unwrap();
+        let shown_args: Value =
+            serde_json::from_str(shown[0].data["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(shown_args["path"], "src/main.rs");
         assert!(shown_args["content"].as_str().unwrap().len() < 5_000);
-        assert_eq!(shown[1].data["content"].as_str().unwrap().len(), RESULT_PREVIEW);
+        assert_eq!(
+            shown[1].data["content"].as_str().unwrap().len(),
+            RESULT_PREVIEW
+        );
         assert_eq!(shown[1].data["content_chars"], 10_000);
-        assert_eq!(shown[2].data["data"]["content"].as_str().unwrap().len(), RESULT_PREVIEW);
+        assert_eq!(
+            shown[2].data["data"]["content"].as_str().unwrap().len(),
+            RESULT_PREVIEW
+        );
         assert_eq!(shown[2].data["data"]["content_chars"], 10_000);
         // Opened, the whole result is read from the log.
-        assert_eq!(event_data(state, id, 1).unwrap()["content"].as_str().unwrap(), long);
-        assert_eq!(event_data(state, id, 2).unwrap()["data"]["content"].as_str().unwrap(), long);
+        assert_eq!(
+            event_data(state, id, 1).unwrap()["content"]
+                .as_str()
+                .unwrap(),
+            long
+        );
+        assert_eq!(
+            event_data(state, id, 2).unwrap()["data"]["content"]
+                .as_str()
+                .unwrap(),
+            long
+        );
         assert!(event_data(state, id, 9).is_none());
     }
 
@@ -1923,20 +2005,33 @@ mod tests {
         let id = "20261207T143100Z-3f30";
         let events = paths::events_path(state, id);
         fs::create_dir_all(events.parent().unwrap()).unwrap();
-        let x = |seq: u64, n: u32, kind: &str, data: Value| {
-            json!({"seq": seq, "at_ms": seq, "kind": "executor", "data": {"executor": n, "kind": kind, "data": data}})
-        };
+        let x = |seq: u64, n: u32, kind: &str, data: Value| json!({"seq": seq, "at_ms": seq, "kind": "executor", "data": {"executor": n, "kind": kind, "data": data}});
         let mut lines = vec![
             json!({"seq": 0, "at_ms": 0, "kind": "run_started", "data": {"goal": "g", "model": "m"}}),
             json!({"seq": 1, "at_ms": 1, "kind": "plan", "data": {"steps": [{"title": "old"}]}}),
-            x(2, 1, "run_started", json!({"goal": "first piece", "model": "e"})),
+            x(
+                2,
+                1,
+                "run_started",
+                json!({"goal": "first piece", "model": "e"}),
+            ),
             x(3, 1, "run_ended", json!({"end": "verified"})),
-            x(4, 2, "run_started", json!({"goal": "second piece", "model": "e"})),
+            x(
+                4,
+                2,
+                "run_started",
+                json!({"goal": "second piece", "model": "e"}),
+            ),
             x(5, 2, "plan", json!({"steps": [{"title": "its step"}]})),
             json!({"seq": 6, "at_ms": 6, "kind": "plan", "data": {"steps": [{"title": "new"}]}}),
         ];
         for seq in 7..2007u64 {
-            lines.push(x(seq, 2, "tool_call", json!({"step": 1, "id": seq.to_string(), "name": "shell"})));
+            lines.push(x(
+                seq,
+                2,
+                "tool_call",
+                json!({"step": 1, "id": seq.to_string(), "name": "shell"}),
+            ));
         }
         let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
         fs::write(&events, text).unwrap();
@@ -1970,9 +2065,17 @@ mod tests {
         let id = "20261207T143100Z-3f31";
         let events = paths::events_path(state, id);
         fs::create_dir_all(events.parent().unwrap()).unwrap();
-        fs::write(&events, format!("{}\n", json!({"seq": 0, "at_ms": 1000, "kind": "run_started", "data": {"goal": "g"}}))).unwrap();
+        fs::write(
+            &events,
+            format!(
+                "{}\n",
+                json!({"seq": 0, "at_ms": 1000, "kind": "run_started", "data": {"goal": "g"}})
+            ),
+        )
+        .unwrap();
         assert_eq!(summarize(state, id, None, false).detail, None);
-        let note = "1 MakingRest 0.0.8 crashed in thread makingrest at src\\x.rs:4: boom\nstack\n\n";
+        let note =
+            "1 MakingRest 0.0.8 crashed in thread makingrest at src\\x.rs:4: boom\nstack\n\n";
         fs::write(paths::run_dir(state, id).join("crash.txt"), note).unwrap();
         let summary = summarize(state, id, None, false);
         assert_eq!(summary.status, "not ended");
@@ -2008,10 +2111,21 @@ mod tests {
         assert_eq!(later.steps, 2);
         assert_eq!(later.tool_calls, 1);
         assert_eq!(later.tokens.totals.input, 200);
-        let roles: Vec<(&str, u64)> = later.roles.iter().map(|r| (r.role.as_str(), r.totals.input)).collect();
+        let roles: Vec<(&str, u64)> = later
+            .roles
+            .iter()
+            .map(|r| (r.role.as_str(), r.totals.input))
+            .collect();
         assert_eq!(roles, [("planner", 200), ("executor", 100)]);
         // A log written again from the start, shorter, is read afresh.
-        fs::write(&events, format!("{}\n", json!({"seq": 0, "at_ms": 5, "kind": "run_started", "data": {"goal": "new"}}))).unwrap();
+        fs::write(
+            &events,
+            format!(
+                "{}\n",
+                json!({"seq": 0, "at_ms": 5, "kind": "run_started", "data": {"goal": "new"}})
+            ),
+        )
+        .unwrap();
         let fresh = summarize(state, id, None, true);
         assert_eq!((fresh.goal.as_str(), fresh.steps), ("new", 0));
     }
@@ -2162,7 +2276,9 @@ mod tests {
         big.save(&screens.join("check-0001.png")).unwrap();
         let decode = |url: String| {
             let b64 = url.split_once(',').unwrap().1.to_string();
-            let bytes = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap();
             makingrest_perception::Frame::from_image_bytes(&bytes).unwrap()
         };
         let thumb = screenshot(dir.path(), id, "check-0001.png", Some(192)).unwrap();
@@ -2191,7 +2307,10 @@ mod tests {
         let out = dir.path().join("out.txt");
         let file = fs::File::create(&out).unwrap();
         let mut command = Command::new("cmd");
-        command.args(["/C", "echo detached"]).stdout(file).stdin(Stdio::null());
+        command
+            .args(["/C", "echo detached"])
+            .stdout(file)
+            .stdin(Stdio::null());
         let status = spawn_detached(&mut command).unwrap().wait().unwrap();
         assert!(status.success());
         assert!(fs::read_to_string(&out).unwrap().contains("detached"));

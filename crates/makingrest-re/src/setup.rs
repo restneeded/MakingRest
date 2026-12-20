@@ -156,12 +156,21 @@ pub fn status_with(install_dir: &Path, found: &Backends) -> SetupStatus {
     status_full(install_dir, found, &Overrides::default())
 }
 
+fn payload_present() -> bool {
+    makingrest_payload::Payload::discover().is_ok()
+}
+
 fn status_full(install_dir: &Path, found: &Backends, overrides: &Overrides) -> SetupStatus {
     let tools = overrides
         .tools
         .clone()
         .unwrap_or_else(|| components::tools_dir(install_dir));
-    let planned = plan(found, &tools, overrides);
+    // Bundled payload tools need no download and have no managed version stamps.
+    let planned = if payload_present() {
+        Vec::new()
+    } else {
+        plan(found, &tools, overrides)
+    };
     let states = [components::NODE, components::JDK, components::GHIDRA]
         .iter()
         .map(|c| ComponentState {
@@ -351,7 +360,11 @@ pub fn install(
     let overrides = with_tools(overrides, install_dir);
     let tools = overrides.tools.clone().unwrap_or_default();
     let mut found = backends::detect(&overrides);
-    let planned = plan(&found, &tools, &overrides);
+    let planned = if payload_present() {
+        Vec::new()
+    } else {
+        plan(&found, &tools, &overrides)
+    };
     if planned.contains(&components::NODE) {
         components::install(&components::NODE, &tools, progress, cancel)?;
         found = backends::detect(&overrides);

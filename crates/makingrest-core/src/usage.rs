@@ -362,7 +362,11 @@ impl UsageFold {
         {
             return;
         }
-        match self.roles.iter_mut().find(|(w, m, _)| *w == who && m == model) {
+        match self
+            .roles
+            .iter_mut()
+            .find(|(w, m, _)| *w == who && m == model)
+        {
             Some((_, _, totals)) => totals.add_logged(usage),
             None => {
                 let mut totals = TokenTotals::default();
@@ -373,7 +377,7 @@ impl UsageFold {
     }
 
     pub fn stats(&self) -> TokenStats {
-        self.stats.clone()
+        self.stats
     }
 
     /// As `role_totals` gives them. The run's own spend is named once it is known

@@ -1,0 +1,17 @@
+[package]
+name = "makingrest-dump"
+description = "Normalized engine class dumps from Zircon, Il2CppDumper, dnSpyEx, and generic JSON"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+makingrest-wbcore.workspace = true
+makingrest-bindb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

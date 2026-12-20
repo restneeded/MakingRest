@@ -192,7 +192,7 @@ pub fn collect(query: &LogQuery, log_dirs: &[PathBuf]) -> CrashLogs {
                     || d.app.as_deref().is_some_and(wanted)
                     || wanted(&d.path.display().to_string()))
         });
-        dumps.sort_by(|a, b| b.time.cmp(&a.time));
+        dumps.sort_by_key(|d| std::cmp::Reverse(d.time));
         dumps.dedup_by(|a, b| a.path == b.path);
         dumps.truncate(query.limit);
         out.dumps = dumps;
@@ -217,7 +217,7 @@ pub fn collect(query: &LogQuery, log_dirs: &[PathBuf]) -> CrashLogs {
             });
         }
         files.retain(|(t, _, _)| since.is_none_or(|s| *t >= s));
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|f| std::cmp::Reverse(f.0));
         files.dedup_by(|a, b| a.1 == b.1);
         out.logs = files
             .into_iter()
@@ -629,7 +629,9 @@ fn decode(bytes: &[u8]) -> String {
             0
         };
         let units: Vec<u16> = bytes[start..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units)

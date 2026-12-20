@@ -241,7 +241,9 @@ pub fn unpack_task_fields(args: &mut Value) -> Vec<&'static str> {
             trimmed
                 .get(..key.len())
                 .is_some_and(|start| start.eq_ignore_ascii_case(key))
-                && trimmed[key.len()..].trim_start_matches('*').starts_with(':')
+                && trimmed[key.len()..]
+                    .trim_start_matches('*')
+                    .starts_with(':')
         });
         match (key, fields.last_mut()) {
             (Some(key), _) => {
@@ -255,7 +257,11 @@ pub fn unpack_task_fields(args: &mut Value) -> Vec<&'static str> {
         }
     }
     let head = head.join("\n").trim().to_string();
-    if head.is_empty() || !fields.iter().any(|(key, _)| !matches!(*key, "step" | "max_steps")) {
+    if head.is_empty()
+        || !fields
+            .iter()
+            .any(|(key, _)| !matches!(*key, "step" | "max_steps"))
+    {
         return Vec::new();
     }
     let Some(object) = args.as_object_mut() else {
@@ -271,7 +277,9 @@ pub fn unpack_task_fields(args: &mut Value) -> Vec<&'static str> {
             "detail" => Some(lines.join("\n").trim().to_string())
                 .filter(|d| !d.is_empty())
                 .map(Value::String),
-            _ => Some(text_list(key, &lines)).filter(|l| !l.is_empty()).map(|l| json!(l)),
+            _ => Some(text_list(key, &lines))
+                .filter(|l| !l.is_empty())
+                .map(|l| json!(l)),
         };
         if let Some(value) = value {
             object.insert(key.to_string(), value);
@@ -398,7 +406,10 @@ pub fn action_files(action: &str) -> Vec<String> {
     let mut out = Vec::new();
     for word in action.split_whitespace() {
         let word = word.trim_matches(|c: char| {
-            matches!(c, '`' | '"' | '\'' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}')
+            matches!(
+                c,
+                '`' | '"' | '\'' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}'
+            )
         });
         let word = word.trim_end_matches('.');
         if word.is_empty() || word.contains("::") || word.contains("://") || word.contains('(') {
@@ -596,12 +607,13 @@ impl EventLog for ExecutorLog<'_> {
         each: &mut dyn FnMut(Event) -> bool,
     ) -> Result<(), EventLogError> {
         let executor = self.executor;
-        self.parent.scan_from(seq, &mut |e| {
-            match unwrap(&e).filter(|(n, _)| *n == executor) {
+        self.parent.scan_from(
+            seq,
+            &mut |e| match unwrap(&e).filter(|(n, _)| *n == executor) {
                 Some((_, inner)) => each(inner),
                 None => true,
-            }
-        })
+            },
+        )
     }
 }
 
@@ -784,7 +796,10 @@ fn needs(value: &Value, index: usize) -> Result<Vec<u32>, String> {
 /// Checks as the planner wrote them, each made runnable where it can be without asking:
 /// see [`plain_check`].
 fn check_strings(value: &Value) -> Vec<String> {
-    strings(value).into_iter().map(|c| plain_check(&c)).collect()
+    strings(value)
+        .into_iter()
+        .map(|c| plain_check(&c))
+        .collect()
 }
 
 /// A check written as `powershell -Command "..."` with variables inside the double
@@ -809,14 +824,13 @@ pub fn plain_check(command: &str) -> String {
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    let shell = matches!(
-        program.trim_end_matches(".exe"),
-        "powershell" | "pwsh"
-    );
+    let shell = matches!(program.trim_end_matches(".exe"), "powershell" | "pwsh");
     if !shell || command[..at].contains(['"', '\'', '`']) {
         return command.to_string();
     }
-    let open = command[at..].find('"').map_or(command.len(), |i| at + i + 1);
+    let open = command[at..]
+        .find('"')
+        .map_or(command.len(), |i| at + i + 1);
     let rest = command[open..].trim_end();
     let Some(body) = rest.strip_suffix('"') else {
         return command.to_string();
@@ -1008,7 +1022,8 @@ pub fn check_pitfall(command: &str) -> Option<String> {
     let body = &quoted[body_start..];
     let body = &body[..body.find('"').unwrap_or(body.len())];
     let expands = body.char_indices().any(|(i, c)| {
-        c == '$' && body[i + 1..].starts_with(|n: char| n.is_ascii_alphabetic() || n == '_' || n == '(')
+        c == '$'
+            && body[i + 1..].starts_with(|n: char| n.is_ascii_alphabetic() || n == '_' || n == '(')
     });
     expands.then(|| {
         "it starts PowerShell inside PowerShell with `$` inside double quotes, so the outer shell replaces the variables before the inner one sees them. Write the check as plain PowerShell without the extra `powershell -Command`, or put the inner code in single quotes".to_string()
@@ -1159,7 +1174,11 @@ impl Report<'_> {
             text.push_str("\n\nWhat this handoff changed in tracked files (review it before you move on):\n```diff\n");
             text.push_str(&diff_excerpt_max(
                 diff,
-                if passed { DIFF_CHARS_PASSED } else { DIFF_CHARS },
+                if passed {
+                    DIFF_CHARS_PASSED
+                } else {
+                    DIFF_CHARS
+                },
             ));
             text.push_str("\n```");
         }
@@ -1406,7 +1425,10 @@ mod tests {
         let patch = "diff --git a/src/ui/menu.rs b/src/ui/menu.rs\n--- a/src/ui/menu.rs\n+++ b/src/ui/menu.rs\ndiff --git a/README.md b/README.md\n";
         let files = patch_files(patch);
         assert_eq!(files, vec!["src/ui/menu.rs", "README.md"]);
-        assert_eq!(outside_area(&files, &["src/UI/".to_string()]), vec!["README.md"]);
+        assert_eq!(
+            outside_area(&files, &["src/UI/".to_string()]),
+            vec!["README.md"]
+        );
         assert!(outside_area(&files, &["src/ui".into(), "README.md".into()]).is_empty());
         // No area, nothing to compare against.
         assert!(outside_area(&files, &[]).is_empty());
@@ -1504,7 +1526,11 @@ mod tests {
         let ask = parse_delegate(&good, 3).unwrap();
         assert_eq!(ask.owns, vec!["src/config.rs"]);
         assert_eq!(ask.actions.len(), 2);
-        assert!(vague_handoff(&ask, &brief, true, false).is_empty(), "{:?}", vague_handoff(&ask, &brief, true, false));
+        assert!(
+            vague_handoff(&ask, &brief, true, false).is_empty(),
+            "{:?}",
+            vague_handoff(&ask, &brief, true, false)
+        );
         // No brief for the team.
         assert!(vague_handoff(&ask, "", true, false)[0].contains("needs `brief`"));
 
@@ -1515,12 +1541,25 @@ mod tests {
         };
         assert!(with("owns", json!([]))[0].contains("no `owns`"));
         assert!(with("owns", json!(["./"]))[0].contains("whole project"));
-        assert!(with("owns", json!(["a", "b", "c", "d", "e", "f", "g"]))[0].contains("owns 7 paths"));
+        assert!(
+            with("owns", json!(["a", "b", "c", "d", "e", "f", "g"]))[0].contains("owns 7 paths")
+        );
         assert!(with("detail", json!("do the loader"))[0].contains("needs `detail`"));
-        assert!(with("actions", json!(["In src/config.rs, add fn load()"]))[0].contains("needs `actions`"));
-        let vague = with("actions", json!(["add config", "In src/config.rs, export load()"]));
-        assert!(vague[0].contains("\"add config\" is too vague"), "{vague:?}");
-        let fat: Vec<String> = (0..9).map(|i| format!("In src/config.rs, add helper number {i}")).collect();
+        assert!(
+            with("actions", json!(["In src/config.rs, add fn load()"]))[0]
+                .contains("needs `actions`")
+        );
+        let vague = with(
+            "actions",
+            json!(["add config", "In src/config.rs, export load()"]),
+        );
+        assert!(
+            vague[0].contains("\"add config\" is too vague"),
+            "{vague:?}"
+        );
+        let fat: Vec<String> = (0..9)
+            .map(|i| format!("In src/config.rs, add helper number {i}"))
+            .collect();
         assert!(with("actions", json!(fat))[0].contains("has 9 actions"));
         assert!(with("checks", json!([]))[0].contains("no check"));
     }
@@ -1528,10 +1567,15 @@ mod tests {
     #[test]
     fn an_action_names_its_files() {
         assert_eq!(
-            action_files("In src/config.rs, add `pub fn load(path: &Path)` that reads Config.toml."),
+            action_files(
+                "In src/config.rs, add `pub fn load(path: &Path)` that reads Config.toml."
+            ),
             vec!["src/config.rs", "config.toml"]
         );
-        assert_eq!(action_files("In `src\\net\\client.rs`, call Config::default()"), vec!["src/net/client.rs"]);
+        assert_eq!(
+            action_files("In `src\\net\\client.rs`, call Config::default()"),
+            vec!["src/net/client.rs"]
+        );
         assert!(action_files("Bump the version to 1.2 and add e.g. a test").is_empty());
         assert!(same_file("crates/app/src/config.rs", "src/config.rs"));
         assert!(same_file("src/ui/menu.rs", "src/ui"));
@@ -1541,7 +1585,9 @@ mod tests {
     #[test]
     fn an_executor_goal_carries_its_plan() {
         let goal = executor_goal(
-            &format!("Add the loader\n\n{PLAN_MARKER}\n1. In src/config.rs, add load()\n2. In src/main.rs, call it\n\nThe team: alone."),
+            &format!(
+                "Add the loader\n\n{PLAN_MARKER}\n1. In src/config.rs, add load()\n2. In src/main.rs, call it\n\nThe team: alone."
+            ),
             "Build the tool",
         );
         assert_eq!(
@@ -1553,9 +1599,14 @@ mod tests {
 
     #[test]
     fn a_step_can_only_need_earlier_steps() {
-        let plan = |needs: Value| json!({"steps": [{"title": "a"}, {"title": "b", "needs": needs}]});
+        let plan =
+            |needs: Value| json!({"steps": [{"title": "a"}, {"title": "b", "needs": needs}]});
         assert_eq!(parse_plan(&plan(json!([1]))).unwrap()[1].needs, vec![1]);
-        assert!(parse_plan(&plan(json!([2]))).unwrap_err().contains("only need steps before it"));
+        assert!(
+            parse_plan(&plan(json!([2])))
+                .unwrap_err()
+                .contains("only need steps before it")
+        );
         assert!(parse_plan(&plan(json!(["x"]))).is_err());
     }
 
@@ -1578,13 +1629,16 @@ mod tests {
     fn a_nested_powershell_check_is_unwrapped_instead_of_refused() {
         let nested = r#"powershell -NoProfile -Command "if (!(Test-Path internal/ARCHITECTURE.md)) { exit 1 }; $h=Get-ChildItem internal/include/arc/*.h; if ($h.Count -lt 6) { exit 1 }; Select-String -Path internal/include/arc/*.h -Pattern 'namespace arc' -Quiet""#;
         let inner = "if (!(Test-Path internal/ARCHITECTURE.md)) { exit 1 }; $h=Get-ChildItem internal/include/arc/*.h; if ($h.Count -lt 6) { exit 1 }; Select-String -Path internal/include/arc/*.h -Pattern 'namespace arc' -Quiet";
-        let ask = parse_delegate(&json!({"task": "Write the headers", "checks": [nested]}), 0).unwrap();
+        let ask =
+            parse_delegate(&json!({"task": "Write the headers", "checks": [nested]}), 0).unwrap();
         if cfg!(windows) {
             assert_eq!(ask.checks, vec![inner.to_string()]);
             // What comes out passes the pitfall check, so the handoff goes out first time.
             assert!(check_pitfall(&ask.checks[0]).is_none());
             assert_eq!(
-                plain_check(r#"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -ExecutionPolicy Bypass -c "$x = 1; exit $x""#),
+                plain_check(
+                    r#"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -ExecutionPolicy Bypass -c "$x = 1; exit $x""#
+                ),
                 "$x = 1; exit $x"
             );
             // Plan steps' checks get the same.
@@ -1770,7 +1824,10 @@ mod tests {
             goal: "Fix the parser.\n\nThis is part of a larger goal: ship 1.0",
             why: "the executor asked a question",
             question: Some("Should empty input be an error?"),
-            plan: &["1. Read the parser [done]".to_string(), "2. Fix empty input [running]".to_string()],
+            plan: &[
+                "1. Read the parser [done]".to_string(),
+                "2. Fix empty input [running]".to_string(),
+            ],
             recent: &recent,
             failures: &failures,
             changed: Some(" M src/parser.rs"),
@@ -1811,7 +1868,10 @@ mod tests {
             vec!["stats.py"]
         );
         assert_eq!(
-            inferred_owns("Fix the failing test", &["In tests/test_io.py, fix the fixture path".into()]),
+            inferred_owns(
+                "Fix the failing test",
+                &["In tests/test_io.py, fix the fixture path".into()]
+            ),
             vec!["tests/test_io.py"]
         );
         assert!(inferred_owns("Make it faster", &[]).is_empty());
@@ -1841,13 +1901,25 @@ mod tests {
         // As one model wrote a whole handoff into `task`.
         let mut args = json!({"task": "Add power function to calc/ops.py and make tests pass\nstep: 1\nowns: [\"calc/ops.py\"]\ndetail: The project is a small Python module.\nIts lint wants docstrings.\nactions:\n1. In calc/ops.py, add power(a, b).\n2. In calc/ops.py, give it a docstring.\nchecks:\n- python check.py test_power\nmax_steps: 10"});
         let taken = unpack_task_fields(&mut args);
-        assert_eq!(taken, vec!["step", "owns", "detail", "actions", "checks", "max_steps"]);
-        assert_eq!(args["task"], "Add power function to calc/ops.py and make tests pass");
+        assert_eq!(
+            taken,
+            vec!["step", "owns", "detail", "actions", "checks", "max_steps"]
+        );
+        assert_eq!(
+            args["task"],
+            "Add power function to calc/ops.py and make tests pass"
+        );
         assert_eq!(args["owns"], json!(["calc/ops.py"]));
-        assert_eq!(args["detail"], "The project is a small Python module.\nIts lint wants docstrings.");
+        assert_eq!(
+            args["detail"],
+            "The project is a small Python module.\nIts lint wants docstrings."
+        );
         assert_eq!(
             args["actions"],
-            json!(["In calc/ops.py, add power(a, b).", "In calc/ops.py, give it a docstring."])
+            json!([
+                "In calc/ops.py, add power(a, b).",
+                "In calc/ops.py, give it a docstring."
+            ])
         );
         assert_eq!(args["checks"], json!(["python check.py test_power"]));
         assert_eq!(args["step"], 1);
@@ -1888,7 +1960,10 @@ mod tests {
         assert_eq!(tasks[0]["checks"], json!(["python check.py"]));
         assert_eq!(tasks[1]["owns"], json!(["README.md", "docs/"]));
         // Separate tasks are left alone.
-        let mut apart = vec![json!({"task": "a", "owns": ["a"]}), json!({"task": "b", "owns": ["b"]})];
+        let mut apart = vec![
+            json!({"task": "a", "owns": ["a"]}),
+            json!({"task": "b", "owns": ["b"]}),
+        ];
         assert!(merge_split_tasks(&mut apart).is_empty());
         assert_eq!(apart.len(), 2);
     }

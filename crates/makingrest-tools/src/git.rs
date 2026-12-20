@@ -51,7 +51,10 @@ fn git_with(ctx: &ToolContext, args: &[&str], timeout: Duration) -> Result<Strin
         return Err("stopped: the run is stopping".into());
     }
     if out.timed_out {
-        return Err(format!("git {} took too long and was stopped", args.join(" ")));
+        return Err(format!(
+            "git {} took too long and was stopped",
+            args.join(" ")
+        ));
     }
     let text = |s: &str| s.trim_end().to_string();
     match out.exit_code {
@@ -75,7 +78,11 @@ fn git_with(ctx: &ToolContext, args: &[&str], timeout: Duration) -> Result<Strin
                 "git {} failed{}: {}",
                 args.first().copied().unwrap_or(""),
                 code.map(|c| format!(" (exit {c})")).unwrap_or_default(),
-                if said.is_empty() { "no output".into() } else { said }
+                if said.is_empty() {
+                    "no output".into()
+                } else {
+                    said
+                }
             ))
         }
     }
@@ -101,7 +108,11 @@ fn check_paths(ctx: &ToolContext, args: &Value) -> Result<Vec<String>, String> {
         Some(Value::String(one)) => vec![one.clone()],
         Some(Value::Array(many)) => many
             .iter()
-            .map(|v| v.as_str().map(String::from).ok_or("each path must be a string"))
+            .map(|v| {
+                v.as_str()
+                    .map(String::from)
+                    .ok_or("each path must be a string")
+            })
             .collect::<Result<_, _>>()?,
         Some(_) => return Err("`paths` must be a list of strings".into()),
     };
@@ -142,7 +153,11 @@ fn text_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn or_none(text: String, none: &str) -> String {
-    if text.trim().is_empty() { none.to_string() } else { text }
+    if text.trim().is_empty() {
+        none.to_string()
+    } else {
+        text
+    }
 }
 
 /// The branch checked out now, or None on a detached HEAD.
@@ -172,8 +187,11 @@ impl Tool for GitStatus {
 
     fn call(&self, ctx: &ToolContext, _args: &Value) -> ToolResult {
         ToolResult::from_result(
-            git(ctx, &["status", "--short", "--branch", "--untracked-files=all"])
-                .map(|t| or_none(t, "nothing to report")),
+            git(
+                ctx,
+                &["status", "--short", "--branch", "--untracked-files=all"],
+            )
+            .map(|t| or_none(t, "nothing to report")),
         )
     }
 }
@@ -302,7 +320,10 @@ impl Tool for GitShow {
                 let rel = format!("{}{}", prefix.trim(), relative(&ctx.workdir, &full));
                 return git(ctx, &["show", &format!("{r}:{rel}")]);
             }
-            let mut cmd = vec!["show", "--format=commit %H%nAuthor: %an <%ae>%nDate: %ad%n%n%B"];
+            let mut cmd = vec![
+                "show",
+                "--format=commit %H%nAuthor: %an <%ae>%nDate: %ad%n%n%B",
+            ];
             if flag(args, "stat") {
                 cmd.push("--stat");
             }
@@ -414,8 +435,14 @@ impl Tool for GitCommit {
                     "nothing is staged, so there is nothing to commit. Pass `paths`, or `all`, to stage changes first".into(),
                 );
             }
-            git(ctx, &["commit", "--quiet", "--cleanup=strip", "-m", message])?;
-            git(ctx, &["log", "-n1", "--stat", "--format=committed %h on %D: %s"])
+            git(
+                ctx,
+                &["commit", "--quiet", "--cleanup=strip", "-m", message],
+            )?;
+            git(
+                ctx,
+                &["log", "-n1", "--stat", "--format=committed %h on %D: %s"],
+            )
         };
         ToolResult::from_result(run())
     }
@@ -451,10 +478,13 @@ impl Tool for GitPush {
             };
             let remote = check_ref(text_arg(args, "remote").unwrap_or("origin"))?;
             if branch.starts_with('+') || branch.contains(':') {
-                return Err("push a plain branch name; force pushes and refspecs are refused".into());
+                return Err(
+                    "push a plain branch name; force pushes and refspecs are refused".into(),
+                );
             }
             let default = default_branch(ctx, remote);
-            if ["main", "master"].contains(&branch.as_str()) || default.as_deref() == Some(&branch) {
+            if ["main", "master"].contains(&branch.as_str()) || default.as_deref() == Some(&branch)
+            {
                 return Err(format!(
                     "`{branch}` is the default branch, which is not pushed to directly. Create a branch with git_branch, push that, and open a pull request"
                 ));
@@ -471,7 +501,16 @@ impl Tool for GitPush {
 
 /// The remote's default branch, as the last fetch saw it.
 fn default_branch(ctx: &ToolContext, remote: &str) -> Option<String> {
-    let head = git(ctx, &["symbolic-ref", "--quiet", "--short", &format!("refs/remotes/{remote}/HEAD")]).ok()?;
+    let head = git(
+        ctx,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            &format!("refs/remotes/{remote}/HEAD"),
+        ],
+    )
+    .ok()?;
     head.trim()
         .strip_prefix(&format!("{remote}/"))
         .map(String::from)
@@ -485,7 +524,9 @@ pub fn tools(can_commit: bool, can_push: bool) -> Vec<Box<dyn Tool>> {
         Box::new(GitDiff),
         Box::new(GitLog),
         Box::new(GitShow),
-        Box::new(GitBranch { can_switch: can_commit }),
+        Box::new(GitBranch {
+            can_switch: can_commit,
+        }),
     ];
     if can_commit {
         tools.push(Box::new(GitCommit));
@@ -497,7 +538,13 @@ pub fn tools(can_commit: bool, can_push: bool) -> Vec<Box<dyn Tool>> {
 }
 
 /// The git tools that only read.
-pub const READ_ONLY: &[&str] = &["git_status", "git_diff", "git_log", "git_show", "git_branch"];
+pub const READ_ONLY: &[&str] = &[
+    "git_status",
+    "git_diff",
+    "git_log",
+    "git_show",
+    "git_branch",
+];
 
 #[cfg(test)]
 mod tests {
@@ -526,11 +573,19 @@ mod tests {
         let (dir, ctx) = repo();
         std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
         let status = call(&GitStatus, &ctx, json!({}));
-        assert!(status.ok && status.content.contains("?? a.txt"), "{}", status.content);
+        assert!(
+            status.ok && status.content.contains("?? a.txt"),
+            "{}",
+            status.content
+        );
 
         let nothing = call(&GitCommit, &ctx, json!({"message": "x"}));
         assert!(!nothing.ok && nothing.content.contains("nothing is staged"));
-        let first = call(&GitCommit, &ctx, json!({"message": "Add a", "paths": ["a.txt"]}));
+        let first = call(
+            &GitCommit,
+            &ctx,
+            json!({"message": "Add a", "paths": ["a.txt"]}),
+        );
         assert!(first.ok, "{}", first.content);
         assert!(first.content.contains("Add a") && first.content.contains("a.txt"));
 
@@ -572,12 +627,20 @@ mod tests {
         assert!(call(&branch, &ctx, json!({"action": "switch", "name": "main"})).ok);
 
         let main = call(&GitPush, &ctx, json!({}));
-        assert!(!main.ok && main.content.contains("default branch"), "{}", main.content);
+        assert!(
+            !main.ok && main.content.contains("default branch"),
+            "{}",
+            main.content
+        );
         let forced = call(&GitPush, &ctx, json!({"branch": "+work"}));
         assert!(!forced.ok);
         // No remote: git's own error comes back.
         let nowhere = call(&GitPush, &ctx, json!({"branch": "work"}));
-        assert!(!nowhere.ok && nowhere.content.contains("git push failed"), "{}", nowhere.content);
+        assert!(
+            !nowhere.ok && nowhere.content.contains("git push failed"),
+            "{}",
+            nowhere.content
+        );
     }
 
     #[test]

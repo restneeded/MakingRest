@@ -54,7 +54,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
     IsIconic, IsWindow, IsWindowVisible, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
     PostThreadMessageW, SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, WM_CLOSE, WM_HOTKEY, WM_QUIT, WS_EX_TOOLWINDOW, WindowFromPoint,
+    SetWindowPos, ShowWindow, WM_CLOSE, WM_HOTKEY, WM_QUIT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -338,6 +339,29 @@ impl Desktop for WindowsDesktop {
         }
         let root = unsafe { GetAncestor(h, GA_ROOT) };
         Ok(Some(id_of(if root.is_invalid() { h } else { root })))
+    }
+
+    /// The top-level window that would receive a click: visible windows front to back,
+    /// skipping click-through (`WS_EX_TRANSPARENT`) overlays.
+    fn window_at_input(&mut self, x: i32, y: i32) -> Result<Option<u64>, ControlError> {
+        for w in self.windows()? {
+            if w.minimized || !w.bounds.contains(x, y) {
+                continue;
+            }
+            let ex = unsafe { GetWindowLongW(hwnd(w.id), GWL_EXSTYLE) } as u32;
+            if ex & WS_EX_TRANSPARENT.0 != 0 {
+                continue;
+            }
+            return Ok(Some(w.id));
+        }
+        Ok(None)
+    }
+
+    /// Whether an overlay neither takes clicks nor focus: `WS_EX_TRANSPARENT` and
+    /// `WS_EX_NOACTIVATE`. Such a window can sit above the game without stealing input.
+    fn window_passes_input(&mut self, window: u64) -> Result<bool, ControlError> {
+        let ex = unsafe { GetWindowLongW(hwnd(window), GWL_EXSTYLE) } as u32;
+        Ok(ex & WS_EX_TRANSPARENT.0 != 0 && ex & WS_EX_NOACTIVATE.0 != 0)
     }
 
     fn foreground(&mut self) -> Result<Option<u64>, ControlError> {

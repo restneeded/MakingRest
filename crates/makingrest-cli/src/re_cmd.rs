@@ -184,14 +184,22 @@ pub fn add_tools(
     toolbox
 }
 
-/// The managed REA folder: `[re] install_dir`, or the default under LOCALAPPDATA.
+/// The managed REA folder: `[re] install_dir`, the bundled payload, or the default under
+/// LOCALAPPDATA.
 #[cfg(feature = "re")]
 fn install_dir(config: &Config) -> PathBuf {
-    config
-        .re
-        .install_dir
-        .clone()
-        .unwrap_or_else(makingrest_tools::re::default_install_dir)
+    if let Some(dir) = &config.re.install_dir {
+        return dir.clone();
+    }
+    if let Ok(payload) = makingrest_payload::Payload::discover()
+        && let Some(entry) = payload.manifest().entries.get("rea")
+    {
+        let path = payload.payload_dir().join(&entry.path);
+        if path.is_dir() {
+            return path;
+        }
+    }
+    makingrest_tools::re::default_install_dir()
 }
 
 /// Paths from `[re]` that override detection.

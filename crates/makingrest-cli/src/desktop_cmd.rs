@@ -776,6 +776,7 @@ pub fn cmd_drive(args: DriveArgs) -> Result<ExitCode, String> {
         executor_of: None,
         stuck: StuckConfig::default(),
         run_dir: None,
+        workbench: None,
     };
     let services = Services {
         model: &mut model,

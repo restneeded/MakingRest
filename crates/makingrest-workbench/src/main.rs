@@ -1,0 +1,127 @@
+//! The `makingrest-wb` helper: the model-facing workbench CLI, invoked through `shell`.
+
+mod build;
+mod cmd;
+mod common;
+mod goal;
+
+use clap::{Parser, Subcommand};
+use makingrest_wbcore::TypedFailure;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(
+    name = "makingrest-wb",
+    version,
+    about = "Reading, analysis, building, launch, verification, and knowledge for the game-cheat workbench"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Resolve, verify, list, and generate the bundled payload manifest.
+    Payload {
+        #[command(subcommand)]
+        cmd: cmd::payload::PayloadCmd,
+    },
+    /// Read, write, scan, snapshot, and diff target memory.
+    Mem {
+        #[command(subcommand)]
+        cmd: cmd::mem::MemCmd,
+    },
+    /// Drive the stealth Cheat Engine bridge.
+    Ce {
+        #[command(subcommand)]
+        cmd: cmd::ce::CeCmd,
+    },
+    /// Create, attach, and show the run's session.
+    Session {
+        #[command(subcommand)]
+        cmd: cmd::session::SessionCmd,
+    },
+    /// Probe the target environment.
+    Target {
+        #[command(subcommand)]
+        cmd: cmd::target::TargetCmd,
+    },
+    /// Import, apply, show, and run engine class dumps.
+    Dump {
+        #[command(subcommand)]
+        cmd: cmd::dump::DumpCmd,
+    },
+    /// Plan and bind goal-relevant fields.
+    Goal(goal::GoalArgs),
+    /// Compile a cheat from a build spec with the bundled clang and sysroot.
+    Build(build::BuildArgs),
+    /// Start a built cheat locally or on the paired agent.
+    Launch(cmd::launch::LaunchArgs),
+    /// Verify a number on screen with polling and revert on mismatch.
+    Verify(cmd::verify::VerifyCmd),
+    /// Pair, probe, copy, approve, and unpair the LAN agent.
+    Agent {
+        #[command(subcommand)]
+        cmd: cmd::agent::AgentCmd,
+    },
+    /// PE inspection, disassembly, xrefs, decompile, and signatures.
+    Static {
+        #[command(subcommand)]
+        cmd: cmd::statics::StaticCmd,
+    },
+    /// Probe the DMA card and show DMA configuration.
+    Dma {
+        #[command(subcommand)]
+        cmd: cmd::dma::DmaCmd,
+    },
+    /// Query and export the binary knowledge DB.
+    Db {
+        #[command(subcommand)]
+        cmd: cmd::db::DbCmd,
+    },
+    /// Show the mode and its guidance.
+    Mode {
+        #[command(subcommand)]
+        cmd: cmd::mode::ModeCmd,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Command::Payload { cmd } => cmd::payload::run(cmd),
+        Command::Mem { cmd } => cmd::mem::run(cmd),
+        Command::Ce { cmd } => cmd::ce::run(cmd),
+        Command::Session { cmd } => cmd::session::run(cmd),
+        Command::Target { cmd } => cmd::target::run(cmd),
+        Command::Dump { cmd } => cmd::dump::run(cmd),
+        Command::Goal(args) => goal::run(args),
+        Command::Build(args) => build::run(args),
+        Command::Launch(args) => cmd::launch::run(args),
+        Command::Verify(cmd) => cmd::verify::run(cmd),
+        Command::Agent { cmd } => cmd::agent::run(cmd),
+        Command::Static { cmd } => cmd::statics::run(cmd),
+        Command::Dma { cmd } => cmd::dma::run(cmd),
+        Command::Db { cmd } => cmd::db::run(cmd),
+        Command::Mode { cmd } => cmd::mode::run(cmd),
+    };
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            print_failure(&e);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn print_failure(e: &TypedFailure) {
+    let value = serde_json::json!({
+        "ok": false,
+        "error": e,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&value).unwrap_or_default()
+    );
+}

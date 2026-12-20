@@ -1,0 +1,186 @@
+//! The SQLite store handle and high-level operations.
+
+use crate::facts;
+use crate::schema;
+use makingrest_wbcore::TypedFailure;
+use rusqlite::{Connection, params};
+use std::path::Path;
+
+/// The binary DB. Cheap to open; migrations run on open.
+pub struct BinaryDb {
+    conn: Connection,
+}
+
+impl BinaryDb {
+    pub fn open(path: &Path) -> Result<Self, TypedFailure> {
+        Ok(Self {
+            conn: facts::open_conn(path)?,
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, TypedFailure> {
+        let conn = Connection::open_in_memory().map_err(|e| {
+            TypedFailure::new(
+                "DbOpenFailed",
+                format!("could not open in-memory binary DB: {e}"),
+                "report this as a bug",
+            )
+        })?;
+        schema::migrate(&conn)?;
+        Ok(Self { conn })
+    }
+
+    /// Wraps an already-open connection (for tests or tools that need the raw handle).
+    pub fn from_connection(conn: Connection) -> Result<Self, TypedFailure> {
+        schema::migrate(&conn)?;
+        Ok(Self { conn })
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    pub fn upsert_binary(&self, row: &facts::BinaryRow) -> Result<(), TypedFailure> {
+        facts::upsert_binary(&self.conn, row)
+    }
+
+    pub fn record_fact(
+        &mut self,
+        write: &facts::FactWrite,
+    ) -> Result<facts::FactRecord, TypedFailure> {
+        facts::record_fact(&mut self.conn, write)
+    }
+
+    pub fn facts(&self, binary_id: &str) -> Result<Vec<facts::FactRecord>, TypedFailure> {
+        facts::facts_for(&self.conn, binary_id)
+    }
+
+    pub fn facts_of_kind(
+        &self,
+        binary_id: &str,
+        kind: &str,
+    ) -> Result<Vec<facts::FactRecord>, TypedFailure> {
+        facts::facts_of_kind(&self.conn, binary_id, kind)
+    }
+
+    pub fn find_fact(
+        &self,
+        binary_id: &str,
+        kind: &str,
+        key: &str,
+    ) -> Result<Option<facts::FactRecord>, TypedFailure> {
+        facts::find_fact(&self.conn, binary_id, kind, key)
+    }
+
+    pub fn fact_by_id(&self, id: i64) -> Result<Option<facts::FactRecord>, TypedFailure> {
+        facts::fact_by_id(&self.conn, id)
+    }
+
+    pub fn explain(&self, fact_id: i64) -> Result<facts::Explain, TypedFailure> {
+        facts::explain(&self.conn, fact_id)
+    }
+
+    pub fn mark_stale(&self, fact_id: i64, reason: &str) -> Result<(), TypedFailure> {
+        facts::mark_stale(&self.conn, fact_id, reason)
+    }
+
+    pub fn stale_facts(&self) -> Result<Vec<facts::FactRecord>, TypedFailure> {
+        facts::stale_facts(&self.conn)
+    }
+
+    pub fn brief(
+        &self,
+        binary_id: Option<&str>,
+        goal: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<String, TypedFailure> {
+        crate::brief::brief(&self.conn, binary_id, goal, max_bytes)
+    }
+
+    pub fn find(
+        &self,
+        kind: Option<&str>,
+        query: &str,
+    ) -> Result<Vec<facts::FactRecord>, TypedFailure> {
+        crate::query::find(&self.conn, kind, query)
+    }
+
+    pub fn export_jsonl(&self) -> Result<String, TypedFailure> {
+        crate::export::export_jsonl(&self.conn)
+    }
+
+    pub fn import_jsonl(
+        &mut self,
+        text: &str,
+    ) -> Result<crate::export::ImportReport, TypedFailure> {
+        crate::export::import_jsonl(&mut self.conn, text)
+    }
+
+    pub fn stats(&self) -> Result<crate::stats::DbStats, TypedFailure> {
+        crate::stats::stats(&self.conn)
+    }
+
+    pub fn delete_binary(&mut self, binary_id: &str) -> Result<(), TypedFailure> {
+        self.conn
+            .execute(
+                "DELETE FROM binaries WHERE binary_id = ?1",
+                params![binary_id],
+            )
+            .map_err(facts::db_err("delete binary"))?;
+        Ok(())
+    }
+
+    /// Registers engine/anti-cheat facts as metadata on the binary row (independent
+    /// columns; neither implies the other).
+    pub fn set_binary_facts(
+        &self,
+        binary_id: &str,
+        engine: Option<&str>,
+        anti_cheat: Option<&str>,
+    ) -> Result<(), TypedFailure> {
+        self.conn
+            .execute(
+                "UPDATE binaries SET engine = COALESCE(?2, engine), anti_cheat = COALESCE(?3, anti_cheat), updated_at = ?4 WHERE binary_id = ?1",
+                params![
+                    binary_id,
+                    engine,
+                    anti_cheat,
+                    makingrest_wbcore::error::now_ms() as i64
+                ],
+            )
+            .map_err(facts::db_err("set binary facts"))?;
+        Ok(())
+    }
+
+    pub fn binaries(&self) -> Result<Vec<facts::BinaryRow>, TypedFailure> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT binary_id, path, size, arch, image_base, pe_timestamp, engine, anti_cheat, first_seen, updated_at FROM binaries ORDER BY first_seen DESC")
+            .map_err(facts::db_err("prepare binaries"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(facts::BinaryRow {
+                    binary_id: r.get(0)?,
+                    path: r.get(1)?,
+                    size: r.get::<_, i64>(2)? as u64,
+                    arch: r.get(3)?,
+                    image_base: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+                    pe_timestamp: r.get::<_, Option<i64>>(5)?.map(|v| v as u32),
+                    engine: r.get(6)?,
+                    anti_cheat: r.get(7)?,
+                    first_seen: r.get::<_, i64>(8)? as u64,
+                    updated_at: r.get::<_, i64>(9)? as u64,
+                })
+            })
+            .map_err(facts::db_err("query binaries"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(facts::db_err("read binary"))?);
+        }
+        Ok(out)
+    }
+}

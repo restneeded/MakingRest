@@ -79,6 +79,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+type CoupledPairs = Vec<(Vec<String>, Vec<String>)>;
+
 pub const VERIFY_TOOL: &str = "verify";
 pub const NOTE_TOOL: &str = "memory_note";
 pub const SEARCH_TOOL: &str = "memory_search";
@@ -93,7 +95,9 @@ fn nudge(text: &str) -> String {
     if said.is_empty() {
         NUDGE.to_string()
     } else {
-        format!("{NUDGE} You wrote: \"{said}\". If that names your next step, make that tool call now.")
+        format!(
+            "{NUDGE} You wrote: \"{said}\". If that names your next step, make that tool call now."
+        )
     }
 }
 
@@ -204,6 +208,9 @@ pub struct SupervisorSettings {
     /// caller sets it from the state folder and the run id.
     #[serde(skip)]
     pub run_dir: Option<PathBuf>,
+    /// Game-cheat workbench guidance and mode. None for runs that predate the workbench.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workbench: Option<makingrest_wbcore::WorkbenchSettings>,
     /// How much the run may add to the working folder.
     #[serde(default)]
     pub disk: DiskBudget,
@@ -262,7 +269,10 @@ fn goal_area(goal: &str) -> Vec<String> {
     ] {
         if let Some(at) = goal.find(marker) {
             let rest = &goal[at + marker.len()..];
-            let end = rest.find(". ").or_else(|| rest.find(".\n")).unwrap_or(rest.len());
+            let end = rest
+                .find(". ")
+                .or_else(|| rest.find(".\n"))
+                .unwrap_or(rest.len());
             return rest[..end]
                 .trim_end_matches('.')
                 .split(", ")
@@ -290,10 +300,10 @@ fn bare_task(task: &str) -> &str {
         "\n\nWhy this work, and how it fits",
         "\n\nYour plan, in order",
     ]
-        .iter()
-        .filter_map(|m| task.find(m))
-        .min()
-        .unwrap_or(task.len());
+    .iter()
+    .filter_map(|m| task.find(m))
+    .min()
+    .unwrap_or(task.len());
     &task[..cut]
 }
 
@@ -326,13 +336,14 @@ fn read_check_in(answer: &str) -> (Option<bool>, Option<u32>, Option<String>) {
     // Planners often open with bold or a heading.
     let bare = answer.trim_start_matches(['*', '#', '_', '`', ' ']);
     let head: String = bare.chars().take(40).collect::<String>().to_uppercase();
-    let verdict = if head.starts_with("STOP") || (head.contains("STOP") && !head.contains("CONTINUE")) {
-        Some(false)
-    } else if head.contains("CONTINUE") {
-        Some(true)
-    } else {
-        None
-    };
+    let verdict =
+        if head.starts_with("STOP") || (head.contains("STOP") && !head.contains("CONTINUE")) {
+            Some(false)
+        } else if head.contains("CONTINUE") {
+            Some(true)
+        } else {
+            None
+        };
     let named = head
         .split(|c: char| !c.is_ascii_digit())
         .find(|d| !d.is_empty())
@@ -731,7 +742,6 @@ const PLAN_FILES_WATCHED: usize = 40;
 /// Times an executor's planner may let it go on after the stuck ladder would end it.
 const STUCK_CHECK_INS: u32 = 2;
 
-
 fn runtime_specs(with_checks: bool) -> Vec<ToolSpec> {
     let mut specs = vec![ToolSpec {
         name: NOTE_TOOL.into(),
@@ -926,29 +936,141 @@ const BEARS_ON_JACCARD: f64 = 0.3;
 
 /// Programs and cmdlets that only read, list, or print.
 const READ_ONLY_PROGRAMS: &[&str] = &[
-    "get-content", "gc", "cat", "type", "more", "head", "tail", "less",
-    "get-childitem", "gci", "ls", "dir", "tree",
-    "select-string", "sls", "grep", "rg", "findstr", "ag",
-    "test-path", "get-item", "gi", "get-itemproperty", "resolve-path", "split-path", "join-path",
-    "get-filehash", "get-acl", "get-location", "pwd", "gl",
-    "measure-object", "measure", "select-object", "select", "where-object", "where", "?",
-    "sort-object", "sort", "group-object", "format-table", "ft", "format-list", "fl",
-    "format-wide", "out-string", "convertto-json", "convertfrom-json",
-    "get-unique", "uniq", "wc", "cut", "jq", "file", "stat", "du", "df",
-    "echo", "write-output", "write-host", "printf", "set-location", "cd", "sl", "push-location",
-    "pop-location", "get-process", "ps", "tasklist", "get-service", "get-command", "gcm",
-    "where.exe", "which", "whoami", "hostname", "get-date", "date", "get-volume",
-    "get-psdrive", "env", "printenv", "true", "nl", "od", "xxd", "hexdump", "strings",
-    "sha256sum", "md5sum", "find", "out-null", "get-member", "gm", "compare-object", "diff",
-    "cmp", "get-help", "get-alias", "get-variable", "get-module", "get-ciminstance",
-    "get-computerinfo", "systeminfo", "basename", "dirname", "realpath", "readlink", "tr",
-    "get-itemproperty", "get-childitem", "test-json", "select-xml", "rev", "column",
+    "get-content",
+    "gc",
+    "cat",
+    "type",
+    "more",
+    "head",
+    "tail",
+    "less",
+    "get-childitem",
+    "gci",
+    "ls",
+    "dir",
+    "tree",
+    "select-string",
+    "sls",
+    "grep",
+    "rg",
+    "findstr",
+    "ag",
+    "test-path",
+    "get-item",
+    "gi",
+    "get-itemproperty",
+    "resolve-path",
+    "split-path",
+    "join-path",
+    "get-filehash",
+    "get-acl",
+    "get-location",
+    "pwd",
+    "gl",
+    "measure-object",
+    "measure",
+    "select-object",
+    "select",
+    "where-object",
+    "where",
+    "?",
+    "sort-object",
+    "sort",
+    "group-object",
+    "format-table",
+    "ft",
+    "format-list",
+    "fl",
+    "format-wide",
+    "out-string",
+    "convertto-json",
+    "convertfrom-json",
+    "get-unique",
+    "uniq",
+    "wc",
+    "cut",
+    "jq",
+    "file",
+    "stat",
+    "du",
+    "df",
+    "echo",
+    "write-output",
+    "write-host",
+    "printf",
+    "set-location",
+    "cd",
+    "sl",
+    "push-location",
+    "pop-location",
+    "get-process",
+    "ps",
+    "tasklist",
+    "get-service",
+    "get-command",
+    "gcm",
+    "where.exe",
+    "which",
+    "whoami",
+    "hostname",
+    "get-date",
+    "date",
+    "get-volume",
+    "get-psdrive",
+    "env",
+    "printenv",
+    "true",
+    "nl",
+    "od",
+    "xxd",
+    "hexdump",
+    "strings",
+    "sha256sum",
+    "md5sum",
+    "find",
+    "out-null",
+    "get-member",
+    "gm",
+    "compare-object",
+    "diff",
+    "cmp",
+    "get-help",
+    "get-alias",
+    "get-variable",
+    "get-module",
+    "get-ciminstance",
+    "get-computerinfo",
+    "systeminfo",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "tr",
+    "get-itemproperty",
+    "get-childitem",
+    "test-json",
+    "select-xml",
+    "rev",
+    "column",
 ];
 
 /// Git subcommands that only read.
 const READ_ONLY_GIT: &[&str] = &[
-    "status", "log", "diff", "show", "blame", "branch", "rev-parse", "ls-files", "grep",
-    "describe", "remote", "shortlog", "cat-file", "ls-tree", "reflog",
+    "status",
+    "log",
+    "diff",
+    "show",
+    "blame",
+    "branch",
+    "rev-parse",
+    "ls-files",
+    "grep",
+    "describe",
+    "remote",
+    "shortlog",
+    "cat-file",
+    "ls-tree",
+    "reflog",
 ];
 
 /// Whether a shell command only reads: every statement and every stage of every pipeline,
@@ -1036,7 +1158,10 @@ fn outside_quotes(text: &str) -> String {
 /// The file a write_file or edit_file call names.
 fn written_path(event: &Event) -> Option<String> {
     if event.kind != EventKind::ToolCall
-        || !matches!(event.data["name"].as_str(), Some("write_file" | "edit_file"))
+        || !matches!(
+            event.data["name"].as_str(),
+            Some("write_file" | "edit_file")
+        )
     {
         return None;
     }
@@ -1201,7 +1326,10 @@ fn block_reads(text: &str, depth: usize) -> bool {
         }
         any = true;
         // Every script block and subexpression in the stage runs, so each must read too.
-        if !code_groups(stage).iter().all(|g| g.trim().is_empty() || block_reads(g, depth + 1)) {
+        if !code_groups(stage)
+            .iter()
+            .all(|g| g.trim().is_empty() || block_reads(g, depth + 1))
+        {
             return false;
         }
         // A value: a variable, a literal, a type, a table, or a subexpression.
@@ -1245,8 +1373,10 @@ fn block_reads(text: &str, depth: usize) -> bool {
         // `-exec`, `-ok`, `-delete`, and `-fprint` turn `find` into a writer.
         if program == "find"
             && flags.iter().any(|w| {
-                matches!(w.as_str(), "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir")
-                    || w.starts_with("-fprint")
+                matches!(
+                    w.as_str(),
+                    "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir"
+                ) || w.starts_with("-fprint")
                     || w.starts_with("-fls")
             })
         {
@@ -1473,7 +1603,10 @@ pub fn start_run(
             .collect();
         if let Some(first) = sup.state.plan.first_mut() {
             first.status = StepStatus::Running;
-            sup.event(EventKind::Plan, delegate::plan_event(&sup.state.plan, "handoff"))?;
+            sup.event(
+                EventKind::Plan,
+                delegate::plan_event(&sup.state.plan, "handoff"),
+            )?;
         }
     }
     let goal_text = sup.goal_message()?;
@@ -1677,7 +1810,8 @@ pub fn resume_run(
                 "This run was stopped and has now been resumed. The runtime ran the checks again.\n{report}"
             ));
         } else {
-            sup.pending_notes.push(format!("The runtime ran the checks again.\n{report}"));
+            sup.pending_notes
+                .push(format!("The runtime ran the checks again.\n{report}"));
         }
     }
     if reopened {
@@ -1708,7 +1842,8 @@ impl<'a> Supervisor<'a> {
             // checks the work: it keeps finish, web research, read_file, and the shell for
             // commands that only read, for as many steps as it likes. It never writes.
             specs.retain(|s| {
-                !EXECUTOR_ONLY.contains(&s.name.as_str()) && PLANNER_KEEPS.contains(&s.name.as_str())
+                !EXECUTOR_ONLY.contains(&s.name.as_str())
+                    && PLANNER_KEEPS.contains(&s.name.as_str())
             });
             for spec in &mut specs {
                 if spec.name == "shell" {
@@ -1728,7 +1863,10 @@ impl<'a> Supervisor<'a> {
             let side_by_side = services.launcher.is_some();
             prompt.push_str("\n\n");
             prompt.push_str(&delegate::planner_prompt(
-                services.desktop.as_deref().map(DesktopSession::allow_control),
+                services
+                    .desktop
+                    .as_deref()
+                    .map(DesktopSession::allow_control),
                 side_by_side,
             ));
             if side_by_side {
@@ -1758,6 +1896,13 @@ impl<'a> Supervisor<'a> {
             let parallel = specs.iter().any(|s| s.name == parallel::PARALLEL_TOOL);
             prompt.push_str("\n\n");
             prompt.push_str(&crate::re_profile::prompt(planner, parallel));
+        }
+        if let Some(workbench) = &settings.workbench {
+            let guidance = makingrest_wbcore::prompt(workbench);
+            if !guidance.is_empty() {
+                prompt.push_str("\n\n");
+                prompt.push_str(&guidance);
+            }
         }
         let base_prompt = prompt.clone();
         let scope = Scope::Project(
@@ -1929,7 +2074,11 @@ impl<'a> Supervisor<'a> {
     fn message_box(&self) -> Option<PathBuf> {
         let dir = self.settings.run_dir.clone()?;
         match &self.settings.executor_of {
-            Some(of) if dir.file_name().is_some_and(|n| n.to_string_lossy() == of.run) => {
+            Some(of)
+                if dir
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy() == of.run) =>
+            {
                 Some(inbox::executor_box(&dir, of.number))
             }
             _ => Some(dir),
@@ -2321,14 +2470,20 @@ impl<'a> Supervisor<'a> {
     /// Keeps what a side by side merge showed: the files an executor had to change
     /// outside its area change together with its area. Recorded once per pair, so later
     /// plans keep them in one step.
-    fn remember_coupling(&mut self, owns: &[String], strays: &[String]) -> Result<(), SupervisorError> {
+    fn remember_coupling(
+        &mut self,
+        owns: &[String],
+        strays: &[String],
+    ) -> Result<(), SupervisorError> {
         if owns.is_empty() || strays.is_empty() {
             return Ok(());
         }
         let context = format!("{COUPLED} {} | {}", owns.join(", "), strays.join(", "));
-        if self.coupled_files()?.iter().any(|(a, b)| {
-            a.join(", ") == owns.join(", ") && b.join(", ") == strays.join(", ")
-        }) {
+        if self
+            .coupled_files()?
+            .iter()
+            .any(|(a, b)| a.join(", ") == owns.join(", ") && b.join(", ") == strays.join(", "))
+        {
             return Ok(());
         }
         let body = RecordBody {
@@ -2359,7 +2514,7 @@ impl<'a> Supervisor<'a> {
     }
 
     /// Files earlier runs found change together, from memory: pairs of path lists.
-    fn coupled_files(&self) -> Result<Vec<(Vec<String>, Vec<String>)>, SupervisorError> {
+    fn coupled_files(&self) -> Result<CoupledPairs, SupervisorError> {
         let query = Query {
             text: COUPLED.to_string(),
             scope: Some(self.scope.clone()),
@@ -2403,9 +2558,10 @@ impl<'a> Supervisor<'a> {
                 .iter()
                 .filter_map(|p| parallel::claim_key(p))
                 .collect();
-            paths.iter().filter_map(|p| parallel::claim_key(p)).any(|k| {
-                owns.iter().any(|o| parallel::claims_overlap(o, &k))
-            })
+            paths
+                .iter()
+                .filter_map(|p| parallel::claim_key(p))
+                .any(|k| owns.iter().any(|o| parallel::claims_overlap(o, &k)))
         };
         let mut out = Vec::new();
         for (a, b) in pairs {
@@ -3169,7 +3325,10 @@ impl<'a> Supervisor<'a> {
         }
         self.point_plan();
         if self.state.plan != before {
-            self.event(EventKind::Plan, delegate::plan_event(&self.state.plan, "progress"))?;
+            self.event(
+                EventKind::Plan,
+                delegate::plan_event(&self.state.plan, "progress"),
+            )?;
         }
         Ok(())
     }
@@ -3191,7 +3350,12 @@ impl<'a> Supervisor<'a> {
         self.state.replies_since_mark = 0;
         let mut text = String::from("Your plan, as the person watching sees it now:");
         for (index, step) in self.state.plan.iter().enumerate() {
-            text.push_str(&format!("\n{}. {} [{}]", index + 1, step.title, step.status.as_str()));
+            text.push_str(&format!(
+                "\n{}. {} [{}]",
+                index + 1,
+                step.title,
+                step.status.as_str()
+            ));
         }
         text.push_str(&format!(
             "\nIf that is not where you are, call {} alongside your next call: the steps you finished as done, and the step you are on as running. Marking a later step settles the ones before it as done.",
@@ -3231,7 +3395,10 @@ impl<'a> Supervisor<'a> {
             }
         }
         if self.state.plan != before {
-            self.event(EventKind::Plan, delegate::plan_event(&self.state.plan, "ended"))?;
+            self.event(
+                EventKind::Plan,
+                delegate::plan_event(&self.state.plan, "ended"),
+            )?;
         }
         Ok(())
     }
@@ -3247,7 +3414,12 @@ impl<'a> Supervisor<'a> {
         let mut numbers: Vec<u32> = args
             .get("steps")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_u64).map(|n| n as u32).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_u64)
+                    .map(|n| n as u32)
+                    .collect()
+            })
             .unwrap_or_default();
         numbers.extend(args.get("step").and_then(Value::as_u64).map(|n| n as u32));
         let len = self.state.plan.len();
@@ -3291,7 +3463,10 @@ impl<'a> Supervisor<'a> {
         if status != StepStatus::Running {
             self.point_plan();
         }
-        self.event(EventKind::Plan, delegate::plan_event(&self.state.plan, "executor"))?;
+        self.event(
+            EventKind::Plan,
+            delegate::plan_event(&self.state.plan, "executor"),
+        )?;
         let done = self.state.plan.iter().filter(|s| s.settled()).count();
         let content = format!("Marked. {done} of {len} steps of your plan are settled.");
         self.answer(step, call, true, &content, json!({}))?;
@@ -3604,7 +3779,11 @@ impl<'a> Supervisor<'a> {
         }
         let tasks: Vec<Value> = delegates
             .iter()
-            .map(|c| serde_json::from_str::<Value>(&c.arguments).ok().filter(Value::is_object))
+            .map(|c| {
+                serde_json::from_str::<Value>(&c.arguments)
+                    .ok()
+                    .filter(Value::is_object)
+            })
             .collect::<Option<_>>()?;
         Some(ToolCall {
             id: delegates[0].id.clone(),
@@ -3628,7 +3807,10 @@ impl<'a> Supervisor<'a> {
         }
         // One task, as sent or once put back together, is a plain handoff. Refusing it
         // sent one model round the same call twenty times.
-        if let Some([only]) = args.get("tasks").and_then(Value::as_array).map(Vec::as_slice)
+        if let Some([only]) = args
+            .get("tasks")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
             && only.is_object()
         {
             if !folded.is_empty() {
@@ -3683,9 +3865,7 @@ impl<'a> Supervisor<'a> {
                     .and_then(|n| self.state.plan.get((n as usize).wrapping_sub(1)))
                     .map(|s| s.owns.clone())
                     .filter(|o| !o.is_empty());
-                if !has_owns
-                    && let (Some(owns), Some(task)) = (plan_owns, task.as_object_mut())
-                {
+                if !has_owns && let (Some(owns), Some(task)) = (plan_owns, task.as_object_mut()) {
                     task.insert("owns".into(), json!(owns));
                 }
                 // Still none, or the whole project: the files the task names. Each task
@@ -3699,7 +3879,11 @@ impl<'a> Supervisor<'a> {
                         .map(str::to_string)
                         .collect()
                 };
-                let text = task.get("task").and_then(Value::as_str).unwrap_or("").to_string();
+                let text = task
+                    .get("task")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 if let (Some(owns), Some(task)) = (
                     Self::better_owns(&strings("owns"), &text, &strings("actions")),
                     task.as_object_mut(),
@@ -3794,7 +3978,7 @@ impl<'a> Supervisor<'a> {
         {
             for entry in entries.filter_map(Result::ok) {
                 let path = entry.path();
-                if remove_worktree(&top, &path).is_err() {
+                if remove_worktree(top, &path).is_err() {
                     let _ = std::fs::remove_dir_all(&path);
                 }
             }
@@ -3891,27 +4075,25 @@ impl<'a> Supervisor<'a> {
                 (Some((top, _, base)), Some(tree)) => add_worktree(top, tree, base),
                 _ => Ok(()),
             };
-            let started = copied
-                .map_err(|e| e.to_string())
-                .and_then(|()| {
-                    launcher.launch(&ExecutorLaunch {
-                        run_id,
-                        number,
-                        parent_run: self.run_id.clone(),
-                        goal: delegate::executor_goal(&ask.task, &self.contract.goal),
-                        checks: ask.checks.clone(),
-                        max_steps: self.handoff_budget(ask.max_steps),
-                        max_secs: remaining.as_secs().max(1),
-                        workdir: child_workdir,
-                        executor_spec: self.settings.executor_spec.clone(),
-                        planner_spec: self.settings.model_spec.clone(),
-                        project: self.settings.project.clone(),
-                        re: self.settings.re,
-                        compact_at: self.settings.compact_at_tokens,
-                        keep_out: keep_out.clone(),
-                        owns: ask.owns.clone(),
-                    })
-                });
+            let started = copied.map_err(|e| e.to_string()).and_then(|()| {
+                launcher.launch(&ExecutorLaunch {
+                    run_id,
+                    number,
+                    parent_run: self.run_id.clone(),
+                    goal: delegate::executor_goal(&ask.task, &self.contract.goal),
+                    checks: ask.checks.clone(),
+                    max_steps: self.handoff_budget(ask.max_steps),
+                    max_secs: remaining.as_secs().max(1),
+                    workdir: child_workdir,
+                    executor_spec: self.settings.executor_spec.clone(),
+                    planner_spec: self.settings.model_spec.clone(),
+                    project: self.settings.project.clone(),
+                    re: self.settings.re,
+                    compact_at: self.settings.compact_at_tokens,
+                    keep_out: keep_out.clone(),
+                    owns: ask.owns.clone(),
+                })
+            });
             match started {
                 Ok(process) => {
                     let events = process.events_path();
@@ -3990,10 +4172,7 @@ impl<'a> Supervisor<'a> {
         }
 
         // Merge what they did, the finished ones first, then report in task order.
-        let summaries: Vec<ChildSummary> = children
-            .iter()
-            .map(|c| c.summary.clone())
-            .collect();
+        let summaries: Vec<ChildSummary> = children.iter().map(|c| c.summary.clone()).collect();
         let mut order: Vec<usize> = (0..children.len()).collect();
         order.sort_by_key(|&i| !summaries[i].done());
         let mut merges: Vec<(String, String)> =
@@ -4043,38 +4222,39 @@ impl<'a> Supervisor<'a> {
                     format!("Its changes could not be read: {e}."),
                 ),
                 Ok(patch) if patch.trim().is_empty() => (patch, "It changed no files.".into()),
-                Ok(patch) => match {
+                Ok(patch) => {
                     crate::checkmemo::something_changed();
-                    apply_patch(&workdir, &patch)
-                } {
-                    Ok(()) => (
-                        patch,
-                        "Its changes were applied to the working tree.".into(),
-                    ),
-                    // Another executor made the same changes and they were applied first.
-                    Err(_) if patch_is_applied(&workdir, &patch) => (
-                        patch,
-                        "Its changes were already in the working tree: an executor before it in this list made the same ones. Nothing more to apply, and nothing to hand out again.".into(),
-                    ),
-                    Err(e) => {
-                        let saved = self
-                            .settings
-                            .run_dir
-                            .clone()
-                            .unwrap_or_else(std::env::temp_dir)
-                            .join(format!("{}.patch", child.run_id));
-                        let note = match std::fs::write(&saved, &patch) {
-                            Ok(()) => format!("The patch is saved at {}.", saved.display()),
-                            Err(_) => "The patch could not be saved.".to_string(),
-                        };
-                        (
+                    let applied = apply_patch(&workdir, &patch);
+                    match applied {
+                        Ok(()) => (
                             patch,
-                            format!(
-                                "Its changes could NOT be applied, because the working tree changed under them ({e}). Nothing of it was applied. {note} Hand out a task that makes these changes again on top of the current files."
-                            ),
-                        )
+                            "Its changes were applied to the working tree.".into(),
+                        ),
+                        // Another executor made the same changes and they were applied first.
+                        Err(_) if patch_is_applied(&workdir, &patch) => (
+                            patch,
+                            "Its changes were already in the working tree: an executor before it in this list made the same ones. Nothing more to apply, and nothing to hand out again.".into(),
+                        ),
+                        Err(e) => {
+                            let saved = self
+                                .settings
+                                .run_dir
+                                .clone()
+                                .unwrap_or_else(std::env::temp_dir)
+                                .join(format!("{}.patch", child.run_id));
+                            let note = match std::fs::write(&saved, &patch) {
+                                Ok(()) => format!("The patch is saved at {}.", saved.display()),
+                                Err(_) => "The patch could not be saved.".to_string(),
+                            };
+                            (
+                                patch,
+                                format!(
+                                    "Its changes could NOT be applied, because the working tree changed under them ({e}). Nothing of it was applied. {note} Hand out a task that makes these changes again on top of the current files."
+                                ),
+                            )
+                        }
                     }
-                },
+                }
             };
         }
         for (child, tree) in children
@@ -4129,13 +4309,13 @@ impl<'a> Supervisor<'a> {
             } else {
                 child.written.clone()
             }
-                .into_iter()
-                .map(|f| {
-                    f.strip_prefix(&format!("{}/", prefix.trim_end_matches('/')))
-                        .map(str::to_string)
-                        .unwrap_or(f)
-                })
-                .collect();
+            .into_iter()
+            .map(|f| {
+                f.strip_prefix(&format!("{}/", prefix.trim_end_matches('/')))
+                    .map(str::to_string)
+                    .unwrap_or(f)
+            })
+            .collect();
             let (left, saved) = &left_out[i];
             let strays = if left.is_empty() {
                 delegate::outside_area(&changed, &owns)
@@ -4166,7 +4346,11 @@ impl<'a> Supervisor<'a> {
                 "Task {}: {}\n{text}\n{merge}{crosswork}{}",
                 i + 1,
                 clip_line(&child.task, 120),
-                if child.person_stopped { PERSON_STOPPED } else { "" }
+                if child.person_stopped {
+                    PERSON_STOPPED
+                } else {
+                    ""
+                }
             );
             reports.push(text);
             numbers.push(child.number);
@@ -4187,7 +4371,9 @@ impl<'a> Supervisor<'a> {
                 failed_phases.extend(child.step);
                 StepStatus::Failed
             };
-            if status == StepStatus::Failed || !child.step.is_some_and(|n| failed_phases.contains(&n)) {
+            if status == StepStatus::Failed
+                || !child.step.is_some_and(|n| failed_phases.contains(&n))
+            {
                 self.set_step_status(child.step, status, label)?;
             }
         }
@@ -4595,7 +4781,18 @@ impl<'a> Supervisor<'a> {
             )
         });
         // The same check on the same, unchanged folder gives the same verdict: reuse it
-        // rather than run a build or a test suite again. See checkmemo.
+        // rather than run a build or a test suite again. See checkmemo. Workbench numeric
+        // verification is dynamic (it polls the screen), so it is never memoized.
+        let dynamic = self.settings.workbench.is_some()
+            && matches!(
+                verifier,
+                Verifier::Command { command, .. }
+                    if command.contains("makingrest-wb verify")
+                        || (command.contains("MAKINGREST_WB") && command.contains("verify"))
+            );
+        if dynamic {
+            return run_verifier(verifier, &self.ctx.workdir, timeout);
+        }
         let key = match verifier {
             Verifier::Command { .. } => Some(verifier.describe()),
             _ => None,
@@ -5045,7 +5242,8 @@ impl<'a> Supervisor<'a> {
         // The planner never does hands-on work: it may call only the tools it was offered,
         // and the shell only for commands that only read. Everything else, including the
         // file and desktop tools it was not given, is refused.
-        let writing_shell = call.name == "shell" && !is_read_only_command(str_arg(&args, "command"));
+        let writing_shell =
+            call.name == "shell" && !is_read_only_command(str_arg(&args, "command"));
         let offered = self.specs.iter().any(|s| s.name == call.name);
         if self.executor.is_some() && (!offered || writing_shell) {
             self.state.hands_on_refused += 1;
@@ -5065,13 +5263,7 @@ impl<'a> Supervisor<'a> {
                     self.handoff_tools()
                 ));
             }
-            self.answer(
-                step,
-                call,
-                false,
-                &content,
-                json!({"refused": true}),
-            )?;
+            self.answer(step, call, false, &content, json!({"refused": true}))?;
             return Ok(());
         }
 
@@ -5080,7 +5272,10 @@ impl<'a> Supervisor<'a> {
         // windows itself, or runs a script that does, is refused before it runs.
         if call.name == "shell" {
             let command = str_arg(&args, "command");
-            let git = command.trim_start().to_ascii_lowercase().starts_with("git ");
+            let git = command
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("git ");
             if !git
                 && !is_read_only_command(command)
                 && let Some(why) = crate::desktop::drives_the_screen(command, &self.ctx.workdir)
@@ -5469,6 +5664,7 @@ impl<'a> Supervisor<'a> {
 
     /// Writes a failure to memory in the step that saw it, links what was tried since the
     /// same action last failed, and feeds the stuck detector.
+    #[allow(clippy::too_many_arguments)]
     fn record_failure(
         &mut self,
         key: &str,
@@ -5743,7 +5939,9 @@ impl<'a> Supervisor<'a> {
             .as_deref_mut()
             .and_then(DesktopSession::probe_hash);
         let learned = std::mem::take(&mut self.step_learned);
-        self.state.stuck.note_step(&tree, screen.as_deref(), learned);
+        self.state
+            .stuck
+            .note_step(&tree, screen.as_deref(), learned);
         let criterion = self.current_criterion()?;
         match self
             .state
@@ -6041,7 +6239,12 @@ impl<'a> Supervisor<'a> {
             return Ok(());
         }
         let question = question.to_string();
-        match self.consult_planner(step, "the executor asked a question", Some(&question), "question")? {
+        match self.consult_planner(
+            step,
+            "the executor asked a question",
+            Some(&question),
+            "question",
+        )? {
             Some(answer) => {
                 self.state.planner_questions += 1;
                 let content = delegate::advice_note("your question", &answer);
@@ -6118,10 +6321,13 @@ impl<'a> Supervisor<'a> {
             "The executor looks stuck: {signal}. It has had memory's notes, your advice, and a push to try another way, and its run is about to end. Check in on it: decide whether it can still finish this task. Start your reply with CONTINUE or STOP. With CONTINUE, say in a sentence or two exactly what it should do differently; you may also give it a number of steps, such as CONTINUE 10. With STOP, say why: its run ends, and you get its report to hand out the rest as narrower work."
         );
         let answer = self.consult_planner(step, &why, None, "stuck_check_in")?;
-        let (verdict, named, guidance) = answer.as_deref().map_or((None, None, None), read_check_in);
+        let (verdict, named, guidance) =
+            answer.as_deref().map_or((None, None, None), read_check_in);
         let go_on = verdict == Some(true);
         let detail = match verdict {
-            Some(true) => "The planner checked in and let it go on with new directions.".to_string(),
+            Some(true) => {
+                "The planner checked in and let it go on with new directions.".to_string()
+            }
             Some(false) => "The planner checked in and stopped it.".to_string(),
             None if answer.is_some() => {
                 "The planner's answer said neither CONTINUE nor STOP, so its run ends.".to_string()
@@ -6487,10 +6693,13 @@ impl<'a> Supervisor<'a> {
     /// once with what happened then, so the planner changes something before trying again.
     fn repeats_a_failure(&mut self, task: &str) -> Option<String> {
         let failed = self.state.delegations.iter().rev().find(|d| {
-            let failed = d.outcome.as_deref().is_some_and(|o| {
-                !matches!(o, "verified" | "finished" | "stopped" | "not_run")
-            });
-            failed && makingrest_memory::token_jaccard(bare_task(&d.task), bare_task(task)) >= REPEAT_JACCARD
+            let failed = d
+                .outcome
+                .as_deref()
+                .is_some_and(|o| !matches!(o, "verified" | "finished" | "stopped" | "not_run"));
+            failed
+                && makingrest_memory::token_jaccard(bare_task(&d.task), bare_task(task))
+                    >= REPEAT_JACCARD
         })?;
         if self.state.repeats_refused.contains(&failed.number) {
             return None;
@@ -6509,7 +6718,10 @@ impl<'a> Supervisor<'a> {
     /// Keeps what a finished handoff said it did, short, for the team brief.
     fn note_summary(&mut self, number: u32, detail: Option<&str>) {
         if let (Some(d), Some(detail)) = (
-            self.state.delegations.iter_mut().find(|d| d.number == number),
+            self.state
+                .delegations
+                .iter_mut()
+                .find(|d| d.number == number),
             detail.filter(|t| !t.trim().is_empty()),
         ) {
             d.summary = Some(clip_line(detail, TEAM_SUMMARY_CHARS));
@@ -6591,9 +6803,7 @@ impl<'a> Supervisor<'a> {
             .and_then(Value::as_u64)
             .and_then(|n| self.state.plan.get((n as usize).wrapping_sub(1)))
             .map(|s| s.title.clone());
-        if empty
-            && let (Some(title), Some(object)) = (title, args.as_object_mut())
-        {
+        if empty && let (Some(title), Some(object)) = (title, args.as_object_mut()) {
             object.insert("task".into(), json!(title));
         }
     }
@@ -6622,10 +6832,8 @@ impl<'a> Supervisor<'a> {
     /// name, when it gave none or claimed the whole project (one planner gave the project
     /// folder's full path). `None` to keep what it gave.
     fn better_owns(owns: &[String], task: &str, actions: &[String]) -> Option<Vec<String>> {
-        let unusable = owns.is_empty()
-            || owns
-                .iter()
-                .any(|p| crate::parallel::claim_key(p).is_none());
+        let unusable =
+            owns.is_empty() || owns.iter().any(|p| crate::parallel::claim_key(p).is_none());
         if !unusable {
             return None;
         }
@@ -6867,7 +7075,9 @@ impl<'a> Supervisor<'a> {
 
     fn handoff_tools(&self) -> String {
         if self.specs.iter().any(|s| s.name == PARALLEL_TOOL) {
-            format!("{PARALLEL_TOOL} for two or more pieces at once, each to its own executor, or {DELEGATE_TOOL} for one")
+            format!(
+                "{PARALLEL_TOOL} for two or more pieces at once, each to its own executor, or {DELEGATE_TOOL} for one"
+            )
         } else {
             format!("{DELEGATE_TOOL}, one piece to one executor")
         }
@@ -6951,13 +7161,17 @@ impl<'a> Supervisor<'a> {
             "The executor has used the {used} steps you gave it for this task{}. Check in on it: decide whether it can keep going on its own. Start your reply with CONTINUE and the number of steps it gets next, such as CONTINUE 20, or with STOP. With CONTINUE, say in a sentence or two what it should finish next; it gets at least {}, and without a number {fallback}. With STOP, say why: its run ends, and you get its report to hand out the rest as narrower work.",
             match self.state.check_ins {
                 0 => String::new(),
-                n => format!(", after {n} check-in{} that let it go on", if n == 1 { "" } else { "s" }),
+                n => format!(
+                    ", after {n} check-in{} that let it go on",
+                    if n == 1 { "" } else { "s" }
+                ),
             },
             delegate::MIN_CHECK_IN_STEPS
         );
         let step = self.steps;
         let answer = self.consult_planner(step, &why, None, "check_in")?;
-        let (verdict, named, guidance) = answer.as_deref().map_or((None, None, None), read_check_in);
+        let (verdict, named, guidance) =
+            answer.as_deref().map_or((None, None, None), read_check_in);
         let stretch = named
             .filter(|_| verdict == Some(true))
             .unwrap_or(fallback)
@@ -6973,10 +7187,18 @@ impl<'a> Supervisor<'a> {
             "The planner could not answer"
         };
         let detail = match (verdict, go_on) {
-            (Some(true), _) => format!("After {used} steps the planner checked in and gave it {stretch} more."),
-            (Some(false), _) => format!("After {used} steps the planner checked in and stopped it."),
-            (None, true) => format!("After {used} steps: {unclear}, so the runtime gave it {stretch} more, since its last steps made progress."),
-            (None, false) => format!("After {used} steps: {unclear}, and its last steps made no progress, so its run ends."),
+            (Some(true), _) => {
+                format!("After {used} steps the planner checked in and gave it {stretch} more.")
+            }
+            (Some(false), _) => {
+                format!("After {used} steps the planner checked in and stopped it.")
+            }
+            (None, true) => format!(
+                "After {used} steps: {unclear}, so the runtime gave it {stretch} more, since its last steps made progress."
+            ),
+            (None, false) => format!(
+                "After {used} steps: {unclear}, and its last steps made no progress, so its run ends."
+            ),
         };
         self.event(
             EventKind::Memory,
@@ -7023,7 +7245,7 @@ impl<'a> Supervisor<'a> {
             self.state.disk_start = Some((bytes, crate::eventlog::now_ms()));
             return Ok(None);
         };
-        if self.steps % DISK_CHECK_EVERY != 0 {
+        if !self.steps.is_multiple_of(DISK_CHECK_EVERY) {
             return Ok(None);
         }
         let (_, bytes) = tree_size(&workdir, DISK_FILES_MAX);
@@ -7041,7 +7263,10 @@ impl<'a> Supervisor<'a> {
         let listed = if biggest.is_empty() {
             String::new()
         } else {
-            format!(" The biggest files written since it started: {}.", biggest.join(", "))
+            format!(
+                " The biggest files written since it started: {}.",
+                biggest.join(", ")
+            )
         };
         self.event(
             EventKind::Memory,
@@ -7522,7 +7747,9 @@ fn fit_images(messages: &mut [Message], limit: crate::quirks::ImageLimit) {
 fn shrink_data_url(url: &str, limit: crate::quirks::ImageLimit) -> Option<String> {
     use base64::Engine;
     let (_, data) = url.split_once(";base64,")?;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .ok()?;
     let frame = makingrest_perception::Frame::from_image_bytes(&bytes).ok()?;
     let fits = frame.width <= limit.max_side
         && frame.height <= limit.max_side
@@ -7682,9 +7909,18 @@ mod tests {
         assert_eq!(check_ins[1]["go_on"], false);
         let said = h.user_texts_all();
         // An executor is not told to wrap up early; it is told the planner checks in.
-        assert!(!said.iter().any(|t| t.contains("15 of 20 steps used")), "{said:?}");
-        assert!(said.iter().any(|t| t.contains("3 steps left") && t.contains("checks in")));
-        assert!(said.iter().any(|t| t.contains("10 more steps, since the last steps made progress")));
+        assert!(
+            !said.iter().any(|t| t.contains("15 of 20 steps used")),
+            "{said:?}"
+        );
+        assert!(
+            said.iter()
+                .any(|t| t.contains("3 steps left") && t.contains("checks in"))
+        );
+        assert!(
+            said.iter()
+                .any(|t| t.contains("10 more steps, since the last steps made progress"))
+        );
     }
 
     #[test]
@@ -7744,7 +7980,12 @@ mod tests {
         );
         // The planner was asked with the executor's work in front of it.
         let advice = executor_events(&h, EventKind::Advice);
-        assert!(advice[0]["why"].as_str().unwrap().contains("used the 2 steps you gave it"));
+        assert!(
+            advice[0]["why"]
+                .as_str()
+                .unwrap()
+                .contains("used the 2 steps you gave it")
+        );
     }
 
     #[test]
@@ -7766,7 +8007,10 @@ mod tests {
                 )
             })
             .collect();
-        steps.push(call("write_file", json!({"path": "done.txt", "content": "yes"})));
+        steps.push(call(
+            "write_file",
+            json!({"path": "done.txt", "content": "yes"}),
+        ));
         steps.push(call("finish", json!({"summary": "wrote done.txt"})));
         let mut executor = script(Value::Array(steps));
         let mut s = settings();
@@ -8015,7 +8259,10 @@ mod tests {
         assert_eq!(results.len(), 5, "{results:?}");
         assert!(results[0].contains("alpha"), "{results:?}");
         assert!(results[1].contains("bravo"), "{results:?}");
-        assert!(!results[2].contains("alpha") && !results[2].contains("bravo"), "{results:?}");
+        assert!(
+            !results[2].contains("alpha") && !results[2].contains("bravo"),
+            "{results:?}"
+        );
         // The read after the write sees what the write put there.
         assert!(results[4].contains("new"), "{results:?}");
     }
@@ -8036,16 +8283,28 @@ mod tests {
         ]));
         let mut executor = script(json!([]));
         h.start_planning(&mut planner, &mut executor, contract);
-        let results: Vec<Value> = h.events(EventKind::ToolResult).into_iter().cloned().collect();
+        let results: Vec<Value> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .cloned()
+            .collect();
         assert!(results[0]["content"].as_str().unwrap().contains("hello"));
         assert!(results[1]["refused"].is_null(), "{:?}", results[1]);
         for refused in &results[2..5] {
             assert_eq!(refused["refused"], true, "{refused:?}");
             let said = refused["content"].as_str().unwrap();
-            assert!(said.contains("You are the planner and never do hands-on work"), "{said}");
+            assert!(
+                said.contains("You are the planner and never do hands-on work"),
+                "{said}"
+            );
             assert!(said.contains("Hand it to an executor: delegate"), "{said}");
         }
-        assert!(results[3]["content"].as_str().unwrap().contains("`write_file` is not one of your tools"));
+        assert!(
+            results[3]["content"]
+                .as_str()
+                .unwrap()
+                .contains("`write_file` is not one of your tools")
+        );
         assert!(!h.path("made.txt").exists());
         // After two refusals it is reminded in full what it is for.
         assert!(
@@ -8058,17 +8317,28 @@ mod tests {
         assert!(system.contains("You are MakingRest's planner"), "{system}");
         assert!(system.contains("## Your role") && system.contains("## Rules that do not bend"));
         assert!(system.contains("- delegate: hands one piece to one executor. Your main tool."));
-        let shell = &planner.requests()[0].tools.iter().find(|t| t.name == "shell").unwrap().description;
-        assert!(shell.starts_with("Run a command that only reads"), "{shell}");
+        let shell = &planner.requests()[0]
+            .tools
+            .iter()
+            .find(|t| t.name == "shell")
+            .unwrap()
+            .description;
+        assert!(
+            shell.starts_with("Run a command that only reads"),
+            "{shell}"
+        );
         let names = tool_names(&planner, 0);
-        assert!(!names.contains(&"write_file".to_string()) && !names.contains(&"edit_file".to_string()));
+        assert!(
+            !names.contains(&"write_file".to_string()) && !names.contains(&"edit_file".to_string())
+        );
     }
 
     #[test]
     fn a_handoff_that_repeats_a_failed_one_is_refused_once() {
         let mut h = Harness::new();
         let contract = GoalContract::new("create done.txt", 30, 600);
-        let task = json!({"task": "Create done.txt containing yes.", "checks": [file_exists_check()]});
+        let task =
+            json!({"task": "Create done.txt containing yes.", "checks": [file_exists_check()]});
         // Each executor run reaches its budget, and the planner checks in and stops it.
         let mut planner = script(json!([
             call("delegate", task.clone()),
@@ -8111,9 +8381,17 @@ mod tests {
         assert_eq!(results.len(), 3, "{results:?}");
         assert_eq!(results[0]["outcome"], "step_budget");
         let refused = results[1]["content"].as_str().unwrap();
-        assert!(refused.contains("executor run 1 was given nearly the same task"), "{refused}");
+        assert!(
+            refused.contains("executor run 1 was given nearly the same task"),
+            "{refused}"
+        );
         // Sent again as it is, it goes through.
-        assert!(results[2]["content"].as_str().unwrap().contains("Executor run 2"));
+        assert!(
+            results[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Executor run 2")
+        );
     }
 
     /// A provider whose window is smaller than the run thinks: the first request over
@@ -8183,8 +8461,18 @@ mod tests {
             planner: None,
             launcher: None,
         };
-        let report = start_run(services, "run-1", GoalContract::new("read", 10, 600), &[], s).unwrap();
-        assert!(matches!(report.outcome, Outcome::Finished { .. }), "{report:?}");
+        let report = start_run(
+            services,
+            "run-1",
+            GoalContract::new("read", 10, 600),
+            &[],
+            s,
+        )
+        .unwrap();
+        assert!(
+            matches!(report.outcome, Outcome::Finished { .. }),
+            "{report:?}"
+        );
         assert_eq!(model.refused, 1);
         assert_eq!(h.events(EventKind::Compaction).len(), 1);
         let known = crate::quirks::load(&h.path("state"), "cramped:model");
@@ -8217,7 +8505,12 @@ mod tests {
         let told = h
             .events(EventKind::UserMessage)
             .iter()
-            .filter(|m| m["text"].as_str().unwrap_or("").starts_with("Disk: this run has added"))
+            .filter(|m| {
+                m["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("Disk: this run has added")
+            })
             .count();
         assert_eq!(told, 1);
         assert_eq!(human_bytes(3 * GIB / 2), "1.5 GB");
@@ -8494,6 +8787,7 @@ mod tests {
             executor_of: None,
             stuck: StuckConfig::default(),
             run_dir: None,
+            workbench: None,
         }
     }
 
@@ -8859,7 +9153,10 @@ mod tests {
         let mut steps = Vec::new();
         // A different window each time, so no read is answered as unchanged.
         for i in 0..10 {
-            steps.push(call("read_file", json!({"path": "big.txt", "offset": i + 1})));
+            steps.push(call(
+                "read_file",
+                json!({"path": "big.txt", "offset": i + 1}),
+            ));
         }
         let mut model = script(Value::Array(steps));
         let mut tight = settings();
@@ -8918,7 +9215,10 @@ mod tests {
         let last = compactions.last().expect("a compaction happened");
         let brief = last["messages"][0].as_str().unwrap();
         let listed = brief.matches("\n- `").count();
-        assert!(listed <= BRIEF_FAILURES, "{listed} failures listed:\n{brief}");
+        assert!(
+            listed <= BRIEF_FAILURES,
+            "{listed} failures listed:\n{brief}"
+        );
         assert!(brief.contains("older failures are not listed"), "{brief}");
         assert!(brief.contains("distinct failure number 29"), "{brief}");
     }
@@ -9310,7 +9610,10 @@ mod tests {
         let mut h = Harness::new();
         let goal = "keep this goal through a manual compaction";
         let mut model = script(json!([
-            call("write_file", json!({"path": "rd/compact.request", "content": "1"})),
+            call(
+                "write_file",
+                json!({"path": "rd/compact.request", "content": "1"})
+            ),
             call("write_file", json!({"path": "a.txt", "content": "x"})),
             call("finish", json!({"summary": "done"})),
         ]));
@@ -9319,10 +9622,19 @@ mod tests {
         let compactions = h.events(EventKind::Compaction);
         assert_eq!(compactions.len(), 1, "{compactions:?}");
         assert_eq!(compactions[0]["reason"], "manual");
-        assert!(compactions[0]["messages"][0].as_str().unwrap().contains(goal));
+        assert!(
+            compactions[0]["messages"][0]
+                .as_str()
+                .unwrap()
+                .contains(goal)
+        );
         // The request is used up, and the model saw the brief in its next request.
         assert!(!h.path("rd/compact.request").exists());
-        assert!(user_texts(&model, 1).iter().any(|t| t.contains("asked for the conversation to be compacted")));
+        assert!(
+            user_texts(&model, 1)
+                .iter()
+                .any(|t| t.contains("asked for the conversation to be compacted"))
+        );
     }
 
     #[test]
@@ -9468,8 +9780,14 @@ mod tests {
         let run_dir = h.path("run-1");
         let stop = StopSignal::new().with_file(run_dir.join(crate::paths::STOP_FILE));
         let for_cancel = stop.clone();
-        h.ctx.cancel = Some(makingrest_tools::Cancel::new(move || for_cancel.is_stopped()));
-        let sleep = if cfg!(windows) { "Start-Sleep -Seconds 30" } else { "sleep 30" };
+        h.ctx.cancel = Some(makingrest_tools::Cancel::new(move || {
+            for_cancel.is_stopped()
+        }));
+        let sleep = if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        };
         let mut planner = script(json!([
             call("delegate", json!({"task": "Write a.txt."})),
             call("finish", json!({"summary": "went on without it"})),
@@ -9502,22 +9820,44 @@ mod tests {
         };
         let mut s = settings();
         s.run_dir = Some(run_dir.clone());
-        let report = start_run(services, "run-1", GoalContract::new("a file", 30, 600), &[], s).unwrap();
+        let report = start_run(
+            services,
+            "run-1",
+            GoalContract::new("a file", 30, 600),
+            &[],
+            s,
+        )
+        .unwrap();
         pressing.join().unwrap();
-        assert!(matches!(report.outcome, Outcome::Finished { .. }), "{:?}", report.outcome);
-        assert!(started.elapsed() < Duration::from_secs(20), "took {:?}", started.elapsed());
+        assert!(
+            matches!(report.outcome, Outcome::Finished { .. }),
+            "{:?}",
+            report.outcome
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "took {:?}",
+            started.elapsed()
+        );
         // The executor's command was cut short, and it took one step.
         assert_eq!(executor.requests().len(), 1);
         let told = user_texts(&planner, 1).join("\n");
         let results = h.events(EventKind::ToolResult);
         let handoff = results.iter().find(|r| r["name"] == "delegate").unwrap();
         let content = handoff["content"].as_str().unwrap();
-        assert!(content.contains("The person stopped this executor run"), "{content}");
+        assert!(
+            content.contains("The person stopped this executor run"),
+            "{content}"
+        );
         assert_eq!(handoff["outcome"], "stopped");
         assert!(!told.contains("without finishing"), "{told}");
         // The run's own stop file was never written, and the executor's is cleared.
         assert!(!run_dir.join(crate::paths::STOP_FILE).exists());
-        assert!(!inbox::executor_box(&run_dir, 1).join(crate::paths::STOP_FILE).exists());
+        assert!(
+            !inbox::executor_box(&run_dir, 1)
+                .join(crate::paths::STOP_FILE)
+                .exists()
+        );
     }
 
     #[test]
@@ -9574,12 +9914,25 @@ mod tests {
         };
         let mut s = settings();
         s.run_dir = Some(run_dir.clone());
-        start_run(services, "run-1", GoalContract::new("a file", 30, 600), &[], s).unwrap();
+        start_run(
+            services,
+            "run-1",
+            GoalContract::new("a file", 30, 600),
+            &[],
+            s,
+        )
+        .unwrap();
         let heard = |m: &FakeModel| -> String {
-            (0..m.requests().len()).flat_map(|i| user_texts(m, i)).collect::<Vec<_>>().join("\n")
+            (0..m.requests().len())
+                .flat_map(|i| user_texts(m, i))
+                .collect::<Vec<_>>()
+                .join("\n")
         };
         let executor_heard = heard(&executor);
-        assert!(executor_heard.contains("executor, use tabs"), "{executor_heard}");
+        assert!(
+            executor_heard.contains("executor, use tabs"),
+            "{executor_heard}"
+        );
         assert!(!executor_heard.contains("planner, check the docs"));
         let planner_heard = heard(&planner);
         assert!(planner_heard.contains("planner, check the docs too"));
@@ -9632,7 +9985,11 @@ mod tests {
             call("finish", json!({"summary": "made it"})),
         ]));
         let first = h.start(&mut model, contract, in_run_dir(&h));
-        assert!(matches!(first.outcome, Outcome::Verified { .. }), "{:?}", first.outcome);
+        assert!(
+            matches!(first.outcome, Outcome::Verified { .. }),
+            "{:?}",
+            first.outcome
+        );
 
         // Its check passes, but a resume by the person does not end it at once.
         let mut model = script(json!([
@@ -9640,10 +9997,17 @@ mod tests {
             call("finish", json!({"summary": "and more"})),
         ]));
         let again = h.try_resume(&mut model, in_run_dir(&h)).unwrap();
-        assert!(matches!(again.outcome, Outcome::Verified { .. }), "{:?}", again.outcome);
+        assert!(
+            matches!(again.outcome, Outcome::Verified { .. }),
+            "{:?}",
+            again.outcome
+        );
         assert!(h.path("more.txt").exists());
         let told = user_texts(&model, 0).join("\n");
-        assert!(told.contains("The person resumed this run after it ended as verified"), "{told}");
+        assert!(
+            told.contains("The person resumed this run after it ended as verified"),
+            "{told}"
+        );
         assert!(!told.contains("This run was stopped"), "{told}");
     }
 
@@ -9929,7 +10293,10 @@ mod tests {
         assert!(tool_names(&planner, after).contains(&"read_file".to_string()));
         assert!(!tool_names(&planner, after).contains(&"write_file".to_string()));
         let told = user_texts(&planner, after).join("\n");
-        assert!(told.contains("ran out of steps, so the piece was too big"), "{told}");
+        assert!(
+            told.contains("ran out of steps, so the piece was too big"),
+            "{told}"
+        );
     }
 
     #[test]
@@ -9953,9 +10320,19 @@ mod tests {
             .collect();
         assert_eq!(results.len(), 2, "{results:?}");
         assert_eq!(results[0]["ok"], false);
-        assert!(results[0]["content"].as_str().unwrap().contains("already passes"));
+        assert!(
+            results[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("already passes")
+        );
         // Handed out again with the same checks, the planner means them.
-        assert!(results[1]["content"].as_str().unwrap().contains("Executor run 1"));
+        assert!(
+            results[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Executor run 1")
+        );
     }
 
     #[test]
@@ -9967,11 +10344,17 @@ mod tests {
                 "update_plan",
                 json!({"steps": [{"title": "Create done.txt", "checks": [file_exists_check()]}]}),
             ),
-            call("delegate", json!({"task": "Create done.txt containing yes.", "step": 1})),
+            call(
+                "delegate",
+                json!({"task": "Create done.txt containing yes.", "step": 1}),
+            ),
             json!({"text": "STOP: it reads files that are not there."}),
         ];
         for n in 0..3 {
-            calls.push(call("shell", json!({"command": format!("echo x > look{n}.txt")})));
+            calls.push(call(
+                "shell",
+                json!({"command": format!("echo x > look{n}.txt")}),
+            ));
         }
         // Reading is never limited.
         for _ in 0..6 {
@@ -10002,17 +10385,27 @@ mod tests {
             launcher: None,
         };
         start_run(services, "run-1", contract, &[], s).unwrap();
-        let results: Vec<Value> = h.events(EventKind::ToolResult).into_iter().cloned().collect();
+        let results: Vec<Value> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .cloned()
+            .collect();
         let writes: Vec<&Value> = results.iter().filter(|r| r["name"] == "shell").collect();
         assert_eq!(writes.len(), 3, "{writes:?}");
         assert!(writes.iter().all(|r| r["refused"] == true));
         assert!(!h.path("look0.txt").exists());
         // The executor's reads are wrapped in its own events; these are the planner's.
-        let reads: Vec<&Value> = results.iter().filter(|r| r["name"] == "read_file").collect();
+        let reads: Vec<&Value> = results
+            .iter()
+            .filter(|r| r["name"] == "read_file")
+            .collect();
         assert_eq!(reads.len(), 6);
         assert!(reads.iter().all(|r| r["ok"] == true));
         let said = h.user_texts_all();
-        assert!(said.iter().any(|t| t.contains("Read the files it touched")), "{said:?}");
+        assert!(
+            said.iter().any(|t| t.contains("Read the files it touched")),
+            "{said:?}"
+        );
     }
 
     #[test]
@@ -10138,7 +10531,8 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("events.jsonl");
             let mut log = crate::eventlog::JsonlEventLog::create(&path).unwrap();
-            log.append(EventKind::RunStarted, json!({"goal": launch.goal})).unwrap();
+            log.append(EventKind::RunStarted, json!({"goal": launch.goal}))
+                .unwrap();
             let end = if i == 0 {
                 std::fs::write(launch.workdir.join("a.txt"), "A\n").unwrap();
                 json!({"end": "finished", "detail": "wrote a.txt", "steps": 2})
@@ -10200,16 +10594,42 @@ mod tests {
         s.model_spec = Some("fake:planner.json".into());
         s.executor_spec = Some("fake:executor.json".into());
         s.run_dir = Some(state.path().join("run-1"));
-        let report = start_run(services, "run-1", GoalContract::new("two files", 20, 600), &[], s).unwrap();
-        assert!(matches!(report.outcome, Outcome::Finished { .. }), "{:?}", report.outcome);
-        assert_eq!(launcher.launched.get(), 2, "{:?}", h.events(EventKind::ToolResult));
+        let report = start_run(
+            services,
+            "run-1",
+            GoalContract::new("two files", 20, 600),
+            &[],
+            s,
+        )
+        .unwrap();
+        assert!(
+            matches!(report.outcome, Outcome::Finished { .. }),
+            "{:?}",
+            report.outcome
+        );
+        assert_eq!(
+            launcher.launched.get(),
+            2,
+            "{:?}",
+            h.events(EventKind::ToolResult)
+        );
         let results = h.events(EventKind::ToolResult);
-        let together = results.iter().find(|r| r["name"] == "delegate_parallel").unwrap();
+        let together = results
+            .iter()
+            .find(|r| r["name"] == "delegate_parallel")
+            .unwrap();
         let content = together["content"].as_str().unwrap();
         let (first, second) = content.split_once("Task 2:").unwrap();
         assert!(!first.contains("The person stopped"), "{content}");
-        assert!(second.contains("The person stopped this executor run"), "{content}");
-        assert!(!user_texts(&planner, 2).join("\n").contains("without finishing"));
+        assert!(
+            second.contains("The person stopped this executor run"),
+            "{content}"
+        );
+        assert!(
+            !user_texts(&planner, 2)
+                .join("\n")
+                .contains("without finishing")
+        );
     }
 
     /// Launches nothing, and makes the executor the person changes to.
@@ -10268,7 +10688,10 @@ mod tests {
             let mut h = Harness::new();
             // The first model asks for the change, as the window would while it works.
             let mut first = script(json!([
-                call("write_file", json!({"path": "rd/planner_model.request", "content": "fake:second.json"})),
+                call(
+                    "write_file",
+                    json!({"path": "rd/planner_model.request", "content": "fake:second.json"})
+                ),
                 call("finish", json!({"summary": "the first model finished"})),
             ]));
             let second = script(json!([
@@ -10296,9 +10719,17 @@ mod tests {
                 planner: None,
                 launcher: Some(&launcher),
             };
-            let report = start_run(services, "run-1", GoalContract::new("g", 10, 600), &[], s).unwrap();
-            assert!(matches!(report.outcome, Outcome::Finished { .. }), "{:?}", report.outcome);
-            assert_eq!(*launcher.asked.borrow(), vec!["fake:second.json".to_string()]);
+            let report =
+                start_run(services, "run-1", GoalContract::new("g", 10, 600), &[], s).unwrap();
+            assert!(
+                matches!(report.outcome, Outcome::Finished { .. }),
+                "{:?}",
+                report.outcome
+            );
+            assert_eq!(
+                *launcher.asked.borrow(),
+                vec!["fake:second.json".to_string()]
+            );
             assert!(!h.path("rd/planner_model.request").exists());
             let changed = h.events(EventKind::Settings);
             assert_eq!(changed.len(), 1);
@@ -10343,10 +10774,13 @@ mod tests {
         };
         // A lone handoff is sent back once, in case it splits; sent again, it goes.
         let mut planner = script(json!([
-            call("update_plan", json!({"brief": "Two plain text files in an empty test folder. Each holds one short line; nothing reads them but the checks, and b.txt is made only after a.txt.", "steps": [
-                {"title": "Make a.txt", "checks": [exists("a.txt")]},
-                {"title": "Make b.txt", "checks": [exists("b.txt")]},
-            ]})),
+            call(
+                "update_plan",
+                json!({"brief": "Two plain text files in an empty test folder. Each holds one short line; nothing reads them but the checks, and b.txt is made only after a.txt.", "steps": [
+                    {"title": "Make a.txt", "checks": [exists("a.txt")]},
+                    {"title": "Make b.txt", "checks": [exists("b.txt")]},
+                ]})
+            ),
             call("delegate", handoff("a", 1)),
             call("delegate", handoff("a", 1)),
             call("delegate", handoff("b", 2)),
@@ -10357,7 +10791,10 @@ mod tests {
         // for another executor.
         let mut first = script(json!([
             call("write_file", json!({"path": "a.txt", "content": "a"})),
-            call("write_file", json!({"path": "rd/executor_model.request", "content": "fake:second.json"})),
+            call(
+                "write_file",
+                json!({"path": "rd/executor_model.request", "content": "fake:second.json"})
+            ),
             call("finish", json!({"summary": "made a"})),
         ]));
         let second = script(json!([
@@ -10385,20 +10822,47 @@ mod tests {
             planner: None,
             launcher: Some(&launcher),
         };
-        let report = start_run(services, "run-1", GoalContract::new("two files", 30, 600), &[], s).unwrap();
-        assert!(matches!(report.outcome, Outcome::Finished { .. }), "{:?}", report.outcome);
-        assert_eq!(*launcher.asked.borrow(), vec!["fake:second.json".to_string()], "{:?}", h.events(EventKind::ToolResult));
+        let report = start_run(
+            services,
+            "run-1",
+            GoalContract::new("two files", 30, 600),
+            &[],
+            s,
+        )
+        .unwrap();
+        assert!(
+            matches!(report.outcome, Outcome::Finished { .. }),
+            "{:?}",
+            report.outcome
+        );
+        assert_eq!(
+            *launcher.asked.borrow(),
+            vec!["fake:second.json".to_string()],
+            "{:?}",
+            h.events(EventKind::ToolResult)
+        );
         // The first executor did only the first handoff; the second made b.txt.
         assert_eq!(first.requests().len(), 3);
-        assert_eq!(std::fs::read_to_string(h.path("b.txt")).unwrap_or_default(), "b", "{:?}", h.events(EventKind::ToolResult));
+        assert_eq!(
+            std::fs::read_to_string(h.path("b.txt")).unwrap_or_default(),
+            "b",
+            "{:?}",
+            h.events(EventKind::ToolResult)
+        );
         let changed = h.events(EventKind::Settings);
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0]["executor"], "fake:second.json");
         // A resume builds the new one.
         let stored = h.tasks.run("run-1").unwrap().unwrap().settings;
         assert_eq!(stored["executor_spec"], "fake:second.json");
-        let told = (0..planner.requests().len()).flat_map(|i| user_texts(&planner, i)).collect::<Vec<_>>().join("\n");
-        assert!(told.contains("The person changed the executor model"), "{told}");
+        let told = (0..planner.requests().len())
+            .flat_map(|i| user_texts(&planner, i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            told.contains("The person changed the executor model"),
+            "{told}"
+        );
         assert!(!h.path("rd/executor_model.request").exists());
     }
 
@@ -10547,26 +11011,66 @@ mod tests {
         assert_eq!(launched[1].number, 2);
         assert!(launched[0].goal.contains("Make line two"));
         // Each executor is told its area and who works beside it.
-        assert!(launched[0].goal.contains("You own only these files and folders: a.txt."));
+        assert!(
+            launched[0]
+                .goal
+                .contains("You own only these files and folders: a.txt.")
+        );
         // And its file tools are kept out of the other's area.
         assert_eq!(launched[0].keep_out, vec!["c.txt"]);
         assert_eq!(launched[1].keep_out, vec!["a.txt"]);
         // It is told to mark its plan right above the plan, and reads the plan before its
         // area, as an executor working alone does.
         let goal = &launched[0].goal;
-        let plan_at = goal.find("Keep this plan marked as you work: call mark_step").expect(goal);
-        assert!(goal[plan_at..].starts_with("Keep this plan marked") && goal.contains("next call. The person watching sees it.\nYour plan, in order:\n1. "), "{goal}");
-        assert!(plan_at < goal.find("You own only these files").unwrap(), "{goal}");
+        let plan_at = goal
+            .find("Keep this plan marked as you work: call mark_step")
+            .expect(goal);
+        assert!(
+            goal[plan_at..].starts_with("Keep this plan marked")
+                && goal
+                    .contains("next call. The person watching sees it.\nYour plan, in order:\n1. "),
+            "{goal}"
+        );
+        assert!(
+            plan_at < goal.find("You own only these files").unwrap(),
+            "{goal}"
+        );
         // Each executor got its own plan, and both share the planner's phase.
-        assert!(launched[0].goal.contains("Your plan, in order:\n1. In a.txt, change line two"));
-        assert!(launched[1].goal.contains("2. In c.txt, end the line with a newline"));
+        assert!(
+            launched[0]
+                .goal
+                .contains("Your plan, in order:\n1. In a.txt, change line two")
+        );
+        assert!(
+            launched[1]
+                .goal
+                .contains("2. In c.txt, end the line with a newline")
+        );
         assert_eq!(delegate::goal_actions(&launched[1].goal).len(), 2);
-        assert!(launched[0].goal.contains("This is part of phase 1 of the planner's plan: Fixtures."));
+        assert!(
+            launched[0]
+                .goal
+                .contains("This is part of phase 1 of the planner's plan: Fixtures.")
+        );
         // Every executor is briefed on the project and on why its work exists.
-        assert!(launched[0].goal.contains("About the project, for every executor on it:\nTwo plain text files"));
-        assert!(launched[1].goal.contains("Why this work, and how it fits:\nc.txt is new"));
-        assert!(launched[0].goal.contains("Now, at the same time: Create c.txt., which owns c.txt"));
-        assert!(launched[1].goal.contains("Now, at the same time: Make line two of a.txt upper case., which owns a.txt"));
+        assert!(
+            launched[0]
+                .goal
+                .contains("About the project, for every executor on it:\nTwo plain text files")
+        );
+        assert!(
+            launched[1]
+                .goal
+                .contains("Why this work, and how it fits:\nc.txt is new")
+        );
+        assert!(
+            launched[0]
+                .goal
+                .contains("Now, at the same time: Create c.txt., which owns c.txt")
+        );
+        assert!(launched[1].goal.contains(
+            "Now, at the same time: Make line two of a.txt upper case., which owns a.txt"
+        ));
 
         // Both changes are in the working tree, the work in progress is still there, and
         // the worktrees are gone.
@@ -10633,16 +11137,32 @@ mod tests {
         ]));
         run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
         assert!(launcher.launched.borrow().is_empty());
-        let results: Vec<Value> = h.events(EventKind::ToolResult).into_iter().cloned().collect();
-        let first = results.iter().find(|r| r["name"] == "delegate_parallel").unwrap();
+        let results: Vec<Value> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .cloned()
+            .collect();
+        let first = results
+            .iter()
+            .find(|r| r["name"] == "delegate_parallel")
+            .unwrap();
         assert_eq!(first["ok"], false, "{first}");
         let second = results.iter().find(|r| r["name"] == "delegate").unwrap();
         assert_eq!(second["ok"], false, "{second}");
         let said = second["content"].as_str().unwrap();
-        assert!(said.starts_with("not done:") && !said.contains("covers this one"), "{said}");
+        assert!(
+            said.starts_with("not done:") && !said.contains("covers this one"),
+            "{said}"
+        );
         let finish = results.iter().find(|r| r["name"] == "finish").unwrap();
         assert_eq!(finish["ok"], false, "{finish}");
-        assert!(finish["content"].as_str().unwrap().starts_with("not checked:"), "{finish}");
+        assert!(
+            finish["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("not checked:"),
+            "{finish}"
+        );
     }
 
     #[test]
@@ -10675,7 +11195,11 @@ mod tests {
             call("finish", json!({"summary": "all three done"})),
         ]));
         let report = run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
-        assert!(matches!(report.outcome, Outcome::Finished { .. }), "{:?}", report.outcome);
+        assert!(
+            matches!(report.outcome, Outcome::Finished { .. }),
+            "{:?}",
+            report.outcome
+        );
 
         // All three went out at once, each to its own executor.
         let launched = launcher.launched.borrow();
@@ -10684,15 +11208,35 @@ mod tests {
         assert!(launched[0].goal.contains("Now, at the same time:"));
         drop(launched);
         let results = h.events(EventKind::ToolResult);
-        let together = results.iter().find(|r| r["name"] == "delegate_parallel").unwrap();
+        let together = results
+            .iter()
+            .find(|r| r["name"] == "delegate_parallel")
+            .unwrap();
         assert_eq!(together["ok"], true, "{together}");
-        assert!(together["content"].as_str().unwrap().contains("Task 3: Rewrite c.txt"));
+        assert!(
+            together["content"]
+                .as_str()
+                .unwrap()
+                .contains("Task 3: Rewrite c.txt")
+        );
         let rest: Vec<_> = results.iter().filter(|r| r["name"] == "delegate").collect();
         assert_eq!(rest.len(), 2);
-        assert!(rest.iter().all(|r| r["content"].as_str().unwrap().contains("handed out side by side")));
-        assert!(!results.iter().any(|r| r["content"].as_str().unwrap_or("").contains("skipped")));
+        assert!(rest.iter().all(|r| {
+            r["content"]
+                .as_str()
+                .unwrap()
+                .contains("handed out side by side")
+        }));
+        assert!(
+            !results
+                .iter()
+                .any(|r| r["content"].as_str().unwrap_or("").contains("skipped"))
+        );
         // Every call the planner made was answered, so its next request is well formed.
-        let answered: Vec<String> = results.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+        let answered: Vec<String> = results
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect();
         for call in h.events(EventKind::ToolCall) {
             assert!(answered.contains(&call["id"].as_str().unwrap().to_string()));
         }
@@ -10715,11 +11259,11 @@ mod tests {
         };
         let step = |title: &str, owns: &str| {
             json!({"title": title, "owns": [owns], "checks": ["exit 1"],
-                "detail": format!("{owns} is one of the fixture files; nothing else reads it yet."),
-                "actions": [
-                    format!("In {owns}, replace the single line with its upper case form"),
-                    format!("In {owns}, keep the trailing newline after the line"),
-                ]})
+            "detail": format!("{owns} is one of the fixture files; nothing else reads it yet."),
+            "actions": [
+                format!("In {owns}, replace the single line with its upper case form"),
+                format!("In {owns}, keep the trailing newline after the line"),
+            ]})
         };
         let mut planner = script(json!([
             briefed(&["Fixtures"]),
@@ -10728,10 +11272,13 @@ mod tests {
                 json!({"tasks": [xtask("Change a.", "a.txt"), xtask("Add c.", "c.txt")]})
             ),
             // A later plan that splits a.txt and b.txt across side by side steps is warned.
-            call("update_plan", json!({
-                "brief": "Fixture files in a test repository, each one short line ending in a newline; only the checks read them, and no code depends on their contents.",
-                "steps": [step("Upper a", "a.txt"), step("Upper b", "b.txt")],
-            })),
+            call(
+                "update_plan",
+                json!({
+                    "brief": "Fixture files in a test repository, each one short line ending in a newline; only the checks read them, and no code depends on their contents.",
+                    "steps": [step("Upper a", "a.txt"), step("Upper b", "b.txt")],
+                })
+            ),
             call("finish", json!({"summary": "done"})),
         ]));
         run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
@@ -10743,7 +11290,9 @@ mod tests {
             .clone();
         let content = result["content"].as_str().unwrap();
         assert!(
-            content.contains("CROSSWORK, NOT MERGED: it changed files outside its area (a.txt): b.txt"),
+            content.contains(
+                "CROSSWORK, NOT MERGED: it changed files outside its area (a.txt): b.txt"
+            ),
             "{content}"
         );
         assert_eq!(content.matches("CROSSWORK").count(), 1);
@@ -10762,14 +11311,15 @@ mod tests {
         let plan = h
             .events(EventKind::ToolResult)
             .into_iter()
-            .filter(|r| r["name"] == "update_plan")
-            .last()
+            .rfind(|r| r["name"] == "update_plan")
             .unwrap()
             .clone();
         let said = plan["content"].as_str().unwrap();
         assert_eq!(plan["ok"], true, "{said}");
         assert!(
-            said.contains("Warning: memory says a.txt and b.txt change together, but steps 1 and 2"),
+            said.contains(
+                "Warning: memory says a.txt and b.txt change together, but steps 1 and 2"
+            ),
             "{said}"
         );
     }
@@ -10800,12 +11350,18 @@ mod tests {
         };
         let mut planner = script(json!([
             // Broad phases are the planner's own business.
-            call("update_plan", json!({"steps": [{"title": "Look around"}, {"title": "Build everything"}]})),
+            call(
+                "update_plan",
+                json!({"steps": [{"title": "Look around"}, {"title": "Build everything"}]})
+            ),
             // A handoff without a plan of its own, or before the team has a brief, is refused.
-            call("delegate_parallel", json!({"tasks": [
-                {"task": "Do a", "owns": ["a.txt"]},
-                {"task": "Do b", "owns": ["b.txt"], "actions": ["do it", "In b.txt, write the second line"]},
-            ]})),
+            call(
+                "delegate_parallel",
+                json!({"tasks": [
+                    {"task": "Do a", "owns": ["a.txt"]},
+                    {"task": "Do b", "owns": ["b.txt"], "actions": ["do it", "In b.txt, write the second line"]},
+                ]})
+            ),
             briefed(&["Look around", "Build everything"]),
             // A precise plan over several files handed out alone is sent back once, to be
             // split.
@@ -10814,21 +11370,36 @@ mod tests {
                 both["owns"] = json!(["a.txt", "b.txt"]);
                 both
             }),
-            call("delegate_parallel", json!({"tasks": [xtask("Write a.", "a.txt"), xtask("Write b.", "b.txt")]})),
+            call(
+                "delegate_parallel",
+                json!({"tasks": [xtask("Write a.", "a.txt"), xtask("Write b.", "b.txt")]})
+            ),
             call("finish", json!({"summary": "-"})),
         ]));
         run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
-        let results: Vec<Value> = h.events(EventKind::ToolResult).into_iter().cloned().collect();
+        let results: Vec<Value> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .cloned()
+            .collect();
         let text = |i: usize| results[i]["content"].as_str().unwrap().to_string();
         assert_eq!(results[0]["ok"], true, "{}", text(0));
-        assert!(text(0).contains("Add `brief` before you hand out work"), "{}", text(0));
+        assert!(
+            text(0).contains("Add `brief` before you hand out work"),
+            "{}",
+            text(0)
+        );
         assert_eq!(results[1]["ok"], false);
         assert!(text(1).contains("task 1: it needs `detail`"), "{}", text(1));
         assert!(text(1).contains("needs `actions`"));
         assert!(text(1).contains("\"do it\" is too vague"), "{}", text(1));
         assert!(text(1).contains("the plan needs `brief`"));
         assert_eq!(results[2]["ok"], true);
-        assert!(text(3).contains("not handed out yet: this is one executor alone"), "{}", text(3));
+        assert!(
+            text(3).contains("not handed out yet: this is one executor alone"),
+            "{}",
+            text(3)
+        );
         assert_eq!(results[4]["ok"], true, "{}", text(4));
         assert_eq!(launcher.launched.borrow().len(), 2);
     }
@@ -10892,7 +11463,13 @@ mod tests {
             false,
         );
         assert!(bears_on(&check, action));
-        let fact = item(RecordKind::Fact, "tests", "tests/: tests at the project root", Stance::Informs, false);
+        let fact = item(
+            RecordKind::Fact,
+            "tests",
+            "tests/: tests at the project root",
+            Stance::Informs,
+            false,
+        );
         assert!(bears_on(&fact, action));
     }
 
@@ -10935,26 +11512,36 @@ mod tests {
     fn a_handoff_that_claims_the_whole_project_owns_the_files_it_names() {
         let named = |owns: &[&str]| {
             let owns: Vec<String> = owns.iter().map(|s| s.to_string()).collect();
-            Supervisor::better_owns(&owns, "Add --top N to wordcount.py. Do not change test_wordcount.py.", &[])
+            Supervisor::better_owns(
+                &owns,
+                "Add --top N to wordcount.py. Do not change test_wordcount.py.",
+                &[],
+            )
         };
         let want = Some(vec!["wordcount.py".to_string()]);
         assert_eq!(named(&[]), want);
         assert_eq!(named(&["C:/work/add-cli-flag/work"]), want);
         assert_eq!(named(&["."]), want);
         assert_eq!(named(&["src/cli.py"]), None);
-        assert_eq!(
-            Supervisor::better_owns(&[], "Make it faster", &[]),
-            None
-        );
+        assert_eq!(Supervisor::better_owns(&[], "Make it faster", &[]), None);
     }
 
     #[test]
     fn a_read_asked_for_again_after_the_unchanged_note_gets_the_text() {
         let mut h = Harness::new();
-        let text: String = (1..=60).map(|i| format!("line {i} of the pager\n")).collect();
+        let text: String = (1..=60)
+            .map(|i| format!("line {i} of the pager\n"))
+            .collect();
         std::fs::write(h.path("pager.py"), &text).unwrap();
         let read = || call("read_file", json!({"path": "pager.py"}));
-        let mut model = script(json!([read(), read(), read(), read(), read(), call("finish", json!({"summary": "-"}))]));
+        let mut model = script(json!([
+            read(),
+            read(),
+            read(),
+            read(),
+            read(),
+            call("finish", json!({"summary": "-"}))
+        ]));
         h.start(&mut model, GoalContract::new("read", 10, 60), settings());
         let reads: Vec<String> = h
             .events(EventKind::ToolResult)
@@ -10964,18 +11551,36 @@ mod tests {
             .collect();
         assert_eq!(reads.len(), 5);
         assert!(reads[0].starts_with("line 1"));
-        assert!(reads[1].starts_with("[unchanged since you read it at step 1"), "{}", reads[1]);
+        assert!(
+            reads[1].starts_with("[unchanged since you read it at step 1"),
+            "{}",
+            reads[1]
+        );
         assert!(reads[2].starts_with("line 1"), "{}", reads[2]);
         // From then on the text is not sent again, only a note to move on.
-        assert!(reads[3].starts_with("[you have now read this 4 times"), "{}", reads[3]);
+        assert!(
+            reads[3].starts_with("[you have now read this 4 times"),
+            "{}",
+            reads[3]
+        );
         assert!(reads[3].contains("read at step 3"), "{}", reads[3]);
-        assert!(reads[4].starts_with("[you have now read this 5 times"), "{}", reads[4]);
+        assert!(
+            reads[4].starts_with("[you have now read this 5 times"),
+            "{}",
+            reads[4]
+        );
 
         // A short file is sent whole each time, until rereading it becomes a loop.
         let mut h = Harness::new();
         std::fs::write(h.path("report.py"), "from inventory import calc_total\n").unwrap();
         let read = || call("read_file", json!({"path": "report.py"}));
-        let mut model = script(json!([read(), read(), read(), read(), call("finish", json!({"summary": "-"}))]));
+        let mut model = script(json!([
+            read(),
+            read(),
+            read(),
+            read(),
+            call("finish", json!({"summary": "-"}))
+        ]));
         h.start(&mut model, GoalContract::new("read", 10, 60), settings());
         let reads: Vec<String> = h
             .events(EventKind::ToolResult)
@@ -10983,8 +11588,15 @@ mod tests {
             .filter(|r| r["name"] == "read_file")
             .map(|r| r["content"].as_str().unwrap().to_string())
             .collect();
-        assert!(reads[..3].iter().all(|r| r.starts_with("from inventory")), "{reads:?}");
-        assert!(reads[3].starts_with("[you have now read this 4 times"), "{}", reads[3]);
+        assert!(
+            reads[..3].iter().all(|r| r.starts_with("from inventory")),
+            "{reads:?}"
+        );
+        assert!(
+            reads[3].starts_with("[you have now read this 4 times"),
+            "{}",
+            reads[3]
+        );
     }
 
     #[test]
@@ -11003,16 +11615,23 @@ mod tests {
         // How one model sent it: the task in one entry, the rest in the next, with a step
         // number and no plan.
         let mut planner = script(json!([
-            call("delegate_parallel", json!({"tasks": [
-                {"task": "Add --top N to wordcount.py"},
-                {"step": 1, "owns": ["wordcount.py"], "checks": ["exit 1"],
-                 "detail": "wordcount.py is the whole program; test_wordcount.py says how --top behaves.",
-                 "actions": ["In wordcount.py, add a --top option to the argument parser", "In wordcount.py, print the N most common words when --top is given"]},
-            ]})),
+            call(
+                "delegate_parallel",
+                json!({"tasks": [
+                    {"task": "Add --top N to wordcount.py"},
+                    {"step": 1, "owns": ["wordcount.py"], "checks": ["exit 1"],
+                     "detail": "wordcount.py is the whole program; test_wordcount.py says how --top behaves.",
+                     "actions": ["In wordcount.py, add a --top option to the argument parser", "In wordcount.py, print the N most common words when --top is given"]},
+                ]})
+            ),
             call("finish", json!({"summary": "-"})),
         ]));
         run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
-        let results: Vec<Value> = h.events(EventKind::ToolResult).into_iter().cloned().collect();
+        let results: Vec<Value> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .cloned()
+            .collect();
         let first = &results[0];
         assert_eq!(first["name"], "delegate", "{first}");
         let said = first["content"].as_str().unwrap();
@@ -11027,8 +11646,12 @@ mod tests {
         assert!(own_slip(
             "exit code 1\n\nstderr:\nThe token '&&' is not a valid statement separator in this version.\n    + CategoryInfo          : ParserError: (:) [], ParentContainsErrorRecordException"
         ));
-        assert!(!own_slip("exit code 1\n\nstderr:\nCALC_MODE is not set. Run the tests with: python check.py"));
-        assert!(!own_slip("could not read `a.py` as text: The system cannot find the file specified."));
+        assert!(!own_slip(
+            "exit code 1\n\nstderr:\nCALC_MODE is not set. Run the tests with: python check.py"
+        ));
+        assert!(!own_slip(
+            "could not read `a.py` as text: The system cannot find the file specified."
+        ));
 
         let mut h = Harness::new();
         let mut model = script(json!([
@@ -11059,8 +11682,18 @@ mod tests {
             logs: state.path().to_path_buf(),
             launched: Default::default(),
         };
-        let vague = || call("delegate", json!({"task": "Implement stats.py so test_stats.py passes. Do not edit test_stats.py."}));
-        let mut planner = script(json!([vague(), vague(), vague(), call("finish", json!({"summary": "-"}))]));
+        let vague = || {
+            call(
+                "delegate",
+                json!({"task": "Implement stats.py so test_stats.py passes. Do not edit test_stats.py."}),
+            )
+        };
+        let mut planner = script(json!([
+            vague(),
+            vague(),
+            vague(),
+            call("finish", json!({"summary": "-"}))
+        ]));
         run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
         let results: Vec<Value> = h
             .events(EventKind::ToolResult)
@@ -11074,10 +11707,12 @@ mod tests {
         assert!(!text(0).contains("no `owns`"), "{}", text(0));
         assert!(text(1).starts_with("not handed out"), "{}", text(1));
         assert!(text(2).starts_with("Executor run 1 ended"), "{}", text(2));
-        let told = h
-            .events(EventKind::UserMessage)
-            .into_iter()
-            .any(|m| m["text"].as_str().unwrap_or("").contains("handed that work out as it was"));
+        let told = h.events(EventKind::UserMessage).into_iter().any(|m| {
+            m["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("handed that work out as it was")
+        });
         assert!(told);
     }
 
@@ -11095,12 +11730,18 @@ mod tests {
             launched: Default::default(),
         };
         let mut planner = script(json!([
-            call("delegate", json!({"task": "Implement stats.py so test_stats.py passes. Do not edit test_stats.py."})),
-            call("delegate", json!({
-                "detail": "stats.py is the module under test; test_stats.py says what mean and median return.",
-                "actions": ["In stats.py, add mean(values) returning the average", "In stats.py, add median(values) returning the middle value"],
-                "checks": ["exit 1"],
-            })),
+            call(
+                "delegate",
+                json!({"task": "Implement stats.py so test_stats.py passes. Do not edit test_stats.py."})
+            ),
+            call(
+                "delegate",
+                json!({
+                    "detail": "stats.py is the module under test; test_stats.py says what mean and median return.",
+                    "actions": ["In stats.py, add mean(values) returning the average", "In stats.py, add median(values) returning the middle value"],
+                    "checks": ["exit 1"],
+                })
+            ),
             call("finish", json!({"summary": "-"})),
         ]));
         run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
@@ -11112,7 +11753,11 @@ mod tests {
             .collect();
         let text = |i: usize| results[i]["content"].as_str().unwrap().to_string();
         assert!(text(0).starts_with("not handed out"), "{}", text(0));
-        assert!(text(0).contains("only the fields to add or change"), "{}", text(0));
+        assert!(
+            text(0).contains("only the fields to add or change"),
+            "{}",
+            text(0)
+        );
         assert!(text(1).starts_with("Executor run 1 ended"), "{}", text(1));
         let started = h
             .events(EventKind::Executor)
@@ -11139,12 +11784,19 @@ mod tests {
             launched: Default::default(),
         };
         let mut planner = script(json!([
-            call("update_plan", json!({"steps": [{"title": "Write a", "owns": ["a.txt"]}]})),
+            call(
+                "update_plan",
+                json!({"steps": [{"title": "Write a", "owns": ["a.txt"]}]})
+            ),
             call("delegate", xtask("Write a.", "a.txt")),
             call("finish", json!({"summary": "-"})),
         ]));
         run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
-        let results: Vec<Value> = h.events(EventKind::ToolResult).into_iter().cloned().collect();
+        let results: Vec<Value> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .cloned()
+            .collect();
         let text = |i: usize| results[i]["content"].as_str().unwrap().to_string();
         assert_eq!(results[0]["ok"], true, "{}", text(0));
         assert!(!text(0).contains("brief"), "{}", text(0));
@@ -11160,15 +11812,21 @@ mod tests {
         let mut h = Harness::new();
         let contract = GoalContract::new("two files", 30, 600);
         let mut planner = script(json!([
-            call("delegate", json!({"task": "Write a and b.", "actions": [
-                "In a.txt, write the first fixture line",
-                "In notes/b.txt, write the second fixture line",
-                "Report what was written in both files",
-            ]})),
-            call("delegate", json!({"task": "Write c.", "actions": [
-                "In c.txt, write the third fixture line",
-                "In d.txt, write the fourth fixture line",
-            ]})),
+            call(
+                "delegate",
+                json!({"task": "Write a and b.", "actions": [
+                    "In a.txt, write the first fixture line",
+                    "In notes/b.txt, write the second fixture line",
+                    "Report what was written in both files",
+                ]})
+            ),
+            call(
+                "delegate",
+                json!({"task": "Write c.", "actions": [
+                    "In c.txt, write the third fixture line",
+                    "In d.txt, write the fourth fixture line",
+                ]})
+            ),
             call("finish", json!({"summary": "done"})),
         ]));
         let mut executor = script(json!([
@@ -11181,7 +11839,14 @@ mod tests {
         h.start_planning(&mut planner, &mut executor, contract);
         let statuses: Vec<Vec<String>> = executor_events(&h, EventKind::Plan)
             .iter()
-            .map(|p| p["steps"].as_array().unwrap().iter().map(|s| s["status"].as_str().unwrap().to_string()).collect())
+            .map(|p| {
+                p["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["status"].as_str().unwrap().to_string())
+                    .collect()
+            })
             .collect();
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert_eq!(statuses[0], s(&["running", "pending", "pending"]));
@@ -11203,13 +11868,19 @@ mod tests {
         task["step"] = json!(1);
         task["checks"] = json!([file_exists_check()]);
         let mut planner = script(json!([
-            call("update_plan", json!({"steps": [{"title": "Write the files"}]})),
+            call(
+                "update_plan",
+                json!({"steps": [{"title": "Write the files"}]})
+            ),
             call("delegate", task),
             call("finish", json!({"summary": "done"})),
         ]));
         let mut executor = script(json!([
             call("mark_step", json!({"steps": [1], "status": "running"})),
-            call("write_file", json!({"path": "done.txt", "content": "done\n"})),
+            call(
+                "write_file",
+                json!({"path": "done.txt", "content": "done\n"})
+            ),
             call("mark_step", json!({"steps": [1, 2]})),
             call("finish", json!({"summary": "made a"})),
         ]));
@@ -11217,13 +11888,26 @@ mod tests {
         assert!(tool_names(&executor, 0).contains(&"mark_step".to_string()));
         assert!(!tool_names(&planner, 0).contains(&"mark_step".to_string()));
         let asked = user_texts(&executor, 0).join("\n");
-        assert!(asked.contains("This is part of phase 1 of the planner's plan: Write the files."), "{asked}");
-        assert!(asked.contains("Your plan, in order:\n1. In done.txt, write the change"), "{asked}");
+        assert!(
+            asked.contains("This is part of phase 1 of the planner's plan: Write the files."),
+            "{asked}"
+        );
+        assert!(
+            asked.contains("Your plan, in order:\n1. In done.txt, write the change"),
+            "{asked}"
+        );
         // The executor's plan is shown from the handoff on, and marked as it works.
         let plans = executor_events(&h, EventKind::Plan);
         let statuses: Vec<Vec<&str>> = plans
             .iter()
-            .map(|p| p["steps"].as_array().unwrap().iter().map(|s| s["status"].as_str().unwrap()).collect())
+            .map(|p| {
+                p["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["status"].as_str().unwrap())
+                    .collect()
+            })
             .collect();
         assert_eq!(plans[0]["why"], "handoff");
         assert_eq!(statuses[0], vec!["running", "pending"]);
@@ -11248,15 +11932,24 @@ mod tests {
             call("write_file", json!({"path": "c.txt", "content": "c"})),
             // Says only where it is now.
             call("mark_step", json!({"steps": [2], "status": "running"})),
-            call("write_file", json!({"path": "done.txt", "content": "done\n"})),
+            call(
+                "write_file",
+                json!({"path": "done.txt", "content": "done\n"})
+            ),
             call("finish", json!({"summary": "made done.txt"})),
         ]));
         h.start_planning(&mut planner, &mut executor, contract);
         // Three replies with no mark, then it is shown the plan and asked where it is.
         let before = user_texts(&executor, 2).join("\n");
-        assert!(!before.contains("as the person watching sees it"), "{before}");
+        assert!(
+            !before.contains("as the person watching sees it"),
+            "{before}"
+        );
         let reminded = user_texts(&executor, 3).join("\n");
-        assert!(reminded.contains("Your plan, as the person watching sees it now:\n1. "), "{reminded}");
+        assert!(
+            reminded.contains("Your plan, as the person watching sees it now:\n1. "),
+            "{reminded}"
+        );
         assert!(reminded.contains("[running]"), "{reminded}");
         // Marking step 2 as running settles step 1 as done, and step 2 is the one on.
         let plans = executor_events(&h, EventKind::Plan);
@@ -11275,17 +11968,23 @@ mod tests {
         let mut h = Harness::new();
         let contract = GoalContract::new("two files", 30, 600);
         let mut planner = script(json!([
-            call("update_plan", json!({"steps": [
-                {"title": "Write a", "owns": ["a.txt"]},
-                {"title": "Write b", "owns": ["b.txt"]},
-            ]})),
+            call(
+                "update_plan",
+                json!({"steps": [
+                    {"title": "Write a", "owns": ["a.txt"]},
+                    {"title": "Write b", "owns": ["b.txt"]},
+                ]})
+            ),
             call("delegate", json!({"task": "Create a.txt.", "step": 1})),
             call("delegate", json!({"task": "Create b.txt.", "step": 2})),
             call("finish", json!({"summary": "done"})),
         ]));
         let mut executor = script(json!([
             call("write_file", json!({"path": "a.txt", "content": "a"})),
-            call("finish", json!({"summary": "a.txt holds the shared name list"})),
+            call(
+                "finish",
+                json!({"summary": "a.txt holds the shared name list"})
+            ),
             call("write_file", json!({"path": "b.txt", "content": "b"})),
             call("finish", json!({"summary": "made b"})),
         ]));
@@ -11337,7 +12036,12 @@ mod tests {
             .unwrap()
             .clone();
         let content = result["content"].as_str().unwrap();
-        assert!(content.contains("CROSSWORK, NOT MERGED: it changed files outside its area (b.txt): a.txt"), "{content}");
+        assert!(
+            content.contains(
+                "CROSSWORK, NOT MERGED: it changed files outside its area (b.txt): a.txt"
+            ),
+            "{content}"
+        );
         assert!(!content.contains("could NOT be applied"), "{content}");
         assert!(run_dir.join("run-1-x2-outside.patch").exists());
     }
@@ -11383,7 +12087,14 @@ mod tests {
         };
         let mut s = settings();
         s.desktop = Some(desktop_settings());
-        start_run(services, "run-1", GoalContract::new("fill and save", 30, 600), &[], s).unwrap();
+        start_run(
+            services,
+            "run-1",
+            GoalContract::new("fill and save", 30, 600),
+            &[],
+            s,
+        )
+        .unwrap();
 
         // No executor was started in a process of its own, where it would have no screen.
         assert!(launcher.launched.borrow().is_empty());
@@ -11437,7 +12148,11 @@ mod tests {
         // Without the setting, a folder is left as it is.
         let mut other = Harness::new();
         let mut model = script(json!([call("finish", json!({"summary": "done"}))]));
-        other.start(&mut model, GoalContract::new("nothing much", 5, 600), settings());
+        other.start(
+            &mut model,
+            GoalContract::new("nothing much", 5, 600),
+            settings(),
+        );
         assert!(!is_git_repo(other.dir.path()));
     }
 
@@ -11469,13 +12184,21 @@ mod tests {
             call("finish", json!({"summary": "both written"})),
         ]));
         let report = run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
-        assert!(matches!(report.outcome, Outcome::Finished { .. }), "{:?}", report.outcome);
+        assert!(
+            matches!(report.outcome, Outcome::Finished { .. }),
+            "{:?}",
+            report.outcome
+        );
         assert!(tool_names(&planner, 0).contains(&"delegate_parallel".to_string()));
         // Both went out at once, into the project folder itself.
         let launched = launcher.launched.borrow();
         assert_eq!(launched.len(), 2);
         assert!(launched.iter().all(|l| l.workdir == h.dir.path()));
-        assert!(launched[0].goal.contains("Now, at the same time: Write b.txt."));
+        assert!(
+            launched[0]
+                .goal
+                .contains("Now, at the same time: Write b.txt.")
+        );
         drop(launched);
         assert_eq!(std::fs::read_to_string(h.path("a.txt")).unwrap(), "A\n");
         assert_eq!(std::fs::read_to_string(h.path("b.txt")).unwrap(), "B\n");
@@ -11487,7 +12210,10 @@ mod tests {
             .clone();
         assert_eq!(together["ok"], true, "{together}");
         let content = together["content"].as_str().unwrap();
-        assert!(content.contains("side by side in the project folder"), "{content}");
+        assert!(
+            content.contains("side by side in the project folder"),
+            "{content}"
+        );
         assert!(content.contains("its changes are already there"));
         assert!(!h.path("run").join("worktrees").exists());
     }
@@ -11506,20 +12232,23 @@ mod tests {
     /// A precise executor plan for a side by side or delegate task.
     fn xtask(task: &str, owns: &str) -> Value {
         json!({"task": task, "owns": [owns], "checks": ["exit 1"],
-            "detail": format!("{owns} is one of the fixture files; nothing else reads it but the checks."),
-            "actions": [
-                format!("In {owns}, write the change this task names on its own line"),
-                format!("In {owns}, keep the trailing newline after the last line"),
-            ]})
+        "detail": format!("{owns} is one of the fixture files; nothing else reads it but the checks."),
+        "actions": [
+            format!("In {owns}, write the change this task names on its own line"),
+            format!("In {owns}, keep the trailing newline after the last line"),
+        ]})
     }
 
     /// The planner's phases with a brief, so its handoffs may go out.
     fn briefed(phases: &[&str]) -> Value {
         let steps: Vec<Value> = phases.iter().map(|t| json!({"title": t})).collect();
-        call("update_plan", json!({
-            "brief": "Fixture files in a test repository, each a few short lines ending in a newline; only the checks read them, and no code depends on their contents.",
-            "steps": steps,
-        }))
+        call(
+            "update_plan",
+            json!({
+                "brief": "Fixture files in a test repository, each a few short lines ending in a newline; only the checks read them, and no code depends on their contents.",
+                "steps": steps,
+            }),
+        )
     }
 
     fn executor_events(h: &Harness, kind: EventKind) -> Vec<Value> {
@@ -11594,7 +12323,7 @@ mod tests {
 
         // The planner was asked in one message with no tools, and it saw the task. The
         // question streamed, as every model call does, so a long think is not cut off.
-        assert_eq!(planner.streamed()[1], true);
+        assert!(planner.streamed()[1]);
         let consult = &planner.requests()[1];
         assert!(consult.tools.is_empty());
         assert_eq!(consult.messages.len(), 1);
@@ -11817,7 +12546,13 @@ mod tests {
         // it looked stuck the planner was asked again, and stopped it.
         assert_eq!(
             rungs,
-            vec!["ask_planner", "forbid", "try_another", "planner_check_in", "stop"]
+            vec![
+                "ask_planner",
+                "forbid",
+                "try_another",
+                "planner_check_in",
+                "stop"
+            ]
         );
         let check_ins: Vec<Value> = executor_events(&h, EventKind::Memory)
             .into_iter()
@@ -11833,7 +12568,8 @@ mod tests {
             .flat_map(|r| r.messages.iter())
             .any(|m| {
                 m.text().contains("lets you go on")
-                    && m.text().contains("Write flag.txt once more with the content `ok`")
+                    && m.text()
+                        .contains("Write flag.txt once more with the content `ok`")
             });
         assert!(told);
         assert_eq!(
@@ -11862,16 +12598,26 @@ mod tests {
     #[test]
     fn a_script_that_drives_the_screen_is_refused_before_it_runs() {
         let mut h = Harness::new();
-        std::fs::write(h.path("helper.py"), "import pyautogui\npyautogui.click(10, 10)\n").unwrap();
+        std::fs::write(
+            h.path("helper.py"),
+            "import pyautogui\npyautogui.click(10, 10)\n",
+        )
+        .unwrap();
         let contract = GoalContract::new("click the button in the app", 40, 600);
         let mut model = script(json!([
             call("shell", json!({"command": "python helper.py"})),
-            call("shell", json!({"command": "python -c \"from pynput.mouse import Controller\""})),
+            call(
+                "shell",
+                json!({"command": "python -c \"from pynput.mouse import Controller\""})
+            ),
             call("finish", json!({"summary": "needs the screen"})),
         ]));
         h.start(&mut model, contract, settings());
         let system = model.requests()[0].messages[0].text();
-        assert!(system.contains("you have no desktop tools here"), "{system}");
+        assert!(
+            system.contains("you have no desktop tools here"),
+            "{system}"
+        );
         let refused: Vec<Value> = h
             .events(EventKind::ToolResult)
             .into_iter()
@@ -11883,9 +12629,17 @@ mod tests {
             assert_eq!(r["refused"], true, "{r:?}");
             assert!(r["screen_script"].is_string(), "{r:?}");
             let content = r["content"].as_str().unwrap();
-            assert!(content.contains("never run") && content.contains("no desktop tools"), "{content}");
+            assert!(
+                content.contains("never run") && content.contains("no desktop tools"),
+                "{content}"
+            );
         }
-        assert!(refused[0]["content"].as_str().unwrap().contains("helper.py"));
+        assert!(
+            refused[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("helper.py")
+        );
     }
 
     #[test]
@@ -11910,11 +12664,18 @@ mod tests {
             call("finish", json!({"summary": "made them"})),
         ]));
         h.start(&mut model, contract, s);
-        let tools: Vec<String> = model.requests()[0].tools.iter().map(|t| t.name.clone()).collect();
+        let tools: Vec<String> = model.requests()[0]
+            .tools
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
         assert!(tools.contains(&"mark_step".to_string()), "{tools:?}");
         let statuses = h.plan_statuses();
         eprintln!("{statuses:?}");
-        assert_eq!(statuses.first().unwrap(), &vec!["running", "pending", "pending"]);
+        assert_eq!(
+            statuses.first().unwrap(),
+            &vec!["running", "pending", "pending"]
+        );
         assert_eq!(statuses.last().unwrap(), &vec!["done", "done", "done"]);
     }
 
@@ -11953,7 +12714,11 @@ mod tests {
                     .collect()
             })
             .collect();
-        assert_eq!(progress, vec![vec!["done", "running"], vec!["done", "done"]], "{progress:?}");
+        assert_eq!(
+            progress,
+            vec![vec!["done", "running"], vec!["done", "done"]],
+            "{progress:?}"
+        );
     }
 
     #[test]
@@ -11963,12 +12728,18 @@ mod tests {
         contract.add_command(file_exists_check(), 0);
         let mut model = script(json!([
             call("verify", json!({})),
-            call("write_file", json!({"path": "done.txt", "content": "done\n"})),
+            call(
+                "write_file",
+                json!({"path": "done.txt", "content": "done\n"})
+            ),
             call("finish", json!({"summary": "wrote it"})),
         ]));
         h.start(&mut model, contract, settings());
         let first = user_texts(&model, 0).join("\n");
-        assert!(first.contains("not passing yet") && first.contains("expected before the work"), "{first}");
+        assert!(
+            first.contains("not passing yet") && first.contains("expected before the work"),
+            "{first}"
+        );
         assert!(!first.contains("FAILED"), "{first}");
         // Only the failure after the run started working is reported as a failure; the
         // one before is kept as the check not passing yet.

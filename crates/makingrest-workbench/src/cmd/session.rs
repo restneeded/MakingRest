@@ -1,0 +1,277 @@
+//! `makingrest-wb session init|attach|show`
+
+use crate::common;
+use clap::Subcommand;
+use makingrest_bindb::BinaryRow;
+use makingrest_target::{find_target, probe_admin, probe_anti_cheat, probe_process};
+use makingrest_wbcore::taxonomy::{
+    AdminStatus, AntiCheatClass, Confidence, EngineFamily, Fact, FactStatus,
+};
+use makingrest_wbcore::{BinaryInfo, Mode, ProcessInfo, TypedFailure, WorkbenchSession, now_ms};
+use serde_json::json;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Subcommand)]
+pub enum SessionCmd {
+    /// Create or update the session for a target pid, image name, or binary path.
+    Init {
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// Attach the session to a new pid (relaunch/attach) and verify the binary hash.
+    Attach {
+        #[arg(long)]
+        pid: u32,
+    },
+    /// Print the current session.
+    Show,
+}
+
+pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
+    match cmd {
+        SessionCmd::Init {
+            pid,
+            name,
+            binary,
+            mode,
+        } => {
+            let mut session =
+                common::load_session()?.unwrap_or_else(|| WorkbenchSession::new(Mode::External));
+            let mode_text = mode
+                .or_else(|| std::env::var("MAKINGREST_MODE").ok())
+                .or_else(|| (session.mode != Mode::External).then(|| session.mode.to_string()));
+            if let Some(text) = mode_text {
+                session.mode = text.parse().map_err(|e| {
+                    TypedFailure::invalid_argument(e, "use external, internal, or dma")
+                })?;
+            }
+
+            let mut target_proc_pid = pid;
+            let mut image_path: Option<String> = None;
+            let mut arch: Option<String> = None;
+            let mut image_base: Option<u64> = None;
+            let mut pe_timestamp: Option<u32> = None;
+            let mut size = 0u64;
+            let mut binary_id: Option<String> = None;
+
+            if let Some(pid) = pid {
+                let target = probe_process(pid)?;
+                session.set_process(ProcessInfo {
+                    pid: target.pid,
+                    name: target.name.clone(),
+                    start_time: target.start_time,
+                    arch: Some(target.arch.clone()),
+                });
+                image_path = Some(target.image_path);
+                arch = Some(target.arch);
+                image_base = target.image_base;
+                pe_timestamp = target.pe_timestamp;
+                size = target.size;
+                binary_id = Some(target.binary_id);
+            } else if let Some(name) = &name {
+                let target = find_target(name)?;
+                target_proc_pid = Some(target.pid);
+                session.set_process(ProcessInfo {
+                    pid: target.pid,
+                    name: target.name.clone(),
+                    start_time: target.start_time,
+                    arch: Some(target.arch.clone()),
+                });
+                image_path = Some(target.image_path);
+                arch = Some(target.arch);
+                image_base = target.image_base;
+                pe_timestamp = target.pe_timestamp;
+                size = target.size;
+                binary_id = Some(target.binary_id);
+            } else if let Some(path) = &binary {
+                if !path.is_file() {
+                    return Err(TypedFailure::new(
+                        "FileReadFailed",
+                        format!("binary {} does not exist", path.display()),
+                        "pass a readable game executable or DLL",
+                    ));
+                }
+                let id = makingrest_wbcore::BinaryId::of_file(path).map_err(|e| {
+                    TypedFailure::new(
+                        "HashFailed",
+                        format!("could not hash {}: {e}", path.display()),
+                        "check file permissions",
+                    )
+                })?;
+                binary_id = Some(id.0);
+                image_path = Some(path.to_string_lossy().into_owned());
+                size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                if let Ok(report) = makingrest_static::inspect(path) {
+                    arch = Some(report.arch);
+                    image_base = Some(report.image_base);
+                    pe_timestamp = Some(report.timestamp);
+                }
+            } else if session.binary.is_none() {
+                return Err(TypedFailure::invalid_argument(
+                    "no target was given",
+                    "pass --pid <pid>, --name <exe>, or --binary <path>",
+                ));
+            }
+
+            if let Some(sha) = binary_id.clone() {
+                let parsed_arch = arch.clone();
+                session.set_binary(BinaryInfo {
+                    path: image_path.clone().unwrap_or_default(),
+                    sha256: sha.clone(),
+                    size,
+                    arch: arch.clone(),
+                    image_base,
+                    pe_timestamp,
+                });
+                session.root_kind = if session.process.is_some() {
+                    "process".into()
+                } else {
+                    "file".into()
+                };
+
+                // Anti-cheat probe (only when a process is attached).
+                if let Some(pid) = target_proc_pid {
+                    match probe_anti_cheat(pid) {
+                        Ok(obs) => {
+                            session.anti_cheat = Fact {
+                                value: obs.class,
+                                status: FactStatus::Observed,
+                                confidence: Confidence::Low,
+                                evidence: obs.evidence.clone(),
+                                source: Some("target-probe".into()),
+                                updated_at: now_ms(),
+                            };
+                            let mut db = common::open_db()?;
+                            db.upsert_binary(&BinaryRow {
+                                binary_id: sha.clone(),
+                                path: image_path.clone().unwrap_or_default(),
+                                size,
+                                arch: parsed_arch.clone(),
+                                image_base,
+                                pe_timestamp,
+                                engine: None,
+                                anti_cheat: Some(obs.class.as_str().to_string()),
+                                first_seen: now_ms(),
+                                updated_at: now_ms(),
+                            })?;
+                            let _ = common::record_fact(
+                                &mut db,
+                                &sha,
+                                "anti_cheat",
+                                "class",
+                                json!({
+                                    "class": obs.class.as_str(),
+                                    "labels": obs.labels,
+                                    "protected": obs.protected,
+                                    "evidence": obs.evidence,
+                                }),
+                                FactStatus::Observed,
+                                Confidence::Low,
+                                Some("target probe".into()),
+                            )?;
+                        }
+                        Err(e) => {
+                            // An anti-cheat probe failure never fails session init.
+                            let _ = e;
+                        }
+                    }
+                }
+                if session.process.is_some()
+                    && let Ok(admin) = probe_admin()
+                {
+                    session.admin = Fact {
+                        value: if admin.elevated {
+                            AdminStatus::Elevated
+                        } else {
+                            AdminStatus::Standard
+                        },
+                        status: FactStatus::Observed,
+                        confidence: Confidence::High,
+                        evidence: vec![format!("integrity {}", admin.integrity)],
+                        source: Some("target-probe".into()),
+                        updated_at: now_ms(),
+                    };
+                }
+
+                // Engine family comes from the binary DB, keyed by hash; Unknown is normal.
+                let db = common::open_db()?;
+                if let Some(fact) = db.find_fact(&sha, "engine", "family")? {
+                    let family = fact
+                        .value
+                        .get("family")
+                        .and_then(|v| v.as_str())
+                        .map(EngineFamily::parse)
+                        .unwrap_or(EngineFamily::Unknown);
+                    session.engine = Fact {
+                        value: family,
+                        status: fact.status,
+                        confidence: fact.confidence,
+                        evidence: vec![format!("binary DB fact {}", fact.id)],
+                        source: fact
+                            .sources
+                            .first()
+                            .map(|s| format!("{}@{}", s.tool, s.version)),
+                        updated_at: fact.updated_at,
+                    };
+                }
+                if session.anti_cheat.value == AntiCheatClass::Unknown {
+                    // leave Unknown: it is the normal default, not an error
+                }
+                let engine_str = match session.engine.value {
+                    EngineFamily::Unknown => None,
+                    ref other => Some(other.as_str().to_string()),
+                };
+                db.upsert_binary(&BinaryRow {
+                    binary_id: sha,
+                    path: image_path.unwrap_or_default(),
+                    size,
+                    arch,
+                    image_base,
+                    pe_timestamp,
+                    engine: engine_str,
+                    anti_cheat: None,
+                    first_seen: now_ms(),
+                    updated_at: now_ms(),
+                })?;
+            }
+            session.touch();
+            common::save_session(&mut session)?;
+            common::print_json(&session)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        SessionCmd::Attach { pid } => {
+            let mut session = common::require_session()?;
+            let target = probe_process(pid)?;
+            if let Some(binary) = &session.binary
+                && binary.sha256 != target.binary_id
+            {
+                return Err(TypedFailure::binary_changed(
+                    &binary.sha256,
+                    &target.binary_id,
+                ));
+            }
+            session.set_process(ProcessInfo {
+                pid: target.pid,
+                name: target.name,
+                start_time: target.start_time,
+                arch: Some(target.arch),
+            });
+            session.touch();
+            common::save_session(&mut session)?;
+            common::print_json(&session)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        SessionCmd::Show => {
+            let session = common::require_session()?;
+            common::print_json(&session)?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}

@@ -13,9 +13,8 @@
 use crate::http::{HeaderValue, Http, Secret, merge_extra};
 use crate::registry::{ProviderKind, ProviderSettings, ReasoningPassback};
 use crate::{
-    Capabilities, ContentPart, Effort, LiveDelta, Message, ModelError, ModelProvider,
-    ModelRequest, ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage,
-    tool_choice_refused,
+    Capabilities, ContentPart, Effort, LiveDelta, Message, ModelError, ModelProvider, ModelRequest,
+    ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage, tool_choice_refused,
 };
 use serde_json::{Map, Value, json};
 
@@ -410,7 +409,9 @@ fn stream_error(error: &Value) -> ModelError {
         .get("code")
         .and_then(|code| code.as_u64().or_else(|| code.as_str()?.parse().ok()))
         .and_then(|code| u16::try_from(code).ok())
-        .or_else(|| (error.get("type").and_then(Value::as_str) == Some("server_error")).then_some(500));
+        .or_else(|| {
+            (error.get("type").and_then(Value::as_str) == Some("server_error")).then_some(500)
+        });
     match status {
         Some(status @ (408 | 429 | 500..=599)) => ModelError::Http {
             status,
@@ -873,11 +874,14 @@ mod tests {
     #[test]
     fn older_replies_resend_only_the_reasoning_a_provider_checks() {
         let reply = |blocks: Vec<Value>| {
-            Message::assistant(None, vec![ToolCall {
-                id: "c".into(),
-                name: "read_file".into(),
-                arguments: "{}".into(),
-            }])
+            Message::assistant(
+                None,
+                vec![ToolCall {
+                    id: "c".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                }],
+            )
             .with_reasoning(Some(Reasoning {
                 format: ReasoningFormat::OpenAiCompat,
                 text: Some("long notes".into()),
@@ -1185,7 +1189,8 @@ mod tests {
 
     #[test]
     fn a_server_that_refuses_the_usage_option_or_ignores_streaming_still_answers() {
-        let refusal = json!({"error": {"message": "Unrecognized request argument supplied: stream_options"}});
+        let refusal =
+            json!({"error": {"message": "Unrecognized request argument supplied: stream_options"}});
         let (base, seen) = serve(vec![(400, refusal.to_string()), (200, tool_reply())]);
         let mut provider = streaming("azure-like", &base);
         let reply = provider.complete(&sample_request()).unwrap();
@@ -1199,7 +1204,8 @@ mod tests {
 
     #[test]
     fn a_broken_or_failed_stream_can_be_tried_again() {
-        let cut = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"}}]}\n\n".to_string();
+        let cut =
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"}}]}\n\n".to_string();
         let upstream = chunks(&[
             json!({"choices": [{"index": 0, "delta": {"content": "x"}}]}),
             json!({"error": {"code": 502, "message": "upstream went away"}}),
@@ -1211,7 +1217,10 @@ mod tests {
         assert!(matches!(first, ModelError::Transport(_)), "{first:?}");
         assert!(first.is_retryable());
         let second = provider.complete(&sample_request()).unwrap_err();
-        assert!(matches!(second, ModelError::Http { status: 502, .. }), "{second:?}");
+        assert!(
+            matches!(second, ModelError::Http { status: 502, .. }),
+            "{second:?}"
+        );
         assert!(second.is_retryable());
         let third = provider.complete(&sample_request()).unwrap_err();
         assert!(matches!(third, ModelError::Rejected(_)), "{third:?}");

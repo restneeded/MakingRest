@@ -215,7 +215,9 @@ impl Frame {
         }
         let rgb: Vec<u8> = self
             .rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2]])
             .collect();
         let mut out = Vec::new();
@@ -393,12 +395,12 @@ impl Frame {
     pub fn pixel_key(&self) -> u64 {
         const K: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut h = (self.width as u64) << 32 | self.height as u64;
-        let mut words = self.rgba.chunks_exact(8);
-        for word in &mut words {
-            let w = u64::from_le_bytes(word.try_into().expect("eight bytes"));
+        let (words, remainder) = self.rgba.as_chunks::<8>();
+        for word in words {
+            let w = u64::from_le_bytes(*word);
             h = (h ^ w).wrapping_mul(K).rotate_left(29);
         }
-        for &b in words.remainder() {
+        for &b in remainder {
             h = (h ^ b as u64).wrapping_mul(K).rotate_left(29);
         }
         h ^ (h >> 31)

@@ -960,9 +960,9 @@ impl DesktopSession {
         };
         let mut content = if zoomed {
             let full = full.expect("a zoom needs a screenshot first");
-            let (left, top) = self.to_view(full, shown.x, shown.y).unwrap_or((0, 0));
+            let (left, top) = self.view_point(full, shown.x, shown.y).unwrap_or((0, 0));
             let (right, bottom) = self
-                .to_view(full, shown.right() - 1, shown.bottom() - 1)
+                .view_point(full, shown.right() - 1, shown.bottom() - 1)
                 .unwrap_or((full.width as i64, full.height as i64));
             let per = full.scale / scale;
             format!(
@@ -1037,7 +1037,7 @@ impl DesktopSession {
     }
 
     /// Where a desktop point is in a screenshot's pixels, or None when it is outside it.
-    fn to_view(&mut self, view: View, x: i32, y: i32) -> Option<(i64, i64)> {
+    fn view_point(&mut self, view: View, x: i32, y: i32) -> Option<(i64, i64)> {
         let (origin_x, origin_y) = self.origin_of(view.area, view.window);
         let offset = (view.shown.x - view.area.x, view.shown.y - view.area.y);
         let vx = ((x - origin_x - offset.0) as f64 * view.scale).round() as i64;
@@ -1103,7 +1103,7 @@ impl DesktopSession {
                 continue;
             };
             let (cx, cy) = bounds.center();
-            let Some((x, y)) = self.to_view(view, cx, cy) else {
+            let Some((x, y)) = self.view_point(view, cx, cy) else {
                 continue;
             };
             if lines.len() >= LISTED_ELEMENTS {
@@ -1113,7 +1113,9 @@ impl DesktopSession {
             let mut label = describe_node(node);
             if let Some(at) = label.find(" id=") {
                 // The automation id is for ui_tree's find; here it is noise.
-                let end = label[at + 1..].find(' ').map_or(label.len(), |e| at + 1 + e);
+                let end = label[at + 1..]
+                    .find(' ')
+                    .map_or(label.len(), |e| at + 1 + e);
                 label.replace_range(at..end, "");
             }
             lines.push(format!("[e{}] {label} at ({x}, {y})", index + 1));
@@ -1121,10 +1123,7 @@ impl DesktopSession {
         if lines.is_empty() {
             return Ok(None);
         }
-        let mut text = format!(
-            "Clickable here, by id or by point:\n{}",
-            lines.join("\n")
-        );
+        let mut text = format!("Clickable here, by id or by point:\n{}", lines.join("\n"));
         if more > 0 {
             text.push_str(&format!(
                 "\n({more} more not listed. ui_tree with find searches them all.)"
@@ -1992,8 +1991,8 @@ const SCREEN_DRIVERS: &[&str] = &[
 
 /// Script files a command may run, by extension. Their text is read for screen drivers.
 const SCRIPT_EXTENSIONS: &[&str] = &[
-    "py", "pyw", "ps1", "psm1", "js", "mjs", "cjs", "ts", "vbs", "vbe", "wsf", "bat", "cmd",
-    "rb", "pl", "sh", "ahk", "au3",
+    "py", "pyw", "ps1", "psm1", "js", "mjs", "cjs", "ts", "vbs", "vbe", "wsf", "bat", "cmd", "rb",
+    "pl", "sh", "ahk", "au3",
 ];
 
 /// Largest script read when looking for screen drivers.
@@ -2007,7 +2006,9 @@ pub fn drives_the_screen(command: &str, workdir: &Path) -> Option<String> {
     if let Some(found) = screen_driver_in(command) {
         return Some(format!("the command uses {found}"));
     }
-    for word in command.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | ';' | '&' | '|')) {
+    for word in command.split(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | ';' | '&' | '|')
+    }) {
         let word = word.trim_start_matches('&').trim();
         let word = word
             .strip_prefix("./")
@@ -2028,7 +2029,8 @@ pub fn drives_the_screen(command: &str, workdir: &Path) -> Option<String> {
         } else {
             workdir.join(word)
         };
-        let small = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= SCRIPT_READ_MAX);
+        let small =
+            std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= SCRIPT_READ_MAX);
         if !small {
             continue;
         }
@@ -2429,8 +2431,18 @@ mod tests {
         let click = s.call("click", &json!({"x": 50, "y": 60}));
         assert!(click.ok, "{}", click.content);
         assert!(click.image.is_some(), "an action shows the window after it");
-        assert!(click.content.contains("The window now: Screenshot of window"), "{}", click.content);
-        assert!(!click.content.contains("Take a screenshot"), "{}", click.content);
+        assert!(
+            click
+                .content
+                .contains("The window now: Screenshot of window"),
+            "{}",
+            click.content
+        );
+        assert!(
+            !click.content.contains("Take a screenshot"),
+            "{}",
+            click.content
+        );
         assert!(click.extra["screenshot"].is_string());
         let quiet = s.call("click", &json!({"x": 50, "y": 60, "look": false}));
         assert!(quiet.ok && quiet.image.is_none(), "{}", quiet.content);
@@ -2454,16 +2466,39 @@ mod tests {
     fn scripts_that_drive_the_screen_are_recognised() {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path();
-        assert!(drives_the_screen("python -c \"import pyautogui; pyautogui.click(5, 5)\"", work).is_some());
+        assert!(
+            drives_the_screen(
+                "python -c \"import pyautogui; pyautogui.click(5, 5)\"",
+                work
+            )
+            .is_some()
+        );
         assert!(drives_the_screen("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('hi')", work).is_some());
-        assert!(drives_the_screen("(New-Object -ComObject WScript.Shell).AppActivate('Notepad')", work).is_some());
+        assert!(
+            drives_the_screen(
+                "(New-Object -ComObject WScript.Shell).AppActivate('Notepad')",
+                work
+            )
+            .is_some()
+        );
         assert!(drives_the_screen("pip install pynput", work).is_some());
         assert!(drives_the_screen("AutoHotkey.exe go.ahk", work).is_some());
-        std::fs::write(work.join("helper.py"), "import time\nimport keyboard\nkeyboard.write('x')\n").unwrap();
+        std::fs::write(
+            work.join("helper.py"),
+            "import time\nimport keyboard\nkeyboard.write('x')\n",
+        )
+        .unwrap();
         std::fs::write(work.join("click.ps1"), "$sig = '[DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int x, int y);'\n").unwrap();
-        std::fs::write(work.join("build.py"), "import subprocess\nsubprocess.run(['cargo', 'build'])\n").unwrap();
+        std::fs::write(
+            work.join("build.py"),
+            "import subprocess\nsubprocess.run(['cargo', 'build'])\n",
+        )
+        .unwrap();
         let why = drives_the_screen("python helper.py --fast", work).expect("helper.py types keys");
-        assert!(why.contains("helper.py") && why.contains("import keyboard"), "{why}");
+        assert!(
+            why.contains("helper.py") && why.contains("import keyboard"),
+            "{why}"
+        );
         assert!(drives_the_screen("powershell -File .\\click.ps1", work).is_some());
         assert!(drives_the_screen("& ./click.ps1", work).is_some());
         // Ordinary work, and names that only contain a driver's name, pass.
@@ -2479,10 +2514,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("notes.txt"), "hi").unwrap();
         assert!(app_path("", dir.path()).is_err());
-        assert!(app_path("missing.exe", dir.path()).unwrap_err().contains("not a file"));
+        assert!(
+            app_path("missing.exe", dir.path())
+                .unwrap_err()
+                .contains("not a file")
+        );
         assert!(app_path("../outside.exe", dir.path()).is_err());
         if cfg!(windows) {
-            assert!(app_path("notes.txt", dir.path()).unwrap_err().contains("not an .exe"));
+            assert!(
+                app_path("notes.txt", dir.path())
+                    .unwrap_err()
+                    .contains("not an .exe")
+            );
             std::fs::write(dir.path().join("game.exe"), "MZ").unwrap();
             assert!(app_path("game.exe", dir.path()).is_ok());
         }
@@ -2519,17 +2562,29 @@ mod tests {
             "{}",
             shot.content
         );
-        assert!(shot.content.contains("[e2] edit \"Text\""), "{}", shot.content);
+        assert!(
+            shot.content.contains("[e2] edit \"Text\""),
+            "{}",
+            shot.content
+        );
         assert!(!shot.content.contains("id=done"), "{}", shot.content);
         // No ui_tree first: the id from the screenshot is enough.
         let typed = s.call("type_text", &json!({"element": "e2", "text": "hi"}));
         assert!(typed.ok, "{}", typed.content);
         assert_eq!(fake.text_of(1), "hi");
         // The window shown after the action lists them again.
-        assert!(typed.content.contains("Clickable here"), "{}", typed.content);
+        assert!(
+            typed.content.contains("Clickable here"),
+            "{}",
+            typed.content
+        );
         // ui_tree numbers the elements the same way.
         let tree = s.call("ui_tree", &json!({"find": "done"}));
-        assert!(tree.content.contains("[e3] button \"Done\""), "{}", tree.content);
+        assert!(
+            tree.content.contains("[e3] button \"Done\""),
+            "{}",
+            tree.content
+        );
         // An id that is not there says what is.
         let missing = s.call("click", &json!({"element": "Save"}));
         assert!(!missing.ok);
@@ -2560,25 +2615,46 @@ mod tests {
             true,
         );
         let shot = s.call("screenshot", &json!({}));
-        assert!(shot.content.contains("200x150 pixels, shrunk from 400x300"), "{}", shot.content);
-        let zoom = s.call("screenshot", &json!({"x": 0, "y": 0, "width": 100, "height": 75}));
+        assert!(
+            shot.content.contains("200x150 pixels, shrunk from 400x300"),
+            "{}",
+            shot.content
+        );
+        let zoom = s.call(
+            "screenshot",
+            &json!({"x": 0, "y": 0, "width": 100, "height": 75}),
+        );
         assert!(zoom.ok, "{}", zoom.content);
         assert!(
-            zoom.content.contains("clicks still use the pixels of the full screenshot, which is 200x150"),
+            zoom.content
+                .contains("clicks still use the pixels of the full screenshot, which is 200x150"),
             "{}",
             zoom.content
         );
-        assert!(zoom.content.contains("(0 + a x 0.500, 0 + b x 0.500)"), "{}", zoom.content);
+        assert!(
+            zoom.content.contains("(0 + a x 0.500, 0 + b x 0.500)"),
+            "{}",
+            zoom.content
+        );
         // (50, 40) in the half size screenshot is (100, 80) into the window.
         let click = s.call("click", &json!({"x": 50, "y": 40, "look": false}));
         assert!(click.ok, "{}", click.content);
-        let last = fake.actions().into_iter().rev().find(|a| matches!(a, Action::Click { .. }));
-        assert!(matches!(last, Some(Action::Click { x: 200, y: 180, .. })), "{last:?}");
+        let last = fake
+            .actions()
+            .into_iter()
+            .rev()
+            .find(|a| matches!(a, Action::Click { .. }));
+        assert!(
+            matches!(last, Some(Action::Click { x: 200, y: 180, .. })),
+            "{last:?}"
+        );
         // A point in the screen's own pixels is caught and explained, not clicked.
         let wrong = s.call("click", &json!({"x": 350, "y": 250}));
         assert!(!wrong.ok);
         assert!(
-            wrong.content.contains("shrunk to 50%, so that point is (175, 125)"),
+            wrong
+                .content
+                .contains("shrunk to 50%, so that point is (175, 125)"),
             "{}",
             wrong.content
         );
@@ -2588,15 +2664,24 @@ mod tests {
     fn keys_go_in_order_and_other_conventions_are_understood() {
         let (mut s, fake, _dir) = session(true);
         assert!(s.call("screenshot", &json!({})).ok);
-        let keys = s.call("press_key", &json!({"keys": "tab tab enter", "look": false}));
+        let keys = s.call(
+            "press_key",
+            &json!({"keys": "tab tab enter", "look": false}),
+        );
         assert!(keys.ok, "{}", keys.content);
         assert_eq!(keys_pressed(&fake), vec!["tab", "tab", "enter"]);
-        let downs = s.call("press_key", &json!({"keys": "down", "repeat": 3, "look": false}));
+        let downs = s.call(
+            "press_key",
+            &json!({"keys": "down", "repeat": 3, "look": false}),
+        );
         assert!(downs.ok, "{}", downs.content);
         assert_eq!(keys_pressed(&fake).len(), 6);
         // A typo anywhere presses nothing, and so does a runaway repeat.
         assert!(!s.call("press_key", &json!({"keys": "tab banana"})).ok);
-        assert!(!s.call("press_key", &json!({"keys": "down", "repeat": 51})).ok);
+        assert!(
+            !s.call("press_key", &json!({"keys": "down", "repeat": 51}))
+                .ok
+        );
         assert_eq!(keys_pressed(&fake).len(), 6);
 
         // The single tool convention, and names from it, reach the same actions.
@@ -2608,11 +2693,21 @@ mod tests {
             &json!({"action": "left_click", "coordinate": [50, 60], "look": false}),
         );
         assert!(click.ok, "{}", click.content);
-        let key = s.call("computer", &json!({"action": "key", "text": "Return", "look": false}));
+        let key = s.call(
+            "computer",
+            &json!({"action": "key", "text": "Return", "look": false}),
+        );
         assert!(key.ok, "{}", key.content);
-        assert_eq!(keys_pressed(&fake).last().map(String::as_str), Some("Return"));
+        assert_eq!(
+            keys_pressed(&fake).last().map(String::as_str),
+            Some("Return")
+        );
         let wrong = s.call("computer", &json!({"action": "dance"}));
-        assert!(!wrong.ok && wrong.content.contains("not a desktop action"), "{}", wrong.content);
+        assert!(
+            !wrong.ok && wrong.content.contains("not a desktop action"),
+            "{}",
+            wrong.content
+        );
 
         // Batch steps written flat, with waits and focus between them.
         let batch = s.call(

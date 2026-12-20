@@ -63,6 +63,8 @@ pub struct Defaults {
     /// Runs get the reverse engineering tools, from `[re] enabled`. Off by default, so
     /// normal runs carry none of them.
     pub re_mode: bool,
+    /// Default cheat mode from `[workbench] mode`: external, internal, or dma.
+    pub workbench_mode: String,
 }
 
 impl Default for Defaults {
@@ -95,6 +97,7 @@ impl Default for Defaults {
             scan_project: true,
             memory_budget: "normal".into(),
             re_mode: false,
+            workbench_mode: "external".into(),
         }
     }
 }
@@ -177,6 +180,12 @@ pub fn read(state_dir: &Path) -> Result<Defaults, String> {
         scan_project: config.memory.scan_project != Some(false),
         memory_budget: budget_level(&config.memory),
         re_mode: config.re.enabled == Some(true),
+        workbench_mode: config
+            .workbench
+            .mode
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| "external".into()),
     })
 }
 
@@ -288,7 +297,11 @@ pub fn apply(raw: &str, d: &Defaults) -> Result<String, String> {
                     "Effort must be low, medium, high, xhigh, or max, not `{e}`."
                 ));
             }
-            set_str(roles, key, effort.map(|e| Effort::parse(e).unwrap().as_str()));
+            set_str(
+                roles,
+                key,
+                effort.map(|e| Effort::parse(e).unwrap().as_str()),
+            );
         }
     }
     {
@@ -331,7 +344,21 @@ pub fn apply(raw: &str, d: &Defaults) -> Result<String, String> {
     }
     // Only `enabled` is the Settings screen's; the other [re] keys are left as they are.
     set_flag(section(&mut doc, "re")?, "enabled", d.re_mode);
-    for name in ["run", "compaction", "memory", "roles", "re"] {
+    // Only `mode` is the Settings screen's; other [workbench] keys are left as they are.
+    {
+        let mode = d.workbench_mode.trim();
+        if !matches!(mode, "" | "external" | "internal" | "dma") {
+            return Err(format!(
+                "Cheat mode must be external, internal, or dma, not `{mode}`."
+            ));
+        }
+        set_str(
+            section(&mut doc, "workbench")?,
+            "mode",
+            (mode != "external" && !mode.is_empty()).then_some(mode),
+        );
+    }
+    for name in ["run", "compaction", "memory", "roles", "re", "workbench"] {
         if doc
             .get(name)
             .and_then(|i| i.as_table())
@@ -404,7 +431,10 @@ mod tests {
     fn git_is_on_and_github_writes_off_unless_the_file_says_otherwise() {
         let plain = Defaults::default();
         let text = apply("", &plain).unwrap();
-        assert!(!text.contains("git =") && !text.contains("github_writes"), "{text}");
+        assert!(
+            !text.contains("git =") && !text.contains("github_writes"),
+            "{text}"
+        );
         let config = Config::parse(&text).unwrap();
         assert_eq!((config.run.git, config.run.github_writes), (None, None));
         let changed = Defaults {
@@ -413,7 +443,10 @@ mod tests {
             ..Default::default()
         };
         let config = Config::parse(&apply("", &changed).unwrap()).unwrap();
-        assert_eq!((config.run.git, config.run.github_writes), (Some(false), Some(true)));
+        assert_eq!(
+            (config.run.git, config.run.github_writes),
+            (Some(false), Some(true))
+        );
         let dir = tempfile::tempdir().unwrap();
         let saved = save(dir.path(), &changed).unwrap();
         assert!(saved.no_git && saved.github_writes);
@@ -526,7 +559,10 @@ path = \"mem.db\"",
             ..Default::default()
         };
         let text = apply("", &no_scan).unwrap();
-        assert_eq!(Config::parse(&text).unwrap().memory.scan_project, Some(false));
+        assert_eq!(
+            Config::parse(&text).unwrap().memory.scan_project,
+            Some(false)
+        );
         assert!(!save(dir.path(), &no_scan).unwrap().scan_project);
         assert_eq!(saved.memory_budget, "low");
     }
@@ -551,12 +587,22 @@ path = \"mem.db\"",
         assert_eq!(saved.executor_effort.as_deref(), Some("low"));
 
         // The model's own default writes nothing.
-        let cleared = apply(&text, &Defaults { executor: d.executor.clone(), ..Default::default() }).unwrap();
+        let cleared = apply(
+            &text,
+            &Defaults {
+                executor: d.executor.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let config = Config::parse(&cleared).unwrap();
         assert_eq!(config.roles.planner_effort, None);
         assert_eq!(config.roles.executor_effort, None);
 
-        let bad = Defaults { effort: Some("extreme".into()), ..Default::default() };
+        let bad = Defaults {
+            effort: Some("extreme".into()),
+            ..Default::default()
+        };
         assert!(apply("", &bad).unwrap_err().contains("extreme"));
     }
 
@@ -579,6 +625,38 @@ path = \"mem.db\"",
         assert!(!apply("", &Defaults::default()).unwrap().contains("[re]"));
         let dir = tempfile::tempdir().unwrap();
         assert!(save(dir.path(), &on).unwrap().re_mode);
+    }
+
+    #[test]
+    fn workbench_mode_writes_only_mode_and_keeps_other_workbench_keys() {
+        let raw = "[workbench]\nmode = \"internal\"\nenabled = false\n";
+        let dma = Defaults {
+            workbench_mode: "dma".into(),
+            ..Default::default()
+        };
+        let text = apply(raw, &dma).unwrap();
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(config.workbench.mode.as_deref(), Some("dma"));
+        assert_eq!(config.workbench.enabled, Some(false));
+
+        let external = Defaults {
+            workbench_mode: "external".into(),
+            ..Default::default()
+        };
+        let text = apply(raw, &external).unwrap();
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(config.workbench.mode, None);
+        assert_eq!(config.workbench.enabled, Some(false));
+
+        let invalid = Defaults {
+            workbench_mode: "odd".into(),
+            ..Default::default()
+        };
+        assert!(apply(raw, &invalid).unwrap_err().contains("Cheat mode"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = save(dir.path(), &dma).unwrap();
+        assert_eq!(saved.workbench_mode, "dma");
     }
 
     #[test]

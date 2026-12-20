@@ -78,17 +78,50 @@ impl Backends {
     }
 }
 
+fn payload_entry(
+    payload: &makingrest_payload::Payload,
+    id: &str,
+    want_dir: bool,
+) -> Option<PathBuf> {
+    let entry = payload.manifest().entries.get(id)?;
+    let path = if want_dir {
+        payload.payload_dir().join(&entry.path)
+    } else {
+        payload.payload_dir().join(&entry.entry)
+    };
+    path.exists().then_some(path)
+}
+
 pub fn detect(overrides: &Overrides) -> Backends {
     let tools = overrides
         .tools
         .clone()
         .unwrap_or_else(|| crate::components::tools_dir(&crate::default_install_dir()));
-    let mut node = overrides
-        .node
-        .clone()
-        .filter(|p| p.is_file())
-        .or_else(|| which(if cfg!(windows) { "node.exe" } else { "node" }))
-        .or_else(find_node);
+    let payload = makingrest_payload::Payload::discover().ok();
+    let payload_node = payload
+        .as_ref()
+        .and_then(|p| payload_entry(p, "node", false))
+        .filter(|p| p.is_file());
+    let payload_ghidra = payload
+        .as_ref()
+        .and_then(|p| payload_entry(p, "ghidra", true))
+        .filter(|p| is_ghidra(p));
+    let payload_jdk = payload
+        .as_ref()
+        .and_then(|p| payload_entry(p, "jdk", true))
+        .filter(|p| {
+            p.join("bin")
+                .join(if cfg!(windows) { "java.exe" } else { "java" })
+                .is_file()
+        });
+    let mut node = overrides.node.clone().filter(|p| p.is_file());
+    if node.is_none() {
+        // A bundled payload is the authority when present: no PATH probe.
+        node = payload_node;
+    }
+    if node.is_none() {
+        node = which(if cfg!(windows) { "node.exe" } else { "node" }).or_else(find_node);
+    }
     let mut node_version = node.as_ref().and_then(|n| run_version(n, &["--version"]));
     // The Node.js MakingRest installed, when the machine's own is missing or too old.
     let usable = node_version
@@ -106,13 +139,16 @@ pub fn detect(overrides: &Overrides) -> Backends {
         .ghidra
         .clone()
         .filter(|p| is_ghidra(p))
+        .or(payload_ghidra)
         .or_else(|| crate::components::managed_ghidra(&tools))
         .or_else(find_ghidra);
-    let java_home = crate::components::managed_java_home(&tools).or_else(|| {
-        let home = PathBuf::from(std::env::var_os("JAVA_HOME")?);
-        let java = if cfg!(windows) { "java.exe" } else { "java" };
-        home.join("bin").join(java).is_file().then_some(home)
-    });
+    let java_home = payload_jdk
+        .or_else(|| crate::components::managed_java_home(&tools))
+        .or_else(|| {
+            let home = PathBuf::from(std::env::var_os("JAVA_HOME")?);
+            let java = if cfg!(windows) { "java.exe" } else { "java" };
+            home.join("bin").join(java).is_file().then_some(home)
+        });
     Backends {
         node,
         node_version,

@@ -90,7 +90,9 @@ const DIGESTS_MAX: usize = 2 * MAX_FILES;
 fn path_key(path: &Path) -> u64 {
     use std::hash::{BuildHasher, Hasher};
     // A fixed hasher, so a path's key is the same for the life of the process.
-    let mut hasher = std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().build_hasher();
+    let mut hasher =
+        std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default()
+            .build_hasher();
     hasher.write(path.as_os_str().as_encoded_bytes());
     hasher.finish()
 }

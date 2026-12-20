@@ -50,7 +50,10 @@ fn read_tile(
     let mut bgra = Vec::with_capacity((w * h * 4) as usize);
     for row in y0..y0 + h {
         let start = ((row * frame.width + x0) * 4) as usize;
-        for px in frame.rgba[start..start + (w * 4) as usize].chunks_exact(4) {
+        for px in frame.rgba[start..start + (w * 4) as usize]
+            .as_chunks::<4>()
+            .0
+        {
             bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
         }
     }
@@ -155,7 +158,7 @@ mod tests {
             let wide: Vec<u16> = text.encode_utf16().collect();
             let _ = TextOutW(dc, 40, 60, &wide);
             let mut rgba = Vec::with_capacity(pixels.len());
-            for px in pixels.chunks_exact(4) {
+            for px in pixels.as_chunks::<4>().0 {
                 rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
             }
             SelectObject(dc, old_font);

@@ -18,8 +18,8 @@ use makingrest_core::inbox;
 use makingrest_core::replay::replay;
 use makingrest_core::stuck::StuckConfig;
 use makingrest_core::{
-    Event, delegate, GoalImage, MemoryBudgets, MemoryCapture, Outcome, Services, SupervisedReport,
-    SupervisorSettings, paths, resume_run, start_run, tokens, usage,
+    Event, GoalImage, MemoryBudgets, MemoryCapture, Outcome, Services, SupervisedReport,
+    SupervisorSettings, delegate, paths, resume_run, start_run, tokens, usage,
 };
 use makingrest_goal::{GoalContract, TaskStore};
 use makingrest_memory::{
@@ -310,6 +310,12 @@ struct RunArgs {
     /// Leave RE mode off, even if [re] enabled is set.
     #[arg(long)]
     no_re: bool,
+    /// Workbench mode for the produced cheat: external (default), internal, or dma.
+    #[arg(long)]
+    mode: Option<String>,
+    /// Turn off the workbench guidance and the helper environment for this run.
+    #[arg(long)]
+    no_workbench: bool,
     /// Longest a single shell command may run.
     #[arg(long, default_value = "2m", value_parser = parse_duration)]
     shell_timeout: Duration,
@@ -399,6 +405,15 @@ struct ResumeArgs {
     /// Turn RE mode off for the rest of the run.
     #[arg(long)]
     no_re: bool,
+    /// Override the workbench mode for the rest of the run.
+    #[arg(long)]
+    mode: Option<String>,
+    /// Turn the workbench guidance off for the rest of the run.
+    #[arg(long, conflicts_with = "workbench")]
+    no_workbench: bool,
+    /// Turn the workbench guidance on for the rest of the run.
+    #[arg(long, conflicts_with = "no_workbench")]
+    workbench: bool,
     #[arg(long)]
     state_dir: Option<PathBuf>,
     #[arg(long)]
@@ -1210,6 +1225,120 @@ fn executor_replies(events: &[Event]) -> usize {
         .count()
 }
 
+fn workbench_payload_root() -> Option<PathBuf> {
+    makingrest_payload::Payload::discover()
+        .ok()
+        .map(|p| p.install_root().to_path_buf())
+}
+
+fn workbench_wb_path() -> Option<PathBuf> {
+    let payload = makingrest_payload::Payload::discover().ok()?;
+    let entry = payload.manifest().entries.get("makingrest-wb")?;
+    let path = payload.payload_dir().join(&entry.path);
+    path.is_file().then_some(path)
+}
+
+/// Builds the stored workbench settings for a run from config, flags, and the run dir.
+fn workbench_settings(
+    config: &Config,
+    mode_flag: Option<&str>,
+    disabled: bool,
+    run_dir: &Path,
+) -> Result<Option<makingrest_wbcore::WorkbenchSettings>, String> {
+    if disabled || !config.workbench.enabled.unwrap_or(true) {
+        return Ok(None);
+    }
+    let mut settings = makingrest_wbcore::WorkbenchSettings::default();
+    let mode_text = mode_flag
+        .map(str::to_string)
+        .or_else(|| config.workbench.mode.clone())
+        .or_else(|| std::env::var("MAKINGREST_MODE").ok());
+    if let Some(text) = mode_text {
+        settings.mode = text.parse()?;
+    }
+    if let Some(ms) = config.workbench.verify_timeout_ms {
+        settings.verify_timeout_ms = ms.max(100);
+    }
+    settings.overlay_process = config.workbench.overlay_process.clone();
+    settings.root = workbench_payload_root();
+    settings.workbench_dir = Some(run_dir.join("workbench"));
+    if let Some(life) = config.cheat_engine.lifecycle.as_deref() {
+        settings.cheat_engine_lifecycle = if life.eq_ignore_ascii_case("short-lived")
+            || life.eq_ignore_ascii_case("short_lived")
+        {
+            makingrest_wbcore::CeLifecycle::ShortLived
+        } else {
+            makingrest_wbcore::CeLifecycle::Session
+        };
+    }
+    settings.cheat_engine_visible = config.cheat_engine.visible.unwrap_or(false);
+    settings.remote_endpoint = config.remote.endpoint.clone();
+    settings.dma_root = config.dma.memprocfs_root.clone();
+    if let Some(launch) = &config.dma.launch {
+        settings.dma_launch = launch.clone();
+    }
+    if let Some(transport) = &config.dma.transport {
+        settings.dma_transport = transport.clone();
+    }
+    Ok(Some(settings))
+}
+
+/// Sets the environment inherited by `shell` children: state/run folders, the install
+/// root, and the helper path. No PATH lookup is used for the helper.
+fn prepare_workbench_env(
+    run_dir: &Path,
+    workdir: &Path,
+    run_id: &str,
+    state_dir: &Path,
+    settings: &SupervisorSettings,
+) -> Result<(), String> {
+    let wb_dir = run_dir.join("workbench");
+    fs::create_dir_all(&wb_dir)
+        .map_err(|e| format!("could not create {}: {e}", wb_dir.display()))?;
+    unsafe {
+        std::env::set_var("MAKINGREST_HOME", state_dir);
+        std::env::set_var("MAKINGREST_WORKBENCH_DIR", &wb_dir);
+        std::env::set_var("MAKINGREST_WORKDIR", workdir);
+        std::env::set_var("MAKINGREST_RUN_ID", run_id);
+        if let Some(wb) = &settings.workbench {
+            std::env::set_var("MAKINGREST_MODE", wb.mode.as_str());
+            if let Some(root) = &wb.root {
+                std::env::set_var("MAKINGREST_ROOT", root);
+            }
+        }
+    }
+    if let Some(root) = workbench_payload_root() {
+        unsafe {
+            std::env::set_var("MAKINGREST_ROOT", &root);
+        }
+        if let Some(wb) = workbench_wb_path() {
+            unsafe {
+                std::env::set_var("MAKINGREST_WB", wb);
+            }
+        }
+    }
+    if std::env::var_os("MAKINGREST_WB").is_none()
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        // Development fallback: the helper built beside the CLI in target/debug.
+        for candidate in [
+            dir.join("makingrest-wb.exe"),
+            dir.parent()
+                .map(|p| p.join("makingrest-wb.exe"))
+                .unwrap_or_default(),
+        ] {
+            if candidate.is_file() {
+                unsafe {
+                    std::env::set_var("MAKINGREST_WB", candidate);
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn stuck_config(run: &RunSection) -> Result<StuckConfig, String> {
     let normal = StuckConfig::default();
     Ok(match run.when_stuck.as_deref() {
@@ -1441,6 +1570,7 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         see_the_screen_for_goal_images(&mut args.desktop);
     }
     let desktop_settings = args.desktop.settings(&contract)?;
+    let workbench = workbench_settings(&config, args.mode.as_deref(), args.no_workbench, &run_dir)?;
     let settings = SupervisorSettings {
         project,
         project_id: Some(project_id),
@@ -1471,7 +1601,9 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
             }),
         stuck: stuck_config(&config.run)?,
         run_dir: Some(run_dir.clone()),
+        workbench,
     };
+    prepare_workbench_env(&run_dir, &workdir, &run_id, &state_dir, &settings)?;
     let toolbox = re_cmd::add_tools(
         toolbox(
             &config,
@@ -1639,11 +1771,7 @@ fn toolbox(config: &Config, research: bool, in_git: bool, side_by_side: bool) ->
                 .or_else(|| env_var("GH_TOKEN").filter(|t| !t.trim().is_empty()))
                 .or_else(makingrest_tools::github::gh_cli_token)
         };
-        toolbox = toolbox.with_git(
-            !side_by_side,
-            token,
-            config.run.github_writes == Some(true),
-        );
+        toolbox = toolbox.with_git(!side_by_side, token, config.run.github_writes == Some(true));
     }
     toolbox
 }
@@ -1764,6 +1892,9 @@ fn cmd_say(args: SayArgs) -> Result<ExitCode, String> {
         no_research: false,
         re: false,
         no_re: false,
+        mode: None,
+        no_workbench: false,
+        workbench: false,
         state_dir: args.state_dir,
         quiet: args.quiet,
     })
@@ -2002,6 +2133,19 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
         ));
     }
     settings.run_dir = Some(run_dir.clone());
+    if let Some(mode) = args.mode.as_deref() {
+        let parsed: makingrest_wbcore::Mode = mode.parse().map_err(|e: String| e)?;
+        settings
+            .workbench
+            .get_or_insert_with(makingrest_wbcore::WorkbenchSettings::default)
+            .mode = parsed;
+    }
+    if args.no_workbench {
+        settings.workbench = None;
+    } else if args.workbench && settings.workbench.is_none() {
+        settings.workbench = Some(makingrest_wbcore::WorkbenchSettings::default());
+    }
+    prepare_workbench_env(&run_dir, &record.workdir, &args.run, &state_dir, &settings)?;
     note_run_dir(&run_dir);
     let spec = args
         .model
@@ -2933,7 +3077,11 @@ mod tests {
     #[test]
     fn research_follows_the_flag_and_the_config() {
         let config = Config::default();
-        assert!(!toolbox(&config, false, false, false).names().contains(&"web_search"));
+        assert!(
+            !toolbox(&config, false, false, false)
+                .names()
+                .contains(&"web_search")
+        );
         let with = toolbox(&config, true, false, false);
         assert!(with.names().contains(&"web_search"));
         assert!(with.names().contains(&"web_fetch"));
@@ -2942,7 +3090,11 @@ mod tests {
     #[test]
     fn git_tools_follow_the_config_the_folder_and_the_role() {
         let mut config = Config::default();
-        assert!(!toolbox(&config, false, false, false).names().contains(&"git_status"));
+        assert!(
+            !toolbox(&config, false, false, false)
+                .names()
+                .contains(&"git_status")
+        );
         let names = toolbox(&config, false, true, false).names();
         assert!(names.contains(&"git_commit"));
         // Pushing is off unless the config turns it on.
@@ -2951,8 +3103,16 @@ mod tests {
         assert!(side.contains(&"git_diff") && !side.contains(&"git_commit"));
         assert!(!side.contains(&"github"));
         config.run.github_writes = Some(true);
-        assert!(toolbox(&config, false, true, false).names().contains(&"git_push"));
-        assert!(!toolbox(&config, false, true, true).names().contains(&"git_push"));
+        assert!(
+            toolbox(&config, false, true, false)
+                .names()
+                .contains(&"git_push")
+        );
+        assert!(
+            !toolbox(&config, false, true, true)
+                .names()
+                .contains(&"git_push")
+        );
         config.run.git = Some(false);
         let none = toolbox(&config, false, true, false).names();
         assert!(!none.iter().any(|n| n.starts_with("git")));
