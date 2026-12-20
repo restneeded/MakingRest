@@ -47,7 +47,7 @@ try {
 
     # The agent ships with the static CRT so no VC runtime is needed on the game PC.
     Step 'Building the agent with the static CRT'
-    Native cargo rustc --release --locked -p makingrest-remote --bin makingrest-agent -- -C target-feature=+crt-static
+    Native cargo rustc --release --locked -p makingrest-remote --bin makingrest-agent '--' -C target-feature=+crt-static
     Check 'cargo rustc makingrest-agent'
 
     Step 'Staging the bundled payload'
