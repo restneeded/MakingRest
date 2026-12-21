@@ -460,6 +460,8 @@ mod tests {
             created_at: std::time::UNIX_EPOCH,
             updated_at: std::time::UNIX_EPOCH,
             project_id: Some("demo".into()),
+            game_id: None,
+            target_hash: None,
             ckey: None,
             pinned: false,
             distinct_runs: 0,

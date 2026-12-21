@@ -8,7 +8,9 @@
 pub mod address;
 pub mod error;
 pub mod ids;
+pub mod menu;
 pub mod mode;
+pub mod profile;
 pub mod prompt;
 pub mod session;
 pub mod source;
@@ -18,7 +20,16 @@ pub mod workbench;
 pub use address::{AddressRef, PointerPath, parse_hex};
 pub use error::{TypedFailure, WbResult, now_ms};
 pub use ids::{BinaryId, FieldId, ModuleId, Rva, SignatureId, StructId, Va, ValueType};
+pub use menu::{
+    DEFAULT_TEMPLATE_ID, MENU_SCHEMA, MenuAlign, MenuCanvas, MenuStyle, MenuTemplate, MenuWidget,
+    MenuWidgetKind,
+};
 pub use mode::Mode;
+pub use profile::{
+    ALL_RE_TOOLS, Capability, PROFILE_SCHEMA, ProfileGroup, ProfileInputs, ProfileItem,
+    ProfileView, TargetKindHint, ToolProfile, prompt_block, resolve, suggested_mode, update_note,
+    view,
+};
 pub use prompt::prompt;
 pub use session::{BinaryInfo, ProcessInfo, SESSION_SCHEMA, WorkbenchSession};
 pub use source::{Provenance, Source};

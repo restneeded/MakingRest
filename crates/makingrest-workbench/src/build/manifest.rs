@@ -30,6 +30,18 @@ pub struct ToolchainInfo {
     pub sysroot: Option<String>,
 }
 
+/// The menu template compiled into the overlay, with both hashes so a build can be tied
+/// back to the exact template the person picked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MenuArtifact {
+    pub template_id: String,
+    pub template_name: String,
+    pub template_path: String,
+    pub template_sha256: String,
+    pub header_path: String,
+    pub header_sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildManifest {
     pub schema: u32,
@@ -39,6 +51,9 @@ pub struct BuildManifest {
     pub artifacts: Vec<Artifact>,
     pub commands: Vec<BuildCommand>,
     pub built_at: u64,
+    /// Set when a menu template was compiled into the overlay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu: Option<MenuArtifact>,
 }
 
 impl BuildManifest {

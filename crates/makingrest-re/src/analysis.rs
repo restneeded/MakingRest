@@ -1,0 +1,1650 @@
+//! Direct binary analysis on bundled tools: local PE inspection, Ghidra headless for
+//! native decompilation and call graphs, capstone for assembly and patterns, dnSpyEx for
+//! managed types/C#/IL, and Detect It Easy for non-PE summaries.
+//!
+//! The `Analysis` trait keeps the tool routing injectable: the tests and the offline
+//! eval supply a deterministic fake engine, while runs use `DirectAnalysis`.
+
+use crate::backends::AnalysisTools;
+use crate::dotnet::{DotnetAnalysis, DotnetIndex};
+use crate::probe::{self, Pe};
+use crate::{AnalysisCounters, ReConfig};
+use makingrest_static::ghidra::{GhidraCounters, GhidraIndex, GhidraSession, XrefRow};
+use makingrest_static::{
+    self, PeFile, direct_call_xrefs, disasm, find_all, parse_pattern, rip_relative_xrefs, run_die,
+};
+use makingrest_wbcore::TypedFailure;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalysisTimeouts {
+    pub open: Duration,
+    pub call: Duration,
+    pub decompile: Duration,
+}
+
+/// A decompile request after the router has parsed its arguments.
+#[derive(Debug, Clone)]
+pub struct DecompileRequest {
+    pub path: PathBuf,
+    pub address: Option<u64>,
+    pub function: Option<String>,
+    pub view: String,
+    pub limit: Option<usize>,
+}
+
+/// A trace request (`call_graph`, `path`, or `feature`).
+#[derive(Debug, Clone, Default)]
+pub struct TraceRequest {
+    pub path: PathBuf,
+    pub mode: String,
+    pub start: Option<String>,
+    pub goal: Option<String>,
+    pub direction: Option<String>,
+    pub depth: Option<usize>,
+    pub limit: Option<usize>,
+    pub query: Option<String>,
+}
+
+/// Injectable analysis engine. All methods are read-only on the target.
+pub trait Analysis: Send + Sync + std::fmt::Debug {
+    /// Presence summary of the direct tools for `re_probe`.
+    fn tools(&self) -> Value;
+    fn inspect(
+        &self,
+        path: &Path,
+        view: &str,
+        filter: Option<&str>,
+        limit: Option<usize>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String>;
+    fn search(
+        &self,
+        path: &Path,
+        kind: &str,
+        query: &str,
+        limit: Option<usize>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String>;
+    fn decompile(&self, req: &DecompileRequest, cancel: &dyn Fn() -> bool)
+    -> Result<Value, String>;
+    fn trace(&self, req: &TraceRequest, cancel: &dyn Fn() -> bool) -> Result<Value, String>;
+    fn counters(&self) -> AnalysisCounters {
+        AnalysisCounters::default()
+    }
+}
+
+fn fail(e: TypedFailure) -> String {
+    format!("{} ({})", e.message, e.fix)
+}
+
+fn hex_num(v: u64) -> String {
+    format!("{v:#x}")
+}
+
+/// The managed assembly for a target: the file itself when it is a .NET PE, or Unity
+/// Mono's `Assembly-CSharp.dll` beside the game executable.
+pub fn dotnet_target(path: &Path) -> Option<PathBuf> {
+    if let Ok(pe) = Pe::open(path)
+        && pe.is_dotnet()
+    {
+        return Some(path.to_path_buf());
+    }
+    let dir = path.parent()?;
+    let stem = path.file_stem()?.to_str()?;
+    let managed = dir
+        .join(format!("{stem}_Data"))
+        .join("Managed")
+        .join("Assembly-CSharp.dll");
+    managed.is_file().then_some(managed)
+}
+
+fn parse_hex_text(text: &str) -> Option<u64> {
+    let t = text.trim();
+    let (digits, explicit) = if let Some(d) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"))
+    {
+        (d, true)
+    } else {
+        (t, false)
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    if !explicit && !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
+}
+
+fn normalize_rva(pe: &Pe, address: u64) -> u64 {
+    if address >= pe.image_base {
+        let rva = address - pe.image_base;
+        if rva == pe.entry_rva as u64 || pe.sections.iter().any(|s| s.contains_rva(rva)) {
+            return rva;
+        }
+    }
+    address
+}
+
+fn resolve_target_rva(pe: &Pe, text: &str, index: Option<&GhidraIndex>) -> Result<u64, String> {
+    if let Some((_, rva_part)) = text.rsplit_once('+')
+        && let Some(rva) = parse_hex_text(rva_part)
+    {
+        return Ok(normalize_rva(pe, rva));
+    }
+    if let Some(address) = parse_hex_text(text) {
+        return Ok(normalize_rva(pe, address));
+    }
+    if let Some(export) = pe
+        .export_details()
+        .into_iter()
+        .find(|e| e.name == text || e.name.eq_ignore_ascii_case(text))
+    {
+        return Ok(export.rva as u64);
+    }
+    if let Some(index) = index
+        && let Some(func) = index.by_name(text)
+    {
+        return Ok(func.entry_rva);
+    }
+    let mut suggestions: Vec<String> = Vec::new();
+    if let Some(index) = index {
+        let q = text.to_ascii_lowercase();
+        for f in &index.functions {
+            if f.name.to_ascii_lowercase().contains(&q) && suggestions.len() < 6 {
+                suggestions.push(format!("{} ({:#x})", f.name, f.entry_rva));
+            }
+        }
+    }
+    let hint = if suggestions.is_empty() {
+        String::new()
+    } else {
+        format!("; nearby: {}", suggestions.join(", "))
+    };
+    Err(format!(
+        "no function or export named `{text}`{hint}. A hex address (0x...) is also accepted; use re_search kind=symbols or procedures to find one"
+    ))
+}
+
+/// Ghidra-backed native analysis.
+#[derive(Debug, Clone)]
+pub struct GhidraAnalysis {
+    pub session: Arc<GhidraSession>,
+}
+
+impl GhidraAnalysis {
+    pub fn new(session: Arc<GhidraSession>) -> Self {
+        Self { session }
+    }
+
+    pub fn cached_index(&self, binary: &Path) -> Option<GhidraIndex> {
+        self.session.cached_index(binary)
+    }
+
+    pub fn index(&self, binary: &Path) -> Result<GhidraIndex, String> {
+        self.session.ensure_index(binary).map_err(fail)
+    }
+
+    pub fn decompile(
+        &self,
+        binary: &Path,
+        rva: u64,
+    ) -> Result<makingrest_static::GhidraFunction, String> {
+        self.session.decompile(binary, rva).map_err(fail)
+    }
+
+    pub fn xrefs(&self, binary: &Path, targets: &[u64]) -> Result<Vec<XrefRow>, String> {
+        self.session.xrefs(binary, targets).map_err(fail)
+    }
+
+    pub fn counters(&self) -> GhidraCounters {
+        self.session.counters()
+    }
+}
+
+/// Local, dependency-free analysis: PE views, strings, capstone disassembly, patterns,
+/// and Detect It Easy summaries.
+#[derive(Debug, Clone, Default)]
+pub struct LocalAnalysis {
+    pub die: Option<PathBuf>,
+}
+
+fn filter_match(filter: Option<&str>, text: &str) -> bool {
+    filter.is_none_or(|f| text.to_ascii_lowercase().contains(&f.to_ascii_lowercase()))
+}
+
+fn section_executable(section: &probe::Section) -> bool {
+    section.characteristics & 0x2000_0000 != 0
+}
+
+fn section_rows(pe: &Pe, filter: Option<&str>, limit: Option<usize>) -> Value {
+    let rows: Vec<Value> = pe
+        .sections
+        .iter()
+        .filter(|s| filter_match(filter, &s.name))
+        .take(limit.unwrap_or(256))
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "rva": hex_num(s.rva as u64),
+                "virtual_size": hex_num(s.virtual_size as u64),
+                "raw_offset": hex_num(s.raw_offset as u64),
+                "raw_size": s.raw_size,
+                "flags": s.flags(),
+                "characteristics": format!("{:#x}", s.characteristics),
+            })
+        })
+        .collect();
+    json!({"sections": rows})
+}
+
+fn imports_rows(pe: &Pe, filter: Option<&str>, limit: Option<usize>) -> Value {
+    let cap = limit.unwrap_or(probe::LIST_CAP);
+    let mut rows = Vec::new();
+    let mut total = 0usize;
+    for (delay, list) in [(false, pe.imports()), (true, pe.delayed_imports())] {
+        for (dll, names) in list {
+            let dll_match = filter_match(filter, &dll);
+            let names: Vec<String> = names
+                .into_iter()
+                .filter(|n| dll_match || filter_match(filter, n))
+                .collect();
+            if names.is_empty() && filter.is_some() {
+                continue;
+            }
+            total += names.len();
+            if rows.len() < cap {
+                rows.push(json!({"dll": dll, "functions": names, "delay": delay}));
+            }
+        }
+    }
+    json!({"imports": rows, "function_count": total})
+}
+
+fn exports_rows(pe: &Pe, filter: Option<&str>, limit: Option<usize>) -> Value {
+    let cap = limit.unwrap_or(probe::LIST_CAP);
+    let rows: Vec<Value> = pe
+        .export_details()
+        .into_iter()
+        .filter(|e| {
+            filter_match(filter, &e.name)
+                || e.forwarder
+                    .as_deref()
+                    .is_some_and(|f| filter_match(filter, f))
+        })
+        .take(cap)
+        .map(|e| {
+            let mut v = json!({
+                "name": e.name,
+                "ordinal": e.ordinal,
+                "rva": hex_num(e.rva as u64),
+                "va": hex_num(pe.image_base + e.rva as u64),
+            });
+            if let Some(fwd) = e.forwarder {
+                v["forwarder"] = json!(fwd);
+            }
+            v
+        })
+        .collect();
+    json!({"exports": rows})
+}
+
+impl LocalAnalysis {
+    fn die_summary(&self, path: &Path) -> Option<Value> {
+        let die = self.die.as_ref()?;
+        match run_die(die, path) {
+            Ok(report) => Some(json!({
+                "format": report.format,
+                "packer": report.packer,
+                "compiler": report.compiler,
+                "labels": report.labels,
+            })),
+            Err(e) => Some(json!({"error": e.message})),
+        }
+    }
+
+    pub fn project_paths(path: &Path) -> PathBuf {
+        path.to_path_buf()
+    }
+
+    pub fn strings_view(
+        &self,
+        path: &Path,
+        filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Value, String> {
+        let limit = limit.clamp(1, 20_000);
+        let (found, more) = probe::strings(path, 6, filter, limit)?;
+        let pe = Pe::open(path).ok();
+        let text: String = found
+            .iter()
+            .map(|(at, s)| {
+                if let Some(pe) = &pe
+                    && let Some(rva) = pe.offset_to_rva(*at)
+                {
+                    format!("{rva:#010x} {s}\n")
+                } else {
+                    format!("{at:#010x} {s}\n")
+                }
+            })
+            .collect();
+        Ok(json!({
+            "count": found.len(),
+            "more": more,
+            "strings": text,
+        }))
+    }
+
+    pub fn inspect(
+        &self,
+        path: &Path,
+        view: &str,
+        filter: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Value, String> {
+        match view {
+            "strings" => self.strings_view(path, filter, limit.unwrap_or(400)),
+            "summary" | "sections" | "imports" | "exports" | "load_config" | "resources"
+            | "entropy" => {
+                let pe = match Pe::open(path) {
+                    Ok(pe) => pe,
+                    Err(e) => {
+                        if view == "summary" {
+                            let p = probe::probe(path).map_err(image_error)?;
+                            let mut out = json!({
+                                "kind": p.kind,
+                                "size": p.size,
+                                "sha256": p.sha256,
+                                "arch": p.arch,
+                                "notes": p.notes,
+                            });
+                            if let Some(die) = self.die_summary(path) {
+                                out["die"] = die;
+                            }
+                            return Ok(out);
+                        }
+                        return Err(format!(
+                            "{view} view needs a PE file, but {}: {e}",
+                            path.display()
+                        ));
+                    }
+                };
+                let value = match view {
+                    "summary" => {
+                        let mut out = pe.summary();
+                        out["size"] = json!(pe.image_len());
+                        if let Some(die) = self.die_summary(path) {
+                            out["die"] = die;
+                        }
+                        out
+                    }
+                    "sections" => section_rows(&pe, filter, limit),
+                    "imports" => imports_rows(&pe, filter, limit),
+                    "exports" => exports_rows(&pe, filter, limit),
+                    "load_config" => {
+                        let cfg = pe.load_config();
+                        if cfg.as_object().is_some_and(|m| m.is_empty()) {
+                            json!({"load_config": Value::Null, "note": "no load config directory"})
+                        } else {
+                            cfg
+                        }
+                    }
+                    "resources" => {
+                        let cap = limit.unwrap_or(512);
+                        let rows: Vec<_> = pe
+                            .resources()
+                            .into_iter()
+                            .filter(|r| {
+                                filter_match(filter, &r.type_name) || filter_match(filter, &r.name)
+                            })
+                            .take(cap)
+                            .collect();
+                        json!({"resources": rows})
+                    }
+                    "entropy" => pe.entropy(),
+                    _ => unreachable!(),
+                };
+                Ok(value)
+            }
+            other => Err(format!(
+                "unknown view `{other}`; use summary, sections, imports, exports, strings, load_config, resources, entropy, types, or native"
+            )),
+        }
+    }
+
+    /// IDA-style byte pattern search over executable sections.
+    pub fn search_bytes(&self, path: &Path, pattern: &str, limit: usize) -> Result<Value, String> {
+        let sig = parse_pattern(pattern).map_err(fail)?;
+        let pe = Pe::open(path).map_err(image_error)?;
+        let limit = limit.clamp(1, 5000);
+        let mut matches = Vec::new();
+        let mut truncated = false;
+        for section in pe.sections.iter().filter(|s| section_executable(s)) {
+            let Some(bytes) =
+                pe.read_at_offset(section.raw_offset as u64, section.raw_size as usize)
+            else {
+                continue;
+            };
+            for at in find_all(&bytes, &sig) {
+                if matches.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+                let rva = section.rva as u64 + at as u64;
+                matches.push(json!({
+                    "rva": hex_num(rva),
+                    "va": hex_num(pe.image_base + rva),
+                }));
+            }
+            if truncated {
+                break;
+            }
+        }
+        Ok(json!({
+            "pattern": sig.pattern(),
+            "matches": matches,
+            "count": matches.len(),
+            "truncated": truncated,
+        }))
+    }
+
+    /// Disassembles every executable section and matches instruction text.
+    pub fn search_instructions(
+        &self,
+        path: &Path,
+        query: &str,
+        limit: usize,
+    ) -> Result<Value, String> {
+        let pe = Pe::open(path).map_err(image_error)?;
+        let arch = pe.machine_name();
+        if arch != "x86_64" && arch != "x86" {
+            return Err(format!(
+                "instruction search supports x86/x64 PE files; this target is {arch}"
+            ));
+        }
+        let needle = query.to_ascii_lowercase();
+        let limit = limit.clamp(1, 500);
+        let x64 = arch == "x86_64";
+        let mut rows = Vec::new();
+        let mut truncated = false;
+        for section in pe.sections.iter().filter(|s| section_executable(s)) {
+            if rows.len() >= limit {
+                truncated = true;
+                break;
+            }
+            let raw_len = (section.raw_size as usize).min(16 * 1024 * 1024);
+            let Some(bytes) = pe.read_at_offset(section.raw_offset as u64, raw_len) else {
+                continue;
+            };
+            let Ok(report) = disasm(&bytes, pe.image_base + section.rva as u64, x64) else {
+                continue;
+            };
+            for insn in report.instructions {
+                if insn.text.to_ascii_lowercase().contains(&needle) {
+                    if rows.len() >= limit {
+                        truncated = true;
+                        break;
+                    }
+                    let rva = insn.address.saturating_sub(pe.image_base);
+                    rows.push(json!({
+                        "rva": hex_num(rva),
+                        "va": hex_num(insn.address),
+                        "bytes": insn.bytes,
+                        "text": insn.text,
+                    }));
+                }
+            }
+        }
+        Ok(json!({
+            "instructions": rows,
+            "count": rows.len(),
+            "truncated": truncated,
+        }))
+    }
+
+    /// Disassembles `[start_rva, end_rva)` within one section.
+    pub fn disasm_range(
+        &self,
+        pe: &Pe,
+        start_rva: u64,
+        end_rva: u64,
+        limit: usize,
+    ) -> Result<Vec<Value>, String> {
+        let arch = pe.machine_name();
+        if arch != "x86_64" && arch != "x86" {
+            return Err(format!(
+                "capstone disassembly supports x86/x64 PE files; this target is {arch}"
+            ));
+        }
+        let Some(section) = pe.section_of(start_rva) else {
+            return Err(format!("rva {start_rva:#x} is not inside a section"));
+        };
+        let start_off = start_rva - section.rva as u64;
+        if start_off >= section.raw_size as u64 {
+            return Ok(Vec::new());
+        }
+        let max_end = section.rva as u64 + section.raw_size as u64;
+        let end_rva = end_rva.max(start_rva + 1).min(max_end);
+        let len = (end_rva - start_rva) as usize;
+        let Some(bytes) = pe.read_at_offset(section.raw_offset as u64 + start_off, len) else {
+            return Ok(Vec::new());
+        };
+        let report = disasm(&bytes, pe.image_base + start_rva, arch == "x86_64").map_err(fail)?;
+        let mut rows = Vec::new();
+        for insn in report.instructions.into_iter().take(limit) {
+            let rva = insn.address.saturating_sub(pe.image_base);
+            rows.push(json!({
+                "rva": hex_num(rva),
+                "va": hex_num(insn.address),
+                "bytes": insn.bytes,
+                "text": insn.text,
+            }));
+        }
+        Ok(rows)
+    }
+}
+
+fn image_error(e: String) -> String {
+    e
+}
+
+fn local_pe_xrefs(path: &Path, target_rva: u64) -> Result<Vec<XrefRow>, String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let pe = PeFile::parse(bytes).map_err(fail)?;
+    let mut rows: Vec<XrefRow> = direct_call_xrefs(&pe, target_rva)
+        .into_iter()
+        .map(|x| XrefRow {
+            from_rva: x.from_rva,
+            to_rva: target_rva,
+            kind: x.kind,
+        })
+        .collect();
+    rows.extend(
+        rip_relative_xrefs(&pe, target_rva)
+            .into_iter()
+            .map(|x| XrefRow {
+                from_rva: x.from_rva,
+                to_rva: target_rva,
+                kind: x.kind,
+            }),
+    );
+    rows.sort_by_key(|x| x.from_rva);
+    rows.dedup_by_key(|x| x.from_rva);
+    Ok(rows)
+}
+
+fn function_name_at(index: Option<&GhidraIndex>, rva: u64) -> Option<String> {
+    index
+        .and_then(|i| i.containing(rva))
+        .map(|f| f.name.clone())
+}
+
+fn index_suggestions(index: &GhidraIndex, query: &str, limit: usize) -> Vec<Value> {
+    let q = query.to_ascii_lowercase();
+    index
+        .functions
+        .iter()
+        .filter(|f| f.name.to_ascii_lowercase().contains(&q))
+        .take(limit)
+        .map(|f| {
+            json!({
+                "name": f.name,
+                "rva": hex_num(f.entry_rva),
+                "va": format!("{:#x}", f.entry_rva),
+                "source": "ghidra",
+            })
+        })
+        .collect()
+}
+
+/// The bundled-tool analysis engine used by runs.
+#[derive(Debug)]
+pub struct DirectAnalysis {
+    tools: AnalysisTools,
+    local: LocalAnalysis,
+    ghidra: Option<GhidraAnalysis>,
+    dotnet: DotnetAnalysis,
+    counters: Mutex<AnalysisCounters>,
+}
+
+impl DirectAnalysis {
+    pub fn from_config(cfg: &ReConfig) -> Self {
+        let tools = AnalysisTools::detect(cfg.ghidra.as_deref());
+        let local = LocalAnalysis {
+            die: tools.die.clone(),
+        };
+        let ghidra = tools.ghidra_tool().map(|tool| {
+            GhidraAnalysis::new(Arc::new(GhidraSession::new(
+                tool,
+                cfg.cache_dir.clone(),
+                cfg.open_timeout,
+                cfg.call_timeout,
+                cfg.decompile_timeout,
+            )))
+        });
+        let dotnet =
+            DotnetAnalysis::new(tools.dnspy.clone(), cfg.cache_dir.clone(), cfg.open_timeout);
+        Self {
+            tools,
+            local,
+            ghidra,
+            dotnet,
+            counters: Mutex::new(AnalysisCounters::default()),
+        }
+    }
+
+    pub fn with_parts(
+        tools: AnalysisTools,
+        ghidra: Option<GhidraAnalysis>,
+        dotnet: DotnetAnalysis,
+    ) -> Self {
+        let local = LocalAnalysis {
+            die: tools.die.clone(),
+        };
+        Self {
+            tools,
+            local,
+            ghidra,
+            dotnet,
+            counters: Mutex::new(AnalysisCounters::default()),
+        }
+    }
+
+    pub fn tools(&self) -> &AnalysisTools {
+        &self.tools
+    }
+
+    pub fn dotnet(&self) -> &DotnetAnalysis {
+        &self.dotnet
+    }
+
+    pub fn ghidra(&self) -> Option<&GhidraAnalysis> {
+        self.ghidra.as_ref()
+    }
+
+    fn ghidra_required(&self) -> Result<&GhidraAnalysis, String> {
+        self.ghidra.as_ref().ok_or_else(|| {
+            "Ghidra headless is not available in the payload; native decompilation and re_trace need it. Local PE views, strings, capstone assembly, and crash analysis still work".to_string()
+        })
+    }
+
+    fn counters_now(&self) -> AnalysisCounters {
+        let mut out = *self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(g) = &self.ghidra {
+            let c = g.counters();
+            out.analysis_runs = out.analysis_runs.saturating_add(c.analysis_runs);
+            out.cache_hits = out.cache_hits.saturating_add(c.cache_hits);
+        }
+        let d = self.dotnet.counters();
+        out.analysis_runs = out.analysis_runs.saturating_add(d.analysis_runs);
+        out.cache_hits = out.cache_hits.saturating_add(d.cache_hits);
+        out
+    }
+
+    fn dotnet_assembly(&self, path: &Path) -> Option<PathBuf> {
+        dotnet_target(path)
+    }
+
+    fn inspect_dotnet(
+        &self,
+        assembly: &Path,
+        view: &str,
+        filter: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Value, String> {
+        match view {
+            "types" => {
+                self.dotnet
+                    .inspect_types(assembly, filter, limit.unwrap_or(200).clamp(1, 1000))
+            }
+            "native" => {
+                self.dotnet
+                    .inspect_native(assembly, filter, limit.unwrap_or(200).clamp(1, 1000))
+            }
+            other => Err(format!("unknown managed view `{other}`")),
+        }
+    }
+
+    fn symbols_search(&self, path: &Path, query: &str, limit: usize) -> Result<Value, String> {
+        let q = query.to_ascii_lowercase();
+        let mut hits: Vec<String> = Vec::new();
+        if let Ok(pe) = Pe::open(path) {
+            for e in pe.export_details() {
+                if e.name.to_ascii_lowercase().contains(&q) {
+                    hits.push(format!("export {:#010x} {}", e.rva, e.name));
+                }
+            }
+            for (dll, names) in pe.imports().into_iter().chain(pe.delayed_imports()) {
+                for n in names {
+                    if n.to_ascii_lowercase().contains(&q) {
+                        hits.push(format!("import {dll}!{n}"));
+                    }
+                }
+            }
+        }
+        if let Some(assembly) = self.dotnet_assembly(path)
+            && let Ok(symbols) = self.dotnet.search_symbols(&assembly, query, limit)
+        {
+            hits.extend(symbols);
+        }
+        if let Some(ghidra) = &self.ghidra
+            && let Some(index) = ghidra.cached_index(path)
+        {
+            for f in index.functions {
+                if f.name.to_ascii_lowercase().contains(&q) && !f.name.starts_with("FUN_") {
+                    hits.push(format!("ghidra {:#010x} {}", f.entry_rva, f.name));
+                }
+                if hits.len() >= limit.saturating_mul(2) {
+                    break;
+                }
+            }
+        }
+        hits.dedup();
+        hits.truncate(limit);
+        Ok(json!({"symbols": hits, "count": hits.len()}))
+    }
+
+    fn procedures_search(&self, path: &Path, query: &str, limit: usize) -> Result<Value, String> {
+        let mut rows: Vec<Value> = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+        if let Some(assembly) = self.dotnet_assembly(path) {
+            match self.dotnet.search_procedures(&assembly, query, limit) {
+                Ok(found) => rows.extend(found),
+                Err(e) => notes.push(format!("dnSpyEx: {e}")),
+            }
+        }
+        if let Ok(pe) = Pe::open(path) {
+            if pe.is_dotnet() {
+                // Managed target handled above.
+            } else if let Some(ghidra) = &self.ghidra {
+                match ghidra.index(path) {
+                    Ok(index) => rows.extend(index_suggestions(
+                        &index,
+                        query,
+                        limit.saturating_sub(rows.len()),
+                    )),
+                    Err(e) => notes.push(format!("Ghidra: {e}")),
+                }
+            } else if self.dotnet_assembly(path).is_none() {
+                notes.push("Ghidra headless is not available; only local views work".into());
+            }
+        } else if let Some(ghidra) = &self.ghidra {
+            match ghidra.index(path) {
+                Ok(index) => rows.extend(index_suggestions(&index, query, limit)),
+                Err(e) => notes.push(format!("Ghidra: {e}")),
+            }
+        }
+        rows.truncate(limit);
+        let mut out = json!({"procedures": rows, "count": rows.len()});
+        if !notes.is_empty() {
+            out["notes"] = json!(notes);
+        }
+        if rows.is_empty()
+            && notes.iter().any(|n| n.contains("not available"))
+            && self.ghidra.is_none()
+        {
+            return Err(
+                "Ghidra headless is not available in the payload; reinstall MakingRest or use re_inspect/re_search strings"
+                    .into(),
+            );
+        }
+        Ok(out)
+    }
+
+    fn decompile_native(
+        &self,
+        req: &DecompileRequest,
+        pe: &Pe,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        let index: Option<GhidraIndex> =
+            self.ghidra.as_ref().and_then(|g| g.cached_index(&req.path));
+        let rva: u64 = if let Some(address) = req.address {
+            normalize_rva(pe, address)
+        } else if let Some(function) = &req.function {
+            resolve_target_rva(pe, function, index.as_ref())?
+        } else {
+            return Err("re_decompile needs `address` or `function`".into());
+        };
+        let known_index: Option<GhidraIndex> = if req.view == "pseudocode"
+            || req.view == "callers"
+            || req.view == "callees"
+            || req.view == "assembly"
+        {
+            match &self.ghidra {
+                Some(g) => g
+                    .cached_index(&req.path)
+                    .or_else(|| g.index(&req.path).ok())
+                    .or(index),
+                None => index,
+            }
+        } else {
+            index
+        };
+        let name = known_index
+            .as_ref()
+            .and_then(|i| i.containing(rva))
+            .map(|f| f.name.clone())
+            .or_else(|| {
+                req.function.clone().or_else(|| {
+                    pe.export_details()
+                        .into_iter()
+                        .find(|e| e.rva as u64 == rva)
+                        .map(|e| e.name)
+                })
+            })
+            .unwrap_or_else(|| format!("sub_{rva:x}"));
+        let va = pe.image_base + rva;
+        let cap = req.limit.unwrap_or(200).clamp(1, 2000);
+        match req.view.as_str() {
+            "pseudocode" => {
+                let ghidra = self.ghidra_required()?;
+                let func = ghidra.decompile(&req.path, rva)?;
+                Ok(json!({
+                    "function": func.name,
+                    "address": hex_num(va),
+                    "rva": hex_num(rva),
+                    "signature": func.signature,
+                    "pseudocode": func.pseudo_c.unwrap_or_default(),
+                }))
+            }
+            "assembly" => {
+                let (start, end) = match known_index.as_ref().and_then(|i| i.containing(rva)) {
+                    Some(f) => (f.entry_rva, f.end_rva.unwrap_or(f.entry_rva + 256)),
+                    None => (rva, rva + 256),
+                };
+                let instructions = self.local.disasm_range(pe, start, end, cap)?;
+                Ok(json!({
+                    "function": name,
+                    "address": hex_num(va),
+                    "rva": hex_num(rva),
+                    "instructions": instructions,
+                    "count": instructions.len(),
+                }))
+            }
+            "callers" => {
+                let mut rows: Vec<Value> = Vec::new();
+                let mut used_ghidra = false;
+                let mut note: Option<String> = None;
+                if let Some(ghidra) = &self.ghidra
+                    && !cancel()
+                {
+                    match ghidra.xrefs(&req.path, &[rva]) {
+                        Ok(refs) => {
+                            used_ghidra = true;
+                            for r in refs.into_iter().filter(|r| r.to_rva == rva) {
+                                let from_name = function_name_at(known_index.as_ref(), r.from_rva);
+                                rows.push(json!({
+                                    "from_rva": hex_num(r.from_rva),
+                                    "from_va": hex_num(pe.image_base + r.from_rva),
+                                    "function": from_name,
+                                    "kind": r.kind,
+                                    "source": "ghidra",
+                                }));
+                            }
+                        }
+                        Err(e) => note = Some(format!("Ghidra xrefs unavailable: {e}")),
+                    }
+                }
+                if !used_ghidra {
+                    match local_pe_xrefs(&req.path, rva) {
+                        Ok(refs) => {
+                            for r in refs {
+                                let from_name = function_name_at(known_index.as_ref(), r.from_rva);
+                                rows.push(json!({
+                                    "from_rva": hex_num(r.from_rva),
+                                    "from_va": hex_num(pe.image_base + r.from_rva),
+                                    "function": from_name,
+                                    "kind": r.kind,
+                                    "source": "local-pe",
+                                }));
+                            }
+                        }
+                        Err(e) => {
+                            if note.is_none() {
+                                note = Some(format!("local xref scan failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                rows.sort_by_key(|v| v["from_rva"].as_str().map(str::to_string));
+                rows.truncate(cap);
+                let mut out = json!({
+                    "function": name,
+                    "address": hex_num(va),
+                    "rva": hex_num(rva),
+                    "callers": rows,
+                    "count": rows.len(),
+                });
+                if let Some(note) = note {
+                    out["note"] = json!(note);
+                }
+                Ok(out)
+            }
+            "callees" => {
+                let mut rows: Vec<Value> = Vec::new();
+                let mut note: Option<String> = None;
+                let mut used_ghidra = false;
+                if let Some(ghidra) = &self.ghidra
+                    && !cancel()
+                {
+                    match ghidra.decompile(&req.path, rva) {
+                        Ok(func) => {
+                            used_ghidra = true;
+                            for (i, target) in func.callees.iter().enumerate() {
+                                let target = *target;
+                                let target_name = func
+                                    .callee_names
+                                    .get(i)
+                                    .filter(|n| !n.is_empty())
+                                    .cloned()
+                                    .or_else(|| function_name_at(known_index.as_ref(), target))
+                                    .or_else(|| {
+                                        pe.export_details()
+                                            .into_iter()
+                                            .find(|e| e.rva as u64 == target)
+                                            .map(|e| e.name)
+                                    })
+                                    .unwrap_or_else(|| format!("sub_{target:x}"));
+                                rows.push(json!({
+                                    "rva": hex_num(target),
+                                    "va": hex_num(pe.image_base + target),
+                                    "name": target_name,
+                                    "source": "ghidra",
+                                }));
+                            }
+                        }
+                        Err(e) => note = Some(format!("Ghidra callees unavailable: {e}")),
+                    }
+                }
+                if !used_ghidra {
+                    // Capstone call-target fallback.
+                    let (start, end) = match known_index.as_ref().and_then(|i| i.containing(rva)) {
+                        Some(f) => (f.entry_rva, f.end_rva.unwrap_or(f.entry_rva + 256)),
+                        None => (rva, rva + 256),
+                    };
+                    if let Ok(instructions) = self.local.disasm_range(pe, start, end, 512) {
+                        for insn in instructions {
+                            let text = insn["text"].as_str().unwrap_or("");
+                            if !text.starts_with("call ") {
+                                continue;
+                            }
+                            let Some(arg) = text.split_whitespace().nth(1) else {
+                                continue;
+                            };
+                            let Some(target_va) = parse_hex_text(arg) else {
+                                continue;
+                            };
+                            if target_va < pe.image_base {
+                                continue;
+                            }
+                            let target = target_va - pe.image_base;
+                            if target == rva || rows.iter().any(|r| r["rva"] == hex_num(target)) {
+                                continue;
+                            }
+                            let target_name = function_name_at(known_index.as_ref(), target)
+                                .or_else(|| pe.nearest_export(target as u32))
+                                .unwrap_or_else(|| format!("sub_{target:x}"));
+                            rows.push(json!({
+                                "rva": hex_num(target),
+                                "va": hex_num(target_va),
+                                "name": target_name,
+                                "source": "capstone",
+                            }));
+                        }
+                    }
+                    if note.is_none() && self.ghidra.is_none() {
+                        note = Some("Ghidra headless is not available; callees are from a capstone call-target scan".into());
+                    }
+                }
+                rows.truncate(cap);
+                let mut out = json!({
+                    "function": name,
+                    "address": hex_num(va),
+                    "rva": hex_num(rva),
+                    "callees": rows,
+                    "count": rows.len(),
+                });
+                if let Some(note) = note {
+                    out["note"] = json!(note);
+                }
+                Ok(out)
+            }
+            other => Err(format!(
+                "unknown view `{other}`; use pseudocode, assembly, callers, or callees"
+            )),
+        }
+    }
+
+    fn dotnet_decompile(
+        &self,
+        assembly: &Path,
+        function: &str,
+        view: &str,
+    ) -> Result<Value, String> {
+        self.dotnet.decompile(assembly, function, view)
+    }
+
+    fn resolve_trace_starts(
+        &self,
+        pe: &Pe,
+        index: &GhidraIndex,
+        text: &str,
+    ) -> Result<(u64, String), String> {
+        let rva = resolve_target_rva(pe, text, Some(index))?;
+        let name = index
+            .containing(rva)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| format!("sub_{rva:x}"));
+        Ok((rva, name))
+    }
+
+    fn adjacency(
+        index: &GhidraIndex,
+        direction: &str,
+    ) -> (HashMap<u64, Vec<u64>>, BTreeMap<u64, String>) {
+        let names: BTreeMap<u64, String> = index
+            .functions
+            .iter()
+            .map(|f| (f.entry_rva, f.name.clone()))
+            .collect();
+        let mut adj: HashMap<u64, Vec<u64>> = HashMap::new();
+        for f in &index.functions {
+            match direction {
+                "callers" => {
+                    for callee in &f.callees {
+                        adj.entry(*callee).or_default().push(f.entry_rva);
+                    }
+                }
+                _ => {
+                    adj.entry(f.entry_rva)
+                        .or_default()
+                        .extend(f.callees.iter().copied());
+                }
+            }
+        }
+        for list in adj.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        (adj, names)
+    }
+
+    fn trace_call_graph(
+        &self,
+        pe: &Pe,
+        index: &GhidraIndex,
+        req: &TraceRequest,
+    ) -> Result<Value, String> {
+        let start_text = req
+            .start
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("re_trace call_graph needs `start` (a symbol name or hex address)")?;
+        let (start_rva, start_name) = self.resolve_trace_starts(pe, index, start_text)?;
+        let direction = req.direction.as_deref().unwrap_or("callers");
+        if direction != "callers" && direction != "callees" {
+            return Err(format!(
+                "unknown direction `{direction}`; use callers or callees"
+            ));
+        }
+        let depth = req.depth.unwrap_or(1).clamp(1, 4);
+        let limit = req.limit.unwrap_or(100).clamp(1, 2000);
+        let (adj, names) = Self::adjacency(index, direction);
+        let mut nodes: Vec<Value> = Vec::new();
+        let mut edges: Vec<Value> = Vec::new();
+        let mut seen: BTreeSet<u64> = BTreeSet::new();
+        let mut queue: VecDeque<(u64, usize)> = VecDeque::new();
+        seen.insert(start_rva);
+        queue.push_back((start_rva, 0));
+        let mut truncated = false;
+        while let Some((rva, d)) = queue.pop_front() {
+            let resolved = names.contains_key(&rva);
+            let name = names
+                .get(&rva)
+                .cloned()
+                .unwrap_or_else(|| format!("sub_{rva:x}"));
+            if nodes.len() >= limit {
+                truncated = true;
+                break;
+            }
+            nodes.push(json!({
+                "rva": hex_num(rva),
+                "va": hex_num(pe.image_base + rva),
+                "name": name,
+                "depth": d,
+                "resolved": resolved,
+            }));
+            if d >= depth {
+                continue;
+            }
+            if let Some(next_list) = adj.get(&rva) {
+                for next in next_list {
+                    if seen.insert(*next) {
+                        queue.push_back((*next, d + 1));
+                    }
+                    if edges.len() < limit.saturating_mul(4) {
+                        edges.push(json!({
+                            "from_rva": hex_num(if direction == "callers" { *next } else { rva }),
+                            "to_rva": hex_num(if direction == "callers" { rva } else { *next }),
+                            "resolved": names.contains_key(next),
+                        }));
+                    } else {
+                        truncated = true;
+                    }
+                }
+            }
+        }
+        Ok(json!({
+            "mode": "call_graph",
+            "start": {"rva": hex_num(start_rva), "va": hex_num(pe.image_base + start_rva), "name": start_name},
+            "direction": direction,
+            "depth": depth,
+            "nodes": nodes,
+            "edges": edges,
+            "truncated": truncated,
+            "note": "edges come from Ghidra's resolved calls; indirect calls Ghidra did not resolve are not enumerated, and unresolved target nodes have resolved=false",
+        }))
+    }
+
+    fn trace_path(
+        &self,
+        pe: &Pe,
+        index: &GhidraIndex,
+        req: &TraceRequest,
+    ) -> Result<Value, String> {
+        let start_text = req
+            .start
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("re_trace path needs `start`")?;
+        let goal_text = req
+            .goal
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("re_trace path needs `goal`")?;
+        let (start_rva, start_name) = self.resolve_trace_starts(pe, index, start_text)?;
+        let (goal_rva, goal_name) = self.resolve_trace_starts(pe, index, goal_text)?;
+        let direction = req.direction.as_deref().unwrap_or("callees");
+        if direction != "callers" && direction != "callees" {
+            return Err(format!(
+                "unknown direction `{direction}`; use callers or callees"
+            ));
+        }
+        let max_depth = req.depth.unwrap_or(6).clamp(1, 8);
+        let limit = req.limit.unwrap_or(500).clamp(1, 5000);
+        let (adj, names) = Self::adjacency(index, direction);
+        let mut parent: HashMap<u64, u64> = HashMap::new();
+        let mut seen: BTreeSet<u64> = BTreeSet::new();
+        let mut queue: VecDeque<(u64, usize)> = VecDeque::new();
+        seen.insert(start_rva);
+        queue.push_back((start_rva, 0));
+        let mut visited = 0usize;
+        while let Some((rva, d)) = queue.pop_front() {
+            visited += 1;
+            if visited > limit {
+                break;
+            }
+            if rva == goal_rva {
+                break;
+            }
+            if d >= max_depth {
+                continue;
+            }
+            if let Some(list) = adj.get(&rva) {
+                for next in list {
+                    if seen.insert(*next) {
+                        parent.insert(*next, rva);
+                        queue.push_back((*next, d + 1));
+                    }
+                }
+            }
+        }
+        let base = json!({
+            "mode": "path",
+            "from": {"rva": hex_num(start_rva), "va": hex_num(pe.image_base + start_rva), "name": start_name},
+            "to": {"rva": hex_num(goal_rva), "va": hex_num(pe.image_base + goal_rva), "name": goal_name},
+            "direction": direction,
+        });
+        if !seen.contains(&goal_rva) {
+            let mut out = base;
+            out["found"] = json!(false);
+            out["path"] = json!([]);
+            out["unknown"] = json!(
+                "no observed call path in the cached function index; an edge may be indirect (not resolved by Ghidra), past the depth limit, or the start/goal may be outside the index. Try re_trace feature or re_search procedures."
+            );
+            return Ok(out);
+        }
+        let mut chain = vec![goal_rva];
+        let mut cur = goal_rva;
+        while cur != start_rva {
+            let Some(p) = parent.get(&cur).copied() else {
+                break;
+            };
+            chain.push(p);
+            cur = p;
+        }
+        chain.reverse();
+        let path: Vec<Value> = chain
+            .iter()
+            .enumerate()
+            .map(|(i, rva)| {
+                let name = names
+                    .get(rva)
+                    .cloned()
+                    .unwrap_or_else(|| format!("sub_{rva:x}"));
+                let mut v = json!({
+                    "rva": hex_num(*rva),
+                    "va": hex_num(pe.image_base + *rva),
+                    "name": name,
+                    "step": i,
+                });
+                if i + 1 < chain.len() {
+                    v["next_rva"] = json!(hex_num(chain[i + 1]));
+                }
+                v
+            })
+            .collect();
+        let mut out = base;
+        out["found"] = json!(true);
+        out["path"] = json!(path);
+        out["length"] = json!(chain.len().saturating_sub(1));
+        Ok(out)
+    }
+
+    fn trace_feature(
+        &self,
+        pe: &Pe,
+        index: &GhidraIndex,
+        req: &TraceRequest,
+    ) -> Result<Value, String> {
+        let query = req
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .ok_or("re_trace feature needs `query` (a literal name, string, or symbol fragment)")?;
+        let limit = req.limit.unwrap_or(100).clamp(1, 1000);
+        let q = query.to_ascii_lowercase();
+        let mut matches: Vec<Value> = Vec::new();
+        let mut matched_rvas: Vec<u64> = Vec::new();
+        let mut add_match = |kind: &str, rva: u64, label: String| {
+            if matches.len() >= limit || matched_rvas.contains(&rva) {
+                return;
+            }
+            matched_rvas.push(rva);
+            matches.push(json!({
+                "kind": kind,
+                "rva": hex_num(rva),
+                "va": hex_num(pe.image_base + rva),
+                "text": label,
+            }));
+        };
+        for f in &index.functions {
+            if f.name.to_ascii_lowercase().contains(&q) {
+                add_match("function", f.entry_rva, f.name.clone());
+            }
+        }
+        for e in pe.export_details() {
+            if e.name.to_ascii_lowercase().contains(&q) {
+                add_match("export", e.rva as u64, e.name);
+            }
+        }
+        if let Ok((found, _)) = probe::strings(&req.path, 4, Some(query), limit.min(200)) {
+            for (at, text) in found {
+                if let Some(rva) = pe.offset_to_rva(at) {
+                    add_match("string", rva as u64, text);
+                }
+            }
+        }
+        if matches.len() >= limit {
+            // Still search the collected targets for references.
+        }
+        let mut references: Vec<Value> = Vec::new();
+        let mut unknowns: Vec<String> = Vec::new();
+        if !matched_rvas.is_empty() {
+            let targets: Vec<u64> = matched_rvas.iter().copied().take(64).collect();
+            let mut used_ghidra = false;
+            if let Some(ghidra) = &self.ghidra {
+                match ghidra.xrefs(&req.path, &targets) {
+                    Ok(rows) => {
+                        used_ghidra = true;
+                        let mut refs: Vec<Value> = rows
+                            .into_iter()
+                            .map(|r| {
+                                let caller = index
+                                    .containing(r.from_rva)
+                                    .map(|f| f.name.clone());
+                                json!({
+                                    "to_rva": hex_num(r.to_rva),
+                                    "from_rva": hex_num(r.from_rva),
+                                    "from_va": hex_num(pe.image_base + r.from_rva),
+                                    "caller": caller,
+                                    "kind": r.kind,
+                                    "source": "ghidra",
+                                })
+                            })
+                            .collect();
+                        refs.sort_by_key(|v| {
+                            (v["to_rva"].as_str().unwrap_or("").to_string(),
+                             v["from_rva"].as_str().unwrap_or("").to_string())
+                        });
+                        references.extend(refs);
+                    }
+                    Err(e) => unknowns.push(format!(
+                        "Ghidra batch xrefs failed: {e}; references are from the local direct-call/RIP scan only"
+                    )),
+                }
+            } else {
+                unknowns.push(
+                    "Ghidra headless is not available; references are from the local direct-call/RIP scan only".into(),
+                );
+            }
+            if !used_ghidra {
+                for target in &targets {
+                    if let Ok(rows) = local_pe_xrefs(&req.path, *target) {
+                        for r in rows {
+                            let caller = index.containing(r.from_rva).map(|f| f.name.clone());
+                            references.push(json!({
+                                "to_rva": hex_num(r.to_rva),
+                                "from_rva": hex_num(r.from_rva),
+                                "from_va": hex_num(pe.image_base + r.from_rva),
+                                "caller": caller,
+                                "kind": r.kind,
+                                "source": "local-pe",
+                            }));
+                        }
+                    }
+                }
+                references.sort_by_key(|v| {
+                    (
+                        v["to_rva"].as_str().unwrap_or("").to_string(),
+                        v["from_rva"].as_str().unwrap_or("").to_string(),
+                    )
+                });
+                references.dedup_by_key(|v| {
+                    (
+                        v["to_rva"].as_str().unwrap_or("").to_string(),
+                        v["from_rva"].as_str().unwrap_or("").to_string(),
+                    )
+                });
+            }
+        }
+        references.truncate(limit.saturating_mul(4));
+        let mut out = json!({
+            "mode": "feature",
+            "query": query,
+            "matches": matches,
+            "references": references,
+            "count": matches.len(),
+            "reference_count": references.len(),
+        });
+        if !unknowns.is_empty() {
+            out["unknowns"] = json!(unknowns);
+        }
+        Ok(out)
+    }
+}
+
+impl Analysis for DirectAnalysis {
+    fn tools(&self) -> Value {
+        self.tools.summary()
+    }
+
+    fn inspect(
+        &self,
+        path: &Path,
+        view: &str,
+        filter: Option<&str>,
+        limit: Option<usize>,
+        _cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        match view {
+            "types" | "native" => {
+                let assembly = self.dotnet_assembly(path).ok_or_else(|| {
+                    format!(
+                        "{} is not a .NET assembly (and no Unity Mono Assembly-CSharp.dll was found beside it)",
+                        path.display()
+                    )
+                })?;
+                self.inspect_dotnet(&assembly, view, filter, limit)
+            }
+            other => self.local.inspect(path, other, filter, limit),
+        }
+    }
+
+    fn search(
+        &self,
+        path: &Path,
+        kind: &str,
+        query: &str,
+        limit: Option<usize>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        let _ = cancel;
+        match kind {
+            "strings" => self
+                .local
+                .strings_view(path, Some(query), limit.unwrap_or(200)),
+            "symbols" => self.symbols_search(path, query, limit.unwrap_or(500)),
+            "procedures" => self.procedures_search(path, query, limit.unwrap_or(100)),
+            "instructions" => self
+                .local
+                .search_instructions(path, query, limit.unwrap_or(100)),
+            "bytes" => self.local.search_bytes(path, query, limit.unwrap_or(100)),
+            other => Err(format!(
+                "unknown search kind `{other}`; use strings, symbols, procedures, instructions, or bytes"
+            )),
+        }
+    }
+
+    fn decompile(
+        &self,
+        req: &DecompileRequest,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        let view = if req.view.is_empty() {
+            "pseudocode"
+        } else {
+            req.view.as_str()
+        };
+        let pe = Pe::open(&req.path).ok();
+        let assembly = self.dotnet_assembly(&req.path);
+        if let Some(assembly) = &assembly
+            && req.address.is_none()
+            && let Some(function) = &req.function
+        {
+            let is_direct_assembly = pe.as_ref().is_some_and(|p| p.is_dotnet())
+                || req
+                    .path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"));
+            match self.dotnet_decompile(assembly, function, view) {
+                Ok(value) => return Ok(value),
+                Err(e) if is_direct_assembly => return Err(e),
+                Err(_) => { /* Unity Mono game exe: fall through to native analysis */ }
+            }
+        }
+        let pe = pe.ok_or_else(|| {
+            format!(
+                "re_decompile reads PE/.NET files; {} is not a readable PE image",
+                req.path.display()
+            )
+        })?;
+        self.decompile_native(req, &pe, cancel)
+    }
+
+    fn trace(&self, req: &TraceRequest, cancel: &dyn Fn() -> bool) -> Result<Value, String> {
+        let _ = cancel;
+        let ghidra = self.ghidra_required()?;
+        let pe = Pe::open(&req.path).map_err(|e| {
+            format!(
+                "re_trace reads PE files from the cached Ghidra function index; {}: {e}",
+                req.path.display()
+            )
+        })?;
+        let index = ghidra.index(&req.path)?;
+        match req.mode.as_str() {
+            "call_graph" => self.trace_call_graph(&pe, &index, req),
+            "path" => self.trace_path(&pe, &index, req),
+            "feature" => self.trace_feature(&pe, &index, req),
+            other => Err(format!(
+                "unknown trace mode `{other}`; use call_graph, path, or feature"
+            )),
+        }
+    }
+
+    fn counters(&self) -> AnalysisCounters {
+        self.counters_now()
+    }
+}
+
+/// A managed utility used by tests and docs: full type list from an already-cached
+/// directory.
+pub fn cached_dotnet_index(cache_dir: &Path) -> Result<DotnetIndex, String> {
+    DotnetIndex::load(cache_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::tests::tiny_pe;
+    use std::time::Duration;
+
+    fn never() -> bool {
+        false
+    }
+
+    fn local_only() -> DirectAnalysis {
+        let tools = AnalysisTools::default();
+        let dotnet = DotnetAnalysis::new(None, std::env::temp_dir(), Duration::from_secs(1));
+        DirectAnalysis::with_parts(tools, None, dotnet)
+    }
+
+    #[test]
+    fn local_inspect_views_read_a_pe() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("game.exe");
+        std::fs::write(&exe, tiny_pe(false)).unwrap();
+        let engine = local_only();
+        let summary = engine.inspect(&exe, "summary", None, None, &never).unwrap();
+        assert_eq!(summary["machine"], "x86_64");
+        assert_eq!(summary["entry_rva"], "0x1000");
+        assert!(!summary["sections"].as_array().unwrap().is_empty());
+        let imports = engine.inspect(&exe, "imports", None, None, &never).unwrap();
+        assert_eq!(imports["imports"][0]["dll"], "KERNEL32.dll");
+        assert_eq!(imports["imports"][0]["delay"], false);
+        let exports = engine.inspect(&exe, "exports", None, None, &never).unwrap();
+        assert_eq!(exports["exports"][0]["name"], "UpdateTick");
+        assert_eq!(exports["exports"][0]["rva"], "0x1010");
+        let sections = engine
+            .inspect(&exe, "sections", None, None, &never)
+            .unwrap();
+        assert_eq!(sections["sections"][0]["name"], ".text");
+        let entropy = engine.inspect(&exe, "entropy", None, None, &never).unwrap();
+        assert!(entropy["file"]["entropy"].as_f64().unwrap() > 0.0);
+        let strings = engine
+            .inspect(&exe, "strings", Some("hello"), None, &never)
+            .unwrap();
+        assert!(
+            strings["strings"]
+                .as_str()
+                .unwrap()
+                .contains("Hello strings")
+        );
+        let err = engine.inspect(&exe, "rea", None, None, &never).unwrap_err();
+        assert!(err.contains("unknown view"), "{err}");
+    }
+
+    #[test]
+    fn byte_and_instruction_search_use_capstone_and_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("game.exe");
+        let mut bytes = tiny_pe(false);
+        // Put `mov eax, 1; ret` in .text at RVA 0x1020 (file offset 0x220).
+        let code = [0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3];
+        bytes[0x220..0x226].copy_from_slice(&code);
+        std::fs::write(&exe, bytes).unwrap();
+        let engine = local_only();
+        let found = engine
+            .search(&exe, "bytes", "B8 ?? 00 00 00 C3", None, &never)
+            .unwrap();
+        assert_eq!(found["count"], 1, "{found}");
+        assert_eq!(found["matches"][0]["rva"], "0x1020");
+        let insns = engine
+            .search(&exe, "instructions", "mov eax", None, &never)
+            .unwrap();
+        assert!(insns["count"].as_u64().unwrap() >= 1, "{insns}");
+        assert!(
+            insns["instructions"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("mov")
+        );
+        let bad = engine
+            .search(&exe, "bytes", "zz", None, &never)
+            .unwrap_err();
+        assert!(
+            bad.contains("hex byte") || bad.contains("not a hex"),
+            "{bad}"
+        );
+    }
+
+    #[test]
+    fn symbols_and_assembly_work_without_ghidra() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("game.exe");
+        let mut bytes = tiny_pe(false);
+        bytes[0x220..0x224].copy_from_slice(&[0x90, 0x90, 0x90, 0xc3]);
+        std::fs::write(&exe, bytes).unwrap();
+        let engine = local_only();
+        let syms = engine
+            .search(&exe, "symbols", "tick", None, &never)
+            .unwrap();
+        assert!(syms["symbols"][0].as_str().unwrap().contains("UpdateTick"));
+        let req = DecompileRequest {
+            path: exe.clone(),
+            address: Some(0x140001010),
+            function: None,
+            view: "assembly".into(),
+            limit: Some(10),
+        };
+        let out = engine.decompile(&req, &never).unwrap();
+        assert_eq!(out["rva"], "0x1010");
+        assert!(!out["instructions"].as_array().unwrap().is_empty());
+        let callers = DecompileRequest {
+            path: exe.clone(),
+            address: Some(0x1010),
+            function: None,
+            view: "callers".into(),
+            limit: None,
+        };
+        let out = engine.decompile(&callers, &never).unwrap();
+        assert!(out["callers"].as_array().unwrap().is_empty());
+        assert_eq!(out["function"], "UpdateTick");
+        let pseudocode = DecompileRequest {
+            path: exe,
+            address: Some(0x1010),
+            function: None,
+            view: "pseudocode".into(),
+            limit: None,
+        };
+        let err = engine.decompile(&pseudocode, &never).unwrap_err();
+        assert!(err.contains("Ghidra"), "{err}");
+        let no_trace = TraceRequest {
+            path: dir.path().join("game.exe"),
+            mode: "call_graph".into(),
+            start: Some("UpdateTick".into()),
+            ..TraceRequest::default()
+        };
+        let err = engine.trace(&no_trace, &never).unwrap_err();
+        assert!(err.contains("Ghidra"), "{err}");
+    }
+}

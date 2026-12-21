@@ -1,66 +1,56 @@
-//! The MakingRest reverse engineering toolpack.
+//! Direct binary analysis tools for MakingRest.
 //!
-//! Ten small tools stand in for REA's hundreds. `re_probe`, `re_inspect` and string
-//! search answer from the file itself with no server at all. The rest go through a thin
-//! stdio MCP client to a locally installed `rea-agents`, started on first use, whose
-//! tool list is cached on disk and filtered to the families the probed target needs.
-//! Results over a byte cap are written to the session's scratch folder and the model
-//! gets an outline with a handle, so REA's large evidence graphs and full crash stack
-//! walks never fill the context. The tool definitions themselves never change with the
-//! target, so the provider's prompt cache stays warm.
+//! Nine model-facing tools cover probing, local PE views, search, decompilation with
+//! bundled Ghidra or dnSpyEx, call-graph/path/feature tracing, evidence persistence, and
+//! crash diagnosis. Analysis runs on bundled tools only: no Node.js and no external
+//! agent runtime. Large results spill to the run's scratch folder behind `rs_...`
+//! handles.
 
+pub mod analysis;
 pub mod backends;
-pub mod catalog;
-pub mod components;
 pub mod crash;
 pub mod crashlogs;
-pub mod mcp;
-#[doc(hidden)]
-pub mod mock;
+pub mod dotnet;
 pub mod probe;
 mod router;
-pub mod setup;
 pub mod spill;
 
-pub use backends::{Backends, Overrides};
-pub use catalog::{Catalog, Family, ToolInfo};
-pub use mcp::{McpClient, McpError, ServerCommand};
-pub use router::{ReOutput, ReSpec, ReStats, ReToolkit, TOOL_NAMES, specs};
+pub use analysis::{
+    Analysis, AnalysisTimeouts, DecompileRequest, DirectAnalysis, GhidraAnalysis, LocalAnalysis,
+    TraceRequest, dotnet_target,
+};
+pub use backends::AnalysisTools;
+pub use dotnet::{DotnetAnalysis, DotnetIndex};
+pub use router::{ReOutput, ReSpec, ReStats, ReToolkit, TOOL_NAMES, specs, specs_for};
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// The `rea-agents` version the managed install pins.
-pub const REA_VERSION: &str = "7.1.0";
-/// The npm package.
-pub const REA_PACKAGE: &str = "rea-agents";
+/// Analysis counters for the eval and run debrief.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AnalysisCounters {
+    pub analysis_runs: u32,
+    pub cache_hits: u32,
+}
 
-/// How the toolpack runs.
+/// How the analysis toolpack runs.
 #[derive(Debug, Clone)]
 pub struct ReConfig {
-    /// The managed install: `%LOCALAPPDATA%\MakingRest\tools\rea` by default.
-    pub install_dir: PathBuf,
     /// Where large results are written. One folder per run.
     pub scratch_dir: PathBuf,
-    /// A server command to use instead of the managed install, such as a mock in tests
-    /// or a REA checkout.
-    pub server: Option<ServerCommand>,
-    pub overrides: Overrides,
+    /// Persistent analysis caches (`ghidra-v2/`, `dotnet-v1/`), normally
+    /// `<state_dir>/cache`.
+    pub cache_dir: PathBuf,
+    /// A `[re] ghidra` install folder overriding the bundled Ghidra.
+    pub ghidra: Option<PathBuf>,
     /// Most bytes of one result sent to the model.
     pub max_output_bytes: usize,
-    /// Longest one REA call may take, other than opening and decompiling.
+    /// Longest one non-decompile call (xrefs, index, IL) may take.
     pub call_timeout: Duration,
-    /// Longest decompiling or analyzing one function may take. A large or tangled one
-    /// keeps the decompiler busy far longer than any other call but opening.
+    /// Longest decompiling one function may take.
     pub decompile_timeout: Duration,
-    /// Longest opening a binary may take. REA analyzes the whole program then, which for
-    /// a large one takes far longer than any other call.
+    /// Longest importing/analyzing one binary or building a dnSpy project may take.
     pub open_timeout: Duration,
-    /// Longest the server may take to start and answer `initialize`.
-    pub start_timeout: Duration,
-    /// Also tell REA which tool families to load (`REA_MCP_TOOL_FAMILIES`). The
-    /// toolpack filters on its own side either way.
-    pub server_side_families: bool,
     /// The run, recorded with each piece of evidence.
     pub run_id: Option<String>,
     /// The memory database that holds the evidence index, shared by a planner and its
@@ -73,73 +63,26 @@ pub struct ReConfig {
 impl ReConfig {
     pub fn new(scratch_dir: impl Into<PathBuf>) -> Self {
         Self {
-            install_dir: default_install_dir(),
             scratch_dir: scratch_dir.into(),
-            server: None,
-            overrides: Overrides::default(),
+            cache_dir: makingrest_wbcore::state_dir().join("cache"),
+            ghidra: None,
             max_output_bytes: spill::DEFAULT_CAP_BYTES,
             call_timeout: Duration::from_secs(600),
             decompile_timeout: Duration::from_secs(1800),
             open_timeout: Duration::from_secs(1200),
-            start_timeout: Duration::from_secs(90),
-            server_side_families: false,
             run_id: None,
             memory_db: None,
             log_dirs: Vec::new(),
         }
     }
 
-    /// The REA entry script inside the managed install.
-    pub fn rea_script(&self) -> PathBuf {
-        self.install_dir
-            .join("node_modules")
-            .join(REA_PACKAGE)
-            .join("scripts")
-            .join("rea.mjs")
-    }
-
-    /// Where the tool list cache lives.
-    pub fn cache_dir(&self) -> PathBuf {
-        self.install_dir.join("cache")
-    }
-
-    /// The installed `rea-agents` version, from its package.json.
-    pub fn installed_version(&self) -> Option<String> {
-        setup::installed_version(&self.install_dir)
-    }
-
-    /// What this machine has, looking for managed tools beside this install folder.
-    pub fn detect_backends(&self) -> backends::Backends {
-        let mut overrides = self.overrides.clone();
-        if let Ok(payload) = makingrest_payload::Payload::discover() {
-            overrides
-                .tools
-                .get_or_insert_with(|| payload.payload_dir().join("tools"));
+    pub fn timeouts(&self) -> AnalysisTimeouts {
+        AnalysisTimeouts {
+            open: self.open_timeout,
+            call: self.call_timeout,
+            decompile: self.decompile_timeout,
         }
-        overrides
-            .tools
-            .get_or_insert_with(|| components::tools_dir(&self.install_dir));
-        backends::detect(&overrides)
     }
-}
-
-/// `%LOCALAPPDATA%\MakingRest\tools\rea` on Windows, `~/.local/share/makingrest/tools/rea`
-/// elsewhere.
-pub fn default_install_dir() -> PathBuf {
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local)
-            .join("MakingRest")
-            .join("tools")
-            .join("rea");
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    home.join(".local")
-        .join("share")
-        .join("makingrest")
-        .join("tools")
-        .join("rea")
 }
 
 /// `text` cut to `max` characters, with an ellipsis when cut.

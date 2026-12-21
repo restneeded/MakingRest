@@ -1,5 +1,5 @@
-// Export references to an RVA as JSON for `makingrest-wb static xrefs`.
-// Args: <rva> <out.json>
+// Export references to one or more RVAs as JSON for the call graph and trace features.
+// Args: <comma-separated rvas> <out.json>
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.symbol.Reference;
@@ -10,19 +10,27 @@ public class ExportXrefs extends GhidraScript {
     @Override
     public void run() throws Exception {
         String[] args = getScriptArgs();
-        long targetRva = Long.decode(args[0]);
         Address base = currentProgram.getImageBase();
-        Address target = base.add(targetRva);
         StringBuilder sb = new StringBuilder("{\"xrefs\":[");
-        ReferenceIterator refs = currentProgram.getReferenceManager().getReferencesTo(target);
         boolean first = true;
-        while (refs.hasNext()) {
-            Reference r = refs.next();
-            if (!first) sb.append(',');
-            first = false;
-            sb.append("{\"from_rva\":").append(r.getFromAddress().subtract(base));
-            sb.append(",\"to_rva\":").append(targetRva);
-            sb.append(",\"kind\":\"").append(r.getReferenceType().isCall() ? "call" : "reference").append("\"}");
+        for (String part : args[0].split(",")) {
+            String trimmed = part.trim();
+            if (trimmed.isEmpty()) continue;
+            long targetRva = Long.decode(trimmed);
+            Address target = base.add(targetRva);
+            ReferenceIterator refs = currentProgram.getReferenceManager().getReferencesTo(target);
+            while (refs.hasNext()) {
+                Reference r = refs.next();
+                Address fromAddress = r.getFromAddress();
+                if (!fromAddress.getAddressSpace().equals(base.getAddressSpace())) continue;
+                String kind = r.getReferenceType().isCall() ? "call"
+                    : (r.getReferenceType().isJump() ? "jump" : "reference");
+                if (!first) sb.append(',');
+                first = false;
+                sb.append("{\"from_rva\":").append(fromAddress.subtract(base));
+                sb.append(",\"to_rva\":").append(targetRva);
+                sb.append(",\"kind\":\"").append(kind).append("\"}");
+            }
         }
         sb.append("]}");
         try (FileWriter w = new FileWriter(args[1])) {

@@ -9,7 +9,7 @@
 
 use crate::briefing::{estimate_tokens, render_compact_line, render_record_line};
 use crate::curate::similarity;
-use crate::sqlite::{CORE_RUNS, backend, recency_factor, scope_matches};
+use crate::sqlite::{CORE_RUNS, backend, query_scope_matches, recency_factor};
 use crate::{
     Briefing, BriefingItem, Feedback, MemoryError, MemoryRecord, Query, RecordId, RecordStatus,
     Scope, SqliteStore, Stance, stance_for,
@@ -28,6 +28,10 @@ pub const SCORE_FLOOR: f64 = 0.15;
 pub const DIVERSITY_SIMILARITY: f64 = 0.7;
 /// Scope weight of a global record; project records weigh 1.0. From docs/memory-v2.md.
 pub const GLOBAL_SCOPE_WEIGHT: f64 = 0.8;
+/// Scope weight of a game-scoped record, above a workspace project record.
+pub const GAME_SCOPE_WEIGHT: f64 = 1.15;
+/// Scope weight of a record learned against the same target binary hash.
+pub const TARGET_SCOPE_WEIGHT: f64 = 1.3;
 /// Relevance weights. From docs/memory-v2.md.
 pub const BM25_WEIGHT: f64 = 0.6;
 pub const PATH_WEIGHT: f64 = 0.2;
@@ -205,11 +209,18 @@ fn usefulness(record: &MemoryRecord) -> f64 {
     (record.feedback.weight() / Feedback::default().weight()).min(MAX_USEFULNESS)
 }
 
-fn scope_weight(record: &MemoryRecord) -> f64 {
-    if record.body.scope == Scope::Global {
-        GLOBAL_SCOPE_WEIGHT
-    } else {
-        1.0
+/// How much a record's scope counts for a query: a record learned against the same
+/// target ranks above game-scoped ones, then projects, then global notes.
+pub(crate) fn scope_weight(record: &MemoryRecord, query: &Query) -> f64 {
+    if let Some(target) = &query.target_hash
+        && record.target_hash.as_deref() == Some(target.as_str())
+    {
+        return TARGET_SCOPE_WEIGHT;
+    }
+    match record.body.scope {
+        Scope::Global => GLOBAL_SCOPE_WEIGHT,
+        Scope::Game(_) => GAME_SCOPE_WEIGHT,
+        Scope::Project(_) => 1.0,
     }
 }
 
@@ -265,7 +276,7 @@ impl SqliteStore {
         Ok(f64::from(record.confidence.value())
             * usefulness(record)
             * recency
-            * scope_weight(record))
+            * scope_weight(record, &Query::default()))
     }
 
     /// Ranked v2 retrieval. Exact fingerprint matches come first and are kept even below
@@ -348,9 +359,7 @@ impl SqliteStore {
             if !query.kinds.is_empty() && !query.kinds.contains(&record.body.kind) {
                 continue;
             }
-            if let Some(scope) = &query.scope
-                && !scope_matches(&record.body.scope, scope)
-            {
+            if !query_scope_matches(&record.body.scope, query) {
                 continue;
             }
             if let Some(platform) = query.platform
@@ -401,7 +410,7 @@ impl SqliteStore {
             let value = f64::from(record.confidence.value())
                 * usefulness(&record)
                 * recency
-                * scope_weight(&record);
+                * scope_weight(&record, query);
             let score = relevance * value;
             if !is_exact && score < self.tuning.floor {
                 continue;
@@ -485,7 +494,15 @@ impl SqliteStore {
         Ok(self
             .get_all(ids)?
             .into_iter()
-            .filter(|r| scope_matches(&r.body.scope, scope) && r.body.applies_on(platform))
+            .filter(|r| {
+                query_scope_matches(
+                    &r.body.scope,
+                    &Query {
+                        scope: Some(scope.clone()),
+                        ..Query::default()
+                    },
+                ) && r.body.applies_on(platform)
+            })
             .collect())
     }
 
@@ -496,8 +513,13 @@ impl SqliteStore {
             params![],
         )? {
             let record = self.get(RecordId(id as u64))?;
-            if scope_matches(&record.body.scope, scope)
-                && record.body.meta.paths.iter().any(|g| glob_matches(g, path))
+            if query_scope_matches(
+                &record.body.scope,
+                &Query {
+                    scope: Some(scope.clone()),
+                    ..Query::default()
+                },
+            ) && record.body.meta.paths.iter().any(|g| glob_matches(g, path))
             {
                 return Ok(true);
             }

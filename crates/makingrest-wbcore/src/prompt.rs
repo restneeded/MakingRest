@@ -1,6 +1,10 @@
 //! The workbench's guidance for the system prompt. Short, stable, and title-agnostic.
+//!
+//! The profile resolved from the run's choices selects the mode/engine recipes and the
+//! helper commands. Old settings without a stored profile resolve a fallback from mode
+//! and menu settings so existing runs still get guidance.
 
-use crate::mode::Mode;
+use crate::profile::{ProfileInputs, prompt_block, resolve};
 use crate::workbench::WorkbenchSettings;
 
 /// Appends one guidance block for a run. Disabled settings add nothing. The text is
@@ -9,19 +13,23 @@ pub fn prompt(settings: &WorkbenchSettings) -> String {
     if !settings.enabled {
         return String::new();
     }
-    let mut text = String::from(
-        "Game-cheat workbench. The harness reads targets, analyses binaries, dumps engine classes, compiles, launches the result, and shows the screen; the harness never injects, hooks, or runs inside the game.\n\
-         - Use the helper through `$env:MAKINGREST_WB` (never look for tools on PATH). Start with `target probe --json`, then `session init` and `db brief`.\n\
-         - Cheat Engine is the scanner and trace bridge: drive the hidden `makingrest-ce.exe` through `$env:MAKINGREST_WB ce script` / `mem ...`. If an open CE blocks the game, set `[cheat_engine] lifecycle = \"short-lived\"`.\n\
-         - Save every address, signature, struct, and field with its source through the helper; a fact without a source is not knowledge.\n\
-         - Read by module+RVA where possible so ASLR and relaunches resolve the same place. Use `mem ptr` for pointer chains and `mem struct` for a layout instead of guessing offsets.\n\
-         - Verify numeric results with `makingrest-wb verify number` (it polls the screen), and revert through the configured action if the check fails.\n",
-    );
-    text.push_str("- ");
-    text.push_str(settings.mode.guidance());
-    text.push('\n');
-    if settings.mode == Mode::External {
-        text.push_str("- External build: `makingrest-wb build` -> EXE, then `launch`; an overlay is a separate click-through (`WS_EX_TRANSPARENT`) or `WS_EX_NOACTIVATE` window.\n");
+    let profile = settings.profile.clone().unwrap_or_else(|| {
+        resolve(&ProfileInputs {
+            mode: settings.mode,
+            engine: None,
+            anti_cheat: None,
+            preferred_mode: None,
+            target_kind: None,
+            menu_template: settings.menu_template.is_some(),
+            visual_goal: false,
+            allow_control: false,
+        })
+    });
+    let mut text = prompt_block(&profile);
+    if let Some(template) = &settings.menu_template {
+        text.push_str(&format!(
+            "- Overlay menu template `{template}` is pinned for this run at `menu.json` in the workbench folder; `makingrest-wb build` uses it automatically. Keep its saved layout and labels; do not rewrite the template.\n"
+        ));
     }
     if let Some(overlay) = &settings.overlay_process {
         text.push_str(&format!(
@@ -34,7 +42,7 @@ pub fn prompt(settings: &WorkbenchSettings) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Mode, WorkbenchSettings};
+    use crate::{EngineFamily, Mode, WorkbenchSettings};
 
     #[test]
     fn the_three_modes_produce_distinct_short_prompts() {
@@ -63,7 +71,8 @@ mod tests {
             assert!(text.contains("never injects"));
             assert!(text.contains("MAKINGREST_WB"));
             assert!(text.contains("db brief"));
-            assert!(text.len() < 2_600, "prompt too long: {}", text.len());
+            assert!(!text.contains("REA"), "{text}");
+            assert!(text.len() < 3_200, "prompt too long: {}", text.len());
         }
         // Disabled adds nothing, keeping old runs byte-identical.
         let mut off = external.clone();
@@ -75,5 +84,48 @@ mod tests {
     fn the_prompt_is_stable_between_calls() {
         let s = WorkbenchSettings::default();
         assert_eq!(prompt(&s), prompt(&s));
+    }
+
+    #[test]
+    fn a_pinned_menu_template_adds_one_stable_guidance_line() {
+        let s = WorkbenchSettings {
+            menu_template: Some("default".into()),
+            ..WorkbenchSettings::default()
+        };
+        let text = prompt(&s);
+        assert!(text.contains("Overlay menu template `default`"), "{text}");
+        assert!(text.contains("menu.json"), "{text}");
+        assert_eq!(text, prompt(&s));
+        assert!(!prompt(&WorkbenchSettings::default()).contains("Overlay menu template"));
+    }
+
+    #[test]
+    fn a_stored_profile_drives_the_prompt() {
+        let profile = crate::resolve(&ProfileInputs {
+            mode: Mode::Dma,
+            engine: Some(EngineFamily::UnityIl2Cpp),
+            ..ProfileInputs::default()
+        });
+        let s = WorkbenchSettings {
+            mode: Mode::External,
+            profile: Some(profile),
+            ..WorkbenchSettings::default()
+        };
+        let text = prompt(&s);
+        assert!(text.contains("DMA mode"), "{text}");
+        assert!(text.contains("Unity IL2CPP"), "{text}");
+        assert!(text.contains("re_trace"), "{text}");
+        assert!(text.contains("agent"), "{text}");
+        assert!(!text.contains("CE bridge"), "{text}");
+    }
+
+    #[test]
+    fn old_settings_without_a_profile_still_resolve_cleanly() {
+        let old = r#"{"enabled":true,"mode":"internal"}"#;
+        let s: WorkbenchSettings = serde_json::from_str(old).unwrap();
+        let text = prompt(&s);
+        assert!(text.contains("Internal mode"), "{text}");
+        assert!(text.contains("re_probe"), "{text}");
+        assert!(text.len() < 3_200);
     }
 }

@@ -1,7 +1,7 @@
 //! Tools the agent can call: `shell`, `read_file`, `write_file`, `edit_file`, `finish`,
 //! when research is on, `web_search` and `web_fetch`, when git is on, the git tools and
-//! `github` (see the `git` and `github` modules), and with the `re` feature and RE mode
-//! on, the reverse engineering tools (see the `re` module).
+//! `github` (see the `git` and `github` modules), the reverse engineering tools (see the
+//! `re` module), and the profile-aware workbench helper tool (see `workbench`).
 //!
 //! The file tools only accept paths inside the run's working directory. That check is
 //! lexical: it resolves `.` and `..` but does not follow symbolic links. The shell tool is
@@ -15,18 +15,19 @@ pub mod html;
 pub mod killtree;
 #[cfg(windows)]
 mod pshost;
-#[cfg(feature = "re")]
 pub mod re;
 pub mod research;
 mod shell;
 #[cfg(test)]
 mod testserver;
+pub mod workbench;
 
 pub use files::{EditFile, ReadFile, WriteFile};
 pub use research::{ResearchKeys, WebFetch, WebSearch};
 pub use shell::{
     ShellOutput, ShellTool, run_program, run_shell, run_shell_until, shell_name, warm as warm_shell,
 };
+pub use workbench::{WorkbenchTool, WorkbenchToolContext};
 
 use makingrest_models::ToolSpec;
 use serde_json::{Value, json};
@@ -55,6 +56,8 @@ pub struct ToolContext {
     /// When not empty, the only files and folders, relative to `workdir`, that
     /// `write_file` and `edit_file` change: an executor working beside others owns these.
     pub only_in: Vec<String>,
+    /// Helper context for the `workbench` tool when the run has workbench enabled.
+    pub workbench: Option<WorkbenchToolContext>,
 }
 
 impl ToolContext {
@@ -66,6 +69,7 @@ impl ToolContext {
             cancel: None,
             keep_out: Vec::new(),
             only_in: Vec::new(),
+            workbench: None,
         }
     }
 

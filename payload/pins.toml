@@ -5,7 +5,7 @@ schema = 1
 payload_revision = 1
 
 [entries.makingrest-wb]
-version = "1.0.0"
+version = "1.3.5"
 kind = "file"
 path = "bin/makingrest-wb.exe"
 entry = "bin/makingrest-wb.exe"
@@ -13,7 +13,7 @@ source = "bundle"
 built = true
 
 [entries.makingrest-agent]
-version = "1.0.0"
+version = "1.3.5"
 protocol = 1
 kind = "file"
 path = "bin/makingrest-agent.exe"
@@ -213,7 +213,7 @@ archive = "DMALibrary-11443de4609909b2ac28c53dbdc0fedfd6396495.zip"
 strip = 1
 
 [entries.dma-templates]
-version = "1.0.0"
+version = "1.3.5"
 kind = "tree"
 path = "templates/dma"
 entry = "templates/dma/cheat.toml"
@@ -228,18 +228,6 @@ entry = "data/ocr.txt"
 source = "bundle"
 built = true
 
-[entries.node]
-version = "26.15.0"
-kind = "tree"
-path = "tools/node"
-entry = "tools/node/node.exe"
-source = "bundle"
-url = "https://nodejs.org/dist/v26.15.0/node-v26.15.0-win-x64.zip"
-archive = "node-v26.15.0-win-x64.zip"
-sha256 = "879421a4c4fc4c77a55c8e12ac1e1dadb3c4d4a52292d89d86a853468ba97f53"
-size = 41178511
-strip = 1
-
 [entries.jdk]
 version = "25.0.5.1+2"
 kind = "tree"
@@ -251,17 +239,6 @@ archive = "OpenJDK25U-jdk_x64_windows_hotspot_25.0.5.1_2.zip"
 sha256 = "849d380ab0a64d9098e7d3a2de28beb73841c3b255c8284f019ccd8748c5eb5b"
 size = 141295462
 strip = 1
-
-[entries.rea]
-version = "7.1.0"
-kind = "tree"
-path = "tools/rea"
-entry = "tools/rea/node_modules/rea-agents/scripts/rea.mjs"
-source = "bundle"
-url = "https://registry.npmjs.org/rea-agents/-/rea-agents-7.1.0.tgz"
-archive = "rea-agents-7.1.0.tgz"
-sha256 = "a5df17c007fd6a85072a368c9b944f57699185909cdeee690d0ba274cbebf439"
-size = 50907718
 
 [entries.dokany]
 version = "2.3.1.1000"

@@ -35,7 +35,8 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// `sha256-tree-v1`: regular files sorted by relative path (case-insensitive, ordinal
 /// tie-break), each line `relpath\0len\0lowercase_file_sha\0` fed into SHA-256. Runtime
-/// logs, `cache`/`logs` folders, and `.makingrest-*` stamps are excluded.
+/// logs, `cache`/`logs` folders, `.makingrest-*` stamps, and Ghidra's `.sla.lock`
+/// language lock files (created inside the Ghidra tree while it analyzes) are excluded.
 pub fn sha256_tree(dir: &Path) -> std::io::Result<(String, u64)> {
     let mut files = Vec::new();
     collect_files(dir, dir, &mut files)?;
@@ -73,7 +74,10 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> s
             collect_files(root, &path, out)?;
         } else if meta.is_file() {
             let lower = name.to_ascii_lowercase();
-            if name.starts_with(".makingrest-") || lower.ends_with(".log") {
+            if name.starts_with(".makingrest-")
+                || lower.ends_with(".log")
+                || lower.ends_with(".sla.lock")
+            {
                 continue;
             }
             let rel = path
@@ -128,4 +132,25 @@ pub fn verify_entry(id: &str, entry: &Entry, payload_dir: &Path) -> Result<(), P
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ghidra_language_locks_do_not_change_a_tree_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tool");
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("data").join("x.sla"), b"sleep").unwrap();
+        let clean = sha256_tree(&root).unwrap().0;
+        // What Ghidra leaves behind after compiling a language.
+        std::fs::write(root.join("data").join("x.sla.lock"), b"").unwrap();
+        std::fs::write(root.join("data").join("y.lp64d.sla.lock"), b"").unwrap();
+        assert_eq!(sha256_tree(&root).unwrap().0, clean);
+        // A real file still changes it.
+        std::fs::write(root.join("data").join("z.sla"), b"changed").unwrap();
+        assert_ne!(sha256_tree(&root).unwrap().0, clean);
+    }
 }

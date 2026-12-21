@@ -1,13 +1,14 @@
 //! `makingrest-wb build --spec cheat.toml`
 
 pub mod manifest;
+pub mod menu;
 pub mod templates;
 pub mod toolchain;
 
 use crate::common;
 use clap::Args;
 use makingrest_wbcore::{BinaryId, TypedFailure, WbResult, now_ms};
-use manifest::{Artifact, BUILD_SCHEMA, BuildCommand, BuildManifest};
+use manifest::{Artifact, BUILD_SCHEMA, BuildCommand, BuildManifest, MenuArtifact};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -44,6 +45,10 @@ pub struct BuildSpec {
     pub dll_output: Option<String>,
     pub loader_output: Option<String>,
     pub overlay: bool,
+    /// Optional overlay menu template file, relative to the spec folder. When omitted,
+    /// `<workbench_dir>/menu.json` is used if the run pinned one.
+    #[serde(alias = "menu_template")]
+    pub menu: Option<String>,
     pub target_memprocfs_root: Option<String>,
     pub compile_flags: Vec<String>,
     pub link_flags: Vec<String>,
@@ -57,7 +62,7 @@ pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
             "pass --spec <cheat.toml>",
         )
     })?;
-    let spec: BuildSpec = toml::from_str(&spec_text).map_err(|e| {
+    let mut spec: BuildSpec = toml::from_str(&spec_text).map_err(|e| {
         TypedFailure::new(
             "BuildSpecInvalid",
             format!("{} is not a valid build spec: {e}", args.spec.display()),
@@ -98,6 +103,46 @@ pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
         _ => "cheat.dll".into(),
     });
     let out_path = out_dir.join(&output_name);
+    let menu_source = if let Some(rel) = spec
+        .menu
+        .as_deref()
+        .map(str::trim)
+        .filter(|rel| !rel.is_empty())
+    {
+        let path = PathBuf::from(rel);
+        Some(if path.is_absolute() {
+            path
+        } else {
+            spec_dir.join(path)
+        })
+    } else {
+        let fallback = common::workbench_dir().join("menu.json");
+        fallback.is_file().then_some(fallback)
+    };
+    let menu_artifact = if let Some(path) = &menu_source {
+        let (template, _, template_hash) = makingrest_wbcore::menu::read_template_file(path)?;
+        let header = menu::generate(&template)?;
+        let header_path = out_dir.join(menu::GENERATED_MENU_FILE);
+        std::fs::write(&header_path, &header).map_err(|e| {
+            TypedFailure::new(
+                "BuildFailed",
+                format!("could not write {}: {e}", header_path.display()),
+                "choose a writable --out folder",
+            )
+        })?;
+        spec.defines.push("MAKINGREST_MENU".into());
+        Some(MenuArtifact {
+            template_id: template.id,
+            template_name: template.name,
+            template_path: path.to_string_lossy().into_owned(),
+            template_sha256: template_hash,
+            header_path: header_path.to_string_lossy().into_owned(),
+            header_sha256: makingrest_wbcore::menu::sha256_hex(header.as_bytes()),
+        })
+    } else {
+        None
+    };
+    let effective_overlay = spec.overlay || menu_artifact.is_some();
     let mut sources = resolve_sources(&spec.sources, &spec_dir)?;
     if sources.is_empty()
         && let Some(staged) =
@@ -112,7 +157,10 @@ pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
             "add sources = [\"main.cpp\"] or ship payload/templates/<mode>/main.cpp",
         ));
     }
-    let includes = resolve_includes(&spec.includes, &spec_dir)?;
+    let mut includes = resolve_includes(&spec.includes, &spec_dir)?;
+    if menu_artifact.is_some() && !includes.iter().any(|include| include == &out_dir) {
+        includes.push(out_dir.clone());
+    }
     let mut commands = Vec::new();
     let mut artifacts = Vec::new();
 
@@ -168,7 +216,7 @@ pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
             "dll",
             &sources,
             &dll_path,
-            spec.overlay,
+            effective_overlay,
             true,
             &mut commands,
         )?;
@@ -204,7 +252,7 @@ pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
             "main",
             &sources,
             &out_path,
-            spec.overlay,
+            effective_overlay,
             false,
             &mut commands,
         )?;
@@ -218,6 +266,7 @@ pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
         artifacts: artifacts.clone(),
         commands,
         built_at: now_ms(),
+        menu: menu_artifact,
     };
     let manifest_path = BuildManifest::path_in(&out_dir);
     let text = serde_json::to_string_pretty(&manifest)
@@ -236,6 +285,7 @@ pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
         "manifest": manifest_path,
         "artifacts": artifacts,
         "commands": manifest.commands,
+        "menu": manifest.menu,
     }))?;
     Ok(ExitCode::SUCCESS)
 }
@@ -321,6 +371,17 @@ fn compile_args(
         if let Some(imgui) = templates::imgui_include(toolchain.payload_dir.as_deref()) {
             args.push("-I".into());
             args.push(imgui.to_string_lossy().into_owned());
+            for file in [
+                "imgui.cpp",
+                "imgui_draw.cpp",
+                "imgui_tables.cpp",
+                "imgui_widgets.cpp",
+            ] {
+                let source = imgui.join(file);
+                if source.is_file() {
+                    args.push(source.to_string_lossy().into_owned());
+                }
+            }
         }
         if let Some(overlay_dir) = templates::overlay_include(toolchain.payload_dir.as_deref()) {
             args.push("-I".into());

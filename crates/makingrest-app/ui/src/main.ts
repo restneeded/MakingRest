@@ -8,14 +8,18 @@ import { newRunView } from "./views/new-run";
 import { runView } from "./views/run";
 import { runsView } from "./views/runs";
 import { memoryView } from "./views/memory";
+import { menuBuilderView } from "./views/menu-builder";
+import { openOnboarding } from "./views/onboarding";
 import { settingsView } from "./views/settings";
 
-export type Route = { view: "new" } | { view: "runs" } | { view: "run"; id: string } | { view: "memory" } | { view: "settings" };
+export type Route = { view: "new" } | { view: "runs" } | { view: "run"; id: string } | { view: "memory" } | { view: "menus" } | { view: "settings" };
 
 export interface App {
   overview: Overview;
   go(route: Route): void;
   refreshSide(): void;
+  /** Reopens the first-run welcome tour. */
+  showOnboarding(): void;
   /** Called by a view to register work to undo when the view is left, such as a poll timer. */
   onLeave(fn: () => void): void;
 }
@@ -30,7 +34,8 @@ const NAV: [Route["view"], string, string][] = [
   ["new", "I", "New run"],
   ["runs", "II", "Runs"],
   ["memory", "III", "Memory"],
-  ["settings", "IV", "Settings"],
+  ["menus", "IV", "Menus"],
+  ["settings", "V", "Settings"],
 ];
 
 async function boot() {
@@ -97,17 +102,20 @@ async function boot() {
           case "runs": return runsView(app);
           case "run": return runView(app, route.id);
           case "memory": return memoryView(app);
+          case "menus": return menuBuilderView(app);
           case "settings": return settingsView(app);
         }
       })();
       clear(main, page);
     },
     refreshSide,
+    showOnboarding() { openOnboarding(app); },
     onLeave(fn) { leave.push(fn); },
   };
 
   window.addEventListener("unhandledrejection", (e) => toast(String(e.reason), true));
   app.go({ view: "new" });
+  if (localStorage.getItem("makingrest.onboarding") !== "1") openOnboarding(app);
   refreshSide();
   // A hidden window has nobody to show the counts to; it catches up when shown again.
   setInterval(() => { if (!document.hidden) refreshSide(); }, 5000);

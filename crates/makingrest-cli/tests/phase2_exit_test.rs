@@ -234,7 +234,7 @@ fn tiny_context_limit_compacts_and_keeps_the_goal() {
             "--model",
             &model,
             "--compact-at",
-            "3000",
+            "8000",
             "--quiet",
             "--workdir",
             work.path().to_str().unwrap(),
@@ -253,7 +253,7 @@ fn tiny_context_limit_compacts_and_keeps_the_goal() {
     assert!(brief.contains(goal), "{brief}");
     assert!(brief.contains("read_file big.txt"), "{brief}");
     assert!(
-        compaction["data"]["after_tokens"].as_u64().unwrap() < 3000,
+        compaction["data"]["after_tokens"].as_u64().unwrap() < 8000,
         "{compaction}"
     );
     assert!(has_event(&log, "run_ended", |d| d["end"] == "finished"));

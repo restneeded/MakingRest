@@ -5,6 +5,7 @@
 //! The self admission detector reads only the model's own words. Tool output, web pages,
 //! and files never reach it.
 
+use crate::Topic;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -323,6 +324,73 @@ pub fn is_approval(message: &str) -> bool {
     !text.ends_with('?') && APPROVAL.is_match(text) && detect_correction(text).is_none()
 }
 
+/// The slot and topic a successful workbench helper command fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CheatCommandSlot {
+    pub slot: &'static str,
+    pub topic: Topic,
+}
+
+/// The slot a successful `makingrest-wb` shell command fills, accepting the environment
+/// variables and quoted helper paths the workbench guidance uses.
+pub fn cheat_command_slot(command: &str) -> Option<CheatCommandSlot> {
+    let mut rest = command.trim();
+    if let Some(after) = rest.strip_prefix('&') {
+        rest = after.trim_start();
+    }
+    let (program, after) = first_shell_token(rest);
+    let program = program.trim_matches(['"', '\'']).to_ascii_lowercase();
+    let is_helper = program == "$env:makingrest_wb"
+        || program == "%makingrest_wb%"
+        || program
+            .rsplit(['\\', '/'])
+            .next()
+            .is_some_and(|name| name == "makingrest-wb" || name == "makingrest-wb.exe");
+    if !is_helper {
+        return None;
+    }
+    let (sub, _) = first_shell_token(after.trim_start());
+    let sub = sub.trim_matches(['"', '\'']).to_ascii_lowercase();
+    let (slot, topic) = match sub.as_str() {
+        "build" => ("wb.build", Topic::Recipe),
+        "launch" => ("wb.launch", Topic::Recipe),
+        "verify" => ("wb.verify", Topic::Recipe),
+        "menu" => ("wb.menu", Topic::Recipe),
+        "ce" => ("wb.ce", Topic::Tooling),
+        "mem" => ("wb.mem", Topic::Tooling),
+        "static" => ("wb.static", Topic::Tooling),
+        "dump" => ("wb.dump", Topic::Tooling),
+        "goal" => ("wb.goal", Topic::Tooling),
+        "db" => ("wb.db", Topic::Tooling),
+        "session" => ("wb.session", Topic::Tooling),
+        _ => return None,
+    };
+    Some(CheatCommandSlot { slot, topic })
+}
+
+/// Splits off the first shell token, respecting single and double quotes.
+fn first_shell_token(text: &str) -> (&str, &str) {
+    let text = text.trim_start();
+    let mut chars = text.char_indices();
+    let Some((_, first)) = chars.next() else {
+        return ("", "");
+    };
+    if first == '"' || first == '\'' {
+        for (at, c) in chars {
+            if c == first {
+                return (&text[..=at], &text[at + c.len_utf8()..]);
+            }
+        }
+        return (text, "");
+    }
+    for (at, c) in chars {
+        if c.is_whitespace() {
+            return (&text[..at], &text[at..]);
+        }
+    }
+    (text, "")
+}
+
 /// The slot a successful shell command fills, such as `cmd.test` for `cargo test`.
 pub fn command_slot(command: &str) -> Option<&'static str> {
     let c = command.trim();
@@ -474,5 +542,36 @@ mod tests {
         assert_eq!(command_slot("go vet ./..."), Some("cmd.lint"));
         assert_eq!(command_slot("ls -la"), None);
         assert_eq!(command_slot("cargo add serde"), None);
+    }
+
+    #[test]
+    fn workbench_helper_commands_fill_recipe_and_tooling_slots() {
+        let slot = |cmd: &str| cheat_command_slot(cmd).map(|s| (s.slot, s.topic));
+        assert_eq!(
+            slot("$env:MAKINGREST_WB build --mode external"),
+            Some(("wb.build", Topic::Recipe))
+        );
+        assert_eq!(
+            slot("& \"C:\\Tools\\makingrest-wb.exe\" launch --pid 42"),
+            Some(("wb.launch", Topic::Recipe))
+        );
+        assert_eq!(
+            slot("%MAKINGREST_WB% verify"),
+            Some(("wb.verify", Topic::Recipe))
+        );
+        assert_eq!(
+            slot("'C:/bin/makingrest-wb' menu --template default"),
+            Some(("wb.menu", Topic::Recipe))
+        );
+        assert_eq!(
+            slot("makingrest-wb db find --query hp"),
+            Some(("wb.db", Topic::Tooling))
+        );
+        assert_eq!(
+            slot("$env:MAKINGREST_WB session init"),
+            Some(("wb.session", Topic::Tooling))
+        );
+        assert_eq!(slot("cargo test"), None);
+        assert_eq!(slot("makingrest-wb unknown"), None);
     }
 }

@@ -1,15 +1,18 @@
 //! The offline eval in `evals/re-toolpack`: schema size, routing, crash extraction, and
 //! evidence persistence, checked against the limits in its `expect.json`. No model, no
-//! network, and no REA install: REA is played by the in-process mock server. Run with
-//! `-- --nocapture` to see the numbers.
+//! network, and no external agent runtime: the tools are answered by an in-process fake
+//! `Analysis` engine. Run with `-- --nocapture` to see the numbers.
 
 use makingrest_re::crash;
-use makingrest_re::mock::MockServer;
 use makingrest_re::probe::Pe;
-use makingrest_re::{Catalog, Family, ReConfig, ReToolkit, ServerCommand, specs};
+use makingrest_re::{
+    Analysis, AnalysisCounters, AnalysisTools, DecompileRequest, DirectAnalysis, ReConfig,
+    ReToolkit, TraceRequest, specs, specs_for,
+};
+use makingrest_wbcore::{ProfileInputs, resolve as resolve_profile};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 fn root() -> PathBuf {
@@ -33,41 +36,137 @@ fn report(section: &str, numbers: Value) {
     println!("re_eval {section}: {numbers}");
 }
 
+#[derive(Debug)]
+struct FakeAnalysis {
+    calls: Mutex<Vec<String>>,
+    counters: Mutex<AnalysisCounters>,
+}
+
+impl FakeAnalysis {
+    fn new() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            counters: Mutex::new(AnalysisCounters::default()),
+        }
+    }
+    fn calls(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+    fn record(&self, label: &str) {
+        self.calls.lock().unwrap().push(label.to_string());
+    }
+}
+
+impl Analysis for FakeAnalysis {
+    fn tools(&self) -> Value {
+        json!({"ghidra":"ghidra","jdk":"jdk","dnspy":"dnspy","x64dbg":"x64dbg","die":"die"})
+    }
+
+    fn inspect(
+        &self,
+        _path: &Path,
+        view: &str,
+        _filter: Option<&str>,
+        _limit: Option<usize>,
+        _cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        self.record("inspect");
+        match view {
+            "summary" => Ok(json!({"machine":"x86_64","entry_rva":"0x1000"})),
+            other => Ok(json!({ "view": other })),
+        }
+    }
+
+    fn search(
+        &self,
+        _path: &Path,
+        kind: &str,
+        _query: &str,
+        _limit: Option<usize>,
+        _cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        self.record("search");
+        Ok(json!({"kind": kind, "results": []}))
+    }
+
+    fn decompile(
+        &self,
+        req: &DecompileRequest,
+        _cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        self.record(&format!("decompile:{}", req.view));
+        let rva = req.address.unwrap_or(0x1010) & 0xffff;
+        let rva_s = format!("{rva:#x}");
+        match req.view.as_str() {
+            "pseudocode" => Ok(json!({
+                "function": format!("sub_{rva:x}"),
+                "rva": rva_s,
+                "pseudocode": "int f(int n) { return n + 1; }",
+            })),
+            "assembly" => Ok(json!({
+                "function": format!("sub_{rva:x}"),
+                "rva": rva_s,
+                "instructions": [{"rva": rva_s, "va": format!("{:#x}", 0x1_4000_0000u64 + rva), "text": "ret"}],
+                "count": 1,
+            })),
+            "callers" => Ok(json!({
+                "function": format!("sub_{rva:x}"),
+                "rva": rva_s,
+                "callers": [{"from_rva":"0x1020","function":"caller","kind":"call","source":"ghidra"}],
+                "count": 1,
+            })),
+            "callees" => Ok(json!({
+                "function": format!("sub_{rva:x}"),
+                "rva": rva_s,
+                "callees": [{"rva":"0x1040","name":"callee","source":"ghidra"}],
+                "count": 1,
+            })),
+            other => Err(format!("unknown view `{other}`")),
+        }
+    }
+
+    fn trace(&self, req: &TraceRequest, _cancel: &dyn Fn() -> bool) -> Result<Value, String> {
+        self.record("trace");
+        Ok(json!({"mode": req.mode, "nodes": [], "edges": []}))
+    }
+
+    fn counters(&self) -> AnalysisCounters {
+        *self.counters.lock().unwrap()
+    }
+}
+
 fn config(dir: &Path, run: &str) -> ReConfig {
     let mut cfg = ReConfig::new(dir.join(run));
-    cfg.install_dir = dir.join("no-rea");
+    cfg.cache_dir = dir.join("cache");
     cfg.memory_db = Some(dir.join("memory.db"));
     cfg.run_id = Some(run.to_string());
     cfg
 }
 
-/// A toolkit on the mock server, as if REA were installed.
-fn with_mock(mut cfg: ReConfig, tools: Vec<Value>) -> ReToolkit {
-    cfg.server = Some(ServerCommand {
-        program: PathBuf::from("mock"),
-        ..ServerCommand::default()
-    });
-    let mut client = MockServer::new(tools).connect();
-    client.initialize(Duration::from_secs(5), &never).unwrap();
-    ReToolkit::connected(cfg, client)
+fn default_engine() -> DirectAnalysis {
+    let tools = AnalysisTools::default();
+    let dotnet =
+        makingrest_re::DotnetAnalysis::new(None, std::env::temp_dir(), Duration::from_secs(1));
+    DirectAnalysis::with_parts(tools, None, dotnet)
+}
+
+fn kit_with_fake(cfg: ReConfig) -> (ReToolkit, std::sync::Arc<FakeAnalysis>) {
+    let fake = std::sync::Arc::new(FakeAnalysis::new());
+    let kit = ReToolkit::with_analysis(cfg, fake.clone());
+    (kit, fake)
 }
 
 fn call(kit: &ReToolkit, name: &str, args: Value) -> Value {
     let out = kit.call(name, &args, &root(), &never);
     assert!(out.ok, "{name} failed: {}", out.content);
-    serde_json::from_str(&out.content).unwrap()
-}
-
-fn all_tools(extra: usize) -> Vec<Value> {
-    let mut tools = MockServer::sample_tools();
-    tools.extend(MockServer::large_catalog(extra));
-    tools
+    serde_json::from_str(&out.content).unwrap_or(Value::String(out.content))
 }
 
 #[test]
 fn schema_size() {
     let limits = &expect()["schema"];
-    let definitions: usize = specs()
+    let full = specs();
+    let definitions: usize = full
         .iter()
         .map(|s| {
             json!({"name": s.name, "description": s.description, "parameters": s.parameters})
@@ -75,24 +174,43 @@ fn schema_size() {
                 .len()
         })
         .sum();
-    let catalog = Catalog::from_tools("eval", &all_tools(220));
-    let native: BTreeSet<Family> = [Family::Native].into();
-    let scoped = Catalog::compact_bytes(&catalog.in_scope(&native));
-    let reduction = catalog.raw_bytes / definitions;
+    let native = specs_for(&resolve_profile(&ProfileInputs::default()));
+    let dotnet = specs_for(&resolve_profile(&ProfileInputs {
+        engine: Some(makingrest_wbcore::EngineFamily::DotNet),
+        ..ProfileInputs::default()
+    }));
     report(
         "schema",
         json!({
-            "tools": specs().len(),
+            "tools": full.len(),
+            "native_tools": native.len(),
+            "dotnet_tools": dotnet.len(),
             "definition_bytes": definitions,
             "approx_tokens": definitions / 4,
-            "full_catalog_bytes": catalog.raw_bytes,
-            "reduction": format!("{reduction}x"),
-            "native_listing_bytes": scoped,
         }),
     );
+    assert_eq!(full.len(), limits["tools"].as_u64().unwrap() as usize);
+    assert_eq!(
+        native.len(),
+        limits["native_tool_count"].as_u64().unwrap() as usize
+    );
+    assert_eq!(
+        dotnet.len(),
+        limits["dotnet_tool_count"].as_u64().unwrap() as usize
+    );
     assert!(definitions <= limits["max_tool_definition_bytes"].as_u64().unwrap() as usize);
-    assert!(reduction >= limits["min_reduction_vs_full_catalog"].as_u64().unwrap() as usize);
-    assert!(scoped <= limits["max_scoped_listing_bytes"].as_u64().unwrap() as usize);
+    let text = serde_json::to_string(
+        &full
+            .iter()
+            .map(|s| json!({"name": s.name, "description": s.description}))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    for word in limits["forbidden_words"].as_array().unwrap() {
+        let word = word.as_str().unwrap();
+        assert!(!text.contains(word), "specs still mention {word}");
+    }
+    assert_eq!(full, specs(), "byte identical across calls");
 }
 
 #[test]
@@ -100,8 +218,7 @@ fn routing_speed() {
     let e = expect();
     let limits = &e["routing"];
     let dir = tempfile::tempdir().unwrap();
-    let tools = all_tools(limits["extra_catalog_tools"].as_u64().unwrap() as usize);
-    let kit = with_mock(config(dir.path(), "routing"), tools);
+    let (kit, fake) = kit_with_fake(config(dir.path(), "routing"));
     let binary = fixture(e["binary"].as_str().unwrap());
 
     let start = Instant::now();
@@ -111,27 +228,27 @@ fn routing_speed() {
         json!({"path": binary, "address": "0x140001010"}),
     );
     let first_ms = start.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(first["via"], "procedure_pseudo_code");
-    let first_requests = kit.stats().server_requests;
+    assert!(first["result"]["pseudocode"].is_string(), "{first}");
 
     let warm = limits["warm_calls"].as_u64().unwrap() as u32;
-    let before = kit.stats().server_requests;
+    let before = fake.calls();
     let start = Instant::now();
     for i in 0..warm {
         let view = ["pseudocode", "assembly", "callers"][i as usize % 3];
         let address = format!("{:#x}", 0x1_4000_1000u64 + u64::from(i) * 0x10);
-        call(
+        let out = call(
             &kit,
             "re_decompile",
             json!({"path": binary, "address": address, "view": view}),
         );
+        assert!(out["result"].is_object(), "{out}");
     }
     let warm_ms = start.elapsed().as_secs_f64() * 1000.0 / f64::from(warm);
-    let per_call = f64::from(kit.stats().server_requests - before) / f64::from(warm);
+    let per_call = f64::from((fake.calls() - before) as u32) / f64::from(warm);
 
-    // A crash diagnosis: two model calls, however many REA requests sit behind them.
+    // A crash diagnosis: two model calls, however many engine calls sit behind them.
     let dump = fixture("dumps/access-violation.dmp");
-    let before = kit.stats().server_requests;
+    let before = fake.calls();
     let start = Instant::now();
     call(&kit, "re_crash_analyze", json!({"path": dump}));
     let correlated = call(
@@ -140,30 +257,29 @@ fn routing_speed() {
         json!({"dump": dump, "binary": binary}),
     );
     let diagnosis_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let behind = kit.stats().server_requests - before;
-    assert!(correlated["sites"][0]["pseudocode"]["via"].is_string());
+    let behind = fake.calls() - before;
+    assert!(
+        correlated["sites"][0]["pseudocode"]["pseudocode"].is_string(),
+        "{correlated}"
+    );
     let model_calls = 2;
 
     report(
         "routing",
         json!({
-            "catalog_tools": MockServer::sample_tools().len() + 220,
-            "first_call_ms": format!("{first_ms:.1}"),
-            "first_call_server_requests": first_requests,
-            "warm_call_ms": format!("{warm_ms:.2}"),
-            "server_requests_per_warm_call": per_call,
+            "first_call_ms": format!("{first_ms:.2}"),
+            "warm_call_ms": format!("{warm_ms:.3}"),
+            "engine_calls_per_warm_call": per_call,
             "crash_diagnosis_model_calls": model_calls,
-            "rea_requests_behind_them": behind,
-            "crash_diagnosis_ms": format!("{diagnosis_ms:.1}"),
+            "engine_calls_behind_them": behind,
+            "crash_diagnosis_ms": format!("{diagnosis_ms:.2}"),
         }),
     );
     assert!(first_ms <= limits["max_first_call_ms"].as_f64().unwrap());
     assert!(warm_ms <= limits["max_warm_call_ms"].as_f64().unwrap());
     assert!(
-        per_call
-            <= limits["max_server_requests_per_warm_call"]
-                .as_f64()
-                .unwrap()
+        per_call <= 1.0,
+        "one engine call per model call, saw {per_call}"
     );
     assert!(
         model_calls
@@ -172,8 +288,11 @@ fn routing_speed() {
                 .unwrap()
     );
     assert!(
-        behind >= 3,
-        "one correlate call should stand for several REA requests"
+        behind as u64
+            >= limits["min_engine_calls_behind_correlation"]
+                .as_u64()
+                .unwrap(),
+        "correlation should be handled in one model call, behind={behind}"
     );
 }
 
@@ -237,7 +356,10 @@ fn evidence_persists_across_runs() {
     let layout = limits["struct"].as_array().unwrap();
 
     // Run 1 finds the crash and saves what it learned.
-    let one = ReToolkit::new(config(dir.path(), "run-1"));
+    let one = ReToolkit::with_analysis(
+        config(dir.path(), "run-1"),
+        std::sync::Arc::new(default_engine()),
+    );
     let first = call(&one, "re_crash_analyze", json!({"path": dump}));
     assert_eq!(first["saved"], "new signature, recorded");
     let saved = call(
@@ -252,7 +374,10 @@ fn evidence_persists_across_runs() {
     drop(one);
 
     // Run 2, a later run or a parallel executor, sees it on the next occurrence.
-    let two = ReToolkit::new(config(dir.path(), "run-2"));
+    let two = ReToolkit::with_analysis(
+        config(dir.path(), "run-2"),
+        std::sync::Arc::new(default_engine()),
+    );
     let again = call(&two, "re_crash_analyze", json!({"path": dump}));
     assert_eq!(again["known"]["seen"], 2);
     assert_eq!(again["known"]["root_cause"], cause);
@@ -263,8 +388,8 @@ fn evidence_persists_across_runs() {
     );
     drop(two);
 
-    // Run 3 correlates with REA and gets the layout and the diagnosis in the same answer.
-    let three = with_mock(config(dir.path(), "run-3"), MockServer::sample_tools());
+    // Run 3 correlates with the fake engine and gets the layout and diagnosis in one answer.
+    let (three, _fake) = kit_with_fake(config(dir.path(), "run-3"));
     let correlated = call(
         &three,
         "re_crash_correlate",

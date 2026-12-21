@@ -301,6 +301,83 @@ pub fn record_fact(conn: &mut Connection, write: &FactWrite) -> Result<FactRecor
     })
 }
 
+/// Current facts whose sources include `run_id`.
+pub fn facts_for_run(conn: &Connection, run_id: &str) -> Result<Vec<FactRecord>, TypedFailure> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT f.id FROM facts f JOIN fact_sources s ON s.fact_id = f.id WHERE s.run_id = ?1 ORDER BY f.id",
+        )
+        .map_err(db_err("prepare facts for run"))?;
+    let ids: Vec<i64> = stmt
+        .query_map([run_id], |r| r.get(0))
+        .map_err(db_err("query facts for run"))?
+        .filter_map(Result::ok)
+        .collect();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(fact) = fact_by_id(conn, id)? {
+            out.push(fact);
+        }
+    }
+    Ok(out)
+}
+
+/// Confirms, refutes, or marks stale the current revision of a fact. A confirmation or
+/// refutation writes a new revision so history and sources stay append-only.
+pub fn update_fact_status(
+    conn: &mut Connection,
+    fact_id: i64,
+    op: &str,
+) -> Result<(), TypedFailure> {
+    match op {
+        "stale" => {
+            mark_stale(conn, fact_id, "marked stale in the app")?;
+            Ok(())
+        }
+        "confirm" | "refute" => {
+            let fact = fact_by_id(conn, fact_id)?.ok_or_else(|| {
+                TypedFailure::new(
+                    "FactNotFound",
+                    format!("no fact with id {fact_id}"),
+                    "use `makingrest-wb db find` to list fact ids",
+                )
+            })?;
+            let status = if op == "confirm" {
+                makingrest_wbcore::FactStatus::Confirmed
+            } else {
+                makingrest_wbcore::FactStatus::Refuted
+            };
+            let confidence = if op == "confirm" {
+                makingrest_wbcore::Confidence::High
+            } else {
+                makingrest_wbcore::Confidence::Medium
+            };
+            let write = FactWrite {
+                binary_id: fact.binary_id,
+                kind: fact.kind,
+                key: fact.key,
+                value: fact.value,
+                status,
+                confidence,
+                source: Source::new(
+                    "makingrest-app",
+                    env!("CARGO_PKG_VERSION"),
+                    Provenance::Human,
+                ),
+                evidence: Some(format!("marked {op} in the memory tab")),
+                carried_from: None,
+            };
+            record_fact(conn, &write)?;
+            Ok(())
+        }
+        _ => Err(TypedFailure::new(
+            "FactOpInvalid",
+            format!("`{op}` is not confirm, refute, or stale"),
+            "use confirm, refute, or stale",
+        )),
+    }
+}
+
 /// Lists every current fact for a binary, ordered by kind and key.
 pub fn facts_for(conn: &Connection, binary_id: &str) -> Result<Vec<FactRecord>, TypedFailure> {
     let mut stmt = conn

@@ -56,11 +56,12 @@ use makingrest_goal::{
 use makingrest_memory::Verdict as AttemptVerdict;
 use makingrest_memory::{
     ActionDescriptor, ActionKind, Attempt, Briefing, Captured, CrossCheck, DebriefInput, Evidence,
-    FailureCapture, FeedbackMap, Fingerprint, FixOutcome, Ledger, MemoryError, MemoryStore,
-    ObservedOutcome, Pattern, PlatformTag, PredictionOutcome, RecordBody, RecordId, RecordKind,
-    Scope, Source, Stance, advice_matches, apply_feedback, capture_failure, detect_patterns,
-    error_signature, fingerprint, format_attempts, no_effect_fingerprint, parse_attempts,
-    pattern_advice, program_of, redact, write_lesson,
+    FailureCapture, FeedbackMap, Fingerprint, FixOutcome, GAME_BRIEF_TOKENS, GameBrief, Ledger,
+    MemoryError, MemoryStore, ObservedOutcome, Pattern, PlatformTag, PredictionOutcome, ReTarget,
+    RecordBody, RecordId, RecordKind, Scope, Source, Stance, TargetMemory, advice_matches,
+    apply_feedback, capture_failure, detect_patterns, error_signature, fingerprint,
+    format_attempts, no_effect_fingerprint, parse_attempts, pattern_advice, program_of, redact,
+    write_lesson,
 };
 use makingrest_memory::{
     BRIEFING_HEADER, BriefingItem, Card, InjectionPhase, MEMORY_FRAMING, Origin, Query, RecordMeta,
@@ -166,7 +167,7 @@ pub struct SupervisorSettings {
     pub verify_timeout_secs: u64,
     /// Commit the working tree at each checkpoint, which also enables rollback.
     pub git_checkpoints: bool,
-    /// How the caller built the model, such as `anthropic:claude-sonnet-4-5`. The
+    /// How the caller built the model, such as `openrouter:minimax/minimax-m4`. The
     /// supervisor only stores it, so a resume can build the same model again.
     #[serde(default)]
     pub model_spec: Option<String>,
@@ -188,10 +189,6 @@ pub struct SupervisorSettings {
     /// this records the choice.
     #[serde(default = "default_research")]
     pub research: bool,
-    /// RE mode: the caller gave the model the reverse engineering tools, and the system
-    /// prompt carries the RE guidance. Off for runs saved before RE mode existed.
-    #[serde(default)]
-    pub re: bool,
     /// The executor model as a spec, when the run's model plans and hands the work to
     /// another model. Stored so a resume builds the same executor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,6 +208,14 @@ pub struct SupervisorSettings {
     /// Game-cheat workbench guidance and mode. None for runs that predate the workbench.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workbench: Option<makingrest_wbcore::WorkbenchSettings>,
+    /// The game profile selected for this run, when the person picked one. None means
+    /// auto-detect from the first probed target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_id: Option<String>,
+    /// Path to binary.db for the target memory read model. Not stored; the caller sets
+    /// it from the state folder on every start and resume.
+    #[serde(skip)]
+    pub binary_db: Option<PathBuf>,
     /// How much the run may add to the working folder.
     #[serde(default)]
     pub disk: DiskBudget,
@@ -632,6 +637,15 @@ struct RunState {
     /// The executor run was given its one extension of the step budget.
     #[serde(default)]
     budget_extended: bool,
+    /// The resolved tool profile for the run, updated as the target becomes known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_profile: Option<makingrest_wbcore::ToolProfile>,
+    /// A stable key for the profile, so auto-detection only injects real changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_profile_key: Option<String>,
+    /// The short profile note kept across compaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_note: Option<String>,
     /// Step budget warnings already given, by steps left when given.
     #[serde(default)]
     budget_warned: Vec<u32>,
@@ -668,6 +682,18 @@ struct RunState {
     /// back nineteen times rather than add them.
     #[serde(default)]
     vague_streak: u32,
+    /// The game and target currently active in this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    game_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    game_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_hash: Option<String>,
+    /// The last rendered game brief and the game:target key it was shown for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    game_brief: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    game_brief_key: Option<String>,
 }
 
 /// The system prompt for supervised runs.
@@ -677,6 +703,57 @@ pub fn supervised_system_prompt(workdir: &Path) -> String {
 
 /// The system prompt, for a run that works with its own hands or, with `planner`, for a
 /// planner that leads executors and only plans, reads, and checks.
+/// The event shape for the run profile: the fields the desktop Run view and eval read.
+fn profile_event(profile: &makingrest_wbcore::ToolProfile) -> Value {
+    json!({
+        "mode": profile.mode,
+        "engine": profile.engine,
+        "anti_cheat": profile.anti_cheat,
+        "target_kind": profile.target_kind,
+        "capabilities": profile.capabilities,
+        "re_tools": profile.re_tools,
+        "helper_commands": profile.helper_commands,
+    })
+}
+
+/// A stable digest of the profile's model-facing shape, used to avoid duplicate notes.
+fn profile_key(profile: &makingrest_wbcore::ToolProfile) -> String {
+    format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        profile.schema,
+        profile.mode,
+        profile.engine,
+        profile.anti_cheat,
+        profile.target_kind,
+        profile.re_tools.len(),
+        profile.helper_commands.join(",")
+    )
+}
+
+/// The profile at the start of a new or pre-profile run: the stored profile when present,
+/// else a fallback resolved from the workbench mode and menu settings.
+fn initial_profile(settings: &SupervisorSettings) -> Option<makingrest_wbcore::ToolProfile> {
+    let wb = settings.workbench.as_ref()?;
+    if let Some(profile) = &wb.profile {
+        return Some(profile.clone());
+    }
+    Some(makingrest_wbcore::resolve(
+        &makingrest_wbcore::ProfileInputs {
+            mode: wb.mode,
+            engine: None,
+            anti_cheat: None,
+            preferred_mode: None,
+            target_kind: None,
+            menu_template: wb.menu_template.is_some(),
+            visual_goal: false,
+            allow_control: settings
+                .desktop
+                .as_ref()
+                .is_some_and(|d| d.scope.allow_control),
+        },
+    ))
+}
+
 fn system_prompt(workdir: &Path, planner: bool) -> String {
     let shell = makingrest_tools::shell_name();
     let (who, how, failing) = if planner {
@@ -701,7 +778,7 @@ fn system_prompt(workdir: &Path, planner: bool) -> String {
          The goal comes with checks that the runtime runs itself. Calling finish is a claim that the goal is met: the runtime then runs every open check, and the run only ends when they all pass. If a check fails you will see its output, and you {failing}. You can run the checks at any time with the verify tool.\n\
          {MEMORY_FRAMING}\n\
          The runtime refuses an exact repeat of an approach that memory is confident does not work. When that happens, try something different.\n\
-         When you learn something worth keeping, such as a fix that worked or a fact about this project, save it with memory_note. To look up what memory knows about something, such as how this project runs its tests, use memory_search.\n\
+         When you learn something worth keeping, such as a fix that worked, a cheat fact about this game (offsets, signatures, engine, anti-cheat), a recipe step, or something that does not work, save it with memory_note. To look up what memory knows about something, such as how this project runs its tests or a game's offsets, signatures, and crashes, use memory_search.\n\
          You cannot ask the user questions in this version.",
         workdir.display(),
         std::env::consts::OS,
@@ -745,20 +822,21 @@ const STUCK_CHECK_INS: u32 = 2;
 fn runtime_specs(with_checks: bool) -> Vec<ToolSpec> {
     let mut specs = vec![ToolSpec {
         name: NOTE_TOOL.into(),
-        description: "Save a note to long term memory, such as a fix that worked, a fact about this project or machine, or something that does not work. Notes start as claims and gain or lose confidence as later steps agree or disagree with them.".into(),
+        description: "Save a note to long term memory, such as a fix that worked, a fact about this project or machine, a cheat fact about the active game (offset, signature, engine, anti-cheat), a build/launch/verify recipe step, or something that does not work. Notes start as claims and gain or lose confidence as later steps agree or disagree with them.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["lesson", "fact", "failure", "preference"], "description": "lesson: in this situation, do this. fact: something stable about the project or machine. failure: something that does not work. preference: how the person wants things done."},
+                "kind": {"type": "string", "enum": ["lesson", "fact", "failure", "preference", "decision"], "description": "lesson: in this situation, do this. fact: something stable about the project, game, or machine. failure: something that does not work. preference: how the person wants things done. decision: a choice with its reason."},
                 "text": {"type": "string", "description": "The note, in one or two sentences."},
-                "scope": {"type": "string", "enum": ["project", "global"], "description": "project (the default) or global for notes that hold everywhere."}
+                "topic": {"type": "string", "enum": ["command", "layout", "convention", "gotcha", "decision", "preference", "process", "target", "engine", "anti_cheat", "recipe", "menu", "tooling"], "description": "What the note is about."},
+                "scope": {"type": "string", "enum": ["project", "game", "global"], "description": "game for notes about the active game (the default when one is active), project for this workspace folder, or global for notes that hold everywhere."}
             },
             "required": ["kind", "text"],
             "additionalProperties": false
         }),
     }, ToolSpec {
         name: SEARCH_TOOL.into(),
-        description: "Search long term memory for notes about something, such as a command, an error, or a part of this project. Returns a few short notes, best first.".into(),
+        description: "Search long term memory for notes about something, such as a command, an error, a part of this project, or the active game's facts, offsets, signatures, recipes, and crashes. Returns a few short notes, best first.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -1576,7 +1654,7 @@ pub fn start_run(
             "compact_at_tokens": sup.settings.compact_at_tokens,
             "context_window": sup.settings.context_window,
             "research": sup.settings.research,
-            "re": sup.settings.re,
+            "profile": sup.state.tool_profile.as_ref().map(profile_event),
             "desktop": sup.desktop.as_deref().map(|d| json!({
                 "backend": d.backend(),
                 "scope": d.settings().scope.approvals,
@@ -1585,6 +1663,10 @@ pub fn start_run(
             "judge": sup.judge.as_deref().map(|j| j.name().to_string()),
             "executor": sup.executor.as_deref().map(|m| m.name().to_string()),
             "executor_of": sup.settings.executor_of,
+            "game_id": sup.state.game_id,
+            "game": sup.state.game_name,
+            "target_hash": sup.state.target_hash,
+            "workbench_mode": sup.settings.workbench.as_ref().map(|w| w.mode.as_str()),
         }),
     )?;
     // An executor's plan, from its handoff, is its own plan: shown, and marked as it works.
@@ -1680,12 +1762,35 @@ pub fn start_run(
             sup.state.budget.used += card.tokens;
             sup.note_injection(InjectionPhase::Start, &card.text, &card.rows)?;
         }
+        if sup.state.game_id.is_some() {
+            let game_room = GAME_BRIEF_TOKENS.min(
+                sup.settings
+                    .memory
+                    .budgets
+                    .start
+                    .saturating_sub(sup.card.tokens),
+            );
+            let _ = sup.maybe_inject_game_brief(game_room)?;
+        }
+        let game_tokens = sup
+            .state
+            .game_brief
+            .as_deref()
+            .map(makingrest_memory::estimate_tokens)
+            .unwrap_or(0)
+            .min(
+                sup.settings
+                    .memory
+                    .budgets
+                    .start
+                    .saturating_sub(sup.card.tokens),
+            );
         let room = sup
             .settings
             .memory
             .budgets
             .start
-            .saturating_sub(sup.card.tokens)
+            .saturating_sub(sup.card.tokens + game_tokens)
             .min(GOAL_TOKENS);
         let briefing = sup.goal_briefing(room, GOAL_RECORDS)?;
         if !briefing.is_empty() {
@@ -1739,11 +1844,24 @@ pub fn resume_run(
         contract.max_wall_secs = secs;
     }
     let mut state: RunState = serde_json::from_value(record.state.clone()).unwrap_or_default();
+    if settings.game_id.is_some() && settings.game_id != state.game_id {
+        state.game_id = if settings.game_id.as_deref() == Some("none") {
+            None
+        } else {
+            settings.game_id.clone()
+        };
+        state.game_name = None;
+        state.target_hash = None;
+        state.game_brief = None;
+        state.game_brief_key = None;
+    }
     if record.status == RunStatus::Stuck {
         // A person has had a look. Give the ladder a fresh start.
         state.ladder.reset();
     }
     let mut sup = Supervisor::new(services, run_id, contract, settings, state);
+    sup.update_active_target()?;
+    sup.maybe_inject_game_brief(GAME_BRIEF_TOKENS)?;
     let replayed = replay(events, &sup.system);
     sup.messages = replayed.messages;
     sup.steps = replayed.steps;
@@ -1769,6 +1887,9 @@ pub fn resume_run(
             "prior_elapsed_ms": replayed.elapsed.as_millis() as u64,
             "interrupted": replayed.interrupted.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
             "model": sup.model.name(),
+            "game_id": sup.state.game_id,
+            "game": sup.state.game_name,
+            "target_hash": sup.state.target_hash,
         }),
     )?;
     for call in &replayed.interrupted {
@@ -1853,6 +1974,7 @@ impl<'a> Supervisor<'a> {
         }
         specs.extend(runtime_specs(!contract.criteria.is_empty()));
         let mut prompt = system_prompt(&services.ctx.workdir, planner);
+        let parallel = specs.iter().any(|s| s.name == parallel::PARALLEL_TOOL);
         if planner {
             // The planner hands desktop work to the executor, so it gets no desktop tools.
             specs.extend(delegate::planner_specs());
@@ -1892,11 +2014,9 @@ impl<'a> Supervisor<'a> {
             prompt.push_str("\n\n");
             prompt.push_str(&delegate::mark_prompt());
         }
-        if settings.re {
-            let parallel = specs.iter().any(|s| s.name == parallel::PARALLEL_TOOL);
-            prompt.push_str("\n\n");
-            prompt.push_str(&crate::re_profile::prompt(planner, parallel));
-        }
+        // Binary analysis is always on; its guidance stays byte-stable for the run.
+        prompt.push_str("\n\n");
+        prompt.push_str(&crate::re_profile::prompt(planner, parallel));
         if let Some(workbench) = &settings.workbench {
             let guidance = makingrest_wbcore::prompt(workbench);
             if !guidance.is_empty() {
@@ -1913,6 +2033,32 @@ impl<'a> Supervisor<'a> {
         );
         let platform = PlatformTag::current();
         let mut state = state;
+        let game_disabled = settings.game_id.as_deref() == Some("none");
+        if game_disabled {
+            state.game_id = None;
+            state.game_name = None;
+            state.game_brief = None;
+            state.game_brief_key = None;
+        }
+        // A selected game preloads its profile and current target before the first call.
+        if !game_disabled
+            && state.game_id.is_none()
+            && let Some(gid) = settings.game_id.as_deref()
+            && let Ok(Some(game)) = services.memory.game_profile(gid)
+        {
+            state.game_id = Some(game.id.clone());
+            state.game_name = Some(game.name);
+        }
+        if let Some(gid) = state.game_id.clone()
+            && let Ok(Some(game)) = services.memory.game_profile(&gid)
+        {
+            state.game_name = Some(game.name);
+            if state.target_hash.is_none()
+                && let Ok(Some(target)) = services.memory.game_current_target(&gid)
+            {
+                state.target_hash = Some(target.target_hash);
+            }
+        }
         // The card goes in the system message once, so it is byte identical on every
         // request of the run. A card that cannot be built is left out rather than
         // stopping the run.
@@ -1953,6 +2099,16 @@ impl<'a> Supervisor<'a> {
         if let Some(window) = known.context_window {
             settings.compact_at_tokens =
                 compaction_threshold(settings.compact_at_tokens, Some(window as usize));
+        }
+        // Seed the tool profile from the stored workbench settings when this is a fresh
+        // or pre-profile run; a resumed run keeps the profile its state already carries.
+        if state.tool_profile.is_none() {
+            if let Some(profile) = initial_profile(&settings) {
+                state.tool_profile_key = Some(profile_key(&profile));
+                state.tool_profile = Some(profile);
+            }
+        } else {
+            state.tool_profile_key = state.tool_profile.as_ref().map(profile_key);
         }
         Self {
             model: ModelSlot::Given(services.model),
@@ -2025,7 +2181,7 @@ impl<'a> Supervisor<'a> {
     fn project_key(&self) -> Option<String> {
         match &self.scope {
             Scope::Project(id) => Some(id.clone()),
-            Scope::Global => None,
+            Scope::Global | Scope::Game(_) => None,
         }
     }
 
@@ -2134,6 +2290,8 @@ impl<'a> Supervisor<'a> {
                 store: &mut *self.memory,
                 run_id: &self.run_id,
                 project_id: project.as_deref(),
+                game_id: self.state.game_id.as_deref(),
+                target_hash: self.state.target_hash.as_deref(),
                 step: self.steps,
                 seq,
                 switches: self.settings.memory,
@@ -2430,9 +2588,9 @@ impl<'a> Supervisor<'a> {
         Ok(self.render_fresh(&briefing, BRIEFING_HEADER, max_tokens, max_records))
     }
 
-    /// A retrieval query for this run: its scope, platform, the paths touched lately, and
-    /// for an executor with an area, the files it owns.
-    fn memory_query(&self, text: String, fingerprint: Option<Fingerprint>) -> Query {
+    /// A retrieval query for this run: its scope, platform, the paths touched lately, the
+    /// active game and target, and for an executor with an area, the files it owns.
+    fn memory_query(&self, mut text: String, fingerprint: Option<Fingerprint>) -> Query {
         let step = self.steps;
         let mut paths: Vec<String> = self
             .state
@@ -2446,14 +2604,283 @@ impl<'a> Supervisor<'a> {
                 paths.push(owned);
             }
         }
+        if let Some(name) = &self.state.game_name
+            && !text.to_lowercase().contains(&name.to_lowercase())
+        {
+            text.push_str(&format!(" game {name}"));
+        }
+        let mode = self.workbench_mode();
+        if let Some(mode) = &mode {
+            text.push_str(&format!(" {mode}"));
+        }
         Query {
             text,
             fingerprint,
             scope: Some(self.scope.clone()),
             platform: Some(self.platform),
             paths,
+            game_id: self.state.game_id.clone(),
+            target_hash: self.state.target_hash.clone(),
+            mode,
             ..Query::default()
         }
+    }
+
+    /// The workbench mode of this run, such as external, internal, or dma.
+    fn workbench_mode(&self) -> Option<String> {
+        self.settings
+            .workbench
+            .as_ref()
+            .map(|w| w.mode.as_str().to_string())
+    }
+
+    /// Where binary.db lives for the target memory read model.
+    fn binary_db_path(&self) -> Option<PathBuf> {
+        self.settings.binary_db.clone().or_else(|| {
+            self.memory
+                .path()
+                .and_then(|p| p.parent().map(|dir| dir.join("binary.db")))
+        })
+    }
+
+    /// Reads the run's session.json binary, if the workbench wrote one.
+    fn session_target(&self) -> Option<ReTarget> {
+        let dir = self.settings.workbench.as_ref()?.workbench_dir.clone()?;
+        let path = dir.join("session.json");
+        let session = makingrest_wbcore::WorkbenchSession::load(&path)
+            .ok()
+            .flatten()?;
+        let binary = session.binary?;
+        if binary.sha256.trim().is_empty() {
+            return None;
+        }
+        if let Ok(Some(existing)) = self.memory.re_target(&binary.sha256) {
+            return Some(existing);
+        }
+        let lower = binary.path.to_ascii_lowercase();
+        let kind = if lower.ends_with(".exe") || lower.ends_with(".dll") {
+            "pe"
+        } else if lower.ends_with(".so") {
+            "elf"
+        } else {
+            "binary"
+        };
+        Some(ReTarget {
+            hash: binary.sha256,
+            path: binary.path,
+            kind: kind.into(),
+            arch: binary.arch,
+            size: binary.size,
+        })
+    }
+
+    /// Establishes the active game and target from what this run probed or its workbench
+    /// session recorded. Never guesses from the working folder.
+    fn update_active_target(&mut self) -> Result<(), SupervisorError> {
+        let mut targets = Vec::new();
+        if let Some(target) = self.memory.re_latest_target_for_run(&self.run_id)? {
+            targets.push(target);
+        }
+        if let Some(target) = self.session_target()
+            && !targets.iter().any(|t| t.hash == target.hash)
+        {
+            targets.push(target);
+        }
+        let game_disabled = self.settings.game_id.as_deref() == Some("none");
+        for target in targets {
+            let link = self
+                .memory
+                .re_upsert_target_linked(&target, Some(&self.run_id))?;
+            if game_disabled {
+                continue;
+            }
+            let game_id = link.game_id.or_else(|| {
+                self.memory
+                    .game_for_target(&target.hash)
+                    .ok()
+                    .flatten()
+                    .map(|g| g.id)
+            });
+            let name = game_id
+                .as_deref()
+                .and_then(|id| self.memory.game_profile(id).ok().flatten())
+                .map(|g| g.name);
+            if let Some(game_id) = game_id {
+                if self.state.game_id.as_deref() != Some(game_id.as_str())
+                    || self.state.target_hash.as_deref() != Some(target.hash.as_str())
+                {
+                    self.state.game_id = Some(game_id);
+                    self.state.game_name = name;
+                    self.state.target_hash = Some(target.hash);
+                }
+            } else if self.state.target_hash.as_deref() != Some(target.hash.as_str()) {
+                self.state.target_hash = Some(target.hash);
+            }
+        }
+        self.refresh_profile()?;
+        Ok(())
+    }
+
+    /// Recomputes the tool profile from the game profile, workbench session, and probed
+    /// target. When it changes, injects a short deterministic note and logs a profile
+    /// event; the system message is not rewritten, keeping the prompt cache stable.
+    fn refresh_profile(&mut self) -> Result<(), SupervisorError> {
+        let Some(wb) = self.settings.workbench.as_ref() else {
+            return Ok(());
+        };
+        if !wb.enabled {
+            return Ok(());
+        }
+        let mut engine = None;
+        let mut anti_cheat = None;
+        let mut preferred_mode = None;
+        if let Some(gid) = self.state.game_id.as_deref()
+            && let Ok(Some(game)) = self.memory.game_profile(gid)
+        {
+            if let Some(e) = game
+                .engine
+                .as_deref()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+            {
+                engine = Some(makingrest_wbcore::EngineFamily::parse(e));
+            }
+            if let Some(a) = game.anti_cheat.as_deref() {
+                anti_cheat = makingrest_wbcore::AntiCheatClass::parse(a);
+            }
+            if let Some(m) = game.preferred_mode.as_deref() {
+                preferred_mode = m.parse::<makingrest_wbcore::Mode>().ok();
+            }
+        }
+        if let Some(dir) = wb.workbench_dir.as_deref()
+            && let Ok(Some(session)) =
+                makingrest_wbcore::WorkbenchSession::load(&dir.join("session.json"))
+        {
+            if engine.is_none() && session.engine.value != makingrest_wbcore::EngineFamily::Unknown
+            {
+                engine = Some(session.engine.value.clone());
+            }
+            if anti_cheat.is_none()
+                && session.anti_cheat.value != makingrest_wbcore::AntiCheatClass::Unknown
+            {
+                anti_cheat = Some(session.anti_cheat.value);
+            }
+        }
+        let mut target_kind = None;
+        if let Ok(Some(target)) = self.memory.re_latest_target_for_run(&self.run_id) {
+            target_kind = makingrest_wbcore::TargetKindHint::parse(&target.kind);
+        }
+        let visual_goal = self
+            .contract
+            .criteria
+            .iter()
+            .any(|c| matches!(c.verifier, Verifier::Visual { .. }));
+        let inputs = makingrest_wbcore::ProfileInputs {
+            mode: wb.mode,
+            engine,
+            anti_cheat,
+            preferred_mode,
+            target_kind,
+            menu_template: wb.menu_template.is_some(),
+            visual_goal,
+            allow_control: self
+                .settings
+                .desktop
+                .as_ref()
+                .is_some_and(|d| d.scope.allow_control),
+        };
+        let profile = makingrest_wbcore::resolve(&inputs);
+        let key = profile_key(&profile);
+        if self.state.tool_profile.as_ref() == Some(&profile)
+            && self.state.tool_profile_key.as_deref() == Some(key.as_str())
+        {
+            return Ok(());
+        }
+        self.state.tool_profile = Some(profile.clone());
+        self.state.tool_profile_key = Some(key);
+        let note = makingrest_wbcore::update_note(&profile);
+        self.state.profile_note = Some(note.clone());
+        let step = self.steps;
+        let tokens = makingrest_memory::estimate_tokens(&note);
+        self.memory
+            .log_injection(&self.run_id, step, InjectionPhase::Profile, &[])?;
+        let mut data = profile_event(&profile);
+        data["step"] = json!(step);
+        data["action"] = json!("profile");
+        data["phase"] = json!("profile");
+        data["tokens"] = json!(tokens);
+        data["note"] = json!(note);
+        self.event(EventKind::Memory, data)?;
+        if !note.is_empty() {
+            self.pending_notes.push(note);
+        }
+        Ok(())
+    }
+
+    /// Renders and injects the game brief once per game:target in a run. Returns the
+    /// brief when it was injected, None when it was already shown or there is no game.
+    fn maybe_inject_game_brief(
+        &mut self,
+        budget: usize,
+    ) -> Result<Option<GameBrief>, SupervisorError> {
+        let Some(game_id) = self.state.game_id.clone() else {
+            return Ok(None);
+        };
+        if budget == 0 {
+            return Ok(None);
+        }
+        let key = format!(
+            "{game_id}:{}",
+            self.state.target_hash.as_deref().unwrap_or("")
+        );
+        if self.state.game_brief_key.as_deref() == Some(key.as_str()) {
+            return Ok(None);
+        }
+        let brief = {
+            let memory = TargetMemory::new(&*self.memory, self.binary_db_path().as_deref());
+            memory.game_brief(
+                &game_id,
+                self.state.target_hash.as_deref(),
+                Some(self.memory_focus()),
+                self.workbench_mode().as_deref(),
+                budget,
+            )?
+        };
+        let step = self.steps;
+        let rows: Vec<(RecordId, usize)> = brief
+            .record_ids
+            .iter()
+            .map(|id| (RecordId(*id), 0))
+            .collect();
+        if !rows.is_empty() {
+            self.memory
+                .log_injection(&self.run_id, step, InjectionPhase::Game, &rows)?;
+        }
+        self.event(
+            EventKind::Memory,
+            json!({
+                "step": step,
+                "action": "injected",
+                "phase": "game",
+                "game": brief.game,
+                "game_id": brief.game_id,
+                "target_hash": brief.target_hash,
+                "tokens": brief.tokens,
+                "records": brief.record_ids,
+                "facts": brief.facts_included,
+                "facts_omitted": brief.facts_omitted,
+                "stale": brief.stale_included,
+                "crashes": brief.crashes_included,
+                "notes": brief.records_included,
+            }),
+        )?;
+        self.state.budget.used += brief.tokens;
+        self.state.game_brief = Some(brief.text.clone());
+        self.state.game_brief_key = Some(key);
+        if !brief.text.is_empty() {
+            self.pending_notes.push(brief.text.clone());
+        }
+        Ok(Some(brief))
     }
 
     /// What memory is about in this run: the goal, or for an executor its own task,
@@ -2724,17 +3151,34 @@ impl<'a> Supervisor<'a> {
             )?;
             holds.insert(criterion, held);
         }
+        self.update_active_target()?;
         let project = self.project_key();
         let seq = self.log.len().saturating_sub(1);
-        let mut ctx = Ctx {
-            store: &mut *self.memory,
-            run_id: &self.run_id,
-            project_id: project.as_deref(),
-            step: self.steps,
-            seq,
-            switches: self.settings.memory,
+        let game_id = self.state.game_id.clone();
+        let target_hash = self.state.target_hash.clone();
+        let menu_template = self
+            .settings
+            .workbench
+            .as_ref()
+            .and_then(|w| w.menu_template.clone());
+        let events = {
+            let mut ctx = Ctx {
+                store: &mut *self.memory,
+                run_id: &self.run_id,
+                project_id: project.as_deref(),
+                game_id: game_id.as_deref(),
+                target_hash: target_hash.as_deref(),
+                step: self.steps,
+                seq,
+                switches: self.settings.memory,
+            };
+            let mut events = Vec::new();
+            if let Some(template) = menu_template {
+                events.extend(self.state.capture.on_menu_template(&mut ctx, &template)?);
+            }
+            events.extend(self.state.capture.finish(&mut ctx, &holds)?);
+            events
         };
-        let events = self.state.capture.finish(&mut ctx, &holds)?;
         self.memory_events(events)?;
 
         let verified = matches!(outcome, Outcome::Verified { .. });
@@ -2767,6 +3211,10 @@ impl<'a> Supervisor<'a> {
             root.as_deref(),
         )?;
         self.memory_events(events)?;
+        if let Some(game_id) = &game_id {
+            self.memory
+                .link_run_records_to_game(&self.run_id, game_id, target_hash.as_deref())?;
+        }
         Ok(())
     }
 
@@ -3041,6 +3489,8 @@ impl<'a> Supervisor<'a> {
                 store: &mut *self.memory,
                 run_id: &self.run_id,
                 project_id: project.as_deref(),
+                game_id: self.state.game_id.as_deref(),
+                target_hash: self.state.target_hash.as_deref(),
                 step,
                 seq: message_seq,
                 switches: self.settings.memory,
@@ -4088,7 +4538,21 @@ impl<'a> Supervisor<'a> {
                     executor_spec: self.settings.executor_spec.clone(),
                     planner_spec: self.settings.model_spec.clone(),
                     project: self.settings.project.clone(),
-                    re: self.settings.re,
+                    workbench_mode: self.settings.workbench.as_ref().map(|w| w.mode),
+                    game_id: if self.settings.game_id.as_deref() == Some("none") {
+                        None
+                    } else {
+                        self.state
+                            .game_id
+                            .clone()
+                            .or_else(|| self.settings.game_id.clone())
+                    },
+                    menu_template: self
+                        .settings
+                        .workbench
+                        .as_ref()
+                        .and_then(|w| w.menu_template.clone()),
+                    profile: self.state.tool_profile.clone(),
                     compact_at: self.settings.compact_at_tokens,
                     keep_out: keep_out.clone(),
                     owns: ask.owns.clone(),
@@ -4906,6 +5370,8 @@ impl<'a> Supervisor<'a> {
             store: &mut *self.memory,
             run_id: &self.run_id,
             project_id: project.as_deref(),
+            game_id: self.state.game_id.as_deref(),
+            target_hash: self.state.target_hash.as_deref(),
             step,
             seq,
             switches: self.settings.memory,
@@ -5069,6 +5535,36 @@ impl<'a> Supervisor<'a> {
             )?;
             return Ok(());
         }
+        // Game facts and crashes first when the run has a game or target.
+        let mut target_text = String::new();
+        let mut target_lines_count = 0usize;
+        if self.state.game_id.is_some() || self.state.target_hash.is_some() {
+            let lines = {
+                let memory = TargetMemory::new(&*self.memory, self.binary_db_path().as_deref());
+                memory.search_targets(
+                    &text,
+                    self.state.game_id.as_deref(),
+                    self.state.target_hash.as_deref(),
+                    PULL_RECORDS,
+                )?
+            };
+            for line in lines {
+                let add = if target_text.is_empty() {
+                    format!("Memory search results:\n- {line}")
+                } else {
+                    format!("\n- {line}")
+                };
+                if makingrest_memory::estimate_tokens(&target_text)
+                    + makingrest_memory::estimate_tokens(&add)
+                    > PULL_TOKENS
+                {
+                    break;
+                }
+                target_text.push_str(&add);
+                target_lines_count += 1;
+            }
+        }
+        let target_tokens = makingrest_memory::estimate_tokens(&target_text);
         let kinds = args
             .get("kind")
             .and_then(Value::as_str)
@@ -5091,21 +5587,56 @@ impl<'a> Supervisor<'a> {
                 record: scored.record,
             })
             .collect();
-        let rendered = self.state.budget.render(
-            &Briefing { items },
-            "Memory search results:",
-            PULL_TOKENS,
-            PULL_RECORDS,
-        );
+        let remaining = PULL_TOKENS.saturating_sub(target_tokens);
+        let heading = if target_text.is_empty() {
+            "Memory search results:"
+        } else {
+            "Related memory notes:"
+        };
+        let rendered = if remaining > 4 {
+            self.state
+                .budget
+                .render(&Briefing { items }, heading, remaining, PULL_RECORDS)
+        } else {
+            Rendered::default()
+        };
         let ids: Vec<u64> = rendered.rows.iter().map(|(id, _)| id.0).collect();
-        self.state
-            .shown
-            .extend(rendered.rows.iter().map(|(id, _)| (id.0, step)));
-        self.note_injection(InjectionPhase::Pull, &rendered.text, &rendered.rows)?;
-        let reply = if rendered.is_empty() {
+        let mut combined = target_text;
+        if !rendered.text.is_empty() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&rendered.text);
+        }
+        if !combined.is_empty() {
+            self.state.budget.used += target_tokens;
+            self.state
+                .shown
+                .extend(rendered.rows.iter().map(|(id, _)| (id.0, step)));
+            if !rendered.rows.is_empty() {
+                self.memory.log_injection(
+                    &self.run_id,
+                    step,
+                    InjectionPhase::Pull,
+                    &rendered.rows,
+                )?;
+            }
+            self.event(
+                EventKind::Memory,
+                json!({
+                    "step": step,
+                    "action": "injected",
+                    "phase": "pull",
+                    "records": ids,
+                    "tokens": makingrest_memory::estimate_tokens(&combined),
+                    "target_facts": target_lines_count,
+                }),
+            )?;
+        }
+        let reply = if combined.is_empty() {
             "Memory has nothing that matches.".to_string()
         } else {
-            rendered.text
+            combined
         };
         self.answer(step, call, true, &reply, json!({"records": ids}))?;
         Ok(())
@@ -5447,6 +5978,10 @@ impl<'a> Supervisor<'a> {
             self.answer(step, call, false, &result.content, json!({"stopped": true}))?;
             return Ok(());
         }
+        // A probe or workbench session call may have established the game target. Pick it
+        // up before this action is captured so recipe commands are linked to the game.
+        self.update_active_target()?;
+        self.maybe_inject_game_brief(GAME_BRIEF_TOKENS)?;
         if crate::checkmemo::changes_state(&call.name, reads_only) {
             crate::checkmemo::something_changed();
         }
@@ -5557,6 +6092,8 @@ impl<'a> Supervisor<'a> {
             store: &mut *self.memory,
             run_id: &self.run_id,
             project_id: project.as_deref(),
+            game_id: self.state.game_id.as_deref(),
+            target_hash: self.state.target_hash.as_deref(),
             step,
             seq,
             switches: self.settings.memory,
@@ -5688,6 +6225,11 @@ impl<'a> Supervisor<'a> {
         };
         let captured = capture_failure(&mut *self.memory, capture, checked)?;
         let id = captured.id();
+        if let Some(game_id) = self.state.game_id.clone() {
+            let _ =
+                self.memory
+                    .link_record_game(id, Some(&game_id), self.state.target_hash.as_deref());
+        }
         self.event(
             EventKind::Memory,
             json!({
@@ -5822,6 +6364,13 @@ impl<'a> Supervisor<'a> {
             .on_fixed(self.steps, seq, criterion, &what, &descriptions);
         let evidence = self.run_evidence(seq);
         let lesson = write_lesson(&mut *self.memory, &failure, &worked, evidence)?;
+        if let Some(game_id) = self.state.game_id.clone() {
+            let _ = self.memory.link_record_game(
+                lesson,
+                Some(&game_id),
+                self.state.target_hash.as_deref(),
+            );
+        }
         self.event(
             EventKind::Memory,
             json!({"step": self.steps, "action": "lesson_recorded", "record": lesson.0, "failure": failure_id.0}),
@@ -7502,6 +8051,8 @@ impl<'a> Supervisor<'a> {
             in_card: &self.state.in_card,
             scope: &self.scope,
             platform: self.platform,
+            game_brief: self.state.game_brief.as_deref(),
+            profile: self.state.profile_note.as_deref(),
         };
         let carried = carry_block(&*self.memory, &input, max_tokens.min(CARRY_TOKENS))?;
         if carried.is_empty() {
@@ -8781,31 +9332,79 @@ mod tests {
             judge_spec: None,
             context_window: None,
             research: true,
-            re: false,
             executor_spec: None,
             executor_max_steps: None,
             executor_of: None,
             stuck: StuckConfig::default(),
             run_dir: None,
             workbench: None,
+            game_id: None,
+            binary_db: None,
         }
     }
 
     #[test]
-    fn re_mode_adds_its_guidance_and_normal_runs_stay_without_it() {
-        for re in [false, true] {
+    fn analysis_guidance_is_always_on_and_workbench_guidance_follows_the_profile() {
+        // Without the workbench the binary analysis guidance is still present.
+        let mut h = Harness::new();
+        let mut model = script(json!([call("finish", json!({"summary": "looked"}))]));
+        h.start(
+            &mut model,
+            GoalContract::new("explain the binary", 5, 60),
+            settings(),
+        );
+        let system = model.requests()[0].messages[0].text();
+        assert!(system.contains("Binary analysis tools"), "{system}");
+        assert!(system.contains("re_probe"), "{system}");
+        assert!(system.contains("re_trace"), "{system}");
+        assert!(!system.contains("Game-cheat workbench"), "{system}");
+        assert!(
+            h.events(EventKind::RunStarted)[0]["profile"].is_null(),
+            "no workbench, no profile"
+        );
+
+        for (mode, engine, label, needle, forbidden) in [
+            (
+                makingrest_wbcore::Mode::External,
+                makingrest_wbcore::EngineFamily::Unknown,
+                "External mode",
+                "Target engine is not known yet",
+                "DMA mode",
+            ),
+            (
+                makingrest_wbcore::Mode::Dma,
+                makingrest_wbcore::EngineFamily::DotNet,
+                "DMA mode",
+                "Managed .NET target",
+                "CE bridge",
+            ),
+        ] {
+            let profile = makingrest_wbcore::resolve(&makingrest_wbcore::ProfileInputs {
+                mode,
+                engine: Some(engine),
+                ..makingrest_wbcore::ProfileInputs::default()
+            });
+            let mut s = settings();
+            s.workbench = Some(makingrest_wbcore::WorkbenchSettings {
+                mode,
+                profile: Some(profile),
+                ..makingrest_wbcore::WorkbenchSettings::default()
+            });
             let mut h = Harness::new();
             let mut model = script(json!([call("finish", json!({"summary": "looked"}))]));
-            let mut s = settings();
-            s.re = re;
             h.start(
                 &mut model,
                 GoalContract::new("explain the binary", 5, 60),
                 s,
             );
             let system = model.requests()[0].messages[0].text();
-            assert_eq!(system.contains("Reverse engineering mode"), re, "re = {re}");
-            assert_eq!(h.events(EventKind::RunStarted)[0]["re"], re);
+            assert!(system.contains(label), "{system}");
+            assert!(system.contains(needle), "{system}");
+            assert!(!system.contains(forbidden), "{system}");
+            let started = &h.events(EventKind::RunStarted)[0];
+            assert_eq!(started["profile"]["mode"], json!(mode.as_str()));
+            assert!(started["profile"]["re_tools"].is_array());
+            assert!(started["profile"].get("re").is_none());
         }
     }
 
@@ -11433,6 +12032,8 @@ mod tests {
                 created_at: std::time::SystemTime::UNIX_EPOCH,
                 updated_at: std::time::SystemTime::UNIX_EPOCH,
                 project_id: None,
+                game_id: None,
+                target_hash: None,
                 ckey: None,
                 pinned: false,
                 distinct_runs: 1,
@@ -11638,6 +12239,95 @@ mod tests {
         assert!(said.starts_with("Executor run 1 ended"), "{said}");
         let calls = h.events(EventKind::ToolCall);
         assert_eq!(calls.iter().filter(|c| c["id"] == first["id"]).count(), 1);
+    }
+
+    #[test]
+    fn executors_receive_the_workbench_profile_game_and_menu() {
+        let mut h = Harness::new();
+        if !git_repo(&h, &[("a.txt", "one\ntwo\n"), ("b.txt", "b\n")]) {
+            eprintln!("git is not available, skipping");
+            return;
+        }
+        let state = tempfile::tempdir().unwrap();
+        let launcher = FakeLauncher {
+            writes: vec![("a.txt", "one\nTWO\n"), ("b.txt", "B\n")],
+            logs: state.path().to_path_buf(),
+            launched: Default::default(),
+        };
+        let mut executor = script(json!([]));
+        let mut planner = script(json!([
+            call(
+                "update_plan",
+                json!({"brief": "Two plain text files in a test repository. Each file holds short lines ending in a newline; nothing reads them but the checks.", "steps": [
+                    {"title": "Fixtures", "detail": "Change a and b, side by side."},
+                ]})
+            ),
+            call(
+                "delegate_parallel",
+                json!({"tasks": [
+                    {"task": "Make line two of a.txt upper case.", "step": 1, "owns": ["a.txt"], "checks": ["exit 1"],
+                        "detail": "a.txt is the first fixture; the second line must read TWO for the later check.",
+                        "actions": ["In a.txt, change line two from two to TWO", "In a.txt, leave line one exactly as it is"]},
+                    {"task": "Make b.txt hold the single line B.", "step": 1, "owns": ["b.txt"], "checks": ["exit 1"],
+                        "detail": "b.txt is a fixture on its own; nothing else reads it, so write only b.txt.",
+                        "actions": ["Create b.txt holding the single line B", "In b.txt, end the line with a newline"]},
+                ]})
+            ),
+            call("finish", json!({"summary": "-"})),
+        ]));
+        let profile = makingrest_wbcore::resolve(&makingrest_wbcore::ProfileInputs {
+            mode: makingrest_wbcore::Mode::Dma,
+            engine: Some(makingrest_wbcore::EngineFamily::UnityIl2Cpp),
+            ..makingrest_wbcore::ProfileInputs::default()
+        });
+        let services = Services {
+            model: &mut planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut executor),
+            planner: None,
+            launcher: Some(&launcher),
+        };
+        let mut s = settings();
+        s.model_spec = Some("fake:planner.json".into());
+        s.executor_spec = Some("fake:executor.json".into());
+        s.run_dir = Some(state.path().join("run"));
+        s.workbench = Some(makingrest_wbcore::WorkbenchSettings {
+            mode: makingrest_wbcore::Mode::Dma,
+            profile: Some(profile.clone()),
+            menu_template: Some("default".into()),
+            ..Default::default()
+        });
+        s.game_id = Some("game-42".into());
+        start_run(
+            services,
+            "run-1",
+            GoalContract::new("two files", 20, 600),
+            &[],
+            s,
+        )
+        .unwrap();
+        let launched = launcher.launched.borrow();
+        assert_eq!(
+            launched.len(),
+            2,
+            "two executor processes; results {:?}",
+            h.events(EventKind::ToolResult)
+        );
+        let first = &launched[0];
+        assert_eq!(first.workbench_mode, Some(makingrest_wbcore::Mode::Dma));
+        assert_eq!(first.game_id.as_deref(), Some("game-42"));
+        assert_eq!(first.menu_template.as_deref(), Some("default"));
+        let passed = first.profile.as_ref().expect("profile passed to executor");
+        assert_eq!(passed, &profile);
+        assert_eq!(launched[1].profile.as_ref(), Some(&profile));
     }
 
     #[test]
@@ -12756,5 +13446,340 @@ mod tests {
         let verifications = h.events(EventKind::Verification);
         assert_eq!(verifications[0]["trigger"], "start");
         assert_eq!(verifications[0]["passed"], false);
+    }
+
+    #[test]
+    fn a_selected_game_injects_its_brief_and_scopes_model_notes_to_the_game() {
+        let mut h = Harness::new();
+        let hash = "ab".repeat(32);
+        let game_id = h
+            .memory
+            .re_upsert_target_linked(
+                &ReTarget {
+                    hash: hash.clone(),
+                    path: "C:\\Games\\Demo\\demo.exe".into(),
+                    kind: "pe".into(),
+                    arch: Some("x86_64".into()),
+                    size: 10,
+                },
+                None,
+            )
+            .unwrap()
+            .game_id
+            .unwrap();
+        h.memory
+            .re_note_fact(&makingrest_memory::NewFact {
+                target_hash: &hash,
+                kind: makingrest_memory::ReFactKind::Offset,
+                key: "Player.hp",
+                value: "+0x10 f32",
+                status: makingrest_memory::ReStatus::Confirmed,
+                evidence_id: Some("ev_1"),
+                run_id: None,
+            })
+            .unwrap();
+        let mut s = settings();
+        s.game_id = Some(game_id.clone());
+        let mut model = script(json!([
+            call(
+                "memory_note",
+                json!({"kind": "fact", "text": "Player hp is at +0x10.", "topic": "target"})
+            ),
+            call("finish", json!({"summary": "noted"})),
+        ]));
+        h.start(
+            &mut model,
+            GoalContract::new("make an aimbot menu", 5, 60),
+            s,
+        );
+        let first = user_texts(&model, 0).join("\n");
+        assert!(first.contains("Game memory: demo (demo.exe)"), "{first}");
+        assert!(first.contains("player.hp = +0x10 f32"), "{first}");
+        let started = h.events(EventKind::RunStarted);
+        assert_eq!(started[0]["game_id"], game_id);
+        assert_eq!(started[0]["game"], "demo");
+        let injections = h.events(EventKind::Memory);
+        let game = injections
+            .iter()
+            .find(|e| e["action"] == "injected" && e["phase"] == "game")
+            .expect("game brief injection event");
+        assert_eq!(game["game"], "demo");
+        assert_eq!(game["target_hash"], hash);
+        assert!(game["tokens"].as_u64().unwrap() <= GAME_BRIEF_TOKENS as u64);
+        assert_eq!(game["facts"], 1);
+
+        let records = h.memory.records_for_run("run-1").unwrap();
+        let note = records
+            .iter()
+            .find(|r| r.body.note.contains("Player hp is at"))
+            .expect("game note record");
+        assert_eq!(note.body.scope, Scope::Game(game_id.clone()));
+        assert_eq!(note.game_id.as_deref(), Some(game_id.as_str()));
+        assert_eq!(note.target_hash.as_deref(), Some(hash.as_str()));
+    }
+
+    #[test]
+    fn a_workbench_session_target_injects_the_game_brief_on_the_next_request() {
+        let mut h = Harness::new();
+        let wb_dir = h.dir.path().join("workbench");
+        std::fs::create_dir_all(&wb_dir).unwrap();
+        let hash = "cd".repeat(32);
+        let mut session =
+            makingrest_wbcore::WorkbenchSession::new(makingrest_wbcore::Mode::External);
+        session.set_binary(makingrest_wbcore::BinaryInfo {
+            path: "C:\\Games\\Auto\\auto.exe".into(),
+            sha256: hash.clone(),
+            size: 10,
+            arch: Some("x86_64".into()),
+            image_base: None,
+            pe_timestamp: None,
+        });
+        session.save(&wb_dir.join("session.json")).unwrap();
+        let mut s = settings();
+        s.workbench = Some(makingrest_wbcore::WorkbenchSettings {
+            workbench_dir: Some(wb_dir),
+            ..Default::default()
+        });
+        let mut model = script(json!([
+            call("write_file", json!({"path": "a.txt", "content": "x"})),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        h.start(&mut model, GoalContract::new("update the cheat", 5, 60), s);
+        let first = user_texts(&model, 0).join("\n");
+        assert!(!first.contains("Game memory:"), "{first}");
+        let second = user_texts(&model, 1).join("\n");
+        assert!(second.contains("Game memory: auto (auto.exe)"), "{second}");
+        let game = h
+            .events(EventKind::Memory)
+            .into_iter()
+            .find(|e| e["action"] == "injected" && e["phase"] == "game")
+            .expect("game brief injection event");
+        assert_eq!(game["target_hash"], hash);
+        assert_eq!(game["game"], "auto");
+        let profile = h.memory.find_game("auto").unwrap().unwrap();
+        assert_eq!(profile.exe_name, "auto.exe");
+    }
+
+    #[test]
+    fn a_session_engine_updates_the_profile_without_rewriting_the_system_prompt() {
+        let mut h = Harness::new();
+        let wb_dir = h.dir.path().join("workbench");
+        std::fs::create_dir_all(&wb_dir).unwrap();
+        let hash = "ce".repeat(32);
+        let mut session =
+            makingrest_wbcore::WorkbenchSession::new(makingrest_wbcore::Mode::External);
+        session.set_binary(makingrest_wbcore::BinaryInfo {
+            path: "C:\\Games\\Managed\\managed.exe".into(),
+            sha256: hash.clone(),
+            size: 10,
+            arch: Some("x86_64".into()),
+            image_base: None,
+            pe_timestamp: None,
+        });
+        session.engine = makingrest_wbcore::Fact::inferred(makingrest_wbcore::EngineFamily::DotNet);
+        session.anti_cheat =
+            makingrest_wbcore::Fact::inferred(makingrest_wbcore::AntiCheatClass::Kernel);
+        session.save(&wb_dir.join("session.json")).unwrap();
+        let mut s = settings();
+        s.workbench = Some(makingrest_wbcore::WorkbenchSettings {
+            workbench_dir: Some(wb_dir),
+            ..Default::default()
+        });
+        let mut model = script(json!([
+            call("write_file", json!({"path": "a.txt", "content": "x"})),
+            call("write_file", json!({"path": "b.txt", "content": "y"})),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        h.start(&mut model, GoalContract::new("update the cheat", 6, 60), s);
+        let requests = model.requests();
+        let sys0 = requests[0].messages[0].text();
+        let sys1 = requests[1].messages[0].text();
+        assert_eq!(sys0, sys1, "the system prompt stays byte identical");
+        assert!(
+            !sys0.contains("Managed .NET target"),
+            "the run started with the unknown fallback: {sys0}"
+        );
+        let first = user_texts(&model, 0).join("\n");
+        assert!(!first.contains("Tool profile update"), "{first}");
+        let second = user_texts(&model, 1).join("\n");
+        assert!(second.contains("Tool profile update"), "{second}");
+        assert!(second.contains("dotnet"), "{second}");
+        assert!(second.contains("kernel"), "{second}");
+        assert!(second.contains("re_trace is not"), "{second}");
+        let third = user_texts(&model, 2).join("\n");
+        assert_eq!(
+            third.matches("Tool profile update").count(),
+            1,
+            "the note is injected once: {third}"
+        );
+
+        let profiles: Vec<Value> = h
+            .events(EventKind::Memory)
+            .into_iter()
+            .filter(|e| e["action"] == "profile")
+            .cloned()
+            .collect();
+        assert_eq!(profiles.len(), 1, "{profiles:?}");
+        assert_eq!(profiles[0]["phase"], "profile");
+        assert_eq!(profiles[0]["engine"], "dotnet");
+        assert_eq!(profiles[0]["anti_cheat"], "kernel");
+        assert_eq!(profiles[0]["target_kind"], "dotnet");
+        let tools = profiles[0]["re_tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 8, "{profiles:?}");
+        assert!(!tools.iter().any(|t| t == "re_trace"));
+        assert!(profiles[0]["note"].as_str().is_some());
+        assert!(profiles[0]["tokens"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn a_profile_update_survives_compaction_in_the_carry_block() {
+        let mut h = Harness::new();
+        let wb_dir = h.dir.path().join("workbench");
+        std::fs::create_dir_all(&wb_dir).unwrap();
+        let hash = "cf".repeat(32);
+        let mut session =
+            makingrest_wbcore::WorkbenchSession::new(makingrest_wbcore::Mode::External);
+        session.set_binary(makingrest_wbcore::BinaryInfo {
+            path: "C:\\Games\\Managed\\managed.exe".into(),
+            sha256: hash.clone(),
+            size: 10,
+            arch: Some("x86_64".into()),
+            image_base: None,
+            pe_timestamp: None,
+        });
+        session.engine =
+            makingrest_wbcore::Fact::inferred(makingrest_wbcore::EngineFamily::UnityIl2Cpp);
+        session.save(&wb_dir.join("session.json")).unwrap();
+        let filler: String = (0..800).map(|i| format!("filler line {i}\n")).collect();
+        fs_write(&h.path("big.txt"), &filler);
+        let goal = "keep the tool profile";
+        let mut steps = vec![call("write_file", json!({"path": "a.txt", "content": "x"}))];
+        for _ in 0..6 {
+            steps.push(call("read_file", json!({"path": "big.txt"})));
+        }
+        steps.push(call("finish", json!({"summary": "done"})));
+        let mut model = script(Value::Array(steps));
+        let mut tight = in_run_dir(&h);
+        let base = estimate_request(
+            &[
+                Message::system(supervised_system_prompt(&h.ctx.workdir)),
+                Message::user(goal),
+            ],
+            &[h.tools.specs(), runtime_specs(false)].concat(),
+        );
+        tight.compact_at_tokens = base + 3_000;
+        tight.workbench = Some(makingrest_wbcore::WorkbenchSettings {
+            workbench_dir: Some(wb_dir),
+            ..Default::default()
+        });
+        h.start(&mut model, GoalContract::new(goal, 10, 600), tight);
+        assert!(!h.events(EventKind::Compaction).is_empty());
+        assert!(!model.requests().is_empty(), "model was called");
+        let last = user_texts(&model, model.requests().len() - 1).join("\n");
+        assert!(
+            last.contains("Tool profile:") && last.contains("Tool profile update"),
+            "carry lost the profile note: {last}"
+        );
+        assert!(last.contains("unity_il2cpp"), "{last}");
+    }
+
+    #[test]
+    fn memory_search_returns_game_facts_before_records() {
+        let mut h = Harness::new();
+        let hash = "ef".repeat(32);
+        let game_id = h
+            .memory
+            .re_upsert_target_linked(
+                &ReTarget {
+                    hash: hash.clone(),
+                    path: "C:\\Games\\Demo\\demo.exe".into(),
+                    kind: "pe".into(),
+                    arch: None,
+                    size: 10,
+                },
+                None,
+            )
+            .unwrap()
+            .game_id
+            .unwrap();
+        h.memory
+            .re_note_fact(&makingrest_memory::NewFact {
+                target_hash: &hash,
+                kind: makingrest_memory::ReFactKind::Offset,
+                key: "Player.hp",
+                value: "+0x10 f32",
+                status: makingrest_memory::ReStatus::Confirmed,
+                evidence_id: Some("ev_9"),
+                run_id: None,
+            })
+            .unwrap();
+        let mut s = settings();
+        s.game_id = Some(game_id);
+        let mut model = script(json!([
+            call("memory_search", json!({"query": "Player hp"})),
+            call("finish", json!({"summary": "searched"})),
+        ]));
+        h.start(
+            &mut model,
+            GoalContract::new("find the hp offset", 5, 60),
+            s,
+        );
+        let result = h.events(EventKind::ToolResult)[0]["content"]
+            .as_str()
+            .unwrap_or("");
+        assert!(result.contains("player.hp = +0x10 f32"), "{result}");
+        let pull = h
+            .events(EventKind::Memory)
+            .into_iter()
+            .find(|e| e["action"] == "injected" && e["phase"] == "pull")
+            .expect("pull injection event");
+        assert!(pull["target_facts"].as_u64().unwrap() >= 1, "{pull}");
+    }
+
+    #[test]
+    fn the_game_brief_survives_compaction_in_the_carry_block() {
+        let mut h = Harness::new();
+        let hash = "fa".repeat(32);
+        let game_id = h
+            .memory
+            .re_upsert_target_linked(
+                &ReTarget {
+                    hash: hash.clone(),
+                    path: "C:\\Games\\Demo\\demo.exe".into(),
+                    kind: "pe".into(),
+                    arch: None,
+                    size: 10,
+                },
+                None,
+            )
+            .unwrap()
+            .game_id
+            .unwrap();
+        let filler: String = (0..800).map(|i| format!("filler line {i}\n")).collect();
+        fs_write(&h.path("big.txt"), &filler);
+        let goal = "keep the game memory";
+        let mut steps = Vec::new();
+        for _ in 0..6 {
+            steps.push(call("read_file", json!({"path": "big.txt"})));
+        }
+        steps.push(call("finish", json!({"summary": "done"})));
+        let mut model = script(Value::Array(steps));
+        let mut tight = in_run_dir(&h);
+        let base = estimate_request(
+            &[
+                Message::system(supervised_system_prompt(&h.ctx.workdir)),
+                Message::user(goal),
+            ],
+            &[h.tools.specs(), runtime_specs(false)].concat(),
+        );
+        tight.compact_at_tokens = base + 1_000;
+        tight.game_id = Some(game_id);
+        h.start(&mut model, GoalContract::new(goal, 8, 600), tight);
+        assert!(!h.events(EventKind::Compaction).is_empty());
+        let last = user_texts(&model, model.requests().len() - 1).join("\n");
+        assert!(
+            last.contains("Game memory: demo (demo.exe)"),
+            "carry or compaction lost the brief: {last}"
+        );
     }
 }

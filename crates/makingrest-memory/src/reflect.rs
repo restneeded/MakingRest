@@ -157,7 +157,7 @@ fn candidate_line(candidate: &Candidate) -> String {
 const INSTRUCTIONS: &str = "You tidy a coding agent's memory. Each record is one line: when <trigger> -> <action>. Candidates are notes from the last run that were too weak to keep on their own.
 
 Reply with only a JSON list of operations, nothing else:
-{\"op\": \"ADD\", \"kind\": \"lesson|fact|preference|mistake|win|decision\", \"trigger\": \"...\", \"action\": \"...\", \"why\": \"...\", \"topic\": \"command|layout|convention|gotcha|decision|preference|process\", \"scope\": \"project|global\"}
+{\"op\": \"ADD\", \"kind\": \"lesson|fact|preference|mistake|win|decision\", \"trigger\": \"...\", \"action\": \"...\", \"why\": \"...\", \"topic\": \"command|layout|convention|gotcha|decision|preference|process|target|engine|anti_cheat|recipe|menu|tooling\", \"scope\": \"project|global\"}
 {\"op\": \"UPDATE\", \"id\": 12, \"trigger\": \"...\", \"action\": \"...\", \"why\": \"...\"}
 {\"op\": \"MERGE\", \"ids\": [12, 14], \"trigger\": \"...\", \"action\": \"...\", \"why\": \"...\"}
 {\"op\": \"RETIRE\", \"id\": 9, \"reason\": \"...\"}
@@ -376,6 +376,8 @@ impl SqliteStore {
                     .place(Proposed {
                         run_id: plan.run_id.clone(),
                         project_id: Some(project_id),
+                        game_id: None,
+                        target_hash: None,
                         kind,
                         origin: Origin::Note,
                         topic,

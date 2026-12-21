@@ -1,17 +1,18 @@
 {
-  "about": "Offline checks of the reverse engineering toolpack. No model, no network, no REA install: REA is played by the in-process mock server with a catalog the size of the real one.",
+  "about": "Offline checks of the direct analysis toolpack. No model, no network, and no external agent runtime: the tools are answered by an in-process fake Analysis engine and local files.",
   "schema": {
-    "max_tool_definition_bytes": 11000,
-    "min_reduction_vs_full_catalog": 200,
-    "max_scoped_listing_bytes": 16000
+    "tools": 9,
+    "native_tool_count": 9,
+    "dotnet_tool_count": 8,
+    "max_tool_definition_bytes": 14000,
+    "forbidden_words": ["REA", "rea-agents", "re_discover_tools", "re_call"]
   },
   "routing": {
-    "extra_catalog_tools": 220,
     "warm_calls": 50,
     "max_first_call_ms": 3000,
     "max_warm_call_ms": 25,
-    "max_server_requests_per_warm_call": 1,
-    "max_model_calls_for_a_crash_diagnosis": 2
+    "max_model_calls_for_a_crash_diagnosis": 2,
+    "min_engine_calls_behind_correlation": 3
   },
   "binary": "bin/game.dll",
   "crashes": [

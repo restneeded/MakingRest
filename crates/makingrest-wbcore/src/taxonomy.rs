@@ -13,6 +13,7 @@ pub enum EngineFamily {
     UnityIl2Cpp,
     #[serde(rename = "unity_mono")]
     UnityMono,
+    #[serde(rename = "dotnet", alias = "dot_net")]
     DotNet,
     Source,
     Custom(String),

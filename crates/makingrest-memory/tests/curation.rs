@@ -32,6 +32,8 @@ fn candidate(
     NewCandidate {
         run_id: run.into(),
         project_id: Some(PROJECT.into()),
+        game_id: None,
+        target_hash: None,
         step,
         origin,
         kind,
@@ -50,6 +52,8 @@ fn proposed(run: &str, kind: RecordKind, origin: Origin, trigger: &str, action: 
     Proposed {
         run_id: run.into(),
         project_id: Some(PROJECT.into()),
+        game_id: None,
+        target_hash: None,
         kind,
         origin,
         topic: None,

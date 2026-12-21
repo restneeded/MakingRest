@@ -13,8 +13,9 @@ pub mod xref;
 pub use die::{DieReport, parse_die_json, run_die};
 pub use disasm::{DisasmReport, InstructionInfo, disasm};
 pub use ghidra::{
-    GhidraFunction, GhidraTool, NoFunctionAtRva, export_all, parse_export, parse_xrefs,
-    run_decompile,
+    FUNCTION_INDEX_CAP, GHIDRA_CACHE_VERSION, GhidraCounters, GhidraFunction, GhidraIndex,
+    GhidraSession, GhidraTool, NoFunctionAtRva, XrefRow, export_all, parse_export, parse_index,
+    parse_xrefs, parse_xrefs_batch, run_decompile,
 };
 pub use pe::{Export, ImportDll, PeFile, PeSection, inspect};
 pub use signature::{

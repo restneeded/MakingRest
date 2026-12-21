@@ -39,7 +39,7 @@ Of 235 handoff results in the live runs, about 150 were refusals: 94 "too vague"
 
 ### 4. Models make one call per reply
 
-84% of replies had a single tool call, though reading three files or running a search and a read are independent. Each extra reply is a full round trip: time to first token plus the reply. The prompts only suggest batching in reverse engineering mode, and the runtime runs several calls in one reply one after another.
+84% of replies had a single tool call, though reading three files or running a search and a read are independent. Each extra reply is a full round trip: time to first token plus the reply. The prompts suggest batching in the binary analysis guidance, and the runtime runs several calls in one reply one after another.
 
 ### 5. Output tokens per step
 

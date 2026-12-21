@@ -9,11 +9,12 @@ publish.workspace = true
 
 [dependencies]
 makingrest-models.workspace = true
+makingrest-wbcore.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
-# The reverse engineering toolpack. Off unless a program asks for it; the CLI and the app
-# turn it on, and the run's RE mode decides whether the model is offered the tools.
-makingrest-re = { workspace = true, optional = true }
+# The direct binary analysis toolpack is always built in; the run's profile decides
+# which analysis tools the model is offered.
+makingrest-re.workspace = true
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.101"
@@ -23,10 +24,6 @@ features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ]
-
-[features]
-default = []
-re = ["dep:makingrest-re"]
 
 [dev-dependencies]
 tempfile.workspace = true

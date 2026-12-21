@@ -1,5 +1,5 @@
 import { api, RunSummary } from "../api";
-import { h, clear, status, short, when, errorText, count, costText } from "../dom";
+import { h, clear, status, short, when, errorText, count, costText, toast } from "../dom";
 import type { App } from "../main";
 
 type Filter = "all" | "active" | "attention" | "done";
@@ -29,7 +29,7 @@ function tokenCell(r: RunSummary): HTMLElement {
 /** Tokens of memory text put in front of the model. */
 function memoryCell(r: RunSummary): HTMLElement {
   const m = r.tokens?.memory;
-  const total = m ? m.start + m.step + m.stuck + m.compaction + m.pull : 0;
+  const total = m ? m.start + m.step + m.stuck + m.compaction + m.pull + m.game + (m.profile || 0) : 0;
   if (!total) return h("td", h("span.mute", "none"));
   return h("td", { title: `${m.injections} injections` }, count(total));
 }
@@ -61,7 +61,7 @@ export function runsView(app: App): HTMLElement {
       return;
     }
     clear(table, h("table.list",
-      h("thead", h("tr", h("th", "Goal"), h("th", "Model"), h("th", "Checks"), h("th", "Steps"), h("th", "Tokens"), h("th", "Memory"), h("th", "Status"))),
+      h("thead", h("tr", h("th", "Goal"), h("th", "Model"), h("th", "Checks"), h("th", "Steps"), h("th", "Tokens"), h("th", "Memory"), h("th", "Status"), h("th", { style: "width:1%" }))),
       h("tbody", shown.map((r) => h("tr.click", { onclick: () => app.go({ view: "run", id: r.id }) },
         h("td.goal-cell", short(r.goal || "Untitled run", 140), h("span.sub", `${when(r.started_ms)} \u00b7 ${r.id}`)),
         h("td.mono", { style: "color:var(--ink-3)", title: r.executor ? `plans with ${r.model}, hands the work to ${r.executor}` : r.model },
@@ -70,10 +70,49 @@ export function runsView(app: App): HTMLElement {
         h("td", String(r.steps)),
         tokenCell(r),
         memoryCell(r),
-        h("td", status(isActive(r) ? "running" : r.status), r.resumable && !isActive(r) && r.status !== "finished" && r.status !== "verified" ? h("span.sub", "can resume") : null))))));
+        h("td", status(isActive(r) ? "running" : r.status), r.resumable && !isActive(r) && r.status !== "finished" && r.status !== "verified" ? h("span.sub", "can resume") : null),
+        h("td.actions", h("button.btn.btn-quiet.btn-small.row-delete", {
+          type: "button",
+          disabled: isActive(r),
+          title: isActive(r) ? "Stop the run first" : "Delete this run and its folder; memory stays",
+          onclick: (e: Event) => { e.stopPropagation(); void removeRun(r); },
+        }, "Delete")))))));
+  }
+
+  async function removeRun(r: RunSummary) {
+    if (isActive(r)) return;
+    const name = short(r.goal || "Untitled run", 80);
+    if (!window.confirm(`Delete run "${name}"? This removes its run folder, executor folders, and task rows; memory stays.`)) return;
+    try {
+      await api.deleteRun(r.id);
+      toast("Run deleted");
+      runs = runs.filter((x) => x.id !== r.id);
+      render();
+      app.refreshSide();
+    } catch (e) {
+      toast(errorText(e), true);
+    }
+  }
+
+  async function clearStopped() {
+    const stopped = runs.filter((r) => !isActive(r));
+    if (!stopped.length) { toast("No stopped runs to clear"); return; }
+    if (!window.confirm(`Delete ${stopped.length} stopped run${stopped.length === 1 ? "" : "s"}? Their run folders, executor folders, and task rows are removed; memory stays.`)) return;
+    try {
+      const out = await api.clearRuns();
+      const n = out.removed.length;
+      toast(n
+        ? `Cleared ${n} run${n === 1 ? "" : "s"}${out.running.length ? `, skipped ${out.running.length} running` : ""}`
+        : "No runs were cleared");
+      await load();
+      app.refreshSide();
+    } catch (e) {
+      toast(errorText(e), true);
+    }
   }
 
   async function load() {
+    clearTimeout(timer);
     try {
       runs = await api.runs();
       render();
@@ -87,7 +126,9 @@ export function runsView(app: App): HTMLElement {
     h("header.head",
       h("div", h("div.label", "History"), h("h1", "Runs"),
         h("p.lede", `Every run's log lives in ${app.overview.state_dir}\\runs. Stopped, stuck, and interrupted runs can be resumed.`)),
-      h("div.head-actions", h("button.btn.btn-dark", { onclick: () => app.go({ view: "new" }) }, "New run"))),
+      h("div.head-actions",
+        h("button.btn.btn-line", { type: "button", onclick: () => void clearStopped() }, "Clear runs"),
+        h("button.btn.btn-dark", { onclick: () => app.go({ view: "new" }) }, "New run"))),
     tabs, table);
   app.onLeave(() => clearTimeout(timer));
   load();

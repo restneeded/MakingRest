@@ -11,13 +11,22 @@ use std::sync::mpsc;
 use std::thread;
 
 const KEY_VARS: &[&str] = &[
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GEMINI_API_KEY",
     "OPENROUTER_API_KEY",
-    "OPENROUTER_BASE_URL",
+    "ORCAROUTER_API_KEY",
+    "SILK_API_KEY",
+    "VENICE_API_KEY",
+    "UNCENSURED_API_KEY",
     "AZURE_OPENAI_API_KEY",
+    "XAI_API_KEY",
+    "GROQ_API_KEY",
+    "TOGETHER_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "MISTRAL_API_KEY",
     "OLLAMA_API_KEY",
+    "LMSTUDIO_API_KEY",
+    "VLLM_API_KEY",
+    "LLAMACPP_API_KEY",
+    "OPENROUTER_BASE_URL",
     "OLLAMA_BASE_URL",
     "COMPAT_BASE_URL",
     "LAB_BASE_URL",
@@ -33,6 +42,8 @@ fn makingrest(args: &[&str], state: &Path, env: &[(&str, &str)]) -> Output {
     for var in KEY_VARS {
         cmd.env_remove(var);
     }
+    // Saved keys on the machine must not change what these tests see.
+    cmd.env("MAKINGREST_KEY_STORE", "none");
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -279,7 +290,7 @@ fn missing_keys_and_unknown_providers_fail_clearly() {
             "--goal",
             "g",
             "--model",
-            "anthropic:claude-sonnet-4-5",
+            "openrouter:minimax/minimax-m4",
             "--workdir",
             wd,
         ],
@@ -287,7 +298,7 @@ fn missing_keys_and_unknown_providers_fail_clearly() {
         &[],
     );
     assert_eq!(out.status.code(), Some(1));
-    assert!(text_of(&out).contains("ANTHROPIC_API_KEY"));
+    assert!(text_of(&out).contains("OPENROUTER_API_KEY"));
     let out = makingrest(
         &[
             "run",
@@ -314,7 +325,7 @@ fn a_key_written_into_the_config_file_is_refused() {
     let state = tempfile::tempdir().unwrap();
     fs::write(
         state.path().join("config.toml"),
-        "[providers.openai]\napi_key = \"sk-should-not-be-here\"\n",
+        "[providers.venice]\napi_key = \"sk-should-not-be-here\"\n",
     )
     .unwrap();
     let out = makingrest(
@@ -323,7 +334,7 @@ fn a_key_written_into_the_config_file_is_refused() {
             "--goal",
             "g",
             "--model",
-            "openai:gpt-4.1",
+            "venice:qwen-4-max",
             "--workdir",
             work.path().to_str().unwrap(),
         ],
@@ -342,25 +353,24 @@ fn providers_lists_presets_and_says_if_keys_are_set() {
     let out = makingrest(
         &["providers"],
         state.path(),
-        &[("OPENAI_API_KEY", TEST_KEY)],
+        &[("OPENROUTER_API_KEY", TEST_KEY)],
     );
     assert!(out.status.success());
     let shown = text_of(&out);
-    for name in [
-        "openai",
-        "anthropic",
-        "gemini",
-        "openrouter",
-        "ollama",
-        "azure",
-        "compat",
-    ] {
-        assert!(shown.contains(name), "{name} missing from\n{shown}");
+    let listed: Vec<&str> = shown
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    for name in ["openrouter", "venice", "ollama", "azure", "compat"] {
+        assert!(listed.contains(&name), "{name} missing from\n{shown}");
     }
-    assert!(shown.contains("key OPENAI_API_KEY is set"), "{shown}");
-    assert!(
-        shown.contains("key ANTHROPIC_API_KEY is not set"),
-        "{shown}"
-    );
+    for removed in ["openai", "anthropic", "gemini"] {
+        assert!(
+            !listed.contains(&removed),
+            "{removed} is still listed in\n{shown}"
+        );
+    }
+    assert!(shown.contains("key OPENROUTER_API_KEY is set"), "{shown}");
+    assert!(shown.contains("key VENICE_API_KEY is not set"), "{shown}");
     assert!(!shown.contains(TEST_KEY));
 }

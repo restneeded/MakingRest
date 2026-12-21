@@ -410,6 +410,13 @@ export class Timeline {
             d.detail ? h("div.text", String(d.detail)) : null,
             d.go_on && d.limit ? h("div.text", `Step limit now ${d.limit}.`) : null);
         }
+        if (d.action === "profile") {
+          const engine = String(d.engine || "unknown").replace(/_/g, " ");
+          const kind = String(d.target_kind || "unknown").replace(/_/g, " ");
+          const count = Array.isArray(d.re_tools) ? d.re_tools.length : 0;
+          return this.row(e, "memory", "", `Tool profile: ${String(d.mode || "")} \u00b7 ${engine} \u00b7 ${kind} \u00b7 ${count} tools`,
+            d.note ? h("div.text", short(String(d.note), 320)) : null);
+        }
         const ids = d.record ? `#${d.record}` : (d.records || []).map((r: number) => `#${r}`).join(" ");
         return this.row(e, "memory", "", `Memory: ${String(d.action || "").replace(/_/g, " ")} ${ids}`,
           d.context ? h("div.text", short(String(d.context), 300)) : null);

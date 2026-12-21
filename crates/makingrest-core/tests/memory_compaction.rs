@@ -38,13 +38,14 @@ fn settings() -> SupervisorSettings {
         judge_spec: None,
         context_window: None,
         research: false,
-        re: false,
         executor_spec: None,
         executor_max_steps: None,
         executor_of: None,
         stuck: StuckConfig::default(),
         run_dir: None,
         workbench: None,
+        game_id: None,
+        binary_db: None,
     }
 }
 

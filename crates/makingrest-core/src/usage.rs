@@ -120,13 +120,17 @@ pub struct MemoryTokens {
     pub stuck: u64,
     pub compaction: u64,
     pub pull: u64,
+    /// The game memory brief, at run start or when a target is detected.
+    pub game: u64,
+    /// Tool profile update notes injected when auto-detection changes the profile.
+    pub profile: u64,
     /// How many injections there were.
     pub injections: u64,
 }
 
 impl MemoryTokens {
     pub fn total(&self) -> u64 {
-        self.start + self.step + self.stuck + self.compaction + self.pull
+        self.start + self.step + self.stuck + self.compaction + self.pull + self.game + self.profile
     }
 
     /// Memory tokens as a share of the input tokens the provider reported. None when
@@ -141,6 +145,8 @@ impl MemoryTokens {
         self.stuck += other.stuck;
         self.compaction += other.compaction;
         self.pull += other.pull;
+        self.game += other.game;
+        self.profile += other.profile;
         self.injections += other.injections;
     }
 }
@@ -149,16 +155,20 @@ impl MemoryTokens {
 pub fn memory_tokens_from_events(events: &[Event]) -> MemoryTokens {
     let mut memory = MemoryTokens::default();
     for event in events.iter().filter(|e| e.kind == EventKind::Memory) {
-        if event.data["action"] != "injected" {
+        let action = event.data["action"].as_str().unwrap_or("");
+        let phase = event.data["phase"].as_str();
+        if action != "injected" && !(action == "profile" && phase == Some("profile")) {
             continue;
         }
         let tokens = number(&event.data, "tokens").unwrap_or(0);
-        let slot = match event.data["phase"].as_str() {
+        let slot = match phase {
             Some("start") => &mut memory.start,
             Some("step") => &mut memory.step,
             Some("stuck") => &mut memory.stuck,
             Some("compaction") => &mut memory.compaction,
             Some("pull") => &mut memory.pull,
+            Some("game") => &mut memory.game,
+            Some("profile") => &mut memory.profile,
             _ => continue,
         };
         *slot += tokens;
@@ -311,7 +321,7 @@ impl UsageFold {
                     self.stats.context_tokens = after;
                 }
             }
-            EventKind::Memory if d["action"] == "injected" => {
+            EventKind::Memory if d["action"] == "injected" || d["action"] == "profile" => {
                 let tokens = number(d, "tokens").unwrap_or(0);
                 let memory = &mut self.stats.memory;
                 let slot = match d["phase"].as_str() {
@@ -320,6 +330,8 @@ impl UsageFold {
                     Some("stuck") => &mut memory.stuck,
                     Some("compaction") => &mut memory.compaction,
                     Some("pull") => &mut memory.pull,
+                    Some("game") => &mut memory.game,
+                    Some("profile") => &mut memory.profile,
                     _ => return,
                 };
                 *slot += tokens;
@@ -585,6 +597,11 @@ mod tests {
             event(
                 6,
                 EventKind::Memory,
+                json!({"action": "profile", "phase": "profile", "tokens": 30}),
+            ),
+            event(
+                6,
+                EventKind::Memory,
                 json!({"action": "failure_recorded", "fingerprint": "fp:start", "step": 0}),
             ),
             event(
@@ -597,9 +614,13 @@ mod tests {
         assert_eq!(stats.memory.start, 120);
         assert_eq!(stats.memory.step, 40);
         assert_eq!(stats.memory.stuck, 15);
-        assert_eq!(stats.memory.total(), 175);
-        assert_eq!(stats.memory.injections, 3);
-        assert_eq!(stats.memory.share_of(stats.totals.input), Some(0.175));
+        assert_eq!(stats.memory.profile, 30);
+        assert_eq!(stats.memory.total(), 205);
+        assert_eq!(stats.memory.injections, 4);
+        assert_eq!(stats.memory.share_of(stats.totals.input), Some(0.205));
+        let direct = memory_tokens_from_events(&events);
+        assert_eq!(direct.profile, 30);
+        assert_eq!(direct.total(), 205);
 
         let failures = failures_from_events(&events);
         assert_eq!(failures.len(), 2);

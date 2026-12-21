@@ -28,10 +28,7 @@ rpassword = "7"
 toml_edit = "0.23"
 
 [features]
-# The reverse engineering toolpack is built in; RE mode decides at run time whether a run
-# gets the tools. Build with --no-default-features to leave it out.
-default = ["re"]
-re = ["makingrest-tools/re"]
+# Reverse engineering tools are always built in; the run profile decides which are shown.
 
 [dev-dependencies]
 tempfile.workspace = true

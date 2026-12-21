@@ -71,7 +71,7 @@ fn dump_import_stores_fields_with_source_and_a_confirmed_layout_wins() {
         value: json!({"offset": 16, "ty": "f32", "size": 4}),
         status: FactStatus::Confirmed,
         confidence: Confidence::High,
-        source: Source::new("makingrest-wb", "1.0.0", Provenance::RuntimeRead),
+        source: Source::new("makingrest-wb", "1.3.5", Provenance::RuntimeRead),
         evidence: Some("mem struct read".into()),
         carried_from: None,
     };

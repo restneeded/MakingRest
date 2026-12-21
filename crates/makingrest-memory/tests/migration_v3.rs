@@ -139,7 +139,7 @@ fn migrated() -> (tempfile::TempDir, PathBuf, SqliteStore, Value) {
 #[test]
 fn a_v2_store_migrates_with_ids_history_and_feedback_intact() {
     let (_dir, path, store, expected) = migrated();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
     assert_eq!(store.meta("migrated_from").unwrap().as_deref(), Some("2"));
 
     let records = expected["records"].as_array().unwrap();
@@ -281,7 +281,7 @@ fn claiming_keeps_search_results_under_the_new_id() {
     let before = std::fs::metadata(&backup).unwrap().modified().unwrap();
     drop(store);
     let store = SqliteStore::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
     assert_eq!(
         std::fs::metadata(&backup).unwrap().modified().unwrap(),
         before
@@ -293,11 +293,141 @@ fn claiming_keeps_search_results_under_the_new_id() {
 }
 
 #[test]
-fn a_new_store_starts_at_v3_without_a_backup() {
+fn a_new_store_starts_at_v4_without_a_backup() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("memory.db");
     let store = SqliteStore::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
     assert_eq!(store.meta("migrated_from").unwrap(), None);
     assert!(!SqliteStore::backup_path_for(&path).exists());
+}
+
+#[test]
+fn a_v3_store_backfills_games_and_keeps_records_and_injections() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.db");
+    let old_hash = "aa".repeat(32);
+    let new_hash = "bb".repeat(32);
+    let record_id;
+    let other_hash = "cc".repeat(32);
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        record_id = store
+            .record(makingrest_memory::RecordBody {
+                kind: RecordKind::Lesson,
+                source: makingrest_memory::Source::Model,
+                scope: Scope::Project("app".into()),
+                platforms: vec![],
+                fingerprint: None,
+                context: "when probing".into(),
+                error: None,
+                note: "use re_probe first".into(),
+                attempted_fix: None,
+                outcome: makingrest_memory::FixOutcome::Untried,
+                evidence: vec![makingrest_memory::Evidence::Run("r1".into())],
+                linked: vec![],
+                meta: makingrest_memory::RecordMeta::new(Origin::Note),
+            })
+            .unwrap();
+        store
+            .log_injection(
+                "r1",
+                1,
+                makingrest_memory::InjectionPhase::Start,
+                &[(record_id, 5)],
+            )
+            .unwrap();
+        // Simulate a store written by v3: add targets without game links, then drop
+        // the v4 tables and lower the version.
+        store
+            .re_upsert_target(
+                &makingrest_memory::ReTarget {
+                    hash: old_hash.clone(),
+                    path: "C:\\Games\\Demo\\demo.exe".into(),
+                    kind: "pe".into(),
+                    arch: Some("x86_64".into()),
+                    size: 10,
+                },
+                Some("r1"),
+            )
+            .unwrap();
+        store
+            .re_upsert_target(
+                &makingrest_memory::ReTarget {
+                    hash: new_hash.clone(),
+                    path: "C:\\Games\\Demo\\demo.exe".into(),
+                    kind: "pe".into(),
+                    arch: Some("x86_64".into()),
+                    size: 11,
+                },
+                Some("r2"),
+            )
+            .unwrap();
+        store
+            .re_note_fact(&makingrest_memory::NewFact {
+                target_hash: &old_hash,
+                kind: makingrest_memory::ReFactKind::Offset,
+                key: "Player.hp",
+                value: "+0x10",
+                status: makingrest_memory::ReStatus::Confirmed,
+                evidence_id: None,
+                run_id: Some("r1"),
+            })
+            .unwrap();
+        store
+            .re_upsert_target(
+                &makingrest_memory::ReTarget {
+                    hash: other_hash.clone(),
+                    path: "C:\\Games\\Other\\other.exe".into(),
+                    kind: "pe".into(),
+                    arch: None,
+                    size: 12,
+                },
+                None,
+            )
+            .unwrap();
+        store
+            .re_upsert_target(
+                &makingrest_memory::ReTarget {
+                    hash: "dd".repeat(32),
+                    path: "C:\\notes\\readme.md".into(),
+                    kind: "note".into(),
+                    arch: None,
+                    size: 1,
+                },
+                None,
+            )
+            .unwrap();
+        // Rewind to v3 and remove the v4 tables so open() runs the v4 migration.
+        drop(store);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("DELETE FROM game_targets; DELETE FROM games; PRAGMA user_version = 3;")
+            .unwrap();
+    }
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 4);
+    assert!(path.with_file_name("memory.db.bak-v3").exists());
+    assert_eq!(store.meta("migrated_from").unwrap().as_deref(), Some("3"));
+    assert_eq!(
+        store.get(record_id).unwrap().body.note,
+        "use re_probe first"
+    );
+    assert_eq!(store.injections_for_run("r1").unwrap().len(), 1);
+    let games = store.games().unwrap();
+    assert_eq!(games.len(), 2, "{games:?}");
+    let demo = store.find_game("demo").unwrap().unwrap();
+    let targets = store.game_targets(&demo.id).unwrap();
+    assert_eq!(targets.len(), 2);
+    assert!(
+        targets
+            .iter()
+            .find(|t| t.target_hash == new_hash)
+            .unwrap()
+            .is_current
+    );
+    let facts = store.re_facts(&old_hash, None, None, 10).unwrap();
+    assert!(facts[0].stale, "{facts:?}");
+    // The executable targets linked; the markdown target did not.
+    assert!(store.find_game("other").unwrap().is_some());
+    assert!(store.find_game(&"dd".repeat(32)).unwrap().is_none());
 }

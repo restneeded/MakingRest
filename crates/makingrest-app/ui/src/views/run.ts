@@ -1,4 +1,4 @@
-import { api, DraftView, RoleTokens, RunDetail, Task, TokenStats } from "../api";
+import { api, DraftView, ProfileView, RoleTokens, RunDetail, Task, TokenStats } from "../api";
 import { runMemoryCard } from "./memory";
 import { Timeline, nowLine, paneGrip, planPanel, setResultReader } from "./steps";
 import { h, clear, status, short, when, duration, toast, errorText, count, costText } from "../dom";
@@ -80,6 +80,35 @@ function checksCard(tasks: Task[]): HTMLElement {
           t.attempts ? h("div.hint.mute", `${t.attempts} failed attempt${t.attempts === 1 ? "" : "s"}`) : null,
           t.status !== "verified" && t.last_output ? h("pre", { style: "margin:calc(4px * var(--space)) 0 0;max-height:120px;overflow:auto;font-family:var(--mono);font-size:calc(11.5px * var(--text));color:var(--mute);white-space:pre-wrap" }, t.last_output) : null))
       : h("div.empty", "This run has no checks. It ends when the model calls finish."));
+}
+
+const ENGINE_LABELS: Record<string, string> = {
+  unknown: "Unknown target", native_pe: "Native PE", dotnet: ".NET", dot_net: ".NET",
+  unity_mono: "Unity Mono", unity_il2cpp: "Unity IL2CPP", unreal: "Unreal", source: "Source",
+};
+
+function engineLabel(name: string): string {
+  return ENGINE_LABELS[name] || (name || "unknown").replace(/_/g, " ");
+}
+
+/** A compact line for the run header: mode, engine, tool count, and the main bridge. */
+function profileLine(p: ProfileView): string {
+  const bits = [
+    `${p.mode.charAt(0).toUpperCase()}${p.mode.slice(1)}`,
+    engineLabel(p.engine),
+    `${p.tool_count} tools`,
+  ];
+  const memory = p.groups.find((g) => g.id === "memory");
+  const extras = p.groups.find((g) => g.id === "extras");
+  if (memory?.items.some((i) => i.id === "memory_ce_bridge")) bits.push("CE bridge");
+  if (memory?.items.some((i) => i.id === "memory_dma")) bits.push("DMA reads");
+  if (extras?.items.some((i) => i.id === "overlay_menu")) bits.push("Pinned menu");
+  return bits.join(" \u00b7 ");
+}
+
+function profileTitle(p: ProfileView): string {
+  const groups = p.groups.map((g) => `${g.title}: ${g.items.map((i) => i.label).join(", ")}`);
+  return [...groups, ...p.hints].join("\n");
 }
 
 export function runView(app: App, id: string): HTMLElement {
@@ -335,7 +364,7 @@ export function runView(app: App, id: string): HTMLElement {
     renderBar(d);
     const s = d.summary;
     const running = s.live || s.status === "running";
-    const key = JSON.stringify([s.goal, s.model, s.executor, s.workdir, s.project, s.detail, s.started_ms, running || s.resumable]);
+    const key = JSON.stringify([s.goal, s.model, s.executor, s.workdir, s.project, s.detail, s.started_ms, running || s.resumable, s.workbench_mode, s.menu_template, s.game, s.profile]);
     // Not while the picker is open: taking it out of the page would close what the
     // person is typing into. It is drawn when the list closes.
     if (key === headKey || planner.pick.isOpen() || executor.pick.isOpen()) return;
@@ -350,6 +379,10 @@ export function runView(app: App, id: string): HTMLElement {
           s.executor ? executor.meta("Executor", s.executor, running || s.resumable,
             "Change the executor. A running run hands its next work to it; a stopped one uses it when resumed.") : null,
           h("span", h("b", "Folder"), s.workdir || "?"),
+          s.profile ? h("span.run-tools", { title: profileTitle(s.profile) }, h("b", "Tools"), profileLine(s.profile)) : null,
+          s.workbench_mode ? h("span", h("b", "Cheat mode"), s.workbench_mode) : null,
+          s.menu_template ? h("span", h("b", "Menu"), s.menu_template) : null,
+          s.game ? h("span", h("b", "Game"), s.game) : null,
           s.project ? h("span", h("b", "Memory scope"), s.project) : null,
           s.detail ? h("span", h("b", "Note"), short(s.detail, 160)) : null))));
   }
@@ -369,6 +402,12 @@ export function runView(app: App, id: string): HTMLElement {
         h("span.mute", `${s.steps} steps \u00b7 ${s.tool_calls} tool calls \u00b7 ${duration(end - s.started_ms)}`)),
       h("div.head-actions",
         h("button.btn.btn-quiet", { onclick: () => api.openFolder(d.run_dir).catch((e) => toast(errorText(e), true)) }, "Open run folder"),
+        h("button.btn.btn-quiet", {
+          type: "button",
+          disabled: running,
+          title: running ? "Stop the run first" : "Delete this run and its folder; memory stays",
+          onclick: () => void deleteThis(),
+        }, "Delete"),
         resumeControls(s, running),
         running || s.resumable ? h("button.btn.btn-line", {
           onclick: () => compact(running),
@@ -454,6 +493,21 @@ export function runView(app: App, id: string): HTMLElement {
       toast(await api.stop(id) || "Asked the run to stop");
     } catch (e) {
       stopping = false;
+      toast(errorText(e), true);
+    }
+  }
+
+  async function deleteThis() {
+    const s = detail?.summary;
+    if (!s || s.live || s.status === "running") return;
+    const name = short(s.goal || "Untitled run", 80);
+    if (!window.confirm(`Delete run "${name}"? This removes its run folder, executor folders, and task rows; memory stays.`)) return;
+    try {
+      await api.deleteRun(id);
+      toast("Run deleted");
+      app.refreshSide();
+      app.go({ view: "runs" });
+    } catch (e) {
       toast(errorText(e), true);
     }
   }

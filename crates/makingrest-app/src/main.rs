@@ -6,6 +6,8 @@ mod commands;
 mod defaults;
 mod keys;
 mod memory_view;
+mod menu_ai;
+mod readiness;
 
 fn main() {
     commands::run_app();

@@ -212,6 +212,20 @@ fn to_time(ms: i64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64)
 }
 
+/// Deletes one run and its child rows within an open transaction.
+fn delete_run_in(tx: &rusqlite::Transaction<'_>, run_id: &str) -> Result<bool, StoreError> {
+    tx.execute("DELETE FROM claims WHERE run_id = ?1", params![run_id])
+        .map_err(db)?;
+    tx.execute("DELETE FROM checkpoints WHERE run_id = ?1", params![run_id])
+        .map_err(db)?;
+    tx.execute("DELETE FROM tasks WHERE run_id = ?1", params![run_id])
+        .map_err(db)?;
+    let removed = tx
+        .execute("DELETE FROM runs WHERE run_id = ?1", params![run_id])
+        .map_err(db)?;
+    Ok(removed > 0)
+}
+
 pub struct TaskStore {
     conn: Connection,
 }
@@ -289,6 +303,41 @@ impl TaskStore {
             .map_err(db)?;
         }
         tx.commit().map_err(db)
+    }
+
+    /// Every run id in the store, newest first. Used together with the run folders to
+    /// catch rows whose folder is already gone.
+    pub fn run_ids(&self) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT run_id FROM runs ORDER BY created_at DESC, run_id DESC")
+            .map_err(db)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(db)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db)
+    }
+
+    /// Deletes one run's tasks, claims, checkpoints, and run row in one transaction.
+    /// Returns whether a run row was present.
+    pub fn delete_run(&mut self, run_id: &str) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction().map_err(db)?;
+        let removed = delete_run_in(&tx, run_id)?;
+        tx.commit().map_err(db)?;
+        Ok(removed)
+    }
+
+    /// Deletes several runs in one transaction. Returns how many run rows were removed.
+    pub fn delete_runs(&mut self, run_ids: &[String]) -> Result<usize, StoreError> {
+        let tx = self.conn.transaction().map_err(db)?;
+        let mut removed = 0usize;
+        for id in run_ids {
+            if delete_run_in(&tx, id)? {
+                removed += 1;
+            }
+        }
+        tx.commit().map_err(db)?;
+        Ok(removed)
     }
 
     pub fn run(&self, run_id: &str) -> Result<Option<RunRecord>, StoreError> {
@@ -720,5 +769,44 @@ mod tests {
         assert_eq!(kept[0].git_commit.as_deref(), Some("abc123"));
         assert_eq!(kept.last().unwrap().event_seq, 149);
         assert_eq!(checkpoints[0].snapshot["tree"], "a");
+    }
+
+    #[test]
+    fn deleting_runs_removes_their_rows_and_leaves_other_runs_alone() {
+        let mut store = TaskStore::in_memory().unwrap();
+        for id in ["r1", "r2", "r3"] {
+            store
+                .create_run(
+                    id,
+                    &contract(),
+                    Path::new("/work"),
+                    "demo",
+                    "fake",
+                    &json!({}),
+                )
+                .unwrap();
+            store.record_claim(id, 1, 2, "done").unwrap();
+            store
+                .add_checkpoint(id, None, 3, &json!({"tree": id}), None)
+                .unwrap();
+        }
+        let mut ids = store.run_ids().unwrap();
+        ids.sort();
+        assert_eq!(ids, ["r1", "r2", "r3"]);
+        assert!(store.delete_run("r1").unwrap());
+        assert!(!store.delete_run("missing").unwrap());
+        assert!(store.run("r1").unwrap().is_none());
+        assert!(store.tasks("r1").unwrap().is_empty());
+        assert!(store.open_claim("r1").unwrap().is_none());
+        assert!(store.checkpoints("r1").unwrap().is_empty());
+        assert!(store.run("r2").unwrap().is_some());
+        assert_eq!(store.tasks("r2").unwrap().len(), contract().criteria.len());
+        assert!(store.open_claim("r2").unwrap().is_some());
+        assert_eq!(store.checkpoints("r2").unwrap().len(), 1);
+        let removed = store
+            .delete_runs(&["r2".into(), "r3".into(), "r3".into()])
+            .unwrap();
+        assert_eq!(removed, 2);
+        assert!(store.run_ids().unwrap().is_empty());
     }
 }

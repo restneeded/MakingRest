@@ -1,0 +1,1001 @@
+//! Overlay menu templates: a small, versioned, machine-independent schema with local
+//! file storage under `<state_dir>/menu-templates/<id>.json`.
+//!
+//! A template is the source of truth for the menu builder and for generated overlay code.
+//! It holds no absolute paths: coordinates and sizes are logical pixels on its canvas.
+
+use crate::error::TypedFailure;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+
+pub const MENU_SCHEMA: u32 = 1;
+pub const DEFAULT_TEMPLATE_ID: &str = "default";
+pub const DEFAULT_CANVAS_WIDTH: f64 = 460.0;
+pub const DEFAULT_CANVAS_HEIGHT: f64 = 560.0;
+const MAX_SLUG: usize = 64;
+
+/// The built-in menu template, used to seed an empty template store. It is compiled in so
+/// the app and the CLI can seed the same template without a payload lookup.
+const SEED_DEFAULT: &str = include_str!("../../../payload/templates/menu/default.json");
+
+fn default_schema() -> u32 {
+    MENU_SCHEMA
+}
+
+fn default_canvas_width() -> f64 {
+    DEFAULT_CANVAS_WIDTH
+}
+
+fn default_canvas_height() -> f64 {
+    DEFAULT_CANVAS_HEIGHT
+}
+
+fn default_background() -> String {
+    "#0E0E10".into()
+}
+
+fn default_panel() -> String {
+    "#17171A".into()
+}
+
+fn default_text() -> String {
+    "#F2F2F0".into()
+}
+
+fn default_accent() -> String {
+    "#D7C7A3".into()
+}
+
+fn default_radius() -> f64 {
+    6.0
+}
+
+fn default_opacity() -> f64 {
+    0.94
+}
+
+/// The logical canvas a template lays its widgets out on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MenuCanvas {
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Default for MenuCanvas {
+    fn default() -> Self {
+        Self {
+            width: default_canvas_width(),
+            height: default_canvas_height(),
+        }
+    }
+}
+
+/// Colours and rounding shared by every widget in a template. Colours are `#RRGGBB` or
+/// `#RRGGBBAA`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MenuStyle {
+    pub background: String,
+    pub panel: String,
+    pub text: String,
+    pub accent: String,
+    pub radius: f64,
+    pub opacity: f64,
+}
+
+impl Default for MenuStyle {
+    fn default() -> Self {
+        Self {
+            background: default_background(),
+            panel: default_panel(),
+            text: default_text(),
+            accent: default_accent(),
+            radius: default_radius(),
+            opacity: default_opacity(),
+        }
+    }
+}
+
+/// Text alignment inside a widget's box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// The kinds of brick the builder offers and the overlay generator knows how to draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuWidgetKind {
+    Label,
+    Checkbox,
+    Slider,
+    Keybind,
+    Combo,
+    Button,
+    Separator,
+    Group,
+    Panel,
+}
+
+impl MenuWidgetKind {
+    pub const ALL: [MenuWidgetKind; 9] = [
+        MenuWidgetKind::Label,
+        MenuWidgetKind::Checkbox,
+        MenuWidgetKind::Slider,
+        MenuWidgetKind::Keybind,
+        MenuWidgetKind::Combo,
+        MenuWidgetKind::Button,
+        MenuWidgetKind::Separator,
+        MenuWidgetKind::Group,
+        MenuWidgetKind::Panel,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MenuWidgetKind::Label => "label",
+            MenuWidgetKind::Checkbox => "checkbox",
+            MenuWidgetKind::Slider => "slider",
+            MenuWidgetKind::Keybind => "keybind",
+            MenuWidgetKind::Combo => "combo",
+            MenuWidgetKind::Button => "button",
+            MenuWidgetKind::Separator => "separator",
+            MenuWidgetKind::Group => "group",
+            MenuWidgetKind::Panel => "panel",
+        }
+    }
+}
+
+/// One brick on the canvas. `x`, `y`, `w`, and `h` are logical pixels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MenuWidget {
+    pub id: String,
+    pub kind: MenuWidgetKind,
+    #[serde(default)]
+    pub label: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<MenuAlign>,
+}
+
+/// A complete overlay menu template.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MenuTemplate {
+    #[serde(default = "default_schema")]
+    pub schema: u32,
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub canvas: MenuCanvas,
+    #[serde(default)]
+    pub style: MenuStyle,
+    #[serde(default)]
+    pub widgets: Vec<MenuWidget>,
+}
+
+impl Default for MenuTemplate {
+    fn default() -> Self {
+        Self {
+            schema: MENU_SCHEMA,
+            id: "menu".into(),
+            name: "Untitled menu".into(),
+            canvas: MenuCanvas::default(),
+            style: MenuStyle::default(),
+            widgets: Vec::new(),
+        }
+    }
+}
+
+impl MenuTemplate {
+    /// A fresh empty template with the default look and canvas.
+    pub fn blank(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Checks every structural rule the builder and overlay generator rely on.
+    pub fn validate(&self) -> Result<(), TypedFailure> {
+        if self.schema != MENU_SCHEMA {
+            return Err(invalid(format!(
+                "menu template `{}` uses schema {}; this build supports schema {MENU_SCHEMA}",
+                self.id, self.schema
+            )));
+        }
+        if !valid_slug(&self.id) {
+            return Err(invalid(format!(
+                "menu template id `{}` must be 1 to {MAX_SLUG} lowercase letters, digits, '-' or '_'",
+                self.id
+            )));
+        }
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err(invalid("a menu template needs a name"));
+        }
+        if name.chars().count() > 120 {
+            return Err(invalid(
+                "a menu template name can be at most 120 characters",
+            ));
+        }
+        validate_canvas(&self.canvas)?;
+        validate_style(&self.style)?;
+
+        let mut seen = std::collections::HashSet::new();
+        for widget in &self.widgets {
+            if !seen.insert(widget.id.as_str()) {
+                return Err(invalid(format!("duplicate widget id `{}`", widget.id)));
+            }
+            validate_widget(widget, &self.canvas)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_canvas(canvas: &MenuCanvas) -> Result<(), TypedFailure> {
+    if !canvas.width.is_finite()
+        || !canvas.height.is_finite()
+        || !(160.0..=2000.0).contains(&canvas.width)
+        || !(160.0..=2000.0).contains(&canvas.height)
+    {
+        return Err(invalid(format!(
+            "canvas must be between 160 and 2000 logical pixels, not {}x{}",
+            canvas.width, canvas.height
+        )));
+    }
+    Ok(())
+}
+
+fn validate_style(style: &MenuStyle) -> Result<(), TypedFailure> {
+    for (field, value) in [
+        ("background", &style.background),
+        ("panel", &style.panel),
+        ("text", &style.text),
+        ("accent", &style.accent),
+    ] {
+        if parse_hex_color(value).is_none() {
+            return Err(invalid(format!(
+                "style.{field} `{value}` is not a #RRGGBB or #RRGGBBAA colour"
+            )));
+        }
+    }
+    if !style.radius.is_finite() || !(0.0..=64.0).contains(&style.radius) {
+        return Err(invalid("style.radius must be between 0 and 64"));
+    }
+    if !style.opacity.is_finite() || !(0.0..=1.0).contains(&style.opacity) {
+        return Err(invalid("style.opacity must be between 0 and 1"));
+    }
+    Ok(())
+}
+
+fn validate_widget(widget: &MenuWidget, canvas: &MenuCanvas) -> Result<(), TypedFailure> {
+    let id = &widget.id;
+    if !valid_slug(id) {
+        return Err(invalid(format!(
+            "widget id `{id}` must be lowercase letters, digits, '-' or '_'"
+        )));
+    }
+    let numbers = [
+        ("x", widget.x),
+        ("y", widget.y),
+        ("w", widget.w),
+        ("h", widget.h),
+    ];
+    if numbers.iter().any(|(_, n)| !n.is_finite()) {
+        return Err(invalid(format!(
+            "widget `{id}` has a position or size that is not a finite number"
+        )));
+    }
+    if widget.w <= 0.0 || widget.h <= 0.0 {
+        return Err(invalid(format!(
+            "widget `{id}` must be wider and taller than zero"
+        )));
+    }
+    if widget.x < 0.0 || widget.y < 0.0 {
+        return Err(invalid(format!(
+            "widget `{id}` starts outside the canvas at ({}, {})",
+            widget.x, widget.y
+        )));
+    }
+    let right = widget.x + widget.w;
+    let bottom = widget.y + widget.h;
+    if right > canvas.width + 0.001 || bottom > canvas.height + 0.001 {
+        return Err(invalid(format!(
+            "widget `{id}` ends at ({right}, {bottom}), outside the {}x{} canvas",
+            canvas.width, canvas.height
+        )));
+    }
+    if let Some(z) = widget.z
+        && !(-100..=100).contains(&z)
+    {
+        return Err(invalid(format!(
+            "widget `{id}` z-order {z} is outside -100 to 100"
+        )));
+    }
+    if let Some(color) = &widget.color
+        && parse_hex_color(color).is_none()
+    {
+        return Err(invalid(format!(
+            "widget `{id}` colour `{color}` is not a #RRGGBB or #RRGGBBAA colour"
+        )));
+    }
+    for (field, value) in [
+        ("min", widget.min),
+        ("max", widget.max),
+        ("step", widget.step),
+    ] {
+        if let Some(value) = value
+            && !value.is_finite()
+        {
+            return Err(invalid(format!(
+                "widget `{id}` {field} must be a finite number"
+            )));
+        }
+    }
+    if let Some(step) = widget.step
+        && step <= 0.0
+    {
+        return Err(invalid(format!("widget `{id}` step must be positive")));
+    }
+    if let (Some(min), Some(max)) = (widget.min, widget.max)
+        && max <= min
+    {
+        return Err(invalid(format!(
+            "widget `{id}` max ({max}) must be greater than min ({min})"
+        )));
+    }
+    if let Some(options) = &widget.options {
+        if options.is_empty() {
+            return Err(invalid(format!("widget `{id}` needs at least one option")));
+        }
+        if options.iter().any(|option| option.trim().is_empty()) {
+            return Err(invalid(format!("widget `{id}` has an empty combo option")));
+        }
+    }
+
+    match widget.kind {
+        MenuWidgetKind::Checkbox => {
+            if let Some(default) = &widget.default
+                && !default.is_boolean()
+            {
+                return Err(invalid(format!(
+                    "checkbox `{id}` default must be true or false"
+                )));
+            }
+        }
+        MenuWidgetKind::Slider => {
+            let min = widget.min.unwrap_or(0.0);
+            let max = widget.max.unwrap_or(100.0);
+            if max <= min {
+                return Err(invalid(format!(
+                    "slider `{id}` max ({max}) must be greater than min ({min})"
+                )));
+            }
+            if let Some(default) = &widget.default {
+                let Some(value) = default.as_f64() else {
+                    return Err(invalid(format!("slider `{id}` default must be a number")));
+                };
+                if value < min || value > max {
+                    return Err(invalid(format!(
+                        "slider `{id}` default {value} is outside {min}..{max}"
+                    )));
+                }
+            }
+        }
+        MenuWidgetKind::Combo => {
+            let Some(options) = &widget.options else {
+                return Err(invalid(format!("combo `{id}` needs an options list")));
+            };
+            if let Some(default) = &widget.default {
+                let Some(text) = default.as_str() else {
+                    return Err(invalid(format!("combo `{id}` default must be text")));
+                };
+                if !options.iter().any(|option| option == text) {
+                    return Err(invalid(format!(
+                        "combo `{id}` default `{text}` is not one of its options"
+                    )));
+                }
+            }
+        }
+        MenuWidgetKind::Keybind => {
+            if widget
+                .key
+                .as_deref()
+                .is_none_or(|key| key.trim().is_empty())
+            {
+                return Err(invalid(format!(
+                    "keybind `{id}` needs a key, such as F1 or INSERT"
+                )));
+            }
+            if let Some(default) = &widget.default
+                && !default.is_string()
+            {
+                return Err(invalid(format!("keybind `{id}` default must be text")));
+            }
+        }
+        other => {
+            if widget.default.is_some() {
+                return Err(invalid(format!(
+                    "{} `{id}` does not use a default value",
+                    other.as_str()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses `#RRGGBB` or `#RRGGBBAA` into RGBA bytes.
+pub fn parse_hex_color(text: &str) -> Option<[u8; 4]> {
+    let hex = text.strip_prefix('#')?;
+    if hex.len() != 6 && hex.len() != 8 {
+        return None;
+    }
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).ok();
+    Some([
+        byte(0)?,
+        byte(2)?,
+        byte(4)?,
+        if hex.len() == 8 { byte(6)? } else { 255 },
+    ])
+}
+
+/// Whether `text` is a safe template or widget id.
+pub fn valid_slug(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_SLUG
+        && text
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// Makes a filesystem-safe template id from a display name.
+pub fn slug_from_name(name: &str) -> String {
+    let mut slug = String::new();
+    let mut dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if dash && !slug.is_empty() {
+                slug.push('-');
+            }
+            dash = false;
+            slug.push(ch.to_ascii_lowercase());
+        } else {
+            dash = true;
+        }
+        if slug.len() >= MAX_SLUG {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() { "menu".into() } else { slug }
+}
+
+/// The folder holding every saved template.
+pub fn store_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("menu-templates")
+}
+
+/// The file for one template id.
+pub fn template_path(state_dir: &Path, id: &str) -> PathBuf {
+    store_dir(state_dir).join(format!("{id}.json"))
+}
+
+/// A SHA-256 hex digest, used to pin a template snapshot to a run and a build.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn missing(spec: &str) -> TypedFailure {
+    TypedFailure::new(
+        "MenuTemplateMissing",
+        format!("menu template `{spec}` was not found"),
+        format!(
+            "open Menus in the app and pick or recreate `{spec}`, or use `--menu-template default`"
+        ),
+    )
+}
+
+fn invalid(message: impl Into<String>) -> TypedFailure {
+    TypedFailure::new(
+        "MenuTemplateInvalid",
+        message,
+        "fix the highlighted field in the menu builder and save again",
+    )
+}
+
+fn io_failure(path: &Path, action: &str, error: std::io::Error) -> TypedFailure {
+    TypedFailure::new(
+        "MenuTemplateIoFailed",
+        format!("could not {action} {}: {error}", path.display()),
+        "check the folder is writable and try again",
+    )
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), TypedFailure> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| io_failure(parent, "create folder", e))?;
+    }
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| io_failure(&tmp, "write", e))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io_failure(path, "replace", e));
+    }
+    Ok(())
+}
+
+/// Creates the template folder and seeds the built-in default template when it is absent.
+pub fn ensure_store(state_dir: &Path) -> Result<(), TypedFailure> {
+    let dir = store_dir(state_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| io_failure(&dir, "create folder", e))?;
+    let path = template_path(state_dir, DEFAULT_TEMPLATE_ID);
+    if !path.is_file() {
+        let seed: MenuTemplate = serde_json::from_str(SEED_DEFAULT).map_err(|e| {
+            TypedFailure::new(
+                "MenuTemplateInvalid",
+                format!("the built-in default menu template is not valid JSON: {e}"),
+                "report this as a bug",
+            )
+        })?;
+        seed.validate()?;
+        let text = serde_json::to_string_pretty(&seed).map_err(|e| {
+            TypedFailure::new("MenuTemplateInvalid", e.to_string(), "report this as a bug")
+        })?;
+        write_atomic(&path, format!("{text}\n").as_bytes())?;
+    }
+    Ok(())
+}
+
+fn parse_template_bytes(bytes: &[u8], label: &str) -> Result<MenuTemplate, TypedFailure> {
+    let text =
+        std::str::from_utf8(bytes).map_err(|e| invalid(format!("{label} is not UTF-8: {e}")))?;
+    let template: MenuTemplate = serde_json::from_str(text)
+        .map_err(|e| invalid(format!("{label} is not a valid menu template: {e}")))?;
+    template.validate()?;
+    Ok(template)
+}
+
+/// Reads, parses, validates, and hashes one template file.
+pub fn read_template_file(path: &Path) -> Result<(MenuTemplate, Vec<u8>, String), TypedFailure> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            missing(&path.display().to_string())
+        } else {
+            io_failure(path, "read", e)
+        }
+    })?;
+    let template = parse_template_bytes(&bytes, &path.display().to_string())?;
+    let hash = sha256_hex(&bytes);
+    Ok((template, bytes, hash))
+}
+
+/// Lists every saved template, default first. An invalid stored file is reported with its
+/// path instead of hiding the rest of the store.
+pub fn list_templates(state_dir: &Path) -> Result<Vec<MenuTemplate>, TypedFailure> {
+    ensure_store(state_dir)?;
+    let dir = store_dir(state_dir);
+    let entries = std::fs::read_dir(&dir).map_err(|e| io_failure(&dir, "read folder", e))?;
+    let mut templates = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let (template, _, _) = read_template_file(&path)?;
+        templates.push(template);
+    }
+    templates.sort_by(|a, b| {
+        (a.id != DEFAULT_TEMPLATE_ID)
+            .cmp(&(b.id != DEFAULT_TEMPLATE_ID))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(templates)
+}
+
+/// Loads one template by id, seeding the store first.
+pub fn load_template(state_dir: &Path, id: &str) -> Result<MenuTemplate, TypedFailure> {
+    if !valid_slug(id) {
+        return Err(invalid(format!("menu template id `{id}` is not a safe id")));
+    }
+    ensure_store(state_dir)?;
+    let path = template_path(state_dir, id);
+    if !path.is_file() {
+        return Err(missing(id));
+    }
+    read_template_file(&path).map(|(template, _, _)| template)
+}
+
+/// Validates and saves a template under its id, atomically replacing an older file.
+pub fn save_template(
+    state_dir: &Path,
+    template: &MenuTemplate,
+) -> Result<MenuTemplate, TypedFailure> {
+    template.validate()?;
+    ensure_store(state_dir)?;
+    let mut normalized = template.clone();
+    normalized.schema = MENU_SCHEMA;
+    normalized.name = normalized.name.trim().to_string();
+    let text = serde_json::to_string_pretty(&normalized).map_err(|e| {
+        TypedFailure::new("MenuTemplateInvalid", e.to_string(), "report this as a bug")
+    })?;
+    write_atomic(
+        &template_path(state_dir, &normalized.id),
+        format!("{text}\n").as_bytes(),
+    )?;
+    Ok(normalized)
+}
+
+/// Deletes a saved template. The built-in default stays available for new runs.
+pub fn delete_template(state_dir: &Path, id: &str) -> Result<(), TypedFailure> {
+    if !valid_slug(id) {
+        return Err(invalid(format!("menu template id `{id}` is not a safe id")));
+    }
+    if id == DEFAULT_TEMPLATE_ID {
+        return Err(TypedFailure::new(
+            "MenuTemplateBuiltIn",
+            "the built-in default menu template cannot be deleted",
+            "duplicate it and edit the copy instead",
+        ));
+    }
+    ensure_store(state_dir)?;
+    let path = template_path(state_dir, id);
+    if !path.is_file() {
+        return Err(missing(id));
+    }
+    std::fs::remove_file(&path).map_err(|e| io_failure(&path, "delete", e))
+}
+
+/// Copies a template under a new id. Without a name the copy is called `<name> copy`.
+pub fn duplicate_template(
+    state_dir: &Path,
+    id: &str,
+    name: Option<&str>,
+) -> Result<MenuTemplate, TypedFailure> {
+    let source = load_template(state_dir, id)?;
+    let new_name = name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{} copy", source.name));
+    let base = slug_from_name(&new_name);
+    let mut candidate = base.clone();
+    let mut suffix = 2;
+    while template_path(state_dir, &candidate).exists() {
+        let tail = format!("-{suffix}");
+        let mut stem: String = base.chars().take(MAX_SLUG - tail.len()).collect();
+        stem = stem.trim_end_matches('-').to_string();
+        candidate = format!("{stem}{tail}");
+        suffix += 1;
+    }
+    let copy = MenuTemplate {
+        schema: MENU_SCHEMA,
+        id: candidate,
+        name: new_name,
+        canvas: source.canvas,
+        style: source.style,
+        widgets: source.widgets,
+    };
+    save_template(state_dir, &copy)
+}
+
+fn load_spec_bytes(state_dir: &Path, spec: &str) -> Result<(Vec<u8>, String), TypedFailure> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err(invalid("no menu template was named"));
+    }
+    if valid_slug(spec) {
+        ensure_store(state_dir)?;
+        let path = template_path(state_dir, spec);
+        if !path.is_file() {
+            return Err(missing(spec));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| io_failure(&path, "read", e))?;
+        let label = path.display().to_string();
+        parse_template_bytes(&bytes, &label)?;
+        return Ok((bytes, label));
+    }
+    let path = Path::new(spec);
+    if path.is_file() {
+        let bytes = std::fs::read(path).map_err(|e| io_failure(path, "read", e))?;
+        let label = path.display().to_string();
+        parse_template_bytes(&bytes, &label)?;
+        return Ok((bytes, label));
+    }
+    Err(missing(spec))
+}
+
+/// Resolves a template by id under `<state_dir>/menu-templates` or by file path, returning
+/// the validated template, its exact bytes, and a SHA-256 of those bytes.
+pub fn load_template_spec(
+    state_dir: &Path,
+    spec: &str,
+) -> Result<(MenuTemplate, Vec<u8>, String), TypedFailure> {
+    let (bytes, label) = load_spec_bytes(state_dir, spec)?;
+    let template = parse_template_bytes(&bytes, &label)?;
+    let hash = sha256_hex(&bytes);
+    Ok((template, bytes, hash))
+}
+
+/// Copies a template's exact JSON bytes into a run snapshot. Later edits to the saved
+/// template do not change a run that already pinned it.
+pub fn snapshot_template(
+    state_dir: &Path,
+    spec: &str,
+    dest: &Path,
+) -> Result<(MenuTemplate, String), TypedFailure> {
+    let (template, bytes, hash) = load_template_spec(state_dir, spec)?;
+    write_atomic(dest, &bytes)?;
+    Ok((template, hash))
+}
+
+/// Reads a pinned snapshot and checks its hash when one is stored.
+pub fn verify_snapshot(path: &Path, expected_hash: Option<&str>) -> Result<String, TypedFailure> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            TypedFailure::new(
+                "MenuTemplateMissing",
+                format!("the run's menu template snapshot {} is missing", path.display()),
+                "open Menus in the app and recreate the template, then resume with `--menu-template <id>`",
+            )
+        } else {
+            io_failure(path, "read", e)
+        }
+    })?;
+    parse_template_bytes(&bytes, &path.display().to_string())?;
+    let hash = sha256_hex(&bytes);
+    if let Some(expected) = expected_hash
+        && !expected.eq_ignore_ascii_case(&hash)
+    {
+        return Err(TypedFailure::new(
+            "MenuTemplateChanged",
+            format!(
+                "the pinned menu template {} changed after the run started",
+                path.display()
+            ),
+            "restore the snapshot, or resume with `--menu-template <id>` to pin a new copy",
+        ));
+    }
+    Ok(hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const VALID_FIXTURE: &str = include_str!("../../../fixtures/menu/valid.json");
+    const INVALID_FIXTURE: &str = include_str!("../../../fixtures/menu/invalid-out-of-bounds.json");
+
+    fn slider(id: &str, x: f64) -> MenuWidget {
+        MenuWidget {
+            id: id.into(),
+            kind: MenuWidgetKind::Slider,
+            label: "Smoothing".into(),
+            x,
+            y: 40.0,
+            w: 200.0,
+            h: 32.0,
+            group: None,
+            z: None,
+            default: Some(json!(5.0)),
+            min: Some(1.0),
+            max: Some(10.0),
+            step: Some(0.5),
+            options: None,
+            key: None,
+            color: None,
+            align: None,
+        }
+    }
+
+    #[test]
+    fn default_template_is_valid_and_seeded_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let templates = list_templates(dir.path()).unwrap();
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].id, DEFAULT_TEMPLATE_ID);
+        assert!(!templates[0].widgets.is_empty());
+        assert!(template_path(dir.path(), DEFAULT_TEMPLATE_ID).is_file());
+        assert!(
+            templates[0]
+                .widgets
+                .iter()
+                .any(|w| w.kind == MenuWidgetKind::Checkbox),
+            "the seed should show the main brick kinds"
+        );
+        assert!(
+            templates[0]
+                .widgets
+                .iter()
+                .any(|w| w.kind == MenuWidgetKind::Slider)
+        );
+    }
+
+    #[test]
+    fn fixtures_round_trip_and_invalid_out_of_bounds_is_rejected() {
+        let valid: MenuTemplate = serde_json::from_str(VALID_FIXTURE).unwrap();
+        valid.validate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let saved = save_template(dir.path(), &valid).unwrap();
+        assert_eq!(saved.id, valid.id);
+        let loaded = load_template(dir.path(), &valid.id).unwrap();
+        assert_eq!(loaded, valid);
+
+        let invalid: MenuTemplate = serde_json::from_str(INVALID_FIXTURE).unwrap();
+        let err = invalid.validate().unwrap_err();
+        assert_eq!(err.code, "MenuTemplateInvalid");
+        assert!(err.message.contains("outside"), "{}", err.message);
+    }
+
+    #[test]
+    fn validation_rejects_duplicate_ids_and_bad_kind_fields() {
+        let mut template = MenuTemplate::blank("test-menu", "Test menu");
+        template.widgets = vec![slider("same", 10.0), slider("same", 30.0)];
+        let err = template.validate().unwrap_err();
+        assert!(
+            err.message.contains("duplicate widget id"),
+            "{}",
+            err.message
+        );
+
+        let mut bad = MenuTemplate::blank("test-menu", "Test menu");
+        bad.widgets = vec![slider("range", 10.0)];
+        bad.widgets[0].default = Some(json!(50.0));
+        let err = bad.validate().unwrap_err();
+        assert!(err.message.contains("outside"), "{}", err.message);
+
+        let mut combo = MenuTemplate::blank("test-menu", "Test menu");
+        combo.widgets = vec![MenuWidget {
+            id: "style".into(),
+            kind: MenuWidgetKind::Combo,
+            label: "Style".into(),
+            x: 10.0,
+            y: 10.0,
+            w: 180.0,
+            h: 30.0,
+            group: None,
+            z: None,
+            default: Some(json!("Triangle")),
+            min: None,
+            max: None,
+            step: None,
+            options: Some(vec!["Boxes".into(), "Skeleton".into()]),
+            key: None,
+            color: None,
+            align: None,
+        }];
+        assert!(
+            combo
+                .validate()
+                .unwrap_err()
+                .message
+                .contains("not one of its options")
+        );
+    }
+
+    #[test]
+    fn save_list_duplicate_and_delete_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let template = MenuTemplate {
+            widgets: vec![slider("smooth", 20.0)],
+            ..MenuTemplate::blank("my-menu", "My menu")
+        };
+        let saved = save_template(dir.path(), &template).unwrap();
+        assert_eq!(saved.name, "My menu");
+        let list = list_templates(dir.path()).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, DEFAULT_TEMPLATE_ID);
+        assert_eq!(list[1].id, "my-menu");
+
+        let copy = duplicate_template(dir.path(), "my-menu", Some("My menu copy")).unwrap();
+        assert_eq!(copy.id, "my-menu-copy");
+        assert_eq!(copy.name, "My menu copy");
+        assert_eq!(copy.widgets, template.widgets);
+        let copy2 = duplicate_template(dir.path(), "my-menu", None).unwrap();
+        assert_eq!(copy2.id, "my-menu-copy-2");
+        assert!(copy2.name.ends_with("copy"));
+
+        delete_template(dir.path(), &copy.id).unwrap();
+        assert_eq!(list_templates(dir.path()).unwrap().len(), 3);
+        assert_eq!(
+            delete_template(dir.path(), DEFAULT_TEMPLATE_ID)
+                .unwrap_err()
+                .code,
+            "MenuTemplateBuiltIn"
+        );
+        // No temporary files are left behind.
+        for entry in std::fs::read_dir(store_dir(dir.path())).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(name.ends_with(".json"), "{name}");
+            assert!(!name.contains(".tmp-"), "{name}");
+        }
+    }
+
+    #[test]
+    fn spec_resolution_snapshots_and_reports_missing_with_a_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let (template, _, hash) = load_template_spec(dir.path(), DEFAULT_TEMPLATE_ID).unwrap();
+        assert_eq!(template.id, DEFAULT_TEMPLATE_ID);
+        assert_eq!(hash.len(), 64);
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("fixtures")
+            .join("menu")
+            .join("valid.json");
+        let (from_path, _, _) = load_template_spec(dir.path(), &fixture.to_string_lossy()).unwrap();
+        assert_eq!(from_path.id, "fixture-valid");
+
+        let missing = load_template_spec(dir.path(), "not-here").unwrap_err();
+        assert_eq!(missing.code, "MenuTemplateMissing");
+        assert!(missing.fix.contains("Menus"), "{}", missing.fix);
+
+        let dest = dir
+            .path()
+            .join("runs")
+            .join("r1")
+            .join("workbench")
+            .join("menu.json");
+        let (snap, snap_hash) = snapshot_template(dir.path(), DEFAULT_TEMPLATE_ID, &dest).unwrap();
+        assert_eq!(snap.id, DEFAULT_TEMPLATE_ID);
+        assert_eq!(snap_hash, hash);
+        assert_eq!(verify_snapshot(&dest, Some(&hash)).unwrap(), hash);
+        assert_eq!(
+            verify_snapshot(&dest, Some("deadbeef")).unwrap_err().code,
+            "MenuTemplateChanged"
+        );
+    }
+
+    #[test]
+    fn slugs_are_safe_and_stable() {
+        assert_eq!(slug_from_name("My Cool Menu!"), "my-cool-menu");
+        assert_eq!(slug_from_name("  "), "menu");
+        assert_eq!(slug_from_name("A".repeat(100).as_str()).len(), MAX_SLUG);
+        assert!(valid_slug("default"));
+        assert!(valid_slug("menu-2"));
+        assert!(!valid_slug("../escape"));
+        assert!(!valid_slug("Upper"));
+    }
+}

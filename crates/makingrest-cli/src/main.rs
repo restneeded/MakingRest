@@ -6,7 +6,7 @@ mod desktop_cmd;
 mod eval;
 mod launch;
 mod memory_cmd;
-mod re_cmd;
+mod re_tools;
 
 use base64::Engine;
 use clap::{Args, Parser, Subcommand};
@@ -24,7 +24,7 @@ use makingrest_core::{
 use makingrest_goal::{GoalContract, TaskStore};
 use makingrest_memory::{
     CurateLevel, FixOutcome, MemoryRecord, MemoryStore, Origin, ProjectIdentity, RecordBody,
-    RecordId, RecordKind, RecordMeta, Scope, Source, SqliteStore, redact,
+    RecordId, RecordKind, RecordMeta, Scope, Source, SqliteStore, Topic, redact,
 };
 use makingrest_models::config::{CONFIG_ENV, CONFIG_FILE_NAME, Config, MemorySection, RunSection};
 use makingrest_models::keys::{self, KeySource};
@@ -228,11 +228,6 @@ enum Command {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
-    /// Check or install REA, the analysis backend that RE mode (--re) uses.
-    Re {
-        #[command(subcommand)]
-        action: re_cmd::ReAction,
-    },
 }
 
 #[derive(Args)]
@@ -262,8 +257,8 @@ struct RunArgs {
     /// Longest a single check may run.
     #[arg(long, default_value = "10m", value_parser = parse_duration)]
     verify_timeout: Duration,
-    /// `<provider>:<model>`, such as `anthropic:claude-sonnet-4-5`, `ollama:llama3.2`, or
-    /// `openrouter:openai/gpt-4o-mini`. Also `fake` or `fake:<script.json>` for testing.
+    /// `<provider>:<model>`, such as `openrouter:minimax/minimax-m4`, `ollama:llama3.2`, or
+    /// `venice:qwen-4-max`. Also `fake` or `fake:<script.json>` for testing.
     /// Defaults to `default_model` in the config file.
     #[arg(long)]
     model: Option<String>,
@@ -303,16 +298,19 @@ struct RunArgs {
     /// Do not give the model web_search and web_fetch, even if [run] research is on.
     #[arg(long)]
     no_research: bool,
-    /// RE mode: give the model the reverse engineering tools (binary inspection, REA
-    /// decompilation, crash dump analysis) and RE guidance. Default [re] enabled.
-    #[arg(long, conflicts_with = "no_re")]
-    re: bool,
-    /// Leave RE mode off, even if [re] enabled is set.
-    #[arg(long)]
-    no_re: bool,
     /// Workbench mode for the produced cheat: external (default), internal, or dma.
     #[arg(long)]
     mode: Option<String>,
+    /// Hidden: the tool profile JSON an executor receives from its planner.
+    #[arg(long, hide = true)]
+    workbench_profile: Option<String>,
+    /// Saved overlay menu template id or template file, pinned to this run's snapshot.
+    #[arg(long, value_name = "ID|FILE")]
+    menu_template: Option<String>,
+    /// Game profile to preload for cheat memory, by id, name, or target hash. Omit to
+    /// auto-detect from the first probed target.
+    #[arg(long, value_name = "ID|NAME|HASH")]
+    game: Option<String>,
     /// Turn off the workbench guidance and the helper environment for this run.
     #[arg(long)]
     no_workbench: bool,
@@ -399,15 +397,15 @@ struct ResumeArgs {
     /// Do not give the model web_search and web_fetch.
     #[arg(long)]
     no_research: bool,
-    /// Turn RE mode on for the rest of the run. Without a flag the run keeps its mode.
-    #[arg(long, conflicts_with = "no_re")]
-    re: bool,
-    /// Turn RE mode off for the rest of the run.
-    #[arg(long)]
-    no_re: bool,
     /// Override the workbench mode for the rest of the run.
     #[arg(long)]
     mode: Option<String>,
+    /// Pin a different saved overlay menu template (id or file) for the rest of the run.
+    #[arg(long, value_name = "ID|FILE")]
+    menu_template: Option<String>,
+    /// Replace the game profile this run uses, by id, name, or target hash.
+    #[arg(long, value_name = "ID|NAME|HASH")]
+    game: Option<String>,
     /// Turn the workbench guidance off for the rest of the run.
     #[arg(long, conflicts_with = "workbench")]
     no_workbench: bool,
@@ -456,12 +454,18 @@ struct MemoryArgs {
     /// Add a note by hand. It starts at a higher confidence than notes from the model.
     #[arg(long)]
     add: Option<String>,
-    /// Kind of note for --add: fact, lesson, or preference.
+    /// Kind of note for --add or note: fact, lesson, preference, or decision.
     #[arg(long, default_value = "fact")]
     kind: String,
     /// Project scope for --add. Without it the note is global.
     #[arg(long)]
     project: Option<String>,
+    /// Game scope for --add or note, by id, name, or target hash.
+    #[arg(long, value_name = "ID|NAME|HASH")]
+    game: Option<String>,
+    /// Topic for --add or note, such as target, engine, anti_cheat, recipe, menu, tooling.
+    #[arg(long)]
+    topic: Option<String>,
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
     #[arg(long, global = true)]
@@ -546,8 +550,39 @@ enum MemoryAction {
         #[arg(long)]
         project: Option<String>,
     },
-    /// Show what memory a run was given, why, and what it wrote.
+    /// Show what memory a run was given, why, the game brief, and what it wrote.
     Why { run: String },
+    /// List game profiles built from probed target binaries.
+    Games,
+    /// Show one game profile by id, name, or target hash.
+    Game { query: String },
+    /// Print the compact game brief a run receives.
+    Brief {
+        /// The game, by id, name, or target hash. Optional when only one game exists.
+        #[arg(long, value_name = "ID|NAME|HASH")]
+        game: Option<String>,
+    },
+    /// List old target versions and stale facts.
+    Stale {
+        /// Only this game.
+        #[arg(long, value_name = "ID|NAME|HASH")]
+        game: Option<String>,
+    },
+    /// Search records and target facts.
+    Search { query: String },
+    /// Add a note, optionally scoped to a game.
+    Note {
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+        #[arg(long, default_value = "fact")]
+        kind: String,
+        #[arg(long, value_name = "ID|NAME|HASH")]
+        game: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        topic: Option<String>,
+    },
     /// Write memory as markdown.
     Export {
         /// Only this project, by name.
@@ -677,7 +712,6 @@ fn cli_main() -> ExitCode {
             executor,
             state_dir,
         } => desktop_cmd::cmd_stop(&run, executor, state_dir),
-        Command::Re { action } => re_cmd::cmd_re(action),
     };
     match result {
         Ok(code) => code,
@@ -709,7 +743,7 @@ fn parse_model_spec(spec: &str) -> Result<ModelSpec, String> {
     }
     if spec.is_empty() || spec.starts_with(':') {
         return Err(
-            "the model must be <provider>:<model>, such as openai:gpt-4.1 or ollama:llama3.2"
+            "the model must be <provider>:<model>, such as openrouter:minimax/minimax-m4 or ollama:llama3.2"
                 .into(),
         );
     }
@@ -1244,6 +1278,8 @@ fn workbench_settings(
     mode_flag: Option<&str>,
     disabled: bool,
     run_dir: &Path,
+    state_dir: &Path,
+    menu_template: Option<&str>,
 ) -> Result<Option<makingrest_wbcore::WorkbenchSettings>, String> {
     if disabled || !config.workbench.enabled.unwrap_or(true) {
         return Ok(None);
@@ -1279,6 +1315,14 @@ fn workbench_settings(
     }
     if let Some(transport) = &config.dma.transport {
         settings.dma_transport = transport.clone();
+    }
+    if let Some(spec) = menu_template.map(str::trim).filter(|spec| !spec.is_empty()) {
+        let dest = run_dir.join("workbench").join("menu.json");
+        let (template, hash) =
+            makingrest_wbcore::menu::snapshot_template(state_dir, spec, &dest)
+                .map_err(|e| format!("{}: {} (fix: {})", e.code, e.message, e.fix))?;
+        settings.menu_template = Some(template.id);
+        settings.menu_template_hash = Some(hash);
     }
     Ok(Some(settings))
 }
@@ -1570,7 +1614,39 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         see_the_screen_for_goal_images(&mut args.desktop);
     }
     let desktop_settings = args.desktop.settings(&contract)?;
-    let workbench = workbench_settings(&config, args.mode.as_deref(), args.no_workbench, &run_dir)?;
+    let game = resolve_game_arg(&memory, args.game.as_deref())?;
+    let mut workbench = workbench_settings(
+        &config,
+        args.mode.as_deref(),
+        args.no_workbench,
+        &run_dir,
+        &state_dir,
+        args.menu_template.as_deref(),
+    )?;
+    if let Some(wb) = workbench.as_mut() {
+        let profile = match args
+            .workbench_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            Some(text) => re_tools::parse_profile_flag(text)?,
+            None => {
+                let inputs = re_tools::profile_inputs(
+                    &memory,
+                    wb.mode,
+                    game.as_deref(),
+                    wb.menu_template.is_some(),
+                    !goal_images.is_empty() || contract_has_visual(&contract),
+                    desktop_settings
+                        .as_ref()
+                        .is_some_and(|d| d.scope.allow_control),
+                );
+                makingrest_wbcore::resolve(&inputs)
+            }
+        };
+        wb.profile = Some(profile);
+    }
     let settings = SupervisorSettings {
         project,
         project_id: Some(project_id),
@@ -1588,7 +1664,6 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         judge_spec: judge_spec.clone(),
         context_window: known_window(capabilities.context_window),
         research: !args.no_research && config.run.research.unwrap_or(true),
-        re: re_cmd::wanted(args.re, args.no_re, &config),
         executor_spec: stored_executor,
         executor_max_steps: executor_steps(config.roles.executor_max_steps),
         executor_of: args
@@ -1602,9 +1677,12 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         stuck: stuck_config(&config.run)?,
         run_dir: Some(run_dir.clone()),
         workbench,
+        game_id: game,
+        binary_db: Some(state_dir.join("binary.db")),
     };
     prepare_workbench_env(&run_dir, &workdir, &run_id, &state_dir, &settings)?;
-    let toolbox = re_cmd::add_tools(
+    let run_profile = settings.workbench.as_ref().and_then(|w| w.profile.as_ref());
+    let toolbox = re_tools::build_toolbox(
         toolbox(
             &config,
             settings.research,
@@ -1612,7 +1690,9 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
             settings.executor_of.is_some(),
         ),
         &config,
-        settings.re,
+        &state_dir,
+        run_profile,
+        settings.workbench.is_some(),
         memory.path(),
         &run_dir,
         &run_id,
@@ -1685,6 +1765,9 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
     ctx.cancel = Some(cancel_on(&stop));
     ctx.keep_out = args.keep_out.clone();
     ctx.only_in = args.owns.clone();
+    if let Some(profile) = run_profile {
+        ctx.workbench = re_tools::workbench_tool_context(&state_dir, &run_dir, &settings, profile);
+    }
     let mut echo = EchoLog {
         inner: log,
         quiet: args.quiet,
@@ -1890,9 +1973,9 @@ fn cmd_say(args: SayArgs) -> Result<ExitCode, String> {
         judge_model: None,
         research: false,
         no_research: false,
-        re: false,
-        no_re: false,
         mode: None,
+        menu_template: None,
+        game: None,
         no_workbench: false,
         workbench: false,
         state_dir: args.state_dir,
@@ -2133,6 +2216,15 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
         ));
     }
     settings.run_dir = Some(run_dir.clone());
+    settings.binary_db = Some(state_dir.join("binary.db"));
+    let profile_changed =
+        args.mode.is_some() || args.menu_template.is_some() || args.game.is_some();
+    if let Some(spec) = args.game.as_deref() {
+        let resolved = resolve_game_arg(&memory, Some(spec))?;
+        if resolved.is_some() {
+            settings.game_id = resolved;
+        }
+    }
     if let Some(mode) = args.mode.as_deref() {
         let parsed: makingrest_wbcore::Mode = mode.parse().map_err(|e: String| e)?;
         settings
@@ -2144,6 +2236,49 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
         settings.workbench = None;
     } else if args.workbench && settings.workbench.is_none() {
         settings.workbench = Some(makingrest_wbcore::WorkbenchSettings::default());
+    }
+    let typed =
+        |e: makingrest_wbcore::TypedFailure| format!("{}: {} (fix: {})", e.code, e.message, e.fix);
+    if let (Some(spec), Some(wb)) = (
+        args.menu_template
+            .as_deref()
+            .map(str::trim)
+            .filter(|spec| !spec.is_empty()),
+        settings.workbench.as_mut(),
+    ) {
+        let dest = run_dir.join("workbench").join("menu.json");
+        let (template, hash) =
+            makingrest_wbcore::menu::snapshot_template(&state_dir, spec, &dest).map_err(typed)?;
+        wb.menu_template = Some(template.id);
+        wb.menu_template_hash = Some(hash);
+    } else if let Some(wb) = &settings.workbench
+        && wb.menu_template.is_some()
+    {
+        // The pinned snapshot is authoritative: editing or deleting the saved template
+        // later does not change a run that already started.
+        let dest = run_dir.join("workbench").join("menu.json");
+        makingrest_wbcore::menu::verify_snapshot(&dest, wb.menu_template_hash.as_deref())
+            .map_err(typed)?;
+    }
+    if let Some(wb) = settings.workbench.as_ref() {
+        let needs_profile = profile_changed || wb.profile.is_none();
+        if needs_profile {
+            let inputs = re_tools::profile_inputs(
+                &memory,
+                wb.mode,
+                settings.game_id.as_deref(),
+                wb.menu_template.is_some(),
+                contract_has_visual(&record.contract),
+                settings
+                    .desktop
+                    .as_ref()
+                    .is_some_and(|d| d.scope.allow_control),
+            );
+            let profile = makingrest_wbcore::resolve(&inputs);
+            if let Some(wb) = settings.workbench.as_mut() {
+                wb.profile = Some(profile);
+            }
+        }
     }
     prepare_workbench_env(&run_dir, &record.workdir, &args.run, &state_dir, &settings)?;
     note_run_dir(&run_dir);
@@ -2260,11 +2395,7 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
         quiet: args.quiet,
     };
     let max_steps = args.max_steps.unwrap_or(record.contract.max_steps);
-    // A flag changes the stored mode; without one the run keeps it.
-    if args.re || args.no_re {
-        settings.re = re_cmd::wanted(args.re, args.no_re, &config);
-    }
-    let toolbox = re_cmd::add_tools(
+    let toolbox = re_tools::build_toolbox(
         toolbox(
             &config,
             settings.research,
@@ -2272,11 +2403,16 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
             settings.executor_of.is_some(),
         ),
         &config,
-        settings.re,
+        &state_dir,
+        settings.workbench.as_ref().and_then(|w| w.profile.as_ref()),
+        settings.workbench.is_some(),
         memory.path(),
         &run_dir,
         &args.run,
     );
+    if let Some(profile) = settings.workbench.as_ref().and_then(|w| w.profile.as_ref()) {
+        ctx.workbench = re_tools::workbench_tool_context(&state_dir, &run_dir, &settings, profile);
+    }
     let services = Services {
         model: model.as_mut(),
         tools: &toolbox,
@@ -2341,18 +2477,55 @@ fn resolve_project(
 
 /// Display names of known project ids, so a listing reads `project:app`, not the id.
 fn project_names(memory: &SqliteStore) -> Result<HashMap<String, String>, String> {
-    Ok(memory
+    let mut names: HashMap<String, String> = memory
         .projects()
         .map_err(|e| e.to_string())?
         .into_iter()
         .map(|p| (p.id, p.name))
-        .collect())
+        .collect();
+    for game in memory.games().map_err(|e| e.to_string())? {
+        names.insert(game.id, game.name);
+    }
+    Ok(names)
+}
+
+/// Resolves `--game` to a stored game id. `none` or `off` disables game memory for the run.
+fn resolve_game_arg(memory: &SqliteStore, spec: Option<&str>) -> Result<Option<String>, String> {
+    let Some(spec) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if spec.eq_ignore_ascii_case("none") || spec.eq_ignore_ascii_case("off") {
+        return Ok(Some("none".to_string()));
+    }
+    if let Some(game) = memory.find_game(spec).map_err(|e| e.to_string())? {
+        return Ok(Some(game.id));
+    }
+    let names: Vec<String> = memory
+        .games()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|g| g.name)
+        .collect();
+    Err(if names.is_empty() {
+        format!(
+            "no game matches `{spec}` yet; probe a target binary first or run `makingrest memory games`"
+        )
+    } else {
+        format!(
+            "no game matches `{spec}`. Known games: {}",
+            names.join(", ")
+        )
+    })
 }
 
 fn scope_label(scope: &Scope, names: &HashMap<String, String>) -> String {
     match scope {
         Scope::Project(id) => match names.get(id) {
             Some(name) => format!("project:{name}"),
+            None => scope.to_db(),
+        },
+        Scope::Game(id) => match names.get(id) {
+            Some(name) => format!("game:{name}"),
             None => scope.to_db(),
         },
         Scope::Global => scope.to_db(),
@@ -2385,7 +2558,7 @@ fn cmd_memory(args: MemoryArgs) -> Result<ExitCode, String> {
     if let Some(action) = &args.action
         && !matches!(action, MemoryAction::Stats { .. })
     {
-        return memory_manage(&mut memory, action);
+        return memory_manage(&mut memory, &state_dir, action);
     }
     if let Some(MemoryAction::Stats { project, run }) = &args.action {
         if let Some(run) = run
@@ -2403,40 +2576,14 @@ fn cmd_memory(args: MemoryArgs) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(text) = &args.add {
-        let kind = RecordKind::parse(&args.kind)
-            .filter(|k| {
-                matches!(
-                    k,
-                    RecordKind::Fact | RecordKind::Lesson | RecordKind::Preference
-                )
-            })
-            .ok_or_else(|| {
-                format!(
-                    "--kind must be fact, lesson, or preference, not `{}`",
-                    args.kind
-                )
-            })?;
-        let scope = match &args.project {
-            Some(name) => Scope::Project(memory.project_for_name(name).map_err(|e| e.to_string())?),
-            None => Scope::Global,
-        };
-        let id = memory
-            .record(RecordBody {
-                kind,
-                source: Source::Human,
-                scope,
-                platforms: vec![],
-                fingerprint: None,
-                context: "added by hand with makingrest memory --add".into(),
-                error: None,
-                note: redact(text).as_str().to_string(),
-                attempted_fix: None,
-                outcome: FixOutcome::Untried,
-                evidence: vec![],
-                linked: vec![],
-                meta: RecordMeta::new(Origin::Note),
-            })
-            .map_err(|e| e.to_string())?;
+        let id = add_memory_note(
+            &mut memory,
+            text,
+            &args.kind,
+            args.project.as_deref(),
+            args.game.as_deref(),
+            args.topic.as_deref(),
+        )?;
         println!("saved memory {id}");
         return Ok(ExitCode::SUCCESS);
     }
@@ -2507,9 +2654,76 @@ fn show_record(memory: &SqliteStore, id: RecordId) -> Result<(), String> {
     Ok(())
 }
 
+/// Adds a note from the CLI, with project, game, and topic scopes.
+fn add_memory_note(
+    memory: &mut SqliteStore,
+    text: &str,
+    kind: &str,
+    project: Option<&str>,
+    game: Option<&str>,
+    topic: Option<&str>,
+) -> Result<RecordId, String> {
+    let kind = RecordKind::parse(kind)
+        .filter(|k| {
+            matches!(
+                k,
+                RecordKind::Fact
+                    | RecordKind::Lesson
+                    | RecordKind::Preference
+                    | RecordKind::Decision
+            )
+        })
+        .ok_or_else(|| {
+            format!("--kind must be fact, lesson, preference, or decision, not `{kind}`")
+        })?;
+    let (scope, game_id) = if let Some(spec) = game.map(str::trim).filter(|g| !g.is_empty()) {
+        let profile = memory
+            .find_game(spec)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no game matches `{spec}`"))?;
+        (Scope::Game(profile.id.clone()), Some(profile.id))
+    } else if let Some(name) = project {
+        (
+            Scope::Project(memory.project_for_name(name).map_err(|e| e.to_string())?),
+            None,
+        )
+    } else {
+        (Scope::Global, None)
+    };
+    let topic = match topic.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => Some(Topic::parse(t).ok_or_else(|| format!("unknown topic `{t}`"))?),
+        None if game_id.is_some() => Some(Topic::Target),
+        None => None,
+    };
+    let mut meta = RecordMeta::new(Origin::Note);
+    meta.topic = topic;
+    meta.game_id = game_id;
+    memory
+        .record(RecordBody {
+            kind,
+            source: Source::Human,
+            scope,
+            platforms: vec![],
+            fingerprint: None,
+            context: "added by hand with makingrest memory".into(),
+            error: None,
+            note: redact(text).as_str().to_string(),
+            attempted_fix: None,
+            outcome: FixOutcome::Untried,
+            evidence: vec![],
+            linked: vec![],
+            meta,
+        })
+        .map_err(|e| e.to_string())
+}
+
 /// The `makingrest memory` subcommands that change or show single records, and the
 /// card, scan, why, export, and import commands.
-fn memory_manage(memory: &mut SqliteStore, action: &MemoryAction) -> Result<ExitCode, String> {
+fn memory_manage(
+    memory: &mut SqliteStore,
+    state_dir: &Path,
+    action: &MemoryAction,
+) -> Result<ExitCode, String> {
     let err = |e: makingrest_memory::MemoryError| e.to_string();
     match action {
         MemoryAction::Tidy { .. } | MemoryAction::Stats { .. } => {}
@@ -2557,6 +2771,12 @@ fn memory_manage(memory: &mut SqliteStore, action: &MemoryAction) -> Result<Exit
         MemoryAction::Scope { id, to } => {
             let scope = if to == "global" {
                 Scope::Global
+            } else if let Some(game) = to.strip_prefix("game:") {
+                let profile = memory
+                    .find_game(game)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("no game matches `{game}`"))?;
+                Scope::Game(profile.id)
             } else {
                 Scope::Project(memory_cmd::find_project(memory, to)?)
             };
@@ -2616,7 +2836,45 @@ fn memory_manage(memory: &mut SqliteStore, action: &MemoryAction) -> Result<Exit
             if !valid_run_id(run) {
                 return Err(format!("`{run}` is not a run id"));
             }
-            print!("{}", memory_cmd::why(memory, run)?);
+            print!("{}", memory_cmd::why(memory, state_dir, run)?);
+        }
+        MemoryAction::Games => {
+            let db = state_dir.join("binary.db");
+            print!("{}", memory_cmd::games(memory, &db)?);
+        }
+        MemoryAction::Game { query } => {
+            let db = state_dir.join("binary.db");
+            print!("{}", memory_cmd::game(memory, &db, query)?);
+        }
+        MemoryAction::Brief { game } => {
+            let db = state_dir.join("binary.db");
+            print!("{}", memory_cmd::brief(memory, &db, game.as_deref())?);
+        }
+        MemoryAction::Stale { game } => {
+            let db = state_dir.join("binary.db");
+            print!("{}", memory_cmd::stale(memory, &db, game.as_deref())?);
+        }
+        MemoryAction::Search { query } => {
+            let db = state_dir.join("binary.db");
+            print!("{}", memory_cmd::search(memory, &db, query)?);
+        }
+        MemoryAction::Note {
+            text,
+            kind,
+            game,
+            project,
+            topic,
+        } => {
+            let text = text.join(" ");
+            let id = add_memory_note(
+                memory,
+                &text,
+                kind,
+                project.as_deref(),
+                game.as_deref(),
+                topic.as_deref(),
+            )?;
+            println!("saved memory {id}");
         }
         MemoryAction::Export { project, out } => {
             let (project_id, label) = match project {

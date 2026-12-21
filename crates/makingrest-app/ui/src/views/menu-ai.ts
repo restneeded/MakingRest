@@ -1,0 +1,243 @@
+import { api, MenuAiMessage, MenuTemplate, Settings } from "../api";
+import { clear, errorText, h, toast } from "../dom";
+import { describe } from "../models";
+import type { App } from "../main";
+
+// The AI helper pane in the menu builder. It uses the default model from Settings and
+// keeps its conversation in memory for the current builder view.
+
+export interface MenuAiPaneOptions {
+  app: App;
+  /** The template currently open on the canvas, sent as context with every message. */
+  currentTemplate: () => MenuTemplate | null;
+  /** Applies a valid template returned by the model as one undoable builder change. */
+  applyTemplate: (template: MenuTemplate) => void;
+}
+
+export interface MenuAiPane {
+  el: HTMLElement;
+  /** Refreshes model availability and redraws the pane, such as when its tab opens. */
+  refresh(): void;
+}
+
+const STARTERS = [
+  "Aimbot + ESP menu",
+  "Sleek game HUD with sliders",
+  "Item ESP with filters",
+  "Minimal toggle panel",
+];
+
+export function menuAiPane(opts: MenuAiPaneOptions): MenuAiPane {
+  let settings: Settings | null = null;
+  let settingsLoading = false;
+  let settingsError = "";
+  let activeModel = "";
+  let messages: MenuAiMessage[] = [];
+  let draft = "";
+  let busy = false;
+  let lastError: string | null = null;
+  let shouldFocus = false;
+
+  const root = h("div.mb-ai");
+
+  async function loadSettings() {
+    if (settingsLoading) return;
+    settingsLoading = true;
+    settingsError = "";
+    render();
+    try {
+      settings = await api.settings();
+      const model = settings.default_model?.trim() || "";
+      activeModel = model;
+    } catch (e) {
+      settingsError = errorText(e);
+    }
+    settingsLoading = false;
+    render();
+  }
+
+  function modelSpec(): string {
+    return activeModel || settings?.default_model?.trim() || "";
+  }
+
+  function hasModel(): boolean {
+    return !!modelSpec();
+  }
+
+  function openSettings() {
+    sessionStorage.setItem("settings-tab", "defaults");
+    opts.app.go({ view: "settings" });
+  }
+
+  function scrollMessages() {
+    const box = root.querySelector<HTMLElement>(".mb-ai-messages");
+    if (box) box.scrollTop = box.scrollHeight;
+  }
+
+  async function runChat() {
+    if (busy || !hasModel()) return;
+    busy = true;
+    lastError = null;
+    render();
+    try {
+      const result = await api.menuAiChat({
+        messages: messages.map((m) => ({ role: m.role, content: m.content })),
+        template: opts.currentTemplate(),
+        model: null,
+      });
+      if (result.model) activeModel = result.model;
+      messages.push({ role: "assistant", content: result.reply || "Updated the menu." });
+      if (result.template) {
+        opts.applyTemplate(result.template);
+        toast("Applied the AI menu");
+      }
+      shouldFocus = true;
+    } catch (e) {
+      lastError = errorText(e);
+      shouldFocus = true;
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  async function send(text = draft) {
+    const content = text.trim();
+    if (!content || busy || !hasModel()) return;
+    if (!opts.currentTemplate()) {
+      toast("Open or create a menu template first.", true);
+      return;
+    }
+    messages.push({ role: "user", content });
+    draft = "";
+    await runChat();
+  }
+
+  function retry() {
+    if (busy || !messages.length) return;
+    void runChat();
+  }
+
+  function renderModel() {
+    const spec = modelSpec();
+    if (settingsLoading) {
+      return h("div.mb-ai-model", h("span.hint", "Checking your default model\u2026"));
+    }
+    if (settingsError) {
+      return h("div.mb-ai-model",
+        h("span.hint.err", `Could not read Settings: ${settingsError}`),
+        h("button.btn.btn-line.btn-small", { type: "button", onclick: () => void loadSettings() }, "Try again"));
+    }
+    if (!spec) {
+      return h("div.mb-ai-model", h("span.label", "Model"), h("span.hint", "No default model set"));
+    }
+    const choice = describe(spec, settings?.providers || []);
+    return h("div.mb-ai-model",
+      h("div.mb-ai-model-text",
+        h("span.label", "Using"),
+        h("span.mb-ai-model-name", choice.name),
+        h("span.hint.mono.mb-ai-model-spec", spec)));
+  }
+
+  function renderNoModel() {
+    return h("div.mb-ai-empty",
+      h("div.mb-ai-empty-title", "No default model yet"),
+      h("p.hint", "The menu helper uses your Default model and key from Settings. Pick a model there, then come back and describe the menu you want."),
+      h("button.btn.btn-dark.btn-small", { type: "button", onclick: openSettings }, "Open Settings"));
+  }
+
+  function renderMessages() {
+    const items: HTMLElement[] = [];
+    if (!messages.length && !lastError && !busy) {
+      items.push(h("div.mb-ai-greeting",
+        h("p.hint", "Describe the menu you want and the helper will build a template you can adjust on the canvas."),
+        h("div.mb-ai-starters", STARTERS.map((starter) =>
+          h("button.mb-ai-starter", {
+            type: "button",
+            onclick: () => void send(starter),
+          }, starter)))));
+    }
+    for (const message of messages) {
+      items.push(h(`div.mb-ai-bubble.${message.role}`, message.content));
+    }
+    if (busy) {
+      items.push(h("div.mb-ai-bubble.assistant.thinking", h("span.ready-dot"), h("span", "Thinking\u2026")));
+    }
+    if (lastError) {
+      items.push(h("div.mb-ai-bubble.error",
+        h("span.mb-ai-error-text", lastError),
+        h("button.btn.btn-line.btn-small", { type: "button", disabled: busy, onclick: retry }, "Try again")));
+    }
+    return h("div.mb-ai-messages", items);
+  }
+
+  function renderComposer() {
+    const spec = modelSpec();
+    const hasTemplate = !!opts.currentTemplate();
+    const ready = !!spec && !settingsLoading && !settingsError && hasTemplate;
+    let sendBtn: HTMLButtonElement | null = null;
+    const input = h("textarea.mb-ai-input", {
+      rows: "2",
+      placeholder: ready ? "Describe the menu, or ask for a change\u2026" : !hasTemplate ? "Open or create a menu first" : "Choose a default model first",
+      "aria-label": "Message the AI menu helper",
+      value: draft,
+      disabled: busy || !ready,
+    }) as HTMLTextAreaElement;
+    const updateSendButton = () => {
+      sendBtn?.toggleAttribute("disabled", busy || !ready || !draft.trim());
+    };
+    input.addEventListener("input", () => { draft = input.value; updateSendButton(); });
+    input.addEventListener("keydown", (e: KeyboardEvent) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        void send();
+      }
+    });
+    sendBtn = h("button.btn.btn-dark.btn-small.mb-ai-send", {
+      type: "button",
+      disabled: busy || !ready || !draft.trim(),
+      onclick: () => void send(),
+    }, busy ? "Thinking\u2026" : "Send") as HTMLButtonElement;
+    return h("div.mb-ai-composer",
+      input,
+      h("div.mb-ai-composer-foot",
+        h("span.hint", "Enter to send \u00b7 Shift+Enter for a new line"),
+        sendBtn));
+  }
+
+  function render() {
+    const spec = modelSpec();
+    const ready = !!spec && !settingsLoading && !settingsError;
+    if (settingsLoading || settingsError) {
+      clear(root, renderModel());
+    } else if (!ready) {
+      clear(root, renderModel(), renderNoModel());
+    } else {
+      clear(root, renderModel(), renderMessages(), renderComposer());
+    }
+    scrollMessages();
+    if (shouldFocus) {
+      shouldFocus = false;
+      root.querySelector<HTMLTextAreaElement>(".mb-ai-input")?.focus({ preventScroll: true });
+    }
+  }
+
+  function refresh() {
+    if (!settings && !settingsLoading) {
+      void loadSettings();
+      return;
+    }
+    const spec = modelSpec();
+    if (!spec && settings && !settingsLoading) {
+      // Settings may have been changed elsewhere in the same session. Ask again.
+      void loadSettings();
+      return;
+    }
+    render();
+    root.querySelector<HTMLTextAreaElement>(".mb-ai-input")?.focus({ preventScroll: true });
+  }
+
+  render();
+  void loadSettings();
+  return { el: root, refresh };
+}

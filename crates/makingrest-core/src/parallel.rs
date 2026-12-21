@@ -42,9 +42,12 @@ pub struct ExecutorLaunch {
     /// The memory project, so the run learns into the planner's project and not one named
     /// after the worktree folder.
     pub project: String,
-    /// RE mode, so the executor gets the reverse engineering tools and shares the
-    /// planner's evidence store.
-    pub re: bool,
+    /// The planner's workbench mode, when the workbench is on. The executor gets the
+    /// same mode, game, pinned menu template, and tool profile.
+    pub workbench_mode: Option<makingrest_wbcore::Mode>,
+    pub game_id: Option<String>,
+    pub menu_template: Option<String>,
+    pub profile: Option<makingrest_wbcore::ToolProfile>,
     /// The planner's compaction limit in tokens, so a limit set for this run alone
     /// reaches the executor too. The executor lowers it to fit its own model's window.
     pub compact_at: usize,

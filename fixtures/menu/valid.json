@@ -1,0 +1,99 @@
+{
+  "schema": 1,
+  "id": "fixture-valid",
+  "name": "Fixture valid",
+  "canvas": {
+    "width": 460,
+    "height": 560
+  },
+  "style": {
+    "background": "#0E0E10",
+    "panel": "#17171A",
+    "text": "#F2F2F0",
+    "accent": "#D7C7A3",
+    "radius": 6,
+    "opacity": 0.94
+  },
+  "widgets": [
+    {
+      "id": "panel-a",
+      "kind": "panel",
+      "label": "",
+      "x": 16,
+      "y": 16,
+      "w": 428,
+      "h": 120,
+      "z": 0
+    },
+    {
+      "id": "title",
+      "kind": "label",
+      "label": "Health helper",
+      "x": 32,
+      "y": 32,
+      "w": 260,
+      "h": 28,
+      "align": "left",
+      "z": 1
+    },
+    {
+      "id": "enabled",
+      "kind": "checkbox",
+      "label": "Enabled",
+      "x": 32,
+      "y": 72,
+      "w": 180,
+      "h": 28,
+      "default": true,
+      "z": 1
+    },
+    {
+      "id": "speed",
+      "kind": "slider",
+      "label": "Speed",
+      "x": 32,
+      "y": 160,
+      "w": 260,
+      "h": 34,
+      "default": 3,
+      "min": 1,
+      "max": 10,
+      "step": 0.5,
+      "z": 1
+    },
+    {
+      "id": "toggle",
+      "kind": "keybind",
+      "label": "Toggle",
+      "x": 32,
+      "y": 210,
+      "w": 200,
+      "h": 32,
+      "key": "F2",
+      "z": 1
+    },
+    {
+      "id": "mode",
+      "kind": "combo",
+      "label": "Mode",
+      "x": 32,
+      "y": 258,
+      "w": 220,
+      "h": 34,
+      "options": ["Hold", "Toggle"],
+      "default": "Hold",
+      "z": 1
+    },
+    {
+      "id": "apply",
+      "kind": "button",
+      "label": "Apply",
+      "x": 32,
+      "y": 312,
+      "w": 120,
+      "h": 32,
+      "align": "center",
+      "z": 1
+    }
+  ]
+}

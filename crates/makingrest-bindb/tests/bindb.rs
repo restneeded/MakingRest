@@ -235,7 +235,7 @@ fn carry_relocates_unique_signatures_and_reports_ambiguity_and_staleness() {
     sig3.source = Source::new("static", "1.0", Provenance::StaticTool);
     db.record_fact(&sig3).unwrap();
 
-    let source = Source::new("makingrest-wb", "1.0.0", Provenance::Derived);
+    let source = Source::new("makingrest-wb", "1.3.5", Provenance::Derived);
     let report = makingrest_bindb::carry_from_signatures(
         db.conn_mut(),
         &old,

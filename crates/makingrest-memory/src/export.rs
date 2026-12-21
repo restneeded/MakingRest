@@ -5,7 +5,7 @@
 use crate::ckey::canonical_key;
 use crate::reflect::looks_like_directive;
 use crate::scan::sha;
-use crate::sqlite::project_id_of;
+use crate::sqlite::scope_id_of;
 use crate::tidy::{ACTION_CHARS, TRIGGER_CHARS, WHY_CHARS, cut_to};
 use crate::{
     Confidence, FixOutcome, MemoryError, MemoryRecord, Origin, RecordBody, RecordId, RecordKind,
@@ -202,7 +202,7 @@ impl SqliteStore {
                 continue;
             }
             let ckey = canonical_key(&trigger, &action);
-            let project = project_id_of(&scope);
+            let project = scope_id_of(&scope);
             if self.is_tombstoned(project, &ckey)? {
                 report.tombstoned += 1;
                 continue;

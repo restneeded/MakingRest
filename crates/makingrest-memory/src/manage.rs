@@ -4,7 +4,7 @@
 
 use crate::ckey::canonical_key;
 use crate::reflect::looks_like_directive;
-use crate::sqlite::{backend, project_id_of, push_history};
+use crate::sqlite::{backend, project_id_of, push_history, scope_id_of};
 use crate::tidy::{ACTION_CHARS, TRIGGER_CHARS, cut_to, sanitize_for_global};
 use crate::{
     ChangeKind, Confidence, MemoryError, RecordId, RecordStatus, Scope, SqliteStore, redact,
@@ -108,8 +108,14 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(backend)?;
         tx.execute(
-            "UPDATE records SET scope = ?1, project_id = ?2, updated_at = ?3 WHERE id = ?4",
-            params![scope.to_db(), project_id_of(&scope), now, id.0 as i64],
+            "UPDATE records SET scope = ?1, project_id = ?2, game_id = ?3, updated_at = ?4 WHERE id = ?5",
+            params![
+                scope.to_db(),
+                project_id_of(&scope),
+                crate::sqlite::game_id_of(&scope),
+                now,
+                id.0 as i64
+            ],
         )
         .map_err(backend)?;
         push_history(
@@ -219,7 +225,7 @@ impl SqliteStore {
             .clone()
             .unwrap_or_else(|| canonical_key(&record.body.context, &record.body.note));
         let tombstone = Tombstone {
-            project_id: project_id_of(&record.body.scope).map(str::to_string),
+            project_id: scope_id_of(&record.body.scope).map(str::to_string),
             ckey,
             reason: reason.into(),
             at_ms: self.clock.now_ms(),
@@ -254,7 +260,7 @@ impl SqliteStore {
             let Ok(record) = self.get(RecordId(id)) else {
                 continue;
             };
-            if matches!(record.body.scope, Scope::Project(_))
+            if matches!(record.body.scope, Scope::Project(_) | Scope::Game(_))
                 && matches!(record.status, RecordStatus::Active | RecordStatus::Flagged)
             {
                 out.push((RecordId(id), text));

@@ -1,6 +1,6 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { api, Defaults, Provider, StartRequest, WindowInfo } from "../api";
+import { api, Defaults, GameSummary, MenuTemplate, ProfilePreview, Provider, StartRequest, WindowInfo } from "../api";
 import { h, clear, toast, errorText } from "../dom";
 import { describe, keyProblem } from "../models";
 import { modelPicker } from "../model-picker";
@@ -22,8 +22,9 @@ interface Draft {
   skipDefaultChecks: boolean; maxSteps: string; maxTime: string; goalFile: string; useFile: boolean;
   // Empty means the default monitor.
   monitor: string;
-  // Workbench mode for this run (empty means the Settings default) and the agent endpoint.
-  mode: string; agentEndpoint: string;
+  // Workbench mode, overlay menu template, and game profile for this run. They live on
+  // the main form, directly below the visual goal.
+  mode: string; menuTemplate: string; gameId: string;
   // Visual goal images, as paths. Not remembered between visits.
   goalImages: string[];
   // Whether More options is open. Its options are used only when it is.
@@ -34,7 +35,7 @@ function loadBlank(): Draft {
   return {
     goalImages: [],
     goal: "", workdir: "", model: "", control: "default", picked: [], monitor: "", executor: "", oneModel: false,
-    mode: "", agentEndpoint: "",
+    mode: "external", menuTemplate: "default", gameId: "",
     extraChecks: [], skipDefaultChecks: false, maxSteps: "", maxTime: "", goalFile: "", useFile: false, moreOpen: false,
   };
 }
@@ -42,13 +43,11 @@ function loadBlank(): Draft {
 function loadDraft(): Draft {
   // The work folder is never remembered: it starts empty and means the Desktop.
   const { workdir: _old, ...saved } = JSON.parse(localStorage.getItem("draft2") || "{}");
-  return {
-    goalImages: [],
-    goal: "", workdir: "", model: "", control: "default", picked: [], monitor: "", executor: "", oneModel: false,
-    mode: "", agentEndpoint: "",
-    extraChecks: [], skipDefaultChecks: false, maxSteps: "", maxTime: "", goalFile: "", useFile: false, moreOpen: false,
-    ...saved,
-  };
+  const draft: Draft = { ...loadBlank(), ...saved };
+  if (!["external", "internal", "dma"].includes(draft.mode)) draft.mode = "external";
+  if (!draft.menuTemplate) draft.menuTemplate = "default";
+  if (typeof draft.gameId !== "string") draft.gameId = "";
+  return draft;
 }
 
 export function newRunView(app: App): HTMLElement {
@@ -57,6 +56,8 @@ export function newRunView(app: App): HTMLElement {
   let providers: Provider[] = [];
   let defaults: Defaults | null = null;
   let starting = false;
+  let menuTemplates: MenuTemplate[] = [];
+  let games: GameSummary[] = [];
 
   const page = h("div.page");
   const errorBox = h("div");
@@ -103,16 +104,19 @@ export function newRunView(app: App): HTMLElement {
       : h("span.err", "Pick a default model in Settings, or choose one under More options."));
   }
 
-  Promise.all([api.models(), api.settings(), api.defaults()]).then(([models, settings, def]) => {
+  Promise.all([api.models(), api.settings(), api.defaults(), api.memoryGames().catch(() => [] as GameSummary[])]).then(([models, settings, def, loadedGames]) => {
     providers = settings.providers;
     defaults = def;
     suggestions = models;
+    games = loadedGames;
     modelPick.update();
     executorPick.update();
     showModelHint();
     showExecutorHint();
     describeDefaults();
-    renderAgent();
+    renderModeHint();
+    renderGameOptions();
+    refreshProfile();
   }).catch((e) => clear(summary, h("span.err", errorText(e))));
 
   // ----- start -----
@@ -122,7 +126,7 @@ export function newRunView(app: App): HTMLElement {
     clear(errorBox);
     // A closed More options panel stands for no changes, so nothing hidden is applied.
     const o: Draft = d.moreOpen ? d : { ...loadBlank(), goal: d.goal, goalFile: d.goalFile, useFile: d.useFile, workdir: d.workdir, goalImages: d.goalImages };
-    const def: Defaults = defaults || { model: null, executor: null, effort: null, executor_effort: null, allow_control: false, apps: [], windows: [], full_desktop: false, checks: [], visual_checks: [], max_steps: null, max_time: null, git_checkpoints: false, compact_at: null, when_stuck: "normal", monitor: "primary", no_research: false, no_git: false, github_writes: false, memory_enabled: true, memory_curate: "balanced", capture_self_admissions: true, capture_corrections: true, capture_wins: true, scan_project: true, memory_budget: "normal", re_mode: false, workbench_mode: "external" };
+    const def: Defaults = defaults || { model: null, executor: null, effort: null, executor_effort: null, allow_control: false, apps: [], windows: [], full_desktop: false, checks: [], visual_checks: [], max_steps: null, max_time: null, git_checkpoints: false, compact_at: null, when_stuck: "normal", monitor: "primary", no_research: false, no_git: false, github_writes: false, memory_enabled: true, memory_curate: "balanced", capture_self_admissions: true, capture_corrections: true, capture_wins: true, scan_project: true, memory_budget: "normal", workbench_mode: "external" };
     const extra = o.extraChecks.map((c) => c.trim()).filter(Boolean);
     const picked = o.control === "off" ? [] : o.picked;
     const request: StartRequest = {
@@ -147,7 +151,9 @@ export function newRunView(app: App): HTMLElement {
       goal_images: d.goalImages,
       executor: o.oneModel ? undefined : o.executor || undefined,
       no_executor: o.oneModel,
-      mode: o.mode || undefined,
+      mode: d.mode || "external",
+      menu_template: d.menuTemplate || undefined,
+      game_id: d.gameId ? d.gameId : undefined,
     };
     const problem = keyProblem(o.model || defaults?.model || "", providers)
       || (o.oneModel ? "" : keyProblem(o.executor || defaults?.executor || "", providers));
@@ -191,6 +197,7 @@ export function newRunView(app: App): HTMLElement {
         h("button.x", { type: "button", title: "Remove", onclick: () => { d.goalImages = d.goalImages.filter((x) => x !== path); renderGoalImages(); } }, "\u00d7"),
         h("span.n", name));
     }));
+    refreshProfile();
   }
   clear(goalDrop,
     h("div.label", "Visual goal ", h("span.mute", "(optional)")),
@@ -231,7 +238,7 @@ export function newRunView(app: App): HTMLElement {
   const controlNote = h("div.hint");
   function renderControl() {
     const opt = (value: Control, text: string) =>
-      h(`button${d.control === value ? ".on" : ""}`, { onclick: () => { d.control = value; save(); renderControl(); } }, text);
+      h(`button${d.control === value ? ".on" : ""}`, { onclick: () => { d.control = value; save(); renderControl(); refreshProfile(); } }, text);
     clear(controlSeg, opt("default", "Use my default"), opt("on", "Allow"), opt("off", "Do not allow"));
     clear(controlNote, d.control === "off"
       ? "It can still see the screen but will not click or type."
@@ -273,75 +280,193 @@ export function newRunView(app: App): HTMLElement {
 
   const workdirInput = h("input.mono", { type: "text", value: d.workdir, placeholder: "Desktop (default)", oninput: (e: Event) => { d.workdir = (e.target as HTMLInputElement).value; save(); describeDefaults(); } }) as HTMLInputElement;
 
-  const modeSelect = h("select", { onchange: (e: Event) => { d.mode = (e.target as HTMLSelectElement).value; save(); renderAgent(); } }) as HTMLSelectElement;
-  for (const [value, text] of [["", "Use my Settings default"], ["external", "External (separate EXE)"], ["internal", "Internal (DLL + loader)"], ["dma", "DMA (card + paired agent)"]]) {
+  const modeSelect = h("select", { onchange: (e: Event) => { d.mode = (e.target as HTMLSelectElement).value; save(); renderModeHint(); refreshProfile(); } }) as HTMLSelectElement;
+  for (const [value, text] of [["external", "External (separate EXE)"], ["internal", "Internal (DLL + loader)"], ["dma", "DMA (card + paired helper)"]]) {
     modeSelect.append(h("option", { value }, text));
   }
-  modeSelect.value = d.mode || "";
-  const agentBox = h("div.field");
-  async function renderAgent() {
-    const effective = d.mode || defaults?.workbench_mode || "external";
-    if (effective !== "dma") { clear(agentBox); return; }
-    const ep = h("input.mono", { type: "text", value: d.agentEndpoint || "", placeholder: "192.168.1.20:43655", oninput: (e: Event) => { d.agentEndpoint = (e.target as HTMLInputElement).value; save(); } }) as HTMLInputElement;
-    const status = h("div.hint", "Checking agent\u2026");
-    const codeBox = h("div.hint.mono");
-    const refresh = async () => {
-      try {
-        const st = await api.agentStatus(ep.value.trim() || undefined);
-        const text = st.reachable
-          ? `Agent ${st.agent_version || "?"} reachable (device ${st.device_id || "?"})`
-          : st.paired
-            ? `ModeUnavailable: DMA agent is ${st.status || "unreachable"}. ${st.fix || st.failure?.fix || "check the game PC and firewall"} See the Agent panel below.`
-            : `ModeUnavailable: DMA needs a paired agent. ${st.failure?.fix || "Copy the agent to the game PC and run it, then pair."} Use the Agent panel below, or set [dma] transport = "card_hid".`;
-        clear(status, text);
-      } catch (e) { clear(status, h("span.err", errorText(e))); }
-    };
-    const copyBtn = h("button.btn.btn-line", { onclick: async () => {
-      try {
-        const r = await api.agentCopy("");
-        clear(status, `Copied to ${r.path} (${r.version}, sha256 ${String(r.sha256).slice(0, 16)}\u2026)`);
-      } catch (e) { clear(status, h("span.err", errorText(e))); }
-    } }, "Copy agent to Desktop");
-    const checkBtn = h("button.btn.btn-line", { onclick: refresh }, "Check");
-    const pairBtn = h("button.btn.btn-line", { onclick: async () => {
-      try {
-        const r = await api.agentPairStart(ep.value.trim());
-        clear(codeBox, `Pair code ${r.code} \u2014 compare on the game PC, then press Confirm here`);
-      } catch (e) { clear(codeBox, h("span.err", errorText(e))); }
-    } }, "Pair");
-    const confirmBtn = h("button.btn.btn-dark", { onclick: async () => {
-      try {
-        const r = await api.agentPairConfirm(ep.value.trim());
-        clear(codeBox, `Paired with ${r.device_id} at ${r.endpoint}`);
-        refresh();
-      } catch (e) { clear(codeBox, h("span.err", errorText(e))); }
-    } }, "Confirm");
-    const unpairBtn = h("button.btn.btn-quiet", { onclick: async () => {
-      try { await api.agentUnpair(ep.value.trim() || undefined); clear(codeBox, "Unpaired"); refresh(); }
-      catch (e) { clear(codeBox, h("span.err", errorText(e))); }
-    } }, "Unpair");
-    clear(agentBox,
-      h("div.label", "Paired agent (game PC)"),
-      h("div.inline", ep, copyBtn, checkBtn),
-      h("div.inline", pairBtn, confirmBtn, unpairBtn),
-      status, codeBox,
-      h("div.hint", "Copy the installer to the game PC, run it there, allow it through the firewall, then pair using the six digits shown on both screens. If you refuse the agent, set [dma] transport = \"card_hid\" with a capture card and Arduino HID."));
-    refresh();
+  modeSelect.value = d.mode;
+  const modeHint = h("div.hint");
+  const MODE_HINTS: Record<string, string> = {
+    external: "Builds a separate EXE that reads the game with a process handle, the driver, or the Cheat Engine bridge.",
+    internal: "Builds a DLL plus a loader the model writes. The loader injects the DLL, and the cheat owns its overlay.",
+    dma: "Reads through a DMA card and the paired helper, or through a capture-card and Arduino HID fallback.",
+  };
+  async function renderModeHint() {
+    if (d.mode !== "dma") {
+      clear(modeHint, MODE_HINTS[d.mode] || MODE_HINTS.external);
+      return;
+    }
+    clear(modeHint, "Checking the DMA helper\u2026");
+    try {
+      const st = await api.agentStatus();
+      if (d.mode !== "dma") return;
+      if (st.paired && st.reachable) {
+        clear(modeHint, `DMA helper ready at ${st.endpoint || "the game PC"} (device ${st.device_id || "?"}).`);
+      } else {
+        clear(modeHint, "DMA helper is not connected yet. ",
+          h("button.link-btn", { type: "button", onclick: () => app.go({ view: "settings" }) }, "Set it up in Settings"));
+      }
+    } catch {
+      clear(modeHint, "Could not check the DMA helper. ",
+        h("button.link-btn", { type: "button", onclick: () => app.go({ view: "settings" }) }, "Open Settings"));
+    }
   }
-  renderAgent();
+  renderModeHint();
+
+  const templateSelect = h("select", {
+    onchange: (e: Event) => { d.menuTemplate = (e.target as HTMLSelectElement).value; save(); renderTemplateHint(); refreshProfile(); },
+  }, h("option", { value: "" }, "Loading menu templates\u2026")) as HTMLSelectElement;
+  const templateHint = h("div.hint", "Loading saved menu templates\u2026");
+  function renderTemplateHint() {
+    const picked = menuTemplates.find((t) => t.id === d.menuTemplate);
+    if (picked) {
+      clear(templateHint, `${picked.name} \u00b7 ${picked.widgets.length} widget${picked.widgets.length === 1 ? "" : "s"} \u00b7 saved template`);
+    } else if (!d.menuTemplate) {
+      clear(templateHint, "No overlay menu will be generated for this run.");
+    } else {
+      clear(templateHint, "This template is not saved. Pick another one or open the menu builder.");
+    }
+  }
+  function renderTemplateOptions() {
+    if (menuTemplates.length && !menuTemplates.some((t) => t.id === d.menuTemplate)) {
+      d.menuTemplate = menuTemplates.some((t) => t.id === "default") ? "default" : "";
+      save();
+    }
+    clear(templateSelect,
+      h("option", { value: "" }, "No menu template"),
+      menuTemplates.map((t) => h("option", { value: t.id }, t.id === "default" ? "Default menu" : t.name)));
+    if (d.menuTemplate && !menuTemplates.some((t) => t.id === d.menuTemplate)) {
+      templateSelect.append(h("option", { value: d.menuTemplate }, `${d.menuTemplate} (not saved)`));
+    }
+    templateSelect.value = d.menuTemplate;
+    renderTemplateHint();
+  }
+  function loadMenuTemplates() {
+    api.menuTemplates().then((list) => {      menuTemplates = list;
+      renderTemplateOptions();
+    }).catch((e) => {
+      menuTemplates = [];
+      clear(templateSelect,
+        h("option", { value: "" }, "No menu template"),
+        d.menuTemplate ? h("option", { value: d.menuTemplate }, d.menuTemplate) : null);
+      templateSelect.value = d.menuTemplate;
+      clear(templateHint, h("span.err", `Could not load menu templates: ${errorText(e)}`));
+    });
+  }
+
+  const gameSelect = h("select", {
+    onchange: (e: Event) => { d.gameId = (e.target as HTMLSelectElement).value; save(); renderGameHint(); refreshProfile(); },
+  }) as HTMLSelectElement;
+  const gameHint = h("div.hint", "Loading game profiles\u2026");
+  function renderGameHint() {
+    if (d.gameId === "none") {
+      clear(gameHint, "No game profile is preloaded; notes stay with the workspace unless you save them to a game.");
+    } else if (d.gameId) {
+      const game = games.find((g) => g.id === d.gameId);
+      if (!game) {
+        clear(gameHint, "This game profile is selected.");
+        return;
+      }
+      const details = [
+        game.engine ? `Engine: ${game.engine}` : null,
+        game.anti_cheat ? `Anti-cheat: ${game.anti_cheat}` : null,
+        game.preferred_mode ? `Prefers ${game.preferred_mode} mode` : null,
+        `${game.facts} facts`,
+        `${game.open_crashes} open crashes`,
+      ].filter(Boolean).join(" \u00b7 ");
+      clear(gameHint, `${game.name} \u00b7 ${details}. Its game brief is preloaded before the first step.`);
+    } else {
+      clear(gameHint, "Detects the game from the first probed target binary and loads its game brief.");
+    }
+  }
+  function renderGameOptions() {
+    const current = d.gameId || "";
+    clear(gameSelect,
+      h("option", { value: "" }, "Auto-detect from target"),
+      games.map((g) => h("option", { value: g.id }, `${g.name}${g.exe_name ? ` (${g.exe_name})` : ""}`)),
+      h("option", { value: "none" }, "No game profile"));
+    if (current && current !== "none" && !games.some((g) => g.id === current)) {
+      gameSelect.append(h("option", { value: current }, `${current} (not loaded)`));
+    }
+    gameSelect.value = current;
+    renderGameHint();
+  }
+  renderGameHint();
+
+  const cheatBox = h("div.cheat-box",
+    h("div.field", h("div.label", "Cheat mode"), modeSelect, modeHint),
+    h("div.field", h("div.label", "Game"), gameSelect, gameHint),
+    h("div.field",
+      h("div.label", "Menu template"),
+      h("div.inline", templateSelect,
+        h("button.btn.btn-line", { type: "button", onclick: () => app.go({ view: "menus" }) }, "Open menu builder")),
+      templateHint));
+
+  // ----- tools for this run -----
+  // Resolved by the same backend function the CLI uses, refreshed whenever a choice that
+  // changes the tool profile changes. A sequence guard drops stale answers.
+  const profileBox = h("div.profile-preview", h("div.hint", "Checking the tools for this run\u2026"));
+  let profileSeq = 0;
+  function activeAllowControl(): boolean {
+    const base = defaults?.allow_control || false;
+    if (!d.moreOpen || d.control === "default") return base;
+    return d.control === "on";
+  }
+  async function refreshProfile() {
+    if (!defaults) return;
+    const mine = ++profileSeq;
+    try {
+      const preview = await api.toolProfile({
+        mode: d.mode || "external",
+        game_id: d.gameId || undefined,
+        menu_template: !!d.menuTemplate,
+        visual_goal: d.goalImages.length > 0 || !!(defaults?.visual_checks?.length),
+        allow_control: activeAllowControl(),
+      });
+      if (mine !== profileSeq) return;
+      renderProfile(preview);
+    } catch (e) {
+      if (mine !== profileSeq) return;
+      clear(profileBox, h("div.label", "Tools for this run"), h("div.hint", `Could not preview tools: ${errorText(e)}`));
+    }
+  }
+  function renderProfile(preview: ProfilePreview) {
+    const v = preview.view;
+    const groups = v.groups.map((g) => h("div.profile-group",
+      h("div.profile-group-title", g.title),
+      h("div.profile-chips", g.items.map((item) => h("span.profile-chip", { title: item.detail }, item.label)))));
+    const hints = v.hints.slice(0, 4).map((hint) => h("div.profile-hint", hint));
+    const suggested = preview.suggested_mode && preview.suggested_mode !== d.mode
+      ? h("button.btn.btn-line.btn-small", {
+          type: "button",
+          title: "Use the mode this game profile prefers",
+          onclick: () => {
+            d.mode = preview.suggested_mode as string;
+            modeSelect.value = d.mode;
+            save();
+            renderModeHint();
+            refreshProfile();
+          },
+        }, `Use ${preview.suggested_mode}`)
+      : null;
+    clear(profileBox,
+      h("div.profile-head",
+        h("div", h("div.label", "Tools for this run"),
+          h("div.hint", `${v.tool_count} analysis tools \u00b7 ${v.mode} mode \u00b7 ${v.engine} engine`)),
+        suggested),
+      h("div.profile-groups", groups),
+      hints.length ? h("div.profile-hints", hints) : null);
+  }
 
   const more = h("details.more", {
       open: d.moreOpen,
-      ontoggle: (e: Event) => { d.moreOpen = (e.target as HTMLDetailsElement).open; save(); showModelHint(); showExecutorHint(); renderAgent(); },
+      ontoggle: (e: Event) => { d.moreOpen = (e.target as HTMLDetailsElement).open; save(); showModelHint(); showExecutorHint(); refreshProfile(); },
     },
     h("summary", "More options for this run"),
     h("div.stack.more-body", { style: "gap:calc(20px * var(--space))" },
       h("div.field", h("div.label", "Model"), modelPick.el, modelHint),
       h("div.field", h("div.label", "Executor"), executorPick.el, executorHint,
         sw("One model does all the work this time", () => d.oneModel, (v) => { d.oneModel = v; showExecutorHint(); })),
-      h("div.field", h("div.label", "Cheat mode"), modeSelect,
-        h("div.hint", "External: a separate EXE. Internal: a DLL plus a loader the model writes. DMA: a card read root with the paired agent, or a capture-card plus Arduino-HID fallback.")),
-      agentBox,
       h("div.field", h("div.label", "Mouse and keyboard"), controlSeg, controlNote),
       h("div.field", h("div.label", "Monitor"), monitorPicker(true, () => d.monitor, (v) => { d.monitor = v; save(); }).element),
       h("div.field", h("div.label", "Extra checks for this run"), checksBox,
@@ -359,7 +484,10 @@ export function newRunView(app: App): HTMLElement {
         h("p.lede", "Describe the result you want. MakingRest keeps working until its checks pass, not just until the model says it is finished."))),
     h("div.simple",
       goalBox,
-      goalDrop,      h("div.field", h("div.label", "Work folder ", h("span.mute", "(optional)")),
+      goalDrop,
+      cheatBox,
+      profileBox,
+      h("div.field", h("div.label", "Work folder ", h("span.mute", "(optional)")),
         h("div.inline", workdirInput,
           h("button.btn.btn-line", { onclick: async () => {
             const f = await open({ directory: true, multiple: false, defaultPath: d.workdir || app.overview.desktop_dir });
@@ -371,5 +499,6 @@ export function newRunView(app: App): HTMLElement {
       more,
     ),
   );
+  loadMenuTemplates();
   return page;
 }

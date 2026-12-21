@@ -40,7 +40,10 @@ impl Launcher for ProcessLauncher {
             .config
             .as_ref()
             .map(|c| std::path::absolute(c).unwrap_or(c.clone()));
-        command.args(arguments(launch, &state_dir, config.as_ref()));
+        command.args(
+            arguments(launch, &state_dir, config.as_ref())
+                .map_err(|e| format!("could not build the executor command line: {e}"))?,
+        );
         command
             .stdin(Stdio::null())
             .stdout(output)
@@ -83,7 +86,7 @@ fn arguments(
     launch: &ExecutorLaunch,
     state_dir: &std::path::Path,
     config: Option<&PathBuf>,
-) -> Vec<std::ffi::OsString> {
+) -> Result<Vec<std::ffi::OsString>, String> {
     let mut args: Vec<std::ffi::OsString> = vec![
         "run".into(),
         "--quiet".into(),
@@ -121,8 +124,28 @@ fn arguments(
         args.push("--planner".into());
         args.push(planner.clone().into());
     }
-    if launch.re {
-        args.push("--re".into());
+    if let Some(mode) = &launch.workbench_mode {
+        args.push("--mode".into());
+        args.push(mode.as_str().into());
+    }
+    if let Some(game) = &launch.game_id {
+        args.push("--game".into());
+        args.push(game.clone().into());
+    }
+    if let Some(template) = &launch.menu_template {
+        args.push("--menu-template".into());
+        args.push(template.clone().into());
+    }
+    if let Some(profile) = &launch.profile {
+        args.push("--workbench-profile".into());
+        args.push(
+            serde_json::to_string(profile)
+                .map_err(|e| format!("could not encode the tool profile: {e}"))?
+                .into(),
+        );
+    }
+    if launch.workbench_mode.is_none() && launch.profile.is_none() {
+        args.push("--no-workbench".into());
     }
     if launch.compact_at > 0 {
         args.push("--compact-at".into());
@@ -140,7 +163,7 @@ fn arguments(
         args.push("--config".into());
         args.push(config.clone().into());
     }
-    args
+    Ok(args)
 }
 
 /// Keeps a console window from opening for each executor when the app starts the run.
@@ -216,12 +239,21 @@ mod tests {
             executor_spec: Some("openrouter:small".into()),
             planner_spec: Some("openrouter:big".into()),
             project: "demo".into(),
-            re: false,
+            workbench_mode: Some(makingrest_wbcore::Mode::Dma),
+            game_id: Some("game-1".into()),
+            menu_template: Some("default".into()),
+            profile: Some(makingrest_wbcore::resolve(
+                &makingrest_wbcore::ProfileInputs {
+                    mode: makingrest_wbcore::Mode::Dma,
+                    ..makingrest_wbcore::ProfileInputs::default()
+                },
+            )),
             compact_at: 64_000,
             keep_out: vec!["report.py".into()],
             owns: vec!["calc.py".into()],
         };
         let args: Vec<String> = arguments(&launch, std::path::Path::new("state"), None)
+            .unwrap()
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
@@ -242,5 +274,15 @@ mod tests {
         assert_eq!(after("--compact-at"), "64000");
         assert!(args.contains(&"--no-executor".to_string()));
         assert!(!args.contains(&"--config".to_string()));
+        assert_eq!(after("--mode"), "dma");
+        assert_eq!(after("--game"), "game-1");
+        assert_eq!(after("--menu-template"), "default");
+        assert!(args.contains(&"--workbench-profile".to_string()));
+        assert!(!args.contains(&"--no-workbench".to_string()));
+        assert!(!args.contains(&"--re".to_string()));
+        assert!(!args.contains(&"--no-re".to_string()));
+        let profile_arg = after("--workbench-profile");
+        let profile: makingrest_wbcore::ToolProfile = serde_json::from_str(&profile_arg).unwrap();
+        assert_eq!(profile.mode, makingrest_wbcore::Mode::Dma);
     }
 }
