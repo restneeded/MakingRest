@@ -19,7 +19,7 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Model spec used when `--model` is not given, such as `anthropic:claude-sonnet-4-5`.
+    /// Model spec used when `--model` is not given, such as `openrouter:minimax/minimax-m4`.
     pub default_model: Option<String>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderEntry>,
@@ -116,38 +116,37 @@ pub struct DmaSection {
     pub hid_port: Option<String>,
 }
 
-/// RE mode: the reverse engineering tools and guidance for runs, and the paths of the
-/// tools behind them. Every path is detected when left out.
+/// Binary analysis settings. Analysis is always on; `[re] ghidra`, caps, timeouts, and
+/// `log_dirs` stay active. `enabled`, `install_dir`, `node`, `ida`, `hopper`, `kuna`, and
+/// `server_side_families` are legacy keys kept parseable and ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReSection {
-    /// Give runs the reverse engineering tools. Default off; `--re` turns it on for one run.
+    /// Legacy: runs always get the analysis tools. Accepted and ignored.
     pub enabled: Option<bool>,
-    /// The managed `rea-agents` install. Default `%LOCALAPPDATA%\MakingRest\tools\rea`.
+    /// Legacy: the old managed REA install folder. Accepted and ignored.
     pub install_dir: Option<std::path::PathBuf>,
-    /// The Node.js program. Default: `node` on PATH.
+    /// Legacy: Node.js was only needed for REA. Accepted and ignored.
     pub node: Option<std::path::PathBuf>,
-    /// Ghidra's install folder (the one holding `support`).
+    /// Ghidra's install folder (the one holding `support`); overrides the bundled Ghidra.
     pub ghidra: Option<std::path::PathBuf>,
-    /// IDA's install folder.
+    /// Legacy: IDA override. Accepted and ignored.
     pub ida: Option<std::path::PathBuf>,
-    /// Hopper's launcher.
+    /// Legacy: Hopper override. Accepted and ignored.
     pub hopper: Option<std::path::PathBuf>,
-    /// The Kuna program.
+    /// Legacy: Kuna override. Accepted and ignored.
     pub kuna: Option<std::path::PathBuf>,
     /// Most bytes of one tool result sent to the model; larger ones are spilled to a file.
     /// Default 6144.
     pub max_output_bytes: Option<usize>,
-    /// Longest one REA call may take, in seconds, other than opening and decompiling.
-    /// Default 600.
+    /// Longest one xref, index, or IL call may take, in seconds. Default 600.
     pub call_timeout_secs: Option<u64>,
-    /// Longest decompiling or analyzing one function in REA may take, in seconds.
-    /// Default 1800.
+    /// Longest decompiling one function may take, in seconds. Default 1800.
     pub decompile_timeout_secs: Option<u64>,
-    /// Longest opening a binary in REA may take, in seconds: it analyzes the whole
-    /// program. Default 1200.
+    /// Longest importing/analyzing a binary or building a dnSpy project may take, in
+    /// seconds. Default 1200.
     pub open_timeout_secs: Option<u64>,
-    /// Also ask REA to load only the probed target's tool families. Default off.
+    /// Legacy: old REA family filter. Accepted and ignored.
     pub server_side_families: Option<bool>,
     /// Folders where an app or game writes its own logs, read by `re_crash_logs`.
     #[serde(default)]

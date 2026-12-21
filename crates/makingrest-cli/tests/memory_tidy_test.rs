@@ -41,6 +41,8 @@ fn tidy_settles_leftover_candidates_and_sweeps_every_project() {
         let candidate = |action: &str, weight: f64| NewCandidate {
             run_id: "crashed-run".into(),
             project_id: Some(project.id.clone()),
+            game_id: None,
+            target_hash: None,
             step: 3,
             origin: Origin::SelfAdmission,
             kind: RecordKind::Mistake,

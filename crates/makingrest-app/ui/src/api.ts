@@ -15,8 +15,21 @@ export interface TokenStats {
   context_limit: number | null;
   compact_at: number | null;
   /** Memory text put in front of the model, by phase. */
-  memory: { start: number; step: number; stuck: number; compaction: number; pull: number; injections: number };
+  memory: { start: number; step: number; stuck: number; compaction: number; pull: number; game: number; profile: number; injections: number };
 }
+export type ModeName = "external" | "internal" | "dma";
+export interface ProfileItem { id: string; label: string; detail: string; }
+export interface ProfileGroup { id: string; title: string; items: ProfileItem[]; }
+export interface ProfileView {
+  mode: ModeName; engine: string; anti_cheat: string; target_kind: string;
+  tool_count: number; groups: ProfileGroup[]; hints: string[];
+}
+export interface ToolProfileRequest {
+  mode?: string; game_id?: string; menu_template?: boolean; visual_goal?: boolean; allow_control?: boolean;
+}
+export interface ProfilePreview { view: ProfileView; suggested_mode?: string | null; }
+export interface DeleteRunOut { removed: boolean; }
+export interface ClearRunsOut { removed: string[]; running: string[]; }
 export interface RunSummary {
   id: string; goal: string; status: string; detail: string | null; model: string; workdir: string;
   project: string | null; started_ms: number; last_event_ms: number; steps: number; tool_calls: number;
@@ -27,6 +40,16 @@ export interface RunSummary {
   executor: string | null;
   /** Tokens by role and model; more than one entry only when work was handed off. */
   roles: RoleTokens[];
+  /** The run's cheat mode when it uses the workbench: external, internal, or dma. */
+  workbench_mode?: string | null;
+  /** The pinned menu template id, when the run has one. */
+  menu_template?: string | null;
+  /** The game profile the run was pointed at or detected. */
+  game_id?: string | null;
+  game?: string | null;
+  target_hash?: string | null;
+  /** The tools and guidance selected for the run. */
+  profile?: ProfileView | null;
 }
 export interface RoleTokens { role: string; model: string; totals: TokenStats["totals"]; }
 export interface PlanStep { title: string; detail?: string; checks?: string[]; status: "pending" | "running" | "done" | "failed" | "skipped"; }
@@ -39,6 +62,7 @@ export interface Memory {
   linked: number[]; created_ms: number; updated_ms: number;
   pinned: boolean; distinct_runs: number; last_used_ms: number | null; origin: string;
   topic: string | null; slot: string | null; why: string | null; paths: string[]; tokens: number;
+  game_id: string | null; target_hash: string | null;
 }
 export interface MemoryProject { id: string; name: string; paths: string[]; scanned_ms: number | null; records: number; }
 export interface CardSection { section: string; quota: number; }
@@ -47,14 +71,79 @@ export interface ProjectCard {
   rows: { id: number; tokens: number; pinned: boolean; note: string }[];
   layout: CardSection[]; unused: string[];
 }
+export interface GameProfile {
+  id: string; name: string; exe_name: string;
+  engine: string | null; anti_cheat: string | null; preferred_mode: string | null; notes: string | null;
+  created_at: number; updated_at: number;
+}
+export interface GamePatch {
+  name?: string; exe_name?: string; engine?: string; anti_cheat?: string; preferred_mode?: string; notes?: string;
+}
+export interface GameTarget {
+  game_id: string; target_hash: string; exe_path: string; arch: string | null; size: number;
+  version_label: string | null; is_current: boolean; first_seen: number; last_seen: number;
+}
+export interface TargetFact {
+  source: string; id: number; source_id: string; game_id: string | null; target_hash: string;
+  kind: string; key: string; value: string; status: string; confidence: string | null;
+  evidence: string | null; run_id: string | null; tool: string | null; updated_at: number;
+  stale: boolean; stale_reason: string | null; outranked: boolean; conflict: boolean; is_current: boolean;
+}
+export interface TargetCrash {
+  id: number; game_id: string | null; signature: string; target_hash: string | null;
+  exception_code: number; exception_name: string; module: string; rva: number;
+  root_cause: string | null; fix_status: string; dump_path: string | null; count: number;
+  run_id: string | null; first_seen: number; last_seen: number;
+}
+export interface RecipeSlot { slot: string; record_id: number; action: string; context: string; confidence: number; updated_at: number; }
+export interface GameRecipe {
+  build: RecipeSlot | null; launch: RecipeSlot | null; verify: RecipeSlot | null; menu: RecipeSlot | null;
+  mode: string | null; target_hash: string | null;
+}
+export interface GameBrief {
+  game_id: string; game: string; target_hash: string | null; text: string; tokens: number; limit: number;
+  facts_included: number; facts_omitted: number; crashes_included: number; crashes_omitted: number;
+  records_included: number; records_omitted: number; stale_included: number; record_ids: number[];
+}
+export interface GameSummary {
+  id: string; name: string; exe_name: string; engine: string | null; anti_cheat: string | null;
+  preferred_mode: string | null; notes: string | null; current_hash: string | null; current_version: string | null;
+  targets: number; facts: number; offsets: number; signatures: number; crashes: number; open_crashes: number;
+  recipes: number; stale_facts: number; lessons: number; stale: boolean; last_seen: number | null; last_run_ms: number | null;
+}
+export interface GameDetail {
+  profile: GameProfile; targets: GameTarget[]; facts: TargetFact[]; crashes: TargetCrash[];
+  recipe: GameRecipe; records: Memory[]; brief: GameBrief; stale_facts: number; stale_targets: number;
+  card: ProjectCard | null;
+}
+export interface MemoryOverview {
+  games: number; current_targets: number; target_facts: number; confirmed_facts: number; stale_facts: number;
+  open_crashes: number; recipes: number; live_lessons: number; review_count: number;
+  state_db: string; binary_db: string; binary_db_present: boolean;
+}
+export interface UnlinkedTarget {
+  hash: string; path: string; kind: string; arch: string | null; size: number; source: string; facts: number; last_seen: number;
+}
 export interface MemoryReview {
   flagged: Memory[]; proposals: { record: Memory; text: string }[]; contradicted: Memory[]; misled: Memory[];
   changed_imports: { path: string; reason: string }[];
+  stale_games: GameSummary[]; open_crashes: TargetCrash[]; unlinked_targets: UnlinkedTarget[]; facts_to_confirm: TargetFact[];
+}
+export interface RunGameBrief {
+  game: string; game_id: string | null; target_hash: string | null; tokens: number;
+  facts: number; facts_omitted: number; stale: number; crashes: number; notes: number;
 }
 export interface RunMemory {
   phases: { phase: string; tokens: number; injections: number }[]; total_tokens: number;
   shown: { id: number; step: number; phase: string; tokens: number; kind: string; note: string; outcome: string }[];
   candidates: { step: number; signal: string; candidate: number | null; fate: string; record: number | null; note: string | null }[];
+  game_id: string | null; game: string | null; target_hash: string | null; mode: string | null;
+  game_brief: RunGameBrief | null; brief_preview: GameBrief | null;
+  target_facts: TargetFact[]; target_crashes: TargetCrash[]; written: Memory[];
+  profile?: ProfileView | null;
+}
+export interface PlaybookFilters {
+  query?: string; game?: string; scope?: string; kind?: string; topic?: string; include_retired?: boolean;
 }
 export type MemoryOp = "pin" | "unpin" | "retire" | "restore" | "delete" | "purge";
 export interface RunDetail {
@@ -105,6 +194,44 @@ export interface StartRequest {
   executor?: string; no_executor?: boolean;
   /** external, internal, or dma. */
   mode?: string;
+  /** Saved overlay menu template id, pinned to this run. */
+  menu_template?: string;
+  /** Game profile id to preload; empty auto-detects from the first target. */
+  game_id?: string;
+}
+
+export type MenuWidgetKind = "label" | "checkbox" | "slider" | "keybind" | "combo" | "button" | "separator" | "group" | "panel";
+export type MenuAlign = "left" | "center" | "right";
+export interface MenuWidget {
+  id: string; kind: MenuWidgetKind; label: string;
+  x: number; y: number; w: number; h: number;
+  group?: string; z?: number;
+  default?: boolean | number | string;
+  min?: number; max?: number; step?: number;
+  options?: string[]; key?: string; color?: string; align?: MenuAlign;
+}
+export interface MenuCanvas { width: number; height: number; }
+export interface MenuStyle {
+  background: string; panel: string; text: string; accent: string;
+  radius: number; opacity: number;
+}
+export interface MenuTemplate {
+  schema: number; id: string; name: string;
+  canvas: MenuCanvas; style: MenuStyle; widgets: MenuWidget[];
+}
+export interface MenuAiMessage { role: "user" | "assistant"; content: string; }
+export interface MenuAiRequest { messages: MenuAiMessage[]; template?: MenuTemplate | null; model?: string | null; }
+export interface MenuAiResult { reply: string; template: MenuTemplate | null; model: string; }
+
+export type ReadinessState = "ready" | "missing" | "stale" | "unavailable";
+export interface ReadinessItem {
+  id: string; title: string; state: ReadinessState;
+  version?: string | null; detail: string;
+  fix?: string | null; action?: string | null;
+  required: boolean;
+}
+export interface ReadinessReport {
+  ready: boolean; summary: string; checked_at_ms: number; items: ReadinessItem[];
 }
 export interface Defaults {
   model: string | null; executor: string | null;
@@ -124,9 +251,7 @@ export interface Defaults {
   scan_project: boolean;
   /** low, normal, and high scale all five budgets. custom means the file has its own numbers. */
   memory_budget: "low" | "normal" | "high" | "custom";
-  /** Runs get the reverse engineering tools. Off by default. */
-  re_mode: boolean;
-  /** Default cheat mode: external, internal, or dma. */
+  /** Legacy default cheat mode from [workbench] mode; the New Run page chooses the mode now. */
   workbench_mode: string;
 }
 export interface AgentStatus {
@@ -135,17 +260,6 @@ export interface AgentStatus {
   agent_version?: string; protocol?: number; stale?: boolean;
   failure?: { code: string; message: string; fix: string };
   fix?: string;
-}
-/** What `makingrest re status` reports about REA, the reverse engineering backend. */
-export interface ReStatus {
-  ready: boolean; install_dir: string; pinned: string; installed: string | null; update_available: boolean;
-  node: string | null; node_version: string | null; node_ok: boolean; npm: string | null;
-  ghidra: string | null; ida: string | null; hopper: string | null; kuna: string | null; engine: string | null;
-  java_home: string | null; tools_dir: string; components: ReComponent[];
-  problems: string[]; notes: string[];
-}
-export interface ReComponent {
-  id: string; name: string; version: string; installed: string | null; needed: boolean; download_bytes: number; license: string;
 }
 export interface MonitorInfo {
   index: number; name: string; friendly_name: string; id: string;
@@ -191,12 +305,28 @@ export const api = {
   setPlanner: (id: string, model: string) => invoke<string>("set_planner", { id, model }),
   /** Stops the run, or with `executor` only that executor of it. */
   stop: (id: string, executor?: number) => invoke<string>("stop_run", { id, executor: executor ?? null }),
+  /** Permanently deletes a stopped run and its run folder. Memory stays. */
+  deleteRun: (id: string) => invoke<DeleteRunOut>("delete_run", { id }),
+  /** Deletes every stopped run; live runs are skipped and reported back. */
+  clearRuns: () => invoke<ClearRunsOut>("clear_runs"),
   compact: (id: string) => invoke<void>("compact_run", { id }),
   windows: () => invoke<{ windows: WindowInfo[] }>("list_windows"),
   memory: (includeInactive: boolean) => invoke<Memory[]>("memory_list", { includeInactive }),
   history: (id: number) => invoke<History[]>("memory_history", { id }),
   addMemory: (text: string, kind: string, project?: string) => invoke<string>("memory_add", { text, kind, project }),
   memoryProjects: () => invoke<MemoryProject[]>("memory_projects"),
+  memoryOverview: () => invoke<MemoryOverview>("memory_overview"),
+  memoryGames: () => invoke<GameSummary[]>("memory_games"),
+  memoryGame: (id: string) => invoke<GameDetail>("memory_game", { id }),
+  memoryGameUpdate: (id: string, patch: GamePatch) => invoke<GameDetail>("memory_game_update", { id, patch }),
+  memoryGameMerge: (keep: string, other: string) => invoke<GameDetail>("memory_game_merge", { keep, other }),
+  memoryFactUpdate: (source: string, id: number, op: "confirm" | "stale" | "refute") =>
+    invoke<string>("memory_fact_update", { source, id, op }),
+  memoryUnlinkedTargets: () => invoke<UnlinkedTarget[]>("memory_unlinked_targets"),
+  memoryAssignTarget: (hash: string, game: string) => invoke<string>("memory_assign_target", { hash, game }),
+  memoryGameBrief: (id: string, targetHash?: string | null) =>
+    invoke<GameBrief>("memory_game_brief", { id, targetHash: targetHash ?? null }),
+  memoryPlaybook: (filters: PlaybookFilters) => invoke<Memory[]>("memory_playbook", { filters }),
   memoryUpdate: (id: number, op: MemoryOp) => invoke<string>("memory_update", { id, op }),
   memoryWipe: () => invoke<string>("memory_wipe"),
   memoryScope: (id: number, scope: string) => invoke<void>("memory_set_scope", { id, scope }),
@@ -219,11 +349,18 @@ export const api = {
   monitors: () => invoke<MonitorInfo[]>("list_monitors"),
   identifyMonitors: () => invoke<void>("identify_monitors"),
   openFolder: (path: string) => invoke<void>("open_folder", { path }),
-  reStatus: () => invoke<ReStatus>("re_status"),
-  reInstall: (reinstall: boolean) => invoke<ReStatus>("re_install", { reinstall }),
+  /** Preview the tools a run would get for its mode, game, menu, and goal choices. */
+  toolProfile: (request: ToolProfileRequest) => invoke<ProfilePreview>("tool_profile", { request }),
   agentStatus: (endpoint?: string) => invoke<AgentStatus>("agent_status", { endpoint: endpoint ?? null }),
   agentCopy: (dest: string) => invoke<{ path: string; version: string; protocol?: number; sha256: string; bytes: number }>("agent_copy", { dest }),
   agentPairStart: (endpoint: string) => invoke<{ code: string; device_id: string; endpoint: string; agent_version: string }>("agent_pair_start", { endpoint }),
   agentPairConfirm: (endpoint: string) => invoke<{ paired: boolean; device_id: string; endpoint: string }>("agent_pair_confirm", { endpoint }),
   agentUnpair: (endpoint?: string) => invoke<{ unpaired: boolean }>("agent_unpair", { endpoint: endpoint ?? null }),
+  readiness: () => invoke<ReadinessReport>("readiness"),
+  menuTemplates: () => invoke<MenuTemplate[]>("menu_templates"),
+  menuTemplateGet: (id: string) => invoke<MenuTemplate>("menu_template_get", { id }),
+  menuTemplateSave: (template: MenuTemplate) => invoke<MenuTemplate>("menu_template_save", { template }),
+  menuTemplateDelete: (id: string) => invoke<void>("menu_template_delete", { id }),
+  menuTemplateDuplicate: (id: string, name?: string) => invoke<MenuTemplate>("menu_template_duplicate", { id, name: name ?? null }),
+  menuAiChat: (request: MenuAiRequest) => invoke<MenuAiResult>("menu_ai_chat", { request }),
 };

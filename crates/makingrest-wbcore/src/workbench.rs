@@ -1,6 +1,7 @@
 //! Workbench configuration and well-known state paths.
 
 use crate::mode::Mode;
+use crate::profile::ToolProfile;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -47,6 +48,17 @@ pub struct WorkbenchSettings {
     pub dma_launch: String,
     #[serde(default = "default_dma_transport")]
     pub dma_transport: String,
+    /// The menu template pinned for this run, by id. Its immutable snapshot is
+    /// `<workbench_dir>/menu.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_template: Option<String>,
+    /// SHA-256 of the pinned `menu.json` bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_template_hash: Option<String>,
+    /// Resolved tools and guidance for this run. Old runs without it resolve from mode
+    /// and menu settings when needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ToolProfile>,
 }
 
 fn default_enabled() -> bool {
@@ -80,6 +92,9 @@ impl Default for WorkbenchSettings {
             dma_root: None,
             dma_launch: default_dma_launch(),
             dma_transport: "agent".into(),
+            menu_template: None,
+            menu_template_hash: None,
+            profile: None,
         }
     }
 }
@@ -130,5 +145,17 @@ mod tests {
         assert_eq!(s.dma_launch, "paired");
         let parsed: WorkbenchSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(parsed, s);
+        assert!(parsed.profile.is_none());
+    }
+
+    #[test]
+    fn old_settings_json_without_profile_loads_with_none() {
+        let old = r#"{"enabled":true,"mode":"dma","verify_timeout_ms":9000}"#;
+        let parsed: WorkbenchSettings = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.mode, Mode::Dma);
+        assert_eq!(parsed.verify_timeout_ms, 9000);
+        assert!(parsed.profile.is_none());
+        let encoded = serde_json::to_string(&WorkbenchSettings::default()).unwrap();
+        assert!(!encoded.contains("profile"));
     }
 }

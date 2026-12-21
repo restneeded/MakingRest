@@ -67,6 +67,17 @@ impl BinaryDb {
         facts::facts_of_kind(&self.conn, binary_id, kind)
     }
 
+    /// Current facts whose source provenance names `run_id`. Read only: the binary DB
+    /// never writes a source while it is only being looked at.
+    pub fn facts_for_run(&self, run_id: &str) -> Result<Vec<facts::FactRecord>, TypedFailure> {
+        facts::facts_for_run(&self.conn, run_id)
+    }
+
+    /// Confirms, refutes, or marks stale the current revision of a fact.
+    pub fn update_fact_status(&mut self, fact_id: i64, op: &str) -> Result<(), TypedFailure> {
+        facts::update_fact_status(&mut self.conn, fact_id, op)
+    }
+
     pub fn find_fact(
         &self,
         binary_id: &str,

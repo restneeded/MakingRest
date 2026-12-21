@@ -690,9 +690,13 @@ mod tests {
     }
 
     fn current(model: &str, base: &str) -> Anthropic {
+        let config = crate::config::Config::parse(
+            "[providers.anthropic]\nkind = \"anthropic\"\nbase_url = \"https://api.anthropic.com\"\napi_key_env = \"ANTHROPIC_API_KEY\"\n",
+        )
+        .unwrap();
         let settings = crate::registry::resolve(
             &format!("anthropic:{model}"),
-            &crate::config::Config::default(),
+            &config,
             &|name| (name == "ANTHROPIC_API_KEY").then(|| "k".to_string()),
             &crate::registry::Overrides::default(),
         )

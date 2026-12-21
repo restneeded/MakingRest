@@ -53,6 +53,10 @@ pub struct NewCandidate {
     pub run_id: String,
     /// None for a candidate meant to be global.
     pub project_id: Option<String>,
+    /// The game scope, when the candidate belongs to a game.
+    pub game_id: Option<String>,
+    /// The binary hash the candidate was learned against.
+    pub target_hash: Option<String>,
     pub step: u32,
     pub origin: Origin,
     pub kind: RecordKind,
@@ -110,7 +114,11 @@ impl SqliteStore {
             .map(|w| redact(w).as_str().to_string());
         let ckey = canonical_key(&trigger, &action);
         // A note a person deleted or purged is not captured again.
-        if self.is_tombstoned(candidate.project_id.as_deref(), &ckey)? {
+        let scope_id = candidate
+            .game_id
+            .as_deref()
+            .or(candidate.project_id.as_deref());
+        if self.is_tombstoned(scope_id, &ckey)? {
             return Ok(None);
         }
         // A repeat within the run adds evidence and weight instead of a row (tier 0).
@@ -146,10 +154,12 @@ impl SqliteStore {
         }
         self.conn
             .execute(
-                "INSERT INTO candidates (run_id, project_id, step, origin, kind, topic, slot, trigger, action, why, paths, ckey, weight, evidence, state, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'new', ?15)",
+                "INSERT INTO candidates (run_id, project_id, game_id, target_hash, step, origin, kind, topic, slot, trigger, action, why, paths, ckey, weight, evidence, state, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'new', ?17)",
                 params![
                     candidate.run_id,
                     candidate.project_id,
+                    candidate.game_id,
+                    candidate.target_hash,
                     i64::from(candidate.step),
                     candidate.origin.as_str(),
                     candidate.kind.as_str(),
@@ -173,11 +183,13 @@ impl SqliteStore {
     pub fn candidates_for_run(&self, run_id: &str) -> Result<Vec<Candidate>, MemoryError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, run_id, project_id, step, origin, kind, topic, slot, trigger, action, why, paths, ckey, weight, evidence, state, created_at FROM candidates WHERE run_id = ?1 ORDER BY id")
+            .prepare("SELECT id, run_id, project_id, game_id, target_hash, step, origin, kind, topic, slot, trigger, action, why, paths, ckey, weight, evidence, state, created_at FROM candidates WHERE run_id = ?1 ORDER BY id")
             .map_err(backend)?;
         type Row = (
             i64,
             String,
+            Option<String>,
+            Option<String>,
             Option<String>,
             i64,
             String,
@@ -214,13 +226,15 @@ impl SqliteStore {
                     r.get(14)?,
                     r.get(15)?,
                     r.get(16)?,
+                    r.get(17)?,
+                    r.get(18)?,
                 ))
             })
             .map_err(backend)?;
         let mut out = Vec::new();
         for row in rows {
             let row: Row = row.map_err(backend)?;
-            let topic = match row.6.as_deref() {
+            let topic = match row.8.as_deref() {
                 Some(t) => Some(Topic::parse(t).ok_or_else(|| bad("topic", t))?),
                 None => None,
             };
@@ -229,26 +243,28 @@ impl SqliteStore {
                 body: NewCandidate {
                     run_id: row.1,
                     project_id: row.2,
-                    step: row.3.max(0) as u32,
-                    origin: Origin::parse(&row.4).ok_or_else(|| bad("origin", &row.4))?,
-                    kind: RecordKind::parse(&row.5).ok_or_else(|| bad("kind", &row.5))?,
+                    game_id: row.3,
+                    target_hash: row.4,
+                    step: row.5.max(0) as u32,
+                    origin: Origin::parse(&row.6).ok_or_else(|| bad("origin", &row.6))?,
+                    kind: RecordKind::parse(&row.7).ok_or_else(|| bad("kind", &row.7))?,
                     topic,
-                    slot: row.7,
-                    trigger: row.8,
-                    action: row.9,
-                    why: row.10,
+                    slot: row.9,
+                    trigger: row.10,
+                    action: row.11,
+                    why: row.12,
                     paths: row
-                        .11
+                        .13
                         .split(',')
                         .filter(|p| !p.is_empty())
                         .map(str::to_string)
                         .collect(),
-                    weight: row.13,
-                    evidence: decode_evidence_list(&row.14),
+                    weight: row.15,
+                    evidence: decode_evidence_list(&row.16),
                 },
-                ckey: row.12,
-                state: CandidateState::parse(&row.15).ok_or_else(|| bad("state", &row.15))?,
-                created_at: row.16,
+                ckey: row.14,
+                state: CandidateState::parse(&row.17).ok_or_else(|| bad("state", &row.17))?,
+                created_at: row.18,
             });
         }
         Ok(out)
@@ -327,6 +343,8 @@ mod tests {
         NewCandidate {
             run_id: run.into(),
             project_id: Some("p1".into()),
+            game_id: None,
+            target_hash: None,
             step: 3,
             origin: Origin::SelfAdmission,
             kind: RecordKind::Mistake,

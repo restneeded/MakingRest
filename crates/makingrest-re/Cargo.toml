@@ -1,6 +1,6 @@
 [package]
 name = "makingrest-re"
-description = "Reverse engineering toolpack for MakingRest: a thin REA MCP bridge, local target probes, crash dump analysis, and an evidence cache"
+description = "Direct binary analysis for MakingRest: local probes, bundled Ghidra/dnSpyEx analysis, call-graph tracing, crash dumps, and an evidence cache"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,12 +10,13 @@ publish.workspace = true
 [dependencies]
 makingrest-memory.workspace = true
 makingrest-payload.workspace = true
+makingrest-static.workspace = true
+makingrest-wbcore.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 # Local crash dump analysis. No symbol server or network: frames are given as module and
-# RVA, which is what correlation with REA needs. The processor's disassembler (and the
-# terminal crates it brings) is left out: REA disassembles from the binary instead.
+# RVA, which is what correlation needs.
 minidump = "0.28"
 minidump-processor = { version = "0.28", default-features = false }
 minidump-unwind = "0.28"
@@ -24,8 +25,3 @@ minidump-unwind = "0.28"
 tempfile.workspace = true
 minidump-synth = "0.28"
 test-assembler = "0.1"
-
-[[test]]
-name = "mock_process"
-path = "tests/mock_process.rs"
-harness = false

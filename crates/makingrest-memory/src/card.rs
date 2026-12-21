@@ -112,7 +112,8 @@ impl CardSection {
     }
 
     /// The section a record belongs in, if any. Project preferences and process notes go
-    /// with conventions; global preferences have their own small quota.
+    /// with conventions; global preferences have their own small quota; game topics stay
+    /// with the game.
     fn of(record: &MemoryRecord) -> Option<Self> {
         let global = record.body.scope == Scope::Global;
         Some(match record.body.meta.topic? {
@@ -122,6 +123,12 @@ impl CardSection {
             Topic::Preference if global => CardSection::GlobalPreferences,
             Topic::Preference => CardSection::Conventions,
             Topic::Gotcha | Topic::Decision => CardSection::GotchasAndDecisions,
+            Topic::Target
+            | Topic::Engine
+            | Topic::AntiCheat
+            | Topic::Recipe
+            | Topic::Menu
+            | Topic::Tooling => return None,
         })
     }
 }

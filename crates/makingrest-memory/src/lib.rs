@@ -31,6 +31,7 @@ mod curate;
 mod export;
 mod feedback;
 mod fingerprint;
+mod game;
 mod improve;
 mod manage;
 mod patterns;
@@ -74,6 +75,11 @@ pub use feedback::{Feedback, FeedbackMap, advice_matches, apply as apply_feedbac
 pub use fingerprint::{
     error_signature, fingerprint, no_effect_fingerprint, normalize_error, program_of,
 };
+pub use game::{
+    EXECUTABLE_KINDS, GAME_BRIEF_TOKENS, GameBrief, GameDetail, GamePatch, GameProfile, GameRecipe,
+    GameSummary, GameTarget, RecipeSlot, TargetCrash, TargetFact, TargetLink, TargetMemory,
+    UnlinkedTarget, target_fact_from_db, target_fact_from_re,
+};
 pub use improve::{
     Debrief, DebriefInput, Insight, Proposal, analyse, save as save_debrief, write_back,
     written_ids,
@@ -91,15 +97,15 @@ pub use reflect::{
     looks_like_directive,
 };
 pub use retrieve::{
-    BM25_WEIGHT, DIVERSITY_SIMILARITY, EMBEDDING_WEIGHT, Embedder, GLOBAL_SCOPE_WEIGHT,
-    MAX_USEFULNESS, PATH_WEIGHT, RetrievalTuning, SCORE_FLOOR, Scored, TOPIC_WEIGHT, cosine,
-    glob_matches, line_cost, query_terms,
+    BM25_WEIGHT, DIVERSITY_SIMILARITY, EMBEDDING_WEIGHT, Embedder, GAME_SCOPE_WEIGHT,
+    GLOBAL_SCOPE_WEIGHT, MAX_USEFULNESS, PATH_WEIGHT, RetrievalTuning, SCORE_FLOOR, Scored,
+    TARGET_SCOPE_WEIGHT, TOPIC_WEIGHT, cosine, glob_matches, line_cost, query_terms,
 };
 pub use scan::{SCAN_MAX_FILES, SCAN_MAX_MILLIS, ScanFact, ScanReport, scan as scan_project};
 pub use signals::{
     ADMISSION_BASE, ADMISSION_CORRECTED, ADMISSION_CORROBORATED, ADMISSION_KEEP_AT, Admission,
-    CORROBORATION_STEPS, Correction, command_slot, detect_correction, find_admissions, is_approval,
-    is_git_revert, is_undoing_edit,
+    CORROBORATION_STEPS, CheatCommandSlot, Correction, cheat_command_slot, command_slot,
+    detect_correction, find_admissions, is_approval, is_git_revert, is_undoing_edit,
 };
 pub use sqlite::{CORE_EXEMPT_DAYS, CORE_RUNS, SqliteStore, stance_for};
 pub use stats::{RepeatStats, RunFailure, repeat_stats};
@@ -142,7 +148,8 @@ macro_rules! text_enum {
 mod re_evidence;
 pub use re_evidence::{
     CrashRecord, CrashSignature, FactOutcome, FixStatus, NewCrash, NewFact, RE_VALUE_CHARS,
-    ReEvidence, ReFact, ReFactKind, ReStatus, ReTarget, ReTargetSummary, normalize_key,
+    ReEvidence, ReFact, ReFactKind, ReStatus, ReTarget, ReTargetSeen, ReTargetSummary,
+    normalize_key,
 };
 
 /// Identifier a store assigns to a record when it is first written.
@@ -191,6 +198,14 @@ pub enum Topic {
     Decision,
     Preference,
     Process,
+    /// Which binary or game a note is about.
+    Target,
+    Engine,
+    AntiCheat,
+    /// How to build, launch, verify, or menu a cheat for a game.
+    Recipe,
+    Menu,
+    Tooling,
 }
 
 text_enum!(Topic {
@@ -201,11 +216,17 @@ text_enum!(Topic {
     Decision => "decision",
     Preference => "preference",
     Process => "process",
+    Target => "target",
+    Engine => "engine",
+    AntiCheat => "anti_cheat",
+    Recipe => "recipe",
+    Menu => "menu",
+    Tooling => "tooling",
 });
 
 impl Topic {
     /// Every topic, in the order exports and pickers list them.
-    pub const ALL: [Topic; 7] = [
+    pub const ALL: [Topic; 13] = [
         Topic::Command,
         Topic::Layout,
         Topic::Convention,
@@ -213,7 +234,26 @@ impl Topic {
         Topic::Decision,
         Topic::Preference,
         Topic::Process,
+        Topic::Target,
+        Topic::Engine,
+        Topic::AntiCheat,
+        Topic::Recipe,
+        Topic::Menu,
+        Topic::Tooling,
     ];
+
+    /// True for topics that belong to a game profile rather than a workspace card.
+    pub fn is_game_topic(self) -> bool {
+        matches!(
+            self,
+            Topic::Target
+                | Topic::Engine
+                | Topic::AntiCheat
+                | Topic::Recipe
+                | Topic::Menu
+                | Topic::Tooling
+        )
+    }
 }
 
 /// The signal that produced a record. Records written before memory v2 are `Legacy`.
@@ -276,6 +316,10 @@ pub struct RecordMeta {
     /// Path globs the record applies to. Empty means everywhere in its scope.
     pub paths: Vec<String>,
     pub check: Option<(CheckKind, String)>,
+    /// The game a cheat note belongs to, when one was active.
+    pub game_id: Option<String>,
+    /// The binary hash the note was learned against.
+    pub target_hash: Option<String>,
 }
 
 impl RecordMeta {
@@ -288,6 +332,8 @@ impl RecordMeta {
             why: None,
             paths: Vec::new(),
             check: None,
+            game_id: None,
+            target_hash: None,
         }
     }
 }
@@ -298,15 +344,18 @@ pub enum Scope {
     /// A project, by its id (see `ProjectIdentity`). Records written before memory v2
     /// and not yet claimed carry the project's old display name here instead.
     Project(String),
+    /// A game profile built from probed target binaries.
+    Game(String),
     Global,
 }
 
 impl Scope {
-    /// The stored form: `global` or `project:<name>`.
+    /// The stored form: `global`, `project:<name>`, or `game:<id>`.
     pub fn to_db(&self) -> String {
         match self {
             Scope::Global => "global".into(),
             Scope::Project(name) => format!("project:{name}"),
+            Scope::Game(id) => format!("game:{id}"),
         }
     }
 
@@ -314,8 +363,11 @@ impl Scope {
         if text == "global" {
             return Some(Scope::Global);
         }
-        text.strip_prefix("project:")
-            .map(|name| Scope::Project(name.to_string()))
+        if let Some(name) = text.strip_prefix("project:") {
+            return Some(Scope::Project(name.to_string()));
+        }
+        text.strip_prefix("game:")
+            .map(|id| Scope::Game(id.to_string()))
     }
 }
 
@@ -591,8 +643,12 @@ pub struct MemoryRecord {
     pub superseded_by: Option<RecordId>,
     pub created_at: SystemTime,
     pub updated_at: SystemTime,
-    /// The project id behind a project scope, None for global and unclaimed records.
+    /// The project id behind a project scope, None for game, global and unclaimed records.
     pub project_id: Option<String>,
+    /// The game behind a game scope or a linked record.
+    pub game_id: Option<String>,
+    /// The target binary hash a record was learned against.
+    pub target_hash: Option<String>,
     /// Canonical key for dedupe. None for records written before memory v2 until a tidy.
     pub ckey: Option<String>,
     pub pinned: bool,
@@ -682,6 +738,12 @@ pub struct Query {
     pub paths: Vec<String>,
     /// Topics the injection point cares about. Records on one of them score higher.
     pub topics: Vec<Topic>,
+    /// The active game, when the run has one.
+    pub game_id: Option<String>,
+    /// The active target binary hash, when the run has one.
+    pub target_hash: Option<String>,
+    /// The workbench mode, such as external, internal, or dma.
+    pub mode: Option<String>,
     /// Lets a record in on its path alone. Off by default: a record that only shares a
     /// file with the query, and none of its words, is usually about something else that
     /// happened in that file, so its path weight counts half. The briefing for the first
@@ -704,6 +766,9 @@ impl Default for Query {
             paths: Vec::new(),
             topics: Vec::new(),
             paths_alone: false,
+            game_id: None,
+            target_hash: None,
+            mode: None,
         }
     }
 }
@@ -737,6 +802,10 @@ pub enum InjectionPhase {
     Compaction,
     /// Records the model asked for with a tool.
     Pull,
+    /// The game memory brief, at run start or when a target is detected.
+    Game,
+    /// The tool profile note injected when auto-detection changes the run's tools.
+    Profile,
 }
 
 text_enum!(InjectionPhase {
@@ -745,15 +814,19 @@ text_enum!(InjectionPhase {
     Stuck => "stuck",
     Compaction => "compaction",
     Pull => "pull",
+    Game => "game",
+    Profile => "profile",
 });
 
 impl InjectionPhase {
-    pub const ALL: [InjectionPhase; 5] = [
+    pub const ALL: [InjectionPhase; 7] = [
         InjectionPhase::Start,
         InjectionPhase::Step,
         InjectionPhase::Stuck,
         InjectionPhase::Compaction,
         InjectionPhase::Pull,
+        InjectionPhase::Game,
+        InjectionPhase::Profile,
     ];
 }
 

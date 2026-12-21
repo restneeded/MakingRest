@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS re_facts (
   run_id TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
+  stale INTEGER NOT NULL DEFAULT 0,
+  stale_reason TEXT,
   UNIQUE (target_hash, kind, key)
 );
 CREATE TABLE IF NOT EXISTS re_crashes (
@@ -156,6 +158,14 @@ pub struct ReTarget {
     pub size: u64,
 }
 
+/// A stored target with its first and last seen times.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReTargetSeen {
+    pub target: ReTarget,
+    pub first_seen: i64,
+    pub last_seen: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReFact {
     pub id: i64,
@@ -167,6 +177,8 @@ pub struct ReFact {
     pub evidence_id: Option<String>,
     pub run_id: Option<String>,
     pub updated_at: i64,
+    pub stale: bool,
+    pub stale_reason: Option<String>,
 }
 
 impl ReFact {
@@ -183,6 +195,9 @@ impl ReFact {
             line.push_str(&format!(", {}", clip(ev, 14)));
         }
         line.push(')');
+        if self.stale {
+            line.push_str(" [old version]");
+        }
         line
     }
 }
@@ -270,6 +285,7 @@ pub struct CrashRecord {
     pub dump_path: Option<String>,
     /// How many times it was seen.
     pub count: u32,
+    pub run_id: Option<String>,
     pub first_seen: i64,
     pub last_seen: i64,
 }
@@ -337,11 +353,12 @@ fn fact_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReFact> {
         evidence_id: row.get(6)?,
         run_id: row.get(7)?,
         updated_at: row.get(8)?,
+        stale: row.get::<_, i64>(9)? != 0,
+        stale_reason: row.get(10)?,
     })
 }
 
-const FACT_COLUMNS: &str =
-    "id, target_hash, kind, key, value, status, evidence_id, run_id, updated_at";
+const FACT_COLUMNS: &str = "id, target_hash, kind, key, value, status, evidence_id, run_id, updated_at, stale, stale_reason";
 
 fn crash_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CrashRecord> {
     let fix: String = row.get(9)?;
@@ -359,18 +376,20 @@ fn crash_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CrashRecord> {
         count: row.get::<_, i64>(10)? as u32,
         first_seen: row.get(11)?,
         last_seen: row.get(12)?,
+        run_id: row.get(13)?,
     })
 }
 
-const CRASH_COLUMNS: &str = "id, signature, target_hash, exception_code, exception_name, module, rva, root_cause, dump_path, fix_status, count, first_seen, last_seen";
+const CRASH_COLUMNS: &str = "id, signature, target_hash, exception_code, exception_name, module, rva, root_cause, dump_path, fix_status, count, first_seen, last_seen, run_id";
 
 impl SqliteStore {
-    /// Records that a target was seen, and by which run.
-    pub fn re_upsert_target(
+    /// Records that a target was seen, and by which run. Also links it into a game
+    /// profile and returns what that changed.
+    pub fn re_upsert_target_linked(
         &self,
         target: &ReTarget,
         run_id: Option<&str>,
-    ) -> Result<(), MemoryError> {
+    ) -> Result<crate::TargetLink, MemoryError> {
         let now = self.clock.now_ms();
         self.conn
             .execute(
@@ -390,7 +409,138 @@ impl SqliteStore {
         if let Some(run) = run_id {
             self.re_touch_target(&target.hash, run)?;
         }
-        Ok(())
+        self.link_target_to_game(target)
+    }
+
+    /// Records that a target was seen, and by which run.
+    pub fn re_upsert_target(
+        &self,
+        target: &ReTarget,
+        run_id: Option<&str>,
+    ) -> Result<(), MemoryError> {
+        self.re_upsert_target_linked(target, run_id).map(|_| ())
+    }
+
+    /// Every stored target, oldest first, with when it was seen.
+    pub fn re_all_targets(&self) -> Result<Vec<ReTargetSeen>, MemoryError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT hash, path, kind, arch, size, first_seen, last_seen FROM re_targets ORDER BY last_seen, hash",
+            )
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map(params![], |row| {
+                Ok(ReTargetSeen {
+                    target: ReTarget {
+                        hash: row.get(0)?,
+                        path: row.get(1)?,
+                        kind: row.get(2)?,
+                        arch: row.get(3)?,
+                        size: row.get::<_, i64>(4)? as u64,
+                    },
+                    first_seen: row.get(5)?,
+                    last_seen: row.get(6)?,
+                })
+            })
+            .map_err(backend)?;
+        rows.collect::<Result<_, _>>().map_err(backend)
+    }
+
+    /// The newest target a run touched, from `re_target_runs`.
+    pub fn re_latest_target_for_run(&self, run_id: &str) -> Result<Option<ReTarget>, MemoryError> {
+        self.conn
+            .query_row(
+                "SELECT t.hash, t.path, t.kind, t.arch, t.size FROM re_target_runs r
+                 JOIN re_targets t ON t.hash = r.target_hash
+                 WHERE r.run_id = ?1 ORDER BY r.at DESC, r.rowid DESC LIMIT 1",
+                params![run_id],
+                |row| {
+                    Ok(ReTarget {
+                        hash: row.get(0)?,
+                        path: row.get(1)?,
+                        kind: row.get(2)?,
+                        arch: row.get(3)?,
+                        size: row.get::<_, i64>(4)? as u64,
+                    })
+                },
+            )
+            .optional()
+            .map_err(backend)
+    }
+
+    /// Facts learned in one run, across every target.
+    pub fn re_facts_for_run(&self, run_id: &str) -> Result<Vec<ReFact>, MemoryError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {FACT_COLUMNS} FROM re_facts WHERE run_id = ?1 ORDER BY id"
+            ))
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map(params![run_id], fact_from_row)
+            .map_err(backend)?;
+        rows.collect::<Result<_, _>>().map_err(backend)
+    }
+
+    /// Crashes seen in one run, across every target.
+    pub fn re_crashes_for_run(&self, run_id: &str) -> Result<Vec<CrashRecord>, MemoryError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {CRASH_COLUMNS} FROM re_crashes WHERE run_id = ?1 ORDER BY id"
+            ))
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map(params![run_id], crash_from_row)
+            .map_err(backend)?;
+        rows.collect::<Result<_, _>>().map_err(backend)
+    }
+
+    /// Marks every fact of a target stale, for example when a newer version is current.
+    /// Returns how many facts changed.
+    pub fn re_mark_target_facts_stale(
+        &self,
+        target_hash: &str,
+        reason: &str,
+    ) -> Result<usize, MemoryError> {
+        let now = self.clock.now_ms();
+        self.conn
+            .execute(
+                "UPDATE re_facts SET stale = 1, stale_reason = ?2, updated_at = ?3 WHERE target_hash = ?1 AND stale = 0",
+                params![target_hash, clip(reason, RE_VALUE_CHARS), now],
+            )
+            .map_err(backend)
+    }
+
+    /// Confirms, refutes, or marks stale one RE fact. Returns false for an unknown id.
+    pub fn re_set_fact_state(&self, id: i64, op: &str) -> Result<bool, MemoryError> {
+        let now = self.clock.now_ms();
+        let changed = match op {
+            "confirm" => self
+                .conn
+                .execute(
+                    "UPDATE re_facts SET status = 'confirmed', stale = 0, stale_reason = NULL, updated_at = ?2 WHERE id = ?1",
+                    params![id, now],
+                )
+                .map_err(backend)?,
+            "refute" => self
+                .conn
+                .execute(
+                    "UPDATE re_facts SET status = 'refuted', updated_at = ?2 WHERE id = ?1",
+                    params![id, now],
+                )
+                .map_err(backend)?,
+            "stale" => self
+                .conn
+                .execute(
+                    "UPDATE re_facts SET stale = 1, stale_reason = 'marked stale in the app', updated_at = ?2 WHERE id = ?1",
+                    params![id, now],
+                )
+                .map_err(backend)?,
+            _ => return Ok(false),
+        };
+        Ok(changed > 0)
     }
 
     fn re_touch_target(&self, hash: &str, run_id: &str) -> Result<(), MemoryError> {

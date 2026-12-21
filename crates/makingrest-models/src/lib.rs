@@ -440,7 +440,7 @@ pub enum LiveDelta {
 
 /// One adapter per model provider implements this.
 pub trait ModelProvider {
-    /// A short label for logs, such as `fake` or `anthropic:<model id>`.
+    /// A short label for logs, such as `fake` or `openrouter:<model id>`.
     fn name(&self) -> &str;
     /// What the model can take and how big its context is. The default suits a small
     /// text only model.

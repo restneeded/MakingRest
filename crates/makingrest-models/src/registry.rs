@@ -1,4 +1,4 @@
-//! Turns a model spec such as `anthropic:claude-sonnet-4-5` into a provider.
+//! Turns a model spec such as `openrouter:minimax/minimax-m4` into a provider.
 //!
 //! A spec is `<provider>:<model>`. The provider is a built in preset or a name defined in
 //! the config file. Everything after the first colon is the model id, so ids with their
@@ -100,33 +100,9 @@ const fn preset(
     }
 }
 
-use ProviderKind::{Anthropic as AnthropicKind, AzureOpenai, Gemini as GeminiKind, OpenAiCompat};
+use ProviderKind::{AzureOpenai, OpenAiCompat};
 
 pub const PRESETS: &[Preset] = &[
-    preset(
-        "openai",
-        OpenAiCompat,
-        Some("https://api.openai.com/v1"),
-        Some("OPENAI_API_KEY"),
-        true,
-        "OpenAI",
-    ),
-    preset(
-        "anthropic",
-        AnthropicKind,
-        Some("https://api.anthropic.com"),
-        Some("ANTHROPIC_API_KEY"),
-        true,
-        "Anthropic",
-    ),
-    preset(
-        "gemini",
-        GeminiKind,
-        Some("https://generativelanguage.googleapis.com/v1beta"),
-        Some("GEMINI_API_KEY"),
-        true,
-        "Google Gemini API",
-    ),
     preset(
         "openrouter",
         OpenAiCompat,
@@ -686,18 +662,55 @@ mod tests {
     #[test]
     fn presets_resolve_with_their_key_variable() {
         let r = resolve_with(
-            "anthropic:claude-sonnet-4-5",
+            "openrouter:minimax/minimax-m4",
             "",
+            &[("OPENROUTER_API_KEY", "k1")],
+        )
+        .unwrap();
+        assert_eq!(r.model, "minimax/minimax-m4");
+        assert_eq!(r.settings.kind, ProviderKind::OpenAiCompat);
+        assert_eq!(r.settings.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(r.settings.api_key.as_ref().unwrap().expose(), "k1");
+
+        let missing = resolve_with("openrouter:minimax/minimax-m4", "", &[]).unwrap_err();
+        assert_eq!(missing, ModelError::MissingKey("OPENROUTER_API_KEY".into()));
+    }
+
+    #[test]
+    fn anthropic_and_gemini_still_work_as_config_defined_providers() {
+        let config = r#"
+[providers.anthropic]
+kind = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[providers.gemini]
+kind = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+api_key_env = "GEMINI_API_KEY"
+"#;
+        let anthropic = resolve_with(
+            "anthropic:claude-sonnet-4-5",
+            config,
             &[("ANTHROPIC_API_KEY", "k1")],
         )
         .unwrap();
-        assert_eq!(r.model, "claude-sonnet-4-5");
-        assert_eq!(r.settings.kind, ProviderKind::Anthropic);
-        assert_eq!(r.settings.base_url, "https://api.anthropic.com");
-        assert_eq!(r.settings.api_key.as_ref().unwrap().expose(), "k1");
+        assert_eq!(anthropic.settings.kind, ProviderKind::Anthropic);
+        assert_eq!(anthropic.settings.base_url, "https://api.anthropic.com");
 
-        let missing = resolve_with("openai:gpt-4.1", "", &[]).unwrap_err();
-        assert_eq!(missing, ModelError::MissingKey("OPENAI_API_KEY".into()));
+        let gemini = resolve_with(
+            "gemini:gemini-2.5-flash",
+            config,
+            &[("GEMINI_API_KEY", "k2")],
+        )
+        .unwrap();
+        assert_eq!(gemini.settings.kind, ProviderKind::Gemini);
+        assert_eq!(
+            gemini.settings.base_url,
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+
+        assert!(resolve_with("anthropic:claude-sonnet-4-5", "", &[]).is_err());
     }
 
     #[test]
@@ -723,10 +736,10 @@ mod tests {
     #[test]
     fn a_role_effort_wins_over_the_config() {
         let config = Config::parse(
-            "[providers.anthropic]\neffort = \"medium\"\n\n[models.\"anthropic:claude-opus-5-5\"]\neffort = \"xhigh\"\n",
+            "[providers.openrouter]\neffort = \"medium\"\n\n[models.\"openrouter:model-a\"]\neffort = \"xhigh\"\n",
         )
         .unwrap();
-        let env = env_of(&[("ANTHROPIC_API_KEY", "k")]);
+        let env = env_of(&[("OPENROUTER_API_KEY", "k")]);
         let effort = |overrides: &Overrides, spec: &str| {
             resolve(spec, &config, &env, overrides)
                 .unwrap()
@@ -734,19 +747,13 @@ mod tests {
                 .effort
         };
         let none = Overrides::default();
-        assert_eq!(
-            effort(&none, "anthropic:claude-opus-5-5"),
-            Some(Effort::Xhigh)
-        );
-        assert_eq!(
-            effort(&none, "anthropic:claude-sonnet-5-5"),
-            Some(Effort::Medium)
-        );
+        assert_eq!(effort(&none, "openrouter:model-a"), Some(Effort::Xhigh));
+        assert_eq!(effort(&none, "openrouter:model-b"), Some(Effort::Medium));
         let low = Overrides {
             effort: Some(Effort::Low),
             ..Overrides::default()
         };
-        assert_eq!(effort(&low, "anthropic:claude-opus-5-5"), Some(Effort::Low));
+        assert_eq!(effort(&low, "openrouter:model-a"), Some(Effort::Low));
     }
 
     #[test]
@@ -951,7 +958,7 @@ max_output_tokens = 1024
         let unknown = resolve_with("nowhere:m", "", &[]).unwrap_err().to_string();
         assert!(unknown.contains("unknown provider `nowhere`"), "{unknown}");
         assert!(unknown.contains("openrouter"), "{unknown}");
-        let no_model = resolve_with("openai", "", &[("OPENAI_API_KEY", "k")])
+        let no_model = resolve_with("openrouter", "", &[("OPENROUTER_API_KEY", "k")])
             .unwrap_err()
             .to_string();
         assert!(no_model.contains("has no model"), "{no_model}");
@@ -975,9 +982,15 @@ max_output_tokens = 1024
             "[providers.lab]\nbase_url = \"http://lab/v1\"\napi_key_env = \"LAB_KEY\"\n",
         )
         .unwrap();
-        let list = list_providers(&config, &env_of(&[("OPENAI_API_KEY", "sk-secret")]));
-        let openai = list.iter().find(|p| p.name == "openai").unwrap();
-        assert!(openai.key_set);
+        let list = list_providers(&config, &env_of(&[("OPENROUTER_API_KEY", "sk-secret")]));
+        let openrouter = list.iter().find(|p| p.name == "openrouter").unwrap();
+        assert!(openrouter.key_set);
+        for removed in ["openai", "anthropic", "gemini"] {
+            assert!(
+                list.iter().all(|p| p.name != removed),
+                "{removed} is still built in"
+            );
+        }
         let lab = list.iter().find(|p| p.name == "lab").unwrap();
         assert!(lab.from_config && !lab.key_set);
         assert!(!format!("{list:?}").contains("sk-secret"));

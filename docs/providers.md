@@ -3,9 +3,9 @@
 MakingRest can use a model from whichever provider you like. You pick one with `--model <provider>:<model>`, and the key comes from an environment variable or from a key you saved in the app or with `makingrest keys set`. Nothing about a run changes with the provider: the same tools, the same budgets, and the same event log.
 
 ```
-makingrest run --goal "..." --model anthropic:claude-sonnet-4-5
-makingrest run --goal "..." --model openai:gpt-4.1
-makingrest run --goal "..." --model gemini:gemini-2.5-flash
+makingrest run --goal "..." --model openrouter:minimax/minimax-m4
+makingrest run --goal "..." --model venice:qwen-4-max
+makingrest run --goal "..." --model uncensuredai:glm-5.3-flash-abliterated
 makingrest run --goal "..." --model ollama:qwen2.5-coder:14b
 makingrest run --goal "..." --model openrouter:stealth/tinsel-alpha
 ```
@@ -18,9 +18,6 @@ The model needs to support tool calls. MakingRest works only through tools.
 
 | Provider | Talks to | Key variable | Default base URL |
 |---|---|---|---|
-| `openai` | OpenAI chat completions | `OPENAI_API_KEY` | `https://api.openai.com/v1` |
-| `anthropic` | Anthropic Messages API | `ANTHROPIC_API_KEY` | `https://api.anthropic.com` |
-| `gemini` | Gemini `generateContent` | `GEMINI_API_KEY` | `https://generativelanguage.googleapis.com/v1beta` |
 | `openrouter` | OpenRouter | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` |
 | `orcarouter` | OrcaRouter | `ORCAROUTER_API_KEY` | `https://api.orcarouter.ai/v1` |
 | `silkcompute` | Silk Compute | `SILK_API_KEY` | `https://api.silkcompute.com` |
@@ -38,7 +35,9 @@ The model needs to support tool calls. MakingRest works only through tools.
 | `llamacpp` | llama.cpp server | `LLAMACPP_API_KEY`, optional | `http://localhost:8080/v1` |
 | `compat` | any OpenAI compatible server | whatever `--api-key-env` names | none, pass `--base-url` |
 
-OpenAI, Anthropic, and Gemini have their own adapters. Everything else in the table, and anything you add yourself, goes through one OpenAI compatible adapter that speaks `/chat/completions`. The OpenAI Responses API is not used. Chat completions covers tools and images for every model MakingRest needs today.
+Everything in the table goes through the OpenAI compatible adapter that speaks `/chat/completions`, and so does anything you add yourself with `kind = "openai_compat"`. The OpenAI Responses API is not used. Chat completions covers tools and images for every model MakingRest needs today.
+
+OpenAI, Anthropic, and Google Gemini are no longer built in presets. Their wire adapters remain, so `[providers.openai]`, `[providers.anthropic]`, and `[providers.gemini]` still work as config-defined providers. `[providers.anthropic]` and `[providers.gemini]` use `kind = "anthropic"` and `kind = "gemini"`; `[providers.openai]` uses `kind = "openai_compat"`. See [Config-defined OpenAI, Anthropic, and Gemini](#config-defined-openai-anthropic-and-gemini).
 
 ## Setting a key
 
@@ -49,7 +48,7 @@ A key is looked up in this order:
 
 So an environment variable always wins, and the CLI and the desktop app find the same keys. Keys are never written to the config file. With `MAKINGREST_KEY_STORE=none` set, the saved keys are not read, and only environment variables count; the command-line tests set it so a key saved on the machine does not change what they see.
 
-The easiest way is the app: Settings, Keys. Paste the key, press Save, then Test. The window only ever learns whether a key is set and where it came from. It never gets the key back.
+The easiest way is the app: Settings, Keys. Paste the key, press Save, then Test. The window only ever learns whether a key is set and where it came from. It never gets the key back. On first launch, the welcome tour lists the remaining built-in providers with live key status and an **Open Keys** button that jumps straight to that provider's row.
 
 From a terminal:
 
@@ -61,48 +60,21 @@ makingrest keys remove openrouter  # removes the saved key, not the environment 
 
 `keys set` also reads one line from standard input when it is piped, which suits scripts.
 
-**Test.** The Test button makes the smallest call that proves a key works. For OpenRouter it is a one word chat with the free `stealth/tinsel-alpha` model. For the others it lists the provider's models, which costs nothing: `GET /models` for OpenAI compatible providers, `GET /v1/models` for Anthropic, `GET /models` for Gemini, and the models list for Azure.
+**Test.** The Test button makes the smallest call that proves a key works. For OpenRouter it is a one word chat with the free `stealth/tinsel-alpha` model. For the others it lists the provider's models, which costs nothing: `GET /models` for OpenAI compatible providers, and the matching list endpoint for a config-defined Anthropic or Gemini provider.
 
 **Linux.** There is no key store on Linux, so `keys set` says so and keys come from environment variables only.
 
 To use an environment variable instead, on Windows set it for your user and open a new terminal:
 
 ```
-[Environment]::SetEnvironmentVariable('ANTHROPIC_API_KEY', '<your key>', 'User')
+[Environment]::SetEnvironmentVariable('OPENROUTER_API_KEY', '<your key>', 'User')
 ```
 
-On Linux, `export ANTHROPIC_API_KEY=<your key>` in your shell profile.
+On Linux, `export OPENROUTER_API_KEY=<your key>` in your shell profile.
 
-A key is sent only in the request header its provider expects: `Authorization: Bearer` for OpenAI compatible servers, `api-key` for Azure, `x-api-key` for Anthropic, and `x-goog-api-key` for Gemini. It is never put in a URL, written to the event log, printed, or included in an error message. Error text from a provider has any key in it replaced with `<redacted>`.
+A key is sent only in the request header its provider expects: `Authorization: Bearer` for OpenAI compatible servers, `api-key` for Azure, `x-api-key` for a config-defined Anthropic provider, and `x-goog-api-key` for a config-defined Gemini provider. It is never put in a URL, written to the event log, printed, or included in an error message. Error text from a provider has any key in it replaced with `<redacted>`.
 
 ## Provider notes
-
-**OpenAI.** `--model openai:gpt-4.1`. If you set a reply limit in the config file, it is sent as `max_completion_tokens`, which newer OpenAI models need. An `effort` setting is sent as `reasoning_effort` (`reasoning.effort` on OpenRouter), with `xhigh` and `max` sent as `high`. A `reasoning_effort` in `extra_body` wins over it.
-
-**Anthropic.** `--model anthropic:claude-opus-5-5`. The API needs a reply limit on every request. It comes from the model's `max_output_tokens`, which defaults to 64000 for current Claude models and is never set above what the model allows.
-
-Claude 4.6 and later models always think, and you set how hard with `effort`: `low`, `medium`, `high`, `xhigh`, or `max`. Leave it out to use the model's own default. MakingRest asks for a summary of the reasoning, which goes in the log and the run view.
-
-```
-[models."anthropic:claude-opus-5-5"]
-effort = "xhigh"
-```
-
-Earlier models, such as Claude Sonnet 4.5, take a thinking budget instead. Newer models refuse a budget, so it is only sent to the models that take one:
-
-```
-[models."anthropic:claude-sonnet-4-5"]
-thinking_budget = 8000
-```
-
-The budget is added to the reply limit, so the visible reply keeps its room.
-
-The start of each request is marked for Anthropic's prompt cache, which makes the repeated part of every turn much cheaper. Turn it off for a proxy that cannot take it:
-
-```
-[providers.anthropic]
-prompt_cache = false
-```
 
 **Streaming.** Every provider's replies stream by default: Anthropic's as message events, OpenAI style providers' with `"stream": true`, and Gemini's from `streamGenerateContent`. The run view shows a reply while it is written, and a long reply is not lost: many gateways drop a connection that stays quiet for a couple of minutes, which cuts off a plain request to a model that thinks for a long time. A streamed reply may run as long as the model keeps writing; `timeout_secs` (default 300) is then the longest it may go quiet. Keep-alive notes (`: OPENROUTER PROCESSING`), blank lines and bare spaces count as quiet: a request stuck in a provider's queue sends them for as long as it waits, and the call ends when they have gone on for `timeout_secs`, to be tried again. OpenAI style requests also ask for the token counts at the end of the stream (`stream_options`), and stop asking if the server refuses that. A server that ignores `stream` and answers in one piece still works. Turn streaming off for a proxy that cannot take it:
 
@@ -110,8 +82,6 @@ prompt_cache = false
 [providers.lab]
 stream = false
 ```
-
-**Gemini.** `--model gemini:gemini-2.5-flash`. Tool schemas are trimmed to the JSON Schema keywords Gemini accepts. `thinking_budget` works here too and also asks for thought summaries, which go in the log.
 
 **OpenRouter.** `--model openrouter:<vendor>/<model>`, for example `openrouter:anthropic/claude-sonnet-4.5` or `openrouter:stealth/tinsel-alpha`. OpenRouter returns reasoning as `reasoning_details`, which MakingRest sends back as described under reasoning below. Free and stealth models may log prompts on the provider side, so do not send anything private to them.
 
@@ -159,7 +129,7 @@ The config file is optional. It lives at `config.toml` in the state folder, whic
 
 ```
 # Used when --model is not given.
-default_model = "anthropic:claude-sonnet-4-5"
+default_model = "openrouter:minimax/minimax-m4"
 
 # A provider of your own. kind is openai_compat (the default for a new name),
 # azure_openai, anthropic, or gemini.
@@ -190,8 +160,8 @@ extra_body = { reasoning = { effort = "low" } }
 images = true
 context_window = 32768
 
-[models."anthropic:claude-opus-4-1"]
-thinking_budget = 8000
+[models."venice:qwen-4-max"]
+context_window = 128000
 max_output_tokens = 16000
 
 # Prices in US dollars per million tokens, for costs next to the token counts.
@@ -201,9 +171,62 @@ output_price = 1.2
 cached_price = 0.1
 ```
 
-With the `lab` provider above, `--model lab` uses `qwen3-32b`, and `--model lab:other-model` picks another one.
+With the `lab` provider above, `--model lab` uses `qwen3-32b`, and `--model lab:other-model` picks another one. The menu builder's AI helper in the desktop app also uses `default_model` (and its key) unless a request names another model. Game memory briefs and cheat recipes are rendered deterministically and need no model key; see [cheat-memory.md](cheat-memory.md).
 
 A config file with `api_key` in it is refused, with a message saying to use `api_key_env`.
+
+### Config-defined OpenAI, Anthropic, and Gemini
+
+These three APIs are not built in presets any more. Their adapters remain, so define a provider when you want them:
+
+```toml
+[providers.openai]
+kind = "openai_compat"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+default_model = "gpt-4.1"
+
+[providers.anthropic]
+kind = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+default_model = "claude-sonnet-4-5"
+
+[providers.gemini]
+kind = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+api_key_env = "GEMINI_API_KEY"
+default_model = "gemini-2.5-flash"
+```
+
+**OpenAI.** `--model openai:<model>`. If you set a reply limit in the config file, it is sent as `max_completion_tokens`, which newer OpenAI models need. An `effort` setting is sent as `reasoning_effort` (`reasoning.effort` on OpenRouter), with `xhigh` and `max` sent as `high`. A `reasoning_effort` in `extra_body` wins over it.
+
+**Anthropic.** `--model anthropic:<model>`. The API needs a reply limit on every request. It comes from the model's `max_output_tokens`, which defaults to 64000 for current Claude models and is never set above what the model allows.
+
+Claude 4.6 and later models always think, and you set how hard with `effort`: `low`, `medium`, `high`, `xhigh`, or `max`. Leave it out to use the model's own default. MakingRest asks for a summary of the reasoning, which goes in the log and the run view.
+
+```
+[models."anthropic:claude-opus-5-5"]
+effort = "xhigh"
+```
+
+Earlier models, such as Claude Sonnet 4.5, take a thinking budget instead. Newer models refuse a budget, so it is only sent to the models that take one:
+
+```
+[models."anthropic:claude-sonnet-4-5"]
+thinking_budget = 8000
+```
+
+The budget is added to the reply limit, so the visible reply keeps its room.
+
+The start of each request is marked for Anthropic's prompt cache, which makes the repeated part of every turn much cheaper. Turn it off for a proxy that cannot take it:
+
+```
+[providers.anthropic]
+prompt_cache = false
+```
+
+**Gemini.** `--model gemini:<model>`. Tool schemas are trimmed to the JSON Schema keywords Gemini accepts. `thinking_budget` works here too and also asks for thought summaries, which go in the log.
 
 ## Which setting wins
 
@@ -252,8 +275,8 @@ A model the table does not know is treated differently depending on where it run
 Some models return their reasoning along with the reply, and some of them want it back on the next turn, especially while tool calls are going on. MakingRest keeps it on the assistant message, writes it to the event log with the reply, and resends it in the provider's own format:
 
 * OpenRouter and other OpenAI compatible servers: the `reasoning_details` array of the latest reply goes back unchanged. Older replies send back only the blocks the provider checks, those with a signature or encrypted data; plain reasoning text from them stays behind, since an open model can think tens of thousands of tokens in one reply and every later request would carry them. Plain `reasoning` or `reasoning_content` text is logged. It is sent back as `reasoning_content` only when the provider has `reasoning_passback = "content"`, which some servers want for thinking with tool calls. `reasoning_passback = "none"` sends nothing back.
-* Anthropic: `thinking` and `redacted_thinking` blocks, signatures included, go back with the rest of the assistant turn exactly as received.
-* Gemini: parts carrying a `thoughtSignature` go back exactly as received, so each signature stays on its part.
+* A config-defined Anthropic provider: `thinking` and `redacted_thinking` blocks, signatures included, go back with the rest of the assistant turn exactly as received.
+* A config-defined Gemini provider: parts carrying a `thoughtSignature` go back exactly as received, so each signature stays on its part.
 
 Reasoning from one provider is never sent to another. `makingrest log` marks replies that came with reasoning, and `makingrest log --json` shows it in full.
 

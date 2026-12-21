@@ -1,8 +1,9 @@
-import { api, Defaults, Provider, ReStatus, Settings } from "../api";
+import { api, Defaults, Provider, Settings } from "../api";
 import { h, clear, toast, errorText, applyDisplay } from "../dom";
 import { LOCAL } from "../models";
 import { modelPicker } from "../model-picker";
 import { monitorPicker } from "../monitor-picker";
+import { dmaHelperCard, readinessCard } from "./readiness";
 import type { App } from "../main";
 
 // Settings has three tabs. Defaults holds what every run starts with, in plain words.
@@ -33,8 +34,19 @@ export function settingsView(app: App): HTMLElement {
     try {
       settings = await api.settings();
       if (tab === "defaults") clear(body, await defaultsTab(settings));
-      else if (tab === "keys") clear(body, keysTab(settings, (s) => { settings = s; show(); }));
-      else clear(body, advancedTab(app, settings, show));
+      else if (tab === "keys") {
+        clear(body, keysTab(settings, (s) => { settings = s; show(); }));
+        const focus = sessionStorage.getItem("settings-focus-provider");
+        if (focus) {
+          sessionStorage.removeItem("settings-focus-provider");
+          const row = body.querySelector<HTMLElement>(`.key-row[data-key-provider="${CSS.escape(focus)}"]`);
+          if (row) {
+            row.classList.add("focus");
+            row.scrollIntoView({ block: "center" });
+            row.querySelector<HTMLInputElement>("input")?.focus({ preventScroll: true });
+          }
+        }
+      } else clear(body, advancedTab(app, settings, show));
     } catch (e) {
       clear(body, h("div.notice.err", errorText(e)));
     }
@@ -159,13 +171,6 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
   };
   renderBudget();
 
-  const modeBox = h("div.seg");
-  const renderMode = () => {
-    const b = (v: string, text: string) => h(`button${(d.workbench_mode || "external") === v ? ".on" : ""}`, { type: "button", onclick: () => { d.workbench_mode = v; renderMode(); } }, text);
-    clear(modeBox, b("external", "External"), b("internal", "Internal"), b("dma", "DMA"));
-  };
-  renderMode();
-
   const saveBtn = h("button.btn.btn-dark", { onclick: async () => {
     clear(status);
     const clean = (xs: string[]) => xs.map((x) => x.trim()).filter(Boolean);
@@ -190,6 +195,11 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
     render();
     return box;
   };
+
+  // The workbench section owns the health check and the DMA helper connection. The cheat
+  // mode itself is chosen on the New Run page.
+  const readyCard = readinessCard();
+  const dmaCard = dmaHelperCard(() => readyCard.refresh());
 
   return h("div.stack", { style: "gap:calc(34px * var(--space));max-width:940px" },
     h("section",
@@ -249,69 +259,11 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
           h("input", { type: "number", min: "1", placeholder: "50 steps", value: d.max_steps ?? "", oninput: (e: Event) => { const v = parseInt((e.target as HTMLInputElement).value); d.max_steps = Number.isFinite(v) ? v : null; } }),
           h("input", { type: "text", placeholder: "30m", value: d.max_time ?? "", oninput: (e: Event) => { d.max_time = (e.target as HTMLInputElement).value.trim() || null; } })))),
     h("section",
-      h("div.section-title", h("span.num", "VII"), h("h2", "Reverse engineering")),
-      row("Reverse engineering mode", "Runs get tools to inspect programs, decompile them with REA, and diagnose crash dumps. Off, runs carry none of these tools. A single run can still turn it on with --re.",
-        sw(() => d.re_mode, (v) => (d.re_mode = v))),
-      row("REA", "The analysis backend for decompiling, with the Ghidra engine and the JDK it runs on. Install fetches the pinned versions once into MakingRest's tools folder in your local app data and checks each download. Crash dumps and the local views work without it.", reCard())),
-    h("section",
-      h("div.section-title", h("span.num", "VIII"), h("h2", "Game workbench")),
-      row("Default cheat mode", "External builds a separate EXE, internal builds a DLL plus a loader the model writes, and DMA reads through a card with the paired agent or a capture-card plus Arduino-HID fallback. A single run can override this under More options.", modeBox)),
+      h("div.section-title", h("span.num", "VII"), h("h2", "Game workbench")),
+      h("div.stack", { style: "gap:calc(18px * var(--space))" }, readyCard.el, dmaCard)),
     h("div", { style: "display:flex;gap:calc(12px * var(--space));align-items:center" }, saveBtn, h("span.hint", `Saved to ${s.config_path}`)),
     status,
   );
-}
-
-// The REA status card. It loads on its own so the rest of the tab does not wait for it.
-function reCard(): HTMLElement {
-  const card = h("div.stack", { style: "gap:calc(8px * var(--space))" }, h("span.hint", "Checking\u2026"));
-  let installing = false;
-
-  const render = (st: ReStatus | null, error?: string) => {
-    if (!st) {
-      clear(card, h("div.notice.err", error || "Could not check REA."), h("div", button("Check again", false)));
-      return;
-    }
-    const pill = st.ready ? h("span.pill.ok", "Ready") : h("span.pill.missing", "Not ready");
-    const version = st.installed ? `REA ${st.installed} installed` : "REA not installed";
-    const node = st.node ? `Node.js ${st.node_version || "?"}` : "Node.js not found";
-    const engine = st.engine ? `Engine: ${st.engine}` : "No native engine found";
-    const adds = st.components.filter((c) => c.needed);
-    const mb = Math.ceil(adds.reduce((n, c) => n + c.download_bytes, 0) / 1e6);
-    const complete = !!st.installed && !st.update_available && !adds.length;
-    const label = complete ? "Reinstall REA"
-      : !st.installed ? `Install${adds.length ? ` (${mb} MB more)` : ""}`
-      : st.update_available ? `Update to ${st.pinned}`
-      : `Install ${adds.map((c) => c.name).join(" and ")} (${mb} MB)`;
-    const canInstall = st.node_ok || st.components.some((c) => c.id === "node" && c.needed);
-    const have = st.components.filter((c) => c.installed).map((c) => `${c.name} ${c.installed}`);
-    clear(card,
-      h("div.inline", { style: "gap:calc(10px * var(--space));align-items:center" }, pill, h("span", `${version} \u00b7 ${node} \u00b7 ${engine}`)),
-      st.problems.length ? h("div.stack", { style: "gap:calc(4px * var(--space))" }, st.problems.map((p) => h("div.hint.err", p))) : null,
-      st.notes.length ? h("div.stack", { style: "gap:calc(4px * var(--space))" }, st.notes.map((n) => h("div.hint", n))) : null,
-      have.length ? h("div.hint", `Also installed by MakingRest: ${have.join(", ")}`) : null,
-      h("div.hint.mono", st.tools_dir),
-      h("div.inline", { style: "gap:calc(8px * var(--space))" }, button(label, true, !canInstall, complete), button("Check again", false)));
-  };
-
-  function button(text: string, install: boolean, disabled = false, reinstall = false): HTMLElement {
-    const b = h(`button.btn.${install ? "btn-dark" : "btn-line"}`, { disabled: disabled || installing, onclick: async () => {
-      if (install) {
-        installing = true;
-        b.textContent = "Installing\u2026 this can take several minutes";
-        b.setAttribute("disabled", "");
-        try { render(await api.reInstall(reinstall)); toast("Reverse engineering tools are installed"); }
-        catch (e) { render(null, errorText(e)); }
-        finally { installing = false; }
-      } else {
-        clear(card, h("span.hint", "Checking\u2026"));
-        api.reStatus().then((st) => render(st)).catch((e) => render(null, errorText(e)));
-      }
-    } }, text);
-    return b;
-  }
-
-  api.reStatus().then((st) => render(st)).catch((e) => render(null, errorText(e)));
-  return card;
 }
 
 function sourceText(p: Provider, store: string): { text: string; cls: string } {
@@ -325,7 +277,7 @@ function sourceText(p: Provider, store: string): { text: string; cls: string } {
 }
 
 function keysTab(s: Settings, done: (s: Settings) => void): HTMLElement {
-  const order = ["openrouter", "orcarouter", "silkcompute", "anthropic", "openai", "gemini", "venice", "uncensuredai"];
+  const order = ["openrouter", "orcarouter", "silkcompute", "venice", "uncensuredai"];
   const rank = (p: Provider) => { const i = order.indexOf(p.name); return i < 0 ? order.length + (LOCAL.includes(p.name) ? 1 : 0) : i; };
   const rows = s.providers.filter((p) => p.api_key_env).sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
   return h("div.stack", { style: "gap:calc(18px * var(--space));max-width:1040px" },
@@ -383,7 +335,7 @@ function keyRow(p: Provider, s: Settings, done: (s: Settings) => void, note?: st
     } finally { busy(testBtn, false, "Test"); }
   } }, "Test");
   input.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") saveBtn.click(); });
-  return h("div.key-row",
+  return h("div.key-row", { "data-key-provider": p.name },
     h("div.key-name", h("div.set-title", p.about), h("div.hint.mono", p.api_key_env), note ? h("div.hint", note) : null),
     h("div.key-state", h(`span.pill.${src.cls || "plain"}`, src.text)),
     h("div.key-edit", h("div.inline", input, saveBtn, removeBtn, testBtn), result));
@@ -414,7 +366,13 @@ function advancedTab(app: App, s: Settings, reload: () => void): HTMLElement {
       h("div", { style: "margin-top:calc(16px * var(--space))" },
         h("button.btn.btn-line", { onclick: () => api.openFolder(s.state_dir).catch((e) => toast(errorText(e), true)) }, "Open state folder"))),
     h("section",
-      h("div.section-title", h("span.num", "III"), h("h2", "config.toml")),
+      h("div.section-title", h("span.num", "III"), h("h2", "Welcome tour")),
+      h("p.mute", { style: "margin-bottom:calc(14px * var(--space));max-width:720px" },
+        "Walk through the harness, the remaining provider choices, cheat modes, and the menu tools again."),
+      h("div",
+        h("button.btn.btn-line", { type: "button", onclick: () => app.showOnboarding() }, "Show welcome tour"))),
+    h("section",
+      h("div.section-title", h("span.num", "IV"), h("h2", "config.toml")),
       h("p.mute", { style: "margin-bottom:calc(14px * var(--space));max-width:720px" },
         "The file the app and the command line both read. It is checked before saving, and a key written into it is refused. Sections: default_model, [run], [providers.NAME], [models.\"provider:model\"], [compaction], [memory]."),
       editor, err,

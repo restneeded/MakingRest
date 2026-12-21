@@ -5,8 +5,11 @@ use crate::catalog::{self, ProviderModels};
 use crate::defaults::{self, Defaults};
 use crate::keys::{self, TestResult};
 use crate::memory_view;
+use crate::menu_ai::{self, MenuAiRequest, MenuAiResult};
+use crate::readiness::{self as ready, ReadinessReport};
 use makingrest_core::paths;
 use makingrest_core::{draft, inbox};
+use makingrest_wbcore::menu::{self, MenuTemplate};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -386,7 +389,7 @@ async fn set_executor(
     let model = model.trim().to_string();
     if !model.contains(':') {
         return Err(
-            "The executor needs the form provider:model, such as anthropic:claude-haiku-5-5."
+            "The executor needs the form provider:model, such as openrouter:minimax/minimax-m4."
                 .into(),
         );
     }
@@ -419,7 +422,8 @@ async fn set_planner(
     let model = model.trim().to_string();
     if !model.contains(':') {
         return Err(
-            "The model needs the form provider:model, such as anthropic:claude-sonnet-5-5.".into(),
+            "The model needs the form provider:model, such as openrouter:minimax/minimax-m4."
+                .into(),
         );
     }
     let cli = state.cli()?;
@@ -477,6 +481,87 @@ async fn memory_projects(
     state: State<'_, AppState>,
 ) -> Result<Vec<memory_view::ProjectOut>, String> {
     memory_view::memory_projects(&state.state_dir)
+}
+
+#[tauri::command]
+async fn memory_overview(state: State<'_, AppState>) -> Result<memory_view::OverviewOut, String> {
+    memory_view::memory_overview(&state.state_dir)
+}
+
+#[tauri::command]
+async fn memory_games(
+    state: State<'_, AppState>,
+) -> Result<Vec<makingrest_memory::GameSummary>, String> {
+    memory_view::memory_games(&state.state_dir)
+}
+
+#[tauri::command]
+async fn memory_game(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<memory_view::GameDetailOut, String> {
+    memory_view::memory_game(&state.state_dir, &id)
+}
+
+#[tauri::command]
+async fn memory_game_update(
+    state: State<'_, AppState>,
+    id: String,
+    patch: makingrest_memory::GamePatch,
+) -> Result<memory_view::GameDetailOut, String> {
+    memory_view::memory_game_update(&state.state_dir, &id, &patch)
+}
+
+#[tauri::command]
+async fn memory_game_merge(
+    state: State<'_, AppState>,
+    keep: String,
+    other: String,
+) -> Result<memory_view::GameDetailOut, String> {
+    memory_view::memory_game_merge(&state.state_dir, &keep, &other)
+}
+
+#[tauri::command]
+async fn memory_fact_update(
+    state: State<'_, AppState>,
+    source: String,
+    id: i64,
+    op: String,
+) -> Result<String, String> {
+    memory_view::memory_fact_update(&state.state_dir, &source, id, &op)
+}
+
+#[tauri::command]
+async fn memory_unlinked_targets(
+    state: State<'_, AppState>,
+) -> Result<Vec<makingrest_memory::UnlinkedTarget>, String> {
+    memory_view::memory_unlinked_targets(&state.state_dir)
+}
+
+#[tauri::command]
+async fn memory_assign_target(
+    state: State<'_, AppState>,
+    hash: String,
+    game: String,
+) -> Result<String, String> {
+    memory_view::memory_assign_target(&state.state_dir, &hash, &game)
+}
+
+#[tauri::command]
+async fn memory_game_brief(
+    state: State<'_, AppState>,
+    id: String,
+    target_hash: Option<String>,
+) -> Result<makingrest_memory::GameBrief, String> {
+    memory_view::memory_game_brief(&state.state_dir, &id, target_hash.as_deref())
+}
+
+#[tauri::command]
+async fn memory_playbook(
+    state: State<'_, AppState>,
+    filters: memory_view::PlaybookFilters,
+) -> Result<Vec<backend::MemoryOut>, String> {
+    memory_view::memory_playbook(&state.state_dir, &filters)
 }
 
 /// Deletes all memory. Refused while a run is going, since the run has the database open.
@@ -599,6 +684,59 @@ async fn memory_add(
         args.push(project);
     }
     backend::run_cli(&cli, &args, &state.state_dir).map(|out| out.trim().to_string())
+}
+
+/// Every workbench tool and service, probed for Settings' "Ready to use" card.
+#[tauri::command]
+async fn readiness(state: State<'_, AppState>) -> Result<ReadinessReport, String> {
+    let dir = state.state_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || ready::report(&dir))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn menu_templates(state: State<'_, AppState>) -> Result<Vec<MenuTemplate>, String> {
+    menu::list_templates(&state.state_dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn menu_template_get(state: State<'_, AppState>, id: String) -> Result<MenuTemplate, String> {
+    menu::load_template(&state.state_dir, &id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn menu_template_save(
+    state: State<'_, AppState>,
+    template: MenuTemplate,
+) -> Result<MenuTemplate, String> {
+    menu::save_template(&state.state_dir, &template).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn menu_template_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    menu::delete_template(&state.state_dir, &id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn menu_template_duplicate(
+    state: State<'_, AppState>,
+    id: String,
+    name: Option<String>,
+) -> Result<MenuTemplate, String> {
+    menu::duplicate_template(&state.state_dir, &id, name.as_deref()).map_err(|e| e.to_string())
+}
+
+/// Asks the configured default model to describe or edit an overlay menu template.
+#[tauri::command]
+async fn menu_ai_chat(
+    state: State<'_, AppState>,
+    request: MenuAiRequest,
+) -> Result<MenuAiResult, String> {
+    let dir = state.state_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || menu_ai::chat(&dir, &request))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -724,9 +862,6 @@ async fn list_monitors() -> Result<Vec<makingrest_control::Monitor>, String> {
     let mut desktop = makingrest_control::native_desktop().map_err(|e| e.to_string())?;
     desktop.monitors().map_err(|e| e.to_string())
 }
-
-/// Set while an REA install runs, so a second click does not start another.
-static RE_INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Pending agent pairing attempts, keyed by endpoint, while the code is displayed.
 static AGENT_PAIRING: std::sync::OnceLock<
@@ -876,45 +1011,71 @@ async fn agent_unpair(
     Ok(serde_json::json!({"unpaired": true}))
 }
 
-/// Whether REA, the reverse engineering backend, is ready: `makingrest re status`.
+/// Permanently deletes one stopped run: its run folder, executor folders, and task rows.
 #[tauri::command]
-async fn re_status(state: State<'_, AppState>) -> Result<Value, String> {
-    re_cli(&state, "status").await
-}
-
-/// Sets up REA and what it needs: `makingrest re install`. Takes minutes, longer when it
-/// downloads Ghidra.
-#[tauri::command]
-async fn re_install(state: State<'_, AppState>, reinstall: bool) -> Result<Value, String> {
-    use std::sync::atomic::Ordering;
-    if RE_INSTALLING.swap(true, Ordering::SeqCst) {
-        return Err("An install is already running.".into());
+async fn delete_run(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<backend::DeleteRunOut, String> {
+    let live = state.live(&id);
+    let dir = state.state_dir.clone();
+    let run_id = id.clone();
+    let out =
+        tauri::async_runtime::spawn_blocking(move || backend::delete_run(&dir, &run_id, live))
+            .await
+            .map_err(|e| e.to_string())??;
+    if out.removed {
+        state
+            .launched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
     }
-    let result = re_cli(
-        &state,
-        if reinstall {
-            "install --reinstall"
-        } else {
-            "install"
-        },
-    )
-    .await;
-    RE_INSTALLING.store(false, Ordering::SeqCst);
-    result
+    Ok(out)
 }
 
-async fn re_cli(state: &AppState, action: &str) -> Result<Value, String> {
-    let cli = state.cli()?;
-    let state_dir = state.state_dir.clone();
-    let mut args = vec!["re".to_string()];
-    args.extend(action.split(' ').map(str::to_string));
-    args.push("--json".to_string());
-    tauri::async_runtime::spawn_blocking(move || {
-        let out = backend::run_cli(&cli, &args, &state_dir)?;
-        serde_json::from_str(&out).map_err(|e| format!("could not read the REA status: {e}"))
+/// Deletes every stopped run. Live runs are skipped and reported back.
+#[tauri::command]
+async fn clear_runs(state: State<'_, AppState>) -> Result<backend::ClearRunsOut, String> {
+    let dir = state.state_dir.clone();
+    let mut candidates = backend::run_ids(&dir);
+    for id in state
+        .launched
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+    {
+        if !candidates.contains(id) {
+            candidates.push(id.clone());
+        }
+    }
+    let live: std::collections::HashSet<String> =
+        candidates.into_iter().filter(|id| state.live(id)).collect();
+    let out = tauri::async_runtime::spawn_blocking(move || {
+        backend::clear_runs(&dir, |id| live.contains(id))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    {
+        let mut launched = state.launched.lock().unwrap_or_else(|e| e.into_inner());
+        for id in &out.removed {
+            launched.remove(id);
+        }
+    }
+    Ok(out)
+}
+
+/// The tools and guidance a run will get for its mode, game, menu, and goal choices.
+/// Uses the same resolver the CLI uses, so the New Run preview matches the run.
+#[tauri::command]
+async fn tool_profile(
+    state: State<'_, AppState>,
+    request: backend::ToolProfileRequest,
+) -> Result<backend::ProfilePreviewOut, String> {
+    let dir = state.state_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || backend::profile_preview(&dir, &request))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Flashes each monitor's number on that monitor.
@@ -947,6 +1108,8 @@ pub fn run_app() {
             overview,
             list_runs,
             run_detail,
+            delete_run,
+            clear_runs,
             watch_run,
             run_draft,
             screenshot,
@@ -963,6 +1126,16 @@ pub fn run_app() {
             memory_history,
             memory_add,
             memory_projects,
+            memory_overview,
+            memory_games,
+            memory_game,
+            memory_game_update,
+            memory_game_merge,
+            memory_fact_update,
+            memory_unlinked_targets,
+            memory_assign_target,
+            memory_game_brief,
+            memory_playbook,
             memory_update,
             memory_wipe,
             memory_set_scope,
@@ -987,13 +1160,19 @@ pub fn run_app() {
             open_folder,
             list_monitors,
             identify_monitors,
-            re_status,
-            re_install,
+            tool_profile,
             agent_status,
             agent_copy,
             agent_pair_start,
             agent_pair_confirm,
             agent_unpair,
+            readiness,
+            menu_templates,
+            menu_template_get,
+            menu_template_save,
+            menu_template_delete,
+            menu_template_duplicate,
+            menu_ai_chat,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Resized(_) = event {

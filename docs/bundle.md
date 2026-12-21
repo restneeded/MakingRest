@@ -7,7 +7,7 @@ Status: research and plan only. No file outside `docs/` was changed.
 ## 1. Rules
 
 - Everything ships in the installer payload. **All listed tools are `bundle`; there are zero `fetch` rows at v1.** Licenses are treated as non-blocking per the user's direction. The fetch-and-cache path still exists for a future tool that cannot be bundled, and for repairing a missing payload file.
-- No runtime PATH lookup and no presence check. A tool path is resolved from the install root through `payload/manifest.json`. The callers that do use PATH today are listed in `docs/plan.md` §3 and get a payload seam.
+- No runtime PATH lookup and no presence check. A tool path is resolved from the install root through `payload/manifest.json`. The callers that do use PATH today are listed in `docs/plan.md` Â§3 and get a payload seam.
 - Payload content is versioned and hash-manifested. Verification is **lazy per tool**: the manifest may be read cheaply, but a tool tree is hashed only on its first use in a process. Startup, the app overview, and `makingrest --version` never hash a tool tree.
 - Detection at run time is about the target only: process, architecture, anti-cheat class, admin state, capture device, card, and agent. It never asks "is Ghidra installed?", "is Node on PATH?", or "does x64dbg exist?".
 - The initial install root is the NSIS `currentUser` directory (`$INSTDIR`), which is also the default state dir on Windows (`%LOCALAPPDATA%\MakingRest`). `VERIFIED` (`crates/makingrest-core/src/paths.rs:14-44`, `crates/makingrest-app/tauri.conf.json:60-69`; the NSIS default `$INSTDIR` is `INFERRED` from Tauri's `currentUser` mode and the existing `bin\` layout).
@@ -32,8 +32,6 @@ payload/
     x64dbg/
     ghidra/
     jdk/
-    node/
-    rea/
     frida/
     il2cppdumper/
     dnspyex/
@@ -61,7 +59,7 @@ payload/
   licenses/                           # notices for bundled tools; not a redistribution gate
 ```
 
-`cache/` is **not** in the payload tree. Fetched items, if any are added later, live at `%LOCALAPPDATA%\MakingRest\cache\payload\<payload_version>\<tool>\` and are verified with the same entry hash. `payload_version` is the workspace version plus a payload revision, for example `1.0.0+payload.1` (`VERIFIED` workspace version `1.0.0` at `Cargo.toml:5`).
+`cache/` is **not** in the payload tree. Fetched items, if any are added later, live at `%LOCALAPPDATA%\MakingRest\cache\payload\<payload_version>\<tool>\` and are verified with the same entry hash. `payload_version` is the workspace version plus a payload revision, for example `1.3.5+payload.1` (`VERIFIED` workspace version `1.3.5` at `Cargo.toml:5`).
 
 **Placement decisions**
 
@@ -77,27 +75,27 @@ payload/
 ```json
 {
   "schema": 1,
-  "payload_version": "1.0.0+payload.1",
+  "payload_version": "1.3.5+payload.1",
   "target": "x86_64-pc-windows-msvc",
   "generated_at": "2026-12-20T00:00:00Z",
   "entries": {
     "makingrest-wb": {
-      "version": "1.0.0",
+      "version": "1.3.5",
       "kind": "file",
       "path": "bin/makingrest-wb.exe",
       "bytes": 12345678,
-      "sha256": "…",
+      "sha256": "â€¦",
       "entry": "bin/makingrest-wb.exe",
       "source": "bundle",
       "runtime": []
     },
     "makingrest-agent": {
-      "version": "1.0.0",
+      "version": "1.3.5",
       "protocol": 1,
       "kind": "file",
       "path": "bin/makingrest-agent.exe",
       "bytes": 9345678,
-      "sha256": "…",
+      "sha256": "â€¦",
       "entry": "bin/makingrest-agent.exe",
       "source": "bundle",
       "runtime": []
@@ -108,7 +106,7 @@ payload/
       "path": "tools/ghidra",
       "entry": "tools/ghidra/support/analyzeHeadless.bat",
       "bytes": 1234567890,
-      "sha256_tree": "…",
+      "sha256_tree": "â€¦",
       "digest_alg": "sha256-tree-v1",
       "source": "bundle",
       "runtime": ["jdk"],
@@ -140,7 +138,7 @@ Every requested row is below. `Verdict` is one word. Download and installed size
 
 | Tool | Pin | Verdict | Download | Installed | Invocation shape | Required runtimes |
 | --- | --- | --- | ---: | ---: | --- | --- |
-| Cheat Engine + Lua | CE 7.5 fork `mr.1`, embedded Lua | bundle | ~50 MB (I) | ~150 MB (I) | `tools\cheat-engine\makingrest-ce.exe --bridge`; harness sends Lua over the CE bridge named pipe; window hidden | None; static runtime. Optional renamed DBK driver (see §8). |
+| Cheat Engine + Lua | CE 7.5 fork `mr.1`, embedded Lua | bundle | ~50 MB (I) | ~150 MB (I) | `tools\cheat-engine\makingrest-ce.exe --bridge`; harness sends Lua over the CE bridge named pipe; window hidden | None; static runtime. Optional renamed DBK driver (see Â§8). |
 | x64dbg | snapshot `2026.05.27` | bundle | 30.1 MB (V) | ~110 MB (I) | `x64dbg.exe` / script file for debugger and hardware-watchpoint work | None; portable. |
 | Ghidra headless | `12.2` | bundle | 569,712,708 B (V) | ~1.2 GB (I) | `tools\ghidra\support\analyzeHeadless.bat <project> <name> -import <binary> -postScript <script>` | JDK 25, bundled (`runtime: ["jdk"]`). |
 | Frida | `17.32.1` (`frida-inject`) | bundle | 27.1 MB xz (V) | ~60 MB (I) | `frida-inject.exe -p <pid> -s <script.js> --runtime=qjs` for the produced cheat or explicit inspection | None; embedded JS runtime. |
@@ -164,17 +162,15 @@ Every requested row is below. `Verdict` is one word. Download and installed size
 
 | Tool | Pin | Verdict | Download | Installed | Invocation shape | Required runtimes |
 | --- | --- | --- | ---: | ---: | --- | --- |
-| Node.js | `26.15.0` | bundle | 41,178,511 B (V) | ~110 MB (I) | `tools\node\node.exe`; runs bundled REA script | None. `VERIFIED` (`makingrest-re/src/components.rs:31-41`). |
-| Eclipse Temurin JDK | `25.0.5.1+2` | bundle | 141,295,462 B (V) | ~350 MB (I) | `tools\jdk\bin\java.exe` for Ghidra | None. `VERIFIED` (`components.rs:43-51`). |
-| REA (`rea-agents`) | `7.1.0` | bundle | ~100 MB (I) | ~300 MB (I) | `node.exe tools\rea\node_modules\rea-agents\scripts\rea.mjs`; existing RE mode | Node.js. Package unpacked size 208,246,571 B `VERIFIED` from npm metadata. |
+| Eclipse Temurin JDK | `25.0.5.1+2` | bundle | 141,295,462 B (V) | ~350 MB (I) | `tools\jdk\bin\java.exe` for Ghidra | None. `VERIFIED` (`payload/pins.toml`). |
 | Dokany | `2.3.1.1000` | bundle | 8.8 MB x64 MSI (V) | ~20 MB (I) | Installed only when MemProcFS mount mode is chosen; requires elevation | Windows kernel driver. Without it use MemProcFS `vmm.dll` API. |
 | Windows x64 sysroot | mingw-w64/UCRT subset, pinned commit | bundle | ~100 MB (I) | ~350 MB (I) | `-isystem payload\sysroot\win-x64\include`; import libs via manifest `LIB` | None. Needed for the "no tool installed" build promise. |
-| `makingrest-wb` | `1.0.0` workspace | bundle | ~10–20 MB (I) | same | `payload\bin\makingrest-wb.exe <subcommand>` | None; static CRT. |
-| `makingrest-agent` | `1.0.0`, protocol `1` | bundle | ~8–12 MB (I) | same | `payload\bin\makingrest-agent.exe`; copied to paired machine | None; static CRT. |
+| `makingrest-wb` | `1.3.5` workspace | bundle | ~10â€“20 MB (I) | same | `payload\bin\makingrest-wb.exe <subcommand>` | None; static CRT. |
+| `makingrest-agent` | `1.3.5`, protocol `1` | bundle | ~8â€“12 MB (I) | same | `payload\bin\makingrest-agent.exe`; copied to paired machine | None; static CRT. |
 
 **Size and invocation notes**
 
-- `VERIFIED` size sources: Ghidra/JDK/Node/REA from `crates/makingrest-re/src/components.rs:31-66` and npm metadata; x64dbg 30.1 MB, Frida `frida-inject` 27.1 MB xz, Il2CppDumper 10.7 MB, dnSpyEx 94.9 MB, UE4SS 8.4 MB, Dumper-7 1.5 MB, Zircon 4.2 MB, LIEF-rs 18.5 MB, capstone 5.7 MB, DIE 20.1 MB, LLVM 21.1.0 installer 357.0 MB, MemProcFS 6.5 MB, LeechCore 0.5 MB, DMALibrary 1.4 MB repo, Dokany 8.8 MB from GitHub release metadata fetched 2026-12-20.
+- `VERIFIED` size sources: Ghidra and JDK from `payload/pins.toml` and the 1.3.5 staged payload; x64dbg 30.1 MB, Frida `frida-inject` 27.1 MB xz, Il2CppDumper 10.7 MB, dnSpyEx 94.9 MB, UE4SS 8.4 MB, Dumper-7 1.5 MB, Zircon 4.2 MB, LIEF-rs 18.5 MB, capstone 5.7 MB, DIE 20.1 MB, LLVM 21.1.0 installer 357.0 MB, MemProcFS 6.5 MB, LeechCore 0.5 MB, DMALibrary 1.4 MB repo, Dokany 8.8 MB from GitHub release metadata fetched 2026-12-20. Version 1.3.5 removes the Node.js and REA rows; analysis runs directly on Ghidra, the JDK, dnSpyEx, capstone, Detect It Easy, and local PE/crash readers.
 - LLVM's 357 MB installer is not the shipping shape. The payload stage should contain only `clang++.exe`, `lld-link.exe`, the clang resource directory, required DLLs, and `llvm-pdbutil`/`llvm-readobj` if used, not all LLVM tools and docs. Trim before measuring the ceiling.
 - `frida-inject` is the standalone release asset; `frida-tools` and Python are not bundled. `frida-inject` can attach for the produced cheat or an explicit inspection; the harness's default memory path never injects.
 - Zircon's external CLI is the default engine-dump route because it can dump Unreal, IL2CPP, and Mono from outside the process (`VERIFIED` upstream README, `zircon dump --pid` examples). `zircon.dll` and `zircon inject` are shipped for the produced cheat.
@@ -225,9 +221,9 @@ NSIS changes (`crates/makingrest-app/installer/hooks.nsh`):
 - Tauri's existing `signCommand` remains responsible for `makingrest-app.exe`, `bin\makingrest.exe`, `bin\makingrest-helper.exe`, and the NSIS setup executable (`scripts/build-installer.ps1:57-60`).
 - **The agent is signed separately in the same build step.** It must be signed even if it is not launched from the installer because it is copied out and run on another machine. The same `MAKINGREST_SIGN_COMMAND` can sign it; the hash in the manifest is computed after signing. If no command is set, the manifest records the unsigned hash and the UI shows "unsigned build".
 - SmartScreen exposure:
-  - The unsigned **installer** is the highest exposure: a downloaded `*-setup.exe` carries Mark-of-the-Web and can show "Windows protected your PC". Current README already states the installer is unsigned; the SmartScreen story is "More info → Run anyway" until a certificate is configured.
+  - The unsigned **installer** is the highest exposure: a downloaded `*-setup.exe` carries Mark-of-the-Web and can show "Windows protected your PC". Current README already states the installer is unsigned; the SmartScreen story is "More info â†’ Run anyway" until a certificate is configured.
   - Files extracted by NSIS from a downloaded installer generally inherit no per-file MOTW (`INFERRED`), so bundled tools launched by the harness usually do not trigger SmartScreen individually. Tools launched from `payload\bin` are still unsigned, so reputation and policies that block unsigned binaries can affect them.
-  - The **agent** can carry MOTW if downloaded directly or copied from a browser-downloaded zip. If the harness writes the exe bytes from its installed payload to a folder, the copy has no MOTW (`INFERRED` Windows behavior). The DMA panel should show the SHA-256 and version so the user can verify the copy. If published as a separate zip, tell the user to use "More info → Run anyway" while unsigned.
+  - The **agent** can carry MOTW if downloaded directly or copied from a browser-downloaded zip. If the harness writes the exe bytes from its installed payload to a folder, the copy has no MOTW (`INFERRED` Windows behavior). The DMA panel should show the SHA-256 and version so the user can verify the copy. If published as a separate zip, tell the user to use "More info â†’ Run anyway" while unsigned.
   - Signing the agent with the same Authenticode command removes the unknown-publisher prompt on machines with a trusted chain; timestamping is essential (`/tr ... /td sha256` as in the existing comment). Reputation still has to accumulate.
   - The agent's own installer/uninstaller shortcuts point to the signed exe, so shortcut target integrity follows the exe.
 
@@ -237,12 +233,12 @@ These are payload estimates after staging the release assets. `(I)` because they
 
 | Configuration | Installer payload (compressed) | On-disk payload | Notes |
 | --- | ---: | ---: | --- |
-| Without decompiler (no Ghidra, JDK, Node, REA) | ~0.65–0.80 GB | ~2.1–2.7 GB | LLVM at full upstream size is ~1.4 GB on disk and dominates. |
-| With decompiler (Ghidra + JDK + Node + REA) | ~1.4–1.6 GB | ~4.0–4.7 GB | Ghidra is 569.7 MB compressed; JDK 141.3 MB; Node 41.2 MB; REA adds ~300 MB on disk. |
-| With `makingrest-agent` | +~8–12 MB | +~8–12 MB in payload, +~8–12 MB on the game PC | The agent is one static exe plus a few KB of config/log on the paired machine. |
-| Pruned LLVM (clang++, lld-link, resource headers, minimal LLVM tools only) | subtract ~0.15–0.25 GB | subtract ~0.9–1.1 GB | Recommended; still need the bundled x64 sysroot. |
+| Without decompiler (no Ghidra, JDK) | ~0.65-0.80 GB | ~2.1-2.7 GB | LLVM at full upstream size is ~1.4 GB on disk and dominates. |
+| With decompiler (Ghidra + JDK) | ~1.3-1.5 GB | ~3.6-4.3 GB | Ghidra is 569.7 MB compressed; JDK 141.3 MB. Version 1.3.5 removes Node (41.2 MB compressed) and REA (~300 MB on disk). |
+| With `makingrest-agent` | +~8â€“12 MB | +~8â€“12 MB in payload, +~8â€“12 MB on the game PC | The agent is one static exe plus a few KB of config/log on the paired machine. |
+| Pruned LLVM (clang++, lld-link, resource headers, minimal LLVM tools only) | subtract ~0.15â€“0.25 GB | subtract ~0.9â€“1.1 GB | Recommended; still need the bundled x64 sysroot. |
 
-The installer currently uses NSIS compression and the app itself was not size-measured in this research. A **payload size ceiling blocker** remains: a 1.4–1.6 GB installer with a ~4 GB unpack is heavy for a per-user install and makes CI artifact upload/install slow. The first mitigation is trimming LLVM; the second is splitting optional decompiler content, but "everything ships" keeps it in the main payload unless a ceiling is set.
+The installer currently uses NSIS compression and the app itself was not size-measured in this research. A **payload size ceiling blocker** remains: a 1.4â€“1.6 GB installer with a ~4 GB unpack is heavy for a per-user install and makes CI artifact upload/install slow. The first mitigation is trimming LLVM; the second is splitting optional decompiler content, but "everything ships" keeps it in the main payload unless a ceiling is set.
 
 ## 8. Stealth Cheat Engine Payload
 
@@ -270,7 +266,7 @@ The fork is built in CI on Windows with pinned Lazarus/FPC (not shipped to users
 
 ## 9. Bundle Blockers
 
-- **Payload ceiling:** ~1.4–1.6 GB installer with the decompiler; LLVM full install is ~1.4 GB on disk. Trim LLVM and prune Ghidra modules, or accept the size.
+- **Payload ceiling:** ~1.4â€“1.6 GB installer with the decompiler; LLVM full install is ~1.4 GB on disk. Trim LLVM and prune Ghidra modules, or accept the size.
 - **Stealth CE build and driver signing:** editing CE means rebuilding Delphi/Lazarus sources; editing the DBK driver means re-signing it or test-signing, because renaming a signed `.sys` leaves its hash intact. A kernel anti-cheat that hashes `dbk64.sys` will still see stock CE unless the driver is rebuilt and signed or not loaded.
 - **Windows SDK headers for clang:** clang alone is not a complete build environment. The bundled `sysroot\win-x64` must be created and tested on a clean Windows image with no Visual Studio.
 - **Dokany/CE driver need elevation:** the harness itself installs per user, but a MemProcFS mount and a kernel read driver need an admin step. Offer it at DMA/driver setup; typed fallback is `vmm.dll` API or process-handle reads.

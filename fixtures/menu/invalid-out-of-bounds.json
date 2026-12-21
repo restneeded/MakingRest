@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "id": "fixture-out-of-bounds",
+  "name": "Fixture out of bounds",
+  "canvas": {
+    "width": 460,
+    "height": 560
+  },
+  "style": {
+    "background": "#0E0E10",
+    "panel": "#17171A",
+    "text": "#F2F2F0",
+    "accent": "#D7C7A3",
+    "radius": 6,
+    "opacity": 0.94
+  },
+  "widgets": [
+    {
+      "id": "too-wide",
+      "kind": "label",
+      "label": "This label hangs off the right edge",
+      "x": 420,
+      "y": 40,
+      "w": 120,
+      "h": 28
+    }
+  ]
+}

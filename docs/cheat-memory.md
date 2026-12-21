@@ -1,0 +1,87 @@
+# Cheat memory
+
+MakingRest 1.3 makes the game and its target binary the centre of memory for cheat work. Knowledge learned about a binary lives in structured targets, facts, recipes, and crashes, and the desktop Memory tab shows that knowledge, what a run will be told, and what a run actually used.
+
+## What memory stores
+
+There are two physical stores behind one read model:
+
+- `memory.db` holds generic records (lessons, facts, failures, wins, decisions, preferences), their evidence and history, binary analysis facts (`re_facts`), crashes (`re_crashes`), evidence ids (`re_evidence`), and the game tables (`games`, `game_targets`).
+- `binary.db` in the state folder holds versioned binary facts with revisions and source provenance, keyed by the target SHA-256.
+
+`TargetMemory` in `makingrest-memory` reads both and merges them. A fact from `binary.db` and a fact from analysis findings about the same key are both visible with their source badge. Confirmed facts outrank observed, observed outrank inferred, and refuted facts stay visible but are not put in the brief.
+
+The schema is **v4**. Opening a v3 store backs it up once as `memory.db.bak-v3`, then adds the game tables, `game_id` and `target_hash` columns on records and candidates, and `stale`/`stale_reason` on analysis facts. Existing records, evidence, history, and injections are kept unchanged. Existing executable-like analysis targets are backfilled into games, grouped by normalized executable path first and unique executable name second; older target versions have their facts marked stale. Non-executable probes (notes, source files) stay unlinked.
+
+## Games, targets, scopes
+
+A **game profile** has an id, name, executable name, optional engine, anti-cheat, preferred mode, and notes. A game has one or more **target versions**, each keyed by the binary SHA-256 with its path, arch, size, optional version label, `is_current`, and first/last seen times.
+
+Records and candidates have `game_id` and `target_hash` links. New 1.3 scopes are:
+
+- `Scope::Game(id)`, stored as `game:<id>`: cheat facts, recipes, menus, and lessons for a game.
+- `Scope::Project(id)`: workspace records, unchanged from v2.
+- `Global`: records that apply everywhere.
+
+Cheat topics extend the original seven: `target`, `engine`, `anti_cheat`, `recipe`, `menu`, `tooling`. A recipe step is a game-scoped `Fact` record with `Topic::Recipe` and a slot (`wb.build`, `wb.launch`, `wb.verify`, `wb.menu`). No new record kind was added.
+
+## Automatic linking and capture
+
+When a run probes a binary (`re_probe`) or the workbench writes `session.json`, the target is linked to a game:
+
+- The executable path matches an existing game target first, then a unique executable name, otherwise a new profile is created from the executable stem.
+- A new hash for a game becomes current. Older target facts are marked stale with a reason, ready to confirm in **Needs a look**.
+- A remembered recipe command from a successful `$env:MAKINGREST_WB build|launch|verify|menu` command fills the matching `wb.*` recipe slot for the game. Other helper subcommands (`ce`, `mem`, `static`, `dump`, `goal`, `db`, `session`) fill `Topic::Tooling` slots. A later successful command replaces the older slot.
+- At run end, a pinned menu template fills `wb.menu`.
+- Failures, wins, corrections, self-admissions, and `memory_note` calls become game-scoped or target-linked while a game is active. `memory_note` accepts the new topics and `scope: "game"` (the default when a game is active); `scope: "project"` keeps a workspace note, and `scope: "global"` keeps a preference for everywhere.
+- Generic failures and wins written during the run are linked to the active game and target for the Memory tab.
+
+A game can be chosen before a run starts. The **Game** selector on New run (`--game <id|name|hash>` on the CLI) preloads the game's current target and brief. **Auto-detect from target** remains the default and injects the game brief the first time a probe or session establishes a target. Choosing **No game profile** (`--game none`) disables game brief injection and leaves notes on the workspace scope for that run. `makingrest resume --game ...` replaces the run's game; resuming without it keeps the stored one.
+
+## What a run sees
+
+The game brief is deterministic and rendered from stored data with no model call, capped at **500 tokens**.
+
+- At run start with a game selected it is injected as `InjectionPhase::Game` inside the existing `[memory]` start budget: workspace card first, then game brief, then the goal briefing with the remainder.
+- With auto-detect it is injected on the next request after the target is established. The same game+target is briefed once per run.
+- Order: profile, confirmed current facts (offsets/fields/bindings, signatures, structs/symbols), open crashes, recipe commands, game notes/lessons, other observed/inferred facts, then old-version facts marked `[old version]`. Omitted counts are logged.
+- The brief is stored in run state and included in the carry block after a compaction or fresh context.
+- Events record `phase: "game"`, `game`, `game_id`, `target_hash`, token count, included/omitted counts, and game-scoped record ids.
+
+`memory_search` searches target facts and crashes first when the run has a game or target, then generic records. Retrieval adds scope weights: target-linked records 1.3, game-scoped 1.15, project 1.0, global 0.8. The active game name and workbench mode are added to retrieval text.
+
+Token stats include a `game` phase in `MemoryTokens`, the CLI `memory stats`, the app run view, and the Memory Runs tab.
+
+## Desktop Memory tab
+
+The Memory tab is rebuilt around four views:
+
+- **Games** (default): searchable game list and game detail with editable profile, target versions, **Run preview** (the exact brief text and token count, stale markers, omitted counts, and workspace card preview), **Facts** grouped by offsets/fields/bindings, signatures, structs/symbols, findings/notes with source and version filters, conflict badges, and Confirm / Stale / Refute actions, **Recipe & lessons**, **Crashes**, and **Runs** linked to the game. Profiles can be renamed, updated, or merged.
+- **Playbook**: the record browser with filters for game, scope, kind, topic, retired state, and search. It keeps all record actions (pin, edit, change scope including `game:<id>`, merge, retire, restore, delete, purge, history) and exposes the workspace card editor under the Workspace filter.
+- **Runs**: goal, game/mode/target, phase budget including Game, the injected game brief and a current preview, target facts and crashes saved, records shown with outcomes, candidates with fates, and records written. Rows open the game, fact, crash, record, or run.
+- **Needs a look**: stale game versions, open crashes, unlinked targets (one-click assign to an existing or new game), observed/inferred facts to confirm, flagged/contradicted/misled records, global proposals, and changed imports.
+
+Header summary counts come from `memory_overview`. A **What a run sees** button previews any game's exact brief. Empty and error states explain what to do next, and the Games/Playbook layouts stack at narrow widths.
+
+## CLI
+
+New and extended commands:
+
+```text
+makingrest memory games
+makingrest memory game <id|name|hash>
+makingrest memory brief [--game <id|name|hash>]
+makingrest memory stale [--game <id|name|hash>]
+makingrest memory search <query>
+makingrest memory note "Player hp is at +0x10" --game demo --topic target
+makingrest memory --add "build needs the external template" --game demo --topic recipe
+makingrest memory scope 12 game:demo
+makingrest memory why <run id>          # now includes the game brief and target facts/crashes saved
+makingrest memory stats                 # now includes games, targets, stale facts, crashes, recipes, and game tokens
+```
+
+Run and resume accept `--game <id|name|hash>`.
+
+## Safety
+
+Memory stays data: no stored text grants permissions, changes tools, or skips checks. Recipe commands and briefs are rendered only from active/flagged records, confirmed or observed facts, and open crashes. Secrets are redacted on write as before. A missing `binary.db` is treated as an empty source, never an error. `Clean memory` in the app deletes the `memory.db` database, including game profiles and analysis facts; `binary.db` stays on disk.

@@ -53,6 +53,8 @@ fn candidate(trigger: &str, action: &str) -> NewCandidate {
     NewCandidate {
         run_id: "run-9".into(),
         project_id: Some(PROJECT.into()),
+        game_id: None,
+        target_hash: None,
         step: 2,
         origin: Origin::SelfAdmission,
         kind: RecordKind::Lesson,

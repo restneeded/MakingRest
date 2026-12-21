@@ -7,7 +7,7 @@
 //! one of the promotion rules holds. The sweep is in `tidy.rs`.
 
 use crate::candidates::{Candidate, CandidateState};
-use crate::sqlite::{backend, project_id_of};
+use crate::sqlite::{backend, game_id_of, project_id_of};
 use crate::{
     CheckKind, Confidence, Evidence, FixOutcome, MemoryError, MemoryStore, NEAR_DUPLICATE_JACCARD,
     Origin, PlatformTag, PredictionOutcome, RecordBody, RecordId, RecordKind, RecordMeta,
@@ -147,6 +147,9 @@ enum Settled {
 pub struct Proposed {
     pub run_id: String,
     pub project_id: Option<String>,
+    /// The game scope, when the record belongs to a game.
+    pub game_id: Option<String>,
+    pub target_hash: Option<String>,
     pub kind: RecordKind,
     pub origin: Origin,
     pub topic: Option<crate::Topic>,
@@ -201,14 +204,15 @@ impl SqliteStore {
         &self,
         column: &str,
         project_id: Option<&str>,
+        game_id: Option<&str>,
         value: &str,
     ) -> Result<Option<RecordId>, MemoryError> {
         let sql = format!(
-            "SELECT id FROM records WHERE project_id IS ?1 AND {column} = ?2 AND status IN ('active', 'flagged') ORDER BY id DESC LIMIT 1"
+            "SELECT id FROM records WHERE project_id IS ?1 AND game_id IS ?2 AND {column} = ?3 AND status IN ('active', 'flagged') ORDER BY id DESC LIMIT 1"
         );
         let id: Option<i64> = self
             .conn
-            .query_row(&sql, params![project_id, value], |row| row.get(0))
+            .query_row(&sql, params![project_id, game_id, value], |row| row.get(0))
             .optional()
             .map_err(backend)?;
         Ok(id.map(|id| RecordId(id as u64)))
@@ -244,25 +248,28 @@ impl SqliteStore {
             crate::redact(&proposed.action).as_str(),
         );
         let project = proposed.project_id.as_deref();
+        let game = proposed.game_id.as_deref();
         let mut evidence = proposed.evidence.clone();
         let run = Evidence::Run(proposed.run_id.clone());
         if !evidence.contains(&run) {
             evidence.push(run);
         }
-        if let Some(existing) = self.live_record_where("ckey", project, &ckey)? {
+        if let Some(existing) = self.live_record_where("ckey", project, game, &ckey)? {
             self.note_run(existing, &proposed.run_id)?;
             self.report_prediction(existing, PredictionOutcome::Confirmed, evidence)?;
             return Ok(Placed::Confirmed(existing));
         }
         let old_slot = match &proposed.slot {
-            Some(slot) => self.live_record_where("slot", project, slot)?,
+            Some(slot) => self.live_record_where("slot", project, game, slot)?,
             None => None,
         };
-        let scope = match &proposed.project_id {
-            Some(id) => Scope::Project(id.clone()),
-            None => Scope::Global,
+        let scope = match (&proposed.game_id, &proposed.project_id) {
+            (Some(id), _) => Scope::Game(id.clone()),
+            (None, Some(id)) => Scope::Project(id.clone()),
+            (None, None) => Scope::Global,
         };
         debug_assert_eq!(project_id_of(&scope), project);
+        debug_assert_eq!(game_id_of(&scope), game);
         let body = RecordBody {
             kind: proposed.kind,
             source: source_for(proposed.origin),
@@ -287,6 +294,8 @@ impl SqliteStore {
                 why: proposed.why.clone(),
                 paths: proposed.paths.clone(),
                 check: proposed.check.clone(),
+                game_id: proposed.game_id.clone(),
+                target_hash: proposed.target_hash.clone(),
             },
         };
         let confidence = if proposed.origin == Origin::Scan {
@@ -348,6 +357,7 @@ impl SqliteStore {
     fn neighbors(
         &self,
         project_id: Option<&str>,
+        game_id: Option<&str>,
         text: &str,
     ) -> Result<Vec<Neighbor>, MemoryError> {
         let terms: BTreeSet<String> = ckey_tokens(text).into_iter().collect();
@@ -363,11 +373,11 @@ impl SqliteStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT r.id, r.context, r.note, r.confidence, r.pinned, r.source FROM records_fts f JOIN records r ON r.id = f.rowid WHERE records_fts MATCH ?1 AND r.status IN ('active', 'flagged') AND ((?2 IS NOT NULL AND r.project_id = ?2) OR r.scope = 'global') ORDER BY f.rank LIMIT ?3",
+                "SELECT r.id, r.context, r.note, r.confidence, r.pinned, r.source FROM records_fts f JOIN records r ON r.id = f.rowid WHERE records_fts MATCH ?1 AND r.status IN ('active', 'flagged') AND ((?2 IS NOT NULL AND r.project_id = ?2) OR (?3 IS NOT NULL AND r.game_id = ?3) OR r.scope = 'global') ORDER BY f.rank LIMIT ?4",
             )
             .map_err(backend)?;
         let rows = stmt
-            .query_map(params![expr, project_id, NEIGHBORS], |row| {
+            .query_map(params![expr, project_id, game_id, NEIGHBORS], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -398,6 +408,8 @@ impl SqliteStore {
         Proposed {
             run_id: body.run_id.clone(),
             project_id: body.project_id.clone(),
+            game_id: body.game_id.clone(),
+            target_hash: body.target_hash.clone(),
             kind: body.kind,
             origin: body.origin,
             topic: body.topic,
@@ -532,8 +544,8 @@ impl SqliteStore {
         let record = self.get(win)?;
         let trigger: BTreeSet<String> = ckey_tokens(&record.body.context).into_iter().collect();
         let ids = self.ids(
-            "SELECT id FROM records WHERE kind = 'failure' AND status = 'active' AND project_id IS ?1",
-            params![record.project_id],
+            "SELECT id FROM records WHERE kind = 'failure' AND status = 'active' AND project_id IS ?1 AND game_id IS ?2",
+            params![record.project_id, record.game_id],
         )?;
         for id in ids {
             let failure = self.get(RecordId(id as u64))?;
@@ -593,9 +605,14 @@ impl SqliteStore {
             let body = &candidate.body;
             let project = body.project_id.clone();
             let project = project.as_deref();
+            let game = body.game_id.clone();
+            let game = game.as_deref();
+            let owner = game.or(project);
 
             // 1. The same canonical key: a repeat.
-            if let Some(existing) = self.live_record_where("ckey", project, &candidate.ckey)? {
+            if let Some(existing) =
+                self.live_record_where("ckey", project, game, &candidate.ckey)?
+            {
                 self.merge_candidate_into(existing, &candidate)?;
                 self.set_candidate_state(candidate.id, CandidateState::Merged)?;
                 report.merged.push((candidate.id, existing));
@@ -606,7 +623,7 @@ impl SqliteStore {
                 || body.origin == Origin::UserCorrection
                 || body.kind == RecordKind::Win
                 || body.origin == Origin::Scan
-                || self.recurred(project, &candidate.ckey)?;
+                || self.recurred(owner, &candidate.ckey)?;
 
             // 2. The same slot: a single valued fact, settled once the outcome is known.
             let mut settled = None;
@@ -614,7 +631,7 @@ impl SqliteStore {
                 if !run_end {
                     continue;
                 }
-                if let Some(old) = self.live_record_where("slot", project, slot)? {
+                if let Some(old) = self.live_record_where("slot", project, game, slot)? {
                     settled = Some(self.settle_slot(old, &candidate, verified, &mut report)?);
                 }
             }
@@ -624,7 +641,7 @@ impl SqliteStore {
             let mut related = Vec::new();
             if settled.is_none() {
                 let text = format!("{} {}", body.trigger, body.action);
-                let neighbors = self.neighbors(project, &text)?;
+                let neighbors = self.neighbors(project, game, &text)?;
                 let negated = is_negated(&body.action);
                 let opposite = neighbors
                     .iter()
@@ -665,14 +682,14 @@ impl SqliteStore {
                 None => {
                     if run_end {
                         self.set_candidate_state(candidate.id, CandidateState::Dropped)?;
-                        self.remember_dropped(project, &candidate.ckey)?;
+                        self.remember_dropped(owner, &candidate.ckey)?;
                         report.dropped.push(candidate.id);
                         report.weak.push(candidate.id);
                     }
                     continue;
                 }
             };
-            self.forget_dropped(project, &candidate.ckey)?;
+            self.forget_dropped(owner, &candidate.ckey)?;
             match placed {
                 Placed::Confirmed(id) => {
                     self.set_candidate_state(candidate.id, CandidateState::Merged)?;
@@ -723,6 +740,8 @@ mod tests {
         NewCandidate {
             run_id: run.into(),
             project_id: Some("p".into()),
+            game_id: None,
+            target_hash: None,
             step: 2,
             origin,
             kind,

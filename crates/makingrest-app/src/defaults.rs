@@ -1,7 +1,7 @@
 //! The run defaults the Settings screen edits. They live in config.toml, in the top level
-//! `default_model`, the `[run]` section, `[compaction]`, `[memory]`, and `[re]`, so the CLI and
+//! `default_model`, the `[run]` section, `[compaction]`, `[memory]`, and `[workbench]`, so the CLI and
 //! the app start runs the same way. Saving edits the file in place and keeps everything else in it,
-//! comments included.
+//! comments included. Legacy `[re]` keys are left as they are.
 
 use crate::backend::{config_path, load_config};
 use makingrest_core::MemoryBudgets;
@@ -60,9 +60,6 @@ pub struct Defaults {
     /// low, normal, or high, which scale all five budgets, or custom when the file has
     /// numbers of its own. Saving custom leaves the numbers alone.
     pub memory_budget: String,
-    /// Runs get the reverse engineering tools, from `[re] enabled`. Off by default, so
-    /// normal runs carry none of them.
-    pub re_mode: bool,
     /// Default cheat mode from `[workbench] mode`: external, internal, or dma.
     pub workbench_mode: String,
 }
@@ -96,7 +93,6 @@ impl Default for Defaults {
             capture_wins: true,
             scan_project: true,
             memory_budget: "normal".into(),
-            re_mode: false,
             workbench_mode: "external".into(),
         }
     }
@@ -179,7 +175,6 @@ pub fn read(state_dir: &Path) -> Result<Defaults, String> {
         capture_wins: config.memory.capture_wins != Some(false),
         scan_project: config.memory.scan_project != Some(false),
         memory_budget: budget_level(&config.memory),
-        re_mode: config.re.enabled == Some(true),
         workbench_mode: config
             .workbench
             .mode
@@ -342,9 +337,8 @@ pub fn apply(raw: &str, d: &Defaults) -> Result<String, String> {
             }
         }
     }
-    // Only `enabled` is the Settings screen's; the other [re] keys are left as they are.
-    set_flag(section(&mut doc, "re")?, "enabled", d.re_mode);
-    // Only `mode` is the Settings screen's; other [workbench] keys are left as they are.
+    // Legacy `[re]` keys are left as they are; only `mode` is the Settings screen's in
+    // the workbench section.
     {
         let mode = d.workbench_mode.trim();
         if !matches!(mode, "" | "external" | "internal" | "dma") {
@@ -569,9 +563,9 @@ path = \"mem.db\"",
 
     #[test]
     fn effort_for_each_model_writes_its_role_key_and_reads_back() {
-        let raw = "[roles]\nexecutor = \"anthropic:claude-haiku-5-5\"\n";
+        let raw = "[roles]\nexecutor = \"venice:venice-uncensored-1-2\"\n";
         let d = Defaults {
-            executor: Some("anthropic:claude-haiku-5-5".into()),
+            executor: Some("venice:venice-uncensored-1-2".into()),
             effort: Some("High".into()),
             executor_effort: Some("low".into()),
             ..Default::default()
@@ -607,24 +601,20 @@ path = \"mem.db\"",
     }
 
     #[test]
-    fn re_mode_writes_only_its_own_key() {
-        let raw = "[re]\nghidra = \"C:/ghidra\"\n";
-        let on = Defaults {
-            re_mode: true,
-            ..Default::default()
-        };
-        let text = apply(raw, &on).unwrap();
+    fn defaults_leave_existing_re_keys_alone() {
+        let raw = "[re]\nenabled = true\nghidra = \"C:/ghidra\"\n";
+        let text = apply(raw, &Defaults::default()).unwrap();
         let config = Config::parse(&text).unwrap();
+        // The legacy keys stay readable and untouched; no new `enabled` is written.
         assert_eq!(config.re.enabled, Some(true));
         assert_eq!(config.re.ghidra.as_deref(), Some(Path::new("C:/ghidra")));
-        let off = apply(&text, &Defaults::default()).unwrap();
-        let config = Config::parse(&off).unwrap();
-        assert_eq!(config.re.enabled, None);
-        assert!(config.re.ghidra.is_some());
-        // With nothing else in it, the section goes away.
+        // With nothing in it, the section goes away.
         assert!(!apply("", &Defaults::default()).unwrap().contains("[re]"));
         let dir = tempfile::tempdir().unwrap();
-        assert!(save(dir.path(), &on).unwrap().re_mode);
+        assert_eq!(
+            save(dir.path(), &Defaults::default()).unwrap(),
+            Defaults::default()
+        );
     }
 
     #[test]

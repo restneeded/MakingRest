@@ -56,9 +56,9 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
         payload_revision: Some(3),
         entries,
     };
-    let manifest = Manifest::from_pins(&pins, &payload_dir, "1.0.0", false).unwrap();
+    let manifest = Manifest::from_pins(&pins, &payload_dir, "1.3.5", false).unwrap();
     assert_eq!(manifest.schema, MANIFEST_SCHEMA);
-    assert_eq!(manifest.payload_version, "1.0.0+payload.3");
+    assert_eq!(manifest.payload_version, "1.3.5+payload.3");
     manifest.write(&payload_dir.join("manifest.json")).unwrap();
     (dir, root)
 }
@@ -218,9 +218,9 @@ fn missing_staged_file_blocks_manifest_generation_unless_allowed() {
         payload_revision: Some(1),
         entries,
     };
-    let err = Manifest::from_pins(&pins, dir.path(), "1.0.0", false).unwrap_err();
+    let err = Manifest::from_pins(&pins, dir.path(), "1.3.5", false).unwrap_err();
     assert!(matches!(err, PayloadError::MissingFile { .. }));
-    let manifest = Manifest::from_pins(&pins, dir.path(), "1.0.0", true).unwrap();
+    let manifest = Manifest::from_pins(&pins, dir.path(), "1.3.5", true).unwrap();
     assert!(manifest.entries.is_empty());
     let _ = Path::new("x");
 }

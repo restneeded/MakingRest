@@ -1,15 +1,11 @@
-//! Local target probing, with no REA round trip.
-//!
-//! `probe` says what a target is (PE, .NET, ELF, Mach-O, Android package, Electron or
-//! Unity app, JavaScript, minidump), its architecture and SHA-256, and which REA tool
-//! families it needs. For PE files it also reads sections, imports, and exports
-//! directly, which answers most first questions about a Windows binary in one call.
+//! Local target probing. `probe` says what a target is (PE, .NET, ELF, Mach-O,
+//! minidump, archive, JavaScript), its architecture and SHA-256. For PE files it also
+//! reads sections, imports, exports, load configuration, resources, and entropy
+//! directly, which answers most first questions about a Windows binary.
 
-use crate::catalog::Family;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -47,7 +43,6 @@ pub struct Probe {
     pub arch: Option<String>,
     /// Facts found on the way, such as "Unity (Mono)" or "Electron".
     pub notes: Vec<String>,
-    pub families: BTreeSet<Family>,
     /// The program inside a folder that was hashed and should be analysed.
     pub main_binary: Option<PathBuf>,
 }
@@ -75,7 +70,6 @@ pub fn probe(path: &Path) -> Result<Probe, String> {
         sha256: hash_file(path)?,
         arch: None,
         notes: Vec::new(),
-        families: BTreeSet::new(),
         main_binary: None,
     };
     let ext = path
@@ -89,28 +83,24 @@ pub fn probe(path: &Path) -> Result<Probe, String> {
                 probe.arch = Some(pe.machine_name().into());
                 if pe.is_dotnet() {
                     probe.kind = TargetKind::DotnetAssembly;
-                    probe.families.insert(Family::Dotnet);
                     probe
                         .notes
                         .push(".NET assembly (CLR header present)".into());
                 } else {
                     probe.kind = TargetKind::Pe;
                 }
-                probe.families.insert(Family::Native);
                 if pe.is_dll() {
                     probe.notes.push("DLL".into());
                 }
             }
             Err(e) => {
                 probe.kind = TargetKind::Pe;
-                probe.families.insert(Family::Native);
                 probe.notes.push(format!("PE headers unreadable: {e}"));
             }
         }
         sibling_hints(path, &mut probe);
     } else if head.starts_with(b"\x7fELF") {
         probe.kind = TargetKind::Elf;
-        probe.families.insert(Family::Native);
         if head.len() > 19 {
             let little = head[5] == 1;
             let machine = if little {
@@ -132,31 +122,24 @@ pub fn probe(path: &Path) -> Result<Probe, String> {
         }
     } else if is_macho(head) {
         probe.kind = TargetKind::MachO;
-        probe.families.insert(Family::Native);
         probe.arch = Some(macho_arch(head));
     } else if head.starts_with(b"MDMP") {
         probe.kind = TargetKind::Minidump;
         probe.notes.push("crash dump: use re_crash_analyze".into());
     } else if head.starts_with(b"\0asm") {
         probe.kind = TargetKind::Wasm;
-        probe.families.insert(Family::Native);
-        probe.families.insert(Family::Web);
     } else if head.starts_with(b"PK\x03\x04") {
-        if ext == "apk" || ext == "aab" || zip_has(path, "AndroidManifest.xml") {
-            probe.kind = TargetKind::AndroidPackage;
-            probe.families.insert(Family::Android);
+        probe.kind = if ext == "apk" || ext == "aab" || zip_has(path, "AndroidManifest.xml") {
+            TargetKind::AndroidPackage
         } else {
-            probe.kind = TargetKind::Archive;
-        }
+            TargetKind::Archive
+        };
     } else if ext == "asar" {
         probe.kind = TargetKind::Asar;
-        probe.families.insert(Family::Javascript);
     } else if matches!(ext.as_str(), "js" | "mjs" | "cjs" | "jsx" | "ts" | "map") {
         probe.kind = TargetKind::JavaScript;
-        probe.families.insert(Family::Javascript);
     } else if matches!(ext.as_str(), "html" | "htm" | "har") {
         probe.kind = TargetKind::Web;
-        probe.families.insert(Family::Web);
     }
     Ok(probe)
 }
@@ -171,7 +154,6 @@ fn sibling_hints(exe: &Path, probe: &mut Probe) {
             "Unity (Mono): game code is in {}",
             data.join("Managed").join("Assembly-CSharp.dll").display()
         ));
-        probe.families.insert(Family::Dotnet);
     } else if dir.join("GameAssembly.dll").is_file() {
         probe.notes.push(
             "Unity (IL2CPP): game code is native in GameAssembly.dll; metadata in *_Data/il2cpp_data"
@@ -187,7 +169,6 @@ fn sibling_hints(exe: &Path, probe: &mut Probe) {
         probe
             .notes
             .push("Electron: app code is in resources/app.asar".into());
-        probe.families.insert(Family::Javascript);
     }
 }
 
@@ -236,18 +217,13 @@ fn probe_dir(dir: &Path) -> Result<Probe, String> {
                 sha256: hex(&hasher.finalize()),
                 arch: None,
                 notes: Vec::new(),
-                families: BTreeSet::new(),
                 main_binary: None,
             }
         }
     };
     probe.path = dir.to_path_buf();
     if dir.join("package.json").is_file() {
-        probe.families.insert(Family::Javascript);
         probe.notes.push("package.json present".into());
-    }
-    if entries.iter().any(|(n, _)| n.ends_with(".apk")) {
-        probe.families.insert(Family::Android);
     }
     Ok(probe)
 }
@@ -343,6 +319,7 @@ pub struct Pe {
     pub image_base: u64,
     pub entry_rva: u32,
     pub timestamp: u32,
+    subsystem: u16,
     dirs: Vec<(u32, u32)>,
     pub sections: Vec<Section>,
 }
@@ -386,6 +363,7 @@ impl Pe {
             image_base: 0,
             entry_rva: 0,
             timestamp: 0,
+            subsystem: 0,
             dirs: Vec::new(),
             sections: Vec::new(),
         };
@@ -410,6 +388,7 @@ impl Pe {
             other => return Err(format!("unknown optional header magic {other:#x}")),
         };
         pe.entry_rva = pe.u32(opt + 16)?;
+        pe.subsystem = pe.u16(opt + 68).unwrap_or(0);
         pe.image_base = if pe.plus {
             pe.u64(opt + 24)?
         } else {
@@ -603,6 +582,7 @@ impl Pe {
             .map(|(name, at)| format!("{name}+{:#x}", rva - at))
     }
 
+    /// `machine`, `image_base`, etc. plus richer local views.
     pub fn summary(&self) -> Value {
         json!({
             "machine": self.machine_name(),
@@ -611,14 +591,619 @@ impl Pe {
             "timestamp": self.timestamp,
             "dll": self.is_dll(),
             "dotnet": self.is_dotnet(),
+            "pe64": self.plus,
+            "subsystem": self.subsystem_name(),
+            "overlay_size": self.overlay_size(),
+            "has_resources": self.has_resources(),
             "sections": self.sections.iter().map(|s| json!({
                 "name": s.name,
                 "rva": format!("{:#x}", s.rva),
                 "vsize": format!("{:#x}", s.virtual_size),
+                "raw_size": s.raw_size,
                 "flags": s.flags(),
             })).collect::<Vec<_>>(),
         })
     }
+
+    pub fn is_pe64(&self) -> bool {
+        self.plus
+    }
+
+    pub fn image_len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn subsystem_name(&self) -> String {
+        let name = match self.subsystem {
+            1 => "native",
+            2 => "windows_gui",
+            3 => "windows_cui",
+            5 => "os2_cui",
+            7 => "posix_cui",
+            9 => "windows_ce_gui",
+            10 => "efi_application",
+            11 => "efi_boot_service_driver",
+            12 => "efi_runtime_driver",
+            13 => "efi_rom",
+            14 => "xbox",
+            16 => "windows_boot_application",
+            _ => "unknown",
+        };
+        format!("{name} ({})", self.subsystem)
+    }
+
+    /// Directory `(rva, size)` by index when present and non-empty.
+    pub fn directory(&self, index: usize) -> Option<(u32, u32)> {
+        self.dirs
+            .get(index)
+            .copied()
+            .filter(|(rva, size)| *rva != 0 && *size != 0)
+    }
+
+    /// Bytes at a file offset.
+    pub fn read_at_offset(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        if offset + len as u64 > self.len {
+            return None;
+        }
+        self.bytes(offset, len).ok()
+    }
+
+    /// Bytes at an RVA through the section table.
+    pub fn read_at_rva(&self, rva: u32, len: usize) -> Option<Vec<u8>> {
+        let off = self.rva_to_offset(rva)?;
+        self.read_at_offset(off, len)
+    }
+
+    pub fn overlay_size(&self) -> u64 {
+        let end = self
+            .sections
+            .iter()
+            .map(|s| s.raw_offset as u64 + s.raw_size as u64)
+            .max()
+            .unwrap_or(0);
+        self.len.saturating_sub(end)
+    }
+
+    pub fn has_resources(&self) -> bool {
+        self.directory(2).is_some()
+    }
+
+    /// File offset to RVA when the offset lies in a section.
+    pub fn offset_to_rva(&self, offset: u64) -> Option<u32> {
+        for s in &self.sections {
+            if offset >= s.raw_offset as u64 && offset < s.raw_offset as u64 + s.raw_size as u64 {
+                return Some(s.rva + (offset - s.raw_offset as u64) as u32);
+            }
+        }
+        None
+    }
+
+    /// All exports, including ordinal-only and forwarded entries. Forwarded exports
+    /// point inside the export directory and carry the forwarder string.
+    pub fn export_details(&self) -> Vec<ExportInfo> {
+        let Some((dir_rva, dir_size)) = self.directory(0) else {
+            return Vec::new();
+        };
+        let Some(buf) = self.read_at_rva(dir_rva, dir_size.min(4 * 1024 * 1024) as usize) else {
+            return Vec::new();
+        };
+        if buf.len() < 40 {
+            return Vec::new();
+        }
+        let r32 = |at: usize| -> Option<u32> {
+            buf.get(at..at + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        };
+        let Some(num_functions) = r32(20) else {
+            return Vec::new();
+        };
+        let Some(num_names) = r32(24) else {
+            return Vec::new();
+        };
+        let (Some(funcs_rva), Some(names_rva), Some(ords_rva)) = (r32(28), r32(32), r32(36)) else {
+            return Vec::new();
+        };
+        let num_functions = num_functions.min(LIST_CAP as u32) as usize;
+        let num_names = num_names.min(LIST_CAP as u32) as usize;
+        let mut names: Vec<(u32, String)> = Vec::new();
+        for i in 0..num_names {
+            let Some(name_rva) = self
+                .read_at_rva(names_rva.wrapping_add((i * 4) as u32), 4)
+                .and_then(|b| Some(u32::from_le_bytes(b.try_into().ok()?)))
+            else {
+                break;
+            };
+            let Some(ord) = self
+                .read_at_rva(ords_rva.wrapping_add((i * 2) as u32), 2)
+                .and_then(|b| Some(u16::from_le_bytes(b.try_into().ok()?) as u32))
+            else {
+                break;
+            };
+            if let Some(name) = self.cstr_at_rva(name_rva) {
+                names.push((ord, name));
+            }
+        }
+        let mut out = Vec::new();
+        let max_name_ordinal = names.iter().map(|(ord, _)| *ord).max().unwrap_or(0);
+        let total = num_functions
+            .max((max_name_ordinal as usize) + 1)
+            .min(LIST_CAP);
+        for ordinal in 0..total {
+            let Some(func_rva) = self
+                .read_at_rva(funcs_rva.wrapping_add((ordinal * 4) as u32), 4)
+                .and_then(|b| Some(u32::from_le_bytes(b.try_into().ok()?)))
+            else {
+                continue;
+            };
+            if func_rva == 0 {
+                continue;
+            }
+            let name = names
+                .iter()
+                .find(|(ord, _)| *ord as usize == ordinal)
+                .map(|(_, n)| n.clone())
+                .unwrap_or_else(|| format!("#{}", ordinal));
+            let forwarder = if func_rva >= dir_rva && func_rva < dir_rva.saturating_add(dir_size) {
+                self.cstr_at_rva(func_rva)
+            } else {
+                None
+            };
+            out.push(ExportInfo {
+                name,
+                ordinal: ordinal as u32,
+                rva: func_rva,
+                forwarder,
+            });
+        }
+        out
+    }
+
+    /// Imports from the standard and delay-load directories.
+    pub fn delayed_imports(&self) -> Vec<(String, Vec<String>)> {
+        let Some((rva, _)) = self.directory(13) else {
+            return Vec::new();
+        };
+        let Some(mut at) = self.rva_to_offset(rva) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for _ in 0..1024 {
+            let Ok(attrs) = self.u32(at) else { break };
+            let Ok(name_rva) = self.u32(at + 4) else {
+                break;
+            };
+            let Ok(iat) = self.u32(at + 12) else {
+                break;
+            };
+            let Ok(int) = self.u32(at + 16) else {
+                break;
+            };
+            if name_rva == 0 && iat == 0 && int == 0 {
+                break;
+            }
+            let dll = self.cstr_at_rva(name_rva).unwrap_or_else(|| "?".into());
+            let thunks = if int != 0 { int } else { iat };
+            let mut names = Vec::new();
+            if let Some(mut t) = self.rva_to_offset(thunks) {
+                let width = if self.plus && attrs & 1 == 0 { 8 } else { 4 };
+                for _ in 0..LIST_CAP {
+                    let entry = if width == 8 {
+                        self.u64(t).unwrap_or(0)
+                    } else {
+                        self.u32(t).unwrap_or(0) as u64
+                    };
+                    if entry == 0 {
+                        break;
+                    }
+                    let ordinal_flag = if width == 8 { 1u64 << 63 } else { 1u64 << 31 };
+                    if entry & ordinal_flag != 0 {
+                        names.push(format!("#{}", entry & 0xffff));
+                    } else {
+                        names.push(
+                            self.cstr_at_rva((entry as u32).wrapping_add(2))
+                                .unwrap_or_else(|| "?".into()),
+                        );
+                    }
+                    t += width as u64;
+                }
+            }
+            out.push((dll, names));
+            at += 32;
+        }
+        out
+    }
+
+    /// PE load configuration: TLS callbacks, CFG flags/table, security cookie, SafeSEH.
+    pub fn load_config(&self) -> Value {
+        let mut out = serde_json::Map::new();
+        let va_to_rva = |va: u64| -> Option<u64> {
+            if va >= self.image_base && va - self.image_base < self.len.max(0x1_0000_0000) {
+                Some(va - self.image_base)
+            } else {
+                None
+            }
+        };
+        if let Some((tls_rva, _)) = self.directory(9) {
+            let callbacks_at = if self.plus { 24 } else { 12 };
+            if let Some(raw) =
+                self.read_at_rva(tls_rva, callbacks_at + if self.plus { 8 } else { 4 })
+            {
+                let callbacks_va = if self.plus {
+                    u64::from_le_bytes(raw[callbacks_at..callbacks_at + 8].try_into().unwrap())
+                } else {
+                    u32::from_le_bytes(raw[callbacks_at..callbacks_at + 4].try_into().unwrap())
+                        as u64
+                };
+                if let Some(cb_rva) = va_to_rva(callbacks_va) {
+                    let width = if self.plus { 8 } else { 4 };
+                    let mut callbacks = Vec::new();
+                    if let Some(mut off) = self.rva_to_offset(cb_rva as u32) {
+                        for _ in 0..64 {
+                            let value = if self.plus {
+                                match self.u64(off) {
+                                    Ok(v) => v,
+                                    Err(_) => break,
+                                }
+                            } else {
+                                match self.u32(off) {
+                                    Ok(v) => v as u64,
+                                    Err(_) => break,
+                                }
+                            };
+                            if value == 0 {
+                                break;
+                            }
+                            if let Some(rva) = va_to_rva(value) {
+                                callbacks.push(format!("{rva:#x}"));
+                            }
+                            off += width as u64;
+                        }
+                    }
+                    out.insert(
+                        "tls_callbacks".into(),
+                        json!({"address_of_callbacks": format!("{callbacks_va:#x}"), "rvas": callbacks}),
+                    );
+                }
+            }
+        }
+        if let Some((rva, size)) = self.directory(10) {
+            let want = if self.plus { 152 } else { 92 };
+            if let Some(raw) = self.read_at_rva(rva, want.min(size as usize).max(64)) {
+                let u32_at = |at: usize| -> Option<u32> {
+                    raw.get(at..at + 4)
+                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                };
+                let u64_at = |at: usize| -> Option<u64> {
+                    raw.get(at..at + 8)
+                        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+                };
+                let va = if self.plus {
+                    u64_at(if self.plus { 88 } else { 60 }).unwrap_or(0)
+                } else {
+                    u32_at(60).unwrap_or(0) as u64
+                };
+                let seh_table_va = if self.plus {
+                    u64_at(96).unwrap_or(0)
+                } else {
+                    u32_at(64).unwrap_or(0) as u64
+                };
+                let seh_count = if self.plus {
+                    u64_at(104).unwrap_or(0)
+                } else {
+                    u32_at(68).unwrap_or(0) as u64
+                };
+                let guard_flags = if self.plus {
+                    u32_at(144).unwrap_or(0)
+                } else {
+                    u32_at(88).unwrap_or(0)
+                };
+                let guard_table_va = if self.plus {
+                    u64_at(128).unwrap_or(0)
+                } else {
+                    u32_at(80).unwrap_or(0) as u64
+                };
+                let guard_count = if self.plus {
+                    u64_at(136).unwrap_or(0)
+                } else {
+                    u32_at(84).unwrap_or(0) as u64
+                };
+                let mut cfg = serde_json::Map::new();
+                cfg.insert("size".into(), json!(u32_at(0).unwrap_or(0)));
+                cfg.insert("global_flags_clear".into(), json!(u32_at(12).unwrap_or(0)));
+                cfg.insert("global_flags_set".into(), json!(u32_at(16).unwrap_or(0)));
+                cfg.insert(
+                    "security_cookie".into(),
+                    json!(va_to_rva(va).map(|r| format!("{r:#x}"))),
+                );
+                cfg.insert(
+                    "seh_table".into(),
+                    json!(va_to_rva(seh_table_va).map(|r| format!("{r:#x}"))),
+                );
+                cfg.insert("seh_count".into(), json!(seh_count));
+                cfg.insert("guard_flags".into(), json!(format!("{guard_flags:#x}")));
+                cfg.insert(
+                    "guard_cf_function_table".into(),
+                    json!(va_to_rva(guard_table_va).map(|r| format!("{r:#x}"))),
+                );
+                cfg.insert("guard_cf_function_count".into(), json!(guard_count));
+                let present = guard_flags & 0x400 != 0 && guard_table_va != 0;
+                cfg.insert("guard_cf_table_present".into(), json!(present));
+                if present {
+                    let mut sample = Vec::new();
+                    if let Some(rva) = va_to_rva(guard_table_va)
+                        && let Some(mut off) = self.rva_to_offset(rva as u32)
+                    {
+                        for _ in 0..guard_count.min(64) {
+                            let Ok(entry) = self.u32(off) else { break };
+                            sample.push(format!("{entry:#x}"));
+                            off += 4;
+                        }
+                    }
+                    cfg.insert("guard_cf_table_sample".into(), json!(sample));
+                }
+                out.insert("load_config".into(), Value::Object(cfg));
+            }
+        }
+        if out.is_empty() {
+            json!({})
+        } else {
+            Value::Object(out)
+        }
+    }
+
+    /// Resource tree: type, name, language, RVA/size, and a short content digest.
+    pub fn resources(&self) -> Vec<ResourceInfo> {
+        let Some((dir_rva, dir_size)) = self.directory(2) else {
+            return Vec::new();
+        };
+        let Some(buf) = self.read_at_rva(dir_rva, dir_size.min(16 * 1024 * 1024) as usize) else {
+            return Vec::new();
+        };
+        #[allow(clippy::too_many_arguments)]
+        fn walk(
+            buf: &[u8],
+            dir_off: usize,
+            kind: &str,
+            name: &str,
+            lang: Option<u32>,
+            depth: usize,
+            pe: &Pe,
+            out: &mut Vec<ResourceInfo>,
+        ) {
+            let r16 = |at: usize| -> Option<u16> {
+                buf.get(at..at + 2)
+                    .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
+            };
+            let r32 = |at: usize| -> Option<u32> {
+                buf.get(at..at + 4)
+                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            };
+            let Some(named) = r16(dir_off + 12) else {
+                return;
+            };
+            let Some(ids) = r16(dir_off + 14) else {
+                return;
+            };
+            let total = (named as usize + ids as usize).min(4096);
+            for i in 0..total {
+                if out.len() >= 512 {
+                    break;
+                }
+                let entry = dir_off + 16 + i * 8;
+                let (Some(name_or_id), Some(offset)) = (r32(entry), r32(entry + 4)) else {
+                    break;
+                };
+                let label = if name_or_id & 0x8000_0000 != 0 {
+                    let off = (name_or_id & 0x7fff_ffff) as usize;
+                    r16(off).map_or_else(
+                        || name_or_id.to_string(),
+                        |len| {
+                            (0..len as usize)
+                                .filter_map(|j| r16(off + 2 + j * 2))
+                                .filter_map(|c| char::from_u32(c as u32))
+                                .collect()
+                        },
+                    )
+                } else {
+                    match (depth, name_or_id) {
+                        (0, id) => resource_type_name(id).to_string(),
+                        _ => name_or_id.to_string(),
+                    }
+                };
+                if offset & 0x8000_0000 != 0 {
+                    walk(
+                        buf,
+                        (offset & 0x7fff_ffff) as usize,
+                        if depth == 0 { &label } else { kind },
+                        if depth == 1 { &label } else { name },
+                        if depth == 2 { Some(name_or_id) } else { lang },
+                        depth + 1,
+                        pe,
+                        out,
+                    );
+                } else {
+                    let data_off = offset as usize;
+                    let Some(size) = r32(data_off + 4) else {
+                        continue;
+                    };
+                    let Some(raw_off) = r32(data_off) else {
+                        continue;
+                    };
+                    let (rva, file_off) = if raw_off & 0x8000_0000 != 0 {
+                        let fo = (raw_off & 0x7fff_ffff) as u64;
+                        (pe.offset_to_rva(fo), fo)
+                    } else {
+                        (
+                            Some(raw_off),
+                            pe.rva_to_offset(raw_off).unwrap_or(raw_off as u64),
+                        )
+                    };
+                    let digest =
+                        pe.read_at_offset(file_off, size.min(65536) as usize)
+                            .map(|bytes| {
+                                let h = Sha256::digest(&bytes);
+                                h.iter()
+                                    .take(8)
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect::<String>()
+                            });
+                    let (type_name, res_name, language) = if depth == 0 {
+                        (label.clone(), String::new(), 0)
+                    } else if depth == 1 {
+                        (kind.to_string(), label.clone(), 0)
+                    } else if depth == 2 {
+                        (kind.to_string(), name.to_string(), name_or_id)
+                    } else {
+                        (kind.to_string(), name.to_string(), lang.unwrap_or(0))
+                    };
+                    out.push(ResourceInfo {
+                        type_name,
+                        name: res_name,
+                        language,
+                        rva,
+                        file_offset: rva.is_none().then_some(file_off),
+                        size,
+                        digest,
+                    });
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&buf, 0, "", "", None, 0, self, &mut out);
+        out
+    }
+
+    /// File and per-section Shannon entropy, with high/low entropy runs.
+    pub fn entropy(&self) -> Value {
+        let Some(all) = self.read_at_offset(0, self.len as usize) else {
+            return json!({"error": "could not read the file"});
+        };
+        let file_entropy = shannon(&all);
+        let sections: Vec<Value> = self
+            .sections
+            .iter()
+            .map(|s| {
+                let bytes = self
+                    .read_at_offset(s.raw_offset as u64, s.raw_size as usize)
+                    .unwrap_or_default();
+                json!({
+                    "name": s.name,
+                    "rva": format!("{:#x}", s.rva),
+                    "raw_size": s.raw_size,
+                    "entropy": round3(shannon(&bytes)),
+                })
+            })
+            .collect();
+        let high = entropy_runs(&all, 512, 7.2, true);
+        let low = entropy_runs(&all, 512, 2.0, false);
+        json!({
+            "file": {"bytes": all.len(), "entropy": round3(file_entropy)},
+            "sections": sections,
+            "high_runs": high,
+            "low_runs": low,
+        })
+    }
+}
+
+/// One export entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExportInfo {
+    pub name: String,
+    pub ordinal: u32,
+    pub rva: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwarder: Option<String>,
+}
+
+/// One resource leaf.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResourceInfo {
+    pub type_name: String,
+    pub name: String,
+    pub language: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rva: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_offset: Option<u64>,
+    pub size: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+fn resource_type_name(id: u32) -> &'static str {
+    match id {
+        1 => "cursor",
+        2 => "bitmap",
+        3 => "icon",
+        4 => "menu",
+        5 => "dialog",
+        6 => "string",
+        7 => "fontdir",
+        8 => "font",
+        9 => "accelerator",
+        10 => "rcdata",
+        11 => "message_table",
+        12 => "group_cursor",
+        14 => "group_icon",
+        16 => "version",
+        17 => "dlginclude",
+        19 => "plugplay",
+        20 => "vxd",
+        21 => "animated_cursor",
+        22 => "animated_icon",
+        23 => "html",
+        24 => "manifest",
+        _ => "resource",
+    }
+}
+
+fn shannon(bytes: &[u8]) -> f64 {
+    if bytes.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u64; 256];
+    for &b in bytes {
+        counts[b as usize] += 1;
+    }
+    let len = bytes.len() as f64;
+    let mut h = 0.0;
+    for c in counts {
+        if c > 0 {
+            let p = c as f64 / len;
+            h -= p * p.log2();
+        }
+    }
+    h
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+/// Contiguous chunks whose entropy is above (or below) `threshold`.
+fn entropy_runs(bytes: &[u8], chunk: usize, threshold: f64, high: bool) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut i = 0;
+    while i + chunk <= bytes.len() {
+        let h = shannon(&bytes[i..i + chunk]);
+        let hit = if high { h >= threshold } else { h <= threshold };
+        if hit {
+            start.get_or_insert(i);
+        } else if let Some(s) = start.take() {
+            out.push(json!({"offset": format!("{s:#x}"), "len": i - s, "entropy": round3(shannon(&bytes[s..i]))}));
+            if out.len() >= 16 {
+                return out;
+            }
+        }
+        i += chunk;
+    }
+    if let Some(s) = start
+        && out.len() < 16
+    {
+        out.push(json!({"offset": format!("{s:#x}"), "len": bytes.len() - s, "entropy": round3(shannon(&bytes[s..]))}));
+    }
+    out
 }
 
 /// Printable ASCII and UTF-16LE strings of at least `min` characters, with file offsets.
@@ -753,7 +1338,6 @@ pub(crate) mod tests {
         assert_eq!(p.kind, TargetKind::Pe);
         assert_eq!(p.arch.as_deref(), Some("x86_64"));
         assert_eq!(p.sha256.len(), 64);
-        assert!(p.families.contains(&Family::Native));
         let pe = Pe::open(&exe).unwrap();
         assert_eq!(pe.image_base, 0x1_4000_0000);
         assert_eq!(pe.sections[0].name, ".text");
@@ -785,8 +1369,6 @@ pub(crate) mod tests {
         assert_eq!(p.main_binary.as_deref(), Some(exe.as_path()));
         assert!(p.notes.iter().any(|n| n.starts_with("Unity (Mono)")));
         assert!(p.notes.iter().any(|n| n.starts_with("Electron")));
-        assert!(p.families.contains(&Family::Dotnet));
-        assert!(p.families.contains(&Family::Javascript));
         let asm = probe(&managed.join("Assembly-CSharp.dll")).unwrap();
         assert_eq!(asm.kind, TargetKind::DotnetAssembly);
     }

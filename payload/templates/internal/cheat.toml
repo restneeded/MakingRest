@@ -7,3 +7,4 @@ loader_sources = ["loader.cpp"]
 defines = ["WIN32_LEAN_AND_MEAN"]
 dll_output = "cheat.dll"
 loader_output = "loader.exe"
+# menu = "menu.json"   # optional overlay menu template; run-pinned templates are used automatically

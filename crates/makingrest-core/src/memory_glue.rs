@@ -5,8 +5,8 @@ use makingrest_memory::{
     ADMISSION_CORROBORATED, CORROBORATION_STEPS, CurateLevel, Evidence, InjectionPhase, Ledger,
     MemoryError, NewCandidate, Origin, Pass, Placed, PromotionReport, Proposed, RecordId,
     RecordKind, RecordStatus, Reflection, Reflector, Rendered, Scope, SqliteStore, SweepReport,
-    Topic, command_slot, detect_correction, estimate_tokens, find_admissions, is_approval,
-    is_git_revert, is_undoing_edit, redact, render_compact_line, scan_project,
+    Topic, cheat_command_slot, command_slot, detect_correction, estimate_tokens, find_admissions,
+    is_approval, is_git_revert, is_undoing_edit, redact, render_compact_line, scan_project,
 };
 use makingrest_memory::{Briefing, CandidateState, FeedbackMap, PlatformTag, Stance};
 use makingrest_models::{Message, ModelProvider, ModelRequest};
@@ -35,6 +35,10 @@ pub(crate) struct CarryInput<'a> {
     pub in_card: &'a [u64],
     pub scope: &'a Scope,
     pub platform: PlatformTag,
+    /// The last rendered game brief, kept across a reset.
+    pub game_brief: Option<&'a str>,
+    /// The last tool-profile update note, kept across a reset.
+    pub profile: Option<&'a str>,
 }
 
 /// The carry block: what a run keeps across a compaction or a fresh context, within
@@ -58,6 +62,26 @@ pub(crate) fn carry_block(
         .map(|line| (None, format!("- {line}")))
         .collect();
     sections.push(("Your scratch notes for this run:", scratch));
+
+    if let Some(brief) = input.game_brief.filter(|text| !text.trim().is_empty()) {
+        let lines = brief
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| (None, line.to_string()))
+            .collect();
+        sections.push(("Game memory:", lines));
+    }
+
+    if let Some(profile) = input.profile.filter(|text| !text.trim().is_empty()) {
+        let lines = profile
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| (None, line.to_string()))
+            .collect();
+        sections.push(("Tool profile:", lines));
+    }
 
     // What RE mode saved about the binaries this run touched. Nothing for other runs.
     let findings = store
@@ -410,6 +434,9 @@ pub(crate) struct Ctx<'a> {
     pub store: &'a mut SqliteStore,
     pub run_id: &'a str,
     pub project_id: Option<&'a str>,
+    /// The active game and target, when a cheat run has detected one.
+    pub game_id: Option<&'a str>,
+    pub target_hash: Option<&'a str>,
     pub step: u32,
     pub seq: u64,
     pub switches: MemoryCapture,
@@ -438,7 +465,13 @@ impl Ctx<'_> {
     ) -> Result<Option<i64>, MemoryError> {
         let mut candidate = NewCandidate {
             run_id: self.run_id.to_string(),
-            project_id: self.project_id.map(str::to_string),
+            project_id: if self.game_id.is_some() {
+                None
+            } else {
+                self.project_id.map(str::to_string)
+            },
+            game_id: self.game_id.map(str::to_string),
+            target_hash: self.target_hash.map(str::to_string),
             step: self.step,
             origin,
             kind,
@@ -681,27 +714,45 @@ impl CaptureState {
                 if ok && is_git_revert(command) {
                     reverted = true;
                 }
-                if ok
-                    && ctx.switches.wins
-                    && exit_ok(content)
-                    && self.wins_staged < WINS_PER_RUN
-                    && let Some(slot) = command_slot(command)
-                {
-                    let id = ctx.stage_with(
-                        RecordKind::Fact,
-                        Origin::CommandFound,
-                        slot,
-                        command,
-                        COMMAND_WEIGHT,
-                        |c| {
-                            c.slot = Some(slot.to_string());
-                            c.topic = Some(Topic::Command);
-                        },
-                    )?;
-                    if id.is_some() {
-                        self.wins_staged += 1;
+                if ok && ctx.switches.wins && exit_ok(content) && self.wins_staged < WINS_PER_RUN {
+                    if let Some(cheat) = cheat_command_slot(command) {
+                        let id = ctx.stage_with(
+                            RecordKind::Fact,
+                            Origin::CommandFound,
+                            cheat.slot,
+                            command,
+                            COMMAND_WEIGHT,
+                            |c| {
+                                c.slot = Some(cheat.slot.to_string());
+                                c.topic = Some(cheat.topic);
+                            },
+                        )?;
+                        if id.is_some() {
+                            self.wins_staged += 1;
+                        }
+                        out.push(captured(
+                            step,
+                            "cheat_command_found",
+                            id,
+                            json!({"slot": cheat.slot}),
+                        ));
+                    } else if let Some(slot) = command_slot(command) {
+                        let id = ctx.stage_with(
+                            RecordKind::Fact,
+                            Origin::CommandFound,
+                            slot,
+                            command,
+                            COMMAND_WEIGHT,
+                            |c| {
+                                c.slot = Some(slot.to_string());
+                                c.topic = Some(Topic::Command);
+                            },
+                        )?;
+                        if id.is_some() {
+                            self.wins_staged += 1;
+                        }
+                        out.push(captured(step, "command_found", id, json!({"slot": slot})));
                     }
-                    out.push(captured(step, "command_found", id, json!({"slot": slot})));
                 }
             }
             "edit_file" if ok => {
@@ -797,6 +848,8 @@ impl CaptureState {
                 |c| {
                     if global {
                         c.project_id = None;
+                        c.game_id = None;
+                        c.target_hash = None;
                         c.topic = Some(Topic::Preference);
                     }
                 },
@@ -868,6 +921,35 @@ impl CaptureState {
         self.verified_at
             .get(&criterion)
             .is_some_and(|at| *at >= self.last_change_step)
+    }
+
+    /// Run end: a pinned menu template becomes the game's `wb.menu` recipe slot.
+    pub fn on_menu_template(
+        &mut self,
+        ctx: &mut Ctx<'_>,
+        template: &str,
+    ) -> Result<Vec<Value>, MemoryError> {
+        if ctx.game_id.is_none() || template.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let step = ctx.step;
+        let id = ctx.stage_with(
+            RecordKind::Fact,
+            Origin::Note,
+            "menu template for this game",
+            &format!("use the pinned menu template `{}`", template.trim()),
+            0.8,
+            |c| {
+                c.slot = Some("wb.menu".into());
+                c.topic = Some(Topic::Recipe);
+            },
+        )?;
+        Ok(vec![captured(
+            step,
+            "menu_template",
+            id,
+            json!({"template": template.trim()}),
+        )])
     }
 
     /// Run end: stages the wins whose check still holds, distills the scratch block, and
@@ -949,7 +1031,7 @@ pub(crate) fn memory_note(
         .unwrap_or("")
         .trim();
     let step = ctx.step;
-    let usage = "error: memory_note needs kind (lesson, fact, failure, preference, decision, or scratch) and text, and optionally topic, scope (project or global), and about with verdict (wrong or helped)";
+    let usage = "error: memory_note needs kind (lesson, fact, failure, preference, decision, or scratch) and text, and optionally topic (command, layout, convention, gotcha, decision, preference, process, target, engine, anti_cheat, recipe, menu, tooling), scope (project, game, global), and about with verdict (wrong or helped)";
     if text.is_empty() || text.chars().count() > 2_000 {
         return Ok(refused(
             step,
@@ -976,10 +1058,32 @@ pub(crate) fn memory_note(
         "decision" => RecordKind::Decision,
         _ => return Ok(refused(step, "kind", usage)),
     };
-    let global = match args.get("scope").and_then(Value::as_str) {
-        None | Some("project") => false,
-        Some("global") => true,
+    #[derive(Clone, Copy, PartialEq)]
+    enum NoteScope {
+        Project,
+        Game,
+        Global,
+    }
+    let scope = match args.get("scope").and_then(Value::as_str) {
+        None | Some("project") => NoteScope::Project,
+        Some("global") => NoteScope::Global,
+        Some("game") => {
+            if ctx.game_id.is_none() {
+                return Ok(refused(
+                    step,
+                    "scope",
+                    "error: no game is active in this run yet; probe a target binary first or use scope project or global",
+                ));
+            }
+            NoteScope::Game
+        }
         Some(_) => return Ok(refused(step, "scope", usage)),
+    };
+    // With a game active, an unspecified note belongs to the game rather than the folder.
+    let scope = if args.get("scope").is_none() && ctx.game_id.is_some() {
+        NoteScope::Game
+    } else {
+        scope
     };
     let topic = match args.get("topic").and_then(Value::as_str) {
         None => None,
@@ -1030,21 +1134,46 @@ pub(crate) fn memory_note(
         Origin::Note
     };
     let trigger = match (topic, kind) {
+        (Some(t), _) if scope == NoteScope::Game => format!("{} for this game", t.as_str()),
         (Some(t), _) => format!("{} for this project", t.as_str()),
+        (None, RecordKind::Decision) if scope == NoteScope::Game => {
+            "a decision for this game".to_string()
+        }
         (None, RecordKind::Decision) => "a decision for this project".to_string(),
         _ => format!("noted during run {}", ctx.run_id),
     };
     let redacted = redact(text);
+    let default_project = ctx.project_id.map(str::to_string);
+    let default_game = ctx.game_id.map(str::to_string);
+    let default_target = ctx.target_hash.map(str::to_string);
     let id = ctx.stage_with(kind, origin, &trigger, redacted.as_str(), weight, |c| {
         c.topic = topic.or((kind == RecordKind::Decision).then_some(Topic::Decision));
-        if global {
-            c.project_id = None;
+        match scope {
+            NoteScope::Global => {
+                c.project_id = None;
+                c.game_id = None;
+                c.target_hash = None;
+            }
+            NoteScope::Project => {
+                c.project_id = default_project;
+                c.game_id = None;
+                c.target_hash = None;
+            }
+            NoteScope::Game => {
+                c.project_id = None;
+                c.game_id = default_game;
+                c.target_hash = default_target;
+            }
         }
     })?;
-    let scope = if global { "global" } else { "project" };
+    let scope_label = match scope {
+        NoteScope::Global => "global",
+        NoteScope::Project => "project",
+        NoteScope::Game => "game",
+    };
     let mut reply = match id {
         Some(id) => format!(
-            "noted as candidate {id} ({kind}, {scope}). It becomes memory when the run ends, if it holds up."
+            "noted as candidate {id} ({kind}, {scope_label}). It becomes memory when the run ends, if it holds up."
         ),
         None => {
             "not saved: this run already has as many memory candidates as it may keep.".to_string()
@@ -1064,7 +1193,7 @@ pub(crate) fn memory_note(
             "action": "note_saved",
             "candidate": id,
             "kind": kind.as_str(),
-            "scope": scope,
+            "scope": scope_label,
             "weight": weight,
             "about": feedback.map(|(r, _)| r.0),
             "verdict": feedback.map(|(_, h)| if h { "helped" } else { "wrong" }),
@@ -1093,6 +1222,8 @@ pub(crate) fn maybe_scan(
         let placed = store.place(Proposed {
             run_id: run_id.to_string(),
             project_id: Some(project_id.to_string()),
+            game_id: None,
+            target_hash: None,
             kind: RecordKind::Fact,
             origin: Origin::Scan,
             topic: Some(fact.topic),
@@ -1425,6 +1556,8 @@ mod tests {
             .stage_candidate(NewCandidate {
                 run_id: run.into(),
                 project_id: Some("p".into()),
+                game_id: None,
+                target_hash: None,
                 step: 1,
                 origin: Origin::Note,
                 kind: RecordKind::Lesson,
@@ -1477,6 +1610,8 @@ mod tests {
             in_card: &in_card,
             scope: &scope,
             platform,
+            game_brief: None,
+            profile: None,
         };
         let carried = carry_block(&store, &input, CARRY_TOKENS).unwrap();
         let text = &carried.text;
@@ -1501,11 +1636,43 @@ mod tests {
             in_card: &[],
             scope: &Scope::Project("other".into()),
             platform,
+            game_brief: None,
+            profile: None,
         };
         assert!(
             carry_block(&store, &empty, CARRY_TOKENS)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn game_brief_is_carried_across_a_reset() {
+        let store = SqliteStore::in_memory().unwrap();
+        let scope = Scope::Project("p".into());
+        let feedback = FeedbackMap::new();
+        let input = CarryInput {
+            run_id: "r1",
+            scratch: &[],
+            feedback: &feedback,
+            in_card: &[],
+            scope: &scope,
+            platform: PlatformTag::current(),
+            game_brief: Some(
+                "Game memory: Demo (demo.exe) | target sha256:abc\n- offset Player.hp = +0x10",
+            ),
+            profile: None,
+        };
+        let carried = carry_block(&store, &input, CARRY_TOKENS).unwrap();
+        assert!(
+            carried.text.contains("Game memory: Demo"),
+            "{}",
+            carried.text
+        );
+        assert!(
+            carried.text.contains("offset Player.hp = +0x10"),
+            "{}",
+            carried.text
         );
     }
 
@@ -1545,6 +1712,8 @@ mod tests {
             in_card: &[],
             scope: &scope,
             platform: PlatformTag::current(),
+            game_brief: None,
+            profile: None,
         };
         let carried = carry_block(&store, &input("r1"), CARRY_TOKENS).unwrap();
         assert!(
@@ -1616,6 +1785,8 @@ mod tests {
                 in_card: &[],
                 scope: &scope,
                 platform: PlatformTag::current(),
+                game_brief: None,
+                profile: None,
             };
             for max in [0, 50, 300, 800, 5_000] {
                 let carried = carry_block(&store, &input, max).unwrap();
@@ -1655,6 +1826,8 @@ mod tests {
                     store: &mut store,
                     run_id: "timing",
                     project_id: Some("p1"),
+                    game_id: None,
+                    target_hash: None,
                     step,
                     seq: u64::from(step),
                     switches: MemoryCapture::default(),
@@ -1713,6 +1886,54 @@ mod tests {
             report.facts.iter().any(|f| f.action.contains("cargo test")),
             "{:?}",
             report.facts
+        );
+    }
+
+    #[test]
+    fn a_profile_update_note_is_carried_across_a_reset() {
+        let store = SqliteStore::in_memory().unwrap();
+        let scope = Scope::Project("p".into());
+        let feedback = FeedbackMap::new();
+        let note = "Tool profile update: external mode, dotnet engine, unknown anti-cheat, target dotnet. Use re_inspect view=types|native.";
+        let input = CarryInput {
+            run_id: "r1",
+            scratch: &[],
+            feedback: &feedback,
+            in_card: &[],
+            scope: &scope,
+            platform: PlatformTag::current(),
+            game_brief: None,
+            profile: Some(note),
+        };
+        let carried = carry_block(&store, &input, CARRY_TOKENS).unwrap();
+        assert!(carried.text.contains("Tool profile:"), "{}", carried.text);
+        assert!(
+            carried.text.contains("Tool profile update"),
+            "{}",
+            carried.text
+        );
+        assert!(
+            carried.text.contains("view=types|native"),
+            "{}",
+            carried.text
+        );
+        assert!(
+            carry_block(
+                &store,
+                &CarryInput {
+                    run_id: "r1",
+                    scratch: &[],
+                    feedback: &feedback,
+                    in_card: &[],
+                    scope: &scope,
+                    platform: PlatformTag::current(),
+                    game_brief: None,
+                    profile: Some("  "),
+                },
+                CARRY_TOKENS
+            )
+            .unwrap()
+            .is_empty()
         );
     }
 }

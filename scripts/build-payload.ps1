@@ -22,10 +22,13 @@ $ErrorActionPreference = 'Stop'
 if (-not $Stage) { $Stage = Join-Path $Root 'target\installer-stage\payload' }
 if (-not $Cache) { $Cache = Join-Path $Root 'target\payload-cache' }
 if (-not $Wb) { $Wb = Join-Path $Root 'target\release\makingrest-wb.exe' }
-if (-not $Version) { $Version = '1.0.0' }
+if (-not $Version) { $Version = '1.3.5' }
 $pinsPath = Join-Path $Root 'payload\pins.toml'
 $sevenZip = Join-Path $env:SystemRoot 'System32\tar.exe'
 $regExe = Join-Path $env:SystemRoot 'System32\reg.exe'
+# Start from a clean stage so tools removed from the payload (REA, Node) cannot survive
+# in a reused stage folder.
+if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
 New-Item -ItemType Directory -Force $Stage, $Cache | Out-Null
 
 function Step($text) { Write-Host "== $text" }
@@ -143,21 +146,6 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
     }
     New-Item -ItemType Directory -Force (Split-Path -Parent $target) | Out-Null
     $ext = [IO.Path]::GetExtension($archiveName).ToLower()
-    if ($id -eq 'rea') {
-        # npm packs rea-agents with its bundled dependencies under package/node_modules.
-        $tmp = Join-Path ([IO.Path]::GetTempPath()) ('mr-extract-' + [guid]::NewGuid())
-        New-Item -ItemType Directory -Force $tmp | Out-Null
-        & $sevenZip -xf $archive -C $tmp
-        if ($LASTEXITCODE -ne 0) { throw "tar failed to extract $archive" }
-        $pkg = Join-Path $tmp 'package'
-        if (-not (Test-Path $pkg)) { throw "$archive has no package folder" }
-        $reaTarget = Join-Path $Stage 'tools\rea\node_modules\rea-agents'
-        if (Test-Path $reaTarget) { Remove-Item -Recurse -Force $reaTarget }
-        New-Item -ItemType Directory -Force $reaTarget | Out-Null
-        Copy-Item -Recurse -Force (Join-Path $pkg '*') $reaTarget
-        Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
-        continue
-    }
     if ($ext -eq '.zip') {
         $tmp = Join-Path ([IO.Path]::GetTempPath()) ('mr-extract-' + [guid]::NewGuid())
         Expand-Archive -Path $archive -DestinationPath $tmp -Force
@@ -244,9 +232,6 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
     }
     if ($id -eq 'jdk') {
         foreach ($rel in 'lib\src.zip', 'lib\ct.sym') { Remove-Item -Force (Join-Path $target $rel) -ErrorAction SilentlyContinue }
-    }
-    if ($id -eq 'node') {
-        Remove-Item -Recurse -Force (Join-Path $target 'node_modules') -ErrorAction SilentlyContinue
     }
     if ($id -eq 'x64dbg') {
         foreach ($rel in 'release\x32', 'release\translations', 'release\themes', 'pluginsdk') {

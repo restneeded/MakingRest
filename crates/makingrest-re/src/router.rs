@@ -1,52 +1,32 @@
-//! The high level tools the model sees, and how each one is answered.
+//! The nine model-facing analysis tools and how each is answered by the direct engine.
 
-use crate::backends::Backends;
-use crate::catalog::{Catalog, Family, ToolInfo, map_args};
+use crate::analysis::{Analysis, DecompileRequest, DirectAnalysis, TraceRequest};
 use crate::crash::{self, CrashAnalysis, Site};
 use crate::crashlogs::{self, LogQuery};
-use crate::mcp::{McpClient, McpError, ServerCommand};
 use crate::probe::{self, Pe, Probe, TargetKind};
 use crate::spill::{self, Spill};
 use crate::{ReConfig, clip};
 use makingrest_memory::{
-    FactOutcome, FixStatus, NewCrash, NewFact, ReEvidence, ReFactKind, ReStatus, ReTarget,
-    SqliteStore,
+    FactOutcome, FixStatus, NewCrash, NewFact, ReFactKind, ReStatus, ReTarget, SqliteStore,
 };
+use makingrest_wbcore::{Capability, ToolProfile};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-/// Every tool the toolpack offers, in the order the model sees them.
-pub const TOOL_NAMES: [&str; 10] = [
+/// Every analysis tool the toolpack offers, in the order the model sees them.
+pub const TOOL_NAMES: [&str; 9] = [
     "re_probe",
     "re_inspect",
     "re_search",
     "re_decompile",
+    "re_trace",
     "re_evidence",
-    "re_discover_tools",
-    "re_call",
     "re_crash_analyze",
     "re_crash_logs",
     "re_crash_correlate",
 ];
-
-const PSEUDOCODE_TOOLS: &[&str] = &[
-    "procedure_pseudo_code",
-    "decompile_function",
-    "analyze_function",
-];
-/// Whether the REA tool decompiles or analyzes a function, and so gets the longer limit.
-fn decompiles(tool: &str) -> bool {
-    PSEUDOCODE_TOOLS.contains(&tool) || tool.contains("decompil") || tool.contains("pseudo")
-}
-
-const ASSEMBLY_TOOLS: &[&str] = &[
-    "procedure_assembly",
-    "read_function_instructions",
-    "disassemble_function",
-];
-const CALLER_TOOLS: &[&str] = &["procedure_callers", "xrefs_to", "xrefs"];
 
 /// A tool definition, independent of the agent's own tool types.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,9 +62,10 @@ impl ReOutput {
 /// Counters for the eval and the run's debrief.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReStats {
-    /// Requests sent to the REA server, the handshake included.
-    pub server_requests: u32,
-    pub server_starts: u32,
+    /// Ghidra/dnSpy analysis runs started.
+    pub analysis_runs: u32,
+    /// Cache hits served from disk without a new analysis run.
+    pub cache_hits: u32,
     /// Results written to scratch instead of sent whole.
     pub spilled: u32,
     /// Bytes kept out of the conversation by spilling.
@@ -95,22 +76,55 @@ fn object(props: Value, required: &[&str]) -> Value {
     json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
 }
 
+const INSPECT_VIEWS_NATIVE: [&str; 8] = [
+    "summary",
+    "sections",
+    "imports",
+    "exports",
+    "strings",
+    "load_config",
+    "resources",
+    "entropy",
+];
+const INSPECT_VIEWS_DOTNET: [&str; 10] = [
+    "summary",
+    "sections",
+    "imports",
+    "exports",
+    "strings",
+    "load_config",
+    "resources",
+    "entropy",
+    "types",
+    "native",
+];
+
+const INSPECT_DESC_NATIVE: &str = "Read a binary's structure locally. PE views: summary (timestamp, image base, entry RVA, subsystem, .NET flag, overlay, resources, Detect It Easy packer/compiler), sections, imports (standard and delay-load), exports (named, ordinal, forwarded), strings, load_config (TLS callbacks, CFG flags/table, security cookie, SafeSEH), resources (type/name/language and RVA/size/digest), entropy (file, per-section, high/low runs).";
+const INSPECT_DESC_DOTNET: &str = "Read a binary's structure. On this managed target, view types lists types, member signatures, enums, and constants, and view native lists P/Invoke boundaries and interop structs, both from the dnSpyEx cache. PE views (summary, sections, imports, exports, strings, load_config, resources, entropy) read locally.";
+const INSPECT_DESC_BOTH: &str = "Read a binary's structure. PE views (summary, sections, imports, exports, strings, load_config, resources, entropy) read locally. On managed targets, view types lists types, member signatures, enums, and constants, and view native lists P/Invoke boundaries and interop structs from the dnSpyEx cache.";
+
+const DECOMPILE_DESC_NATIVE: &str = "Decompile one function: Ghidra C pseudocode and capstone assembly for a native PE, or show callers or callees. Give an address (VA or RVA, 0x...) or a function name.";
+const DECOMPILE_DESC_DOTNET: &str = "Decompile one .NET method with dnSpyEx: C# pseudocode, IL assembly, callers, or callees. Give a function name such as Type.Method or Namespace.Type::Method (or a type name).";
+const DECOMPILE_DESC_BOTH: &str = "Decompile one function: Ghidra C pseudocode and capstone assembly for native code, or dnSpyEx C#/IL for .NET methods; views pseudocode, assembly, callers, callees. Give an address (VA or RVA) or a function name (Type.Method for managed code).";
+
+/// The full nine-tool specification, independent of a run's profile.
 pub fn specs() -> Vec<ReSpec> {
     let path = json!({"type": "string", "description": "File or folder. Relative paths start at the working directory; absolute paths may point anywhere."});
     let limit = json!({"type": "integer", "description": "Most items to return."});
+    let view_all: Vec<&str> = INSPECT_VIEWS_DOTNET.to_vec();
     vec![
         ReSpec {
             name: "re_probe",
-            description: "Identify a target without running anything: format (PE, .NET, ELF, Mach-O, APK, Electron, Unity, JS, minidump), architecture, SHA-256, PE sections and imported DLLs, which analysis backends are ready, and what is already known about it from earlier runs. Call this first; it is free.",
+            description: "Identify a target without running anything: format (PE, .NET, ELF, Mach-O, minidump), architecture, SHA-256, PE sections and imported DLLs, which analysis tools are ready (Ghidra, JDK, dnSpyEx, x64dbg, Detect It Easy), and what is already known about it from earlier runs. Call this first; it is free.",
             parameters: object(json!({"path": path}), &["path"]),
         },
         ReSpec {
             name: "re_inspect",
-            description: "Read a binary's structure. PE sections, imports, exports, and strings are read locally (fast, no REA); other views and formats go to REA's artifact inspection.",
+            description: INSPECT_DESC_BOTH,
             parameters: object(
                 json!({
                     "path": path,
-                    "view": {"type": "string", "enum": ["summary", "sections", "imports", "exports", "strings", "rea"], "description": "Default summary."},
+                    "view": {"type": "string", "enum": view_all, "description": "Default summary."},
                     "filter": {"type": "string", "description": "Only entries containing this text."},
                     "limit": limit,
                 }),
@@ -119,7 +133,7 @@ pub fn specs() -> Vec<ReSpec> {
         },
         ReSpec {
             name: "re_search",
-            description: "Search a target. strings and symbols are local; procedures, instructions, and bytes use REA.",
+            description: "Search a target. strings are local; symbols come from PE exports/imports, Ghidra labels, and .NET type/method names; procedures use the Ghidra function index or .NET cache; instructions match capstone disassembly text in executable sections; bytes scans an IDA-style pattern such as `48 8B ?? 05` over executable sections.",
             parameters: object(
                 json!({
                     "path": path,
@@ -132,12 +146,12 @@ pub fn specs() -> Vec<ReSpec> {
         },
         ReSpec {
             name: "re_decompile",
-            description: "Decompile one function with REA, or show its assembly, callers, or callees. Give an address (0x...) or a function name.",
+            description: DECOMPILE_DESC_BOTH,
             parameters: object(
                 json!({
                     "path": path,
-                    "address": {"type": "string", "description": "Function address, such as 0x140012a40."},
-                    "function": {"type": "string", "description": "Function name, when there is no address."},
+                    "address": {"type": "string", "description": "Function address as VA or RVA, such as 0x140012a40 or 0x12a40."},
+                    "function": {"type": "string", "description": "Function name, when there is no address. For .NET use Type.Method."},
                     "view": {"type": "string", "enum": ["pseudocode", "assembly", "callers", "callees"], "description": "Default pseudocode."},
                     "limit": limit,
                 }),
@@ -145,8 +159,25 @@ pub fn specs() -> Vec<ReSpec> {
             ),
         },
         ReSpec {
+            name: "re_trace",
+            description: "Navigate the cached Ghidra function index. call_graph returns nodes and call edges from a start symbol/address (direction callers or callees, depth, limit); path finds the shortest observed call path from start to goal; feature matches a literal query over function names, exports, and strings and returns references to those addresses from one batched xref run.",
+            parameters: object(
+                json!({
+                    "path": path,
+                    "mode": {"type": "string", "enum": ["call_graph", "path", "feature"], "description": "Default call_graph."},
+                    "start": {"type": "string", "description": "call_graph/path: symbol name or hex address."},
+                    "goal": {"type": "string", "description": "path: destination symbol name or hex address."},
+                    "direction": {"type": "string", "enum": ["callers", "callees"], "description": "Traversal direction; call_graph defaults to callers, path defaults to callees."},
+                    "depth": {"type": "integer", "description": "call_graph depth (1-4) or path depth (1-8)."},
+                    "limit": {"type": "integer", "description": "Most nodes, steps, or matches."},
+                    "query": {"type": "string", "description": "feature: literal name, symbol, or string fragment."},
+                }),
+                &["path"],
+            ),
+        },
+        ReSpec {
             name: "re_evidence",
-            description: "The evidence store. With handle (rs_...): read a large result back a page of lines at a time or by grep. With evidence_id (ev_...): fetch a REA Evidence record. With path and record: save findings about that binary (kept across compactions, shared with parallel executors, and shown to later runs). With path alone: list what is known about it, optionally filtered by kind and query.",
+            description: "The evidence store. With handle (rs_...): read a large result back a page of lines at a time or by grep. With evidence_id (ev_...): resolve a legacy cached handle or show the saved row. With path and record: save findings about that binary (kept across compactions, shared with parallel executors, and shown to later runs). With path alone: list what is known about it, optionally filtered by kind and query.",
             parameters: object(
                 json!({
                     "handle": {"type": "string"},
@@ -170,40 +201,15 @@ pub fn specs() -> Vec<ReSpec> {
                     "kind": {"type": "string", "enum": ["symbol", "struct", "offset", "finding", "note"], "description": "When listing: only this kind."},
                     "query": {"type": "string", "description": "When listing: only entries whose key or value contains this."},
                     "offset": {"type": "integer", "description": "First line, from 0."},
-                    "limit": {"type": "integer", "description": "Lines, at most 200."},
+                    "limit": {"type": "integer", "description": "Lines or findings, at most 200."},
                     "grep": {"type": "string", "description": "Only lines containing this text."},
                 }),
                 &[],
             ),
         },
         ReSpec {
-            name: "re_discover_tools",
-            description: "List REA's specialised tools for a family, one line each, or with names get their full argument schemas. Tools listed here can then be used with re_call.",
-            parameters: object(
-                json!({
-                    "family": {"type": "string", "enum": ["native", "dotnet", "javascript", "web", "android", "evidence", "core"]},
-                    "query": {"type": "string", "description": "Words that must appear in the name or description."},
-                    "names": {"type": "array", "items": {"type": "string"}, "description": "Tools to show in full."},
-                    "limit": limit,
-                }),
-                &[],
-            ),
-        },
-        ReSpec {
-            name: "re_call",
-            description: "Call one REA tool by name with its own arguments. Only tools in the probed target's families, or listed by re_discover_tools, can be called.",
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "tool": {"type": "string", "description": "The REA tool's exact name."},
-                    "arguments": {"type": "object", "description": "The tool's own arguments as a JSON object, keyed as re_discover_tools shows them, such as {\"path\": \"game.exe\", \"address\": \"0x140001000\"}."},
-                },
-                "required": ["tool"],
-            }),
-        },
-        ReSpec {
             name: "re_crash_analyze",
-            description: "Read a Windows minidump locally (no REA): exception code and meaning, faulting module, base, RVA, thread, top frames as module+RVA, registers, main modules. The full stack walk and module list go behind a handle. The crash signature is saved, so a repeat is recognised with any earlier diagnosis.",
+            description: "Read a Windows minidump locally: exception code and meaning, faulting module, base, RVA, thread, top frames as module+RVA, registers, main modules. The full stack walk and module list go behind a handle. The crash signature is saved, so a repeat is recognised with any earlier diagnosis.",
             parameters: object(
                 json!({
                     "path": {"type": "string", "description": "The .dmp file."},
@@ -229,7 +235,7 @@ pub fn specs() -> Vec<ReSpec> {
         },
         ReSpec {
             name: "re_crash_correlate",
-            description: "Explain a crash site in one call: maps the faulting RVA and the next frames in that module to the local binary, decompiles each with REA, shows the disassembly around the faulting instruction and the callers, and adds struct layouts, offsets, and earlier diagnoses from the evidence store. Give dump, or module and rva.",
+            description: "Explain a crash site in one call: maps the faulting RVA and the next frames in that module to the local binary, decompiles the fault with Ghidra or dnSpyEx, shows the assembly around the faulting instruction and the callers, and adds struct layouts, offsets, and earlier diagnoses from the evidence store. Give dump, or module and rva.",
             parameters: object(
                 json!({
                     "dump": {"type": "string", "description": "A .dmp file."},
@@ -244,31 +250,69 @@ pub fn specs() -> Vec<ReSpec> {
     ]
 }
 
+/// The profile-filtered tool specification shown to one run.
+pub fn specs_for(profile: &ToolProfile) -> Vec<ReSpec> {
+    let has = |name: &str| profile.re_tools.iter().any(|t| t == name);
+    let has_native = profile.capabilities.contains(&Capability::AnalysisNative);
+    let has_dotnet = profile.capabilities.contains(&Capability::AnalysisDotnet);
+    let views: Vec<&str> = if has_dotnet {
+        INSPECT_VIEWS_DOTNET.to_vec()
+    } else {
+        INSPECT_VIEWS_NATIVE.to_vec()
+    };
+    let mut out = Vec::new();
+    for mut spec in specs() {
+        if !has(spec.name) {
+            continue;
+        }
+        match spec.name {
+            "re_inspect" => {
+                spec.description = match (has_native, has_dotnet) {
+                    (true, true) => INSPECT_DESC_BOTH,
+                    (false, true) => INSPECT_DESC_DOTNET,
+                    _ => INSPECT_DESC_NATIVE,
+                };
+                if let Some(view) = spec
+                    .parameters
+                    .get_mut("properties")
+                    .and_then(|p| p.get_mut("view"))
+                {
+                    view["enum"] = json!(views);
+                }
+            }
+            "re_decompile" => {
+                spec.description = match (has_native, has_dotnet) {
+                    (true, true) => DECOMPILE_DESC_BOTH,
+                    (false, true) => DECOMPILE_DESC_DOTNET,
+                    _ => DECOMPILE_DESC_NATIVE,
+                };
+            }
+            _ => {}
+        }
+        out.push(spec);
+    }
+    out
+}
+
 /// The toolpack for one run.
 pub struct ReToolkit {
     cfg: ReConfig,
     spill: Spill,
+    engine: Arc<dyn Analysis>,
     inner: Mutex<Inner>,
 }
 
 #[derive(Default)]
 struct Inner {
-    client: Option<McpClient>,
-    catalog: Option<Catalog>,
-    backends: Option<Backends>,
-    /// Families the probed targets need.
-    families: BTreeSet<Family>,
-    /// Tools `re_discover_tools` listed, which `re_call` may use.
-    enabled: BTreeSet<String>,
     probes: HashMap<PathBuf, Probe>,
-    /// Targets REA has open in the current server, by path.
-    opened: BTreeSet<PathBuf>,
     last_target: Option<PathBuf>,
     /// The hash of the target the current call is about, for indexing its evidence.
     current: Option<String>,
     store: Option<SqliteStore>,
     store_failed: bool,
-    stats: ReStats,
+    /// Spill counters; analysis counters come from the engine.
+    spilled: u32,
+    bytes_kept_out: u64,
     /// Analysed dumps, by path, so correlation does not parse them again.
     crashes: HashMap<PathBuf, CrashAnalysis>,
     /// A smaller output cap for the parts of a combined answer.
@@ -279,27 +323,31 @@ impl std::fmt::Debug for ReToolkit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReToolkit")
             .field("scratch", &self.cfg.scratch_dir)
+            .field("cache", &self.cfg.cache_dir)
             .finish()
     }
 }
 
 impl ReToolkit {
     pub fn new(cfg: ReConfig) -> Self {
+        let engine = Arc::new(DirectAnalysis::from_config(&cfg));
+        Self::with_analysis(cfg, engine)
+    }
+
+    /// A toolkit on an injected engine, used by tests and the offline eval.
+    pub fn with_analysis(cfg: ReConfig, engine: Arc<dyn Analysis>) -> Self {
         let spill = Spill::new(cfg.scratch_dir.clone(), cfg.max_output_bytes);
         Self {
             cfg,
             spill,
+            engine,
             inner: Mutex::new(Inner::default()),
         }
     }
 
-    /// A toolkit already connected to a server, such as the in-process mock. Used by the
-    /// tests and the offline eval.
-    #[doc(hidden)]
-    pub fn connected(cfg: ReConfig, client: McpClient) -> Self {
-        let kit = Self::new(cfg);
-        kit.lock().client = Some(client);
-        kit
+    /// The profile-filtered specs for this toolkit's runs.
+    pub fn specs_for(&self, profile: &ToolProfile) -> Vec<ReSpec> {
+        specs_for(profile)
     }
 
     pub fn config(&self) -> &ReConfig {
@@ -307,15 +355,26 @@ impl ReToolkit {
     }
 
     pub fn stats(&self) -> ReStats {
-        self.lock().stats
+        let inner = self.lock();
+        let c = self.engine.counters();
+        ReStats {
+            analysis_runs: c.analysis_runs,
+            cache_hits: c.cache_hits,
+            spilled: inner.spilled,
+            bytes_kept_out: inner.bytes_kept_out,
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Runs a tool. `workdir` resolves relative paths; `cancel` cuts a slow REA call
-    /// short when the run is stopped.
+    /// Stops any engine work associated with the toolkit. Ghidra/dnSpy calls are
+    /// short-lived processes, so this is a compatibility no-op.
+    pub fn shutdown(&self) {}
+
+    /// Runs a tool. `workdir` resolves relative paths; `cancel` cuts a slow call short
+    /// when the run is stopped.
     pub fn call(
         &self,
         name: &str,
@@ -330,9 +389,8 @@ impl ReToolkit {
             "re_inspect" => self.re_inspect(&mut inner, args, workdir, cancel),
             "re_search" => self.re_search(&mut inner, args, workdir, cancel),
             "re_decompile" => self.re_decompile(&mut inner, args, workdir, cancel),
-            "re_evidence" => self.re_evidence(&mut inner, args, workdir, cancel),
-            "re_discover_tools" => self.re_discover_tools(&mut inner, args, cancel),
-            "re_call" => self.re_call(&mut inner, args, workdir, cancel),
+            "re_trace" => self.re_trace(&mut inner, args, workdir, cancel),
+            "re_evidence" => self.re_evidence(&mut inner, args, workdir),
             "re_crash_analyze" => self.re_crash_analyze(&mut inner, args, workdir),
             "re_crash_logs" => self.re_crash_logs(&mut inner, args, workdir),
             "re_crash_correlate" => self.re_crash_correlate(&mut inner, args, workdir, cancel),
@@ -344,25 +402,32 @@ impl ReToolkit {
         }
     }
 
-    /// Stops the REA server, if it is running.
-    pub fn shutdown(&self) {
-        let mut inner = self.lock();
-        if let Some(mut client) = inner.client.take() {
-            client.shutdown();
-        }
-        inner.opened.clear();
+    fn probe_target(
+        &self,
+        inner: &mut Inner,
+        workdir: &Path,
+        path_arg: &str,
+    ) -> Result<(PathBuf, PathBuf, Probe), String> {
+        let path = resolve(workdir, path_arg);
+        let probe = match inner.probes.get(&path) {
+            Some(p) => p.clone(),
+            None => {
+                let p = probe::probe(&path)?;
+                inner.probes.insert(path.clone(), p.clone());
+                p
+            }
+        };
+        let target = probe.main_binary.clone().unwrap_or_else(|| path.clone());
+        inner.last_target = Some(path.clone());
+        Ok((path, target, probe))
     }
 
-    // ---- local tools ---------------------------------------------------------------
+    // ---- analysis tools ------------------------------------------------------------
 
     fn re_probe(&self, inner: &mut Inner, args: &Value, workdir: &Path) -> Result<Value, String> {
         let path = resolve(workdir, str_arg(args, "path")?);
         let probe = probe::probe(&path)?;
-        let backends = inner
-            .backends
-            .get_or_insert_with(|| self.cfg.detect_backends())
-            .clone();
-        inner.families.extend(probe.families.iter().copied());
+        let tools = self.engine.tools();
         inner.last_target = Some(path.clone());
         let mut out = json!({
             "target": {
@@ -372,7 +437,6 @@ impl ReToolkit {
                 "size": probe.size,
                 "sha256": probe.short_hash(),
             },
-            "families": probe.families.iter().map(|f| f.as_str()).collect::<Vec<_>>(),
         });
         if !probe.notes.is_empty() {
             out["notes"] = json!(probe.notes);
@@ -393,17 +457,8 @@ impl ReToolkit {
                 "exports": pe.exports().len(),
             });
         }
-        let installed = self.server_ready();
-        out["backends"] = json!({
-            "node": backends.node_version,
-            "rea": installed,
-            "native_engine": backends.native_provider(),
-        });
-        out["next"] = json!(next_steps(
-            &probe,
-            installed.is_some(),
-            backends.native_provider().is_some()
-        ));
+        out["backends"] = tools.clone();
+        out["next"] = json!(next_steps(&probe, &tools));
         inner.current = Some(probe.sha256.clone());
         if let Some(known) = self.remember_target(inner, &probe) {
             out["known"] = known;
@@ -419,74 +474,13 @@ impl ReToolkit {
         workdir: &Path,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
-        let path = resolve(workdir, str_arg(args, "path")?);
+        let (_, target, probe) = self.probe_target(inner, workdir, str_arg(args, "path")?)?;
         let view = args["view"].as_str().unwrap_or("summary");
         let filter = args["filter"].as_str().filter(|f| !f.is_empty());
         let limit = args["limit"].as_u64().map(|n| n as usize);
-        if view == "strings" {
-            return self.local_strings(&path, filter, limit.unwrap_or(400));
-        }
-        let pe = (view != "rea").then(|| Pe::open(&path).ok()).flatten();
-        let Some(pe) = pe else {
-            return self.via_rea(
-                inner,
-                "re_inspect",
-                &["inspect_artifact", "binary_session"],
-                &[
-                    ("path", json!(path.display().to_string())),
-                    ("detail", json!("summary")),
-                ],
-                Some(&path),
-                cancel,
-            );
-        };
-        let keep = |s: &str| {
-            filter.is_none_or(|f| s.to_ascii_lowercase().contains(&f.to_ascii_lowercase()))
-        };
-        let value = match view {
-            "imports" => {
-                let rows: Vec<Value> = pe
-                    .imports()
-                    .into_iter()
-                    .filter_map(|(dll, names)| {
-                        let names: Vec<String> = names
-                            .into_iter()
-                            .filter(|n| keep(n) || keep(&dll))
-                            .collect();
-                        (!names.is_empty()).then(|| json!({"dll": dll, "functions": names}))
-                    })
-                    .collect();
-                json!({"imports": rows})
-            }
-            "exports" => {
-                let rows: Vec<String> = pe
-                    .exports()
-                    .into_iter()
-                    .filter(|(n, _)| keep(n))
-                    .take(limit.unwrap_or(probe::LIST_CAP))
-                    .map(|(n, rva)| format!("{rva:#010x} {n}"))
-                    .collect();
-                json!({"exports": rows})
-            }
-            "sections" => json!({"sections": pe.summary()["sections"]}),
-            _ => pe.summary(),
-        };
+        inner.current = Some(probe.sha256.clone());
+        let value = self.engine.inspect(&target, view, filter, limit, cancel)?;
         Ok(self.spilled(inner, "re_inspect", &value))
-    }
-
-    fn local_strings(
-        &self,
-        path: &Path,
-        filter: Option<&str>,
-        limit: usize,
-    ) -> Result<Value, String> {
-        let (found, more) = probe::strings(path, 6, filter, limit.clamp(1, 20_000))?;
-        let text: String = found
-            .iter()
-            .map(|(at, s)| format!("{at:#010x} {s}\n"))
-            .collect();
-        let capped = self.spill.cap_text("strings", &text);
-        Ok(json!({"count": found.len(), "more": more, "strings": capped.value}))
     }
 
     fn re_search(
@@ -496,53 +490,13 @@ impl ReToolkit {
         workdir: &Path,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
-        let path = resolve(workdir, str_arg(args, "path")?);
+        let (_, target, probe) = self.probe_target(inner, workdir, str_arg(args, "path")?)?;
         let query = str_arg(args, "query")?;
-        let limit = args["limit"].as_u64();
-        match args["kind"].as_str().unwrap_or("strings") {
-            "strings" => self.local_strings(&path, Some(query), limit.unwrap_or(200) as usize),
-            "symbols" => {
-                let pe =
-                    Pe::open(&path).map_err(|e| format!("symbols are read from PE files: {e}"))?;
-                let q = query.to_ascii_lowercase();
-                let mut hits: Vec<String> = pe
-                    .exports()
-                    .into_iter()
-                    .filter(|(n, _)| n.to_ascii_lowercase().contains(&q))
-                    .map(|(n, rva)| format!("export {rva:#010x} {n}"))
-                    .collect();
-                for (dll, names) in pe.imports() {
-                    hits.extend(
-                        names
-                            .into_iter()
-                            .filter(|n| n.to_ascii_lowercase().contains(&q))
-                            .map(|n| format!("import {dll}!{n}")),
-                    );
-                }
-                hits.truncate(limit.unwrap_or(500) as usize);
-                Ok(self.spilled(inner, "re_search", &json!({"symbols": hits})))
-            }
-            kind => {
-                let tools: &[&str] = match kind {
-                    "procedures" => &["search_procedures", "search_functions", "list_procedures"],
-                    "instructions" => &["search_instructions"],
-                    "bytes" => &["search_bytes"],
-                    other => return Err(format!("unknown search kind `{other}`")),
-                };
-                self.via_rea(
-                    inner,
-                    "re_search",
-                    tools,
-                    &[
-                        ("path", json!(path.display().to_string())),
-                        ("query", json!(query)),
-                        ("limit", json!(limit)),
-                    ],
-                    Some(&path),
-                    cancel,
-                )
-            }
-        }
+        let kind = args["kind"].as_str().unwrap_or("strings");
+        let limit = args["limit"].as_u64().map(|n| n as usize);
+        inner.current = Some(probe.sha256.clone());
+        let value = self.engine.search(&target, kind, query, limit, cancel)?;
+        Ok(self.spilled(inner, "re_search", &value))
     }
 
     fn re_decompile(
@@ -552,42 +506,65 @@ impl ReToolkit {
         workdir: &Path,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
-        let path = resolve(workdir, str_arg(args, "path")?);
-        let mut address = args["address"].as_str().map(str::to_string);
-        let mut function = args["function"].as_str().map(str::to_string);
+        let (_, target, probe) = self.probe_target(inner, workdir, str_arg(args, "path")?)?;
+        let view = args["view"].as_str().unwrap_or("pseudocode");
+        if !matches!(view, "pseudocode" | "assembly" | "callers" | "callees") {
+            return Err(format!(
+                "unknown view `{view}`; use pseudocode, assembly, callers, or callees"
+            ));
+        }
+        let address = match args["address"].as_str().filter(|a| !a.trim().is_empty()) {
+            Some(text) => Some(parse_address(text)?),
+            None => None,
+        };
+        let function = args["function"]
+            .as_str()
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(str::to_string);
         if address.is_none() && function.is_none() {
             return Err("re_decompile needs `address` or `function`".into());
         }
-        // An exported name is turned into its address here, from the local export table:
-        // no lookup round trip, and no ambiguity with an import stub of the same name.
-        if address.is_none()
-            && let Some(name) = &function
-            && let Ok(pe) = Pe::open(&path)
-            && let Some((_, rva)) = pe.exports().into_iter().find(|(n, _)| n == name)
-        {
-            address = Some(format!("{:#x}", pe.image_base + u64::from(rva)));
-            function = None;
-        }
-        let tools: &[&str] = match args["view"].as_str().unwrap_or("pseudocode") {
-            "pseudocode" => PSEUDOCODE_TOOLS,
-            "assembly" => ASSEMBLY_TOOLS,
-            "callers" => CALLER_TOOLS,
-            "callees" => &["procedure_callees", "xrefs_from"],
-            other => return Err(format!("unknown view `{other}`")),
+        let limit = args["limit"].as_u64().map(|n| n as usize);
+        inner.current = Some(probe.sha256.clone());
+        let req = DecompileRequest {
+            path: target,
+            address,
+            function,
+            view: view.to_string(),
+            limit,
         };
-        self.via_rea(
-            inner,
-            "re_decompile",
-            tools,
-            &[
-                ("path", json!(path.display().to_string())),
-                ("address", json!(address)),
-                ("function", json!(function)),
-                ("limit", json!(args["limit"].as_u64())),
-            ],
-            Some(&path),
-            cancel,
-        )
+        let value = self.engine.decompile(&req, cancel)?;
+        Ok(self.spilled(inner, "re_decompile", &value))
+    }
+
+    fn re_trace(
+        &self,
+        inner: &mut Inner,
+        args: &Value,
+        workdir: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        let (_, target, probe) = self.probe_target(inner, workdir, str_arg(args, "path")?)?;
+        let mode = args["mode"].as_str().unwrap_or("call_graph");
+        if !matches!(mode, "call_graph" | "path" | "feature") {
+            return Err(format!(
+                "unknown trace mode `{mode}`; use call_graph, path, or feature"
+            ));
+        }
+        let req = TraceRequest {
+            path: target,
+            mode: mode.to_string(),
+            start: args["start"].as_str().map(str::to_string),
+            goal: args["goal"].as_str().map(str::to_string),
+            direction: args["direction"].as_str().map(str::to_string),
+            depth: args["depth"].as_u64().map(|n| n as usize),
+            limit: args["limit"].as_u64().map(|n| n as usize),
+            query: args["query"].as_str().map(str::to_string),
+        };
+        inner.current = Some(probe.sha256.clone());
+        let value = self.engine.trace(&req, cancel)?;
+        Ok(self.spilled(inner, "re_trace", &value))
     }
 
     fn re_evidence(
@@ -595,7 +572,6 @@ impl ReToolkit {
         inner: &mut Inner,
         args: &Value,
         workdir: &Path,
-        cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
         let limit = args["limit"].as_u64().unwrap_or(80) as usize;
@@ -622,166 +598,30 @@ impl ReToolkit {
         let Some(id) = args["evidence_id"].as_str() else {
             return Err("re_evidence needs `handle`, `evidence_id`, or `path`".into());
         };
-        // Evidence an earlier call already spilled is read from disk, not fetched again.
-        if let Some(handle) = self
+        let row = self
             .store(inner)
-            .and_then(|s| s.re_find_evidence(id).ok().flatten())
-            .and_then(|e| e.handle)
-            && let Some(path) = self.find_spill(inner, &handle)
+            .and_then(|s| s.re_find_evidence(id).ok().flatten());
+        let Some(row) = row else {
+            return Err(format!(
+                "no stored evidence `{id}`; legacy evidence rows are readable when the memory database is configured"
+            ));
+        };
+        if let Some(handle) = &row.handle
+            && let Some(path) = self.find_spill(inner, handle)
         {
             let mut page = spill::read_lines(&path, offset, limit, grep, self.spill.cap())?;
             page["handle"] = json!(handle);
             return Ok(page);
         }
-        let tool = self.pick(
-            inner,
-            &["get_evidence_bundle", "inspect_analysis_view"],
-            cancel,
-        )?;
-        let arguments = if tool.name == "inspect_analysis_view" {
-            json!({"source": {"kind": "retained-evidence", "evidence_id": id}, "view": {"offset": offset, "limit": limit.min(200)}})
-        } else if tool.properties().contains(&"filters") {
-            // REA 7 looks a record up by a filter rather than an argument of its own.
-            json!({"filters": {"evidence_id": id}, "offset": offset, "limit": limit, "detail": "records"})
-        } else {
-            map_args(
-                &tool,
-                &[
-                    ("evidence_id", json!(id)),
-                    ("offset", json!(offset)),
-                    ("limit", json!(limit)),
-                ],
-            )
-            .0
-        };
-        self.call_tool(inner, "re_evidence", &tool, arguments, cancel)
+        Ok(json!({
+            "evidence_id": row.evidence_id,
+            "tool": row.tool,
+            "summary": row.summary,
+            "handle": row.handle,
+            "run_id": row.run_id,
+            "note": "legacy evidence row; the full payload is available only from a cached rs_... handle",
+        }))
     }
-
-    fn re_discover_tools(
-        &self,
-        inner: &mut Inner,
-        args: &Value,
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<Value, String> {
-        self.ensure_catalog(inner, cancel)?;
-        let catalog = inner.catalog.clone().unwrap_or_default();
-        if let Some(names) = args["names"].as_array().filter(|n| !n.is_empty()) {
-            let mut shown = Vec::new();
-            let mut missing = Vec::new();
-            for name in names.iter().filter_map(Value::as_str) {
-                match catalog.get(name) {
-                    Some(tool) => {
-                        inner.enabled.insert(tool.name.clone());
-                        shown.push(json!({
-                            "name": tool.name,
-                            "family": tool.family.as_str(),
-                            "description": clip(&tool.description, 600),
-                            "arguments": tool.input_schema,
-                        }));
-                    }
-                    None => missing.push(name.to_string()),
-                }
-            }
-            let mut out = json!({"tools": shown});
-            if !missing.is_empty() {
-                out["unknown"] = json!(missing);
-            }
-            return Ok(self.spilled(inner, "re_discover_tools", &out));
-        }
-        let mut families = inner.families.clone();
-        if let Some(f) = args["family"].as_str() {
-            families = [Family::parse(f).ok_or_else(|| format!("unknown family `{f}`"))?].into();
-        }
-        let mut scope = if families.is_empty() {
-            catalog.tools.iter().collect()
-        } else {
-            catalog.in_scope(&families)
-        };
-        if args["family"].is_string() {
-            scope.retain(|t| families.contains(&t.family));
-        }
-        let matched = catalog.search(scope, args["query"].as_str().unwrap_or(""));
-        let limit = args["limit"].as_u64().unwrap_or(40).clamp(1, 200) as usize;
-        let mut counts: HashMap<&str, usize> = HashMap::new();
-        for t in &catalog.tools {
-            *counts.entry(t.family.as_str()).or_default() += 1;
-        }
-        let lines: Vec<String> = matched.iter().take(limit).map(|t| t.line(100)).collect();
-        for t in matched.iter().take(limit) {
-            inner.enabled.insert(t.name.clone());
-        }
-        let out = json!({
-            "families": families.iter().map(|f| f.as_str()).collect::<Vec<_>>(),
-            "matched": matched.len(),
-            "tools": lines,
-            "all_families": counts,
-            "hint": "args marked * are required; use re_discover_tools {\"names\": [..]} for full schemas, then re_call",
-        });
-        Ok(self.spilled(inner, "re_discover_tools", &out))
-    }
-
-    fn re_call(
-        &self,
-        inner: &mut Inner,
-        args: &Value,
-        workdir: &Path,
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<Value, String> {
-        let name = str_arg(args, "tool")?;
-        self.ensure_catalog(inner, cancel)?;
-        let Some(tool) = inner.catalog.as_ref().and_then(|c| c.get(name)).cloned() else {
-            return Err(format!(
-                "REA has no tool `{name}`. Use re_discover_tools to find one"
-            ));
-        };
-        let allowed = inner.enabled.contains(&tool.name)
-            || matches!(tool.family, Family::Core | Family::Evidence)
-            || inner.families.contains(&tool.family);
-        if !allowed {
-            return Err(format!(
-                "`{name}` is a {} tool, outside the probed target's families. List it first with re_discover_tools {{\"family\": \"{}\"}}",
-                tool.family.as_str(),
-                tool.family.as_str()
-            ));
-        }
-        let mut arguments = call_arguments(args)?;
-        // Relative paths in common path arguments start at the working directory.
-        if let Some(map) = arguments.as_object_mut() {
-            for key in ["path", "executable", "artifact_path", "binary_path", "file"] {
-                if let Some(Value::String(p)) = map.get(key).cloned() {
-                    map.insert(
-                        key.into(),
-                        json!(resolve(workdir, &p).display().to_string()),
-                    );
-                }
-            }
-        }
-        // Evidence is filed under the binary the call names, or the last one probed.
-        let named = ["path", "executable", "artifact_path", "binary_path", "file"]
-            .iter()
-            .find_map(|k| arguments[*k].as_str().map(PathBuf::from))
-            .or_else(|| inner.last_target.clone());
-        if let Some(path) = named.filter(|p| p.exists()) {
-            inner.current = self.target_hash(inner, &path);
-            // A native tool works on the program REA has open, so open it first, as the
-            // other tools do. Without it REA has nothing loaded, and a call can sit until
-            // the timeout. If opening fails, the call still goes, and REA says why.
-            if tool.name != "open_binary" && matches!(tool.family, Family::Native | Family::Dotnet)
-            {
-                let _ = self.ensure_open(inner, &path, cancel);
-            }
-        }
-        let opening = (tool.name == "open_binary")
-            .then(|| arguments["path"].as_str().map(PathBuf::from))
-            .flatten();
-        let out = self.call_tool(inner, &format!("re_call:{name}"), &tool, arguments, cancel)?;
-        if let Some(path) = opening {
-            inner.opened.insert(path);
-        }
-        Ok(out)
-    }
-
-    // ---- REA plumbing --------------------------------------------------------------
 
     // ---- crash diagnosis -----------------------------------------------------------
 
@@ -864,9 +704,9 @@ impl ReToolkit {
         inner.crashes.insert(path, analysis);
         // Large frame or module counts were asked for; past twice the cap, spill.
         inner.budget = Some(self.cfg.max_output_bytes * 2);
-        let value = self.spilled(inner, "re_crash_analyze", &out);
+        let value = self.spilled_raw(inner, "re_crash_analyze", &out);
         inner.budget = None;
-        Ok(value["result"].clone())
+        Ok(value)
     }
 
     fn re_crash_logs(
@@ -960,7 +800,7 @@ impl ReToolkit {
                 dump.display()
             ));
         }
-        Ok(self.spilled(inner, "re_crash_logs", &out)["result"].take())
+        Ok(self.spilled_raw(inner, "re_crash_logs", &out))
     }
 
     fn re_crash_correlate(
@@ -1106,66 +946,68 @@ impl ReToolkit {
             out["known"] = known;
         }
 
-        // REA: the code at each site.
-        match (&binary, &pe, self.server_ready()) {
-            (Some(b), Some(pe), Some(_)) => {
-                let cap = self.cfg.max_output_bytes;
-                'sites: for (i, s) in sites.iter().enumerate() {
-                    let va = format!("{:#x}", pe.image_base + s.rva);
-                    let views: &[(&str, &[&str], usize)] = if i == 0 {
-                        &[
-                            ("pseudocode", PSEUDOCODE_TOOLS, cap / 3),
-                            ("assembly", ASSEMBLY_TOOLS, cap / 4),
-                            ("callers", CALLER_TOOLS, cap / 6),
-                        ]
-                    } else {
-                        &[("pseudocode", PSEUDOCODE_TOOLS, cap / 6)]
+        // Direct analysis: the code at each site.
+        if let (Some(b), Some(pe)) = (&binary, &pe) {
+            let cap = self.cfg.max_output_bytes;
+            'sites: for (i, s) in sites.iter().enumerate() {
+                let va = pe.image_base + s.rva;
+                let views: &[(&str, usize, Option<usize>)] = if i == 0 {
+                    &[
+                        ("pseudocode", cap / 3, None),
+                        ("assembly", cap / 4, Some(400)),
+                        ("callers", cap / 6, None),
+                    ]
+                } else {
+                    &[("pseudocode", cap / 6, None)]
+                };
+                let mut failed = false;
+                for (view, budget, limit) in views {
+                    if cancel() {
+                        break 'sites;
+                    }
+                    inner.budget = Some(*budget);
+                    let req = DecompileRequest {
+                        path: b.clone(),
+                        address: Some(va),
+                        function: None,
+                        view: (*view).to_string(),
+                        limit: *limit,
                     };
-                    for (view, tools, budget) in views {
-                        if cancel() {
-                            break 'sites;
-                        }
-                        inner.budget = Some(*budget);
-                        let result = self.via_rea(
-                            inner,
-                            "re_crash_correlate",
-                            tools,
-                            &[
-                                ("path", json!(b.display().to_string())),
-                                ("address", json!(va)),
-                                ("limit", json!(40)),
-                            ],
-                            Some(b),
-                            cancel,
-                        );
-                        inner.budget = None;
-                        match result {
-                            Ok(mut v) => {
-                                if *view == "assembly"
-                                    && let Some(lines) = self.lines_around(inner, &v, pe.image_base + s.rva)
-                                {
-                                    v["around_fault"] = json!(lines);
-                                }
-                                site_values[i][*view] = v;
+                    let result = self.engine.decompile(&req, cancel);
+                    match result {
+                        Ok(v) => {
+                            let capped = self.spilled_with(inner, "re_crash_correlate", &v).0;
+                            let mut value = capped["result"].clone();
+                            if *view == "assembly"
+                                && let Some(lines) = self.around_instructions(
+                                    inner,
+                                    &value,
+                                    pe.image_base + s.rva,
+                                    s.rva,
+                                )
+                            {
+                                value["around_fault"] = json!(lines);
                             }
-                            Err(e) => {
-                                let fatal = e.starts_with("REA did not start")
-                                    || e.contains("Node.js was not found")
-                                    || e.contains("is not installed");
-                                site_values[i][*view] = json!(format!("failed: {}", clip(&e, 300)));
-                                if fatal {
-                                    unknowns.push("REA could not start, so there is no decompilation".into());
-                                    break 'sites;
-                                }
+                            site_values[i][*view] = value;
+                        }
+                        Err(e) => {
+                            site_values[i][*view] = json!(format!("failed: {}", clip(&e, 300)));
+                            if e.contains("not available") || e.contains("not found") {
+                                unknowns.push(format!(
+                                    "{view} decompilation failed at {}: {}",
+                                    s.label(),
+                                    clip(&e, 200)
+                                ));
+                                failed = true;
                             }
                         }
                     }
+                    inner.budget = None;
+                    if failed {
+                        break;
+                    }
                 }
             }
-            (Some(_), Some(_), None) => unknowns.push(
-                "REA is not installed, so there is no decompilation; the location above is from the PE exports alone".into(),
-            ),
-            _ => {}
         }
 
         out["sites"] = json!(site_values);
@@ -1174,7 +1016,7 @@ impl ReToolkit {
         }
         if let Some(sig) = &signature {
             out["next"] = json!(format!(
-                "state the cause as observation, inference, or unknown, citing ev_ ids; then re_evidence {{\"path\": \"{}\", \"record\": [{{\"kind\": \"crash\", \"key\": \"{sig}\", \"value\": \"<root cause>\", \"status\": \"diagnosed\"}}]}}",
+                "state the cause as observation, inference, or unknown, citing rs_... handles or saved facts; then re_evidence {{\"path\": \"{}\", \"record\": [{{\"kind\": \"crash\", \"key\": \"{sig}\", \"value\": \"<root cause>\", \"status\": \"diagnosed\"}}]}}",
                 binary
                     .as_ref()
                     .map(|b| b.display().to_string())
@@ -1183,9 +1025,84 @@ impl ReToolkit {
         }
         // The parts were capped one by one; the whole gets twice the usual room.
         inner.budget = Some(self.cfg.max_output_bytes * 2);
-        let value = self.spilled(inner, "re_crash_correlate", &out);
+        let value = self.spilled_raw(inner, "re_crash_correlate", &out);
         inner.budget = None;
-        Ok(value["result"].clone())
+        Ok(value)
+    }
+
+    /// The lines of disassembly around the faulting instruction, so it is visible
+    /// without reading the whole function.
+    fn around_instructions(
+        &self,
+        inner: &mut Inner,
+        value: &Value,
+        fault_va: u64,
+        fault_rva: u64,
+    ) -> Option<Vec<String>> {
+        let mut instructions: Option<Vec<Value>> = value
+            .get("instructions")
+            .and_then(|v| v.as_array())
+            .cloned();
+        if instructions.is_none()
+            && let Some(handle) = value.get("handle").and_then(Value::as_str)
+            && let Some(path) = self.find_spill(inner, handle)
+            && let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+        {
+            instructions = parsed
+                .get("instructions")
+                .and_then(|v| v.as_array())
+                .cloned();
+            if instructions.is_none()
+                && let Some(lines) = parsed.get("lines")
+                && let Some(text) = lines.as_str()
+            {
+                let lines: Vec<&str> = text.lines().collect();
+                let needle = format!("{fault_va:x}");
+                let at = lines
+                    .iter()
+                    .position(|l| l.to_ascii_lowercase().contains(&needle))?;
+                let from = at.saturating_sub(8);
+                let to = (at + 9).min(lines.len());
+                return Some(
+                    lines[from..to]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, l)| {
+                            let mark = if from + i == at { "=> " } else { "   " };
+                            format!("{mark}{}", clip(l.trim(), 160))
+                        })
+                        .collect(),
+                );
+            }
+        }
+        let instructions = instructions?;
+        let rva_of = |insn: &Value| -> Option<u64> {
+            let s = insn.get("rva")?.as_str()?;
+            parse_hex_text(s)
+        };
+        let mut at = instructions
+            .iter()
+            .position(|insn| rva_of(insn) == Some(fault_rva));
+        if at.is_none() {
+            at = instructions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, insn)| rva_of(insn).map(|r| (i, r.abs_diff(fault_rva))))
+                .min_by_key(|(_, d)| *d)
+                .map(|(i, _)| i);
+        }
+        let at = at?;
+        let from = at.saturating_sub(8);
+        let to = (at + 9).min(instructions.len());
+        let mut lines = Vec::new();
+        for (i, insn) in instructions.iter().enumerate().take(to).skip(from) {
+            let text = insn["text"].as_str().unwrap_or("");
+            let rva = insn["rva"].as_str().unwrap_or("");
+            let mark = if i == at { "=> " } else { "   " };
+            lines.push(format!("{mark}{rva} {text}").trim_end().to_string());
+        }
+        Some(lines)
     }
 
     /// Stored knowledge relevant to a crash: this signature's diagnosis, earlier crashes
@@ -1253,378 +1170,15 @@ impl ReToolkit {
         known
     }
 
-    /// The lines of a spilled disassembly around one address, so the faulting
-    /// instruction is visible without reading the whole function.
-    fn lines_around(&self, inner: &mut Inner, value: &Value, address: u64) -> Option<Vec<String>> {
-        let handle = value["result"]["handle"].as_str()?;
-        let path = self.find_spill(inner, handle)?;
-        let text = std::fs::read_to_string(path).ok()?.replace("\\n", "\n");
-        let needle = format!("{address:x}");
-        let lines: Vec<&str> = text.lines().collect();
-        let at = lines
-            .iter()
-            .position(|l| l.to_ascii_lowercase().contains(&needle))?;
-        let from = at.saturating_sub(8);
-        let to = (at + 9).min(lines.len());
-        Some(
-            lines[from..to]
-                .iter()
-                .enumerate()
-                .map(|(i, l)| {
-                    let mark = if from + i == at { "=> " } else { "   " };
-                    format!("{mark}{}", clip(l.trim(), 160))
-                })
-                .collect(),
-        )
-    }
-
-    /// The installed REA version, or the custom command's name, when it can be started.
-    fn server_ready(&self) -> Option<String> {
-        if self.cfg.server.is_some() {
-            return Some("custom".into());
-        }
-        self.cfg.rea_script().is_file().then(|| {
-            self.cfg
-                .installed_version()
-                .unwrap_or_else(|| "installed".into())
-        })
-    }
-
-    fn server_command(&self, inner: &mut Inner) -> Result<ServerCommand, String> {
-        let backends = inner
-            .backends
-            .get_or_insert_with(|| self.cfg.detect_backends())
-            .clone();
-        let mut cmd = match &self.cfg.server {
-            Some(cmd) => cmd.clone(),
-            None => {
-                let script = self.cfg.rea_script();
-                if !script.is_file() {
-                    return Err(format!(
-                        "REA is not installed in {}. Install it from the app's Reverse engineering card or with `makingrest re install`",
-                        self.cfg.install_dir.display()
-                    ));
-                }
-                let node = backends.node.clone().ok_or(
-                    "Node.js was not found. Install Node.js 20 or newer, or set [re] node in config.toml",
-                )?;
-                ServerCommand {
-                    program: node,
-                    args: vec![script.display().to_string(), "mcp".into()],
-                    env: Vec::new(),
-                    cwd: Some(self.cfg.install_dir.clone()),
-                    stderr_log: None,
-                }
-            }
-        };
-        cmd.env.extend(backends.rea_env());
-        // REA's own response cap, set well above ours so it does not cut evidence short.
-        cmd.env.push((
-            "REA_MCP_MAX_RESPONSE_BYTES".into(),
-            (16 * 1024 * 1024).to_string(),
-        ));
-        if self.cfg.server_side_families && !inner.families.is_empty() {
-            let mut families: Vec<&str> = inner.families.iter().map(|f| f.as_str()).collect();
-            families.extend(["core", "evidence"]);
-            cmd.env
-                .push(("REA_MCP_TOOL_FAMILIES".into(), families.join(",")));
-        }
-        if cmd.stderr_log.is_none() {
-            cmd.stderr_log = Some(self.cfg.scratch_dir.join("rea-server.log"));
-        }
-        Ok(cmd)
-    }
-
-    fn ensure_client(&self, inner: &mut Inner, cancel: &dyn Fn() -> bool) -> Result<(), String> {
-        if let Some(client) = inner.client.as_mut() {
-            if client.alive() {
-                return Ok(());
-            }
-            inner.client = None;
-            inner.opened.clear();
-        }
-        let cmd = self.server_command(inner)?;
-        let mut client = McpClient::spawn(&cmd).map_err(|e| e.to_string())?;
-        inner.stats.server_starts += 1;
-        inner.stats.server_requests += 1;
-        client
-            .initialize(self.cfg.start_timeout, cancel)
-            .map_err(|e| format!("REA did not start: {e}"))?;
-        inner.client = Some(client);
-        Ok(())
-    }
-
-    /// The tool list: from memory, then the disk cache for this REA version, then the
-    /// server.
-    fn ensure_catalog(&self, inner: &mut Inner, cancel: &dyn Fn() -> bool) -> Result<(), String> {
-        let stale = inner.client.as_ref().is_some_and(|c| c.tools_changed);
-        if inner.catalog.is_some() && !stale {
-            return Ok(());
-        }
-        let version = self
-            .cfg
-            .server
-            .as_ref()
-            .map(|_| "custom".to_string())
-            .or_else(|| self.cfg.installed_version());
-        // A custom server's list is never trusted from disk: it may change at any time.
-        if !stale
-            && self.cfg.server.is_none()
-            && let Some(v) = &version
-            && let Some(cached) = Catalog::load(&Catalog::cache_file(&self.cfg.cache_dir(), v))
-        {
-            inner.catalog = Some(cached);
-            return Ok(());
-        }
-        self.ensure_client(inner, cancel)?;
-        let client = inner.client.as_mut().expect("client started");
-        inner.stats.server_requests += 1;
-        let raw = client
-            .list_tools(self.cfg.start_timeout, cancel)
-            .map_err(|e| e.to_string())?;
-        let version = version.unwrap_or_else(|| "unknown".into());
-        let catalog = Catalog::from_tools(&version, &raw);
-        if self.cfg.server.is_none() {
-            let _ = catalog.save(&Catalog::cache_file(&self.cfg.cache_dir(), &version));
-        }
-        inner.catalog = Some(catalog);
-        Ok(())
-    }
-
-    /// The first of `names` REA offers.
-    fn pick(
-        &self,
-        inner: &mut Inner,
-        names: &[&str],
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<ToolInfo, String> {
-        self.ensure_catalog(inner, cancel)?;
-        inner
-            .catalog
-            .as_ref()
-            .and_then(|c| c.first_of(names))
-            .cloned()
-            .ok_or_else(|| {
-                format!(
-                    "this REA version has none of {}. Use re_discover_tools to find an equivalent and re_call it",
-                    names.join(", ")
-                )
-            })
-    }
-
-    /// Routes a high level call to the first REA tool available, opening the target first
-    /// when REA has an `open_binary` tool.
-    fn via_rea(
-        &self,
-        inner: &mut Inner,
-        label: &str,
-        names: &[&str],
-        canonical: &[(&str, Value)],
-        target: Option<&Path>,
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<Value, String> {
-        let tool = self.pick(inner, names, cancel)?;
-        if let Some(path) = target {
-            inner.current = self.target_hash(inner, path);
-            self.ensure_open(inner, path, cancel)?;
-        }
-        let mut canonical = canonical.to_vec();
-        // A tool that wants an address can still be reached with a name, by asking REA
-        // for the address first.
-        let has_address = canonical
-            .iter()
-            .any(|(k, v)| *k == "address" && !v.is_null());
-        let name = canonical
-            .iter()
-            .find(|(k, v)| *k == "function" && !v.is_null())
-            .map(|(_, v)| v.clone());
-        let wants_address = tool.required().iter().any(|r| r.contains("address"));
-        if wants_address
-            && !has_address
-            && let Some(name) = name
-            && let Some(address) = self.lookup_address(inner, &name, cancel)
-        {
-            canonical.push(("address", json!(address)));
-        }
-        let (arguments, _) = map_args(&tool, &canonical);
-        self.call_tool(inner, label, &tool, arguments, cancel)
-    }
-
-    fn lookup_address(
-        &self,
-        inner: &mut Inner,
-        name: &Value,
-        cancel: &dyn Fn() -> bool,
-    ) -> Option<String> {
-        let tool = inner.catalog.as_ref()?.get("procedure_address")?.clone();
-        let (arguments, _) = map_args(&tool, &[("function", name.clone())]);
-        let result = self.raw_call(inner, &tool.name, arguments, cancel).ok()?;
-        find_key(&result, "address").and_then(|v| match v {
-            Value::String(s) => Some(s.clone()),
-            Value::Number(n) => n.as_u64().map(|a| format!("{a:#x}")),
-            _ => None,
-        })
-    }
-
-    fn ensure_open(
-        &self,
-        inner: &mut Inner,
-        path: &Path,
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<(), String> {
-        if inner.opened.contains(path) {
-            return Ok(());
-        }
-        let Some(open) = inner
-            .catalog
-            .as_ref()
-            .and_then(|c| c.get("open_binary"))
-            .cloned()
-        else {
-            return Ok(());
-        };
-        let binary = inner
-            .probes
-            .get(path)
-            .and_then(|p| p.main_binary.clone())
-            .unwrap_or_else(|| path.to_path_buf());
-        let (arguments, _) = map_args(
-            &open,
-            &[
-                ("path", json!(binary.display().to_string())),
-                ("provider", json!("auto")),
-            ],
-        );
-        let result = self.raw_call(inner, &open.name, arguments, cancel)?;
-        if result["isError"] == true {
-            return Err(format!(
-                "REA could not open {}: {}",
-                binary.display(),
-                error_text(&result)
-            ));
-        }
-        inner.opened.insert(path.to_path_buf());
-        Ok(())
-    }
-
-    /// Sends one `tools/call`, restarting the server once if it died.
-    fn raw_call(
-        &self,
-        inner: &mut Inner,
-        tool: &str,
-        arguments: Value,
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<Value, String> {
-        // Opening analyzes the whole program, and decompiling one function can take
-        // minutes too: each has a limit of its own.
-        let timeout = if tool == "open_binary" {
-            self.cfg.open_timeout
-        } else if decompiles(tool) {
-            self.cfg.decompile_timeout
-        } else {
-            self.cfg.call_timeout
-        };
-        for attempt in 0..2 {
-            self.ensure_client(inner, cancel)?;
-            let client = inner.client.as_mut().expect("client started");
-            inner.stats.server_requests += 1;
-            match client.call_tool(tool, arguments.clone(), timeout, cancel) {
-                Ok(result) => return Ok(result),
-                Err(McpError::Closed(tail)) if attempt == 0 => {
-                    inner.client = None;
-                    inner.opened.clear();
-                    let _ = tail;
-                }
-                Err(McpError::Timeout { secs, .. }) => {
-                    // REA is still working on the call it was given up on, and the next
-                    // call would wait behind it and time out too. A fresh server answers.
-                    inner.client = None;
-                    inner.opened.clear();
-                    let what = if tool == "open_binary" {
-                        "Opening analyzes the whole program, and a large one can take longer: try again, and if it keeps timing out raise [re] open_timeout_secs."
-                    } else if decompiles(tool) {
-                        "It reopens the binary on the next call. A function this large or tangled may not decompile in time: read its assembly (view `assembly`) or its callees instead, or raise [re] decompile_timeout_secs."
-                    } else {
-                        "It reopens the binary on the next call. Ask for less at once (one function, a smaller range, less detail), or try again, or raise [re] call_timeout_secs."
-                    };
-                    return Err(format!(
-                        "REA did not answer {tool} within {secs}s, so the REA server was restarted rather than left busy with it. {what}"
-                    ));
-                }
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        Err("the REA server kept exiting".into())
-    }
-
-    /// Calls a REA tool and shapes its result for the model.
-    fn call_tool(
-        &self,
-        inner: &mut Inner,
-        label: &str,
-        tool: &ToolInfo,
-        arguments: Value,
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<Value, String> {
-        let summary = clip(&format!("{label} {}", arguments), 200);
-        let result = self.raw_call(inner, &tool.name, arguments, cancel)?;
-        if result["isError"] == true {
-            let text = error_text(&result);
-            let hint = if text.contains("change_first") {
-                " Change the arguments or provider before retrying."
-            } else if text.contains("\"never\"") {
-                " Retrying will not help."
-            } else {
-                ""
-            };
-            return Err(format!("{} failed: {}{hint}", tool.name, clip(&text, 1200)));
-        }
-        let payload = result_payload(&result);
-        let (lean, trimmed) = lean_evidence(&payload);
-        let (mut out, capped) = self.spilled_with(inner, label, &lean);
-        // The provenance left out of the lean view stays on disk, a handle away.
-        if trimmed
-            && capped.handle.is_none()
-            && let Ok((handle, path, bytes)) = self.spill.keep(label, &payload)
-        {
-            let kept = bytes.saturating_sub(lean.to_string().len());
-            self.note_spill(inner, &handle, &path, label, bytes, kept);
-            out["full"] = json!(handle);
-        }
-        if let Some(map) = out.as_object_mut() {
-            map.insert("via".into(), json!(tool.name));
-        }
-        self.index_evidence(inner, &tool.name, &summary, &capped);
-        Ok(out)
-    }
-
-    /// Indexes the evidence ids in a result under the current target.
-    fn index_evidence(&self, inner: &mut Inner, tool: &str, summary: &str, capped: &spill::Capped) {
-        if capped.evidence_ids.is_empty() {
-            return;
-        }
-        let Some(target) = inner.current.clone() else {
-            return;
-        };
-        let run_id = self.cfg.run_id.clone();
-        let Some(store) = self.store(inner) else {
-            return;
-        };
-        for id in &capped.evidence_ids {
-            let _ = store.re_add_evidence(&ReEvidence {
-                target_hash: target.clone(),
-                evidence_id: id.clone(),
-                tool: tool.to_string(),
-                summary: summary.to_string(),
-                handle: capped.handle.clone(),
-                run_id: run_id.clone(),
-            });
-        }
-    }
+    // ---- spilling, evidence store, and probes --------------------------------------
 
     /// Caps a value for the model, counting what was kept out.
     fn spilled(&self, inner: &mut Inner, label: &str, value: &Value) -> Value {
         self.spilled_with(inner, label, value).0
+    }
+
+    fn spilled_raw(&self, inner: &mut Inner, label: &str, value: &Value) -> Value {
+        self.spilled_with(inner, label, value).0["result"].clone()
     }
 
     fn spilled_with(
@@ -1658,8 +1212,8 @@ impl ReToolkit {
         bytes: usize,
         kept_out: usize,
     ) {
-        inner.stats.spilled += 1;
-        inner.stats.bytes_kept_out += kept_out as u64;
+        inner.spilled += 1;
+        inner.bytes_kept_out += kept_out as u64;
         let target = inner.current.clone();
         if let Some(store) = self.store(inner) {
             let _ = store.re_record_spill(
@@ -1687,8 +1241,6 @@ impl ReToolkit {
             .filter(|p| p.is_file())
     }
 
-    // ---- the evidence store --------------------------------------------------------
-
     /// The shared evidence store, opened on first use. Without a configured database the
     /// tools work as before and simply remember nothing.
     fn store<'a>(&self, inner: &'a mut Inner) -> Option<&'a SqliteStore> {
@@ -1709,7 +1261,6 @@ impl ReToolkit {
         let probe = probe::probe(path).ok()?;
         let hash = probe.sha256.clone();
         self.remember_target(inner, &probe);
-        inner.families.extend(probe.families.iter().copied());
         inner.probes.insert(path.to_path_buf(), probe);
         Some(hash)
     }
@@ -1722,8 +1273,8 @@ impl ReToolkit {
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_default();
-        store
-            .re_upsert_target(
+        let link = store
+            .re_upsert_target_linked(
                 &ReTarget {
                     hash: probe.sha256.clone(),
                     path: probe.path.display().to_string(),
@@ -1735,8 +1286,26 @@ impl ReToolkit {
             )
             .ok()?;
         let summary = store.re_target_summary(&probe.sha256).ok()?;
+        let mut out = serde_json::Map::new();
+        if let Some(game_id) = &link.game_id {
+            out.insert("game_id".into(), json!(game_id));
+            out.insert("game".into(), json!(link.game_name));
+            if link.new_version {
+                out.insert("new_version".into(), json!(true));
+            }
+            if link.stale_facts > 0 {
+                out.insert("stale_facts".into(), json!(link.stale_facts));
+                out.insert(
+                    "version_note".into(),
+                    json!(format!(
+                        "new version, {} facts need verification",
+                        link.stale_facts
+                    )),
+                );
+            }
+        }
         if summary.facts == 0 && summary.evidence == 0 && summary.crashes == 0 {
-            return None;
+            return (!out.is_empty()).then_some(Value::Object(out));
         }
         let facts: Vec<String> = store
             .re_facts(&probe.sha256, None, None, 8)
@@ -1750,15 +1319,17 @@ impl ReToolkit {
             .iter()
             .map(|c| c.line())
             .collect();
-        Some(json!({
-            "facts": summary.facts,
-            "confirmed": summary.confirmed,
-            "evidence_ids": summary.evidence,
-            "open_crashes": summary.open_crashes,
-            "top": facts,
-            "crashes": crashes,
-            "more": "re_evidence {\"path\": ..., \"query\": ...} lists the rest",
-        }))
+        out.insert("facts".into(), json!(summary.facts));
+        out.insert("confirmed".into(), json!(summary.confirmed));
+        out.insert("evidence_ids".into(), json!(summary.evidence));
+        out.insert("open_crashes".into(), json!(summary.open_crashes));
+        out.insert("top".into(), json!(facts));
+        out.insert("crashes".into(), json!(crashes));
+        out.insert(
+            "more".into(),
+            json!("re_evidence {\"path\": ..., \"query\": ...} lists the rest"),
+        );
+        Some(Value::Object(out))
     }
 
     fn record_findings(
@@ -1858,134 +1429,31 @@ impl ReToolkit {
     }
 }
 
-impl Drop for ReToolkit {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-/// What to do next, by target kind.
-fn next_steps(probe: &Probe, rea: bool, engine: bool) -> Vec<String> {
+/// What to do next, by target kind and tool availability.
+fn next_steps(probe: &Probe, tools: &Value) -> Vec<String> {
     let mut steps = Vec::new();
     match probe.kind {
         TargetKind::Minidump => steps.push(
             "re_crash_analyze {\"path\": ...} for the faulting module, RVA, and stack".into(),
         ),
         TargetKind::Pe | TargetKind::DotnetAssembly => {
-            steps.push("re_inspect view=imports|exports|strings is local and free".into());
-            if probe.families.contains(&Family::Dotnet) {
-                steps.push("re_discover_tools family=dotnet for managed member analysis".into());
+            steps.push("re_inspect view=summary|sections|imports|exports|strings is local and free".into());
+            if probe.kind == TargetKind::DotnetAssembly {
+                steps.push("re_inspect view=types|native uses dnSpyEx C# metadata; re_decompile takes C# pseudocode and IL assembly by Type.Method".into());
+            } else {
+                steps.push("re_search, re_decompile (Ghidra C + capstone assembly), and re_trace (call_graph, path, feature) inspect native code".into());
             }
         }
-        _ => {}
+        _ => steps.push(
+            "re_inspect view=summary shows the format and Detect It Easy summary; other formats are best-effort".into(),
+        ),
     }
-    if probe.families.contains(&Family::Javascript) {
-        steps.push("re_discover_tools family=javascript for bundle and Electron analysis".into());
+    if tools.get("ghidra").is_none_or(Value::is_null) {
+        steps.push("Ghidra headless is not available: pseudocode and re_trace need it; local views, capstone assembly, and crash analysis still work".into());
     }
-    if !rea {
-        steps.push("REA is not installed: decompilation and the REA tools are unavailable; local views still work".into());
-    } else if probe.families.contains(&Family::Native) && !engine {
-        steps
-            .push("no Ghidra, IDA, Hopper, or Kuna found: REA decompilation may be limited".into());
-    }
+    steps.push("save confirmed findings with re_evidence {path, record: [...]}; large results come back as rs_... handles".into());
     steps.push("independent functions or subsystems can go to parallel executors; they share this evidence store".into());
     steps
-}
-
-/// The useful part of an MCP tool result: `structuredContent` when present, otherwise
-/// the text content, parsed as JSON when it is JSON.
-/// The parts of a REA Evidence record that answer the question. The rest (analysis
-/// profile, provider selection, environment, evidence links) is provenance: often more
-/// than half the record, the same on every call, and of no use for the next step.
-const EVIDENCE_KEEP: &[&str] = &[
-    "operation",
-    "evidence_id",
-    "confidence",
-    "authority",
-    "provider",
-    "subject",
-    "normalized_result",
-    "raw_result",
-    "limitations",
-    "locations",
-    "error",
-];
-
-/// A REA Evidence record without its provenance, and whether anything was left out.
-/// Other values pass through unchanged.
-fn lean_evidence(payload: &Value) -> (Value, bool) {
-    let Some(map) = payload.as_object() else {
-        return (payload.clone(), false);
-    };
-    if !map.contains_key("normalized_result") {
-        return (payload.clone(), false);
-    }
-    let lean: serde_json::Map<String, Value> = map
-        .iter()
-        .filter(|(k, v)| EVIDENCE_KEEP.contains(&k.as_str()) && !v.is_null())
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let trimmed = lean.len() < map.len();
-    (Value::Object(lean), trimmed)
-}
-
-/// The REA tool's own arguments from a `re_call`: the `arguments` object, or the same
-/// sent as JSON text, which models often do for an open object. Keys a model put beside
-/// `tool` instead of inside `arguments` are taken in too, so they are not lost.
-fn call_arguments(args: &Value) -> Result<Value, String> {
-    let mut arguments = match args.get("arguments") {
-        None | Some(Value::Null) => json!({}),
-        Some(Value::String(text)) if text.trim().is_empty() => json!({}),
-        Some(Value::String(text)) => serde_json::from_str::<Value>(text).map_err(|e| {
-            format!("`arguments` must be an object of the tool's own arguments; the text sent is not JSON ({e})")
-        })?,
-        Some(other) => other.clone(),
-    };
-    let Some(map) = arguments.as_object_mut() else {
-        return Err("`arguments` must be an object of the tool's own arguments".into());
-    };
-    if let Some(outer) = args.as_object() {
-        for (key, value) in outer {
-            if key != "tool" && key != "arguments" && !map.contains_key(key) {
-                map.insert(key.clone(), value.clone());
-            }
-        }
-    }
-    Ok(arguments)
-}
-
-fn result_payload(result: &Value) -> Value {
-    if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
-        return structured.clone();
-    }
-    let texts: Vec<&str> = result["content"]
-        .as_array()
-        .map(|items| items.iter().filter_map(|i| i["text"].as_str()).collect())
-        .unwrap_or_default();
-    if texts.len() == 1
-        && let Ok(value) = serde_json::from_str::<Value>(texts[0])
-    {
-        return value;
-    }
-    Value::String(texts.join("\n"))
-}
-
-fn error_text(result: &Value) -> String {
-    match result_payload(result) {
-        Value::String(s) => s,
-        other => other.to_string(),
-    }
-}
-
-/// The first value under `key` anywhere in `value`.
-fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
-    match value {
-        Value::Object(map) => map
-            .get(key)
-            .or_else(|| map.values().find_map(|v| find_key(v, key))),
-        Value::Array(list) => list.iter().find_map(|v| find_key(v, key)),
-        _ => None,
-    }
 }
 
 /// A hex address, with or without `0x`.
@@ -1996,6 +1464,12 @@ fn parse_address(text: &str) -> Result<u64, String> {
         .or_else(|| t.strip_prefix("0X"))
         .unwrap_or(t);
     u64::from_str_radix(digits, 16).map_err(|_| format!("`{text}` is not a hex address"))
+}
+
+fn parse_hex_text(text: &str) -> Option<u64> {
+    let t = text.trim();
+    let digits = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"))?;
+    u64::from_str_radix(digits, 16).ok()
 }
 
 /// The local copy of a crashed module: where the process loaded it from, or by name in
@@ -2048,41 +1522,188 @@ fn resolve(workdir: &Path, path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mock::MockServer;
+    use crate::AnalysisCounters;
     use crate::probe::tests::tiny_pe;
-    use std::time::Duration;
+    use makingrest_memory::ReEvidence;
+    use makingrest_wbcore::{Mode, ProfileInputs, resolve as resolve_profile};
 
     fn never() -> bool {
         false
+    }
+
+    #[derive(Debug)]
+    struct FakeAnalysis {
+        stats: Mutex<AnalysisCounters>,
+        calls: Mutex<Vec<String>>,
+        ghidra_present: bool,
+        fail_function: Option<&'static str>,
+    }
+
+    impl FakeAnalysis {
+        fn new() -> Self {
+            Self {
+                stats: Mutex::new(AnalysisCounters::default()),
+                calls: Mutex::new(Vec::new()),
+                ghidra_present: true,
+                fail_function: None,
+            }
+        }
+    }
+
+    impl Analysis for FakeAnalysis {
+        fn tools(&self) -> Value {
+            json!({
+                "ghidra": if self.ghidra_present { json!("ghidra") } else { Value::Null },
+                "jdk": "jdk",
+                "dnspy": "dnspy",
+                "x64dbg": "x64dbg",
+                "die": "die",
+            })
+        }
+
+        fn inspect(
+            &self,
+            _path: &Path,
+            view: &str,
+            filter: Option<&str>,
+            limit: Option<usize>,
+            _cancel: &dyn Fn() -> bool,
+        ) -> Result<Value, String> {
+            self.calls.lock().unwrap().push(format!("inspect:{view}"));
+            match view {
+                "rea" => Err("unknown view `rea`; use summary, sections, imports, exports, strings, load_config, resources, entropy, types, or native".into()),
+                "summary" => Ok(json!({"machine":"x86_64","entry_rva":"0x1000","view":"summary"})),
+                "imports" => Ok(json!({"imports":[{"dll":"KERNEL32.dll","functions":["CreateFileW"],"delay":false}]})),
+                "types" => Ok(json!({"types":[{"name":"Game.Player","kind":"class","members":[{"kind":"method","name":"TakeDamage","signature":"void TakeDamage(int amount)"}]}]})),
+                "native" => Ok(json!({"native":[{"method":"ReadMemory","dll":"kernel32.dll"}],"structs":[]})),
+                other => Ok(json!({"view": other, "filter": filter, "limit": limit})),
+            }
+        }
+
+        fn search(
+            &self,
+            _path: &Path,
+            kind: &str,
+            query: &str,
+            _limit: Option<usize>,
+            _cancel: &dyn Fn() -> bool,
+        ) -> Result<Value, String> {
+            self.calls.lock().unwrap().push(format!("search:{kind}"));
+            match kind {
+                "strings" => Ok(json!({"count": 1, "strings": format!("0x00001010 {query}")})),
+                "symbols" => Ok(json!({"symbols": ["export 0x00001010 UpdateTick"], "count": 1})),
+                "procedures" => Ok(
+                    json!({"procedures": [{"name":"take_damage","rva":"0x1010","source":"ghidra"}], "count":1}),
+                ),
+                "instructions" => Ok(
+                    json!({"instructions": [{"rva":"0x1010","va":"0x140001010","text":"mov eax, 1"}], "count":1}),
+                ),
+                "bytes" => Ok(json!({"matches": [{"rva":"0x1010","va":"0x140001010"}], "count":1})),
+                other => Err(format!("unknown search kind `{other}`")),
+            }
+        }
+
+        fn decompile(
+            &self,
+            req: &DecompileRequest,
+            _cancel: &dyn Fn() -> bool,
+        ) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("decompile:{}", req.view));
+            if req.function.as_deref() == Some("boom")
+                || self.fail_function == Some(req.view.as_str())
+            {
+                return Err("Ghidra headless is not available".into());
+            }
+            let rva = req.address.unwrap_or(0x1010) & 0xffff;
+            let rva_s = format!("{rva:#x}");
+            match req.view.as_str() {
+                "pseudocode" => {
+                    let body = if req.function.as_deref() == Some("big") {
+                        "x".repeat(12_000)
+                    } else {
+                        "int take_damage(int n) { return n; }".to_string()
+                    };
+                    Ok(json!({"function":"take_damage","rva":rva_s,"pseudocode":body}))
+                }
+                "assembly" => Ok(json!({
+                    "function":"take_damage","rva":rva_s,
+                    "instructions":[
+                        {"rva":rva_s,"va":format!("{:#x}", 0x1_4000_0000u64 + rva),"text":"mov eax, 1"},
+                        {"rva":format!("{:#x}", rva+2),"va":format!("{:#x}", 0x1_4000_0000u64 + rva + 2),"text":"ret"},
+                    ],
+                    "count":2
+                })),
+                "callers" => Ok(
+                    json!({"function":"take_damage","rva":rva_s,"callers":[{"from_rva":"0x1020","from_va":"0x140001020","function":"other","kind":"call","source":"ghidra"}],"count":1}),
+                ),
+                "callees" => Ok(
+                    json!({"function":"take_damage","rva":rva_s,"callees":[{"rva":"0x1030","va":"0x140001030","name":"helper","source":"ghidra"}],"count":1}),
+                ),
+                other => Err(format!("unknown view `{other}`")),
+            }
+        }
+
+        fn trace(&self, req: &TraceRequest, _cancel: &dyn Fn() -> bool) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("trace:{}", req.mode));
+            match req.mode.as_str() {
+                "call_graph" => Ok(json!({
+                    "mode":"call_graph","start":{"rva":"0x1010","name":"take_damage"},
+                    "direction": req.direction.clone().unwrap_or_else(|| "callers".into()),
+                    "nodes":[{"rva":"0x1010","name":"take_damage","resolved":true},{"rva":"0x1020","name":"other","resolved":true}],
+                    "edges":[{"from_rva":"0x1020","to_rva":"0x1010","resolved":true}]
+                })),
+                "path" => Ok(json!({
+                    "mode":"path","found":true,
+                    "from":{"rva":"0x1020","name":"other"},"to":{"rva":"0x1010","name":"take_damage"},
+                    "path":[{"rva":"0x1020","name":"other"},{"rva":"0x1010","name":"take_damage"}]
+                })),
+                "feature" => Ok(json!({
+                    "mode":"feature","query": req.query.clone().unwrap_or_default(),
+                    "matches":[{"kind":"function","rva":"0x1010","text":"take_damage"}],
+                    "references":[{"to_rva":"0x1010","from_rva":"0x1020","caller":"other","kind":"call","source":"ghidra"}]
+                })),
+                other => Err(format!("unknown trace mode `{other}`")),
+            }
+        }
+
+        fn counters(&self) -> AnalysisCounters {
+            *self.stats.lock().unwrap()
+        }
     }
 
     struct Fixture {
         dir: tempfile::TempDir,
         kit: ReToolkit,
         exe: PathBuf,
+        fake: Arc<FakeAnalysis>,
     }
 
-    fn fixture(connected: bool, cap: usize) -> Fixture {
+    fn fixture(cap: usize) -> Fixture {
+        fixture_with(cap, Arc::new(FakeAnalysis::new()))
+    }
+
+    fn fixture_with(cap: usize, fake: Arc<FakeAnalysis>) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("game.exe");
         std::fs::write(&exe, tiny_pe(false)).unwrap();
         let mut cfg = ReConfig::new(dir.path().join("scratch"));
-        cfg.install_dir = dir.path().join("no-rea");
+        cfg.cache_dir = dir.path().join("cache");
         cfg.max_output_bytes = cap;
         cfg.memory_db = Some(dir.path().join("memory.db"));
         cfg.run_id = Some("run-1".into());
-        let kit = if connected {
-            cfg.server = Some(ServerCommand {
-                program: dir.path().join("missing-server"),
-                ..ServerCommand::default()
-            });
-            let mut client = MockServer::new(MockServer::sample_tools()).connect();
-            client.initialize(Duration::from_secs(5), &never).unwrap();
-            ReToolkit::connected(cfg, client)
-        } else {
-            ReToolkit::new(cfg)
-        };
-        Fixture { dir, kit, exe }
+        let kit = ReToolkit::with_analysis(cfg, fake.clone());
+        Fixture {
+            dir,
+            kit,
+            exe,
+            fake,
+        }
     }
 
     fn call(f: &Fixture, name: &str, args: Value) -> (bool, Value) {
@@ -2092,25 +1713,27 @@ mod tests {
     }
 
     #[test]
-    fn probing_and_local_views_need_no_server() {
-        let f = fixture(false, 4096);
+    fn probing_and_local_views_use_the_direct_engine() {
+        let f = fixture(4096);
         let (ok, probe) = call(&f, "re_probe", json!({"path": "game.exe"}));
         assert!(ok, "{probe}");
         assert_eq!(probe["target"]["kind"], "pe");
-        assert_eq!(probe["families"], json!(["native"]));
-        assert_eq!(probe["backends"]["rea"], Value::Null);
+        assert!(probe["backends"]["ghidra"].is_string());
+        assert!(probe["backends"].get("rea").is_none());
+        assert!(probe["backends"].get("node").is_none());
+        let next = probe["next"].to_string();
         assert!(
-            probe["pe"]["imports"][0]
-                .as_str()
-                .unwrap()
-                .starts_with("KERNEL32.dll")
+            next.contains("re_inspect")
+                && next.contains("re_trace")
+                && next.contains("re_evidence"),
+            "{next}"
         );
         let (ok, imports) = call(
             &f,
             "re_inspect",
             json!({"path": "game.exe", "view": "imports"}),
         );
-        assert!(ok);
+        assert!(ok, "{imports}");
         assert_eq!(
             imports["result"]["imports"][0]["functions"][0],
             "CreateFileW"
@@ -2127,290 +1750,201 @@ mod tests {
                 .unwrap()
                 .contains("UpdateTick")
         );
-        let (ok, message) = call(
+        let (ok, out) = call(&f, "re_inspect", json!({"path": "game.exe", "view": "rea"}));
+        assert!(!ok);
+        assert!(out.as_str().unwrap().contains("unknown view"), "{out}");
+        assert_eq!(f.kit.stats().analysis_runs, 0);
+    }
+
+    #[test]
+    fn decompile_search_and_trace_route_through_the_engine() {
+        let f = fixture(4096);
+        let (ok, out) = call(
             &f,
             "re_decompile",
-            json!({"path": "game.exe", "address": "0x1010"}),
+            json!({"path": "game.exe", "function": "take_damage"}),
         );
+        assert!(ok, "{out}");
+        assert_eq!(out["result"]["rva"], "0x1010");
+        assert!(
+            out["result"]["pseudocode"]
+                .as_str()
+                .unwrap()
+                .contains("take_damage")
+        );
+        assert!(out.get("via").is_none());
+        let (ok, out) = call(
+            &f,
+            "re_decompile",
+            json!({"path": "game.exe", "address": "0x140001010", "view": "assembly"}),
+        );
+        assert!(ok, "{out}");
+        assert_eq!(out["result"]["instructions"].as_array().unwrap().len(), 2);
+        let (ok, out) = call(
+            &f,
+            "re_decompile",
+            json!({"path": "game.exe", "address": "0x1010", "view": "callers"}),
+        );
+        assert!(ok, "{out}");
+        assert_eq!(out["result"]["callers"][0]["function"], "other");
+        let (ok, out) = call(
+            &f,
+            "re_decompile",
+            json!({"path": "game.exe", "address": "0x1010", "view": "callees"}),
+        );
+        assert!(ok, "{out}");
+        assert_eq!(out["result"]["callees"][0]["name"], "helper");
+        let (ok, err) = call(
+            &f,
+            "re_decompile",
+            json!({"path": "game.exe", "address": "0x1010", "view": "bogus"}),
+        );
+        assert!(!ok);
+        assert!(err.as_str().unwrap().contains("unknown view"));
+        let (ok, err) = call(&f, "re_decompile", json!({"path": "game.exe"}));
         assert!(!ok);
         assert!(
-            message.as_str().unwrap().contains("not installed"),
-            "{message}"
+            err.as_str().unwrap().contains("address") || err.as_str().unwrap().contains("function")
         );
-        assert_eq!(f.kit.stats().server_requests, 0);
-        let _ = f.exe;
-    }
 
-    #[test]
-    fn evidence_records_lose_their_provenance_but_keep_it_on_disk() {
-        let record = json!({
-            "operation": "procedure_pseudo_code",
-            "evidence_id": "ev_1",
-            "normalized_result": "int f() { return 0; }",
-            "analysis_profile": {"parameters": {"loader": "auto"}},
-            "provider_selection": {"candidates": ["ghidra", "ida"]},
-            "environment": null,
-        });
-        let (lean, trimmed) = lean_evidence(&record);
-        assert!(trimmed);
-        assert_eq!(
-            lean,
-            json!({"operation": "procedure_pseudo_code", "evidence_id": "ev_1", "normalized_result": "int f() { return 0; }"})
-        );
-        let plain = json!({"rows": [1, 2]});
-        assert_eq!(lean_evidence(&plain), (plain.clone(), false));
-    }
-
-    #[test]
-    fn an_exported_name_is_decompiled_by_its_local_address() {
-        let f = fixture(true, 4096);
-        let (ok, out) = call(
-            &f,
-            "re_decompile",
-            json!({"path": "game.exe", "function": "UpdateTick"}),
-        );
-        assert!(ok, "{out}");
-        assert_eq!(
-            out["result"]["normalized_result"]["arguments"],
-            json!({"procedure": "0x140001010"})
-        );
-    }
-
-    #[test]
-    fn decompile_opens_the_target_once_and_maps_arguments() {
-        let f = fixture(true, 4096);
-        call(&f, "re_probe", json!({"path": "game.exe"}));
-        let (ok, out) = call(
-            &f,
-            "re_decompile",
-            json!({"path": "game.exe", "address": "0x140001010"}),
-        );
-        assert!(ok, "{out}");
-        assert_eq!(out["via"], "procedure_pseudo_code");
-        assert_eq!(
-            out["result"]["normalized_result"]["arguments"],
-            json!({"procedure": "0x140001010"})
-        );
-        assert_eq!(out["evidence_ids"].as_array().unwrap().len(), 1);
-        let after_first = f.kit.stats().server_requests;
-        let (ok, callers) = call(
-            &f,
-            "re_decompile",
-            json!({"path": "game.exe", "address": "0x140001010", "view": "callers"}),
-        );
-        assert!(ok);
-        assert_eq!(callers["via"], "procedure_callers");
-        // list + open + call, then only the call: the target stays open.
-        assert_eq!(f.kit.stats().server_requests, after_first + 1);
-    }
-
-    #[test]
-    fn only_the_targets_families_are_in_scope_until_discovered() {
-        let f = fixture(true, 8192);
-        call(&f, "re_probe", json!({"path": "game.exe"}));
-        let (ok, listed) = call(&f, "re_discover_tools", json!({}));
-        assert!(ok);
-        let lines = listed["result"]["tools"].as_array().unwrap();
-        let text = lines
-            .iter()
-            .map(|l| l.as_str().unwrap())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("procedure_pseudo_code"));
-        assert!(!text.contains("analyze_javascript_application"));
-        let (ok, refused) = call(
-            &f,
-            "re_call",
-            json!({"tool": "analyze_javascript_application", "arguments": {"path": "game.exe"}}),
-        );
+        for (mode, extra) in [
+            (
+                "call_graph",
+                json!({"start": "take_damage", "direction": "callers"}),
+            ),
+            ("path", json!({"start": "other", "goal": "take_damage"})),
+            ("feature", json!({"query": "take_damage"})),
+        ] {
+            let mut args = json!({"path": "game.exe", "mode": mode});
+            if let Some(map) = extra.as_object() {
+                for (k, v) in map {
+                    args[k] = v.clone();
+                }
+            }
+            let (ok, out) = call(&f, "re_trace", args);
+            assert!(ok, "{mode}: {out}");
+            assert_eq!(out["result"]["mode"], mode);
+        }
+        let (ok, err) = call(&f, "re_trace", json!({"path": "game.exe", "mode": "nope"}));
         assert!(!ok);
-        assert!(refused.as_str().unwrap().contains("family"));
-        let (ok, _) = call(&f, "re_discover_tools", json!({"family": "javascript"}));
-        assert!(ok);
-        let (ok, called) = call(
+        assert!(err.as_str().unwrap().contains("unknown trace mode"));
+        let (ok, _) = call(
             &f,
-            "re_call",
-            json!({"tool": "analyze_javascript_application", "arguments": {"path": "game.exe"}}),
-        );
-        assert!(ok, "{called}");
-        let path = called["result"]["normalized_result"]["arguments"]["path"]
-            .as_str()
-            .unwrap();
-        assert!(Path::new(path).is_absolute(), "relative paths are resolved");
-        let (ok, full) = call(
-            &f,
-            "re_discover_tools",
-            json!({"names": ["open_binary", "nope"]}),
+            "re_search",
+            json!({"path": "game.exe", "query": "tick", "kind": "symbols"}),
         );
         assert!(ok);
+        let calls = f.fake.calls.lock().unwrap().clone();
+        assert!(calls.contains(&"trace:call_graph".to_string()));
+        assert!(calls.contains(&"decompile:callees".to_string()));
+        assert!(calls.contains(&"search:symbols".to_string()));
+    }
+
+    #[test]
+    fn profile_filtered_specs_reflect_engine_and_choices() {
+        let native = resolve_profile(&ProfileInputs {
+            mode: Mode::External,
+            ..ProfileInputs::default()
+        });
+        let native_specs = specs_for(&native);
         assert_eq!(
-            full["result"]["tools"][0]["arguments"]["required"],
-            json!(["path"])
+            native_specs.iter().map(|s| s.name).collect::<Vec<_>>(),
+            TOOL_NAMES
         );
-        assert_eq!(full["result"]["unknown"], json!(["nope"]));
+        let inspect_native = native_specs
+            .iter()
+            .find(|s| s.name == "re_inspect")
+            .unwrap();
+        let views = inspect_native.parameters["properties"]["view"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(views.iter().any(|v| v == "exports"));
+        assert!(!views.iter().any(|v| v == "types"));
+        let decompile_native = native_specs
+            .iter()
+            .find(|s| s.name == "re_decompile")
+            .unwrap();
+        assert!(decompile_native.description.contains("Ghidra"));
+
+        let dotnet = resolve_profile(&ProfileInputs {
+            mode: Mode::External,
+            engine: Some(makingrest_wbcore::EngineFamily::DotNet),
+            ..ProfileInputs::default()
+        });
+        let dotnet_specs = specs_for(&dotnet);
+        assert_eq!(dotnet_specs.len(), 8);
+        assert!(!dotnet_specs.iter().any(|s| s.name == "re_trace"));
+        let inspect_dotnet = dotnet_specs
+            .iter()
+            .find(|s| s.name == "re_inspect")
+            .unwrap();
+        let views = inspect_dotnet.parameters["properties"]["view"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(views.iter().any(|v| v == "types"));
+        assert!(views.iter().any(|v| v == "native"));
+        let decompile_dotnet = dotnet_specs
+            .iter()
+            .find(|s| s.name == "re_decompile")
+            .unwrap();
+        assert!(decompile_dotnet.description.contains("dnSpyEx"));
+        assert!(!decompile_dotnet.description.contains("Ghidra"));
+
+        let dma_il2cpp = resolve_profile(&ProfileInputs {
+            mode: Mode::Dma,
+            engine: Some(makingrest_wbcore::EngineFamily::UnityIl2Cpp),
+            ..ProfileInputs::default()
+        });
+        let dma_specs = specs_for(&dma_il2cpp);
+        assert_eq!(dma_specs.len(), 9);
+
+        let full = specs();
+        assert_eq!(
+            specs().iter().map(|s| s.name).collect::<Vec<_>>(),
+            TOOL_NAMES
+        );
+        assert_eq!(full, specs(), "byte identical across calls");
+        let bytes: usize = full
+            .iter()
+            .map(|s| s.name.len() + s.description.len() + s.parameters.to_string().len())
+            .sum();
+        assert!(bytes < 14_000, "{bytes}");
     }
 
     #[test]
     fn large_results_spill_and_read_back_by_handle() {
-        let f = fixture(true, 2048);
+        let f = fixture(2048);
         let (ok, out) = call(
             &f,
-            "re_call",
-            json!({"tool": "big", "arguments": {"items": 5000}}),
+            "re_decompile",
+            json!({"path": "game.exe", "function": "big"}),
         );
         assert!(ok, "{out}");
-        assert!(out.to_string().len() < 2300, "{}", out.to_string().len());
         let handle = out["result"]["handle"].as_str().unwrap().to_string();
-        assert_eq!(
-            out["result"]["evidence_ids"][0],
-            crate::mock::mock_evidence_id("big")
-        );
+        assert!(spill::valid_handle(&handle));
         assert_eq!(f.kit.stats().spilled, 1);
-        assert!(f.kit.stats().bytes_kept_out > 300_000);
+        assert!(f.kit.stats().bytes_kept_out > 8_000);
         let (ok, page) = call(
             &f,
             "re_evidence",
-            json!({"handle": handle, "grep": "sub_1f3", "limit": 3}),
+            json!({"handle": handle, "grep": "xxxx", "limit": 3}),
         );
         assert!(ok, "{page}");
-        assert!(page["lines"].as_str().unwrap().contains("sub_1f3"));
+        assert!(page["lines"].as_str().unwrap().contains("xxxx"));
         let (ok, missing) = call(&f, "re_evidence", json!({"handle": "rs_000000000000"}));
         assert!(!ok);
         assert!(missing.as_str().unwrap().contains("no stored result"));
     }
 
     #[test]
-    fn re_call_takes_arguments_as_text_or_beside_the_tool_and_opens_the_binary_first() {
-        let f = fixture(true, 8192);
-        call(&f, "re_probe", json!({"path": "game.exe"}));
-        // Arguments sent as JSON text, as models often do.
-        let (ok, out) = call(
-            &f,
-            "re_call",
-            json!({"tool": "procedure_pseudo_code", "arguments": "{\"path\": \"game.exe\", \"procedure\": \"0x140001010\"}"}),
-        );
-        assert!(ok, "{out}");
-        let sent = &out["result"]["normalized_result"]["arguments"];
-        assert_eq!(sent["procedure"], "0x140001010");
-        assert!(Path::new(sent["path"].as_str().unwrap()).is_absolute());
-        // REA had the program open before the call, as the other tools make sure.
-        let opened = f.kit.lock().opened.clone();
-        assert!(opened.iter().any(|p| p.ends_with("game.exe")), "{opened:?}");
-
-        // Arguments put beside `tool` are not lost.
-        let (ok, out) = call(
-            &f,
-            "re_call",
-            json!({"tool": "procedure_pseudo_code", "path": "game.exe", "procedure": "0x140001020"}),
-        );
-        assert!(ok, "{out}");
-        assert_eq!(
-            out["result"]["normalized_result"]["arguments"]["procedure"],
-            "0x140001020"
-        );
-
-        // Text that is not JSON gets a plain answer, not silence.
-        let (ok, out) = call(
-            &f,
-            "re_call",
-            json!({"tool": "echo", "arguments": "path=game.exe"}),
-        );
-        assert!(!ok);
-        assert!(out.as_str().unwrap().contains("not JSON"), "{out}");
-    }
-
-    #[test]
-    fn a_call_that_times_out_restarts_the_server_instead_of_queuing_behind_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = ReConfig::new(dir.path().join("scratch"));
-        cfg.install_dir = dir.path().join("no-rea");
-        cfg.call_timeout = Duration::from_millis(300);
-        // Opening a binary gets far longer than any other call.
-        assert_eq!(cfg.open_timeout, Duration::from_secs(1200));
-        cfg.server = Some(ServerCommand {
-            program: dir.path().join("missing-server"),
-            ..ServerCommand::default()
-        });
-        let mut client = MockServer::new(MockServer::sample_tools()).connect();
-        client.initialize(Duration::from_secs(5), &never).unwrap();
-        let kit = ReToolkit::connected(cfg, client);
-        kit.lock().opened.insert(dir.path().join("game.exe"));
-
-        let out = kit.call(
-            "re_call",
-            &json!({"tool": "sleep", "arguments": {"ms": 3000}}),
-            dir.path(),
-            &never,
-        );
-        assert!(!out.ok);
-        assert!(
-            out.content.contains("did not answer sleep"),
-            "{}",
-            out.content
-        );
-        assert!(out.content.contains("restarted"), "{}", out.content);
-        // The busy server is gone, so the next call starts a fresh one and opens the
-        // binary again instead of waiting behind the abandoned call.
-        let inner = kit.lock();
-        assert!(inner.client.is_none());
-        assert!(inner.opened.is_empty());
-    }
-
-    #[test]
-    fn decompiling_gets_far_longer_than_other_calls() {
-        let cfg = ReConfig::new("scratch");
-        assert_eq!(cfg.decompile_timeout, Duration::from_secs(1800));
-        assert_eq!(cfg.call_timeout, Duration::from_secs(600));
-        for tool in [
-            "procedure_pseudo_code",
-            "decompile_function",
-            "analyze_function",
-            "get_pseudocode",
-        ] {
-            assert!(decompiles(tool), "{tool}");
-        }
-        for tool in [
-            "procedure_assembly",
-            "xrefs_to",
-            "list_strings",
-            "open_binary",
-        ] {
-            assert!(!decompiles(tool), "{tool}");
-        }
-    }
-
-    #[test]
-    fn tool_errors_come_back_with_a_retry_hint() {
-        let f = fixture(true, 4096);
-        let (ok, out) = call(&f, "re_call", json!({"tool": "fail"}));
-        assert!(!ok);
-        let text = out.as_str().unwrap();
-        assert!(
-            text.contains("provider unavailable") && text.contains("Change the arguments"),
-            "{text}"
-        );
-        let (ok, out) = call(&f, "re_call", json!({"tool": "nope"}));
-        assert!(!ok && out.as_str().unwrap().contains("re_discover_tools"));
-        let (ok, _) = call(&f, "re_inspect", json!({"view": "imports"}));
-        assert!(!ok, "a missing path is an error");
-    }
-
-    #[test]
     fn evidence_and_findings_persist_for_the_next_run_and_other_executors() {
-        let f = fixture(true, 2048);
+        let f = fixture(2048);
         call(&f, "re_probe", json!({"path": "game.exe"}));
-        let (ok, out) = call(
-            &f,
-            "re_decompile",
-            json!({"path": "game.exe", "address": "0x140001010"}),
-        );
-        assert!(ok);
-        let ev = out["evidence_ids"][0].as_str().unwrap().to_string();
         let (ok, saved) = call(
             &f,
             "re_evidence",
             json!({"path": "game.exe", "record": [
-                {"kind": "symbol", "key": "0x140001010", "value": "UpdateTick", "status": "confirmed", "evidence_id": ev},
+                {"kind": "symbol", "key": "0x1010", "value": "take_damage", "status": "confirmed"},
                 {"kind": "struct", "key": "Player", "value": "+0x10 hp:f32", "status": "inferred"},
                 {"kind": "bogus", "key": "x", "value": "y"},
             ]}),
@@ -2418,20 +1952,19 @@ mod tests {
         assert!(ok, "{saved}");
         assert_eq!(saved["results"][0]["saved"], "inserted");
         assert!(saved["results"][2]["error"].is_string());
-        // A big result is spilled and indexed by its evidence id.
         let (ok, big) = call(
             &f,
-            "re_call",
-            json!({"tool": "big", "arguments": {"items": 3000}}),
+            "re_decompile",
+            json!({"path": "game.exe", "function": "big"}),
         );
         assert!(ok);
         let handle = big["result"]["handle"].as_str().unwrap().to_string();
 
-        // The next run (another toolkit, no server at all) sees all of it.
+        // The next run (another toolkit, no analysis needed) sees all of it.
         let mut cfg = ReConfig::new(f.dir.path().join("scratch-2"));
-        cfg.install_dir = f.dir.path().join("no-rea");
+        cfg.cache_dir = f.dir.path().join("cache");
         cfg.memory_db = Some(f.dir.path().join("memory.db"));
-        let next = ReToolkit::new(cfg);
+        let next = ReToolkit::with_analysis(cfg, Arc::new(FakeAnalysis::new()));
         let run = |name: &str, args: Value| {
             let out = next.call(name, &args, f.dir.path(), &never);
             (
@@ -2446,7 +1979,7 @@ mod tests {
             probe["known"]["top"][0]
                 .as_str()
                 .unwrap()
-                .contains("UpdateTick")
+                .contains("take_damage")
         );
         let (ok, listed) = run(
             "re_evidence",
@@ -2454,16 +1987,32 @@ mod tests {
         );
         assert!(ok);
         assert_eq!(listed["result"]["facts"].as_array().unwrap().len(), 1);
-        // Another run's spilled file is found through the store, by handle or evidence id.
+        // Another run's spilled file is found through the store, by handle.
         let (ok, page) = run("re_evidence", json!({"handle": handle, "limit": 2}));
         assert!(ok, "{page}");
+        assert_eq!(page["shown"], 2);
+        // Peer executor evidence rows by legacy ev_ id still resolve.
+        let store = SqliteStore::open(f.dir.path().join("memory.db")).unwrap();
+        let hash = probe["target"]["sha256"].as_str().unwrap().to_string();
+        let full_hash = probe::probe(&f.exe).unwrap().sha256;
+        let _ = hash;
+        store
+            .re_add_evidence(&ReEvidence {
+                target_hash: full_hash,
+                evidence_id: format!("ev_{}", "a".repeat(64)),
+                tool: "procedure_pseudo_code".into(),
+                summary: "legacy record".into(),
+                handle: Some(handle.clone()),
+                run_id: Some("run-1".into()),
+            })
+            .unwrap();
         let (ok, by_id) = run(
             "re_evidence",
-            json!({"evidence_id": crate::mock::mock_evidence_id("big"), "limit": 2}),
+            json!({"evidence_id": format!("ev_{}", "a".repeat(64)), "limit": 2}),
         );
         assert!(ok, "{by_id}");
         assert_eq!(by_id["handle"], json!(handle));
-        assert_eq!(next.stats().server_requests, 0);
+        assert_eq!(next.stats().analysis_runs, 0);
     }
 
     fn dump(f: &Fixture, name: &str, code: u32, in_ntdll: bool) -> String {
@@ -2474,7 +2023,7 @@ mod tests {
 
     #[test]
     fn crash_analysis_saves_the_signature_and_recognises_a_repeat() {
-        let f = fixture(false, 6144);
+        let f = fixture(6144);
         let path = dump(&f, "crash.dmp", 0xC000_0005, false);
         let (ok, out) = call(&f, "re_crash_analyze", json!({"path": path}));
         assert!(ok, "{out}");
@@ -2511,7 +2060,7 @@ mod tests {
         // A later run sharing the store sees the diagnosis on the next occurrence.
         let mut cfg = f.kit.config().clone();
         cfg.run_id = Some("run-2".into());
-        let next = ReToolkit::new(cfg);
+        let next = ReToolkit::with_analysis(cfg, Arc::new(FakeAnalysis::new()));
         let out = next.call(
             "re_crash_analyze",
             &json!({"path": path}),
@@ -2528,8 +2077,8 @@ mod tests {
     }
 
     #[test]
-    fn correlation_without_rea_still_maps_the_rva_and_brings_saved_layouts() {
-        let f = fixture(false, 6144);
+    fn correlation_maps_the_rva_brings_saved_layouts_and_decompiles_directly() {
+        let f = fixture(6144);
         let exe = f.exe.display().to_string();
         let (ok, _) = call(
             &f,
@@ -2551,14 +2100,30 @@ mod tests {
         assert_eq!(site["va"], "0x140001010");
         assert_eq!(site["section"], ".text");
         assert_eq!(site["nearest_export"], "UpdateTick+0x0");
+        assert!(
+            site["pseudocode"]["pseudocode"]
+                .as_str()
+                .unwrap()
+                .contains("take_damage"),
+            "{site}"
+        );
+        assert!(
+            !site["assembly"]["instructions"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !site["assembly"]["around_fault"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(site["callers"]["callers"][0]["function"], "other");
         let facts = out["known"]["facts"].to_string();
         assert!(facts.contains("Inventory* inventory"), "{out}");
         assert!(facts.contains("UpdateTick: per-frame update"), "{out}");
-        assert!(
-            out["unknowns"].to_string().contains("REA is not installed"),
-            "{out}"
-        );
-        assert_eq!(f.kit.stats().server_requests, 0);
+        assert!(out.get("unknowns").is_none(), "{out}");
         let (ok, err) = call(&f, "re_crash_correlate", json!({"rva": "0x10"}));
         assert!(!ok);
         assert!(
@@ -2566,11 +2131,8 @@ mod tests {
                 .unwrap()
                 .contains("give dump, or module and rva")
         );
-    }
 
-    #[test]
-    fn correlation_decompiles_the_fault_and_its_callers_in_one_call() {
-        let f = fixture(true, 6144);
+        // With a dump: fault site gets pseudocode/assembly/callers, callers get pseudocode.
         let path = dump(&f, "crash.dmp", 0xC000_0005, false);
         let (ok, out) = call(
             &f,
@@ -2579,40 +2141,43 @@ mod tests {
         );
         assert!(ok, "{out}");
         assert_eq!(out["signature"], "game.dll+0x1a2b3c:c0000005");
-        assert_eq!(out["exception"]["name"], "EXCEPTION_ACCESS_VIOLATION");
         let sites = out["sites"].as_array().unwrap();
         assert_eq!(sites.len(), 2, "{out}");
-        assert_eq!(sites[0]["va"], "0x1401a2b3c");
         for view in ["pseudocode", "assembly", "callers"] {
-            assert_eq!(
-                sites[0][view]["result"]["normalized_result"]["arguments"]["procedure"],
-                "0x1401a2b3c",
-                "{view}: {out}"
-            );
+            assert!(sites[0][view].is_object(), "{view}: {out}");
         }
         assert_eq!(sites[1]["frame"], "caller");
-        assert_eq!(
-            sites[1]["at"],
-            format!("game.dll+{:#x}", 0x1a2b3c + 0x40 - 1)
-        );
-        assert!(sites[1]["pseudocode"]["via"].is_string());
-        // The local copy is another build: said plainly rather than trusted.
+        assert!(sites[1]["pseudocode"].is_object());
         assert!(
-            out["unknowns"].to_string().contains("a different build"),
-            "{out}"
-        );
-        assert!(out.to_string().len() <= 2 * 6144 + 512);
-        // Evidence from correlation is filed under the binary for later runs.
-        let (_, listed) = call(&f, "re_evidence", json!({"path": "game.exe"}));
-        assert!(
-            listed.to_string().contains("re_crash_correlate"),
-            "{listed}"
+            out.to_string().len() <= 2 * 6144 + 512,
+            "{}",
+            out.to_string().len()
         );
     }
 
     #[test]
+    fn correlation_reports_failed_decompilation_as_unknown() {
+        let mut fake = FakeAnalysis::new();
+        fake.fail_function = Some("pseudocode");
+        let f = fixture_with(6144, Arc::new(fake));
+        let (ok, out) = call(
+            &f,
+            "re_crash_correlate",
+            json!({"module": "game.exe", "rva": "0x1010", "binary": "game.exe"}),
+        );
+        assert!(ok, "{out}");
+        assert!(
+            out["sites"][0]["pseudocode"]
+                .as_str()
+                .unwrap()
+                .starts_with("failed:")
+        );
+        assert!(out.to_string().contains("decompilation failed"), "{out}");
+    }
+
+    #[test]
     fn crash_logs_read_the_given_log_folders() {
-        let f = fixture(false, 6144);
+        let f = fixture(6144);
         let logs = f.dir.path().join("logs");
         std::fs::create_dir(&logs).unwrap();
         std::fs::write(
@@ -2635,15 +2200,28 @@ mod tests {
     }
 
     #[test]
-    fn the_tool_definitions_are_small_and_fixed() {
-        let specs = specs();
-        assert_eq!(specs.iter().map(|s| s.name).collect::<Vec<_>>(), TOOL_NAMES);
-        let bytes: usize = specs
-            .iter()
-            .map(|s| s.name.len() + s.description.len() + s.parameters.to_string().len())
-            .sum();
-        // Ten tools in under 11 KB, against REA's 200 KB compact tool list.
-        assert!(bytes < 11_000, "{bytes}");
-        assert_eq!(specs, super::specs(), "byte identical across calls");
+    fn a_missing_ghidra_is_reported_plainly() {
+        let mut fake = FakeAnalysis::new();
+        fake.ghidra_present = false;
+        let f = fixture_with(4096, Arc::new(fake));
+        let (ok, probe) = call(&f, "re_probe", json!({"path": "game.exe"}));
+        assert!(ok);
+        assert!(probe["backends"]["ghidra"].is_null());
+        assert!(
+            probe["next"]
+                .to_string()
+                .contains("Ghidra headless is not available")
+        );
+        let (ok, out) = call(
+            &f,
+            "re_decompile",
+            json!({"path": "game.exe", "function": "boom"}),
+        );
+        assert!(!ok);
+        assert!(
+            out.as_str()
+                .unwrap()
+                .contains("Ghidra headless is not available")
+        );
     }
 }

@@ -4,6 +4,10 @@
 #include <cstdio>
 #include <cstdlib>
 
+#ifdef MAKINGREST_MENU
+#include "generated-menu.hpp"
+#endif
+
 int main(int argc, char** argv) {
     DWORD pid = 0;
     if (argc > 1) {
@@ -15,6 +19,11 @@ int main(int argc, char** argv) {
         // `makingrest-wb goal bind`, then draw an overlay or print the value.
         CloseHandle(process);
     }
+#ifdef MAKINGREST_MENU
+    // The generated menu uses the bundled ImGui headers. Supply an ImGui context and
+    // backend in the overlay loop, then call:
+    makingrest_menu::draw();
+#endif
 #ifdef MAKINGREST_OVERLAY
     // Include the ImGui + D3D11 overlay base from templates/overlay-d3d11.
 #endif

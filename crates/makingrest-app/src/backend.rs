@@ -14,9 +14,13 @@ use makingrest_memory::{
 use makingrest_models::config::{CONFIG_ENV, CONFIG_FILE_NAME, Config};
 use makingrest_models::keys;
 use makingrest_models::registry;
+use makingrest_wbcore::{
+    AntiCheatClass, Capability, EngineFamily, Mode, PROFILE_SCHEMA, ProfileInputs, ProfileView,
+    TargetKindHint, ToolProfile, resolve as resolve_profile, suggested_mode, view as profile_view,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -221,6 +225,10 @@ pub struct StartRequest {
     pub no_executor: bool,
     /// Workbench mode for the produced cheat: external, internal, or dma.
     pub mode: Option<String>,
+    /// Saved menu template id, or a path to a template file, pinned to this run.
+    pub menu_template: Option<String>,
+    /// Game profile id to preload, or `none` to leave the run on auto-detect.
+    pub game_id: Option<String>,
 }
 
 fn filled(value: &Option<String>) -> Option<&str> {
@@ -267,7 +275,7 @@ pub fn run_args(req: &StartRequest) -> Result<Vec<String>, String> {
     if let Some(executor) = filled(&req.executor) {
         if !executor.contains(':') {
             return Err(
-                "The executor needs the form provider:model, such as anthropic:claude-haiku-5-5."
+                "The executor needs the form provider:model, such as openrouter:minimax/minimax-m4."
                     .into(),
             );
         }
@@ -317,6 +325,14 @@ pub fn run_args(req: &StartRequest) -> Result<Vec<String>, String> {
     if let Some(mode) = filled(&req.mode) {
         args.push("--mode".into());
         args.push(mode.into());
+    }
+    if let Some(template) = filled(&req.menu_template) {
+        args.push("--menu-template".into());
+        args.push(template.into());
+    }
+    if let Some(game) = filled(&req.game_id) {
+        args.push("--game".into());
+        args.push(game.into());
     }
     push_each(&mut args, "--goal-image", &req.goal_images);
     Ok(args)
@@ -533,6 +549,117 @@ pub struct RunSummary {
     pub executor: Option<String>,
     /// Tokens by role and model. More than one entry only when the run handed work off.
     pub roles: Vec<RoleTokens>,
+    /// The run's cheat mode when it uses the workbench: external, internal, or dma.
+    pub workbench_mode: Option<String>,
+    /// The pinned menu template id, when the run has one.
+    pub menu_template: Option<String>,
+    /// The game profile the run was pointed at or detected, when known.
+    pub game_id: Option<String>,
+    pub game: Option<String>,
+    /// The target binary hash the run worked on, when known.
+    pub target_hash: Option<String>,
+    /// The tools and guidance selected for the run's mode, game, target, and menu.
+    pub profile: Option<ProfileView>,
+}
+
+/// What the New Run and Memory previews ask the profile resolver for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolProfileRequest {
+    pub mode: Option<String>,
+    pub game_id: Option<String>,
+    pub menu_template: bool,
+    pub visual_goal: bool,
+    pub allow_control: bool,
+}
+
+/// The resolved tool preview for the desktop, plus any mode the game profile suggests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfilePreviewOut {
+    pub view: ProfileView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_mode: Option<String>,
+}
+
+/// Builds the profile preview without a CLI round trip: reads the game profile from
+/// `memory.db` when one is selected and resolves with the same pure function a run uses.
+pub fn profile_preview(
+    state_dir: &Path,
+    req: &ToolProfileRequest,
+) -> Result<ProfilePreviewOut, String> {
+    let mode: Mode = req
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("external")
+        .parse()
+        .map_err(|e: String| e)?;
+    let mut inputs = ProfileInputs {
+        mode,
+        menu_template: req.menu_template,
+        visual_goal: req.visual_goal,
+        allow_control: req.allow_control,
+        ..ProfileInputs::default()
+    };
+    if let Some(gid) = req
+        .game_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|g| !g.is_empty() && !g.eq_ignore_ascii_case("none"))
+        && let Ok(store) = SqliteStore::open(state_dir.join(MEMORY_DB))
+        && let Ok(Some(game)) = store.game_profile(gid)
+    {
+        if let Some(engine) = game
+            .engine
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        {
+            inputs.engine = Some(EngineFamily::parse(engine));
+        }
+        if let Some(ac) = game.anti_cheat.as_deref() {
+            inputs.anti_cheat = AntiCheatClass::parse(ac);
+        }
+        if let Some(pref) = game.preferred_mode.as_deref() {
+            inputs.preferred_mode = pref.parse::<Mode>().ok();
+        }
+    }
+    let profile = resolve_profile(&inputs);
+    Ok(ProfilePreviewOut {
+        view: profile_view(&profile),
+        suggested_mode: suggested_mode(&inputs).map(|m| m.as_str().to_string()),
+    })
+}
+
+/// Rebuilds a UI profile view from the compact profile object in a `run_started` event.
+pub(crate) fn profile_view_from_event(value: &Value) -> Option<ProfileView> {
+    if !value.is_object() {
+        return None;
+    }
+    let mode: Mode = serde_json::from_value(value.get("mode")?.clone()).ok()?;
+    let engine: EngineFamily = serde_json::from_value(value.get("engine")?.clone()).ok()?;
+    let anti_cheat: AntiCheatClass =
+        serde_json::from_value(value.get("anti_cheat")?.clone()).ok()?;
+    let target_kind: TargetKindHint =
+        serde_json::from_value(value.get("target_kind")?.clone()).ok()?;
+    let capabilities: BTreeSet<Capability> =
+        serde_json::from_value(value.get("capabilities")?.clone()).ok()?;
+    let re_tools: Vec<String> = serde_json::from_value(value.get("re_tools")?.clone()).ok()?;
+    let helper_commands: Vec<String> =
+        serde_json::from_value(value.get("helper_commands")?.clone()).ok()?;
+    let profile = ToolProfile {
+        schema: PROFILE_SCHEMA,
+        mode,
+        engine,
+        anti_cheat,
+        target_kind,
+        capabilities,
+        re_tools,
+        helper_commands,
+        notes: Vec::new(),
+    };
+    Some(profile_view(&profile))
 }
 
 pub fn run_ids(state_dir: &Path) -> Vec<String> {
@@ -556,6 +683,135 @@ pub fn open_tasks(state_dir: &Path) -> Option<TaskStore> {
     path.is_file()
         .then(|| TaskStore::open(&path).ok())
         .flatten()
+}
+
+/// Executor run ids a planner started in processes of their own, by the marker file in
+/// each executor's run folder.
+pub fn executor_run_ids(state_dir: &Path, planner_id: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(paths::runs_dir(state_dir)) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|id| valid_run_id(id))
+        .filter(|id| {
+            let mark = paths::run_dir(state_dir, id).join(paths::EXECUTOR_MARK);
+            fs::read_to_string(mark).is_ok_and(|planner| planner.trim() == planner_id)
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteRunOut {
+    pub removed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearRunsOut {
+    /// Planner run ids (or orphan database rows) whose folders and rows were removed.
+    pub removed: Vec<String>,
+    /// Run ids skipped because a process is still using them.
+    pub running: Vec<String>,
+}
+
+fn evict_facts(events_path: &Path) {
+    let mut guard = FACTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cache) = guard.as_mut() {
+        cache.remove(events_path);
+    }
+}
+
+/// Deletes one run: its run folder, every executor run folder it owns, and their task,
+/// claim, checkpoint, and run rows. `memory.db` and `binary.db` are left alone. A folder
+/// that cannot be removed (a file lock on Windows, say) returns an error before the task
+/// row is deleted, so the delete can be retried.
+pub fn delete_run(state_dir: &Path, id: &str, is_live: bool) -> Result<DeleteRunOut, String> {
+    if !valid_run_id(id) {
+        return Err(format!("`{id}` is not a run id"));
+    }
+    if is_live {
+        return Err("Stop the run first.".into());
+    }
+    let executors = executor_run_ids(state_dir, id);
+    for executor in &executors {
+        if inbox::is_live(&paths::run_dir(state_dir, executor)) {
+            return Err("Stop the run first.".into());
+        }
+    }
+    let mut folders: Vec<PathBuf> = vec![paths::run_dir(state_dir, id)];
+    folders.extend(
+        executors
+            .iter()
+            .map(|executor| paths::run_dir(state_dir, executor)),
+    );
+    let mut existed = false;
+    for folder in &folders {
+        if !folder.exists() {
+            continue;
+        }
+        existed = true;
+        fs::remove_dir_all(folder)
+            .map_err(|e| format!("could not delete {}: {e}", folder.display()))?;
+    }
+    let db_removed = if state_dir.join(GOALS_DB).is_file() {
+        let mut store = TaskStore::open(&state_dir.join(GOALS_DB)).map_err(|e| e.to_string())?;
+        let mut removed = store.delete_run(id).map_err(|e| e.to_string())?;
+        for executor in &executors {
+            removed |= store.delete_run(executor).map_err(|e| e.to_string())?;
+        }
+        removed
+    } else {
+        false
+    };
+    if !existed && !db_removed {
+        return Err(format!("no run `{id}`"));
+    }
+    evict_facts(&paths::events_path(state_dir, id));
+    for executor in &executors {
+        evict_facts(&paths::events_path(state_dir, executor));
+    }
+    Ok(DeleteRunOut { removed: true })
+}
+
+/// Deletes every stopped run: stopped planner folders (and their executor folders),
+/// plus any orphaned database rows whose folder is already gone. Live runs are skipped
+/// and returned in `running`. `memory.db` and `binary.db` stay untouched.
+pub fn clear_runs(
+    state_dir: &Path,
+    is_live: impl Fn(&str) -> bool,
+) -> Result<ClearRunsOut, String> {
+    let mut ids = run_ids(state_dir);
+    if state_dir.join(GOALS_DB).is_file()
+        && let Ok(store) = TaskStore::open(&state_dir.join(GOALS_DB))
+        && let Ok(stored) = store.run_ids()
+    {
+        for id in stored {
+            if valid_run_id(&id) && !ids.contains(&id) && !paths::run_dir(state_dir, &id).exists() {
+                ids.push(id);
+            }
+        }
+    }
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    ids.dedup();
+    let mut removed = Vec::new();
+    let mut running = Vec::new();
+    for id in ids {
+        if is_live(&id) {
+            running.push(id);
+            continue;
+        }
+        match delete_run(state_dir, &id, false) {
+            Ok(out) if out.removed => removed.push(id),
+            Ok(_) => {}
+            Err(e) if e.contains("Stop the run first") => running.push(id),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(ClearRunsOut { removed, running })
 }
 
 /// What the run list needs from a run's log, kept so the list does not read every log
@@ -783,6 +1039,13 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
     let last_event_ms = facts.last_event_ms;
     let record = tasks.and_then(|t| t.run(id).ok().flatten());
     let checks = tasks.and_then(|t| t.tasks(id).ok()).unwrap_or_default();
+    let event_profile = started.and_then(|e| profile_view_from_event(&e.data["profile"]));
+    let stored_profile = record.as_ref().and_then(|r| {
+        let value = r.settings.get("workbench")?.get("profile")?.clone();
+        serde_json::from_value::<ToolProfile>(value)
+            .ok()
+            .map(|profile| profile_view(&profile))
+    });
     let mut summary = RunSummary {
         id: id.to_string(),
         goal: field("goal"),
@@ -808,6 +1071,18 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
             .and_then(|e| e.data["executor"].as_str())
             .map(str::to_string),
         roles: facts.roles.clone(),
+        workbench_mode: None,
+        menu_template: None,
+        game_id: started
+            .and_then(|e| e.data["game_id"].as_str())
+            .map(str::to_string),
+        game: started
+            .and_then(|e| e.data["game"].as_str())
+            .map(str::to_string),
+        target_hash: started
+            .and_then(|e| e.data["target_hash"].as_str())
+            .map(str::to_string),
+        profile: event_profile.or(stored_profile),
     };
     match record {
         Some(record) => {
@@ -835,6 +1110,16 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
             // A finished run can be resumed too, to carry it on.
             summary.resumable = !live;
             summary.max_steps = Some(record.contract.max_steps);
+            if let Some(workbench) = record.settings.get("workbench") {
+                summary.workbench_mode = workbench["mode"].as_str().map(str::to_string);
+                summary.menu_template = workbench["menu_template"].as_str().map(str::to_string);
+            }
+            if summary.game_id.is_none()
+                && let Some(game_id) = record.settings["game_id"].as_str()
+                && game_id != "none"
+            {
+                summary.game_id = Some(game_id.to_string());
+            }
             summary.status = match record.status {
                 RunStatus::Running
                     if !live && now_ms().saturating_sub(last_event_ms) > QUIET_AFTER_MS =>
@@ -1217,7 +1502,7 @@ fn shrink_image(bytes: &[u8], width: u32) -> Option<Vec<u8>> {
 
 // ----- memory -----
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct MemoryOut {
     pub id: u64,
     pub kind: String,
@@ -1254,20 +1539,33 @@ pub struct MemoryOut {
     pub paths: Vec<String>,
     /// What its line costs in a briefing.
     pub tokens: u32,
+    /// The game and target this record was linked to, when known.
+    pub game_id: Option<String>,
+    pub target_hash: Option<String>,
 }
 
-/// Project id to display name, from the store's projects table.
+/// Project and game id to display name, from the store's tables.
 pub(crate) fn project_names(store: &SqliteStore) -> HashMap<String, String> {
-    store
+    let mut names: HashMap<String, String> = store
         .projects()
         .map(|rows| rows.into_iter().map(|p| (p.id, p.name)).collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Ok(games) = store.games() {
+        for game in games {
+            names.insert(game.id, game.name);
+        }
+    }
+    names
 }
 
 fn scope_label(scope: &Scope, names: &HashMap<String, String>) -> String {
     match scope {
         Scope::Project(id) => match names.get(id) {
             Some(name) => format!("project:{name}"),
+            None => scope.to_db(),
+        },
+        Scope::Game(id) => match names.get(id) {
+            Some(name) => format!("game:{name}"),
             None => scope.to_db(),
         },
         Scope::Global => scope.to_db(),
@@ -1309,6 +1607,11 @@ impl MemoryOut {
                 0 => estimate_tokens(&render_compact_line(r)) as u32,
                 n => n,
             },
+            game_id: r.game_id.clone().or_else(|| match &r.body.scope {
+                Scope::Game(id) => Some(id.clone()),
+                _ => None,
+            }),
+            target_hash: r.target_hash.clone(),
         }
     }
 }
@@ -1675,6 +1978,8 @@ mod tests {
                 .place(Proposed {
                     run_id: "r1".into(),
                     project_id: Some(project.id.clone()),
+                    game_id: None,
+                    target_hash: None,
                     kind: RecordKind::Fact,
                     origin: Origin::Note,
                     topic: None,
@@ -1818,6 +2123,50 @@ mod tests {
     }
 
     #[test]
+    fn menu_template_becomes_a_flag() {
+        let base = StartRequest {
+            goal: Some("x".into()),
+            workdir: ".".into(),
+            ..Default::default()
+        };
+        let args = run_args(&StartRequest {
+            menu_template: Some("default".into()),
+            ..base.clone()
+        })
+        .unwrap();
+        let index = args.iter().position(|a| a == "--menu-template").unwrap();
+        assert_eq!(args[index + 1], "default");
+        let args = run_args(&StartRequest {
+            menu_template: Some(" ".into()),
+            ..base
+        })
+        .unwrap();
+        assert!(!args.contains(&"--menu-template".to_string()));
+    }
+
+    #[test]
+    fn a_selected_game_becomes_a_flag_and_auto_detect_omits_it() {
+        let base = StartRequest {
+            goal: Some("x".into()),
+            workdir: ".".into(),
+            ..Default::default()
+        };
+        let args = run_args(&StartRequest {
+            game_id: Some("demo-game".into()),
+            ..base.clone()
+        })
+        .unwrap();
+        let index = args.iter().position(|a| a == "--game").unwrap();
+        assert_eq!(args[index + 1], "demo-game");
+        let args = run_args(&StartRequest {
+            game_id: Some(" ".into()),
+            ..base
+        })
+        .unwrap();
+        assert!(!args.contains(&"--game".to_string()));
+    }
+
+    #[test]
     fn an_executor_becomes_a_flag_or_is_turned_off() {
         let base = StartRequest {
             goal: Some("x".into()),
@@ -1825,14 +2174,14 @@ mod tests {
             ..Default::default()
         };
         let with = StartRequest {
-            executor: Some(" anthropic:claude-haiku-5-5 ".into()),
+            executor: Some(" openrouter:minimax/minimax-m4 ".into()),
             no_executor: true,
             ..base.clone()
         };
         let args = run_args(&with).unwrap();
         assert!(
             args.windows(2)
-                .any(|w| w == ["--executor", "anthropic:claude-haiku-5-5"])
+                .any(|w| w == ["--executor", "openrouter:minimax/minimax-m4"])
         );
         assert!(!args.contains(&"--no-executor".to_string()));
         let without = StartRequest {
@@ -2075,12 +2424,12 @@ mod tests {
         .unwrap();
         assert_eq!(summarize(state, id, None, false).detail, None);
         let note =
-            "1 MakingRest 1.0.0 crashed in thread makingrest at src\\x.rs:4: boom\nstack\n\n";
+            "1 MakingRest 1.3.5 crashed in thread makingrest at src\\x.rs:4: boom\nstack\n\n";
         fs::write(paths::run_dir(state, id).join("crash.txt"), note).unwrap();
         let summary = summarize(state, id, None, false);
         assert_eq!(summary.status, "not ended");
         let detail = summary.detail.unwrap();
-        assert!(detail.starts_with("MakingRest 1.0.0 crashed in thread makingrest at src\\x.rs:4: boom. The details are in"), "{detail}");
+        assert!(detail.starts_with("MakingRest 1.3.5 crashed in thread makingrest at src\\x.rs:4: boom. The details are in"), "{detail}");
     }
 
     #[test]
@@ -2232,6 +2581,247 @@ mod tests {
         assert_eq!(summary.tokens.context_limit, Some(400_000));
         assert_eq!(summary.tokens.compact_at, Some(256_000));
         assert!(!summary.live);
+        assert!(summary.profile.is_none(), "old logs have no profile");
+    }
+
+    #[test]
+    fn a_run_summary_carries_the_profile_from_the_start_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let id = "20261207T143100Z-3f2c";
+        let events = paths::events_path(state, id);
+        fs::create_dir_all(events.parent().unwrap()).unwrap();
+        let profile = resolve_profile(&ProfileInputs {
+            mode: Mode::Internal,
+            engine: Some(EngineFamily::DotNet),
+            ..ProfileInputs::default()
+        });
+        let mut data = serde_json::json!({
+            "goal": "g", "model": "fake", "workdir": "C:\\w",
+            "profile": {
+                "mode": profile.mode,
+                "engine": profile.engine,
+                "anti_cheat": profile.anti_cheat,
+                "target_kind": profile.target_kind,
+                "capabilities": profile.capabilities,
+                "re_tools": profile.re_tools,
+                "helper_commands": profile.helper_commands,
+            }
+        });
+        data["profile"].as_object_mut().unwrap().remove("schema");
+        let lines = [json!({"seq": 0, "at_ms": 1000, "kind": "run_started", "data": data})];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        fs::write(&events, text).unwrap();
+        let summary = summarize(state, id, None, false);
+        let view = summary.profile.expect("profile view from run_started");
+        assert_eq!(view.mode, Mode::Internal);
+        assert_eq!(view.engine, EngineFamily::DotNet);
+        assert_eq!(view.tool_count, 8);
+        assert!(view.groups.iter().any(|g| g.id == "analysis"));
+        assert!(view.groups.iter().any(|g| g.id == "memory"));
+    }
+
+    #[test]
+    fn deleting_a_run_removes_folders_executors_and_rows_but_keeps_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        for id in ["run-a", "run-b"] {
+            fs::create_dir_all(paths::run_dir(state, id)).unwrap();
+            fs::write(
+                paths::events_path(state, id),
+                "{\"seq\":0,\"at_ms\":1,\"kind\":\"run_started\",\"data\":{\"goal\":\"g\"}}\n",
+            )
+            .unwrap();
+        }
+        let exec = "run-a-x1";
+        fs::create_dir_all(paths::run_dir(state, exec)).unwrap();
+        fs::write(
+            paths::run_dir(state, exec).join(paths::EXECUTOR_MARK),
+            "run-a",
+        )
+        .unwrap();
+        fs::write(state.join(MEMORY_DB), b"memory").unwrap();
+        fs::write(state.join("binary.db"), b"binary").unwrap();
+        let mut tasks = TaskStore::open(&state.join(GOALS_DB)).unwrap();
+        let contract = makingrest_goal::GoalContract::new("g", 5, 60);
+        for id in ["run-a", exec, "run-b"] {
+            tasks
+                .create_run(id, &contract, state, "p", "fake", &json!({}))
+                .unwrap();
+        }
+        drop(tasks);
+        assert_eq!(run_ids(state), vec!["run-b", "run-a"]);
+        assert_eq!(executor_run_ids(state, "run-a"), vec![exec]);
+
+        let out = delete_run(state, "run-a", false).unwrap();
+        assert!(out.removed);
+        assert!(!paths::run_dir(state, "run-a").exists());
+        assert!(!paths::run_dir(state, exec).exists());
+        assert!(paths::run_dir(state, "run-b").exists());
+        let store = TaskStore::open(&state.join(GOALS_DB)).unwrap();
+        assert!(store.run("run-a").unwrap().is_none());
+        assert!(store.run(exec).unwrap().is_none());
+        assert!(store.run("run-b").unwrap().is_some());
+        assert_eq!(fs::read(state.join(MEMORY_DB)).unwrap(), b"memory");
+        assert_eq!(fs::read(state.join("binary.db")).unwrap(), b"binary");
+
+        // Live runs are refused and stay on disk.
+        let err = delete_run(state, "run-b", true).unwrap_err();
+        assert!(err.contains("Stop the run first"), "{err}");
+        assert!(paths::run_dir(state, "run-b").exists());
+        // Missing and invalid ids are errors.
+        assert!(
+            delete_run(state, "run-nope", false)
+                .unwrap_err()
+                .contains("no run")
+        );
+        assert!(
+            delete_run(state, "../bad", false)
+                .unwrap_err()
+                .contains("not a run id")
+        );
+    }
+
+    #[test]
+    fn clear_runs_removes_stopped_runs_and_skips_live_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        for id in ["run-1", "run-2"] {
+            fs::create_dir_all(paths::run_dir(state, id)).unwrap();
+            fs::write(
+                paths::events_path(state, id),
+                "{\"seq\":0,\"at_ms\":1,\"kind\":\"run_started\",\"data\":{\"goal\":\"g\"}}\n",
+            )
+            .unwrap();
+        }
+        let exec = "run-1-x1";
+        fs::create_dir_all(paths::run_dir(state, exec)).unwrap();
+        fs::write(
+            paths::run_dir(state, exec).join(paths::EXECUTOR_MARK),
+            "run-1",
+        )
+        .unwrap();
+        fs::write(state.join(MEMORY_DB), b"memory").unwrap();
+        fs::write(state.join("binary.db"), b"binary").unwrap();
+        let mut tasks = TaskStore::open(&state.join(GOALS_DB)).unwrap();
+        let contract = makingrest_goal::GoalContract::new("g", 5, 60);
+        for id in ["run-1", exec, "run-2", "orphan-run"] {
+            tasks
+                .create_run(id, &contract, state, "p", "fake", &json!({}))
+                .unwrap();
+        }
+        drop(tasks);
+
+        let out = clear_runs(state, |id| id == "run-2").unwrap();
+        assert_eq!(out.running, vec!["run-2"]);
+        assert!(out.removed.contains(&"run-1".to_string()), "{out:?}");
+        assert!(out.removed.contains(&"orphan-run".to_string()), "{out:?}");
+        assert!(!paths::run_dir(state, "run-1").exists());
+        assert!(!paths::run_dir(state, exec).exists());
+        assert!(paths::run_dir(state, "run-2").exists());
+        let store = TaskStore::open(&state.join(GOALS_DB)).unwrap();
+        assert!(store.run("run-1").unwrap().is_none());
+        assert!(store.run(exec).unwrap().is_none());
+        assert!(store.run("orphan-run").unwrap().is_none());
+        assert!(store.run("run-2").unwrap().is_some());
+        assert_eq!(fs::read(state.join(MEMORY_DB)).unwrap(), b"memory");
+        assert_eq!(fs::read(state.join("binary.db")).unwrap(), b"binary");
+    }
+
+    #[test]
+    fn profile_preview_reads_the_game_and_suggests_its_preferred_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SqliteStore::open(dir.path().join(MEMORY_DB)).unwrap();
+        let link = store
+            .re_upsert_target_linked(
+                &makingrest_memory::ReTarget {
+                    hash: "ab".repeat(32),
+                    path: "C:\\Games\\Demo\\demo.exe".into(),
+                    kind: "pe".into(),
+                    arch: Some("x86_64".into()),
+                    size: 10,
+                },
+                None,
+            )
+            .unwrap();
+        let gid = link.game_id.unwrap();
+        store
+            .game_update(
+                &gid,
+                &makingrest_memory::GamePatch {
+                    engine: Some("unity_il2cpp".into()),
+                    anti_cheat: Some("dma_aware".into()),
+                    preferred_mode: Some("dma".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let out = profile_preview(
+            dir.path(),
+            &ToolProfileRequest {
+                mode: Some("external".into()),
+                game_id: Some(gid.clone()),
+                menu_template: true,
+                visual_goal: true,
+                allow_control: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(out.view.mode, Mode::External);
+        assert_eq!(out.view.engine, EngineFamily::UnityIl2Cpp);
+        assert_eq!(out.view.anti_cheat, AntiCheatClass::DmaAware);
+        assert_eq!(out.suggested_mode.as_deref(), Some("dma"));
+        assert_eq!(out.view.tool_count, 9);
+        assert!(
+            out.view
+                .hints
+                .iter()
+                .any(|h| h.contains("DMA mode is recommended"))
+        );
+        let extras: Vec<&str> = out
+            .view
+            .groups
+            .iter()
+            .filter(|g| g.id == "extras")
+            .flat_map(|g| g.items.iter().map(|i| i.id.as_str()))
+            .collect();
+        assert!(extras.contains(&"overlay_menu"), "{extras:?}");
+        assert!(extras.contains(&"desktop_capture"), "{extras:?}");
+        assert!(extras.contains(&"desktop_control"), "{extras:?}");
+
+        // A .NET game with no preferred mode gets eight tools and no suggestion.
+        store
+            .game_update(
+                &gid,
+                &makingrest_memory::GamePatch {
+                    engine: Some("dotnet".into()),
+                    anti_cheat: Some("none".into()),
+                    preferred_mode: Some(String::new()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let out = profile_preview(
+            dir.path(),
+            &ToolProfileRequest {
+                mode: Some("dma".into()),
+                game_id: Some(gid),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(out.view.tool_count, 8);
+        assert!(out.suggested_mode.is_none());
+        assert!(!out.view.hints.iter().any(|h| h.contains("prefers")));
+        let err = profile_preview(
+            dir.path(),
+            &ToolProfileRequest {
+                mode: Some("bogus".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown mode"), "{err}");
     }
 
     #[test]

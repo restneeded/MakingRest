@@ -94,7 +94,7 @@ CREATE INDEX IF NOT EXISTS tombstones_ckey ON tombstones(ckey);
 ";
 
 /// The schema version this code writes. See docs/memory-v2.md, data model.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// Schema v3, from docs/memory-v2.md. Applied once, in one transaction, to a store at an
 /// older version. Every new column is nullable or has a default, so old rows keep their
@@ -138,6 +138,48 @@ const V3_STEPS: &[&str] = &[
        FROM records",
 ];
 
+/// Schema v4: game profiles, target versions, and game-scoped records. Applied once,
+/// in one transaction, to a store at an older version.
+const V4_STEPS: &[&str] = &[
+    "ALTER TABLE records ADD COLUMN game_id TEXT",
+    "ALTER TABLE records ADD COLUMN target_hash TEXT",
+    "ALTER TABLE candidates ADD COLUMN game_id TEXT",
+    "ALTER TABLE candidates ADD COLUMN target_hash TEXT",
+    "ALTER TABLE re_facts ADD COLUMN stale INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE re_facts ADD COLUMN stale_reason TEXT",
+    "CREATE INDEX IF NOT EXISTS records_game ON records(game_id)",
+    "CREATE INDEX IF NOT EXISTS records_target ON records(target_hash)",
+    "CREATE INDEX IF NOT EXISTS game_targets_hash ON game_targets(target_hash)",
+];
+
+/// The tables added in schema v4, created for every store before migrations run.
+const GAME_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS games (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  exe_name TEXT NOT NULL DEFAULT '',
+  engine TEXT,
+  anti_cheat TEXT,
+  preferred_mode TEXT,
+  notes TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS game_targets (
+  game_id TEXT NOT NULL,
+  target_hash TEXT NOT NULL,
+  exe_path TEXT NOT NULL DEFAULT '',
+  arch TEXT,
+  size INTEGER NOT NULL DEFAULT 0,
+  version_label TEXT,
+  is_current INTEGER NOT NULL DEFAULT 0,
+  first_seen INTEGER NOT NULL,
+  last_seen INTEGER NOT NULL,
+  PRIMARY KEY (game_id, target_hash)
+);
+CREATE INDEX IF NOT EXISTS game_targets_hash ON game_targets(target_hash);
+";
+
 /// Columns added after the first version, applied to a store that already exists.
 const MIGRATIONS: &[&str] = &[
     "ALTER TABLE records ADD COLUMN shown INTEGER NOT NULL DEFAULT 0",
@@ -145,7 +187,7 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE records ADD COLUMN misled INTEGER NOT NULL DEFAULT 0",
 ];
 
-const COLUMNS: &str = "id, kind, source, scope, platforms, fingerprint, context, error, note, attempted_fix, outcome, confidence, confirmations, contradictions, shown, helped, misled, status, superseded_by, created_at, updated_at, recency_at, project_id, topic, slot, why, paths, origin, pinned, ckey, distinct_runs, last_used_at, tokens, check_kind, check_arg";
+const COLUMNS: &str = "id, kind, source, scope, platforms, fingerprint, context, error, note, attempted_fix, outcome, confidence, confirmations, contradictions, shown, helped, misled, status, superseded_by, created_at, updated_at, recency_at, project_id, topic, slot, why, paths, origin, pinned, ckey, distinct_runs, last_used_at, tokens, check_kind, check_arg, game_id, target_hash";
 
 /// A record is left out of ranked results (but still found by exact fingerprint) once
 /// its recency factor drops below this, which is two half lives.
@@ -306,6 +348,8 @@ struct RawRecord {
     tokens: i64,
     check_kind: Option<String>,
     check_arg: Option<String>,
+    game_id: Option<String>,
+    target_hash: Option<String>,
 }
 
 impl RawRecord {
@@ -346,6 +390,8 @@ impl RawRecord {
             tokens: row.get(32)?,
             check_kind: row.get(33)?,
             check_arg: row.get(34)?,
+            game_id: row.get(35)?,
+            target_hash: row.get(36)?,
         })
     }
 }
@@ -418,11 +464,12 @@ impl SqliteStore {
             && version < SCHEMA_VERSION
             && let Some(path) = &path
         {
-            backup_once(&conn, path)?;
+            backup_once(&conn, path, version)?;
         }
         conn.execute_batch(SCHEMA).map_err(backend)?;
         conn.execute_batch(crate::re_evidence::RE_SCHEMA)
             .map_err(backend)?;
+        conn.execute_batch(GAME_SCHEMA).map_err(backend)?;
         // A store written before the feedback columns existed still opens: each column
         // is added when it is missing and the migration is a no-op otherwise.
         for statement in MIGRATIONS {
@@ -432,8 +479,11 @@ impl SqliteStore {
                 return Err(backend(e));
             }
         }
-        if version < SCHEMA_VERSION {
+        if version < 3 {
             migrate_to_v3(&mut conn, has_records)?;
+        }
+        if version < SCHEMA_VERSION {
+            migrate_to_v4(&mut conn, version, has_records)?;
         }
         Ok(Self {
             path,
@@ -444,8 +494,8 @@ impl SqliteStore {
         })
     }
 
-    /// Where the copy made before the v3 migration of the store at `path` goes:
-    /// `memory.db.bak-v2` next to it.
+    /// Where the copy made before a migration of the store at `path` goes:
+    /// `memory.db.bak-v<from version>` next to it.
     pub fn backup_path_for(path: &Path) -> PathBuf {
         backup_path(path)
     }
@@ -686,6 +736,8 @@ impl SqliteStore {
                         )),
                         _ => None,
                     },
+                    game_id: raw.game_id.clone(),
+                    target_hash: raw.target_hash.clone(),
                 },
             },
             confidence: Confidence::new(raw.confidence as f32),
@@ -701,6 +753,8 @@ impl SqliteStore {
             created_at: to_time(raw.created_at),
             updated_at: to_time(raw.updated_at),
             project_id: raw.project_id,
+            game_id: raw.game_id,
+            target_hash: raw.target_hash,
             ckey: raw.ckey,
             pinned: raw.pinned != 0,
             distinct_runs: raw.distinct_runs.max(0) as u32,
@@ -863,9 +917,7 @@ impl SqliteStore {
             if !query.kinds.is_empty() && !query.kinds.contains(&record.body.kind) {
                 continue;
             }
-            if let Some(scope) = &query.scope
-                && !scope_matches(&record.body.scope, scope)
-            {
+            if !query_scope_matches(&record.body.scope, query) {
                 continue;
             }
             if let Some(platform) = query.platform
@@ -986,18 +1038,34 @@ impl SqliteStore {
     }
 }
 
-/// The `project_id` column for a scope: the project key, or None for global.
+/// The `project_id` column for a scope: the project key, or None otherwise.
 pub(crate) fn project_id_of(scope: &Scope) -> Option<&str> {
     match scope {
         Scope::Project(id) => Some(id.as_str()),
+        Scope::Game(_) | Scope::Global => None,
+    }
+}
+
+/// The `game_id` column for a scope: the game key, or None otherwise.
+pub(crate) fn game_id_of(scope: &Scope) -> Option<&str> {
+    match scope {
+        Scope::Game(id) => Some(id.as_str()),
+        Scope::Project(_) | Scope::Global => None,
+    }
+}
+
+/// The id behind a project or game scope, used for tombstones and dropped-candidate keys.
+pub(crate) fn scope_id_of(scope: &Scope) -> Option<&str> {
+    match scope {
+        Scope::Project(id) | Scope::Game(id) => Some(id.as_str()),
         Scope::Global => None,
     }
 }
 
-/// Copies the store to `<file>.bak-v2` next to it, unless that copy already exists.
+/// Copies the store to `<file>.bak-v<from>` next to it, unless that copy already exists.
 /// `VACUUM INTO` writes a consistent copy even if another connection is open.
-fn backup_once(conn: &Connection, path: &Path) -> Result<PathBuf, MemoryError> {
-    let backup = backup_path(path);
+fn backup_once(conn: &Connection, path: &Path, from_version: i64) -> Result<PathBuf, MemoryError> {
+    let backup = backup_path_from(path, from_version);
     if !backup.exists() {
         conn.execute("VACUUM INTO ?1", params![backup.to_string_lossy()])
             .map_err(|e| MemoryError::Backend(format!("backup to {}: {e}", backup.display())))?;
@@ -1005,13 +1073,17 @@ fn backup_once(conn: &Connection, path: &Path) -> Result<PathBuf, MemoryError> {
     Ok(backup)
 }
 
-/// Where the copy made before the v3 migration goes: `memory.db.bak-v2` next to the store.
+/// Where the copy made before the v2 migration goes: `memory.db.bak-v2` next to the store.
 fn backup_path(path: &Path) -> PathBuf {
+    backup_path_from(path, 2)
+}
+
+fn backup_path_from(path: &Path, from_version: i64) -> PathBuf {
     let mut name = path
         .file_name()
         .map(|n| n.to_os_string())
         .unwrap_or_default();
-    name.push(".bak-v2");
+    name.push(format!(".bak-v{}", from_version.max(2)));
     path.with_file_name(name)
 }
 
@@ -1035,6 +1107,36 @@ fn migrate_to_v3(conn: &mut Connection, existed: bool) -> Result<(), MemoryError
         )
         .map_err(backend)?;
     }
+    tx.execute_batch("PRAGMA user_version = 3")
+        .map_err(backend)?;
+    tx.commit().map_err(backend)
+}
+
+/// Applies the v4 steps in one transaction, then backfills games and target links from
+/// the RE targets already in the store.
+fn migrate_to_v4(
+    conn: &mut Connection,
+    from_version: i64,
+    existed: bool,
+) -> Result<(), MemoryError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(backend)?;
+    for step in V4_STEPS {
+        if let Err(e) = tx.execute_batch(step)
+            && !e.to_string().contains("duplicate column")
+        {
+            return Err(backend(e));
+        }
+    }
+    crate::game::backfill_games(&tx)?;
+    if existed && from_version >= 3 {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('migrated_from', '3')",
+            [],
+        )
+        .map_err(backend)?;
+    }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
         .map_err(backend)?;
     tx.commit().map_err(backend)
@@ -1044,6 +1146,23 @@ fn migrate_to_v3(conn: &mut Connection, existed: bool) -> Result<(), MemoryError
 /// Global records are visible to every project.
 pub(crate) fn scope_matches(record_scope: &Scope, wanted: &Scope) -> bool {
     record_scope == wanted || *record_scope == Scope::Global
+}
+
+/// Whether a record's scope belongs in a query. Global records always apply; a query
+/// with a game also sees that game's records; a query with no scope sees everything.
+pub(crate) fn query_scope_matches(record_scope: &Scope, query: &Query) -> bool {
+    if *record_scope == Scope::Global {
+        return true;
+    }
+    if let Some(game) = &query.game_id
+        && *record_scope == Scope::Game(game.clone())
+    {
+        return true;
+    }
+    match &query.scope {
+        Some(scope) => record_scope == scope,
+        None => query.game_id.is_none(),
+    }
 }
 
 /// What a record says about an action, judged from its kind and outcome.
@@ -1088,7 +1207,7 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(backend)?;
         tx.execute(
-            "INSERT INTO records (kind, source, scope, platforms, fingerprint, context, error, note, attempted_fix, outcome, confidence, confirmations, contradictions, status, superseded_by, created_at, updated_at, recency_at, project_id, topic, slot, why, paths, origin, ckey, check_kind, check_arg) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0, ?12, NULL, ?13, ?13, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            "INSERT INTO records (kind, source, scope, platforms, fingerprint, context, error, note, attempted_fix, outcome, confidence, confirmations, contradictions, status, superseded_by, created_at, updated_at, recency_at, project_id, topic, slot, why, paths, origin, ckey, check_kind, check_arg, game_id, target_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0, ?12, NULL, ?13, ?13, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             params![
                 body.kind.as_str(),
                 body.source.as_str(),
@@ -1112,6 +1231,8 @@ impl SqliteStore {
                 ckey,
                 meta.check.as_ref().map(|(kind, _)| kind.as_str()),
                 meta.check.as_ref().map(|(_, arg)| arg.as_str()),
+                meta.game_id.as_deref().or(game_id_of(&body.scope)),
+                meta.target_hash.as_deref(),
             ],
         )
         .map_err(backend)?;
@@ -1611,6 +1732,8 @@ mod tests {
             why: Some("rustfmt alone misses edition settings, key sk-abcdefghijklmnop0123".into()),
             paths: vec!["crates/**".into(), "src/*.rs".into()],
             check: Some((CheckKind::CmdInManifest, "cargo fmt".into())),
+            game_id: None,
+            target_hash: None,
         };
         let id = store.record(body.clone()).unwrap();
         let got = store.get(id).unwrap();

@@ -6,4 +6,5 @@ arch = "x64"
 sources = ["main.cpp"]
 defines = ["WIN32_LEAN_AND_MEAN"]
 output = "dma-cheat.exe"
+# menu = "menu.json"   # optional overlay menu template; run-pinned templates are used automatically
 # target_memprocfs_root = "M:\\"

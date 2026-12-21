@@ -70,7 +70,7 @@ fn a_run_migrates_a_v2_store_and_claims_its_folder_records() {
 
     assert!(SqliteStore::backup_path_for(&db).exists());
     let store = SqliteStore::open(&db).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
     let lesson = store.get(RecordId(2)).unwrap();
     assert_eq!(lesson.body.scope, Scope::Project(identity.id.clone()));
     assert_eq!(

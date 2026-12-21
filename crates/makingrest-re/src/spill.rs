@@ -305,7 +305,12 @@ fn shrink_at(value: &Value, depth: usize, items: usize, chars: usize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mock::mock_evidence_id;
+
+    fn mock_evidence_id(seed: &str) -> String {
+        let digest = Sha256::digest(format!("evidence:{seed}").as_bytes());
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        format!("ev_{hex}")
+    }
 
     #[test]
     fn small_results_stay_inline() {

@@ -7,8 +7,8 @@ use crate::{count, describe};
 use makingrest_core::eventlog::{EventKind, read_events};
 use makingrest_core::{paths, usage};
 use makingrest_memory::{
-    ImportReport, InjectionPhase, Pass, PlatformTag, ProjectIdentity, RepeatStats, Scope,
-    SqliteStore, StoreHealth, SweepReport, repeat_stats,
+    GAME_BRIEF_TOKENS, ImportReport, InjectionPhase, Pass, PlatformTag, ProjectIdentity, Query,
+    RepeatStats, Scope, SqliteStore, StoreHealth, SweepReport, TargetMemory, repeat_stats,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -34,6 +34,13 @@ pub(crate) struct MemoryStats {
     pub health: StoreHealth,
     /// Display names for project ids in `health.by_scope`, from the projects table.
     pub project_names: BTreeMap<String, String>,
+    pub games: usize,
+    pub current_targets: usize,
+    pub target_facts: usize,
+    pub confirmed_facts: usize,
+    pub stale_facts: usize,
+    pub open_crashes: usize,
+    pub recipes: usize,
 }
 
 /// Run ids under the state folder, oldest first.
@@ -111,6 +118,33 @@ pub(crate) fn compute(
     for row in store.projects().map_err(|e| e.to_string())? {
         stats.project_names.insert(row.id, row.name);
     }
+    for game in store.games().map_err(|e| e.to_string())? {
+        stats.project_names.insert(game.id, game.name);
+    }
+    let memory = TargetMemory::new(store, Some(&state_dir.join("binary.db")));
+    let game_summaries = memory.games().map_err(|e| e.to_string())?;
+    stats.games = game_summaries.len();
+    stats.current_targets = game_summaries
+        .iter()
+        .filter(|g| g.current_hash.is_some())
+        .count();
+    stats.target_facts = game_summaries.iter().map(|g| g.facts).sum();
+    stats.confirmed_facts = {
+        let mut confirmed = 0usize;
+        for game in &game_summaries {
+            if let Some(hash) = &game.current_hash {
+                for fact in memory.facts_for_target(hash).map_err(|e| e.to_string())? {
+                    if !fact.outranked && fact.status == "confirmed" {
+                        confirmed += 1;
+                    }
+                }
+            }
+        }
+        confirmed
+    };
+    stats.stale_facts = game_summaries.iter().map(|g| g.stale_facts).sum();
+    stats.open_crashes = game_summaries.iter().map(|g| g.open_crashes).sum();
+    stats.recipes = game_summaries.iter().map(|g| g.recipes).sum();
     Ok(stats)
 }
 
@@ -130,14 +164,16 @@ pub(crate) fn render(stats: &MemoryStats, scope_label: &str) -> String {
     let mut out = format!("memory stats for {scope_label}\n");
     out.push_str(&format!("runs: {}\n", stats.runs.len()));
     out.push_str(&format!(
-        "memory_tokens: {} in {} injections (start {}, step {}, stuck {}, compaction {}, pull {})\n",
+        "memory_tokens: {} in {} injections (start {}, step {}, stuck {}, compaction {}, pull {}, game {}, profile {})\n",
         m.total(),
         m.injections,
         m.start,
         m.step,
         m.stuck,
         m.compaction,
-        m.pull
+        m.pull,
+        m.game,
+        m.profile
     ));
     out.push_str(&format!(
         "memory share of input tokens: {} of {} (each injection counted once)\n",
@@ -166,13 +202,34 @@ pub(crate) fn render(stats: &MemoryStats, scope_label: &str) -> String {
         "store: {} records, {} active, {} flagged, {} retired, {} superseded; {confirmed} of live records confirmed twice or more\n",
         h.total, h.active, h.flagged, h.retired, h.superseded
     ));
+    out.push_str(&format!(
+        "games: {} profiles, {} current targets, {} current-target facts ({} confirmed), {} old-version facts, {} open crashes, {} recipes (game brief budget {} tokens)\n",
+        stats.games,
+        stats.current_targets,
+        stats.target_facts,
+        stats.confirmed_facts,
+        stats.stale_facts,
+        stats.open_crashes,
+        stats.recipes,
+        GAME_BRIEF_TOKENS
+    ));
     for (scope, n) in &h.by_scope {
-        let named = match Scope::from_db(scope) {
-            Some(Scope::Project(id)) => stats.project_names.get(&id).map(|name| (name, id)),
+        let parsed = Scope::from_db(scope);
+        let named = match &parsed {
+            Some(Scope::Project(id)) | Some(Scope::Game(id)) => {
+                stats.project_names.get(id).map(|name| (name, id))
+            }
             _ => None,
         };
         match named {
-            Some((name, id)) => out.push_str(&format!("  project:{name}: {n} (id {id})\n")),
+            Some((name, id)) => {
+                let prefix = if matches!(parsed, Some(Scope::Game(_))) {
+                    "game"
+                } else {
+                    "project"
+                };
+                out.push_str(&format!("  {prefix}:{name}: {n} (id {id})\n"))
+            }
             None => out.push_str(&format!("  {scope}: {n}\n")),
         }
     }
@@ -320,14 +377,335 @@ pub(crate) fn card(memory: &SqliteStore, project_id: &str) -> Result<String, Str
     ))
 }
 
+/// Resolves a game argument to a game profile, or picks the only game when none is given.
+fn pick_game(
+    memory: &SqliteStore,
+    spec: Option<&str>,
+) -> Result<Option<makingrest_memory::GameProfile>, String> {
+    if let Some(spec) = spec.map(str::trim).filter(|s| !s.is_empty()) {
+        return memory
+            .find_game(spec)
+            .map_err(|e| e.to_string())?
+            .map(Some)
+            .ok_or_else(|| format!("no game matches `{spec}`"));
+    }
+    let games = memory.games().map_err(|e| e.to_string())?;
+    match games.len() {
+        0 => Ok(None),
+        1 => Ok(games.into_iter().next()),
+        _ => Err("several games exist; pass --game <name|hash>".into()),
+    }
+}
+
+/// `makingrest memory games`: list game profiles built from probed targets.
+pub(crate) fn games(memory: &SqliteStore, db_path: &Path) -> Result<String, String> {
+    let memory = TargetMemory::new(memory, Some(db_path));
+    let games = memory.games().map_err(|e| e.to_string())?;
+    if games.is_empty() {
+        return Ok(
+            "no game profiles yet; probe a target binary or assign a target in the app\n".into(),
+        );
+    }
+    let mut out = String::new();
+    for g in games {
+        out.push_str(&format!(
+            "{} ({})  target {}{}  {} facts ({} offsets, {} signatures), {} open crashes, {} recipes, {} old facts{}\n",
+            g.name,
+            g.exe_name,
+            g.current_hash
+                .as_deref()
+                .map(|h| format!("sha256:{}", &h[..h.len().min(12)]))
+                .unwrap_or_else(|| "none".into()),
+            g.engine.as_deref().map(|e| format!("  engine {e}")).unwrap_or_default(),
+            g.facts,
+            g.offsets,
+            g.signatures,
+            g.open_crashes,
+            g.recipes,
+            g.stale_facts,
+            if g.stale { "  (old version)" } else { "" }
+        ));
+    }
+    Ok(out)
+}
+
+/// `makingrest memory game <name|hash>`: one game's profile, facts, recipe, crashes, notes.
+pub(crate) fn game(memory: &SqliteStore, db_path: &Path, query: &str) -> Result<String, String> {
+    let Some(profile) = memory.find_game(query).map_err(|e| e.to_string())? else {
+        return Err(format!("no game matches `{query}`"));
+    };
+    let target_memory = TargetMemory::new(memory, Some(db_path));
+    let Some(detail) = target_memory
+        .game(&profile.id, GAME_BRIEF_TOKENS)
+        .map_err(|e| e.to_string())?
+    else {
+        return Err(format!("no game matches `{query}`"));
+    };
+    let mut out = format!(
+        "game: {} ({})  id {}\nengine: {}  anti-cheat: {}  preferred mode: {}\n",
+        detail.profile.name,
+        detail.profile.exe_name,
+        detail.profile.id,
+        detail.profile.engine.as_deref().unwrap_or("unknown"),
+        detail.profile.anti_cheat.as_deref().unwrap_or("unknown"),
+        detail.profile.preferred_mode.as_deref().unwrap_or("none")
+    );
+    if let Some(notes) = &detail.profile.notes {
+        out.push_str(&format!("notes: {notes}\n"));
+    }
+    out.push_str(&format!(
+        "targets: {} ({} old version facts)\n",
+        detail.targets.len(),
+        detail.stale_facts
+    ));
+    for t in &detail.targets {
+        out.push_str(&format!(
+            "  {} sha256:{}  {}{}  last seen {}\n",
+            if t.is_current { "current" } else { "older  " },
+            &t.target_hash[..t.target_hash.len().min(16)],
+            t.exe_path,
+            t.arch
+                .as_deref()
+                .map(|a| format!(" [{a}]"))
+                .unwrap_or_default(),
+            t.last_seen
+        ));
+    }
+    if !detail.facts.is_empty() {
+        out.push_str("facts:\n");
+        for f in &detail.facts {
+            if f.outranked || f.status == "refuted" {
+                continue;
+            }
+            out.push_str(&format!(
+                "  {} [{}] {} {} = {}{}{}\n",
+                if f.stale { "old" } else { "cur" },
+                f.source,
+                f.status,
+                f.kind,
+                describe::shorten(&f.value, 80),
+                f.key,
+                if f.conflict { "  (conflict)" } else { "" }
+            ));
+        }
+    }
+    out.push_str("recipe:\n");
+    for (name, slot) in [
+        ("build", &detail.recipe.build),
+        ("launch", &detail.recipe.launch),
+        ("verify", &detail.recipe.verify),
+        ("menu", &detail.recipe.menu),
+    ] {
+        match slot {
+            Some(s) => out.push_str(&format!(
+                "  {name}: {} (m{})\n",
+                describe::shorten(&s.action, 120),
+                s.record_id
+            )),
+            None => out.push_str(&format!("  {name}: (not saved)\n")),
+        }
+    }
+    if !detail.crashes.is_empty() {
+        out.push_str("crashes:\n");
+        for c in &detail.crashes {
+            out.push_str(&format!(
+                "  {} x{} [{}] {}{}\n",
+                c.signature,
+                c.count,
+                c.fix_status,
+                c.exception_name,
+                c.root_cause
+                    .as_deref()
+                    .map(|r| format!(": {}", describe::shorten(r, 120)))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    if !detail.brief.text.is_empty() {
+        out.push_str("\n--- game brief (what a run sees) ---\n");
+        out.push_str(&detail.brief.text);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// `makingrest memory brief [--game]`: the compact brief a run receives.
+pub(crate) fn brief(
+    memory: &SqliteStore,
+    db_path: &Path,
+    game: Option<&str>,
+) -> Result<String, String> {
+    let Some(profile) = pick_game(memory, game)? else {
+        return Ok("no game profiles yet; probe a target binary first\n".into());
+    };
+    let target_memory = TargetMemory::new(memory, Some(db_path));
+    let brief = target_memory
+        .game_brief(&profile.id, None, None, None, GAME_BRIEF_TOKENS)
+        .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{}\n\n{} of {} tokens, {} facts included ({} omitted), {} crashes, {} notes, {} old-version facts\n",
+        brief.text,
+        brief.tokens,
+        brief.limit,
+        brief.facts_included,
+        brief.facts_omitted,
+        brief.crashes_included,
+        brief.records_included,
+        brief.stale_included
+    ))
+}
+
+/// `makingrest memory stale [--game]`: old target versions and stale facts.
+pub(crate) fn stale(
+    memory: &SqliteStore,
+    db_path: &Path,
+    game: Option<&str>,
+) -> Result<String, String> {
+    let target_memory = TargetMemory::new(memory, Some(db_path));
+    let games = match game {
+        Some(spec) => pick_game(memory, Some(spec))?.into_iter().collect(),
+        None => memory.games().map_err(|e| e.to_string())?,
+    };
+    let mut out = String::new();
+    for profile in games {
+        let targets = memory
+            .game_targets(&profile.id)
+            .map_err(|e| e.to_string())?;
+        let old: Vec<_> = targets.iter().filter(|t| !t.is_current).collect();
+        let summary = target_memory
+            .games()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|g| g.id == profile.id);
+        let stale_count = summary.as_ref().map(|g| g.stale_facts).unwrap_or(0);
+        if old.is_empty() && stale_count == 0 {
+            continue;
+        }
+        out.push_str(&format!(
+            "{}: {} old version(s), {} old-version fact(s)\n",
+            profile.name,
+            old.len(),
+            stale_count
+        ));
+        for target in old {
+            out.push_str(&format!(
+                "  sha256:{}  {}  last seen {}\n",
+                &target.target_hash[..target.target_hash.len().min(16)],
+                target.exe_path,
+                target.last_seen
+            ));
+        }
+        if let Some(current) = targets.iter().find(|t| t.is_current) {
+            for fact in target_memory
+                .facts_for_target(&current.target_hash)
+                .map_err(|e| e.to_string())?
+            {
+                if fact.stale && !fact.outranked {
+                    out.push_str(&format!(
+                        "  stale: {} {} = {} ({})\n",
+                        fact.kind,
+                        fact.key,
+                        describe::shorten(&fact.value, 80),
+                        fact.source
+                    ));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push_str("no stale target versions or facts\n");
+    }
+    Ok(out)
+}
+
+/// `makingrest memory search <query>`: generic notes plus target facts and crashes.
+pub(crate) fn search(memory: &SqliteStore, db_path: &Path, query: &str) -> Result<String, String> {
+    let target_memory = TargetMemory::new(memory, Some(db_path));
+    let target_lines = target_memory
+        .search_targets(query, None, None, 12)
+        .map_err(|e| e.to_string())?;
+    let records = memory
+        .retrieve(&Query {
+            text: query.to_string(),
+            max_records: 10,
+            max_tokens: 1_200,
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+    if target_lines.is_empty() && records.is_empty() {
+        return Ok("memory has nothing that matches\n".into());
+    }
+    let mut out = String::new();
+    if !target_lines.is_empty() {
+        out.push_str("target memory:\n");
+        for line in target_lines {
+            out.push_str(&format!("  {line}\n"));
+        }
+    }
+    if !records.is_empty() {
+        let names = project_names_map(memory)?;
+        out.push_str("records:\n");
+        for scored in records {
+            let record = scored.record;
+            out.push_str(&format!(
+                "  {} {} {} {} {}: {}\n",
+                record.id,
+                record.body.kind,
+                record.status,
+                scope_name(&record.body.scope, &names),
+                record.confidence.value(),
+                describe::shorten(&record.body.note, 140)
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn project_names_map(memory: &SqliteStore) -> Result<BTreeMap<String, String>, String> {
+    let mut names = BTreeMap::new();
+    for p in memory.projects().map_err(|e| e.to_string())? {
+        names.insert(p.id, p.name);
+    }
+    for g in memory.games().map_err(|e| e.to_string())? {
+        names.insert(g.id, g.name);
+    }
+    Ok(names)
+}
+
+fn scope_name(scope: &Scope, names: &BTreeMap<String, String>) -> String {
+    match scope {
+        Scope::Global => "global".into(),
+        Scope::Project(id) => format!(
+            "project:{}",
+            names.get(id).map_or(id.as_str(), String::as_str)
+        ),
+        Scope::Game(id) => format!("game:{}", names.get(id).map_or(id.as_str(), String::as_str)),
+    }
+}
+
 /// `makingrest memory why <run>`: what memory a run was shown, by phase and step, how it
-/// turned out, and what the run wrote to memory.
-pub(crate) fn why(memory: &SqliteStore, run_id: &str) -> Result<String, String> {
+/// turned out, the game brief, target facts and crashes it saved, and what it wrote.
+pub(crate) fn why(memory: &SqliteStore, state_dir: &Path, run_id: &str) -> Result<String, String> {
     let injections = memory
         .injections_for_run(run_id)
         .map_err(|e| e.to_string())?;
     let written = memory.records_for_run(run_id).map_err(|e| e.to_string())?;
+    let events = read_events(&paths::events_path(state_dir, run_id)).unwrap_or_default();
     let mut out = format!("run {run_id}\n");
+    for event in events.iter().filter(|e| e.kind == EventKind::Memory) {
+        if event.data["action"] == "injected" && event.data["phase"] == "game" {
+            out.push_str(&format!(
+                "game brief: {} ({} tokens, {} facts, {} omitted, {} crashes, {} notes, {} stale)\n",
+                event.data["game"].as_str().unwrap_or("?"),
+                event.data["tokens"].as_u64().unwrap_or(0),
+                event.data["facts"].as_u64().unwrap_or(0),
+                event.data["facts_omitted"].as_u64().unwrap_or(0),
+                event.data["crashes"].as_u64().unwrap_or(0),
+                event.data["notes"].as_u64().unwrap_or(0),
+                event.data["stale"].as_u64().unwrap_or(0),
+            ));
+        }
+    }
     if injections.is_empty() {
         out.push_str("no memory was shown to this run\n");
     }
@@ -355,6 +733,32 @@ pub(crate) fn why(memory: &SqliteStore, run_id: &str) -> Result<String, String> 
             out.push_str(&format!(
                 "  step {} m{} {} tokens, {outcome}: {note}\n",
                 i.step, i.record.0, i.tokens
+            ));
+        }
+    }
+    let facts = memory.re_facts_for_run(run_id).map_err(|e| e.to_string())?;
+    let crashes = memory
+        .re_crashes_for_run(run_id)
+        .map_err(|e| e.to_string())?;
+    if !facts.is_empty() {
+        out.push_str("target facts saved:\n");
+        for f in &facts {
+            out.push_str(&format!(
+                "  sha256:{} {} {} = {} ({})\n",
+                &f.target_hash[..f.target_hash.len().min(12)],
+                f.kind,
+                f.key,
+                describe::shorten(&f.value, 100),
+                f.status
+            ));
+        }
+    }
+    if !crashes.is_empty() {
+        out.push_str("target crashes saved:\n");
+        for c in &crashes {
+            out.push_str(&format!(
+                "  {} x{} [{}]\n",
+                c.signature, c.count, c.fix_status
             ));
         }
     }

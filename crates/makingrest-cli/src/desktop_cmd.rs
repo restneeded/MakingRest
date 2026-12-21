@@ -770,13 +770,14 @@ pub fn cmd_drive(args: DriveArgs) -> Result<ExitCode, String> {
         judge_spec: None,
         context_window: None,
         research: true,
-        re: false,
         executor_spec: None,
         executor_max_steps: None,
         executor_of: None,
         stuck: StuckConfig::default(),
         run_dir: None,
         workbench: None,
+        game_id: None,
+        binary_db: None,
     };
     let services = Services {
         model: &mut model,

@@ -1,0 +1,190 @@
+{
+  "schema": 1,
+  "id": "default",
+  "name": "Default menu",
+  "canvas": {
+    "width": 460,
+    "height": 560
+  },
+  "style": {
+    "background": "#0E0E10",
+    "panel": "#17171A",
+    "text": "#F2F2F0",
+    "accent": "#D7C7A3",
+    "radius": 6,
+    "opacity": 0.94
+  },
+  "widgets": [
+    {
+      "id": "header",
+      "kind": "panel",
+      "label": "",
+      "x": 16,
+      "y": 16,
+      "w": 428,
+      "h": 72,
+      "z": 0
+    },
+    {
+      "id": "title",
+      "kind": "label",
+      "label": "MakingRest",
+      "x": 32,
+      "y": 28,
+      "w": 260,
+      "h": 30,
+      "align": "left",
+      "z": 1
+    },
+    {
+      "id": "subtitle",
+      "kind": "label",
+      "label": "cheat menu template",
+      "x": 32,
+      "y": 58,
+      "w": 260,
+      "h": 18,
+      "align": "left",
+      "z": 1
+    },
+    {
+      "id": "aim-group",
+      "kind": "group",
+      "label": "Aim",
+      "x": 16,
+      "y": 104,
+      "w": 428,
+      "h": 160,
+      "z": 0
+    },
+    {
+      "id": "aim-enabled",
+      "kind": "checkbox",
+      "label": "Enable aim assist",
+      "x": 32,
+      "y": 142,
+      "w": 200,
+      "h": 28,
+      "default": true,
+      "z": 1
+    },
+    {
+      "id": "aim-smoothing",
+      "kind": "slider",
+      "label": "Smoothing",
+      "x": 32,
+      "y": 178,
+      "w": 280,
+      "h": 34,
+      "default": 4.5,
+      "min": 1,
+      "max": 20,
+      "step": 0.1,
+      "z": 1
+    },
+    {
+      "id": "aim-key",
+      "kind": "keybind",
+      "label": "Toggle key",
+      "x": 32,
+      "y": 220,
+      "w": 220,
+      "h": 32,
+      "key": "F1",
+      "z": 1
+    },
+    {
+      "id": "visuals-group",
+      "kind": "group",
+      "label": "Visuals",
+      "x": 16,
+      "y": 280,
+      "w": 428,
+      "h": 166,
+      "z": 0
+    },
+    {
+      "id": "esp-enabled",
+      "kind": "checkbox",
+      "label": "Enable ESP",
+      "x": 32,
+      "y": 318,
+      "w": 200,
+      "h": 28,
+      "default": true,
+      "z": 1
+    },
+    {
+      "id": "esp-style",
+      "kind": "combo",
+      "label": "Style",
+      "x": 32,
+      "y": 354,
+      "w": 220,
+      "h": 34,
+      "options": ["Boxes", "Skeleton", "Both"],
+      "default": "Boxes",
+      "z": 1
+    },
+    {
+      "id": "esp-distance",
+      "kind": "slider",
+      "label": "Max distance",
+      "x": 32,
+      "y": 396,
+      "w": 280,
+      "h": 34,
+      "default": 250,
+      "min": 50,
+      "max": 1000,
+      "step": 10,
+      "z": 1
+    },
+    {
+      "id": "menu-opacity",
+      "kind": "slider",
+      "label": "Menu opacity",
+      "x": 32,
+      "y": 456,
+      "w": 280,
+      "h": 34,
+      "default": 0.94,
+      "min": 0.3,
+      "max": 1,
+      "step": 0.01,
+      "z": 1
+    },
+    {
+      "id": "footer-rule",
+      "kind": "separator",
+      "label": "",
+      "x": 32,
+      "y": 500,
+      "w": 396,
+      "h": 8,
+      "z": 1
+    },
+    {
+      "id": "reset",
+      "kind": "button",
+      "label": "Reset",
+      "x": 32,
+      "y": 516,
+      "w": 120,
+      "h": 30,
+      "align": "center",
+      "z": 1
+    },
+    {
+      "id": "close",
+      "kind": "button",
+      "label": "Close",
+      "x": 308,
+      "y": 516,
+      "w": 120,
+      "h": 30,
+      "align": "center",
+      "z": 1
+    }
+  ]
+}

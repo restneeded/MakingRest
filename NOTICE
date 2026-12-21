@@ -6,21 +6,43 @@ Licensed under the Apache License, Version 2.0.
 
 Third-party software
 
-Reverse engineering backend. In reverse engineering mode MakingRest can download and run
-REA (Reverse Engineer Anything, the rea-agents npm package, https://github.com/morluto/rea).
-REA is not bundled or vendored: on request it is installed from the npm registry into the
-user's local app data folder and runs there as a separate process. REA is licensed under the
-MIT License by its authors; the license text ships in the installed package.
-
-Analysis engine and runtimes. On the same request, when the machine lacks them, MakingRest
-downloads pinned releases of the following into the same folder, checks each against its
-SHA-256, and runs them as separate programs. None is bundled, vendored, or modified, and
-each keeps the license files that come with it:
+Binary analysis. MakingRest bundles and runs these analysis tools from the installed
+payload. Each keeps the license files that come with it under payload\licenses or in its
+own tool folder:
 
   Ghidra (https://github.com/NationalSecurityAgency/ghidra), Apache License 2.0.
   Eclipse Temurin JDK (https://adoptium.net), GNU General Public License version 2 with the
-  Classpath Exception.
-  Node.js (https://nodejs.org), MIT License, only when no Node.js 20 or newer is installed.
+  Classpath Exception; Ghidra runs on it.
+  dnSpyEx (https://github.com/dnSpyEx/dnSpy), GNU General Public License version 3.
+  x64dbg (https://github.com/x64dbg/x64dbg), GNU General Public License version 3.
+  Detect It Easy (https://github.com/horsicq/Detect-It-Easy), MIT License.
+  Capstone (https://github.com/capstone-engine/capstone), BSD 3-Clause License; linked
+  into the Rust tools for disassembly.
+
+The payload also carries a stealth Cheat Engine 7.5 fork with a DBK driver bridge,
+Zircon, Il2CppDumper, UE4SS, Dumper-7, Frida, MemProcFS, LeechCore, DMALibrary, Dokany,
+LLVM clang/lld, and the Windows x64 sysroot, each under the license shipped with it.
+
+Analysis algorithms. Portions of the call-graph, path, and feature tracing, local PE
+inspection, and managed metadata parsing in makingrest-re are translated from or modeled
+on REA (Reverse Engineer Anything, the rea-agents package, https://github.com/morluto/rea),
+Copyright its authors, licensed under the MIT License:
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify, merge,
+  publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+  to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+  PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+  FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  DEALINGS IN THE SOFTWARE.
 
 Crash dump analysis. The makingrest CLI includes the rust-minidump crates (minidump,
 minidump-processor, minidump-unwind, https://github.com/rust-minidump/rust-minidump),
