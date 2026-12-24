@@ -3,11 +3,15 @@
 
 use crate::backend;
 use makingrest_core::paths;
-use makingrest_payload::Payload;
+use makingrest_payload::{EntryKind, Payload, PayloadError, Resolved};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -99,7 +103,7 @@ impl ProbeOutcome {
     }
 }
 
-trait ProbeRunner {
+trait ProbeRunner: Sync {
     fn cli(&self) -> ProbeOutcome;
     fn payload(&self) -> ProbeOutcome;
     fn workbench(&self) -> ProbeOutcome;
@@ -119,36 +123,41 @@ fn now_ms() -> u64 {
 }
 
 fn compose(runner: &dyn ProbeRunner) -> ReadinessReport {
+    // The hardware and helper probes are independent subprocess/network calls. Run them
+    // together, while retaining the stable display order below.
+    let (cli, payload, workbench, analysis, cheat_engine, dma, target, agent, menu_templates) =
+        std::thread::scope(|scope| {
+            let cli = scope.spawn(|| runner.cli());
+            let payload = scope.spawn(|| runner.payload());
+            let workbench = scope.spawn(|| runner.workbench());
+            let analysis = scope.spawn(|| runner.analysis());
+            let cheat_engine = scope.spawn(|| runner.cheat_engine());
+            let dma = scope.spawn(|| runner.dma());
+            let target = scope.spawn(|| runner.target());
+            let agent = scope.spawn(|| runner.agent());
+            let menu_templates = scope.spawn(|| runner.menu_templates());
+            (
+                cli.join().unwrap(),
+                payload.join().unwrap(),
+                workbench.join().unwrap(),
+                analysis.join().unwrap(),
+                cheat_engine.join().unwrap(),
+                dma.join().unwrap(),
+                target.join().unwrap(),
+                agent.join().unwrap(),
+                menu_templates.join().unwrap(),
+            )
+        });
     let checks: [(&str, &str, bool, ProbeOutcome); 9] = [
-        ("cli", "MakingRest CLI", true, runner.cli()),
-        ("payload", "Bundled tools", true, runner.payload()),
-        ("workbench", "Workbench helper", true, runner.workbench()),
-        (
-            "analysis",
-            "Binary analysis (Ghidra)",
-            true,
-            runner.analysis(),
-        ),
-        (
-            "cheat_engine",
-            "Cheat Engine bridge",
-            true,
-            runner.cheat_engine(),
-        ),
-        ("dma_card", "DMA card", false, runner.dma()),
-        (
-            "target",
-            "Screen, capture and admin probes",
-            true,
-            runner.target(),
-        ),
-        ("agent", "DMA helper pairing", false, runner.agent()),
-        (
-            "menu_templates",
-            "Menu templates",
-            true,
-            runner.menu_templates(),
-        ),
+        ("cli", "MakingRest CLI", true, cli),
+        ("payload", "Bundled tools", true, payload),
+        ("workbench", "Workbench helper", true, workbench),
+        ("analysis", "Binary analysis (Ghidra)", true, analysis),
+        ("cheat_engine", "Cheat Engine bridge", true, cheat_engine),
+        ("dma_card", "DMA card", false, dma),
+        ("target", "Screen, capture and admin probes", true, target),
+        ("agent", "DMA helper pairing", false, agent),
+        ("menu_templates", "Menu templates", true, menu_templates),
     ];
     let items: Vec<ReadinessItem> = checks
         .into_iter()
@@ -203,6 +212,7 @@ fn compose(runner: &dyn ProbeRunner) -> ReadinessReport {
 pub fn report(state_dir: &Path) -> ReadinessReport {
     compose(&SystemProbes {
         state_dir: state_dir.to_path_buf(),
+        payload: OnceLock::new(),
     })
 }
 
@@ -211,19 +221,106 @@ pub fn report(state_dir: &Path) -> ReadinessReport {
 pub fn run_helper(state_dir: &Path, args: &[&str]) -> Result<Value, String> {
     SystemProbes {
         state_dir: state_dir.to_path_buf(),
+        payload: OnceLock::new(),
     }
     .run_helper(args)
 }
 
+/// How long one helper command may take before its check gives up on it.
+const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Runs a command to its end, or ends it after `limit`. Both pipes are read while it runs:
+/// a command that prints more than a pipe holds stops until somebody reads it.
+fn output_within(mut command: Command, limit: Duration) -> Result<Output, String> {
+    let deadline = Instant::now() + limit;
+    let late = || format!("did not answer within {} seconds", limit.as_secs_f32());
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not start: {e}"))?;
+    let stdout = read_in_background(child.stdout.take());
+    let stderr = read_in_background(child.stderr.take());
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            waited => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(match waited {
+                    Err(e) => format!("could not be waited for: {e}"),
+                    Ok(_) => late(),
+                });
+            }
+        }
+    };
+    // A process the command left behind can hold its pipes open, so this is limited too.
+    // One second at least, for a command that ended just in time.
+    let rest = |pipe: mpsc::Receiver<std::io::Result<Vec<u8>>>| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        pipe.recv_timeout(left.max(Duration::from_secs(1)))
+            .map_err(|_| late())?
+            .map_err(|e| format!("gave output that could not be read: {e}"))
+    };
+    Ok(Output {
+        status,
+        stdout: rest(stdout)?,
+        stderr: rest(stderr)?,
+    })
+}
+
+fn read_in_background(
+    pipe: Option<impl Read + Send + 'static>,
+) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let read = pipe.map_or(Ok(0), |mut pipe| pipe.read_to_end(&mut bytes));
+        let _ = send.send(read.map(|_| bytes));
+    });
+    receive
+}
+
 struct SystemProbes {
     state_dir: PathBuf,
+    /// One parsed manifest and one existence check per tool for the whole report.
+    payload: OnceLock<Result<Payload, PayloadError>>,
 }
 
 impl SystemProbes {
+    fn payload(&self) -> Result<&Payload, &PayloadError> {
+        self.payload.get_or_init(Payload::discover).as_ref()
+    }
+
+    /// Resolves only the paths declared by the manifest. Full file/tree hashing is
+    /// deliberately left to the payload's explicit verify command.
+    fn resolve(&self, id: &str) -> Result<Resolved, PayloadError> {
+        let payload = self.payload().map_err(Clone::clone)?;
+        let entry = payload.entry(id)?;
+        let path = payload.entry_path(id, &entry)?;
+        let root = if entry.kind == EntryKind::Tree {
+            payload.entry_root(&entry)
+        } else {
+            path.parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| path.clone())
+        };
+        Ok(Resolved {
+            id: id.to_string(),
+            version: entry.version.clone(),
+            protocol: entry.protocol,
+            path,
+            root,
+            run: entry.run.clone(),
+            runtime: entry.runtime.clone(),
+        })
+    }
+
     fn helper(&self) -> Option<(PathBuf, String)> {
-        if let Ok(payload) = Payload::discover()
-            && let Ok(resolved) = payload.resolve("makingrest-wb")
-        {
+        if let Ok(resolved) = self.resolve("makingrest-wb") {
             return Some((resolved.path, resolved.version));
         }
         let name = format!("makingrest-wb{}", std::env::consts::EXE_SUFFIX);
@@ -249,11 +346,10 @@ impl SystemProbes {
         let (helper, _) = self.helper().ok_or_else(|| {
             "makingrest-wb was not found in the payload or beside the CLI".to_string()
         })?;
-        let output = backend::cli_command(&helper)
-            .args(args)
-            .env(paths::HOME_ENV, &self.state_dir)
-            .output()
-            .map_err(|e| format!("could not start {}: {e}", helper.display()))?;
+        let mut command = backend::cli_command(&helper);
+        command.args(args).env(paths::HOME_ENV, &self.state_dir);
+        let output = output_within(command, HELPER_TIMEOUT)
+            .map_err(|e| format!("{} {e}", helper.display()))?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         if stdout.trim_start().starts_with('{') {
@@ -295,7 +391,7 @@ impl ProbeRunner for SystemProbes {
     }
 
     fn payload(&self) -> ProbeOutcome {
-        let payload = match Payload::discover() {
+        let payload = match self.payload() {
             Ok(payload) => payload,
             Err(e) => {
                 let fix = e.fix();
@@ -308,21 +404,18 @@ impl ProbeRunner for SystemProbes {
             }
         };
         let version = payload.manifest().payload_version.clone();
-        let results = payload.verify_all();
-        let total = results.len();
-        let failures: Vec<(String, String, String)> = results
-            .into_iter()
-            .filter_map(|(id, result)| {
-                result
-                    .err()
-                    .map(|e| (id, e.to_string(), e.fix().to_string()))
-            })
-            .collect();
+        let mut failures = Vec::new();
+        for (id, entry) in &payload.manifest().entries {
+            if let Err(e) = payload.entry_path(id, entry) {
+                failures.push((id.clone(), e.to_string(), e.fix().to_string()));
+            }
+        }
+        let total = payload.manifest().entries.len();
         if failures.is_empty() {
-            return ProbeOutcome::ready(format!("{total} bundled tools verified"), Some(version));
+            return ProbeOutcome::ready(format!("{total} bundled tools present"), Some(version));
         }
         let detail = format!(
-            "{} of {total} bundled tools failed: {}",
+            "{} of {total} bundled tools are missing: {}",
             failures.len(),
             failures
                 .iter()
@@ -345,11 +438,10 @@ impl ProbeRunner for SystemProbes {
     }
 
     fn analysis(&self) -> ProbeOutcome {
-        let payload = match Payload::discover() {
-            Ok(payload) => payload,
-            Err(e) => return ProbeOutcome::missing(e.to_string(), e.fix()),
-        };
-        let ghidra = match payload.resolve("ghidra") {
+        if let Err(e) = self.payload() {
+            return ProbeOutcome::missing(e.to_string(), e.fix());
+        }
+        let ghidra = match self.resolve("ghidra") {
             Ok(resolved) => resolved,
             Err(e) => {
                 return ProbeOutcome::missing(
@@ -358,7 +450,7 @@ impl ProbeRunner for SystemProbes {
                 );
             }
         };
-        let jdk = match payload.resolve("jdk") {
+        let jdk = match self.resolve("jdk") {
             Ok(resolved) => resolved,
             Err(e) => {
                 return ProbeOutcome::missing(
@@ -367,11 +459,10 @@ impl ProbeRunner for SystemProbes {
                 );
             }
         };
-        let extras: Vec<String> = ["dnspyex", "x64dbg", "detect-it-easy"]
+        let extras: Vec<String> = ["dnspyex", "detect-it-easy"]
             .iter()
             .filter_map(|id| {
-                payload
-                    .resolve(id)
+                self.resolve(id)
                     .ok()
                     .map(|resolved| format!("{} {}", resolved.id, resolved.version))
             })
@@ -393,17 +484,16 @@ impl ProbeRunner for SystemProbes {
     }
 
     fn cheat_engine(&self) -> ProbeOutcome {
-        let payload = match Payload::discover() {
-            Ok(payload) => payload,
-            Err(e) => return ProbeOutcome::missing(e.to_string(), e.fix()),
-        };
-        let engine = match payload.resolve("cheat-engine") {
+        if let Err(e) = self.payload() {
+            return ProbeOutcome::missing(e.to_string(), e.fix());
+        }
+        let engine = match self.resolve("cheat-engine") {
             Ok(resolved) => resolved,
             Err(e) => {
                 return ProbeOutcome::missing(e.to_string(), e.fix());
             }
         };
-        if let Err(e) = payload.resolve("cheat-engine-driver") {
+        if let Err(e) = self.resolve("cheat-engine-driver") {
             return ProbeOutcome::missing(e.to_string(), e.fix());
         }
         if self.helper().is_none() {
@@ -611,6 +701,52 @@ mod tests {
         fn menu_templates(&self) -> ProbeOutcome {
             self.get("menu_templates")
         }
+    }
+
+    const CHILD_ENV: &str = "MAKINGREST_TEST_HELPER_CHILD";
+    const FLOOD: usize = 1024 * 1024;
+
+    /// Not a test by itself: the process the two tests below start.
+    #[test]
+    fn helper_child() {
+        use std::io::Write;
+        match std::env::var(CHILD_ENV).as_deref() {
+            Ok("flood") => {
+                // One pipe after the other, so reading only one of them is not enough.
+                std::io::stderr().write_all(&vec![b'e'; FLOOD]).unwrap();
+                std::io::stdout().write_all(&vec![b'o'; FLOOD]).unwrap();
+            }
+            Ok("hang") => std::thread::sleep(Duration::from_secs(60)),
+            _ => {}
+        }
+    }
+
+    fn child(what: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "readiness::tests::helper_child", "--nocapture"])
+            .env(CHILD_ENV, what);
+        command
+    }
+
+    #[test]
+    fn a_helper_that_prints_more_than_a_pipe_holds_is_read_to_its_end() {
+        let output = output_within(child("flood"), Duration::from_secs(30)).unwrap();
+        assert!(output.status.success());
+        let count = |bytes: &[u8], byte| bytes.iter().filter(|b| **b == byte).count();
+        assert!(count(&output.stdout, b'o') >= FLOOD);
+        assert!(count(&output.stderr, b'e') >= FLOOD);
+    }
+
+    #[test]
+    fn a_helper_that_hangs_is_ended_at_the_limit() {
+        let started = Instant::now();
+        let error = output_within(child("hang"), Duration::from_millis(500)).unwrap_err();
+        assert!(
+            error.contains("did not answer within 0.5 seconds"),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[test]

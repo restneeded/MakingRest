@@ -48,11 +48,14 @@ export function menuAiPane(opts: MenuAiPaneOptions): MenuAiPane {
 
   const root = h("div.mb-ai");
 
+  /** Reads the default model. Read again, it leaves the pane and what is typed in it alone
+   *  unless the model is another one now. */
   async function loadSettings() {
     if (settingsLoading) return;
+    const before = settings && !settingsError ? modelSpec() : null;
     settingsLoading = true;
     settingsError = "";
-    render();
+    if (before === null) render();
     try {
       settings = await api.settings();
       const model = settings.default_model?.trim() || "";
@@ -61,7 +64,7 @@ export function menuAiPane(opts: MenuAiPaneOptions): MenuAiPane {
       settingsError = errorText(e);
     }
     settingsLoading = false;
-    render();
+    if (settingsError || modelSpec() !== before) render();
   }
 
   function modelSpec(): string {
@@ -72,8 +75,13 @@ export function menuAiPane(opts: MenuAiPaneOptions): MenuAiPane {
     return !!modelSpec();
   }
 
+  /** Whether the default model is not known yet. */
+  function checking(): boolean {
+    return settingsLoading && !settings;
+  }
+
   function openSettings() {
-    sessionStorage.setItem("settings-tab", "defaults");
+    sessionStorage.setItem("settings-tab", "model");
     opts.app.go({ view: "settings" });
   }
 
@@ -141,7 +149,7 @@ export function menuAiPane(opts: MenuAiPaneOptions): MenuAiPane {
 
   function renderModel() {
     const spec = modelSpec();
-    if (settingsLoading) {
+    if (checking()) {
       return h("div.mb-ai-model", h("span.hint", "Checking your default model\u2026"));
     }
     if (settingsError) {
@@ -220,7 +228,7 @@ export function menuAiPane(opts: MenuAiPaneOptions): MenuAiPane {
   function renderComposer() {
     const spec = modelSpec();
     const hasTemplate = !!opts.currentTemplate();
-    const ready = !!spec && !settingsLoading && !settingsError && hasTemplate;
+    const ready = !!spec && !checking() && !settingsError && hasTemplate;
     let sendBtn: HTMLButtonElement | null = null;
     const input = h("textarea.mb-ai-input", {
       rows: "2",
@@ -253,8 +261,8 @@ export function menuAiPane(opts: MenuAiPaneOptions): MenuAiPane {
 
   function render() {
     const spec = modelSpec();
-    const ready = !!spec && !settingsLoading && !settingsError;
-    if (settingsLoading || settingsError) {
+    const ready = !!spec && !checking() && !settingsError;
+    if (checking() || settingsError) {
       clear(root, renderModel());
     } else if (!ready) {
       clear(root, renderModel(), renderNoModel());
@@ -262,28 +270,21 @@ export function menuAiPane(opts: MenuAiPaneOptions): MenuAiPane {
       clear(root, renderModel(), renderMessages(), renderComposer());
     }
     scrollMessages();
-    if (shouldFocus) {
+    const input = shouldFocus ? root.querySelector<HTMLTextAreaElement>(".mb-ai-input") : null;
+    if (input) {
       shouldFocus = false;
-      root.querySelector<HTMLTextAreaElement>(".mb-ai-input")?.focus({ preventScroll: true });
+      input.focus({ preventScroll: true });
     }
   }
 
   function refresh() {
-    if (!settings && !settingsLoading) {
-      void loadSettings();
-      return;
-    }
-    const spec = modelSpec();
-    if (!spec && settings && !settingsLoading) {
-      // Settings may have been changed elsewhere in the same session. Ask again.
-      void loadSettings();
-      return;
-    }
+    // Before the first answer there is no box yet, so it gets the focus once there is.
+    shouldFocus = true;
     render();
-    root.querySelector<HTMLTextAreaElement>(".mb-ai-input")?.focus({ preventScroll: true });
+    // The default model may have been changed in Settings meanwhile.
+    void loadSettings();
   }
 
   render();
-  void loadSettings();
   return { el: root, refresh };
 }

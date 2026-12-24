@@ -15,6 +15,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -52,12 +53,30 @@ impl AppState {
         *self.catalog.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    fn output_of(&self, id: &str) -> Option<String> {
+    fn output_path(&self, id: &str) -> Option<PathBuf> {
         let launched = self.launched.lock().unwrap_or_else(|e| e.into_inner());
-        launched
-            .get(id)
-            .and_then(|l| fs::read_to_string(&l.output).ok())
+        launched.get(id).map(|l| l.output.clone())
     }
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Only the latest part of a launched CLI's output is useful beside the event stream.
+fn output_tail(path: &Path) -> Option<String> {
+    const MAX_OUTPUT: u64 = 256 * 1024;
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(MAX_OUTPUT)))
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_OUTPUT).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[derive(Serialize)]
@@ -83,11 +102,36 @@ async fn overview(state: State<'_, AppState>) -> Result<Overview, String> {
 
 #[tauri::command]
 async fn list_runs(state: State<'_, AppState>) -> Result<Vec<RunSummary>, String> {
-    let tasks = backend::open_tasks(&state.state_dir);
-    Ok(backend::run_ids(&state.state_dir)
-        .iter()
-        .map(|id| backend::summarize(&state.state_dir, id, tasks.as_ref(), state.live(id)))
-        .collect())
+    let dir = state.state_dir.clone();
+    let ids = backend::run_ids(&dir);
+    let live: std::collections::HashSet<String> =
+        ids.iter().filter(|id| state.live(id)).cloned().collect();
+    blocking(move || {
+        let tasks = backend::open_tasks(&dir);
+        Ok(ids
+            .iter()
+            .map(|id| backend::summarize(&dir, id, tasks.as_ref(), live.contains(id)))
+            .collect())
+    })
+    .await
+}
+
+/// Active summaries for frequent sidebar refreshes, without touching historical logs.
+#[tauri::command]
+async fn active_runs(state: State<'_, AppState>) -> Result<Vec<RunSummary>, String> {
+    let dir = state.state_dir.clone();
+    let ids: Vec<String> = backend::run_ids(&dir)
+        .into_iter()
+        .filter(|id| state.live(id))
+        .collect();
+    blocking(move || {
+        let tasks = backend::open_tasks(&dir);
+        Ok(ids
+            .iter()
+            .map(|id| backend::summarize(&dir, id, tasks.as_ref(), true))
+            .collect())
+    })
+    .await
 }
 
 #[derive(Serialize)]
@@ -125,43 +169,48 @@ async fn run_detail(
     if !backend::valid_run_id(&id) {
         return Err(format!("`{id}` is not a run id"));
     }
-    let dir = &state.state_dir;
-    // Taken first, so a change made while the rest is read still wakes the next wait.
-    let stamp = backend::run_stamp(dir, &id);
-    let tasks = backend::open_tasks(dir);
-    // Opening a run reads only its newest part when asked, from the end of the log,
-    // rather than all of it a page at a time.
-    let (events, more, skipped, context) = match tail {
-        Some(max) if from_seq == 0 => {
-            let events = backend::events_tail(dir, &id, max.max(1) as usize);
-            let skipped = events.first().map_or(0, |e| e.seq);
-            let context = if skipped > 0 {
-                backend::run_context(dir, &id, skipped)
-            } else {
-                Vec::new()
-            };
-            (events, false, skipped, context)
-        }
-        _ => {
-            let (events, more) = backend::events_page(dir, &id, from_seq);
-            (events, more, 0, Vec::new())
-        }
-    };
-    Ok(RunDetail {
-        stamp,
-        more,
-        skipped,
-        context,
-        draft: backend::draft_of(dir, &id),
-        summary: backend::summarize(dir, &id, tasks.as_ref(), state.live(&id)),
-        events,
-        tasks: backend::tasks_of(tasks.as_ref(), &id),
-        screens: backend::screens_of(dir, &id),
-        memory: backend::memory_for_run(dir, &id),
-        output: state.output_of(&id),
-        run_dir: paths::run_dir(dir, &id).display().to_string(),
-        queued: inbox::pending(&paths::run_dir(dir, &id)),
+    let dir = state.state_dir.clone();
+    let live = state.live(&id);
+    let output = state.output_path(&id);
+    blocking(move || {
+        // Taken first, so a change made while the rest is read still wakes the next wait.
+        let stamp = backend::run_stamp(&dir, &id);
+        let tasks = backend::open_tasks(&dir);
+        // Opening a run reads only its newest part when asked, from the end of the log,
+        // rather than all of it a page at a time.
+        let (events, more, skipped, context) = match tail {
+            Some(max) if from_seq == 0 => {
+                let events = backend::events_tail(&dir, &id, max.max(1) as usize);
+                let skipped = events.first().map_or(0, |e| e.seq);
+                let context = if skipped > 0 {
+                    backend::run_context(&dir, &id, skipped)
+                } else {
+                    Vec::new()
+                };
+                (events, false, skipped, context)
+            }
+            _ => {
+                let (events, more) = backend::events_page(&dir, &id, from_seq);
+                (events, more, 0, Vec::new())
+            }
+        };
+        Ok(RunDetail {
+            stamp,
+            more,
+            skipped,
+            context,
+            draft: backend::draft_of(&dir, &id),
+            summary: backend::summarize(&dir, &id, tasks.as_ref(), live),
+            events,
+            tasks: backend::tasks_of(tasks.as_ref(), &id),
+            screens: backend::screens_of(&dir, &id),
+            memory: backend::memory_for_run(&dir, &id),
+            output: output.as_deref().and_then(output_tail),
+            run_dir: paths::run_dir(&dir, &id).display().to_string(),
+            queued: inbox::pending(&paths::run_dir(&dir, &id)),
+        })
     })
+    .await
 }
 
 #[derive(Serialize)]
@@ -210,7 +259,8 @@ async fn screenshot(
     name: String,
     max_width: Option<u32>,
 ) -> Result<String, String> {
-    backend::screenshot(&state.state_dir, &id, &name, max_width)
+    let dir = state.state_dir.clone();
+    blocking(move || backend::screenshot(&dir, &id, &name, max_width)).await
 }
 
 /// One event's data with the whole of a tool result, for a call the person opened.
@@ -322,12 +372,14 @@ async fn send_message(
     if !state.live(&id) {
         // Asked first, like the limits, so no message waits for a run that did not go on.
         backend::checked_game_dir(request.game_dir.as_deref().unwrap_or_default())?;
-        let dir = &state.state_dir;
-        let tasks = backend::open_tasks(dir);
-        let summary = backend::summarize(dir, &id, tasks.as_ref(), false);
-        if let Some(refusal) = backend::spent_budget_refusal(&summary, &request) {
-            return Err(refusal);
-        }
+        let dir = state.state_dir.clone();
+        let request = request.clone();
+        blocking(move || {
+            let tasks = backend::open_tasks(&dir);
+            let summary = backend::summarize(&dir, &request.run, tasks.as_ref(), false);
+            backend::spent_budget_refusal(&summary, &request).map_or(Ok(()), Err)
+        })
+        .await?;
     }
     inbox::push(&run_dir, &text)?;
     let live = {
@@ -476,16 +528,12 @@ async fn compact_run(state: State<'_, AppState>, id: String) -> Result<(), Strin
 #[tauri::command]
 async fn list_windows(state: State<'_, AppState>) -> Result<Value, String> {
     let cli = state.cli()?;
-    let out = backend::run_cli(&cli, &["windows".into(), "--json".into()], &state.state_dir)?;
-    serde_json::from_str(&out).map_err(|e| format!("could not read the window list: {e}"))
-}
-
-#[tauri::command]
-async fn memory_list(
-    state: State<'_, AppState>,
-    include_inactive: bool,
-) -> Result<Vec<backend::MemoryOut>, String> {
-    backend::memory_list(&state.state_dir, include_inactive)
+    let dir = state.state_dir.clone();
+    blocking(move || {
+        let out = backend::run_cli(&cli, &["windows".into(), "--json".into()], &dir)?;
+        serde_json::from_str(&out).map_err(|e| format!("could not read the window list: {e}"))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -493,26 +541,30 @@ async fn memory_history(
     state: State<'_, AppState>,
     id: u64,
 ) -> Result<Vec<backend::HistoryOut>, String> {
-    backend::memory_history(&state.state_dir, id)
+    let dir = state.state_dir.clone();
+    blocking(move || backend::memory_history(&dir, id)).await
 }
 
 #[tauri::command]
 async fn memory_projects(
     state: State<'_, AppState>,
 ) -> Result<Vec<memory_view::ProjectOut>, String> {
-    memory_view::memory_projects(&state.state_dir)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_projects(&dir)).await
 }
 
 #[tauri::command]
 async fn memory_overview(state: State<'_, AppState>) -> Result<memory_view::OverviewOut, String> {
-    memory_view::memory_overview(&state.state_dir)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_overview(&dir)).await
 }
 
 #[tauri::command]
 async fn memory_games(
     state: State<'_, AppState>,
 ) -> Result<Vec<makingrest_memory::GameSummary>, String> {
-    memory_view::memory_games(&state.state_dir)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_games(&dir)).await
 }
 
 #[tauri::command]
@@ -520,7 +572,8 @@ async fn memory_game(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<memory_view::GameDetailOut, String> {
-    memory_view::memory_game(&state.state_dir, &id)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_game(&dir, &id)).await
 }
 
 #[tauri::command]
@@ -529,7 +582,8 @@ async fn memory_game_update(
     id: String,
     patch: makingrest_memory::GamePatch,
 ) -> Result<memory_view::GameDetailOut, String> {
-    memory_view::memory_game_update(&state.state_dir, &id, &patch)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_game_update(&dir, &id, &patch)).await
 }
 
 #[tauri::command]
@@ -538,7 +592,8 @@ async fn memory_game_merge(
     keep: String,
     other: String,
 ) -> Result<memory_view::GameDetailOut, String> {
-    memory_view::memory_game_merge(&state.state_dir, &keep, &other)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_game_merge(&dir, &keep, &other)).await
 }
 
 #[tauri::command]
@@ -548,14 +603,8 @@ async fn memory_fact_update(
     id: i64,
     op: String,
 ) -> Result<String, String> {
-    memory_view::memory_fact_update(&state.state_dir, &source, id, &op)
-}
-
-#[tauri::command]
-async fn memory_unlinked_targets(
-    state: State<'_, AppState>,
-) -> Result<Vec<makingrest_memory::UnlinkedTarget>, String> {
-    memory_view::memory_unlinked_targets(&state.state_dir)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_fact_update(&dir, &source, id, &op)).await
 }
 
 #[tauri::command]
@@ -564,7 +613,8 @@ async fn memory_assign_target(
     hash: String,
     game: String,
 ) -> Result<String, String> {
-    memory_view::memory_assign_target(&state.state_dir, &hash, &game)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_assign_target(&dir, &hash, &game)).await
 }
 
 #[tauri::command]
@@ -575,13 +625,17 @@ async fn memory_game_brief(
     goal: Option<String>,
     mode: Option<String>,
 ) -> Result<makingrest_memory::GameBrief, String> {
-    memory_view::memory_game_brief(
-        &state.state_dir,
-        &id,
-        target_hash.as_deref(),
-        goal.as_deref(),
-        mode.as_deref(),
-    )
+    let dir = state.state_dir.clone();
+    blocking(move || {
+        memory_view::memory_game_brief(
+            &dir,
+            &id,
+            target_hash.as_deref(),
+            goal.as_deref(),
+            mode.as_deref(),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -591,7 +645,9 @@ async fn memory_game_search(
     query: String,
     target_hash: Option<String>,
 ) -> Result<Vec<String>, String> {
-    memory_view::memory_game_search(&state.state_dir, &id, &query, target_hash.as_deref())
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_game_search(&dir, &id, &query, target_hash.as_deref()))
+        .await
 }
 
 #[tauri::command]
@@ -599,7 +655,8 @@ async fn memory_playbook(
     state: State<'_, AppState>,
     filters: memory_view::PlaybookFilters,
 ) -> Result<Vec<backend::MemoryOut>, String> {
-    memory_view::memory_playbook(&state.state_dir, &filters)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_playbook(&dir, &filters)).await
 }
 
 /// Deletes all memory. Refused while a run is going, since the run has the database open.
@@ -617,13 +674,15 @@ async fn memory_wipe(state: State<'_, AppState>) -> Result<String, String> {
             "Run {id} is going and uses memory. Stop it, then clean memory."
         ));
     }
-    backend::memory_wipe(&state.state_dir)
+    let dir = state.state_dir.clone();
+    blocking(move || backend::memory_wipe(&dir)).await
 }
 
 /// Pin, unpin, retire, restore, delete, or purge a record.
 #[tauri::command]
 async fn memory_update(state: State<'_, AppState>, id: u64, op: String) -> Result<String, String> {
-    memory_view::memory_update(&state.state_dir, id, &op)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_update(&dir, id, &op)).await
 }
 
 #[tauri::command]
@@ -632,7 +691,8 @@ async fn memory_set_scope(
     id: u64,
     scope: String,
 ) -> Result<(), String> {
-    memory_view::memory_set_scope(&state.state_dir, id, &scope)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_set_scope(&dir, id, &scope)).await
 }
 
 #[tauri::command]
@@ -642,17 +702,20 @@ async fn memory_edit(
     trigger: String,
     action: String,
 ) -> Result<(), String> {
-    memory_view::memory_edit(&state.state_dir, id, &trigger, &action)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_edit(&dir, id, &trigger, &action)).await
 }
 
 #[tauri::command]
 async fn memory_merge(state: State<'_, AppState>, keep: u64, other: u64) -> Result<(), String> {
-    memory_view::memory_merge(&state.state_dir, keep, other)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_merge(&dir, keep, other)).await
 }
 
 #[tauri::command]
 async fn memory_proposal(state: State<'_, AppState>, id: u64, accept: bool) -> Result<(), String> {
-    memory_view::memory_proposal(&state.state_dir, id, accept)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_proposal(&dir, id, accept)).await
 }
 
 #[tauri::command]
@@ -660,7 +723,8 @@ async fn memory_card(
     state: State<'_, AppState>,
     project_id: String,
 ) -> Result<memory_view::CardOut, String> {
-    memory_view::memory_card(&state.state_dir, &project_id)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_card(&dir, &project_id)).await
 }
 
 #[tauri::command]
@@ -669,17 +733,20 @@ async fn memory_save_layout(
     project_id: String,
     sections: Vec<memory_view::SectionOut>,
 ) -> Result<memory_view::CardOut, String> {
-    memory_view::memory_save_layout(&state.state_dir, &project_id, &sections)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_save_layout(&dir, &project_id, &sections)).await
 }
 
 #[tauri::command]
 async fn memory_rescan(state: State<'_, AppState>, project_id: String) -> Result<String, String> {
-    memory_view::memory_rescan(&state.state_dir, &project_id)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_rescan(&dir, &project_id)).await
 }
 
 #[tauri::command]
 async fn memory_review(state: State<'_, AppState>) -> Result<memory_view::ReviewOut, String> {
-    memory_view::memory_review(&state.state_dir)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_review(&dir)).await
 }
 
 #[tauri::command]
@@ -690,7 +757,8 @@ async fn memory_run(
     if !backend::valid_run_id(&id) {
         return Err(format!("`{id}` is not a run id"));
     }
-    memory_view::memory_run(&state.state_dir, &id)
+    let dir = state.state_dir.clone();
+    blocking(move || memory_view::memory_run(&dir, &id)).await
 }
 
 /// Adds a note with `makingrest memory --add`, so it gets the same starting confidence as
@@ -721,7 +789,8 @@ async fn memory_add(
         args.push("--project".into());
         args.push(project);
     }
-    backend::run_cli(&cli, &args, &state.state_dir).map(|out| out.trim().to_string())
+    let dir = state.state_dir.clone();
+    blocking(move || backend::run_cli(&cli, &args, &dir).map(|out| out.trim().to_string())).await
 }
 
 /// Every workbench tool and service, probed for Settings' "Ready to use" card.
@@ -736,11 +805,6 @@ async fn readiness(state: State<'_, AppState>) -> Result<ReadinessReport, String
 #[tauri::command]
 async fn menu_templates(state: State<'_, AppState>) -> Result<MenuTemplateList, String> {
     menu::list_templates(&state.state_dir).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn menu_template_get(state: State<'_, AppState>, id: String) -> Result<MenuTemplate, String> {
-    menu::load_template(&state.state_dir, &id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -788,7 +852,8 @@ async fn menu_ai_chat(
 
 #[tauri::command]
 async fn settings(state: State<'_, AppState>) -> Result<backend::Settings, String> {
-    Ok(backend::settings(&state.state_dir))
+    let dir = state.state_dir.clone();
+    blocking(move || Ok(backend::settings(&dir))).await
 }
 
 #[tauri::command]
@@ -796,17 +861,20 @@ async fn save_settings(
     state: State<'_, AppState>,
     raw: String,
 ) -> Result<backend::Settings, String> {
-    backend::save_settings(&state.state_dir, &raw)
+    let dir = state.state_dir.clone();
+    blocking(move || backend::save_settings(&dir, &raw)).await
 }
 
 #[tauri::command]
 async fn get_defaults(state: State<'_, AppState>) -> Result<Defaults, String> {
-    defaults::read(&state.state_dir)
+    let dir = state.state_dir.clone();
+    blocking(move || defaults::read(&dir)).await
 }
 
 #[tauri::command]
 async fn save_defaults(state: State<'_, AppState>, defaults: Defaults) -> Result<Defaults, String> {
-    defaults::save(&state.state_dir, &defaults)
+    let dir = state.state_dir.clone();
+    blocking(move || defaults::save(&dir, &defaults)).await
 }
 
 /// Saves a key in the system key store. The key comes in once and is never sent back.
@@ -816,9 +884,14 @@ async fn save_key(
     provider: String,
     key: String,
 ) -> Result<backend::Settings, String> {
-    keys::save_key(&state.state_dir, &provider, &key)?;
+    let dir = state.state_dir.clone();
+    let settings = blocking(move || {
+        keys::save_key(&dir, &provider, &key)?;
+        Ok(backend::settings(&dir))
+    })
+    .await?;
     state.forget_catalog();
-    Ok(backend::settings(&state.state_dir))
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -826,9 +899,14 @@ async fn remove_key(
     state: State<'_, AppState>,
     provider: String,
 ) -> Result<backend::Settings, String> {
-    keys::remove_key(&provider)?;
+    let dir = state.state_dir.clone();
+    let settings = blocking(move || {
+        keys::remove_key(&provider)?;
+        Ok(backend::settings(&dir))
+    })
+    .await?;
     state.forget_catalog();
-    Ok(backend::settings(&state.state_dir))
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -841,13 +919,17 @@ async fn test_key(state: State<'_, AppState>, provider: String) -> Result<TestRe
 
 #[tauri::command]
 async fn model_suggestions(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    let tasks = backend::open_tasks(&state.state_dir);
-    let recent: Vec<RunSummary> = backend::run_ids(&state.state_dir)
-        .iter()
-        .take(30)
-        .map(|id| backend::summarize(&state.state_dir, id, tasks.as_ref(), false))
-        .collect();
-    Ok(backend::model_suggestions(&state.state_dir, &recent))
+    let dir = state.state_dir.clone();
+    blocking(move || {
+        let tasks = backend::open_tasks(&dir);
+        let recent: Vec<RunSummary> = backend::run_ids(&dir)
+            .iter()
+            .take(30)
+            .map(|id| backend::summarize(&dir, id, tasks.as_ref(), false))
+            .collect();
+        Ok(backend::model_suggestions(&dir, &recent))
+    })
+    .await
 }
 
 /// Opens a folder, such as a run folder or the state folder, in the file manager.
@@ -906,8 +988,11 @@ async fn open_folder(path: String) -> Result<(), String> {
 /// The monitors, for the monitor pickers.
 #[tauri::command]
 async fn list_monitors() -> Result<Vec<makingrest_control::Monitor>, String> {
-    let mut desktop = makingrest_control::native_desktop().map_err(|e| e.to_string())?;
-    desktop.monitors().map_err(|e| e.to_string())
+    blocking(|| {
+        let mut desktop = makingrest_control::native_desktop().map_err(|e| e.to_string())?;
+        desktop.monitors().map_err(|e| e.to_string())
+    })
+    .await
 }
 
 /// Pending agent pairing attempts, keyed by endpoint, while the code is displayed.
@@ -930,121 +1015,135 @@ async fn agent_status(
     endpoint: Option<String>,
 ) -> Result<Value, String> {
     wbcore_home(&state);
-    let pairing =
-        makingrest_remote::client::load_pairing(endpoint.as_deref()).map_err(|e| e.to_string())?;
-    let Some(p) = pairing else {
-        return Ok(serde_json::json!({
-            "paired": false,
-            "reachable": false,
-            "status": "not_installed",
-            "failure": {
-                "code": "AgentUnpaired",
-                "message": "no paired agent is stored on this harness",
-                "fix": "copy the agent to the game PC, run it, then pair with its host:port",
-            },
-        }));
-    };
-    Ok(
-        match makingrest_remote::client::probe_paired(endpoint.as_deref()) {
-            Ok(hello) => {
-                let stale = hello.version != env!("CARGO_PKG_VERSION");
-                serde_json::json!({
+    blocking(move || {
+        let pairing = makingrest_remote::client::load_pairing(endpoint.as_deref())
+            .map_err(|e| e.to_string())?;
+        let Some(p) = pairing else {
+            return Ok(serde_json::json!({
+                "paired": false,
+                "reachable": false,
+                "status": "not_installed",
+                "failure": {
+                    "code": "AgentUnpaired",
+                    "message": "no paired agent is stored on this harness",
+                    "fix": "copy the agent to the game PC, run it, then pair with its host:port",
+                },
+            }));
+        };
+        Ok(
+            match makingrest_remote::client::probe_paired(endpoint.as_deref()) {
+                Ok(hello) => {
+                    let stale = hello.version != env!("CARGO_PKG_VERSION");
+                    serde_json::json!({
+                        "paired": true,
+                        "reachable": true,
+                        "status": if stale { "stale" } else { "paired" },
+                        "endpoint": p.endpoint,
+                        "device_id": p.device_id,
+                        "agent_version": hello.version,
+                        "protocol": hello.protocol,
+                        "stale": stale,
+                    })
+                }
+                Err(e) => serde_json::json!({
                     "paired": true,
-                    "reachable": true,
-                    "status": if stale { "stale" } else { "paired" },
+                    "reachable": false,
+                    "status": if e.code == "AgentStale" { "stale" } else if e.code == "AgentTlsPinMismatch" { "pin_mismatch" } else { "unreachable" },
                     "endpoint": p.endpoint,
                     "device_id": p.device_id,
-                    "agent_version": hello.version,
-                    "protocol": hello.protocol,
-                    "stale": stale,
-                })
-            }
-            Err(e) => serde_json::json!({
-                "paired": true,
-                "reachable": false,
-                "status": if e.code == "AgentStale" { "stale" } else if e.code == "AgentTlsPinMismatch" { "pin_mismatch" } else { "unreachable" },
-                "endpoint": p.endpoint,
-                "device_id": p.device_id,
-                "failure": e,
-                "fix": e.fix,
-            }),
-        },
-    )
+                    "failure": e,
+                    "fix": e.fix,
+                }),
+            },
+        )
+    })
+    .await
 }
 
 /// Copies `payload\bin\makingrest-agent.exe` to a folder/drive for the game PC.
 #[tauri::command]
 async fn agent_copy(state: State<'_, AppState>, dest: String) -> Result<Value, String> {
     wbcore_home(&state);
-    let payload = makingrest_payload::Payload::discover().map_err(|e| e.to_string())?;
-    let resolved = payload
-        .resolve("makingrest-agent")
-        .map_err(|e| e.to_string())?;
-    let target = if dest.trim().is_empty() {
-        desktop_folder()
-    } else {
-        PathBuf::from(dest.trim())
-    };
-    let to = if target.is_dir() || target.to_string_lossy().ends_with('\\') {
-        target.join(makingrest_remote::AGENT_EXE)
-    } else {
-        target
-    };
-    if let Some(parent) = to.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
-    }
-    fs::copy(&resolved.path, &to).map_err(|e| format!("could not copy {}: {e}", to.display()))?;
-    let bytes = fs::read(&to).map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({
-        "path": to,
-        "source": resolved.path,
-        "version": resolved.version,
-        "protocol": resolved.protocol,
-        "sha256": makingrest_remote::client::sha256_hex(&bytes),
-        "bytes": bytes.len(),
-    }))
+    blocking(move || {
+        let payload = makingrest_payload::Payload::discover().map_err(|e| e.to_string())?;
+        let resolved = payload
+            .resolve("makingrest-agent")
+            .map_err(|e| e.to_string())?;
+        let target = if dest.trim().is_empty() {
+            desktop_folder()
+        } else {
+            PathBuf::from(dest.trim())
+        };
+        let to = if target.is_dir() || target.to_string_lossy().ends_with('\\') {
+            target.join(makingrest_remote::AGENT_EXE)
+        } else {
+            target
+        };
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        }
+        fs::copy(&resolved.path, &to)
+            .map_err(|e| format!("could not copy {}: {e}", to.display()))?;
+        let bytes = fs::read(&to).map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "path": to,
+            "source": resolved.path,
+            "version": resolved.version,
+            "protocol": resolved.protocol,
+            "sha256": makingrest_remote::client::sha256_hex(&bytes),
+            "bytes": bytes.len(),
+        }))
+    })
+    .await
 }
 
 /// Starts pairing and returns the six-digit code to compare on both screens.
 #[tauri::command]
 async fn agent_pair_start(state: State<'_, AppState>, endpoint: String) -> Result<Value, String> {
     wbcore_home(&state);
-    let attempt = makingrest_remote::client::pair_begin(&endpoint).map_err(|e| e.to_string())?;
-    let value = serde_json::json!({
-        "code": attempt.code,
-        "device_id": attempt.challenge.device_id,
-        "endpoint": attempt.endpoint,
-        "agent_version": attempt.challenge.agent_version,
-    });
-    AGENT_PAIRING
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(attempt.endpoint.clone(), attempt);
-    Ok(value)
+    blocking(move || {
+        let attempt =
+            makingrest_remote::client::pair_begin(&endpoint).map_err(|e| e.to_string())?;
+        let value = serde_json::json!({
+            "code": attempt.code,
+            "device_id": attempt.challenge.device_id,
+            "endpoint": attempt.endpoint,
+            "agent_version": attempt.challenge.agent_version,
+        });
+        AGENT_PAIRING
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(attempt.endpoint.clone(), attempt);
+        Ok(value)
+    })
+    .await
 }
 
 /// Confirms the displayed code and waits for the agent-side confirm, then saves pairing.
 #[tauri::command]
 async fn agent_pair_confirm(state: State<'_, AppState>, endpoint: String) -> Result<Value, String> {
     wbcore_home(&state);
-    let key = makingrest_remote::client::normalize_endpoint(&endpoint);
-    let attempt = AGENT_PAIRING
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key)
-        .ok_or_else(|| "Start pairing first.".to_string())?;
-    attempt
-        .wait_until_paired(Duration::from_secs(120))
-        .map_err(|e| e.to_string())?;
-    let pairing = attempt.save().map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({
-        "paired": true,
-        "device_id": pairing.device_id,
-        "endpoint": pairing.endpoint,
-    }))
+    blocking(move || {
+        let key = makingrest_remote::client::normalize_endpoint(&endpoint);
+        let attempt = AGENT_PAIRING
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key)
+            .ok_or_else(|| "Start pairing first.".to_string())?;
+        attempt
+            .wait_until_paired(Duration::from_secs(120))
+            .map_err(|e| e.to_string())?;
+        let pairing = attempt.save().map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "paired": true,
+            "device_id": pairing.device_id,
+            "endpoint": pairing.endpoint,
+        }))
+    })
+    .await
 }
 
 /// Removes the pairing on both sides.
@@ -1054,8 +1153,11 @@ async fn agent_unpair(
     endpoint: Option<String>,
 ) -> Result<Value, String> {
     wbcore_home(&state);
-    makingrest_remote::client::unpair(endpoint.as_deref()).map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({"unpaired": true}))
+    blocking(move || {
+        makingrest_remote::client::unpair(endpoint.as_deref()).map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({"unpaired": true}))
+    })
+    .await
 }
 
 /// Permanently deletes one stopped run: its run folder, executor folders, and task rows.
@@ -1112,19 +1214,6 @@ async fn clear_runs(state: State<'_, AppState>) -> Result<backend::ClearRunsOut,
     Ok(out)
 }
 
-/// The tools and guidance a run will get for its mode, game, menu, and goal choices.
-/// Uses the same resolver the CLI uses, so the New Run preview matches the run.
-#[tauri::command]
-async fn tool_profile(
-    state: State<'_, AppState>,
-    request: backend::ToolProfileRequest,
-) -> Result<backend::ProfilePreviewOut, String> {
-    let dir = state.state_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || backend::profile_preview(&dir, &request))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
 /// Flashes each monitor's number on that monitor.
 #[tauri::command]
 async fn identify_monitors() -> Result<(), String> {
@@ -1154,6 +1243,7 @@ pub fn run_app() {
         .invoke_handler(tauri::generate_handler![
             overview,
             list_runs,
+            active_runs,
             run_detail,
             delete_run,
             clear_runs,
@@ -1169,7 +1259,6 @@ pub fn run_app() {
             set_planner,
             compact_run,
             list_windows,
-            memory_list,
             memory_history,
             memory_add,
             memory_projects,
@@ -1179,7 +1268,6 @@ pub fn run_app() {
             memory_game_update,
             memory_game_merge,
             memory_fact_update,
-            memory_unlinked_targets,
             memory_assign_target,
             memory_game_brief,
             memory_game_search,
@@ -1208,7 +1296,6 @@ pub fn run_app() {
             open_folder,
             list_monitors,
             identify_monitors,
-            tool_profile,
             agent_status,
             agent_copy,
             agent_pair_start,
@@ -1216,7 +1303,6 @@ pub fn run_app() {
             agent_unpair,
             readiness,
             menu_templates,
-            menu_template_get,
             menu_template_save,
             menu_template_check,
             menu_template_delete,
@@ -1269,3 +1355,22 @@ fn memory_target(view: &tauri::WebviewWindow, low: bool) {
 
 #[cfg(not(windows))]
 fn memory_target(_view: &tauri::WebviewWindow, _low: bool) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_end_of_a_long_output_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output.txt");
+        assert_eq!(output_tail(&path), None);
+        fs::write(&path, "short").unwrap();
+        assert_eq!(output_tail(&path).as_deref(), Some("short"));
+
+        fs::write(&path, format!("first{}last", "x".repeat(300 * 1024))).unwrap();
+        let tail = output_tail(&path).unwrap();
+        assert_eq!(tail.len(), 256 * 1024);
+        assert!(tail.ends_with("xlast") && !tail.contains("first"));
+    }
+}

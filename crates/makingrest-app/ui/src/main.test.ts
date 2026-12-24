@@ -1,0 +1,74 @@
+// Moving between pages, on the backend of the ?mock=1 preview.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { runnerImport } from "vite";
+import { FakeElement } from "./test-dom.ts";
+
+let confirmed = true;
+let questions = 0;
+const root = new FakeElement("div");
+const store = { getItem: () => null, setItem() {}, removeItem() {} };
+Object.assign(FakeElement.prototype, { scrollTo() {}, removeAttribute() {} });
+Object.assign(document, {
+  body: new FakeElement("body"), documentElement: new FakeElement("html"), hidden: false,
+  getElementById: () => root, querySelector: () => null, addEventListener() {}, removeEventListener() {},
+});
+Object.assign(globalThis, {
+  // The page refreshes its sidebar for as long as it is open, which would keep the test alive.
+  setInterval: () => 0,
+  window: {
+    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, addEventListener() {}, removeEventListener() {},
+    confirm: () => { questions += 1; return confirmed; },
+  },
+  localStorage: store, sessionStorage: store, location: { search: "" },
+});
+
+const load = (path: string) => runnerImport(fileURLToPath(new URL(path, import.meta.url)), {
+  configFile: false, logLevel: "error",
+  // Nothing is drawn, so every style sheet is an empty module.
+  plugins: [{
+    name: "no-styles", enforce: "pre",
+    resolveId: (id: string) => (id.endsWith(".css") ? "\0style" : undefined),
+    load: (id: string) => (id === "\0style" ? "" : undefined),
+  }],
+});
+await load("./mock-tauri.ts");
+const calls: string[] = [];
+const backend = (window as any).__TAURI_INTERNALS__;
+const preview = backend.invoke;
+backend.invoke = (command: string, args: any) => { calls.push(command); return preview(command, args); };
+await load("./main.ts");
+const settled = async () => { for (let i = 0; i < 10; i++) await new Promise((done) => setImmediate(done)); };
+await settled();
+
+const go = async (label: string) => {
+  root.all("nav")[0].children.find((b) => b.textContent === label)!.fire("click");
+  await settled();
+};
+const page = () => root.all("nav")[0].all("on")[0].textContent;
+
+test("the sidebar asks for the running runs only", () => {
+  assert.ok(calls.includes("active_runs"));
+  assert.ok(!calls.includes("list_runs"));
+});
+
+test("a menu with unsaved changes is left only when that is confirmed", async () => {
+  await go("Menus");
+  await go("Runs");
+  assert.equal(page(), "Runs");
+  assert.equal(questions, 0, "a saved menu needs no question");
+
+  await go("Menus");
+  root.all("mb-name")[0].type("Edited");
+  confirmed = false;
+  await go("Runs");
+  assert.deepEqual([page(), questions], ["Menus", 1]);
+  assert.equal(root.all("mb-name")[0].value, "Edited", "the edit is still there");
+
+  confirmed = true;
+  await go("Runs");
+  assert.deepEqual([page(), questions], ["Runs", 2]);
+  await go("Memory");
+  assert.deepEqual([page(), questions], ["Memory", 2], "the question goes with the page");
+});

@@ -101,49 +101,43 @@ function memRow(m: Memory, on: boolean, pick: () => void): HTMLElement {
 
 export function memoryView(app: App): HTMLElement {
   const page = h("div.page");
-  const overviewBox = h("div.mem-overview");
+  /** Says why the summary behind the Review count could not be read. */
+  const overviewError = h("div");
   const tabs = h("div.tabs");
   const body = h("div");
   let tab: Tab = "games";
   let overview: MemoryOverview | null = null;
   let games: GameSummary[] = [];
+  /** A tab has no count until its list is there. */
+  let gamesLoaded = false;
   let gameQuery = "";
   let selectedGame: string | null = null;
   let detail: GameDetail | null = null;
   let detailBusy = false;
+  let gameSeq = 0;
+  let playbookSeq = 0;
+  let runMemorySeq = 0;
   let playbookFilters: PlaybookFilters = { query: "", game: "all", scope: "all", kind: "", topic: "", include_retired: false };
   let playbook: Memory[] = [];
   let playbookSelected: number | null = null;
   let projects: MemoryProject[] = [];
   let workspaceProjectId = "";
   let runs: RunSummary[] = [];
+  let runsLoaded = false;
+  let runsError = "";
+  /** Fills the open game's Runs section again, once the runs have loaded. */
+  let drawGameRuns = () => {};
   let runId = "";
   let runMemory: RunMemory | null = null;
   let runGameFilter: string | null = null;
   let review: MemoryReview | null = null;
 
-  function refreshOverview() {
-    clear(overviewBox, overview
-      ? [
-          stat("Games", String(overview.games), "game profiles linked to targets"),
-          stat("Current targets", String(overview.current_targets), "targets linked to a game"),
-          stat("Target facts", `${overview.target_facts}`, `${overview.confirmed_facts} confirmed${overview.stale_facts ? ` · ${overview.stale_facts} old version` : ""}`),
-          stat("Open crashes", String(overview.open_crashes), "open or diagnosed"),
-          stat("Recipes", String(overview.recipes), "saved build, launch, verify, menu"),
-          stat("Live notes", String(overview.live_lessons), "active lessons and facts"),
-        ]
-      : h("div.hint", "Loading memory summary\u2026"));
-  }
-  function stat(label: string, value: string, note: string): HTMLElement {
-    return h("div.mem-stat", h("div.label", label), h("strong", value), h("span.hint", note));
-  }
-
   function renderTabs() {
     const names: [Tab, string, number | null][] = [
-      ["games", "Games", games.length],
-      ["playbook", "Playbook", null],
-      ["runs", "Runs", runs.length],
-      ["review", "Needs a look", overview?.review_count ?? (review ? reviewCount(review) : null)],
+      ["games", "Games", gamesLoaded ? games.length : null],
+      ["playbook", "Notes", null],
+      ["runs", "Runs", runsLoaded ? runs.length : null],
+      ["review", "Review", overview?.review_count ?? (review ? reviewCount(review) : null)],
     ];
     clear(tabs, names.map(([t, label, n]) => h(`button${tab === t ? ".on" : ""}`, {
       onclick: () => { tab = t; if (t === "runs" && !runId && runs.length) runId = pickRunForFilter()?.id || runs[0].id; show(); },
@@ -167,19 +161,21 @@ export function memoryView(app: App): HTMLElement {
   async function loadOverview() {
     try {
       overview = await api.memoryOverview();
-      refreshOverview();
+      clear(overviewError);
       renderTabs();
-    } catch (e) { clear(overviewBox, h("div.notice.err", errorText(e))); }
+    } catch (e) { clear(overviewError, h("div.notice.err", `Could not read the memory summary: ${errorText(e)}`)); }
   }
 
   async function loadGames() {
     try {
       games = await api.memoryGames();
+      gamesLoaded = true;
       if (selectedGame && !games.some((g) => g.id === selectedGame)) selectedGame = null;
       if (!selectedGame && games.length) selectedGame = games[0].id;
       renderTabs();
     } catch (e) {
       games = [];
+      gamesLoaded = false;
       toast(errorText(e), true);
     }
   }
@@ -190,10 +186,14 @@ export function memoryView(app: App): HTMLElement {
       return;
     }
     if (detail?.profile.id === selectedGame) return;
+    const mine = ++gameSeq;
     detailBusy = true;
     try {
-      detail = await api.memoryGame(selectedGame);
+      const next = await api.memoryGame(selectedGame);
+      if (mine !== gameSeq) return;
+      detail = next;
     } catch (e) {
+      if (mine !== gameSeq) return;
       detail = null;
       toast(errorText(e), true);
     }
@@ -208,7 +208,7 @@ export function memoryView(app: App): HTMLElement {
     const layout = h("div.mem-games-layout", list, detailBox);
 
     const search = h("input", {
-      type: "text", value: gameQuery, placeholder: "Search games, exe, hash, engine, anti-cheat",
+      type: "text", value: gameQuery, placeholder: "Search games",
       oninput: (e: Event) => { gameQuery = (e.target as HTMLInputElement).value; renderList(); },
     });
     const listBody = h("div");
@@ -218,8 +218,7 @@ export function memoryView(app: App): HTMLElement {
         .some((s) => s.toLowerCase().includes(q)));
       if (!games.length) {
         clear(listBody, h("div.empty",
-          h("div.big", "No game targets yet"),
-          "Start a cheat run or probe a target binary; memory builds a game profile automatically.",
+          h("div.big", "No games"),
           h("div", { style: "margin-top:calc(12px * var(--space))" },
             h("button.btn.btn-dark", { onclick: () => app.go({ view: "new" }) }, "Start a run"))));
         return;
@@ -248,9 +247,7 @@ export function memoryView(app: App): HTMLElement {
 
     function renderDetail() {
       if (!selectedGame) {
-        clear(detailBox, h("div.card", h("div.card-pad", h("div.empty",
-          h("div.big", "No game selected"),
-          "Game profiles appear here as soon as a run probes a target binary or you assign an unlinked target from Needs a look."))));
+        clear(detailBox);
         return;
       }
       if (!detail || detail.profile.id !== selectedGame) {
@@ -283,31 +280,6 @@ export function memoryView(app: App): HTMLElement {
           h("option", { value: "dma" }, "DMA")) as HTMLSelectElement;
         modeSel.value = p.preferred_mode || "";
         const notes = h("textarea", { rows: "2", placeholder: "Notes about this game" }, p.notes || "") as HTMLTextAreaElement;
-        const toolsBox = h("div.profile-preview", h("div.hint", "Checking the tools for this game\u2026"));
-        let toolSeq = 0;
-        async function loadToolsPreview() {
-          const mine = ++toolSeq;
-          const mode = modeSel.value || "external";
-          try {
-            const preview = await api.toolProfile({
-              mode, game_id: p.id, menu_template: false, visual_goal: false, allow_control: false,
-            });
-            if (mine !== toolSeq) return;
-            const v = preview.view;
-            clear(toolsBox,
-              h("div.profile-head",
-                h("div", h("div.label", "Tools for this game"),
-                  h("div.hint", `${v.tool_count} analysis tools \u00b7 ${v.mode} mode \u00b7 ${v.engine || "unknown"} engine${v.anti_cheat && v.anti_cheat !== "unknown" ? ` \u00b7 ${v.anti_cheat} anti-cheat` : ""}`))),
-              h("div.profile-groups", v.groups.map((g) => h("div.profile-group",
-                h("div.profile-group-title", g.title),
-                h("div.profile-chips", g.items.map((item) => h("span.profile-chip", { title: item.detail }, item.label)))))),
-              v.hints.length ? h("div.profile-hints", h("div.profile-hint", v.hints[0])) : null);
-          } catch (e) {
-            if (mine !== toolSeq) return;
-            clear(toolsBox, h("div.label", "Tools for this game"), h("div.hint", `Could not preview tools: ${errorText(e)}`));
-          }
-        }
-        modeSel.addEventListener("change", () => { void loadToolsPreview(); });
         clear(editBox, h("div.stack", { style: "gap:calc(10px * var(--space))" },
           engineOptions, acOptions,
           h("div.form-grid",
@@ -317,14 +289,12 @@ export function memoryView(app: App): HTMLElement {
             h("label", h("span.label", "Anti-cheat"), ac),
             h("label", h("span.label", "Preferred mode"), modeSel),
             h("label", { style: "grid-column:1 / -1" }, h("span.label", "Notes"), notes)),
-          toolsBox,
           h("div", { style: "display:flex;gap:calc(8px * var(--space))" },
             h("button.btn.btn-dark", { onclick: () => act(() => api.memoryGameUpdate(p.id, {
               name: name.value, exe_name: exe.value, engine: engine.value, anti_cheat: ac.value,
               preferred_mode: modeSel.value, notes: notes.value,
             }), "Saved the game profile", reloadGame).then(openEditAfterSave) }, "Save"),
             h("button.btn.btn-quiet", { onclick: () => clear(editBox) }, "Cancel"))));
-        void loadToolsPreview();
         function openEditAfterSave() { clear(editBox); }
       }
       function openMerge() {
@@ -347,6 +317,19 @@ export function memoryView(app: App): HTMLElement {
       const factQuery = { value: "" };
       const factSource = { value: "all" };
       const factVersion = { value: "current" };
+      const factResults = h("div");
+      const factSearch = h("input", { type: "text", value: factQuery.value, placeholder: "Search facts", oninput: (e: Event) => { factQuery.value = (e.target as HTMLInputElement).value; renderFacts(); } });
+      const factSourceSelect = h("select", { onchange: (e: Event) => { factSource.value = (e.target as HTMLSelectElement).value; renderFacts(); } },
+        h("option", { value: "all" }, "Both sources"),
+        h("option", { value: "db" }, "binary.db"),
+        h("option", { value: "re" }, "RE findings")) as HTMLSelectElement;
+      factSourceSelect.value = factSource.value;
+      const factVersionSelect = h("select", { onchange: (e: Event) => { factVersion.value = (e.target as HTMLSelectElement).value; renderFacts(); } },
+        h("option", { value: "current" }, "Current version"),
+        h("option", { value: "stale" }, "Old version"),
+        h("option", { value: "all" }, "All versions")) as HTMLSelectElement;
+      factVersionSelect.value = factVersion.value;
+      factsHost.append(h("div.fact-toolbar", factSearch, factSourceSelect, factVersionSelect), factResults);
       function renderFacts() {
         const q = factQuery.value.trim().toLowerCase();
         const shown = d.facts.filter((f) => {
@@ -356,29 +339,17 @@ export function memoryView(app: App): HTMLElement {
           if (!q) return true;
           return `${f.kind} ${f.key} ${f.value} ${f.status} ${f.source}`.toLowerCase().includes(q);
         });
-        const toolbar = h("div.fact-toolbar",
-          h("input", { type: "text", value: factQuery.value, placeholder: "Search facts, offsets, signatures", oninput: (e: Event) => { factQuery.value = (e.target as HTMLInputElement).value; renderFacts(); } }),
-          h("select", { onchange: (e: Event) => { factSource.value = (e.target as HTMLSelectElement).value; renderFacts(); } },
-            h("option", { value: "all" }, "Both sources"),
-            h("option", { value: "db" }, "binary.db"),
-            h("option", { value: "re" }, "RE findings")),
-          h("select", { onchange: (e: Event) => { factVersion.value = (e.target as HTMLSelectElement).value; renderFacts(); } },
-            h("option", { value: "current" }, "Current version"),
-            h("option", { value: "stale" }, "Old version"),
-            h("option", { value: "all" }, "All versions")));
-        (toolbar.children[1] as HTMLSelectElement).value = factSource.value;
-        (toolbar.children[2] as HTMLSelectElement).value = factVersion.value;
         if (!d.facts.length) {
-          clear(factsHost, toolbar, h("div.empty", "No facts yet. Probe the target binary or save findings with re_evidence."));
+          clear(factResults, h("div.empty", "No facts yet."));
           return;
         }
         if (!shown.length) {
-          clear(factsHost, toolbar, h("div.empty", "No facts match these filters."));
+          clear(factResults, h("div.empty", "No matching facts."));
           return;
         }
         const groups: TargetFact[][] = FACT_GROUPS.map(() => []);
         for (const f of shown) groups[factGroup(f.kind)].push(f);
-        clear(factsHost, toolbar,
+        clear(factResults,
           h("div.fact-list", groups.map((group, i) => group.length ? h("div.fact-group",
             h("div.fact-group-title", `${FACT_GROUPS[i][0]} `, h("span.count", String(group.length))),
             group.map(factRow)) : null)));
@@ -427,13 +398,20 @@ export function memoryView(app: App): HTMLElement {
             h("div.mute", { style: "font-size:calc(11.5px * var(--text))" }, `last seen ${when(c.last_seen)}${c.run_id ? ` · run ${c.run_id}` : ""}`)))
         : [h("div.empty", "No crashes recorded for this game.")];
 
-      const gameRuns = runsForGame(d);
-      const runsBox = gameRuns.length
-        ? gameRuns.map((r) => h("div.note.mem-run-row", { onclick: () => openRunInTab(r.id) },
+      const gameRunsEl = h("div.mem-scroll");
+      const gameRunRows = () => {
+        const gameRuns = runsForGame(d);
+        if (!gameRuns.length) {
+          return h("div.empty", runsLoaded ? "No runs are linked to this game yet."
+            : runsError ? `Could not read the runs: ${runsError}` : "Loading runs\u2026");
+        }
+        return gameRuns.map((r) => h("div.note.mem-run-row", { onclick: () => openRunInTab(r.id) },
             h("div.k", h("span.label", short(r.goal || "Untitled run", 80)), status(r.status, runLabel(r))),
             h("div.mute", { style: "font-size:calc(12px * var(--text))" },
-              `${when(r.started_ms)} · ${r.workbench_mode || "no mode"}${r.target_hash ? ` · target ${hashShort(r.target_hash, 10)}` : ""}`)))
-        : [h("div.empty", "No runs are linked to this game yet.")];
+              `${when(r.started_ms)} · ${r.workbench_mode || "no mode"}${r.target_hash ? ` · target ${hashShort(r.target_hash, 10)}` : ""}`)));
+      };
+      drawGameRuns = () => clear(gameRunsEl, gameRunRows());
+      drawGameRuns();
 
       clear(detailBox,
         h("div.card",
@@ -464,8 +442,7 @@ export function memoryView(app: App): HTMLElement {
             h("span.chip", `${d.brief.facts_included} facts`), d.brief.facts_omitted ? h("span.chip", `${d.brief.facts_omitted} omitted`) : null,
             h("span.chip", `${d.brief.crashes_included} crashes`), h("span.chip", `${d.brief.records_included} notes`),
             d.brief.stale_included ? h("span.chip", `${d.brief.stale_included} old version`) : null),
-          d.brief.text ? h("pre.card-text", d.brief.text) : h("div.empty", "The game brief is empty. Probe a target or record facts to fill it."),
-          d.card && d.card.text ? h("details.mem-card-preview", h("summary", `Workspace card preview (${d.card.tokens} tokens)`), h("pre.card-text", d.card.text)) : null),
+          d.brief.text ? h("pre.card-text", d.brief.text) : h("div.empty", "The game brief is empty. Probe a target or record facts to fill it.")),
         section("Facts", factsHost),
         section("Recipe & lessons",
           h("div.recipe-grid",
@@ -473,12 +450,12 @@ export function memoryView(app: App): HTMLElement {
             recipeSlot("Verify", d.recipe.verify), recipeSlot("Menu", d.recipe.menu)),
           h("div", { style: "display:flex;justify-content:space-between;align-items:center;margin-top:calc(12px * var(--space))" },
             h("h4", "Game-scoped notes"),
-            h("button.link-btn", { onclick: () => openGameInPlaybook(p.id) }, "Open in Playbook")),
+            h("button.link-btn", { onclick: () => openGameInPlaybook(p.id) }, "Open in Notes")),
           h("div.mem-scroll", recordsBox)),
         section("Crashes", h("div.mem-scroll", crashesBox)),
         section("Runs",
           h("button.link-btn", { onclick: () => openRunsForGame(p.id) }, "Open all runs for this game"),
-          h("div.mem-scroll", runsBox)));
+          gameRunsEl));
 
       function section(title: string, ...children: any[]): HTMLElement {
         return h("div.card.mem-section", h("div.card-head", h("h3", title)), h("div.card-pad", h("div.stack", { style: "gap:calc(10px * var(--space))" }, children)));
@@ -496,22 +473,32 @@ export function memoryView(app: App): HTMLElement {
 
   async function selectGame(id: string) {
     if (selectedGame === id && detail?.profile.id === id) return;
+    const mine = ++gameSeq;
     selectedGame = id;
     detail = null;
     detailBusy = true;
     if (tab === "games") renderGames();
     try {
-      detail = await api.memoryGame(id);
-    } catch (e) { toast(errorText(e), true); }
+      const next = await api.memoryGame(id);
+      if (mine !== gameSeq) return;
+      detail = next;
+    } catch (e) { if (mine === gameSeq) toast(errorText(e), true); }
+    if (mine !== gameSeq) return;
     detailBusy = false;
     if (tab === "games") renderGames();
   }
 
   async function reloadGame() {
+    const mine = ++gameSeq;
     await Promise.all([loadGames(), loadOverview()]);
     if (selectedGame) {
-      try { detail = await api.memoryGame(selectedGame); } catch { detail = null; }
+      try {
+        const next = await api.memoryGame(selectedGame);
+        if (mine === gameSeq) detail = next;
+      } catch { if (mine === gameSeq) detail = null; }
     }
+    if (mine !== gameSeq) return;
+    detailBusy = false;
     if (tab === "games") renderGames();
   }
 
@@ -571,9 +558,13 @@ export function memoryView(app: App): HTMLElement {
     function debounce(fn: () => void) { window.clearTimeout(playTimer); playTimer = window.setTimeout(fn, 180); }
 
     async function loadPlaybook() {
+      const mine = ++playbookSeq;
       try {
-        playbook = await api.memoryPlaybook(playbookFilters);
+        const next = await api.memoryPlaybook(playbookFilters);
+        if (mine !== playbookSeq) return;
+        playbook = next;
       } catch (e) {
+        if (mine !== playbookSeq) return;
         playbook = [];
         clear(list, h("div.notice.err", errorText(e)));
         return;
@@ -589,7 +580,7 @@ export function memoryView(app: App): HTMLElement {
         const filtered = !!(playbookFilters.query || (playbookFilters.game && playbookFilters.game !== "all")
           || (playbookFilters.scope && playbookFilters.scope !== "all") || playbookFilters.kind || playbookFilters.topic);
         clear(list, h("div.empty", h("div.big", filtered ? "No notes match" : "No notes yet"),
-          filtered ? "Try clearing a filter or showing retired notes." : "Runs write lessons, facts, and game notes here as they go. You can add your own with Add a note."));
+          filtered ? "Try clearing a filter or showing retired notes." : "Runs write lessons, facts, and game notes here as they go. You can add your own with Note."));
         return;
       }
       clear(list, playbook.map((m) => memRow(m, m.id === playbookSelected, () => {
@@ -602,7 +593,7 @@ export function memoryView(app: App): HTMLElement {
     clear(body, h("div.stack", { style: "gap:calc(14px * var(--space))" }, bar, layout));
     const selected = playbook.find((m) => m.id === playbookSelected);
     if (selected) renderDetail(selected, detailEl);
-    else if (!playbook.length) loadPlaybook();
+    void loadPlaybook();
   }
 
   function openRecordInPlaybook(id: number) {
@@ -756,13 +747,10 @@ export function memoryView(app: App): HTMLElement {
 
   async function selectGameAndShow(id: string) {
     tab = "games";
-    selectedGame = id;
-    detail = null;
-    detailBusy = true;
-    show();
-    try { detail = await api.memoryGame(id); } catch (e) { toast(errorText(e), true); }
-    detailBusy = false;
-    if (tab === "games") renderGames();
+    renderTabs();
+    // Already open, it only has to be shown again.
+    if (selectedGame === id && detail?.profile.id === id) renderGames();
+    else await selectGame(id);
   }
 
   async function openCard(projectId: string, container: HTMLElement) {
@@ -773,13 +761,16 @@ export function memoryView(app: App): HTMLElement {
     let unused = [...card.unused];
     const sections = h("div.stack", { style: "gap:calc(6px * var(--space))" });
     const total = h("span.hint");
-    const renderLayout = () => {
+    const updateTotal = () => {
       const sum = layout.reduce((n, s) => n + s.quota, 0);
-      total.textContent = `Quotas add up to ${sum} of ${card.limit} tokens.`;
+      total.textContent = `${sum} / ${card.limit} tokens`;
+    };
+    const renderLayout = () => {
+      updateTotal();
       clear(sections,
         layout.map((s, i) => h("div.card-sec",
           h("span", SECTION_NAMES[s.section] || s.section),
-          h("input", { type: "number", min: "0", max: String(card.limit), value: String(s.quota), oninput: (e: Event) => { s.quota = Math.max(0, parseInt((e.target as HTMLInputElement).value) || 0); renderLayout(); } }),
+          h("input", { type: "number", min: "0", max: String(card.limit), value: String(s.quota), oninput: (e: Event) => { s.quota = Math.max(0, parseInt((e.target as HTMLInputElement).value) || 0); updateTotal(); } }),
           h("button.btn.btn-quiet", { disabled: i === 0, onclick: () => { [layout[i - 1], layout[i]] = [layout[i], layout[i - 1]]; renderLayout(); } }, "Up"),
           h("button.btn.btn-quiet", { disabled: i === layout.length - 1, onclick: () => { [layout[i + 1], layout[i]] = [layout[i], layout[i + 1]]; renderLayout(); } }, "Down"),
           h("button.btn.btn-quiet", { onclick: () => { unused.push(s.section); layout.splice(i, 1); renderLayout(); } }, "Remove"))),
@@ -856,6 +847,7 @@ export function memoryView(app: App): HTMLElement {
 
     function renderRunList() {
       if (!filtered.length) {
+        if (runsError) { clear(list, h("div.notice.err", runsError)); return; }
         clear(list, h("div.empty", h("div.big", "No runs yet"), "Memory activity appears here after a run starts."));
         return;
       }
@@ -944,9 +936,19 @@ export function memoryView(app: App): HTMLElement {
             : h("div.empty", "No memory records from this run."))));
     }
     async function loadRun() {
+      const mine = ++runMemorySeq;
       if (!runId) { runMemory = null; renderRunDetail(); return; }
       clear(detailEl, h("div.card", h("div.empty", "Loading run memory\u2026")));
-      try { runMemory = await api.memoryRun(runId); } catch (e) { runMemory = null; clear(detailEl, h("div.notice.err", errorText(e))); return; }
+      try {
+        const next = await api.memoryRun(runId);
+        if (mine !== runMemorySeq) return;
+        runMemory = next;
+      } catch (e) {
+        if (mine !== runMemorySeq) return;
+        runMemory = null;
+        clear(detailEl, h("div.notice.err", errorText(e)));
+        return;
+      }
       renderRunDetail();
     }
     renderRunList();
@@ -1130,8 +1132,17 @@ export function memoryView(app: App): HTMLElement {
   }
 
   async function loadRuns() {
-    try { runs = await api.runs(); } catch { runs = []; }
+    try {
+      runs = await api.runs();
+      runsLoaded = true;
+      runsError = "";
+    } catch (e) {
+      runs = [];
+      runsLoaded = false;
+      runsError = errorText(e);
+    }
     renderTabs();
+    drawGameRuns();
   }
 
   async function show() {
@@ -1139,43 +1150,40 @@ export function memoryView(app: App): HTMLElement {
     if (tab === "games") {
       await loadGames();
       await ensureSelectedGameDetail();
-      renderGames();
+      if (tab === "games") renderGames();
     } else if (tab === "playbook") {
       await loadProjects();
-      renderPlaybook();
+      if (tab === "playbook") renderPlaybook();
     } else if (tab === "runs") {
       await loadRuns();
-      renderRuns();
+      if (tab === "runs") renderRuns();
     } else {
       if (!games.length) await loadGames();
       await loadReview();
-      renderReview();
     }
   }
 
   async function loadAll() {
-    await Promise.all([loadOverview(), loadGames(), loadRuns(), loadProjects()]);
-    refreshOverview();
+    // Reading every run can take a while, so the first tab does not wait for it.
+    void loadRuns();
+    await Promise.all([loadOverview(), loadProjects()]);
     renderTabs();
     await show();
   }
 
   clear(page,
     h("header.head",
-      h("div", h("div.label", "Cheat memory"),
-        h("h1", "What it ", h("em", "remembers")),
-        h("p.lede", "Game profiles, target facts, recipes, crashes, and lessons that runs wrote down. Memory builds each game from the binaries a run probed, injects a compact game brief, and remembers what a run actually used.")),
+      h("div", h("h1", "Memory")),
       h("div.head-actions",
-        h("button.btn.btn-line", { onclick: openPreviewModal }, "What a run sees"),
-        h("button.btn.btn-line", { onclick: () => { tab = "playbook"; playbookSelected = null; show(); } }, "Add a note"),
+        h("button.btn.btn-line", { onclick: openPreviewModal }, "Preview"),
+        h("button.btn.btn-line", { onclick: () => { tab = "playbook"; playbookSelected = null; show(); } }, "Note"),
         h("button.btn.btn-quiet", { title: "Delete every memory record, so runs start with no memory", onclick: async () => {
           if (!window.confirm("Clean memory?\n\nThis deletes the memory database: lessons, facts, preferences, game profiles, recipes, project cards, and notes you added. The binary database stays. It cannot be undone.")) return;
           try { toast(await api.memoryWipe()); detail = null; playbookSelected = null; await loadAll(); } catch (e) { toast(errorText(e), true); }
-        } }, "Clean memory"))),
-    overviewBox,
+        } }, "Clean"))),
+    overviewError,
     tabs,
     body);
-  refreshOverview();
   loadAll();
   return page;
 }

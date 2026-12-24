@@ -48,7 +48,7 @@ A key is looked up in this order:
 
 So an environment variable always wins, and the CLI and the desktop app find the same keys. Keys are never written to the config file. With `MAKINGREST_KEY_STORE=none` set, the saved keys are not read, and only environment variables count; the command-line tests set it so a key saved on the machine does not change what they see.
 
-The easiest way is the app: Settings, Keys. Paste the key, press Save, then Test. The window only ever learns whether a key is set and where it came from. It never gets the key back. On first launch, the welcome tour lists the remaining built-in providers with live key status and an **Open Keys** button that jumps straight to that provider's row.
+The easiest way is the app: Settings, Keys. Paste the key, press Save, then Test. The window only ever learns whether a key is set and where it came from. It never gets the key back. First-run setup links directly to model keys.
 
 From a terminal:
 
