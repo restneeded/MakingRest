@@ -5150,16 +5150,24 @@ mod tests {
             let image = shown_with_failure(&wait);
             assert_eq!(image.bytes != before.bytes, moves, "{args}");
         }
-        // Also when time runs out on the first look that fails.
+        // Also when time runs out on the first look that fails. That look takes as long as
+        // the whole wait may, so it is the last one on a busy machine too.
         let (mut s, fake, _dir) = session(true);
         assert!(s.call("screenshot", &json!({})).ok);
-        fake.fail_captures_after(3, "the screen could not be read");
+        let limit = Duration::from_secs(2);
+        fake.fail_captures_slowly_after(1, "the screen could not be read", limit);
+        let captures = fake.captures();
         let wait = s.call(
             "wait_for_screen",
-            &json!({"element": "continue", "timeout_ms": 300}),
+            &json!({"element": "continue", "timeout_ms": limit.as_millis() as u64}),
         );
         let said = error_part(&wait.content);
         assert!(said.contains("the screen could not be read"), "{said}");
+        assert_eq!(
+            fake.captures() - captures,
+            2,
+            "one look, then one that fails"
+        );
         shown_with_failure(&wait);
         // Nothing is shown once the run is stopped.
         let (mut s, _, _dir) = session(true);

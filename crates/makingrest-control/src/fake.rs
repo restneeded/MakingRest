@@ -98,6 +98,8 @@ struct State {
     capture_error: Option<String>,
     /// From which capture on every one fails, and with what message.
     capture_error_from: Option<(u32, String)>,
+    /// How long each of those takes to fail.
+    capture_error_takes: Duration,
     /// How long after the next click the window shows what it did, and when that is.
     change_after_click: Option<Duration>,
     changes_at: Option<Instant>,
@@ -168,6 +170,13 @@ impl FakeDesktop {
     pub fn fail_captures_after(&self, count: u32, why: &str) {
         let mut s = self.state.borrow_mut();
         s.capture_error_from = Some((s.captures + count, why.to_string()));
+    }
+
+    /// `fail_captures_after`, with each failing capture taking this long, so a test can
+    /// have one outlast a deadline however slowly the captures before it ran.
+    pub fn fail_captures_slowly_after(&self, count: u32, why: &str, takes: Duration) {
+        self.fail_captures_after(count, why);
+        self.state.borrow_mut().capture_error_takes = takes;
     }
 
     /// The window changes this long after the next click, the way an app that takes a
@@ -438,6 +447,7 @@ impl Desktop for FakeDesktop {
                 return Err(ControlError::Failed(why.clone()));
             }
             if let Some((_, why)) = s.capture_error_from.as_ref().filter(|f| s.captures > f.0) {
+                std::thread::sleep(s.capture_error_takes);
                 return Err(ControlError::Failed(why.clone()));
             }
         }
