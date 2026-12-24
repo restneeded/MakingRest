@@ -86,7 +86,7 @@ export interface GamePatch {
 }
 export interface GameTarget {
   game_id: string; target_hash: string; exe_path: string; arch: string | null; size: number;
-  version_label: string | null; is_current: boolean; first_seen: number; last_seen: number;
+  version_label: string | null; role: string; module: string; is_current: boolean; first_seen: number; last_seen: number;
 }
 export interface TargetFact {
   source: string; id: number; source_id: string; game_id: string | null; target_hash: string;
@@ -344,8 +344,12 @@ export const api = {
     invoke<string>("memory_fact_update", { source, id, op }),
   memoryUnlinkedTargets: () => invoke<UnlinkedTarget[]>("memory_unlinked_targets"),
   memoryAssignTarget: (hash: string, game: string) => invoke<string>("memory_assign_target", { hash, game }),
-  memoryGameBrief: (id: string, targetHash?: string | null) =>
-    invoke<GameBrief>("memory_game_brief", { id, targetHash: targetHash ?? null }),
+  /** The brief a run shows its model. Without a target it is the one a new run starts on. */
+  memoryGameBrief: (id: string, run: { targetHash?: string; goal?: string; mode?: string } = {}) =>
+    invoke<GameBrief>("memory_game_brief", { id, targetHash: run.targetHash || null, goal: run.goal || null, mode: run.mode || null }),
+  /** The target facts and crashes `memory_search` gives a run, one line each. */
+  memoryGameSearch: (id: string, query: string) =>
+    invoke<string[]>("memory_game_search", { id, query, targetHash: null }),
   memoryPlaybook: (filters: PlaybookFilters) => invoke<Memory[]>("memory_playbook", { filters }),
   memoryUpdate: (id: number, op: MemoryOp) => invoke<string>("memory_update", { id, op }),
   memoryWipe: () => invoke<string>("memory_wipe"),

@@ -259,7 +259,9 @@ export function memoryView(app: App): HTMLElement {
       }
       const d = detail;
       const p = d.profile;
-      const current = d.targets.find((t) => t.is_current) || d.targets[0] || null;
+      // The module a new run starts on, which the brief names too.
+      const current = d.targets.find((t) => t.target_hash === d.brief.target_hash) || d.targets[0] || null;
+      const moduleOf = (hash: string) => d.targets.find((t) => t.target_hash === hash)?.module || "target";
       const editBox = h("div");
       const mergeBox = h("div");
 
@@ -396,7 +398,7 @@ export function memoryView(app: App): HTMLElement {
               f.tool ? h("span", `${f.tool}`) : null,
               f.confidence ? h("span", `${f.confidence} confidence`) : null,
               f.stale_reason ? h("span", f.stale_reason) : null,
-              f.target_hash ? h("span.mono", { title: f.target_hash }, `target ${f.target_hash.slice(0, 10)}\u2026`) : null)),
+              f.target_hash ? h("span.mono", { title: f.target_hash }, `${moduleOf(f.target_hash)} ${f.target_hash.slice(0, 8)}`) : null)),
           h("div.fact-actions",
             h("button.btn.btn-quiet", { onclick: () => act(() => api.memoryFactUpdate(f.source, f.id, "confirm"), "Confirmed fact", reloadGame) }, "Confirm"),
             h("button.btn.btn-quiet", { onclick: () => act(() => api.memoryFactUpdate(f.source, f.id, "stale"), "Marked stale", reloadGame) }, "Stale"),
@@ -457,7 +459,7 @@ export function memoryView(app: App): HTMLElement {
               d.stale_facts ? h("span.chip", `${d.stale_facts} old-version facts`) : null,
               h("span.chip", `${d.records.length} game notes`))))),
         section("Run preview",
-          h("div.hint", "This exact deterministic text is what a run receives before its first model call, within the game memory budget."),
+          h("div.hint", "What a run on this game is given, from the current build of every module. Facts its goal names move to the top. Use Preview to see that."),
           h("div.brief-stats", h("span.chip", `${d.brief.tokens} / ${d.brief.limit} tokens`),
             h("span.chip", `${d.brief.facts_included} facts`), d.brief.facts_omitted ? h("span.chip", `${d.brief.facts_omitted} omitted`) : null,
             h("span.chip", `${d.brief.crashes_included} crashes`), h("span.chip", `${d.brief.records_included} notes`),
@@ -912,7 +914,7 @@ export function memoryView(app: App): HTMLElement {
                 h("span.chip", `${mem.game_brief.notes} notes`),
                 mem.game_brief.stale ? h("span.chip", `${mem.game_brief.stale} old version`) : null)) : null,
             mem.brief_preview ? h("details.mem-card-preview",
-              h("summary", "Game brief preview (as memory renders it now)"),
+              h("summary", "Game brief as this run would get it now"),
               mem.brief_preview.text ? h("pre.card-text", mem.brief_preview.text) : h("div.hint", "Empty.")) : null))),
         h("div.card.mem-section",
           h("div.card-head", h("h3", "Target facts & crashes saved")),
@@ -1065,19 +1067,50 @@ export function memoryView(app: App): HTMLElement {
           "Once a run probes a target binary, its game brief is rendered here and injected before the model acts."));
         return;
       }
-      const select = h("select", { onchange: (e: Event) => loadBrief((e.target as HTMLSelectElement).value) },
+      const select = h("select", { onchange: () => { mode.value = preferredMode(); void loadBrief(); void search(); } },
         games.map((g) => h("option", { value: g.id }, `${g.name} (${g.exe_name || "no exe"})`))) as HTMLSelectElement;
       select.value = selectedGame && games.some((g) => g.id === selectedGame) ? selectedGame : games[0].id;
-      clear(content, h("div.hint", "The exact deterministic game brief that a new run receives before its first model call. It is capped at 500 tokens; the workspace card comes first in the start budget."),
-        h("div", { style: "display:flex;gap:calc(8px * var(--space));align-items:center" }, h("span.label", "Game"), select),
-        h("div", { id: "mem-preview-body" }));
-      loadBrief(select.value);
-      async function loadBrief(id: string) {
-        const host = content.querySelector("#mem-preview-body") as HTMLElement | null;
-        if (!host) return;
-        clear(host, h("div.empty", "Rendering the brief\u2026"));
+      const preferredMode = () => games.find((g) => g.id === select.value)?.preferred_mode || "external";
+      const mode = h("select", { onchange: () => loadBrief() },
+        h("option", { value: "external" }, "External"),
+        h("option", { value: "internal" }, "Internal"),
+        h("option", { value: "dma" }, "DMA")) as HTMLSelectElement;
+      mode.value = preferredMode();
+      let goalTimer = 0;
+      let searchTimer = 0;
+      const goal = h("input", { type: "text", placeholder: "Goal of the run", oninput: () => {
+        window.clearTimeout(goalTimer);
+        goalTimer = window.setTimeout(loadBrief, 180);
+      } }) as HTMLInputElement;
+      const query = h("input", { type: "text", placeholder: "Try a memory search", oninput: () => {
+        window.clearTimeout(searchTimer);
+        searchTimer = window.setTimeout(search, 180);
+      } }) as HTMLInputElement;
+      const host = h("div");
+      const found = h("div");
+      let briefSeq = 0;
+      let searchSeq = 0;
+      clear(content, h("div.hint", "The game brief a new run is given before its first model call, at most 500 tokens. It covers the current build of every module, and facts the goal names come first."),
+        h("div.fact-toolbar", h("span.label", "Game"), select, mode, goal),
+        host,
+        h("div.hint", "The target facts and crashes the run finds with memory_search."),
+        h("div.fact-toolbar", query),
+        found);
+      void loadBrief();
+      async function search() {
+        const mine = ++searchSeq;
+        if (!query.value.trim()) { clear(found); return; }
         try {
-          const brief: GameBrief = await api.memoryGameBrief(id);
+          const lines = await api.memoryGameSearch(select.value, query.value);
+          if (mine !== searchSeq) return;
+          clear(found, lines.length ? h("pre.card-text", lines.join("\n")) : h("div.empty", "No target facts or crashes match."));
+        } catch (e) { if (mine === searchSeq) clear(found, h("div.notice.err", errorText(e))); }
+      }
+      async function loadBrief() {
+        const mine = ++briefSeq;
+        try {
+          const brief: GameBrief = await api.memoryGameBrief(select.value, { goal: goal.value.trim(), mode: mode.value });
+          if (mine !== briefSeq) return;
           clear(host, h("div.brief-stats",
               h("span.chip", `${brief.tokens} / ${brief.limit} tokens`),
               h("span.chip", `${brief.facts_included} facts`),
@@ -1086,7 +1119,7 @@ export function memoryView(app: App): HTMLElement {
               h("span.chip", `${brief.records_included} notes`),
               brief.stale_included ? h("span.chip", `${brief.stale_included} old version`) : null),
             brief.text ? h("pre.card-text", brief.text) : h("div.empty", "The brief is empty. Probe a target or record facts to fill it."));
-        } catch (e) { clear(host, h("div.notice.err", errorText(e))); }
+        } catch (e) { if (mine === briefSeq) clear(host, h("div.notice.err", errorText(e))); }
       }
     })();
   }

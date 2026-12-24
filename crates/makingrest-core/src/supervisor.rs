@@ -312,7 +312,7 @@ fn goal_area(goal: &str) -> Vec<String> {
 }
 
 /// A handoff's task without what the runtime added to it: the team brief and the area.
-fn bare_task(task: &str) -> &str {
+pub fn bare_task(task: &str) -> &str {
     let cut = [
         "\n\nThis is one part of a larger goal",
         "\n\nThe team:",
