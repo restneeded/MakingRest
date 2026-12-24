@@ -141,7 +141,11 @@ fn step_budget_ends_the_run_with_exit_code_3() {
     );
     assert_eq!(out.status.code(), Some(3));
     let said = String::from_utf8_lossy(&out.stdout);
-    assert!(said.contains("step budget"), "{said}");
+    // Without executors there is no planner to name.
+    assert!(
+        said.contains("step budget of 2 used up after 2 tool calls\n"),
+        "{said}"
+    );
     assert!(said.contains("--max-steps <more than 2>"), "{said}");
     assert!(
         said.contains("calls: 2 model, 2 tool; 0 compactions"),

@@ -291,6 +291,19 @@ fn a_planner_hands_off_two_steps_across_a_resume() {
     );
     assert!(text.contains("[done]; 2. Make b.txt [done]"), "{text}");
     assert!(text.contains("executor 2 | run ended: verified"), "{text}");
+    // The result of each session says so too, above the line that counts everyone's calls.
+    let started = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        started.contains("step budget of 3 used up after 3 tool calls by the planner\n"),
+        "{started}"
+    );
+    assert!(started.contains(", 5 tool (2 by executors);"), "{started}");
+    let went_on = String::from_utf8_lossy(&resumed.stdout);
+    assert!(
+        went_on.contains("shown after 6 steps, 6 tool calls by the planner, "),
+        "{went_on}"
+    );
+    assert!(went_on.contains(", 10 tool (4 by executors);"), "{went_on}");
     // The end of the run says its count leaves the executors out, in the log and as it goes.
     for shown in [&text, &String::from_utf8_lossy(&resumed.stderr)] {
         let ends: Vec<&str> = shown.lines().filter(|l| l.contains("run ended:")).collect();

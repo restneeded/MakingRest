@@ -1032,6 +1032,19 @@ struct EchoLog {
     quiet: bool,
 }
 
+impl EchoLog {
+    /// Whether the run handed work out, in this session or one before it. It only words the
+    /// run's tool call count, so a log that cannot be read answers no.
+    fn has_executors(&self) -> bool {
+        let mut found = false;
+        let _ = self.inner.scan_from(0, &mut |e| {
+            found = e.kind == EventKind::Executor;
+            !found
+        });
+        found
+    }
+}
+
 impl EventLog for EchoLog {
     fn append(&mut self, kind: EventKind, data: Value) -> Result<u64, EventLogError> {
         let seq = self.inner.append(kind, data.clone())?;
@@ -1042,15 +1055,7 @@ impl EventLog for EchoLog {
                 kind,
                 data,
             };
-            // Read from the log, so a resumed run knows of the executors before it. The event is
-            // written by now, so a log that cannot be read only leaves the words out.
-            let mut executors = false;
-            if kind == EventKind::RunEnded {
-                let _ = self.inner.scan_from(0, &mut |e| {
-                    executors = e.kind == EventKind::Executor;
-                    !executors
-                });
-            }
+            let executors = kind == EventKind::RunEnded && self.has_executors();
             eprintln!("{}", describe::line(&event, executors));
         }
         Ok(seq)
@@ -1487,30 +1492,39 @@ fn contract_has_visual(contract: &GoalContract) -> bool {
         .any(|c| matches!(c.verifier, makingrest_goal::Verifier::Visual { .. }))
 }
 
-fn print_outcome(report: &SupervisedReport, run_id: &str, max_steps: u32) -> ExitCode {
+/// How the run ended. The report counts the planner's own tool calls, so a run with executors
+/// (`has_executors`) says whose they are; `metrics_line` counts everyone's.
+fn print_outcome(
+    report: &SupervisedReport,
+    run_id: &str,
+    max_steps: u32,
+    has_executors: bool,
+) -> ExitCode {
     let took = report.elapsed.as_secs_f64();
-    let (steps, calls) = (report.steps, report.tool_calls);
+    let steps = report.steps;
+    let whose = if has_executors { " by the planner" } else { "" };
+    let calls = format!("{} tool calls{whose}", report.tool_calls);
     let code = match &report.outcome {
         Outcome::Verified { summary } => {
             println!(
-                "verified: every check passed and every requirement was shown after {steps} steps, {calls} tool calls, {took:.1}s"
+                "verified: every check passed and every requirement was shown after {steps} steps, {calls}, {took:.1}s"
             );
             println!("{summary}");
             return ExitCode::SUCCESS;
         }
         Outcome::Finished { summary } => {
-            println!("finished in {steps} steps, {calls} tool calls, {took:.1}s");
+            println!("finished in {steps} steps, {calls}, {took:.1}s");
             println!("{summary}");
             return ExitCode::SUCCESS;
         }
         Outcome::NeedsReview { report } => {
-            println!("needs review after {steps} steps, {calls} tool calls, {took:.1}s");
+            println!("needs review after {steps} steps, {calls}, {took:.1}s");
             println!("{report}");
             println!("accept it as it is with: makingrest accept --run {run_id}");
             EXIT_NEEDS_REVIEW
         }
         Outcome::StepBudgetExhausted => {
-            println!("stopped: step budget of {max_steps} used up after {calls} tool calls");
+            println!("stopped: step budget of {max_steps} used up after {calls}");
             EXIT_STOPPED
         }
         Outcome::WallClockExhausted => {
@@ -1893,7 +1907,7 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
     let report =
         start_run(services, &run_id, contract, &images, settings).map_err(|e| e.to_string())?;
     print_debrief(&state_dir, &run_id);
-    let code = print_outcome(&report, &run_id, max_steps);
+    let code = print_outcome(&report, &run_id, max_steps, echo.has_executors());
     print_tokens(&state_dir, &run_id);
     Ok(code)
 }
@@ -2667,7 +2681,7 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
         args.max_time.map(|d| d.as_secs()),
     )
     .map_err(|e| e.to_string())?;
-    let code = print_outcome(&report, &args.run, max_steps);
+    let code = print_outcome(&report, &args.run, max_steps, echo.has_executors());
     print_tokens(&state_dir, &args.run);
     Ok(code)
 }
