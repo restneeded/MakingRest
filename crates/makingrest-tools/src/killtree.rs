@@ -370,9 +370,18 @@ mod windows_tree {
     }
 
     pub(crate) fn descendants(root: u32) -> HashSet<u32> {
-        tree(root, &parents(), started)
+        let table = table();
+        let parents: HashMap<u32, u32> =
+            table.iter().map(|(&pid, (ppid, _))| (pid, *ppid)).collect();
+        tree(root, &parents, started)
             .into_iter()
-            .filter(|&pid| pid != root)
+            // conhost is the console's companion process, not work left by a command.
+            .filter(|&pid| {
+                pid != root
+                    && table
+                        .get(&pid)
+                        .is_none_or(|(_, name)| !name.eq_ignore_ascii_case("conhost.exe"))
+            })
             .collect()
     }
 
