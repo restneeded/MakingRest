@@ -8,10 +8,16 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-makingrest-tools.workspace = true
+# Checks only need the shell runner, so this never asks for the binary analysis stack.
+makingrest-tools = { workspace = true, optional = true, default-features = false }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[features]
+# Contracts, the task store, and checkpoints stay available without the check runner.
+default = ["verifier"]
+verifier = ["dep:makingrest-tools"]
 
 [dev-dependencies]
 tempfile.workspace = true

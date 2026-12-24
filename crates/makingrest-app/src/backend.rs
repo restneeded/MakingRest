@@ -1022,7 +1022,7 @@ pub fn events_tail(state_dir: &Path, id: &str, max: usize) -> Vec<EventOut> {
 /// its summary each time, so it is never read from the start again, and no event is
 /// kept: only the start and end events and running totals.
 struct FactsReader {
-    tail: makingrest_core::parallel::LogTail,
+    tail: makingrest_core::eventlog::LogTail,
     /// The newest plan, and for each executor its start, newest plan, and end: what the
     /// newest part of a long run needs to be shown without the rest (`run_context`).
     plan: Option<Event>,
@@ -1098,7 +1098,7 @@ fn note_job(
 impl FactsReader {
     fn new(path: &Path) -> Self {
         Self {
-            tail: makingrest_core::parallel::LogTail::new(path.to_path_buf()),
+            tail: makingrest_core::eventlog::LogTail::new(path.to_path_buf()),
             plan: None,
             executors: Default::default(),
             jobs: Default::default(),
@@ -1157,7 +1157,8 @@ impl FactsReader {
                 last_ms = event.at_ms;
                 usage.add(&event);
                 if event.kind == EventKind::Executor
-                    && let Some((number, inner)) = makingrest_core::delegate::unwrap(&event)
+                    && let Some((number, inner)) =
+                        makingrest_core::eventlog::unwrap_executor(&event)
                 {
                     let facts = executors.entry(number).or_default();
                     match inner.kind {
