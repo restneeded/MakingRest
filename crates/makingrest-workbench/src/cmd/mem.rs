@@ -1,6 +1,7 @@
 //! `makingrest-wb mem ...`
 
 use crate::common;
+use crate::envelope::ErrorEnvelope;
 use clap::{Args, Subcommand};
 use makingrest_access::roots::{MemoryAccess, module_at};
 use makingrest_access::{DiffFilter, Snapshot, decode, parse_path_offsets};
@@ -608,14 +609,12 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
                     "raw_hex": makingrest_wbcore::ids::hex(&raw),
                 })
             }
-            Err(e) => json!({
+            Err(e) => ErrorEnvelope::from(e).with_result(json!({
                 "name": name,
                 "offset": format!("0x{offset:x}"),
                 "type": ty.to_string(),
                 "address": format!("0x{va:x}"),
-                "ok": false,
-                "error": e,
-            }),
+            })),
         };
         results.push(entry);
     }

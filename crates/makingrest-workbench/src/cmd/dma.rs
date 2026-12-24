@@ -1,6 +1,7 @@
 //! `makingrest-wb dma probe`
 
 use crate::common;
+use crate::envelope::ErrorEnvelope;
 use clap::Subcommand;
 use serde_json::json;
 use std::path::PathBuf;
@@ -44,7 +45,7 @@ pub fn run(cmd: DmaCmd) -> Result<ExitCode, makingrest_wbcore::TypedFailure> {
                         "ok": true,
                         "state": "unavailable",
                         "card": null,
-                        "failure": e,
+                        "failure": ErrorEnvelope::from(e),
                         "leechcore": leechcore,
                     }),
                 };

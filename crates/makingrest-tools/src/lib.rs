@@ -1,34 +1,56 @@
-//! Tools the agent can call: `shell`, `read_file`, `write_file`, `edit_file`, `finish`,
+//! Tools the agent can call: `shell`, `job_output` and `job_kill` for its background
+//! commands (see `jobs`), `read_file`, `grep`, `list_dir`, `diff_since`,
+//! `write_file`, `edit_file`, `finish`,
 //! when research is on, `web_search` and `web_fetch`, when git is on, the git tools and
 //! `github` (see the `git` and `github` modules), the reverse engineering tools (see the
 //! `re` module), and the profile-aware workbench helper tool (see `workbench`).
 //!
-//! The file tools only accept paths inside the run's working directory. That check is
-//! lexical: it resolves `.` and `..` but does not follow symbolic links. The shell tool is
-//! not sandboxed. It runs with the user's own permissions, starting in the working
-//! directory, so point runs at a directory you are willing to let it change.
+//! The file tools only accept paths inside the run's working directory. In a linked git
+//! worktree, an absolute path into the main working tree means the same file in the
+//! worktree (see `paths`). That check is lexical: it resolves `.` and `..` but does not
+//! follow symbolic links. The shell tool is not sandboxed. It runs with the user's own
+//! permissions, starting in the working directory, so point runs at a directory you are
+//! willing to let it change.
 
+mod failure;
 mod files;
 pub mod git;
 pub mod github;
+mod guard;
 pub mod html;
+mod jobs;
 pub mod killtree;
+mod paths;
 #[cfg(windows)]
 mod pshost;
 pub mod re;
 pub mod research;
+mod search;
 mod shell;
+mod steps;
 #[cfg(test)]
 mod testserver;
+mod textdiff;
 pub mod workbench;
 
+/// The validator of the workbench's own errors, so tools and helper share one.
+#[cfg(test)]
+#[path = "../../makingrest-workbench/tests/support/envelope_check.rs"]
+mod envelope_check;
+#[cfg(test)]
+mod envelope_tests;
+
 pub use files::{EditFile, ReadFile, WriteFile};
+pub use jobs::{JobKill, JobOutput, Jobs};
 pub use research::{ResearchKeys, WebFetch, WebSearch};
+pub use search::{Grep, ListDir};
 pub use shell::{
     ShellOutput, ShellTool, run_program, run_shell, run_shell_until, shell_name, warm as warm_shell,
 };
+pub use steps::{DiffSince, StepHistory};
 pub use workbench::{WorkbenchTool, WorkbenchToolContext};
 
+use failure::ToolFailure;
 use makingrest_models::ToolSpec;
 use serde_json::{Value, json};
 use std::fmt;
@@ -61,6 +83,14 @@ pub struct ToolContext {
     pub only_in: Vec<String>,
     /// Helper context for the `workbench` tool when the run has workbench enabled.
     pub workbench: Option<WorkbenchToolContext>,
+    /// The current run's data folder, whose event log says which step the run is in.
+    pub run_dir: Option<PathBuf>,
+    /// What each step of the run changed, kept by the toolbox for `diff_since` and for
+    /// `read_file` with `since`.
+    pub steps: StepHistory,
+    /// Shell commands left running in the background. Clones of this context share them,
+    /// and they are ended when the last clone is dropped.
+    pub jobs: Jobs,
 }
 
 impl ToolContext {
@@ -73,6 +103,9 @@ impl ToolContext {
             keep_out: Vec::new(),
             only_in: Vec::new(),
             workbench: None,
+            run_dir: None,
+            steps: StepHistory::default(),
+            jobs: Jobs::default(),
         }
     }
 
@@ -146,6 +179,8 @@ impl ToolResult {
         }
     }
 
+    /// A call that failed, with `content` as it is. The tools here answer their own errors
+    /// with a `ToolFailure` instead, which has the one shape for them.
     pub fn error(content: impl Into<String>) -> Self {
         Self {
             ok: false,
@@ -163,11 +198,8 @@ impl ToolResult {
         }
     }
 
-    fn from_result(result: Result<String, String>) -> Self {
-        match result {
-            Ok(text) => Self::ok(text),
-            Err(text) => Self::error(text),
-        }
+    fn from_result(result: Result<String, ToolFailure>) -> Self {
+        result.map_or_else(Self::from, Self::ok)
     }
 }
 
@@ -200,7 +232,11 @@ impl Tool for Finish {
     fn call(&self, _ctx: &ToolContext, args: &Value) -> ToolResult {
         match args.get("summary").and_then(Value::as_str).map(str::trim) {
             Some(summary) if !summary.is_empty() => ToolResult::finish(summary),
-            _ => ToolResult::error("finish needs a non empty `summary` string"),
+            _ => ToolFailure::invalid_argument(
+                "finish needs a non empty `summary` string",
+                "set `summary` to what was done, or what blocked you",
+            )
+            .into(),
         }
     }
 }
@@ -211,12 +247,19 @@ pub struct Toolbox {
 }
 
 impl Toolbox {
-    /// The Phase 1 set: shell, read_file, write_file, edit_file, finish.
+    /// The Phase 1 set, with the tools that find and compare text instead of reading it
+    /// whole: shell, job_output, job_kill, read_file, grep, list_dir, diff_since,
+    /// write_file, edit_file, finish.
     pub fn standard() -> Self {
         Self {
             tools: vec![
                 Box::new(ShellTool),
+                Box::new(JobOutput),
+                Box::new(JobKill),
                 Box::new(ReadFile),
+                Box::new(Grep),
+                Box::new(ListDir),
+                Box::new(DiffSince),
                 Box::new(WriteFile),
                 Box::new(EditFile),
                 Box::new(Finish),
@@ -269,46 +312,51 @@ impl Toolbox {
     /// name or the arguments come back as an error result so the model can correct itself.
     pub fn call(&self, ctx: &ToolContext, name: &str, raw_arguments: &str) -> ToolResult {
         let Some(tool) = self.tools.iter().find(|tool| tool.name() == name) else {
-            return ToolResult::error(format!(
-                "unknown tool `{name}`. Available tools: {}",
-                self.names().join(", ")
-            ));
+            return ToolFailure::new(
+                "UnknownTool",
+                format!("unknown tool `{name}`"),
+                format!(
+                    "use one of the available tools: {}",
+                    self.names().join(", ")
+                ),
+            )
+            .into();
         };
         let args: Value = if raw_arguments.trim().is_empty() {
             json!({})
         } else {
             match serde_json::from_str(raw_arguments) {
                 Ok(value) => value,
-                Err(e) => return ToolResult::error(format!("arguments are not valid JSON: {e}")),
+                Err(e) => {
+                    return ToolFailure::invalid_argument(
+                        format!("arguments are not valid JSON: {e}"),
+                        "send the arguments as one JSON object, with quotes, backslashes, and line breaks inside text escaped",
+                    )
+                    .into();
+                }
             }
         };
         if !args.is_object() {
-            return ToolResult::error("arguments must be a JSON object");
+            return ToolFailure::invalid_argument(
+                "arguments must be a JSON object",
+                "send the arguments by name, such as {\"path\": \"notes.txt\"}",
+            )
+            .into();
         }
-        tool.call(ctx, &args)
+        ctx.steps.around(ctx, name, &args, || tool.call(ctx, &args))
     }
 }
 
 /// Resolves a path the model gave against the working directory and refuses anything that
-/// lands outside it. The check is lexical and does not follow symbolic links.
+/// lands outside it. When the working directory is in a linked git worktree, an absolute
+/// path into the repository's main working tree becomes the same path in the worktree.
+/// The check is lexical and does not follow symbolic links.
 pub fn resolve_in_workdir(workdir: &Path, requested: &str) -> Result<PathBuf, String> {
     if requested.trim().is_empty() {
         return Err("path is empty".into());
     }
-    let requested_path = Path::new(requested);
-    let joined = if requested_path.is_absolute() {
-        requested_path.to_path_buf()
-    } else {
-        workdir.join(requested_path)
-    };
-    let resolved = normalize(&joined);
-    if resolved.starts_with(normalize(workdir)) {
-        Ok(resolved)
-    } else {
-        Err(format!(
-            "path `{requested}` is outside the working directory"
-        ))
-    }
+    paths::locate(workdir, requested)
+        .ok_or_else(|| format!("path `{requested}` is outside the working directory"))
 }
 
 pub(crate) fn normalize_path(path: &Path) -> PathBuf {
@@ -462,9 +510,20 @@ mod tests {
         assert!(!tools.call(&ctx, "read_file", "[1, 2]").ok);
         assert_eq!(
             tools.names(),
-            ["shell", "read_file", "write_file", "edit_file", "finish"]
+            [
+                "shell",
+                "job_output",
+                "job_kill",
+                "read_file",
+                "grep",
+                "list_dir",
+                "diff_since",
+                "write_file",
+                "edit_file",
+                "finish"
+            ]
         );
-        assert_eq!(tools.specs().len(), 5);
+        assert_eq!(tools.specs().len(), 10);
     }
 
     #[test]

@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 makingrest-models.workspace = true
 makingrest-wbcore.workspace = true
+regex.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
 # The direct binary analysis toolpack is always built in; the run's profile decides
@@ -20,7 +21,9 @@ makingrest-re.workspace = true
 version = "0.101"
 features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ]

@@ -3,9 +3,14 @@
 mod build;
 mod cmd;
 mod common;
+mod envelope;
+#[cfg(test)]
+#[path = "../tests/support/envelope_check.rs"]
+mod envelope_check;
 mod goal;
 
 use clap::{Parser, Subcommand};
+use envelope::ErrorEnvelope;
 use makingrest_wbcore::TypedFailure;
 use std::process::ExitCode;
 
@@ -88,7 +93,15 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // `--help` and `--version` are answers, not errors.
+        Err(e) if !e.use_stderr() => e.exit(),
+        Err(e) => {
+            print_failure(envelope::usage_failure(&e));
+            return ExitCode::from(2);
+        }
+    };
     let result = match cli.command {
         Command::Payload { cmd } => cmd::payload::run(cmd),
         Command::Mem { cmd } => cmd::mem::run(cmd),
@@ -109,19 +122,15 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(e) => {
-            print_failure(&e);
+            print_failure(e);
             ExitCode::from(1)
         }
     }
 }
 
-fn print_failure(e: &TypedFailure) {
-    let value = serde_json::json!({
-        "ok": false,
-        "error": e,
-    });
+fn print_failure(e: TypedFailure) {
     println!(
         "{}",
-        serde_json::to_string_pretty(&value).unwrap_or_default()
+        serde_json::to_string_pretty(&ErrorEnvelope::from(e)).unwrap_or_default()
     );
 }

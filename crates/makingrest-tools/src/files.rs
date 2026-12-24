@@ -1,7 +1,12 @@
 //! File tools. All paths are relative to the working directory and checked with
-//! `resolve_in_workdir`.
+//! `resolve_in_workdir`. Results name the file really used, which for an absolute path into
+//! the main working tree is the copy in the run's own worktree.
 
-use crate::{Tool, ToolContext, ToolResult, object_schema, resolve_in_workdir, string_arg};
+use crate::failure::ToolFailure;
+use crate::guard::{in_workdir, io_failure, needed_text, owned, readable};
+use crate::paths::{rewrite_note, shown};
+use crate::search::count_arg;
+use crate::{Tool, ToolContext, ToolResult, object_schema};
 use makingrest_models::ToolSpec;
 use serde_json::{Value, json};
 use std::fs;
@@ -95,29 +100,115 @@ fn encode_utf16(text: &str, order: Utf16, bom: bool) -> Vec<u8> {
     out
 }
 
+/// Why a file could not be read.
+fn read_failure(requested: &str, error: &std::io::Error) -> ToolFailure {
+    io_failure(
+        "ReadFailed",
+        format!("could not read `{requested}`: {error}"),
+        error,
+        "check that the path names a file that can be read",
+    )
+}
+
+/// Why a file or the folders for it could not be written. `what` says which.
+fn write_failure(what: String, error: &std::io::Error) -> ToolFailure {
+    io_failure(
+        "WriteFailed",
+        format!("could not {what}: {error}"),
+        error,
+        "check that the path is a valid file name and that the disk has room",
+    )
+}
+
 /// A UTF-16 file read whole and decoded, refused when it is too large for that.
 fn read_utf16(
     path: &std::path::Path,
     requested: &str,
     order: Utf16,
-) -> Result<(String, bool), String> {
+) -> Result<(String, bool), ToolFailure> {
     let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if size > UTF16_MAX_BYTES {
-        return Err(format!(
-            "`{requested}` is UTF-16 text of {size} bytes, more than the {} MB the file tools decode. Read part of it with a command, such as Get-Content {requested} -TotalCount 200",
-            UTF16_MAX_BYTES / (1024 * 1024)
+        return Err(ToolFailure::new(
+            "FileTooLarge",
+            format!(
+                "`{requested}` is UTF-16 text of {size} bytes, more than the {} MB the file tools decode",
+                UTF16_MAX_BYTES / (1024 * 1024)
+            ),
+            format!(
+                "work on part of it with a command, such as Get-Content {requested} -TotalCount 200"
+            ),
         ));
     }
-    let bytes = fs::read(path).map_err(|e| format!("could not read `{requested}`: {e}"))?;
+    let bytes = fs::read(path).map_err(|e| read_failure(requested, &e))?;
     Ok(decode_utf16(&bytes, order))
+}
+
+/// A file read whole as text, or why it was not.
+pub(crate) enum Loaded {
+    Text(String),
+    Binary,
+    TooLarge,
+}
+
+/// Reads a file of at most `max` bytes as text, with the same idea of what is text as
+/// `read_file`: UTF-16 is decoded, a byte order mark is dropped, and zeros mean binary.
+pub(crate) fn load_text(path: &std::path::Path, max: u64) -> std::io::Result<Loaded> {
+    if fs::metadata(path)?.len() > max {
+        return Ok(Loaded::TooLarge);
+    }
+    let bytes = fs::read(path)?;
+    let head = &bytes[..bytes.len().min(8192)];
+    if let Some(order) = utf16_order(head) {
+        return Ok(Loaded::Text(decode_utf16(&bytes, order).0));
+    }
+    if head.contains(&0) {
+        return Ok(Loaded::Binary);
+    }
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    Ok(Loaded::Text(match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    }))
+}
+
+/// The first and last line of a `lines` argument: `120-180`, or one line, `120`.
+fn line_range(args: &Value) -> Result<Option<(usize, usize)>, ToolFailure> {
+    let bad = |given: &str| {
+        ToolFailure::invalid_argument(
+            format!("`lines` must be a range such as 120-180, counted from 1, not {given}"),
+            "give the first and the last line, such as 120-180, or one line, such as 120",
+        )
+    };
+    let text = match args.get("lines") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Number(line)) => line.to_string(),
+        Some(other) => return Err(bad(&other.to_string())),
+    };
+    let (first, last) = text.split_once('-').unwrap_or((&text, &text));
+    let line = |part: &str| part.trim().parse::<usize>().ok().filter(|n| *n >= 1);
+    match (line(first), line(last)) {
+        (Some(first), Some(last)) if first <= last => Ok(Some((first, last))),
+        _ => Err(bad(&format!("`{text}`"))),
+    }
+}
+
+/// Why a folder could not be listed.
+pub(crate) fn list_failure(requested: &str, error: &std::io::Error) -> ToolFailure {
+    io_failure(
+        "ReadFailed",
+        format!("could not list the folder `{requested}`: {error}"),
+        error,
+        "check that the path names a folder that can be opened",
+    )
 }
 
 /// The names in a folder, folders first and marked with `/`, one per line. Reading a
 /// folder as a file fails on Windows with "Access is denied", which models took to mean
 /// the folder was off limits, and a shell listing costs many more tokens than this.
-fn list_folder(requested: &str, path: &std::path::Path) -> Result<String, String> {
-    let entries =
-        fs::read_dir(path).map_err(|e| format!("could not list the folder `{requested}`: {e}"))?;
+fn list_folder(requested: &str, path: &std::path::Path) -> Result<String, ToolFailure> {
+    let entries = fs::read_dir(path).map_err(|e| list_failure(requested, &e))?;
     let mut folders = Vec::new();
     let mut files = Vec::new();
     for entry in entries.filter_map(Result::ok) {
@@ -159,32 +250,76 @@ impl ReadFile {
     /// Reads a window of lines: from `offset` (1 based, default 1), at most `limit` lines
     /// (default and most `READ_LINES`) and `READ_CHARS` characters. The file is streamed,
     /// so a large one is never held in memory whole. When the window does not reach the
-    /// end, a last line says which lines were shown and where to go on.
-    fn run(ctx: &ToolContext, args: &Value) -> Result<String, String> {
+    /// end, a last line says which lines were shown and where to go on. `lines` names the
+    /// window by its first and last line, and `since` gives what changed instead.
+    fn run(ctx: &ToolContext, args: &Value) -> Result<String, ToolFailure> {
         use std::io::{BufRead, BufReader, Read};
-        let requested = string_arg(args, "path")?;
-        let path = resolve_in_workdir(&ctx.workdir, requested)?;
+        let requested = needed_text(args, "path")?;
+        let path = readable(ctx, requested)?;
+        // The text read does not name its file, so a rewritten path is told apart here.
+        let note = rewrite_note(&ctx.workdir, requested, &path).unwrap_or_default();
+        let requested = &*shown(requested, &path);
         let number = |key: &str| {
             args.get(key)
                 .and_then(Value::as_u64)
                 .map(|n| n.max(1) as usize)
         };
-        if path.is_dir() {
-            return list_folder(requested, &path);
+        let range = line_range(args)?;
+        let since = count_arg(args, "since")?;
+        let windowed = ["offset", "limit"]
+            .iter()
+            .any(|key| args.get(key).is_some_and(|v| !v.is_null()));
+        if range.is_some() && windowed {
+            return Err(ToolFailure::invalid_argument(
+                "use `lines`, or `offset` and `limit`, not both",
+                "leave out `offset` and `limit` to read exactly `lines`",
+            ));
         }
-        let offset = number("offset").unwrap_or(1);
-        let limit = number("limit").unwrap_or(READ_LINES).min(READ_LINES);
-        let open =
-            || fs::File::open(&path).map_err(|e| format!("could not read `{requested}`: {e}"));
+        if since.is_some() && (range.is_some() || windowed) {
+            return Err(ToolFailure::invalid_argument(
+                "use `since` on its own: it shows what changed in the whole file",
+                "leave out `lines`, `offset`, and `limit`, or leave out `since`",
+            ));
+        }
+        if path.is_dir() {
+            if range.is_some() || since.is_some() {
+                return Err(ToolFailure::new(
+                    "IsDirectory",
+                    format!("`{requested}` is a folder, and `lines` and `since` are for files"),
+                    "use list_dir for its names, or diff_since for what changed in the working directory",
+                ));
+            }
+            return list_folder(requested, &path).map(|text| note + &text);
+        }
+        if let Some(since) = since {
+            return ctx
+                .steps
+                .file_since(ctx, &path, requested, since, READ_CHARS)
+                .map(|text| note + &text);
+        }
+        let (offset, limit) = match range {
+            Some((first, last)) => (first, (last - first).saturating_add(1).min(READ_LINES)),
+            None => (
+                number("offset").unwrap_or(1),
+                number("limit").unwrap_or(READ_LINES).min(READ_LINES),
+            ),
+        };
+        let open = || fs::File::open(&path).map_err(|e| read_failure(requested, &e));
         let mut probe = [0u8; 8192];
         let probed = open()?
             .read(&mut probe)
-            .map_err(|e| format!("could not read `{requested}`: {e}"))?;
+            .map_err(|e| read_failure(requested, &e))?;
         let utf16 = utf16_order(&probe[..probed]);
         if utf16.is_none() && probe[..probed].contains(&0) {
             let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            return Err(format!(
-                "`{requested}` is a binary file ({size} bytes), not text, so read_file cannot show it. To see what it is, use re_probe if you have it, or look at its first bytes with a command such as Format-Hex {requested} | Select-Object -First 16"
+            return Err(ToolFailure::new(
+                "BinaryFile",
+                format!(
+                    "`{requested}` is a binary file ({size} bytes), not text, so read_file cannot show it"
+                ),
+                format!(
+                    "to see what it is, use re_probe if you have it, or look at its first bytes with a command such as Format-Hex {requested} | Select-Object -First 16"
+                ),
             ));
         }
         let mut reader: Box<dyn BufRead> = match utf16 {
@@ -203,12 +338,12 @@ impl ReadFile {
             line.clear();
             let n = reader
                 .read_until(b'\n', &mut line)
-                .map_err(|e| format!("could not read `{requested}`: {e}"))?;
+                .map_err(|e| read_failure(requested, &e))?;
             if n == 0 {
                 break;
             }
             total += 1;
-            if total < offset || total >= offset + limit || cut_chars {
+            if total < offset || total >= offset.saturating_add(limit) || cut_chars {
                 continue;
             }
             let mut piece = String::from_utf8_lossy(&line);
@@ -235,9 +370,29 @@ impl ReadFile {
             last_shown = total;
         }
         if total > 0 && offset > total {
-            return Err(format!(
-                "`{requested}` has {total} lines, so there is nothing from line {offset}"
+            return Err(ToolFailure::new(
+                "LineOutOfRange",
+                format!("`{requested}` has {total} lines, so there is nothing from line {offset}"),
+                format!("read lines from 1 to {total}"),
             ));
+        }
+        ctx.steps.note_read(ctx, &path);
+        if let Some((first, last)) = range
+            && last_shown >= last.min(total)
+        {
+            // All there is of the range was shown, so there is nothing to read on for.
+            if total == 0 {
+                return Err(ToolFailure::new(
+                    "LineOutOfRange",
+                    format!("`{requested}` is empty, so it has no line {first}"),
+                    "there is nothing in it to read; go on without it, or write it first",
+                ));
+            }
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!("[lines {first}-{last_shown} of {total}]"));
+            return Ok(note + &text);
         }
         if last_shown < total {
             if !text.ends_with('\n') {
@@ -248,7 +403,7 @@ impl ReadFile {
                 last_shown + 1
             ));
         }
-        Ok(text)
+        Ok(note + &text)
     }
 }
 
@@ -261,13 +416,15 @@ impl Tool for ReadFile {
         ToolSpec {
             name: self.name().into(),
             description: format!(
-                "Read a text file from the working directory, at most {READ_LINES} lines at a time. A longer file ends with a line that says where to go on. Use offset and limit to read just the part you need. Given a folder, it lists the names in it."
+                "Read a text file, at most {READ_LINES} lines at a time; a longer one ends with where to go on. Read just the part you need with `lines` (grep finds it), and use `since` instead of reading a file again. Given a folder, lists its names."
             ),
             parameters: object_schema(
                 json!({
                     "path": path_property(),
                     "offset": { "type": "integer", "description": "First line to read, counted from 1. Default 1." },
-                    "limit": { "type": "integer", "description": format!("Most lines to read, at most {READ_LINES}.") }
+                    "limit": { "type": "integer", "description": format!("Most lines to read, at most {READ_LINES}.") },
+                    "lines": { "type": "string", "description": "Exactly these lines, such as 120-180." },
+                    "since": { "type": "integer", "description": "Only what changed since this step of the run." }
                 }),
                 &["path"],
             ),
@@ -282,16 +439,17 @@ impl Tool for ReadFile {
 pub struct WriteFile;
 
 impl WriteFile {
-    fn run(ctx: &ToolContext, args: &Value) -> Result<String, String> {
-        let requested = string_arg(args, "path")?;
-        let content = string_arg(args, "content")?;
-        let path = resolve_in_workdir(&ctx.workdir, requested)?;
-        ctx.check_keep_out(&path, requested)?;
+    fn run(ctx: &ToolContext, args: &Value) -> Result<String, ToolFailure> {
+        let requested = needed_text(args, "path")?;
+        let content = needed_text(args, "content")?;
+        let path = in_workdir(ctx, requested)?;
+        let requested = &*shown(requested, &path);
+        owned(ctx, &path, requested)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
-                .map_err(|e| format!("could not create folders for `{requested}`: {e}"))?;
+                .map_err(|e| write_failure(format!("create folders for `{requested}`"), &e))?;
         }
-        fs::write(&path, content).map_err(|e| format!("could not write `{requested}`: {e}"))?;
+        fs::write(&path, content).map_err(|e| write_failure(format!("write `{requested}`"), &e))?;
         Ok(format!("wrote {} bytes to {requested}", content.len()))
     }
 }
@@ -328,33 +486,47 @@ fn to_crlf(text: &str) -> String {
 }
 
 impl EditFile {
-    fn run(ctx: &ToolContext, args: &Value) -> Result<String, String> {
-        let requested = string_arg(args, "path")?;
-        let old = string_arg(args, "old_text")?;
-        let new = string_arg(args, "new_text")?;
+    fn run(ctx: &ToolContext, args: &Value) -> Result<String, ToolFailure> {
+        let requested = needed_text(args, "path")?;
+        let old = needed_text(args, "old_text")?;
+        let new = needed_text(args, "new_text")?;
         let replace_all = args
             .get("replace_all")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if old.is_empty() {
-            return Err("`old_text` must not be empty".into());
+            return Err(ToolFailure::invalid_argument(
+                "`old_text` must not be empty",
+                "set `old_text` to the text to replace, or use write_file to write the whole file",
+            ));
         }
-        let path = resolve_in_workdir(&ctx.workdir, requested)?;
-        ctx.check_keep_out(&path, requested)?;
+        let path = in_workdir(ctx, requested)?;
+        let requested = &*shown(requested, &path);
+        owned(ctx, &path, requested)?;
         // UTF-16 text is decoded, and written back as it was found.
         let mut head = [0u8; 8192];
         let probed = {
             use std::io::Read;
             fs::File::open(&path)
                 .and_then(|mut f| f.read(&mut head))
-                .map_err(|e| format!("could not read `{requested}`: {e}"))?
+                .map_err(|e| read_failure(requested, &e))?
         };
         let utf16 = utf16_order(&head[..probed]);
         let (text, bom) = match utf16 {
             Some(order) => read_utf16(&path, requested, order)?,
             None => (
-                fs::read_to_string(&path)
-                    .map_err(|e| format!("could not read `{requested}` as text: {e}"))?,
+                fs::read_to_string(&path).map_err(|e| {
+                    let message = format!("could not read `{requested}` as text: {e}");
+                    if e.kind() == std::io::ErrorKind::InvalidData {
+                        ToolFailure::new(
+                            "NotText",
+                            message,
+                            "edit_file changes UTF-8 and UTF-16 text; change this file with a command that knows its encoding",
+                        )
+                    } else {
+                        read_failure(requested, &e).with_message(message)
+                    }
+                })?,
                 false,
             ),
         };
@@ -370,11 +542,17 @@ impl EditFile {
         };
         let count = text.matches(old).count();
         if count == 0 {
-            return Err(format!("`old_text` was not found in {requested}"));
+            return Err(ToolFailure::new(
+                "TextNotFound",
+                format!("`old_text` was not found in {requested}"),
+                "read that part of the file again and copy the text exactly, with its spaces and line breaks",
+            ));
         }
         if count > 1 && !replace_all {
-            return Err(format!(
-                "`old_text` appears {count} times in {requested}. Include more surrounding text so it matches once, or set replace_all to true."
+            return Err(ToolFailure::new(
+                "TextNotUnique",
+                format!("`old_text` appears {count} times in {requested}"),
+                "include more surrounding text so it matches once, or set replace_all to true",
             ));
         }
         let updated = if replace_all {
@@ -386,7 +564,7 @@ impl EditFile {
             Some(order) => encode_utf16(&updated, order, bom),
             None => updated.into_bytes(),
         };
-        fs::write(&path, bytes).map_err(|e| format!("could not write `{requested}`: {e}"))?;
+        fs::write(&path, bytes).map_err(|e| write_failure(format!("write `{requested}`"), &e))?;
         Ok(if count == 1 {
             format!("replaced 1 match in {requested}")
         } else {
@@ -424,6 +602,7 @@ impl Tool for EditFile {
 #[cfg(test)]
 mod tests {
     use crate::{ToolContext, Toolbox};
+    use serde_json::json;
     use std::fs;
 
     #[test]
@@ -487,6 +666,53 @@ mod tests {
         assert!(min.ok);
         assert!(min.content.len() < 41_000);
         assert!(min.content.contains("line 1 is cut off"));
+    }
+
+    #[test]
+    fn a_line_range_is_read_exactly() {
+        let (dir, ctx, tools) = setup();
+        let text: String = (1..=2000).map(|i| format!("line {i}\n")).collect();
+        fs::write(dir.path().join("long.txt"), &text).unwrap();
+        fs::write(dir.path().join("short.txt"), "one\ntwo").unwrap();
+        fs::write(dir.path().join("empty.txt"), "").unwrap();
+        let read = |args: serde_json::Value| tools.call(&ctx, "read_file", &args.to_string());
+        let lines = |path: &str, lines: &str| read(json!({"path": path, "lines": lines}));
+        for (path, range, expected) in [
+            (
+                "long.txt",
+                "120-122",
+                "line 120\nline 121\nline 122\n[lines 120-122 of 2000]",
+            ),
+            ("long.txt", "7", "line 7\n[lines 7-7 of 2000]"),
+            ("long.txt", " 1 - 1 ", "line 1\n[lines 1-1 of 2000]"),
+            // Past the end, what there is.
+            (
+                "long.txt",
+                "1999-5000",
+                "line 1999\nline 2000\n[lines 1999-2000 of 2000]",
+            ),
+            ("short.txt", "2-2", "two\n[lines 2-2 of 2]"),
+        ] {
+            let out = lines(path, range);
+            assert!(out.ok, "{}", out.content);
+            assert_eq!(out.content, expected);
+        }
+        assert!(read(json!({"path": "long.txt", "lines": 7})).ok);
+        // A range longer than one read says where to go on.
+        let long = lines("long.txt", "101-1500").content;
+        assert!(
+            long.ends_with("line 900\n[showed lines 101-900 of 2000. Read on with offset 901.]")
+        );
+        for bad in ["", "0-5", "9-3", "a-b", "5-", "-5", "1-2-3", "1.5"] {
+            let out = lines("long.txt", bad);
+            assert!(!out.ok && out.content.contains("`lines` must be"), "{bad}");
+        }
+        assert!(lines("long.txt", "2001-2002").content.contains("has 2000"));
+        assert!(!lines("empty.txt", "1-2").ok);
+        assert!(!lines("nope.txt", "1-2").ok);
+        assert!(lines(".", "1-2").content.contains("list_dir"));
+        let both = read(json!({"path": "long.txt", "lines": "1-2", "offset": 4}));
+        assert!(!both.ok && both.content.contains("not both"));
     }
 
     fn setup() -> (tempfile::TempDir, ToolContext, Toolbox) {

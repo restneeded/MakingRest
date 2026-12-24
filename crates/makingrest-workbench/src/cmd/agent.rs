@@ -1,6 +1,7 @@
 //! `makingrest-wb agent status|probe|pair|unpair|copy|approve`
 
 use crate::common;
+use crate::envelope::ErrorEnvelope;
 use clap::Subcommand;
 use makingrest_remote::{RemoteDesktop, client};
 use makingrest_wbcore::TypedFailure;
@@ -16,6 +17,9 @@ pub enum AgentCmd {
     Status {
         #[arg(long)]
         endpoint: Option<String>,
+        /// Accepted for compatibility; the status is always JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Handshake with the paired agent and report versions.
     Probe {
@@ -53,7 +57,7 @@ pub enum AgentCmd {
 
 pub fn run(cmd: AgentCmd) -> Result<ExitCode, TypedFailure> {
     match cmd {
-        AgentCmd::Status { endpoint } => {
+        AgentCmd::Status { endpoint, json: _ } => {
             let local = match client::load_pairing(endpoint.as_deref()) {
                 Ok(Some(p)) => p,
                 Ok(None) => {
@@ -61,11 +65,11 @@ pub fn run(cmd: AgentCmd) -> Result<ExitCode, TypedFailure> {
                         "ok": true,
                         "installed": false,
                         "paired": false,
-                        "failure": {
-                            "code": "AgentUnpaired",
-                            "message": "no paired agent is stored on this harness",
-                            "fix": "install the agent on the game PC, then run `makingrest-wb agent pair --endpoint <host:port>`",
-                        }
+                        "failure": ErrorEnvelope::from(TypedFailure::new(
+                            "AgentUnpaired",
+                            "no paired agent is stored on this harness",
+                            "install the agent on the game PC, then run `makingrest-wb agent pair --endpoint <host:port>`",
+                        )),
                     }))?;
                     return Ok(ExitCode::SUCCESS);
                 }
@@ -92,7 +96,7 @@ pub fn run(cmd: AgentCmd) -> Result<ExitCode, TypedFailure> {
                         "reachable": false,
                         "endpoint": local.endpoint,
                         "device_id": local.device_id,
-                        "failure": e.into_typed(),
+                        "failure": ErrorEnvelope::from(e.into_typed()),
                     }))?;
                 }
             }

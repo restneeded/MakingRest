@@ -250,13 +250,8 @@ version = "12.2"
     let output = cmd.output().unwrap();
     assert!(!output.status.success());
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["error"]["code"], "PayloadHashMismatch");
-    assert!(
-        value["error"]["fix"]
-            .as_str()
-            .unwrap()
-            .contains("payload verify")
-    );
+    assert_eq!(value["code"], "PayloadHashMismatch");
+    assert!(value["fix"].as_str().unwrap().contains("payload verify"));
 
     let mut cmd = env.command(&["payload", "verify", "makingrest-wb"]);
     cmd.env("MAKINGREST_ROOT", &root);
@@ -421,7 +416,7 @@ fn session_memory_commands_work_against_the_fixture_target() {
     ]);
     assert_eq!(code, 1);
     let failure: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(failure["error"]["code"], "ProcessNotFound");
+    assert_eq!(failure["code"], "ProcessNotFound");
 
     // Session attach to a different binary is not applicable; attach to the same pid works.
     let attached = env.ok_json(&["session", "attach", "--pid", &pid]);
@@ -450,13 +445,8 @@ fn session_memory_commands_work_against_the_fixture_target() {
     ]);
     assert_eq!(code, 1);
     let changed: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(changed["error"]["code"], "BinaryChanged");
-    assert!(
-        changed["error"]["fix"]
-            .as_str()
-            .unwrap()
-            .contains("db carry")
-    );
+    assert_eq!(changed["code"], "BinaryChanged");
+    assert!(changed["fix"].as_str().unwrap().contains("db carry"));
 
     // Fixture identity/binary path is readable.
     assert!(Path::new(&exe_path).is_file());
@@ -660,7 +650,7 @@ fn snapshots_diff_goal_binding_dump_and_db_commands_work() {
     let (code, stdout, _) = env.run(&["ce", "status"]);
     assert_eq!(code, 1);
     let failure: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(failure["error"]["code"], "CeUnavailable");
+    assert_eq!(failure["code"], "CeUnavailable");
 }
 
 #[test]
@@ -836,13 +826,8 @@ output = "cheat.exe"
     let (code, stdout, _) = env.run(&["launch", "--exe", exe.to_str().unwrap(), "--capture-card"]);
     assert_eq!(code, 1);
     let failure: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(failure["error"]["code"], "LaunchUnsupported");
-    assert!(
-        failure["error"]["fix"]
-            .as_str()
-            .unwrap()
-            .contains("started by hand")
-    );
+    assert_eq!(failure["code"], "LaunchUnsupported");
+    assert!(failure["fix"].as_str().unwrap().contains("started by hand"));
 
     // Internal mode builds a DLL and a loader; launch picks the loader.
     let spec_internal = spec_dir.join("internal.toml");

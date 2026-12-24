@@ -2448,6 +2448,7 @@ dependencies = [
  "makingrest-models",
  "makingrest-re",
  "makingrest-wbcore",
+ "regex",
  "serde_json",
  "tempfile",
  "ureq",

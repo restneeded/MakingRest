@@ -3,9 +3,11 @@
 //! has a timeout, after which the process tree is killed, and each output stream is
 //! capped, keeping the start and the end of long output.
 
+use crate::failure::ToolFailure;
 use crate::{Cancel, Tool, ToolContext, ToolResult, object_schema, parse_cap, string_arg};
 use makingrest_models::ToolSpec;
 use serde_json::{Value, json};
+use std::fmt;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -27,9 +29,9 @@ pub struct ShellOutput {
 }
 
 /// The command, ready to start, and a script file to delete once it has ended.
-struct Prepared {
-    command: Command,
-    script: Option<PathBuf>,
+pub(crate) struct Prepared {
+    pub(crate) command: Command,
+    pub(crate) script: Option<PathBuf>,
 }
 
 /// The PowerShell script that wraps a command. It makes output UTF-8 and passes on the
@@ -180,7 +182,7 @@ fn syntax_note() -> &'static str {
     }
 }
 
-fn shell_command(command: &str) -> io::Result<Prepared> {
+pub(crate) fn shell_command(command: &str) -> io::Result<Prepared> {
     #[cfg(windows)]
     {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -307,13 +309,9 @@ pub fn run_program(
     run_prepared(&mut cmd, cwd, timeout, output_cap, cancel)
 }
 
-fn run_prepared(
-    cmd: &mut Command,
-    cwd: &Path,
-    timeout: Duration,
-    output_cap: usize,
-    cancel: Option<&Cancel>,
-) -> io::Result<ShellOutput> {
+/// Starts a prepared command in `cwd` with no input, both output streams piped, and no
+/// console window, as the start of a tree that can be ended whole.
+pub(crate) fn spawn(cmd: &mut Command, cwd: &Path) -> io::Result<Child> {
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -330,8 +328,17 @@ fn run_prepared(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    cmd.spawn()
+}
 
-    let mut child = cmd.spawn()?;
+fn run_prepared(
+    cmd: &mut Command,
+    cwd: &Path,
+    timeout: Duration,
+    output_cap: usize,
+    cancel: Option<&Cancel>,
+) -> io::Result<ShellOutput> {
+    let mut child = spawn(cmd, cwd)?;
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
     let (tx, rx) = mpsc::channel();
@@ -348,8 +355,14 @@ fn run_prepared(
     let mut cancelled = false;
     let mut last_cancel_check = start;
     let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(e) => {
+                // It cannot be followed any more, so it is not left running unseen.
+                kill_tree(&mut child);
+                return Err(io::Error::new(e.kind(), WaitFailed(e)));
+            }
         }
         if start.elapsed() >= timeout {
             timed_out = true;
@@ -388,6 +401,71 @@ fn run_prepared(
         cancelled,
         stdout_bytes: out.total,
         stderr_bytes: err.total,
+    })
+}
+
+/// A command that was started, and whose end could then not be waited for.
+#[derive(Debug)]
+struct WaitFailed(io::Error);
+
+impl fmt::Display for WaitFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for WaitFailed {}
+
+/// What the model is told when a command could not be run to its end.
+pub(crate) fn run_failure(e: &io::Error) -> ToolFailure {
+    use io::ErrorKind::*;
+    if e.get_ref().is_some_and(|inner| inner.is::<WaitFailed>()) {
+        return ToolFailure::new(
+            "WaitFailed",
+            format!("the command was started and then lost track of, so it was ended: {e}"),
+            "check what it already did before running it again",
+        );
+    }
+    // Nothing ran yet, and these pass: the system was short of something, or the shell
+    // kept running for commands had ended, and the next command gets a new one.
+    let passing = matches!(
+        e.kind(),
+        Interrupted
+            | WouldBlock
+            | TimedOut
+            | ResourceBusy
+            | ExecutableFileBusy
+            | OutOfMemory
+            | BrokenPipe
+            | ConnectionReset
+            | ConnectionAborted
+            | NotConnected
+    );
+    let fix = if passing {
+        "run the same command again".to_string()
+    } else {
+        format!(
+            "check that {} can be started and that the working directory exists",
+            shell_name()
+        )
+    };
+    ToolFailure::new(
+        "LaunchFailed",
+        format!("could not start the shell: {e}"),
+        fix,
+    )
+    .retryable(passing)
+}
+
+/// The output cap a call asks for, or `default`.
+pub(crate) fn cap_arg(args: &Value, default: usize) -> Result<usize, ToolFailure> {
+    let asked = match args.get("cap") {
+        None | Some(Value::Null) => return Ok(default),
+        Some(Value::String(text)) => parse_cap(text),
+        Some(other) => parse_cap(&other.to_string()),
+    };
+    asked.map_err(|e| {
+        ToolFailure::invalid_argument(e, "correct `cap`, or leave it out for the default")
     })
 }
 
@@ -439,6 +517,35 @@ impl Capper {
         }
     }
 
+    /// How many bytes were pushed since the last take.
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> usize {
+        self.total
+    }
+
+    /// Takes everything pushed since the last take, cut to `cap` (or to this one's own cap
+    /// when that is smaller), and starts over. While the stream is `open`, a character
+    /// whose last bytes have not arrived yet is left for the next take.
+    pub(crate) fn take(&mut self, cap: usize, open: bool) -> String {
+        let own_cap = self.head_cap + self.tail_cap;
+        let taken = std::mem::replace(self, Self::new(own_cap));
+        let mut kept = taken.head;
+        kept.extend_from_slice(&taken.tail);
+        let mut total = taken.total;
+        if open {
+            let partial = kept.split_off(kept.len() - partial_char(&kept));
+            total -= partial.len();
+            self.push(&partial);
+        }
+        // When the middle is already gone, the start and the end kept here are each at
+        // least as long as the ones `cap` asks for.
+        let mut cut = Self::new(cap.min(own_cap));
+        cut.tail = kept.split_off(cut.head_cap.min(kept.len()));
+        cut.head = kept;
+        cut.total = total;
+        cut.finish().0
+    }
+
     /// The text kept, and how many bytes the stream had in all.
     pub(crate) fn finish(mut self) -> (String, usize) {
         if self.tail.len() > self.tail_cap {
@@ -456,6 +563,21 @@ impl Capper {
         text.push_str(&String::from_utf8_lossy(&self.tail));
         (text, self.total)
     }
+}
+
+/// How many bytes at the end of `bytes` are the start of a UTF-8 character that is cut off.
+fn partial_char(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let needed = match bytes[bytes.len() - back] {
+            0x80..=0xBF => continue,
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => 1,
+        };
+        return if needed > back { back } else { 0 };
+    }
+    0
 }
 
 /// Reads a stream to the end, keeping it as `Capper` does.
@@ -478,35 +600,84 @@ fn capture<R: Read>(mut reader: R, cap: usize) -> Captured {
 pub struct ShellTool;
 
 impl ShellTool {
-    fn run(ctx: &ToolContext, args: &Value) -> Result<String, String> {
-        let command = string_arg(args, "command")?;
+    /// What the command came to. It is a failure only when it did not run to its end; one
+    /// that ended with another code than 0 is a result that is not ok.
+    fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolFailure> {
+        let needs_command =
+            |e: String| ToolFailure::invalid_argument(e, "set `command` to the command to run");
+        let command = string_arg(args, "command").map_err(needs_command)?;
         if command.trim().is_empty() {
-            return Err("`command` is empty".into());
+            return Err(needs_command("`command` is empty".into()));
+        }
+        // A shell kept running would run the command in another folder instead.
+        if !ctx.workdir.is_dir() {
+            return Err(ToolFailure::new(
+                "LaunchFailed",
+                format!(
+                    "the working directory {} does not exist",
+                    ctx.workdir.display()
+                ),
+                "put the working directory back; no command can run without it",
+            ));
+        }
+        // Anything but true or false is refused rather than taken as false: a command that
+        // never ends would then hold the run up until the timeout.
+        match args.get("background") {
+            None | Some(Value::Null | Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => {
+                return ctx
+                    .jobs
+                    .start(command, &ctx.workdir, ctx.cancel.clone())
+                    .map(ToolResult::ok);
+            }
+            Some(other) => {
+                return Err(ToolFailure::invalid_argument(
+                    format!("`background` must be true or false, not {other}"),
+                    "set `background` to true, without quotes, or leave it out to wait for the command",
+                ));
+            }
         }
         let timeout = args
             .get("timeout_secs")
             .and_then(Value::as_u64)
             .map(Duration::from_secs)
             .map_or(ctx.shell_timeout, |asked| asked.min(ctx.shell_timeout));
-        let cap = match args.get("cap") {
-            None | Some(Value::Null) => ctx.output_cap,
-            Some(Value::String(text)) => parse_cap(text)?,
-            Some(other) => parse_cap(&other.to_string())?,
-        };
+        let cap = cap_arg(args, ctx.output_cap)?;
         let out = run_shell_until(command, &ctx.workdir, timeout, cap, ctx.cancel.as_ref())
-            .map_err(|e| format!("could not start the shell: {e}"))?;
-        let mut text = if out.cancelled {
-            "stopped: the run was asked to stop, so the command was killed".to_string()
+            .map_err(|e| run_failure(&e))?;
+        // Neither is retryable: the command was ended part way, and what it had done by
+        // then is not undone.
+        let cut_short = if out.cancelled {
+            Some(ToolFailure::new(
+                "Cancelled",
+                "the run was asked to stop, so the command was ended",
+                "nothing to correct; if the run goes on later, check what the command already did before running it again",
+            ))
         } else if out.timed_out {
-            format!(
-                "timed out after {:.1}s and was stopped",
-                timeout.as_secs_f64()
-            )
+            let fix = if timeout < ctx.shell_timeout {
+                "leave out `timeout_secs` to give it longer, or set `background` to true if it is meant to keep running"
+            } else {
+                "set `background` to true if it is meant to keep running or needs longer, or split it into shorter commands"
+            };
+            Some(ToolFailure::new(
+                "Timeout",
+                format!(
+                    "timed out after {:.1}s and was stopped",
+                    timeout.as_secs_f64()
+                ),
+                fix,
+            ))
         } else {
-            match out.exit_code {
-                Some(code) => format!("exit code {code}"),
-                None => "ended without an exit code".to_string(),
-            }
+            None
+        };
+        if let Some(failure) = cut_short {
+            return Err(failure
+                .with_result("stdout", out.stdout)
+                .with_result("stderr", out.stderr));
+        }
+        let mut text = match out.exit_code {
+            Some(code) => format!("exit code {code}"),
+            None => "ended without an exit code".to_string(),
         };
         if !out.stdout.is_empty() {
             text.push_str("\n\nstdout:\n");
@@ -519,11 +690,11 @@ impl ShellTool {
         if out.stdout.is_empty() && out.stderr.is_empty() {
             text.push_str("\n\n(no output)");
         }
-        if out.timed_out || out.cancelled || out.exit_code != Some(0) {
-            Err(text)
+        Ok(if out.exit_code == Some(0) {
+            ToolResult::ok(text)
         } else {
-            Ok(text)
-        }
+            ToolResult::error(text)
+        })
     }
 }
 
@@ -537,13 +708,14 @@ impl Tool for ShellTool {
         ToolSpec {
             name: self.name().into(),
             description: format!(
-                "Run a command with {shell}, starting in the working directory. Long output keeps its start and end. The command is stopped if it runs past the timeout.{syntax}"
+                "Run a command with {shell}, starting in the working directory. Long output keeps its start and end. The command is stopped if it runs past the timeout. Set `background` for a launch, attach, server, or log that keeps running: it returns a job id at once, with no timeout.{syntax}"
             ),
             parameters: object_schema(
                 json!({
                     "command": { "type": "string", "description": "The command to run." },
-                    "timeout_secs": { "type": "integer", "minimum": 1, "description": "Optional shorter timeout in seconds." },
-                    "cap": { "type": "string", "description": "Optional limit on the output kept from each stream, in bytes or with a K or M suffix, such as `64K`. The default is 16K." }
+                    "background": { "type": "boolean", "description": "It and what it started end with the run." },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "description": "A shorter timeout." },
+                    "cap": { "type": "string", "description": "Most output kept per stream, in bytes or like `64K` or `1M`. Default `16K`." }
                 }),
                 &["command"],
             ),
@@ -551,7 +723,7 @@ impl Tool for ShellTool {
     }
 
     fn call(&self, ctx: &ToolContext, args: &Value) -> ToolResult {
-        ToolResult::from_result(Self::run(ctx, args))
+        Self::run(ctx, args).unwrap_or_else(ToolResult::from)
     }
 }
 
@@ -654,6 +826,7 @@ mod tests {
         assert!(out.stdout.contains("enc=utf-8"), "{}", out.stdout);
     }
     use crate::Toolbox;
+    use crate::failure::check;
 
     fn tmp() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
@@ -823,7 +996,7 @@ mod tests {
         assert!(!large.content.contains("bytes left out"));
         assert_eq!(kept(&large), 20_000);
         let bad = call(json!("lots"));
-        assert!(!bad.ok);
+        check::error(&bad, "InvalidArgument", false);
         assert!(
             bad.content.contains("`lots` is not an output cap"),
             "{}",
@@ -854,7 +1027,91 @@ mod tests {
         };
         let args = json!({ "command": sleep, "timeout_secs": 1 }).to_string();
         let slow = tools.call(&ctx, "shell", &args);
-        assert!(!slow.ok);
-        assert!(slow.content.starts_with("timed out"));
+        let value = check::error(&slow, "Timeout", false);
+        assert_eq!(value["message"], "timed out after 1.0s and was stopped");
+        assert!(value["fix"].as_str().unwrap().contains("`timeout_secs`"));
+    }
+
+    #[test]
+    fn a_command_cut_short_keeps_its_output_beside_the_envelope() {
+        let dir = tmp();
+        let mut ctx = ToolContext::new(dir.path());
+        ctx.shell_timeout = Duration::from_secs(3);
+        let tools = Toolbox::standard();
+        let command = if cfg!(windows) {
+            "'so \"far\"'; [Console]::Error.WriteLine('oops'); Start-Sleep -Seconds 30"
+        } else {
+            "echo 'so \"far\"'; echo oops >&2; sleep 30"
+        };
+        let args = json!({ "command": command }).to_string();
+        let check_output = |value: &Value| {
+            assert_eq!(value["stdout"].as_str().unwrap().trim(), "so \"far\"");
+            assert_eq!(value["stderr"].as_str().unwrap().trim(), "oops");
+        };
+        let slow = tools.call(&ctx, "shell", &args);
+        let value = check::error_with_results(&slow, "Timeout", false);
+        check_output(&value);
+        assert!(value["fix"].as_str().unwrap().contains("`background`"));
+
+        ctx.shell_timeout = Duration::from_secs(60);
+        let start = Instant::now();
+        ctx.cancel = Some(Cancel::new(move || {
+            start.elapsed() > Duration::from_secs(3)
+        }));
+        let stopped = tools.call(&ctx, "shell", &args);
+        check_output(&check::error_with_results(&stopped, "Cancelled", false));
+    }
+
+    #[test]
+    fn a_command_that_fails_is_a_result_and_not_an_envelope() {
+        let dir = tmp();
+        let ctx = ToolContext::new(dir.path());
+        let failed = Toolbox::standard().call(&ctx, "shell", r#"{"command": "echo out; exit 7"}"#);
+        assert!(!failed.ok);
+        assert!(
+            failed.content.starts_with("exit code 7\n\nstdout:\nout"),
+            "{}",
+            failed.content
+        );
+    }
+
+    #[test]
+    fn calls_that_run_nothing_are_envelopes() {
+        let dir = tmp();
+        let mut ctx = ToolContext::new(dir.path());
+        let tools = Toolbox::standard();
+        for args in [
+            "{}",
+            r#"{"command": "  "}"#,
+            r#"{"command": ["echo"]}"#,
+            r#"{"command": "echo x", "background": "true"}"#,
+            r#"{"command": "echo x", "background": 1}"#,
+            r#"{"command": "echo x", "cap": 1}"#,
+        ] {
+            check::error(&tools.call(&ctx, "shell", args), "InvalidArgument", false);
+        }
+        ctx.workdir = dir.path().join("gone");
+        let lost = tools.call(&ctx, "shell", r#"{"command": "echo x"}"#);
+        let value = check::error(&lost, "LaunchFailed", false);
+        assert!(value["message"].as_str().unwrap().contains("gone"));
+    }
+
+    #[test]
+    fn a_failed_start_is_retryable_only_when_it_may_pass() {
+        use io::ErrorKind::*;
+        for (kind, passing) in [
+            (NotFound, false),
+            (PermissionDenied, false),
+            (Other, false),
+            (WouldBlock, true),
+            (OutOfMemory, true),
+            (ConnectionReset, true),
+        ] {
+            let failure = run_failure(&io::Error::from(kind));
+            check::error(&failure.into(), "LaunchFailed", passing);
+        }
+        // Once it ran, running it again may do something twice.
+        let e = io::Error::new(WouldBlock, WaitFailed(io::Error::from(WouldBlock)));
+        check::error(&run_failure(&e).into(), "WaitFailed", false);
     }
 }

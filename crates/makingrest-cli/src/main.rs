@@ -1761,6 +1761,7 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         models: config.clone(),
     };
     let mut ctx = ToolContext::new(workdir);
+    ctx.run_dir = Some(run_dir.clone());
     ctx.shell_timeout = args.shell_timeout;
     ctx.cancel = Some(cancel_on(&stop));
     ctx.keep_out = args.keep_out.clone();
@@ -2388,6 +2389,7 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
 
     let stop = run_stop(desktop.as_ref(), &run_dir)?;
     let mut ctx = ToolContext::new(record.workdir.clone());
+    ctx.run_dir = Some(run_dir.clone());
     ctx.shell_timeout = Duration::from_secs(settings.shell_timeout_secs);
     ctx.cancel = Some(cancel_on(&stop));
     let mut echo = EchoLog {

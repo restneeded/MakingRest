@@ -5,6 +5,7 @@
 //! keyed backend fails, the next one is tried and the answer says so. `web_fetch` reads a
 //! page and returns its readable text, cut to a length the model asks for.
 
+use crate::failure::ToolFailure;
 use crate::html::{self, attribute, decode_entities, inline_text, percent_decode};
 use crate::{Tool, ToolContext, ToolResult, object_schema};
 use makingrest_models::ToolSpec;
@@ -67,26 +68,83 @@ fn agent(timeout: Duration) -> ureq::Agent {
         .build()
 }
 
-fn describe(error: ureq::Error) -> String {
+const TRY_AGAIN: &str = "wait a moment, then try again";
+
+fn describe(error: ureq::Error) -> ToolFailure {
     match error {
-        ureq::Error::Status(401 | 403, _) => "the service refused the request (401 or 403)".into(),
-        ureq::Error::Status(429, _) => "the service is rate limiting requests (429)".into(),
-        ureq::Error::Status(code, _) => format!("the service answered {code}"),
-        ureq::Error::Transport(t) => format!("the request failed: {t}"),
+        ureq::Error::Status(401 | 403, _) => ToolFailure::new(
+            "AccessDenied",
+            "the service refused the request (401 or 403)",
+            "use another source; this one needs a sign in or turns programs away",
+        ),
+        ureq::Error::Status(429, _) => ToolFailure::new(
+            "RateLimited",
+            "the service is rate limiting requests (429)",
+            TRY_AGAIN,
+        )
+        .retryable(true),
+        ureq::Error::Status(code @ (404 | 410), _) => ToolFailure::new(
+            "NotFound",
+            format!("the service answered {code}"),
+            "check the address, or find the page with web_search",
+        ),
+        ureq::Error::Status(code @ 500.., _) => ToolFailure::new(
+            "ServiceUnavailable",
+            format!("the service answered {code}"),
+            TRY_AGAIN,
+        )
+        .retryable(true),
+        ureq::Error::Status(code, _) => ToolFailure::new(
+            "RequestRejected",
+            format!("the service answered {code}"),
+            "check the address, or use another source",
+        ),
+        ureq::Error::Transport(t) => {
+            let message = format!("the request failed: {t}");
+            match t.kind() {
+                ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme => {
+                    ToolFailure::invalid_argument(message, "give a full http or https address")
+                }
+                ureq::ErrorKind::TooManyRedirects => {
+                    ToolFailure::new("NetworkFailed", message, "use another source")
+                }
+                _ => ToolFailure::new(
+                    "NetworkFailed",
+                    message,
+                    "check the address and the network connection, then try again",
+                )
+                .retryable(true),
+            }
+        }
     }
 }
 
-fn read_body(response: ureq::Response, limit: u64) -> Result<Vec<u8>, String> {
+fn bad_answer(error: serde_json::Error) -> ToolFailure {
+    ToolFailure::new(
+        "BadResponse",
+        format!("bad answer: {error}"),
+        "use another source",
+    )
+}
+
+fn read_body(response: ureq::Response, limit: u64) -> Result<Vec<u8>, ToolFailure> {
     let mut body = Vec::new();
     response
         .into_reader()
         .take(limit)
         .read_to_end(&mut body)
-        .map_err(|e| format!("could not read the answer: {e}"))?;
+        .map_err(|e| {
+            ToolFailure::new(
+                "NetworkFailed",
+                format!("could not read the answer: {e}"),
+                TRY_AGAIN,
+            )
+            .retryable(true)
+        })?;
     Ok(body)
 }
 
-fn read_text(response: ureq::Response) -> Result<String, String> {
+fn read_text(response: ureq::Response) -> Result<String, ToolFailure> {
     let body = read_body(response, MAX_PAGE_BYTES)?;
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
@@ -195,7 +253,7 @@ fn search_tavily(
     key: &str,
     query: &str,
     count: usize,
-) -> Result<(Vec<Hit>, Option<String>), String> {
+) -> Result<(Vec<Hit>, Option<String>), ToolFailure> {
     let body = json!({
         "query": query,
         "max_results": count,
@@ -208,8 +266,7 @@ fn search_tavily(
         .set("Content-Type", "application/json")
         .send_string(&body.to_string())
         .map_err(describe)?;
-    let value: Value =
-        serde_json::from_str(&read_text(response)?).map_err(|e| format!("bad answer: {e}"))?;
+    let value: Value = serde_json::from_str(&read_text(response)?).map_err(bad_answer)?;
     let hits = value["results"]
         .as_array()
         .map(|items| {
@@ -241,7 +298,12 @@ fn search_tavily(
     Ok((hits, answer))
 }
 
-fn search_brave(endpoint: &str, key: &str, query: &str, count: usize) -> Result<Vec<Hit>, String> {
+fn search_brave(
+    endpoint: &str,
+    key: &str,
+    query: &str,
+    count: usize,
+) -> Result<Vec<Hit>, ToolFailure> {
     let response = agent(SEARCH_TIMEOUT)
         .get(endpoint)
         .set("X-Subscription-Token", key)
@@ -250,8 +312,7 @@ fn search_brave(endpoint: &str, key: &str, query: &str, count: usize) -> Result<
         .query("count", &count.to_string())
         .call()
         .map_err(describe)?;
-    let value: Value =
-        serde_json::from_str(&read_text(response)?).map_err(|e| format!("bad answer: {e}"))?;
+    let value: Value = serde_json::from_str(&read_text(response)?).map_err(bad_answer)?;
     Ok(value["web"]["results"]
         .as_array()
         .map(|items| {
@@ -276,8 +337,10 @@ fn search_duckduckgo(
     html_endpoint: &str,
     lite_endpoint: &str,
     query: &str,
-) -> Result<Vec<Hit>, String> {
+) -> Result<Vec<Hit>, ToolFailure> {
     let mut problems = Vec::new();
+    // Set when either page did more than answer that it has nothing.
+    let mut trouble = false;
     for (endpoint, link, snippet) in [
         (html_endpoint, "result__a", "result__snippet"),
         (lite_endpoint, "result-link", "result-snippet"),
@@ -293,15 +356,33 @@ fn search_duckduckgo(
                     return Ok(hits);
                 }
                 problems.push(if blocked_page(&page) {
+                    trouble = true;
                     "DuckDuckGo asked for a bot check".to_string()
                 } else {
                     "DuckDuckGo returned no results".to_string()
                 });
             }
-            Err(e) => problems.push(describe(e)),
+            Err(e) => {
+                trouble = true;
+                problems.push(describe(e).message().to_string());
+            }
         }
     }
-    Err(problems.join("; "))
+    let problems = problems.join("; ");
+    Err(if trouble {
+        ToolFailure::new(
+            "SearchFailed",
+            problems,
+            "try again in a moment, or ask the person to add a Brave or Tavily key in Settings, Keys",
+        )
+        .retryable(true)
+    } else {
+        ToolFailure::new(
+            "NoResults",
+            problems,
+            "search for other or fewer words, or ask the person to add a Brave or Tavily key in Settings, Keys",
+        )
+    })
 }
 
 /// Searches the web, with no key needed.
@@ -322,14 +403,14 @@ impl WebSearch {
         Self { keys, endpoints }
     }
 
-    fn search(&self, query: &str, count: usize) -> Result<String, String> {
+    fn search(&self, query: &str, count: usize) -> Result<String, ToolFailure> {
         let mut notes: Vec<String> = Vec::new();
         let mut found: Option<(&str, Vec<Hit>, Option<String>)> = None;
         if let Some(key) = &self.keys.tavily {
             match search_tavily(&self.endpoints.tavily, key, query, count) {
                 Ok((hits, answer)) if !hits.is_empty() => found = Some(("Tavily", hits, answer)),
                 Ok(_) => notes.push("Tavily found nothing".into()),
-                Err(e) => notes.push(format!("Tavily failed ({e})")),
+                Err(e) => notes.push(format!("Tavily failed ({})", e.message())),
             }
         }
         if found.is_none()
@@ -338,24 +419,23 @@ impl WebSearch {
             match search_brave(&self.endpoints.brave, key, query, count) {
                 Ok(hits) if !hits.is_empty() => found = Some(("Brave Search", hits, None)),
                 Ok(_) => notes.push("Brave Search found nothing".into()),
-                Err(e) => notes.push(format!("Brave Search failed ({e})")),
+                Err(e) => notes.push(format!("Brave Search failed ({})", e.message())),
             }
         }
-        if found.is_none() {
-            match search_duckduckgo(
+        let (backend, mut hits, answer) = match found {
+            Some(found) => found,
+            None => match search_duckduckgo(
                 &self.endpoints.duckduckgo_html,
                 &self.endpoints.duckduckgo_lite,
                 query,
             ) {
-                Ok(hits) => found = Some(("DuckDuckGo", hits, None)),
-                Err(e) => notes.push(format!("DuckDuckGo failed ({e})")),
-            }
-        }
-        let Some((backend, mut hits, answer)) = found else {
-            return Err(format!(
-                "web search failed: {}. Try again in a moment, or ask the person to add a Brave or Tavily key in Settings, Keys.",
-                notes.join("; ")
-            ));
+                Ok(hits) => ("DuckDuckGo", hits, None),
+                Err(e) => {
+                    notes.push(format!("DuckDuckGo failed ({})", e.message()));
+                    let message = format!("web search failed: {}", notes.join("; "));
+                    return Err(e.with_message(message));
+                }
+            },
         };
         hits.truncate(count);
         let mut text = format!("Results for \"{query}\" from {backend}:\n");
@@ -402,7 +482,11 @@ impl Tool for WebSearch {
             .map(str::trim)
             .filter(|q| !q.is_empty())
         else {
-            return ToolResult::error("web_search needs a non empty `query` string");
+            return ToolFailure::invalid_argument(
+                "web_search needs a non empty `query` string",
+                "set `query` to what to search for",
+            )
+            .into();
         };
         let count = args
             .get("count")
@@ -425,18 +509,24 @@ fn is_text_type(content_type: &str) -> bool {
 }
 
 /// Builds the answer for a fetched body. Split out so it can be tested without a network.
-pub fn render_page(
+fn render_page(
     url: &str,
     content_type: &str,
     body: &[u8],
     start: usize,
     max_chars: usize,
-) -> Result<String, String> {
+) -> Result<String, ToolFailure> {
     let content_type = content_type.to_ascii_lowercase();
     if content_type.contains("pdf") || body.starts_with(b"%PDF") {
-        return Err(format!(
-            "{url} is a PDF ({} bytes). PDF text is not extracted here. Download it with the shell, for example `curl -L -o doc.pdf \"{url}\"`, and read it with a tool such as pdftotext if one is installed.",
-            body.len()
+        return Err(ToolFailure::new(
+            "UnsupportedContent",
+            format!(
+                "{url} is a PDF ({} bytes), and PDF text is not extracted here",
+                body.len()
+            ),
+            format!(
+                "download it with the shell, for example `curl -L -o doc.pdf \"{url}\"`, and read it with a tool such as pdftotext if one is installed"
+            ),
         ));
     }
     let text = String::from_utf8_lossy(body);
@@ -449,19 +539,24 @@ pub fn render_page(
     } else if is_text_type(&content_type) || content_type.is_empty() {
         (String::new(), text.trim().to_string())
     } else {
-        return Err(format!(
-            "{url} is {content_type}, which is not text. Download it with the shell if you need it."
+        return Err(ToolFailure::new(
+            "UnsupportedContent",
+            format!("{url} is {content_type}, which is not text"),
+            "download it with the shell if you need it",
         ));
     };
     if readable.trim().is_empty() {
-        return Err(format!(
-            "{url} had no readable text. It may need JavaScript to show its content."
+        return Err(ToolFailure::new(
+            "NoReadableText",
+            format!("{url} had no readable text; it may need JavaScript to show its content"),
+            "use another source for the same information",
         ));
     }
     let total = readable.chars().count();
     if start >= total {
-        return Err(format!(
-            "start {start} is past the end of the page, which has {total} characters"
+        return Err(ToolFailure::invalid_argument(
+            format!("start {start} is past the end of the page, which has {total} characters"),
+            format!("set `start` below {total}"),
         ));
     }
     let shown: String = readable.chars().skip(start).take(max_chars).collect();
@@ -485,9 +580,12 @@ pub fn render_page(
 }
 
 impl WebFetch {
-    fn fetch(&self, url: &str, start: usize, max_chars: usize) -> Result<String, String> {
+    fn fetch(&self, url: &str, start: usize, max_chars: usize) -> Result<String, ToolFailure> {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err("web_fetch only reads http and https addresses".into());
+            return Err(ToolFailure::invalid_argument(
+                "web_fetch only reads http and https addresses",
+                "give a full address, such as https://example.com/page; read_file reads local files",
+            ));
         }
         let response = agent(FETCH_TIMEOUT)
             .get(url)
@@ -496,7 +594,11 @@ impl WebFetch {
                 "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
             )
             .call()
-            .map_err(|e| format!("could not fetch {url}: {}", describe(e)))?;
+            .map_err(|e| {
+                let failure = describe(e);
+                let message = format!("could not fetch {url}: {}", failure.message());
+                failure.with_message(message)
+            })?;
         let content_type = response.content_type().to_string();
         let final_url = response.get_url().to_string();
         let body = read_body(response, MAX_PAGE_BYTES)?;
@@ -531,7 +633,11 @@ impl Tool for WebFetch {
             .map(str::trim)
             .filter(|u| !u.is_empty())
         else {
-            return ToolResult::error("web_fetch needs a `url` string");
+            return ToolFailure::invalid_argument(
+                "web_fetch needs a `url` string",
+                "set `url` to a full http or https address",
+            )
+            .into();
         };
         let max_chars = args
             .get("max_chars")
@@ -545,11 +651,17 @@ impl Tool for WebFetch {
 }
 
 /// Used by the key check in Settings: one small search against a keyed backend.
+/// An error is in words for the person.
 pub fn check_key(service: &str, key: &str) -> Result<(), String> {
     let endpoints = Endpoints::default();
+    let words = |e: ToolFailure| e.message().to_string();
     match service {
-        "tavily" => search_tavily(&endpoints.tavily, key, "test", 1).map(|_| ()),
-        "brave" => search_brave(&endpoints.brave, key, "test", 1).map(|_| ()),
+        "tavily" => search_tavily(&endpoints.tavily, key, "test", 1)
+            .map(|_| ())
+            .map_err(words),
+        "brave" => search_brave(&endpoints.brave, key, "test", 1)
+            .map(|_| ())
+            .map_err(words),
         other => Err(format!("`{other}` is not a search service")),
     }
 }
