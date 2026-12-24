@@ -6,6 +6,7 @@ use crate::defaults::{self, Defaults};
 use crate::keys::{self, TestResult};
 use crate::memory_view;
 use crate::menu_ai::{self, MenuAiRequest, MenuAiResult};
+use crate::menu_check::{self, MenuCheck};
 use crate::readiness::{self as ready, ReadinessReport};
 use makingrest_core::paths;
 use makingrest_core::{draft, inbox};
@@ -728,6 +729,15 @@ async fn menu_template_save(
     menu::save_template(&state.state_dir, &template).map_err(|e| e.to_string())
 }
 
+/// Checks a saved template as a build would, with `makingrest-wb menu check`.
+#[tauri::command]
+async fn menu_template_check(state: State<'_, AppState>, id: String) -> Result<MenuCheck, String> {
+    let dir = state.state_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || menu_check::check(&dir, &id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn menu_template_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
     menu::delete_template(&state.state_dir, &id).map_err(|e| e.to_string())
@@ -1185,6 +1195,7 @@ pub fn run_app() {
             menu_templates,
             menu_template_get,
             menu_template_save,
+            menu_template_check,
             menu_template_delete,
             menu_template_duplicate,
             menu_ai_chat,

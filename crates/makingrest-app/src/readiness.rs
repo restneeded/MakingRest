@@ -206,6 +206,15 @@ pub fn report(state_dir: &Path) -> ReadinessReport {
     })
 }
 
+/// Runs one short workbench helper command and returns the JSON it prints. A command that
+/// fails with a report of its own still returns that report.
+pub fn run_helper(state_dir: &Path, args: &[&str]) -> Result<Value, String> {
+    SystemProbes {
+        state_dir: state_dir.to_path_buf(),
+    }
+    .run_helper(args)
+}
+
 struct SystemProbes {
     state_dir: PathBuf,
 }

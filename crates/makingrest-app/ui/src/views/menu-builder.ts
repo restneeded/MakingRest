@@ -1,4 +1,4 @@
-import { api, BrokenMenuTemplate, MenuAlign, MenuTemplate, MenuWidget, MenuWidgetKind } from "../api";
+import { api, BrokenMenuTemplate, MenuAlign, MenuKeyMode, MenuTemplate, MenuWidget, MenuWidgetKind } from "../api";
 import { clear, errorText, h, toast } from "../dom";
 import {
   applyMove,
@@ -9,6 +9,10 @@ import {
   type Handle,
   type Rect,
 } from "../menu-geometry";
+import { canonicalKey, captureKey } from "../menu-keys";
+import {
+  comboArrow, labelAlign, layoutWidget, type Rgba, rgba, sliderAt, sliderGrab, sliderRange, sliderText,
+} from "../menu-layout";
 import {
   addWidget as addTo,
   blankTemplate,
@@ -16,12 +20,14 @@ import {
   defaultZ,
   type Diagnostic,
   duplicateWidget,
+  type EditTag,
   errorsIn,
   isHexColor,
   marker,
   MenuDocument,
   problemsAt,
   resizeCanvas,
+  setKey,
   setOptions,
   setSliderValue,
   type SliderField,
@@ -30,6 +36,7 @@ import {
   uniqueTemplateName,
   validateTemplate,
 } from "../menu-model";
+import { MenuPreview, startValue } from "../menu-preview";
 import type { App } from "../main";
 import { menuAiPane } from "./menu-ai";
 
@@ -59,22 +66,15 @@ const BRICKS: BrickDef[] = [
 ];
 
 const HANDLES: Handle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
-function styleColor(hex: string, alpha = 1): string {
-  const m = /^#?([0-9a-fA-F]{6})([0-9a-fA-F]{2})?$/.exec(hex);
-  if (!m) return "inherit";
-  const value = m[1];
-  const a = m[2] ? parseInt(m[2], 16) / 255 : 1;
-  return `rgba(${parseInt(value.slice(0, 2), 16)}, ${parseInt(value.slice(2, 4), 16)}, ${parseInt(value.slice(4, 6), 16)}, ${(a * alpha).toFixed(3)})`;
+
+/** A colour as CSS. One that is not valid yet, while it is typed, is not drawn. */
+function css(color: Rgba | null): string {
+  return color ? `rgba(${color[0]}, ${color[1]}, ${color[2]}, ${(color[3] / 255).toFixed(3)})` : "inherit";
 }
 
 function color6(hex: string): string {
   const m = /^#?([0-9a-fA-F]{6})/.exec(hex);
   return m ? `#${m[1].toLowerCase()}` : "#000000";
-}
-
-/** A colour as CSS. One that is not valid yet, while it is typed, is not drawn. */
-function shownColor(hex: string): string {
-  return isHexColor(hex) ? hex : "inherit";
 }
 
 const plural = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
@@ -88,7 +88,11 @@ export function menuBuilderView(app: App): HTMLElement {
   let broken: BrokenMenuTemplate[] = [];
   const doc = new MenuDocument();
   let selectedWidgetId: string | null = null;
-  let preview = false;
+  /** The menu being tried out, with what its controls hold, or null while editing. */
+  let preview: MenuPreview | null = null;
+  /** The key that was just bound, whose repeats while it is held must not edit the menu. */
+  let boundKey = "";
+  let painting = false;
   let snap = true;
   let zoom = 1;
   let loading = true;
@@ -99,6 +103,9 @@ export function menuBuilderView(app: App): HTMLElement {
   let suppressPaletteClick = false;
   let activePanel: "inspector" | "ai" = "inspector";
   let problems: Diagnostic[] = [];
+  /** What the last build check found, which holds only for the menu as it was then. */
+  let checked: { tag: EditTag; found: Diagnostic[] } | null = null;
+  let checking = false;
   /** The inspector's fields that can show a problem. */
   let fields: { el: HTMLElement; note: HTMLElement; widget: string | null; field: string }[] = [];
 
@@ -110,6 +117,7 @@ export function menuBuilderView(app: App): HTMLElement {
   const inspectorHintEl = h("span.hint.mb-inspector-hint", "Select a brick");
   const inspectorEl = h("div.mb-inspector-body");
   const problemsEl = h("div.mb-problems");
+  const previewNoteEl = h("p.hint");
   const inspectorPaneEl = h("div.mb-panel-pane.mb-inspector-pane",
     h("div.mb-inspector-meta", inspectorHintEl),
     inspectorEl,
@@ -129,7 +137,7 @@ export function menuBuilderView(app: App): HTMLElement {
     const name = generated.name.trim() || "AI menu";
     doc.applyGenerated(generated, isSaved(doc.template.id) ? undefined : { name, id: uniqueTemplateId(name, takenIds()) });
     selectedWidgetId = null;
-    preview = false;
+    preview = null;
     clearStatus();
     renderAll();
     return true;
@@ -272,6 +280,10 @@ export function menuBuilderView(app: App): HTMLElement {
    *  rebuilds no field, so it is safe while one is being typed in. */
   function paintProblems() {
     problems = doc.template && !loading && !loadError ? validateTemplate(doc.template) : [];
+    if (checked && !doc.isCurrent(checked.tag)) checked = null;
+    // The builder's own rules find most of the same problems.
+    const known = new Set(problems.map((d) => JSON.stringify([d.widget, d.field, d.message])));
+    problems.push(...(checked?.found ?? []).filter((d) => !known.has(JSON.stringify([d.widget, d.field, d.message]))));
     const shown = preview ? [] : problems;
     for (const el of canvasEl ? [...canvasEl.children] as HTMLElement[] : []) {
       if (el.dataset.id === undefined) continue;
@@ -299,7 +311,7 @@ export function menuBuilderView(app: App): HTMLElement {
 
   /** Opens the field a problem is about. */
   function showProblem(d: Diagnostic) {
-    if (preview) { preview = false; renderAll(); }
+    if (preview) { preview = null; renderAll(); }
     if (activePanel !== "inspector") showPanel("inspector");
     if (selectedWidgetId !== d.widget) selectWidget(d.widget);
     const el = d.widget === null && d.field === "name"
@@ -314,7 +326,7 @@ export function menuBuilderView(app: App): HTMLElement {
     cancelDrag?.();
     doc.open(next, isDirty);
     selectedWidgetId = null;
-    preview = false;
+    preview = null;
     clearStatus();
   }
 
@@ -364,7 +376,7 @@ export function menuBuilderView(app: App): HTMLElement {
     renderAll();
   }
 
-  async function persist(showToast = true): Promise<boolean> {
+  async function persist(showToast = true, keepHistory = false): Promise<boolean> {
     if (!doc.template) return false;
     const errors = errorsIn(validateTemplate(doc.template));
     if (errors.length) {
@@ -381,7 +393,8 @@ export function menuBuilderView(app: App): HTMLElement {
         : [...templates, clone(saved)];
       if (showToast) toast(`Saved ${saved.name}`);
       // Edits made during the save stay on the canvas, still unsaved.
-      if (!doc.saved(saved, tag)) {
+      if (!doc.saved(saved, tag, keepHistory)) {
+        if (!showToast && doc.template) toast("The menu was edited while it was being saved. Try again.", true);
         renderTemplateList();
         return false;
       }
@@ -393,6 +406,45 @@ export function menuBuilderView(app: App): HTMLElement {
       if (doc.isCurrent(tag)) setError(errorText(e));
       toast(errorText(e), true);
       return false;
+    }
+  }
+
+  /** Has the workbench check the menu as a build would. It reads the saved file, so edits
+   *  are saved first. What it finds is only shown: the menu and its history stay. */
+  async function checkBuild() {
+    if (checking || !doc.template) return;
+    checking = true;
+    renderToolbar();
+    try {
+      if ((doc.dirty || !isSaved(doc.template.id)) && !(await persist(false, true))) return;
+      const tag = doc.tag();
+      if (!tag || !doc.template) return;
+      const { name } = doc.template;
+      try {
+        const { diagnostics } = await api.menuTemplateCheck(tag.id);
+        if (!doc.isCurrent(tag)) {
+          if (doc.template) toast(`"${name}" is not open as it was checked. Check it again.`, true);
+          return;
+        }
+        checked = { tag, found: diagnostics };
+        const errors = errorsIn(diagnostics).length;
+        const warnings = diagnostics.length - errors;
+        // With errors, the count of problems to fix is shown instead.
+        statusText = errors ? "" : warnings ? `Ready to build, with ${plural(warnings, "warning")}` : "Ready to build";
+        statusIsError = false;
+        if (diagnostics.length) {
+          // Problems are marked on the canvas and in the inspector while editing.
+          preview = null;
+          if (activePanel !== "inspector") showPanel("inspector");
+        }
+        renderAll();
+      } catch (e) {
+        if (doc.isCurrent(tag)) setError(`Not checked: ${errorText(e)}`);
+        if (doc.template) toast(errorText(e), true);
+      }
+    } finally {
+      checking = false;
+      renderToolbar();
     }
   }
 
@@ -452,7 +504,7 @@ export function menuBuilderView(app: App): HTMLElement {
     if (!moved) return;
     if (!widgetById(selectedWidgetId)) selectedWidgetId = null;
     clearStatus();
-    preview = false;
+    preview = null;
     renderAll();
   }
   const undo = () => step(doc.undo());
@@ -474,21 +526,29 @@ export function menuBuilderView(app: App): HTMLElement {
     const rect = dropRectAt(x, y, Math.min(def.w, doc.template.canvas.width), Math.min(def.h, doc.template.canvas.height), doc.template.canvas, snap);
     selectedWidgetId = addTo(doc.template, def.kind, rect).id;
     pushUndo(before);
-    preview = false;
+    preview = null;
     renderCanvas();
     renderInspector();
     renderToolbar();
     renderTemplateList();
   }
 
-  function pointInCanvas(clientX: number, clientY: number): { x: number; y: number } | null {
+  /** A place on the screen in logical canvas pixels, on the canvas or beside it. */
+  function logicalPoint(clientX: number, clientY: number): { x: number; y: number } | null {
     if (!canvasEl || !doc.template) return null;
     const rect = canvasEl.getBoundingClientRect();
     if (!rect.width || !rect.height) return null;
-    const x = ((clientX - rect.left) * doc.template.canvas.width) / rect.width;
-    const y = ((clientY - rect.top) * doc.template.canvas.height) / rect.height;
-    if (x < 0 || y < 0 || x > doc.template.canvas.width || y > doc.template.canvas.height) return null;
-    return { x, y };
+    return {
+      x: ((clientX - rect.left) * doc.template.canvas.width) / rect.width,
+      y: ((clientY - rect.top) * doc.template.canvas.height) / rect.height,
+    };
+  }
+
+  function pointInCanvas(clientX: number, clientY: number): { x: number; y: number } | null {
+    const point = logicalPoint(clientX, clientY);
+    if (!point || !doc.template) return null;
+    const { width, height } = doc.template.canvas;
+    return point.x < 0 || point.y < 0 || point.x > width || point.y > height ? null : point;
   }
 
   function canvasPoint(ev: PointerEvent): { x: number; y: number } | null {
@@ -593,7 +653,7 @@ export function menuBuilderView(app: App): HTMLElement {
     const onUp = () => {
       cleanup();
       if (changed) pushUndo(before);
-      preview = false;
+      preview = null;
       renderCanvas();
       renderInspector();
       renderToolbar();
@@ -619,7 +679,7 @@ export function menuBuilderView(app: App): HTMLElement {
     const before = clone(doc.template);
     selectedWidgetId = duplicateWidget(doc.template, source).id;
     pushUndo(before);
-    preview = false;
+    preview = null;
     renderCanvas();
     renderInspector();
     renderToolbar();
@@ -632,7 +692,7 @@ export function menuBuilderView(app: App): HTMLElement {
     doc.template.widgets = doc.template.widgets.filter((w) => w.id !== selectedWidgetId);
     selectedWidgetId = null;
     pushUndo(before);
-    preview = false;
+    preview = null;
     renderCanvas();
     renderInspector();
     renderToolbar();
@@ -674,7 +734,7 @@ export function menuBuilderView(app: App): HTMLElement {
     canvasEl.style.width = `${canvas.width}px`;
     canvasEl.style.height = `${canvas.height}px`;
     canvasEl.style.transform = `scale(${zoom})`;
-    canvasEl.style.backgroundColor = styleColor(doc.template.style.background, doc.template.style.opacity);
+    canvasEl.style.backgroundColor = css(rgba(doc.template.style.background, doc.template.style.opacity));
     canvasEl.style.color = doc.template.style.text;
     canvasEl.style.borderRadius = `${doc.template.style.radius}px`;
     canvasEl.style.setProperty("--menu-panel", doc.template.style.panel);
@@ -683,93 +743,170 @@ export function menuBuilderView(app: App): HTMLElement {
     canvasEl.style.setProperty("--menu-radius", `${doc.template.style.radius}px`);
     stageEl.style.width = `${canvas.width * zoom}px`;
     stageEl.style.height = `${canvas.height * zoom}px`;
-    canvasEl.classList.toggle("preview", preview);
-    canvasEl.classList.toggle("no-grid", !snap || preview);
+    canvasEl.classList.toggle("preview", !!preview);
+    canvasEl.classList.toggle("no-grid", !snap || !!preview);
     canvasEl.classList.toggle("snapping", snap);
 
     const children: (HTMLElement | null)[] = doc.template.widgets.map((widget) => renderWidget(widget));
     if (!doc.template.widgets.length) {
       children.push(h("div.mb-empty-hint", "Drag a brick from the left or click one to start."));
     }
+    // Taking a focused control off the page blurs it, which is not someone leaving it.
+    painting = true;
     clear(canvasEl, ...children);
+    painting = false;
     paintProblems();
   }
 
   function renderWidget(widget: MenuWidget): HTMLElement {
-    const tmpl = doc.template!;
+    const { style } = doc.template!;
     const selected = !preview && selectedWidgetId === widget.id;
-    const z = widget.z ?? defaultZ(widget.kind);
-    const style = `left:${widget.x}px;top:${widget.y}px;width:${widget.w}px;height:${widget.h}px;z-index:${z};`;
-    const accent = shownColor(tmpl.style.accent);
-    const text = shownColor(tmpl.style.text);
-    const panel = shownColor(widget.color || tmpl.style.panel);
-    const ink = shownColor(widget.color || tmpl.style.text);
-    let inner: HTMLElement | null = null;
-    switch (widget.kind) {
-      case "panel":
-        inner = h("div.mb-widget-inner.mb-preview-panel", { style: `background:${panel};border-color:${styleColor(accent, 0.22)};border-radius:${tmpl.style.radius}px` });
-        break;
-      case "group":
-        inner = h("div.mb-widget-inner.mb-preview-group", { style: `background:${panel};border-color:${styleColor(accent, 0.22)};border-radius:${tmpl.style.radius}px` },
-          widget.label ? h("span.mb-preview-group-title", { style: `color:${accent}` }, widget.label) : null);
-        break;
-      case "label":
-        inner = h("div.mb-widget-inner.mb-preview-label", { style: `color:${ink};justify-content:${widget.align === "center" ? "center" : widget.align === "right" ? "flex-end" : "flex-start"};text-align:${widget.align || "left"}` },
-          h("span", widget.label || "Label"));
-        break;
-      case "checkbox": {
-        const on = widget.default === true;
-        inner = h("div.mb-widget-inner.mb-preview-checkbox",
-          h("span.mb-check-box", { style: on ? `background:${accent};border-color:${accent}` : `border-color:${styleColor(text, 0.45)}` }, on ? "\u2713" : ""),
-          h("span.mb-preview-text", { style: `color:${ink}` }, widget.label || "Checkbox"));
-        break;
-      }
-      case "slider": {
-        const min = widget.min ?? 0;
-        const max = widget.max ?? 100;
-        const value = typeof widget.default === "number" ? widget.default : min;
-        const pct = max > min ? clamp(((value - min) / (max - min)) * 100, 0, 100) : 0;
-        inner = h("div.mb-widget-inner.mb-preview-slider",
-          h("div.mb-preview-row", h("span.mb-preview-text", { style: `color:${ink}` }, widget.label || "Slider"),
-            h("span.mb-preview-value", { style: `color:${styleColor(text, 0.6)}` }, String(value))),
-          h("div.mb-slider-track", { style: `background:${styleColor(text, 0.16)}` },
-            h("div.mb-slider-fill", { style: `width:${pct}%;background:${accent}` }),
-            h("div.mb-slider-knob", { style: `left:${pct}%;background:${text}` })));
-        break;
-      }
-      case "keybind":
-        inner = h("div.mb-widget-inner.mb-preview-keybind",
-          h("span.mb-preview-text", { style: `color:${ink}` }, widget.label || "Keybind"),
-          h("span.mb-keycap", { style: `color:${text};border-color:${styleColor(text, 0.3)};background:${styleColor(text, 0.07)}` }, widget.key || "F1"));
-        break;
-      case "combo": {
-        const options = widget.options || [];
-        const value = typeof widget.default === "string" ? widget.default : options[0] || "Choose";
-        inner = h("div.mb-widget-inner.mb-preview-combo",
-          h("span.mb-preview-text", { style: `color:${ink}` }, widget.label || "Combo"),
-          h("span.mb-combo-box", { style: `color:${text};border-color:${styleColor(text, 0.25)};background:${styleColor(panel, 0.85)}` },
-            h("span", value), h("span.mb-combo-arrow", { style: `color:${accent}` }, "\u25be")));
-        break;
-      }
-      case "button":
-        inner = h("div.mb-widget-inner.mb-preview-button", { style: `color:${text};border-color:${styleColor(accent, 0.45)};background:${styleColor(accent, 0.2)}` }, widget.label || "Button");
-        break;
-      case "separator":
-        inner = h("div.mb-widget-inner.mb-preview-separator", h("span", { style: `background:${styleColor(text, 0.25)}` }));
-        break;
+    const layout = layoutWidget(widget, style);
+    const { control } = layout;
+    const own = preview?.value(widget.id) ?? startValue(widget);
+    const at = (rect: Rect) => `left:${rect.x - widget.x}px;top:${rect.y - widget.y}px;width:${rect.w}px;height:${rect.h}px;`;
+    const words = (rect: Rect | null, text: string, align: MenuAlign | null, color: Rgba | null) => rect &&
+      h(`div.mb-part.a-${align ?? "left"}`, { style: `${at(rect)}color:${css(color)}` }, h("span", text));
+
+    const boxed = widget.kind === "panel" || widget.kind === "group";
+    const parts: (HTMLElement | null)[] = [
+      control && h(`div.mb-part.mb-fill${layout.border ? ".bordered" : ""}`, {
+        style: `${at(control)}background:${layout.fill ? css(layout.fill) : "none"};border-color:${css(layout.border)};border-radius:${boxed ? Math.max(style.radius, 2) : widget.kind === "separator" ? 0 : 3}px`,
+      }),
+      words(layout.label, widget.label.trim(), layout.align, layout.text),
+      // A label without text would be impossible to find again on the canvas.
+      widget.kind === "label" && !layout.label && !preview ? words(widget, "Label", layout.align, rgba(style.text, 0.4)) : null,
+    ];
+    const ink = rgba(style.text);
+    if (widget.kind === "checkbox" && own === true) {
+      parts.push(h("div.mb-part.a-center.mb-check", { style: `${at(control!)}background:${css(layout.mark)}` }, h("span", "\u2713")));
+    } else if (widget.kind === "slider") {
+      const value = Number(own);
+      parts.push(
+        words(layout.value, sliderText(widget, value), layout.valueAlign, ink),
+        h("div.mb-part.mb-grab", { style: `${at(sliderGrab(control!, sliderRange(widget), value))}background:${css(layout.mark)}` }));
+    } else if (widget.kind === "keybind") {
+      parts.push(words(layout.value, preview?.listening === widget.id ? "press a key" : widget.mode === "always" ? "always" : String(own) || "None", layout.valueAlign, ink));
+    } else if (widget.kind === "combo") {
+      parts.push(
+        words(layout.value, String(own) || "None", layout.valueAlign, ink),
+        words(comboArrow(control!), "\u25be", "center", layout.mark));
     }
-    const el = h(`div.mb-widget.kind-${widget.kind}${selected ? ".selected" : ""}${preview ? ".in-preview" : ""}`, {
-      style,
+    if (preview && startValue(widget) !== null) {
+      parts.push(previewControl(widget, at(widget.kind === "checkbox" ? widget : control!), control!));
+      if (preview.open === widget.id) parts.push(previewList(widget, control!));
+    }
+
+    const z = widget.z ?? defaultZ(widget.kind);
+    return h(`div.mb-widget.kind-${widget.kind}${selected ? ".selected" : ""}${preview?.open === widget.id ? ".open" : ""}`, {
+      style: `left:${widget.x}px;top:${widget.y}px;width:${widget.w}px;height:${widget.h}px;z-index:${z};`,
       "data-id": widget.id,
       "data-name": `${kindTitle(widget.kind)} \u00b7 ${widget.id}`,
       onpointerdown: (e: PointerEvent) => beginDrag(e, widget, null),
     },
-      inner,
+      parts,
       selected ? HANDLES.map((handle) => h(`div.mb-handle.h-${handle}`, {
         "data-handle": handle,
         onpointerdown: (e: PointerEvent) => beginDrag(e, widget, handle),
       })) : null);
-    return el;
+  }
+
+  // ----- preview -----
+  // Everything here goes to `preview`, which holds its own copy. Nothing touches `doc`.
+
+  /** Shows what a control now holds, and keeps the focus on it. */
+  function paintPreview(id: string) {
+    renderCanvas();
+    renderInspector();
+    const widget = [...canvasEl?.children ?? []].find((el) => (el as HTMLElement).dataset.id === id);
+    widget?.querySelector<HTMLElement>(".mb-control")?.focus({ preventScroll: true });
+  }
+
+  /** The part of a control that reacts, laid over what is drawn of it. */
+  function previewControl(widget: MenuWidget, place: string, control: Rect): HTMLElement {
+    const { id, kind } = widget;
+    const value = preview!.value(id);
+    const range = sliderRange(widget);
+    const role = {
+      checkbox: { role: "checkbox", "aria-checked": String(value) },
+      slider: { role: "slider", "aria-valuemin": range.min, "aria-valuemax": range.max, "aria-valuenow": value },
+      combo: { role: "combobox", "aria-expanded": String(preview!.open === id), "aria-valuetext": value },
+    }[kind as string] ?? { role: "button" };
+    return h("div.mb-control", {
+      style: place, tabindex: "0", "aria-label": widget.label.trim() || id, ...role,
+      onpointerdown: (e: PointerEvent) => { if (kind === "slider") startSlide(e, widget, control); },
+      onclick: () => {
+        if (!preview || kind === "slider") return;
+        preview.click(id);
+        paintPreview(id);
+      },
+      onkeydown: (e: KeyboardEvent) => {
+        if (!preview || (e.repeat && e.code === boundKey)) return;
+        const waiting = preview.listening === id;
+        if (!waiting && (e.ctrlKey || e.metaKey || e.altKey)) return;
+        if (!preview.press(id, e)) return;
+        if (waiting && preview.listening !== id) boundKey = e.code;
+        e.preventDefault();
+        e.stopPropagation();
+        paintPreview(id);
+      },
+      onblur: () => {
+        if (painting || preview?.listening !== id) return;
+        preview.dismiss();
+        renderCanvas();
+        // The press that took the focus may be on a button in the inspector. Drawing that
+        // again now would lose its click.
+        previewNoteEl.hidden = true;
+      },
+    });
+  }
+
+  function previewList(widget: MenuWidget, control: Rect): HTMLElement {
+    const chosen = preview!.value(widget.id);
+    return h("div.mb-combo-list", {
+      role: "listbox",
+      style: `left:${control.x - widget.x}px;top:${control.y - widget.y + control.h}px;min-width:${control.w}px;color:${css(rgba(doc.template!.style.text))};background:${css(rgba(doc.template!.style.panel))};border-color:${css(rgba(doc.template!.style.accent, 0.45))}`,
+    }, (widget.options ?? []).map((option) => h(`div.mb-combo-option${option === chosen ? ".on" : ""}`, {
+      role: "option", "aria-selected": String(option === chosen),
+      onclick: () => {
+        preview?.choose(widget.id, option);
+        paintPreview(widget.id);
+      },
+    }, option)));
+  }
+
+  function startSlide(ev: PointerEvent, widget: MenuWidget, control: Rect) {
+    if (!preview || ev.button !== 0) return;
+    const used = preview;
+    const stop = () => {
+      window.removeEventListener("pointermove", slide);
+      window.removeEventListener("pointerup", stop);
+      window.removeEventListener("pointercancel", stop);
+      cancelDrag = null;
+    };
+    const slide = (e: PointerEvent) => {
+      // The preview may have ended while the button was held.
+      if (preview !== used) { stop(); return; }
+      const point = logicalPoint(e.clientX, e.clientY);
+      if (!point) return;
+      used.slide(widget.id, sliderAt(control, sliderRange(widget), point.x));
+      paintPreview(widget.id);
+    };
+    cancelDrag = stop;
+    window.addEventListener("pointermove", slide);
+    window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
+    ev.preventDefault();
+    slide(ev);
+  }
+
+  /** A press outside an open list, or outside a keybind waiting for its key, ends that. */
+  function dismissPreview(target: Element) {
+    const busy = preview?.open ?? preview?.listening;
+    if (!preview || !busy || target.closest<HTMLElement>(".mb-widget")?.dataset.id === busy) return;
+    preview.dismiss();
+    renderCanvas();
+    renderInspector();
   }
 
   // ----- side panels -----
@@ -804,7 +941,7 @@ export function menuBuilderView(app: App): HTMLElement {
     clear(paletteEl, BRICKS.map((def) =>
       h(`button.mb-brick${preview ? ".is-disabled" : ""}`, {
         type: "button",
-        disabled: !doc.template || loading || !!loadError || preview,
+        disabled: !doc.template || loading || !!loadError || !!preview,
         title: `${def.hint} (${def.w} \u00d7 ${def.h})`,
         onpointerdown: (e: PointerEvent) => startPaletteDrag(e, def),
         onclick: () => addWidgetByClick(def),
@@ -819,7 +956,7 @@ export function menuBuilderView(app: App): HTMLElement {
       value: doc.template?.name || "",
       placeholder: "Menu name",
       "aria-label": "Menu name",
-      disabled: !doc.template || preview,
+      disabled: !doc.template || !!preview,
     }) as HTMLInputElement;
     let nameBase = doc.template ? clone(doc.template) : null;
     nameInput.addEventListener("input", () => {
@@ -873,10 +1010,16 @@ export function menuBuilderView(app: App): HTMLElement {
           h("button.btn.btn-quiet.btn-small.mb-zoom", { type: "button", disabled: !doc.template, title: "Reset zoom to 100%", onclick: () => { zoom = 1; renderCanvas(); renderToolbar(); } }, `${Math.round(zoom * 100)}%`),
           h("button.btn.btn-quiet.btn-small", { type: "button", disabled: !doc.template, title: "Zoom in", onclick: zoomIn }, "+")),
         h("div.mb-tool-group.mb-tool-grow",
-          button(preview ? "Exit preview" : "Preview", () => { preview = !preview; if (preview) selectedWidgetId = null; renderAll(); }, false, preview ? "btn-line" : "btn-quiet", "Preview without builder chrome")),
+          button(preview ? "Exit preview" : "Preview", () => {
+            cancelDrag?.();
+            preview = preview || !doc.template ? null : new MenuPreview(doc.template);
+            if (preview) selectedWidgetId = null;
+            renderAll();
+          }, false, preview ? "btn-line" : "btn-quiet", "Try the menu's controls without changing it")),
         h("div.mb-tool-group",
           button("Duplicate", () => void duplicateTemplate(), false, "btn-line", "Duplicate this template"),
           button("Delete", () => void deleteTemplate(), false, "btn-line", "Delete this template"),
+          button(checking ? "Checking\u2026" : "Check build", () => void checkBuild(), checking || loading, "btn-line", "Save, then check that this menu can be built"),
           button("Save", () => void persist(), false, "btn-dark", "Save (Ctrl+S)"))));
   }
 
@@ -906,7 +1049,8 @@ export function menuBuilderView(app: App): HTMLElement {
       tabindex: "0",
       "aria-label": `${doc.template.name} canvas`,
       onpointerdown: (e: PointerEvent) => {
-        if (e.target === canvasEl) selectWidget(null);
+        if (preview) dismissPreview(e.target as Element);
+        else if (e.target === canvasEl) selectWidget(null);
       },
     });
     stageEl = h("div.mb-stage", canvasEl);
@@ -1026,8 +1170,73 @@ export function menuBuilderView(app: App): HTMLElement {
         renderToolbar();
       },
     }, h("option", { value: "left" }, "Left"), h("option", { value: "center" }, "Center"), h("option", { value: "right" }, "Right")) as HTMLSelectElement;
-    select.value = widget.align || "left";
+    select.value = labelAlign(widget);
     return h("label.mb-prop.mb-prop-wide", h("span.mb-prop-name", "Align"), select);
+  }
+
+  /** A keybind's key, typed by name or taken from the next key pressed. */
+  function keyField(widget: MenuWidget, commit: (key: string) => void): HTMLElement {
+    const note = h("span.hint.mb-key-note");
+    const input = h("input.mono", { type: "text", value: widget.key || "", placeholder: "F1", spellcheck: "false", oninput: () => {
+      setKey(widget, input.value);
+      markDirty();
+      renderCanvas();
+    } }) as HTMLInputElement;
+    input.addEventListener("change", () => {
+      const key = canonicalKey(input.value);
+      if (!key || key === widget.key) return;
+      setKey(widget, key);
+      input.value = key;
+      renderCanvas();
+    });
+    liveUndo(input, renderToolbar);
+
+    let listening = false;
+    const listen = (on: boolean) => {
+      listening = on;
+      listenButton.textContent = on ? "Press a key\u2026" : "Set by key press";
+      listenButton.classList.toggle("on", on);
+      note.textContent = on ? "Esc keeps the current key. A mouse button is typed, such as MOUSE4." : "";
+    };
+    const listenButton = h("button.btn.btn-line.btn-small.mb-listen", {
+      type: "button",
+      onclick: () => {
+        listen(!listening);
+        if (listening) listenButton.focus();
+      },
+      onblur: () => listen(false),
+      onkeydown: (e: KeyboardEvent) => {
+        if (!listening) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const found = captureKey(e);
+        if (found.kind === "waiting") {
+          if (found.message) note.textContent = found.message;
+          return;
+        }
+        listen(false);
+        if (found.kind !== "bound") return;
+        boundKey = e.code;
+        if (found.key !== widget.key || widget.default !== undefined) commit(found.key);
+      },
+    });
+    listen(false);
+    return marked(h("label.mb-prop.mb-prop-wide", h("span.mb-prop-name", "Default key"), h("div.mb-key-row", input, listenButton), note), widget.id, "key");
+  }
+
+  function keyModeField(widget: MenuWidget, commit: (apply: () => void) => void): HTMLElement {
+    const select = h("select", {
+      onchange: () => commit(() => {
+        // Without a mode a keybind is held.
+        if (select.value === "hold") delete widget.mode;
+        else widget.mode = select.value as MenuKeyMode;
+      }),
+    },
+      h("option", { value: "hold" }, "On while held"),
+      h("option", { value: "toggle" }, "Each press switches it"),
+      h("option", { value: "always" }, "Always on")) as HTMLSelectElement;
+    select.value = widget.mode ?? "hold";
+    return marked(h("label.mb-prop.mb-prop-wide", h("span.mb-prop-name", "Mode"), select), widget.id, "mode");
   }
 
   function renderWidgetInspector(widget: MenuWidget) {
@@ -1082,13 +1291,7 @@ export function menuBuilderView(app: App): HTMLElement {
         sliderField("Default", widget, "default", 0.1)));
     }
     if (widget.kind === "keybind") {
-      const input = h("input.mono", { type: "text", value: widget.key || "", placeholder: "F1", spellcheck: "false", oninput: (e: Event) => {
-        widget.key = (e.target as HTMLInputElement).value;
-        markDirty();
-        renderCanvas();
-      } }) as HTMLInputElement;
-      liveUndo(input, renderToolbar);
-      parts.push(marked(h("label.mb-prop.mb-prop-wide", h("span.mb-prop-name", "Default key"), input), widget.id, "key"));
+      parts.push(keyField(widget, (key) => commitValue(() => setKey(widget, key))), keyModeField(widget, commitValue));
     }
     if (widget.kind === "combo") {
       const options = widget.options || [];
@@ -1184,11 +1387,17 @@ export function menuBuilderView(app: App): HTMLElement {
       return;
     }
     if (preview) {
-      const count = doc.template.widgets.length;
+      const states = preview.states();
+      previewNoteEl.hidden = !preview.listening;
+      previewNoteEl.textContent = preview.message || "Press a key, or Esc to keep the current one.";
       clear(inspectorEl,
-        h("div.mb-inspector-title", h("span.mb-inspector-kind", "Preview"), h("span.mono.mute", `${count} bricks`)),
-        h("p.hint", "The canvas shows the menu without builder chrome. Exit preview in the toolbar to edit."),
-        h("button.btn.btn-line.btn-small", { type: "button", onclick: () => { preview = false; renderAll(); } }, "Exit preview"));
+        h("div.mb-inspector-title", h("span.mb-inspector-kind", "Preview"), h("span.mono.mute", plural(states.length, "control"))),
+        h("p.hint", "Use the controls on the canvas. Nothing here changes the template."),
+        h("dl.mb-states", states.map(({ label, text }) => h("div", h("dt", label), h("dd.mono", text)))),
+        h("button.btn.btn-line.btn-small", { type: "button", onclick: () => { preview?.reset(); renderCanvas(); renderInspector(); } }, "Reset controls"),
+        h("button.btn.btn-line.btn-small", { type: "button", onclick: () => { preview = null; renderAll(); } }, "Exit preview"),
+        // Last, so that hiding it moves neither button from under the pointer.
+        previewNoteEl);
       return;
     }
     const widget = widgetById(selectedWidgetId);
@@ -1206,6 +1415,8 @@ export function menuBuilderView(app: App): HTMLElement {
 
   // ----- keyboard -----
   function onKey(e: KeyboardEvent) {
+    if (!e.repeat) boundKey = "";
+    else if (e.code === boundKey) { e.preventDefault(); return; }
     const target = e.target as HTMLElement | null;
     const typing = !!target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable);
     if (e.key === "Escape" && cancelDrag) {
