@@ -5,6 +5,7 @@
 use crate::replay::{LoggedRun, read_runs};
 use crate::{GoalContract, LedgerItem, RequirementStatus, Verifier};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -66,6 +67,17 @@ CREATE TABLE IF NOT EXISTS requirements (
   evidence_event INTEGER,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (run_id, requirement_id)
+);
+CREATE TABLE IF NOT EXISTS check_updates (
+  run_id TEXT NOT NULL REFERENCES runs(run_id),
+  event_seq INTEGER NOT NULL,
+  task_id INTEGER NOT NULL,
+  step INTEGER NOT NULL,
+  old_verifier TEXT NOT NULL,
+  new_verifier TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (run_id, event_seq)
 );
 PRAGMA user_version = 1;
 ";
@@ -229,6 +241,34 @@ pub struct Claim {
     pub result: Option<String>,
 }
 
+/// A check that was changed while the run went, with why. Serialized, it is the data of the
+/// `check_updated` event; the event's own number and time are filled in from the log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckUpdate {
+    pub task: u32,
+    pub step: u32,
+    pub old: Verifier,
+    pub new: Verifier,
+    pub reason: String,
+    #[serde(skip)]
+    pub event_seq: u64,
+    #[serde(skip)]
+    pub at_ms: u64,
+}
+
+impl CheckUpdate {
+    /// The change in a line, for the planner and the person.
+    pub fn describe(&self) -> String {
+        format!(
+            "check #{} was changed from {} to {}. Why: {}",
+            self.task,
+            self.old.describe(),
+            self.new.describe(),
+            self.reason
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Checkpoint {
     pub id: u64,
@@ -254,6 +294,11 @@ fn delete_run_in(tx: &rusqlite::Transaction<'_>, run_id: &str) -> Result<bool, S
         .map_err(db)?;
     tx.execute(
         "DELETE FROM requirements WHERE run_id = ?1",
+        params![run_id],
+    )
+    .map_err(db)?;
+    tx.execute(
+        "DELETE FROM check_updates WHERE run_id = ?1",
         params![run_id],
     )
     .map_err(db)?;
@@ -467,12 +512,87 @@ impl TaskStore {
                 (None, _) => Self::insert_logged_run(&tx, run_id, logged)?,
                 // The backup was taken before the run ended.
                 (Some(stored), Some((status, _))) if stored != status.as_str() => {}
-                _ => continue,
+                _ => {
+                    // It may still be from before a check was changed.
+                    Self::apply_logged_check_updates(&tx, run_id, logged)?;
+                    continue;
+                }
             }
+            Self::apply_logged_check_updates(&tx, run_id, logged)?;
             Self::apply_logged_outcome(&tx, run_id, logged)?;
             Self::apply_logged_ledger(&tx, run_id, logged)?;
         }
         tx.commit().map_err(db)
+    }
+
+    fn apply_logged_check_updates(
+        conn: &Connection,
+        run_id: &str,
+        logged: &LoggedRun,
+    ) -> Result<(), StoreError> {
+        for update in &logged.check_updates {
+            Self::apply_check_update(conn, run_id, update)?;
+        }
+        Ok(())
+    }
+
+    /// Puts a changed check in the contract and the task list, open again, and keeps the
+    /// change in the history. Returns false, with nothing done, when the history has it
+    /// already or the run has no such check.
+    fn apply_check_update(
+        conn: &Connection,
+        run_id: &str,
+        update: &CheckUpdate,
+    ) -> Result<bool, StoreError> {
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT contract FROM runs WHERE run_id = ?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        let Some(stored) = stored else {
+            return Ok(false);
+        };
+        let mut contract: GoalContract = serde_json::from_str(&stored).map_err(json_error)?;
+        let Some(criterion) = contract.criteria.iter_mut().find(|c| c.id == update.task) else {
+            return Ok(false);
+        };
+        let new = serde_json::to_string(&update.new).map_err(json_error)?;
+        let added = conn
+            .execute(
+                "INSERT OR IGNORE INTO check_updates (run_id, event_seq, task_id, step, old_verifier, new_verifier, reason, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    run_id,
+                    update.event_seq as i64,
+                    update.task,
+                    update.step,
+                    serde_json::to_string(&update.old).map_err(json_error)?,
+                    new,
+                    update.reason,
+                    update.at_ms as i64
+                ],
+            )
+            .map_err(db)?;
+        if added == 0 {
+            return Ok(false);
+        }
+        criterion.replace(update.new.clone());
+        conn.execute(
+            "UPDATE tasks SET description = ?1, verifier = ?2, status = 'open', verified_event = NULL, last_output = NULL, updated_at = ?3 WHERE run_id = ?4 AND task_id = ?5",
+            params![criterion.description, new, update.at_ms as i64, run_id, update.task],
+        )
+        .map_err(db)?;
+        conn.execute(
+            "UPDATE runs SET contract = ?1 WHERE run_id = ?2",
+            params![
+                serde_json::to_string(&contract).map_err(json_error)?,
+                run_id
+            ],
+        )
+        .map_err(db)?;
+        Ok(true)
     }
 
     fn apply_logged_outcome(
@@ -871,6 +991,59 @@ impl TaskStore {
             )
             .map_err(db)?;
         Ok(())
+    }
+
+    /// Changes a check of a run and keeps the change in the run's history. The event that
+    /// logged it names it, so the same change is never made twice. Returns whether it was
+    /// made now.
+    pub fn update_check(&mut self, run_id: &str, update: &CheckUpdate) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let made = Self::apply_check_update(&tx, run_id, update)?;
+        tx.commit().map_err(db)?;
+        if made {
+            self.backup_clean()?;
+        }
+        Ok(made)
+    }
+
+    /// Every change made to the run's checks, oldest first.
+    pub fn check_updates(&self, run_id: &str) -> Result<Vec<CheckUpdate>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT task_id, step, old_verifier, new_verifier, reason, event_seq, at FROM check_updates WHERE run_id = ?1 ORDER BY event_seq",
+            )
+            .map_err(db)?;
+        let rows = stmt
+            .query_map(params![run_id], |row| {
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })
+            .map_err(db)?;
+        let mut updates = Vec::new();
+        for row in rows {
+            let (task, step, old, new, reason, event_seq, at) = row.map_err(db)?;
+            updates.push(CheckUpdate {
+                task,
+                step,
+                old: serde_json::from_str(&old).map_err(json_error)?,
+                new: serde_json::from_str(&new).map_err(json_error)?,
+                reason,
+                event_seq: event_seq as u64,
+                at_ms: at as u64,
+            });
+        }
+        Ok(updates)
     }
 
     pub fn tasks(&self, run_id: &str) -> Result<Vec<Task>, StoreError> {
@@ -1710,6 +1883,124 @@ mod tests {
             assert_eq!(ledger[0].status, RequirementStatus::Met);
             assert_eq!(ledger[0].evidence_event, Some(4));
             assert_eq!(ledger[1].note.as_deref(), Some("never tried"));
+        }
+    }
+
+    fn exits(command: &str) -> Verifier {
+        Verifier::Command {
+            command: command.into(),
+            expect_exit: 0,
+        }
+    }
+
+    fn update(task: u32, old: &str, new: &str, event_seq: u64) -> CheckUpdate {
+        CheckUpdate {
+            task,
+            step: 4,
+            old: exits(old),
+            new: exits(new),
+            reason: "the package was renamed".into(),
+            event_seq,
+            at_ms: 1_000 + event_seq,
+        }
+    }
+
+    #[test]
+    fn a_changed_check_is_open_again_and_every_change_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.db");
+        let mut contract = contract();
+        contract.criteria[1].description = "no lint".into();
+        let mut store = TaskStore::open(&path).unwrap();
+        store
+            .create_run("r1", &contract, dir.path(), "demo", "fake", &json!({}))
+            .unwrap();
+        store.note_failed_check("r1", 1, "no such package").unwrap();
+        store
+            .set_task_status("r1", 2, TaskStatus::Verified, Some(5))
+            .unwrap();
+        let changes = [
+            update(1, "cargo test", "cargo test -p a", 7),
+            update(1, "cargo test -p a", "cargo test -p b", 9),
+            update(2, "cargo clippy", "cargo clippy -p b", 10),
+        ];
+        for change in &changes {
+            assert!(store.update_check("r1", change).unwrap());
+        }
+        // The same event is not applied twice, and an unknown check changes nothing.
+        assert!(!store.update_check("r1", &changes[0]).unwrap());
+        assert!(!store.update_check("r1", &update(9, "a", "b", 11)).unwrap());
+        assert!(!store.update_check("none", &changes[0]).unwrap());
+        drop(store);
+
+        let mut store = TaskStore::open(&path).unwrap();
+        assert_eq!(store.check_updates("r1").unwrap(), changes);
+        let tasks = store.tasks("r1").unwrap();
+        assert_eq!(tasks[0].verifier, exits("cargo test -p b"));
+        assert_eq!(tasks[0].description, "`cargo test -p b` exits with 0");
+        assert_eq!((tasks[0].attempts, &tasks[0].last_output), (1, &None));
+        // A description someone wrote stays.
+        assert_eq!(tasks[1].description, "no lint");
+        assert_eq!(tasks[1].status, TaskStatus::Open);
+        assert_eq!(tasks[1].verified_event, None);
+        let stored = store.run("r1").unwrap().unwrap().contract;
+        assert_eq!(stored.criteria[0].verifier, tasks[0].verifier);
+        assert_eq!(stored.criteria[1].verifier, tasks[1].verifier);
+        assert!(store.delete_run("r1").unwrap());
+        assert!(store.check_updates("r1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_rebuilt_store_has_the_changed_checks_and_their_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.db");
+        let changed = json!({"task": 1, "step": 4, "old": exits("cargo test"),
+            "new": exits("cargo test -p b"), "reason": "the package was renamed", "passes_now": false});
+        let already = json!({"task": 2, "passed": true, "already_passing": true});
+        // One the backup knows from before the change, and one only its planner's log has.
+        let mut store = TaskStore::open(&path).unwrap();
+        store
+            .create_run("r1", &contract(), dir.path(), "demo", "fake", &json!({}))
+            .unwrap();
+        drop(store);
+        write_log(
+            dir.path(),
+            "r1",
+            &[
+                ("run_started", started("g")),
+                ("verification", check(1, true)),
+                ("check_updated", changed.clone()),
+            ],
+        );
+        write_log(
+            dir.path(),
+            "plan",
+            &[
+                ("run_started", started("g")),
+                wrapped(1, "run_started", started("piece")),
+                wrapped(1, "verification", already),
+                wrapped(1, "check_updated", changed),
+                wrapped(1, "verification", check(1, true)),
+                wrapped(1, "run_ended", json!({"end": "finished"})),
+            ],
+        );
+        std::fs::remove_file(&path).unwrap();
+        let store = TaskStore::open(&path).unwrap();
+        for (id, seq, status) in [
+            ("r1", 2, TaskStatus::Open),
+            ("plan-x1", 3, TaskStatus::Verified),
+        ] {
+            let history = store.check_updates(id).unwrap();
+            assert_eq!(
+                history,
+                [update(1, "cargo test", "cargo test -p b", seq)],
+                "{id}"
+            );
+            let tasks = store.tasks(id).unwrap();
+            assert_eq!(tasks[0].verifier, exits("cargo test -p b"), "{id}");
+            assert_eq!(tasks[0].status, status, "{id}");
+            // Passing before any work did not verify the other.
+            assert_eq!(tasks[1].status, TaskStatus::Open, "{id}");
         }
     }
 

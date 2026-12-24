@@ -289,6 +289,52 @@ pub fn run_shell_until(
     result
 }
 
+/// Longest a command may take to be parsed, a cold shell start included.
+const PARSE_LIMIT: Duration = Duration::from_secs(20);
+
+/// What the shell's parser says is wrong with `command`, without running any of it. None
+/// when it parses, or when the shell could not be asked.
+pub fn syntax_error(command: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        /// The exit code that says the parser found errors.
+        const FOUND: i32 = 3;
+        let command = if powershell().modern {
+            command.to_string()
+        } else {
+            chain_for_classic(command)
+        };
+        // As hex, so nothing in the command is read as part of this script.
+        let hex: String = command.bytes().map(|b| format!("{b:02x}")).collect();
+        let script = format!(
+            "$__mr_h = '{hex}'\n\
+             $__mr_b = New-Object byte[] ($__mr_h.Length / 2)\n\
+             for ($__mr_i = 0; $__mr_i -lt $__mr_b.Length; $__mr_i++) {{ $__mr_b[$__mr_i] = [Convert]::ToByte($__mr_h.Substring(2 * $__mr_i, 2), 16) }}\n\
+             $__mr_t = $null; $__mr_e = $null\n\
+             [void][System.Management.Automation.Language.Parser]::ParseInput([System.Text.Encoding]::UTF8.GetString($__mr_b), [ref]$__mr_t, [ref]$__mr_e)\n\
+             if ($__mr_e.Count -gt 0) {{ $__mr_e | Select-Object -First 3 | ForEach-Object {{ \"line $($_.Extent.StartLineNumber): $($_.Message)\" }}; exit {FOUND} }}"
+        );
+        let out = run_shell(&script, &std::env::temp_dir(), PARSE_LIMIT, 4096).ok()?;
+        (out.exit_code == Some(FOUND)).then(|| out.stdout.trim().to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let out = run_program(
+            "sh",
+            &["-n", "-c", command],
+            &[],
+            &std::env::temp_dir(),
+            PARSE_LIMIT,
+            4096,
+            None,
+        )
+        .ok()?;
+        out.exit_code
+            .is_some_and(|code| code != 0)
+            .then(|| out.stderr.trim().to_string())
+    }
+}
+
 /// Runs `program` with `args` straight, with no shell in between, so nothing in an
 /// argument is read as shell syntax. Output, timeout and cancelling work as for a shell
 /// command.

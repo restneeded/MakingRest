@@ -77,6 +77,17 @@ pub struct Criterion {
     pub verifier: Verifier,
 }
 
+impl Criterion {
+    /// Decides this check another way. A description someone wrote is kept; one made from
+    /// the old verifier is made again from the new one.
+    pub fn replace(&mut self, verifier: Verifier) {
+        if self.description == self.verifier.describe() {
+            self.description = verifier.describe();
+        }
+        self.verifier = verifier;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GoalContract {
     pub goal: String,

@@ -141,7 +141,8 @@ impl Catalog {
                     picture: d["screenshot"].as_str().map(str::to_string),
                 });
             }
-            EventKind::Verification if d["passed"] == true => {
+            // An executor's check that passed before it did anything shows nothing.
+            EventKind::Verification if d["passed"] == true && d["already_passing"] != true => {
                 // The run's own checks count from this claim's round only, whatever they
                 // write to disk as they run. An executor's have to be recent enough.
                 let own = executor == 0;

@@ -98,7 +98,9 @@ pub fn line(event: &Event) -> String {
             d["interrupted"].as_array().map_or(0, Vec::len)
         ),
         EventKind::Verification => {
-            let result = if d["passed"] == true {
+            let result = if d["already_passing"] == true {
+                "passes, but did before the work, so it shows nothing".to_string()
+            } else if d["passed"] == true {
                 "passed".to_string()
             } else if d["trigger"] == "start" {
                 // Before the first step a check is meant to fail.
@@ -117,6 +119,14 @@ pub fn line(event: &Event) -> String {
                 shorten(str_field(d, "check"), 120)
             )
         }
+        EventKind::CheckUpdated => format!(
+            "check #{} changed ({}): {} -> {}. Why: {}",
+            d["task"],
+            str_field(d, "problem"),
+            shorten(str_field(&d["old"], "command"), 120),
+            shorten(str_field(&d["new"], "command"), 120),
+            shorten(str_field(d, "reason"), 200)
+        ),
         EventKind::Checkpoint => {
             let mut out = match d["task"].as_u64() {
                 Some(task) => format!("checkpoint {} after check #{task}", d["checkpoint"]),
@@ -330,6 +340,22 @@ mod tests {
                 json!({"action": "accepted", "items": [{"id": 2, "status": "accepted"}]})
             )),
             "[  5] the person accepted the run, with 1 requirements unproven"
+        );
+    }
+
+    #[test]
+    fn a_changed_check_reads_as_what_it_was_and_is_and_why() {
+        let changed = Event {
+            seq: 7,
+            at_ms: 0,
+            kind: EventKind::CheckUpdated,
+            data: json!({"task": 2, "problem": "stale", "reason": "renamed",
+                "old": {"kind": "command", "command": "cargo test a", "expect_exit": 0},
+                "new": {"kind": "command", "command": "cargo test b", "expect_exit": 0}}),
+        };
+        assert_eq!(
+            line(&changed),
+            "[  7] check #2 changed (stale): cargo test a -> cargo test b. Why: renamed"
         );
     }
 

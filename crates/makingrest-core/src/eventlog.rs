@@ -26,6 +26,10 @@ pub enum EventKind {
     RunResumed,
     /// A check from the goal contract ran.
     Verification,
+    /// A check was changed with `update_check`: `task`, `step`, the `old` and `new`
+    /// verifier, whether it was `malformed` or `stale` (`problem`), the `reason`, and
+    /// whether the new one passed right then (`passes_now`).
+    CheckUpdated,
     /// A check passed (or the run started) and the state was saved, with an optional git
     /// commit.
     Checkpoint,
@@ -193,6 +197,7 @@ fn sync_now(kind: EventKind) -> bool {
             | EventKind::Checkpoint
             | EventKind::Compaction
             | EventKind::Requirements
+            | EventKind::CheckUpdated
     )
 }
 
