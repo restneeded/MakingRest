@@ -138,6 +138,35 @@ pub fn resolve_monitor(choice: &MonitorChoice, monitors: &[Monitor]) -> Resolved
     }
 }
 
+/// The smallest rectangle holding every monitor: the virtual desktop. Its corner is
+/// negative when a monitor sits left of or above the primary. `None` without monitors.
+pub(crate) fn desktop_bounds(monitors: &[Monitor]) -> Option<Rect> {
+    monitors
+        .iter()
+        .map(|m| m.bounds)
+        .reduce(|acc, bounds| acc.union(&bounds))
+}
+
+/// Checks that the outputs a capture path found are the monitors it has to read for
+/// `area`. A monitor with no output would come back as a black hole, and an output with
+/// another rectangle, as when one side is in scaled pixels, would be read at the wrong
+/// offset. Either way the pixels would not be the ones asked for.
+pub(crate) fn outputs_cover(
+    area: Rect,
+    monitors: &[Monitor],
+    outputs: &[Rect],
+) -> Result<(), String> {
+    for m in monitors {
+        if m.bounds.intersect(&area).is_some() && !outputs.contains(&m.bounds) {
+            return Err(format!(
+                "no output matches monitor {}, which is {}",
+                m.index, m.bounds
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Maps a pixel in an image of `area` to the virtual desktop. `image_scale` is image
 /// pixels per desktop pixel, 1.0 for a full size image and less when it was shrunk.
 /// `area` may start at a negative point when the monitor is left of or above the primary.
@@ -303,5 +332,58 @@ mod tests {
         assert_eq!(local, Rect::new(120, 0, 280, 300));
         // A window wholly on the other monitor.
         assert_eq!(clip_to_monitor(Rect::new(0, 0, 500, 500), second), None);
+    }
+
+    #[test]
+    fn windows_over_a_left_or_top_edge_are_clipped_at_the_right_offset() {
+        let layout = left_of_primary();
+        // Half on the left monitor, half on the primary.
+        let window = Rect::new(-200, 100, 400, 300);
+        assert_eq!(
+            clip_to_monitor(window, layout[0].bounds),
+            Some((Rect::new(200, 0, 200, 300), Rect::new(0, 100, 200, 300)))
+        );
+        assert_eq!(
+            clip_to_monitor(window, layout[1].bounds),
+            Some((Rect::new(0, 0, 200, 300), Rect::new(-200, 100, 200, 300)))
+        );
+        // Across the edge between the primary and the monitor above it.
+        let window = Rect::new(50, -100, 300, 250);
+        let layout = stacked();
+        assert_eq!(
+            clip_to_monitor(window, layout[0].bounds),
+            Some((Rect::new(0, 100, 300, 150), Rect::new(50, 0, 300, 150)))
+        );
+        assert_eq!(
+            clip_to_monitor(window, layout[1].bounds),
+            Some((Rect::new(0, 0, 300, 100), Rect::new(50, -100, 300, 100)))
+        );
+    }
+
+    #[test]
+    fn the_desktop_spans_monitors_left_of_and_above_the_primary() {
+        assert_eq!(
+            desktop_bounds(&left_of_primary()),
+            Some(Rect::new(-2560, -360, 4480, 1440))
+        );
+        assert_eq!(
+            desktop_bounds(&stacked()),
+            Some(Rect::new(0, -1080, 2880, 3000))
+        );
+        assert_eq!(desktop_bounds(&[]), None);
+    }
+
+    #[test]
+    fn outputs_must_match_every_monitor_the_area_touches() {
+        let layout = left_of_primary();
+        let (primary, left) = (layout[0].bounds, layout[1].bounds);
+        let across = Rect::new(-100, 0, 200, 200);
+        assert!(outputs_cover(across, &layout, &[primary, left]).is_ok());
+        // A monitor desktop duplication cannot see would be left black.
+        assert!(outputs_cover(across, &layout, &[primary]).is_err());
+        assert!(outputs_cover(Rect::new(10, 10, 50, 50), &layout, &[primary]).is_ok());
+        // The left monitor at 125 percent, in scaled pixels instead of physical ones.
+        let scaled = Rect::new(-2048, -288, 2048, 1152);
+        assert!(outputs_cover(across, &layout, &[primary, scaled]).is_err());
     }
 }

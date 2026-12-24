@@ -251,6 +251,10 @@ impl DesktopReply {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct View {
     window: Option<u64>,
+    /// Where the window's own corner was then. It is not the corner of `area` when the
+    /// window reaches past the chosen monitor or off the desktop, which the picture is
+    /// cut to.
+    corner: Option<(i32, i32)>,
     /// The desktop rectangle the screenshot covers.
     area: Rect,
     /// The rectangle the image was cropped to, which is what its pixels refer to. Equal
@@ -510,7 +514,7 @@ impl DesktopSession {
         let mut specs = vec![
             spec(
                 SCREENSHOT_TOOL,
-                "Capture an approved window and look at it. The image is shrunk to a size models read well; later click, scroll, and drag coordinates are pixels in this image. Give x, y, width, and height to zoom into part of the last screenshot instead: the full resolution pixels of that part are shown, and click coordinates then refer to the zoomed image.",
+                "Capture an approved window and look at it. The image is shrunk to a size models read well; later click, scroll, and drag coordinates are pixels in this image. Give x, y, width, and height to zoom into part of the last screenshot instead: the full resolution pixels of that part are shown for reading, and click coordinates keep referring to the full screenshot.",
                 json!({
                     "window": window,
                     "x": {"type": "integer", "description": "Left edge of the part to zoom into, in the pixels of the last screenshot."},
@@ -785,6 +789,54 @@ impl DesktopSession {
         Ok((capture, Some(window)))
     }
 
+    /// Captures what a zoom should cut its part from: the window the last screenshot
+    /// showed, since that is what the region was measured in, even when another approved
+    /// window has come to the front since.
+    fn capture_again(
+        &mut self,
+        view: View,
+        title: Option<&str>,
+    ) -> Result<(Capture, Option<WindowInfo>), ControlError> {
+        let Some(id) = view.window else {
+            return self.capture(title);
+        };
+        let window = self
+            .guard
+            .approved_windows()?
+            .into_iter()
+            .find(|w| w.id == id)
+            .ok_or_else(|| {
+                ControlError::NotFound(
+                    "the window in the last screenshot is gone. Take a new screenshot first".into(),
+                )
+            })?;
+        if let Some(title) = title
+            && !window.title.to_lowercase().contains(&title.to_lowercase())
+        {
+            return Err(ControlError::Failed(format!(
+                "the last screenshot was of \"{}\", not \"{title}\". Take a screenshot of \"{title}\" first, then zoom into it",
+                window.title
+            )));
+        }
+        let capture = self.guard.capture(&CaptureTarget::Window(id))?;
+        Ok((capture, Some(window)))
+    }
+
+    /// Where a window's corner was when `area` was captured from it.
+    fn corner_at_capture(&mut self, window: &WindowInfo, area: Rect) -> (i32, i32) {
+        let holds = |b: Rect| b.intersect(&area) == Some(area);
+        if holds(window.bounds) {
+            return (window.bounds.x, window.bounds.y);
+        }
+        // It moved between being listed and being captured.
+        self.guard
+            .approved_windows()
+            .ok()
+            .and_then(|all| all.into_iter().find(|w| w.id == window.id))
+            .filter(|now| holds(now.bounds))
+            .map_or((area.x, area.y), |now| (now.bounds.x, now.bounds.y))
+    }
+
     /// Captures for a visual check and saves the full size frame next to the screenshots.
     pub fn capture_for_check(
         &mut self,
@@ -877,33 +929,38 @@ impl DesktopSession {
 
     /// Captures a window and shows it to the model. `region` is in the pixels of the last
     /// screenshot, so a model can zoom into a part it wants to read more closely; the
-    /// full resolution pixels of that part are shown and click coordinates then refer to
-    /// the zoomed image.
+    /// full resolution pixels of that part are shown, and click coordinates keep
+    /// referring to the full screenshot.
     fn screenshot_of(
         &mut self,
         title: Option<&str>,
         region: Option<Rect>,
     ) -> Result<DesktopReply, ControlError> {
-        let (mut capture, window) = self.capture(title)?;
-        // Where the window sits now, which is where the points of this image land.
-        let origin = self.origin_of(capture.area, window.as_ref().map(|w| w.id));
+        let zoom = region.zip(self.view);
+        let (mut capture, window) = match zoom {
+            Some((_, view)) => self.capture_again(view, title)?,
+            None => self.capture(title)?,
+        };
         let hash = capture.frame.screen_hash();
-        let (shown, frame) = match region {
+        let (shown, frame) = match zoom {
             // The capture is not needed after this, so its frame is moved, not copied.
             None => (capture.area, std::mem::take(&mut capture.frame)),
-            Some(wanted) => {
+            Some((wanted, view)) => {
                 let area = capture.area;
-                let requested = Rect::new(
-                    origin.0
-                        + (wanted.x as f64 / self.view.map_or(1.0, |v| v.scale)).round() as i32,
-                    origin.1
-                        + (wanted.y as f64 / self.view.map_or(1.0, |v| v.scale)).round() as i32,
-                    ((wanted.width as f64 / self.view.map_or(1.0, |v| v.scale)).round() as u32)
-                        .max(1),
-                    ((wanted.height as f64 / self.view.map_or(1.0, |v| v.scale)).round() as u32)
-                        .max(1),
-                );
-                let Some(part) = requested.intersect(&area) else {
+                let part = wanted
+                    .intersect(&Rect::new(0, 0, view.width, view.height))
+                    .and_then(|inside| {
+                        let (x, y) = self.origin_of(view);
+                        let full = |v: u32| (v as f64 / view.scale).round();
+                        Rect::new(
+                            x + full(inside.x as u32) as i32,
+                            y + full(inside.y as u32) as i32,
+                            (full(inside.width) as u32).max(1),
+                            (full(inside.height) as u32).max(1),
+                        )
+                        .intersect(&area)
+                    });
+                let Some(part) = part else {
                     return Err(ControlError::Failed(format!(
                         "the region {wanted} is outside the last screenshot"
                     )));
@@ -944,6 +1001,9 @@ impl DesktopSession {
         } else {
             let view = View {
                 window: window.as_ref().map(|w| w.id),
+                corner: window
+                    .as_ref()
+                    .map(|w| self.corner_at_capture(w, capture.area)),
                 area: capture.area,
                 shown,
                 scale,
@@ -1024,21 +1084,25 @@ impl DesktopSession {
         })
     }
 
-    /// Where a captured area sits on the desktop now: its own origin, unless it is a
-    /// window that has moved since, in which case the window's new position is used.
-    fn origin_of(&mut self, area: Rect, window: Option<u64>) -> (i32, i32) {
-        if let Some(id) = window
+    /// Where the area a screenshot covers sits on the desktop now: where it was, plus
+    /// however far its window has moved since.
+    fn origin_of(&mut self, view: View) -> (i32, i32) {
+        let area = view.area;
+        if let Some((id, corner)) = view.window.zip(view.corner)
             && let Ok(windows) = self.guard.approved_windows()
             && let Some(now) = windows.into_iter().find(|w| w.id == id)
         {
-            return (now.bounds.x, now.bounds.y);
+            return (
+                area.x + now.bounds.x - corner.0,
+                area.y + now.bounds.y - corner.1,
+            );
         }
         (area.x, area.y)
     }
 
     /// Where a desktop point is in a screenshot's pixels, or None when it is outside it.
     fn view_point(&mut self, view: View, x: i32, y: i32) -> Option<(i64, i64)> {
-        let (origin_x, origin_y) = self.origin_of(view.area, view.window);
+        let (origin_x, origin_y) = self.origin_of(view);
         let offset = (view.shown.x - view.area.x, view.shown.y - view.area.y);
         let vx = ((x - origin_x - offset.0) as f64 * view.scale).round() as i64;
         let vy = ((y - origin_y - offset.1) as f64 * view.scale).round() as i64;
@@ -1073,7 +1137,7 @@ impl DesktopSession {
         let key = ListingKey {
             window,
             pixels: self.shot_pixels,
-            origin: self.origin_of(view.area, view.window),
+            origin: self.origin_of(view),
             width: view.width,
             height: view.height,
         };
@@ -1197,7 +1261,7 @@ impl DesktopSession {
         }
         // The image may show a zoomed part of the window. Its top left sits at an offset
         // inside the window, and that offset moves with the window.
-        let (origin_x, origin_y) = self.origin_of(view.area, view.window);
+        let (origin_x, origin_y) = self.origin_of(view);
         let offset = (view.shown.x - view.area.x, view.shown.y - view.area.y);
         Ok((
             origin_x + offset.0 + (x as f64 / view.scale).round() as i32,
@@ -1446,8 +1510,14 @@ impl DesktopSession {
         let (x, y) = match self.target(args) {
             Ok(p) => p,
             Err(_) if args.get("x").is_none() && args.get("element").is_none() => {
-                // No point given: scroll in the middle of the front most approved window.
-                self.pick(None)?.bounds.center()
+                // No point given: scroll in the middle of the front most approved window,
+                // or of the part of it on the chosen monitor.
+                let bounds = self.pick(None)?.bounds;
+                self.guard
+                    .monitor_area()?
+                    .and_then(|area| bounds.intersect(&area))
+                    .unwrap_or(bounds)
+                    .center()
             }
             Err(e) => return Err(e),
         };
@@ -2282,6 +2352,177 @@ mod tests {
         );
         // A partial region is an error rather than a silent full screenshot.
         assert!(!s.call("screenshot", &json!({"x": 0, "y": 0})).ok);
+    }
+
+    fn monitor(index: usize, bounds: Rect, scale: f64) -> makingrest_control::Monitor {
+        makingrest_control::Monitor {
+            index,
+            name: format!("M{index}"),
+            friendly_name: String::new(),
+            id: format!("id-{index}"),
+            bounds,
+            work_area: bounds,
+            scale,
+            primary: bounds.x == 0 && bounds.y == 0,
+        }
+    }
+
+    /// A primary monitor with one at 150 percent to its left and one above it.
+    fn on_monitors(
+        windows: Vec<FakeWindow>,
+        approval: Approval,
+        choice: &str,
+    ) -> (DesktopSession, FakeDesktop, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDesktop::new(windows);
+        fake.set_monitors(vec![
+            monitor(0, Rect::new(-2560, -200, 2560, 1440), 1.5),
+            monitor(1, Rect::new(0, -1080, 1920, 1080), 1.0),
+            monitor(2, Rect::new(0, 0, 1920, 1080), 1.0),
+        ]);
+        let scope = Scope {
+            approvals: vec![approval],
+            allow_control: true,
+            monitor: makingrest_control::MonitorChoice::parse(choice),
+        };
+        let s = DesktopSession::new(
+            Box::new(fake.clone()),
+            DesktopSettings::new(scope),
+            StopSignal::new(),
+            dir.path().join("screens"),
+            dir.path(),
+            true,
+        );
+        (s, fake, dir)
+    }
+
+    fn last_click(fake: &FakeDesktop) -> (i32, i32) {
+        fake.actions()
+            .into_iter()
+            .rev()
+            .find_map(|a| match a {
+                Action::Click { x, y, .. } => Some((x, y)),
+                _ => None,
+            })
+            .expect("a click reached the desktop")
+    }
+
+    #[test]
+    fn a_window_cut_to_one_monitor_is_clicked_and_zoomed_where_it_was_shown() {
+        // The window crosses the primary's left and top edges, so its corner is on neither
+        // the picture nor the primary.
+        for (choice, area) in [
+            ("primary", Rect::new(0, 0, 450, 400)),
+            ("0", Rect::new(-150, -100, 150, 500)),
+            ("1", Rect::new(0, -100, 450, 100)),
+        ] {
+            let game = FakeWindow::new(1, "Game", Rect::new(-150, -100, 600, 500));
+            let (mut s, fake, _dir) =
+                on_monitors(vec![game], Approval::Title("game".into()), choice);
+            let shot = s.call("screenshot", &json!({}));
+            assert!(shot.ok, "{}", shot.content);
+            assert_eq!(shot.extra["area"], json!(area), "{choice}");
+            let zoom = s.call(
+                "screenshot",
+                &json!({"x": 20, "y": 0, "width": 120, "height": 100}),
+            );
+            assert!(zoom.ok, "{}", zoom.content);
+            assert_eq!(
+                zoom.extra["shown"],
+                json!(Rect::new(area.x + 20, area.y, 120, 100)),
+                "{choice}"
+            );
+            let click = s.call("click", &json!({"x": 30, "y": 40, "look": false}));
+            assert!(click.ok, "{choice}: {}", click.content);
+            assert_eq!(last_click(&fake), (area.x + 30, area.y + 40), "{choice}");
+        }
+    }
+
+    #[test]
+    fn listed_elements_of_a_cut_window_are_placed_in_the_picture() {
+        let game = FakeWindow::new(1, "Game", Rect::new(-150, 100, 600, 400));
+        let (cx, cy) = game.close_button().center();
+        let (mut s, _, _dir) = on_monitors(vec![game], Approval::Title("game".into()), "primary");
+        let shot = s.call("screenshot", &json!({}));
+        // The picture starts at (0, 100) on the desktop.
+        let at = format!("button \"Done\" at ({cx}, {})", cy - 100);
+        assert!(shot.content.contains(&at), "{at}: {}", shot.content);
+    }
+
+    #[test]
+    fn a_shrunk_screenshot_of_a_left_monitor_maps_back() {
+        let (mut s, fake, _dir) = on_monitors(
+            vec![FakeWindow::new(
+                1,
+                "Game",
+                Rect::new(-2560, -200, 2560, 1440),
+            )],
+            Approval::FullDesktop,
+            "0",
+        );
+        let shot = s.call("screenshot", &json!({}));
+        assert!(shot.ok, "{}", shot.content);
+        assert_eq!(
+            shot.extra["area"],
+            json!(Rect::new(-2560, -200, 2560, 1440))
+        );
+        assert_eq!(shot.extra["scale"], 0.5);
+        let zoom = s.call(
+            "screenshot",
+            &json!({"x": 640, "y": 100, "width": 200, "height": 100}),
+        );
+        assert_eq!(zoom.extra["shown"], json!(Rect::new(-1280, 0, 400, 200)));
+        let click = s.call("click", &json!({"x": 100, "y": 50, "look": false}));
+        assert!(click.ok, "{}", click.content);
+        assert_eq!(last_click(&fake), (-2360, -100));
+    }
+
+    #[test]
+    fn a_zoom_cuts_from_the_window_the_last_screenshot_showed() {
+        // With the full desktop approved, and with another approved window in front.
+        for approval in [
+            Approval::FullDesktop,
+            Approval::ProcessName("fake.exe".into()),
+        ] {
+            let (mut s, _, _dir) = on_monitors(
+                vec![
+                    FakeWindow::new(1, "Editor", Rect::new(100, 100, 500, 400)),
+                    FakeWindow::new(2, "Game", Rect::new(-900, 300, 500, 400)),
+                ],
+                approval,
+                "all",
+            );
+            assert!(s.call("screenshot", &json!({"window": "Game"})).ok);
+            let part = json!({"x": 50, "y": 60, "width": 200, "height": 100});
+            let zoom = s.call("screenshot", &part);
+            assert!(zoom.ok, "{}", zoom.content);
+            assert_eq!(zoom.extra["shown"], json!(Rect::new(-850, 360, 200, 100)));
+            // A region measured in one window says nothing about another.
+            let mut other = part.clone();
+            other["window"] = json!("Editor");
+            let refused = s.call("screenshot", &other);
+            assert!(!refused.ok, "{}", refused.content);
+            assert!(
+                refused.content.contains("was of \"Game\""),
+                "{}",
+                refused.content
+            );
+        }
+    }
+
+    #[test]
+    fn scrolling_without_a_point_stays_on_the_chosen_monitor() {
+        // The middle of the whole window is on the left monitor.
+        let game = FakeWindow::new(1, "Game", Rect::new(-500, 100, 700, 400));
+        let (mut s, fake, _dir) =
+            on_monitors(vec![game], Approval::Title("game".into()), "primary");
+        let scroll = s.call("scroll", &json!({"dy": 3, "look": false}));
+        assert!(scroll.ok, "{}", scroll.content);
+        assert!(
+            fake.actions()
+                .iter()
+                .any(|a| matches!(a, Action::Scroll { x: 100, y: 300, .. }))
+        );
     }
 
     #[test]

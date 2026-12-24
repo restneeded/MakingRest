@@ -13,11 +13,12 @@
 //! Every frame is in physical desktop pixels, so frame pixel (0, 0) is the top left of
 //! the area it covers and the two map one to one.
 
-use super::{hwnd, list_monitors, make_dpi_aware, window_bounds};
-use crate::{Capture, CaptureTarget, ControlError, Frame, Rect};
+use super::{hwnd, list_monitors, window_bounds};
+use crate::monitors::{desktop_bounds, outputs_cover};
+use crate::{Capture, CaptureTarget, ControlError, Frame, Monitor, Rect, clip_to_monitor};
 use std::ffi::c_void;
 use std::time::Duration;
-use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -32,9 +33,14 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
     CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetWindowDC,
-    HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
+    HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, ReleaseDC, SRCCOPY,
+    SelectObject,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_PER_MONITOR_AWARE, GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor,
+    GetDpiForWindow, GetWindowDpiAwarenessContext, MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow};
 use windows::core::Interface;
 
@@ -85,20 +91,17 @@ impl Capturer {
     }
 
     pub(crate) fn capture(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError> {
-        make_dpi_aware();
         match target {
             CaptureTarget::Window(id) => self.capture_window(*id),
             CaptureTarget::Desktop => {
                 let monitors = list_monitors()?;
-                let area = monitors
-                    .iter()
-                    .skip(1)
-                    .fold(monitors[0].bounds, |acc, m| acc.union(&m.bounds));
-                self.capture_area(area)
+                self.capture_area(desktop_bounds(&monitors).unwrap_or_default())
             }
             CaptureTarget::Monitor(n) => {
                 let monitors = list_monitors()?;
-                let m = monitors.get(*n).ok_or_else(|| {
+                // By its number, not its place in the list: a monitor that could not be
+                // read is left out of the list, and the ones after it keep their numbers.
+                let m = monitors.iter().find(|m| m.index == *n).ok_or_else(|| {
                     ControlError::NotFound(format!(
                         "monitor {n}. This machine has {} monitor(s), numbered from 0",
                         monitors.len()
@@ -118,10 +121,7 @@ impl Capturer {
             return Err(ControlError::Failed("the area to capture is empty".into()));
         }
         let monitors = list_monitors()?;
-        let desktop = monitors
-            .iter()
-            .skip(1)
-            .fold(monitors[0].bounds, |acc, m| acc.union(&m.bounds));
+        let desktop = desktop_bounds(&monitors).unwrap_or_default();
         let Some(area) = area.intersect(&desktop) else {
             return Err(ControlError::Failed(format!(
                 "{area} is off the desktop, which is {desktop}"
@@ -133,7 +133,7 @@ impl Capturer {
                 "{area} is {pixels} pixels, more than this build will capture. Capture a window or a monitor instead"
             )));
         }
-        let (frame, method) = match self.dxgi_capture(area) {
+        let (frame, method) = match self.dxgi_capture(area, &monitors) {
             Ok(frame) => (frame, "dxgi"),
             Err(dxgi_error) => match gdi_screen(area) {
                 Ok(frame) => (frame, "gdi"),
@@ -167,9 +167,9 @@ impl Capturer {
         let bounds = window_bounds(h)
             .ok_or_else(|| ControlError::Failed("could not read the window's position".into()))?;
         match print_window(id, bounds) {
-            Ok(frame) if !looks_blank(&frame) => Ok(Capture {
+            Ok((frame, area)) if !looks_blank(&frame) => Ok(Capture {
                 frame,
-                area: bounds,
+                area,
                 method: "print_window".into(),
             }),
             _ => {
@@ -189,7 +189,7 @@ impl Capturer {
     /// the supervisor both want "what does the screen look like now" more often than they
     /// need a new duplication, and asking for a second one within a few milliseconds
     /// costs far more than it tells.
-    fn dxgi_capture(&mut self, area: Rect) -> Result<Frame, String> {
+    fn dxgi_capture(&mut self, area: Rect, monitors: &[Monitor]) -> Result<Frame, String> {
         if let Some(frame) = self.last.fresh(area) {
             return Ok(frame);
         }
@@ -226,32 +226,23 @@ impl Capturer {
         if wanted.is_empty() {
             return Err("no monitor output covers that area".into());
         }
+        let outputs: Vec<Rect> = wanted.iter().map(|(.., bounds)| *bounds).collect();
+        outputs_cover(area, monitors, &outputs)?;
         // One monitor holding the whole area, the usual case, gives the frame as it is
         // read. Only an area across monitors is put together from pieces.
         let mut out: Option<Frame> = None;
         let single = wanted.len() == 1;
         for (adapter, output, bounds) in wanted {
-            let Some(part) = bounds.intersect(&area) else {
+            let Some((local, part)) = clip_to_monitor(bounds, area) else {
                 continue;
             };
-            let local = Rect::new(
-                part.x - bounds.x,
-                part.y - bounds.y,
-                part.width,
-                part.height,
-            );
             let piece = self.frame_of(&adapter, &output, bounds, local)?;
             if single && piece.width == area.width && piece.height == area.height {
                 out = Some(piece);
             } else {
                 let whole = out
                     .get_or_insert_with(|| Frame::solid(area.width, area.height, [0, 0, 0, 255]));
-                blit(
-                    whole,
-                    &piece,
-                    (part.x - area.x) as u32,
-                    (part.y - area.y) as u32,
-                );
+                paste(whole, area, &piece, part);
             }
             covered += part.width as u64 * part.height as u64;
         }
@@ -462,7 +453,14 @@ impl OutputDuplication {
             self.context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(|e| FrameError::from(format!("Map: {e}")))?;
-            let (w, h) = (desc.Width.min(bounds.width), desc.Height.min(bounds.height));
+            let (w, h) = (desc.Width, desc.Height);
+            if (w, h) != (bounds.width, bounds.height) {
+                // `part` counts in the monitor's pixels, so in a frame of another size it
+                // would be some other part of the screen.
+                return Err(FrameError::from(format!(
+                    "the duplicated frame is {w}x{h}, but the monitor is {bounds}"
+                )));
+            }
             let base = mapped.pData as *const u8;
             let pitch = mapped.RowPitch as usize;
             let line = |row: usize, from: usize, pixels: usize| {
@@ -620,38 +618,111 @@ fn gdi_screen(area: Rect) -> Result<Frame, String> {
     }
 }
 
-/// Asks the window to draw itself into a bitmap, then crops to its visible frame.
-fn print_window(id: u64, bounds: Rect) -> Result<Frame, String> {
+/// The size a window draws itself at when Windows scales the result for it, or `None` when
+/// it draws in the monitor's own pixels. A window that is not per monitor DPI aware draws
+/// at its own DPI, so on a monitor with another scale its drawing is smaller or larger
+/// than the rectangle it covers.
+fn own_size(h: HWND, width: u32, height: u32) -> Option<(u32, u32)> {
+    unsafe {
+        let awareness = GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(h));
+        if awareness == DPI_AWARENESS_PER_MONITOR_AWARE {
+            return None;
+        }
+        let own = GetDpiForWindow(h);
+        let (mut shown, mut y) = (0u32, 0u32);
+        let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut shown, &mut y).ok()?;
+        scaled_size(width, height, own, shown)
+    }
+}
+
+/// `width` by `height` on a monitor at `shown` DPI, as drawn at `own` DPI. `None` when the
+/// two are the same.
+fn scaled_size(width: u32, height: u32, own: u32, shown: u32) -> Option<(u32, u32)> {
+    if own == 0 || shown == 0 || own == shown {
+        return None;
+    }
+    let scale = |v: u32| ((v as f64 * own as f64 / shown as f64).round() as u32).max(1);
+    Some((scale(width), scale(height)))
+}
+
+/// The window's drawing at the `full` size it has on screen. `drawn` holds the larger of
+/// `full` and `own`, and which of the two the drawing really fills shows in the pixels:
+/// what lies past the smaller one is untouched when that is the size it was drawn at.
+fn at_screen_size(drawn: Frame, full: (u32, u32), own: (u32, u32)) -> Result<Frame, String> {
+    let crop = |(w, h): (u32, u32)| drawn.crop(Rect::new(0, 0, w, h)).map_err(|e| e.to_string());
+    let small = (full.0.min(own.0), full.1.min(own.1));
+    let stride = drawn.width as usize * 4;
+    let black = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0]);
+    let past_is_untouched = drawn.rgba.chunks_exact(stride).enumerate().all(|(y, row)| {
+        let from = if y < small.1 as usize {
+            small.0 as usize * 4
+        } else {
+            0
+        };
+        black(&row[from..])
+    });
+    let own_is_smaller = own.0 < full.0;
+    let filled = if past_is_untouched == own_is_smaller {
+        own
+    } else {
+        full
+    };
+    let frame = crop(filled)?;
+    Ok(if filled == full {
+        frame
+    } else {
+        frame.resized(full.0, full.1)
+    })
+}
+
+/// Asks the window to draw itself into a bitmap, then crops to its visible frame. Returns
+/// the frame and the desktop rectangle it shows.
+fn print_window(id: u64, bounds: Rect) -> Result<(Frame, Rect), String> {
     let h = hwnd(id);
     unsafe {
         let mut full = RECT::default();
         GetWindowRect(h, &mut full).map_err(|e| e.to_string())?;
-        let (w, hgt) = (full.right - full.left, full.bottom - full.top);
-        if w <= 0 || hgt <= 0 {
+        let full = super::rect_of(full);
+        if full.is_empty() {
             return Err("the window has no size".into());
         }
+        let own = own_size(h, full.width, full.height);
+        let (w, hgt) = own.map_or((full.width, full.height), |(w, hgt)| {
+            (w.max(full.width), hgt.max(full.height))
+        });
+        let (local, area) = clip_to_monitor(full, bounds)
+            .ok_or("the window's frame is outside its own rectangle")?;
         let window_dc = GetWindowDC(Some(h));
         if window_dc.is_invalid() {
             return Err("GetWindowDC failed".into());
         }
         let result = (|| {
-            let bmp = GdiBitmap::new(window_dc, w, hgt)?;
+            let bmp = GdiBitmap::new(window_dc, w as i32, hgt as i32)?;
             if !PrintWindow(h, bmp.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() {
                 return Err("PrintWindow failed".to_string());
             }
-            let frame = bmp.read()?;
-            frame
-                .crop(Rect::new(
-                    bounds.x - full.left,
-                    bounds.y - full.top,
-                    bounds.width,
-                    bounds.height,
-                ))
-                .map_err(|e| e.to_string())
+            let mut frame = bmp.read()?;
+            if let Some(own) = own {
+                frame = at_screen_size(frame, (full.width, full.height), own)?;
+            }
+            let frame = frame.crop(local).map_err(|e| e.to_string())?;
+            Ok((frame, area))
         })();
         ReleaseDC(Some(h), window_dc);
         result
     }
+}
+
+/// Puts `piece`, the pixels of the desktop rectangle `part`, where it belongs in `whole`,
+/// a frame of the desktop rectangle `area`. `part` lies inside `area`.
+fn paste(whole: &mut Frame, area: Rect, piece: &Frame, part: Rect) {
+    blit(
+        whole,
+        piece,
+        (part.x - area.x) as u32,
+        (part.y - area.y) as u32,
+    );
 }
 
 fn blit(dst: &mut Frame, src: &Frame, x: u32, y: u32) {
@@ -664,5 +735,84 @@ fn blit(dst: &mut Frame, src: &Frame, x: u32, y: u32) {
         let s = (row as usize) * (src.width as usize) * 4;
         let d = ((dy as usize) * (dst.width as usize) + x as usize) * 4;
         dst.rgba[d..d + w * 4].copy_from_slice(&src.rgba[s..s + w * 4]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame of the desktop rectangle `at`, where every pixel's color says where on the
+    /// desktop it is.
+    fn painted(at: Rect) -> Frame {
+        let mut rgba = Vec::new();
+        for y in at.y..at.bottom() {
+            for x in at.x..at.right() {
+                rgba.extend([(x & 0xFF) as u8, (y & 0xFF) as u8, 200, 255]);
+            }
+        }
+        Frame::new(at.width, at.height, rgba).unwrap()
+    }
+
+    #[test]
+    fn an_area_across_monitors_is_put_together_in_place() {
+        // One monitor left of the primary and one above it, with a corner nothing covers.
+        let monitors = [
+            Rect::new(0, 0, 160, 100),
+            Rect::new(-120, -30, 120, 90),
+            Rect::new(20, -80, 100, 80),
+        ];
+        let area = Rect::new(-50, -40, 120, 90);
+        let mut whole = Frame::solid(area.width, area.height, [0, 0, 0, 255]);
+        for bounds in monitors {
+            let (local, part) = clip_to_monitor(bounds, area).unwrap();
+            let piece = painted(bounds).crop(local).unwrap();
+            paste(&mut whole, area, &piece, part);
+        }
+        let expected = painted(area);
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                let (fx, fy) = ((x - area.x) as u32, (y - area.y) as u32);
+                let want = if monitors.iter().any(|m| m.contains(x, y)) {
+                    expected.pixel(fx, fy)
+                } else {
+                    Some([0, 0, 0, 255])
+                };
+                assert_eq!(whole.pixel(fx, fy), want, "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_drawn_at_its_own_scale_is_brought_to_its_size_on_screen() {
+        assert_eq!(scaled_size(300, 150, 96, 144), Some((200, 100)));
+        assert_eq!(scaled_size(200, 100, 144, 96), Some((300, 150)));
+        assert_eq!(scaled_size(200, 100, 144, 144), None);
+
+        let left = [200, 0, 0, 255];
+        let right = [0, 0, 200, 255];
+        // A `w` by `h` drawing, red on the left and blue on the right, in a larger bitmap.
+        let drawing = |bitmap: (u32, u32), w: u32, h: u32| {
+            let mut f = Frame::solid(bitmap.0, bitmap.1, [0, 0, 0, 255]);
+            f.fill(Rect::new(0, 0, w / 2, h), left);
+            f.fill(Rect::new((w / 2) as i32, 0, w / 2, h), right);
+            f
+        };
+        // (size on screen, size at the window's own DPI)
+        for (full, own) in [((300, 150), (200, 100)), ((200, 100), (300, 150))] {
+            let bitmap = (300, 150);
+            for (w, h) in [full, own] {
+                let f = at_screen_size(drawing(bitmap, w, h), full, own).unwrap();
+                assert_eq!((f.width, f.height), full);
+                assert_eq!(f.pixel(0, 0), Some(left), "{full:?} drawn at {w}x{h}");
+                assert_eq!(
+                    f.pixel(full.0 - 1, full.1 - 1),
+                    Some(right),
+                    "{full:?} drawn at {w}x{h}"
+                );
+                assert_eq!(f.pixel(full.0 / 2 - 2, 0), Some(left));
+                assert_eq!(f.pixel(full.0 / 2 + 1, 0), Some(right));
+            }
+        }
     }
 }

@@ -9,7 +9,9 @@
 //!
 //! The process is made per monitor DPI aware (version 2) when the backend starts, so
 //! window rectangles, capture sizes, and mouse positions all use the same physical pixels
-//! on every monitor, whatever its scaling.
+//! on every monitor, whatever its scaling. A host program may have fixed another awareness
+//! for the process before that, so every call that reads or uses a position also switches
+//! its own thread for as long as it runs.
 
 mod capture;
 mod identify;
@@ -42,8 +44,8 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
-    SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor,
+    MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_BACK,
@@ -85,6 +87,28 @@ fn failed(what: &str, e: windows::core::Error) -> ControlError {
 pub(crate) fn make_dpi_aware() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+/// Physical pixels on this thread until it is dropped, even in a process whose own DPI
+/// awareness was fixed to something else before the backend started. Without it Windows
+/// hands such a process scaled rectangles, which are wrong by a different factor on each
+/// monitor.
+pub(crate) struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
+
+impl PhysicalPixels {
+    pub(crate) fn enter() -> Self {
+        make_dpi_aware();
+        Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
+    }
+}
+
+impl Drop for PhysicalPixels {
+    fn drop(&mut self) {
+        // Null means the switch failed, so there is nothing to put back.
+        if !self.0.0.is_null() {
+            unsafe { SetThreadDpiAwarenessContext(self.0) };
+        }
     }
 }
 
@@ -258,7 +282,7 @@ unsafe extern "system" fn collect_monitor(m: HMONITOR, _: HDC, _: *mut RECT, dat
 }
 
 pub(crate) fn list_monitors() -> Result<Vec<Monitor>, ControlError> {
-    make_dpi_aware();
+    let _pixels = PhysicalPixels::enter();
     let mut handles: Vec<HMONITOR> = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(
@@ -317,6 +341,7 @@ impl Desktop for WindowsDesktop {
     }
 
     fn windows(&mut self) -> Result<Vec<WindowInfo>, ControlError> {
+        let _pixels = PhysicalPixels::enter();
         let mut handles: Vec<HWND> = Vec::new();
         unsafe {
             EnumWindows(
@@ -333,6 +358,7 @@ impl Desktop for WindowsDesktop {
     }
 
     fn window_at(&mut self, x: i32, y: i32) -> Result<Option<u64>, ControlError> {
+        let _pixels = PhysicalPixels::enter();
         let h = unsafe { WindowFromPoint(POINT { x, y }) };
         if h.is_invalid() {
             return Ok(None);
@@ -413,16 +439,19 @@ impl Desktop for WindowsDesktop {
     }
 
     fn capture(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError> {
+        let _pixels = PhysicalPixels::enter();
         self.capturer.capture(target)
     }
 
     fn perform(&mut self, action: &Action) -> Result<(), ControlError> {
+        let _pixels = PhysicalPixels::enter();
         // Keys are interpreted with the keyboard layout of the window that has focus.
         let focus = unsafe { GetForegroundWindow() };
         input::perform(action, (!focus.is_invalid()).then_some(focus))
     }
 
     fn ui_tree(&mut self, window: u64, limits: TreeLimits) -> Result<UiNode, ControlError> {
+        let _pixels = PhysicalPixels::enter();
         self.uia()?.tree(hwnd(window), limits)
     }
 
@@ -431,7 +460,7 @@ impl Desktop for WindowsDesktop {
     }
 
     fn identify(&mut self, duration: std::time::Duration) -> Result<(), ControlError> {
-        make_dpi_aware();
+        let _pixels = PhysicalPixels::enter();
         let monitors = list_monitors()?;
         identify::identify(&monitors, duration)
     }
@@ -509,5 +538,205 @@ pub(crate) fn stop_hotkey(watch: &mut HotkeyWatch) {
     }
     if let Some(handle) = watch.handle.take() {
         let _ = handle.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Frame;
+    use windows::Win32::UI::HiDpi::{
+        AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_UNAWARE, GetThreadDpiAwarenessContext,
+    };
+
+    #[test]
+    fn positions_are_physical_whatever_awareness_the_thread_has() {
+        // A session with no display has nothing to compare.
+        let Ok(aware) = list_monitors() else { return };
+        unsafe {
+            let before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+            let inside = {
+                let _pixels = PhysicalPixels::enter();
+                GetThreadDpiAwarenessContext()
+            };
+            let monitors = list_monitors().unwrap();
+            let after = GetThreadDpiAwarenessContext();
+            SetThreadDpiAwarenessContext(before);
+            assert!(
+                AreDpiAwarenessContextsEqual(inside, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+                    .as_bool()
+            );
+            assert_eq!(monitors, aware);
+            assert!(
+                AreDpiAwarenessContextsEqual(after, DPI_AWARENESS_CONTEXT_UNAWARE).as_bool(),
+                "the thread gets its own awareness back"
+            );
+        }
+    }
+
+    /// The colors of the live test's window: one for each quarter.
+    const QUARTERS: [[u8; 4]; 4] = [
+        [220, 30, 30, 255],
+        [30, 220, 30, 255],
+        [30, 30, 220, 255],
+        [220, 220, 30, 255],
+    ];
+
+    unsafe extern "system" fn paint_quarters(
+        h: HWND,
+        msg: u32,
+        w: WPARAM,
+        l: LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        use windows::Win32::Graphics::Gdi::{
+            BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, PAINTSTRUCT,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, GetClientRect, WM_PAINT};
+        unsafe {
+            if msg != WM_PAINT {
+                return DefWindowProcW(h, msg, w, l);
+            }
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            let mut r = RECT::default();
+            let _ = GetClientRect(h, &mut r);
+            let (mx, my) = (r.right / 2, r.bottom / 2);
+            for (i, c) in QUARTERS.iter().enumerate() {
+                let (x, y) = ((i as i32 % 2) * mx, (i as i32 / 2) * my);
+                let quarter = RECT {
+                    left: x,
+                    top: y,
+                    right: x + mx,
+                    bottom: y + my,
+                };
+                let color = u32::from_le_bytes([c[0], c[1], c[2], 0]);
+                let brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(color));
+                FillRect(dc, &quarter, brush);
+                let _ = DeleteObject(brush.into());
+            }
+            let _ = EndPaint(h, &ps);
+            windows::Win32::Foundation::LRESULT(0)
+        }
+    }
+
+    /// Shows a small window over the edge between two real monitors for a moment and
+    /// checks that every kind of capture puts it where it is. It looks only at its own
+    /// window's pixels and saves nothing. Run it on a desktop with two or more monitors:
+    /// `cargo test -p makingrest-control -- --ignored live_`
+    #[test]
+    #[ignore = "shows a window on the real desktop and needs two monitors that touch"]
+    fn live_a_window_across_two_monitors_is_captured_in_place() {
+        use windows::Win32::Graphics::Gdi::UpdateWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, PM_REMOVE, RegisterClassW,
+            SW_SHOWNOACTIVATE, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
+        };
+        use windows::core::w;
+
+        let _pixels = PhysicalPixels::enter();
+        let mut desktop = WindowsDesktop::new().unwrap();
+        let monitors = desktop.monitors().unwrap();
+        let primary = monitors.iter().find(|m| m.primary).unwrap().bounds;
+        // The middle of the edge the primary shares with another monitor.
+        let (other, cx, cy) = monitors
+            .iter()
+            .filter(|m| !m.primary)
+            .find_map(|m| {
+                let b = m.bounds;
+                let mid = |a0: i32, a1: i32, b0: i32, b1: i32| {
+                    let (from, to) = (a0.max(b0), a1.min(b1));
+                    (to - from >= 200).then_some((from + to) / 2)
+                };
+                if b.bottom() == primary.y || b.y == primary.bottom() {
+                    let x = mid(b.x, b.right(), primary.x, primary.right())?;
+                    let y = if b.y < primary.y { primary.y } else { b.y };
+                    Some((b, x, y))
+                } else if b.right() == primary.x || b.x == primary.right() {
+                    let y = mid(b.y, b.bottom(), primary.y, primary.bottom())?;
+                    let x = if b.x < primary.x { primary.x } else { b.x };
+                    Some((b, x, y))
+                } else {
+                    None
+                }
+            })
+            .expect("two monitors that touch along an edge");
+        let at = Rect::new(cx - 80, cy - 60, 160, 120);
+
+        let h = unsafe {
+            let class = w!("MakingRestCaptureTest");
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(paint_quarters),
+                lpszClassName: class,
+                ..Default::default()
+            });
+            let h = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                class,
+                w!("MakingRest capture test"),
+                WS_POPUP,
+                at.x,
+                at.y,
+                at.width as i32,
+                at.height as i32,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            let _ = UpdateWindow(h);
+            h
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(400);
+        while std::time::Instant::now() < until {
+            let mut msg = MSG::default();
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&msg) };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let index = |b: Rect| monitors.iter().find(|m| m.bounds == b).unwrap().index;
+        let shots: Vec<_> = [
+            CaptureTarget::Window(id_of(h)),
+            CaptureTarget::Region(at),
+            CaptureTarget::Monitor(index(primary)),
+            CaptureTarget::Monitor(index(other)),
+            CaptureTarget::Desktop,
+        ]
+        .into_iter()
+        .map(|t| (desktop.capture(&t), t))
+        .collect();
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+
+        for (shot, target) in shots {
+            let shot = shot.unwrap_or_else(|e| panic!("{target:?}: {e}"));
+            eprintln!("{target:?}: {} by {}", shot.area, shot.method);
+            let color = |frame: &Frame, x: i32, y: i32| {
+                frame.pixel((x - shot.area.x) as u32, (y - shot.area.y) as u32)
+            };
+            let mut seen = 0;
+            for (i, want) in QUARTERS.iter().enumerate() {
+                let x = at.x + 40 + (i as i32 % 2) * 80;
+                let y = at.y + 30 + (i as i32 / 2) * 60;
+                // Points near the outside corner and near the middle of the quarter's edge.
+                for (px, py) in [(x, y), (x - 35, y - 25), (x + 35, y + 25)] {
+                    if !shot.area.contains(px, py) {
+                        continue;
+                    }
+                    seen += 1;
+                    let got = color(&shot.frame, px, py).unwrap();
+                    let close = got.iter().zip(want).all(|(a, b)| a.abs_diff(*b) <= 12);
+                    assert!(close, "{target:?} at ({px}, {py}): {got:?}, not {want:?}");
+                }
+            }
+            assert!(
+                seen >= 6,
+                "{target:?} shows only {seen} of the window's points"
+            );
+        }
     }
 }
