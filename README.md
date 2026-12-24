@@ -44,7 +44,7 @@ For DMA mode, also run `MakingRest_DMA_Helper_2.0.1_x64-setup.exe` on the game P
 
 Stop desktop control at any time with Ctrl+Alt+Backspace.
 
-More: [goals and checks](docs/usage.md#goals-and-checks), [planner and executors](docs/usage.md#a-planner-and-an-executor), [desktop control](docs/usage.md#seeing-and-driving-the-desktop), [binary analysis](docs/usage.md#binary-analysis), and [the workbench](docs/usage.md#game-cheat-workbench-and-overlay-menus).
+**[All guides, with pictures](docs/README.md).** Jump to [goals and checks](docs/usage.md#goals-and-checks), [planner and executors](docs/usage.md#a-planner-and-an-executor), [desktop control](docs/usage.md#seeing-and-driving-the-desktop), [binary analysis](docs/usage.md#binary-analysis), and [the workbench](docs/usage.md#game-cheat-workbench-and-overlay-menus).
 
 ## The app
 
@@ -54,7 +54,7 @@ More: [goals and checks](docs/usage.md#goals-and-checks), [planner and executors
 | **Menus** | **Settings** |
 | ![Menu builder: bricks, a two-tab menu, and the inspector](docs/assets/app-menu.png) | ![Settings: display and models](docs/assets/app-settings.png) |
 
-[The app](docs/usage.md#the-desktop-app) shows the same runs as the command line. [Memory](docs/usage.md#memory) has Games, Notes, and Runs tabs; see [game memory](docs/cheat-memory.md). Menus builds overlay menus with tabs, keybinds, and conditions.
+[The app](docs/usage.md#the-desktop-app) shows the same runs as the command line. [Memory](docs/usage.md#memory) has Games, Notes, and Runs tabs; see [game memory](docs/cheat-memory.md). Menus builds [overlay menus](docs/menu-template.md) with tabs, keybinds, and conditions. Settings edits the [config file](docs/config.md).
 
 ## Models
 

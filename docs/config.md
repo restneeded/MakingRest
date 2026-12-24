@@ -1,5 +1,7 @@
 # Configuration reference
 
+Most people only need the app's Settings page. Use this to look something up: [config.toml](#configtoml), [providers](#providers), [models](#models), [which setting wins](#which-setting-wins), [environment variables](#environment-variables), [exit codes](#exit-codes).
+
 ## config.toml
 
 The file is `%LOCALAPPDATA%\MakingRest\config.toml`, or `~/.local/state/makingrest/config.toml` on Linux. The app's Settings edit the same file, and command line options win over it.
@@ -47,12 +49,91 @@ scan_project = true                # read build files for commands and layout
 decompile_timeout_secs = 1800
 ```
 
-For `[providers]` and `[models]`, see [providers.md](providers.md#the-config-file).
+## Providers
+
+Add a provider, or change a [built in one](providers.md#built-in-providers), under its name. This one runs with `--model lab` or `--model lab:<model>`.
+
+```toml
+[providers.lab]
+base_url = "http://10.0.0.5:8000/v1"
+api_key_env = "LAB_API_KEY"        # the variable's name, never the key
+default_model = "qwen3-32b"
+```
+
+| Key | Use |
+| --- | --- |
+| `kind` | `openai_compat` (default for a new name), `azure_openai`, `anthropic`, or `gemini` |
+| `api_version` | Azure only |
+| `timeout_secs` | Longest a reply may go quiet. Default 300 |
+| `stream` | `false` for a proxy that cannot stream |
+| `headers`, `header_envs` | Extra headers: fixed values, or variable names for secrets |
+| `extra_body` | Extra request fields, such as `{ temperature = 0.2 }` |
+| `effort`, `thinking_budget` | As for a model, below |
+| `reasoning_passback` | `details` (default), `content`, or `none`. Use `content` if the server wants `reasoning_content` back |
+| `prompt_cache` | Anthropic only. `false` turns caching off |
+| `capabilities` | `tools`, `images`, `reasoning`, `context_window`, and `max_output_tokens` for all its models |
+
+### OpenAI, Anthropic, and Gemini
+
+```toml
+[providers.openai]
+kind = "openai_compat"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+
+[providers.anthropic]
+kind = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[providers.gemini]
+kind = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+api_key_env = "GEMINI_API_KEY"
+```
+
+## Models
+
+MakingRest guesses a model's limits from its name and prints them when a run starts. Correct a wrong guess, and add prices to see costs:
+
+```toml
+[models."silkcompute:deepseek-v4.1-flash-1214-uncensored"]
+images = true
+context_window = 1048576
+input_price = 0.24                 # US dollars per million tokens
+cached_price = 0.042
+output_price = 0.90
+```
+
+| Key | Use | Guess for an unknown model |
+| --- | --- | --- |
+| `images` | Takes pictures | Yes if hosted, no if local |
+| `context_window` | Tokens it can hold | 128,000 if hosted, 8,192 if local |
+| `max_output_tokens` | Longest reply | 8,192 if hosted, 4,096 if local |
+| `tools` | Takes tool calls, which a run needs | Yes |
+| `effort` | `low`, `medium`, `high`, `xhigh`, or `max` | The model's own default |
+| `thinking_budget` | Thinking tokens, for Gemini and Claude before 4.6 | None |
+
+## Which setting wins
+
+The first one that is set wins.
+
+| Setting | Order |
+| --- | --- |
+| Model | `--model`, `[roles] planner` when there is an executor, `default_model` |
+| Executor | `--no-executor`, `--executor`, `[roles] executor` |
+| Effort | `[roles] planner_effort` or `executor_effort`, the model, the provider |
+| Base URL | `--base-url`, `<PROVIDER>_BASE_URL` (Azure: `AZURE_OPENAI_ENDPOINT`), `base_url`, built in |
+| Key variable | `--api-key-env`, `api_key_env`, built in |
+| Model limits | The model, the provider's `capabilities`, the guess |
 
 ## Environment variables
 
+For model keys, see [providers.md](providers.md#built-in-providers).
+
 | Variable | Use |
 | --- | --- |
+| `MAKINGREST_KEY_STORE=none` | Ignore saved keys and use only variables |
 | `TAVILY_API_KEY`, `BRAVE_API_KEY` | Web search, Tavily first. Without either, DuckDuckGo is used |
 | `GITHUB_TOKEN`, `GH_TOKEN` | GitHub. Without either, the `gh` login is used |
 | `MAKINGREST_POWERSHELL` | PowerShell program to run. Default: PowerShell 7 if installed |
