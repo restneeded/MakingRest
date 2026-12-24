@@ -173,6 +173,14 @@ struct Scenario {
     check: String,
 }
 
+/// The model's answer to the finish audit: the check shows everything asked for.
+fn audit_passes() -> Value {
+    let entries: Vec<Value> = (1..=6)
+        .map(|id| json!({"id": id, "met": true, "evidence": ["C1"]}))
+        .collect();
+    json!({"text": json!({"requirements": entries, "missing": []}).to_string()})
+}
+
 fn scenarios() -> Vec<Scenario> {
     let mut single = Vec::new();
     for i in 0..8 {
@@ -187,6 +195,7 @@ fn scenarios() -> Vec<Scenario> {
         single.push(call("shell", json!({"command": "echo hi"})));
     }
     single.push(call("finish", json!({"summary": "wrote the notes"})));
+    single.push(audit_passes());
 
     let handoff = json!({
         "task": "Add a greeting note at notes/hello.txt.",
@@ -209,6 +218,7 @@ fn scenarios() -> Vec<Scenario> {
         ),
         call("delegate", handoff),
         call("finish", json!({"summary": "the note is there"})),
+        audit_passes(),
     ];
     let executor = vec![
         call("read_file", json!({"path": "README.md"})),

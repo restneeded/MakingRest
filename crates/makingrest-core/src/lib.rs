@@ -2,6 +2,7 @@
 //! Phase 1 agent loop, and the Phase 2 supervisor that drives a model toward a goal
 //! contract with memory, checkpoints, stuck detection, and compaction.
 
+pub mod accept;
 pub mod agent;
 pub mod audit;
 pub mod checkmemo;
@@ -11,6 +12,7 @@ pub mod desktop;
 pub mod desktop_args;
 pub mod draft;
 pub mod eventlog;
+pub mod finish_audit;
 pub mod inbox;
 pub mod judge;
 mod memory_glue;
@@ -25,6 +27,7 @@ pub mod tokens;
 pub mod usage;
 pub mod worktree;
 
+pub use accept::accept_run;
 pub use agent::{Budget, GoalImage, RunEnd, RunReport, RunSettings, run};
 pub use eventlog::{Event, EventKind, EventLog, EventLogError, InMemoryEventLog, JsonlEventLog};
 pub use memory_glue::{MemoryBudgets, MemoryCapture, rescan_project};

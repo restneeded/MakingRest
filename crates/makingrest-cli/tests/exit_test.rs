@@ -44,8 +44,10 @@ fn fake_model_creates_hello_txt_and_the_log_shows_it() {
         ],
         state.path(),
     );
-    assert!(
-        out.status.success(),
+    // Nothing checks the goal, so the run ends for the person to look at.
+    assert_eq!(
+        out.status.code(),
+        Some(8),
         "run failed\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
@@ -79,10 +81,39 @@ fn fake_model_creates_hello_txt_and_the_log_shows_it() {
         text.contains("ok write_file: wrote 5 bytes to hello.txt"),
         "{text}"
     );
-    assert!(text.contains("run ended: finished"), "{text}");
+    assert!(text.contains("run ended: needs review"), "{text}");
 
     let runs = makingrest(&["runs"], state.path());
     assert!(String::from_utf8_lossy(&runs.stdout).contains(&run_id));
+
+    // The person looks and takes it. Only that makes it finished, and it happens once.
+    let status = || {
+        let out = makingrest(&["status", "--run", &run_id], state.path());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let shown = status();
+    assert!(shown.contains("state needs review"), "{shown}");
+    assert!(
+        shown.contains(&format!("requirement {goal} [open, needs a command")),
+        "{shown}"
+    );
+    let accepted = makingrest(&["accept", "--run", &run_id], state.path());
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    let shown = status();
+    assert!(shown.contains("state finished"), "{shown}");
+    assert!(
+        shown.contains(&format!("requirement {goal} [accepted,")),
+        "{shown}"
+    );
+    let log = makingrest(&["log", "--run", &run_id], state.path());
+    let text = String::from_utf8_lossy(&log.stdout);
+    assert!(text.contains("the person accepted the run"), "{text}");
+    let again = makingrest(&["accept", "--run", &run_id], state.path());
+    assert_eq!(again.status.code(), Some(1));
 }
 
 #[test]

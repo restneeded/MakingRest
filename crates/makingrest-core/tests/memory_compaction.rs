@@ -4,6 +4,8 @@
 //! both, from the carry block, and a second run on the same project sees the lesson at
 //! its start.
 
+mod support;
+
 use makingrest_core::stuck::StuckConfig;
 use makingrest_core::{
     EventKind, InMemoryEventLog, MemoryCapture, Outcome, Services, SupervisorSettings, resume_run,
@@ -63,7 +65,8 @@ const REFLECT_NOOP: &str = r#"{"name": "reflect", "when": ["You tidy a coding ag
 fn model(rules: &str) -> ReactiveModel {
     let mut list: Vec<serde_json::Value> = serde_json::from_str(rules).unwrap();
     list.insert(0, serde_json::from_str(REFLECT_NOOP).unwrap());
-    ReactiveModel::from_json(&serde_json::to_string(&list).unwrap())
+    let rules = support::with_audit_rule(&serde_json::to_string(&list).unwrap());
+    ReactiveModel::from_json(&rules)
         .unwrap()
         .with_estimated_usage()
 }
@@ -211,7 +214,7 @@ fn a_lesson_and_the_scratch_survive_compaction_a_crash_and_a_resume() {
         .fired()
         .iter()
         .map(String::as_str)
-        .filter(|r| *r != "reflect")
+        .filter(|r| !matches!(*r, "reflect" | support::AUDIT_RULE))
         .collect();
     assert_eq!(fired, ["widget", "finish"]);
     // The scratch note came back with the run state on resume: the run end staged it
@@ -285,7 +288,7 @@ fn a_lesson_and_the_scratch_survive_compaction_a_crash_and_a_resume() {
         .fired()
         .iter()
         .map(String::as_str)
-        .filter(|r| *r != "reflect")
+        .filter(|r| !matches!(*r, "reflect" | support::AUDIT_RULE))
         .collect();
     assert_eq!(fired, ["seen", "finish"]);
     let rows = memory.injections_for_run("run-2").unwrap();

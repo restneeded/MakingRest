@@ -241,7 +241,8 @@ fn tiny_context_limit_compacts_and_keeps_the_goal() {
         ],
         state.path(),
     );
-    assert_eq!(out.status.code(), Some(0), "{}", shown(&out));
+    // It has no checks, so the person has the last word.
+    assert_eq!(out.status.code(), Some(8), "{}", shown(&out));
     let run_id = only_run_id(state.path()).unwrap();
     let log = events(state.path(), &run_id);
     let compaction = log
@@ -256,5 +257,5 @@ fn tiny_context_limit_compacts_and_keeps_the_goal() {
         compaction["data"]["after_tokens"].as_u64().unwrap() < 8000,
         "{compaction}"
     );
-    assert!(has_event(&log, "run_ended", |d| d["end"] == "finished"));
+    assert!(has_event(&log, "run_ended", |d| d["end"] == "needs_review"));
 }

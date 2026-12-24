@@ -62,6 +62,12 @@ fn handoff(name: &str) -> Value {
     })
 }
 
+/// The planner's answer to the finish audit: both checks show the goal is met.
+fn audit_passes() -> Value {
+    let entry = json!({"id": 1, "met": true, "evidence": ["C1", "C2"]});
+    json!({"text": json!({"requirements": [entry], "missing": []}).to_string()})
+}
+
 #[test]
 fn a_planner_hands_off_two_steps_across_a_resume() {
     let work = tempfile::tempdir().unwrap();
@@ -85,6 +91,7 @@ fn a_planner_hands_off_two_steps_across_a_resume() {
             call("delegate", handoff("b")),
             call("delegate", handoff("b")),
             call("finish", json!({"summary": "both files are there"})),
+            audit_passes(),
         ]))
         .unwrap(),
     )
@@ -181,6 +188,7 @@ fn a_stopped_run_resumes_with_the_executor_it_was_changed_to() {
             call("delegate", handoff("b")),
             call("delegate", handoff("b")),
             call("finish", json!({"summary": "both files are there"})),
+            audit_passes(),
         ]))
         .unwrap(),
     )

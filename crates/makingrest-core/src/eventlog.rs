@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -50,6 +50,11 @@ pub enum EventKind {
     /// planner's `usage`. It sits inside an `Executor` event, and its tokens count as the
     /// planner's.
     Advice,
+    /// The requirement ledger changed. `action` is `derived` (with the `requirements`, when
+    /// an older run had none), `audit` (the finish audit), or `accepted` (the person took
+    /// the run as it was). `items` holds each requirement's id, status, note, and evidence.
+    /// An audit that asked the model has `replied` set and the call's `usage`.
+    Requirements,
     /// The person changed a setting of the run while it went: `executor` is the model
     /// executors run on from the next handoff.
     Settings,
@@ -187,6 +192,7 @@ fn sync_now(kind: EventKind) -> bool {
             | EventKind::RunResumed
             | EventKind::Checkpoint
             | EventKind::Compaction
+            | EventKind::Requirements
     )
 }
 
@@ -211,6 +217,7 @@ impl JsonlEventLog {
 
     /// Opens an existing log to keep appending to it.
     pub fn open(path: &Path) -> Result<Self, EventLogError> {
+        repair_trailing_line(path)?;
         // Only the last sequence number is needed, so nothing is kept but the count.
         let mut next_seq = 0;
         scan_events(path, 0, |_, _| true, |event| next_seq = event.seq + 1)?;
@@ -229,6 +236,67 @@ impl JsonlEventLog {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Makes the end of a log safe to append to after a crash. A complete event that merely
+/// lacks its newline gets one; an incomplete trailing fragment is cut away. Complete bad
+/// lines earlier in the file are left for the ordinary reader to report as corrupt.
+fn repair_trailing_line(path: &Path) -> Result<(), EventLogError> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| io_error(path, e))?;
+    let len = file.metadata().map_err(|e| io_error(path, e))?.len();
+    if len == 0 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::End(-1))
+        .map_err(|e| io_error(path, e))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last).map_err(|e| io_error(path, e))?;
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+
+    // Find the beginning of the last line without reading the whole log.
+    const CHUNK: u64 = 64 * 1024;
+    let mut start = 0u64;
+    let mut end = len;
+    let mut buf = vec![0u8; CHUNK as usize];
+    'back: while end > 0 {
+        let from = end.saturating_sub(CHUNK);
+        let n = (end - from) as usize;
+        file.seek(SeekFrom::Start(from))
+            .map_err(|e| io_error(path, e))?;
+        file.read_exact(&mut buf[..n])
+            .map_err(|e| io_error(path, e))?;
+        for i in (0..n).rev() {
+            if buf[i] == b'\n' {
+                start = from + i as u64 + 1;
+                break 'back;
+            }
+        }
+        end = from;
+    }
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| io_error(path, e))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).map_err(|e| io_error(path, e))?;
+    if serde_json::from_slice::<Event>(&tail).is_ok() {
+        file.write_all(b"\n")
+            .and_then(|()| file.flush())
+            .map_err(|e| io_error(path, e))?;
+    } else {
+        // Windows does not allow truncation through a handle opened in append mode.
+        drop(file);
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_len(start))
+            .map_err(|e| io_error(path, e))?;
+    }
+    Ok(())
 }
 
 impl EventLog for JsonlEventLog {
@@ -700,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn a_torn_last_line_is_skipped_but_a_bad_middle_line_is_an_error() {
+    fn a_torn_last_line_is_recovered_on_reopen_but_a_bad_middle_line_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("events.jsonl");
         {
@@ -711,7 +779,12 @@ mod tests {
         file.write_all(br#"{"seq":1,"at_ms":5,"ki"#).unwrap();
         drop(file);
         assert_eq!(read_events(&path).unwrap().len(), 1);
-        assert_eq!(JsonlEventLog::open(&path).unwrap().len(), 1);
+        let mut reopened = JsonlEventLog::open(&path).unwrap();
+        assert_eq!(reopened.len(), 1);
+        assert_eq!(reopened.append(EventKind::RunEnded, json!({})).unwrap(), 1);
+        let events = read_events(&path).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].kind, EventKind::RunEnded);
 
         let bad = dir.path().join("bad.jsonl");
         fs::write(

@@ -221,7 +221,11 @@ fn number(data: &serde_json::Value, key: &str) -> Option<u64> {
 /// The sums of the usage in the log.
 pub fn totals_from_events(events: &[Event]) -> TokenTotals {
     let mut totals = TokenTotals::default();
-    for event in events.iter().filter(|e| e.kind == EventKind::ModelMessage) {
+    // The finish audit is a call to the run's own model too.
+    for event in events
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::ModelMessage | EventKind::Requirements))
+    {
         totals.add_logged(&event.data["usage"]);
     }
     totals
@@ -250,6 +254,33 @@ pub fn stats_from_events(events: &[Event]) -> TokenStats {
     let mut fold = UsageFold::default();
     events.iter().for_each(|e| fold.add(e));
     fold.stats()
+}
+
+/// The `end` label of a run's log, or None while it goes, after a kill, and once it has
+/// been resumed.
+pub fn last_end(events: &[Event]) -> Option<&str> {
+    let last = events
+        .iter()
+        .rev()
+        .find(|e| matches!(e.kind, EventKind::RunEnded | EventKind::RunResumed))?;
+    match last.kind {
+        EventKind::RunEnded => last.data["end"].as_str(),
+        _ => None,
+    }
+}
+
+/// How a run ended, in plain words, from the `end` label in its log. A label this version
+/// does not know is shown as it is.
+pub fn end_label(end: &str) -> String {
+    match end {
+        "step_budget" => "step limit reached",
+        "wall_clock" => "time limit reached",
+        "model_stopped" => "model stopped early",
+        "model_failed" => "model error",
+        "context_exhausted" => "context full",
+        other => return other.replace('_', " "),
+    }
+    .to_string()
 }
 
 /// Whose spend a role entry is, before it is known whether the run handed work off.
@@ -313,6 +344,11 @@ impl UsageFold {
                 if let Some(at) = number(&d["context"], "compact_at") {
                     self.stats.compact_at = Some(at);
                 }
+                let model = self.model.clone();
+                self.spend(Spender::Own, &model, &d["usage"]);
+            }
+            EventKind::Requirements => {
+                self.stats.totals.add_logged(&d["usage"]);
                 let model = self.model.clone();
                 self.spend(Spender::Own, &model, &d["usage"]);
             }
@@ -626,6 +662,63 @@ mod tests {
         assert_eq!(failures.len(), 2);
         assert_eq!(failures[0].shown_before, vec![RecordId(4)]);
         assert_eq!(failures[1].shown_before, vec![RecordId(4), RecordId(9)]);
+    }
+
+    #[test]
+    fn the_finish_audit_is_counted_and_a_later_acceptance_takes_no_time() {
+        let at = |at_ms: u64, kind: EventKind, data: serde_json::Value| Event {
+            seq: 0,
+            at_ms,
+            kind,
+            data,
+        };
+        let usage = json!({"prompt_tokens": 100, "completion_tokens": 10});
+        let events = [
+            at(0, EventKind::RunStarted, json!({"model": "m"})),
+            at(
+                1_000,
+                EventKind::ModelMessage,
+                json!({"step": 1, "usage": usage}),
+            ),
+            at(
+                2_000,
+                EventKind::Requirements,
+                json!({"step": 1, "action": "audit", "replied": true, "usage": usage}),
+            ),
+            at(2_000, EventKind::RunEnded, json!({"end": "needs_review"})),
+            at(
+                9_000_000,
+                EventKind::Requirements,
+                json!({"action": "accepted", "accepted_by": "person"}),
+            ),
+            at(
+                9_000_000,
+                EventKind::RunEnded,
+                json!({"end": "finished", "accepted_by": "person"}),
+            ),
+        ];
+        assert_eq!(totals_from_events(&events).input, 200);
+        assert_eq!(stats_from_events(&events).totals.input, 200);
+        assert_eq!(role_totals(&events)[0].totals.requests, 2);
+    }
+
+    #[test]
+    fn ends_read_plainly() {
+        for (end, label) in [
+            ("verified", "verified"),
+            ("finished", "finished"),
+            ("needs_review", "needs review"),
+            ("step_budget", "step limit reached"),
+            ("wall_clock", "time limit reached"),
+            ("stopped", "stopped"),
+            ("stuck", "stuck"),
+            ("model_stopped", "model stopped early"),
+            ("model_failed", "model error"),
+            ("context_exhausted", "context full"),
+            ("something_new", "something new"),
+        ] {
+            assert_eq!(end_label(end), label);
+        }
     }
 
     #[test]

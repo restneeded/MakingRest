@@ -34,7 +34,7 @@ pub struct Replayed {
     pub sessions: u32,
 }
 
-fn png_data_url(bytes: &[u8]) -> String {
+pub(crate) fn png_data_url(bytes: &[u8]) -> String {
     use base64::Engine;
     let mime = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         "image/jpeg"
@@ -98,6 +98,10 @@ pub fn replay(events: &[Event], system: &Message) -> Replayed {
     let mut last_at = 0u64;
 
     for event in events {
+        // The person accepting a run is no part of a session, however long after it came.
+        if event.data.get("accepted_by").is_some() {
+            continue;
+        }
         if let Some(step) = event.data.get("step").and_then(Value::as_u64) {
             steps = steps.max(step as u32);
         }
@@ -159,6 +163,7 @@ pub fn replay(events: &[Event], system: &Message) -> Replayed {
                     ok,
                 ));
             }
+            EventKind::Requirements if event.data["replied"] == true => model_replies += 1,
             EventKind::Compaction => {
                 messages = vec![system.clone()];
                 if let Some(list) = event.data["messages"].as_array() {

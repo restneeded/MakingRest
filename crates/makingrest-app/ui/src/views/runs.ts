@@ -3,7 +3,7 @@ import { h, clear, status, short, when, errorText, count, costText, toast } from
 import type { App } from "../main";
 
 type Filter = "all" | "active" | "attention" | "done";
-const ATTENTION = ["stuck", "failed", "stopped", "interrupted", "not ended"];
+const ATTENTION = ["needs_review", "stuck", "failed", "stopped", "interrupted", "not ended"];
 
 /** Tokens burned, with how full the conversation is underneath. A run that handed work
  *  to an executor counts both models. */

@@ -81,7 +81,7 @@ pub fn line(event: &Event) -> String {
             let detail = shorten(str_field(d, "detail"), 200);
             let mut out = format!(
                 "run ended: {} after {} steps and {} tool calls",
-                str_field(d, "end"),
+                makingrest_core::usage::end_label(str_field(d, "end")),
                 d["steps"],
                 d["tool_calls"]
             );
@@ -204,6 +204,36 @@ pub fn line(event: &Event) -> String {
                 .unwrap_or_default();
             format!("plan ({}): {}", str_field(d, "why"), steps.join("; "))
         }
+        EventKind::Requirements => {
+            let items = d["items"].as_array().map_or(&[][..], Vec::as_slice);
+            match str_field(d, "action") {
+                "derived" => format!(
+                    "read {} requirements from the goal",
+                    d["requirements"].as_array().map_or(0, Vec::len)
+                ),
+                "accepted" => format!(
+                    "the person accepted the run, with {} requirements unproven",
+                    items.len()
+                ),
+                _ => {
+                    let open: Vec<String> = items
+                        .iter()
+                        .filter(|i| i["status"] == "open")
+                        .map(|i| format!("#{} {}", i["id"], shorten(str_field(i, "note"), 80)))
+                        .collect();
+                    let mut out = format!(
+                        "finish audit ({}): {} of {} requirements shown",
+                        str_field(d, "trigger"),
+                        items.len() - open.len(),
+                        items.len()
+                    );
+                    if !open.is_empty() {
+                        out.push_str(&format!(". Open: {}", open.join("; ")));
+                    }
+                    out
+                }
+            }
+        }
         EventKind::Advice => {
             let asked = match d["question"].as_str() {
                 Some(question) => format!("asked \"{}\"", shorten(question, 80)),
@@ -253,6 +283,53 @@ mod tests {
         assert_eq!(
             line(&event),
             "[  4]   ok write_file: wrote 5 bytes to hello.txt"
+        );
+    }
+
+    #[test]
+    fn an_ended_run_says_why_in_plain_words() {
+        let ended = |data| Event {
+            seq: 5,
+            at_ms: 0,
+            kind: EventKind::RunEnded,
+            data,
+        };
+        assert_eq!(
+            line(&ended(
+                json!({"end": "step_budget", "detail": null, "steps": 50, "tool_calls": 61})
+            )),
+            "[  5] run ended: step limit reached after 50 steps and 61 tool calls"
+        );
+        assert_eq!(
+            line(&ended(
+                json!({"end": "needs_review", "detail": "no checks", "steps": 3, "tool_calls": 2})
+            )),
+            "[  5] run ended: needs review after 3 steps and 2 tool calls. no checks"
+        );
+    }
+
+    #[test]
+    fn the_requirement_ledger_reads_plainly() {
+        let event = |data| Event {
+            seq: 5,
+            at_ms: 0,
+            kind: EventKind::Requirements,
+            data,
+        };
+        assert_eq!(
+            line(&event(
+                json!({"action": "audit", "trigger": "claim", "items": [
+                    {"id": 1, "status": "met", "note": "C1"},
+                    {"id": 2, "status": "open", "note": "never tried"},
+                ]})
+            )),
+            "[  5] finish audit (claim): 1 of 2 requirements shown. Open: #2 never tried"
+        );
+        assert_eq!(
+            line(&event(
+                json!({"action": "accepted", "items": [{"id": 2, "status": "accepted"}]})
+            )),
+            "[  5] the person accepted the run, with 1 requirements unproven"
         );
     }
 

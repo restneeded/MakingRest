@@ -106,6 +106,9 @@ fn seed_game(state: &Path) -> (String, String) {
     (game_id, new)
 }
 
+/// Exit code of a run the model finished with nothing to prove it: no checks here.
+const NEEDS_REVIEW: Option<i32> = Some(8);
+
 #[test]
 fn memory_game_commands_and_run_binding_work_end_to_end() {
     let state = tempfile::tempdir().unwrap();
@@ -176,7 +179,7 @@ fn memory_game_commands_and_run_binding_work_end_to_end() {
         ],
         state.path(),
     );
-    assert!(out.status.success(), "{}", shown(&out));
+    assert_eq!(out.status.code(), NEEDS_REVIEW, "{}", shown(&out));
     let run_id = only_run_id(state.path());
     let evs = events(state.path(), &run_id);
     let started = evs
@@ -225,7 +228,7 @@ fn memory_game_commands_and_run_binding_work_end_to_end() {
 
     // Resuming keeps the stored game unless --game replaces it.
     let resumed = makingrest(&["resume", "--run", &run_id, "--quiet"], state.path());
-    assert!(resumed.status.success(), "{}", shown(&resumed));
+    assert_eq!(resumed.status.code(), NEEDS_REVIEW, "{}", shown(&resumed));
     let evs = events(state.path(), &run_id);
     let resumed_event = evs
         .iter()
@@ -261,7 +264,7 @@ fn game_none_leaves_the_run_on_workspace_memory() {
         ],
         state.path(),
     );
-    assert!(out.status.success(), "{}", shown(&out));
+    assert_eq!(out.status.code(), NEEDS_REVIEW, "{}", shown(&out));
     let run_id = only_run_id(state.path());
     let evs = events(state.path(), &run_id);
     let started = evs
@@ -319,13 +322,13 @@ fn resume_can_replace_the_game_on_a_run() {
         ],
         state.path(),
     );
-    assert!(out.status.success(), "{}", shown(&out));
+    assert_eq!(out.status.code(), NEEDS_REVIEW, "{}", shown(&out));
     let run_id = only_run_id(state.path());
     let resumed = makingrest(
         &["resume", "--run", &run_id, "--game", "other", "--quiet"],
         state.path(),
     );
-    assert!(resumed.status.success(), "{}", shown(&resumed));
+    assert_eq!(resumed.status.code(), NEEDS_REVIEW, "{}", shown(&resumed));
     let evs = events(state.path(), &run_id);
     let resumed_event = evs
         .iter()

@@ -136,6 +136,9 @@ fn text_of(out: &Output) -> String {
     )
 }
 
+/// Exit code of a run the model finished with nothing to prove it: no checks here.
+const NEEDS_REVIEW: Option<i32> = Some(8);
+
 #[test]
 fn compat_provider_retries_a_429_and_sends_reasoning_back() {
     let work = tempfile::tempdir().unwrap();
@@ -179,7 +182,7 @@ fn compat_provider_retries_a_429_and_sends_reasoning_back() {
         &[("MR_TEST_KEY", TEST_KEY)],
     );
     let shown = text_of(&out);
-    assert!(out.status.success(), "{shown}");
+    assert_eq!(out.status.code(), NEEDS_REVIEW, "{shown}");
     assert_eq!(
         fs::read_to_string(work.path().join("hello.txt")).unwrap(),
         "hello"
@@ -245,7 +248,7 @@ fn config_defined_provider_with_default_model_and_headers() {
         state.path(),
         &[],
     );
-    assert!(out.status.success(), "{}", text_of(&out));
+    assert_eq!(out.status.code(), NEEDS_REVIEW, "{}", text_of(&out));
     let req = seen.recv().unwrap();
     assert_eq!(req.body["model"], "qwen3-32b");
     assert_eq!(req.body["temperature"], 0.2);

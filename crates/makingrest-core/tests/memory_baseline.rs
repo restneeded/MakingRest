@@ -6,6 +6,8 @@
 //! these numbers are expected to move and the test is updated on purpose, together with
 //! the baseline and results documents.
 
+mod support;
+
 use makingrest_core::stuck::StuckConfig;
 use makingrest_core::usage::{self, MemoryTokens};
 use makingrest_core::{
@@ -42,7 +44,7 @@ fn model() -> ReactiveModel {
     let text = std::fs::read_to_string(path).unwrap();
     let escaped = serde_json::to_string(build_command()).unwrap();
     let text = text.replace("\"{BUILD}\"", &escaped);
-    ReactiveModel::from_json(&text)
+    ReactiveModel::from_json(&support::with_audit_rule(&text))
         .unwrap()
         .with_estimated_usage()
 }
@@ -133,7 +135,12 @@ fn run_once(run_id: &str, memory: &mut SqliteStore, tasks: &mut TaskStore) -> Ru
     RunNumbers {
         verified: matches!(report.outcome, Outcome::Verified { .. }),
         steps: report.steps,
-        fired: model.fired().to_vec(),
+        fired: model
+            .fired()
+            .iter()
+            .filter(|r| *r != support::AUDIT_RULE)
+            .cloned()
+            .collect(),
         memory: stats.memory,
         input_tokens: stats.totals.input,
         repeats,

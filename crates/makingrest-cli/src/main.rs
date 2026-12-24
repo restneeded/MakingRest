@@ -48,6 +48,8 @@ const EXIT_STUCK: u8 = 5;
 const EXIT_CHECK_FAILED: u8 = 6;
 /// Exit code when the person stopped the run with the hotkey or `makingrest stop`.
 const EXIT_USER_STOPPED: u8 = 7;
+/// Exit code when the model says it is done and something is left for the person to judge.
+const EXIT_NEEDS_REVIEW: u8 = 8;
 /// Task store and goal state, in the state folder.
 const GOALS_DB: &str = "goals.db";
 /// Default memory database, in the state folder.
@@ -95,6 +97,15 @@ enum Command {
     Run(Box<RunArgs>),
     /// Continue a run that was killed or stopped. Every check runs again first.
     Resume(ResumeArgs),
+    /// Accept a run as it is, without the proof the runtime wants. The run ends as
+    /// finished, and what was not proven is marked as accepted by you.
+    Accept {
+        /// Run id, as printed when the run started.
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
     /// Show or add memory records.
     Memory(MemoryArgs),
     /// Run the fixed eval goals and say whether the release gate passes.
@@ -673,6 +684,7 @@ fn cli_main() -> ExitCode {
         Command::Eval(args) => eval::cmd_eval(*args),
         Command::Bench(args) => bench::cmd_bench(args),
         Command::Resume(args) => cmd_resume(args),
+        Command::Accept { run, state_dir } => cmd_accept(&run, state_dir),
         Command::Memory(args) => cmd_memory(args),
         Command::Debrief { run, state_dir } => cmd_debrief(&run, state_dir),
         Command::Log {
@@ -1447,7 +1459,7 @@ fn print_outcome(report: &SupervisedReport, run_id: &str, max_steps: u32) -> Exi
     let code = match &report.outcome {
         Outcome::Verified { summary } => {
             println!(
-                "verified: every check passed after {steps} steps, {calls} tool calls, {took:.1}s"
+                "verified: every check passed and every requirement was shown after {steps} steps, {calls} tool calls, {took:.1}s"
             );
             println!("{summary}");
             return ExitCode::SUCCESS;
@@ -1456,6 +1468,12 @@ fn print_outcome(report: &SupervisedReport, run_id: &str, max_steps: u32) -> Exi
             println!("finished in {steps} steps, {calls} tool calls, {took:.1}s");
             println!("{summary}");
             return ExitCode::SUCCESS;
+        }
+        Outcome::NeedsReview { report } => {
+            println!("needs review after {steps} steps, {calls} tool calls, {took:.1}s");
+            println!("{report}");
+            println!("accept it as it is with: makingrest accept --run {run_id}");
+            EXIT_NEEDS_REVIEW
         }
         Outcome::StepBudgetExhausted => {
             println!("stopped: step budget of {max_steps} used up after {calls} tool calls");
@@ -2001,11 +2019,7 @@ fn cmd_status(run_id: &str, state_dir: Option<PathBuf>) -> Result<ExitCode, Stri
         .find(|e| e.kind == EventKind::RunStarted)
         .and_then(|e| e.data["goal"].as_str())
         .unwrap_or("?");
-    let end = events
-        .iter()
-        .rev()
-        .find(|e| e.kind == EventKind::RunEnded)
-        .and_then(|e| e.data["end"].as_str());
+    let end = usage::last_end(&events).map(usage::end_label);
     let live = inbox::is_live(&run_dir);
     let steps = events
         .iter()
@@ -2013,7 +2027,7 @@ fn cmd_status(run_id: &str, state_dir: Option<PathBuf>) -> Result<ExitCode, Stri
         .count();
     println!("run {run_id}");
     println!("goal {}", describe::shorten(goal, 120));
-    let state = match (live, end) {
+    let state = match (live, end.as_deref()) {
         (true, _) => "running",
         (false, Some(end)) => end,
         (false, None) => "not running, not ended (interrupted)",
@@ -2023,6 +2037,52 @@ fn cmd_status(run_id: &str, state_dir: Option<PathBuf>) -> Result<ExitCode, Stri
     let waiting = inbox::pending(&run_dir).len();
     if waiting > 0 {
         println!("{waiting} message(s) waiting to be read");
+    }
+    if let Ok(tasks) = TaskStore::open(&state_dir.join(GOALS_DB)) {
+        for item in tasks.requirements(run_id).map_err(|e| e.to_string())? {
+            println!("requirement {}", requirement_line(&item));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn requirement_line(item: &makingrest_goal::LedgerItem) -> String {
+    let mut line = format!(
+        "{} [{}, needs {}]",
+        describe::shorten(&item.requirement.text, 100),
+        item.status.as_str(),
+        item.requirement.proof.describe()
+    );
+    if let Some(note) = &item.note {
+        line.push_str(&format!(": {}", describe::shorten(note, 160)));
+    }
+    line
+}
+
+/// `accept`: the person takes a run as it is.
+fn cmd_accept(run_id: &str, state_dir: Option<PathBuf>) -> Result<ExitCode, String> {
+    if !valid_run_id(run_id) {
+        return Err(format!("`{run_id}` is not a run id"));
+    }
+    let state_dir = state_dir_or_default(state_dir)?;
+    let log_path = paths::events_path(&state_dir, run_id);
+    if !log_path.exists() {
+        return Err(format!("no run `{run_id}` under {}", state_dir.display()));
+    }
+    let run_dir = paths::run_dir(&state_dir, run_id);
+    // Opening the log repairs its end, which must not happen under a run writing to it.
+    if inbox::is_live(&run_dir) {
+        return Err(format!(
+            "run `{run_id}` is running right now. Stop it with `makingrest stop --run {run_id}` first"
+        ));
+    }
+    let mut tasks = TaskStore::open(&state_dir.join(GOALS_DB)).map_err(|e| e.to_string())?;
+    let mut log = JsonlEventLog::open(&log_path).map_err(|e| e.to_string())?;
+    let accepted = makingrest_core::accept_run(&mut tasks, &mut log, run_id, &run_dir)
+        .map_err(|e| e.to_string())?;
+    println!("run {run_id} is finished, on your word");
+    for item in accepted {
+        println!("accepted without proof: {}", item.requirement.text);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -3040,12 +3100,7 @@ fn cmd_runs(state_dir: Option<PathBuf>) -> Result<ExitCode, String> {
             .and_then(|e| e.data["goal"].as_str())
             .unwrap_or("?")
             .to_string();
-        let end = events
-            .iter()
-            .rev()
-            .find(|e| e.kind == EventKind::RunEnded)
-            .and_then(|e| e.data["end"].as_str())
-            .unwrap_or("not ended");
+        let end = usage::last_end(&events).map_or("not ended".to_string(), usage::end_label);
         let spent: u64 = usage::role_totals(&events)
             .iter()
             .map(|r| r.totals.input + r.totals.output)
@@ -3056,7 +3111,7 @@ fn cmd_runs(state_dir: Option<PathBuf>) -> Result<ExitCode, String> {
             "-".to_string()
         };
         println!(
-            "{id}  {end:<13}  {spent:>7} tok  {}",
+            "{id}  {end:<19}  {spent:>7} tok  {}",
             describe::shorten(&goal, 80)
         );
     }

@@ -195,6 +195,8 @@ textarea.code { font-family: var(--mono); font-size: calc(12.5px * var(--text));
 .status.stuck, .status.failed { color: var(--err); }
 .status.stuck::before, .status.failed::before { background: var(--err); }
 .status.open::before { background: transparent; border: 1px solid var(--mute); }
+.status.needs_review { color: var(--ink); }
+.status.needs_review::before { background: transparent; border: 1px solid var(--ink); }
 @keyframes pulse { 50% { opacity: .25; transform: scale(.7); } }
 
 /* ---------- tables ---------- */

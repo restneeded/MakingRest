@@ -6,6 +6,8 @@
 //! to plant an instruction in memory, and a run end reflection that goes through the
 //! validator.
 
+mod support;
+
 use makingrest_core::stuck::StuckConfig;
 use makingrest_core::{
     Event, EventKind, InMemoryEventLog, MemoryCapture, Outcome, Services, SupervisorSettings,
@@ -110,7 +112,8 @@ fn run_with(
     let tools = Toolbox::standard();
     let ctx = ToolContext::new(dir.to_path_buf());
     let mut log = InMemoryEventLog::new();
-    let mut model = ReactiveModel::from_json(&with_reflect_rule(rules)).unwrap();
+    let mut model =
+        ReactiveModel::from_json(&support::with_audit_rule(&with_reflect_rule(rules))).unwrap();
     let report = {
         let services = Services {
             model: &mut model,
@@ -134,7 +137,7 @@ fn run_with(
         fired: model
             .fired()
             .iter()
-            .filter(|r| r.as_str() != "reflect")
+            .filter(|r| !matches!(r.as_str(), "reflect" | support::AUDIT_RULE))
             .cloned()
             .collect(),
         events: log.events().to_vec(),
@@ -248,12 +251,12 @@ const WIN_RULES: &str = r#"[
   {"name": "check", "after": ["a"], "tool_calls": [{"name": "verify", "arguments": {}}]},
   {"name": "break", "after": ["check"], "tool_calls": [{"name": "write_file", "arguments": {"path": "a.txt", "content": "bad\n"}}]},
   {"name": "b", "after": ["break"], "tool_calls": [{"name": "write_file", "arguments": {"path": "b.txt", "content": "good\n"}}]},
-  {"name": "finish", "after": ["b"], "once": false,
+  {"name": "finish", "after": ["b"],
    "tool_calls": [{"name": "finish", "arguments": {"summary": "Both files are good."}}]}
 ]"#;
 
 #[test]
-fn only_the_win_whose_check_still_passes_at_run_end_is_kept() {
+fn finish_catches_a_broken_win_and_only_the_win_still_passing_is_kept() {
     let mut memory = SqliteStore::in_memory().unwrap();
     let mut tasks = TaskStore::in_memory().unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -269,9 +272,10 @@ fn only_the_win_whose_check_still_passes_at_run_end_is_kept() {
         &mut memory,
         &mut tasks,
     );
-    // The a.txt check passed earlier, so the claim does not run it again.
+    // Finish reruns the a.txt check, catches the later write that broke it, and rejects
+    // the claim even though b.txt now passes.
     assert!(
-        matches!(ran.outcome, Outcome::Verified { .. }),
+        !matches!(ran.outcome, Outcome::Verified { .. }),
         "{:?}",
         ran.outcome
     );
