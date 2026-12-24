@@ -7,21 +7,27 @@ Thanks for helping. This is a small project, so the rules are short.
 1. Install a stable Rust toolchain. On Windows, also install the Visual Studio C++ build tools.
 2. Run `cargo fmt --all`, `cargo clippy --workspace --all-targets` and `cargo test --workspace` before you push.
 
-## Sign your commits (DCO)
-
-Every commit must carry a Developer Certificate of Origin sign off. It says you wrote the change or have the right to submit it under the project license. Read the certificate at https://developercertificate.org.
-
-Add the sign off with `git commit -s`. That appends a line like this:
-
-```
-Signed-off-by: Your Name <you@example.com>
-```
-
-Use your real name and an email you control.
-
 ## Commit messages
 
-Write a short summary line, then a blank line, then details if they help.
+Use a short [Conventional Commits](https://www.conventionalcommits.org) summary, with a scope if it helps:
+
+```
+type: summary
+type(scope): summary
+```
+
+* Types: `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, and `release`.
+* Write the summary as an instruction, in lowercase with no period: `fix: reject stale snapshots`. Aim for 50 characters and stay under 72.
+* Make one logical change per commit. Add a body after a blank line only when the reason is not obvious from the change.
+* No emoji, no AI attribution, and no trailers such as `Signed-off-by` or `Co-authored-by`.
+
+To see these rules in your editor, turn on the template for this clone:
+
+```
+git config --local commit.template .gitmessage
+```
+
+This applies to new commits. Published history keeps its older messages and is not rewritten.
 
 ## Pull requests
 
@@ -41,4 +47,4 @@ CI has to pass too: formatting, Clippy, the workspace and front end tests, both 
 
 ## License
 
-By contributing you agree that your work is licensed under the Apache License 2.0.
+By contributing you agree that your work is licensed under the Apache License 2.0. You also certify the [Developer Certificate of Origin](https://developercertificate.org): you wrote the change, or have the right to submit it under that license. No sign off line is needed.
