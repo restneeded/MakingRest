@@ -467,7 +467,11 @@ mod tests {
             .images
         );
 
-        let routed = builtin(ProviderKind::OpenAiCompat, "stealth/tinsel-alpha", false);
+        let routed = builtin(
+            ProviderKind::OpenAiCompat,
+            "google/gemma-4-31b-it:free",
+            false,
+        );
         assert!(routed.images && routed.tools);
     }
 

@@ -174,7 +174,7 @@ makingrest keys remove openrouter  # removes the saved key, not the environment 
 
 `keys set` also reads one line from standard input when it is piped, which suits scripts.
 
-**Test.** The Test button makes the smallest call that proves a key works. For OpenRouter it is a one word chat with `stealth/tinsel-alpha`. OpenRouter's API no longer lists that model (checked 2026-12-24), so this test can fail even when the key is good. For the others it lists the provider's models, which costs nothing: `GET /models` for OpenAI compatible providers, and the matching list endpoint for a config-defined Anthropic or Gemini provider.
+**Test.** The Test button makes the smallest call that proves a key works. For OpenRouter it is a one word chat with `openrouter/free`, OpenRouter's [router over its free models](https://openrouter.ai/docs/guides/routing/routers/free-models-router), which also costs nothing. For the others it lists the provider's models, which costs nothing: `GET /models` for OpenAI compatible providers, and the matching list endpoint for a config-defined Anthropic or Gemini provider.
 
 **Linux.** There is no key store on Linux, so `keys set` says so and keys come from environment variables only.
 

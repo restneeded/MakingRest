@@ -408,10 +408,10 @@ mod tests {
         assert_eq!(parsed[0].note, None);
         assert_eq!(parsed[1].note.as_deref(), Some("image"));
 
-        let router = json!({"data": [{"id": "stealth/tinsel-alpha", "name": "Tinsel Alpha"}]});
+        let router = json!({"data": [{"id": "openrouter/free", "name": "Free Models Router"}]});
         assert_eq!(
             parse_openai(&router)[0].name.as_deref(),
-            Some("Tinsel Alpha")
+            Some("Free Models Router")
         );
 
         assert_eq!(ids(&parse_openai(&json!(["a", "b"]))), ["a", "b"]);

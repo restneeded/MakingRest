@@ -10,8 +10,9 @@ use serde::Serialize;
 use std::path::Path;
 use std::time::Duration;
 
-/// The free model the OpenRouter test talks to, so a test costs nothing.
-pub const OPENROUTER_TEST_MODEL: &str = "stealth/tinsel-alpha";
+/// The model the OpenRouter test talks to: OpenRouter's own router over its free models, so
+/// a test costs nothing and still works when any one free model is withdrawn.
+pub const OPENROUTER_TEST_MODEL: &str = "openrouter/free";
 
 pub fn env_var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())

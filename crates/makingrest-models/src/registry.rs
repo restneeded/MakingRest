@@ -719,12 +719,12 @@ api_key_env = "GEMINI_API_KEY"
         assert_eq!(r.model, "qwen2.5-coder:14b");
         assert!(r.settings.api_key.is_none(), "local servers need no key");
         let r = resolve_with(
-            "openrouter:stealth/tinsel-alpha",
+            "openrouter:google/gemma-4-31b-it:free",
             "",
             &[("OPENROUTER_API_KEY", "k")],
         )
         .unwrap();
-        assert_eq!(r.model, "stealth/tinsel-alpha");
+        assert_eq!(r.model, "google/gemma-4-31b-it:free");
     }
 
     #[test]
@@ -797,7 +797,7 @@ api_key_env = "GEMINI_API_KEY"
         let error = resolve_with("compat:m", "", &[]).unwrap_err();
         assert!(error.to_string().contains("--base-url"), "{error}");
         let r = resolve(
-            "compat:stealth/tinsel-alpha",
+            "compat:google/gemma-4-31b-it:free",
             &Config::default(),
             &env_of(&[("OPENROUTER_API_KEY", "k")]),
             &Overrides {

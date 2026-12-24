@@ -572,7 +572,7 @@ On Linux, `export OPENROUTER_API_KEY=<your key>` in the shell first.
 The `[run]` section of `config.toml` holds what every run starts with, so you do not have to repeat flags. The app's Settings edit the same section, under Model and Behavior. A flag on the command line always wins.
 
 ```
-default_model = "openrouter:stealth/tinsel-alpha"
+default_model = "openrouter:google/gemma-4-31b-it:free"
 
 [run]
 allow_control = true          # mouse and keyboard, in approved apps only
