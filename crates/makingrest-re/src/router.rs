@@ -1119,14 +1119,22 @@ impl ReToolkit {
             return json!({});
         };
         let mut known = json!({});
+        // This build's own record first: a fix for another build is not a fix for this one.
         if let Some(sig) = signature
-            && let Ok(Some(record)) = store.re_crash(sig)
+            && let Some(record) = store
+                .re_crash_for_target(sig, hash)
+                .ok()
+                .flatten()
+                .or_else(|| store.re_crash(sig).ok().flatten())
         {
             known["this_crash"] = json!({
                 "seen": record.count,
                 "status": record.fix_status,
                 "root_cause": record.root_cause,
             });
+            if record.target_hash.is_some() && record.target_hash.as_deref() != hash {
+                known["this_crash"]["seen_on"] = json!("another build");
+            }
         }
         let prior: Vec<String> = store
             .re_crashes(None, Some(module), 6)
@@ -1360,12 +1368,12 @@ impl ReToolkit {
                     _ => FixStatus::Diagnosed,
                 };
                 let known = store
-                    .re_set_crash_diagnosis(key, Some(value), fix)
+                    .re_set_crash_diagnosis(key, Some(hash), Some(value), fix)
                     .map_err(|e| e.to_string())?;
                 results.push(if known {
                     json!({"item": i, "crash": key, "status": fix.as_str()})
                 } else {
-                    json!({"item": i, "error": format!("no crash with signature {key}; run re_crash_analyze first")})
+                    json!({"item": i, "error": format!("no crash with signature {key} on this binary; run re_crash_analyze first, and give the path of the module that crashed")})
                 });
                 continue;
             }
@@ -1390,7 +1398,10 @@ impl ReToolkit {
                 .map(|(_, o)| o);
             results.push(match outcome {
                 Ok(FactOutcome::Kept) => {
-                    json!({"item": i, "kept": "a confirmed or identical fact already stands"})
+                    json!({"item": i, "kept": "a confirmed, refuted, or identical fact already stands; a refuted one returns only as confirmed with a new evidence_id"})
+                }
+                Ok(FactOutcome::Conflict) => {
+                    json!({"item": i, "conflict": "contradicts a confirmed or refuted fact; both are kept. List the path to compare them and record the wrong value as refuted; a refuted one returns only as confirmed with a new evidence_id"})
                 }
                 Ok(o) => json!({"item": i, "saved": o}),
                 Err(e) => json!({"item": i, "error": e.to_string()}),
@@ -1406,12 +1417,22 @@ impl ReToolkit {
         let kind = args["kind"].as_str().and_then(ReFactKind::parse);
         let query = args["query"].as_str().filter(|q| !q.is_empty());
         let limit = args["limit"].as_u64().unwrap_or(60).clamp(1, 500) as usize;
-        let facts: Vec<String> = store
+        let found = store
             .re_facts(hash, kind, query, limit)
-            .map_err(|e| e.to_string())?
-            .iter()
-            .map(|f| f.line())
-            .collect();
+            .map_err(|e| e.to_string())?;
+        let facts: Vec<String> = found.iter().map(|f| f.line()).collect();
+        let mut conflicts = Vec::new();
+        for fact in found.iter().filter(|f| f.conflict) {
+            let claims: Vec<String> = store
+                .re_fact_history(fact.id)
+                .map_err(|e| e.to_string())?
+                .iter()
+                .map(|r| r.line())
+                .collect();
+            conflicts.push(
+                json!({"fact": format!("{} {}", fact.kind, fact.key), "claims_oldest_first": claims}),
+            );
+        }
         let crashes: Vec<String> = store
             .re_crashes(Some(hash), None, 20)
             .map_err(|e| e.to_string())?
@@ -1424,7 +1445,10 @@ impl ReToolkit {
             .iter()
             .map(|e| format!("{} {} {}", e.evidence_id, e.tool, clip(&e.summary, 100)))
             .collect();
-        let value = json!({"target": &hash[..16], "facts": facts, "crashes": crashes, "recent_evidence": evidence});
+        let mut value = json!({"target": &hash[..16], "facts": facts, "crashes": crashes, "recent_evidence": evidence});
+        if !conflicts.is_empty() {
+            value["conflicts"] = json!(conflicts);
+        }
         Ok(self.spilled(inner, "re_evidence", &value))
     }
 }
@@ -2074,6 +2098,75 @@ mod tests {
             "Player::inventory read before load"
         );
         assert_eq!(out["known"]["status"], "diagnosed");
+    }
+
+    #[test]
+    fn a_crash_diagnosis_is_saved_for_the_given_binary_only() {
+        let f = fixture(6144);
+        let other = f.dir.path().join("other.exe");
+        let mut bytes = std::fs::read(&f.exe).unwrap();
+        bytes.push(0);
+        std::fs::write(&other, bytes).unwrap();
+        let hashes = [&f.exe, &other].map(|p| probe::probe(p).unwrap().sha256);
+        let signature = makingrest_memory::CrashSignature {
+            module: "game.exe".into(),
+            rva: 0x1010,
+            exception_code: 0xC000_0005,
+        };
+        let store = SqliteStore::open(f.dir.path().join("memory.db")).unwrap();
+        for hash in &hashes {
+            store
+                .re_record_crash(&NewCrash {
+                    signature: &signature,
+                    exception_name: "ACCESS_VIOLATION",
+                    target_hash: Some(hash),
+                    dump_path: None,
+                    run_id: None,
+                })
+                .unwrap();
+        }
+        let key = signature.key();
+        let (ok, saved) = call(
+            &f,
+            "re_evidence",
+            json!({"path": "game.exe", "record": [{"kind": "crash", "key": key, "value": "null player", "status": "fixed"}]}),
+        );
+        assert!(ok, "{saved}");
+        assert_eq!(saved["results"][0]["status"], "fixed");
+        let status = |hash: &str| {
+            let found = store.re_crash_for_target(&key, Some(hash)).unwrap();
+            found.unwrap().fix_status
+        };
+        assert_eq!(status(&hashes[0]), FixStatus::Fixed);
+        assert_eq!(status(&hashes[1]), FixStatus::Open);
+    }
+
+    #[test]
+    fn contradicting_confirmed_findings_are_reported_and_listed() {
+        let f = fixture(6144);
+        let record = |value: &str, status: &str, evidence: &str| {
+            let (ok, out) = call(
+                &f,
+                "re_evidence",
+                json!({"path": "game.exe", "record": [{"kind": "offset", "key": "Player.hp", "value": value, "status": status, "evidence_id": evidence}]}),
+            );
+            assert!(ok, "{out}");
+            out["results"][0].clone()
+        };
+        record("+0x10", "confirmed", "rs_a");
+        assert!(record("+0x14", "confirmed", "rs_b")["conflict"].is_string());
+        let list = || call(&f, "re_evidence", json!({"path": "game.exe"})).1["result"].clone();
+        assert_eq!(
+            list()["conflicts"][0]["claims_oldest_first"],
+            json!(["+0x10 (confirmed, rs_a)", "+0x14 (confirmed, rs_b)"])
+        );
+        assert_eq!(record("+0x10", "refuted", "rs_c")["saved"], "updated");
+        let settled = list();
+        assert!(settled.get("conflicts").is_none(), "{settled}");
+        assert_eq!(
+            settled["facts"],
+            json!(["offset player.hp = +0x14 (confirmed, rs_b)"])
+        );
     }
 
     #[test]

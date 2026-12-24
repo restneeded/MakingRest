@@ -1,9 +1,10 @@
 //! Reverse engineering evidence and crash records, keyed by target hash.
 
 use makingrest_memory::{
-    CrashSignature, FactOutcome, FixStatus, NewCrash, NewFact, ReEvidence, ReFactKind, ReStatus,
-    ReTarget, SqliteStore, normalize_key,
+    CrashSignature, FactOutcome, FixStatus, NewCrash, NewFact, ReEvidence, ReFact, ReFactKind,
+    ReStatus, ReTarget, SqliteStore, normalize_key,
 };
+use std::sync::{Arc, Barrier};
 
 const GAME: &str = "a3f1c0de00000000000000000000000000000000000000000000000000000001";
 const OTHER: &str = "b4e2d1ef00000000000000000000000000000000000000000000000000000002";
@@ -123,11 +124,10 @@ fn a_confirmed_fact_keeps_its_value_until_refuted() {
     assert_eq!(refuted, FactOutcome::Updated);
     let now = &store.re_facts(GAME, None, None, 5).unwrap()[0];
     assert_eq!(now.status, ReStatus::Refuted);
-    assert_eq!(
-        now.evidence_id.as_deref(),
-        Some("ev_aa"),
-        "earlier evidence kept"
-    );
+    assert_eq!(now.evidence_id, None, "ev_aa supported the old claim");
+    let first = &store.re_fact_history(now.id).unwrap()[0];
+    assert_eq!(first.value, layout);
+    assert_eq!(first.evidence_id.as_deref(), Some("ev_aa"));
 }
 
 #[test]
@@ -238,6 +238,7 @@ fn crashes_are_counted_by_signature_and_keep_their_diagnosis() {
         store
             .re_set_crash_diagnosis(
                 &sig.key(),
+                Some(GAME),
                 Some("null Player* read at +0x10 after level unload"),
                 FixStatus::Diagnosed
             )
@@ -283,7 +284,7 @@ fn crashes_are_counted_by_signature_and_keep_their_diagnosis() {
     );
     assert!(
         !store
-            .re_set_crash_diagnosis("nope.dll+0x1:00000000", None, FixStatus::Fixed)
+            .re_set_crash_diagnosis("nope.dll+0x1:00000000", Some(GAME), None, FixStatus::Fixed)
             .unwrap()
     );
     let summary = store.re_target_summary(GAME).unwrap();
@@ -337,4 +338,370 @@ fn the_digest_lists_what_a_run_touched_and_nothing_otherwise() {
     assert_eq!(lines.len(), 8);
     assert!(lines[0].starts_with("target game.exe sha256:a3f1c0de0000: 30 facts"));
     assert!(store.re_digest_lines("run-2", 8).unwrap().is_empty());
+}
+
+#[test]
+fn parallel_connections_cannot_weaken_or_duplicate_facts() {
+    let dir = tempfile::tempdir().unwrap();
+    for round in 0..12 {
+        let path = dir.path().join(format!("race-{round}.db"));
+        let confirmed_store = SqliteStore::open(&path).unwrap();
+        let observed_store = SqliteStore::open(&path).unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let confirmed_barrier = barrier.clone();
+        let confirmed = std::thread::spawn(move || {
+            confirmed_barrier.wait();
+            confirmed_store.re_note_fact(&NewFact {
+                target_hash: GAME,
+                kind: ReFactKind::Symbol,
+                key: "0x401000",
+                value: "Player::Update",
+                status: ReStatus::Confirmed,
+                evidence_id: None,
+                run_id: Some("confirmed-run"),
+            })
+        });
+        let observed_barrier = barrier.clone();
+        let observed = std::thread::spawn(move || {
+            observed_barrier.wait();
+            observed_store.re_note_fact(&NewFact {
+                target_hash: GAME,
+                kind: ReFactKind::Symbol,
+                key: "0x00401000",
+                value: "sub_401000",
+                status: ReStatus::Observed,
+                evidence_id: None,
+                run_id: Some("observed-run"),
+            })
+        });
+        confirmed.join().unwrap().unwrap();
+        observed.join().unwrap().unwrap();
+
+        let store = SqliteStore::open(&path).unwrap();
+        let facts = store.re_facts(GAME, None, None, 10).unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].status, ReStatus::Confirmed);
+        assert_eq!(facts[0].value, "Player::Update");
+        // Observation provenance survives whichever connection wrote the current value.
+        assert_eq!(store.re_facts_for_run("confirmed-run").unwrap().len(), 1);
+        assert_eq!(store.re_facts_for_run("observed-run").unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn fact_and_crash_provenance_survives_later_runs() {
+    let store = SqliteStore::in_memory().unwrap();
+    store
+        .re_note_fact(&NewFact {
+            run_id: Some("first-run"),
+            ..fact(
+                ReFactKind::Finding,
+                "spawn",
+                "first claim",
+                ReStatus::Observed,
+            )
+        })
+        .unwrap();
+    store
+        .re_note_fact(&NewFact {
+            run_id: Some("second-run"),
+            ..fact(
+                ReFactKind::Finding,
+                "spawn",
+                "second claim",
+                ReStatus::Inferred,
+            )
+        })
+        .unwrap();
+    assert_eq!(store.re_facts_for_run("first-run").unwrap().len(), 1);
+    assert_eq!(store.re_facts_for_run("second-run").unwrap().len(), 1);
+
+    let sig = CrashSignature {
+        module: "game.dll".into(),
+        rva: 0x1234,
+        exception_code: 0xc000_0005,
+    };
+    for run in ["first-crash-run", "second-crash-run"] {
+        store
+            .re_record_crash(&NewCrash {
+                signature: &sig,
+                exception_name: "ACCESS_VIOLATION",
+                target_hash: Some(GAME),
+                dump_path: None,
+                run_id: Some(run),
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        store.re_crashes_for_run("first-crash-run").unwrap().len(),
+        1
+    );
+    assert_eq!(
+        store.re_crashes_for_run("second-crash-run").unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn identical_crash_signatures_on_different_builds_are_distinct() {
+    let store = SqliteStore::in_memory().unwrap();
+    let sig = CrashSignature {
+        module: "game.dll".into(),
+        rva: 0x1234,
+        exception_code: 0xc000_0005,
+    };
+    let first = store
+        .re_record_crash(&NewCrash {
+            signature: &sig,
+            exception_name: "ACCESS_VIOLATION",
+            target_hash: Some(GAME),
+            dump_path: None,
+            run_id: Some("build-one"),
+        })
+        .unwrap();
+    let second = store
+        .re_record_crash(&NewCrash {
+            signature: &sig,
+            exception_name: "ACCESS_VIOLATION",
+            target_hash: Some(OTHER),
+            dump_path: None,
+            run_id: Some("build-two"),
+        })
+        .unwrap();
+    assert_ne!(first.id, second.id);
+    assert_eq!(first.count, 1);
+    assert_eq!(second.count, 1);
+    assert_eq!(store.re_crashes(Some(GAME), None, 10).unwrap().len(), 1);
+    assert_eq!(store.re_crashes(Some(OTHER), None, 10).unwrap().len(), 1);
+    assert_eq!(
+        store.re_crashes_for_run("build-one").unwrap()[0].id,
+        first.id
+    );
+    assert_eq!(
+        store.re_crashes_for_run("build-two").unwrap()[0].id,
+        second.id
+    );
+}
+
+fn claim<'a>(value: &'a str, status: ReStatus, evidence: Option<&'a str>) -> NewFact<'a> {
+    NewFact {
+        evidence_id: evidence,
+        ..fact(ReFactKind::Offset, "Player.hp", value, status)
+    }
+}
+
+fn only_fact(store: &SqliteStore) -> ReFact {
+    let mut facts = store.re_facts(GAME, None, None, 10).unwrap();
+    assert_eq!(facts.len(), 1);
+    facts.remove(0)
+}
+
+#[test]
+fn a_refuted_fact_needs_a_confirmation_with_new_evidence_to_return() {
+    let store = SqliteStore::in_memory().unwrap();
+    let note = |f: &NewFact<'_>| store.re_note_fact(f).unwrap();
+    let (id, _) = note(&claim("+0x10", ReStatus::Confirmed, Some("ev_old")));
+    note(&claim("+0x10", ReStatus::Refuted, Some("ev_refutes")));
+
+    // Weaker claims are kept in the history, but do not undo the refutation.
+    for status in [ReStatus::Observed, ReStatus::Inferred] {
+        let (_, outcome) = note(&claim("+0x10", status, Some("ev_seen")));
+        assert_eq!(outcome, FactOutcome::Kept);
+        assert_eq!(only_fact(&store).status, ReStatus::Refuted);
+    }
+    // Neither does a confirmation without evidence, or with evidence the refutation
+    // already answered. Those are conflicts.
+    for evidence in [None, Some("ev_old"), Some("ev_refutes"), Some(" ")] {
+        let (_, outcome) = note(&claim("+0x10", ReStatus::Confirmed, evidence));
+        assert_eq!(outcome, FactOutcome::Conflict, "{evidence:?}");
+        let now = only_fact(&store);
+        assert_eq!(now.status, ReStatus::Refuted);
+        assert_eq!(now.evidence_id.as_deref(), Some("ev_refutes"));
+        assert!(now.conflict);
+    }
+    let (_, outcome) = note(&claim("+0x10", ReStatus::Confirmed, Some("ev_seen")));
+    assert_eq!(outcome, FactOutcome::Updated);
+    let now = only_fact(&store);
+    assert_eq!(now.status, ReStatus::Confirmed);
+    assert_eq!(now.evidence_id.as_deref(), Some("ev_seen"));
+    assert!(!now.conflict, "the reversal settled it");
+    let history = store.re_fact_history(id).unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|r| r.status == ReStatus::Refuted && r.applied)
+    );
+    assert!(
+        history
+            .iter()
+            .any(|r| r.status == ReStatus::Observed && !r.applied)
+    );
+}
+
+#[test]
+fn two_confirmed_values_keep_both_revisions_with_their_own_evidence() {
+    let store = SqliteStore::in_memory().unwrap();
+    let (id, _) = store
+        .re_note_fact(&claim("+0x10", ReStatus::Confirmed, Some("ev_a")))
+        .unwrap();
+    let (same, outcome) = store
+        .re_note_fact(&claim("+0x14", ReStatus::Confirmed, Some("ev_b")))
+        .unwrap();
+    assert_eq!((same, outcome), (id, FactOutcome::Conflict));
+    let now = only_fact(&store);
+    assert_eq!(now.value, "+0x14");
+    assert_eq!(now.evidence_id.as_deref(), Some("ev_b"));
+    assert!(now.conflict);
+    assert!(now.line().ends_with("[conflict]"), "{}", now.line());
+
+    let history = store.re_fact_history(id).unwrap();
+    let kept: Vec<_> = history
+        .iter()
+        .map(|r| (r.value.as_str(), r.evidence_id.as_deref()))
+        .collect();
+    assert_eq!(kept, [("+0x10", Some("ev_a")), ("+0x14", Some("ev_b"))]);
+    assert_eq!(history[0].conflicts_with, None);
+    assert_eq!(history[1].conflicts_with, Some(history[0].id));
+
+    // A person choosing a value settles the conflict; both revisions stay.
+    assert!(store.re_set_fact_state(id, "confirm").unwrap());
+    assert!(!only_fact(&store).conflict);
+    assert_eq!(store.re_fact_history(id).unwrap().len(), 3);
+}
+
+#[test]
+fn refuting_the_wrong_value_settles_a_conflict_and_leaves_the_right_one() {
+    let store = SqliteStore::in_memory().unwrap();
+    let note = |f: &NewFact<'_>| store.re_note_fact(f).unwrap().1;
+    note(&claim("+0x10", ReStatus::Confirmed, Some("ev_a")));
+    note(&claim("+0x14", ReStatus::Confirmed, Some("ev_b")));
+    let refute = claim("+0x10", ReStatus::Refuted, Some("ev_c"));
+    assert_eq!(note(&refute), FactOutcome::Updated);
+    let settled = only_fact(&store);
+    assert_eq!(settled.value, "+0x14");
+    assert_eq!(settled.status, ReStatus::Confirmed);
+    assert_eq!(settled.evidence_id.as_deref(), Some("ev_b"));
+    assert!(!settled.conflict);
+    assert_eq!(note(&refute), FactOutcome::Kept);
+    // The refuted value does not come back on the evidence it already had.
+    let again = claim("+0x10", ReStatus::Confirmed, Some("ev_a"));
+    assert_eq!(note(&again), FactOutcome::Conflict);
+    assert_eq!(only_fact(&store).value, "+0x14");
+}
+
+#[test]
+fn a_changed_value_does_not_inherit_the_old_evidence() {
+    let store = SqliteStore::in_memory().unwrap();
+    store
+        .re_note_fact(&claim("+0x10", ReStatus::Observed, Some("ev_a")))
+        .unwrap();
+    // The same value, now checked: what showed it still supports it.
+    store
+        .re_note_fact(&claim("+0x10", ReStatus::Confirmed, None))
+        .unwrap();
+    assert_eq!(only_fact(&store).evidence_id.as_deref(), Some("ev_a"));
+    store
+        .re_note_fact(&claim("+0x14", ReStatus::Confirmed, None))
+        .unwrap();
+    assert_eq!(only_fact(&store).evidence_id, None);
+}
+
+#[test]
+fn reconfirming_a_stale_fact_clears_the_mark() {
+    let store = SqliteStore::in_memory().unwrap();
+    let confirmed = claim("+0x10", ReStatus::Confirmed, Some("ev_a"));
+    let (id, _) = store.re_note_fact(&confirmed).unwrap();
+    store
+        .re_mark_target_facts_stale(GAME, "needs another look")
+        .unwrap();
+    // A weaker sighting is not a reconfirmation.
+    store
+        .re_note_fact(&claim("+0x10", ReStatus::Observed, None))
+        .unwrap();
+    assert!(only_fact(&store).stale);
+
+    let (_, outcome) = store.re_note_fact(&confirmed).unwrap();
+    assert_eq!(outcome, FactOutcome::Updated);
+    let now = only_fact(&store);
+    assert!(!now.stale);
+    assert_eq!(now.stale_reason, None);
+    // Saying it once more changes nothing and adds no revision.
+    let before = store.re_fact_history(id).unwrap().len();
+    let (_, outcome) = store.re_note_fact(&confirmed).unwrap();
+    assert_eq!(outcome, FactOutcome::Kept);
+    assert_eq!(store.re_fact_history(id).unwrap().len(), before);
+}
+
+#[test]
+fn a_fact_stored_before_revisions_keeps_its_first_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.db");
+    let store = SqliteStore::open(&path).unwrap();
+    let (id, _) = store
+        .re_note_fact(&claim("+0x10", ReStatus::Confirmed, Some("ev_a")))
+        .unwrap();
+    drop(store);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE re_fact_revisions")
+        .unwrap();
+
+    let store = SqliteStore::open(&path).unwrap();
+    let history = store.re_fact_history(id).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].evidence_id.as_deref(), Some("ev_a"));
+    store
+        .re_note_fact(&claim("+0x14", ReStatus::Confirmed, Some("ev_b")))
+        .unwrap();
+    let history = store.re_fact_history(id).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].value, "+0x10");
+    assert_eq!(history[1].conflicts_with, Some(history[0].id));
+}
+
+#[test]
+fn a_diagnosis_for_one_build_leaves_the_same_crash_open_on_another() {
+    let store = SqliteStore::in_memory().unwrap();
+    let sig = CrashSignature {
+        module: "game.dll".into(),
+        rva: 0x1234,
+        exception_code: 0xc000_0005,
+    };
+    let record = |hash: Option<&'static str>| {
+        store
+            .re_record_crash(&NewCrash {
+                signature: &sig,
+                exception_name: "ACCESS_VIOLATION",
+                target_hash: hash,
+                dump_path: None,
+                run_id: None,
+            })
+            .unwrap()
+    };
+    record(Some(GAME));
+    assert!(
+        !store
+            .re_set_crash_diagnosis(&sig.key(), Some(OTHER), Some("x"), FixStatus::Fixed)
+            .unwrap(),
+        "another build's crash is not this one's"
+    );
+    record(Some(OTHER));
+    record(None);
+    assert!(
+        store
+            .re_set_crash_diagnosis(
+                &sig.key(),
+                Some(GAME),
+                Some("null player"),
+                FixStatus::Fixed
+            )
+            .unwrap()
+    );
+    let of = |hash| store.re_crash_for_target(&sig.key(), hash).unwrap();
+    assert_eq!(of(Some(GAME)).unwrap().fix_status, FixStatus::Fixed);
+    for hash in [Some(OTHER), None] {
+        let open = of(hash).unwrap();
+        assert_eq!(open.target_hash.as_deref(), hash);
+        assert_eq!((open.fix_status, open.root_cause), (FixStatus::Open, None));
+    }
 }

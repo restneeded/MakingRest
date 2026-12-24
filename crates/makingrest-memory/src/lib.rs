@@ -148,8 +148,8 @@ macro_rules! text_enum {
 mod re_evidence;
 pub use re_evidence::{
     CrashRecord, CrashSignature, FactOutcome, FixStatus, NewCrash, NewFact, RE_VALUE_CHARS,
-    ReEvidence, ReFact, ReFactKind, ReStatus, ReTarget, ReTargetSeen, ReTargetSummary,
-    normalize_key,
+    ReEvidence, ReFact, ReFactKind, ReFactRevision, ReStatus, ReTarget, ReTargetSeen,
+    ReTargetSummary, normalize_key,
 };
 
 /// Identifier a store assigns to a record when it is first written.

@@ -485,6 +485,7 @@ impl SqliteStore {
         if version < SCHEMA_VERSION {
             migrate_to_v4(&mut conn, version, has_records)?;
         }
+        crate::re_evidence::migrate_re_knowledge(&mut conn)?;
         Ok(Self {
             path,
             conn,

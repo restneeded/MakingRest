@@ -5,15 +5,17 @@
 //! conversation: they survive compaction, are shared by a planner and its parallel
 //! executors through the same database file, and greet the next run that probes the same
 //! binary. Facts are deduplicated by target, kind, and normalized key; a confirmed fact
-//! is never overwritten by a weaker claim. Crashes are deduplicated by signature
-//! (faulting module, RVA, and exception code), so a crash seen again is counted, not
-//! filed twice.
+//! is never overwritten by a weaker claim. Every claim is also kept as a revision with its
+//! own evidence, so `re_facts` holds the current claim and `re_fact_revisions` how it got
+//! there, including claims that did not land and ones that contradict each other. Crashes are deduplicated by target and signature
+//! (faulting module, RVA, and exception code), so a crash seen again on the same build is
+//! counted, not filed twice. Per-run observations remain attached to their original target.
 //!
 //! The tables are created with `IF NOT EXISTS` and do not change the schema version.
 
 use crate::sqlite::backend;
 use crate::{MemoryError, SqliteStore};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use std::fmt;
 
@@ -68,10 +70,24 @@ CREATE TABLE IF NOT EXISTS re_facts (
   stale_reason TEXT,
   UNIQUE (target_hash, kind, key)
 );
+CREATE TABLE IF NOT EXISTS re_fact_revisions (
+  id INTEGER PRIMARY KEY,
+  fact_id INTEGER NOT NULL,
+  value TEXT NOT NULL,
+  status TEXT NOT NULL,
+  evidence_id TEXT,
+  run_id TEXT,
+  applied INTEGER NOT NULL,
+  conflicts_with INTEGER,
+  settles INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS re_fact_revisions_fact ON re_fact_revisions(fact_id, id);
 CREATE TABLE IF NOT EXISTS re_crashes (
   id INTEGER PRIMARY KEY,
-  signature TEXT NOT NULL UNIQUE,
+  signature TEXT NOT NULL,
   target_hash TEXT,
+  identity_key TEXT NOT NULL UNIQUE,
   exception_code INTEGER NOT NULL,
   exception_name TEXT NOT NULL,
   module TEXT NOT NULL,
@@ -85,7 +101,42 @@ CREATE TABLE IF NOT EXISTS re_crashes (
   last_seen INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS re_crashes_module ON re_crashes(module, rva);
+CREATE TABLE IF NOT EXISTS re_fact_observations (
+  fact_id INTEGER NOT NULL,
+  target_hash TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (fact_id, target_hash, run_id)
+);
+CREATE INDEX IF NOT EXISTS re_fact_observations_run ON re_fact_observations(run_id, target_hash);
+CREATE TABLE IF NOT EXISTS re_crash_observations (
+  crash_id INTEGER NOT NULL,
+  target_hash TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (crash_id, target_hash, run_id)
+);
+CREATE INDEX IF NOT EXISTS re_crash_observations_run ON re_crash_observations(run_id, target_hash);
 ";
+
+const CRASH_TABLE: &str = "
+CREATE TABLE re_crashes (
+  id INTEGER PRIMARY KEY,
+  signature TEXT NOT NULL,
+  target_hash TEXT,
+  identity_key TEXT NOT NULL UNIQUE,
+  exception_code INTEGER NOT NULL,
+  exception_name TEXT NOT NULL,
+  module TEXT NOT NULL,
+  rva INTEGER NOT NULL,
+  root_cause TEXT,
+  fix_status TEXT NOT NULL DEFAULT 'open',
+  dump_path TEXT,
+  count INTEGER NOT NULL DEFAULT 1,
+  run_id TEXT,
+  first_seen INTEGER NOT NULL,
+  last_seen INTEGER NOT NULL
+)";
 
 /// Longest stored fact value and finding. Longer text belongs in a scratch file.
 pub const RE_VALUE_CHARS: usize = 600;
@@ -179,24 +230,54 @@ pub struct ReFact {
     pub updated_at: i64,
     pub stale: bool,
     pub stale_reason: Option<String>,
+    /// A confirmed claim contradicts this one and nothing has settled it yet. Both are in
+    /// [`SqliteStore::re_fact_history`].
+    pub conflict: bool,
+}
+
+/// One claim made about a fact. Revisions are only ever added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReFactRevision {
+    pub id: i64,
+    pub fact_id: i64,
+    pub value: String,
+    pub status: ReStatus,
+    /// The evidence given with this claim, never one carried over from another.
+    pub evidence_id: Option<String>,
+    pub run_id: Option<String>,
+    /// Whether the claim became the current one, or was only kept for the record.
+    pub applied: bool,
+    /// The revision that stood when this one contradicted it.
+    pub conflicts_with: Option<i64>,
+    pub created_at: i64,
+}
+
+impl ReFactRevision {
+    /// One short line: `+0x10 f32 (confirmed, ev_3f9a…)`.
+    pub fn line(&self) -> String {
+        claim_text(&self.value, self.status, self.evidence_id.as_deref())
+    }
+}
+
+fn claim_text(value: &str, status: ReStatus, evidence_id: Option<&str>) -> String {
+    let mut text = format!("{} ({status}", clip(value, 160));
+    if let Some(ev) = evidence_id {
+        text.push_str(&format!(", {}", clip(ev, 14)));
+    }
+    text.push(')');
+    text
 }
 
 impl ReFact {
     /// One short line: `symbol 0x140012a40 = Player::Update (confirmed, ev_3f9a…)`.
     pub fn line(&self) -> String {
-        let mut line = format!(
-            "{} {} = {} ({}",
-            self.kind,
-            self.key,
-            clip(&self.value, 160),
-            self.status
-        );
-        if let Some(ev) = &self.evidence_id {
-            line.push_str(&format!(", {}", clip(ev, 14)));
-        }
-        line.push(')');
+        let claim = claim_text(&self.value, self.status, self.evidence_id.as_deref());
+        let mut line = format!("{} {} = {claim}", self.kind, self.key);
         if self.stale {
             line.push_str(" [old version]");
+        }
+        if self.conflict {
+            line.push_str(" [conflict]");
         }
         line
     }
@@ -220,8 +301,11 @@ pub struct NewFact<'a> {
 pub enum FactOutcome {
     Inserted,
     Updated,
-    /// The same value at the same status, or a weaker claim about a confirmed fact.
+    /// The same claim again, or one too weak to change a confirmed or refuted fact.
     Kept,
+    /// A confirmed claim that contradicts a confirmed or refuted one. Both are kept: a
+    /// second confirmed value becomes current, a refutation stands.
+    Conflict,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -355,10 +439,248 @@ fn fact_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReFact> {
         updated_at: row.get(8)?,
         stale: row.get::<_, i64>(9)? != 0,
         stale_reason: row.get(10)?,
+        conflict: row.get(11)?,
     })
 }
 
-const FACT_COLUMNS: &str = "id, target_hash, kind, key, value, status, evidence_id, run_id, updated_at, stale, stale_reason";
+/// The last column is true while a conflict has no later revision that settles it.
+const FACT_COLUMNS: &str = "id, target_hash, kind, key, value, status, evidence_id, run_id, updated_at, stale, stale_reason,
+ EXISTS (SELECT 1 FROM re_fact_revisions r WHERE r.fact_id = re_facts.id AND r.conflicts_with IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM re_fact_revisions s WHERE s.fact_id = r.fact_id AND s.settles = 1 AND s.id >= r.id))";
+
+fn revision_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReFactRevision> {
+    let status: String = row.get(3)?;
+    Ok(ReFactRevision {
+        id: row.get(0)?,
+        fact_id: row.get(1)?,
+        value: row.get(2)?,
+        status: ReStatus::parse(&status).unwrap_or(ReStatus::Observed),
+        evidence_id: row.get(4)?,
+        run_id: row.get(5)?,
+        applied: row.get(6)?,
+        conflicts_with: row.get(7)?,
+        created_at: row.get(8)?,
+    })
+}
+
+/// A claim about a stored fact, trimmed and clipped.
+struct Claim<'a> {
+    value: &'a str,
+    status: ReStatus,
+    evidence_id: Option<&'a str>,
+    run_id: Option<&'a str>,
+}
+
+/// What a revision did to the fact it is about.
+#[derive(Default)]
+struct Effect {
+    applied: bool,
+    conflicts_with: Option<i64>,
+    /// Closes the conflicts before it: a refutation, its reversal, or a person's choice.
+    settles: bool,
+}
+
+fn add_revision(
+    conn: &Connection,
+    fact_id: i64,
+    claim: &Claim<'_>,
+    effect: &Effect,
+    now: i64,
+) -> Result<i64, MemoryError> {
+    conn.execute(
+        "INSERT INTO re_fact_revisions (fact_id, value, status, evidence_id, run_id, applied, conflicts_with, settles, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            fact_id,
+            claim.value,
+            claim.status.as_str(),
+            claim.evidence_id,
+            claim.run_id,
+            effect.applied,
+            effect.conflicts_with,
+            effect.settles,
+            now
+        ],
+    )
+    .map_err(backend)?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// The revision behind a fact's current claim. A claim written before revisions existed,
+/// or by a build without them, gets its revision here, before anything replaces it.
+fn standing_revision(conn: &Connection, fact: &ReFact) -> Result<i64, MemoryError> {
+    let latest: Option<(i64, String, String)> = conn
+        .query_row(
+            "SELECT id, value, status FROM re_fact_revisions
+             WHERE fact_id = ?1 AND applied = 1 ORDER BY id DESC LIMIT 1",
+            params![fact.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(backend)?;
+    if let Some((id, value, status)) = latest
+        && value == fact.value
+        && status == fact.status.as_str()
+    {
+        return Ok(id);
+    }
+    let claim = Claim {
+        value: &fact.value,
+        status: fact.status,
+        evidence_id: fact.evidence_id.as_deref(),
+        run_id: fact.run_id.as_deref(),
+    };
+    let effect = Effect {
+        applied: true,
+        ..Effect::default()
+    };
+    add_revision(conn, fact.id, &claim, &effect, fact.updated_at)
+}
+
+/// True when a claim may reverse the refutation at revision `refuted`: it is confirmed, by
+/// evidence that was not already on record when the fact was refuted.
+fn outweighs_refutation(
+    conn: &Connection,
+    fact_id: i64,
+    refuted: i64,
+    claim: &Claim<'_>,
+) -> Result<bool, MemoryError> {
+    let Some(evidence) = claim.evidence_id else {
+        return Ok(false);
+    };
+    if claim.status != ReStatus::Confirmed {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM re_fact_revisions WHERE fact_id = ?1 AND id <= ?2 AND evidence_id = ?3)",
+        params![fact_id, refuted, evidence],
+        |row| row.get(0),
+    )
+    .map_err(backend)
+}
+
+/// Records a claim about an existing fact, and makes it the current one unless the fact
+/// already stands on something stronger. Runs inside the caller's write transaction.
+fn revise_fact(
+    conn: &Connection,
+    fact: &ReFact,
+    claim: &Claim<'_>,
+    now: i64,
+) -> Result<FactOutcome, MemoryError> {
+    let standing = standing_revision(conn, fact)?;
+    let same_value = fact.value == claim.value;
+    let new_evidence =
+        claim.evidence_id.is_some() && claim.evidence_id != fact.evidence_id.as_deref();
+    if same_value && fact.status == claim.status && !fact.stale && !new_evidence {
+        return Ok(FactOutcome::Kept);
+    }
+    let confirmed = claim.status == ReStatus::Confirmed;
+    // The last thing settled about this very value, which may not be the current one.
+    let value_last: Option<(i64, bool)> = conn
+        .query_row(
+            "SELECT id, status = 'refuted' FROM re_fact_revisions
+             WHERE fact_id = ?1 AND value = ?2 AND (applied = 1 OR settles = 1)
+             ORDER BY id DESC LIMIT 1",
+            params![fact.id, claim.value],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(backend)?;
+    if claim.status == ReStatus::Refuted
+        && fact.status == ReStatus::Confirmed
+        && !same_value
+        && let Some((_, refuted)) = value_last
+    {
+        // An earlier value is refuted, not the confirmed one that replaced it.
+        if refuted {
+            return Ok(FactOutcome::Kept);
+        }
+        let effect = Effect {
+            settles: true,
+            ..Effect::default()
+        };
+        add_revision(conn, fact.id, claim, &effect, now)?;
+        return Ok(FactOutcome::Updated);
+    }
+    let refutation = if claim.status == ReStatus::Refuted {
+        None
+    } else if fact.status == ReStatus::Refuted {
+        Some(standing)
+    } else {
+        value_last.and_then(|(id, refuted)| refuted.then_some(id))
+    };
+    let too_weak = match refutation {
+        Some(refuted) => !outweighs_refutation(conn, fact.id, refuted, claim)?,
+        None => fact.status == ReStatus::Confirmed && claim.status < ReStatus::Confirmed,
+    };
+    if too_weak {
+        let against = refutation.unwrap_or(standing);
+        // Repeating a claim that did not land adds nothing.
+        let known = conn
+            .query_row(
+                "SELECT 1 FROM re_fact_revisions
+                 WHERE fact_id = ?1 AND id > ?2 AND applied = 0 AND value = ?3 AND status = ?4 AND evidence_id IS ?5",
+                params![
+                    fact.id,
+                    against,
+                    claim.value,
+                    claim.status.as_str(),
+                    claim.evidence_id
+                ],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(backend)?
+            .is_some();
+        if !known {
+            let effect = Effect {
+                conflicts_with: confirmed.then_some(against),
+                ..Effect::default()
+            };
+            add_revision(conn, fact.id, claim, &effect, now)?;
+        }
+        return Ok(if confirmed {
+            FactOutcome::Conflict
+        } else {
+            FactOutcome::Kept
+        });
+    }
+    let conflict = fact.status == ReStatus::Confirmed && confirmed && !same_value;
+    let effect = Effect {
+        applied: true,
+        conflicts_with: conflict.then_some(standing),
+        settles: fact.status == ReStatus::Refuted || claim.status == ReStatus::Refuted,
+    };
+    add_revision(conn, fact.id, claim, &effect, now)?;
+    // Evidence and run carry over only while they still speak for the current claim.
+    let same_side =
+        same_value && (fact.status == ReStatus::Refuted) == (claim.status == ReStatus::Refuted);
+    let carried = |old: &Option<String>| old.clone().filter(|_| same_side);
+    conn.execute(
+        "UPDATE re_facts SET value = ?2, status = ?3, evidence_id = ?4, run_id = ?5, updated_at = ?6,
+         stale = 0, stale_reason = NULL WHERE id = ?1",
+        params![
+            fact.id,
+            claim.value,
+            claim.status.as_str(),
+            claim
+                .evidence_id
+                .map(str::to_string)
+                .or_else(|| carried(&fact.evidence_id)),
+            claim
+                .run_id
+                .map(str::to_string)
+                .or_else(|| carried(&fact.run_id)),
+            now
+        ],
+    )
+    .map_err(backend)?;
+    Ok(if conflict {
+        FactOutcome::Conflict
+    } else {
+        FactOutcome::Updated
+    })
+}
 
 fn crash_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CrashRecord> {
     let fix: String = row.get(9)?;
@@ -381,6 +703,83 @@ fn crash_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CrashRecord> {
 }
 
 const CRASH_COLUMNS: &str = "id, signature, target_hash, exception_code, exception_name, module, rva, root_cause, dump_path, fix_status, count, first_seen, last_seen, run_id";
+
+fn crash_identity(signature: &str, target_hash: Option<&str>) -> String {
+    format!("{signature}\u{1f}{}", target_hash.unwrap_or(""))
+}
+
+/// Adds durable run/target provenance and moves crash identity from signature-only to
+/// signature-plus-build. These are additive migrations so existing v4 stores keep their
+/// schema version and all current rows.
+pub(crate) fn migrate_re_knowledge(conn: &mut Connection) -> Result<(), MemoryError> {
+    let has_identity = conn
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('re_crashes') WHERE name = 'identity_key'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(backend)?
+        .is_some();
+    if !has_identity {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        tx.execute_batch(
+            "ALTER TABLE re_crashes RENAME TO re_crashes_signature_only;
+             DROP INDEX IF EXISTS re_crashes_module;",
+        )
+        .map_err(backend)?;
+        tx.execute_batch(CRASH_TABLE).map_err(backend)?;
+        tx.execute(
+            "INSERT INTO re_crashes (
+               id, signature, target_hash, identity_key, exception_code, exception_name,
+               module, rva, root_cause, fix_status, dump_path, count, run_id, first_seen, last_seen
+             )
+             SELECT id, signature, target_hash,
+                    signature || char(31) || COALESCE(target_hash, ''),
+                    exception_code, exception_name, module, rva, root_cause, fix_status,
+                    dump_path, count, run_id, first_seen, last_seen
+             FROM re_crashes_signature_only",
+            [],
+        )
+        .map_err(backend)?;
+        tx.execute_batch(
+            "DROP TABLE re_crashes_signature_only;
+             CREATE INDEX IF NOT EXISTS re_crashes_module ON re_crashes(module, rva);",
+        )
+        .map_err(backend)?;
+        tx.commit().map_err(backend)?;
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO re_fact_observations (fact_id, target_hash, run_id, at)
+         SELECT id, target_hash, run_id, updated_at FROM re_facts WHERE run_id IS NOT NULL",
+        [],
+    )
+    .map_err(backend)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO re_crash_observations (crash_id, target_hash, run_id, at)
+         SELECT id, COALESCE(target_hash, ''), run_id, last_seen FROM re_crashes
+         WHERE run_id IS NOT NULL",
+        [],
+    )
+    .map_err(backend)?;
+    Ok(())
+}
+
+fn immediate(conn: &Connection) -> Result<Transaction<'_>, MemoryError> {
+    Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(backend)
+}
+
+fn touch_target(conn: &Connection, hash: &str, run_id: &str, at: i64) -> Result<(), MemoryError> {
+    conn.execute(
+        "INSERT INTO re_target_runs (target_hash, run_id, at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(target_hash, run_id) DO UPDATE SET at = MAX(at, excluded.at)",
+        params![hash, run_id, at],
+    )
+    .map_err(backend)?;
+    Ok(())
+}
 
 impl SqliteStore {
     /// Records that a target was seen, and by which run. Also links it into a game
@@ -474,7 +873,9 @@ impl SqliteStore {
         let mut stmt = self
             .conn
             .prepare(&format!(
-                "SELECT {FACT_COLUMNS} FROM re_facts WHERE run_id = ?1 ORDER BY id"
+                "SELECT {FACT_COLUMNS} FROM re_facts
+                 WHERE id IN (SELECT fact_id FROM re_fact_observations WHERE run_id = ?1)
+                 ORDER BY id"
             ))
             .map_err(backend)?;
         let rows = stmt
@@ -488,7 +889,9 @@ impl SqliteStore {
         let mut stmt = self
             .conn
             .prepare(&format!(
-                "SELECT {CRASH_COLUMNS} FROM re_crashes WHERE run_id = ?1 ORDER BY id"
+                "SELECT {CRASH_COLUMNS} FROM re_crashes
+                 WHERE id IN (SELECT crash_id FROM re_crash_observations WHERE run_id = ?1)
+                 ORDER BY id"
             ))
             .map_err(backend)?;
         let rows = stmt
@@ -513,44 +916,81 @@ impl SqliteStore {
             .map_err(backend)
     }
 
-    /// Confirms, refutes, or marks stale one RE fact. Returns false for an unknown id.
+    /// Confirms, refutes, or marks stale one RE fact. This is a person's decision, so it
+    /// needs no evidence and settles any conflict. Returns false for an unknown id.
     pub fn re_set_fact_state(&self, id: i64, op: &str) -> Result<bool, MemoryError> {
         let now = self.clock.now_ms();
-        let changed = match op {
-            "confirm" => self
-                .conn
-                .execute(
-                    "UPDATE re_facts SET status = 'confirmed', stale = 0, stale_reason = NULL, updated_at = ?2 WHERE id = ?1",
-                    params![id, now],
-                )
-                .map_err(backend)?,
-            "refute" => self
-                .conn
-                .execute(
-                    "UPDATE re_facts SET status = 'refuted', updated_at = ?2 WHERE id = ?1",
-                    params![id, now],
-                )
-                .map_err(backend)?,
-            "stale" => self
-                .conn
-                .execute(
-                    "UPDATE re_facts SET stale = 1, stale_reason = 'marked stale in the app', updated_at = ?2 WHERE id = ?1",
-                    params![id, now],
-                )
-                .map_err(backend)?,
+        let (status, update) = match op {
+            "confirm" => (
+                Some(ReStatus::Confirmed),
+                "UPDATE re_facts SET status = 'confirmed', stale = 0, stale_reason = NULL, updated_at = ?2 WHERE id = ?1",
+            ),
+            // What supported the claim is not evidence against it.
+            "refute" => (
+                Some(ReStatus::Refuted),
+                "UPDATE re_facts SET status = 'refuted', evidence_id = NULL, updated_at = ?2 WHERE id = ?1",
+            ),
+            "stale" => (
+                None,
+                "UPDATE re_facts SET stale = 1, stale_reason = 'marked stale in the app', updated_at = ?2 WHERE id = ?1",
+            ),
             _ => return Ok(false),
         };
-        Ok(changed > 0)
+        let tx = immediate(&self.conn)?;
+        let fact = tx
+            .query_row(
+                &format!("SELECT {FACT_COLUMNS} FROM re_facts WHERE id = ?1"),
+                params![id],
+                fact_from_row,
+            )
+            .optional()
+            .map_err(backend)?;
+        let Some(fact) = fact else {
+            return Ok(false);
+        };
+        if let Some(status) = status {
+            standing_revision(&tx, &fact)?;
+            let claim = Claim {
+                value: &fact.value,
+                status,
+                evidence_id: None,
+                run_id: None,
+            };
+            let effect = Effect {
+                applied: true,
+                conflicts_with: None,
+                settles: true,
+            };
+            add_revision(&tx, id, &claim, &effect, now)?;
+        }
+        tx.execute(update, params![id, now]).map_err(backend)?;
+        tx.commit().map_err(backend)?;
+        Ok(true)
+    }
+
+    /// Every claim made about a fact, oldest first, each with its own evidence. A fact
+    /// from before revisions were kept has its current claim as the only one.
+    pub fn re_fact_history(&self, fact_id: i64) -> Result<Vec<ReFactRevision>, MemoryError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, fact_id, value, status, evidence_id, run_id, applied, conflicts_with, created_at
+                 FROM re_fact_revisions WHERE fact_id = ?1
+                 UNION ALL
+                 SELECT 0, id, value, status, evidence_id, run_id, 1, NULL, updated_at
+                 FROM re_facts WHERE id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM re_fact_revisions WHERE fact_id = ?1)
+                 ORDER BY 1",
+            )
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map(params![fact_id], revision_from_row)
+            .map_err(backend)?;
+        rows.collect::<Result<_, _>>().map_err(backend)
     }
 
     fn re_touch_target(&self, hash: &str, run_id: &str) -> Result<(), MemoryError> {
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO re_target_runs (target_hash, run_id, at) VALUES (?1, ?2, ?3)",
-                params![hash, run_id, self.clock.now_ms()],
-            )
-            .map_err(backend)?;
-        Ok(())
+        touch_target(&self.conn, hash, run_id, self.clock.now_ms())
     }
 
     pub fn re_target(&self, hash: &str) -> Result<Option<ReTarget>, MemoryError> {
@@ -687,67 +1127,75 @@ impl SqliteStore {
     }
 
     /// Records a fact, deduplicated by target, kind, and normalized key. A confirmed fact
-    /// keeps its value against weaker claims; a refutation always lands.
+    /// keeps its value against weaker claims, and a refutation always lands, except that
+    /// refuting an earlier value leaves the confirmed one that replaced it. Only a
+    /// confirmation with evidence the refutation had not seen reverses it. A second
+    /// confirmed value becomes current and is marked as a conflict. Saying the current
+    /// claim again clears its stale mark.
     pub fn re_note_fact(&self, fact: &NewFact<'_>) -> Result<(i64, FactOutcome), MemoryError> {
         let key = normalize_key(fact.key);
         if key.is_empty() {
             return Err(MemoryError::Backend("a fact needs a key".into()));
         }
         let value = clip(fact.value.trim(), RE_VALUE_CHARS);
+        let claim = Claim {
+            value: &value,
+            status: fact.status,
+            evidence_id: fact.evidence_id.map(str::trim).filter(|id| !id.is_empty()),
+            run_id: fact.run_id,
+        };
         let now = self.clock.now_ms();
-        let existing: Option<(i64, String, String)> = self
-            .conn
+        // Serialize the read/conditional write pair. A deferred transaction would let two
+        // connections both read the confirmed row before one weakens it.
+        let tx = immediate(&self.conn)?;
+        if let Some(run) = fact.run_id {
+            touch_target(&tx, fact.target_hash, run, now)?;
+        }
+        let existing = tx
             .query_row(
-                "SELECT id, value, status FROM re_facts WHERE target_hash = ?1 AND kind = ?2 AND key = ?3",
+                &format!("SELECT {FACT_COLUMNS} FROM re_facts WHERE target_hash = ?1 AND kind = ?2 AND key = ?3"),
                 params![fact.target_hash, fact.kind.as_str(), key],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                fact_from_row,
             )
             .optional()
             .map_err(backend)?;
-        if let Some(run) = fact.run_id {
-            self.re_touch_target(fact.target_hash, run)?;
-        }
-        let Some((id, old_value, old_status)) = existing else {
-            self.conn
-                .execute(
+        let (id, outcome) = match existing {
+            None => {
+                tx.execute(
                     "INSERT INTO re_facts (target_hash, kind, key, value, status, evidence_id, run_id, created_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
                     params![
                         fact.target_hash,
                         fact.kind.as_str(),
                         key,
-                        value,
-                        fact.status.as_str(),
-                        fact.evidence_id,
-                        fact.run_id,
+                        claim.value,
+                        claim.status.as_str(),
+                        claim.evidence_id,
+                        claim.run_id,
                         now
                     ],
                 )
                 .map_err(backend)?;
-            return Ok((self.conn.last_insert_rowid(), FactOutcome::Inserted));
+                let id = tx.last_insert_rowid();
+                let effect = Effect {
+                    applied: true,
+                    ..Effect::default()
+                };
+                add_revision(&tx, id, &claim, &effect, now)?;
+                (id, FactOutcome::Inserted)
+            }
+            Some(current) => (current.id, revise_fact(&tx, &current, &claim, now)?),
         };
-        let old_status = ReStatus::parse(&old_status).unwrap_or(ReStatus::Observed);
-        let weaker = fact.status != ReStatus::Refuted
-            && old_status == ReStatus::Confirmed
-            && fact.status != ReStatus::Confirmed;
-        if weaker || (old_value == value && old_status == fact.status) {
-            return Ok((id, FactOutcome::Kept));
-        }
-        self.conn
-            .execute(
-                "UPDATE re_facts SET value = ?2, status = ?3, evidence_id = COALESCE(?4, evidence_id),
-                 run_id = COALESCE(?5, run_id), updated_at = ?6 WHERE id = ?1",
-                params![
-                    id,
-                    value,
-                    fact.status.as_str(),
-                    fact.evidence_id,
-                    fact.run_id,
-                    now
-                ],
+        if let Some(run) = fact.run_id {
+            tx.execute(
+                "INSERT OR IGNORE INTO re_fact_observations (fact_id, target_hash, run_id, at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, fact.target_hash, run, now],
             )
             .map_err(backend)?;
-        Ok((id, FactOutcome::Updated))
+        }
+        tx.commit().map_err(backend)?;
+        Ok((id, outcome))
     }
 
     /// Facts about a target, strongest and newest first. `query` matches key or value.
@@ -785,35 +1233,51 @@ impl SqliteStore {
     /// already given is kept.
     pub fn re_record_crash(&self, crash: &NewCrash<'_>) -> Result<CrashRecord, MemoryError> {
         let key = crash.signature.key();
+        let identity = crash_identity(&key, crash.target_hash);
         let now = self.clock.now_ms();
-        self.conn
-            .execute(
-                "INSERT INTO re_crashes (signature, target_hash, exception_code, exception_name, module, rva, dump_path, run_id, first_seen, last_seen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
-                 ON CONFLICT(signature) DO UPDATE SET count = count + 1, last_seen = ?9,
-                   dump_path = COALESCE(?7, dump_path), target_hash = COALESCE(?2, target_hash),
-                   run_id = COALESCE(?8, run_id)",
-                params![
-                    key,
-                    crash.target_hash,
-                    crash.signature.exception_code as i64,
-                    crash.exception_name,
-                    crash.signature.module,
-                    crash.signature.rva as i64,
-                    crash.dump_path,
-                    crash.run_id,
-                    now
-                ],
+        let tx = immediate(&self.conn)?;
+        tx.execute(
+            "INSERT INTO re_crashes (signature, target_hash, identity_key, exception_code, exception_name, module, rva, dump_path, run_id, first_seen, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+             ON CONFLICT(identity_key) DO UPDATE SET count = count + 1, last_seen = ?10,
+               dump_path = COALESCE(?8, dump_path), run_id = COALESCE(?9, run_id)",
+            params![
+                key,
+                crash.target_hash,
+                identity,
+                crash.signature.exception_code as i64,
+                crash.exception_name,
+                crash.signature.module,
+                crash.signature.rva as i64,
+                crash.dump_path,
+                crash.run_id,
+                now
+            ],
+        )
+        .map_err(backend)?;
+        let record = tx
+            .query_row(
+                &format!("SELECT {CRASH_COLUMNS} FROM re_crashes WHERE identity_key = ?1"),
+                params![crash_identity(&key, crash.target_hash)],
+                crash_from_row,
             )
             .map_err(backend)?;
-        self.re_crash(&key)?
-            .ok_or_else(|| MemoryError::Backend("the crash was not stored".into()))
+        if let Some(run) = crash.run_id {
+            tx.execute(
+                "INSERT OR IGNORE INTO re_crash_observations (crash_id, target_hash, run_id, at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![record.id, crash.target_hash.unwrap_or(""), run, now],
+            )
+            .map_err(backend)?;
+        }
+        tx.commit().map_err(backend)?;
+        Ok(record)
     }
 
     pub fn re_crash(&self, signature: &str) -> Result<Option<CrashRecord>, MemoryError> {
         self.conn
             .query_row(
-                &format!("SELECT {CRASH_COLUMNS} FROM re_crashes WHERE signature = ?1"),
+                &format!("SELECT {CRASH_COLUMNS} FROM re_crashes WHERE signature = ?1 ORDER BY last_seen DESC, id DESC LIMIT 1"),
                 params![signature],
                 crash_from_row,
             )
@@ -821,19 +1285,42 @@ impl SqliteStore {
             .map_err(backend)
     }
 
-    /// Sets a crash's root cause and fix status. Returns false for an unknown signature.
+    /// A crash as seen on one build, or for `None` one whose build is not known.
+    pub fn re_crash_for_target(
+        &self,
+        signature: &str,
+        target_hash: Option<&str>,
+    ) -> Result<Option<CrashRecord>, MemoryError> {
+        self.conn
+            .query_row(
+                &format!("SELECT {CRASH_COLUMNS} FROM re_crashes WHERE identity_key = ?1"),
+                params![crash_identity(signature, target_hash)],
+                crash_from_row,
+            )
+            .optional()
+            .map_err(backend)
+    }
+
+    /// Sets the root cause and fix status of a crash on one build. The same signature on
+    /// another build is another crash and stays as it is. When the build has no such crash,
+    /// one recorded without a known build is updated instead. Returns false when there is
+    /// neither.
     pub fn re_set_crash_diagnosis(
         &self,
         signature: &str,
+        target_hash: Option<&str>,
         root_cause: Option<&str>,
         fix_status: FixStatus,
     ) -> Result<bool, MemoryError> {
         let changed = self
             .conn
             .execute(
-                "UPDATE re_crashes SET root_cause = COALESCE(?2, root_cause), fix_status = ?3 WHERE signature = ?1",
+                "UPDATE re_crashes SET root_cause = COALESCE(?3, root_cause), fix_status = ?4
+                 WHERE id = (SELECT id FROM re_crashes WHERE identity_key IN (?1, ?2)
+                             ORDER BY identity_key = ?1 DESC LIMIT 1)",
                 params![
-                    signature,
+                    crash_identity(signature, target_hash),
+                    crash_identity(signature, None),
                     root_cause.map(|c| clip(c.trim(), RE_VALUE_CHARS)),
                     fix_status.as_str()
                 ],
