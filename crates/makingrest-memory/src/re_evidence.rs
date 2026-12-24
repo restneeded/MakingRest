@@ -13,6 +13,7 @@
 //!
 //! The tables are created with `IF NOT EXISTS` and do not change the schema version.
 
+use crate::matching::FactQuery;
 use crate::sqlite::backend;
 use crate::{MemoryError, SqliteStore};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -1200,8 +1201,10 @@ impl SqliteStore {
         Ok((id, outcome))
     }
 
-    /// Facts about a target, strongest and newest first. `query` matches key or value.
-    /// Refuted facts come last, so they are seen but not mistaken for current ones.
+    /// Facts about a target, strongest and newest first. `query` is matched by its words,
+    /// so `player health` finds `player.health`: a fact needs more than half of them in its
+    /// key, value, kind, or status, and those with more of them come first. Refuted facts
+    /// come last, so they are seen but not mistaken for current ones.
     pub fn re_facts(
         &self,
         target_hash: &str,
@@ -1209,26 +1212,53 @@ impl SqliteStore {
         query: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ReFact>, MemoryError> {
-        let pattern = query.map(|q| format!("%{}%", q.trim().to_ascii_lowercase()));
+        let query = query.map(FactQuery::new).filter(|query| !query.is_empty());
+        // A query is matched below, so the limit has to wait for it.
+        let rows_wanted = if query.is_some() { -1 } else { limit as i64 };
         let mut stmt = self
             .conn
             .prepare(&format!(
                 "SELECT {FACT_COLUMNS} FROM re_facts
                  WHERE target_hash = ?1
                    AND (?2 IS NULL OR kind = ?2)
-                   AND (?3 IS NULL OR key LIKE ?3 OR lower(value) LIKE ?3)
                  ORDER BY CASE status WHEN 'confirmed' THEN 0 WHEN 'inferred' THEN 1 WHEN 'observed' THEN 2 ELSE 3 END,
                           updated_at DESC, id DESC
-                 LIMIT ?4"
+                 LIMIT ?3"
             ))
             .map_err(backend)?;
-        let rows = stmt
+        let facts: Vec<ReFact> = stmt
             .query_map(
-                params![target_hash, kind.map(|k| k.as_str()), pattern, limit as i64],
+                params![target_hash, kind.map(|k| k.as_str()), rows_wanted],
                 fact_from_row,
             )
+            .map_err(backend)?
+            .collect::<Result<_, _>>()
             .map_err(backend)?;
-        rows.collect::<Result<_, _>>().map_err(backend)
+        let Some(query) = query else {
+            return Ok(facts);
+        };
+        let mut found: Vec<(usize, ReFact)> = facts
+            .into_iter()
+            .filter_map(|fact| {
+                let labels = [fact.kind.as_str(), fact.status.as_str()];
+                let score = query.score(&fact.key, &fact.value, &labels);
+                query
+                    .is_mostly_covered(score)
+                    .then_some((score.covered, fact))
+            })
+            .collect();
+        // Stable, so facts that match equally well stay strongest and newest first.
+        found.sort_by_key(|(covered, fact)| {
+            (
+                fact.status == ReStatus::Refuted,
+                std::cmp::Reverse(*covered),
+            )
+        });
+        Ok(found
+            .into_iter()
+            .take(limit)
+            .map(|(_, fact)| fact)
+            .collect())
     }
 
     /// Records a crash, or counts it again when its signature is known. A diagnosis

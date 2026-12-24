@@ -178,6 +178,36 @@ fn facts_sort_strongest_first_and_search_key_or_value() {
 }
 
 #[test]
+fn a_query_matches_the_words_of_a_dotted_key() {
+    let store = SqliteStore::in_memory().unwrap();
+    for (key, value, status) in [
+        ("Player.health", "+0x10 f32", ReStatus::Observed),
+        ("Player.health.max", "+0x14 f32", ReStatus::Confirmed),
+        ("Player.ammo", "+0x18 i32", ReStatus::Confirmed),
+        ("Player.old_health", "+0x1c f32", ReStatus::Refuted),
+    ] {
+        store
+            .re_note_fact(&fact(ReFactKind::Offset, key, value, status))
+            .unwrap();
+    }
+    let keys = |query: &str, limit: usize| -> Vec<String> {
+        let found = store.re_facts(GAME, None, Some(query), limit).unwrap();
+        found.into_iter().map(|fact| fact.key).collect()
+    };
+    let health = ["player.health.max", "player.health", "player.old_health"];
+    for query in ["player health", "Health of the player", "player.health"] {
+        assert_eq!(keys(query, 10), health, "{query}");
+    }
+    // The kind counts as a word too, so this finds more, after what matches all of it.
+    assert_eq!(keys("player health offset", 2), health[..2]);
+    // The limit cuts what matched, not what was read.
+    assert_eq!(keys("ammo", 1), ["player.ammo"]);
+    assert_eq!(keys("0x18", 10), ["player.ammo"]);
+    // One word of two is not a match.
+    assert!(keys("player mana", 10).is_empty());
+}
+
+#[test]
 fn evidence_ids_are_indexed_once_per_target_and_found_from_any_target() {
     let store = SqliteStore::in_memory().unwrap();
     let ev = |target: &str, handle: Option<&str>| ReEvidence {

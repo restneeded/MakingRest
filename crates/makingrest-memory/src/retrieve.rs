@@ -147,7 +147,7 @@ pub fn query_terms(text: &str) -> Vec<String> {
 }
 
 /// Splits `camelCase` and `PascalCase` words. Underscores are already separators.
-fn split_identifier(word: &str) -> Vec<&str> {
+pub(crate) fn split_identifier(word: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0;
     let chars: Vec<(usize, char)> = word.char_indices().collect();

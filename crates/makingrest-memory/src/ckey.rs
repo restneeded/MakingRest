@@ -38,7 +38,7 @@ fn is_path(token: &str) -> bool {
 
 /// A light suffix stemmer. It only has to make "builds", "building", and "built" close
 /// enough to share neighbors, not to be linguistically right.
-fn stem(word: &str) -> String {
+pub(crate) fn stem(word: &str) -> String {
     let w = word;
     let n = w.len();
     if n > 5 && w.ends_with("ing") {

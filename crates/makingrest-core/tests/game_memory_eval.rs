@@ -4,8 +4,10 @@
 //!
 //! `identity_holds_through_a_long_run` asserts what has to hold already: nothing from the
 //! other game, no replaced offset shown as current, and the run still finishes.
-//! `every_current_fact_is_in_view_after_each_reset` asserts the goal for retrieval and
-//! carry. It fails today, so it is ignored. Its output lists what is missing:
+//! `every_module_is_in_view_from_the_start` asserts retrieval: the brief covers all current
+//! modules while the launcher is the active target.
+//! `what_a_run_learns_is_in_view_after_each_reset` asserts the goal for carry. It fails
+//! today, so it is ignored. Its output lists what is missing:
 //!
 //! ```text
 //! cargo test -p makingrest-core --test game_memory_eval -- --ignored --nocapture
@@ -423,26 +425,37 @@ fn identity_holds_through_a_long_run() {
 }
 
 #[test]
-#[ignore = "baseline for retrieval and carry: the brief covers one module and is not refreshed"]
-fn every_current_fact_is_in_view_after_each_reset() {
+fn every_module_is_in_view_from_the_start() {
     let run = long_run();
-    let mut gaps = Vec::new();
     for (name, text) in &run.checkpoints {
-        let started = *name == "start";
-        let mut wanted = vec![
+        for (what, value) in [
             ("launcher", LAUNCHER),
             ("health in the patched module", HEALTH),
             ("tick in the engine", TICK),
-        ];
-        if !started {
-            wanted.push(("mana found during the run", MANA_FOUND));
+        ] {
+            assert!(text.contains(value), "{name}: missing {what} ({value})");
         }
-        for (what, value) in wanted {
-            if !text.contains(value) {
-                gaps.push(format!("{name}: missing {what} ({value})"));
-            }
+    }
+    let (_, start) = &run.checkpoints[0];
+    let health = start.lines().find(|line| line.contains(HEALTH)).unwrap();
+    assert!(
+        health.contains("[gameassembly.dll a2a2a2a2]"),
+        "the fact does not say where it holds: {health}"
+    );
+}
+
+#[test]
+#[ignore = "baseline for carry: the brief is not refreshed when the store changes"]
+fn what_a_run_learns_is_in_view_after_each_reset() {
+    let run = long_run();
+    let mut gaps = Vec::new();
+    for (name, text) in run.checkpoints.iter().skip(1) {
+        if !text.contains(MANA_FOUND) {
+            gaps.push(format!(
+                "{name}: missing mana, found during the run ({MANA_FOUND})"
+            ));
         }
-        if !started && text.contains(SPEED_WRONG) {
+        if text.contains(SPEED_WRONG) {
             gaps.push(format!(
                 "{name}: still shows speed, refuted during the run ({SPEED_WRONG})"
             ));
