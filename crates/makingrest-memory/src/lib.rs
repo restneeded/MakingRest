@@ -36,6 +36,7 @@ mod game;
 mod identity;
 mod improve;
 mod manage;
+mod matching;
 mod patterns;
 mod project;
 mod redact;

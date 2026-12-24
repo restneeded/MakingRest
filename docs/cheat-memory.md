@@ -44,11 +44,13 @@ The game brief is deterministic and rendered from stored data with no model call
 
 - At run start with a game selected it is injected as `InjectionPhase::Game` inside the existing `[memory]` start budget: workspace card first, then game brief, then the goal briefing with the remainder.
 - With auto-detect it is injected on the next request after the target is established. The same game+target is briefed once per run.
-- Order: profile, confirmed current facts (offsets/fields/bindings, signatures, structs/symbols), open crashes, recipe commands, game notes/lessons, other observed/inferred facts, then old-version facts marked `[old version]`. Omitted counts are logged.
+- It covers the current build of every module of the game, not only the active target, so a run on the launcher still sees offsets in `client.dll`. Facts closest to the goal come first. Within equals the modules take turns, the active one leading, so one module with many facts does not use up the budget.
+- Order: profile, confirmed current facts and facts the goal names, open crashes, recipe commands, game notes/lessons, other observed/inferred facts, then stale facts. Omitted counts are logged.
+- Each fact and crash names its module and build, such as `[client.dll 1a2b3c4d]`, followed by `[stale]` or `[conflict]` when that applies. Facts and crashes of replaced builds are left out. Only a brief asked for by the hash of an old build shows that build, marked `[old version]`.
 - The brief is stored in run state and included in the carry block after a compaction or fresh context.
 - Events record `phase: "game"`, `game`, `game_id`, `target_hash`, token count, included/omitted counts, and game-scoped record ids.
 
-`memory_search` searches target facts and crashes first when the run has a game or target, then generic records. Retrieval adds scope weights: target-linked records 1.3, game-scoped 1.15, project 1.0, global 0.8. The active game name and workbench mode are added to retrieval text.
+`memory_search` searches target facts and crashes first when the run has a game or target, then generic records. It covers the same modules as the brief and labels results the same way. Queries are matched by word against the key, value, kind, status, and module, so `player health` finds `Player.health`. Results rank by exact key, then how much of the query they match, status, freshness, conflicts, and the active module. The `re_evidence` query matches by word too, within one target. Retrieval adds scope weights: target-linked records 1.3, game-scoped 1.15, project 1.0, global 0.8. The active game name and workbench mode are added to retrieval text.
 
 Token stats include a `game` phase in `MemoryTokens`, the CLI `memory stats`, the app run view, and the Memory Runs tab.
 

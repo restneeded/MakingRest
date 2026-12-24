@@ -6983,7 +6983,8 @@ impl<'a> Supervisor<'a> {
             )?;
             return Ok(());
         }
-        // Game facts and crashes first when the run has a game or target.
+        // Game facts and crashes first when the run has a game or target. The search covers
+        // every current module of the game; the active target only breaks ties.
         let mut target_text = String::new();
         let mut target_lines_count = 0usize;
         if self.state.game_id.is_some() || self.state.target_hash.is_some() {
@@ -18056,6 +18057,52 @@ mod tests {
             .find(|e| e["action"] == "injected" && e["phase"] == "pull")
             .expect("pull injection event");
         assert!(pull["target_facts"].as_u64().unwrap() >= 1, "{pull}");
+    }
+
+    #[test]
+    fn an_active_launcher_does_not_hide_the_facts_of_another_module() {
+        let mut h = Harness::new();
+        let probe = |byte: &str, file: &str| {
+            let target = ReTarget {
+                hash: byte.repeat(32),
+                path: format!("C:\\Games\\Demo\\{file}"),
+                kind: "pe".into(),
+                arch: None,
+                size: 10,
+            };
+            let link = h.memory.re_upsert_target_linked(&target, None).unwrap();
+            link.game_id.unwrap()
+        };
+        let game_id = probe("e1", "client.dll");
+        assert_eq!(probe("e0", "demo.exe"), game_id);
+        h.memory
+            .re_note_fact(&makingrest_memory::NewFact {
+                target_hash: &"e1".repeat(32),
+                kind: makingrest_memory::ReFactKind::Offset,
+                key: "Player.hp",
+                value: "+0x10 f32",
+                status: makingrest_memory::ReStatus::Confirmed,
+                evidence_id: Some("ev_9"),
+                run_id: None,
+            })
+            .unwrap();
+        let mut s = settings();
+        s.game_id = Some(game_id);
+        let mut model = script(json!([
+            call("memory_search", json!({"query": "player hp"})),
+            call("finish", json!({"summary": "searched"})),
+        ]));
+        h.start(&mut model, GoalContract::new("draw a bar", 5, 60), s);
+        let started = h.events(EventKind::RunStarted)[0].clone();
+        assert_eq!(started["target_hash"], "e0".repeat(32), "the launcher");
+        let first = user_texts(&model, 0).join("\n");
+        let result = h.events(EventKind::ToolResult)[0]["content"]
+            .as_str()
+            .unwrap_or("");
+        for text in [first.as_str(), result] {
+            assert!(text.contains("player.hp = +0x10 f32"), "{text}");
+            assert!(text.contains("[client.dll e1e1e1e1]"), "{text}");
+        }
     }
 
     #[test]

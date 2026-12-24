@@ -10,6 +10,7 @@ use crate::identity::{
     file_name, install_root, is_distinctive_launcher, is_generic_module, module_name,
     normalized_arch, normalized_path, roots_agree, stem_of, target_role,
 };
+use crate::matching::{FactQuery, Match};
 use crate::re_evidence::{ReFact, ReTarget, ReTargetSeen};
 use crate::sqlite::backend;
 use crate::{
@@ -19,7 +20,8 @@ use crate::{
 use makingrest_bindb::BinaryDb;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Token cap of the game brief injected at run start or on target detection.
@@ -845,6 +847,114 @@ fn preferred_current_target(targets: &[GameTarget]) -> Option<&GameTarget> {
         })
 }
 
+/// The modules a run on this game works with: the current build of each. Older builds are
+/// left out, except the one that is `active` because the caller asked about it.
+fn modules_in_view<'t>(targets: &'t [GameTarget], active: Option<&str>) -> Vec<&'t GameTarget> {
+    targets
+        .iter()
+        .filter(|target| target.is_current || active == Some(target.target_hash.as_str()))
+        .collect()
+}
+
+/// Where a fact or crash holds and what speaks against it, to end a result line with:
+/// ` [client.dll 1a2b3c4d] [stale] [conflict]`. A build without a version label is named
+/// by the start of its hash.
+fn standing_label(target: &GameTarget, stale: bool, conflict: bool) -> String {
+    let hash: String = target.target_hash.chars().take(8).collect();
+    let version = target.version_label.as_deref().unwrap_or(&hash);
+    let mut label = format!(" [{} {version}]", target.module);
+    if !target.is_current {
+        label.push_str(" [old version]");
+    } else if stale {
+        label.push_str(" [stale]");
+    }
+    if conflict {
+        label.push_str(" [conflict]");
+    }
+    label
+}
+
+fn is_open_crash(fix_status: &str) -> bool {
+    matches!(fix_status, "open" | "diagnosed")
+}
+
+/// A fact on its way into the brief.
+struct BriefFact<'a> {
+    fact: &'a TargetFact,
+    target: &'a GameTarget,
+    stale: bool,
+    relevance: Match,
+}
+
+impl BriefFact<'_> {
+    /// What the brief ranks by before anything else: fresh, about the goal, and sure.
+    fn tier(&self) -> (bool, Reverse<Match>, u8) {
+        (
+            self.stale,
+            Reverse(self.relevance),
+            rank_status(&self.fact.status),
+        )
+    }
+
+    /// Whether it belongs at the top of the brief: confirmed, or named by the goal.
+    fn leads(&self) -> bool {
+        !self.stale && (self.fact.status == "confirmed" || self.relevance.names_the_key())
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "{} {} = {} ({}, {}){}",
+            self.fact.kind,
+            self.fact.key,
+            clip_chars(&self.fact.value, 100),
+            self.fact.status,
+            self.fact.source,
+            standing_label(self.target, self.stale, self.fact.conflict)
+        )
+    }
+}
+
+/// Orders facts for the brief. Modules take turns within a tier, the active one first, so
+/// a launcher with many facts can not push out the few about the module that matters.
+fn rank_for_brief<'a>(facts: Vec<BriefFact<'a>>, active: Option<&str>) -> Vec<BriefFact<'a>> {
+    let mut facts = facts;
+    facts.sort_by(|a, b| {
+        a.tier()
+            .cmp(&b.tier())
+            .then_with(|| a.fact.conflict.cmp(&b.fact.conflict))
+            .then_with(|| kind_order(&a.fact.kind).cmp(&kind_order(&b.fact.kind)))
+            .then_with(|| b.fact.updated_at.cmp(&a.fact.updated_at))
+            .then_with(|| a.fact.key.cmp(&b.fact.key))
+    });
+    let mut turns: HashMap<_, usize> = HashMap::new();
+    let mut ranked: Vec<(usize, BriefFact)> = facts
+        .into_iter()
+        .map(|entry| {
+            let taken = turns
+                .entry((entry.tier(), entry.target.target_hash.as_str()))
+                .or_default();
+            *taken += 1;
+            (*taken, entry)
+        })
+        .collect();
+    ranked.sort_by_key(|(turn, entry)| {
+        let is_active = active == Some(entry.target.target_hash.as_str());
+        (entry.tier(), *turn, !is_active)
+    });
+    ranked.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// A fact or crash that matched a search, with what it is ranked by.
+struct SearchHit {
+    relevance: Match,
+    status: u8,
+    stale: bool,
+    conflict: bool,
+    active: bool,
+    updated_at: i64,
+    line: String,
+}
+
 impl SqliteStore {
     /// One game profile by id.
     pub fn game_profile(&self, id: &str) -> Result<Option<GameProfile>, MemoryError> {
@@ -1554,7 +1664,9 @@ impl<'a> TargetMemory<'a> {
         }))
     }
 
-    /// Renders the compact deterministic game brief within `budget` tokens.
+    /// Renders the compact deterministic game brief within `budget` tokens. It covers the
+    /// current build of every module. `target_hash` is the module in use: it is named in
+    /// the header and goes first among equals, but hides nothing.
     pub fn game_brief(
         &self,
         game_id: &str,
@@ -1579,48 +1691,34 @@ impl<'a> TargetMemory<'a> {
     ) -> Result<GameBrief, MemoryError> {
         let profile = &loaded.profile;
         let targets = &loaded.targets;
-        let current_hash = preferred_current_target(targets).map(|t| t.target_hash.clone());
         let selected = target_hash
             .map(str::to_string)
-            .or_else(|| current_hash.clone());
-        let crash_list = &loaded.crashes;
+            .or_else(|| preferred_current_target(targets).map(|t| t.target_hash.clone()));
+        let modules = modules_in_view(targets, selected.as_deref());
+        let module_of = |hash: &str| modules.iter().find(|t| t.target_hash == hash).copied();
+        let open_crashes: Vec<(&TargetCrash, &GameTarget)> = loaded
+            .crashes
+            .iter()
+            .filter(|crash| is_open_crash(&crash.fix_status))
+            .filter_map(|crash| Some((crash, module_of(crash.target_hash.as_deref()?)?)))
+            .collect();
 
-        // Facts: primary rows for the selected/current target, then stale rows.
-        let mut primary: Vec<(TargetFact, bool)> = Vec::new();
-        for target in targets {
-            if let Some(hash) = target_hash
-                && target.target_hash != *hash
-            {
-                continue;
-            }
-            let is_old = !target.is_current;
-            for fact in loaded
-                .facts
-                .iter()
-                .filter(|fact| fact.target_hash == target.target_hash)
-            {
-                if fact.outranked || fact.status == "refuted" {
-                    continue;
-                }
-                let stale = fact.stale || is_old;
-                primary.push((fact.clone(), stale));
-            }
-        }
-        let terms = goal.map(goal_terms).unwrap_or_default();
-        primary.sort_by(|a, b| {
-            let (fa, stale_a) = a;
-            let (fb, stale_b) = b;
-            stale_a
-                .cmp(stale_b)
-                .then_with(|| {
-                    let ma = matches_goal(&terms, fa);
-                    let mb = matches_goal(&terms, fb);
-                    mb.cmp(&ma)
+        let focus = FactQuery::new(goal.unwrap_or_default());
+        let facts = loaded
+            .facts
+            .iter()
+            .filter(|fact| !fact.outranked && fact.status != "refuted")
+            .filter_map(|fact| {
+                let target = module_of(&fact.target_hash)?;
+                Some(BriefFact {
+                    fact,
+                    target,
+                    stale: fact.stale || !target.is_current,
+                    relevance: focus.score(&fact.key, &fact.value, &[&target.module]),
                 })
-                .then_with(|| rank_status(&fa.status).cmp(&rank_status(&fb.status)))
-                .then_with(|| kind_order(&fa.kind).cmp(&kind_order(&fb.kind)))
-                .then_with(|| fa.key.cmp(&fb.key))
-        });
+            })
+            .collect();
+        let facts = rank_for_brief(facts, selected.as_deref());
 
         let mut records: Vec<MemoryRecord> = loaded
             .records
@@ -1661,11 +1759,8 @@ impl<'a> TargetMemory<'a> {
             ..Default::default()
         };
         if budget == 0 {
-            brief.facts_omitted = primary.len();
-            brief.crashes_omitted = crash_list
-                .iter()
-                .filter(|c| matches!(c.fix_status.as_str(), "open" | "diagnosed"))
-                .count();
+            brief.facts_omitted = facts.len();
+            brief.crashes_omitted = open_crashes.len();
             brief.records_omitted = records.len();
             return Ok(brief);
         }
@@ -1714,27 +1809,16 @@ impl<'a> TargetMemory<'a> {
             }
         }
 
-        // Confirmed current facts first: they are what the next run needs most.
-        let fact_line = |fact: &TargetFact, is_old: bool| -> String {
-            format!(
-                "{} {} = {} ({}{}){}",
-                fact.kind,
-                fact.key,
-                clip_chars(&fact.value, 100),
-                fact.status,
-                if fact.source == "db" { ", db" } else { ", re" },
-                if is_old { " [old version]" } else { "" }
-            )
-        };
+        // Confirmed current facts and those the goal names first: they are what the next
+        // run needs most.
         let mut confirmed_section = SectionState::default();
         let mut other_section = SectionState::default();
         let mut stale_section = SectionState::default();
-        for (fact, stale) in &primary {
-            if *stale || fact.status != "confirmed" {
+        for entry in &facts {
+            if !entry.leads() {
                 continue;
             }
-            let line = fact_line(fact, false);
-            if confirmed_section.push("Facts:", &line, &mut text, &mut used, budget) {
+            if confirmed_section.push("Facts:", &entry.line(), &mut text, &mut used, budget) {
                 brief.facts_included += 1;
             } else {
                 brief.facts_omitted += 1;
@@ -1743,14 +1827,14 @@ impl<'a> TargetMemory<'a> {
 
         // Open crashes section.
         let mut crash_section = SectionState::default();
-        let open_crashes: Vec<&TargetCrash> = crash_list
-            .iter()
-            .filter(|c| matches!(c.fix_status.as_str(), "open" | "diagnosed"))
-            .collect();
-        for crash in &open_crashes {
+        for (crash, target) in &open_crashes {
             let mut line = format!(
-                "crash {} {} x{} [{}]",
-                crash.signature, crash.exception_name, crash.count, crash.fix_status
+                "crash {} {} x{} [{}]{}",
+                crash.signature,
+                crash.exception_name,
+                crash.count,
+                crash.fix_status,
+                standing_label(target, false, false)
             );
             if let Some(cause) = &crash.root_cause {
                 line.push_str(&format!(": {}", clip_chars(cause, 120)));
@@ -1798,24 +1882,22 @@ impl<'a> TargetMemory<'a> {
             }
         }
 
-        // Remaining observed/inferred current facts, then stale previous-version facts.
-        for (fact, stale) in &primary {
-            if *stale || fact.status == "confirmed" {
+        // Remaining observed/inferred facts, then the stale ones.
+        for entry in &facts {
+            if entry.stale || entry.leads() {
                 continue;
             }
-            let line = fact_line(fact, false);
-            if other_section.push("Other facts:", &line, &mut text, &mut used, budget) {
+            if other_section.push("Other facts:", &entry.line(), &mut text, &mut used, budget) {
                 brief.facts_included += 1;
             } else {
                 brief.facts_omitted += 1;
             }
         }
-        for (fact, stale) in &primary {
-            if !*stale {
+        for entry in &facts {
+            if !entry.stale {
                 continue;
             }
-            let line = fact_line(fact, true);
-            if stale_section.push("Old version facts:", &line, &mut text, &mut used, budget) {
+            if stale_section.push("Stale facts:", &entry.line(), &mut text, &mut used, budget) {
                 brief.facts_included += 1;
                 brief.stale_included += 1;
             } else {
@@ -1839,7 +1921,73 @@ impl<'a> TargetMemory<'a> {
         Ok(brief)
     }
 
-    /// Search lines about target facts and crashes, for `memory_search` and `memory search`.
+    /// The targets a search covers. In a game that is every current module, plus a target
+    /// in use that belongs to no game. Without one it is everything stored, except builds
+    /// a newer one replaced.
+    fn search_scope(
+        &self,
+        game_id: Option<&str>,
+        target_hash: Option<&str>,
+    ) -> Result<Vec<GameTarget>, MemoryError> {
+        // A target no game holds, in the same form as the others.
+        let loose = |hash: &str, path: &str| GameTarget {
+            game_id: String::new(),
+            target_hash: hash.to_string(),
+            exe_path: path.to_string(),
+            arch: None,
+            size: 0,
+            version_label: None,
+            role: target_role(path).to_string(),
+            module: module_name(path),
+            is_current: true,
+            first_seen: 0,
+            last_seen: 0,
+        };
+        let owner = match (game_id, target_hash) {
+            (None, Some(hash)) => self.store.game_for_target(hash)?.map(|game| game.id),
+            (game, _) => game.map(str::to_string),
+        };
+        if owner.is_some() || target_hash.is_some() {
+            let mut scope: Vec<GameTarget> = match &owner {
+                Some(game) => modules_in_view(&self.store.game_targets(game)?, target_hash)
+                    .into_iter()
+                    .cloned()
+                    .collect(),
+                None => Vec::new(),
+            };
+            if let Some(hash) = target_hash
+                && !scope.iter().any(|target| target.target_hash == hash)
+                && self.store.game_target(hash)?.is_none()
+            {
+                let path = self.store.re_target(hash)?.map(|target| target.path);
+                scope.push(loose(hash, path.as_deref().unwrap_or("unknown")));
+            }
+            return Ok(scope);
+        }
+        let mut paths: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(db) = &self.db {
+            for binary in db.binaries().map_err(db_err)? {
+                paths.insert(binary.binary_id, binary.path);
+            }
+        }
+        for seen in self.store.re_all_targets()? {
+            paths.insert(seen.target.hash, seen.target.path);
+        }
+        let mut scope = Vec::new();
+        for (hash, path) in paths {
+            match self.store.game_target(&hash)? {
+                Some(target) if target.is_current => scope.push(target),
+                Some(_) => {}
+                None => scope.push(loose(&hash, &path)),
+            }
+        }
+        Ok(scope)
+    }
+
+    /// Search lines about target facts and crashes, for `memory_search` and `memory search`,
+    /// best first. In a game every current module is searched. `target_hash` is the module
+    /// in use, which only breaks ties. Each line names the module and build it holds for
+    /// and whether it is stale or contradicted.
     pub fn search_targets(
         &self,
         query: &str,
@@ -1847,73 +1995,79 @@ impl<'a> TargetMemory<'a> {
         target_hash: Option<&str>,
         limit: usize,
     ) -> Result<Vec<String>, MemoryError> {
-        let terms = goal_terms(query);
-        let mut hashes: Vec<String> = Vec::new();
-        if let Some(hash) = target_hash {
-            hashes.push(hash.to_string());
-        } else if let Some(game) = game_id {
-            for target in self.store.game_targets(game)? {
-                if target.is_current || hashes.len() < 4 {
-                    hashes.push(target.target_hash);
-                }
-            }
-        } else {
-            for target in self.store.re_all_targets()? {
-                hashes.push(target.target.hash);
-            }
-        }
-        hashes.sort();
-        hashes.dedup();
-        let mut hits: Vec<(u8, String)> = Vec::new();
-        for hash in &hashes {
-            for fact in self.facts_for_target(hash)? {
+        let query = FactQuery::new(query);
+        let mut hits: Vec<SearchHit> = Vec::new();
+        for target in self.search_scope(game_id, target_hash)? {
+            let hash = target.target_hash.as_str();
+            let active = target_hash == Some(hash);
+            for fact in self.facts_for_target_as(hash, None, target.is_current)? {
                 if fact.outranked || fact.status == "refuted" {
                     continue;
                 }
-                let hay = format!("{} {} {} {}", fact.kind, fact.key, fact.value, fact.status)
-                    .to_ascii_lowercase();
-                if !terms.is_empty() && !terms.iter().any(|t| hay.contains(t.as_str())) {
-                    continue;
-                }
-                let line = format!(
-                    "fact [{}] {} {} = {} ({})",
-                    fact.status,
-                    fact.kind,
-                    fact.key,
-                    clip_chars(&fact.value, 120),
-                    fact.source
-                );
-                hits.push((rank_status(&fact.status), line));
+                let labels = [&fact.kind, &fact.status, &target.module].map(String::as_str);
+                hits.push(SearchHit {
+                    relevance: query.score(&fact.key, &fact.value, &labels),
+                    status: rank_status(&fact.status),
+                    stale: fact.stale || !target.is_current,
+                    conflict: fact.conflict,
+                    active,
+                    updated_at: fact.updated_at,
+                    line: format!(
+                        "fact [{}] {} {} = {} ({}){}",
+                        fact.status,
+                        fact.kind,
+                        fact.key,
+                        clip_chars(&fact.value, 120),
+                        fact.source,
+                        standing_label(&target, fact.stale, fact.conflict)
+                    ),
+                });
             }
             for crash in self.store.re_crashes(Some(hash), None, 50)? {
-                let hay = format!(
-                    "{} {} {} {}",
-                    crash.signature,
-                    crash.exception_name,
-                    crash.module,
-                    crash.root_cause.as_deref().unwrap_or("")
-                )
-                .to_ascii_lowercase();
-                if !terms.is_empty() && !terms.iter().any(|t| hay.contains(t.as_str())) {
-                    continue;
-                }
-                let line = format!(
-                    "crash [{}] {} {} x{}: {}",
-                    crash.fix_status,
-                    crash.signature,
-                    crash.exception_name,
-                    crash.count,
-                    clip_chars(
-                        crash.root_cause.as_deref().unwrap_or("no cause recorded"),
-                        100
-                    )
-                );
-                hits.push((0, line));
+                let cause = crash.root_cause.as_deref().unwrap_or("no cause recorded");
+                let fix_status = crash.fix_status.as_str();
+                hits.push(SearchHit {
+                    relevance: query.score(
+                        &crash.signature,
+                        &format!("{} {cause}", crash.exception_name),
+                        &["crash", fix_status, &target.module],
+                    ),
+                    status: u8::from(!is_open_crash(fix_status)),
+                    stale: !target.is_current,
+                    conflict: false,
+                    active,
+                    updated_at: crash.last_seen,
+                    line: format!(
+                        "crash [{fix_status}] {} {} x{}: {}{}",
+                        crash.signature,
+                        crash.exception_name,
+                        crash.count,
+                        clip_chars(cause, 100),
+                        standing_label(&target, false, false)
+                    ),
+                });
             }
         }
-        hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        hits.dedup_by(|a, b| a.1 == b.1);
-        Ok(hits.into_iter().take(limit).map(|(_, line)| line).collect())
+        if !query.is_empty() {
+            // One shared word is no answer when something else has most of the query.
+            let best = hits.iter().map(|hit| hit.relevance.covered).max();
+            let best = best.unwrap_or(0).max(1);
+            hits.retain(|hit| hit.relevance.covered * 2 >= best && hit.relevance.covered > 0);
+        }
+        hits.sort_by(|a, b| {
+            let rank = |hit: &SearchHit| {
+                (
+                    Reverse(hit.relevance),
+                    hit.status,
+                    hit.stale,
+                    hit.conflict,
+                    !hit.active,
+                    Reverse(hit.updated_at),
+                )
+            };
+            rank(a).cmp(&rank(b)).then_with(|| a.line.cmp(&b.line))
+        });
+        Ok(hits.into_iter().take(limit).map(|hit| hit.line).collect())
     }
 
     /// Targets in either database that are not linked to a game yet.
@@ -2004,26 +2158,6 @@ fn push_line(text: &mut String, used: &mut usize, line: &str, budget: usize) -> 
     text.push_str(&add);
     *used += cost;
     true
-}
-
-fn goal_terms(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for word in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
-        let lower = word.to_ascii_lowercase();
-        if lower.len() >= 3 && !out.contains(&lower) {
-            out.push(lower);
-        }
-    }
-    out.truncate(16);
-    out
-}
-
-fn matches_goal(terms: &[String], fact: &TargetFact) -> bool {
-    if terms.is_empty() {
-        return false;
-    }
-    let hay = format!("{} {} {}", fact.kind, fact.key, fact.value).to_ascii_lowercase();
-    terms.iter().any(|t| hay.contains(t.as_str()))
 }
 
 impl SqliteStore {
