@@ -1,6 +1,6 @@
 // Typed wrappers for the commands in src/commands.rs.
 import { invoke } from "@tauri-apps/api/core";
-import type { Budget, RunMetrics } from "./run-state.ts";
+import type { ResumeChanges, RunMetrics } from "./run-state.ts";
 
 export interface Overview { version: string; state_dir: string; cli: string | null; desktop_dir: string; platform: string; }
 export interface TokenStats {
@@ -35,6 +35,8 @@ export interface RunSummary {
   id: string; goal: string; status: string; detail: string | null; model: string; workdir: string;
   project: string | null; started_ms: number; last_event_ms: number; steps: number; tool_calls: number;
   checks_total: number; checks_passed: number; resumable: boolean; live: boolean;
+  /** The game install folder the run reads and never changes. */
+  game_dir?: string | null;
   /** Why it last ended, such as step_budget, which `status` only calls stopped. */
   end: string | null;
   /** Both limits count the whole run, over all its sessions. */
@@ -193,7 +195,7 @@ export interface SearchKey {
   name: string; label: string; api_key_env: string; key_set: boolean; key_source: "env" | "saved" | "missing" | "gh"; about: string;
 }
 export interface StartRequest {
-  goal?: string; goal_file?: string; model?: string; workdir: string; project?: string;
+  goal?: string; goal_file?: string; model?: string; workdir: string; game_dir: string; project?: string;
   verify: string[]; visual: string[]; windows: string[]; processes: string[]; full_screen: boolean;
   allow_control: boolean; judge_model?: string; max_steps?: number; max_time?: string; git_checkpoints: boolean;
   no_default_checks?: boolean; no_allow_control?: boolean; monitor?: string;
@@ -322,13 +324,13 @@ export const api = {
   screenshot: (id: string, name: string, maxWidth?: number) => invoke<string>("screenshot", { id, name, maxWidth }),
   start: (request: StartRequest) => invoke<string>("start_run", { request }),
   // control: true turns the mouse and keyboard on, false turns them off, null keeps
-  // what the run had. A limit left out of `budget` stays as it was.
-  resume: (run: string, control: boolean | null, budget: Budget = {}) =>
-    invoke<string>("resume_run", { request: { run, allow_control: control === true, no_allow_control: control === false, max_steps: budget.maxSteps, max_time: budget.maxTime } }),
-  /** With `executor`, the message goes to that executor of the planner's run. `budget` is
-   *  the new limits of a run that is not going and is continued with the message. */
-  send: (id: string, text: string, executor?: number, budget: Budget = {}) =>
-    invoke<SendResult>("send_message", { id, text, executor: executor ?? null, maxSteps: budget.maxSteps ?? null, maxTime: budget.maxTime ?? null }),
+  // what the run had. What is left out of `changes` stays as it was.
+  resume: (run: string, control: boolean | null, changes: ResumeChanges = {}) =>
+    invoke<string>("resume_run", { request: { run, allow_control: control === true, no_allow_control: control === false, max_steps: changes.maxSteps, max_time: changes.maxTime, game_dir: changes.gameDir } }),
+  /** With `executor`, the message goes to that executor of the planner's run. `changes`
+   *  are for a run that is not going and is continued with the message. */
+  send: (id: string, text: string, executor?: number, changes: ResumeChanges = {}) =>
+    invoke<SendResult>("send_message", { id, text, executor: executor ?? null, maxSteps: changes.maxSteps ?? null, maxTime: changes.maxTime ?? null, gameDir: changes.gameDir ?? null }),
   imagePreview: (path: string) => invoke<string>("image_preview", { path }),
   /** Changes the executor model of a planner's run: now when it is going, else for its resume. */
   setExecutor: (id: string, model: string) => invoke<string>("set_executor", { id, model }),

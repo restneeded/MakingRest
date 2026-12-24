@@ -412,6 +412,7 @@ body.pane-dragging, body.pane-dragging * { cursor: ns-resize !important; user-se
 .handoff-arrow { flex: none; }
 .resume-limit { display: inline-flex; align-items: center; gap: calc(8px * var(--space)); font-size: calc(12.5px * var(--text)); color: var(--ink-3); }
 .resume-limit input { width: 84px; padding: calc(7px * var(--space)) calc(10px * var(--space)); }
+.resume-limit .resume-game { width: 260px; }
 
 /* ---------- visual goal images ---------- */
 .goal-drop { border: 1px dashed var(--line-2); border-radius: 2px; padding: calc(12px * var(--space)) calc(14px * var(--space)); display: flex; flex-direction: column; gap: calc(10px * var(--space)); transition: border-color .2s var(--ease), background .2s var(--ease); }

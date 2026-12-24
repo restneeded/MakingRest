@@ -60,6 +60,18 @@ export function parseTime(text: string): number | null {
 
 export interface Budget { maxSteps?: number; maxTime?: string; }
 
+/** What a resume changes. Whatever is left out stays as the run has it. */
+export interface ResumeChanges extends Budget {
+  /** Another game folder, or empty text to go on without one. */
+  gameDir?: string;
+}
+
+/** The game folder to resume with, or undefined when it is the one the run has. */
+export function changedGameDir(stored: string | null | undefined, text: string): string | undefined {
+  const dir = text.trim();
+  return dir === (stored ?? "").trim() ? undefined : dir;
+}
+
 /** The limits to resume with, from what the person typed. An empty box keeps the stored
  *  limit, except that a spent one needs a larger number: it is never raised for them. */
 export function resumeBudget(s: Limits, stepsText: string, timeText: string): { budget: Budget } | { error: string; field: "steps" | "time" } {

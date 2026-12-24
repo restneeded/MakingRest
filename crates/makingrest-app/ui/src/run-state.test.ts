@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { endLabel, metricRows, parseTime, resumeBudget, runLabel, spentLimits, type RunMetrics } from "./run-state.ts";
+import { changedGameDir, endLabel, metricRows, parseTime, resumeBudget, runLabel, spentLimits, type RunMetrics } from "./run-state.ts";
 
 const metrics = (over: Partial<RunMetrics> = {}): RunMetrics => ({
   steps: 50, model_calls: 50, delegated_model_calls: 0, tool_calls: 61, delegated_tool_calls: 0,
@@ -25,6 +25,13 @@ test("the end reason refines a stopped run, and nothing else", () => {
   assert.equal(runLabel({ status: "finished", end: "needs_review" }), "Finished");
   assert.equal(runLabel({ status: "interrupted", end: null }), "Interrupted");
   assert.equal(runLabel({ status: "stopped", end: "step_budget", live: true }), "Running");
+});
+
+test("a resume changes the game folder only when the box says something else", () => {
+  assert.equal(changedGameDir("D:\\Games\\Demo", " D:\\Games\\Demo "), undefined);
+  assert.equal(changedGameDir(null, "  "), undefined);
+  assert.equal(changedGameDir(null, "D:\\Games\\Demo"), "D:\\Games\\Demo");
+  assert.equal(changedGameDir("D:\\Games\\Demo", ""), "");
 });
 
 test("a run out of steps needs a new limit above what it used", () => {

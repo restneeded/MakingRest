@@ -44,7 +44,7 @@ const tokens = {
 };
 const runSummary = {
   id: "demo-run", goal: "Create a player cheat menu", status: "verified", detail: null,
-  model: "openrouter:test", workdir: "C:\\Games\\Demo", project: "Demo", started_ms: Date.now() - 8000,
+  model: "openrouter:test", workdir: "C:\\Projects\\Demo", game_dir: "C:\\Games\\Demo", project: "Demo", started_ms: Date.now() - 8000,
   last_event_ms: Date.now(), steps: 2, tool_calls: 1, checks_total: 1, checks_passed: 1,
   resumable: true, live: false, end: "verified", max_steps: null, max_wall_secs: null, tokens, roles: [], executor: null,
   metrics: {
