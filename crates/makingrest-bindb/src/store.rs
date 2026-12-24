@@ -67,8 +67,9 @@ impl BinaryDb {
         facts::facts_of_kind(&self.conn, binary_id, kind)
     }
 
-    /// Current facts whose source provenance names `run_id`. Read only: the binary DB
-    /// never writes a source while it is only being looked at.
+    /// The newest revision `run_id` wrote of each fact, even when a later revision is
+    /// current now. Read only: the binary DB never writes a source while it is only being
+    /// looked at.
     pub fn facts_for_run(&self, run_id: &str) -> Result<Vec<facts::FactRecord>, TypedFailure> {
         facts::facts_for_run(&self.conn, run_id)
     }

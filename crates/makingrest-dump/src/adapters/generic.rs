@@ -37,22 +37,19 @@ pub fn parse_json(text: &str) -> WbResult<EngineModel> {
         .or_else(|| value.get("Structs"));
     if let Some(Value::Array(items)) = list {
         for item in items {
-            if let Some(class) = class_from_value(item) {
+            if let Some(class) = class_from_value(item, None) {
                 model.classes.push(class);
             }
         }
     } else if let Some(Value::Object(map)) = list {
         for (name, item) in map {
-            let mut class = class_from_value(item).unwrap_or_else(|| Class {
+            let class = class_from_value(item, Some(name.as_str())).unwrap_or_else(|| Class {
                 name: name.clone(),
                 parent: None,
                 size: None,
                 fields: Vec::new(),
                 methods: Vec::new(),
             });
-            if class.name.is_empty() {
-                class.name = name.clone();
-            }
             model.classes.push(class);
         }
     }
@@ -110,12 +107,14 @@ pub fn parse_json(text: &str) -> WbResult<EngineModel> {
     Ok(model)
 }
 
-fn class_from_value(value: &Value) -> Option<Class> {
+fn class_from_value(value: &Value, map_name: Option<&str>) -> Option<Class> {
     let name = value
         .get("name")
         .or_else(|| value.get("Name"))
         .or_else(|| value.get("full_name"))
-        .and_then(Value::as_str)?;
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .or(map_name)?;
     let parent = value
         .get("parent")
         .or_else(|| value.get("Parent"))

@@ -6,93 +6,66 @@ use crate::model::{Class, EngineModel, Field};
 use makingrest_wbcore::taxonomy::EngineFamily;
 use makingrest_wbcore::{Confidence, TypedFailure, WbResult};
 
+/// What an open brace belongs to.
+#[derive(Clone, Copy, PartialEq)]
+enum Block {
+    /// A namespace, or the file itself. It can hold classes.
+    Namespace,
+    /// The body of the class at this index of the model.
+    Class(usize),
+    /// A method, property, enum, or initializer. Nothing in it is a field.
+    Other,
+}
+
 pub fn parse(text: &str) -> WbResult<EngineModel> {
     let mut model = EngineModel::new(EngineFamily::UnityMono, "dnspyex@6.6.0");
-    let mut current: Option<Class> = None;
-    for line in text.lines() {
-        let t = line.trim();
-        if t.contains("class ") && t.contains('{') {
-            if let Some(c) = current.take() {
-                model.classes.push(c);
+    let code = strip_literals(text);
+    let mut blocks: Vec<Block> = Vec::new();
+    // The declaration being read in the innermost namespace or class.
+    let mut decl = String::new();
+    for c in code.chars() {
+        let block = blocks.last().copied().unwrap_or(Block::Namespace);
+        match c {
+            '{' => {
+                blocks.push(if block == Block::Other {
+                    Block::Other
+                } else if let Some((name, parent)) = class_header(&decl) {
+                    model.classes.push(Class {
+                        name,
+                        parent,
+                        size: None,
+                        fields: Vec::new(),
+                        methods: Vec::new(),
+                    });
+                    decl.clear();
+                    Block::Class(model.classes.len() - 1)
+                } else if skip_attributes(&decl).starts_with("namespace ") {
+                    decl.clear();
+                    Block::Namespace
+                } else {
+                    Block::Other
+                });
             }
-            let name = t
-                .split_once("class ")
-                .and_then(|(_, rest)| {
-                    rest.split(|c: char| c.is_whitespace() || c == '{' || c == ':')
-                        .next()
-                })
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if name.is_empty() {
-                continue;
-            }
-            current = Some(Class {
-                name,
-                parent: t
-                    .split_once(':')
-                    .map(|(_, p)| p.trim().trim_end_matches('{').trim().to_string()),
-                size: None,
-                fields: Vec::new(),
-                methods: Vec::new(),
-            });
-            continue;
-        }
-        if t == "}" {
-            if let Some(c) = current.take() {
-                model.classes.push(c);
-            }
-            continue;
-        }
-        if t.ends_with(';')
-            && !t.contains('(')
-            && let Some(class) = current.as_mut()
-        {
-            let decl = t.trim_end_matches(';').trim();
-            let mut parts: Vec<&str> = decl.split_whitespace().collect();
-            if let Some(name) = parts.pop() {
-                if matches!(name, "get" | "set") || name.is_empty() {
-                    continue;
+            '}' => {
+                blocks.pop();
+                // A field initializer such as `= { 1, 2 }` still runs up to its `;`.
+                let inside = blocks.last() == Some(&Block::Other);
+                if !inside && !(block == Block::Other && has_initializer(&decl)) {
+                    decl.clear();
                 }
-                let access = parts
-                    .iter()
-                    .find(|p| matches!(**p, "public" | "private" | "protected" | "internal"))
-                    .map(|s| s.to_string());
-                parts.retain(|p| {
-                    !matches!(
-                        *p,
-                        "public"
-                            | "private"
-                            | "protected"
-                            | "internal"
-                            | "static"
-                            | "readonly"
-                            | "const"
-                    )
-                });
-                let ty = parts.join(" ");
-                let ty = if ty.is_empty() { "bytes".into() } else { ty };
-                let size = type_size(&ty);
-                // Offset is inferred sequentially until confirmed at runtime.
-                let offset = class
-                    .fields
-                    .last()
-                    .map(|f| f.offset + f.size.max(1))
-                    .unwrap_or(0);
-                class.fields.push(Field {
-                    name: name.trim_start_matches('*').to_string(),
-                    offset,
-                    ty,
-                    size,
-                    access,
-                    static_address: None,
-                    confidence: Confidence::Low,
-                });
             }
+            _ if block == Block::Other => {}
+            ';' => {
+                if let Block::Class(index) = block {
+                    let fields = &mut model.classes[index].fields;
+                    if let Some(field) = field_from_decl(&decl, fields.last()) {
+                        fields.push(field);
+                    }
+                }
+                decl.clear();
+            }
+            _ => decl.push(c),
         }
-    }
-    if let Some(c) = current.take() {
-        model.classes.push(c);
     }
     if model.classes.is_empty() {
         return Err(TypedFailure::new(
@@ -102,4 +75,163 @@ pub fn parse(text: &str) -> WbResult<EngineModel> {
         ));
     }
     Ok(model)
+}
+
+/// The name and parent of a C# class or struct declaration, without its opening brace.
+pub(crate) fn class_header(decl: &str) -> Option<(String, Option<String>)> {
+    let mut rest = skip_attributes(decl);
+    loop {
+        let (word, after) = rest.split_once(char::is_whitespace)?;
+        rest = after.trim_start();
+        match word {
+            "class" | "struct" => break,
+            "public" | "private" | "protected" | "internal" | "static" | "sealed" | "abstract"
+            | "partial" | "readonly" | "ref" | "unsafe" | "new" => {}
+            _ => return None,
+        }
+    }
+    // `where T : Base` constrains a type parameter and names no parent.
+    let rest = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+    let rest = rest.split(" where ").next()?;
+    // The name of a generic class runs to its closing bracket: `Pool<TKey, TValue>`.
+    let mut generic = 0i32;
+    let end = rest
+        .find(|c: char| {
+            match c {
+                '<' => generic += 1,
+                '>' => generic -= 1,
+                _ => {}
+            }
+            generic == 0 && (c == ' ' || c == ':')
+        })
+        .unwrap_or(rest.len());
+    let (name, after) = rest.split_at(end);
+    if name.is_empty() {
+        return None;
+    }
+    let parent = after
+        .split_once(':')
+        .map(|(_, parent)| parent.trim().to_string())
+        .filter(|parent| !parent.is_empty());
+    Some((name.to_string(), parent))
+}
+
+/// Whether the declaration is a field that has reached its initial value.
+fn has_initializer(decl: &str) -> bool {
+    skip_attributes(decl)
+        .split_once('=')
+        .is_some_and(|(before, _)| !is_method(before))
+}
+
+fn is_method(decl: &str) -> bool {
+    decl.contains('(') || decl.split_whitespace().any(|word| word == "operator")
+}
+
+fn field_from_decl(decl: &str, previous: Option<&Field>) -> Option<Field> {
+    let decl = skip_attributes(decl);
+    let decl = match decl.split_once('=') {
+        // `int Count => 5` is a property.
+        Some((_, value)) if value.starts_with('>') => return None,
+        Some((before, _)) => before,
+        None => decl,
+    };
+    if is_method(decl) {
+        return None;
+    }
+    let mut parts: Vec<&str> = decl.split_whitespace().collect();
+    let name = parts.pop()?.trim_start_matches('*');
+    let access = parts
+        .iter()
+        .find(|p| matches!(**p, "public" | "private" | "protected" | "internal"))
+        .map(|s| s.to_string());
+    parts.retain(|p| {
+        !matches!(
+            *p,
+            "public" | "private" | "protected" | "internal" | "static" | "readonly" | "const"
+        )
+    });
+    if name.is_empty() || parts.is_empty() {
+        return None;
+    }
+    let ty = parts.join(" ");
+    let size = type_size(&ty);
+    Some(Field {
+        name: name.to_string(),
+        // Offset is inferred sequentially until confirmed at runtime.
+        offset: previous.map_or(0, |f| f.offset + f.size.max(1)),
+        ty,
+        size,
+        access,
+        static_address: None,
+        confidence: Confidence::Low,
+    })
+}
+
+/// Drops leading `[Attribute(...)]` groups.
+fn skip_attributes(decl: &str) -> &str {
+    let mut rest = decl.trim();
+    while rest.starts_with('[') {
+        let mut depth = 0usize;
+        let end = rest.char_indices().find_map(|(at, c)| {
+            match c {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(at)
+        });
+        let Some(end) = end else { return "" };
+        rest = rest[end + 1..].trim_start();
+    }
+    rest
+}
+
+/// Removes comments and preprocessor lines and empties string and character literals, so
+/// braces and semicolons in them do not count.
+fn strip_literals(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut line_start = true;
+    while let Some(c) = chars.next() {
+        match c {
+            '#' if line_start => while chars.next_if(|c| *c != '\n').is_some() {},
+            '/' if chars.peek() == Some(&'/') => while chars.next_if(|c| *c != '\n').is_some() {},
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut last = ' ';
+                for c in chars.by_ref() {
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+                out.push(' ');
+            }
+            '"' | '\'' => {
+                // A verbatim string spans lines and has no escapes. Its doubled quotes read
+                // as two strings side by side.
+                let verbatim = c == '"' && (out.ends_with('@') || out.ends_with("@$"));
+                while let Some(inner) = chars.next_if(|next| verbatim || *next != '\n') {
+                    if inner == c {
+                        break;
+                    }
+                    if inner == '\\' && !verbatim {
+                        chars.next_if(|next| *next != '\n');
+                    }
+                }
+                if verbatim && chars.peek() == Some(&'"') {
+                    // Keeps the marker next to the second half of a doubled quote.
+                    continue;
+                }
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+        if c == '\n' {
+            line_start = true;
+        } else if !c.is_whitespace() {
+            line_start = false;
+        }
+    }
+    out
 }
