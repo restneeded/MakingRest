@@ -636,6 +636,52 @@ makingrest run --goal "..." --mode external --menu-template default
 
 Runs started from the app show the chosen cheat mode, game, menu template, and a **Tools** line in the run header (for example `External · Unity IL2CPP · 9 tools · CE bridge`), with a hover title listing the profile's groups and commands. A profile update detected mid-run appears as a compact `Tool profile` note in the timeline and is counted under that phase in the run's memory card. The model gets a profile-aware `workbench` tool when the workbench is on; its allowed command families and description follow the mode and game choices, and `--no-workbench` leaves the analysis tools available while turning off the workbench guidance and tool. Settings, Defaults, Game workbench shows whether each tool and service is ready to use and owns the DMA helper connection flow.
 
+#### Keybinds, bind names, and button actions
+
+These menu template fields are optional apart from a keybind's `key`. Set them in the builder's inspector (**Mode**, **Bind name**, **Action**), ask the AI helper for them, or edit the template's JSON. A duplicated brick does not keep its bind name.
+
+| Field | On | Meaning |
+| --- | --- | --- |
+| `key` | keybind | The starting key, such as `F1`, `INSERT`, `LSHIFT`, or `MOUSE4`. Spellings such as `Page Up` and `ins` are accepted, and saving stores the canonical name. An unknown key is an error. A `default` from an older template is ignored in favor of `key`, and saving removes it. |
+| `mode` | keybind | `hold` (the default) is on while the key is down, `toggle` switches with each press, and `always` is always on. |
+| `bind` | checkbox, slider, keybind, combo, button | The widget's name in the generated `State`. Without one it is named after its id: `w_fire`, or `w_aim_2d_key` for `aim-key`. |
+| `action` | button | `close` hides the menu, `reset` restores every default, `save` writes the settings file, and `load` reads it back. |
+
+```json
+{
+  "id": "keys",
+  "name": "Keys",
+  "widgets": [
+    {"id": "aim-key", "kind": "keybind", "label": "Aim key", "x": 24, "y": 24, "w": 220, "h": 32, "key": "MOUSE4", "mode": "hold", "bind": "aim_key"},
+    {"id": "esp-key", "kind": "keybind", "label": "ESP key", "x": 24, "y": 64, "w": 220, "h": 32, "key": "F2", "mode": "toggle", "bind": "esp_key"},
+    {"id": "refresh", "kind": "button", "label": "Refresh", "x": 24, "y": 104, "w": 120, "h": 32, "bind": "refresh"},
+    {"id": "save", "kind": "button", "label": "Save", "x": 24, "y": 144, "w": 120, "h": 32, "action": "save", "bind": "save_settings"}
+  ]
+}
+```
+
+The cheat reads them by those names. A button's `consume_<name>()` is true once for each click, whether or not it has an action:
+
+```cpp
+static void on_frame(makingrest_overlay::State& state) {
+    if (state.aim_key.is_active()) { /* the key is held */ }
+    if (state.esp_key.is_active()) { /* switched on */ }
+    if (state.consume_refresh()) { /* once for each click */ }
+}
+```
+
+Bind names must be different from each other and are 1 to 64 lowercase letters, digits, or single `_`, starting with a letter and not ending with `_`. These mistakes stop a template from being saved or built:
+
+| Template has | Error |
+| --- | --- |
+| two widgets with `"bind": "aim"` | ``duplicate bind name `aim` `` |
+| `"bind": "class"`, `"near"`, or `"fire_pressed"` | ``bind name `class` is reserved in the generated C++`` |
+| `"bind": "Aim Key"` on `aim` | ``bind name of `aim` must be 1 to 64 lowercase letters, digits or single '_', starting with a letter`` |
+| `"key": "F99"` on `aim` | ``keybind `aim` key `F99` is not a known key, such as F1, INSERT or MOUSE4`` |
+| `"action": "save"` on the checkbox `on` | ``checkbox `on` does not use an action`` |
+
+Saved settings go to `<template id>-settings.ini` beside the cheat's EXE or DLL. They hold the values of checkboxes, sliders, combos, and keybind keys, but not whether a toggle is on. Nothing is loaded at startup unless the cheat calls `makingrest_menu::load()` before `makingrest_overlay::run`. `makingrest_menu::save(path)` and `load(path)` use another file, and `makingrest_menu::reset()` restores the defaults.
+
 ### Installing on Windows
 
 Run `MakingRest_<version>_x64-setup.exe`. It installs for the current user only, with no admin prompt, to `%LOCALAPPDATA%\MakingRest`. That is also the state folder, and the installer only adds its own files next to your run data. The app is `makingrest-app.exe`. The `makingrest` CLI and the helper go in `bin`, and that `bin` folder is added to your user PATH, so `makingrest` works in any new terminal. You get a Start menu shortcut, and the last page offers a desktop shortcut. Uninstall from Settings, Apps. The uninstaller removes the program files, the shortcuts, the uninstall entry, and the PATH entry. Runs, `goals.db`, `memory.db`, and `config.toml` are kept. The box to delete app data only clears the window's WebView cache.

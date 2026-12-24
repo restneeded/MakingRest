@@ -38,9 +38,19 @@ windowed or the capture-card fallback.
 
 When a run pins a menu template, `makingrest-wb build` writes `generated-menu.hpp` into the
 build output and defines `MAKINGREST_MENU`. The host draws that menu before each `on_frame`,
-and `State` is the template's widget values. A button's `_pressed` value stays true until
-`on_frame` clears it. Without a menu, `State` is empty and only `on_frame` draws.
+and `State` is the template's widget values. Without a menu, `State` is empty and only
+`on_frame` draws.
 
+- A widget with a `bind` name is a member of that name: `state.aim_enabled`. Others are named
+  after their id, as in `state.w_fire`.
+- A keybind has `is_active()`, which follows its mode: `hold`, `toggle`, or `always`. Call it
+  every frame. Clicking the field in the menu and pressing a key changes it; Escape keeps the
+  old key. Binds are read whichever program is in front.
+- A button has `consume_<name>()`, true once for each click: `if (state.consume_refresh())`.
+- Buttons with a `close`, `reset`, `save`, or `load` action need no code. The same is available as
+  `makingrest_menu::close()`, `reset()`, `save(path)`, and `load(path)`. The path defaults to
+  `<template id>-settings.ini` beside the EXE or DLL. Call `makingrest_menu::load()` before `run`
+  to start with the saved settings.
 - Insert shows or hides the menu and End stops the overlay. Change them with
   `Options::menu_key` and `Options::exit_key`; they work only while the target is in front.
 - `makingrest_overlay_menu_visible()` and `makingrest_overlay_menu_scale()` can be set from

@@ -6,7 +6,7 @@ use makingrest_models::config::Config;
 use makingrest_models::keys;
 use makingrest_models::registry::{self, Overrides};
 use makingrest_models::{Message, ModelProvider, ModelRequest};
-use makingrest_wbcore::menu::{self, MENU_SCHEMA, MenuTemplate};
+use makingrest_wbcore::menu::{self, MENU_KEYS, MENU_SCHEMA, MenuTemplate};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -50,13 +50,27 @@ Rules:
 - Colours are #RRGGBB or #RRGGBBAA. radius is 0 to 64 and opacity is 0 to 1.
 - "label" is static text. "checkbox" has optional boolean "default".
 - "slider" has numeric "min", "max" (max > min), "step" (> 0), and optional numeric "default" within min..max.
-- "keybind" requires a non-empty "key" such as "INSERT" or "F1"; "default" is optional text.
+- "keybind" requires "key", one of the key names listed at the end. Do not give it a "default": "key" is the starting key.
+- "keybind" has an optional "mode": "hold" (on while the key is down, used when left out), "toggle" (each press switches it), or "always" (always on; "key" is still required).
 - "combo" requires a non-empty "options" array of non-empty strings; "default" is optional and must be one of the options.
-- "button" has "label" and optional "align" ("left", "center", or "right").
+- "button" has "label", optional "align" ("left", "center", or "right"), and optional "action": "close" hides the menu, "reset" restores every default, "save" writes the settings to a file, and "load" reads them back. There are no other actions; leave "action" out for a button the cheat's own code handles.
+- "bind" is an optional, readable name for the widget in the cheat's code, such as "aim_key" or "esp_enabled". Give one to every checkbox, slider, keybind, combo, and button you add; labels, separators, groups, and panels cannot have one.
+- A bind is 1 to 64 lowercase letters, digits, or single '_', starting with a letter and not ending with '_'. Every bind in the template must be different. C++ keywords ("class", "float", "default") and Windows header names ("near", "far", "small", "interface") are rejected, and so is a bind that starts with "w_" or "consume_" or ends with "_pressed".
+- The code reads a keybind with aim_key.is_active() and a button with consume_refresh(), which is true once for each click. So bind a button to what it does ("refresh"), and do not add a checkbox to remember that it was clicked.
 - "separator", "group", and "panel" do not use "default". Labels, checkboxes, sliders, keybinds, combos, and buttons are the interactive bricks.
-- Optional fields on any widget: "group", "z", "color", "align". Only sliders use "min", "max", and "step"; only combos use "options"; only keybinds use "key".
+- Optional fields on any widget: "group", "z", "color", "align". Only sliders use "min", "max", and "step"; only combos use "options"; only keybinds use "key" and "mode"; only buttons use "action".
 - Keep the menu readable and comfortably spaced inside the canvas. Place a panel or group behind controls when it suits the design.
-- When a current template is given, preserve its existing bricks and style unless the user asks to change or replace them.
+- When a current template is given, preserve its existing bricks, binds, and style unless the user asks to change or replace them. A copied brick needs its own id and its own bind.
+
+Examples of valid widgets that can be used together:
+{"id": "aim-key", "kind": "keybind", "label": "Aim key", "x": 24, "y": 64, "w": 220, "h": 32, "key": "MOUSE4", "mode": "hold", "bind": "aim_key"}
+{"id": "esp-key", "kind": "keybind", "label": "ESP key", "x": 24, "y": 104, "w": 220, "h": 32, "key": "F2", "mode": "toggle", "bind": "esp_key"}
+{"id": "radar-key", "kind": "keybind", "label": "Radar", "x": 24, "y": 144, "w": 220, "h": 32, "key": "F3", "mode": "always", "bind": "radar"}
+{"id": "refresh", "kind": "button", "label": "Refresh players", "x": 24, "y": 184, "w": 160, "h": 32, "bind": "refresh"}
+{"id": "save", "kind": "button", "label": "Save", "x": 24, "y": 224, "w": 96, "h": 32, "action": "save", "bind": "save_settings"}
+{"id": "load", "kind": "button", "label": "Load", "x": 128, "y": 224, "w": 96, "h": 32, "action": "load", "bind": "load_settings"}
+{"id": "reset", "kind": "button", "label": "Reset", "x": 232, "y": 224, "w": 96, "h": 32, "action": "reset", "bind": "reset_settings"}
+{"id": "close", "kind": "button", "label": "Close", "x": 336, "y": 224, "w": 96, "h": 32, "action": "close", "bind": "close_menu"}
 
 The template field must always be a complete, valid template, even for a small edit.
 Keep "reply" to one or two short sentences."##;
@@ -200,6 +214,8 @@ fn recent_messages(messages: &[MenuAiMessage]) -> Vec<MenuAiMessage> {
 
 fn prompt_with_context(template: Option<&MenuTemplate>) -> String {
     let mut prompt = String::from(SYSTEM_PROMPT);
+    let keys: Vec<&str> = MENU_KEYS.iter().map(|key| key.name).collect();
+    prompt.push_str(&format!("\n\nKey names: {}.", keys.join(", ")));
     match template {
         Some(template) => {
             let json = serde_json::to_string(template).unwrap_or_else(|_| "{}".into());
@@ -425,6 +441,86 @@ mod tests {
         assert!(repair.contains("could not be used"), "{repair}");
         assert!(repair.contains("outside"), "{repair}");
         assert!(repair.contains("only one strict JSON object"), "{repair}");
+    }
+
+    #[test]
+    fn the_prompt_examples_are_valid_together_and_show_every_mode_and_action() {
+        let prompt = prompt_with_context(None);
+        let mut template = MenuTemplate::blank("examples", "Examples");
+        template.widgets = prompt
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("{\"id\""))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(template.diagnostics(), []);
+        let used = serde_json::to_string(&template).unwrap();
+        for part in ["hold", "toggle", "always"] {
+            assert!(used.contains(&format!("\"mode\":\"{part}\"")), "{part}");
+        }
+        for part in ["close", "reset", "save", "load"] {
+            assert!(used.contains(&format!("\"action\":\"{part}\"")), "{part}");
+        }
+        assert!(prompt.contains("Key names: MOUSE1, "), "{prompt}");
+    }
+
+    #[test]
+    fn a_reply_with_keybinds_binds_and_actions_keeps_them() {
+        let mut raw = valid_template();
+        raw["widgets"] = json!([
+            { "id": "aim", "kind": "keybind", "x": 20, "y": 20, "w": 200, "h": 32, "key": "Mouse 4", "mode": "toggle", "bind": "aim_key" },
+            { "id": "save", "kind": "button", "x": 20, "y": 60, "w": 120, "h": 32, "action": "save", "bind": "save_settings" }
+        ]);
+        let reply = json!({ "reply": "Done.", "template": raw }).to_string();
+        let (_, template) = parse_reply(&reply).unwrap();
+        let [aim, save] = &template.widgets[..] else {
+            panic!("{template:?}");
+        };
+        assert_eq!(aim.keybind_key().unwrap().name, "MOUSE4");
+        assert_eq!(aim.mode, Some(menu::MenuKeyMode::Toggle));
+        assert_eq!(aim.bind.as_deref(), Some("aim_key"));
+        assert_eq!(save.action, Some(menu::MenuAction::Save));
+    }
+
+    #[test]
+    fn bad_keys_binds_and_actions_are_sent_back_with_the_reason() {
+        let good = json!({ "reply": "Fixed.", "template": valid_template() }).to_string();
+        for (change, reason) in [
+            // Checkbox and slider with the same bind.
+            (
+                json!([{ "bind": "aim" }, { "bind": "aim" }]),
+                "duplicate bind name `aim`",
+            ),
+            (json!([{ "bind": "class" }, {}]), "reserved"),
+            (json!([{ "bind": "Aim Key" }, {}]), "lowercase letters"),
+            (
+                json!([{ "kind": "keybind", "default": null, "key": "F99" }, {}]),
+                "not a known key",
+            ),
+            (
+                json!([{ "kind": "button", "default": null, "action": "quit" }, {}]),
+                "`close`, `reset`, `save`, `load`",
+            ),
+            (json!([{ "mode": "toggle" }, {}]), "does not use a key mode"),
+        ] {
+            let mut bad = valid_template();
+            for (index, fields) in change.as_array().unwrap().iter().enumerate() {
+                for (field, value) in fields.as_object().unwrap() {
+                    bad["widgets"][index + 1][field] = value.clone();
+                }
+            }
+            let bad = json!({ "reply": "Built it.", "template": bad }).to_string();
+            let mut model = fake(&[&bad, &good]);
+            let request = MenuAiRequest {
+                messages: vec![user("make a menu")],
+                template: None,
+                model: None,
+            };
+            let result = chat_with_provider(&mut model, "test:helper", &request).unwrap();
+            assert_eq!(result.reply, "Fixed.");
+            let repair = model.requests()[1].messages.last().unwrap().text();
+            assert!(repair.contains(reason), "{reason}: {repair}");
+        }
     }
 
     #[test]
