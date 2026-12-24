@@ -7,6 +7,7 @@ pub mod dma;
 pub mod dump;
 pub mod launch;
 pub mod mem;
+pub mod menu;
 pub mod mode;
 pub mod payload;
 pub mod session;

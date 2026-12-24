@@ -1,5 +1,9 @@
 //! Build integration for overlay menu templates: explicit `menu`, the run-pinned
 //! `<workbench_dir>/menu.json` fallback, deterministic generated C++, and manifest pins.
+//! Also `menu check` and `menu generate`, which need no cheat or game.
+
+#[path = "support/envelope_check.rs"]
+mod envelope_check;
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -87,15 +91,19 @@ exit /b 0
     }
 
     fn build_command(&self, spec: &Path, out: &Path) -> Command {
+        self.command(&[
+            "build",
+            "--spec",
+            spec.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ])
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(wb_exe());
         command
-            .args([
-                "build",
-                "--spec",
-                spec.to_str().unwrap(),
-                "--out",
-                out.to_str().unwrap(),
-            ])
+            .args(args)
             .env("MAKINGREST_HOME", &self.home)
             .env("MAKINGREST_WORKBENCH_DIR", &self.workbench)
             .env("MAKINGREST_CLANG", self.fake_clang())
@@ -341,6 +349,156 @@ fn overlay_builds_compile_the_host_and_both_backends() {
     }
 }
 
+/// Writes `template` to a file and returns its path.
+fn template_file(env: &Env, name: &str, template: &Value) -> String {
+    let path = env.dir.path().join(name);
+    std::fs::write(&path, template.to_string()).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// A valid template with one slider whose step only earns a warning.
+fn template_with_a_warning() -> Value {
+    serde_json::json!({
+        "schema": 1,
+        "id": "warned",
+        "name": "Warned",
+        "widgets": [{
+            "id": "wide-step", "kind": "slider", "label": "Speed",
+            "x": 20, "y": 20, "w": 200, "h": 32, "min": 0, "max": 10, "step": 11
+        }]
+    })
+}
+
+#[test]
+fn menu_check_passes_the_default_the_fixture_and_the_pinned_template() {
+    let env = Env::new();
+    let fixture = fixture_template();
+    let check = |args: &[&str], id: &str| {
+        let report = json(
+            &env.command(&[&["menu", "check"], args].concat())
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["template"]["id"], id);
+        assert_eq!(report["errors"], 0);
+        assert_eq!(report["diagnostics"], serde_json::json!([]));
+    };
+    check(&[], "default");
+    check(&["--template", "default"], "default");
+    check(&["--template", fixture.to_str().unwrap()], "fixture-valid");
+
+    std::fs::copy(&fixture, env.workbench.join("menu.json")).unwrap();
+    check(&[], "fixture-valid");
+    check(&["--template", "default"], "default");
+}
+
+#[test]
+fn menu_check_reports_every_diagnostic_and_fails_only_on_errors() {
+    let env = Env::new();
+    let cases = fixture_template().with_file_name("diagnostics.json");
+    let mut cases: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(cases).unwrap()).unwrap();
+    cases.push(serde_json::json!({
+        "name": "only a warning",
+        "template": template_with_a_warning(),
+        "expect": [{
+            "severity": "warning",
+            "widget": "wide-step",
+            "field": "step",
+            "message": "slider `wide-step` step (11) is larger than its whole range 0..10"
+        }]
+    }));
+    for case in &cases {
+        let file = template_file(&env, "case.json", &case["template"]);
+        let out = env
+            .command(&["menu", "check", "--template", &file])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["diagnostics"], case["expect"], "{}", case["name"]);
+        let of = |severity: &str| {
+            let expected = case["expect"].as_array().unwrap().iter();
+            expected.filter(|d| d["severity"] == severity).count()
+        };
+        assert_eq!(report["errors"], of("error"), "{report}");
+        assert_eq!(report["warnings"], of("warning"), "{report}");
+        if of("error") == 0 {
+            assert_eq!(out.status.code(), Some(0), "{report}");
+            assert_eq!(report["ok"], true);
+            assert!(report.get("code").is_none(), "{report}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{report}");
+            envelope_check::assert_failed_result(&report);
+            assert_eq!(report["code"], "MenuTemplateInvalid");
+        }
+    }
+}
+
+#[test]
+fn build_lists_menu_warnings_without_failing() {
+    let env = Env::new();
+    let (spec, dir) = spec_dir(&env, true);
+    let clean = json(&env.build(&spec, &dir.join("build-clean")));
+    assert_eq!(clean["warnings"], serde_json::json!([]));
+
+    std::fs::write(dir.join("menu.json"), template_with_a_warning().to_string()).unwrap();
+    let built = json(&env.build(&spec, &dir.join("build-warned")));
+    assert_eq!(built["ok"], true);
+    assert_eq!(built["warnings"].as_array().unwrap().len(), 1, "{built}");
+    assert_eq!(built["warnings"][0]["severity"], "warning");
+    assert_eq!(built["warnings"][0]["widget"], "wide-step");
+}
+
+#[test]
+fn menu_generate_builds_a_template_with_the_bundled_scaffold() {
+    let env = Env::new();
+    let root = fake_overlay_payload(&env);
+    let scaffold = root.join("payload/templates/external");
+    std::fs::create_dir_all(&scaffold).unwrap();
+    std::fs::write(scaffold.join("main.cpp"), b"int main() { return 0; }\n").unwrap();
+    let generate = |args: &[&str]| {
+        env.command(&[&["menu", "generate"], args].concat())
+            .env("MAKINGREST_ROOT", &root)
+            .output()
+            .unwrap()
+    };
+
+    let built = json(&generate(&[]));
+    let out = env.workbench.join("menu-build");
+    assert_eq!(built["menu"]["template_id"], "default");
+    let header = std::fs::read_to_string(out.join("generated-menu.hpp")).unwrap();
+    assert!(header.contains("Enable aim assist"));
+    for file in ["cheat.exe", "build-manifest.json"] {
+        assert!(out.join(file).is_file(), "{file}");
+    }
+    let args = compiler_args(&built);
+    assert!(args.contains(&"-DMAKINGREST_MENU".to_string()));
+    assert!(args.contains(&"-DMAKINGREST_OVERLAY".to_string()));
+    assert_eq!(count_ending(&args, "generated-main.cpp"), 1, "{args:?}");
+
+    // Warnings are shown and do not block; errors are all listed and nothing is written.
+    let warned = template_file(&env, "warned.json", &template_with_a_warning());
+    let out = env.dir.path().join("picked");
+    let picked = out.to_str().unwrap();
+    let built = json(&generate(&["--template", &warned, "--out", picked]));
+    assert_eq!(built["warnings"][0]["widget"], "wide-step");
+    assert!(out.join("cheat.exe").is_file());
+
+    let mut broken = template_with_a_warning();
+    broken["name"] = "".into();
+    broken["widgets"][0]["max"] = 0.into();
+    let broken = template_file(&env, "broken.json", &broken);
+    let out = env.dir.path().join("refused");
+    let refused = out.to_str().unwrap();
+    let failed = generate(&["--template", &broken, "--out", refused]);
+    assert_eq!(failed.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    envelope_check::assert_failed_result(&report);
+    assert_eq!(report["errors"], 2, "{report}");
+    assert!(!out.exists());
+}
+
 /// Compiles this checkout's templates with the staged clang, sysroot, and ImGui, and runs
 /// the results. The overlay appears on the primary monitor for a moment:
 ///
@@ -381,20 +539,28 @@ mod live {
         }
     }
 
-    /// Builds a scaffold from this checkout, with the fixture menu, into `<name>/build`.
-    fn build_scaffold(env: &Env, name: &str, main: Option<&Path>) -> PathBuf {
+    /// Points `command` at the staged toolchain, with this checkout's templates.
+    fn use_staged_toolchain(env: &Env, command: &mut Command) {
         let staged = staged_payload();
         let root = env.dir.path().join("live-root");
         let payload = root.join("payload");
         for dir in ["lib/imgui", "lib/imgui/backends"] {
             copy_files(&staged.join(dir), &payload.join(dir));
         }
-        let overlay = "templates/overlay-d3d11";
-        copy_files(
-            &repo().join("payload").join(overlay),
-            &payload.join(overlay),
-        );
+        for dir in ["templates/overlay-d3d11", "templates/external"] {
+            copy_files(&repo().join("payload").join(dir), &payload.join(dir));
+        }
+        command
+            .env("MAKINGREST_ROOT", &root)
+            .env(
+                "MAKINGREST_CLANG",
+                staged.join("toolchains/llvm/bin/clang++.exe"),
+            )
+            .env("MAKINGREST_SYSROOT", staged.join("sysroot/win-x64"));
+    }
 
+    /// Builds a scaffold from this checkout, with the fixture menu, into `<name>/build`.
+    fn build_scaffold(env: &Env, name: &str, main: Option<&Path>) -> PathBuf {
         let dir = env.dir.path().join(name);
         copy_files(&repo().join("payload/templates").join(name), &dir);
         if let Some(main) = main {
@@ -402,17 +568,9 @@ mod live {
         }
         std::fs::copy(fixture_template(), env.workbench.join("menu.json")).unwrap();
         let out = dir.join("build");
-        let output = env
-            .build_command(&dir.join("cheat.toml"), &out)
-            .env("MAKINGREST_ROOT", &root)
-            .env(
-                "MAKINGREST_CLANG",
-                staged.join("toolchains/llvm/bin/clang++.exe"),
-            )
-            .env("MAKINGREST_SYSROOT", staged.join("sysroot/win-x64"))
-            .output()
-            .unwrap();
-        let built = json(&output);
+        let mut command = env.build_command(&dir.join("cheat.toml"), &out);
+        use_staged_toolchain(env, &mut command);
+        let built = json(&command.output().unwrap());
         assert_eq!(built["menu"]["template_id"], "fixture-valid");
         assert!(compiler_args(&built).contains(&"-DMAKINGREST_OVERLAY".to_string()));
         out
@@ -436,6 +594,21 @@ mod live {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    #[ignore = "needs the staged clang, sysroot, and ImGui"]
+    fn default_template_checks_and_generates_without_a_cheat() {
+        let env = Env::new();
+        let checked = json(&env.command(&["menu", "check"]).output().unwrap());
+        assert_eq!(checked["template"]["id"], "default");
+        let mut command = env.command(&["menu", "generate"]);
+        use_staged_toolchain(&env, &mut command);
+        let built = json(&command.output().unwrap());
+        assert_eq!(built["menu"]["template_id"], "default");
+        assert_eq!(built["warnings"], serde_json::json!([]));
+        let exe = std::fs::read(env.workbench.join("menu-build/cheat.exe")).unwrap();
+        assert!(exe.starts_with(b"MZ"));
     }
 
     #[test]

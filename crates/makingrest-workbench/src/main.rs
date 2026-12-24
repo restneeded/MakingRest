@@ -61,6 +61,11 @@ enum Command {
     Goal(goal::GoalArgs),
     /// Compile a cheat from a build spec with the bundled clang and sysroot.
     Build(build::BuildArgs),
+    /// Check an overlay menu template, or compile it on its own.
+    Menu {
+        #[command(subcommand)]
+        cmd: cmd::menu::MenuCmd,
+    },
     /// Start a built cheat locally or on the paired agent.
     Launch(cmd::launch::LaunchArgs),
     /// Verify a number on screen with polling and revert on mismatch.
@@ -111,6 +116,7 @@ fn main() -> ExitCode {
         Command::Dump { cmd } => cmd::dump::run(cmd),
         Command::Goal(args) => goal::run(args),
         Command::Build(args) => build::run(args),
+        Command::Menu { cmd } => cmd::menu::run(cmd),
         Command::Launch(args) => cmd::launch::run(args),
         Command::Verify(cmd) => cmd::verify::run(cmd),
         Command::Agent { cmd } => cmd::agent::run(cmd),

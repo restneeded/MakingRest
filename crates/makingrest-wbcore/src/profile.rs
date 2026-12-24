@@ -220,7 +220,8 @@ pub fn resolve(inputs: &ProfileInputs) -> ToolProfile {
     }
 
     let mut helper: Vec<&str> = vec![
-        "payload", "target", "session", "db", "static", "dump", "build", "launch", "verify", "mode",
+        "payload", "target", "session", "db", "static", "dump", "menu", "build", "launch",
+        "verify", "mode",
     ];
     match inputs.mode {
         Mode::External => {
@@ -368,7 +369,7 @@ fn build_notes(
         ));
     }
     if inputs.menu_template {
-        notes.push("A menu template is pinned (`menu.json` in the workbench folder); `build` uses it automatically.".into());
+        notes.push("A menu template is pinned (`menu.json` in the workbench folder); `build` uses it automatically. `menu check` lists its problems and `menu generate` compiles it without a cheat.".into());
     }
     if inputs.visual_goal {
         notes.push("Visual goal/checks: use screen capture, OCR, and `verify number` to confirm visible results.".into());
@@ -677,6 +678,21 @@ mod tests {
         assert!(dma.helper_commands.contains(&"dma".to_string()));
         assert!(dma.helper_commands.contains(&"agent".to_string()));
         assert!(dma.helper_commands.contains(&"mem".to_string()));
+    }
+
+    #[test]
+    fn every_mode_allows_menu_checks() {
+        for mode in [Mode::External, Mode::Internal, Mode::Dma] {
+            for menu_template in [false, true] {
+                let p = resolve(&ProfileInputs {
+                    menu_template,
+                    ..inputs(mode, None)
+                });
+                assert!(p.helper_commands.contains(&"menu".to_string()), "{mode}");
+                let guided = p.notes.iter().any(|n| n.contains("`menu check`"));
+                assert_eq!(guided, menu_template, "{mode}");
+            }
+        }
     }
 
     #[test]

@@ -120,7 +120,7 @@ The code is a Rust workspace under `crates`.
 * `makingrest-helper` is the small window that the drive demo and the headed tests type into.
 * `makingrest-cli` builds the `makingrest` program: `run`, `resume`, `accept`, `log`, `runs`, `memory`, `debrief`, `providers`, `say`, `status`, and the desktop commands `windows`, `capture`, `drive`, `verify-visual`, and `stop`. Runs can pass `--mode`, `--game`, and `--no-workbench`.
 * `makingrest-re` provides the model-facing binary analysis tools through direct Ghidra, dnSpyEx, capstone, Detect It Easy, and local PE/minidump readers.
-* `makingrest-workbench` builds `makingrest-wb`, the model-facing workbench helper: `payload`, `mem`, `ce`, `session`, `target`, `dump`, `goal`, `db`, `static`, `build`, `launch`, `verify`, `agent`, `dma`, and `mode`.
+* `makingrest-workbench` builds `makingrest-wb`, the model-facing workbench helper: `payload`, `mem`, `ce`, `session`, `target`, `dump`, `goal`, `db`, `static`, `menu`, `build`, `launch`, `verify`, `agent`, `dma`, and `mode`.
 * `makingrest-payload` resolves and lazily verifies the bundled tool manifest and install root.
 * `makingrest-wbcore` holds the shared mode, settings, typed failure, taxonomy, address, session, and prompt types.
 * `makingrest-bindb` is the SQLite binary knowledge database with facts, revisions, sources, briefs, queries, export/import, stats, and patch carry.

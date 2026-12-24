@@ -7,7 +7,7 @@ pub mod toolchain;
 
 use crate::common;
 use clap::Args;
-use makingrest_wbcore::{BinaryId, TypedFailure, WbResult, now_ms};
+use makingrest_wbcore::{BinaryId, Diagnostic, TypedFailure, WbResult, now_ms};
 use manifest::{Artifact, BUILD_SCHEMA, BuildCommand, BuildManifest, MenuArtifact};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -62,7 +62,7 @@ pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
             "pass --spec <cheat.toml>",
         )
     })?;
-    let mut spec: BuildSpec = toml::from_str(&spec_text).map_err(|e| {
+    let spec: BuildSpec = toml::from_str(&spec_text).map_err(|e| {
         TypedFailure::new(
             "BuildSpecInvalid",
             format!("{} is not a valid build spec: {e}", args.spec.display()),
@@ -75,7 +75,24 @@ pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let out_dir = args.out.clone().unwrap_or_else(|| spec_dir.join("build"));
-    std::fs::create_dir_all(&out_dir).map_err(|e| {
+    build(spec, &args.spec, &spec_dir, &out_dir)
+}
+
+/// The menu template the run pinned into its workbench folder, if it has one.
+pub fn pinned_menu() -> Option<PathBuf> {
+    let path = common::workbench_dir().join("menu.json");
+    path.is_file().then_some(path)
+}
+
+/// Compiles `spec` into `out_dir` and prints the result. `source` is the file the spec came
+/// from, and `spec_dir` is what its relative paths start at.
+pub fn build(
+    mut spec: BuildSpec,
+    source: &Path,
+    spec_dir: &Path,
+    out_dir: &Path,
+) -> Result<ExitCode, TypedFailure> {
+    std::fs::create_dir_all(out_dir).map_err(|e| {
         TypedFailure::new(
             "BuildFailed",
             format!("could not create {}: {e}", out_dir.display()),
@@ -116,11 +133,13 @@ pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
             spec_dir.join(path)
         })
     } else {
-        let fallback = common::workbench_dir().join("menu.json");
-        fallback.is_file().then_some(fallback)
+        pinned_menu()
     };
+    let mut warnings: Vec<Diagnostic> = Vec::new();
     let menu_artifact = if let Some(path) = &menu_source {
         let (template, _, template_hash) = makingrest_wbcore::menu::read_template_file(path)?;
+        // A template with errors was refused above, so only warnings are left.
+        warnings = template.diagnostics();
         let header = menu::generate(&template)?;
         let header_path = out_dir.join(menu::GENERATED_MENU_FILE);
         std::fs::write(&header_path, &header).map_err(|e| {
@@ -143,23 +162,23 @@ pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
         None
     };
     let effective_overlay = spec.overlay || menu_artifact.is_some();
-    let mut sources = resolve_sources(&spec.sources, &spec_dir)?;
+    let mut sources = resolve_sources(&spec.sources, spec_dir)?;
     if sources.is_empty()
         && let Some(staged) =
-            templates::stage_template_source(template.as_deref(), "main.cpp", &out_dir)
+            templates::stage_template_source(template.as_deref(), "main.cpp", out_dir)
     {
         sources.push(staged);
     }
     if sources.is_empty() {
         return Err(TypedFailure::new(
             "BuildSpecInvalid",
-            format!("build spec {} lists no sources", args.spec.display()),
+            format!("build spec {} lists no sources", source.display()),
             "add sources = [\"main.cpp\"] or ship payload/templates/<mode>/main.cpp",
         ));
     }
-    let mut includes = resolve_includes(&spec.includes, &spec_dir)?;
-    if menu_artifact.is_some() && !includes.iter().any(|include| include == &out_dir) {
-        includes.push(out_dir.clone());
+    let mut includes = resolve_includes(&spec.includes, spec_dir)?;
+    if menu_artifact.is_some() && !includes.iter().any(|include| include == out_dir) {
+        includes.push(out_dir.to_path_buf());
     }
     let mut commands = Vec::new();
     let mut artifacts = Vec::new();
@@ -220,10 +239,10 @@ pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
             true,
             &mut commands,
         )?;
-        let mut loader_sources = resolve_sources(&spec.loader_sources, &spec_dir)?;
+        let mut loader_sources = resolve_sources(&spec.loader_sources, spec_dir)?;
         if loader_sources.is_empty()
             && let Some(staged) =
-                templates::stage_template_source(template.as_deref(), "loader.cpp", &out_dir)
+                templates::stage_template_source(template.as_deref(), "loader.cpp", out_dir)
         {
             loader_sources.push(staged);
         }
@@ -261,14 +280,14 @@ pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
     let manifest = BuildManifest {
         schema: BUILD_SCHEMA,
         mode: mode.to_string(),
-        spec: args.spec.to_string_lossy().into_owned(),
+        spec: source.to_string_lossy().into_owned(),
         toolchain: toolchain.info(),
         artifacts: artifacts.clone(),
         commands,
         built_at: now_ms(),
         menu: menu_artifact,
     };
-    let manifest_path = BuildManifest::path_in(&out_dir);
+    let manifest_path = BuildManifest::path_in(out_dir);
     let text = serde_json::to_string_pretty(&manifest)
         .map_err(|e| TypedFailure::new("BuildFailed", e.to_string(), "report this as a bug"))?;
     std::fs::write(&manifest_path, text + "\n").map_err(|e| {
@@ -286,6 +305,7 @@ pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
         "artifacts": artifacts,
         "commands": manifest.commands,
         "menu": manifest.menu,
+        "warnings": warnings,
     }))?;
     Ok(ExitCode::SUCCESS)
 }
