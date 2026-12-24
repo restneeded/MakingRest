@@ -34,7 +34,7 @@ const CONTROL_FILES: &[&str] = &[
 ];
 
 /// Commands that only read or print, whatever their arguments.
-const READERS: &[&str] = &[
+pub(crate) const READERS: &[&str] = &[
     "get-content",
     "gc",
     "cat",
@@ -92,7 +92,7 @@ const READERS: &[&str] = &[
     "popd",
 ];
 
-const CHANGE_FOLDER: &[&str] = &[
+pub(crate) const CHANGE_FOLDER: &[&str] = &[
     "cd",
     "chdir",
     "sl",
@@ -100,10 +100,10 @@ const CHANGE_FOLDER: &[&str] = &[
     "push-location",
     "pushd",
 ];
-const REMOVERS: &[&str] = &["remove-item", "ri", "rm", "rmdir", "rd", "del", "erase"];
-const MOVERS: &[&str] = &["move-item", "mi", "mv", "move", "rename-item", "rni", "ren"];
+pub(crate) const REMOVERS: &[&str] = &["remove-item", "ri", "rm", "rmdir", "rd", "del", "erase"];
+pub(crate) const MOVERS: &[&str] = &["move-item", "mi", "mv", "move", "rename-item", "rni", "ren"];
 
-fn regex(pattern: &str) -> Regex {
+pub(crate) fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a valid pattern")
 }
 
@@ -131,7 +131,7 @@ static HARMLESS_REDIRECT: LazyLock<Regex> =
 static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| regex(r"^\s*\$[\w:]+\s*[-+*/]?=([^=]|$)"));
 
 /// `path` with links, short names, and odd spellings resolved, as far as it exists.
-fn real(path: &Path) -> PathBuf {
+pub(crate) fn real(path: &Path) -> PathBuf {
     for dir in path.ancestors() {
         if let Ok(found) = fs::canonicalize(dir) {
             let rest = path.strip_prefix(dir).unwrap_or(Path::new(""));
@@ -167,17 +167,26 @@ fn own_tree(root: &Path, is_run: bool, workdir: &Path) -> Option<PathBuf> {
     (parts.len() >= depth).then(|| root.join(rest.components().take(depth).collect::<PathBuf>()))
 }
 
-struct Root {
-    dir: PathBuf,
-    real: PathBuf,
-    /// The run's own worktree inside it, as given and resolved.
-    own: Option<(PathBuf, PathBuf)>,
+/// A folder that is only read.
+pub(crate) struct Root {
+    pub(crate) dir: PathBuf,
+    pub(crate) real: PathBuf,
+    /// Folders inside it that are left open, such as the run's own worktree, each as given
+    /// and resolved.
+    pub(crate) own: Vec<(PathBuf, PathBuf)>,
+    /// It may hold an installed MakingRest, whose `PROGRAM_DIRS` commands use.
+    pub(crate) programs: bool,
 }
 
+/// The folders a run only reads. `of` gives MakingRest's state folder; the selected game's
+/// is kept by the same checks (see `game`).
 pub(crate) struct StateGuard {
-    workdir: PathBuf,
-    workbench: Option<PathBuf>,
-    roots: Vec<Root>,
+    pub(crate) workdir: PathBuf,
+    pub(crate) workbench: Option<PathBuf>,
+    /// What `MAKINGREST_HOME` and `MAKINGREST_GAME_DIR` stand for in a command.
+    pub(crate) home: Option<PathBuf>,
+    pub(crate) game: Option<PathBuf>,
+    pub(crate) roots: Vec<Root>,
 }
 
 /// How a path in a command relates to the state folder.
@@ -190,8 +199,8 @@ enum Reach {
 }
 
 /// One word or quoted text of a command.
-struct Token {
-    text: String,
+pub(crate) struct Token {
+    pub(crate) text: String,
     /// It is what a `>` writes to.
     redirect: bool,
     /// Which stage of the command it is in.
@@ -226,15 +235,19 @@ impl StateGuard {
             return None;
         }
         let workdir = absolute(&ctx.workdir);
-        let roots = dirs
+        let roots: Vec<Root> = dirs
             .into_iter()
             .map(|(dir, is_run)| Root {
                 real: real(&dir),
-                own: own_tree(&dir, is_run, &workdir).map(|own| {
-                    let real = real(&own);
-                    (own, real)
-                }),
+                own: own_tree(&dir, is_run, &workdir)
+                    .map(|own| {
+                        let real = real(&own);
+                        (own, real)
+                    })
+                    .into_iter()
+                    .collect(),
                 dir,
+                programs: true,
             })
             .collect();
         Some(Self {
@@ -244,21 +257,19 @@ impl StateGuard {
                 .as_ref()
                 .map(|w| w.workbench_dir.clone())
                 .or_else(|| ctx.run_dir.as_ref().map(|run| run.join("workbench"))),
+            home: roots.first().map(|root| root.dir.clone()),
+            game: ctx.game_dir.clone(),
             roots,
         })
     }
 
     fn named(&self, path: &Path) -> bool {
         self.roots.iter().any(|root| {
-            is_inside(&root.dir, path)
-                && !root
-                    .own
-                    .as_ref()
-                    .is_some_and(|(own, _)| is_inside(own, path))
+            is_inside(&root.dir, path) && !root.own.iter().any(|(own, _)| is_inside(own, path))
         })
     }
 
-    /// Whether `path` is state, by its name or by where it really leads.
+    /// Whether `path` is state (or the game's), by its name or by where it really leads.
     pub(crate) fn protects(&self, path: &Path) -> bool {
         let path = absolute(path);
         if self.named(&path) {
@@ -266,11 +277,7 @@ impl StateGuard {
         }
         let path = real(&path);
         self.roots.iter().any(|root| {
-            is_inside(&root.real, &path)
-                && !root
-                    .own
-                    .as_ref()
-                    .is_some_and(|(_, own)| is_inside(own, &path))
+            is_inside(&root.real, &path) && !root.own.iter().any(|(_, own)| is_inside(own, &path))
         })
     }
 
@@ -334,8 +341,12 @@ impl StateGuard {
                 base = as_given(&base, &home(&token.text));
                 entering = None;
             }
-            if word == "git" && self.git_sweeps(&base, &tokens, token.stage) {
-                return Named::Written;
+            if word == "git" {
+                let stage = tokens.iter().filter(|t| t.stage == token.stage);
+                let words: Vec<String> = stage.map(|t| t.text.to_lowercase()).collect();
+                if self.git_sweeps(&base, &words) {
+                    return Named::Written;
+                }
             }
         }
         found
@@ -343,12 +354,7 @@ impl StateGuard {
 
     /// `git clean` and a stash of untracked files take a state folder kept in the project
     /// with them.
-    fn git_sweeps(&self, base: &Path, tokens: &[Token], stage: usize) -> bool {
-        let words: Vec<String> = tokens
-            .iter()
-            .filter(|t| t.stage == stage)
-            .map(|t| t.text.to_lowercase())
-            .collect();
+    pub(crate) fn git_sweeps(&self, base: &Path, words: &[String]) -> bool {
         let has = |names: &[&str]| words.iter().any(|w| names.contains(&w.as_str()));
         let sweeps = (has(&["clean"]) && !has(&["-n", "--dry-run"]))
             || (has(&["stash"]) && has(&["-u", "-a", "--include-untracked", "--all"]));
@@ -407,9 +413,7 @@ impl StateGuard {
     fn pattern_reach(&self, path: &Path) -> Reach {
         let given = key(path);
         for root in &self.roots {
-            if let Some((own, _)) = &root.own
-                && is_inside(own, path)
-            {
+            if root.own.iter().any(|(own, _)| is_inside(own, path)) {
                 continue;
             }
             for dir in [&root.dir, &root.real] {
@@ -441,7 +445,7 @@ impl StateGuard {
 
     /// Whether the state folder's full path is anywhere in `text`, however its separators
     /// are written: in code inside quotes, or with spaces in it, words do not show it.
-    fn spelled_out(&self, text: &str) -> bool {
+    pub(crate) fn spelled_out(&self, text: &str) -> bool {
         let text = flat(text);
         self.roots.iter().any(|root| {
             [&root.dir, &root.real].into_iter().any(|dir| {
@@ -469,9 +473,9 @@ impl StateGuard {
                             PathBuf::from(text.trim_start_matches("/?/"))
                         };
                         let within = |p: &Path| is_inside(&folded(p), &path);
-                        let own = root.own.as_ref();
-                        !own.is_some_and(|(a, b)| within(a) || within(b))
-                            && !PROGRAM_DIRS.iter().any(|dir| within(&root.dir.join(dir)))
+                        !root.own.iter().any(|(a, b)| within(a) || within(b))
+                            && !(root.programs
+                                && PROGRAM_DIRS.iter().any(|dir| within(&root.dir.join(dir))))
                     })
             })
         })
@@ -487,27 +491,24 @@ impl StateGuard {
                 .replace("`\n", " ")
                 .replace('`', "");
         }
-        let set: Vec<String> = ENV_SET
-            .captures_iter(&text)
-            .map(|c| c[1].to_uppercase())
-            .collect();
-        let values: HashMap<String, String> = TEXT_SET
-            .captures_iter(&text)
-            .filter_map(|c| {
-                let value = c.get(2).or_else(|| c.get(3))?;
-                Some((c[1].to_lowercase(), value.as_str().to_string()))
-            })
-            .collect();
+        let variables = Variables::of(&text);
+        self.fill(&variables, &text)
+    }
+
+    /// `text`, a part of the command `variables` was read from, with their values put in.
+    pub(crate) fn fill(&self, variables: &Variables, text: &str) -> String {
+        let Variables { set, values } = variables;
+        let mut text = text.to_string();
+        let shown = |dir: &Option<PathBuf>| dir.as_ref().map(|dir| dir.display().to_string());
         let env = |name: &str| -> Option<String> {
             let name = name.to_uppercase();
             if set.contains(&name) || name == "PATH" {
                 return None;
             }
             match name.as_str() {
-                "MAKINGREST_HOME" => Some(self.roots[0].dir.display().to_string()),
-                "MAKINGREST_WORKBENCH_DIR" => {
-                    self.workbench.as_ref().map(|dir| dir.display().to_string())
-                }
+                "MAKINGREST_HOME" if self.home.is_some() => shown(&self.home),
+                "MAKINGREST_GAME_DIR" if self.game.is_some() => shown(&self.game),
+                "MAKINGREST_WORKBENCH_DIR" => shown(&self.workbench),
                 _ => std::env::var(&name).ok(),
             }
         };
@@ -534,6 +535,32 @@ impl StateGuard {
             text = next.into_owned();
         }
         text
+    }
+}
+
+/// What a command says of its own variables.
+pub(crate) struct Variables {
+    /// The environment variables it sets, in upper case, whose old values do not count.
+    set: Vec<String>,
+    /// The variables it sets to plain text, in lower case.
+    pub(crate) values: HashMap<String, String>,
+}
+
+impl Variables {
+    pub(crate) fn of(command: &str) -> Self {
+        Self {
+            set: ENV_SET
+                .captures_iter(command)
+                .map(|c| c[1].to_uppercase())
+                .collect(),
+            values: TEXT_SET
+                .captures_iter(command)
+                .filter_map(|c| {
+                    let value = c.get(2).or_else(|| c.get(3))?;
+                    Some((c[1].to_lowercase(), value.as_str().to_string()))
+                })
+                .collect(),
+        }
     }
 }
 
@@ -565,7 +592,7 @@ fn sweeps<'a>(
 
 /// The command without the here-strings it writes to files: that text is data, and source
 /// code is full of paths that mean nothing here.
-fn without_file_contents(command: &str) -> String {
+pub(crate) fn without_file_contents(command: &str) -> String {
     HERE_STRING
         .replace_all(command, |c: &Captures| {
             let after = c.get(2).or_else(|| c.get(4)).map_or("", |m| m.as_str());
@@ -585,7 +612,7 @@ fn home_dir() -> Option<String> {
 }
 
 /// `text` with a leading `~`, or a drive written as `/c/`, spelled out.
-fn home(text: &str) -> String {
+pub(crate) fn home(text: &str) -> String {
     if let Some(rest) = text.strip_prefix('~')
         && (rest.is_empty() || rest.starts_with(['/', '\\']))
         && let Some(home) = home_dir()
@@ -622,7 +649,7 @@ fn flat(text: &str) -> String {
 }
 
 /// Whether one part of a path matches a pattern with `*` and `?`.
-fn fits(pattern: &str, name: &str) -> bool {
+pub(crate) fn fits(pattern: &str, name: &str) -> bool {
     let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
     let (mut i, mut j) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
@@ -646,7 +673,7 @@ fn fits(pattern: &str, name: &str) -> bool {
 
 /// The words of a command in order. A quoted text is given whole and then in its words, as
 /// it may be a path with spaces or code with paths in it.
-fn tokens(text: &str) -> Vec<Token> {
+pub(crate) fn tokens(text: &str) -> Vec<Token> {
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<Token> = Vec::new();
     let mut word = String::new();
@@ -766,7 +793,7 @@ fn part_reads(part: &str) -> bool {
 
 /// Whether the first word of a part is a value or the rest of an expression, and so runs
 /// nothing. In `sh` a variable or a quoted word there is the program to run.
-fn is_value(word: &str) -> bool {
+pub(crate) fn is_value(word: &str) -> bool {
     let Some(first) = word.chars().next() else {
         return true;
     };

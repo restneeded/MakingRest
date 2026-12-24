@@ -15,10 +15,13 @@
 //! The shell tool is not sandboxed. It runs with the user's own permissions, starting in
 //! the working directory, so point runs at a directory you are willing to let it change.
 //! No tool changes MakingRest's own state folder: writes there are refused, and so are
-//! commands that name it and do more than read (see `state`).
+//! commands that name it and do more than read (see `state`). The selected game's folder is
+//! kept the same way, except that commands may also start its programs and copy files out of
+//! it (see `game`, which says what reading a command cannot catch).
 
 mod failure;
 mod files;
+mod game;
 pub mod git;
 pub mod github;
 mod guard;
@@ -92,8 +95,9 @@ pub struct ToolContext {
     /// Helper context for the `workbench` tool when the run has workbench enabled.
     pub workbench: Option<WorkbenchToolContext>,
     /// The selected game's install folder. The file tools read it and never change it, even
-    /// when it is kept inside `workdir`. The one exception is a project kept inside the
-    /// game's folder, whose own files stay writable.
+    /// when it is kept inside `workdir`, and shell commands that could change it are
+    /// refused. The one exception is a project kept inside the game's folder, whose own
+    /// files stay writable.
     pub game_dir: Option<PathBuf>,
     /// The current run's data folder, including its pinned workbench menu template.
     pub run_dir: Option<PathBuf>,
@@ -127,14 +131,10 @@ impl ToolContext {
     }
 
     /// Refuses a shell command that names MakingRest's state folder and does more than
-    /// read. The shell tool asks this itself; checks, which run without a tool, ask it too.
+    /// read, or that could change the selected game's folder. The shell tool asks this
+    /// itself; checks, which run without a tool, ask it too.
     pub fn check_command(&self, command: &str) -> Result<(), String> {
-        match state::StateGuard::of(self) {
-            Some(guard) if guard.command_changes_state(command) => {
-                Err(guard.refusal("the command could change"))
-            }
-            _ => Ok(()),
-        }
+        guard::command(self, command).map_err(|failure| failure.message().to_string())
     }
 
     /// Refuses a change to `path` (resolved) when another executor working beside this
