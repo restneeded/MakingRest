@@ -200,6 +200,8 @@ pub struct StartRequest {
     pub goal_file: Option<String>,
     pub model: Option<String>,
     pub workdir: String,
+    /// Game install folder shared read-only with planners and executors.
+    pub game_dir: String,
     pub project: Option<String>,
     pub verify: Vec<String>,
     pub visual: Vec<String>,
@@ -261,6 +263,10 @@ pub fn run_args(req: &StartRequest) -> Result<Vec<String>, String> {
     if !req.workdir.trim().is_empty() {
         args.push("--workdir".into());
         args.push(req.workdir.trim().into());
+    }
+    if !req.game_dir.trim().is_empty() {
+        args.push("--game-dir".into());
+        args.push(req.game_dir.trim().into());
     }
     if let Some(model) = filled(&req.model) {
         if !model.contains(':') && model != "fake" {
@@ -352,6 +358,30 @@ pub struct ResumeRequest {
     pub max_steps: Option<u32>,
     /// New time limit for the whole run, such as 2h, counting the time already spent.
     pub max_time: Option<String>,
+    /// Another game folder for the run, shared read-only. Empty text goes on without one,
+    /// and None keeps the folder the run has.
+    pub game_dir: Option<String>,
+}
+
+/// The game folder the person chose, or None for an empty box. It has to be a full path:
+/// the CLI would take any other from the folder it is started in.
+pub fn checked_game_dir(text: &str) -> Result<Option<&str>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let dir = Path::new(text);
+    if !dir.is_absolute() {
+        return Err(format!(
+            "The game folder needs its full path, not `{text}`."
+        ));
+    }
+    if !dir.is_dir() {
+        return Err(format!(
+            "The game folder {text} does not exist or is not a folder."
+        ));
+    }
+    Ok(Some(text))
 }
 
 /// Reads an image for a thumbnail in the window. Refuses files that are not images or
@@ -417,7 +447,52 @@ pub fn resume_args(req: &ResumeRequest) -> Result<Vec<String>, String> {
         args.push("--max-time".into());
         args.push(time.into());
     }
+    if let Some(dir) = filled(&req.game_dir) {
+        args.push("--game-dir".into());
+        args.push(dir.into());
+    }
     Ok(args)
+}
+
+/// Changes the game folder in a run's stored settings and returns the one it had. None
+/// when the run is not in the task store, which the CLI refuses to resume anyway.
+fn store_game_dir(state_dir: &Path, run: &str, dir: Value) -> Result<Option<Value>, String> {
+    let Some(tasks) = open_tasks(state_dir) else {
+        return Ok(None);
+    };
+    let Some(record) = tasks.run(run).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let mut settings = record.settings;
+    let Some(fields) = settings.as_object_mut() else {
+        return Ok(None);
+    };
+    let before = fields.insert("game_dir".into(), dir).unwrap_or_default();
+    tasks
+        .save_settings(run, &settings)
+        .map_err(|e| e.to_string())?;
+    Ok(Some(before))
+}
+
+/// Continues a run as asked. The CLI uses `--game-dir` for one session and has no flag to
+/// go without the stored folder, so a changed one is stored here first, for this resume
+/// and later ones. If the run does not go on, it gets back the folder it had.
+pub fn resume(cli: &Path, req: &ResumeRequest, state_dir: &Path) -> Result<Launched, String> {
+    let args = resume_args(req)?;
+    let Some(text) = req.game_dir.as_deref() else {
+        return launch(cli, &args, None, state_dir);
+    };
+    let dir = checked_game_dir(text)?.map_or(Value::Null, Value::from);
+    if inbox::is_live(&paths::run_dir(state_dir, &req.run)) {
+        return Err("Stop the run first, then change its game folder.".into());
+    }
+    let before = store_game_dir(state_dir, &req.run, dir)?;
+    launch(cli, &args, None, state_dir).map_err(|e| {
+        match before.map(|dir| store_game_dir(state_dir, &req.run, dir)) {
+            Some(Err(undo)) => format!("{e}\nThe run's game folder could not be put back: {undo}"),
+            _ => e,
+        }
+    })
 }
 
 /// Why a stopped run cannot be continued as asked: it has used up a limit, which counts
@@ -562,6 +637,8 @@ pub struct RunSummary {
     pub detail: Option<String>,
     pub model: String,
     pub workdir: String,
+    /// The game install folder the run reads and never changes, when it has one.
+    pub game_dir: Option<String>,
     pub project: Option<String>,
     pub started_ms: u64,
     pub last_event_ms: u64,
@@ -1180,6 +1257,9 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
         detail: None,
         model: field("model"),
         workdir: field("workdir"),
+        game_dir: started
+            .and_then(|e| e.data["settings"]["game_dir"].as_str())
+            .map(str::to_string),
         project: None,
         started_ms: started.map(|e| e.at_ms).unwrap_or(0),
         last_event_ms,
@@ -1224,6 +1304,8 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
             if summary.workdir.is_empty() {
                 summary.workdir = record.workdir.display().to_string();
             }
+            // The stored folder, which a resume may have changed or cleared since the start.
+            summary.game_dir = record.settings["game_dir"].as_str().map(str::to_string);
             summary.project = Some(record.project.clone());
             summary.detail = record.detail.clone();
             // The stored model, which the person may have changed since the start.
@@ -2169,6 +2251,7 @@ mod tests {
             goal: Some("  make hello.txt ".into()),
             model: Some("openrouter:minimax/minimax-m4".into()),
             workdir: "C:\\work".into(),
+            game_dir: "D:\\Games\\Demo".into(),
             verify: vec!["cargo test".into(), " ".into()],
             windows: vec!["Notepad".into()],
             allow_control: true,
@@ -2185,6 +2268,8 @@ mod tests {
                 "make hello.txt",
                 "--workdir",
                 "C:\\work",
+                "--game-dir",
+                "D:\\Games\\Demo",
                 "--model",
                 "openrouter:minimax/minimax-m4",
                 "--verify",
@@ -2452,6 +2537,139 @@ mod tests {
             (3, 2, 10_000)
         );
         assert_eq!((on.metrics.tool_calls, on.metrics.compactions), (3, 1));
+    }
+
+    #[test]
+    fn a_game_folder_has_to_be_a_folder_named_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().display().to_string();
+        assert_eq!(
+            checked_game_dir(&format!(" {game} ")),
+            Ok(Some(game.as_str()))
+        );
+        assert_eq!(checked_game_dir("  "), Ok(None));
+        let file = dir.path().join("game.exe");
+        fs::write(&file, "").unwrap();
+        for wrong in [file, dir.path().join("gone")] {
+            let error = checked_game_dir(wrong.to_str().unwrap()).unwrap_err();
+            assert!(error.contains("does not exist"), "{error}");
+        }
+        let error = checked_game_dir("Games").unwrap_err();
+        assert!(error.contains("full path"), "{error}");
+    }
+
+    #[test]
+    fn a_start_without_a_game_folder_names_none() {
+        let args = run_args(&StartRequest {
+            goal: Some("g".into()),
+            game_dir: "  ".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!args.iter().any(|a| a == "--game-dir"), "{args:?}");
+    }
+
+    #[test]
+    fn resume_names_a_game_folder_only_when_it_gets_another() {
+        let args = |game_dir: Option<&str>| {
+            resume_args(&ResumeRequest {
+                run: "20261207T143100Z-3f2a".into(),
+                game_dir: game_dir.map(str::to_string),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let other = args(Some(" D:\\Games\\Demo "));
+        assert_eq!(&other[other.len() - 2..], ["--game-dir", "D:\\Games\\Demo"]);
+        for same in [None, Some(" ")] {
+            assert!(!args(same).iter().any(|a| a == "--game-dir"));
+        }
+    }
+
+    /// A stand-in for the CLI: it names the run it resumes, or fails as the CLI does.
+    #[cfg(windows)]
+    fn fake_cli(dir: &Path, resumes: bool) -> PathBuf {
+        let cli = dir.join(if resumes { "resumes.cmd" } else { "fails.cmd" });
+        let script = if resumes {
+            "@echo resuming run %4\r\n"
+        } else {
+            "@echo error: no model\r\n@exit /b 1\r\n"
+        };
+        fs::write(&cli, script).unwrap();
+        cli
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_resume_keeps_changes_or_clears_the_stored_game_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let [old, new] = ["old", "new"].map(|name| {
+            let path = state.join(name);
+            fs::create_dir(&path).unwrap();
+            path.display().to_string()
+        });
+        let id = "20261207T143100Z-3f33";
+        let mut tasks = TaskStore::open(&state.join(GOALS_DB)).unwrap();
+        let contract = makingrest_goal::GoalContract::new("g", 2, 60);
+        let settings = json!({"game_dir": old, "model_spec": "fake"});
+        tasks
+            .create_run(id, &contract, state, "p", "fake", &settings)
+            .unwrap();
+        tasks.set_run_status(id, RunStatus::Stopped, None).unwrap();
+        let shown = || summarize(state, id, open_tasks(state).as_ref(), false).game_dir;
+        let resume_with = |cli: &Path, game_dir: Option<&str>| {
+            let req = ResumeRequest {
+                run: id.into(),
+                game_dir: game_dir.map(str::to_string),
+                ..Default::default()
+            };
+            resume(cli, &req, state).map(|mut launched| {
+                launched.child.wait().unwrap();
+                launched.run_id
+            })
+        };
+        let (resumes, fails) = (fake_cli(state, true), fake_cli(state, false));
+
+        assert_eq!(resume_with(&resumes, None).as_deref(), Ok(id));
+        assert_eq!(shown().as_deref(), Some(old.as_str()));
+
+        // An invalid folder, or a resume that fails, leaves the run as it was.
+        let gone = state.join("gone").display().to_string();
+        let error = resume_with(&resumes, Some(&gone)).unwrap_err();
+        assert!(error.contains("does not exist"), "{error}");
+        assert_eq!(shown().as_deref(), Some(old.as_str()));
+        for change in [new.as_str(), ""] {
+            assert_eq!(
+                resume_with(&fails, Some(change)),
+                Err("no model".to_string())
+            );
+            assert_eq!(shown().as_deref(), Some(old.as_str()));
+        }
+
+        assert_eq!(resume_with(&resumes, Some(&new)).as_deref(), Ok(id));
+        assert_eq!(shown().as_deref(), Some(new.as_str()));
+        assert_eq!(resume_with(&resumes, Some(" ")).as_deref(), Ok(id));
+        assert_eq!(shown(), None);
+        // Nothing else in the settings is touched.
+        let record = tasks.run(id).unwrap().unwrap();
+        assert_eq!(
+            record.settings,
+            json!({"game_dir": null, "model_spec": "fake"})
+        );
+    }
+
+    #[test]
+    fn a_run_shows_the_game_folder_it_started_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let id = "20261207T143100Z-3f34";
+        let events = paths::events_path(state, id);
+        fs::create_dir_all(events.parent().unwrap()).unwrap();
+        let started = json!({"seq": 0, "at_ms": 1, "kind": "run_started", "data": {"goal": "g", "settings": {"game_dir": "D:\\Games\\Demo"}}});
+        fs::write(&events, format!("{started}\n")).unwrap();
+        let summary = summarize(state, id, None, false);
+        assert_eq!(summary.game_dir.as_deref(), Some("D:\\Games\\Demo"));
     }
 
     #[test]

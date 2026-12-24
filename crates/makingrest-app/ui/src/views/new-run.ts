@@ -14,7 +14,7 @@ import type { App } from "../main";
 type Control = "default" | "on" | "off";
 
 interface Draft {
-  goal: string; workdir: string;
+  goal: string; workdir: string; gameDir: string;
   // More options, all optional.
   model: string; control: Control; picked: string[]; extraChecks: string[];
   // An executor for this run, empty for the default, and a switch for one model only.
@@ -34,7 +34,7 @@ interface Draft {
 function loadBlank(): Draft {
   return {
     goalImages: [],
-    goal: "", workdir: "", model: "", control: "default", picked: [], monitor: "", executor: "", oneModel: false,
+    goal: "", workdir: "", gameDir: "", model: "", control: "default", picked: [], monitor: "", executor: "", oneModel: false,
     mode: "external", menuTemplate: "default", gameId: "",
     extraChecks: [], skipDefaultChecks: false, maxSteps: "", maxTime: "", goalFile: "", useFile: false, moreOpen: false,
   };
@@ -47,6 +47,7 @@ function loadDraft(): Draft {
   if (!["external", "internal", "dma"].includes(draft.mode)) draft.mode = "external";
   if (!draft.menuTemplate) draft.menuTemplate = "default";
   if (typeof draft.gameId !== "string") draft.gameId = "";
+  if (typeof draft.gameDir !== "string") draft.gameDir = "";
   return draft;
 }
 
@@ -135,6 +136,7 @@ export function newRunView(app: App): HTMLElement {
       goal_file: d.useFile ? d.goalFile : undefined,
       model: o.model || undefined,
       workdir: d.workdir,
+      game_dir: d.gameDir,
       // Anything given here replaces the matching defaults in the CLI, so extras are sent
       // together with the defaults they add to.
       verify: extra.length ? [...(o.skipDefaultChecks ? [] : def.checks), ...extra] : [],
@@ -280,6 +282,7 @@ export function newRunView(app: App): HTMLElement {
   renderGoal();
 
   const workdirInput = h("input.mono", { type: "text", value: d.workdir, placeholder: "Desktop (default)", oninput: (e: Event) => { d.workdir = (e.target as HTMLInputElement).value; save(); describeDefaults(); } }) as HTMLInputElement;
+  const gameDirInput = h("input.mono", { type: "text", value: d.gameDir, placeholder: "Game install folder (optional)", oninput: (e: Event) => { d.gameDir = (e.target as HTMLInputElement).value; save(); } }) as HTMLInputElement;
 
   const modeSelect = h("select", { onchange: (e: Event) => { d.mode = (e.target as HTMLSelectElement).value; save(); renderModeHint(); refreshProfile(); } }) as HTMLSelectElement;
   for (const [value, text] of [["external", "External (separate EXE)"], ["internal", "Internal (DLL + loader)"], ["dma", "DMA (card + paired helper)"]]) {
@@ -501,6 +504,12 @@ export function newRunView(app: App): HTMLElement {
             if (typeof f === "string") { d.workdir = f; workdirInput.value = f; save(); describeDefaults(); }
           } }, "Choose folder")),
         h("div.hint", "Where it may read and write files. Leave it empty to use your Desktop.")),
+      h("div.field", h("div.label", "Game folder (read only)"),
+        h("div.inline", gameDirInput,
+          h("button.btn.btn-line", { onclick: async () => {
+            const f = await open({ directory: true, multiple: false, defaultPath: d.gameDir || d.workdir || app.overview.desktop_dir });
+            if (typeof f === "string") { d.gameDir = f; gameDirInput.value = f; save(); }
+          } }, "Browse"))),
       h("div.start-row", startBtn, summary),
       errorBox,
       more,

@@ -1,9 +1,10 @@
+import { open } from "@tauri-apps/plugin-dialog";
 import { api, DraftView, RoleTokens, RunDetail, Task, TokenStats } from "../api";
 import { runMemoryCard } from "./memory";
 import { Timeline, nowLine, paneGrip, planPanel, setResultReader } from "./steps";
 import { h, clear, status, short, when, duration, toast, errorText, count, costText } from "../dom";
 import { modelPicker } from "../model-picker";
-import { metricRows, resumeBudget, runLabel, spentLimits, type Budget, type RunMetrics } from "../run-state.ts";
+import { changedGameDir, metricRows, resumeBudget, runLabel, spentLimits, type ResumeChanges, type RunMetrics } from "../run-state.ts";
 import type { Provider } from "../api";
 import type { App } from "../main";
 
@@ -339,7 +340,7 @@ export function runView(app: App, id: string): HTMLElement {
     renderBar(d);
     const s = d.summary;
     const running = s.live || s.status === "running";
-    const key = JSON.stringify([s.goal, s.model, s.executor, s.workdir, s.project, s.detail, s.started_ms, running || s.resumable, s.workbench_mode, s.menu_template, s.game, s.profile]);
+    const key = JSON.stringify([s.goal, s.model, s.executor, s.workdir, s.game_dir, s.project, s.detail, s.started_ms, running || s.resumable, s.workbench_mode, s.menu_template, s.game, s.profile]);
     // Not while the picker is open: taking it out of the page would close what the
     // person is typing into. It is drawn when the list closes.
     if (key === headKey || planner.pick.isOpen() || executor.pick.isOpen()) return;
@@ -360,6 +361,7 @@ export function runView(app: App, id: string): HTMLElement {
           s.executor ? executor.meta("Executor", s.executor, running || s.resumable,
             "Change the executor. A running run hands its next work to it; a stopped one uses it when resumed.") : null,
           h("span", h("b", "Folder"), s.workdir || "?"),
+          s.game_dir ? h("span", { title: "The run reads this folder and never changes it" }, h("b", "Game folder"), s.game_dir) : null,
           s.detail ? h("span", h("b", "Note"), short(s.detail, 160)) : null))));
   }
 
@@ -370,7 +372,7 @@ export function runView(app: App, id: string): HTMLElement {
     // Time spent working: the hours a stopped run waited for its resume are not its own.
     const active = duration(m.active_ms + (running ? Math.max(0, Date.now() - s.last_event_ms) : 0));
     const key = JSON.stringify([running, s.status, s.end, s.id, m.steps, m.tool_calls, active,
-      s.resumable, s.max_steps, s.max_wall_secs, stopping, d.run_dir]);
+      s.resumable, s.max_steps, s.max_wall_secs, s.game_dir, stopping, d.run_dir]);
     if (key === barKey) return;
     barKey = key;
     clear(bar,
@@ -397,6 +399,9 @@ export function runView(app: App, id: string): HTMLElement {
   let resumeSteps = "";
   let resumeTime = "";
   let resumeFor = "";
+  // The game folder to resume with, starting from the one the run has.
+  let resumeGame = "";
+  let resumeGameFor: string | null = null;
   let limitInputs: Partial<Record<"steps" | "time", HTMLInputElement>> = {};
   function limitField(kind: "steps" | "time", s: RunDetail["summary"], spent: boolean): HTMLElement {
     const steps = kind === "steps";
@@ -417,11 +422,31 @@ export function runView(app: App, id: string): HTMLElement {
     return h("label.resume-limit", h("span", label), input);
   }
 
-  /** The limits the person asked for, or null after saying what is missing. */
-  function askedBudget(): Budget | null {
+  /** The game folder, which a stopped run can change or go on without. */
+  function gameField(s: RunDetail["summary"]): HTMLElement {
+    const stored = s.game_dir || "";
+    if (resumeGameFor !== stored) { resumeGameFor = stored; resumeGame = stored; }
+    const input = h("input.mono.resume-game", {
+      type: "text", value: resumeGame, placeholder: "none",
+      title: "The run reads this folder and never changes it. Leave it empty to resume without one.",
+      oninput: (e: Event) => { resumeGame = (e.target as HTMLInputElement).value; },
+      onkeydown: (e: KeyboardEvent) => { if (e.key === "Enter") { e.preventDefault(); void resume(null); } },
+    }) as HTMLInputElement;
+    return h("div.resume-limit", h("span", "Game folder (read only)"), input,
+      h("button.btn.btn-line", { type: "button", onclick: async () => {
+        const f = await open({ directory: true, multiple: false, defaultPath: resumeGame || s.workdir });
+        if (typeof f === "string") { resumeGame = f; input.value = f; }
+      } }, "Browse"));
+  }
+
+  /** The changes the person asked for, or null after saying what is missing. */
+  function askedChanges(): ResumeChanges | null {
     if (!detail) return {};
     const asked = resumeBudget(detail.summary, resumeSteps, resumeTime);
-    if ("budget" in asked) return asked.budget;
+    if ("budget" in asked) {
+      const gameDir = resumeGameFor === null ? undefined : changedGameDir(detail.summary.game_dir, resumeGame);
+      return gameDir === undefined ? asked.budget : { ...asked.budget, gameDir };
+    }
     toast(asked.error, true);
     const input = limitInputs[asked.field];
     const fold = input?.closest("details");
@@ -454,16 +479,17 @@ export function runView(app: App, id: string): HTMLElement {
       h("div.more-body.head-actions",
         s.resumable && !running && !spent.steps ? limitField("steps", s, false) : null,
         s.resumable && !running && !spent.time ? limitField("time", s, false) : null,
+        s.resumable && !running ? gameField(s) : null,
         s.resumable && !running ? h("button.btn.btn-line", { onclick: () => resume(true) }, "With control") : null,
         s.resumable && !running ? h("button.btn.btn-line", { onclick: () => resume(false) }, "Without control") : null,
         h("button.btn.btn-line", { onclick: () => compact(running) }, "Compact")));
   }
 
   async function resume(control: boolean | null) {
-    const budget = askedBudget();
-    if (!budget) return;
+    const changes = askedChanges();
+    if (!changes) return;
     try {
-      await api.resume(id, control, budget);
+      await api.resume(id, control, changes);
       toast("Run resumed");
       app.refreshSide();
       startOver();
@@ -475,14 +501,14 @@ export function runView(app: App, id: string): HTMLElement {
   async function send() {
     const text = sayInput.value.trim();
     if (!text || sending) return;
-    // A message continues a run that is not going, which needs the same limits as Resume.
+    // A message continues a run that is not going, with the same changes as Resume.
     const s = detail?.summary;
-    const budget = s && !s.live && s.status !== "running" ? askedBudget() : {};
-    if (!budget) return;
+    const changes = s && !s.live && s.status !== "running" ? askedChanges() : {};
+    if (!changes) return;
     sending = true;
     sayBtn.disabled = true;
     try {
-      const r = await api.send(id, text, undefined, budget);
+      const r = await api.send(id, text, undefined, changes);
       sayInput.value = "";
       toast(r.continued ? "The run was not going, so it continues with your message" : "Sent. The run reads it at its next step");
       if (r.continued) app.refreshSide();

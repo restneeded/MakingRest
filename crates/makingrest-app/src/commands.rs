@@ -229,6 +229,7 @@ async fn event_data(
 #[tauri::command]
 async fn start_run(state: State<'_, AppState>, request: StartRequest) -> Result<String, String> {
     let args = backend::run_args(&request)?;
+    backend::checked_game_dir(&request.game_dir)?;
     let cli = state.cli()?;
     // No folder chosen means the user's Desktop.
     let workdir = match request.workdir.trim() {
@@ -255,11 +256,10 @@ async fn start_run(state: State<'_, AppState>, request: StartRequest) -> Result<
 
 #[tauri::command]
 async fn resume_run(state: State<'_, AppState>, request: ResumeRequest) -> Result<String, String> {
-    let args = backend::resume_args(&request)?;
     let cli = state.cli()?;
     let dir = state.state_dir.clone();
     let launched =
-        tauri::async_runtime::spawn_blocking(move || backend::launch(&cli, &args, None, &dir))
+        tauri::async_runtime::spawn_blocking(move || backend::resume(&cli, &request, &dir))
             .await
             .map_err(|e| e.to_string())??;
     let id = launched.run_id.clone();
@@ -283,7 +283,8 @@ struct SendResult {
 /// has ended or stopped is continued with it, as a follow up. With `executor`, the message
 /// goes to that executor of the planner's run instead, which reads it at its next step.
 /// `max_steps` and `max_time` are the new limits of a run that is continued; one that has
-/// used up its limits is not continued without them.
+/// used up its limits is not continued without them. `game_dir` changes its game folder,
+/// as in a resume.
 #[tauri::command]
 async fn send_message(
     state: State<'_, AppState>,
@@ -292,6 +293,7 @@ async fn send_message(
     executor: Option<u32>,
     max_steps: Option<u32>,
     max_time: Option<String>,
+    game_dir: Option<String>,
 ) -> Result<SendResult, String> {
     if !backend::valid_run_id(&id) {
         return Err(format!("`{id}` is not a run id"));
@@ -314,9 +316,12 @@ async fn send_message(
         run: id.clone(),
         max_steps,
         max_time,
+        game_dir,
         ..ResumeRequest::default()
     };
     if !state.live(&id) {
+        // Asked first, like the limits, so no message waits for a run that did not go on.
+        backend::checked_game_dir(request.game_dir.as_deref().unwrap_or_default())?;
         let dir = &state.state_dir;
         let tasks = backend::open_tasks(dir);
         let summary = backend::summarize(dir, &id, tasks.as_ref(), false);
@@ -347,11 +352,10 @@ async fn send_message(
             continued: false,
         });
     }
-    let args = backend::resume_args(&request)?;
     let cli = state.cli()?;
     let dir = state.state_dir.clone();
     let launched =
-        tauri::async_runtime::spawn_blocking(move || backend::launch(&cli, &args, None, &dir))
+        tauri::async_runtime::spawn_blocking(move || backend::resume(&cli, &request, &dir))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| {
