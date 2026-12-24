@@ -6,10 +6,11 @@ import { monitorPicker } from "../monitor-picker";
 import { dmaHelperCard, readinessCard } from "./readiness";
 import type { App } from "../main";
 
-// Settings has three tabs. Defaults holds what every run starts with, in plain words.
-// Keys holds the model keys. Advanced keeps the raw config file and the paths.
+// Settings has five tabs. Model and Behavior hold what every run starts with, in plain
+// words. Keys holds the model keys. System has the readiness checks and the DMA helper.
+// Advanced keeps the raw config file and the paths.
 
-type Tab = "defaults" | "keys" | "advanced";
+type Tab = "model" | "behavior" | "keys" | "system" | "advanced";
 
 const COMPACT: { value: number | null; text: string }[] = [
   { value: 64000, text: "Early (64,000 tokens)" },
@@ -19,22 +20,44 @@ const COMPACT: { value: number | null; text: string }[] = [
 ];
 
 export function settingsView(app: App): HTMLElement {
-  let tab: Tab = (sessionStorage.getItem("settings-tab") as Tab) || "defaults";
+  const savedTab = sessionStorage.getItem("settings-tab");
+  let tab: Tab = savedTab === "defaults" ? "behavior" : (savedTab as Tab) || "model";
   const page = h("div.page");
   const tabs = h("div.tabs");
   const body = h("div");
   let settings: Settings | null = null;
+  /** Counts what was asked to be shown, so a tab that loads late does not replace a newer one. */
+  let shown = 0;
+  let leaveGuard: () => boolean = () => true;
+  app.beforeLeave(() => leaveGuard());
 
   function renderTabs() {
-    const b = (t: Tab, text: string) => h(`button${tab === t ? ".on" : ""}`, { onclick: () => { tab = t; sessionStorage.setItem("settings-tab", t); renderTabs(); show(); } }, text);
-    clear(tabs, b("defaults", "Defaults"), b("keys", "Keys"), b("advanced", "Advanced"));
+    const b = (t: Tab, text: string) => h(`button${tab === t ? ".on" : ""}`, { onclick: () => {
+      if (!leaveGuard()) return;
+      leaveGuard = () => true;
+      tab = t;
+      sessionStorage.setItem("settings-tab", t);
+      renderTabs();
+      show();
+    } }, text);
+    clear(tabs, b("model", "Model"), b("behavior", "Behavior"), b("keys", "Keys"), b("system", "System"), b("advanced", "Advanced"));
   }
 
   async function show() {
+    const mine = ++shown;
     try {
-      settings = await api.settings();
-      if (tab === "defaults") clear(body, await defaultsTab(settings));
+      const next = await api.settings();
+      if (mine !== shown) return;
+      settings = next;
+      if (tab === "model" || tab === "behavior") {
+        const made = await defaultsTab(settings, tab);
+        if (mine !== shown) return;
+        leaveGuard = made.guard;
+        clear(body, made.el);
+      }
+      else if (tab === "system") { leaveGuard = () => true; clear(body, systemTab()); }
       else if (tab === "keys") {
+        leaveGuard = () => true;
         clear(body, keysTab(settings, (s) => { settings = s; show(); }));
         const focus = sessionStorage.getItem("settings-focus-provider");
         if (focus) {
@@ -46,15 +69,14 @@ export function settingsView(app: App): HTMLElement {
             row.querySelector<HTMLInputElement>("input")?.focus({ preventScroll: true });
           }
         }
-      } else clear(body, advancedTab(app, settings, show));
+      } else { leaveGuard = () => true; clear(body, advancedTab(app, settings, show)); }
     } catch (e) {
-      clear(body, h("div.notice.err", errorText(e)));
+      if (mine === shown) clear(body, h("div.notice.err", errorText(e)));
     }
   }
 
   clear(page,
-    h("header.head", h("div", h("div.label", "Settings"), h("h1", "How it ", h("em", "works for you")),
-      h("p.lede", "Pick the defaults every run starts with and add your model keys. The command line reads the same settings."))),
+    h("header.head", h("div", h("h1", "Settings"))),
     tabs, body);
   renderTabs();
   show();
@@ -63,7 +85,7 @@ export function settingsView(app: App): HTMLElement {
 
 function row(title: string, help: string, control: HTMLElement | HTMLElement[], extra?: HTMLElement | null): HTMLElement {
   return h("div.set-row",
-    h("div.set-text", h("div.set-title", title), h("div.hint", help)),
+    h("div.set-text", h("div.set-title", { title: help }, title)),
     h("div.set-control", control, extra || null));
 }
 
@@ -82,8 +104,17 @@ function listEditor(items: string[], placeholder: string, mono = true): HTMLElem
   return box;
 }
 
-async function defaultsTab(s: Settings): Promise<HTMLElement> {
+async function defaultsTab(s: Settings, tab: "model" | "behavior"): Promise<{ el: HTMLElement; guard: () => boolean }> {
   const d: Defaults = await api.defaults();
+  let visualOn = d.visual_checks.length > 0;
+  const clean = (xs: string[]) => xs.map((x) => x.trim()).filter(Boolean);
+  /** What Save writes. The lists being edited keep their empty rows. */
+  const output = (): Defaults => ({
+    ...d, apps: clean(d.apps), windows: clean(d.windows), checks: clean(d.checks),
+    visual_checks: visualOn ? clean(d.visual_checks) : [],
+  });
+  let saved = JSON.stringify(output());
+  const guard = () => JSON.stringify(output()) === saved || window.confirm("Discard unsaved settings?");
   const suggestions = await api.models().catch(() => [] as string[]);
   const providers = s.providers;
   const status = h("div");
@@ -105,20 +136,15 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
 
   // How hard each model thinks. The model's own default writes nothing.
   const effortPicker = (get: () => string | null, set: (v: string | null) => void) => {
-    const box = h("div.seg");
-    const render = () => {
-      const b = (v: string | null, text: string, tip: string) =>
-        h(`button${get() === v ? ".on" : ""}`, { type: "button", title: tip, onclick: () => { set(v); render(); } }, text);
-      clear(box,
-        b(null, "Model default", "Send no effort; the model or provider entry decides"),
-        b("low", "Low", "Fastest and cheapest, least thinking"),
-        b("medium", "Medium", "Some thinking"),
-        b("high", "High", "Thinks carefully"),
-        b("xhigh", "Extra high", "Thinks longer still"),
-        b("max", "Max", "As much thinking as the model allows"));
-    };
-    render();
-    return box;
+    const select = h("select", { onchange: (e: Event) => set((e.target as HTMLSelectElement).value || null) },
+      h("option", { value: "" }, "Model default"),
+      h("option", { value: "low" }, "Low"),
+      h("option", { value: "medium" }, "Medium"),
+      h("option", { value: "high" }, "High"),
+      h("option", { value: "xhigh" }, "Extra high"),
+      h("option", { value: "max" }, "Max")) as HTMLSelectElement;
+    select.value = get() || "";
+    return select;
   };
   const effort = effortPicker(() => d.effort, (v) => { d.effort = v; });
   const executorEffort = effortPicker(() => d.executor_effort, (v) => { d.executor_effort = v; });
@@ -138,7 +164,6 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
   const pickBox = h("div");
   renderApps();
 
-  let visualOn = d.visual_checks.length > 0;
   const visualBox = h("div");
   const renderVisual = () => clear(visualBox, visualOn ? listEditor(d.visual_checks, "the page shows a green Saved message", false) : null);
   renderVisual();
@@ -173,15 +198,16 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
 
   const saveBtn = h("button.btn.btn-dark", { onclick: async () => {
     clear(status);
-    const clean = (xs: string[]) => xs.map((x) => x.trim()).filter(Boolean);
-    const out: Defaults = { ...d, apps: clean(d.apps), windows: clean(d.windows), checks: clean(d.checks), visual_checks: visualOn ? clean(d.visual_checks) : [] };
+    const out = output();
     try {
       await api.saveDefaults(out);
-      toast("Saved your defaults");
+      // What was changed while this was being saved is still unsaved.
+      saved = JSON.stringify(out);
+      toast("Saved");
     } catch (e) {
       clear(status, h("div.notice.err", errorText(e)));
     }
-  } }, "Save defaults");
+  } }, "Save");
 
   // Kept in this window only and applied at once, so it needs no Save.
   const display = (key: string, choices: [string, string][]) => {
@@ -196,12 +222,7 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
     return box;
   };
 
-  // The workbench section owns the health check and the DMA helper connection. The cheat
-  // mode itself is chosen on the New Run page.
-  const readyCard = readinessCard();
-  const dmaCard = dmaHelperCard(() => readyCard.refresh());
-
-  return h("div.stack", { style: "gap:calc(34px * var(--space));max-width:940px" },
+  const content = h("div.stack", { style: "gap:calc(34px * var(--space))" },
     h("section",
       h("div.section-title", h("span.num", "\u2014"), h("h2", "Display")),
       row("Text size", "The size of all text in the window. Takes effect at once.",
@@ -258,12 +279,33 @@ async function defaultsTab(s: Settings): Promise<HTMLElement> {
         h("div", { style: "display:grid;grid-template-columns:1fr 1fr;gap:calc(10px * var(--space))" },
           h("input", { type: "number", min: "1", placeholder: "50 steps", value: d.max_steps ?? "", oninput: (e: Event) => { const v = parseInt((e.target as HTMLInputElement).value); d.max_steps = Number.isFinite(v) ? v : null; } }),
           h("input", { type: "text", placeholder: "30m", value: d.max_time ?? "", oninput: (e: Event) => { d.max_time = (e.target as HTMLInputElement).value.trim() || null; } })))),
-    h("section",
-      h("div.section-title", h("span.num", "VII"), h("h2", "Game workbench")),
-      h("div.stack", { style: "gap:calc(18px * var(--space))" }, readyCard.el, dmaCard)),
-    h("div", { style: "display:flex;gap:calc(12px * var(--space));align-items:center" }, saveBtn, h("span.hint", `Saved to ${s.config_path}`)),
+    h("div", saveBtn),
     status,
   );
+  const sections = [...content.querySelectorAll<HTMLElement>(":scope > section")];
+  sections.forEach((section, index) => {
+    if (tab === "model") {
+      section.hidden = index > 1;
+      return;
+    }
+    if (index < 2) {
+      section.remove();
+      return;
+    }
+    const title = section.querySelector(".section-title h2")?.textContent || "Options";
+    const fold = h("details.settings-fold", h("summary", title));
+    [...section.children].forEach((child) => {
+      if (!child.classList.contains("section-title")) fold.append(child);
+    });
+    section.replaceWith(fold);
+  });
+  return { el: content, guard };
+}
+
+function systemTab(): HTMLElement {
+  const readyCard = readinessCard();
+  const dmaCard = dmaHelperCard(() => readyCard.refresh());
+  return h("div.stack", readyCard.el, dmaCard);
 }
 
 function sourceText(p: Provider, store: string): { text: string; cls: string } {
@@ -280,21 +322,14 @@ function keysTab(s: Settings, done: (s: Settings) => void): HTMLElement {
   const order = ["openrouter", "orcarouter", "silkcompute", "venice", "uncensuredai"];
   const rank = (p: Provider) => { const i = order.indexOf(p.name); return i < 0 ? order.length + (LOCAL.includes(p.name) ? 1 : 0) : i; };
   const rows = s.providers.filter((p) => p.api_key_env).sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
-  return h("div.stack", { style: "gap:calc(18px * var(--space));max-width:1040px" },
-    h("p.mute", { style: "max-width:760px" }, s.can_save_keys
-      ? `Keys are saved in ${s.key_store} on this computer, never in a file. The app only knows whether a key is set. If an environment variable is set it wins over a saved key. The command line uses the same keys.`
-      : "This system has no key store yet, so set each provider's environment variable and restart the app."),
+  return h("div.stack", { style: "gap:calc(18px * var(--space))" },
     h("div.card", rows.map((p) => keyRow(p, s, done))),
     h("div.section-title", { style: "margin-top:calc(14px * var(--space))" }, h("h2", "Search keys")),
-    h("p.mute", { style: "max-width:760px" },
-      "Optional. Web search works without any of these. With a key the model gets better results, and the best one you have is used first: Tavily, then Brave, then the free search."),
     h("div.card", s.search_keys.map((k) => keyRow({
       name: k.name, kind: "search", base_url: null, api_key_env: k.api_key_env, key_set: k.key_set,
       key_source: k.key_source, from_config: false, about: k.label,
     }, s, done, k.about))),
     h("div.section-title", { style: "margin-top:calc(14px * var(--space))" }, h("h2", "GitHub")),
-    h("p.mute", { style: "max-width:760px" },
-      "Optional. Runs get git and GitHub tools either way; a token lets them see private repositories. Saved the same way as the keys above."),
     h("div.card", keyRow({
       name: s.github_key.name, kind: "github", base_url: null, api_key_env: s.github_key.api_key_env, key_set: s.github_key.key_set,
       key_source: s.github_key.key_source, from_config: false, about: s.github_key.label,
@@ -366,15 +401,12 @@ function advancedTab(app: App, s: Settings, reload: () => void): HTMLElement {
       h("div", { style: "margin-top:calc(16px * var(--space))" },
         h("button.btn.btn-line", { onclick: () => api.openFolder(s.state_dir).catch((e) => toast(errorText(e), true)) }, "Open state folder"))),
     h("section",
-      h("div.section-title", h("span.num", "III"), h("h2", "Welcome tour")),
-      h("p.mute", { style: "margin-bottom:calc(14px * var(--space));max-width:720px" },
-        "Walk through the harness, the remaining provider choices, cheat modes, and the menu tools again."),
+      h("div.section-title", h("span.num", "III"), h("h2", "Welcome")),
       h("div",
-        h("button.btn.btn-line", { type: "button", onclick: () => app.showOnboarding() }, "Show welcome tour"))),
+        h("button.btn.btn-line", { type: "button", onclick: () => app.showOnboarding() }, "Show welcome"))),
     h("section",
       h("div.section-title", h("span.num", "IV"), h("h2", "config.toml")),
-      h("p.mute", { style: "margin-bottom:calc(14px * var(--space));max-width:720px" },
-        "The file the app and the command line both read. It is checked before saving, and a key written into it is refused. Sections: default_model, [run], [providers.NAME], [models.\"provider:model\"], [compaction], [memory]."),
+      h("p.mute", "Edit config.toml."),
       editor, err,
       h("div", { style: "margin-top:calc(14px * var(--space));display:flex;gap:calc(10px * var(--space))" },
         h("button.btn.btn-dark", { onclick: async () => {

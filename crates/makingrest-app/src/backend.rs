@@ -15,8 +15,8 @@ use makingrest_models::config::{CONFIG_ENV, CONFIG_FILE_NAME, Config};
 use makingrest_models::keys;
 use makingrest_models::registry;
 use makingrest_wbcore::{
-    AntiCheatClass, Capability, EngineFamily, Mode, PROFILE_SCHEMA, ProfileInputs, ProfileView,
-    TargetKindHint, ToolProfile, resolve as resolve_profile, suggested_mode, view as profile_view,
+    AntiCheatClass, Capability, EngineFamily, Mode, PROFILE_SCHEMA, ProfileView, TargetKindHint,
+    ToolProfile, view as profile_view,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,6 +24,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Task store and goal state, in the state folder. Same name the CLI uses.
@@ -392,18 +393,12 @@ pub fn image_preview(path: &Path) -> Result<String, String> {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let mime = match extension.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        _ => {
-            return Err(format!(
-                "{} is not a png, jpg, gif, or webp image",
-                path.display()
-            ));
-        }
-    };
+    if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+        return Err(format!(
+            "{} is not a png, jpg, gif, or webp image",
+            path.display()
+        ));
+    }
     let size = fs::metadata(path)
         .map_err(|e| format!("could not read {}: {e}", path.display()))?
         .len();
@@ -411,12 +406,16 @@ pub fn image_preview(path: &Path) -> Result<String, String> {
         return Err(format!("{} is larger than 25 MB", path.display()));
     }
     let bytes = fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    use base64::Engine;
+    let jpeg = makingrest_perception::Frame::from_image_bytes(&bytes)
+        .ok()
+        .and_then(|frame| jpeg_thumbnail(&frame, 320))
+        .ok_or_else(|| format!("could not decode {} as an image", path.display()))?;
     Ok(format!(
-        "data:{mime};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(jpeg)
     ))
 }
+
 pub fn resume_args(req: &ResumeRequest) -> Result<Vec<String>, String> {
     if !valid_run_id(&req.run) {
         return Err(format!("`{}` is not a run id", req.run));
@@ -674,76 +673,6 @@ pub struct RunSummary {
     pub profile: Option<ProfileView>,
 }
 
-/// What the New Run and Memory previews ask the profile resolver for.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ToolProfileRequest {
-    pub mode: Option<String>,
-    pub game_id: Option<String>,
-    pub menu_template: bool,
-    pub visual_goal: bool,
-    pub allow_control: bool,
-}
-
-/// The resolved tool preview for the desktop, plus any mode the game profile suggests.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProfilePreviewOut {
-    pub view: ProfileView,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suggested_mode: Option<String>,
-}
-
-/// Builds the profile preview without a CLI round trip: reads the game profile from
-/// `memory.db` when one is selected and resolves with the same pure function a run uses.
-pub fn profile_preview(
-    state_dir: &Path,
-    req: &ToolProfileRequest,
-) -> Result<ProfilePreviewOut, String> {
-    let mode: Mode = req
-        .mode
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .unwrap_or("external")
-        .parse()
-        .map_err(|e: String| e)?;
-    let mut inputs = ProfileInputs {
-        mode,
-        menu_template: req.menu_template,
-        visual_goal: req.visual_goal,
-        allow_control: req.allow_control,
-        ..ProfileInputs::default()
-    };
-    if let Some(gid) = req
-        .game_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|g| !g.is_empty() && !g.eq_ignore_ascii_case("none"))
-        && let Ok(store) = SqliteStore::open(state_dir.join(MEMORY_DB))
-        && let Ok(Some(game)) = store.game_profile(gid)
-    {
-        if let Some(engine) = game
-            .engine
-            .as_deref()
-            .map(str::trim)
-            .filter(|e| !e.is_empty())
-        {
-            inputs.engine = Some(EngineFamily::parse(engine));
-        }
-        if let Some(ac) = game.anti_cheat.as_deref() {
-            inputs.anti_cheat = AntiCheatClass::parse(ac);
-        }
-        if let Some(pref) = game.preferred_mode.as_deref() {
-            inputs.preferred_mode = pref.parse::<Mode>().ok();
-        }
-    }
-    let profile = resolve_profile(&inputs);
-    Ok(ProfilePreviewOut {
-        view: profile_view(&profile),
-        suggested_mode: suggested_mode(&inputs).map(|m| m.as_str().to_string()),
-    })
-}
-
 /// Rebuilds a UI profile view from the compact profile object in a `run_started` event.
 pub(crate) fn profile_view_from_event(value: &Value) -> Option<ProfileView> {
     if !value.is_object() {
@@ -800,21 +729,40 @@ pub fn open_tasks(state_dir: &Path) -> Option<TaskStore> {
 /// Executor run ids a planner started in processes of their own, by the marker file in
 /// each executor's run folder.
 pub fn executor_run_ids(state_dir: &Path, planner_id: &str) -> Vec<String> {
+    executor_run_map(state_dir)
+        .remove(planner_id)
+        .unwrap_or_default()
+}
+
+/// All planner-to-executor ownership links with one directory scan. Clear Runs uses this
+/// once rather than rescanning the complete run folder for every planner.
+fn executor_run_map(state_dir: &Path) -> HashMap<String, Vec<String>> {
+    let mut by_planner: HashMap<String, Vec<String>> = HashMap::new();
     let Ok(entries) = fs::read_dir(paths::runs_dir(state_dir)) else {
-        return Vec::new();
+        return by_planner;
     };
-    let mut ids: Vec<String> = entries
-        .filter_map(Result::ok)
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|id| valid_run_id(id))
-        .filter(|id| {
-            let mark = paths::run_dir(state_dir, id).join(paths::EXECUTOR_MARK);
-            fs::read_to_string(mark).is_ok_and(|planner| planner.trim() == planner_id)
-        })
-        .collect();
-    ids.sort_unstable();
-    ids
+    for entry in entries.filter_map(Result::ok).filter(|e| e.path().is_dir()) {
+        let Some(id) = entry
+            .file_name()
+            .into_string()
+            .ok()
+            .filter(|id| valid_run_id(id))
+        else {
+            continue;
+        };
+        let mark = entry.path().join(paths::EXECUTOR_MARK);
+        let Ok(planner) = fs::read_to_string(mark) else {
+            continue;
+        };
+        let planner = planner.trim();
+        if valid_run_id(planner) {
+            by_planner.entry(planner.to_string()).or_default().push(id);
+        }
+    }
+    for ids in by_planner.values_mut() {
+        ids.sort_unstable();
+    }
+    by_planner
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -892,6 +840,9 @@ pub fn delete_run(state_dir: &Path, id: &str, is_live: bool) -> Result<DeleteRun
 /// Deletes every stopped run: stopped planner folders (and their executor folders),
 /// plus any orphaned database rows whose folder is already gone. Live runs are skipped
 /// and returned in `running`. `memory.db` and `binary.db` stay untouched.
+///
+/// A folder that cannot be removed keeps its run, rows and all, so clearing can be tried
+/// again. The other runs are still cleared before the error is returned.
 pub fn clear_runs(
     state_dir: &Path,
     is_live: impl Fn(&str) -> bool,
@@ -909,21 +860,52 @@ pub fn clear_runs(
     }
     ids.sort_unstable_by(|a, b| b.cmp(a));
     ids.dedup();
+    let executors = executor_run_map(state_dir);
     let mut removed = Vec::new();
     let mut running = Vec::new();
+    let mut database_ids = Vec::new();
+    let mut failed = None;
     for id in ids {
-        if is_live(&id) {
+        let children = executors.get(&id).map(Vec::as_slice).unwrap_or_default();
+        if is_live(&id)
+            || children
+                .iter()
+                .any(|child| inbox::is_live(&paths::run_dir(state_dir, child)))
+        {
             running.push(id);
             continue;
         }
-        match delete_run(state_dir, &id, false) {
-            Ok(out) if out.removed => removed.push(id),
-            Ok(_) => {}
-            Err(e) if e.contains("Stop the run first") => running.push(id),
-            Err(e) => return Err(e),
+        // The planner goes last: while its folder is there, its executors can be found.
+        let error = children.iter().chain([&id]).find_map(|run| {
+            let folder = paths::run_dir(state_dir, run);
+            if !folder.exists() {
+                return None;
+            }
+            fs::remove_dir_all(&folder)
+                .err()
+                .map(|e| format!("could not delete {}: {e}", folder.display()))
+        });
+        if let Some(error) = error {
+            failed.get_or_insert(error);
+            continue;
         }
+        database_ids.extend(children.iter().cloned());
+        database_ids.push(id.clone());
+        removed.push(id);
     }
-    Ok(ClearRunsOut { removed, running })
+    if !database_ids.is_empty() && state_dir.join(GOALS_DB).is_file() {
+        let mut store = TaskStore::open(&state_dir.join(GOALS_DB)).map_err(|e| e.to_string())?;
+        store
+            .delete_runs(&database_ids)
+            .map_err(|e| e.to_string())?;
+    }
+    for run in &database_ids {
+        evict_facts(&paths::events_path(state_dir, run));
+    }
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(ClearRunsOut { removed, running }),
+    }
 }
 
 /// What the run list needs from a run's log, kept so the list does not read every log
@@ -942,7 +924,7 @@ struct LogFacts {
 
 /// Each log's reader, by path, with what it has read so far.
 type FactsCache = HashMap<PathBuf, FactsReader>;
-static FACTS: std::sync::Mutex<Option<FactsCache>> = std::sync::Mutex::new(None);
+static FACTS: Mutex<Option<FactsCache>> = Mutex::new(None);
 
 /// Reads the facts of one log. Tool results and messages, most of a long log, are skipped
 /// without being parsed, since nothing in the summary comes from them.
@@ -1652,7 +1634,9 @@ pub fn screens_of(state_dir: &Path, id: &str) -> Vec<String> {
         })
         .unwrap_or_default();
     names.sort();
-    names.into_iter().map(|(_, n)| n).collect()
+    const RECENT_SCREENS: usize = 24;
+    let skip = names.len().saturating_sub(RECENT_SCREENS);
+    names.into_iter().skip(skip).map(|(_, n)| n).collect()
 }
 
 /// Widest a screenshot is sent to the window at: the run view never shows one larger.
@@ -1708,6 +1692,12 @@ fn shrink_image(bytes: &[u8], width: u32) -> Option<Vec<u8>> {
     if frame.width <= width {
         return None;
     }
+    jpeg_thumbnail(&frame, width)
+}
+
+/// Always returns a small JPEG, including for an already-small PNG. Goal image previews
+/// are thumbnails, so sending their original bytes only wastes base64 and decode work.
+fn jpeg_thumbnail(frame: &makingrest_perception::Frame, width: u32) -> Option<Vec<u8>> {
     let height = ((frame.height as u64 * width as u64) / frame.width as u64).max(1) as u32;
     let (small, _) = frame.fit_within(width, height);
     small.to_jpeg(SHOT_QUALITY).ok()
@@ -2013,6 +2003,32 @@ fn search_keys(store: &dyn keys::KeyStore) -> Vec<SearchKeyOut> {
     .collect()
 }
 
+/// `gh auth status` starts a process and is needed only for a Settings label. Keep the
+/// answer briefly so reopening or refreshing Settings does not repeatedly start `gh`.
+fn gh_cli_signed_in() -> bool {
+    static GH_SIGN_IN: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    remembered(&GH_SIGN_IN, Duration::from_secs(60), || {
+        makingrest_tools::github::gh_cli_token().is_some()
+    })
+}
+
+/// The last answer while it is younger than `keep`, else a new one from `ask`.
+fn remembered(
+    cache: &Mutex<Option<(Instant, bool)>>,
+    keep: Duration,
+    ask: impl FnOnce() -> bool,
+) -> bool {
+    let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((asked, answer)) = *cached
+        && asked.elapsed() < keep
+    {
+        return answer;
+    }
+    let answer = ask();
+    *cached = Some((Instant::now(), answer));
+    answer
+}
+
 /// Where the `github` tool's token comes from: GITHUB_TOKEN or GH_TOKEN, the saved one,
 /// or the `gh` command line's sign-in.
 fn github_key(store: &dyn keys::KeyStore) -> SearchKeyOut {
@@ -2024,7 +2040,7 @@ fn github_key(store: &dyn keys::KeyStore) -> SearchKeyOut {
         {
             "env"
         }
-        keys::KeySource::Missing if makingrest_tools::github::gh_cli_token().is_some() => "gh",
+        keys::KeySource::Missing if gh_cli_signed_in() => "gh",
         other => crate::keys::source_name(other),
     };
     SearchKeyOut {
@@ -2033,7 +2049,7 @@ fn github_key(store: &dyn keys::KeyStore) -> SearchKeyOut {
         api_key_env: var.into(),
         key_set: source != "missing",
         key_source: source.into(),
-        about: "Lets runs read private repositories and, when allowed under Defaults, push branches, comment, and open issues and pull requests. A fine grained token for the repositories you want is safest. Without one, public repositories can still be read, and a `gh auth login` sign-in is used if there is one.".into(),
+        about: "Lets runs read private repositories and, when allowed under Behavior, push branches, comment, and open issues and pull requests. A fine grained token for the repositories you want is safest. Without one, public repositories can still be read, and a `gh auth login` sign-in is used if there is one.".into(),
     }
 }
 
@@ -2133,6 +2149,7 @@ pub fn model_suggestions(state_dir: &Path, recent: &[RunSummary]) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makingrest_wbcore::{ProfileInputs, resolve as resolve_profile};
     use serde_json::json;
 
     #[test]
@@ -2906,12 +2923,12 @@ mod tests {
         .unwrap();
         assert_eq!(summarize(state, id, None, false).detail, None);
         let note =
-            "1 MakingRest 1.3.5 crashed in thread makingrest at src\\x.rs:4: boom\nstack\n\n";
+            "1 MakingRest 1.6.0 crashed in thread makingrest at src\\x.rs:4: boom\nstack\n\n";
         fs::write(paths::run_dir(state, id).join("crash.txt"), note).unwrap();
         let summary = summarize(state, id, None, false);
         assert_eq!(summary.status, "not ended");
         let detail = summary.detail.unwrap();
-        assert!(detail.starts_with("MakingRest 1.3.5 crashed in thread makingrest at src\\x.rs:4: boom. The details are in"), "{detail}");
+        assert!(detail.starts_with("MakingRest 1.6.0 crashed in thread makingrest at src\\x.rs:4: boom. The details are in"), "{detail}");
     }
 
     #[test]
@@ -3212,100 +3229,108 @@ mod tests {
         assert_eq!(fs::read(state.join("binary.db")).unwrap(), b"binary");
     }
 
+    #[cfg(windows)]
     #[test]
-    fn profile_preview_reads_the_game_and_suggests_its_preferred_mode() {
+    fn a_run_that_cannot_be_deleted_keeps_its_rows_and_the_rest_are_cleared() {
+        use std::os::windows::fs::OpenOptionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let mut store = SqliteStore::open(dir.path().join(MEMORY_DB)).unwrap();
-        let link = store
-            .re_upsert_target_linked(
-                &makingrest_memory::ReTarget {
-                    hash: "ab".repeat(32),
-                    path: "C:\\Games\\Demo\\demo.exe".into(),
-                    kind: "pe".into(),
-                    arch: Some("x86_64".into()),
-                    size: 10,
-                },
-                None,
-            )
+        let state = dir.path();
+        let mut tasks = TaskStore::open(&state.join(GOALS_DB)).unwrap();
+        let contract = makingrest_goal::GoalContract::new("g", 5, 60);
+        for id in ["run-1", "run-2", "run-2-x1", "run-3"] {
+            fs::create_dir_all(paths::run_dir(state, id)).unwrap();
+            tasks
+                .create_run(id, &contract, state, "p", "fake", &json!({}))
+                .unwrap();
+        }
+        drop(tasks);
+        let executor = paths::run_dir(state, "run-2-x1");
+        fs::write(executor.join(paths::EXECUTOR_MARK), "run-2").unwrap();
+        let locked = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(executor.join("locked.txt"))
             .unwrap();
-        let gid = link.game_id.unwrap();
-        store
-            .game_update(
-                &gid,
-                &makingrest_memory::GamePatch {
-                    engine: Some("unity_il2cpp".into()),
-                    anti_cheat: Some("dma_aware".into()),
-                    preferred_mode: Some("dma".into()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let out = profile_preview(
-            dir.path(),
-            &ToolProfileRequest {
-                mode: Some("external".into()),
-                game_id: Some(gid.clone()),
-                menu_template: true,
-                visual_goal: true,
-                allow_control: true,
-            },
-        )
-        .unwrap();
-        assert_eq!(out.view.mode, Mode::External);
-        assert_eq!(out.view.engine, EngineFamily::UnityIl2Cpp);
-        assert_eq!(out.view.anti_cheat, AntiCheatClass::DmaAware);
-        assert_eq!(out.suggested_mode.as_deref(), Some("dma"));
-        assert_eq!(out.view.tool_count, 9);
-        assert!(
-            out.view
-                .hints
-                .iter()
-                .any(|h| h.contains("DMA mode is recommended"))
-        );
-        let extras: Vec<&str> = out
-            .view
-            .groups
-            .iter()
-            .filter(|g| g.id == "extras")
-            .flat_map(|g| g.items.iter().map(|i| i.id.as_str()))
-            .collect();
-        assert!(extras.contains(&"overlay_menu"), "{extras:?}");
-        assert!(extras.contains(&"desktop_capture"), "{extras:?}");
-        assert!(extras.contains(&"desktop_control"), "{extras:?}");
 
-        // A .NET game with no preferred mode gets eight tools and no suggestion.
-        store
-            .game_update(
-                &gid,
-                &makingrest_memory::GamePatch {
-                    engine: Some("dotnet".into()),
-                    anti_cheat: Some("none".into()),
-                    preferred_mode: Some(String::new()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let out = profile_preview(
-            dir.path(),
-            &ToolProfileRequest {
-                mode: Some("dma".into()),
-                game_id: Some(gid),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(out.view.tool_count, 9);
-        assert!(out.suggested_mode.is_none());
-        assert!(!out.view.hints.iter().any(|h| h.contains("prefers")));
-        let err = profile_preview(
-            dir.path(),
-            &ToolProfileRequest {
-                mode: Some("bogus".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(err.contains("unknown mode"), "{err}");
+        let err = clear_runs(state, |_| false).unwrap_err();
+        assert!(err.contains("run-2-x1"), "{err}");
+        let has_row = |id: &str| {
+            let store = TaskStore::open(&state.join(GOALS_DB)).unwrap();
+            store.run(id).unwrap().is_some()
+        };
+        for id in ["run-1", "run-3"] {
+            assert!(!paths::run_dir(state, id).exists(), "{id}");
+            assert!(!has_row(id), "{id}");
+        }
+        assert!(paths::run_dir(state, "run-2").exists());
+        assert!(has_row("run-2") && has_row("run-2-x1"));
+
+        drop(locked);
+        clear_runs(state, |_| false).unwrap();
+        assert!(!executor.exists());
+        assert!(!paths::run_dir(state, "run-2").exists());
+        assert!(!has_row("run-2") && !has_row("run-2-x1"));
+    }
+
+    #[test]
+    fn image_previews_are_small_jpegs() {
+        use makingrest_perception::Frame;
+        let dir = tempfile::tempdir().unwrap();
+        let size = |name: &str, width, height| {
+            let path = dir.path().join(name);
+            Frame::solid(width, height, [40, 80, 120, 255])
+                .save(&path)
+                .unwrap();
+            let url = image_preview(&path).unwrap();
+            let data = url.strip_prefix("data:image/jpeg;base64,").expect("a jpeg");
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap();
+            let frame = Frame::from_image_bytes(&bytes).unwrap();
+            (frame.width, frame.height)
+        };
+        assert_eq!(size("wide.png", 1600, 800), (320, 160));
+        assert_eq!(size("small.png", 100, 50), (100, 50), "never made larger");
+
+        let fake = dir.path().join("fake.png");
+        fs::write(&fake, b"not an image").unwrap();
+        assert!(
+            image_preview(&fake)
+                .unwrap_err()
+                .contains("could not decode")
+        );
+        let other = dir.path().join("notes.txt");
+        fs::write(&other, b"text").unwrap();
+        assert!(image_preview(&other).unwrap_err().contains("is not a png"));
+    }
+
+    #[test]
+    fn only_the_newest_screenshots_are_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "20261207T143100Z-3f2a";
+        let screens = paths::run_dir(dir.path(), id).join("screens");
+        fs::create_dir_all(&screens).unwrap();
+        let start = SystemTime::now() - Duration::from_secs(1000);
+        for i in 0..30 {
+            let file = fs::File::create(screens.join(format!("screen-{i:04}.png"))).unwrap();
+            file.set_modified(start + Duration::from_secs(i)).unwrap();
+        }
+        let listed = screens_of(dir.path(), id);
+        assert_eq!(listed.len(), 24);
+        assert_eq!(listed[0], "screen-0006.png");
+        assert_eq!(listed[23], "screen-0029.png");
+    }
+
+    #[test]
+    fn a_remembered_answer_is_asked_for_again_once_it_is_old() {
+        let cache = Mutex::new(None);
+        let keep = Duration::from_secs(60);
+        assert!(remembered(&cache, keep, || true));
+        assert!(remembered(&cache, keep, || panic!("asked again")));
+        assert!(!remembered(&cache, Duration::ZERO, || false));
+        assert!(!remembered(&cache, keep, || panic!("asked again")));
     }
 
     #[test]

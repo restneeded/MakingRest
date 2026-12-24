@@ -1,0 +1,338 @@
+// The Runs, Memory, New run, and Settings pages on the backend of the ?mock=1 preview.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { runnerImport } from "vite";
+import { FakeElement } from "../test-dom.ts";
+
+const kept = () => {
+  const values: Record<string, string> = {};
+  return {
+    values, getItem: (key: string) => values[key] ?? null,
+    setItem: (key: string, value: string) => { values[key] = value; }, removeItem: (key: string) => { delete values[key]; },
+  };
+};
+const local = kept();
+const session = kept();
+/** What a page waits to do later. A test runs it when it wants to. */
+let timers: (() => void)[] = [];
+let confirmed = true;
+let questions: string[] = [];
+Object.assign(FakeElement.prototype, { scrollTo() {}, removeAttribute() {} });
+Object.assign(document, {
+  body: new FakeElement("body"), documentElement: new FakeElement("html"), hidden: false,
+  querySelector: () => null, addEventListener() {}, removeEventListener() {},
+});
+Object.assign(globalThis, {
+  window: {
+    setTimeout: (fn: () => void) => timers.push(fn), clearTimeout() {}, setInterval: () => 0,
+    addEventListener() {}, removeEventListener() {},
+    confirm: (text: string) => { questions.push(text); return confirmed; },
+  },
+  localStorage: local, sessionStorage: session,
+});
+
+async function load<T>(path: string): Promise<T> {
+  const file = fileURLToPath(new URL(path, import.meta.url));
+  return (await runnerImport<T>(file, { configFile: false, logLevel: "error" })).module;
+}
+await load("../mock-tauri.ts");
+const { runsView } = await load<typeof import("./runs.ts")>("./runs.ts");
+const { memoryView } = await load<typeof import("./memory.ts")>("./memory.ts");
+const { newRunView } = await load<typeof import("./new-run.ts")>("./new-run.ts");
+const { openOnboarding } = await load<typeof import("./onboarding.ts")>("./onboarding.ts");
+const { settingsView } = await load<typeof import("./settings.ts")>("./settings.ts");
+
+const backend = (window as any).__TAURI_INTERNALS__;
+const preview = backend.invoke;
+let calls: { command: string; args: any }[] = [];
+let answers: Record<string, (args: any) => unknown> = {};
+backend.invoke = async (command: string, args: any) => {
+  calls.push({ command, args });
+  // Settings changes what it is given, so each answer is a copy.
+  return structuredClone(await (answers[command] ? answers[command](args) : preview(command, args)));
+};
+const asked = (command: string) => calls.filter((c) => c.command === command).map((c) => c.args);
+const settled = async () => { for (let i = 0; i < 10; i++) await new Promise((done) => setImmediate(done)); };
+/** An answer the test gives when it is ready. */
+function later<T>() {
+  let give!: (value: T) => void;
+  const promise = new Promise<T>((done) => { give = done; });
+  return { promise, give: async (value: T) => { give(value); await settled(); } };
+}
+
+async function open(view: (app: any) => HTMLElement) {
+  calls = [];
+  timers = [];
+  questions = [];
+  confirmed = true;
+  const went: any[] = [];
+  let guard = () => true;
+  const page = view({
+    overview: { desktop_dir: "C:\\Desktop", cli: "makingrest.exe" }, go: (route: any) => went.push(route),
+    refreshSide() {}, showOnboarding() {}, onLeave() {}, beforeLeave: (fn: () => boolean) => { guard = fn; },
+  }) as unknown as FakeElement;
+  await settled();
+  const text = (cls: string) => page.all(cls).map((e) => e.textContent).join("|");
+  const button = (label: string) => {
+    const found = page.querySelectorAll("button").find((b) => b.textContent === label);
+    assert.ok(found, `no button "${label}"`);
+    return found;
+  };
+  return {
+    page, text, went, mayLeave: () => guard(),
+    press: async (label: string) => { button(label).fire("click"); await settled(); },
+    tab: async (label: string) => {
+      page.all("tabs")[0].children.find((b) => b.textContent.startsWith(label))!.fire("click");
+      await settled();
+    },
+    tabs: () => page.all("tabs")[0].children.map((b) => b.textContent),
+  };
+}
+
+const runs = await preview("list_runs");
+const fail = (message: string) => () => { throw message; };
+
+// ----- runs -----
+
+test("the run list comes back after a failed refresh, though no run changed", async () => {
+  answers = {};
+  const v = await open(runsView);
+  const list = v.text("goal-cell");
+  assert.match(list, /Create a player cheat menu/);
+  const refresh = async () => { timers.pop()!(); await settled(); };
+
+  answers.list_runs = fail("the state folder is locked");
+  await refresh();
+  assert.equal(v.text("err"), "the state folder is locked");
+  answers = {};
+  await refresh();
+  assert.equal(v.text("err"), "");
+  assert.equal(v.text("goal-cell"), list);
+});
+
+test("a refresh without changes leaves the run list as it is", async () => {
+  answers = {};
+  const v = await open(runsView);
+  const row = v.page.all("click")[0];
+  timers.pop()!();
+  await settled();
+  assert.equal(v.page.all("click")[0], row);
+  answers.list_runs = () => [{ ...runs[0], steps: 99 }];
+  timers.pop()!();
+  await settled();
+  assert.equal(v.page.all("click").length, 1);
+  assert.match(v.page.all("click")[0].textContent, /99/);
+});
+
+// ----- memory -----
+
+const summary = (id: string, name: string) => ({
+  id, name, exe_name: `${id}.exe`, engine: null, anti_cheat: null, preferred_mode: null, current_hash: null,
+  facts: 0, open_crashes: 0, stale_facts: 0, targets: 1, stale: false,
+});
+const games = [summary("g1", "First"), summary("g2", "Second")];
+const detail = (id: string) => ({
+  profile: { ...games.find((g) => g.id === id)!, notes: null }, targets: [], facts: [], crashes: [],
+  recipe: { build: null, launch: null, verify: null, menu: null }, records: [], stale_facts: 0, stale_targets: 0,
+  brief: { text: "", tokens: 0, limit: 500, facts_included: 0, facts_omitted: 0, crashes_included: 0, records_included: 0, stale_included: 0, target_hash: null },
+});
+const gameMemory = () => ({
+  memory_games: () => games, memory_game: ({ id }: { id: string }) => detail(id),
+}) as Record<string, (args: any) => unknown>;
+
+test("a memory summary that cannot be read says why, until it can be", async () => {
+  answers = { memory_overview: fail("memory.db is locked") };
+  const v = await open(memoryView);
+  assert.equal(v.text("err"), "Could not read the memory summary: memory.db is locked");
+  answers = {};
+  await v.press("Clean");
+  assert.equal(v.text("err"), "");
+});
+
+test("the memory tabs have no counts until their lists have loaded", async () => {
+  const list = later<unknown[]>();
+  answers = { ...gameMemory(), list_runs: () => list.promise };
+  const v = await open(memoryView);
+  assert.deepEqual(v.tabs(), ["Games2", "Notes", "Runs", "Review0"]);
+  assert.match(v.page.textContent, /Loading runs/, "the open game does not wait for the runs");
+
+  await list.give([{ ...runs[0], game_id: "g1" }, runs[1]]);
+  assert.deepEqual(v.tabs(), ["Games2", "Notes", "Runs2", "Review0"]);
+  assert.equal(v.page.all("mem-run-row").length, 1, "the game's own run is listed once the runs are there");
+
+  answers.list_runs = fail("no access");
+  await v.tab("Runs");
+  assert.equal(v.tabs()[2], "Runs");
+  assert.equal(v.text("err"), "no access");
+});
+
+test("a game opened from Review is shown, though it was the open game already", async () => {
+  answers = {
+    ...gameMemory(),
+    memory_review: async () => ({ ...(await preview("memory_review")), stale_games: [games[0]] }),
+  };
+  const v = await open(memoryView);
+  await v.tab("Review");
+  assert.equal(v.page.all("game-detail").length, 0);
+  await v.press("Open game");
+  assert.equal(v.page.all("game-head").length, 1);
+  assert.equal(v.page.all("tabs")[0].all("on")[0].textContent, "Games2");
+});
+
+test("a game that loads late does not replace the one opened since", async () => {
+  const first = later<unknown>();
+  answers = {
+    ...gameMemory(), memory_game: ({ id }) => (id === "g1" ? first.promise : detail(id)),
+    memory_review: async () => ({ ...(await preview("memory_review")), stale_games: [games[1]] }),
+  };
+  const v = await open(memoryView);
+  await v.tab("Review");
+  await v.press("Open game");
+  assert.match(v.text("game-head"), /Second/);
+  await first.give(detail("g1"));
+  assert.match(v.text("game-head"), /Second/);
+});
+
+test("a tab that loads late does not replace the one opened since", async () => {
+  answers = gameMemory();
+  const v = await open(memoryView);
+  const list = later<unknown[]>();
+  answers.list_runs = () => list.promise;
+  await v.tab("Runs");
+  await v.tab("Games");
+  await list.give(runs);
+  assert.equal(v.page.all("game-head").length, 1);
+  assert.equal(v.page.all("run-list").length, 0);
+});
+
+// ----- new run -----
+
+test("a new run asks for no tool preview, and still starts with every choice", async () => {
+  answers = { start_run: () => "demo-run", memory_games: () => games };
+  const v = await open(newRunView);
+  const [mode, game, menu] = v.page.all("cheat-box")[0].querySelectorAll("select");
+  for (const [select, value] of [[mode, "internal"], [game, "g2"], [menu, ""]] as const) {
+    select.value = value;
+    select.fire("change");
+  }
+  await v.press("Allow");
+  v.page.all("goal")[0].type("Build it");
+  await v.press("Start");
+  const [{ request }] = asked("start_run");
+  assert.deepEqual([request.goal, request.mode, request.game_id, request.menu_template], ["Build it", "internal", "g2", undefined]);
+  assert.equal(asked("tool_profile").length, 0);
+  assert.deepEqual(v.went, [{ view: "run", id: "demo-run" }]);
+
+  // Choosing no menu is a choice too, so the next form does not go back to the default.
+  assert.equal(JSON.parse(local.values.draft2).menuTemplate, "");
+  assert.equal((await open(newRunView)).page.all("cheat-box")[0].querySelectorAll("select")[2].value, "");
+});
+
+test("a broken saved draft gives an empty form", async () => {
+  answers = {};
+  local.values.draft2 = "{not json";
+  const v = await open(newRunView);
+  assert.equal(v.page.all("goal")[0].value, "");
+  delete local.values.draft2;
+});
+
+test("the DMA helper warning opens System in Settings", async () => {
+  answers = {};
+  const v = await open(newRunView);
+  const mode = v.page.all("cheat-box")[0].querySelectorAll("select")[0];
+  mode.value = "dma";
+  mode.fire("change");
+  await settled();
+  await v.press("Set it up in Settings");
+  assert.deepEqual(v.went, [{ view: "settings" }]);
+  assert.equal(session.values["settings-tab"], "system");
+  delete local.values.draft2;
+});
+
+test("first-run setup leads to the model keys and is not shown again", () => {
+  const went: any[] = [];
+  const app = { go: (route: any) => went.push(route) } as any;
+  openOnboarding(app);
+  openOnboarding(app);
+  const body = document.body as unknown as FakeElement;
+  assert.equal(body.all("onboard-overlay").length, 1, "it opens once");
+  body.all("onboard-overlay")[0].querySelectorAll("button").find((b) => b.textContent === "Choose model")!.fire("click");
+  assert.deepEqual(went, [{ view: "settings" }]);
+  assert.equal(session.values["settings-tab"], "keys");
+  assert.equal(local.values["makingrest.onboarding"], "1");
+  assert.equal(body.all("onboard-overlay").length, 0);
+});
+
+// ----- settings -----
+
+async function settingsTab(tab: string) {
+  session.values["settings-tab"] = tab;
+  return open(settingsView);
+}
+const fold = (page: FakeElement, name: string) =>
+  page.all("settings-fold").find((f) => f.children[0].textContent === name)!;
+
+test("unsaved settings are asked about before another tab or page", async () => {
+  answers = { save_defaults: ({ defaults }) => defaults };
+  const v = await settingsTab("model");
+  assert.ok(v.mayLeave());
+  assert.deepEqual(questions, [], "nothing was changed");
+
+  const effort = v.page.querySelectorAll("select").find((s) => s.children.some((o) => o.textContent === "Extra high"))!;
+  effort.value = "high";
+  effort.fire("change");
+  confirmed = false;
+  assert.ok(!v.mayLeave());
+  await v.tab("Keys");
+  assert.equal(v.page.all("tabs")[0].all("on")[0].textContent, "Model");
+  await v.press("Save");
+  assert.equal(asked("save_defaults")[0].defaults.effort, "high");
+  questions = [];
+  await v.tab("Keys");
+  assert.equal(v.page.all("tabs")[0].all("on")[0].textContent, "Keys");
+  assert.deepEqual(questions, []);
+});
+
+test("lists stay editable after a save, and what is typed next is unsaved again", async () => {
+  answers = { save_defaults: ({ defaults }) => defaults };
+  const v = await settingsTab("behavior");
+  const checks = fold(v.page, "Checking the work").all("rows")[0];
+  const add = () => checks.querySelectorAll("button").find((b) => b.textContent === "+ Add")!.fire("click");
+  add();
+  assert.ok(v.mayLeave() && !questions.length, "an empty row is no change");
+  checks.querySelector("input")!.type("cargo test");
+  await v.press("Save");
+  add();
+  checks.querySelectorAll("input")[1].type("npm test");
+  confirmed = false;
+  assert.ok(!v.mayLeave());
+  await v.press("Save");
+  assert.deepEqual(asked("save_defaults").map((a) => a.defaults.checks), [["cargo test"], ["cargo test", "npm test"]]);
+  assert.ok(v.mayLeave());
+});
+
+test("switching the visual check off is an unsaved change", async () => {
+  const defaults = await preview("get_defaults");
+  answers = { get_defaults: () => ({ ...defaults, visual_checks: ["a green message"] }), save_defaults: ({ defaults }) => defaults };
+  const v = await settingsTab("behavior");
+  const box = fold(v.page, "Checking the work").querySelectorAll("input").find((i) => (i as any).checked)!;
+  (box as any).checked = false;
+  box.fire("change");
+  confirmed = false;
+  assert.ok(!v.mayLeave());
+  await v.press("Save");
+  assert.deepEqual(asked("save_defaults")[0].defaults.visual_checks, []);
+  assert.ok(v.mayLeave());
+});
+
+test("a settings tab that loads late does not replace the one opened since", async () => {
+  answers = {};
+  const defaults = later<unknown>();
+  answers.get_defaults = () => defaults.promise;
+  const v = await settingsTab("model");
+  await v.tab("Keys");
+  await defaults.give(await preview("get_defaults"));
+  assert.ok(v.page.all("key-row").length > 0);
+  assert.ok(!v.page.querySelectorAll("button").some((b) => b.textContent === "Extra high"));
+});

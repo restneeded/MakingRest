@@ -148,6 +148,48 @@ test("broken files are shown beside the good templates, and their ids are not re
   assert.equal(b.asked("menu_template_save")[0].args.template.id, "untitled-menu-2");
 });
 
+test("the AI helper reads the default model each time it opens, and keeps what is typed", async () => {
+  const b = await builder();
+  assert.equal(b.asked("settings").length, 0, "not before it is opened");
+  b.button("AI helper").fire("click");
+  await settled();
+  assert.equal(b.text("mb-ai-model-spec"), "test:model");
+  b.page.all("mb-ai-input")[0].type("Add a slider", false);
+
+  const reopen = () => { b.button("Inspector").fire("click"); b.button("AI helper").fire("click"); };
+  reopen();
+  const box = b.page.all("mb-ai-input")[0];
+  assert.equal(box.value, "Add a slider");
+  assert.ok(!box.disabled, "it can be typed in while the model is read again");
+  await settled();
+  assert.equal(b.page.all("mb-ai-input")[0], box, "the same model leaves the box alone");
+
+  answers.settings = () => ({ default_model: "test:other", providers: [] });
+  reopen();
+  await settled();
+  assert.equal(b.asked("settings").length, 3);
+  assert.equal(b.text("mb-ai-model-spec"), "test:other");
+  assert.equal(b.page.all("mb-ai-input")[0].value, "Add a slider");
+});
+
+test("without a default model the AI helper opens the page that sets one", async () => {
+  const b = await builder();
+  answers.settings = () => ({ default_model: null, providers: [] });
+  b.button("AI helper").fire("click");
+  await settled();
+  const stored: string[][] = [];
+  Object.assign(globalThis, { sessionStorage: { setItem: (...pair: string[]) => stored.push(pair) } });
+  b.button("Open Settings").fire("click");
+  assert.deepEqual(stored, [["settings-tab", "model"]]);
+});
+
+test("the inspector of the whole template has no empty hint", async () => {
+  const b = await builder();
+  const hints = b.page.all("mb-inspector-pane")[0].all("hint");
+  assert.deepEqual(hints.filter((hint) => !hint.textContent), []);
+  assert.equal(b.page.all("mb-inspector-note").length, 0);
+});
+
 test("an AI reply to the menu as it still is applies at once, as one undoable edit", async () => {
   const b = await builder();
   const reply = await b.ask();

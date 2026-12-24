@@ -8,10 +8,10 @@ use makingrest_bindb::BinaryDb;
 use makingrest_core::eventlog::{EventKind, scan_events};
 use makingrest_core::{bare_task, paths};
 use makingrest_memory::{
-    CardLayout, CardSection, GAME_BRIEF_TOKENS, GameBrief, GamePatch, GameProfile, GameRecipe,
-    GameSummary, GameTarget, InjectionPhase, MemoryStore, PlatformTag, ReTarget, RecordId,
-    RecordStatus, Scope, SqliteStore, TargetCrash, TargetFact, TargetMemory, UnlinkedTarget,
-    target_fact_from_db, target_fact_from_re,
+    CardLayout, CardSection, CurrentFacts, GAME_BRIEF_TOKENS, GameBrief, GamePatch, GameProfile,
+    GameRecipe, GameSummary, GameTarget, InjectionPhase, MemoryStore, PlatformTag, ReTarget,
+    RecordId, RecordStatus, Scope, SqliteStore, TargetCrash, TargetFact, TargetMemory,
+    UnlinkedTarget, target_fact_from_db, target_fact_from_re,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -75,15 +75,13 @@ pub fn memory_overview(state_dir: &Path) -> Result<OverviewOut, String> {
     let bin = binary_db_path(state_dir);
     let binary_db_present = bin.is_file();
     let games = memory_games(state_dir)?;
-    let current = with_targets(state_dir, |_store, memory| {
-        memory.current_facts().map_err(err)
-    })?
-    .unwrap_or_default();
     let live_lessons = open_memory(state_dir)?
         .and_then(|store| store.health(None).ok())
         .map(|h| (h.active + h.flagged) as usize)
         .unwrap_or(0);
-    let review = memory_review(state_dir)?;
+    // The review already visits every current target. Reuse both its game summaries and
+    // that visit for the overview instead of evaluating the complete game set again.
+    let (review, current) = memory_review_with_games(state_dir, games.clone())?;
     Ok(OverviewOut {
         games: games.len(),
         current_targets: current.targets,
@@ -109,29 +107,21 @@ pub fn memory_game(state_dir: &Path, id: &str) -> Result<GameDetailOut, String> 
 }
 
 fn game_detail_out(state_dir: &Path, id: &str, budget: usize) -> Result<GameDetailOut, String> {
-    let Some(detail) = with_targets(state_dir, |_store, memory| {
-        memory.game(id, budget).map_err(err)
+    let Some((detail, records)) = with_targets(state_dir, |store, memory| {
+        let detail = memory.game(id, budget).map_err(err)?;
+        let names = project_names(store);
+        let records = detail.as_ref().map(|detail| {
+            detail
+                .records
+                .iter()
+                .map(|r| MemoryOut::new(r, &names))
+                .collect::<Vec<_>>()
+        });
+        Ok(detail.zip(records))
     })?
     .flatten() else {
         return Err(format!("no game has the id `{id}`"));
     };
-    let (records, names) = match open_memory(state_dir)? {
-        Some(store) => {
-            let names = project_names(&store);
-            let records: Vec<MemoryOut> = detail
-                .records
-                .iter()
-                .map(|r| MemoryOut::new(r, &names))
-                .collect();
-            (records, names)
-        }
-        None => (Vec::new(), HashMap::new()),
-    };
-    let _ = names;
-    let card = open_memory(state_dir)
-        .ok()
-        .flatten()
-        .and_then(|store| preview_card(&store, state_dir));
     Ok(GameDetailOut {
         profile: detail.profile,
         targets: detail.targets,
@@ -142,19 +132,9 @@ fn game_detail_out(state_dir: &Path, id: &str, budget: usize) -> Result<GameDeta
         brief: detail.brief,
         stale_facts: detail.stale_facts,
         stale_targets: detail.stale_targets,
-        card,
+        // A workspace card is unrelated to a game profile and was both expensive and
+        // misleading here. The workspace card view loads it in its own context.
     })
-}
-
-fn preview_card(store: &SqliteStore, state_dir: &Path) -> Option<CardOut> {
-    for project in store.projects().ok()? {
-        if let Ok(card) = memory_card(state_dir, &project.id)
-            && !card.text.trim().is_empty()
-        {
-            return Some(card);
-        }
-    }
-    None
 }
 
 pub fn memory_game_update(
@@ -239,15 +219,6 @@ pub struct GameDetailOut {
     pub brief: GameBrief,
     pub stale_facts: usize,
     pub stale_targets: usize,
-    /// The first non-empty workspace card, when one exists.
-    pub card: Option<CardOut>,
-}
-
-pub fn memory_unlinked_targets(state_dir: &Path) -> Result<Vec<UnlinkedTarget>, String> {
-    Ok(with_targets(state_dir, |_store, memory| {
-        memory.unlinked_targets().map_err(err)
-    })?
-    .unwrap_or_default())
 }
 
 pub fn memory_assign_target(state_dir: &Path, hash: &str, game: &str) -> Result<String, String> {
@@ -679,8 +650,17 @@ pub(crate) fn review_total(r: &ReviewOut) -> usize {
 }
 
 pub fn memory_review(state_dir: &Path) -> Result<ReviewOut, String> {
+    memory_review_with_games(state_dir, None).map(|(review, _)| review)
+}
+
+/// Builds the review, returning the current facts it was made from for the overview.
+/// `game_rows` avoids repeating the expensive all-games evaluation.
+fn memory_review_with_games(
+    state_dir: &Path,
+    game_rows: impl Into<Option<Vec<GameSummary>>>,
+) -> Result<(ReviewOut, CurrentFacts), String> {
     let Some(store) = open_memory(state_dir)? else {
-        return Ok(ReviewOut::default());
+        return Ok((ReviewOut::default(), CurrentFacts::default()));
     };
     let names = project_names(&store);
     let live = store.all(false).map_err(err)?;
@@ -703,39 +683,44 @@ pub fn memory_review(state_dir: &Path) -> Result<ReviewOut, String> {
         .collect();
     let db_path = binary_db_path(state_dir);
     let memory = TargetMemory::new(&store, Some(&db_path));
-    let stale_games: Vec<GameSummary> = memory
-        .games()
-        .map_err(err)?
-        .into_iter()
-        .filter(|g| g.stale)
-        .collect();
+    let games = match game_rows.into() {
+        Some(games) => games,
+        None => memory.games().map_err(err)?,
+    };
+    let stale_games: Vec<GameSummary> = games.iter().filter(|g| g.stale).cloned().collect();
     let mut open_crashes = Vec::new();
-    for game in memory.games().map_err(err)? {
-        for crash in memory.crashes_for_game(&game.id).map_err(err)? {
-            if matches!(crash.fix_status.as_str(), "open" | "diagnosed") {
-                open_crashes.push(crash);
+    for game in &games {
+        if game.open_crashes > 0 {
+            for crash in memory.crashes_for_game(&game.id).map_err(err)? {
+                if matches!(crash.fix_status.as_str(), "open" | "diagnosed") {
+                    open_crashes.push(crash);
+                }
             }
         }
     }
-    let to_confirm = memory.current_facts().map_err(err)?.to_confirm();
-    Ok(ReviewOut {
-        flagged: pick(&|r| r.status == RecordStatus::Flagged),
-        proposals,
-        contradicted: pick(&|r| r.contradictions >= REVIEW_CONTRADICTIONS),
-        misled: pick(&|r| r.feedback.misled >= REVIEW_MISLED),
-        changed_imports: store
-            .changed_imports()
-            .map_err(err)?
-            .into_iter()
-            .map(|(path, reason)| ChangedImportOut { path, reason })
-            .collect(),
-        stale_games,
-        open_crashes,
-        unlinked_targets: memory.unlinked_targets().map_err(err)?,
-        facts_to_confirm_total: to_confirm.total,
-        facts_to_confirm_cutoff: to_confirm.cutoff_label(),
-        facts_to_confirm: to_confirm.shown,
-    })
+    let current = memory.current_facts().map_err(err)?;
+    let to_confirm = current.to_confirm();
+    Ok((
+        ReviewOut {
+            flagged: pick(&|r| r.status == RecordStatus::Flagged),
+            proposals,
+            contradicted: pick(&|r| r.contradictions >= REVIEW_CONTRADICTIONS),
+            misled: pick(&|r| r.feedback.misled >= REVIEW_MISLED),
+            changed_imports: store
+                .changed_imports()
+                .map_err(err)?
+                .into_iter()
+                .map(|(path, reason)| ChangedImportOut { path, reason })
+                .collect(),
+            stale_games,
+            open_crashes,
+            unlinked_targets: memory.unlinked_targets().map_err(err)?,
+            facts_to_confirm_total: to_confirm.total,
+            facts_to_confirm_cutoff: to_confirm.cutoff_label(),
+            facts_to_confirm: to_confirm.shown,
+        },
+        current,
+    ))
 }
 
 // ----- one run -----
@@ -930,6 +915,15 @@ pub fn memory_run(state_dir: &Path, run_id: &str) -> Result<RunMemoryOut, String
         .collect();
     let store = open_memory(state_dir)?;
     let names = store.as_ref().map(project_names).unwrap_or_default();
+    let written: Vec<MemoryOut> = match &store {
+        Some(store) => store
+            .records_for_run(run_id)
+            .map_err(err)?
+            .iter()
+            .map(|r| MemoryOut::new(r, &names))
+            .collect(),
+        None => Vec::new(),
+    };
     let RunTarget {
         game_id,
         game,
@@ -947,11 +941,20 @@ pub fn memory_run(state_dir: &Path, run_id: &str) -> Result<RunMemoryOut, String
         .as_ref()
         .and_then(|e| e["workbench_mode"].as_str())
         .map(str::to_string);
-    let note_of = |id: u64| {
-        store
+    let mut note_cache: HashMap<u64, Option<(String, String)>> = written
+        .iter()
+        .map(|record| (record.id, Some((record.kind.clone(), record.note.clone()))))
+        .collect();
+    let mut note_of = |id: u64| {
+        if let Some(note) = note_cache.get(&id) {
+            return note.clone();
+        }
+        let note = store
             .as_ref()
             .and_then(|s| s.get(RecordId(id)).ok())
-            .map(|r| (r.body.kind.as_str().to_string(), r.body.note))
+            .map(|r| (r.body.kind.as_str().to_string(), r.body.note));
+        note_cache.insert(id, note.clone());
+        note
     };
     let shown = match &store {
         Some(s) => s
@@ -1002,18 +1005,24 @@ pub fn memory_run(state_dir: &Path, run_id: &str) -> Result<RunMemoryOut, String
         .collect();
     let mut target_facts = Vec::new();
     let mut target_crashes = Vec::new();
-    let mut written = Vec::new();
     let mut brief_preview = None;
+    let mut target_context: HashMap<String, (Option<String>, bool)> = HashMap::new();
+    let mut context_of = |s: &SqliteStore, hash: &str| -> Result<(Option<String>, bool), String> {
+        if let Some(context) = target_context.get(hash) {
+            return Ok(context.clone());
+        }
+        let context = (
+            s.game_for_target(hash).map_err(err)?.map(|g| g.id),
+            s.game_targets_for_hash(hash)
+                .map_err(err)?
+                .is_none_or(|(_, current)| current),
+        );
+        target_context.insert(hash.to_string(), context.clone());
+        Ok(context)
+    };
     if let Some(s) = &store {
         for fact in s.re_facts_for_run(run_id).map_err(err)? {
-            let game_id = s
-                .game_for_target(&fact.target_hash)
-                .map_err(err)?
-                .map(|g| g.id);
-            let is_current = s
-                .game_targets_for_hash(&fact.target_hash)
-                .map_err(err)?
-                .is_none_or(|(_, current)| current);
+            let (game_id, is_current) = context_of(s, &fact.target_hash)?;
             target_facts.push(target_fact_from_re(&fact, game_id, is_current));
         }
         let db_path = binary_db_path(state_dir);
@@ -1021,23 +1030,15 @@ pub fn memory_run(state_dir: &Path, run_id: &str) -> Result<RunMemoryOut, String
             && let Ok(db) = BinaryDb::open(&db_path)
         {
             for fact in db.facts_for_run(run_id).map_err(|e| e.to_string())? {
-                let game_id = s
-                    .game_for_target(&fact.binary_id)
-                    .map_err(err)?
-                    .map(|g| g.id);
-                let is_current = s
-                    .game_targets_for_hash(&fact.binary_id)
-                    .map_err(err)?
-                    .is_none_or(|(_, current)| current);
+                let (game_id, is_current) = context_of(s, &fact.binary_id)?;
                 target_facts.push(target_fact_from_db(&fact, game_id, is_current));
             }
         }
         for crash in s.re_crashes_for_run(run_id).map_err(err)? {
-            let game_id = crash
-                .target_hash
-                .as_deref()
-                .and_then(|hash| s.game_for_target(hash).ok().flatten())
-                .map(|g| g.id);
+            let game_id = match crash.target_hash.as_deref() {
+                Some(hash) => context_of(s, hash)?.0,
+                None => None,
+            };
             target_crashes.push(TargetCrash {
                 id: crash.id,
                 game_id,
@@ -1056,13 +1057,9 @@ pub fn memory_run(state_dir: &Path, run_id: &str) -> Result<RunMemoryOut, String
                 last_seen: crash.last_seen,
             });
         }
-        written = s
-            .records_for_run(run_id)
-            .map_err(err)?
-            .iter()
-            .map(|r| MemoryOut::new(r, &names))
-            .collect();
-        if let Some(gid) = &game_id {
+        if game_brief.is_some()
+            && let Some(gid) = &game_id
+        {
             let memory = TargetMemory::new(s, Some(&db_path));
             brief_preview = memory
                 .game_brief(
@@ -1443,8 +1440,8 @@ mod tests {
         assert_eq!(overview.target_facts, 0);
         assert!(!overview.binary_db_present);
         assert!(memory_games(state.path()).unwrap().is_empty());
-        assert!(memory_unlinked_targets(state.path()).unwrap().is_empty());
         let review = memory_review(state.path()).unwrap();
+        assert!(review.unlinked_targets.is_empty());
         assert_eq!(review_total(&review), 0);
         assert!(!state.path().join(MEMORY_DB).exists());
         assert!(memory_game(state.path(), "nope").is_err());
@@ -1683,15 +1680,17 @@ mod tests {
                 .unwrap();
         }
         assert!(
-            memory_unlinked_targets(dir)
+            memory_review(dir)
                 .unwrap()
+                .unlinked_targets
                 .iter()
                 .any(|t| t.hash == loose)
         );
         memory_assign_target(dir, &loose, "Demo Remastered").unwrap();
         assert!(
-            !memory_unlinked_targets(dir)
+            !memory_review(dir)
                 .unwrap()
+                .unlinked_targets
                 .iter()
                 .any(|t| t.hash == loose)
         );
@@ -1730,7 +1729,7 @@ mod tests {
                     value: serde_json::json!("+0x20 i32"),
                     status: FactStatus::Inferred,
                     confidence: WbConfidence::Low,
-                    source: WbSource::new("makingrest-wb", "1.3.5", Provenance::RuntimeRead),
+                    source: WbSource::new("makingrest-wb", "1.6.0", Provenance::RuntimeRead),
                     evidence: Some("ev_db".into()),
                     carried_from: None,
                 })

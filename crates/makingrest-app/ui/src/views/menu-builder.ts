@@ -207,8 +207,7 @@ export function menuBuilderView(app: App): HTMLElement {
       templateListEl,
       brokenEl,
       h("div.mb-side-head.mb-bricks-head",
-        h("div.label", "Bricks"),
-        h("span.hint", "Drag or click")),
+        h("div.label", "Bricks")),
       paletteEl),
     h("section.mb-center",
       toolbarEl,
@@ -233,15 +232,7 @@ export function menuBuilderView(app: App): HTMLElement {
   inspectorTab.addEventListener("click", () => showPanel("inspector"));
   aiTab.addEventListener("click", () => showPanel("ai"));
 
-  const page = h("div.page.wide.menu-page",
-    h("header.head",
-      h("div",
-        h("div.label", "Menu builder"),
-        h("h1", "Design the ", h("em", "overlay menu")),
-        h("p.lede", "Drag bricks onto the canvas, move and resize them like a website builder, then save the template to pick when you start a cheat.")),
-      h("div.head-actions",
-        h("button.btn.btn-line", { type: "button", onclick: () => app.go({ view: "new" }) }, "Back to New run"))),
-    shellEl);
+  const page = h("div.page.wide.menu-page", shellEl);
 
   const listedTemplates = (): MenuTemplate[] => {
     if (!doc.template) return templates;
@@ -278,7 +269,7 @@ export function menuBuilderView(app: App): HTMLElement {
       statusEl.className = "mb-status err";
       statusEl.title = errors.map((d) => d.message).join("\n");
     } else {
-      statusEl.textContent = doc.dirty ? "Unsaved changes" : "All changes saved";
+      statusEl.textContent = doc.dirty ? "Unsaved" : "";
       statusEl.className = doc.dirty ? "mb-status dirty" : "mb-status";
       statusEl.title = "";
     }
@@ -856,7 +847,7 @@ export function menuBuilderView(app: App): HTMLElement {
       .filter((widget) => (preview ? preview.shown(widget.id) : isOpen(template, widget, pages)))
       .map((widget) => renderWidget(widget));
     if (!doc.template.widgets.length) {
-      children.push(h("div.mb-empty-hint", "Drag a brick from the left or click one to start."));
+      children.push(h("div.mb-empty-hint", "Add a brick"));
     }
     // Taking a focused control off the page blurs it, which is not someone leaving it.
     painting = true;
@@ -1125,7 +1116,7 @@ export function menuBuilderView(app: App): HTMLElement {
         onclick: () => addWidgetByClick(def),
       },
         h("span.mb-brick-glyph", def.glyph),
-        h("span.mb-brick-text", h("span.mb-brick-name", def.label), h("span.mb-brick-hint", def.hint)))));
+        h("span.mb-brick-text", h("span.mb-brick-name", def.label)))));
   }
 
   function renderToolbar() {
@@ -1243,8 +1234,7 @@ export function menuBuilderView(app: App): HTMLElement {
         },
       }, stageEl),
       h("div.mb-canvas-foot",
-        h("span.hint", preview ? "Previewing the menu as it will be drawn." : "Drag a brick onto the canvas. Drag the body to move, the handles to resize. Shift keeps proportions."),
-        h("span.hint.mono", `${doc.template.canvas.width} \u00d7 ${doc.template.canvas.height} logical px`)));
+        h("span.hint.mono", `${doc.template.canvas.width} \u00d7 ${doc.template.canvas.height}`)));
     renderCanvas();
   }
 
@@ -1767,8 +1757,7 @@ export function menuBuilderView(app: App): HTMLElement {
       styleRangeField("Opacity", "opacity", 0.2, 1, 0.01),
       h("div.mb-inspector-actions",
         h("button.btn.btn-line.btn-small", { type: "button", onclick: () => void duplicateTemplate() }, "Duplicate template"),
-        h("button.btn.btn-line.btn-small", { type: "button", onclick: () => void deleteTemplate(), disabled: doc.template.id === "default" }, "Delete template")),
-      h("p.hint.mb-inspector-note", "Select a brick on the canvas to edit its label, values, position, and size."));
+        h("button.btn.btn-line.btn-small", { type: "button", onclick: () => void deleteTemplate(), disabled: doc.template.id === "default" }, "Delete template")));
   }
 
   function renderInspector() {
@@ -1879,6 +1868,7 @@ export function menuBuilderView(app: App): HTMLElement {
   }
 
   document.addEventListener("keydown", onKey);
+  app.beforeLeave(() => !doc.dirty || window.confirm("Discard unsaved menu changes?"));
   app.onLeave(() => {
     document.removeEventListener("keydown", onKey);
     cancelDrag?.();

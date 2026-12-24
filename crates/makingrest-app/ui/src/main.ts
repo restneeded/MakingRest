@@ -1,8 +1,7 @@
 if (import.meta.env.DEV && new URLSearchParams(location.search).has("mock")) await import("./mock-tauri");
 
-import "@fontsource/instrument-serif/400.css";
-import "@fontsource/instrument-serif/400-italic.css";
-import "@fontsource-variable/manrope";
+import "@fontsource/instrument-serif/latin-400.css";
+import "@fontsource/instrument-serif/latin-400-italic.css";
 import "./style.css";
 import { api, Overview, RunSummary } from "./api";
 import { h, clear, status, short, toast, applyDisplay } from "./dom";
@@ -20,10 +19,12 @@ export interface App {
   overview: Overview;
   go(route: Route): void;
   refreshSide(): void;
-  /** Reopens the first-run welcome tour. */
+  /** Reopens first-run setup. */
   showOnboarding(): void;
   /** Called by a view to register work to undo when the view is left, such as a poll timer. */
   onLeave(fn: () => void): void;
+  /** Return false to keep the current view, for example while edits are unsaved. */
+  beforeLeave(fn: () => boolean): void;
 }
 
 const root = document.getElementById("app")!;
@@ -32,12 +33,12 @@ document.documentElement.dataset.theme = theme;
 applyDisplay();
 
 
-const NAV: [Route["view"], string, string][] = [
-  ["new", "I", "New run"],
-  ["runs", "II", "Runs"],
-  ["memory", "III", "Memory"],
-  ["menus", "IV", "Menus"],
-  ["settings", "V", "Settings"],
+const NAV: [Route["view"], string][] = [
+  ["new", "New run"],
+  ["runs", "Runs"],
+  ["memory", "Memory"],
+  ["menus", "Menus"],
+  ["settings", "Settings"],
 ];
 
 async function boot() {
@@ -52,7 +53,7 @@ async function boot() {
   const live = h("div.side-live");
   const themeBtn = h("button.theme-toggle", { onclick: toggleTheme }, theme === "dark" ? "Light" : "Dark");
   const side = h("aside.side",
-    h("div.brand", h("div.brand-mark", "Making", h("em", "Rest")), h("div.brand-sub", "Agent runtime")),
+    h("div.brand", h("div.brand-mark", "Making", h("em", "Rest"))),
     nav,
     live,
     h("div.side-foot",
@@ -64,6 +65,7 @@ async function boot() {
   clear(root, h("div.shell", side, main));
 
   let leave: (() => void)[] = [];
+  let beforeLeave: (() => boolean)[] = [];
   let current: Route = { view: "new" };
 
   function toggleTheme() {
@@ -74,15 +76,15 @@ async function boot() {
   }
 
   function renderNav() {
-    clear(nav, NAV.map(([view, num, label]) => {
+    clear(nav, NAV.map(([view, label]) => {
       const on = current.view === view || (current.view === "run" && view === "runs");
-      return h(`button${on ? ".on" : ""}`, { onclick: () => app.go({ view } as Route) }, h("span.num", num), h("span", label));
+      return h(`button${on ? ".on" : ""}`, { onclick: () => app.go({ view } as Route) }, label);
     }));
   }
 
   async function refreshSide() {
     let runs: RunSummary[] = [];
-    try { runs = await api.runs(); } catch { /* the list is a convenience */ }
+    try { runs = await api.activeRuns(); } catch { /* the list is a convenience */ }
     const active = runs.filter((r) => r.live || r.status === "running").slice(0, 4);
     if (!active.length) { clear(live); return; }
     clear(live, h("div.label", "Running now"), active.map((r) =>
@@ -93,6 +95,8 @@ async function boot() {
   const app: App = {
     overview,
     go(route) {
+      if (!beforeLeave.every((fn) => fn())) return;
+      beforeLeave = [];
       leave.forEach((fn) => fn());
       leave = [];
       current = route;
@@ -113,6 +117,7 @@ async function boot() {
     refreshSide,
     showOnboarding() { openOnboarding(app); },
     onLeave(fn) { leave.push(fn); },
+    beforeLeave(fn) { beforeLeave.push(fn); },
   };
 
   window.addEventListener("unhandledrejection", (e) => toast(String(e.reason), true));

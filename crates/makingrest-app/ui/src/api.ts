@@ -25,10 +25,6 @@ export interface ProfileView {
   mode: ModeName; engine: string; anti_cheat: string; target_kind: string;
   tool_count: number; groups: ProfileGroup[]; hints: string[];
 }
-export interface ToolProfileRequest {
-  mode?: string; game_id?: string; menu_template?: boolean; visual_goal?: boolean; allow_control?: boolean;
-}
-export interface ProfilePreview { view: ProfileView; suggested_mode?: string | null; }
 export interface DeleteRunOut { removed: boolean; }
 export interface ClearRunsOut { removed: string[]; running: string[]; }
 export interface RunSummary {
@@ -121,7 +117,6 @@ export interface GameSummary {
 export interface GameDetail {
   profile: GameProfile; targets: GameTarget[]; facts: TargetFact[]; crashes: TargetCrash[];
   recipe: GameRecipe; records: Memory[]; brief: GameBrief; stale_facts: number; stale_targets: number;
-  card: ProjectCard | null;
 }
 export interface MemoryOverview {
   games: number; current_targets: number; target_facts: number; confirmed_facts: number; stale_facts: number;
@@ -313,6 +308,7 @@ export const api = {
   },
   overview: () => invoke<Overview>("overview"),
   runs: () => invoke<RunSummary[]>("list_runs"),
+  activeRuns: () => invoke<RunSummary[]>("active_runs"),
   /** `tail` with `fromSeq` 0 reads only the newest that many events, from the end. */
   run: (id: string, fromSeq: number, tail?: number) => invoke<RunDetail>("run_detail", { id, fromSeq, tail: tail ?? null }),
   /** Resolves with the run's new stamp once something changes, or after about 15 seconds. */
@@ -343,7 +339,6 @@ export const api = {
   clearRuns: () => invoke<ClearRunsOut>("clear_runs"),
   compact: (id: string) => invoke<void>("compact_run", { id }),
   windows: () => invoke<{ windows: WindowInfo[] }>("list_windows"),
-  memory: (includeInactive: boolean) => invoke<Memory[]>("memory_list", { includeInactive }),
   history: (id: number) => invoke<History[]>("memory_history", { id }),
   addMemory: (text: string, kind: string, project?: string) => invoke<string>("memory_add", { text, kind, project }),
   memoryProjects: () => invoke<MemoryProject[]>("memory_projects"),
@@ -354,7 +349,6 @@ export const api = {
   memoryGameMerge: (keep: string, other: string) => invoke<GameDetail>("memory_game_merge", { keep, other }),
   memoryFactUpdate: (source: string, id: number, op: "confirm" | "stale" | "refute") =>
     invoke<string>("memory_fact_update", { source, id, op }),
-  memoryUnlinkedTargets: () => invoke<UnlinkedTarget[]>("memory_unlinked_targets"),
   memoryAssignTarget: (hash: string, game: string) => invoke<string>("memory_assign_target", { hash, game }),
   /** The brief a run shows its model. Without a target it is the one a new run starts on. */
   memoryGameBrief: (id: string, run: { targetHash?: string; goal?: string; mode?: string } = {}) =>
@@ -385,8 +379,6 @@ export const api = {
   monitors: () => invoke<MonitorInfo[]>("list_monitors"),
   identifyMonitors: () => invoke<void>("identify_monitors"),
   openFolder: (path: string) => invoke<void>("open_folder", { path }),
-  /** Preview the tools a run would get for its mode, game, menu, and goal choices. */
-  toolProfile: (request: ToolProfileRequest) => invoke<ProfilePreview>("tool_profile", { request }),
   agentStatus: (endpoint?: string) => invoke<AgentStatus>("agent_status", { endpoint: endpoint ?? null }),
   agentCopy: (dest: string) => invoke<{ path: string; version: string; protocol?: number; sha256: string; bytes: number }>("agent_copy", { dest }),
   agentPairStart: (endpoint: string) => invoke<{ code: string; device_id: string; endpoint: string; agent_version: string }>("agent_pair_start", { endpoint }),
@@ -394,7 +386,6 @@ export const api = {
   agentUnpair: (endpoint?: string) => invoke<{ unpaired: boolean }>("agent_unpair", { endpoint: endpoint ?? null }),
   readiness: () => invoke<ReadinessReport>("readiness"),
   menuTemplates: () => invoke<MenuTemplateList>("menu_templates"),
-  menuTemplateGet: (id: string) => invoke<MenuTemplate>("menu_template_get", { id }),
   menuTemplateSave: (template: MenuTemplate) => invoke<MenuTemplate>("menu_template_save", { template }),
   /** Checks the saved file, so save edits first. */
   menuTemplateCheck: (id: string) => invoke<MenuCheck>("menu_template_check", { id }),

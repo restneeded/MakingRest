@@ -96,9 +96,13 @@ export class FakeElement extends FakeNode {
   }
   /** Finds by class alone, or by tag for a selector without one. */
   querySelector(selector: string) { return this.querySelectorAll(selector)[0] ?? null; }
-  querySelectorAll(selector: string) {
-    return selector.split(",").map((s) => s.trim())
-      .flatMap((s) => (s.includes(".") ? this.all(s.split(".").pop()!) : this.tagged(s)));
+  querySelectorAll(selector: string): FakeElement[] {
+    return selector.split(",").map((s) => s.trim()).flatMap((s) => {
+      if (s.startsWith(":scope > ")) return this.children.filter((c) => c.tag === s.slice(9));
+      // Parts with spaces between them are looked for one inside the other.
+      return s.split(/\s+/).reduce<FakeElement[]>((from, part) => from.flatMap((el) =>
+        part.includes(".") ? el.all(part.split(".").pop()!) : el.tagged(part)), [this]);
+    });
   }
 }
 
