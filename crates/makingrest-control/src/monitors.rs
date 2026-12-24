@@ -140,6 +140,7 @@ pub fn resolve_monitor(choice: &MonitorChoice, monitors: &[Monitor]) -> Resolved
 
 /// The smallest rectangle holding every monitor: the virtual desktop. Its corner is
 /// negative when a monitor sits left of or above the primary. `None` without monitors.
+#[cfg(any(windows, test))]
 pub(crate) fn desktop_bounds(monitors: &[Monitor]) -> Option<Rect> {
     monitors
         .iter()
@@ -151,6 +152,7 @@ pub(crate) fn desktop_bounds(monitors: &[Monitor]) -> Option<Rect> {
 /// `area`. A monitor with no output would come back as a black hole, and an output with
 /// another rectangle, as when one side is in scaled pixels, would be read at the wrong
 /// offset. Either way the pixels would not be the ones asked for.
+#[cfg(any(windows, test))]
 pub(crate) fn outputs_cover(
     area: Rect,
     monitors: &[Monitor],

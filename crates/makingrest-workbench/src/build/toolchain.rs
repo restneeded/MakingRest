@@ -95,6 +95,7 @@ pub fn clang_headers(clang: &Path) -> Option<PathBuf> {
 
 /// Builds a `Command` for a tool path, wrapping `.cmd`/`.bat` through absolute cmd.exe.
 pub fn command(program: &Path, args: &[String]) -> Command {
+    #[cfg(windows)]
     let is_script = program
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));

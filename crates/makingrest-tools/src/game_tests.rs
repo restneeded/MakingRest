@@ -5,6 +5,7 @@ use crate::failure::check;
 use crate::{ToolResult, Toolbox};
 use serde_json::json;
 use std::fs;
+#[cfg(windows)]
 use std::process::Command;
 
 /// A working folder with a build in it, and a game beside it. The game's folder has a space

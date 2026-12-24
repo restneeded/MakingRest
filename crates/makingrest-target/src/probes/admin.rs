@@ -1,6 +1,8 @@
 //! Whether the harness process is elevated and its token integrity.
 
-use makingrest_wbcore::{TypedFailure, WbResult};
+#[cfg(windows)]
+use makingrest_wbcore::TypedFailure;
+use makingrest_wbcore::WbResult;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

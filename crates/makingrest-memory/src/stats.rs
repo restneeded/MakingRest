@@ -29,13 +29,13 @@ pub struct RepeatStats {
 impl RepeatStats {
     /// Repeats over distinct failures. None when the run had no failures.
     pub fn repeat_rate(&self) -> Option<f64> {
-        (self.distinct_failures > 0).then(|| self.repeats as f64 / self.distinct_failures as f64)
+        (self.distinct_failures > 0).then_some(self.repeats as f64 / self.distinct_failures as f64)
     }
 
     /// The share of repeats that happened even though memory had warned about them.
     /// None when there were no repeats.
     pub fn warned_repeat_rate(&self) -> Option<f64> {
-        (self.repeats > 0).then(|| self.warned_repeats as f64 / self.repeats as f64)
+        (self.repeats > 0).then_some(self.warned_repeats as f64 / self.repeats as f64)
     }
 
     pub fn add(&mut self, other: RepeatStats) {

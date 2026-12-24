@@ -93,6 +93,7 @@ fn chain_for_classic(command: &str) -> String {
 
 // Windows PowerShell 5.1 writes `>` and Out-File as UTF-16 and Set-Content as the ANSI
 // code page; files the file tools and other programs then misread. UTF-8 instead.
+#[cfg(any(windows, test))]
 fn powershell_script(command: &str) -> String {
     format!(
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$ProgressPreference = 'SilentlyContinue'\nforeach ($__mr_c in 'Out-File', 'Set-Content', 'Add-Content') {{ $PSDefaultParameterValues[\"$($__mr_c):Encoding\"] = 'utf8' }}\n{command}\n$__mr_ok = $?\nif ($__mr_ok) {{ exit 0 }}\nif ($LASTEXITCODE) {{ exit $LASTEXITCODE }}\nexit 1\n"
