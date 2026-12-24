@@ -75,13 +75,13 @@ pub fn run(args: GoalArgs) -> Result<ExitCode, TypedFailure> {
             let mut changes = Vec::new();
             let mut diff_summary = Value::Null;
             if let (Some(before_tag), Some(after_tag)) = (before.as_deref(), after.as_deref()) {
-                let before_snapshot = Snapshot::load(&common::snapshot_path(before_tag))?;
-                let after_snapshot = Snapshot::load(&common::snapshot_path(after_tag))?;
+                let before_snapshot = Snapshot::load(&common::snapshot_path(before_tag)?)?;
+                let after_snapshot = Snapshot::load(&common::snapshot_path(after_tag)?)?;
                 let filter = DiffFilter {
                     module: module.clone(),
                     ..DiffFilter::default()
                 };
-                let result = makingrest_access::diff(&before_snapshot, &after_snapshot, &filter);
+                let result = makingrest_access::diff(&before_snapshot, &after_snapshot, &filter)?;
                 changes = diff::significant(&result.changes, 1)
                     .into_iter()
                     .cloned()

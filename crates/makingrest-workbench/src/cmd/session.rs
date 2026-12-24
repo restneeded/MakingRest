@@ -53,6 +53,12 @@ pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
                 })?;
             }
 
+            if pid.is_none() && name.is_none() && binary.is_some() {
+                // Switching from a live target to a file target must not retain its PID.
+                session.process = None;
+                session.root_kind = "file".into();
+            }
+
             let mut target_proc_pid = pid;
             let mut image_path: Option<String> = None;
             let mut arch: Option<String> = None;
@@ -122,6 +128,11 @@ pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
 
             if let Some(sha) = binary_id.clone() {
                 let parsed_arch = arch.clone();
+                if session.binary.as_ref().is_some_and(|b| b.sha256 != sha) {
+                    // What was learned about the previous binary says nothing about this one.
+                    session.engine = Fact::inferred(EngineFamily::Unknown);
+                    session.anti_cheat = Fact::inferred(AntiCheatClass::Unknown);
+                }
                 session.set_binary(BinaryInfo {
                     path: image_path.clone().unwrap_or_default(),
                     sha256: sha.clone(),
@@ -263,6 +274,7 @@ pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
                 start_time: target.start_time,
                 arch: Some(target.arch),
             });
+            session.root_kind = "process".into();
             session.touch();
             common::save_session(&mut session)?;
             common::print_json(&session)?;

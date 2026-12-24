@@ -151,6 +151,10 @@ fn every_command_family_fails_with_the_envelope() {
         (&["mem", "scan", "--value", "1"], "InvalidArgument"),
         (&["mem", "snap", "--tag", "../x"], "InvalidArgument"),
         (
+            &["mem", "diff", "--before", "../x", "--after", "b"],
+            "InvalidArgument",
+        ),
+        (
             &["mem", "diff", "--before", "a", "--after", "b"],
             "SnapshotReadFailed",
         ),

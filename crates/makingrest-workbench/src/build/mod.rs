@@ -361,12 +361,10 @@ fn compile_args(
     }
     let target = match spec.arch.trim().to_ascii_lowercase().as_str() {
         "" | "x64" | "x86_64" => "x86_64-pc-windows-msvc",
-        "arm64" | "aarch64" => "aarch64-pc-windows-msvc",
-        "x86" | "i686" => "i686-pc-windows-msvc",
         other => {
             return Err(TypedFailure::invalid_argument(
-                format!("unknown arch `{other}`"),
-                "use x64, arm64, or x86",
+                format!("unsupported arch `{other}`"),
+                "use x64; the bundled compiler runtime and sysroot are x64 only",
             ));
         }
     };

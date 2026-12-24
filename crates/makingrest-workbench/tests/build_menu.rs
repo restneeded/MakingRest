@@ -252,6 +252,21 @@ fn a_missing_explicit_menu_template_is_a_typed_failure() {
     assert!(failure["fix"].as_str().unwrap().contains("Menus"));
 }
 
+#[test]
+fn non_x64_architectures_are_rejected_before_compilation() {
+    let env = Env::new();
+    let (spec, dir) = spec_dir(&env, false);
+    let text = std::fs::read_to_string(&spec)
+        .unwrap()
+        .replace("arch = \"x64\"", "arch = \"arm64\"");
+    std::fs::write(&spec, text).unwrap();
+    let out = env.build(&spec, &dir.join("build-arm64"));
+    assert!(!out.status.success());
+    let failure: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(failure["code"], "InvalidArgument");
+    assert!(failure["fix"].as_str().unwrap().contains("x64 only"));
+}
+
 /// A payload root holding empty stand-ins for every file an overlay build compiles.
 fn fake_overlay_payload(env: &Env) -> PathBuf {
     let root = env.dir.path().join("root");

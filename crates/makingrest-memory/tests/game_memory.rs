@@ -366,7 +366,7 @@ fn a_missing_binary_db_is_fine_and_db_facts_merge_with_re_facts() {
         value: serde_json::json!("+0x18 f32"),
         status: FactStatus::Observed,
         confidence: WbConfidence::High,
-        source: WbSource::new("makingrest-wb", "1.3.5", Provenance::RuntimeRead).with_run("r2"),
+        source: WbSource::new("makingrest-wb", "1.6.0", Provenance::RuntimeRead).with_run("r2"),
         evidence: Some("ev_2".into()),
         carried_from: None,
     })
