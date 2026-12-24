@@ -187,7 +187,7 @@ fn take_cap(tokens: &mut Vec<String>) -> Result<usize, ToolFailure> {
 }
 
 /// Options that name a file the helper only reads.
-const INPUTS: &[&str] = &[
+pub(crate) const INPUTS: &[&str] = &[
     "--file",
     "--binary",
     "--manifest",
@@ -208,84 +208,6 @@ fn names_state(guard: &StateGuard, tokens: &[String]) -> bool {
 }
 
 const GAME_FIX: &str = "write to the working directory, as in `--out build`; `build` without `--out` writes beside its spec. Game files are only read, by options such as `--binary` and `--file`";
-
-/// Options that name where the helper writes. `--to` is also what `db carry` reads.
-const OUTPUTS: &[&str] = &["--out", "--dest", "--to"];
-
-/// Options besides `INPUTS` that may name the selected game's folder: files and folders the
-/// helper reads, what it launches and where, and text that is not used as a path.
-const GAME_INPUTS: &[&str] = &[
-    "--spec",
-    "--template",
-    "--from",
-    "--pins",
-    "--stage",
-    "--leechcore",
-    "--fake-card",
-    "--dma-root",
-    "--exe",
-    "--workdir",
-    "--name",
-    "--module",
-    "--window",
-    "--overlay",
-    "--value",
-    "--query",
-    "--goal",
-];
-
-/// Whether a helper command could write to the selected game's folder: an argument that is
-/// not known to be only read names it, or a build without `--out` has its spec there.
-fn writes_game(guard: &GameGuard, tokens: &[String]) -> bool {
-    let Some((family, args)) = tokens.split_first() else {
-        return false;
-    };
-    let family = family.to_ascii_lowercase();
-    let mut args = args.iter().map(String::as_str);
-    let mut option = "";
-    let (mut spec, mut out) = (None, None);
-    while let Some(arg) = args.next() {
-        let (name, value) = match arg.split_once('=') {
-            Some((name, value)) if name.starts_with("--") => (name, value),
-            None if arg.starts_with("--") && arg != "--args" => {
-                option = arg;
-                continue;
-            }
-            _ if arg == "--args" => (arg, ""),
-            _ => (option, arg),
-        };
-        option = "";
-        // The rest is for the program that is launched.
-        if family == "launch" && name == "--args" {
-            let rest: Vec<&str> = std::iter::once(value).chain(args).collect();
-            return guard.is_output_of(&rest);
-        }
-        match name {
-            "--spec" => spec = Some(value),
-            "--out" => out = Some(value),
-            _ => {}
-        }
-        let read = INPUTS.contains(&name)
-            || GAME_INPUTS.contains(&name)
-            || (family == "db" && name == "--to")
-            // `dump <binary>`
-            || (family == "dump" && name.is_empty());
-        let written = if name == "--lua" {
-            guard.is_spelled_out_in(value)
-        } else {
-            // A plain word is only sure to be a path where one is expected.
-            (OUTPUTS.contains(&name) || value.contains(['/', '\\'])) && guard.holds(value)
-        };
-        if !read && written {
-            return true;
-        }
-    }
-    family == "build"
-        && out.is_none()
-        && spec
-            .and_then(|spec| Path::new(spec).parent())
-            .is_some_and(|dir| guard.holds(&dir.join("build").to_string_lossy()))
-}
 
 /// Splits a helper command into arguments with shell-like single and double quoting.
 /// Windows path backslashes stay literal; inside double quotes only quotes and backslashes
@@ -497,7 +419,7 @@ impl Tool for WorkbenchTool {
             return state_failure(&guard, "the command could write to").into();
         }
         if let Some(guard) = GameGuard::of(ctx)
-            && writes_game(&guard, &tokens)
+            && guard.helper_changes_game(&tokens)
         {
             return ToolFailure::new("GameReadOnly", guard.refusal(), GAME_FIX).into();
         }
