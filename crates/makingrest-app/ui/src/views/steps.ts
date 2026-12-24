@@ -394,11 +394,15 @@ export class Timeline {
         const passed = d.passed === true;
         // Before the first step a check is meant to fail: the work is what makes it pass.
         const baseline = !passed && d.trigger === "start";
-        const what = passed ? "passed" : baseline ? "not passing yet, as expected before the work"
+        const what = d.already_passing ? "passes, but did before the work, so it shows nothing" : passed ? "passed" : baseline ? "not passing yet, as expected before the work"
           : d.timed_out ? "failed, timed out" : d.visual ? "failed" : `failed, exit ${d.exit_code}`;
-        return this.row(e, "check", passed ? ".good" : baseline ? "" : ".bad.problem", `Check #${d.task ?? ""} ${what}`,
+        return this.row(e, "check", d.already_passing ? "" : passed ? ".good" : baseline ? "" : ".bad.problem", `Check #${d.task ?? ""} ${what}`,
           h("div.text", String(d.check || "")), !passed && d.output ? h("pre", String(d.output)) : null);
       }
+      case "check_updated":
+        return this.row(e, "check", "", `Check #${d.task ?? ""} changed, it was ${d.problem || "wrong"}`,
+          h("div.text", String(d.reason || "")),
+          h("pre", `- ${d.old?.command ?? ""}\n+ ${d.new?.command ?? ""}`));
       case "checkpoint":
         return this.row(e, "runtime", "", d.task ? `Checkpoint after check #${d.task}` : "Checkpoint at the start",
           d.git_commit ? h("div.text.mono", `git ${String(d.git_commit).slice(0, 10)}`) : null);

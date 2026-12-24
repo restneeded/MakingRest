@@ -78,6 +78,9 @@ while ($null -ne ($__mr_line = $__mr_reader.ReadLine())) {
   foreach ($__mr_k in @($__mr_env.Keys)) {
     if ([Environment]::GetEnvironmentVariable($__mr_k) -cne $__mr_env[$__mr_k]) { [Environment]::SetEnvironmentVariable($__mr_k, $__mr_env[$__mr_k]) }
   }
+  # An idle host must not keep the folder open, or a worktree a command ran in cannot be removed.
+  Set-Location -LiteralPath $PSHOME
+  [Environment]::CurrentDirectory = $PSHOME
   [Console]::Out.Flush()
   [Console]::Out.Write("`n<<mr-end-$Token-$__mr_id>>`n")
   [Console]::Out.Flush()

@@ -52,10 +52,10 @@ use crate::usage::{TokenTotals, totals_from_events};
 use crate::worktree::{file_hash, largest_since, newest_change, tree_hash, tree_size};
 use makingrest_control::StopSignal;
 use makingrest_goal::{
-    GoalContract, Proof, Requirement, RequirementStatus, RunStatus, StoreError, TaskStatus,
-    TaskStore, Verdict, Verifier, add_worktree, apply_patch, changed_files, commit_checkpoint,
-    diff as git_diff, diff_commits, init_repo, is_git_repo, patch_is_applied, remove_worktree,
-    repo_root, rollback_to, run_verifier, snapshot,
+    CheckUpdate, GoalContract, Proof, Requirement, RequirementStatus, RunStatus, StoreError,
+    TaskStatus, TaskStore, Verdict, Verifier, add_worktree, apply_patch, changed_files,
+    commit_checkpoint, diff as git_diff, diff_commits, init_repo, is_git_repo, patch_is_applied,
+    remove_worktree, repo_root, rollback_to, run_verifier, snapshot,
 };
 use makingrest_memory::Verdict as AttemptVerdict;
 use makingrest_memory::{
@@ -87,6 +87,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 type CoupledPairs = Vec<(Vec<String>, Vec<String>)>;
 
 pub const VERIFY_TOOL: &str = "verify";
+pub const UPDATE_CHECK_TOOL: &str = "update_check";
 pub const NOTE_TOOL: &str = "memory_note";
 pub const SEARCH_TOOL: &str = "memory_search";
 /// Claims the finish audit sends back for more work before the person is asked instead.
@@ -638,13 +639,10 @@ struct RunState {
     delegations: Vec<Delegation>,
     /// Questions this executor run asked the planner with `ask_planner`.
     planner_questions: u32,
-    /// Checks a planner handed out that ran before the handoff and could pass, so they
-    /// are not run again before the next one.
+    /// This executor's checks, by number, that passed before it had done anything. Such a
+    /// check shows nothing about the work, so it does not count until it is changed.
     #[serde(default)]
-    checks_tried: Vec<String>,
-    /// Check lists already refused once for passing before any work; the planner meant them.
-    #[serde(default)]
-    passing_checks_allowed: Vec<String>,
+    passed_at_start: Vec<u32>,
     /// Claims the finish audit has sent back since the person last said something.
     audit_rejections: u32,
     /// Audits made without a claim since then.
@@ -887,8 +885,40 @@ fn runtime_specs(with_checks: bool) -> Vec<ToolSpec> {
             description: "Run the goal's open checks now and see which pass. If every check passes and the run's results show everything the goal asks for, the run ends as done.".into(),
             parameters: json!({"type": "object", "properties": {}, "additionalProperties": false}),
         });
+        specs.push(ToolSpec {
+            name: UPDATE_CHECK_TOOL.into(),
+            description: "Change the command of one of the goal's checks when the check itself is wrong: it is malformed and can never pass, or it is stale, because it already passed before the work or tests something that has since been renamed, moved, or dropped. The new check must still show the same thing is done. It is not for a check that fails because the work is not done. The old check, the new one, and your reason are kept in the run's history for whoever reviews it.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "check": {"type": "integer", "description": "The check's number, as in #1."},
+                    "command": {"type": "string", "description": "The new command, in the shell the shell tool runs. It passes when it exits with `expect_exit`."},
+                    "problem": {"type": "string", "enum": ["malformed", "stale"], "description": "malformed: it cannot pass however good the work is. stale: it no longer tests the work, or never did."},
+                    "reason": {"type": "string", "description": "What is wrong with the check as it is, and why the new one shows the same thing."},
+                    "expect_exit": {"type": "integer", "description": "The exit code that passes. Left out, it stays as it was."}
+                },
+                "required": ["check", "command", "problem", "reason"],
+                "additionalProperties": false
+            }),
+        });
     }
     specs
+}
+
+/// What a check's open failure is kept under. Another command is another failure.
+fn check_key(task: u32, verifier: &Verifier) -> String {
+    format!("verify #{task}: {}", verifier.describe())
+}
+
+/// How a refusal over a handoff's checks ends.
+const HAND_OUT_AGAIN: &str = "Then hand it out again.";
+
+/// A check that passes when `command` exits with 0.
+fn exits_well(command: &str) -> Verifier {
+    Verifier::Command {
+        command: command.to_string(),
+        expect_exit: 0,
+    }
 }
 
 fn flatten(text: &str, max: usize) -> String {
@@ -1695,6 +1725,9 @@ struct Supervisor<'a> {
     step_learned: bool,
     /// Set when the last check verdict was reused instead of run. See checkmemo.
     check_reused: std::cell::Cell<bool>,
+    /// In the last round of checks, all that kept them from passing was that some passed
+    /// before the executor had done anything.
+    only_unproven: bool,
     steps: u32,
     tool_calls: u32,
     session_start: Instant,
@@ -1748,6 +1781,15 @@ pub fn start_run(
     contract
         .validate()
         .map_err(|e| SupervisorError::Setup(e.to_string()))?;
+    for check in &contract.criteria {
+        if let Some(why) = makingrest_goal::syntax_problem(&check.verifier) {
+            return Err(SupervisorError::Setup(format!(
+                "check #{} ({}) cannot be read by the shell: {why}",
+                check.id,
+                check.verifier.describe()
+            )));
+        }
+    }
     // An executor's run shares the planner's folder, and the planner already keeps it
     // marked as live.
     let child = settings.executor_of.is_some();
@@ -1892,6 +1934,10 @@ pub fn start_run(
             sup.pending_notes.push(format!(
                 "Before you started, the runtime ran the checks.\n{report}"
             ));
+            // A kill before the first step's save must not lose which ones passed.
+            if !sup.state.passed_at_start.is_empty() {
+                sup.save()?;
+            }
         }
     }
     if early.is_none() {
@@ -1954,6 +2000,17 @@ pub fn resume_run(
     max_steps: Option<u32>,
     max_wall_secs: Option<u64>,
 ) -> Result<SupervisedReport, SupervisorError> {
+    // A check's change is logged before it is stored, so a kill in between is made good.
+    let mut late_updates = Vec::new();
+    for event in events.iter().filter(|e| e.kind == EventKind::CheckUpdated) {
+        if let Ok(mut update) = serde_json::from_value::<CheckUpdate>(event.data.clone()) {
+            update.event_seq = event.seq;
+            update.at_ms = event.at_ms;
+            if services.tasks.update_check(run_id, &update)? {
+                late_updates.push(update.task);
+            }
+        }
+    }
     let record = services
         .tasks
         .run(run_id)?
@@ -1984,6 +2041,9 @@ pub fn resume_run(
     // A run from before the ledger gets one now.
     let derived = settings.executor_of.is_none() && contract.ensure_requirements();
     let mut state: RunState = serde_json::from_value(record.state.clone()).unwrap_or_default();
+    state
+        .passed_at_start
+        .retain(|id| !late_updates.contains(id));
     if settings.game_id.is_some() && settings.game_id != state.game_id {
         state.game_id = if settings.game_id.as_deref() == Some("none") {
             None
@@ -2304,6 +2364,7 @@ impl<'a> Supervisor<'a> {
             seen_actions: Default::default(),
             step_learned: false,
             check_reused: std::cell::Cell::new(false),
+            only_unproven: false,
             steps: 0,
             tool_calls: 0,
             session_start: Instant::now(),
@@ -3253,10 +3314,24 @@ impl<'a> Supervisor<'a> {
     }
 
     fn finish(mut self, early: Option<Outcome>) -> Result<SupervisedReport, SupervisorError> {
-        let outcome = match early {
+        let mut outcome = match early {
             Some(outcome) => outcome,
             None => self.drive()?,
         };
+        // The person sees which checks are not the ones the run started with. An
+        // executor's planner is told in its report.
+        if self.audited()
+            && let Outcome::Verified { summary: text } | Outcome::NeedsReview { report: text } =
+                &mut outcome
+        {
+            let changes = self.tasks.check_updates(&self.run_id)?;
+            if !changes.is_empty() {
+                text.push_str("\n\nChecks changed during the run:");
+                for change in &changes {
+                    text.push_str(&format!("\n- {}", change.describe()));
+                }
+            }
+        }
         // An executor's run borrows the planner's desktop, which stays open for it.
         if self.settings.executor_of.is_none()
             && let Some(desktop) = self.desktop.as_deref_mut()
@@ -3785,6 +3860,9 @@ impl<'a> Supervisor<'a> {
                     VERIFY_TOOL if !self.contract.criteria.is_empty() => {
                         ended = self.verify_tool(step, call)?;
                     }
+                    UPDATE_CHECK_TOOL if !self.contract.criteria.is_empty() => {
+                        self.update_check_tool(step, call)?;
+                    }
                     NOTE_TOOL => self.note_tool(step, call)?,
                     SEARCH_TOOL => self.search_tool(step, call)?,
                     PLAN_TOOL if self.executor.is_some() => self.plan_tool(step, call)?,
@@ -4169,12 +4247,13 @@ impl<'a> Supervisor<'a> {
             )?;
             return Ok(None);
         }
-        if let Some(problem) = self.broken_checks(&ask.checks)? {
-            self.answer(step, call, false, &problem, json!({}))?;
-            return Ok(None);
-        }
-        if let Some(problem) = self.checks_already_pass(&ask.checks) {
-            self.answer(step, call, false, &problem, json!({}))?;
+        // The executor works in the planner's own folder, so its checks are tested there.
+        if let Some(problem) = self
+            .checks_written_wrong(&ask.checks)
+            .or_else(|| self.baseline_problem(&ask.checks, self.ctx, "the working directory"))
+        {
+            let content = format!("not handed out: {problem} {HAND_OUT_AGAIN}");
+            self.answer(step, call, false, &content, json!({}))?;
             return Ok(None);
         }
         if let Some(problem) = self.repeats_a_failure(&ask.task) {
@@ -4323,6 +4402,12 @@ impl<'a> Supervisor<'a> {
                 output: t.last_output,
             })
             .collect();
+        let changed_checks: Vec<String> = self
+            .tasks
+            .check_updates(&child_id)?
+            .iter()
+            .map(CheckUpdate::describe)
+            .collect();
         let (changed, diff) = if is_git_repo(&self.ctx.workdir) {
             (
                 changed_files(&self.ctx.workdir).ok(),
@@ -4344,6 +4429,7 @@ impl<'a> Supervisor<'a> {
             detail: report.outcome.detail(),
             steps: report.steps,
             checks: &checks,
+            changed_checks: &changed_checks,
             changed: changed.as_deref(),
             diff: diff.as_deref(),
             asked: child_state.planner_questions,
@@ -4555,9 +4641,18 @@ impl<'a> Supervisor<'a> {
         }
         self.refused_handoff = None;
         self.state.vague_streak = 0;
-        let all_checks: Vec<String> = asks.iter().flat_map(|a| a.checks.clone()).collect();
-        if let Some(problem) = self.broken_checks(&all_checks)? {
-            self.answer(step, call, false, &problem, json!({}))?;
+        // What is plainly wrong is told before any copy of the repository is made.
+        let wrong: Vec<String> = asks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ask)| {
+                let problem = self.checks_written_wrong(&ask.checks)?;
+                Some(format!("Task {}: {problem}", i + 1))
+            })
+            .collect();
+        if !wrong.is_empty() {
+            let content = format!("not handed out: {}\n{HAND_OUT_AGAIN}", wrong.join("\n"));
+            self.answer(step, call, false, &content, json!({}))?;
             return Ok(None);
         }
         let remaining = self.max_wall().saturating_sub(self.elapsed());
@@ -4606,16 +4701,97 @@ impl<'a> Supervisor<'a> {
         let trees = std::path::absolute(&trees).unwrap_or(trees);
         // Worktrees an earlier session of this run left when it was killed take room
         // and would collide with the new ones.
-        if let Some((top, _, _)) = &repo
-            && let Ok(entries) = std::fs::read_dir(&trees)
-        {
-            for entry in entries.filter_map(Result::ok) {
-                let path = entry.path();
-                if remove_worktree(top, &path).is_err() {
-                    let _ = std::fs::remove_dir_all(&path);
+        let clear_trees = || {
+            if let Some((top, _, _)) = &repo
+                && let Ok(entries) = std::fs::read_dir(&trees)
+            {
+                for entry in entries.filter_map(Result::ok) {
+                    let path = entry.path();
+                    if remove_worktree(top, &path).is_err() {
+                        let _ = std::fs::remove_dir_all(&path);
+                    }
                 }
             }
+        };
+        clear_trees();
+
+        /// Where one task's executor will work.
+        struct Place {
+            number: u32,
+            run_id: String,
+            /// Its worktree; none when it works in the project folder itself.
+            tree: Option<PathBuf>,
+            workdir: PathBuf,
+            copied: Result<(), String>,
         }
+        let mut places: Vec<Place> = Vec::new();
+        for _ in &asks {
+            let mut number = (self.state.delegations.len() + places.len()) as u32 + 1;
+            let mut run_id = format!("{}-x{number}", self.run_id);
+            while self.tasks.run(&run_id)?.is_some()
+                || self.state.delegations.iter().any(|d| d.run_id == run_id)
+                || places.iter().any(|p| p.run_id == run_id)
+            {
+                number += 1;
+                run_id = format!("{}-x{number}", self.run_id);
+            }
+            let tree = repo.as_ref().map(|_| trees.join(format!("x{number}")));
+            places.push(Place {
+                number,
+                run_id,
+                workdir: match &tree {
+                    Some(tree) => parallel::workdir_in(tree, &prefix),
+                    None => workdir.clone(),
+                },
+                copied: match (&repo, &tree) {
+                    (Some((top, _, base)), Some(tree)) => {
+                        add_worktree(top, tree, base).map_err(|e| e.to_string())
+                    }
+                    _ => Ok(()),
+                },
+                tree,
+            });
+        }
+        // Each task's checks are tested in the copy its executor gets: what passes or runs
+        // in the planner's folder may not there, and the other way round.
+        let mut wrong = Vec::new();
+        for (i, (ask, place)) in asks.iter().zip(&places).enumerate() {
+            if self.stop_requested() {
+                clear_trees();
+                self.answer(
+                    step,
+                    call,
+                    false,
+                    "not run: the run was asked to stop",
+                    json!({"stopped": true}),
+                )?;
+                return Ok(Some(Self::stopped()));
+            }
+            if place.copied.is_err() {
+                continue;
+            }
+            let mut ctx = self.ctx.clone();
+            ctx.workdir = place.workdir.clone();
+            let whose = if place.tree.is_some() {
+                "this executor's own copy of the repository, which leaves out files git ignores"
+            } else {
+                "the working directory"
+            };
+            if let Some(problem) = self.baseline_problem(&ask.checks, &ctx, whose) {
+                wrong.push(format!("Task {}: {problem}", i + 1));
+            }
+        }
+        if !wrong.is_empty() {
+            clear_trees();
+            let content = format!(
+                "none of the tasks was handed out: {}\n{HAND_OUT_AGAIN}",
+                wrong.join("\n")
+            );
+            self.answer(step, call, false, &content, json!({}))?;
+            return Ok(None);
+        }
+        // Testing the checks took some of the time that was left.
+        let remaining = self.max_wall().saturating_sub(self.elapsed());
 
         struct Child {
             number: u32,
@@ -4643,7 +4819,7 @@ impl<'a> Supervisor<'a> {
             .map(|a| (clip_line(bare_task(&a.task), 80), a.owns.clone()))
             .collect();
         // Each task's checks were filled in from its plan step before the pre-flight.
-        for (index, mut ask) in asks.into_iter().enumerate() {
+        for (index, (mut ask, place)) in asks.into_iter().zip(places).enumerate() {
             let beside: Vec<(String, Vec<String>)> = areas
                 .iter()
                 .enumerate()
@@ -4665,19 +4841,13 @@ impl<'a> Supervisor<'a> {
                     keep_out.push(path.clone());
                 }
             }
-            let mut number = self.state.delegations.len() as u32 + 1;
-            let mut run_id = format!("{}-x{number}", self.run_id);
-            while self.tasks.run(&run_id)?.is_some()
-                || self.state.delegations.iter().any(|d| d.run_id == run_id)
-            {
-                number += 1;
-                run_id = format!("{}-x{number}", self.run_id);
-            }
-            let tree = repo.as_ref().map(|_| trees.join(format!("x{number}")));
-            let child_workdir = match &tree {
-                Some(tree) => parallel::workdir_in(tree, &prefix),
-                None => workdir.clone(),
-            };
+            let Place {
+                number,
+                run_id,
+                tree,
+                workdir: child_workdir,
+                copied,
+            } = place;
             self.state.delegations.push(Delegation {
                 number,
                 run_id: run_id.clone(),
@@ -4704,11 +4874,7 @@ impl<'a> Supervisor<'a> {
                 stop_file: None,
                 person_stopped: false,
             };
-            let copied = match (&repo, &tree) {
-                (Some((top, _, base)), Some(tree)) => add_worktree(top, tree, base),
-                _ => Ok(()),
-            };
-            let started = copied.map_err(|e| e.to_string()).and_then(|()| {
+            let started = copied.and_then(|()| {
                 launcher.launch(&ExecutorLaunch {
                     run_id,
                     number,
@@ -4938,6 +5104,7 @@ impl<'a> Supervisor<'a> {
                 detail: detail.as_deref(),
                 steps: summary.steps,
                 checks: &checks,
+                changed_checks: &summary.changed_checks,
                 changed: None,
                 diff: Some(patch.as_str()),
                 asked: summary.asked,
@@ -5072,69 +5239,209 @@ impl<'a> Supervisor<'a> {
         ));
     }
 
-    /// Runs each check the planner wrote that has not run yet, once, before the work is
-    /// handed out. A check that cannot pass whatever the executor does (a program or
-    /// module that is not installed, a syntax error in the check) would only burn the
-    /// executor's steps, so the handoff is refused with what the check printed.
-    fn broken_checks(&mut self, checks: &[String]) -> Result<Option<String>, SupervisorError> {
-        let timeout = Duration::from_secs(self.settings.verify_timeout_secs.clamp(1, 60));
-        for command in checks {
-            let refused = self.ctx.check_command(command).err();
-            if let Some(why) = delegate::check_pitfall(command).or(refused) {
-                return Ok(Some(format!(
-                    "not handed out: the check `{command}` cannot pass as written, because {why}. Fix the check, then hand the task out again."
-                )));
-            }
-            if self.state.checks_tried.contains(command) {
-                continue;
-            }
-            let verifier = makingrest_goal::Verifier::Command {
-                command: command.clone(),
-                expect_exit: 0,
-            };
-            let Ok(verdict) = self.run_check(&verifier, timeout) else {
-                continue;
-            };
-            let output = redact(&verdict.output).as_str().to_string();
-            if !verdict.passed
-                && let Some(why) = delegate::broken_check(command, &output)
-            {
-                return Ok(Some(format!(
-                    "not handed out: the check `{command}` cannot pass as written, because {why}. It printed:\n```\n{}\n```\nWrite a check that works here (how the project runs its tests; delegate a short task to find out if you do not know), then hand the task out again.",
-                    tail(&output, 800)
-                )));
-            }
-            self.state.checks_tried.push(command.clone());
-        }
-        Ok(None)
+    /// What is wrong with how a check is written, seen without running it.
+    fn written_wrong(&self, verifier: &Verifier) -> Option<String> {
+        let Verifier::Command { command, .. } = verifier else {
+            return None;
+        };
+        delegate::check_pitfall(command)
+            .or_else(|| self.ctx.check_command(command).err())
+            .or_else(|| {
+                makingrest_goal::syntax_problem(verifier)
+                    .map(|why| format!("the shell cannot read it: {}", tail(&why, 400)))
+            })
     }
 
-    /// A task whose checks all pass before it starts would end as verified without the
-    /// executor doing anything. It is refused once, so the planner writes checks that show
-    /// the work was done; handed out again with the same checks, it goes through.
-    fn checks_already_pass(&mut self, checks: &[String]) -> Option<String> {
-        if checks.is_empty() {
-            return None;
-        }
-        let key = checks.join("\n");
-        if self.state.passing_checks_allowed.contains(&key) {
-            return None;
-        }
+    /// The first of a handoff's checks that is written wrong, and why.
+    fn checks_written_wrong(&self, checks: &[String]) -> Option<String> {
+        checks.iter().find_map(|command| {
+            let why = self.written_wrong(&exits_well(command))?;
+            Some(format!(
+                "the check `{command}` cannot pass as written, because {why}. Fix the check."
+            ))
+        })
+    }
+
+    /// Runs a handoff's checks before the work, in the folder its executor will work in,
+    /// and says what is wrong with them.
+    ///
+    /// A check that cannot pass whatever the executor does (a program or module that is not
+    /// installed, a syntax error in its own code) would only burn the executor's steps. One
+    /// that passes already shows nothing, however often it passes afterwards, so it has to
+    /// be changed: the same check is refused again.
+    fn baseline_problem(
+        &self,
+        checks: &[String],
+        ctx: &ToolContext,
+        place: &str,
+    ) -> Option<String> {
         let timeout = Duration::from_secs(self.settings.verify_timeout_secs.clamp(1, 60));
-        let all_pass = checks.iter().all(|command| {
-            let verifier = makingrest_goal::Verifier::Command {
-                command: command.clone(),
-                expect_exit: 0,
+        let mut passing = Vec::new();
+        for command in checks {
+            let verdict = self.run_check_in(ctx, &exits_well(command), timeout);
+            // This verdict is not logged, so neither is that it was reused.
+            self.check_reused.set(false);
+            let Ok(verdict) = verdict else {
+                continue;
             };
-            self.run_check(&verifier, timeout).is_ok_and(|v| v.passed)
-        });
-        if !all_pass {
-            return None;
+            if verdict.passed {
+                passing.push(format!("`{command}`"));
+                continue;
+            }
+            let output = redact(&verdict.output).as_str().to_string();
+            if let Some(why) = delegate::broken_check(command, &output) {
+                return Some(format!(
+                    "the check `{command}` cannot pass as written, because {why}. It ran in {place} and printed:\n```\n{}\n```\nWrite a check that works there (how the project runs its tests; delegate a short task to find out if you do not know).",
+                    tail(&output, 800)
+                ));
+            }
         }
-        self.state.passing_checks_allowed.push(key);
-        Some(
-            "not handed out: every check for this task already passes, so the executor would end at once as verified without doing anything. Give checks that fail now and pass only once the work is done (for example a test, a build, or a search for the new code), or leave checks out for a look-around task. Hand it out again with the same checks only if they are what you mean.".to_string(),
-        )
+        (!passing.is_empty()).then(|| {
+            format!(
+                "before any work, {} already passes in {place}. A check that passes now cannot show that the work was done, so it has to be changed. Write one that fails now and passes only once the work is done (for example a test of the new behaviour, or a search for the new code), or leave it out. To also guard something that works today, put both in one check.",
+                passing.join(" and ")
+            )
+        })
+    }
+
+    /// Handles `update_check`: changes a check that is written wrong or that no longer
+    /// tests the work. The change is logged with its reason before it is made, what the
+    /// check was stays in the run's history, and the new one is open until it passes.
+    fn update_check_tool(&mut self, step: u32, call: &ToolCall) -> Result<(), SupervisorError> {
+        self.log_call(step, call)?;
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        let (mut update, verdict) = match self.read_check_update(step, &args) {
+            Ok(read) => read,
+            Err(message) => {
+                let content = format!("the check was not changed: {message}");
+                return self
+                    .answer(step, call, false, &content, json!({}))
+                    .map(|_| ());
+            }
+        };
+        let mut data =
+            serde_json::to_value(&update).map_err(|e| SupervisorError::Setup(e.to_string()))?;
+        data["problem"] = args["problem"].clone();
+        data["passes_now"] = json!(verdict.passed);
+        update.event_seq = self.event(EventKind::CheckUpdated, data)?;
+        update.at_ms = UNIX_EPOCH
+            .elapsed()
+            .map_or(0, |since| since.as_millis() as u64);
+        self.tasks.update_check(&self.run_id, &update)?;
+        if let Some(criterion) = self
+            .contract
+            .criteria
+            .iter_mut()
+            .find(|c| c.id == update.task)
+        {
+            criterion.replace(update.new.clone());
+        }
+        self.state.passed_at_start.retain(|id| *id != update.task);
+        // How the old check failed is no longer something to fix.
+        let old_key = check_key(update.task, &update.old);
+        self.state.open_failures.retain(|f| f.key != old_key);
+        self.save()?;
+        let now = if verdict.passed {
+            "It passes as things stand.".to_string()
+        } else {
+            format!(
+                "It does not pass yet:\n{}",
+                tail(redact(&verdict.output).as_str(), CHECK_OUTPUT_SHOWN)
+            )
+        };
+        self.answer(
+            step,
+            call,
+            true,
+            &format!(
+                "Check #{} is now {}. {now}\nThe change and your reason are in the run's history. The runtime runs the check again before the run can end.",
+                update.task,
+                update.new.describe()
+            ),
+            json!({"check": update.task}),
+        )?;
+        Ok(())
+    }
+
+    /// Reads an `update_check` call and tries the new check. An error says why the check
+    /// stays as it is.
+    fn read_check_update(&self, step: u32, args: &Value) -> Result<(CheckUpdate, Verdict), String> {
+        let criteria = &self.contract.criteria;
+        let number = match &args["check"] {
+            Value::String(text) => text.trim().trim_start_matches('#').parse().ok(),
+            other => other.as_u64(),
+        };
+        let Some(criterion) = criteria.iter().find(|c| Some(c.id as u64) == number) else {
+            let have: Vec<String> = criteria
+                .iter()
+                .map(|c| format!("#{} {}", c.id, c.verifier.describe()))
+                .collect();
+            return Err(format!(
+                "`check` must be the number of one of the run's checks: {}",
+                have.join("; ")
+            ));
+        };
+        if !matches!(str_arg(args, "problem"), "malformed" | "stale") {
+            return Err("`problem` must be `malformed` or `stale`. A check that fails because the work is not done stays".into());
+        }
+        let reason = str_arg(args, "reason").trim();
+        if reason.is_empty() {
+            return Err("give `reason`: what is wrong with the check as it is, and why the new one shows the same thing".into());
+        }
+        let Verifier::Command { expect_exit, .. } = &criterion.verifier else {
+            return Err("only a check that runs a command can be changed".into());
+        };
+        let command = delegate::plain_check(str_arg(args, "command").trim());
+        if command.is_empty() {
+            return Err("give `command`: the new command".into());
+        }
+        let expect_exit = match &args["expect_exit"] {
+            Value::Null => *expect_exit,
+            given => given
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or("`expect_exit` must be an exit code")?,
+        };
+        let new = Verifier::Command {
+            command: command.clone(),
+            expect_exit,
+        };
+        if new == criterion.verifier {
+            return Err("the new check is the same as the old one".into());
+        }
+        if let Some(why) = self.written_wrong(&new) {
+            return Err(format!("`{command}` cannot pass as written, because {why}"));
+        }
+        let timeout = Duration::from_secs(self.settings.verify_timeout_secs);
+        let verdict = self
+            .run_check(&new, timeout)
+            .map_err(|e| format!("`{command}` could not be run: {e}"))?;
+        self.check_reused.set(false);
+        if !verdict.passed
+            && let Some(why) = delegate::broken_check(&command, &verdict.output)
+        {
+            return Err(format!(
+                "`{command}` cannot pass as written, because {why}. It printed:\n{}",
+                tail(redact(&verdict.output).as_str(), 800)
+            ));
+        }
+        if verdict.passed && !self.audited() && self.state.last_progress == 0 {
+            return Err(format!(
+                "`{command}` passes already and you have changed nothing yet, so it could not show that the work was done. Write one that fails until it is"
+            ));
+        }
+        Ok((
+            CheckUpdate {
+                task: criterion.id,
+                step,
+                old: criterion.verifier.clone(),
+                new,
+                reason: redact(reason).as_str().to_string(),
+                event_seq: 0,
+                at_ms: 0,
+            },
+            verdict,
+        ))
     }
 
     fn finish_delegation(
@@ -5244,6 +5551,17 @@ impl<'a> Supervisor<'a> {
         let (all, report) = self.verify("claim", true)?;
         if all {
             return self.settle_by_audit(claim_id, summary, changed_at, round);
+        }
+        // Only checks that passed before the work are in the way. The executor is asked to
+        // change them, and if it does not, its planner decides: the work is not verified.
+        if self.only_unproven {
+            if self.state.audit_rejections >= AUDIT_REJECTIONS {
+                self.tasks.settle_claim(claim_id, "needs_review")?;
+                return Ok(Some(Outcome::NeedsReview {
+                    report: format!("{summary}\n\nNot verified:\n{report}"),
+                }));
+            }
+            self.state.audit_rejections += 1;
         }
         self.tasks.settle_claim(claim_id, "rejected")?;
         self.pending_notes.push(format!(
@@ -5572,12 +5890,13 @@ impl<'a> Supervisor<'a> {
         let mut lines = Vec::new();
         let mut all = true;
         let baseline = trigger == "start";
+        let (mut failed, mut unproven) = (false, false);
         for task in self.tasks.tasks(&self.run_id)? {
             if task.status == TaskStatus::Verified && !include_verified {
                 lines.push(format!("#{} {}: passed earlier", task.id, task.description));
                 continue;
             }
-            let key = format!("verify #{}: {}", task.id, task.verifier.describe());
+            let key = check_key(task.id, &task.verifier);
             let visual = matches!(task.verifier, Verifier::Visual { .. });
             let (verdict, visual_detail) = if visual {
                 self.run_visual(&task.verifier)
@@ -5611,7 +5930,24 @@ impl<'a> Supervisor<'a> {
             if visual {
                 data["visual"] = visual_detail;
             }
+            // An executor's check that passed before the work says nothing about it.
+            if baseline && verdict.passed && !self.audited() {
+                self.state.passed_at_start.push(task.id);
+            }
+            let already = verdict.passed && self.state.passed_at_start.contains(&task.id);
+            if already {
+                data["already_passing"] = json!(true);
+            }
             let seq = self.event(EventKind::Verification, data)?;
+            if already {
+                all = false;
+                unproven = true;
+                lines.push(format!(
+                    "#{} {}: passes, but it passed before any work was done, so it does not show the work. Change it with {UPDATE_CHECK_TOOL} to one that does",
+                    task.id, task.description
+                ));
+                continue;
+            }
             let observed = (!verdict.passed).then(|| match &task.verifier {
                 // A visual verdict's wording changes from run to run, so its fingerprint
                 // is the check itself: the same check failing again is the same failure.
@@ -5659,6 +5995,7 @@ impl<'a> Supervisor<'a> {
                 }
                 Some(fp) => {
                     all = false;
+                    failed = true;
                     self.state.capture.on_check_failed(step, task.id);
                     if task.status == TaskStatus::Verified {
                         self.tasks.set_task_status(
@@ -5702,6 +6039,7 @@ impl<'a> Supervisor<'a> {
                 }
             }
         }
+        self.only_unproven = unproven && !failed;
         self.criterion_changed()?;
         Ok((all, lines.join("\n")))
     }
@@ -5715,10 +6053,21 @@ impl<'a> Supervisor<'a> {
         verifier: &Verifier,
         timeout: Duration,
     ) -> Result<Verdict, makingrest_goal::VerifyError> {
+        self.run_check_in(self.ctx, verifier, timeout)
+    }
+
+    /// [`run_check`](Self::run_check) in the folder of `ctx`, which is another one for an
+    /// executor that will work in its own copy.
+    fn run_check_in(
+        &self,
+        ctx: &ToolContext,
+        verifier: &Verifier,
+        timeout: Duration,
+    ) -> Result<Verdict, makingrest_goal::VerifyError> {
         // A check runs without the shell tool, so what that refuses is refused here: no
         // check may change goals.db or any other of MakingRest's own data.
         if let Verifier::Command { command, .. } = verifier
-            && let Err(why) = self.ctx.check_command(command)
+            && let Err(why) = ctx.check_command(command)
         {
             return Ok(Verdict {
                 passed: false,
@@ -5748,24 +6097,24 @@ impl<'a> Supervisor<'a> {
                         || (command.contains("MAKINGREST_WB") && command.contains("verify"))
             );
         if dynamic {
-            return run_verifier(verifier, &self.ctx.workdir, timeout);
+            return run_verifier(verifier, &ctx.workdir, timeout);
         }
         let key = match verifier {
             Verifier::Command { .. } => Some(verifier.describe()),
             _ => None,
         };
         let Some(key) = key else {
-            return run_verifier(verifier, &self.ctx.workdir, timeout);
+            return run_verifier(verifier, &ctx.workdir, timeout);
         };
-        let tree = crate::checkmemo::fingerprint(&self.ctx.workdir);
-        if let Some(verdict) = crate::checkmemo::reuse(&self.ctx.workdir, &key, &tree) {
+        let tree = crate::checkmemo::fingerprint(&ctx.workdir);
+        if let Some(verdict) = crate::checkmemo::reuse(&ctx.workdir, &key, &tree) {
             self.check_reused.set(true);
             return Ok(verdict);
         }
         let generation = crate::checkmemo::generation();
-        let result = run_verifier(verifier, &self.ctx.workdir, timeout);
+        let result = run_verifier(verifier, &ctx.workdir, timeout);
         if let Ok(verdict) = &result {
-            crate::checkmemo::keep(&self.ctx.workdir, &key, tree, generation, verdict);
+            crate::checkmemo::keep(&ctx.workdir, &key, tree, generation, verdict);
         }
         result
     }
@@ -12733,40 +13082,433 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_task_whose_checks_already_pass_is_refused_once() {
-        let mut h = Harness::new();
-        let contract = GoalContract::new("look around", 30, 600);
-        let passing = if cfg!(windows) { "exit 0" } else { "true" };
-        let task = json!({"task": "Survey the project.", "checks": [passing]});
-        let mut planner = script(json!([
-            call("delegate", task.clone()),
-            call("delegate", task),
-            call("finish", json!({"summary": "surveyed"})),
-        ]));
-        let mut executor = script(json!([call("finish", json!({"summary": "looked"}))]));
-        h.start_planning(&mut planner, &mut executor, contract);
-        let results: Vec<Value> = h
-            .events(EventKind::ToolResult)
+    /// A command that passes, whatever the work.
+    fn always_passes() -> &'static str {
+        if cfg!(windows) { "exit 0" } else { "true" }
+    }
+
+    /// A command the shell cannot parse.
+    fn unreadable() -> &'static str {
+        if cfg!(windows) {
+            "if (Test-Path done.txt { exit 0 }"
+        } else {
+            "if [ -f done.txt ; then"
+        }
+    }
+
+    fn results_of(h: &Harness, tool: &str) -> Vec<(bool, String)> {
+        h.events(EventKind::ToolResult)
             .into_iter()
-            .filter(|r| r["name"] == "delegate")
-            .cloned()
+            .filter(|r| r["name"] == tool)
+            .map(|r| {
+                (
+                    r["ok"] == true,
+                    r["content"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// Settings of an executor's run, without its planner's.
+    fn as_executor() -> SupervisorSettings {
+        let mut s = settings();
+        s.executor_of = Some(ExecutorOf {
+            run: "plan".into(),
+            number: 1,
+            planner: None,
+        });
+        s
+    }
+
+    fn change_check(command: &str, reason: &str) -> Value {
+        call(
+            "update_check",
+            json!({"check": 1, "command": command, "problem": "stale", "reason": reason}),
+        )
+    }
+
+    #[test]
+    fn a_handoff_with_a_check_that_passes_already_is_refused_until_it_is_changed() {
+        let mut h = Harness::new();
+        let contract = GoalContract::new("create done.txt", 30, 600);
+        let task = |checks: Value| json!({"task": "Create done.txt.", "checks": checks});
+        let mut planner = script(json!([
+            call("delegate", task(json!([always_passes()]))),
+            // The same again is no better, and nor is one that passes beside one that fails.
+            call("delegate", task(json!([always_passes()]))),
+            call(
+                "delegate",
+                task(json!([file_exists_check(), always_passes()]))
+            ),
+            call("delegate", task(json!([unreadable()]))),
+            call("delegate", task(json!([file_exists_check()]))),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        let mut executor = script(json!([
+            call("write_file", json!({"path": "done.txt", "content": "yes"})),
+            call("finish", json!({"summary": "wrote it"})),
+        ]));
+        h.start_planning(&mut planner, &mut executor, contract);
+        let results = results_of(&h, "delegate");
+        assert_eq!(results.len(), 5, "{results:?}");
+        for (ok, content) in &results[..3] {
+            assert!(!ok, "{content}");
+            assert!(content.contains("already passes"), "{content}");
+            assert!(content.contains(&format!("`{}`", always_passes())));
+            assert!(!content.contains(&file_exists_check()), "{content}");
+        }
+        assert!(
+            !results[3].0 && results[3].1.contains("the shell cannot read it"),
+            "{}",
+            results[3].1
+        );
+        assert!(results[4].0, "{}", results[4].1);
+        assert!(results[4].1.contains("Executor run 1 ended as verified"));
+        // Only the last was handed out.
+        assert_eq!(executor_events(&h, EventKind::RunStarted).len(), 1);
+    }
+
+    #[test]
+    fn side_by_side_checks_are_tested_in_each_executors_own_copy() {
+        let mut h = Harness::new();
+        if !git_repo(&h, &[(".gitignore", "local.txt\n")]) {
+            eprintln!("git is not available, skipping");
+            return;
+        }
+        // Passes in the planner's folder only: git ignores the file, so no copy has it.
+        std::fs::write(h.path("local.txt"), "x").unwrap();
+        let only_here = path_exists_check("local.txt");
+        // Passes in a copy only.
+        let only_there = if cfg!(windows) {
+            "if ((Get-Location).Path -like '*worktrees*') { exit 0 } else { exit 1 }"
+        } else {
+            "case \"$PWD\" in *worktrees*) exit 0;; *) exit 1;; esac"
+        };
+        let tasks = |second: &str| {
+            let mut a = xtask("Write line A in a.txt.", "a.txt");
+            let mut b = xtask("Write line B in b.txt.", "b.txt");
+            a["checks"] = json!([only_here.clone()]);
+            b["checks"] = json!([second]);
+            call("delegate_parallel", json!({"tasks": [a, b]}))
+        };
+        let state = tempfile::tempdir().unwrap();
+        let launcher = FakeLauncher {
+            writes: vec![("a.txt", "A\n"), ("b.txt", "B\n")],
+            logs: state.path().to_path_buf(),
+            launched: Default::default(),
+        };
+        let mut planner = script(json!([
+            briefed(&["Fixtures"]),
+            tasks(only_there),
+            tasks(only_there),
+            tasks(unreadable()),
+            tasks("exit 1"),
+            call("finish", json!({"summary": "both done"})),
+        ]));
+        run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
+        let results = results_of(&h, "delegate_parallel");
+        assert_eq!(results.len(), 4, "{results:?}");
+        for (ok, content) in &results[..2] {
+            assert!(!ok, "{content}");
+            assert!(content.contains("Task 2: before any work"), "{content}");
+            assert!(
+                content.contains("already passes in this executor's own copy"),
+                "{content}"
+            );
+            assert!(!content.contains("Task 1"), "{content}");
+        }
+        assert!(
+            !results[2].0 && results[2].1.contains("Task 2: the check"),
+            "{}",
+            results[2].1
+        );
+        assert!(results[3].0, "{}", results[3].1);
+        // A refusal launches nothing and uses up no run number.
+        let launched = launcher.launched.borrow();
+        let ids: Vec<&str> = launched.iter().map(|l| l.run_id.as_str()).collect();
+        assert_eq!(ids, ["run-1-x1", "run-1-x2"]);
+        assert_eq!(std::fs::read_to_string(h.path("b.txt")).unwrap(), "B\n");
+        // Nor does it leave a copy behind, in the folder or in git's list.
+        let trees = state.path().join("run").join("worktrees");
+        assert_eq!(std::fs::read_dir(&trees).map_or(0, Iterator::count), 0);
+        let listed = std::process::Command::new("git")
+            .args(["worktree", "list"])
+            .current_dir(h.dir.path())
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+        assert_eq!(listed.lines().count(), 1, "{listed}");
+    }
+
+    #[test]
+    fn a_check_that_passed_before_an_executor_worked_does_not_verify_its_work() {
+        let contract = || {
+            let mut c = GoalContract::new("create done.txt", 20, 600);
+            c.add_command(always_passes(), 0);
+            c
+        };
+        let finish = || call("finish", json!({"summary": "wrote it"}));
+        let write = || call("write_file", json!({"path": "done.txt", "content": "yes"}));
+
+        // Left as it is, the work goes back to the planner unverified, and not in a loop.
+        let mut h = Harness::new();
+        let mut model = script(json!([write(), finish(), finish(), finish(), finish()]));
+        let report = h.start(&mut model, contract(), as_executor());
+        assert_eq!(report.steps, 4);
+        let Outcome::NeedsReview { report: text } = &report.outcome else {
+            panic!("{report:?}");
+        };
+        assert!(text.contains("passed before any work was done"), "{text}");
+        assert_eq!(h.tasks.tasks("run-1").unwrap()[0].status, TaskStatus::Open);
+        assert!(
+            h.events(EventKind::Verification)
+                .iter()
+                .all(|v| v["already_passing"] == true)
+        );
+
+        // Changed to one that shows the work, it counts.
+        let mut h = Harness::new();
+        let mut model = script(json!([
+            // Before any work, another that passes is no better.
+            change_check("exit 0; exit 1", "the old one always passes"),
+            write(),
+            change_check(&file_exists_check(), "the old one always passes"),
+            finish(),
+        ]));
+        let report = h.start(&mut model, contract(), as_executor());
+        assert!(
+            matches!(report.outcome, Outcome::Verified { .. }),
+            "{report:?}"
+        );
+        let results = results_of(&h, "update_check");
+        assert!(
+            !results[0].0 && results[0].1.contains("changed nothing yet"),
+            "{}",
+            results[0].1
+        );
+        assert!(results[1].0, "{}", results[1].1);
+        assert_eq!(
+            h.tasks.tasks("run-1").unwrap()[0].status,
+            TaskStatus::Verified
+        );
+    }
+
+    #[test]
+    fn an_executor_changes_a_stale_check_and_its_planner_is_told_why() {
+        let mut h = Harness::new();
+        let old = path_exists_check("old.txt");
+        let mut planner = script(json!([
+            call(
+                "delegate",
+                json!({"task": "Create the note.", "checks": [old.clone()]})
+            ),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        let change = |args: Value| {
+            let mut all = json!({"check": 1, "command": file_exists_check(), "problem": "stale", "reason": "the note is called done.txt now"});
+            for (key, value) in args.as_object().unwrap() {
+                all[key] = value.clone();
+            }
+            call("update_check", all)
+        };
+        let refused = [
+            (json!({"command": unreadable()}), "the shell cannot read it"),
+            (
+                json!({"command": "nosuchprogram_mr --check"}),
+                "not installed",
+            ),
+            (json!({"command": old.clone()}), "same as the old one"),
+            (json!({"command": " "}), "give `command`"),
+            (json!({"reason": " "}), "give `reason`"),
+            (json!({"problem": "it fails"}), "`malformed` or `stale`"),
+            (json!({"check": 7}), "#1"),
+        ];
+        let mut steps = vec![call(
+            "write_file",
+            json!({"path": "done.txt", "content": "yes"}),
+        )];
+        steps.extend(refused.iter().map(|(args, _)| change(args.clone())));
+        // It fails its check once first, so there is a failure to put away.
+        steps.push(call("finish", json!({"summary": "wrote it"})));
+        steps.push(change(json!({})));
+        steps.push(call("finish", json!({"summary": "wrote it"})));
+        let mut executor = script(Value::Array(steps));
+        h.start_planning(
+            &mut planner,
+            &mut executor,
+            GoalContract::new("write a note", 40, 600),
+        );
+
+        let results: Vec<Value> = executor_events(&h, EventKind::ToolResult)
+            .into_iter()
+            .filter(|r| r["name"] == "update_check")
             .collect();
-        assert_eq!(results.len(), 2, "{results:?}");
-        assert_eq!(results[0]["ok"], false);
-        assert!(
-            results[0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("already passes")
+        assert_eq!(results.len(), refused.len() + 1);
+        for (result, (_, why)) in results.iter().zip(&refused) {
+            let content = result["content"].as_str().unwrap();
+            assert_eq!(result["ok"], false, "{content}");
+            assert!(content.contains(why), "{content}");
+        }
+        assert_eq!(results[refused.len()]["ok"], true, "{results:?}");
+
+        // One event, with what the check was, what it is, and why.
+        let events = executor_events(&h, EventKind::CheckUpdated);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["old"]["command"], old);
+        assert_eq!(events[0]["new"]["command"], file_exists_check());
+        assert_eq!(events[0]["reason"], "the note is called done.txt now");
+        assert_eq!(events[0]["problem"], "stale");
+        assert_eq!(events[0]["passes_now"], true);
+        // The store has the same, in the task, the contract, and the history.
+        let run = h.tasks.run("run-1-x1").unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::Verified);
+        assert_eq!(
+            run.contract.criteria[0].verifier,
+            exits_well(&file_exists_check())
         );
-        // Handed out again with the same checks, the planner means them.
-        assert!(
-            results[1]["content"]
-                .as_str()
-                .unwrap()
-                .contains("Executor run 1")
+        assert_eq!(run.state["open_failures"], json!([]));
+        let history = h.tasks.check_updates("run-1-x1").unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].old, exits_well(&old));
+        assert_eq!(
+            h.tasks.tasks("run-1-x1").unwrap()[0].verifier,
+            history[0].new
         );
+
+        let told = &results_of(&h, "delegate")[0];
+        assert!(told.0, "{}", told.1);
+        assert!(told.1.contains("It changed its checks"), "{}", told.1);
+        assert!(
+            told.1.contains("the note is called done.txt now"),
+            "{}",
+            told.1
+        );
+    }
+
+    #[test]
+    fn a_run_with_a_check_the_shell_cannot_read_does_not_start() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("create done.txt", 20, 600);
+        contract.add_command(unreadable(), 0);
+        let mut model = script(json!([]));
+        let services = Services {
+            model: &mut model,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: None,
+            planner: None,
+            launcher: None,
+        };
+        let error = start_run(services, "run-1", contract, &[], settings()).unwrap_err();
+        assert!(
+            matches!(&error, SupervisorError::Setup(m) if m.contains("check #1")),
+            "{error}"
+        );
+        assert!(h.tasks.run("run-1").unwrap().is_none());
+        assert!(model.requests().is_empty());
+    }
+
+    #[test]
+    fn a_changed_check_and_its_history_outlast_a_resume() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("create done.txt", 1, 600);
+        contract.add_command(path_exists_check("old.txt"), 0);
+        let mut model = script(json!([change_check(
+            &path_exists_check("mid.txt"),
+            "the first name was wrong"
+        )]));
+        let report = h.start(&mut model, contract, settings());
+        assert_eq!(report.outcome, Outcome::StepBudgetExhausted);
+
+        // A second change was logged, and the kill came before it was stored.
+        h.log
+            .append(
+                EventKind::CheckUpdated,
+                json!({
+                    "task": 1, "step": 1, "problem": "stale", "passes_now": false,
+                    "old": exits_well(&path_exists_check("mid.txt")),
+                    "new": exits_well(&file_exists_check()),
+                    "reason": "it is called done.txt",
+                }),
+            )
+            .unwrap();
+        let mut model = script(json!([
+            call("write_file", json!({"path": "done.txt", "content": "yes"})),
+            call("finish", json!({"summary": "wrote it"})),
+            audit_passes(),
+        ]));
+        let report = h.resume(&mut model, Some(10));
+        let Outcome::Verified { summary } = &report.outcome else {
+            panic!("{report:?}");
+        };
+        // The person is told the checks are not the ones the run began with.
+        assert!(summary.contains("the first name was wrong"), "{summary}");
+        assert!(summary.contains("it is called done.txt"), "{summary}");
+        let history = h.tasks.check_updates("run-1").unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].old, exits_well(&path_exists_check("old.txt")));
+        assert_eq!(history[1].new, exits_well(&file_exists_check()));
+        let run = h.tasks.run("run-1").unwrap().unwrap();
+        assert_eq!(run.contract.criteria[0].verifier, history[1].new);
+        assert_eq!(run.contract.max_steps, 10);
+        // Every round since ran the new check.
+        let checked = h.events(EventKind::Verification);
+        assert_eq!(checked.last().unwrap()["check"], history[1].new.describe());
+    }
+
+    #[test]
+    fn a_resumed_executor_still_knows_which_checks_passed_before_its_work() {
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("create done.txt", 1, 600);
+        contract.add_command(always_passes(), 0);
+        // Its model gives out after one step.
+        let mut model = script(writes(1));
+        let report = h.start(&mut model, contract, as_executor());
+        assert!(
+            matches!(report.outcome, Outcome::ModelFailed { .. }),
+            "{report:?}"
+        );
+        let events = h.log.events().to_vec();
+        let mut model = script(json!([
+            call("write_file", json!({"path": "done.txt", "content": "yes"})),
+            change_check(&file_exists_check(), "the old one always passes"),
+            call("finish", json!({"summary": "wrote it"})),
+        ]));
+        let services = Services {
+            model: &mut model,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: None,
+            planner: None,
+            launcher: None,
+        };
+        let report = resume_run(services, "run-1", &events, as_executor(), Some(10), None).unwrap();
+        assert!(
+            matches!(report.outcome, Outcome::Verified { .. }),
+            "{report:?}"
+        );
+        // It did not end on the resume, when the old check passed again.
+        assert_eq!(model.requests().len(), 3);
+        let resumed = h
+            .events(EventKind::Verification)
+            .into_iter()
+            .find(|v| v["trigger"] == "resume")
+            .unwrap();
+        assert_eq!(resumed["already_passing"], true);
     }
 
     #[test]

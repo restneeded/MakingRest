@@ -4,7 +4,7 @@
 //! planner's process has none: its events are wrapped in `executor` events in the
 //! planner's log, and its run id is the planner's with `-x<number>` added.
 
-use crate::{RequirementStatus, RunStatus};
+use crate::{CheckUpdate, RequirementStatus, RunStatus};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
@@ -37,6 +37,8 @@ pub(crate) struct LoggedRun {
     /// How it ended. None for a run that was cut off, or resumed since it last ended.
     pub end: Option<(RunStatus, Option<String>)>,
     pub checks: BTreeMap<u32, LoggedCheck>,
+    /// The checks changed since the run started, oldest first.
+    pub check_updates: Vec<CheckUpdate>,
     /// The requirement ledger, by requirement id.
     pub ledger: BTreeMap<u32, LoggedRequirement>,
     /// The requirements themselves, when they were derived after the run started.
@@ -54,6 +56,7 @@ fn add(run: &mut Option<LoggedRun>, kind: &str, mut data: Value, seq: u64, at_ms
                 updated_ms: at_ms,
                 end: None,
                 checks: BTreeMap::new(),
+                check_updates: Vec::new(),
                 ledger: BTreeMap::new(),
                 requirements: Value::Null,
             });
@@ -73,6 +76,10 @@ fn add(run: &mut Option<LoggedRun>, kind: &str, mut data: Value, seq: u64, at_ms
             let Some(id) = data["task"].as_u64().and_then(|id| u32::try_from(id).ok()) else {
                 return;
             };
+            // Passing before an executor did anything verifies nothing.
+            if data["already_passing"] == true {
+                return;
+            }
             let check = run.checks.entry(id).or_default();
             if data["passed"] == true {
                 check.verified_event.get_or_insert(seq);
@@ -83,6 +90,19 @@ fn add(run: &mut Option<LoggedRun>, kind: &str, mut data: Value, seq: u64, at_ms
                     check.last_output = Some(output);
                 }
             }
+        }
+        "check_updated" => {
+            let Ok(mut update) = serde_json::from_value::<CheckUpdate>(data) else {
+                return;
+            };
+            update.event_seq = seq;
+            update.at_ms = at_ms.unwrap_or(0).max(0) as u64;
+            // What the old check showed says nothing about the new one.
+            if let Some(check) = run.checks.get_mut(&update.task) {
+                check.verified_event = None;
+                check.last_output = None;
+            }
+            run.check_updates.push(update);
         }
         "requirements" => {
             if data["requirements"].is_array() {
@@ -113,7 +133,8 @@ fn add(run: &mut Option<LoggedRun>, kind: &str, mut data: Value, seq: u64, at_ms
 /// so these only match real keys.
 fn matters(line: &[u8]) -> bool {
     const MARK: &[u8] = b"\"kind\":\"";
-    const KINDS: [&[u8]; 5] = [
+    const KINDS: [&[u8]; 6] = [
+        b"check_updated\"",
         b"run_started\"",
         b"run_resumed\"",
         b"run_ended\"",

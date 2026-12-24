@@ -189,6 +189,8 @@ pub struct ChildSummary {
     pub steps: u32,
     /// Each check by task id, as it last ran.
     pub checks: Vec<(u64, delegate::CheckLine)>,
+    /// The checks it changed, each in a line with why.
+    pub changed_checks: Vec<String>,
     pub tokens: TokenTotals,
     /// Questions it asked the planner that were answered.
     pub asked: u32,
@@ -220,12 +222,19 @@ impl ChildSummary {
                 let id = d["task"].as_u64().unwrap_or(0);
                 let line = delegate::CheckLine {
                     description: d["check"].as_str().unwrap_or("").to_string(),
-                    passed: d["passed"] == true,
+                    passed: d["passed"] == true && d["already_passing"] != true,
                     output: d["output"].as_str().map(str::to_string),
                 };
                 match summary.checks.iter_mut().find(|(t, _)| *t == id) {
                     Some((_, old)) => *old = line,
                     None => summary.checks.push((id, line)),
+                }
+            }
+            EventKind::CheckUpdated => {
+                if let Ok(update) =
+                    serde_json::from_value::<makingrest_goal::CheckUpdate>(d.clone())
+                {
+                    summary.changed_checks.push(update.describe());
                 }
             }
             EventKind::ToolResult if d["name"] == delegate::ASK_TOOL && d["ok"] == true => {

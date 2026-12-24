@@ -38,6 +38,15 @@ impl fmt::Display for VerifyError {
 
 impl std::error::Error for VerifyError {}
 
+/// Why the shell cannot read a command check, found without running it. None for a check
+/// that parses and for the other kinds.
+pub fn syntax_problem(verifier: &Verifier) -> Option<String> {
+    match verifier {
+        Verifier::Command { command, .. } => makingrest_tools::syntax_error(command),
+        Verifier::Visual { .. } | Verifier::Manual => None,
+    }
+}
+
 /// Runs a check in `workdir`. A command check uses the same shell as the shell tool
 /// (PowerShell on Windows, `sh` elsewhere), so a check written for one platform's
 /// shell may need adjusting on the other.
@@ -101,6 +110,36 @@ mod tests {
         assert_eq!(fail.exit_code, Some(3));
         let expected = run_verifier(&command("exit 3", 3), dir.path(), timeout).unwrap();
         assert!(expected.passed);
+    }
+
+    #[test]
+    fn a_command_the_shell_cannot_read_is_told_without_running_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("made.txt");
+        let (good, bad) = if cfg!(windows) {
+            (
+                format!(
+                    "Set-Content '{}' x; if ($true) {{ exit 1 }}",
+                    made.display()
+                ),
+                "if (Test-Path a.txt { exit 0 }",
+            )
+        } else {
+            (
+                format!("echo x > '{}'; if true; then exit 1; fi", made.display()),
+                "if [ -f a.txt ; then",
+            )
+        };
+        assert_eq!(syntax_problem(&command(&good, 0)), None);
+        assert!(!made.exists(), "the command was run");
+        let why = syntax_problem(&command(bad, 0)).unwrap();
+        assert!(!why.is_empty());
+        // Quotes, line breaks, and letters outside ASCII reach the parser as written.
+        assert_eq!(
+            syntax_problem(&command("echo \"it's\"\necho 'ça && \"va\"'", 0)),
+            None
+        );
+        assert_eq!(syntax_problem(&Verifier::Manual), None);
     }
 
     #[test]

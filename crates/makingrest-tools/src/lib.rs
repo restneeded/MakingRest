@@ -47,7 +47,8 @@ pub use jobs::{JobKill, JobOutput, Jobs};
 pub use research::{ResearchKeys, WebFetch, WebSearch};
 pub use search::{Grep, ListDir};
 pub use shell::{
-    ShellOutput, ShellTool, run_program, run_shell, run_shell_until, shell_name, warm as warm_shell,
+    ShellOutput, ShellTool, run_program, run_shell, run_shell_until, shell_name, syntax_error,
+    warm as warm_shell,
 };
 pub use steps::{DiffSince, StepHistory};
 pub use workbench::{WorkbenchTool, WorkbenchToolContext};

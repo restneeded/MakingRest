@@ -38,7 +38,7 @@ struct Kept {
 }
 
 /// Tools that only look, so they leave every kept verdict good.
-const READ_ONLY_TOOLS: [&str; 23] = [
+const READ_ONLY_TOOLS: [&str; 24] = [
     "read_file",
     "grep",
     "list_dir",
@@ -51,6 +51,7 @@ const READ_ONLY_TOOLS: [&str; 23] = [
     "git_show",
     "memory_search",
     "verify",
+    "update_check",
     "update_plan",
     "mark_step",
     "ask_planner",

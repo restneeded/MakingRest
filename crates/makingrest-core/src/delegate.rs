@@ -1103,6 +1103,8 @@ pub struct Report<'a> {
     pub steps: u32,
     /// Each check the executor's run had.
     pub checks: &'a [CheckLine],
+    /// The checks it changed while it worked, each in a line with why.
+    pub changed_checks: &'a [String],
     /// `git status --short`, when the working directory is a git repository.
     pub changed: Option<&'a str>,
     /// `git diff HEAD`, so the planner can review the change without reading every file.
@@ -1148,6 +1150,12 @@ impl Report<'_> {
                         tail_chars(output, CHECK_OUTPUT_CHARS)
                     ));
                 }
+            }
+        }
+        if !self.changed_checks.is_empty() {
+            text.push_str("\n\nIt changed its checks while it worked. See that each still shows what you asked for:");
+            for change in self.changed_checks {
+                text.push_str(&format!("\n- {change}"));
             }
         }
         // Only the end is trimmed: a status line starts with a space that is part of its
@@ -1753,6 +1761,7 @@ mod tests {
             detail: Some("Added the parser."),
             steps: 7,
             checks: &checks,
+            changed_checks: &["check #1 was changed".to_string()],
             changed: Some(" M src/parser.rs\n?? tests/parser.rs\n"),
             diff: Some("--- a/src/parser.rs\n+++ b/src/parser.rs\n+fn parse() {}\n"),
             asked: 2,
@@ -1769,6 +1778,7 @@ mod tests {
         assert!(!text.contains("test result: ok"));
         assert!(text.contains("?? tests/parser.rs"));
         assert!(text.contains("- use tabs"));
+        assert!(text.contains("- check #1 was changed"));
         assert!(text.contains("```diff\n--- a/src/parser.rs"));
         assert!(text.contains("+fn parse() {}"));
         assert!(text.contains("asked you 2 question(s)"));
@@ -1778,6 +1788,7 @@ mod tests {
             detail: None,
             steps: 1,
             checks: &[],
+            changed_checks: &[],
             changed: Some(""),
             diff: None,
             asked: 0,
@@ -1787,6 +1798,7 @@ mod tests {
         assert!(quiet.contains("No files changed"));
         assert!(!quiet.contains("```diff"));
         assert!(!quiet.contains("question"));
+        assert!(!quiet.contains("changed its checks"));
     }
 
     #[test]

@@ -21,5 +21,7 @@ pub use git::{
 pub use requirements::{
     LedgerItem, Proof, Requirement, RequirementKind, RequirementStatus, derive_requirements,
 };
-pub use store::{Checkpoint, Claim, RunRecord, RunStatus, StoreError, Task, TaskStatus, TaskStore};
-pub use verify::{Verdict, VerifyError, run_verifier};
+pub use store::{
+    CheckUpdate, Checkpoint, Claim, RunRecord, RunStatus, StoreError, Task, TaskStatus, TaskStore,
+};
+pub use verify::{Verdict, VerifyError, run_verifier, syntax_problem};
