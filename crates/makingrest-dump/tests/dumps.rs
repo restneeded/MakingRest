@@ -71,7 +71,7 @@ fn dump_import_stores_fields_with_source_and_a_confirmed_layout_wins() {
         value: json!({"offset": 16, "ty": "f32", "size": 4}),
         status: FactStatus::Confirmed,
         confidence: Confidence::High,
-        source: Source::new("makingrest-wb", "1.3.5", Provenance::RuntimeRead),
+        source: Source::new("makingrest-wb", "1.6.0", Provenance::RuntimeRead),
         evidence: Some("mem struct read".into()),
         carried_from: None,
     };
@@ -152,4 +152,149 @@ public class Inventory {
     assert_eq!(inv.fields.len(), 2);
     assert_eq!(inv.fields[0].confidence, Confidence::Low);
     assert_eq!(inv.fields[1].offset, 4);
+}
+
+#[test]
+fn auto_detection_routes_ordinary_csharp_to_mono() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Inventory.cs");
+    std::fs::write(
+        &path,
+        r#"public class Inventory {
+    public int count;
+    public bool open;
+}
+"#,
+    )
+    .unwrap();
+
+    let model = import_file(&path).unwrap();
+    assert_eq!(model.engine, EngineFamily::UnityMono);
+    assert_eq!(model.find_class("Inventory").unwrap().fields.len(), 2);
+}
+
+#[test]
+fn mono_reads_the_layout_dnspy_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Player.cs");
+    std::fs::write(
+        &path,
+        r#"using System;
+
+namespace Game
+{
+    // Token: 0x02000002 RID: 2
+    [Serializable]
+    public class Player : Entity
+    {
+        // Token: 0x06000001 RID: 1
+        public void Hit(int amount = 1)
+        {
+            int left = this.health - amount;
+            if (left < 0)
+            {
+                this.name = "} dead; {";
+            }
+        }
+
+        public static bool operator ==(Player a, Player b)
+        {
+            return true;
+        }
+
+        public int Lives { get; set; } = 3;
+
+        public bool Dead => this.health == 0;
+
+        // Token: 0x04000001 RID: 1
+        [Range(0, 100)]
+        public int health = 100;
+
+        private int[] slots = { 1, 2 };
+
+        public Vector3 pos = new Vector3(0f, 1f, 0f);
+
+        public struct Stats
+        {
+            public float speed;
+        }
+
+        internal string name;
+    }
+
+    public class Pool<TKey, TValue> : Base where TKey : IKey
+    {
+        public int count;
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let model = import_file(&path).unwrap();
+    assert_eq!(model.engine, EngineFamily::UnityMono);
+    let names = |class: &str| -> Vec<String> {
+        let class = model.find_class(class).unwrap();
+        class.fields.iter().map(|f| f.name.clone()).collect()
+    };
+    assert_eq!(names("Player"), ["health", "slots", "pos", "name"]);
+    assert_eq!(names("Stats"), ["speed"]);
+    assert_eq!(names("Pool<TKey, TValue>"), ["count"]);
+    assert_eq!(model.class_count(), 3);
+    let parent = |class: &str| model.find_class(class).unwrap().parent.clone();
+    assert_eq!(parent("Player").as_deref(), Some("Entity"));
+    assert_eq!(parent("Pool<TKey, TValue>").as_deref(), Some("Base"));
+    let health = model.find_field("Player", "health").unwrap();
+    assert_eq!(health.ty, "int");
+    assert_eq!(health.access.as_deref(), Some("public"));
+    assert_eq!(health.confidence, Confidence::Low);
+}
+
+#[test]
+fn csharp_with_offset_comments_keeps_the_real_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Player.cs");
+    std::fs::write(
+        &path,
+        "public class Player\n{\n    public float health; // 0x18\n}\n",
+    )
+    .unwrap();
+    let model = import_file(&path).unwrap();
+    assert_eq!(model.engine, EngineFamily::UnityIl2Cpp);
+    assert_eq!(model.find_field("Player", "health").unwrap().offset, 0x18);
+}
+
+#[test]
+fn a_json_export_named_after_a_mono_tool_is_read_as_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dnspy-export.json");
+    std::fs::write(
+        &path,
+        r#"{"engine": "unity_mono", "classes": [{"name": "Player", "fields": [
+            {"name": "health", "offset": "0x10", "type": "float"}
+        ]}]}"#,
+    )
+    .unwrap();
+    let model = import_file(&path).unwrap();
+    assert_eq!(model.find_field("Player", "health").unwrap().offset, 0x10);
+}
+
+#[test]
+fn object_map_classes_inherit_their_key_and_keep_fields() {
+    let model = import_json(
+        r#"{
+          "classes": {
+            "Player": {
+              "fields": [
+                {"name": "health", "offset": "0x10", "type": "float"}
+              ]
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+
+    let health = model.find_field("Player", "health").unwrap();
+    assert_eq!(health.offset, 0x10);
+    assert_eq!(health.ty, "float");
 }

@@ -158,7 +158,7 @@ fn search_and_stats_see_every_fact() {
 }
 
 #[test]
-fn export_import_round_trips_and_conflicts_append_revisions() {
+fn export_import_is_idempotent_and_merges_only_newer_revisions() {
     let mut source_db = BinaryDb::open_in_memory().unwrap();
     let binary = "e".repeat(64);
     source_db
@@ -171,7 +171,14 @@ fn export_import_round_trips_and_conflicts_append_revisions() {
         .unwrap();
     let mut second = write(&binary, "field", "Player::health", json!({"offset": 24}));
     second.source = source("ghidra");
-    source_db.record_fact(&second).unwrap();
+    second.status = FactStatus::Confirmed;
+    second.confidence = Confidence::High;
+    second.evidence = Some("verified in Ghidra".into());
+    second.carried_from = Some("previous-binary".into());
+    let second = source_db.record_fact(&second).unwrap();
+    source_db
+        .mark_stale(second.id, "superseded offset")
+        .unwrap();
     let text = source_db.export_jsonl().unwrap();
     assert_eq!(text.lines().count(), 1);
 
@@ -184,25 +191,224 @@ fn export_import_round_trips_and_conflicts_append_revisions() {
         .unwrap()
         .unwrap();
     assert_eq!(fact.revision, 2);
+    assert_eq!(fact.status, FactStatus::Confirmed);
+    assert_eq!(fact.confidence, Confidence::High);
+    assert_eq!(fact.carried_from.as_deref(), Some("previous-binary"));
+    assert!(fact.stale);
+    assert_eq!(fact.stale_reason.as_deref(), Some("superseded offset"));
     let explained = fresh.explain(fact.id).unwrap();
     assert_eq!(explained.revisions.len(), 2);
     assert_eq!(explained.revisions[0].sources[0].tool, "read");
     assert_eq!(explained.revisions[1].sources[0].tool, "ghidra");
+    assert_eq!(
+        explained.revisions[1].sources[0].evidence.as_deref(),
+        Some("verified in Ghidra")
+    );
+    assert!(explained.revisions[1].stale);
+    assert_eq!(fresh.export_jsonl().unwrap(), text);
 
-    // Importing into an existing DB appends the differing value and counts a conflict.
+    let repeated = fresh.import_jsonl(&text).unwrap();
+    assert_eq!(repeated.revisions, 0);
+    assert_eq!(repeated.conflicts, 0);
+    assert_eq!(fresh.export_jsonl().unwrap(), text);
+
+    // An older export neither duplicates revisions nor rolls back a newer local value.
     let mut other = write(&binary, "field", "Player::health", json!({"offset": 32}));
     other.source = source("manual");
     fresh.record_fact(&other).unwrap();
-    let report = fresh.import_jsonl(&text).unwrap();
-    assert!(report.conflicts >= 1, "{report:?}");
-    assert_eq!(
+    let older = fresh.import_jsonl(&text).unwrap();
+    assert_eq!(older.revisions, 0);
+    assert_eq!(older.conflicts, 0);
+    assert_eq!(older.skipped, 0);
+    let local = fresh
+        .find_fact(&binary, "field", "Player::health")
+        .unwrap()
+        .unwrap();
+    assert_eq!(local.revision, 3);
+    assert_eq!(local.value, json!({"offset": 32}));
+    assert!(!local.stale);
+
+    // A later export still contributes revisions beyond the local maximum.
+    source_db
+        .record_fact(&write(
+            &binary,
+            "field",
+            "Player::health",
+            json!({"offset": 40}),
+        ))
+        .unwrap();
+    source_db
+        .record_fact(&write(
+            &binary,
+            "field",
+            "Player::health",
+            json!({"offset": 48}),
+        ))
+        .unwrap();
+    let newer = fresh
+        .import_jsonl(&source_db.export_jsonl().unwrap())
+        .unwrap();
+    assert_eq!(newer.revisions, 1);
+    // Both sides wrote a different revision 3. The local one stays and the report says so.
+    assert_eq!(newer.skipped, 1);
+    let merged = fresh
+        .find_fact(&binary, "field", "Player::health")
+        .unwrap()
+        .unwrap();
+    assert_eq!(merged.revision, 4);
+    assert_eq!(merged.value, json!({"offset": 48}));
+}
+
+#[test]
+fn status_operations_and_stale_queries_follow_the_latest_revision() {
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let binary = "6".repeat(64);
+    let fact = db
+        .record_fact(&write(&binary, "field", "Player::health", json!(1)))
+        .unwrap();
+
+    db.update_fact_status(fact.id, "confirm").unwrap();
+    let confirmed = db.fact_by_id(fact.id).unwrap().unwrap();
+    assert_eq!(confirmed.revision, 2);
+    assert_eq!(confirmed.status, FactStatus::Confirmed);
+
+    db.update_fact_status(fact.id, "refute").unwrap();
+    let refuted = db.fact_by_id(fact.id).unwrap().unwrap();
+    assert_eq!(refuted.revision, 3);
+    assert_eq!(refuted.status, FactStatus::Refuted);
+
+    db.update_fact_status(fact.id, "stale").unwrap();
+    assert!(db.fact_by_id(fact.id).unwrap().unwrap().stale);
+    assert_eq!(db.stale_facts().unwrap().len(), 1);
+
+    db.update_fact_status(fact.id, "confirm").unwrap();
+    let confirmed = db.fact_by_id(fact.id).unwrap().unwrap();
+    assert_eq!(confirmed.revision, 4);
+    assert_eq!(confirmed.status, FactStatus::Confirmed);
+    assert!(!confirmed.stale);
+    assert!(db.stale_facts().unwrap().is_empty());
+
+    let history = db.explain(fact.id).unwrap();
+    assert_eq!(history.revisions.len(), 4);
+    assert_eq!(history.revisions[2].status, FactStatus::Refuted);
+    assert!(history.revisions[2].stale);
+}
+
+#[test]
+fn a_retired_confirmation_does_not_uncover_an_older_one() {
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let binary = "9".repeat(64);
+    let confirmed = |value| {
+        let mut fact = write(&binary, "field", "Player::health", json!(value));
+        fact.status = FactStatus::Confirmed;
+        fact
+    };
+    let id = db.record_fact(&confirmed(1)).unwrap().id;
+    db.record_fact(&confirmed(2)).unwrap();
+
+    // A weaker claim does not replace a confirmed one.
+    db.record_fact(&write(&binary, "field", "Player::health", json!(3)))
+        .unwrap();
+    assert_eq!(db.fact_by_id(id).unwrap().unwrap().value, json!(2));
+
+    // Once it is stale, the later claim takes over, not the older confirmation.
+    db.mark_stale(id, "offset moved").unwrap();
+    let current = db.fact_by_id(id).unwrap().unwrap();
+    assert_eq!(current.value, json!(3));
+    assert_eq!(current.status, FactStatus::Observed);
+
+    // With nothing newer to fall back on, the fact itself reads as stale.
+    db.record_fact(&confirmed(4)).unwrap();
+    db.record_fact(&confirmed(5)).unwrap();
+    db.mark_stale(id, "offset moved").unwrap();
+    let current = db.fact_by_id(id).unwrap().unwrap();
+    assert_eq!(current.value, json!(5));
+    assert!(current.stale);
+    assert_eq!(db.stale_facts().unwrap().len(), 1);
+}
+
+#[test]
+fn import_rejects_revision_zero_and_keeps_newer_binary_times() {
+    let mut source_db = BinaryDb::open_in_memory().unwrap();
+    let binary = "0".repeat(64);
+    source_db
+        .record_fact(&write(&binary, "field", "Player::health", json!(1)))
+        .unwrap();
+    let text = source_db.export_jsonl().unwrap();
+
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let mut exported: serde_json::Value = serde_json::from_str(&text).unwrap();
+    exported["revisions"][0]["revision"] = json!(0);
+    let error = db.import_jsonl(&exported.to_string()).unwrap_err();
+    assert_eq!(error.code, "DbImportInvalid");
+    assert_eq!(db.stats().unwrap().facts, 0);
+
+    let later = u64::from(u32::MAX) * 1_000;
+    db.upsert_binary(&BinaryRow {
+        binary_id: binary.clone(),
+        path: "game.exe".into(),
+        size: 100,
+        arch: None,
+        image_base: None,
+        pe_timestamp: None,
+        engine: None,
+        anti_cheat: None,
+        first_seen: 1,
+        updated_at: later,
+    })
+    .unwrap();
+    db.import_jsonl(&text).unwrap();
+    let row = db.binaries().unwrap().remove(0);
+    assert_eq!(row.path, "game.exe");
+    assert_eq!(row.updated_at, later);
+}
+
+#[test]
+fn invalid_later_import_line_rolls_back_every_fact_and_revision() {
+    let mut source_db = BinaryDb::open_in_memory().unwrap();
+    let binary = "7".repeat(64);
+    source_db
+        .record_fact(&write(&binary, "field", "Player::health", json!(1)))
+        .unwrap();
+    let mut text = source_db.export_jsonl().unwrap();
+    text.push_str("{not valid json}\n");
+
+    let mut fresh = BinaryDb::open_in_memory().unwrap();
+    let error = fresh.import_jsonl(&text).unwrap_err();
+    assert_eq!(error.code, "DbImportInvalid");
+    assert_eq!(fresh.stats().unwrap().facts, 0);
+    assert_eq!(fresh.stats().unwrap().revisions, 0);
+    assert!(
         fresh
             .find_fact(&binary, "field", "Player::health")
             .unwrap()
-            .unwrap()
-            .revision,
-        4
+            .is_none()
     );
+}
+
+#[test]
+fn facts_for_run_return_the_revision_written_by_that_run() {
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let binary = "8".repeat(64);
+    let mut first = write(&binary, "field", "Player::health", json!(1));
+    first.source = source("first").with_run("run-a");
+    db.record_fact(&first).unwrap();
+    let mut second = write(&binary, "field", "Player::health", json!(2));
+    second.source = source("second").with_run("run-b");
+    db.record_fact(&second).unwrap();
+    let mut third = write(&binary, "field", "Player::health", json!(3));
+    third.source = source("third").with_run("run-a");
+    db.record_fact(&third).unwrap();
+
+    let run_a = db.facts_for_run("run-a").unwrap();
+    assert_eq!(run_a.len(), 1);
+    assert_eq!(run_a[0].revision, 3);
+    assert_eq!(run_a[0].value, json!(3));
+    let run_b = db.facts_for_run("run-b").unwrap();
+    assert_eq!(run_b.len(), 1);
+    assert_eq!(run_b[0].revision, 2);
+    assert_eq!(run_b[0].value, json!(2));
+    assert_eq!(run_b[0].sources[0].run_id.as_deref(), Some("run-b"));
 }
 
 #[test]
@@ -235,7 +441,7 @@ fn carry_relocates_unique_signatures_and_reports_ambiguity_and_staleness() {
     sig3.source = Source::new("static", "1.0", Provenance::StaticTool);
     db.record_fact(&sig3).unwrap();
 
-    let source = Source::new("makingrest-wb", "1.3.5", Provenance::Derived);
+    let source = Source::new("makingrest-wb", "1.6.0", Provenance::Derived);
     let report = makingrest_bindb::carry_from_signatures(
         db.conn_mut(),
         &old,

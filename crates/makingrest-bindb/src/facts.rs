@@ -3,9 +3,10 @@
 use crate::schema;
 use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{Source, TypedFailure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, Row, ToSql, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 
 /// One binary row. Engine and anti-cheat are independent facts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +120,38 @@ pub struct Explain {
     pub revisions: Vec<FactRevision>,
 }
 
+const FACT_SELECT: &str =
+    "SELECT f.id, f.binary_id, f.kind, f.key, f.created_at, f.updated_at,
+            r.revision, r.value_json, r.status, r.confidence, r.carried_from, r.stale, r.stale_reason
+     FROM facts f
+     JOIN fact_revisions r ON r.fact_id = f.id";
+// A fresh confirmed value wins over weaker later imports. Staleness or refutation releases it,
+// along with every older confirmation, so a retired value never uncovers the one before it.
+// Every read and status operation uses this same rule.
+const CURRENT_REVISION: &str =
+    "r.revision = COALESCE(
+        (SELECT MAX(revision) FROM fact_revisions WHERE fact_id = f.id AND status = 'confirmed' AND stale = 0
+           AND revision > COALESCE((SELECT MAX(revision) FROM fact_revisions WHERE fact_id = f.id
+             AND (status = 'refuted' OR (status = 'confirmed' AND stale = 1))), 0)),
+        (SELECT MAX(revision) FROM fact_revisions WHERE fact_id = f.id)
+    )";
+
+struct FactRow {
+    id: i64,
+    binary_id: String,
+    kind: String,
+    key: String,
+    created_at: i64,
+    updated_at: i64,
+    revision: i64,
+    value_json: String,
+    status: String,
+    confidence: String,
+    carried_from: Option<String>,
+    stale: i64,
+    stale_reason: Option<String>,
+}
+
 /// Opens (and migrates) the DB at `path`.
 pub fn open_conn(path: &std::path::Path) -> Result<Connection, TypedFailure> {
     if let Some(parent) = path.parent()
@@ -172,7 +205,7 @@ pub fn upsert_binary(conn: &Connection, row: &BinaryRow) -> Result<(), TypedFail
            pe_timestamp = COALESCE(excluded.pe_timestamp, binaries.pe_timestamp),
            engine = COALESCE(excluded.engine, binaries.engine),
            anti_cheat = COALESCE(excluded.anti_cheat, binaries.anti_cheat),
-           updated_at = excluded.updated_at",
+           updated_at = MAX(binaries.updated_at, excluded.updated_at)",
         params![
             row.binary_id,
             row.path,
@@ -301,25 +334,15 @@ pub fn record_fact(conn: &mut Connection, write: &FactWrite) -> Result<FactRecor
     })
 }
 
-/// Current facts whose sources include `run_id`.
+/// Latest fact revisions written by `run_id`, even when other runs wrote later revisions.
 pub fn facts_for_run(conn: &Connection, run_id: &str) -> Result<Vec<FactRecord>, TypedFailure> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT DISTINCT f.id FROM facts f JOIN fact_sources s ON s.fact_id = f.id WHERE s.run_id = ?1 ORDER BY f.id",
-        )
-        .map_err(db_err("prepare facts for run"))?;
-    let ids: Vec<i64> = stmt
-        .query_map([run_id], |r| r.get(0))
-        .map_err(db_err("query facts for run"))?
-        .filter_map(Result::ok)
-        .collect();
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(fact) = fact_by_id(conn, id)? {
-            out.push(fact);
-        }
-    }
-    Ok(out)
+    load_facts(
+        conn,
+        "r.revision = (SELECT MAX(revision) FROM fact_sources WHERE fact_id = f.id AND run_id = ?1)",
+        "",
+        "ORDER BY f.id",
+        &[&run_id],
+    )
 }
 
 /// Confirms, refutes, or marks stale the current revision of a fact. A confirmation or
@@ -380,35 +403,28 @@ pub fn update_fact_status(
 
 /// Lists every current fact for a binary, ordered by kind and key.
 pub fn facts_for(conn: &Connection, binary_id: &str) -> Result<Vec<FactRecord>, TypedFailure> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id FROM facts WHERE binary_id = ?1 ORDER BY kind COLLATE NOCASE, key COLLATE NOCASE",
-        )
-        .map_err(db_err("prepare facts"))?;
-    let ids: Vec<i64> = stmt
-        .query_map([binary_id], |r| r.get(0))
-        .map_err(db_err("query facts"))?
-        .filter_map(Result::ok)
-        .collect();
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(fact) = fact_by_id(conn, id)? {
-            out.push(fact);
-        }
-    }
-    Ok(out)
+    load_facts(
+        conn,
+        CURRENT_REVISION,
+        "AND f.binary_id = ?1",
+        "ORDER BY f.kind COLLATE NOCASE, f.key COLLATE NOCASE",
+        &[&binary_id],
+    )
 }
 
-/// All facts of one kind for a binary.
+/// All current facts of one kind for a binary.
 pub fn facts_of_kind(
     conn: &Connection,
     binary_id: &str,
     kind: &str,
 ) -> Result<Vec<FactRecord>, TypedFailure> {
-    Ok(facts_for(conn, binary_id)?
-        .into_iter()
-        .filter(|f| f.kind == kind)
-        .collect())
+    load_facts(
+        conn,
+        CURRENT_REVISION,
+        "AND f.binary_id = ?1 AND f.kind = ?2",
+        "ORDER BY f.key COLLATE NOCASE",
+        &[&binary_id, &kind],
+    )
 }
 
 /// Finds a fact by binary, kind, and key.
@@ -418,90 +434,147 @@ pub fn find_fact(
     kind: &str,
     key: &str,
 ) -> Result<Option<FactRecord>, TypedFailure> {
-    let id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM facts WHERE binary_id = ?1 AND kind = ?2 AND key = ?3",
-            params![binary_id, kind, key],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(db_err("find fact"))?;
-    match id {
-        Some(id) => fact_by_id(conn, id),
-        None => Ok(None),
-    }
+    Ok(load_facts(
+        conn,
+        CURRENT_REVISION,
+        "AND f.binary_id = ?1 AND f.kind = ?2 AND f.key = ?3",
+        "",
+        &[&binary_id, &kind, &key],
+    )?
+    .into_iter()
+    .next())
 }
 
-/// Loads the current fact row.
+/// Loads the effective current fact revision using the shared lifecycle rule.
 pub fn fact_by_id(conn: &Connection, fact_id: i64) -> Result<Option<FactRecord>, TypedFailure> {
-    let row = conn
-        .query_row(
-            "SELECT f.id, f.binary_id, f.kind, f.key, f.created_at, f.updated_at,
-                    r.revision, r.value_json, r.status, r.confidence, r.carried_from, r.stale, r.stale_reason
-             FROM facts f
-             JOIN fact_revisions r ON r.id = (
-                SELECT id FROM fact_revisions WHERE fact_id = f.id
-                ORDER BY CASE status WHEN 'confirmed' THEN 0 WHEN 'observed' THEN 1 WHEN 'inferred' THEN 2 ELSE 3 END,
-                         revision DESC
-                LIMIT 1
-             )
-             WHERE f.id = ?1",
-            [fact_id],
-            |r| {
+    Ok(
+        load_facts(conn, CURRENT_REVISION, "AND f.id = ?1", "", &[&fact_id])?
+            .into_iter()
+            .next(),
+    )
+}
+
+pub(crate) fn search_facts(
+    conn: &Connection,
+    kind: Option<&str>,
+    query: &str,
+) -> Result<Vec<FactRecord>, TypedFailure> {
+    let mut where_clause = String::new();
+    let mut params: Vec<&dyn ToSql> = Vec::new();
+    let kind = kind.map(str::to_string);
+    if let Some(kind) = &kind {
+        where_clause.push_str(" AND f.kind = ?");
+        params.push(kind);
+    }
+    let needle = query.trim().to_ascii_lowercase();
+    if !needle.is_empty() {
+        where_clause
+            .push_str(" AND (instr(lower(f.key), ?) > 0 OR instr(lower(r.value_json), ?) > 0)");
+        params.push(&needle);
+        params.push(&needle);
+    }
+    load_facts(
+        conn,
+        CURRENT_REVISION,
+        &where_clause,
+        "ORDER BY f.binary_id, f.kind COLLATE NOCASE, f.key COLLATE NOCASE",
+        &params,
+    )
+}
+
+fn load_facts(
+    conn: &Connection,
+    revision_clause: &str,
+    where_clause: &str,
+    order_clause: &str,
+    params: &[&dyn ToSql],
+) -> Result<Vec<FactRecord>, TypedFailure> {
+    let sql = format!("{FACT_SELECT} WHERE {revision_clause} {where_clause} {order_clause}");
+    let mut stmt = conn.prepare(&sql).map_err(db_err("prepare facts"))?;
+    let rows = stmt
+        .query_map(params, fact_row)
+        .map_err(db_err("query facts"))?;
+    let mut facts = Vec::new();
+    for row in rows {
+        facts.push(row.map_err(db_err("read fact"))?);
+    }
+    hydrate_facts(conn, facts)
+}
+
+fn fact_row(row: &Row<'_>) -> rusqlite::Result<FactRow> {
+    Ok(FactRow {
+        id: row.get(0)?,
+        binary_id: row.get(1)?,
+        kind: row.get(2)?,
+        key: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+        revision: row.get(6)?,
+        value_json: row.get(7)?,
+        status: row.get(8)?,
+        confidence: row.get(9)?,
+        carried_from: row.get(10)?,
+        stale: row.get(11)?,
+        stale_reason: row.get(12)?,
+    })
+}
+
+fn hydrate_facts(conn: &Connection, facts: Vec<FactRow>) -> Result<Vec<FactRecord>, TypedFailure> {
+    let mut sources = HashMap::new();
+    for chunk in facts.chunks(200) {
+        let mut sql = String::from(
+            "SELECT fact_id, revision, tool, version, command, run_id, session_id, evidence, provenance, at
+             FROM fact_sources WHERE ",
+        );
+        let mut params = Vec::with_capacity(chunk.len() * 2);
+        for (index, fact) in chunk.iter().enumerate() {
+            if index != 0 {
+                sql.push_str(" OR ");
+            }
+            sql.push_str("(fact_id = ? AND revision = ?)");
+            params.push(fact.id);
+            params.push(fact.revision);
+        }
+        sql.push_str(" ORDER BY id");
+        let mut stmt = conn.prepare(&sql).map_err(db_err("prepare sources"))?;
+        let rows = stmt
+            .query_map(params_from_iter(params), |row| {
                 Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, String>(9)?,
-                    r.get::<_, Option<String>>(10)?,
-                    r.get::<_, i64>(11)?,
-                    r.get::<_, Option<String>>(12)?,
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    source_row(row, 2)?,
                 ))
-            },
-        )
-        .optional()
-        .map_err(db_err("fact_by_id"))?;
-    let Some((
-        id,
-        binary_id,
-        kind,
-        key,
-        created_at,
-        updated_at,
-        revision,
-        value_json,
-        status,
-        confidence,
-        carried_from,
-        stale,
-        stale_reason,
-    )) = row
-    else {
-        return Ok(None);
-    };
-    let sources = sources_for(conn, id, revision as u32)?;
-    Ok(Some(FactRecord {
-        id,
-        binary_id,
-        kind,
-        key,
-        value: serde_json::from_str(&value_json).unwrap_or(Value::Null),
-        status: parse_status(&status),
-        confidence: parse_confidence(&confidence),
-        revision: revision as u32,
-        created_at: created_at as u64,
-        updated_at: updated_at as u64,
-        carried_from,
-        stale: stale != 0,
-        stale_reason,
-        sources,
-    }))
+            })
+            .map_err(db_err("query sources"))?;
+        for row in rows {
+            let (fact_id, revision, source) = row.map_err(db_err("read source"))?;
+            sources
+                .entry((fact_id, revision))
+                .or_insert_with(Vec::new)
+                .push(source);
+        }
+    }
+    Ok(facts
+        .into_iter()
+        .map(|fact| FactRecord {
+            id: fact.id,
+            binary_id: fact.binary_id,
+            kind: fact.kind,
+            key: fact.key,
+            value: serde_json::from_str(&fact.value_json).unwrap_or(Value::Null),
+            status: parse_status(&fact.status),
+            confidence: parse_confidence(&fact.confidence),
+            revision: fact.revision as u32,
+            created_at: fact.created_at as u64,
+            updated_at: fact.updated_at as u64,
+            carried_from: fact.carried_from,
+            stale: fact.stale != 0,
+            stale_reason: fact.stale_reason,
+            sources: sources
+                .remove(&(fact.id, fact.revision))
+                .unwrap_or_default(),
+        })
+        .collect())
 }
 
 pub fn sources_for(
@@ -516,24 +589,26 @@ pub fn sources_for(
         )
         .map_err(db_err("prepare sources"))?;
     let rows = stmt
-        .query_map(params![fact_id, revision as i64], |r| {
-            Ok(SourceRecord {
-                tool: r.get(0)?,
-                version: r.get(1)?,
-                command: r.get(2)?,
-                run_id: r.get(3)?,
-                session_id: r.get(4)?,
-                evidence: r.get(5)?,
-                provenance: parse_provenance(&r.get::<_, String>(6)?),
-                at: r.get::<_, i64>(7)? as u64,
-            })
-        })
+        .query_map(params![fact_id, revision as i64], |r| source_row(r, 0))
         .map_err(db_err("query sources"))?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row.map_err(db_err("read source"))?);
     }
     Ok(out)
+}
+
+fn source_row(row: &Row<'_>, offset: usize) -> rusqlite::Result<SourceRecord> {
+    Ok(SourceRecord {
+        tool: row.get(offset)?,
+        version: row.get(offset + 1)?,
+        command: row.get(offset + 2)?,
+        run_id: row.get(offset + 3)?,
+        session_id: row.get(offset + 4)?,
+        evidence: row.get(offset + 5)?,
+        provenance: parse_provenance(&row.get::<_, String>(offset + 6)?),
+        at: row.get::<_, i64>(offset + 7)? as u64,
+    })
 }
 
 /// Every revision of a fact with all sources.
@@ -592,57 +667,68 @@ pub fn explain(conn: &Connection, fact_id: i64) -> Result<Explain, TypedFailure>
             stale: stale != 0,
             stale_reason,
             superseded_by: superseded_by.map(|v| v as u32),
-            sources: sources_for(conn, fact_id, revision as u32)?,
+            sources: Vec::new(),
         });
+    }
+    let mut sources: HashMap<u32, Vec<SourceRecord>> = HashMap::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT revision, tool, version, command, run_id, session_id, evidence, provenance, at
+             FROM fact_sources WHERE fact_id = ?1 ORDER BY id",
+        )
+        .map_err(db_err("prepare sources"))?;
+    let rows = stmt
+        .query_map([fact_id], |row| {
+            Ok((row.get::<_, i64>(0)? as u32, source_row(row, 1)?))
+        })
+        .map_err(db_err("query sources"))?;
+    for row in rows {
+        let (revision, source) = row.map_err(db_err("read source"))?;
+        sources.entry(revision).or_default().push(source);
+    }
+    for revision in &mut revisions {
+        revision.sources = sources.remove(&revision.revision).unwrap_or_default();
     }
     Ok(Explain { fact, revisions })
 }
 
 /// Marks the current revision stale; old revisions remain in history.
 pub fn mark_stale(conn: &Connection, fact_id: i64, reason: &str) -> Result<(), TypedFailure> {
-    let revision: Option<i64> = conn
-        .query_row(
-            "SELECT MAX(revision) FROM fact_revisions WHERE fact_id = ?1",
-            [fact_id],
-            |r| r.get(0),
+    let revision = fact_by_id(conn, fact_id)?
+        .map(|fact| fact.revision)
+        .ok_or_else(|| {
+            TypedFailure::new(
+                "FactNotFound",
+                format!("fact {fact_id} has no revision"),
+                "check the fact id",
+            )
+        })?;
+    let updated = conn
+        .execute(
+            "UPDATE fact_revisions SET stale = 1, stale_reason = ?1
+             WHERE fact_id = ?2 AND revision = ?3",
+            params![reason, fact_id, revision],
         )
-        .optional()
-        .map_err(db_err("latest revision"))?
-        .flatten();
-    let Some(revision) = revision else {
+        .map_err(db_err("mark stale"))?;
+    if updated == 0 {
         return Err(TypedFailure::new(
             "FactNotFound",
             format!("fact {fact_id} has no revision"),
             "check the fact id",
         ));
-    };
-    conn.execute(
-        "UPDATE fact_revisions SET stale = 1, stale_reason = ?1 WHERE fact_id = ?2 AND revision = ?3",
-        params![reason, fact_id, revision],
-    )
-    .map_err(db_err("mark stale"))?;
+    }
     Ok(())
 }
 
-/// All current facts marked stale.
+/// All facts whose current revision is marked stale.
 pub fn stale_facts(conn: &Connection) -> Result<Vec<FactRecord>, TypedFailure> {
-    let mut stmt = conn
-        .prepare("SELECT id FROM facts ORDER BY binary_id, kind, key")
-        .map_err(db_err("prepare stale"))?;
-    let ids: Vec<i64> = stmt
-        .query_map([], |r| r.get(0))
-        .map_err(db_err("query stale"))?
-        .filter_map(Result::ok)
-        .collect();
-    let mut out = Vec::new();
-    for id in ids {
-        if let Some(fact) = fact_by_id(conn, id)?
-            && fact.stale
-        {
-            out.push(fact);
-        }
-    }
-    Ok(out)
+    load_facts(
+        conn,
+        CURRENT_REVISION,
+        "AND r.stale = 1",
+        "ORDER BY f.binary_id, f.kind, f.key",
+        &[],
+    )
 }
 
 pub(crate) fn parse_status(text: &str) -> makingrest_wbcore::FactStatus {
