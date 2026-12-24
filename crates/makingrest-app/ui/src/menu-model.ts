@@ -1,13 +1,20 @@
 // The overlay menu being edited: its rules, its edits, and its undo history. No page here,
 // so Node's test runner covers it. The rules are those of `MenuTemplate::diagnostics` in
-// makingrest-wbcore, and both are tested against fixtures/menu/diagnostics.json.
-import type { MenuStyle, MenuTemplate, MenuWidget, MenuWidgetKind } from "./api";
+// makingrest-wbcore, and both are tested against the diagnostics cases in fixtures/menu.
+import type { MenuCondition, MenuPage, MenuStyle, MenuTemplate, MenuWidget, MenuWidgetKind } from "./api";
 import { boundsOf, clamp, clampRect, fitOffset, GRID, holds, type Offset, type Rect, snapValue, touches } from "./menu-geometry.ts";
 import { isBind, isReservedBind } from "./menu-binds.ts";
 import { canonicalKey, MAX_KEY_NAME } from "./menu-keys.ts";
+import {
+  checkLinks, dependsOn, isControl, isOpen, type LinkField, openPage, type Pages, relink, relinkOptions, same, setLink,
+  sharesPage, unlink, widgetIn,
+} from "./menu-links.ts";
 
-const SCHEMA = 1;
+const SCHEMA = 2;
 const MAX_UNDO = 50;
+/** What a C++ `int` holds. */
+const MIN_INT = -2147483648;
+const MAX_INT = 2147483647;
 const DEFAULT_STYLE: MenuStyle = {
   background: "#0E0E10", panel: "#17171A", text: "#F2F2F0", accent: "#D7C7A3", radius: 6, opacity: 0.94,
 };
@@ -64,6 +71,7 @@ export function validateTemplate(template: MenuTemplate): Diagnostic[] {
       binds.add(widget.bind);
     }
     checkWidget(widget, template, add("error"), add("warning"));
+    checkLinks(widget, template, add("error"));
   }
   return found;
 }
@@ -108,40 +116,44 @@ function checkWidget(widget: MenuWidget, { canvas }: MenuTemplate, error: Report
     if (has(field) && !Number.isFinite(widget[field])) error(field, `widget \`${id}\` ${field} must be a finite number`);
   }
   if (has("step") && widget.step! <= 0) error("step", `widget \`${id}\` step must be positive`);
-  if (kind !== "slider" && has("min") && has("max") && widget.max! <= widget.min!) {
+  if (kind !== "slider" && kind !== "int_slider" && has("min") && has("max") && widget.max! <= widget.min!) {
     error("max", `widget \`${id}\` max (${widget.max}) must be greater than min (${widget.min})`);
   }
   if (options && !options.length) error("options", `widget \`${id}\` needs at least one option`);
-  if (options?.some((option) => !option.trim())) error("options", `widget \`${id}\` has an empty combo option`);
+  if (options?.some((option) => !option.trim())) {
+    error("options", `widget \`${id}\` has an empty ${kind === "tabs" || kind === "multi_select" ? "option" : "combo option"}`);
+  }
 
   switch (kind) {
     case "checkbox":
       if (value !== undefined && typeof value !== "boolean") error("default", `checkbox \`${id}\` default must be true or false`);
       break;
-    case "slider": {
-      const min = widget.min ?? 0;
-      const max = widget.max ?? 100;
-      if (max <= min) error("max", `slider \`${id}\` max (${max}) must be greater than min (${min})`);
-      else if (has("step") && widget.step! > max - min) {
-        warning("step", `slider \`${id}\` step (${widget.step}) is larger than its whole range ${min}..${max}`);
-      }
-      if (value === undefined) break;
-      if (typeof value !== "number") error("default", `slider \`${id}\` default must be a number`);
-      // Against a backwards range every default is outside; only the range needs fixing.
-      else if (max > min && (value < min || value > max)) {
-        error("default", `slider \`${id}\` default ${value} is outside ${min}..${max}`);
-      }
+    case "slider":
+      checkSlider(widget, error, warning);
+      break;
+    case "int_slider": {
+      const odd = (["min", "max", "step", "default"] as const).filter((field) => {
+        const n = widget[field];
+        // One that is not finite has been reported already.
+        return typeof n === "number" && Number.isFinite(n) && !(Number.isInteger(n) && n >= MIN_INT && n <= MAX_INT);
+      });
+      for (const field of odd) error(field, `int_slider \`${id}\` ${field} must be a whole number from ${MIN_INT} to ${MAX_INT}`);
+      if (!odd.length) checkSlider(widget, error, warning);
       break;
     }
-    case "combo": {
-      if (!options) { error("options", `combo \`${id}\` needs an options list`); break; }
-      const twice = options.find((option, at) => options.indexOf(option) !== at);
-      if (twice !== undefined) warning("options", `combo \`${id}\` lists \`${twice}\` more than once`);
-      if (value === undefined) break;
-      if (typeof value !== "string") error("default", `combo \`${id}\` default must be text`);
-      else if (options.length && !options.includes(value)) error("default", `combo \`${id}\` default \`${value}\` is not one of its options`);
+    case "combo":
+    case "tabs":
+    case "multi_select":
+      checkChoices(widget, error, warning);
       break;
-    }
+    case "color_picker":
+      if (value !== undefined && !(typeof value === "string" && isHexColor(value))) {
+        error("default", `color_picker \`${id}\` default must be a #RRGGBB or #RRGGBBAA colour`);
+      }
+      break;
+    case "status":
+      if (value !== undefined && typeof value !== "string") error("default", `status \`${id}\` default must be text`);
+      break;
     case "keybind": {
       const text = widget.key?.trim() ?? "";
       const key = canonicalKey(text);
@@ -163,6 +175,38 @@ function checkWidget(widget: MenuWidget, { canvas }: MenuTemplate, error: Report
     else if (!isBind(widget.bind)) error("bind", `bind name of \`${id}\` must be 1 to 64 lowercase letters, digits or single '_', starting with a letter`);
     else if (isReservedBind(widget.bind)) error("bind", `bind name \`${widget.bind}\` is reserved in the generated C++`);
   }
+}
+
+function checkSlider({ id, kind, default: value, min: low, max: high, step }: MenuWidget, error: Report, warning: Report) {
+  const min = low ?? 0;
+  const max = high ?? 100;
+  if (max <= min) error("max", `${kind} \`${id}\` max (${max}) must be greater than min (${min})`);
+  else if (step != null && step > max - min) {
+    warning("step", `${kind} \`${id}\` step (${step}) is larger than its whole range ${min}..${max}`);
+  }
+  if (value == null) return;
+  if (typeof value !== "number") error("default", `${kind} \`${id}\` default must be a number`);
+  // Against a backwards range every default is outside; only the range needs fixing.
+  else if (max > min && (value < min || value > max)) {
+    error("default", `${kind} \`${id}\` default ${value} is outside ${min}..${max}`);
+  }
+}
+
+/** The options and default of a combo, tabs, or multi-select. */
+function checkChoices({ id, kind, options, default: value }: MenuWidget, error: Report, warning: Report) {
+  if (!options) { error("options", `${kind} \`${id}\` needs an options list`); return; }
+  const twice = options.find((option, at) => options.indexOf(option) !== at);
+  // Pages and the options of a multi-select are found by name.
+  if (twice !== undefined) (kind === "combo" ? warning : error)("options", `${kind} \`${id}\` lists \`${twice}\` more than once`);
+  if (value == null) return;
+  const several = kind === "multi_select";
+  const chosen: unknown[] | null = several ? (Array.isArray(value) ? value : null) : [value];
+  if (!chosen?.every((text) => typeof text === "string")) {
+    error("default", `${kind} \`${id}\` default must be ${several ? "a list of text" : "text"}`);
+    return;
+  }
+  const unknown = chosen.find((text) => !options.includes(text as string));
+  if (options.length && unknown !== undefined) error("default", `${kind} \`${id}\` default \`${unknown}\` is not one of its options`);
 }
 
 export const errorsIn = (found: Diagnostic[]) => found.filter((d) => d.severity === "error");
@@ -240,12 +284,20 @@ const STARTING: Record<MenuWidgetKind, Partial<MenuWidget> & { label: string }> 
   group: { label: "Group" },
   panel: { label: "" },
   separator: { label: "" },
+  tabs: { label: "", options: ["Page 1", "Page 2"] },
+  int_slider: { label: "Count", default: 5, min: 0, max: 10, step: 1 },
+  multi_select: { label: "Items", options: ["Item 1", "Item 2", "Item 3"], default: ["Item 1"] },
+  color_picker: { label: "Colour", default: "#FF4040" },
+  status: { label: "Status" },
 };
 
 // ----- groups -----
 // A group brick holds the bricks whose `group` names it, and they go where it goes. The
 // functions below keep that name up to date: a brick joins the group it is put into, and a
-// group passing over other bricks does not pick them up.
+// group passing over other bricks does not pick them up. The generated menu knows nothing of
+// groups, so the page and the condition of a group are written on what is in it as well.
+//
+// `pages` says which pages are open in the builder: only bricks that are seen take part.
 
 /** Whether `a` is drawn before, and so below, `b`. */
 function isUnder({ widgets }: MenuTemplate, a: MenuWidget, b: MenuWidget): boolean {
@@ -263,24 +315,36 @@ function groupOf(template: MenuTemplate, widget: MenuWidget): MenuWidget | undef
     && (area(g) > area(widget) || (area(g) === area(widget) && isUnder(template, g, widget))));
 }
 
-/** Names the group each of these bricks is in. A brick that was `moved` belongs to the
- *  smallest group it now lies wholly inside; any other stays in its own while its middle is
- *  still there. */
-function regroup(template: MenuTemplate, widgets: MenuWidget[], moved: boolean) {
+/** Names the group each of these bricks is in. One that was "moved" belongs to the smallest
+ *  group it now lies wholly inside; one that is to "stay" keeps its own while its middle is
+ *  still there. Both take on the page and condition of a group they join. In a template just
+ *  "opened" the bricks are only named, and nothing about when they show is changed. */
+function regroup(template: MenuTemplate, widgets: MenuWidget[], how: "moved" | "stay" | "opened", pages: Pages = {}) {
   const groups = template.widgets.filter((w) => w.kind === "group");
   if (!groups.length) return;
   for (const widget of widgets) {
     const own = groupOf(template, widget);
     const middle = { x: widget.x + widget.w / 2, y: widget.y + widget.h / 2, w: 0, h: 0 };
     const kept = own && holds(own, middle) ? own : undefined;
+    const seen = how !== "opened" && isOpen(template, widget, pages);
     const around = groups
-      .filter((g) => g !== widget && holds(g, widget) && isUnder(template, g, widget))
+      .filter((g) => g !== widget && holds(g, widget) && isUnder(template, g, widget)
+        && (seen ? isOpen(template, g, pages) : sharesPage(template, widget, g)))
       .sort((a, b) => area(a) - area(b) || Number(b === own) - Number(a === own) || (isUnder(template, a, b) ? 1 : -1));
-    const group = moved ? around[0] ?? kept : kept ?? around[0];
+    const group = how === "moved" ? around[0] ?? kept : kept ?? around[0];
     if (group) widget.group = group.id;
     // A name that is no group here is not ours to drop.
     else if (groups.some((g) => g.id === widget.group)) delete widget.group;
+    if (how !== "opened" && group !== own) changeGroup(template, widget, own, group);
   }
+}
+
+/** Gives a brick the page and condition of the group it joins. It keeps a condition of its
+ *  own, and gives back one that came from the group it leaves. */
+function changeGroup(template: MenuTemplate, widget: MenuWidget, from?: MenuWidget, to?: MenuWidget) {
+  if (to?.page && !sharesPage(template, widget, to)) setPage(template, [widget.id], to.page);
+  const own = widget.visible_when;
+  if (!own || same(own, from?.visible_when)) setCondition(template, [widget.id], "visible_when", to?.visible_when);
 }
 
 /** The bricks with these ids and everything inside the groups among them, in template order. */
@@ -304,9 +368,95 @@ export function outermost(template: MenuTemplate, ids: string[]): MenuWidget[] {
 
 /** The bricks a selection box picks: those it touches, except that a panel or group, which
  *  lies behind others, has to be wholly inside. A group stands for its contents. */
-export function bricksIn(template: MenuTemplate, box: Rect): string[] {
-  const hit = template.widgets.filter((w) => (w.kind === "panel" || w.kind === "group" ? holds(box, w) : touches(box, w)));
+export function bricksIn(template: MenuTemplate, box: Rect, pages: Pages = {}): string[] {
+  const hit = template.widgets.filter((w) => isOpen(template, w, pages)
+    && (w.kind === "panel" || w.kind === "group" ? holds(box, w) : touches(box, w)));
   return outermost(template, hit.map((w) => w.id)).map((w) => w.id);
+}
+
+// ----- pages and conditions -----
+
+/** Runs an edit and says whether it changed any brick. */
+function changes(template: MenuTemplate, apply: () => void): boolean {
+  const before = JSON.stringify(template.widgets);
+  apply();
+  return JSON.stringify(template.widgets) !== before;
+}
+
+/** Each brick that an edit of these ids is about, with what it was given by the one of them
+ *  that holds it. That is null for the bricks named themselves. */
+function targets(template: MenuTemplate, ids: string[], field: LinkField) {
+  return withContents(template, ids).map((widget) => {
+    let holder = widget;
+    while (!ids.includes(holder.id)) holder = groupOf(template, holder)!;
+    return { widget, given: holder === widget ? null : { value: clone(holder[field] ?? null) } };
+  });
+}
+
+/** Puts bricks, and what is in the groups among them, on a page, or with none on every page.
+ *  What is on a page of tabs that go along stays there. */
+export function setPage(template: MenuTemplate, ids: string[], page: MenuPage | undefined): boolean {
+  return changes(template, () => {
+    const all = targets(template, ids, "page");
+    for (const { widget, given } of all) {
+      if (all.some((other) => other.widget.id === widget.page?.tabs)) continue;
+      if (!page && given && !same(widget.page, given.value)) continue;
+      setLink(template, widget, "page", page);
+    }
+  });
+}
+
+/** Sets when bricks are shown or enabled. A group is not enabled itself, so that goes to every
+ *  control in it. What is in a group keeps a `visible_when` of its own. A brick that the
+ *  condition depends on is left out, such as the checkbox that enables the rest of its group. */
+export function setCondition(
+  template: MenuTemplate, ids: string[], field: "visible_when" | "enabled_when", when: MenuCondition | undefined,
+): boolean {
+  return changes(template, () => {
+    for (const { widget, given } of targets(template, ids, field)) {
+      if (field === "enabled_when") setLink(template, widget, field, isControl(widget.kind) ? when : undefined);
+      else if (!given || !widget.visible_when || same(widget.visible_when, given.value)) setLink(template, widget, field, when);
+    }
+  });
+}
+
+/** The link these bricks have in common, "mixed" when they differ, or undefined for none. */
+export function linkOf<F extends LinkField>(template: MenuTemplate, ids: string[], field: F): MenuWidget[F] | "mixed" {
+  const widgets = field === "enabled_when"
+    ? withContents(template, ids).filter((w) => isControl(w.kind) || (ids.includes(w.id) && w.enabled_when))
+    : template.widgets.filter((w) => ids.includes(w.id));
+  const first = widgets.find((w) => w[field] != null)?.[field];
+  if (first == null) return undefined;
+  const other = field === "page" ? (first as MenuPage).tabs : (first as MenuCondition).control;
+  // One that the condition depends on cannot have it.
+  const alike = widgets.every((w) => same(w[field], first) || (w[field] == null && other != null && dependsOn(template, other, w.id)));
+  return alike ? first : "mixed";
+}
+
+/** The bricks of these kinds that the ones with these ids can be made to depend on. */
+export function linkChoices(template: MenuTemplate, ids: string[], field: LinkField, kinds: readonly MenuWidgetKind[]): MenuWidget[] {
+  const all = withContents(template, ids);
+  return template.widgets.filter((choice) => {
+    const free = (w: MenuWidget) => !dependsOn(template, choice.id, w.id);
+    return kinds.includes(choice.kind) && (field === "enabled_when" ? all.some((w) => isControl(w.kind) && free(w)) : all.every(free));
+  });
+}
+
+/** Gives a brick another id, and tells everything that names it. Says what is wrong with an id
+ *  that cannot be used, or returns null. */
+export function renameWidget(template: MenuTemplate, id: string, next: string): string | null {
+  const widget = widgetIn(template, id);
+  if (!widget || next === id) return null;
+  if (!isSlug(next)) return "An id is 1 to 64 lowercase letters, digits, '-' or '_', and starts with a letter or digit.";
+  if (widgetIn(template, next)) return `Another brick already has the id ${next}.`;
+  widget.id = next;
+  // With two bricks of one id, the other keeps what names it.
+  if (widgetIn(template, id)) return null;
+  for (const other of template.widgets) {
+    if (widget.kind === "group" && other.group === id) other.group = next;
+    relink(other, (named) => (named === id ? next : named));
+  }
+  return null;
 }
 
 // ----- edits -----
@@ -323,7 +473,7 @@ function shift(widgets: MenuWidget[], { dx, dy }: Offset) {
 }
 
 /** Moves each brick by its own offset, with its contents and only as far as they all fit. */
-function moveEach(template: MenuTemplate, moves: [MenuWidget, Offset][]): boolean {
+function moveEach(template: MenuTemplate, moves: [MenuWidget, Offset][], pages: Pages): boolean {
   const fitted = moves
     .map(([widget, by]) => {
       const block = withContents(template, [widget.id]);
@@ -331,31 +481,31 @@ function moveEach(template: MenuTemplate, moves: [MenuWidget, Offset][]): boolea
     })
     .filter(({ by }) => tidy(by.dx) || tidy(by.dy));
   for (const { block, by } of fitted) shift(block, by);
-  regroup(template, fitted.map(({ widget }) => widget), true);
+  regroup(template, fitted.map(({ widget }) => widget), "moved", pages);
   return fitted.length > 0;
 }
 
 /** Moves bricks and their contents as one block. With `snapTo`, that brick lands on the grid. */
-export function moveWidgets(template: MenuTemplate, ids: string[], dx: number, dy: number, snapTo?: string): boolean {
+export function moveWidgets(template: MenuTemplate, ids: string[], dx: number, dy: number, snapTo?: string, pages: Pages = {}): boolean {
   const lead = template.widgets.find((w) => w.id === snapTo);
   const wanted = lead ? { dx: snapValue(lead.x + dx) - lead.x, dy: snapValue(lead.y + dy) - lead.y } : { dx, dy };
   const block = withContents(template, ids);
   if (!block.length) return false;
   const by = fitOffset(boundsOf(block), wanted, template.canvas);
-  return moveEach(template, outermost(template, ids).map((widget) => [widget, by]));
+  return moveEach(template, outermost(template, ids).map((widget) => [widget, by]), pages);
 }
 
 /** Gives one brick another place and size, leaving its contents where they are. A group
  *  takes in the loose bricks it then surrounds and lets go of those it no longer does. */
-export function resizeWidget(template: MenuTemplate, id: string, { x, y, w, h }: Rect): boolean {
+export function resizeWidget(template: MenuTemplate, id: string, { x, y, w, h }: Rect, pages: Pages = {}): boolean {
   const widget = template.widgets.find((other) => other.id === id);
   if (!widget || (widget.x === x && widget.y === y && widget.w === w && widget.h === h)) return false;
   const contents = template.widgets.filter((other) => groupOf(template, other) === widget);
   Object.assign(widget, { x, y, w, h });
-  regroup(template, [widget], true);
+  regroup(template, [widget], "moved", pages);
   if (widget.kind === "group") {
-    const loose = template.widgets.filter((other) => !groupOf(template, other) && holds(widget, other));
-    regroup(template, [...contents, ...loose], false);
+    const loose = template.widgets.filter((other) => !groupOf(template, other) && holds(widget, other) && isOpen(template, other, pages));
+    regroup(template, [...contents, ...loose], "stay", pages);
   }
   return true;
 }
@@ -363,13 +513,14 @@ export function resizeWidget(template: MenuTemplate, id: string, { x, y, w, h }:
 export function removeWidgets(template: MenuTemplate, ids: string[]): boolean {
   const gone = withContents(template, ids);
   template.widgets = template.widgets.filter((w) => !gone.includes(w));
+  unlink(template, gone);
   return gone.length > 0;
 }
 
 export type AlignEdge = "left" | "center" | "right" | "top" | "middle" | "bottom";
 
 /** Lines bricks up on one edge or middle of the space they take together. */
-export function alignWidgets(template: MenuTemplate, ids: string[], edge: AlignEdge): boolean {
+export function alignWidgets(template: MenuTemplate, ids: string[], edge: AlignEdge, pages: Pages = {}): boolean {
   const widgets = outermost(template, ids);
   if (widgets.length < 2) return false;
   const all = boundsOf(widgets);
@@ -383,11 +534,11 @@ export function alignWidgets(template: MenuTemplate, ids: string[], edge: AlignE
       case "bottom": return { dx: 0, dy: all.y + all.h - w.h - w.y };
     }
   };
-  return moveEach(template, widgets.map((w) => [w, offset(w)]));
+  return moveEach(template, widgets.map((w) => [w, offset(w)]), pages);
 }
 
 /** Makes the gaps between bricks equal. The first and the last stay where they are. */
-export function distributeWidgets(template: MenuTemplate, ids: string[], axis: "x" | "y"): boolean {
+export function distributeWidgets(template: MenuTemplate, ids: string[], axis: "x" | "y", pages: Pages = {}): boolean {
   const size = axis === "x" ? "w" : "h";
   const widgets = outermost(template, ids).sort((a, b) => a[axis] + a[size] / 2 - b[axis] - b[size] / 2);
   if (widgets.length < 3) return false;
@@ -401,7 +552,7 @@ export function distributeWidgets(template: MenuTemplate, ids: string[], axis: "
     const by = at - w[axis];
     at += w[size];
     return [w, axis === "x" ? { dx: by, dy: 0 } : { dx: 0, dy: by }];
-  }));
+  }), pages);
 }
 
 /** Copies of bricks and their contents, to put into this or another template. */
@@ -414,18 +565,28 @@ export function copyWidgets(template: MenuTemplate, ids: string[]): MenuWidget[]
   });
 }
 
-/** Adds copied bricks as one block, `start` pixels down and right of where they came from,
- *  or further where a brick already is. Returns the outermost of the new ones. */
-function insert(template: MenuTemplate, copied: MenuWidget[], start: number, newId: (source: MenuWidget) => string): MenuWidget[] {
-  if (!copied.length) return [];
+interface Inserting {
+  /** How far down and right of where they came from the bricks go. */
+  start: number;
+  newId: (source: MenuWidget) => string;
+  /** Whether the copies can depend on the bricks that the originals did. */
+  keepLinks: boolean;
+  pages: Pages;
+}
+
+/** Adds copied bricks as one block, further on where a brick already is. Copies that depend on
+ *  each other go on doing so. Returns the outermost of the new ones, and how many lost a page
+ *  or a condition because the brick it names is not here. */
+function insert(template: MenuTemplate, copied: MenuWidget[], { start, newId, keepLinks, pages }: Inserting) {
+  if (!copied.length) return { outer: [], unlinked: 0 };
   const { canvas } = template;
   const block = boundsOf(copied);
   const lead = copied.find((w) => w.group == null) ?? copied[0];
   const steps = Array.from({ length: 8 }, (_, n) => n * GRID * 2);
   const tries = [...steps.map((n) => start + n), ...steps.slice(1).map((n) => -n)]
     .map((n) => fitOffset(block, { dx: n, dy: n }, canvas));
-  const free = ({ dx, dy }: Offset) => !template.widgets.some((w) =>
-    w.x === tidy(lead.x + dx) && w.y === tidy(lead.y + dy) && w.w === lead.w && w.h === lead.h);
+  const free = ({ dx, dy }: Offset) => !template.widgets.some((w) => isOpen(template, w, pages)
+    && w.x === tidy(lead.x + dx) && w.y === tidy(lead.y + dy) && w.w === lead.w && w.h === lead.h);
   const by = tries.find(free) ?? tries[0];
 
   const ids = new Map<string, string>();
@@ -437,6 +598,7 @@ function insert(template: MenuTemplate, copied: MenuWidget[], start: number, new
     return copy;
   });
   shift(added, by);
+  const lost = added.filter((copy) => relink(copy, (id) => ids.get(id) ?? (keepLinks && widgetIn(template, id) ? id : undefined)));
   const outer: MenuWidget[] = [];
   for (const copy of added) {
     // Only a block larger than the canvas still has bricks to bring in here.
@@ -445,16 +607,22 @@ function insert(template: MenuTemplate, copied: MenuWidget[], start: number, new
     if (group) copy.group = group;
     else { delete copy.group; outer.push(copy); }
   }
-  regroup(template, outer, true);
-  return outer;
+  // Copied on a page that is closed now, they go to the open one.
+  for (const { page } of outer.filter((copy) => copy.page && !isOpen(template, copy, pages)).map(clone)) {
+    const open = openPage(widgetIn(template, page!.tabs)!, pages);
+    for (const copy of added) if (open !== undefined && same(copy.page, page)) copy.page!.name = open;
+  }
+  regroup(template, outer, "moved", pages);
+  return { outer, unlinked: lost.length };
 }
 
 /** Duplicates bricks with their contents, beside the originals. */
-export function duplicateWidgets(template: MenuTemplate, ids: string[]): MenuWidget[] {
+export function duplicateWidgets(template: MenuTemplate, ids: string[], pages: Pages = {}): MenuWidget[] {
   const copied = copyWidgets(template, ids);
   // Two bricks cannot share a member of the generated state.
   for (const copy of copied) delete copy.bind;
-  return insert(template, copied, GRID * 2, (source) => uniqueWidgetId(template, `${source.kind}-copy`));
+  const newId = ({ kind }: MenuWidget) => uniqueWidgetId(template, `${kind}-copy`);
+  return insert(template, copied, { start: GRID * 2, newId, keepLinks: true, pages }).outer;
 }
 
 /** A bind name not in `taken`: `aim` becomes `aim_2`, and `aim_2` becomes `aim_3`. */
@@ -473,10 +641,13 @@ export interface Pasted {
   added: MenuWidget[];
   /** Bind names that were taken here, with what they became. */
   renamed: { from: string; to: string }[];
+  /** How many lost a page or condition, because it named a brick of another template. */
+  unlinked: number;
 }
 
-/** Adds copied bricks to a template. They keep their ids and bind names where those are free. */
-export function pasteWidgets(template: MenuTemplate, copied: MenuWidget[]): Pasted {
+/** Adds copied bricks to a template. They keep their ids and bind names where those are free.
+ *  `from` is the id of the template they were copied in. */
+export function pasteWidgets(template: MenuTemplate, copied: MenuWidget[], from?: string, pages: Pages = {}): Pasted {
   const taken = new Set(template.widgets.flatMap((w) => w.bind ?? []));
   const renamed: Pasted["renamed"] = [];
   const sources = clone(copied);
@@ -484,36 +655,36 @@ export function pasteWidgets(template: MenuTemplate, copied: MenuWidget[]): Past
   const coming = sources.flatMap((w) => w.bind ?? []);
   for (const source of sources) {
     if (source.bind == null) continue;
-    const from = source.bind;
-    if (taken.has(from)) {
-      source.bind = uniqueBind(from, new Set([...taken, ...coming]));
-      renamed.push({ from, to: source.bind });
+    const bind = source.bind;
+    if (taken.has(bind)) {
+      source.bind = uniqueBind(bind, new Set([...taken, ...coming]));
+      renamed.push({ from: bind, to: source.bind });
     }
     taken.add(source.bind);
   }
-  const added = insert(template, sources, 0, ({ id, kind }) =>
-    (isSlug(id) && !template.widgets.some((w) => w.id === id) ? id : uniqueWidgetId(template, kind)));
-  return { added, renamed };
+  const newId = ({ id, kind }: MenuWidget) => (isSlug(id) && !widgetIn(template, id) ? id : uniqueWidgetId(template, kind));
+  const { outer, unlinked } = insert(template, sources, { start: 0, newId, keepLinks: from === template.id, pages });
+  return { added: outer, renamed, unlinked };
 }
 
-export function addWidget(template: MenuTemplate, kind: MenuWidgetKind, rect: Rect): MenuWidget {
+export function addWidget(template: MenuTemplate, kind: MenuWidgetKind, rect: Rect, pages: Pages = {}): MenuWidget {
   const widget: MenuWidget = {
     id: uniqueWidgetId(template, kind), kind,
     x: rect.x, y: rect.y, w: rect.w, h: rect.h, z: defaultZ(kind),
     ...clone(STARTING[kind]),
   };
   template.widgets.push(widget);
-  regroup(template, [widget], true);
+  regroup(template, [widget], "moved", pages);
   return widget;
 }
 
 /** Sets one side of the canvas and keeps every brick on it, groups as a whole if they fit. */
-export function resizeCanvas(template: MenuTemplate, side: "width" | "height", raw: number): boolean {
+export function resizeCanvas(template: MenuTemplate, side: "width" | "height", raw: number, pages: Pages = {}): boolean {
   const value = clamp(Math.round(raw), 160, 2000);
   if (template.canvas[side] === value) return false;
   template.canvas[side] = value;
   const loose = outermost(template, template.widgets.map((w) => w.id));
-  moveEach(template, loose.map((w) => [w, { dx: 0, dy: 0 }]));
+  moveEach(template, loose.map((w) => [w, { dx: 0, dy: 0 }]), pages);
   template.widgets = template.widgets.map((w) => ({ ...w, ...clampRect(w, template.canvas) }));
   return true;
 }
@@ -536,12 +707,39 @@ export function setSliderValue(widget: MenuWidget, field: SliderField, text: str
   else widget[field] = value;
 }
 
-/** Takes one option per line and keeps the default on one of them. */
-export function setOptions(widget: MenuWidget, text: string) {
+/** The options that got another name: those that changed between two that stayed, when there
+ *  are as many new ones in that place. */
+function renamedOptions(before: string[], after: string[]): Map<string, string> {
+  const renamed = new Map<string, string>();
+  let changed: string[] = [];
+  let next = 0;
+  for (const option of [...before, null]) {
+    if (option !== null && !after.includes(option)) { changed.push(option); continue; }
+    const end = option === null ? after.length : after.indexOf(option);
+    const fresh = after.slice(next, end).filter((name) => !before.includes(name));
+    if (fresh.length === changed.length) changed.forEach((name, at) => renamed.set(name, fresh[at]));
+    changed = [];
+    next = end + 1;
+  }
+  return renamed;
+}
+
+/** Takes one option per line. The default, pages, and conditions follow an option that got
+ *  another name, which is returned. A default that is gone goes to the first option. */
+export function setOptions(template: MenuTemplate, widget: MenuWidget, text: string): Map<string, string> {
   const options = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  if (!options.length) options.push("Option 1");
+  if (!options.length) options.push(widget.kind === "tabs" ? "Page 1" : "Option 1");
+  const renamed = renamedOptions(widget.options ?? [], options);
   widget.options = options;
-  if (typeof widget.default !== "string" || !options.includes(widget.default)) widget.default = options[0];
+  const value = widget.default;
+  if (widget.kind === "multi_select") {
+    if (Array.isArray(value)) widget.default = value.map((name) => renamed.get(name) ?? name).filter((name) => options.includes(name));
+  } else {
+    const name = typeof value === "string" ? renamed.get(value) ?? value : "";
+    widget.default = options.includes(name) ? name : options[0];
+  }
+  if (widgetIn(template, widget.id) === widget) relinkOptions(template, widget.id, renamed);
+  return renamed;
 }
 
 /** Sets the key a keybind starts with. An older template's `default` no longer counts, so it goes. */
@@ -572,7 +770,7 @@ export class MenuDocument {
   open(template: MenuTemplate | null, dirty = false) {
     this.template = template && clone(template);
     // Templates drawn by hand or by the AI helper seldom say which bricks a group holds.
-    if (this.template) regroup(this.template, this.template.widgets, false);
+    if (this.template) regroup(this.template, this.template.widgets, "opened");
     this.dirty = dirty;
     this.revision += 1;
     this.undoStack = [];
@@ -640,7 +838,7 @@ export class MenuDocument {
     const before = clone(this.template);
     const { canvas, style, widgets } = clone(generated);
     Object.assign(this.template, { canvas, style, widgets }, rename);
-    regroup(this.template, this.template.widgets, false);
+    regroup(this.template, this.template.widgets, "opened");
     this.commit(before);
     return true;
   }

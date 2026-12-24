@@ -5,14 +5,18 @@ import { readFileSync } from "node:fs";
 import type { MenuTemplate, MenuWidget } from "./api";
 import type { Rect } from "./menu-geometry.ts";
 import {
-  comboArrow, layoutWidget, rgba, sliderAt, sliderGrab, sliderRange, sliderText, snapSlider, textX,
+  choiceText, comboArrow, isSlider, layoutWidget, rgba, sliderAt, sliderGrab, sliderRange, sliderText, snapSlider, statusText,
+  swatchRect, tabRects, textX,
 } from "./menu-layout.ts";
 import { validateTemplate } from "./menu-model.ts";
 import { startValue } from "./menu-preview.ts";
 
 type Box = [number, number, number, number];
-const fixture = JSON.parse(readFileSync(new URL("../../../../fixtures/menu/layout.json", import.meta.url), "utf8"));
-const template: MenuTemplate = fixture.template;
+const read = (name: string) => JSON.parse(readFileSync(new URL(`../../../../fixtures/menu/${name}`, import.meta.url), "utf8"));
+const fixture = read("layout.json");
+const fixtures = [fixture, read("layout-2.json")];
+// The backend reads a schema 1 file as schema 2.
+const templates: MenuTemplate[] = fixtures.map((f) => ({ ...f.template, schema: 2 }));
 
 function near(found: Rect | null, expected: Box | undefined, what: string) {
   if (!expected || !found) {
@@ -23,15 +27,17 @@ function near(found: Rect | null, expected: Box | undefined, what: string) {
     assert.ok(Math.abs(n - expected[i]) < 0.001, `${what}: ${JSON.stringify(found)} is not ${expected}`));
 }
 
-test("the layout cases are a valid template with every kind of brick, in the same order", () => {
-  assert.deepEqual(validateTemplate(template), []);
-  assert.equal(new Set(template.widgets.map((w) => w.kind)).size, 9);
-  assert.deepEqual(fixture.widgets.map((w: { id: string }) => w.id), template.widgets.map((w) => w.id));
+test("the layout cases are valid templates with every kind of brick, in the same order", () => {
+  assert.deepEqual(templates.flatMap(validateTemplate), []);
+  assert.equal(new Set(templates.flatMap((t) => t.widgets.map((w) => w.kind))).size, 14);
+  for (const [n, { widgets }] of fixtures.entries()) {
+    assert.deepEqual(widgets.map((w: { id: string }) => w.id), templates[n].widgets.map((w) => w.id));
+  }
 });
 
-for (const [at, expected] of fixture.widgets.entries()) {
+for (const [template, at, expected] of fixtures.flatMap((f, n) => f.widgets.map((w: any, i: number) => [templates[n], i, w]))) {
   test(`layout agrees with the shared case: ${expected.id}`, () => {
-    const widget = template.widgets[at];
+    const widget: MenuWidget = template.widgets[at];
     const found = layoutWidget(widget, template.style);
     for (const part of ["label", "control", "value"] as const) near(found[part], expected[part], part);
     assert.equal(found.align, expected.align);
@@ -40,8 +46,8 @@ for (const [at, expected] of fixture.widgets.entries()) {
       assert.deepEqual(found[color], expected[color] ?? null, color);
     }
     const control = found.control!;
-    near(widget.kind === "slider" ? sliderGrab(control, sliderRange(widget), Number(startValue(widget))) : null, expected.grab, "grab");
-    near(widget.kind === "combo" ? comboArrow(control) : null, expected.arrow, "arrow");
+    near(isSlider(widget.kind) ? sliderGrab(control, sliderRange(widget), Number(startValue(widget))) : null, expected.grab, "grab");
+    near(widget.kind === "combo" || widget.kind === "multi_select" ? comboArrow(control) : null, expected.arrow, "arrow");
   });
 }
 
@@ -60,7 +66,8 @@ test("slider steps agree with the shared cases", () => {
 });
 
 test("no part leaves its brick, however small", () => {
-  for (const { kind } of template.widgets) {
+  const [template] = templates;
+  for (const { kind } of templates.flatMap((t) => t.widgets)) {
     for (const [w, h] of [[8, 8], [20, 12], [47, 9], [48, 40], [300, 200]]) {
       const widget = { id: "a", kind, label: "Label", x: 5, y: 7, w, h } as MenuWidget;
       const { label, control, value } = layoutWidget(widget, template.style);
@@ -72,6 +79,17 @@ test("no part leaves its brick, however small", () => {
       }
     }
   }
+});
+
+test("tabs share their width, a swatch leaves an edge, and short texts say what is on", () => {
+  const control = { x: 10, y: 20, w: 90, h: 30 };
+  assert.deepEqual(tabRects(control, 3, 1), { tab: { x: 40, y: 20, w: 30, h: 30 }, line: { x: 40, y: 48, w: 30, h: 2 } });
+  assert.deepEqual(swatchRect(control), { x: 12, y: 22, w: 86, h: 26 });
+  assert.equal(swatchRect({ ...control, h: 4 }), null);
+  const options = ["A", "B", "C"];
+  assert.deepEqual([[], ["B"], ["C", "A"], ["C", "B", "A"], ["Gone"]].map((on) => choiceText(options, on)), ["None", "B", "2 of 3", "All", "None"]);
+  assert.equal(choiceText(["A"], ["A"]), "A", "the only option goes by its name");
+  assert.deepEqual([statusText(" 3 \n players", false), statusText(" ", true), statusText("", false)], ["3 players", "attached", "not attached"]);
 });
 
 test("the pointer finds the value whose grab is under it, and stops at both ends", () => {

@@ -1,9 +1,11 @@
 // Where the parts of a brick go, in which colours, and which values a slider can take. This
 // is the contract between the builder's canvas and the generated overlay menu: both have to
-// match fixtures/menu/layout.json. Rectangles are logical pixels on the menu's canvas and
+// match layout.json and layout-2.json in fixtures/menu. Rectangles are logical pixels on the
+// menu's canvas and
 // never depend on how wide a text turns out, since the two sides measure text differently.
 import type { MenuAlign, MenuStyle, MenuWidget, MenuWidgetKind } from "./api";
 import { clamp, type Rect } from "./menu-geometry.ts";
+import { isControl } from "./menu-links.ts";
 
 /** Red, green, blue, alpha, each 0 to 255. */
 export type Rgba = [number, number, number, number];
@@ -14,8 +16,10 @@ const ROW = 16;
 const CHECK = 18;
 const GRAB = 12;
 const GRAB_PAD = 2;
+/** What a colour picker leaves free around its colour, and the height of the line under a tab. */
+const EDGE = 2;
 const SLIDER_VALUE = 64;
-/** A keybind or combo narrower than this has no room for its label. */
+/** A brick narrower than this has no room for a label beside its control. */
 const SPLIT_MIN = 48;
 const CONTROL_SHARE = 0.55;
 
@@ -25,14 +29,15 @@ export interface WidgetLayout {
   align: MenuAlign;
   /** The part that is filled, and that reacts to the pointer on a control. */
   control: Rect | null;
-  /** Where a slider's number, a keybind's key, or a combo's choice goes, in the style's text colour. */
+  /** Where a slider's number, a keybind's key, or a list's choice goes, in the style's text
+   *  colour, or a status's text, in the mark colour. */
   value: Rect | null;
   valueAlign: MenuAlign | null;
   /** The label text. */
   text: Rgba | null;
   fill: Rgba | null;
   border: Rgba | null;
-  /** The check mark, slider grab, or combo arrow. */
+  /** The check mark, slider grab, arrow, line under the open tab, or text of a status. */
   mark: Rgba | null;
 }
 
@@ -67,8 +72,7 @@ export function layoutWidget(widget: MenuWidget, style: MenuStyle): WidgetLayout
     label: null, align: labelAlign(widget), control: null, value: null, valueAlign: null,
     text: null, fill: null, border: null, mark: null,
   };
-  const inks: MenuWidgetKind[] = ["label", "checkbox", "slider", "keybind", "combo", "button"];
-  if (inks.includes(widget.kind)) out.text = rgba(color || style.text);
+  if (!["panel", "group", "separator"].includes(widget.kind)) out.text = rgba(color || style.text);
 
   switch (widget.kind) {
     case "panel":
@@ -96,14 +100,17 @@ export function layoutWidget(widget: MenuWidget, style: MenuStyle): WidgetLayout
       return out;
   }
 
-  out.fill = rgba(style.text, 0.12);
-  if (widget.kind !== "keybind") out.mark = rgba(style.accent);
-  if (widget.kind === "checkbox") {
+  if (isControl(widget.kind)) out.fill = rgba(style.text, 0.12);
+  if (widget.kind !== "keybind" && widget.kind !== "color_picker") out.mark = rgba(style.accent);
+  if (widget.kind === "tabs") {
+    // The pages share the control in equal widths.
+    out.control = box;
+  } else if (widget.kind === "checkbox") {
     const side = Math.min(CHECK, w, h);
     out.control = { x, y: y + (h - side) / 2, w: side, h: side };
     const used = side + GAP;
     if (named && w > used) out.label = { x: x + used, y, w: w - used, h };
-  } else if (widget.kind === "slider") {
+  } else if (isSlider(widget.kind)) {
     // The label and the number share a row above the slider, which takes the rest.
     const row = Math.min(ROW, h / 2);
     const valueW = Math.min(SLIDER_VALUE, w / 2);
@@ -116,12 +123,20 @@ export function layoutWidget(widget: MenuWidget, style: MenuStyle): WidgetLayout
     const split = named && w >= SPLIT_MIN;
     const controlW = split ? Math.round((w - GAP) * CONTROL_SHARE) : w;
     const control = { x: x + w - controlW, y, w: controlW, h };
-    out.control = control;
     if (split) out.label = { x, y, w: w - GAP - controlW, h };
+    if (widget.kind === "status") {
+      // Its own colour is for the text that changes.
+      out.text = rgba(style.text);
+      out.mark = rgba(color || style.accent);
+      out.value = control;
+      out.valueAlign = split ? "right" : "left";
+      return out;
+    }
+    out.control = control;
     if (widget.kind === "keybind") {
       out.value = inset(control);
       out.valueAlign = "center";
-    } else {
+    } else if (widget.kind !== "color_picker") {
       out.value = { ...control, x: control.x + INSET, w: Math.max(0, control.w - INSET - comboArrow(control).w) };
       out.valueAlign = "left";
     }
@@ -129,13 +144,40 @@ export function layoutWidget(widget: MenuWidget, style: MenuStyle): WidgetLayout
   return out;
 }
 
-/** The square at the right end of a combo with its arrow. */
+/** The square at the right end of a combo or multi-select with its arrow. */
 export function comboArrow(control: Rect): Rect {
   const w = Math.min(control.h, control.w / 2);
   return { x: control.x + control.w - w, y: control.y, w, h: control.h };
 }
 
+/** One of the pages that share the control of tabs, and the line under it while it is open. */
+export function tabRects(control: Rect, count: number, at: number): { tab: Rect; line: Rect } {
+  const w = control.w / count;
+  const tab = { x: control.x + w * at, y: control.y, w, h: control.h };
+  return { tab, line: { ...tab, y: tab.y + tab.h - EDGE, h: EDGE } };
+}
+
+/** The colour inside the control of a picker, or null where there is no room for it. */
+export function swatchRect(control: Rect): Rect | null {
+  if (control.w <= EDGE * 2 || control.h <= EDGE * 2) return null;
+  return { x: control.x + EDGE, y: control.y + EDGE, w: control.w - EDGE * 2, h: control.h - EDGE * 2 };
+}
+
+/** What a closed multi-select shows. */
+export function choiceText(options: string[], on: string[]): string {
+  const chosen = options.filter((option) => on.includes(option));
+  if (chosen.length === 1) return chosen[0];
+  return !chosen.length ? "None" : chosen.length === options.length ? "All" : `${chosen.length} of ${options.length}`;
+}
+
+/** What a status shows. Without a text that is whether a game is attached. */
+export function statusText(text: string, attached: boolean): string {
+  return text.split(/[ \t\r\n]+/).filter(Boolean).join(" ") || (attached ? "attached" : "not attached");
+}
+
 // ----- sliders -----
+
+export const isSlider = (kind: MenuWidgetKind) => kind === "slider" || kind === "int_slider";
 
 export interface SliderRange { min: number; max: number; step: number; }
 

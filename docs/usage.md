@@ -602,8 +602,12 @@ Every five steps the run measures how much it has added to the working folder. P
 MakingRest also comes as a Windows app. It is a window over the same files the CLI uses, so anything started in one shows up in the other.
 
 * **New run.** One big box for the goal in plain words, an optional work folder, and Start. Directly below **Visual goal** are three run choices: **Cheat mode** (External, Internal, or DMA), **Game** (auto-detect from target, a saved game profile, or no game profile), and **Menu template** (the saved overlay menu to build, with **Open menu builder** beside it). Below them, a **Tools for this run** card previews the analysis tools, memory/build helpers, and guidance the run will get for those choices; it refreshes as the mode, game, menu template, visual goal images, or control setting change, and shows **Use &lt;mode&gt;** when the game profile prefers another mode. The Game hint shows the profile's engine, anti-cheat, preferred mode, facts, and open crashes. The cheat mode and game are saved with the draft like the other fields on the form. The work folder starts empty, with the placeholder `Desktop (default)`, and is never filled in from an earlier run. When it is left empty the run works in your Desktop folder, found through the Windows known folder for the Desktop, so a Desktop moved to OneDrive is found too (on Linux, the XDG desktop folder, then your home folder). The command line is unchanged: `makingrest run` without `--workdir` still uses the current folder. Everything else comes from your defaults, and a line under Start says what they are. **More options** changes things for that run only: the model (shown by name, such as MiniMax M4 through OpenRouter), mouse and keyboard on or off, more apps to approve, extra checks or skipping the default ones, step and time limits, and reading the goal from a goal file. Picking DMA also shows a short helper status with a link to Settings when the helper is not paired yet.
-* **Menus.** A website-builder style menu builder for overlay menu templates. Pick a saved template or start a new one on the left, drag or click bricks (Panel, Group, Label, Checkbox, Slider, Keybind, Combo, Button, Separator) onto the canvas, move them with the pointer, and resize from any of the eight handles. Shift keeps a corner brick's proportions; the grid snaps to 8 pixels and can be switched off. Click a brick to edit its label, values, position, size, and z-order in the inspector; with nothing selected the inspector edits the canvas size, colours, corner radius, and opacity. Undo/redo, paste, zoom, a clean preview, and duplicating or deleting the whole template are in the toolbar. Templates are stored as JSON in `<state folder>\menu-templates\<id>.json`; the built-in `default` template is seeded on first use and cannot be deleted. The right column has **Inspector** and **AI helper** tabs. The AI helper uses the default model from Settings: describe the menu or ask for a change, and it replies with a short message and applies a complete template as one undoable edit so you can adjust it on the canvas. Enter sends, Shift+Enter adds a new line, and a missing default model shows an **Open Settings** card. The conversation lasts for the current builder view; Undo restores the menu before an AI change.
+* **Menus.** A website-builder style menu builder for overlay menu templates. Pick a saved template or start a new one on the left, drag or click bricks (Panel, Group, Label, Checkbox, Slider, Keybind, Combo, Button, Separator, Tabs, Whole number, Multi-select, Colour, Status) onto the canvas, move them with the pointer, and resize from any of the eight handles. Shift keeps a corner brick's proportions; the grid snaps to 8 pixels and can be switched off. Click a brick to edit its label, values, position, size, and z-order in the inspector; with nothing selected the inspector edits the canvas size, colours, corner radius, and opacity. Undo/redo, paste, zoom, a clean preview, and duplicating or deleting the whole template are in the toolbar. Templates are stored as JSON in `<state folder>\menu-templates\<id>.json`; the built-in `default` template is seeded on first use and cannot be deleted. The right column has **Inspector** and **AI helper** tabs. The AI helper uses the default model from Settings: describe the menu or ask for a change, and it replies with a short message and applies a complete template as one undoable edit so you can adjust it on the canvas. Enter sends, Shift+Enter adds a new line, and a missing default model shows an **Open Settings** card. The conversation lasts for the current builder view; Undo restores the menu before an AI change.
   * **Groups hold their bricks.** A brick added, or moved by itself, to lie wholly inside a Group brick joins that group, and a group can sit inside a larger one. Drag it out to take it out again. Moving a group, by dragging it, with the arrow keys, or with X and Y in the inspector, takes its contents along at the same offsets and stops where any of them would leave the canvas. Bricks a group is moved over do not join it. Resizing a group leaves its contents where they are; it takes in loose bricks it now surrounds and lets go of those whose middle is no longer inside. Duplicating or deleting a group does the same to everything in it.
+  * **Pages.** Add a Tabs brick, name its pages in the inspector, and pick a **Page** for each brick that belongs on one. A brick without a page is on every page. Click a page's name on the canvas, or use **Page on the canvas** in the inspector, to work on that page; bricks on the other pages are not drawn, selected, or put into groups meanwhile. New bricks are on every page unless they are added inside a group, which gives them its page.
+  * **Shown when** and **Enabled when** make a brick depend on a checkbox, keybind, combo, tabs, or multi-select, or on whether a game is attached. A hidden or disabled control keeps its value. The page and both conditions of a group are set for everything in it: bricks with a **Shown when** of their own keep it, and the control that a condition asks about is left out. A brick that joins a group takes on its page and **Shown when**. A choice that would make a brick depend on itself is not offered.
+  * **Ids and options keep their links.** Changing a brick's **Id**, or the name of a page or option, updates every page and condition that uses it. Deleting a brick takes away the conditions that ask about it, and what was on the pages of deleted tabs moves to the page the tabs were on. Copies made together depend on each other. Pasted into another template, bricks lose the pages and conditions that name a brick left behind, and a message says how many.
+  * **Preview** follows pages and conditions as the built menu does. **Game attached** in the inspector stands for a running game, and a keybind that a condition asks about gets a switch there as well, because the preview reads no hotkeys.
   * **Select several bricks** with Shift+click, which adds a brick or takes it out, or by dragging a box from an empty part of the canvas or beside it. The box picks the bricks it touches, but a panel or group only when it is wholly inside. Hold Shift to add the box to the selection; it can then start on top of a brick. Escape cancels a box or a drag. The selected bricks move as one block, and one undo takes back the whole move.
   * **Align and Distribute** show in the inspector while several bricks are selected. **Left**, **Center**, **Right**, **Top**, **Middle**, and **Bottom** line up two or more bricks within the space they take together. **Across** and **Down** make the gaps between three or more equal, and leave the first and last where they are. A group counts as one block with its contents.
   * **Copy and paste** with Ctrl+C and Ctrl+V, or **Copy** in the inspector and **Paste** in the toolbar, within a template or from one template to another. A group is copied with its contents. Pasted bricks keep their place, shifted when the original is still there, and are moved in to fit a smaller canvas. A bind name the template already uses gets a number, so `aim` becomes `aim_2`, and a message lists what changed; other bind names stay as they are. Copied bricks are kept until the app closes. Ctrl+D duplicates the selection without its bind names, and Delete removes it. These shortcuts edit the menu only outside text fields and the preview.
@@ -640,6 +644,55 @@ makingrest run --goal "..." --mode external --menu-template default
 
 Runs started from the app show the chosen cheat mode, game, menu template, and a **Tools** line in the run header (for example `External · Unity IL2CPP · 9 tools · CE bridge`), with a hover title listing the profile's groups and commands. A profile update detected mid-run appears as a compact `Tool profile` note in the timeline and is counted under that phase in the run's memory card. The model gets a profile-aware `workbench` tool when the workbench is on; its allowed command families and description follow the mode and game choices, and `--no-workbench` leaves the analysis tools available while turning off the workbench guidance and tool. Settings, Defaults, Game workbench shows whether each tool and service is ready to use and owns the DMA helper connection flow.
 
+#### Tabs, pages, conditions, and live values
+
+Menu templates use schema 2. A schema 1 file still opens and builds with nothing changed in how it works, and is written as schema 2 when it is next saved. Schema 2 added these kinds:
+
+| `kind` | `default` | In the generated `State` |
+| --- | --- | --- |
+| `tabs` | One of its `options`, which are its pages; otherwise the first | `int`, the open page counted from 0 |
+| `int_slider` | A whole number. `min`, `max`, and `step` are whole numbers too | `int` |
+| `multi_select` | A list of its `options`; otherwise none | `has("Ammo")`, `any()`, and `count()` |
+| `color_picker` | `#RRGGBB` or `#RRGGBBAA`; otherwise white | `Color` with `r`, `g`, `b`, and `a` from 0 to 1, which can be passed to an `ImDrawList` |
+| `status` | The text it starts with; otherwise whether a game is attached | `std::string` for the cheat to change |
+
+Any widget can have a `page` and a `visible_when`, and any control an `enabled_when`:
+
+```json
+{
+  "schema": 2,
+  "id": "pages",
+  "name": "Pages",
+  "widgets": [
+    {"id": "pages", "kind": "tabs", "label": "", "x": 20, "y": 20, "w": 420, "h": 30, "options": ["Aim", "Visuals"]},
+    {"id": "aim-on", "kind": "checkbox", "label": "Enable", "x": 32, "y": 70, "w": 200, "h": 28, "page": {"tabs": "pages", "name": "Aim"}},
+    {"id": "bones", "kind": "int_slider", "label": "Bones", "x": 32, "y": 110, "w": 200, "h": 34, "min": 1, "max": 9, "default": 3, "bind": "max_bones", "page": {"tabs": "pages", "name": "Aim"}, "enabled_when": {"control": "aim-on"}},
+    {"id": "loot", "kind": "multi_select", "label": "Loot", "x": 32, "y": 70, "w": 200, "h": 30, "options": ["Weapons", "Ammo"], "default": ["Ammo"], "bind": "loot", "page": {"tabs": "pages", "name": "Visuals"}},
+    {"id": "ammo-color", "kind": "color_picker", "label": "Ammo", "x": 32, "y": 110, "w": 200, "h": 30, "default": "#FF404080", "bind": "ammo_color", "page": {"tabs": "pages", "name": "Visuals"}, "visible_when": {"control": "loot", "is": "Ammo"}},
+    {"id": "players", "kind": "status", "label": "Players", "x": 20, "y": 500, "w": 300, "h": 24, "bind": "players", "visible_when": {"attached": true}}
+  ]
+}
+```
+
+A condition has either `attached`, which is true or false, or the id of a `control`. What `is` can be depends on that control:
+
+| Control | `is` |
+| --- | --- |
+| checkbox, keybind | `true`, which it is without `is`, or `false` |
+| combo, tabs | One of its options, which has to be given |
+| multi_select | An option that has to be on; without `is`, any |
+
+A page or condition that names a missing widget or option, or that leads back to its own widget, is an error. Groups are only there for editing: the generated menu does not pass a group's page or conditions on, so a template written by hand needs them on each widget.
+
+```cpp
+static void on_frame(makingrest_overlay::State& state) {
+    state.players = std::to_string(count) + " in range";
+    if (state.loot.has("Ammo")) draw_list->AddText(at, state.ammo_color, "Ammo");
+}
+```
+
+A game counts as attached while the overlay runs with a `target_pid`. A cheat that reaches its game another way, such as over DMA, says so itself with `makingrest_menu::attached() = true;`.
+
 #### Keybinds, bind names, and button actions
 
 These menu template fields are optional apart from a keybind's `key`. Set them in the builder's inspector (**Mode**, **Bind name**, **Action**), ask the AI helper for them, or edit the template's JSON. A duplicated brick does not keep its bind name. A pasted one does, with a number added if the template already uses that name.
@@ -648,7 +701,7 @@ These menu template fields are optional apart from a keybind's `key`. Set them i
 | --- | --- | --- |
 | `key` | keybind | The starting key, such as `F1`, `INSERT`, `LSHIFT`, or `MOUSE4`. Spellings such as `Page Up` and `ins` are accepted, and saving stores the canonical name. An unknown key is an error. A `default` from an older template is ignored in favor of `key`, and saving removes it. |
 | `mode` | keybind | `hold` (the default) is on while the key is down, `toggle` switches with each press, and `always` is always on. |
-| `bind` | checkbox, slider, keybind, combo, button | The widget's name in the generated `State`. Without one it is named after its id: `w_fire`, or `w_aim_2d_key` for `aim-key`. |
+| `bind` | checkbox, slider, int_slider, keybind, combo, tabs, multi_select, color_picker, status, button | The widget's name in the generated `State`. Without one it is named after its id: `w_fire`, or `w_aim_2d_key` for `aim-key`. |
 | `action` | button | `close` hides the menu, `reset` restores every default, `save` writes the settings file, and `load` reads it back. |
 
 ```json
@@ -684,7 +737,7 @@ Bind names must be different from each other and are 1 to 64 lowercase letters, 
 | `"key": "F99"` on `aim` | ``keybind `aim` key `F99` is not a known key, such as F1, INSERT or MOUSE4`` |
 | `"action": "save"` on the checkbox `on` | ``checkbox `on` does not use an action`` |
 
-Saved settings go to `<template id>-settings.ini` beside the cheat's EXE or DLL. They hold the values of checkboxes, sliders, combos, and keybind keys, but not whether a toggle is on. Nothing is loaded at startup unless the cheat calls `makingrest_menu::load()` before `makingrest_overlay::run`. `makingrest_menu::save(path)` and `load(path)` use another file, and `makingrest_menu::reset()` restores the defaults.
+Saved settings go to `<template id>-settings.ini` beside the cheat's EXE or DLL. They hold the values of checkboxes, sliders, combos, multi-selects, colours, and keybind keys by the widget's id, but not whether a toggle is on, which page is open, or the text of a status. Nothing is loaded at startup unless the cheat calls `makingrest_menu::load()` before `makingrest_overlay::run`. `makingrest_menu::save(path)` and `load(path)` use another file, and `makingrest_menu::reset()` restores the defaults.
 
 ### Installing on Windows
 

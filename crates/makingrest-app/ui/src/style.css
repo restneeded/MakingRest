@@ -798,6 +798,8 @@ dl.kv.tok { font-size: calc(13.5px * var(--text)); margin: calc(2px * var(--spac
 .mb-fill.bordered { border: 1px solid; }
 .mb-check { border-radius: 3px; font-size: 11px; color: #0B0B0C; }
 .mb-grab { border-radius: 2px; }
+.mb-colour { border-radius: 2px; }
+.mb-widget.off { opacity: .6; }
 .mb-control { position: absolute; border-radius: 3px; cursor: pointer; pointer-events: auto; touch-action: none; }
 .mb-control:hover { background: rgba(255, 255, 255, .05); }
 .mb-control:active { background: rgba(255, 255, 255, .14); }
@@ -810,6 +812,11 @@ dl.kv.tok { font-size: calc(13.5px * var(--text)); margin: calc(2px * var(--spac
 .mb-combo-option { padding: 4px 6px; border-radius: 2px; cursor: pointer; }
 .mb-combo-option:hover { background: rgba(255, 255, 255, .1); }
 .mb-combo-option.on { color: var(--menu-accent); }
+.mb-combo-option.at { background: rgba(255, 255, 255, .06); }
+.mb-tick { display: inline-block; width: 16px; }
+.mb-picker { display: flex; align-items: center; gap: 6px; padding: 6px; }
+.mb-picker input[type=color] { width: 40px; height: 24px; padding: 0; border: 0; background: none; flex: none; cursor: pointer; }
+.mb-picker input[type=range] { flex: 1; min-width: 60px; padding: 0; accent-color: var(--menu-accent); }
 .mb-handle {
   position: absolute; width: 9px; height: 9px; background: var(--ink); border: 1.5px solid var(--bg);
   border-radius: 1px; z-index: 10; pointer-events: auto; box-shadow: 0 1px 3px rgba(0, 0, 0, .35);

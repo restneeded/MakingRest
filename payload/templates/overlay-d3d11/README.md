@@ -46,6 +46,17 @@ and `State` is the template's widget values. Without a menu, `State` is empty an
 - A keybind has `is_active()`, which follows its mode: `hold`, `toggle`, or `always`. Call it
   every frame. Clicking the field in the menu and pressing a key changes it; Escape keeps the
   old key.
+- An `int_slider` is an `int`, and so are a combo's choice and the open page of `tabs`, both
+  counted from 0.
+- A `multi_select` is asked with `state.loot.has("Ammo")`, `any()`, or `count()`.
+- A `color_picker` is a `Color` with `r`, `g`, `b`, and `a` from 0 to 1. It can be passed where an
+  `ImDrawList` takes a colour.
+- A `status` is a `std::string` that `on_frame` can change: `state.players = "3 in range";`. While
+  it is empty the menu shows whether a game is attached.
+- The menu follows the template's pages and its `visible_when` and `enabled_when` conditions. A
+  hidden or disabled widget keeps its value in `State`, so check what it depends on as well.
+- `makingrest_menu::attached()` is true while `run` has a `target_pid`. Without one, as over DMA,
+  set it: `makingrest_menu::attached() = true;`.
 - A button has `consume_<name>()`, true once for each click: `if (state.consume_refresh())`.
 - Buttons with a `close`, `reset`, `save`, or `load` action need no code. The same is available as
   `makingrest_menu::close()`, `reset()`, `save(path)`, and `load(path)`. The path defaults to
