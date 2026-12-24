@@ -2252,8 +2252,9 @@ impl<'a> Supervisor<'a> {
         if planner {
             // The planner hands desktop work to the executor, so it gets no desktop tools.
             specs.extend(delegate::planner_specs());
-            // Side by side work gives each executor a copy of the repository; outside git
-            // the tool is refused because file ownership does not constrain shell writes.
+            // Side by side work gives each executor a copy of the repository, since file
+            // ownership does not constrain shell writes; a folder outside git is made a
+            // repository first.
             // The screen is not shared: side by side executors run without the mouse and
             // keyboard, and desktop work goes through delegate.
             let side_by_side = services.launcher.is_some();
@@ -8354,6 +8355,9 @@ impl<'a> Supervisor<'a> {
             let named = named.clamp(delegate::MIN_CHECK_IN_STEPS, delegate::MAX_HANDOFF_STEPS);
             steps = named.saturating_sub(self.steps_left());
             self.contract.max_steps += steps;
+            let stored = serde_json::to_value(&self.contract)
+                .map_err(|e| SupervisorError::Setup(e.to_string()))?;
+            self.tasks.save_contract(&self.run_id, &stored)?;
         }
         self.event(
             EventKind::Memory,
@@ -9258,6 +9262,9 @@ impl<'a> Supervisor<'a> {
             return Ok(false);
         }
         self.contract.max_steps += stretch;
+        let stored = serde_json::to_value(&self.contract)
+            .map_err(|e| SupervisorError::Setup(e.to_string()))?;
+        self.tasks.save_contract(&self.run_id, &stored)?;
         self.state.check_ins += 1;
         self.state.budget_extended = true;
         self.state.budget_warned.clear();
@@ -9995,6 +10002,9 @@ mod tests {
         );
         // 20 steps, then 10 more for the progress, once.
         assert_eq!(report.steps, 30);
+        // The larger limit is saved, so a later resume starts from it.
+        let stored = h.tasks.run("run-1").unwrap().unwrap().contract;
+        assert_eq!(stored.max_steps, 30);
         let check_ins: Vec<Value> = h
             .events(EventKind::Memory)
             .into_iter()
@@ -10071,6 +10081,8 @@ mod tests {
         assert_eq!(check_in["by_planner"], true);
         // The planner named 3 more steps at its check-in, raised to the fewest it may give.
         assert_eq!(check_in["steps"], 10);
+        let stored = h.tasks.run("run-1-x1").unwrap().unwrap().contract;
+        assert_eq!(stored.max_steps, 12);
         let told = user_texts(&executor, 2).join("\n");
         assert!(
             told.contains("your planner checked in and gives you 10 more steps. It says: the notes are written; now write done.txt and finish."),
@@ -17486,7 +17498,7 @@ mod tests {
                 json!({"task": "Make the check pass.", "checks": ["exit 1"]})
             ),
             {"text": "Look at the check before writing again."},
-            {"text": "**CONTINUE 40** Write flag.txt once more with the content `ok`, then verify."},
+            {"text": "**CONTINUE 400** Write flag.txt once more with the content `ok`, then verify."},
             {"text": "STOP: it is going in circles."},
             call("finish", json!({"summary": "the check cannot pass"})),
         ]));
@@ -17548,6 +17560,12 @@ mod tests {
         assert_eq!(check_ins[0]["go_on"], true);
         assert_eq!(check_ins[0]["by_planner"], true);
         assert_eq!(check_ins[1]["go_on"], false);
+        // More steps than it had left raise its limit, and the new limit is saved.
+        let added = check_ins[0]["steps"].as_u64().unwrap();
+        assert!(added > 0, "{check_ins:?}");
+        assert_eq!(check_ins[0]["limit"], 300 + added);
+        let stored = h.tasks.run("run-1-x1").unwrap().unwrap().contract;
+        assert_eq!(u64::from(stored.max_steps), 300 + added);
         let told = executor
             .requests()
             .iter()
