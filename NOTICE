@@ -14,7 +14,6 @@ own tool folder:
   Eclipse Temurin JDK (https://adoptium.net), GNU General Public License version 2 with the
   Classpath Exception; Ghidra runs on it.
   dnSpyEx (https://github.com/dnSpyEx/dnSpy), GNU General Public License version 3.
-  x64dbg (https://github.com/x64dbg/x64dbg), GNU General Public License version 3.
   Detect It Easy (https://github.com/horsicq/Detect-It-Easy), MIT License.
   Capstone (https://github.com/capstone-engine/capstone), BSD 3-Clause License; linked
   into the Rust tools for disassembly.

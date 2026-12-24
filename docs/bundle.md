@@ -1,6 +1,6 @@
 # Payload, Vendoring, and Signing Plan
 
-Status: research and plan only. No file outside `docs/` was changed.
+Status: implemented. The workbench, DMA agent, payload manifest, and installer integration described here ship with MakingRest. This document keeps the original design notes, so sizes marked `(I)` and points marked `INFERRED` are still estimates or assumptions, and passages worded as planned changes record the design rather than open work. `payload/pins.toml` is the source of truth for bundled versions.
 
 **Claim markers.** `VERIFIED` means read in this repository or in upstream metadata fetched on 2026-12-20. `INFERRED` means a design choice, an estimate, or upstream behavior not exercised here. Sizes marked `(V)` are release-asset or repo bytes; sizes marked `(I)` are estimates.
 
@@ -81,7 +81,7 @@ payload/
       "kind": "file",
       "path": "bin/makingrest-wb.exe",
       "bytes": 12345678,
-      "sha256": "â€¦",
+      "sha256": "…",
       "entry": "bin/makingrest-wb.exe",
       "source": "bundle",
       "runtime": []
@@ -92,7 +92,7 @@ payload/
       "kind": "file",
       "path": "bin/makingrest-agent.exe",
       "bytes": 9345678,
-      "sha256": "â€¦",
+      "sha256": "…",
       "entry": "bin/makingrest-agent.exe",
       "source": "bundle",
       "runtime": []
@@ -103,7 +103,7 @@ payload/
       "path": "tools/ghidra",
       "entry": "tools/ghidra/support/analyzeHeadless.bat",
       "bytes": 1234567890,
-      "sha256_tree": "â€¦",
+      "sha256_tree": "…",
       "digest_alg": "sha256-tree-v1",
       "source": "bundle",
       "runtime": ["jdk"],
@@ -135,7 +135,7 @@ Every requested row is below. `Verdict` is one word. Download and installed size
 
 | Tool | Pin | Verdict | Download | Installed | Invocation shape | Required runtimes |
 | --- | --- | --- | ---: | ---: | --- | --- |
-| Cheat Engine + Lua | CE 7.5 fork `mr.1`, embedded Lua | bundle | ~50 MB (I) | ~150 MB (I) | `tools\cheat-engine\makingrest-ce.exe --bridge`; harness sends Lua over the CE bridge named pipe; window hidden | None; static runtime. Optional renamed DBK driver (see Â§8). |
+| Cheat Engine + Lua | CE 7.5 fork `mr.1`, embedded Lua | bundle | ~50 MB (I) | ~150 MB (I) | `tools\cheat-engine\makingrest-ce.exe --bridge`; harness sends Lua over the CE bridge named pipe; window hidden | None; static runtime. Optional renamed DBK driver (see §8). |
 | Ghidra headless | `12.2` | bundle | 569,712,708 B (V) | ~1.2 GB (I) | `tools\ghidra\support\analyzeHeadless.bat <project> <name> -import <binary> -postScript <script>` | JDK 25, bundled (`runtime: ["jdk"]`). |
 | Frida | `17.32.1` (`frida-inject`) | bundle | 27.1 MB xz (V) | ~60 MB (I) | `frida-inject.exe -p <pid> -s <script.js> --runtime=qjs` for the produced cheat or explicit inspection | None; embedded JS runtime. |
 | Il2CppDumper | `6.7.46` | bundle | 10.7 MB win zip (V) | ~25 MB (I) | `Il2CppDumper.exe <GameAssembly.dll> <global-metadata.dat> <out>` | Self-contained .NET 6 inside the win zip; no system .NET. |
@@ -159,8 +159,8 @@ Every requested row is below. `Verdict` is one word. Download and installed size
 | Eclipse Temurin JDK | `25.0.5.1+2` | bundle | 141,295,462 B (V) | ~350 MB (I) | `tools\jdk\bin\java.exe` for Ghidra | None. `VERIFIED` (`payload/pins.toml`). |
 | Dokany | `2.3.1.1000` | bundle | 8.8 MB x64 MSI (V) | ~20 MB (I) | Installed only when MemProcFS mount mode is chosen; requires elevation | Windows kernel driver. Without it use MemProcFS `vmm.dll` API. |
 | Windows x64 sysroot | mingw-w64/UCRT subset, pinned commit | bundle | ~100 MB (I) | ~350 MB (I) | `-isystem payload\sysroot\win-x64\include`; import libs via manifest `LIB` | None. Needed for the "no tool installed" build promise. |
-| `makingrest-wb` | `1.6.1` workspace | bundle | ~10â€“20 MB (I) | same | `payload\bin\makingrest-wb.exe <subcommand>` | None; static CRT. |
-| `makingrest-agent` | `1.6.1`, protocol `1` | bundle | ~8â€“12 MB (I) | same | `payload\bin\makingrest-agent.exe`; copied to paired machine | None; static CRT. |
+| `makingrest-wb` | `1.6.1` workspace | bundle | ~10–20 MB (I) | same | `payload\bin\makingrest-wb.exe <subcommand>` | None; static CRT. |
+| `makingrest-agent` | `1.6.1`, protocol `1` | bundle | ~8–12 MB (I) | same | `payload\bin\makingrest-agent.exe`; copied to paired machine | None; static CRT. |
 
 **Size and invocation notes**
 
@@ -215,9 +215,9 @@ NSIS changes (`crates/makingrest-app/installer/hooks.nsh`):
 - Tauri's existing `signCommand` remains responsible for `makingrest-app.exe`, `bin\makingrest.exe`, `bin\makingrest-helper.exe`, and the NSIS setup executable (`scripts/build-installer.ps1:57-60`).
 - **The agent is signed separately in the same build step.** It must be signed even if it is not launched from the installer because it is copied out and run on another machine. The same `MAKINGREST_SIGN_COMMAND` can sign it; the hash in the manifest is computed after signing. If no command is set, the manifest records the unsigned hash and the UI shows "unsigned build".
 - SmartScreen exposure:
-  - The unsigned **installer** is the highest exposure: a downloaded `*-setup.exe` carries Mark-of-the-Web and can show "Windows protected your PC". Current README already states the installer is unsigned; the SmartScreen story is "More info â†’ Run anyway" until a certificate is configured.
+  - The unsigned **installer** is the highest exposure: a downloaded `*-setup.exe` carries Mark-of-the-Web and can show "Windows protected your PC". Current README already states the installer is unsigned; the SmartScreen story is "More info → Run anyway" until a certificate is configured.
   - Files extracted by NSIS from a downloaded installer generally inherit no per-file MOTW (`INFERRED`), so bundled tools launched by the harness usually do not trigger SmartScreen individually. Tools launched from `payload\bin` are still unsigned, so reputation and policies that block unsigned binaries can affect them.
-  - The **agent** can carry MOTW if downloaded directly or copied from a browser-downloaded zip. If the harness writes the exe bytes from its installed payload to a folder, the copy has no MOTW (`INFERRED` Windows behavior). The DMA panel should show the SHA-256 and version so the user can verify the copy. If published as a separate zip, tell the user to use "More info â†’ Run anyway" while unsigned.
+  - The **agent** can carry MOTW if downloaded directly or copied from a browser-downloaded zip. If the harness writes the exe bytes from its installed payload to a folder, the copy has no MOTW (`INFERRED` Windows behavior). The DMA panel should show the SHA-256 and version so the user can verify the copy. If published as a separate zip, tell the user to use "More info → Run anyway" while unsigned.
   - Signing the agent with the same Authenticode command removes the unknown-publisher prompt on machines with a trusted chain; timestamping is essential (`/tr ... /td sha256` as in the existing comment). Reputation still has to accumulate.
   - The agent's own installer/uninstaller shortcuts point to the signed exe, so shortcut target integrity follows the exe.
 
@@ -229,10 +229,10 @@ These are payload estimates after staging the release assets. `(I)` because they
 | --- | ---: | ---: | --- |
 | Without decompiler (no Ghidra, JDK) | ~0.65-0.80 GB | ~2.1-2.7 GB | LLVM at full upstream size is ~1.4 GB on disk and dominates. |
 | With decompiler (Ghidra + JDK) | ~1.3-1.5 GB | ~3.6-4.3 GB | Ghidra is 569.7 MB compressed; JDK 141.3 MB. Version 1.3.5 removed Node (41.2 MB compressed) and REA (~300 MB on disk). |
-| With `makingrest-agent` | +~8â€“12 MB | +~8â€“12 MB in payload, +~8â€“12 MB on the game PC | The agent is one static exe plus a few KB of config/log on the paired machine. |
-| Pruned LLVM (clang++, lld-link, resource headers, minimal LLVM tools only) | subtract ~0.15â€“0.25 GB | subtract ~0.9â€“1.1 GB | Recommended; still need the bundled x64 sysroot. |
+| With `makingrest-agent` | +~8–12 MB | +~8–12 MB in payload, +~8–12 MB on the game PC | The agent is one static exe plus a few KB of config/log on the paired machine. |
+| Pruned LLVM (clang++, lld-link, resource headers, minimal LLVM tools only) | subtract ~0.15–0.25 GB | subtract ~0.9–1.1 GB | Recommended; still need the bundled x64 sysroot. |
 
-The installer currently uses NSIS compression and the app itself was not size-measured in this research. A **payload size ceiling blocker** remains: a 1.4â€“1.6 GB installer with a ~4 GB unpack is heavy for a per-user install and makes CI artifact upload/install slow. The first mitigation is trimming LLVM; the second is splitting optional decompiler content, but "everything ships" keeps it in the main payload unless a ceiling is set.
+The installer currently uses NSIS compression and the app itself was not size-measured in this research. A **payload size ceiling blocker** remains: a 1.4–1.6 GB installer with a ~4 GB unpack is heavy for a per-user install and makes CI artifact upload/install slow. The first mitigation is trimming LLVM; the second is splitting optional decompiler content, but "everything ships" keeps it in the main payload unless a ceiling is set.
 
 ## 8. Stealth Cheat Engine Payload
 
@@ -260,7 +260,7 @@ The fork is built in CI on Windows with pinned Lazarus/FPC (not shipped to users
 
 ## 9. Bundle Blockers
 
-- **Payload ceiling:** ~1.4â€“1.6 GB installer with the decompiler; LLVM full install is ~1.4 GB on disk. Trim LLVM and prune Ghidra modules, or accept the size.
+- **Payload ceiling:** ~1.4–1.6 GB installer with the decompiler; LLVM full install is ~1.4 GB on disk. Trim LLVM and prune Ghidra modules, or accept the size.
 - **Stealth CE build and driver signing:** editing CE means rebuilding Delphi/Lazarus sources; editing the DBK driver means re-signing it or test-signing, because renaming a signed `.sys` leaves its hash intact. A kernel anti-cheat that hashes `dbk64.sys` will still see stock CE unless the driver is rebuilt and signed or not loaded.
 - **Windows SDK headers for clang:** clang alone is not a complete build environment. The bundled `sysroot\win-x64` must be created and tested on a clean Windows image with no Visual Studio.
 - **Dokany/CE driver need elevation:** the harness itself installs per user, but a MemProcFS mount and a kernel read driver need an admin step. Offer it at DMA/driver setup; typed fallback is `vmm.dll` API or process-handle reads.
