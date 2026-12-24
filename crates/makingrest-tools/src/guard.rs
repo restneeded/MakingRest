@@ -2,6 +2,7 @@
 //! owns it, and what an input or output error means for the next call.
 
 use crate::failure::ToolFailure;
+use crate::game::{self, GameGuard};
 use crate::paths::{as_given, locate};
 use crate::state::{self, StateGuard};
 use crate::{ToolContext, resolve_in_workdir, resolve_read_path, string_arg};
@@ -67,10 +68,20 @@ fn in_game(ctx: &ToolContext, path: &Path) -> bool {
     holds(path) && !holds(&ctx.workdir)
 }
 
-/// Refuses a shell command that could change MakingRest's state folder.
+/// Refuses a shell command that could change MakingRest's state folder or the selected
+/// game's.
 pub(crate) fn command(ctx: &ToolContext, command: &str) -> Result<(), ToolFailure> {
-    ctx.check_command(command)
-        .map_err(|message| ToolFailure::new("StateProtected", message, state::FIX))
+    if let Some(guard) = StateGuard::of(ctx)
+        && guard.command_changes_state(command)
+    {
+        return Err(state_failure(&guard, "the command could change"));
+    }
+    if let Some(guard) = GameGuard::of(ctx)
+        && guard.command_changes_game(command)
+    {
+        return Err(ToolFailure::new("GameReadOnly", guard.refusal(), game::FIX));
+    }
+    Ok(())
 }
 
 pub(crate) fn state_failure(guard: &StateGuard, what: &str) -> ToolFailure {

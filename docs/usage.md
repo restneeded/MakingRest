@@ -381,6 +381,8 @@ If compacting would happen a third time within ten steps, or the brief alone is 
 * The git tools and `github` are on by default; see [Git and GitHub](#git-and-github) below.
 * The desktop tools, on a run with `--window` or `--full-screen`, are in [the next section](#seeing-and-driving-the-desktop).
 
+With a `--game-dir`, a shell command or check that names that folder may read it, copy files out of it, and start the programs in it. One that would create, change, or delete something there is refused before it runs, whether by a full or relative path, through a link, by a redirect, or by an option that says where a build goes, and so is a program not known to only read that is given a path there: copy the file into the working directory first. The command is read, not run, so a path that no part of it spells out is not caught: one in the code of a script or program it starts, one put together while it runs or joined from pieces, one read from a file, or one through a link the same command makes. What the game itself writes is not stopped, and the `workbench` tool's own arguments are not checked for it.
+
 The file tools refuse paths outside the working directory. The shell tool is not sandboxed. It runs as you, with your permissions. Point runs at a folder you are happy for it to change, and do not run it with a real model against anything you cannot afford to lose.
 
 ### Git and GitHub
