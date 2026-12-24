@@ -1,6 +1,7 @@
 // The Runs, Memory, New run, and Settings pages on the backend of the ?mock=1 preview.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { runnerImport } from "vite";
 import { FakeElement } from "../test-dom.ts";
@@ -335,4 +336,14 @@ test("a settings tab that loads late does not replace the one opened since", asy
   await defaults.give(await preview("get_defaults"));
   assert.ok(v.page.all("key-row").length > 0);
   assert.ok(!v.page.querySelectorAll("button").some((b) => b.textContent === "Extra high"));
+});
+
+test("key boxes are styled like the other text boxes", () => {
+  const css = readFileSync(new URL("../style.css", import.meta.url), "utf8");
+  const rule = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .map(([, selectors, body]) => ({ selectors: selectors.split(",").map((s) => s.trim()), body }))
+    .find((r) => r.selectors.includes("input[type=password]"));
+  assert.ok(rule, "no rule styles password inputs");
+  assert.ok(rule.selectors.includes("input[type=text]"));
+  assert.match(rule.body, /background:.*border:/);
 });
