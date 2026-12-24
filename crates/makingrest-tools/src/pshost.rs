@@ -325,6 +325,10 @@ impl Host {
         output_cap: usize,
         cancel: Option<&Cancel>,
     ) -> io::Result<(ShellOutput, bool)> {
+        // Output left by a process that finished just after the previous end marker is
+        // not part of this command either.
+        discard_pending(&self.out);
+        discard_pending(&self.err);
         self.next += 1;
         let id = self.next;
         let marker = format!("\n<<mr-end-{}-{id}>>\n", self.token).into_bytes();
@@ -393,6 +397,14 @@ impl Host {
         if alive {
             self.background = killtree::descendants(self.child.id());
         }
+        // A background process shares this host's stdout/stderr. If it writes after the
+        // end marker, those bytes would otherwise be waiting in a reader channel and be
+        // attributed to the next command. Retire this host but spare the background
+        // processes, just as a fresh PowerShell per command used to do.
+        let reusable = alive && self.background.is_empty();
+        if alive && !reusable {
+            killtree::kill_tree_sparing(&mut self.child, &self.background);
+        }
         Ok((
             ShellOutput {
                 exit_code,
@@ -403,7 +415,7 @@ impl Host {
                 stdout_bytes,
                 stderr_bytes,
             },
-            alive,
+            reusable,
         ))
     }
 }
@@ -440,6 +452,10 @@ fn drain(rx: &Receiver<Vec<u8>>, marker: &[u8], cap: usize, alive: bool) -> (Str
         }
     }
     capper.finish()
+}
+
+fn discard_pending(rx: &Receiver<Vec<u8>>) {
+    while rx.try_recv().is_ok() {}
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -592,6 +608,30 @@ mod tests {
         let out = shell("'next'", dir.path());
         assert_eq!(out.exit_code, Some(0), "{out:?}");
         assert_eq!(out.stdout.trim(), "next");
+    }
+
+    #[test]
+    fn delayed_background_output_does_not_join_the_next_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = shell(
+            "$p = Start-Process -FilePath cmd.exe -ArgumentList '/c','ping -n 3 127.0.0.1 >nul & echo delayed & echo done >done.txt' -NoNewWindow -PassThru; 'first'",
+            dir.path(),
+        );
+        assert_eq!(out.exit_code, Some(0), "{out:?}");
+        assert!(out.stdout.contains("first"), "{out:?}");
+
+        // The next command is still running when the background program writes, which also
+        // shows that program was left to finish.
+        let out = shell(
+            "for ($i = 0; $i -lt 200 -and -not (Test-Path done.txt); $i++) { Start-Sleep -Milliseconds 100 }; Start-Sleep -Milliseconds 300; 'second'",
+            dir.path(),
+        );
+        assert_eq!(out.exit_code, Some(0), "{out:?}");
+        assert_eq!(out.stdout.trim(), "second", "{out:?}");
+        assert!(
+            dir.path().join("done.txt").exists(),
+            "the background program was ended"
+        );
     }
 
     #[test]
