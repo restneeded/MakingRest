@@ -19,17 +19,30 @@ pub struct VmmRoot {
 }
 
 #[cfg(windows)]
+struct VmmLibrary(windows::Win32::Foundation::HMODULE);
+
+#[cfg(windows)]
+impl Drop for VmmLibrary {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::FreeLibrary(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
 struct VmmApi {
-    _module: windows::Win32::Foundation::HMODULE,
+    _module: VmmLibrary,
+    close: unsafe extern "system" fn(windows::Win32::Foundation::HANDLE),
     mem_read_ex: unsafe extern "system" fn(
         windows::Win32::Foundation::HANDLE,
         u32,
         u64,
         *mut u8,
-        usize,
-        *mut usize,
+        u32,
+        *mut u32,
         u64,
-    ) -> bool,
+    ) -> windows::core::BOOL,
 }
 
 #[cfg(windows)]
@@ -43,15 +56,15 @@ impl VmmApi {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let module = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.map_err(|e| {
+        let module = VmmLibrary(unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.map_err(|e| {
             TypedFailure::new(
                 "VmmLoadFailed",
                 format!("could not load {}: {e}", dll.display()),
                 "run `makingrest-wb payload verify memprocfs` or reinstall MakingRest",
             )
-        })?;
+        })?);
         let init_sym =
-            unsafe { GetProcAddress(module, PCSTR(c"VMMDLL_Initialize".as_ptr().cast())) }
+            unsafe { GetProcAddress(module.0, PCSTR(c"VMMDLL_Initialize".as_ptr().cast())) }
                 .ok_or_else(|| {
                     TypedFailure::new(
                         "VmmLoadFailed",
@@ -60,7 +73,7 @@ impl VmmApi {
                     )
                 })?;
         let read_sym =
-            unsafe { GetProcAddress(module, PCSTR(c"VMMDLL_MemReadEx".as_ptr().cast())) }
+            unsafe { GetProcAddress(module.0, PCSTR(c"VMMDLL_MemReadEx".as_ptr().cast())) }
                 .ok_or_else(|| {
                     TypedFailure::new(
                         "VmmLoadFailed",
@@ -68,6 +81,14 @@ impl VmmApi {
                         "check the bundled MemProcFS version matches the harness",
                     )
                 })?;
+        let close_sym = unsafe { GetProcAddress(module.0, PCSTR(c"VMMDLL_Close".as_ptr().cast())) }
+            .ok_or_else(|| {
+                TypedFailure::new(
+                    "VmmLoadFailed",
+                    "vmm.dll has no VMMDLL_Close export",
+                    "check the bundled MemProcFS version matches the harness",
+                )
+            })?;
         let init: unsafe extern "system" fn(i32, *const *const i8) -> HANDLE =
             unsafe { std::mem::transmute(init_sym) };
         let mem_read_ex: unsafe extern "system" fn(
@@ -75,10 +96,11 @@ impl VmmApi {
             u32,
             u64,
             *mut u8,
-            usize,
-            *mut usize,
+            u32,
+            *mut u32,
             u64,
-        ) -> bool = unsafe { std::mem::transmute(read_sym) };
+        ) -> windows::core::BOOL = unsafe { std::mem::transmute(read_sym) };
+        let close: unsafe extern "system" fn(HANDLE) = unsafe { std::mem::transmute(close_sym) };
         // VMMDLL_Initialize(argc, argv): String[] in Rust -> char**
         let arg0 = std::ffi::CString::new("-device").unwrap();
         let arg1 = std::ffi::CString::new(if device.is_empty() { "fpga" } else { device }).unwrap();
@@ -94,6 +116,7 @@ impl VmmApi {
         Ok((
             Self {
                 _module: module,
+                close,
                 mem_read_ex,
             },
             handle,
@@ -125,6 +148,15 @@ impl VmmRoot {
     }
 }
 
+#[cfg(windows)]
+impl Drop for VmmRoot {
+    fn drop(&mut self) {
+        unsafe {
+            (self.api.close)(self.handle);
+        }
+    }
+}
+
 unsafe impl Send for VmmRoot {}
 
 impl MemoryAccess for VmmRoot {
@@ -132,7 +164,7 @@ impl MemoryAccess for VmmRoot {
         RootInfo {
             kind: "dma".into(),
             pid: Some(self.pid),
-            writable: true,
+            writable: false,
             detail: Some(self.detail.clone()),
         }
     }
@@ -154,27 +186,35 @@ impl MemoryAccess for VmmRoot {
     fn read(&self, addr: u64, len: usize) -> WbResult<Vec<u8>> {
         #[cfg(windows)]
         {
+            // `VMMDLL_MemReadEx` takes a DWORD count; never truncate a larger request.
+            let want = u32::try_from(len).map_err(|_| {
+                TypedFailure::new(
+                    "DmaReadFailed",
+                    format!("VMM read of {len} bytes at 0x{addr:x} is too large"),
+                    "read fewer bytes",
+                )
+            })?;
             let mut buf = vec![0u8; len];
-            let mut got = 0usize;
+            let mut got = 0u32;
             let ok = unsafe {
                 (self.api.mem_read_ex)(
                     self.handle,
                     self.pid,
                     addr,
                     buf.as_mut_ptr(),
-                    len,
+                    want,
                     &mut got,
                     0,
                 )
             };
-            if !ok {
+            if !ok.as_bool() {
                 return Err(TypedFailure::new(
                     "DmaReadFailed",
                     format!("VMMDLL_MemReadEx failed at 0x{addr:x} for {len} bytes"),
                     "check the address is mapped and the card is connected",
                 ));
             }
-            buf.truncate(got.min(len));
+            buf.truncate(got as usize);
             if buf.len() < len {
                 return Err(TypedFailure::new(
                     "DmaReadFailed",

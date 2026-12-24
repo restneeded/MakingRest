@@ -75,8 +75,8 @@ pub fn probe_card_with(leechcore_path: Option<&Path>, fake: Option<&Path>) -> Wb
             "run `makingrest-wb payload verify leechcore`, connect the card, or use capture-card mode",
         ));
     }
-    // Loading LeechCore and opening the card is hardware-specific; without a card the
-    // library returns no device. Report it as a typed CardMissing rather than crashing.
+    // Only check that the library loads and has the expected export. Opening the card is
+    // not implemented, so a successful load must not be reported as a detected card.
     #[cfg(windows)]
     {
         if let Err(e) = load_leechcore(dll) {
@@ -87,18 +87,18 @@ pub fn probe_card_with(leechcore_path: Option<&Path>, fake: Option<&Path>) -> Wb
             ));
         }
     }
-    Err(TypedFailure::new(
-        "CardMissing",
+    Err(TypedFailure::unsupported(
         format!(
-            "LeechCore at {} found, but no supported DMA card answered",
+            "DMA hardware probing through {} is not implemented; loading LeechCore does not identify a card",
             dll.display()
         ),
-        "check the card is plugged in and its driver is installed, or use capture-card mode",
+        "use --fake-card for a synthetic probe, or configure capture-card mode",
     ))
 }
 
 #[cfg(windows)]
 fn load_leechcore(path: &Path) -> Result<(), String> {
+    use windows::Win32::Foundation::FreeLibrary;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::core::PCWSTR;
     let wide: Vec<u16> = path
@@ -110,10 +110,15 @@ fn load_leechcore(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("LoadLibraryW failed: {e}"))?;
     let name = b"LcCreate\0";
     let proc = unsafe { GetProcAddress(module, windows::core::PCSTR(name.as_ptr())) };
-    if proc.is_none() {
-        return Err("leechcore.dll has no LcCreate export".into());
+    let result = if proc.is_none() {
+        Err("leechcore.dll has no LcCreate export".into())
+    } else {
+        Ok(())
+    };
+    unsafe {
+        let _ = FreeLibrary(module);
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]

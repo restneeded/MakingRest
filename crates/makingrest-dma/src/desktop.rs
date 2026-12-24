@@ -112,8 +112,14 @@ impl Desktop for CaptureCardDesktop {
         Ok(Some(GAME_WINDOW))
     }
 
-    fn focus(&mut self, _window: u64) -> Result<(), ControlError> {
-        Ok(())
+    fn focus(&mut self, window: u64) -> Result<(), ControlError> {
+        if window == GAME_WINDOW {
+            Ok(())
+        } else {
+            Err(ControlError::NotFound(format!(
+                "no capture window {window}"
+            )))
+        }
     }
 
     fn capture(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError> {
@@ -209,7 +215,9 @@ impl Desktop for CaptureCardDesktop {
     }
 
     fn close_window(&mut self, _window: u64) -> Result<(), ControlError> {
-        Ok(())
+        Err(ControlError::Unsupported(
+            "closing the captured game is unsupported; use the paired agent or close it on the capture machine".into(),
+        ))
     }
 
     fn locked(&mut self) -> bool {
@@ -217,7 +225,9 @@ impl Desktop for CaptureCardDesktop {
     }
 
     fn identify(&mut self, _duration: Duration) -> Result<(), ControlError> {
-        Ok(())
+        Err(ControlError::Unsupported(
+            "display identification is unsupported in capture-card mode".into(),
+        ))
     }
 }
 

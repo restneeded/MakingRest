@@ -1,6 +1,6 @@
 use makingrest_access::MemoryAccess;
 use makingrest_control::{Action, CaptureTarget, ControlError, Desktop, MouseButton, Rect};
-use makingrest_dma::capture_card::FakeCaptureSource;
+use makingrest_dma::capture_card::{FakeCaptureSource, probe_capture_card};
 use makingrest_dma::memprocfs::MemProcFsConfig;
 use makingrest_dma::{
     CaptureCardDesktop, FakeHidSink, HidSink, MemProcFsRoot, SerialHidSink, card_info_from_json,
@@ -22,7 +22,7 @@ fn write_mount(root: &std::path::Path, pid: u32) {
     .unwrap();
     std::fs::write(
         dir.join("modules.txt"),
-        "game.exe 0x1000 0x80 C:\\games\\game.exe\n",
+        "game.exe \t 0x1000\t\t0x80   C:\\games\\game.exe\n",
     )
     .unwrap();
 }
@@ -56,6 +56,17 @@ fn a_synthetic_memprocfs_root_reads_writes_and_reports_typed_failures() {
     assert_eq!(modules[0].name, "game.exe");
     assert_eq!(modules[0].base, 0x1000);
     assert_eq!(modules[0].path, "C:\\games\\game.exe");
+
+    // Spacing inside a path is kept, and a missing path falls back to the module name.
+    std::fs::write(
+        dir.path().join("pid/1234/modules.txt"),
+        "a.dll\t0x2000  16\t C:\\Program Files\\My  Game\\a.dll  \r\nb.dll 0x3000 0x10\n",
+    )
+    .unwrap();
+    let modules = root.modules().unwrap();
+    assert_eq!(modules[0].size, 16);
+    assert_eq!(modules[0].path, "C:\\Program Files\\My  Game\\a.dll");
+    assert_eq!(modules[1].path, "b.dll");
 
     let raw = root.read(0x1000, 4).unwrap();
     assert_eq!(u32::from_le_bytes(raw.try_into().unwrap()), 42);
@@ -184,7 +195,8 @@ fn capture_card_desktop_captures_and_sends_hid_reports() {
         ]
     );
 
-    // UI tree and OCR are explicitly unsupported; identify/focus are no-ops.
+    // UI tree, OCR, close, and identify are explicitly unsupported; focus is a no-op for
+    // the sole synthetic window.
     assert!(matches!(
         desktop.ui_tree(1, Default::default()),
         Err(ControlError::Unsupported(_))
@@ -194,9 +206,15 @@ fn capture_card_desktop_captures_and_sends_hid_reports() {
         Err(ControlError::Unsupported(_))
     ));
     desktop.focus(1).unwrap();
-    desktop
-        .identify(std::time::Duration::from_millis(10))
-        .unwrap();
+    assert!(matches!(desktop.focus(2), Err(ControlError::NotFound(_))));
+    assert!(matches!(
+        desktop.identify(std::time::Duration::from_millis(10)),
+        Err(ControlError::Unsupported(_))
+    ));
+    assert!(matches!(
+        desktop.close_window(1),
+        Err(ControlError::Unsupported(_))
+    ));
     assert!(!desktop.locked());
 }
 
@@ -228,6 +246,10 @@ fn capture_card_error_paths_are_typed() {
     let err = launch_unsupported();
     assert_eq!(err.code, "LaunchUnsupported");
     assert!(err.fix.contains("started by hand"));
+    let err = probe_capture_card(Some("HDMI-1")).unwrap_err();
+    assert_eq!(err.code, "Unsupported");
+    let err = probe_capture_card(None).unwrap_err();
+    assert_eq!(err.code, "CaptureCardMissing");
 }
 
 #[test]

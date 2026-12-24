@@ -74,16 +74,36 @@ pub fn probe_capture() -> WbResult<Vec<CaptureDevice>> {
 /// optional; a configured card is reported so it can be selected.
 fn capture_card_names() -> Vec<String> {
     let mut out = Vec::new();
-    if let Ok(name) = std::env::var("MAKINGREST_CAPTURE_CARD")
-        && !name.trim().is_empty()
-    {
-        out.push(name);
+    if let Ok(name) = std::env::var("MAKINGREST_CAPTURE_CARD") {
+        push_name(&mut out, &name);
     }
     if let Ok(dma) = makingrest_remote::dma_config()
         && let Some(name) = dma.capture_device
-        && !name.trim().is_empty()
     {
-        out.push(name);
+        push_name(&mut out, &name);
     }
     out
+}
+
+fn push_name(out: &mut Vec<String>, name: &str) {
+    let name = name.trim();
+    if !name.is_empty()
+        && !out
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+    {
+        out.push(name.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn duplicate_capture_card_names_are_reported_once() {
+        let mut names = Vec::new();
+        super::push_name(&mut names, " HDMI-1 ");
+        super::push_name(&mut names, "hdmi-1");
+        super::push_name(&mut names, "HDMI-2");
+        assert_eq!(names, ["HDMI-1", "HDMI-2"]);
+    }
 }
