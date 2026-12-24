@@ -8,7 +8,6 @@ pub mod pe;
 pub mod process;
 pub mod signature;
 pub mod trace;
-pub mod x64dbg;
 pub mod xref;
 
 pub use die::{DieReport, parse_die_json, run_die};
