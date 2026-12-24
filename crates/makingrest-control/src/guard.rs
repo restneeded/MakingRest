@@ -189,29 +189,35 @@ impl Guard {
     }
 
     /// An approved window: the one whose title contains `title` when given, or else the
-    /// front most approved window.
+    /// front most approved window. When several fit, one that reaches onto the chosen
+    /// monitor comes before one that is wholly on another, which could not be captured.
     pub fn pick_window(&mut self, title: Option<&str>) -> Result<WindowInfo, ControlError> {
         let approved = self.approved_windows()?;
-        let found = match title.map(str::trim).filter(|t| !t.is_empty()) {
+        let mut fitting: Vec<WindowInfo> = match title.map(str::trim).filter(|t| !t.is_empty()) {
             Some(t) => {
                 let needle = t.to_lowercase();
                 approved
                     .into_iter()
-                    .find(|w| w.title.to_lowercase().contains(&needle))
+                    .filter(|w| w.title.to_lowercase().contains(&needle))
+                    .collect()
             }
-            None => {
-                // A click-through overlay does not make a useful default target: pick
-                // the window that actually receives input unless one is named.
-                let mut chosen = None;
-                for w in approved {
-                    if !self.desktop.window_passes_input(w.id).unwrap_or(false) {
-                        chosen = Some(w);
-                        break;
-                    }
-                }
-                chosen
-            }
+            // A click-through overlay does not make a useful default target: pick the
+            // window that actually receives input unless one is named.
+            None => approved
+                .into_iter()
+                .filter(|w| !self.desktop.window_passes_input(w.id).unwrap_or(false))
+                .collect(),
         };
+        let mut at = 0;
+        if fitting.len() > 1
+            && let Some(area) = self.monitor_area()?
+        {
+            at = fitting
+                .iter()
+                .position(|w| !w.minimized && w.bounds.intersect(&area).is_some())
+                .unwrap_or(0);
+        }
+        let found = (!fitting.is_empty()).then(|| fitting.swap_remove(at));
         found.ok_or_else(|| match title {
             Some(t) if !t.trim().is_empty() => ControlError::NotFound(format!(
                 "no approved window has \"{t}\" in its title. Approved: {}",
@@ -261,25 +267,37 @@ impl Guard {
             }
             _ => {}
         }
+        let chosen = self.monitor_area()?;
+        // The chosen monitor is picked before anything is captured, so what is on the
+        // others, or a fault in reading them, has no part in it.
+        let narrowed = match (target, chosen) {
+            (CaptureTarget::Desktop, Some(_)) => {
+                let monitors = self.desktop.monitors()?;
+                crate::resolve_monitor(&self.scope.monitor, &monitors)
+                    .index
+                    .map(CaptureTarget::Monitor)
+            }
+            (CaptureTarget::Region(rect), Some(area)) => {
+                let part = rect.intersect(&area).ok_or_else(|| {
+                    ControlError::Refused(format!(
+                        "the region {rect} is outside the chosen monitor ({area})"
+                    ))
+                })?;
+                Some(CaptureTarget::Region(part))
+            }
+            _ => None,
+        };
+        let target = narrowed.as_ref().unwrap_or(target);
         let mut capture = self.desktop.capture(target)?;
         if !self.scope.full_desktop() {
             self.mask_unapproved(target, &mut capture)?;
         }
-        let Some(area) = self.monitor_area()? else {
+        let Some(area) = chosen else {
             return Ok(capture);
         };
         // A monitor capture of the chosen monitor, or anything inside it, is unchanged.
         if capture.area.intersect(&area) == Some(capture.area) {
             return Ok(capture);
-        }
-        if matches!(target, CaptureTarget::Desktop) {
-            let index = {
-                let monitors = self.desktop.monitors()?;
-                crate::resolve_monitor(&self.scope.monitor, &monitors).index
-            };
-            if let Some(index) = index {
-                return self.desktop.capture(&CaptureTarget::Monitor(index));
-            }
         }
         let Some((local, part)) = crate::clip_to_monitor(capture.area, area) else {
             return Err(ControlError::Refused(format!(
@@ -1091,5 +1109,133 @@ mod tests {
         let (mut g, _) = two_monitors(crate::MonitorChoice::All);
         let c = g.capture(&CaptureTarget::Desktop).unwrap();
         assert_eq!(c.area, Rect::new(0, 0, 3200, 1000));
+    }
+
+    /// A 150 percent monitor left of the primary and a 100 percent one above it, listed
+    /// before the primary as Windows sometimes does. One window crosses each edge, and one
+    /// is wholly on the left monitor, in front.
+    fn left_and_top(choice: crate::MonitorChoice, approvals: Vec<Approval>) -> Guard {
+        let desktop = FakeDesktop::new(vec![
+            FakeWindow::new(1, "Game log", Rect::new(-1500, 200, 400, 300)),
+            FakeWindow::new(2, "Game", Rect::new(-150, 100, 400, 300)),
+            FakeWindow::new(3, "Editor", Rect::new(700, -120, 400, 300)),
+        ]);
+        let mut left = mon(0, -2560, -200, 2560, 1440, false);
+        left.scale = 1.5;
+        desktop.set_monitors(vec![
+            left,
+            mon(1, 0, -1080, 1920, 1080, false),
+            mon(2, 0, 0, 1920, 1080, true),
+        ]);
+        let scope = Scope {
+            approvals,
+            allow_control: false,
+            monitor: choice,
+        };
+        Guard::new(Box::new(desktop), scope, StopSignal::new())
+    }
+
+    /// What `area` looks like when the whole desktop is captured and cut by hand.
+    fn expected_pixels(area: Rect) -> crate::Frame {
+        let mut all = left_and_top(crate::MonitorChoice::All, vec![Approval::FullDesktop]);
+        let whole = all.capture(&CaptureTarget::Desktop).unwrap();
+        assert_eq!((whole.area.x, whole.area.y), (-2560, -1080));
+        whole
+            .frame
+            .crop(Rect::new(
+                area.x - whole.area.x,
+                area.y - whole.area.y,
+                area.width,
+                area.height,
+            ))
+            .unwrap()
+    }
+
+    #[test]
+    fn captures_show_the_right_pixels_of_monitors_at_negative_positions() {
+        for (choice, target, area) in [
+            (
+                "primary",
+                CaptureTarget::Desktop,
+                Rect::new(0, 0, 1920, 1080),
+            ),
+            (
+                "0",
+                CaptureTarget::Desktop,
+                Rect::new(-2560, -200, 2560, 1440),
+            ),
+            ("1", CaptureTarget::Desktop, Rect::new(0, -1080, 1920, 1080)),
+            // Windows over an edge are cut to the chosen side of it.
+            (
+                "primary",
+                CaptureTarget::Window(2),
+                Rect::new(0, 100, 250, 300),
+            ),
+            (
+                "0",
+                CaptureTarget::Window(2),
+                Rect::new(-150, 100, 150, 300),
+            ),
+            (
+                "all",
+                CaptureTarget::Window(2),
+                Rect::new(-150, 100, 400, 300),
+            ),
+            (
+                "primary",
+                CaptureTarget::Window(3),
+                Rect::new(700, 0, 400, 180),
+            ),
+            (
+                "1",
+                CaptureTarget::Window(3),
+                Rect::new(700, -120, 400, 120),
+            ),
+            (
+                "0",
+                CaptureTarget::Region(Rect::new(-100, 150, 200, 100)),
+                Rect::new(-100, 150, 100, 100),
+            ),
+        ] {
+            let mut g = left_and_top(
+                crate::MonitorChoice::parse(choice),
+                vec![Approval::FullDesktop],
+            );
+            let c = g.capture(&target).unwrap();
+            assert_eq!(c.area, area, "{choice} {target:?}");
+            assert!(
+                c.frame == expected_pixels(area),
+                "{choice} {target:?}: the pixels are of another place"
+            );
+        }
+        let mut g = left_and_top(crate::MonitorChoice::Primary, vec![Approval::FullDesktop]);
+        for target in [
+            CaptureTarget::Window(1),
+            CaptureTarget::Monitor(0),
+            CaptureTarget::Region(Rect::new(-500, 0, 100, 100)),
+        ] {
+            assert!(
+                matches!(g.capture(&target), Err(ControlError::Refused(_))),
+                "{target:?} is on another monitor"
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_on_the_chosen_monitor_is_picked_over_one_that_is_not() {
+        let game = || vec![Approval::Title("game".into())];
+        let pick = |choice: &str, title| {
+            left_and_top(crate::MonitorChoice::parse(choice), game())
+                .pick_window(title)
+                .unwrap()
+                .id
+        };
+        // "Game log" is in front, but wholly on the left monitor.
+        assert_eq!(pick("primary", None), 2);
+        assert_eq!(pick("primary", Some("game")), 2);
+        assert_eq!(pick("0", None), 1);
+        assert_eq!(pick("all", None), 1);
+        // Named outright it is still the one meant, and the capture says why it cannot be.
+        assert_eq!(pick("primary", Some("game log")), 1);
     }
 }
