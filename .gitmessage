@@ -1,0 +1,7 @@
+
+# type: summary   or   type(scope): summary
+#
+# Types: feat, fix, docs, refactor, perf, test, build, ci, chore, release
+# Write an instruction in lowercase with no period, under 72 characters.
+# Add a body after a blank line only when the reason is not obvious.
+# No emoji, AI attribution, or trailers. See CONTRIBUTING.md.
