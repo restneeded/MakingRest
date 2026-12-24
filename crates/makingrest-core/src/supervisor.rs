@@ -6939,10 +6939,7 @@ impl<'a> Supervisor<'a> {
                 Some(file_hash(&path).unwrap_or_else(|| "missing".into()))
             }
             Some(ActionKind::Command) if name == "shell" => Some(self.workdir_tree()),
-            Some(ActionKind::Desktop) => {
-                let window = args.get("window").and_then(Value::as_str);
-                self.desktop.as_deref_mut()?.probe_window(window)
-            }
+            Some(ActionKind::Desktop) => self.desktop.as_deref_mut()?.probe_call(name, args),
             _ => None,
         }
     }

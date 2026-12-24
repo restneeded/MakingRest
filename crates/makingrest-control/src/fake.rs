@@ -81,8 +81,11 @@ struct State {
     selected_all: bool,
     screen: Rect,
     monitors: Vec<Monitor>,
-    /// The window the last capture was of, for read_text.
+    /// The window the last capture was of and the capture's size, for read_text.
     last_captured: Option<u64>,
+    last_size: (u32, u32),
+    /// The size of every frame text was read from.
+    text_reads: Vec<(u32, u32)>,
     /// Element trees read so far.
     tree_reads: u32,
     /// Times every window was listed.
@@ -100,6 +103,8 @@ struct State {
     /// backend does for frames read off the screen.
     keep_frames: Option<Duration>,
     kept: Option<(CaptureTarget, Instant, Capture)>,
+    /// Windows that appear, or take the place of the one with their id, at a set time.
+    later: Vec<(Instant, FakeWindow)>,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +142,11 @@ impl FakeDesktop {
         self.state.borrow().tree_reads
     }
 
+    /// The width and height of every frame text has been read from, in order.
+    pub fn text_reads(&self) -> Vec<(u32, u32)> {
+        self.state.borrow().text_reads.clone()
+    }
+
     /// How many frames have been drawn for captures.
     pub fn captures(&self) -> u32 {
         self.state.borrow().captures
@@ -156,6 +166,14 @@ impl FakeDesktop {
     /// moment to react does.
     pub fn change_after_click(&self, delay: Duration) {
         self.state.borrow_mut().change_after_click = Some(delay);
+    }
+
+    /// After `delay` this window appears on top with keyboard focus, or takes the place of
+    /// the one with its id, the way a loading app gets to its next screen. It is seen from
+    /// the next capture on.
+    pub fn change_later(&self, delay: Duration, window: FakeWindow) {
+        let mut s = self.state.borrow_mut();
+        s.later.push((Instant::now() + delay, window));
     }
 
     /// Answers `capture` with the last frame until it is this old or an action is
@@ -245,6 +263,14 @@ impl FakeDesktop {
         palette[(id as usize) % palette.len()]
     }
 
+    /// The color a line of drawn text is painted in, which tells `read_text` what it is.
+    fn ink(window: u64, index: usize, text: &str) -> [u8; 4] {
+        let sum = text
+            .bytes()
+            .fold(0u32, |sum, b| (sum * 31 + b as u32) % 9973);
+        [130 + (sum % 120) as u8, window as u8, index as u8, 255]
+    }
+
     fn draw(s: &State) -> Frame {
         let screen = s.screen;
         let mut frame = Frame::solid(screen.width, screen.height, [24, 26, 32, 255]);
@@ -282,6 +308,9 @@ impl FakeDesktop {
                 );
             }
             frame.fill(local(w.close_button()), [90, 110, 160, 255]);
+            for (i, line) in w.drawn.iter().enumerate() {
+                frame.fill(local(line.bounds), Self::ink(w.info.id, i, &line.text));
+            }
         }
         frame
     }
@@ -374,6 +403,16 @@ impl Desktop for FakeDesktop {
     fn capture(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError> {
         {
             let mut s = self.state.borrow_mut();
+            while let Some(i) = s.later.iter().position(|(at, _)| Instant::now() >= *at) {
+                let (_, window) = s.later.remove(i);
+                let id = window.info.id;
+                if let Some(old) = s.windows.iter_mut().find(|w| w.info.id == id) {
+                    *old = window;
+                } else {
+                    s.windows.insert(0, window);
+                    s.foreground = Some(id);
+                }
+            }
             s.last_captured = match target {
                 CaptureTarget::Window(id) => Some(*id),
                 _ => None,
@@ -382,7 +421,9 @@ impl Desktop for FakeDesktop {
                 && of == target
                 && at.elapsed() < kept_for
             {
-                return Ok(kept.clone());
+                let kept = kept.clone();
+                s.last_size = (kept.frame.width, kept.frame.height);
+                return Ok(kept);
             }
             s.captures += 1;
             if let Some(why) = &s.capture_error {
@@ -428,6 +469,7 @@ impl Desktop for FakeDesktop {
         };
         drop(s);
         let mut s = self.state.borrow_mut();
+        s.last_size = (capture.frame.width, capture.frame.height);
         if s.keep_frames.is_some() {
             s.kept = Some((target.clone(), Instant::now(), capture.clone()));
         }
@@ -499,25 +541,56 @@ impl Desktop for FakeDesktop {
         }
     }
 
-    fn read_text(&mut self, _frame: &Frame) -> Result<Vec<crate::TextLine>, ControlError> {
-        let s = self.state.borrow();
+    /// A frame as large as the last capture gives every line the window draws. A part of
+    /// one gives the lines painted in it, and a line it cuts through loses what is cut.
+    fn read_text(&mut self, frame: &Frame) -> Result<Vec<crate::TextLine>, ControlError> {
+        let mut s = self.state.borrow_mut();
+        s.text_reads.push((frame.width, frame.height));
         let Some(w) = s
             .last_captured
             .and_then(|id| s.windows.iter().find(|w| w.info.id == id))
         else {
             return Ok(Vec::new());
         };
-        let origin = w.info.bounds;
+        if (frame.width, frame.height) == s.last_size {
+            let origin = w.info.bounds;
+            return Ok(w
+                .drawn
+                .iter()
+                .map(|line| crate::TextLine {
+                    text: line.text.clone(),
+                    bounds: Rect::new(
+                        line.bounds.x - origin.x,
+                        line.bounds.y - origin.y,
+                        line.bounds.width,
+                        line.bounds.height,
+                    ),
+                })
+                .collect());
+        }
+        let inks: Vec<[u8; 4]> = w
+            .drawn
+            .iter()
+            .enumerate()
+            .map(|(i, line)| Self::ink(w.info.id, i, &line.text))
+            .collect();
+        let mut found = vec![None::<Rect>; inks.len()];
+        for (at, px) in frame.rgba.as_chunks::<4>().0.iter().enumerate() {
+            if let Some(i) = inks.iter().position(|ink| ink == px) {
+                let (x, y) = (at as u32 % frame.width, at as u32 / frame.width);
+                let dot = Rect::new(x as i32, y as i32, 1, 1);
+                found[i] = Some(found[i].map_or(dot, |r| r.union(&dot)));
+            }
+        }
         Ok(w.drawn
             .iter()
-            .map(|line| crate::TextLine {
-                text: line.text.clone(),
-                bounds: Rect::new(
-                    line.bounds.x - origin.x,
-                    line.bounds.y - origin.y,
-                    line.bounds.width,
-                    line.bounds.height,
-                ),
+            .zip(found)
+            .filter_map(|(line, shown)| {
+                let bounds = shown?;
+                let size = |r: Rect| r.width as usize * r.height as usize;
+                let chars = line.text.chars().count() * size(bounds) / size(line.bounds).max(1);
+                let text: String = line.text.chars().take(chars).collect();
+                (!text.is_empty()).then_some(crate::TextLine { text, bounds })
             })
             .collect())
     }

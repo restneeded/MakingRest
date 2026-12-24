@@ -36,7 +36,9 @@ pub fn tool_name(name: &str) -> Option<&'static str> {
         "drag" | "left_click_drag" | "drag_and_drop" | "mouse_drag" => DRAG_TOOL,
         "hover" | "mouse_move" | "move_mouse" | "mouse_over" => HOVER_TOOL,
         "focus_window" | "activate_window" | "switch_window" | "switch_to_window" => FOCUS_TOOL,
-        "wait_for_screen" => WAIT_TOOL,
+        "wait_for_screen" | "wait_for" | "wait_until" | "wait_for_text" | "wait_for_element" => {
+            WAIT_TOOL
+        }
         "desktop_batch" | "computer_batch" => BATCH_TOOL,
         "close_window" => CLOSE_TOOL,
         "screenshot" | "take_screenshot" | "capture_screen" | "screen_capture" | "zoom" => {
@@ -243,6 +245,19 @@ fn window(out: &mut Map<String, Value>) {
         && let Some(title) = take(out, &["window_title", "title", "window_name"])
     {
         out.insert("window".into(), title);
+    }
+    // A number is an id, not a title. Written as a string it could be either, and a game
+    // may well be called 2048.
+    if out.get("window").is_some_and(Value::is_number)
+        && let Some(id) = out.remove("window")
+    {
+        out.entry("window_id").or_insert(id);
+    }
+    if let Some(id) = take(
+        out,
+        &["window_id", "windowId", "window_handle", "hwnd", "handle"],
+    ) {
+        out.insert("window_id".into(), id);
     }
 }
 
@@ -461,7 +476,15 @@ fn region(out: &mut Map<String, Value>) {
     let Some(found) = take(out, &["region", "rect", "area", "box", "bbox"]) else {
         return;
     };
-    let corners = match &found {
+    if let Some(read) = rect(&found) {
+        out.extend(read);
+    }
+}
+
+/// A rectangle as `x`, `y`, `width`, and `height`, from corners `[x0, y0, x1, y1]` or an
+/// object with either its size or its edges.
+fn rect(found: &Value) -> Option<Map<String, Value>> {
+    let (x0, y0, x1, y1) = match found {
         Value::Array(a) if a.len() == 4 => {
             let n: Vec<f64> = a.iter().filter_map(num).collect();
             (n.len() == 4).then(|| (n[0], n[1], n[2], n[3]))
@@ -477,13 +500,55 @@ fn region(out: &mut Map<String, Value>) {
             }
         }
         _ => None,
-    };
-    if let Some((x0, y0, x1, y1)) = corners {
-        set_number(out, "x", x0.min(x1));
-        set_number(out, "y", y0.min(y1));
-        set_number(out, "width", (x1 - x0).abs());
-        set_number(out, "height", (y1 - y0).abs());
+    }?;
+    let mut out = Map::new();
+    set_number(&mut out, "x", x0.min(x1));
+    set_number(&mut out, "y", y0.min(y1));
+    set_number(&mut out, "width", (x1 - x0).abs());
+    set_number(&mut out, "height", (y1 - y0).abs());
+    Some(out)
+}
+
+/// Whether a rectangle was only filled in because the schema names it: nothing in it, or
+/// all zeros.
+fn blank(v: &Value) -> bool {
+    match v {
+        Value::Array(a) => a.iter().all(|n| num(n) == Some(0.0)),
+        Value::Object(o) => o.values().all(|n| num(n) == Some(0.0)),
+        _ => false,
     }
+}
+
+/// The rectangle under one of `keys`, put under the first of them as an object. One that
+/// cannot be read is left there as it was, so the tool can say what is wrong with it.
+fn named_rect(out: &mut Map<String, Value>, keys: &[&str]) {
+    if let Some(found) = take(out, keys).filter(|v| !blank(v)) {
+        let read = rect(&found).map_or(found, Value::Object);
+        out.insert(keys[0].into(), read);
+    }
+}
+
+/// What an action shows afterwards: `look` given as a rectangle is a `zoom`.
+fn look(out: &mut Map<String, Value>) {
+    if out
+        .get("look")
+        .is_some_and(|v| v.is_array() || v.is_object())
+        && let Some(part) = out.remove("look")
+    {
+        out.entry("zoom").or_insert(part);
+    }
+    named_rect(out, &["zoom", "zoom_region", "look_region"]);
+}
+
+/// Where a wait or a tree read looks, and how long a wait may take.
+fn place(out: &mut Map<String, Value>) {
+    if let Some(ms) = out.get("timeout_ms").and_then(num) {
+        set_number(out, "timeout_ms", ms);
+    }
+    named_rect(
+        out,
+        &["region", "region_change", "rect", "area", "box", "bbox"],
+    );
 }
 
 fn app(out: &mut Map<String, Value>) {
@@ -579,6 +644,9 @@ fn arguments(tool: &str, presets: Map<String, Value>, args: Value) -> Value {
     }
     if tool != APP_TOOL && tool != BROWSER_TOOL {
         window(&mut out);
+        if tool != SCREENSHOT_TOOL {
+            look(&mut out);
+        }
     }
     match tool {
         CLICK_TOOL => {
@@ -605,6 +673,7 @@ fn arguments(tool: &str, presets: Map<String, Value>, args: Value) -> Value {
         APP_TOOL => app(&mut out),
         BROWSER_TOOL => url(&mut out),
         BATCH_TOOL => steps(&mut out),
+        WAIT_TOOL | UI_TREE_TOOL => place(&mut out),
         _ => {}
     }
     Value::Object(out)
@@ -816,6 +885,66 @@ mod tests {
         assert_eq!(
             bare["actions"],
             json!([{"tool": "wait_for_screen", "arguments": {}}])
+        );
+    }
+
+    #[test]
+    fn windows_by_id_zooms_and_wait_conditions_are_read() {
+        assert_eq!(
+            read("press_key", json!({"keys": "tab", "window": 41})),
+            ("press_key", json!({"keys": "tab", "window_id": 41}))
+        );
+        assert_eq!(
+            read("click", json!({"element": "e2", "hwnd": 41})),
+            ("click", json!({"element": "e2", "window_id": 41}))
+        );
+        // A title of digits stays a title.
+        assert_eq!(
+            read("screenshot", json!({"window": "2048"})),
+            ("screenshot", json!({"window": "2048"}))
+        );
+        let part = json!({"x": 10, "y": 20, "width": 200, "height": 100});
+        for given in [
+            json!({"keys": "tab", "zoom": [10, 20, 210, 120]}),
+            json!({"keys": "tab", "look": [10, 20, 210, 120]}),
+            json!({"keys": "tab", "look": part}),
+        ] {
+            assert_eq!(
+                read("press_key", given),
+                ("press_key", json!({"keys": "tab", "zoom": part}))
+            );
+        }
+        assert_eq!(
+            read(
+                "ui_tree",
+                json!({"find": "Quit", "region": [10, 20, 210, 120]})
+            ),
+            ("ui_tree", json!({"find": "Quit", "region": part}))
+        );
+        // One that cannot be read stays, so the call can say so. A blank one goes.
+        assert_eq!(
+            read("press_key", json!({"keys": "tab", "zoom": [1, 2]})).1["zoom"],
+            json!([1, 2])
+        );
+        assert_eq!(
+            read(
+                "press_key",
+                json!({"keys": "tab", "zoom": [0, 0, 0, 0], "look": false})
+            )
+            .1,
+            json!({"keys": "tab", "look": false})
+        );
+        assert_eq!(
+            read("wait_for_text", json!({"text": "Ready"})),
+            ("wait_for_screen", json!({"text": "Ready"}))
+        );
+        let (_, batch) = read(
+            "desktop_batch",
+            json!({"actions": [{"action": "wait", "region": [10, 20, 210, 120], "timeout_ms": "500"}]}),
+        );
+        assert_eq!(
+            batch["actions"],
+            json!([{"tool": "wait_for_screen", "arguments": {"region": part, "timeout_ms": 500}}])
         );
     }
 
