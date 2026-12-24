@@ -11,6 +11,7 @@ mod git;
 mod replay;
 mod requirements;
 mod store;
+#[cfg(feature = "verifier")]
 mod verify;
 
 pub use contract::{ContractError, Criterion, GoalContract, Verifier};
@@ -24,4 +25,5 @@ pub use requirements::{
 pub use store::{
     CheckUpdate, Checkpoint, Claim, RunRecord, RunStatus, StoreError, Task, TaskStatus, TaskStore,
 };
+#[cfg(feature = "verifier")]
 pub use verify::{Verdict, VerifyError, run_verifier, syntax_problem};

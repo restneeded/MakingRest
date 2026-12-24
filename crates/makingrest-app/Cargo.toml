@@ -17,16 +17,16 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
-makingrest-core.workspace = true
+makingrest-core = { workspace = true, default-features = false }
 makingrest-control.workspace = true
-makingrest-goal.workspace = true
+makingrest-goal = { workspace = true, default-features = false }
 makingrest-memory.workspace = true
 makingrest-bindb.workspace = true
 makingrest-models.workspace = true
 makingrest-perception.workspace = true
-makingrest-tools.workspace = true
+makingrest-tools = { workspace = true, default-features = false }
 makingrest-payload.workspace = true
-makingrest-remote.workspace = true
+makingrest-remote = { workspace = true, default-features = false }
 makingrest-wbcore.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -41,7 +41,8 @@ webview2-com = "0.39"
 windows-core = "0.62"
 
 [features]
-# Reverse engineering tools are always built in; the run profile decides which are shown.
+# The window starts runs through the makingrest CLI, which has the reverse engineering
+# tools built in, so the app itself does not link the agent or the analysis stack.
 
 [dev-dependencies]
 # The memory preview tests start a supervised run, so they need all of core.
