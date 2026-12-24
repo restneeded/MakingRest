@@ -21,6 +21,8 @@ Version 1.6.0 canonicalizes game memory around install roots, merges duplicate p
 
 Version 1.6.1 completes canonical install identity for nested game modules, tracks current targets independently by module and architecture, adds six-step read-only setup probes for planners, and recovers malformed task stores from verified backups and event logs without losing run contracts or settings. Long goals in the run header collapse to a two-line preview with the full prompt available on demand.
 
+Version 2.0.0 runs executor handoffs in the background, requires evidence for verified finishes, keeps whole-run budgets across resumes, and lets a run select its game folder in the app. The menu builder gains keybinds, button actions, persistent state, advanced widgets, grouped editing, an interactive preview, and template checks before a build. Desktop control needs fewer round trips and maps capture and input correctly across multiple monitors, and the retired x64dbg backend is removed.
+
 ## How it works
 
 This is the loop. On Windows all of it runs. On Linux everything runs except seeing and driving the desktop.

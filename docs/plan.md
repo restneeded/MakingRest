@@ -1,4 +1,4 @@
-# MakingRest 1.6.1 — Reliable recovery and setup
+# MakingRest 2.0.0 — Reliable recovery and setup
 
 Status: nested install identity, current targets per module and architecture, read-only setup probes, and malformed task-store recovery verified in 1.6.1.
 
