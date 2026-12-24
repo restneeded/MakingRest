@@ -665,6 +665,7 @@ pub struct ReviewOut {
     pub facts_to_confirm_cutoff: Option<String>,
 }
 
+/// Everything that needs a look, with the facts to confirm that the list leaves out.
 pub(crate) fn review_total(r: &ReviewOut) -> usize {
     r.flagged.len()
         + r.proposals.len()
@@ -674,7 +675,7 @@ pub(crate) fn review_total(r: &ReviewOut) -> usize {
         + r.stale_games.len()
         + r.open_crashes.len()
         + r.unlinked_targets.len()
-        + r.facts_to_confirm.len()
+        + r.facts_to_confirm_total
 }
 
 pub fn memory_review(state_dir: &Path) -> Result<ReviewOut, String> {
@@ -2311,13 +2312,18 @@ mod tests {
             review.facts_to_confirm_cutoff.as_deref(),
             Some("Review list limited: 40 of 45 shown, 5 remaining.")
         );
-        // The cut is in the list only.
+        // The cut is in the list only; the badge counts every fact.
         let overview = memory_overview(dir).unwrap();
+        assert_eq!(overview.review_count, 45);
         assert_eq!((overview.target_facts, overview.confirmed_facts), (45, 0));
 
-        // Settling listed facts brings the rest in.
-        for fact in &review.facts_to_confirm[..5] {
+        // Settling listed facts brings the rest in, and the badge counts down.
+        for (settled, fact) in review.facts_to_confirm[..5].iter().enumerate() {
             memory_fact_update(dir, &fact.source, fact.id, "confirm").unwrap();
+            let listed = memory_review(dir).unwrap().facts_to_confirm;
+            assert_eq!(listed.len(), 40);
+            assert_eq!(listed[39].key, format!("field.f{}", 40 + settled));
+            assert_eq!(memory_overview(dir).unwrap().review_count, 44 - settled);
         }
         let next = memory_review(dir).unwrap();
         assert_eq!(next.facts_to_confirm.len(), 40);

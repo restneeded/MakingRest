@@ -153,7 +153,7 @@ export function memoryView(app: App): HTMLElement {
   function reviewCount(r: MemoryReview): number {
     return r.flagged.length + r.proposals.length + r.contradicted.length + r.misled.length
       + r.changed_imports.length + r.stale_games.length + r.open_crashes.length
-      + r.unlinked_targets.length + r.facts_to_confirm.length;
+      + r.unlinked_targets.length + r.facts_to_confirm_total;
   }
 
   async function act(work: () => Promise<unknown>, done: string, after?: () => Promise<void> | void) {
