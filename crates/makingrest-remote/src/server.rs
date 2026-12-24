@@ -705,7 +705,10 @@ impl AgentServer {
             }
             Op::Capture { target } => {
                 let target: CaptureTarget = (&target).into();
-                let capture = self.desktop.capture(&target).map_err(desktop_err)?;
+                // The harness cannot ask for a fresh frame over the wire, and it compares
+                // captures to tell whether the screen has settled, so each one is a real
+                // look rather than a frame kept from the last request.
+                let capture = self.desktop.capture_fresh(&target).map_err(desktop_err)?;
                 let png = capture.frame.to_png().map_err(|e| {
                     TypedFailure::new(
                         "CaptureEncodeFailed",
