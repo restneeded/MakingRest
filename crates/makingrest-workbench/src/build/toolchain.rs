@@ -83,6 +83,16 @@ pub fn resolve() -> WbResult<Toolchain> {
     ))
 }
 
+/// The compiler's own header folder, `<llvm>/lib/clang/<version>/include`.
+pub fn clang_headers(clang: &Path) -> Option<PathBuf> {
+    let versions = clang.parent()?.parent()?.join("lib").join("clang");
+    std::fs::read_dir(versions)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path().join("include"))
+        .find(|dir| dir.join("xmmintrin.h").is_file())
+}
+
 /// Builds a `Command` for a tool path, wrapping `.cmd`/`.bat` through absolute cmd.exe.
 pub fn command(program: &Path, args: &[String]) -> Command {
     let is_script = program

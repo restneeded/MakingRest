@@ -129,8 +129,9 @@ pub fn generate(template: &MenuTemplate) -> WbResult<String> {
     out.push_str(
         "    ImGui::SetNextWindowPos(ImVec2(origin_x, origin_y), ImGuiCond_FirstUseEver);\n",
     );
+    // The window cannot be resized by hand, so its size always follows the scale.
     out.push_str(&format!(
-        "    ImGui::SetNextWindowSize(ImVec2({} * scale, {} * scale), ImGuiCond_FirstUseEver);\n",
+        "    ImGui::SetNextWindowSize(ImVec2({} * scale, {} * scale), ImGuiCond_Always);\n",
         float_lit(template.canvas.width),
         float_lit(template.canvas.height)
     ));

@@ -83,7 +83,12 @@ exit /b 0
     }
 
     fn build(&self, spec: &Path, out: &Path) -> Output {
-        Command::new(wb_exe())
+        self.build_command(spec, out).output().unwrap()
+    }
+
+    fn build_command(&self, spec: &Path, out: &Path) -> Command {
+        let mut command = Command::new(wb_exe());
+        command
             .args([
                 "build",
                 "--spec",
@@ -96,9 +101,8 @@ exit /b 0
             .env("MAKINGREST_CLANG", self.fake_clang())
             .env("MAKINGREST_SYSROOT", self.sysroot())
             .env_remove("MAKINGREST_ROOT")
-            .env_remove("MAKINGREST_PAYLOAD_ONLY")
-            .output()
-            .unwrap()
+            .env_remove("MAKINGREST_PAYLOAD_ONLY");
+        command
     }
 }
 
@@ -234,4 +238,241 @@ fn a_missing_explicit_menu_template_is_a_typed_failure() {
     let failure: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(failure["code"], "MenuTemplateMissing");
     assert!(failure["fix"].as_str().unwrap().contains("Menus"));
+}
+
+/// A payload root holding empty stand-ins for every file an overlay build compiles.
+fn fake_overlay_payload(env: &Env) -> PathBuf {
+    let root = env.dir.path().join("root");
+    for file in OVERLAY_SOURCES {
+        let path = root.join("payload").join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"").unwrap();
+    }
+    root
+}
+
+const OVERLAY_SOURCES: [&str; 7] = [
+    "lib/imgui/imgui.cpp",
+    "lib/imgui/imgui_draw.cpp",
+    "lib/imgui/imgui_tables.cpp",
+    "lib/imgui/imgui_widgets.cpp",
+    "lib/imgui/backends/imgui_impl_win32.cpp",
+    "lib/imgui/backends/imgui_impl_dx11.cpp",
+    "templates/overlay-d3d11/overlay_host.cpp",
+];
+
+/// The compiler arguments of a build's first command, with `/` as the path separator.
+fn compiler_args(built: &Value) -> Vec<String> {
+    built["commands"][0]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap().replace('\\', "/"))
+        .collect()
+}
+
+fn count_ending(args: &[String], suffix: &str) -> usize {
+    args.iter().filter(|arg| arg.ends_with(suffix)).count()
+}
+
+fn includes(args: &[String], suffix: &str) -> bool {
+    args.windows(2)
+        .any(|pair| pair[0] == "-I" && pair[1].ends_with(suffix))
+}
+
+#[test]
+fn overlay_builds_compile_the_host_and_both_backends() {
+    let env = Env::new();
+    let root = fake_overlay_payload(&env);
+    let build = |spec: &Path, out: &Path| {
+        let output = env
+            .build_command(spec, out)
+            .env("MAKINGREST_ROOT", &root)
+            .output()
+            .unwrap();
+        compiler_args(&json(&output))
+    };
+
+    // A menu makes the overlay effective without `overlay = true`.
+    let (spec, dir) = spec_dir(&env, true);
+    let with_menu = build(&spec, &dir.join("build-menu"));
+    assert!(with_menu.contains(&"-DMAKINGREST_MENU".to_string()));
+
+    let (spec, dir) = spec_dir(&env, false);
+    let plain_spec = std::fs::read_to_string(&spec).unwrap();
+    std::fs::write(&spec, format!("{plain_spec}overlay = true\n")).unwrap();
+    let with_overlay = build(&spec, &dir.join("build-overlay"));
+    assert!(!with_overlay.contains(&"-DMAKINGREST_MENU".to_string()));
+
+    for args in [&with_menu, &with_overlay] {
+        for source in OVERLAY_SOURCES {
+            assert_eq!(count_ending(args, source), 1, "{source}: {args:?}");
+        }
+        for include in [
+            "payload/lib/imgui",
+            "payload/lib/imgui/backends",
+            "payload/templates/overlay-d3d11",
+        ] {
+            assert!(includes(args, include), "{include}: {args:?}");
+        }
+        assert!(args.contains(&"-DMAKINGREST_OVERLAY".to_string()));
+        for lib in ["-ld3d11", "-ldxgi", "-ld3dcompiler", "-ldwmapi"] {
+            assert!(args.contains(&lib.to_string()), "{lib}: {args:?}");
+        }
+    }
+
+    // A spec that lists its own backend copy must not link the bundled one as well.
+    std::fs::write(dir.join("imgui_impl_dx11.cpp"), b"").unwrap();
+    std::fs::write(
+        &spec,
+        plain_spec.replace("[\"main.cpp\"]", "[\"main.cpp\", \"imgui_impl_dx11.cpp\"]")
+            + "overlay = true\n",
+    )
+    .unwrap();
+    let own_backend = build(&spec, &dir.join("build-own"));
+    assert_eq!(count_ending(&own_backend, "imgui_impl_dx11.cpp"), 1);
+    assert_eq!(count_ending(&own_backend, "imgui_impl_win32.cpp"), 1);
+
+    std::fs::write(&spec, plain_spec).unwrap();
+    let without = build(&spec, &dir.join("build-none"));
+    assert!(!without.contains(&"-DMAKINGREST_OVERLAY".to_string()));
+    for source in OVERLAY_SOURCES {
+        assert_eq!(count_ending(&without, source), 0, "{source}: {without:?}");
+    }
+}
+
+/// Compiles this checkout's templates with the staged clang, sysroot, and ImGui, and runs
+/// the results. The overlay appears on the primary monitor for a moment:
+///
+/// ```text
+/// cargo test -p makingrest-workbench --test build_menu -- --ignored --nocapture
+/// ```
+#[cfg(windows)]
+mod live {
+    use super::*;
+    use std::process::{ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn repo() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    /// `MAKINGREST_ROOT` when set, else a payload staged in this checkout.
+    fn staged_payload() -> PathBuf {
+        let env_root = std::env::var_os("MAKINGREST_ROOT").map(PathBuf::from);
+        env_root
+            .into_iter()
+            .chain([
+                repo().join("target/installer-stage"),
+                repo().join("target/release"),
+            ])
+            .map(|root| root.join("payload"))
+            .find(|payload| payload.join("toolchains/llvm/bin/clang++.exe").is_file())
+            .expect("no staged toolchain: run scripts/build-payload.ps1 or set MAKINGREST_ROOT")
+    }
+
+    fn copy_files(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+
+    /// Builds a scaffold from this checkout, with the fixture menu, into `<name>/build`.
+    fn build_scaffold(env: &Env, name: &str, main: Option<&Path>) -> PathBuf {
+        let staged = staged_payload();
+        let root = env.dir.path().join("live-root");
+        let payload = root.join("payload");
+        for dir in ["lib/imgui", "lib/imgui/backends"] {
+            copy_files(&staged.join(dir), &payload.join(dir));
+        }
+        let overlay = "templates/overlay-d3d11";
+        copy_files(
+            &repo().join("payload").join(overlay),
+            &payload.join(overlay),
+        );
+
+        let dir = env.dir.path().join(name);
+        copy_files(&repo().join("payload/templates").join(name), &dir);
+        if let Some(main) = main {
+            std::fs::copy(main, dir.join("main.cpp")).unwrap();
+        }
+        std::fs::copy(fixture_template(), env.workbench.join("menu.json")).unwrap();
+        let out = dir.join("build");
+        let output = env
+            .build_command(&dir.join("cheat.toml"), &out)
+            .env("MAKINGREST_ROOT", &root)
+            .env(
+                "MAKINGREST_CLANG",
+                staged.join("toolchains/llvm/bin/clang++.exe"),
+            )
+            .env("MAKINGREST_SYSROOT", staged.join("sysroot/win-x64"))
+            .output()
+            .unwrap();
+        let built = json(&output);
+        assert_eq!(built["menu"]["template_id"], "fixture-valid");
+        assert!(compiler_args(&built).contains(&"-DMAKINGREST_OVERLAY".to_string()));
+        out
+    }
+
+    fn run_overlay(exe: &Path, max_frames: &str) -> ExitStatus {
+        let mut child = Command::new(exe)
+            .env("MAKINGREST_OVERLAY_MAX_FRAMES", max_frames)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{} did not stop", exe.display());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the staged clang, sysroot, and ImGui"]
+    fn external_scaffold_links_and_runs_its_overlay_without_a_game() {
+        let env = Env::new();
+        let out = build_scaffold(&env, "external", None);
+        let status = run_overlay(&out.join("cheat.exe"), "5");
+        assert_eq!(status.code(), Some(0));
+    }
+
+    #[test]
+    #[ignore = "needs the staged clang, sysroot, and ImGui"]
+    fn internal_scaffold_links_its_dll_and_loader() {
+        let env = Env::new();
+        let out = build_scaffold(&env, "internal", None);
+        assert!(out.join("cheat.dll").is_file());
+        assert!(out.join("loader.exe").is_file());
+    }
+
+    #[test]
+    #[ignore = "needs the staged clang, sysroot, and ImGui"]
+    fn dma_scaffold_links() {
+        let env = Env::new();
+        let out = build_scaffold(&env, "dma", None);
+        assert!(out.join("dma-cheat.exe").is_file());
+    }
+
+    /// The probe exits 0 only after it has seen visibility, click-through, and scale changes
+    /// reach the real window; any other code names the step it stopped at.
+    #[test]
+    #[ignore = "needs the staged clang, sysroot, and ImGui"]
+    fn overlay_host_applies_visibility_scale_and_click_through() {
+        let env = Env::new();
+        let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/overlay_probe.cpp");
+        let out = build_scaffold(&env, "external", Some(&probe));
+        let status = run_overlay(&out.join("cheat.exe"), "600");
+        assert_eq!(status.code(), Some(0));
+    }
 }
