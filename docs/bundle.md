@@ -1,109 +1,74 @@
-# Payload, Vendoring, and Signing Plan
+# Bundled payload
 
-Status: implemented. The workbench, DMA agent, payload manifest, and installer integration described here ship with MakingRest. This document keeps the original design notes, so sizes marked `(I)` and points marked `INFERRED` are still estimates or assumptions, and passages worded as planned changes record the design rather than open work. `payload/pins.toml` is the source of truth for bundled versions.
+How the tools that ship with MakingRest are laid out, resolved, built, and signed. [`payload/pins.toml`](../payload/pins.toml) is the source of truth for versions, download URLs, sizes, and hashes.
 
-**Claim markers.** `VERIFIED` means read in this repository or in upstream metadata fetched on 2026-12-20. `INFERRED` means a design choice, an estimate, or upstream behavior not exercised here. Sizes marked `(V)` are release-asset or repo bytes; sizes marked `(I)` are estimates.
+## Rules
 
-## 1. Rules
+- Everything ships in the installer. Every row in `pins.toml` has `source = "bundle"`. A `fetch` source exists in the code for a future tool that cannot be bundled, and only tests use it.
+- A payload tool is never looked up on PATH. Its path comes from `payload/manifest.json` under the install root. PATH is still used for host programs that are not in the payload, such as `pwsh` and `git`, and as a development fallback when the app looks for the `makingrest` CLI, which `MAKINGREST_PAYLOAD_ONLY=1` turns off.
+- A tool is hashed on its first use in a process, not at startup. The app overview and `makingrest --version` never hash a tool tree.
+- The harness's own memory access never injects into a game. Injection is left to a produced cheat, or to an explicit Frida inspection.
+- No title specific assets live in the payload. What is known about a game is stored by binary SHA-256 in the knowledge database.
 
-- Everything ships in the installer payload. **All listed tools are `bundle`; there are zero `fetch` rows at v1.** Licenses are treated as non-blocking per the user's direction. The fetch-and-cache path still exists for a future tool that cannot be bundled, and for repairing a missing payload file.
-- No runtime PATH lookup and no presence check. A tool path is resolved from the install root through `payload/manifest.json`. PATH is still used for host programs that are not in the payload, such as `pwsh` and `git`, and as a development fallback when the app looks for the `makingrest` CLI, which `MAKINGREST_PAYLOAD_ONLY=1` turns off.
-- Payload content is versioned and hash-manifested. Verification is **lazy per tool**: the manifest may be read cheaply, but a tool tree is hashed only on its first use in a process. Startup, the app overview, and `makingrest --version` never hash a tool tree.
-- Detection at run time is about the target only: process, architecture, anti-cheat class, admin state, capture device, card, and agent. It never asks "is Ghidra installed?", "is Node on PATH?", or "is another debugger installed?".
-- The initial install root is the NSIS `currentUser` directory (`$INSTDIR`), which is also the default state dir on Windows (`%LOCALAPPDATA%\MakingRest`). `VERIFIED` (`crates/makingrest-core/src/paths.rs:14-44`, `crates/makingrest-app/tauri.conf.json:60-69`; the NSIS default `$INSTDIR` is `INFERRED` from Tauri's `currentUser` mode and the existing `bin\` layout).
-- `MAKINGREST_ROOT` overrides the install root for development and tests. In an installed layout the root is found from the running executable's folder: if `payload\manifest.json` is in that folder, that is the root; if the executable is in `bin\`, its parent is the root. There is no PATH fallback.
+The install root is `MAKINGREST_ROOT` when set, otherwise the running executable's folder or the nearest folder above it that holds `payload\manifest.json`. An installed copy lives in `%LOCALAPPDATA%\MakingRest`, which is also the default state folder. Before a run the CLI sets `MAKINGREST_ROOT` and `MAKINGREST_WB`, so commands use `$env:MAKINGREST_WB`.
 
-## 2. Payload Tree
-
-Installed under `$INSTDIR\payload\`:
+## Layout
 
 ```text
 payload/
   manifest.json
-  bin/
-    makingrest-wb.exe                 # model-facing helper, invoked through shell
-    makingrest-agent.exe              # DMA agent, copied to the paired game machine
-  toolchains/
-    llvm/                             # clang++, lld-link, llvm-* used by the build helper
-  sysroot/
-    win-x64/                          # headers + import libs so clang needs no system SDK
-  tools/
-    cheat-engine/                     # stealth fork: makingrest-ce.exe, Lua, bridge, driver files
-    ghidra/
-    jdk/
-    frida/
-    il2cppdumper/
-    dnspyex/
-    ue4ss/
-    dumper7/
-    zircon/
-    die/
-    memprocfs/
-    leechcore/
-    dokany/
-    cheat-engine-driver/              # renamed CE DBK service/driver payload
-  lib/
-    dmalibrary/
-  templates/
-    external/                         # external cheat scaffold + cheat.toml
-    internal/                         # DLL + loader scaffold
-    dma/                              # DMA cheat scaffold using DMALibrary
-    overlay-d3d11/                    # D3D11 + ImGui overlay base
-  data/
-    anti-cheat-signatures.toml        # data-driven anti-cheat labels; no titles in Rust
-    engine-signatures.toml            # data-driven engine family hints
-    git-revision.json                 # source repo commit of the workbench code
-  licenses/                           # notices for bundled tools; not a redistribution gate
+  bin/                    makingrest-wb.exe, makingrest-agent.exe
+  toolchains/llvm/        clang++, lld-link, clang resource directory
+  sysroot/win-x64/        Windows SDK and MSVC headers and import libs
+  tools/                  cheat-engine, cheat-engine-driver, ghidra, jdk, frida, il2cppdumper,
+                          dnspyex, ue4ss, dumper7, zircon, die, memprocfs, leechcore, dokany
+  lib/                    imgui, dmalibrary
+  ghidra_scripts/         export scripts for headless Ghidra
+  templates/              external, internal, dma, overlay-d3d11, menu
+  data/                   anti-cheat and engine signatures, protocol notes, git-revision.json
+  licenses/               notices for the bundled tools
 ```
 
-`cache/` is **not** in the payload tree. Fetched items, if any are added later, live at `%LOCALAPPDATA%\MakingRest\cache\payload\<payload_version>\<tool>\` and are verified with the same entry hash. `payload_version` is the workspace version plus a payload revision, for example `2.0.0+payload.1` (`VERIFIED` workspace version `2.0.0` at `Cargo.toml:5`).
+## Tools
 
-**Placement decisions**
+| Manifest id | What it is for | Needs |
+| --- | --- | --- |
+| `makingrest-wb` | The workbench helper every run calls | Nothing |
+| `makingrest-agent` | The DMA agent, copied to the game PC | Nothing; static CRT |
+| `cheat-engine` | Hidden Cheat Engine fork, driven by `makingrest-wb ce` | Nothing |
+| `cheat-engine-driver` | Renamed DBK kernel driver | Elevation to install and start the service |
+| `ghidra` | Headless decompilation, function index, and xrefs | `jdk` |
+| `jdk` | Eclipse Temurin JDK for Ghidra | Nothing |
+| `dnspyex` | C# and IL for .NET and Mono, through `dnSpy.Console.exe` | Nothing |
+| `detect-it-easy` | Packer and compiler summary, through `diec.exe <file> -j` | Nothing |
+| `zircon` | External Unreal, IL2CPP, and Mono dumps for `makingrest-wb dump run` | Nothing |
+| `il2cppdumper` | IL2CPP `dump.cs` text, read by `makingrest-wb dump import` | Nothing |
+| `ue4ss`, `dumper7` | Unreal SDK dumps, injected by the produced cheat | The game process |
+| `frida` | `frida-inject.exe`, for a produced cheat or an explicit inspection | Nothing |
+| `llvm`, `win-sysroot` | Build cheats with no Visual Studio or Windows SDK; x64 only | Nothing |
+| `imgui`, `dmalibrary`, `dma-templates` | Source compiled into cheats | `llvm`, `win-sysroot` |
+| `memprocfs`, `leechcore` | DMA memory access, as a mount or through `vmm.dll` | The card's driver |
+| `dokany` | Drive mount for MemProcFS | Elevation; `vmm.dll` works without it |
+| `ocr` | A note only: text recognition is the one built into Windows | A Windows OCR language |
 
-- `makingrest-wb.exe` and `makingrest-agent.exe` sit in `payload\bin\`. The CLI/app sets `MAKINGREST_ROOT` and `MAKINGREST_WB` to their absolute paths before a run starts, so shell commands use `$env:MAKINGREST_WB` and never rely on PATH.
-- `makingrest-agent.exe` is under `payload\bin\` because the DMA UI copies it from the manifest entry; it is **not** in `$INSTDIR\bin\` beside `makingrest.exe` (`VERIFIED` current installer resources at `crates/makingrest-app/tauri.installer.conf.json:1-7`).
-- The agent version is pinned by the workspace package version (`Cargo.toml:5`) and a protocol constant. Its manifest entry records `version` and `protocol`; the build script asserts both before writing the manifest. The paired agent must match the manifest version and protocol, or the harness returns a typed stale/mismatch failure naming the fix.
-- No title-specific assets live in the payload. Engine and anti-cheat observations are DB records keyed by binary SHA-256, not filenames under `payload/`.
+## Manifest
 
-## 3. Manifest Format and Verification Point
-
-`payload\manifest.json`, schema 1:
+`payload\manifest.json` is schema 1 and is written by `makingrest-wb payload manifest`:
 
 ```json
 {
   "schema": 1,
   "payload_version": "2.0.0+payload.1",
   "target": "x86_64-pc-windows-msvc",
-  "generated_at": "2026-12-20T00:00:00Z",
+  "generated_at": "2026-12-24T00:00:00Z",
   "entries": {
-    "makingrest-wb": {
-      "version": "2.0.0",
-      "kind": "file",
-      "path": "bin/makingrest-wb.exe",
-      "bytes": 12345678,
-      "sha256": "…",
-      "entry": "bin/makingrest-wb.exe",
-      "source": "bundle",
-      "runtime": []
-    },
-    "makingrest-agent": {
-      "version": "2.0.0",
-      "protocol": 1,
-      "kind": "file",
-      "path": "bin/makingrest-agent.exe",
-      "bytes": 9345678,
-      "sha256": "…",
-      "entry": "bin/makingrest-agent.exe",
-      "source": "bundle",
-      "runtime": []
-    },
     "ghidra": {
       "version": "12.2",
       "kind": "tree",
       "path": "tools/ghidra",
       "entry": "tools/ghidra/support/analyzeHeadless.bat",
-      "bytes": 1234567890,
-      "sha256_tree": "…",
+      "bytes": 308739458,
+      "sha256_tree": "<64 hex digits>",
       "digest_alg": "sha256-tree-v1",
       "source": "bundle",
       "runtime": ["jdk"],
@@ -113,155 +78,72 @@ payload/
 }
 ```
 
-Fields are deliberately small: `id`, `version`, `kind` (`file` or `tree`), `path`, `entry`, `bytes`, `sha256` or `sha256_tree`, `source` (`bundle` or `fetch`), optional `url`, optional `substitute`, optional `protocol`, and `runtime` ids. `run` is an optional explicit entry command for tools that need a runtime (for example Ghidra's Java).
+A `file` entry has `sha256` in place of `sha256_tree`. Optional fields are `protocol`, `url`, `substitute`, `runtime`, and `run`. The types are in `crates/makingrest-payload/src/manifest.rs`.
 
-**Tree digest `sha256-tree-v1`.** Sort all regular files by relative path, case-insensitively with ordinal tie-break, forward-slash separators. For each file feed `relpath + "\0" + decimal_byte_len + "\0" + lowercase_file_sha256 + "\n"` into SHA-256. The file list excludes runtime logs, caches, and `.makingrest-*` stamps. A file entry hashes the file directly.
+**`sha256-tree-v1`.** Sort the files by relative path with forward slashes, ignoring case, with ties broken by exact order. For each file feed `relpath + "\0" + decimal_byte_len + "\0" + lowercase_file_sha256 + "\n"` into SHA-256. `cache` and `logs` folders, `.log` files, `.makingrest-*` stamps, and Ghidra's `.sla.lock` files are left out, since running the tools creates them.
 
-**Lazy verification point.** `makingrest_payload::Payload::resolve(id)` is the only function that turns an id into an executable path.
+**Resolving.** `Payload::resolve(id)` turns an id into a path. The first call for an id in a process hashes the file or tree and compares it with the manifest; later calls reuse the result. A mismatch is `PayloadHashMismatch` with a fix, and the tool is not run. `makingrest-wb payload verify <id>` runs the same check by hand.
 
-1. Read and parse the manifest once (small JSON, no tool hashing).
-2. On the first `resolve(id)` in the process, check an in-memory `verified` set.
-3. If absent, stream the file or tree and compare against the manifest digest.
-4. On mismatch, return `PayloadError::HashMismatch { tool, expected, actual, fix }`; do not execute the tool.
-5. On success, mark verified for the process. Optionally write `%LOCALAPPDATA%\MakingRest\cache\verified\<payload_version>\<id>.ok` containing the manifest entry digest, so the next process can skip a tree rehash if the stamp matches. The stamp is an optimization; a missing or stale stamp causes verification, never a failure.
+## Building
 
-No other crate calls `exists()`, scans folders, or asks the OS for a tool. The manifest is the authority. `makingrest-wb payload verify <id>` exposes the same verification path for tests and repair.
+`scripts/build-installer.ps1` does the whole build. [usage.md](usage.md#building-the-installer) lists what it needs.
 
-**Fetch point.** `Payload::resolve(id)` for a `fetch` entry verifies the local cache copy; on miss it downloads to `<cache>\<id>.part`, checks SHA-256 against the manifest, and atomically renames it. Failure is `PayloadError::FetchFailed { tool, url, reason, substitute }`. `substitute` names an already bundled alternative, if one exists. At v1 every row is bundled, so this path is exercised only by tests.
+1. Build the CLI, helper, workbench, and agent in release, the agent with the static CRT.
+2. Run `scripts/build-payload.ps1`, which stages the payload in `target\installer-stage\payload`:
+   1. Copy data, templates, licenses, and Ghidra scripts from `payload/`, and the built binaries.
+   2. Build Cheat Engine with `scripts/build-cheat-engine.ps1`.
+   3. Download every pinned archive to `target\payload-cache`, check its exact size and SHA-256, unpack it, and drop what the harness does not use: most of LLVM, Ghidra docs and optional data, translations, debug symbols, and GUI-only programs.
+   4. Collect license files. A downloaded tool that ships none needs a pinned notice in `payload/licenses/upstream`, or staging fails.
+   5. Fill the sysroot with `scripts/build-sysroot.ps1`, from the installed Windows SDK and MSVC tools.
+   6. Sign, when signing is on, and write the manifest last, so its hashes describe the final bytes.
+3. Let Tauri build the app and wrap everything in the NSIS installer. `tauri.installer.conf.json` maps the stage into it.
 
-## 4. Vendoring Manifest
+Both installers land in `target\installer-output`. During an upgrade the NSIS hooks move programs in use aside, so a run keeps going, and delete files that older releases left behind.
 
-Every requested row is below. `Verdict` is one word. Download and installed sizes are per row; `(V)` and `(I)` follow the legend. The "Invocation" column names the shape only; all paths resolve through the manifest.
+**Agent version.** The agent carries the workspace version and a protocol number. The harness refuses one that does not match with `AgentStale` or `AgentProtocolMismatch`, and the fix names the file to copy to the game PC. Upgrading the harness does not replace the paired agent. Its own uninstaller removes it and its firewall rule.
 
-| Tool | Pin | Verdict | Download | Installed | Invocation shape | Required runtimes |
-| --- | --- | --- | ---: | ---: | --- | --- |
-| Cheat Engine + Lua | CE 7.5 fork `mr.1`, embedded Lua | bundle | ~50 MB (I) | ~150 MB (I) | `tools\cheat-engine\makingrest-ce.exe --bridge`; harness sends Lua over the CE bridge named pipe; window hidden | None; static runtime. Optional renamed DBK driver (see §8). |
-| Ghidra headless | `12.2` | bundle | 569,712,708 B (V) | ~1.2 GB (I) | `tools\ghidra\support\analyzeHeadless.bat <project> <name> -import <binary> -postScript <script>` | JDK 25, bundled (`runtime: ["jdk"]`). |
-| Frida | `17.32.1` (`frida-inject`) | bundle | 27.1 MB xz (V) | ~60 MB (I) | `frida-inject.exe -p <pid> -s <script.js> --runtime=qjs` for the produced cheat or explicit inspection | None; embedded JS runtime. |
-| Il2CppDumper | `6.7.46` | bundle | 10.7 MB win zip (V) | ~25 MB (I) | `Il2CppDumper.exe <GameAssembly.dll> <global-metadata.dat> <out>` | Self-contained .NET 6 inside the win zip; no system .NET. |
-| dnSpyEx | `6.6.0` | bundle | 94.9 MB win64 zip (V) | ~230 MB (I) | `dnSpy.Console.exe` for .NET/Mono assembly inspection | Self-contained .NET build in the win64 zip. |
-| UE4SS | `v4.0.0` | bundle | 8.4 MB zip (V) | ~25 MB (I) | Injected by the produced cheat; Lua mods; outputs `UE4SS.log` and SDK files | Game runtime; keep VC runtime files beside it if the release is not static. |
-| Dumper-7 | `v7.1.0` | bundle | 1.5 MB DLL (V) | ~2 MB (I) | Injected by the produced cheat; writes SDK headers and log | Game runtime. |
-| Zircon | `v0.10.0` | bundle | 4.2 MB zip (V) | ~8 MB (I) | `zircon.exe fingerprint --pid <pid>`; `zircon dump --pid <pid> --script --defaults -o <json>`; external mode needs no injection | None; releases ship `zircon.exe`, `zircon.dll`, `plugins\`. |
-| Detect It Easy | `3.10` portable x64 | bundle | 20.1 MB zip (V) | ~70 MB (I) | `diec.exe <file> -j` (console); GUI-only executables removed | None for console build. |
-| clang/LLVM with lld | `21.1.0` win64 | bundle | 357.0 MB installer (V) | ~1.4 GB full / ~350 MB pruned (I) | `clang++.exe`, `lld-link.exe` invoked with absolute payload paths and manifest sysroot | Windows SDK headers/import libs; supplied by bundled `sysroot/win-x64` (see supporting rows). |
-| ImGui + D3D11 overlay base | ImGui `v1.93.1` + repo template commit | bundle | ~5 MB source (I) | ~10 MB (I) | Compiled into the produced cheat from `payload\templates\overlay-d3d11` | D3D11/DXGI from Windows; static C++ runtime. |
-| MemProcFS | `v5.19.7` | bundle | 6.5 MB zip (V) | ~20 MB (I) | `memprocfs.exe -mount M -device fpga -memmap auto` as read root, or `vmm.dll` API against the same device | Dokany 2 for a mounted drive (supporting row), or API mode; DMA card driver. |
-| LeechCore | `v2.23.5` | bundle | 0.5 MB zip (V) | ~2 MB (I) | `leechcore.dll` loaded by MemProcFS, DMALibrary, and card probe | Card vendor driver (`FTD3XX`/WinUSB as required by the card). |
-| DMALibrary | repo commit pin (`Metick/DMALibrary`) | bundle | 1.4 MB source repo (V) | ~2 MB (I) | C++ source/lib linked into the DMA cheat scaffold | LeechCore/VMM and C++ static runtime. |
-| DMA scaffolds | repo commit pin | bundle | ~50 KB (I) | ~100 KB (I) | `payload\templates\dma\` built by `makingrest-wb build`; external and DMA templates | clang/LLVM, DMALibrary, ImGui/D3D11, LeechCore/MemProcFS. |
-| OCR | Windows.Media.Ocr (`Windows 10+`) | bundle | 0 B | 0 B | `Desktop::read_text` in `makingrest-control\src\windows\ocr.rs` and the harness's local OCR path for remote frames | Windows OCR language pack (OS feature). Typed `ControlError::Unsupported` if absent (`ocr.rs:63-69`). |
+## Signing and SmartScreen
 
-**Supporting rows (not on the requested list, but required by a bundled row).**
+Builds are unsigned unless `MAKINGREST_SIGN_COMMAND` is set to a signing command with `%1` for the file. Tauri then signs the app, the bundled CLI, and the installer, and `build-payload.ps1` signs the programs in `payload\bin` and `makingrest-ce.exe` before they are hashed. The standalone DMA helper installer is copied from `target\release`, not from the signed stage, so sign it separately.
 
-| Tool | Pin | Verdict | Download | Installed | Invocation shape | Required runtimes |
-| --- | --- | --- | ---: | ---: | --- | --- |
-| Eclipse Temurin JDK | `25.0.5.1+2` | bundle | 141,295,462 B (V) | ~350 MB (I) | `tools\jdk\bin\java.exe` for Ghidra | None. `VERIFIED` (`payload/pins.toml`). |
-| Dokany | `2.3.1.1000` | bundle | 8.8 MB x64 MSI (V) | ~20 MB (I) | Installed only when MemProcFS mount mode is chosen; requires elevation | Windows kernel driver. Without it use MemProcFS `vmm.dll` API. |
-| Windows x64 sysroot | mingw-w64/UCRT subset, pinned commit | bundle | ~100 MB (I) | ~350 MB (I) | `-isystem payload\sysroot\win-x64\include`; import libs via manifest `LIB` | None. Needed for the "no tool installed" build promise. |
-| `makingrest-wb` | `2.0.0` workspace | bundle | ~10–20 MB (I) | same | `payload\bin\makingrest-wb.exe <subcommand>` | None; static CRT. |
-| `makingrest-agent` | `2.0.0`, protocol `1` | bundle | ~8–12 MB (I) | same | `payload\bin\makingrest-agent.exe`; copied to paired machine | None; static CRT. |
+An unsigned installer from the web shows "Windows protected your PC". Choose More info, then Run anyway. The unsigned agent can show the same when it was downloaded rather than copied. Policies that block unsigned programs also apply to the bundled tools.
 
-**Size and invocation notes**
+## Sizes
 
-- `VERIFIED` size sources: Ghidra and JDK from `payload/pins.toml` and the staged payload; Frida `frida-inject` 27.1 MB xz, Il2CppDumper 10.7 MB, dnSpyEx 94.9 MB, UE4SS 8.4 MB, Dumper-7 1.5 MB, Zircon 4.2 MB, DIE 20.1 MB, LLVM 21.1.0 installer 357.0 MB, MemProcFS 6.5 MB, LeechCore 0.5 MB, DMALibrary 1.4 MB repo, Dokany 8.8 MB from GitHub release metadata fetched 2026-12-20. Version 1.3.5 removed the Node.js and REA rows; later releases also drop the unused x64dbg, LIEF, and capstone archives, GUI-only executables, and debug symbols; analysis runs directly on Ghidra, the JDK, dnSpyEx, capstone, Detect It Easy, and local PE/crash readers.
-- LLVM's 357 MB installer is not the shipping shape. The payload stage should contain only `clang++.exe`, `lld-link.exe`, the clang resource directory, required DLLs, and `llvm-pdbutil`/`llvm-readobj` if used, not all LLVM tools and docs. Trim before measuring the ceiling.
-- `frida-inject` is the standalone release asset; `frida-tools` and Python are not bundled. `frida-inject` can attach for the produced cheat or an explicit inspection; the harness's default memory path never injects.
-- Zircon's external CLI is the default engine-dump route because it can dump Unreal, IL2CPP, and Mono from outside the process (`VERIFIED` upstream README, `zircon dump --pid` examples). `zircon.dll` and `zircon inject` are shipped for the produced cheat.
-- All rows say `bundle`. Nothing is `fetch`; the license terms are not used to exclude a tool.
-- Upstream metadata sources checked on 2026-12-20: `cheat-engine/cheat-engine` (tag `7.5`, tree and `DBKKernel` source paths), `NationalSecurityAgency/ghidra`, `frida/frida`, `Perfare/Il2CppDumper`, `dnSpyEx/dnSpy`, `UE4SS-RE/RE-UE4SS`, `Encryqed/Dumper-7`, `TheHolyOneZ/Zircon-Dumper`, `horsicq/Detect-It-Easy`, `llvm/llvm-project` (tag `llvmorg-21.1.0`), `ocornut/imgui`, `ufrisk/MemProcFS`, `ufrisk/LeechCore`, `Metick/DMALibrary`, and `dokan-dev/dokany`. Zircon CLI examples and MemProcFS mount flags were read from each project's upstream README.
+Measured from the 2.0.0 build:
 
-## 5. Installer and Build Pipeline
+| | Size |
+| --- | ---: |
+| Main installer | 487 MB |
+| Payload on disk | 1.35 GB |
+| DMA helper installer | 3.3 MB |
 
-Current state `VERIFIED`: `scripts/build-installer.ps1:29-40` builds only `makingrest-cli` and `makingrest-helper`, copies them to `target\installer-stage`, then Tauri bundles them through `crates/makingrest-app/tauri.installer.conf.json:1-7`. `scripts/build-installer.ps1:47-55` optionally builds a temporary Tauri config with `MAKINGREST_SIGN_COMMAND` as `bundle.windows.signCommand`; `:57-69` builds the NSIS installer and prints its hash and size. NSIS hooks at `crates/makingrest-app/installer/hooks.nsh:15-35` move in-use `bin\*.exe` aside and `:37-53` add/remove PATH.
+The largest entries on disk are Ghidra (309 MB), the JDK (241 MB), dnSpyEx (217 MB), LLVM (186 MB), the sysroot (134 MB), and Frida (104 MB).
 
-Changes to `scripts/build-installer.ps1`:
+## Cheat Engine fork
 
-1. Build the new binaries in release: `makingrest-workbench` (`makingrest-wb.exe`) and `makingrest-remote` (`makingrest-agent.exe`, with static CRT), alongside the existing CLI and helper. For the agent use `cargo rustc -p makingrest-remote --bin makingrest-agent --release --locked -- -C target-feature=+crt-static` or an equivalent pinned build invocation (`INFERRED` cargo behavior; verify no `VCRUNTIME140.dll` import in CI).
-2. Invoke a new `scripts/build-payload.ps1` before Tauri builds the app. It stages every `payload/` entry from `payload/pins.toml`, uses `target\payload-cache` for archives, verifies every downloaded SHA-256, unpacks trees into `target\installer-stage\payload`, copies built binaries into `payload\bin`, and copies templates/data.
-3. Sign every executable/DLL the payload owns that is launched from the payload (at minimum `makingrest-wb.exe`, `makingrest-agent.exe`, and the stealth CE executable) with the same expanded `MAKINGREST_SIGN_COMMAND` **before** hashing. Then run the manifest step. Signing after hashing would invalidate the manifest.
-4. Generate `target\installer-stage\payload\manifest.json` with `sha256-tree-v1` and file hashes. Assert that the manifest `makingrest-agent` version equals the workspace version and its protocol equals the agent protocol constant.
-5. Continue with the existing Tauri build and installer step. The stage must still contain `makingrest.exe` and `makingrest-helper.exe` at the paths the existing resource map expects.
+A stock Cheat Engine is easy to recognize by its process, window, pipe, and driver names, so the payload has a patched build of 7.5. `scripts/build-cheat-engine.ps1` downloads the source at a pinned commit and:
 
-`crates/makingrest-app/tauri.installer.conf.json` adds:
+- names the program `makingrest-ce.exe` and changes the application title and product strings to MakingRest;
+- hides the window and skips upstream autorun scripts when started with `--bridge`;
+- loads `makingrest_bridge.lua`, which answers JSON requests on the `makingrest-ce-bridge` pipe (or the name in `MAKINGREST_CE_PIPE`). The operations are in `payload/data/cheat-engine/bridge-readme.txt`;
+- renames the DBK driver, its INF, and its service to `MakingRestDbk`.
 
-```json
-"../../target/installer-stage/payload": "payload"
-```
+The Lua language and the scanner are unchanged. `makingrest-wb ce start`, `status`, `script`, and `stop` control it.
 
-The directory-to-folder mapping is `INFERRED` Tauri 2 behavior; add a build check that `payload\manifest.json` exists in the unpacked installer output. If directory resource mapping behaves differently, emit every top-level payload directory explicitly rather than changing the layout.
+What an anti-cheat can still see, and what to test a release against:
 
-NSIS changes (`crates/makingrest-app/installer/hooks.nsh`):
+1. The process: name, path, PE metadata, and loaded modules.
+2. Windows it owns, even hidden ones.
+3. Named objects such as the pipe.
+4. The loaded driver, its service, device, and hash.
+5. A debugger attach while tracing writers. Scan without tracing when a title rejects debuggers.
+6. Open handles to the game process and their access rights.
 
-- Generalize `MAKINGREST_SET_ASIDE` (`hooks.nsh:15-35`) to take a directory, or add a second macro for `payload\bin\makingrest-wb.exe` and `payload\tools\cheat-engine\makingrest-ce.exe`. Both are long-lived enough to be running during an upgrade. The agent runs from `%LOCALAPPDATA%\MakingRest\Agent`, so its copy is not locked by an installer upgrade.
-- `NSIS_HOOK_PREUNINSTALL` removes payload files through the normal `$INSTDIR` removal; no PATH change is needed beyond the existing `bin` entry (`hooks.nsh:48-53`). The agent has its own uninstaller and its own firewall rule; the harness installer must not remove the rule on a remote machine.
-- Keep `NSIS_HOOK_POSTINSTALL` unchanged unless a shortcut is desired; the app/CLI still live in `$INSTDIR\bin` (`hooks.nsh:42-46`).
+If a hidden Cheat Engine still keeps a title from starting, set `lifecycle = "short-lived"` under `[cheat_engine]`, which closes it before launch.
 
-**Where the agent lives and how its version is pinned**
+## Known limits
 
-- Source: `crates/makingrest-remote`, binary `makingrest-agent.exe`.
-- Payload path: `payload\bin\makingrest-agent.exe`.
-- Manifest id: `makingrest-agent`, with `version = env!("CARGO_PKG_VERSION")` and `protocol = 1`.
-- Harness-side required version: `makingrest-payload::Payload::resolve("makingrest-agent").version`.
-- Agent-side advertised version: `Hello { protocol, agent_version, device_id, capabilities }` in `crates/makingrest-remote/src/protocol.rs`.
-- A mismatch produces `AgentStale { found, required, fix }` or `AgentProtocolMismatch { found, supported, fix }`. The fix string names the exact source file: `Copy payload\bin\makingrest-agent.exe from MakingRest <required> on the harness PC to the game PC and run it; if the protocol changed, pair again.`
-- An upgrade of the harness does not silently replace the paired agent. The DMA panel shows "stale" after the first handshake and offers the copy step again.
-
-## 6. Signing and SmartScreen
-
-`VERIFIED`: the installer and all current binaries are unsigned by default (`README.md:50-52`); signing is enabled only when `MAKINGREST_SIGN_COMMAND` is set (`scripts/build-installer.ps1:47-55`). The script comment says Tauri's `signCommand` signs the app, the bundled CLI, and the installer (`scripts/build-installer.ps1:5-11`). Whether Tauri signs **resource** files is not verified; therefore payload executables are signed explicitly in the new payload step as well.
-
-- `MAKINGREST_SIGN_COMMAND` keeps its `%1` placeholder. A helper in `scripts/build-payload.ps1` replaces `%1` with each staged file path and invokes the command, failing the build on a non-zero exit. It is applied to `makingrest-wb.exe`, `makingrest-agent.exe`, the stealth Cheat Engine executable, and any DLL that carries our build metadata.
-- Tauri's existing `signCommand` remains responsible for `makingrest-app.exe`, `bin\makingrest.exe`, `bin\makingrest-helper.exe`, and the NSIS setup executable (`scripts/build-installer.ps1:57-60`).
-- **The agent is signed separately in the same build step.** It must be signed even if it is not launched from the installer because it is copied out and run on another machine. The same `MAKINGREST_SIGN_COMMAND` can sign it; the hash in the manifest is computed after signing. If no command is set, the manifest records the unsigned hash and the UI shows "unsigned build".
-- SmartScreen exposure:
-  - The unsigned **installer** is the highest exposure: a downloaded `*-setup.exe` carries Mark-of-the-Web and can show "Windows protected your PC". Current README already states the installer is unsigned; the SmartScreen story is "More info → Run anyway" until a certificate is configured.
-  - Files extracted by NSIS from a downloaded installer generally inherit no per-file MOTW (`INFERRED`), so bundled tools launched by the harness usually do not trigger SmartScreen individually. Tools launched from `payload\bin` are still unsigned, so reputation and policies that block unsigned binaries can affect them.
-  - The **agent** can carry MOTW if downloaded directly or copied from a browser-downloaded zip. If the harness writes the exe bytes from its installed payload to a folder, the copy has no MOTW (`INFERRED` Windows behavior). The DMA panel should show the SHA-256 and version so the user can verify the copy. If published as a separate zip, tell the user to use "More info → Run anyway" while unsigned.
-  - Signing the agent with the same Authenticode command removes the unknown-publisher prompt on machines with a trusted chain; timestamping is essential (`/tr ... /td sha256` as in the existing comment). Reputation still has to accumulate.
-  - The agent's own installer/uninstaller shortcuts point to the signed exe, so shortcut target integrity follows the exe.
-
-## 7. Size Estimates
-
-These are payload estimates after staging the release assets. `(I)` because they are not measured from a built installer here.
-
-| Configuration | Installer payload (compressed) | On-disk payload | Notes |
-| --- | ---: | ---: | --- |
-| Without decompiler (no Ghidra, JDK) | ~0.65-0.80 GB | ~2.1-2.7 GB | LLVM at full upstream size is ~1.4 GB on disk and dominates. |
-| With decompiler (Ghidra + JDK) | ~1.3-1.5 GB | ~3.6-4.3 GB | Ghidra is 569.7 MB compressed; JDK 141.3 MB. Version 1.3.5 removed Node (41.2 MB compressed) and REA (~300 MB on disk). |
-| With `makingrest-agent` | +~8–12 MB | +~8–12 MB in payload, +~8–12 MB on the game PC | The agent is one static exe plus a few KB of config/log on the paired machine. |
-| Pruned LLVM (clang++, lld-link, resource headers, minimal LLVM tools only) | subtract ~0.15–0.25 GB | subtract ~0.9–1.1 GB | Recommended; still need the bundled x64 sysroot. |
-
-The installer currently uses NSIS compression and the app itself was not size-measured in this research. A **payload size ceiling blocker** remains: a 1.4–1.6 GB installer with a ~4 GB unpack is heavy for a per-user install and makes CI artifact upload/install slow. The first mitigation is trimming LLVM; the second is splitting optional decompiler content, but "everything ships" keeps it in the main payload unless a ceiling is set.
-
-## 8. Stealth Cheat Engine Payload
-
-Cheat Engine is mandatory, and the harness drives it through `makingrest-wb ce`. A stock Cheat Engine install is not acceptable as the payload because its process, window, pipe, and driver names are widely recognized. The payload therefore contains a pinned fork, not an unmodified release.
-
-**Upstream patch surface** (`VERIFIED` upstream paths exist in `cheat-engine/cheat-engine` at tag `7.5`: `Cheat Engine/cheatengine.lpr`, `Cheat Engine/cheatengine.lpi`, `Cheat Engine/MainUnit.pas`, `Cheat Engine/MainUnit.lfm`, `Cheat Engine/luaclient/luaclient.lpr`, `DBKKernel/DBK64.inf`, `DBKKernel/DBKDrvr.h`, `DBKKernel/DBKDrvr.c`, `DBKKernel/DBKFunc.c`):
-
-- Rename the executable to `makingrest-ce.exe`; replace PE version strings, product name, icon, and window class/title with neutral `MakingRest` values. Start hidden with no splash, ad panel, update check, or file associations.
-- Add one small Pascal unit (for example `MakingRestBridge.pas`) in the fork that opens a named pipe with a per-install or configurable name and executes Lua requests against CE's existing Lua engine. The harness's `makingrest-wb ce` sends script text and reads JSON results. No "Cheat Engine" pipe, mutex, or window name stays hardcoded.
-- Keep the bridge's stdout/UI silent in normal use. The only visible surface is the hidden process; `makingrest-wb ce status` and `makingrest-wb ce stop` control it.
-- Rename the DBK driver file, INF service name, and device name through the fork's `DBKKernel` sources (`DBK64.inf`, `DBKDrvr.h`, `DBKDrvr.c`). Load the driver only while a scan or trace needs it and unload it when idle. Rebuilding a changed driver invalidates its signature; see the blocker below.
-- Remove or relocate Cheat Engine's own registry/AppData state (`%LOCALAPPDATA%\MakingRest\ce`) so no `Cheat Engine` folder appears in the user profile.
-- Keep CE's Lua semantics and scanning engine unchanged. The model writes ordinary CE Lua; only the process identity, transport, and lifecycle are patched.
-
-**Detection vectors the release test must cover** (`INFERRED` threat model; test against the fixture anti-cheat probe first, then a real title):
-
-1. Process list: executable name/path, PE metadata, loaded module names of the CE process.
-2. Window list: title, class name, visibility, top-level windows owned by the CE process.
-3. Named objects: pipe, mutex, event, shared-memory names.
-4. Driver list: loaded `dbk*` service/file/device, driver hash, device handle. Renaming alone does not change the signed driver hash.
-5. Debugger attach: `DebugActiveProcess`/hardware breakpoints when tracing writers; use scan-only mode when a title rejects debuggers.
-6. Open handles and access rights on the target process; CE's driver can partly mask this, plain `OpenProcess` cannot.
-
-The fork is built in CI on Windows with pinned Lazarus/FPC (not shipped to users) or checked in as a reproducible signed artifact plus patch set. The source tag, patch set, and built exe hash are recorded in `payload/data/git-revision.json` and the manifest. If CE's hidden process still prevents a protected title from launching, `[cheat_engine] lifecycle = "short-lived"` is a fallback that starts CE before a scan and closes it before launch; that is a workaround, not the primary design.
-
-## 9. Bundle Blockers
-
-- **Payload ceiling:** ~1.4–1.6 GB installer with the decompiler; LLVM full install is ~1.4 GB on disk. Trim LLVM and prune Ghidra modules, or accept the size.
-- **Stealth CE build and driver signing:** editing CE means rebuilding Delphi/Lazarus sources; editing the DBK driver means re-signing it or test-signing, because renaming a signed `.sys` leaves its hash intact. A kernel anti-cheat that hashes `dbk64.sys` will still see stock CE unless the driver is rebuilt and signed or not loaded.
-- **Windows SDK headers for clang:** clang alone is not a complete build environment. The bundled `sysroot\win-x64` must be created and tested on a clean Windows image with no Visual Studio.
-- **Dokany/CE driver need elevation:** the harness itself installs per user, but a MemProcFS mount and a kernel read driver need an admin step. Offer it at DMA/driver setup; typed fallback is `vmm.dll` API or process-handle reads.
-- **No license gate:** none of the above is blocked by redistribution terms. Notices are still collected under `payload\licenses` for good hygiene.
+- The rebuilt DBK driver is not signed by a certificate Windows trusts, so Windows loads it only where test signing or an equivalent setup allows it.
+- The DBK driver and Dokany need an elevated step. Without them, use process handle reads or the `vmm.dll` root.
+- The sysroot has x64 import libraries only.

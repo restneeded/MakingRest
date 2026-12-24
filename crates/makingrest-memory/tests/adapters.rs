@@ -1,6 +1,6 @@
 //! Memory v2 phase 7: the optional embedding term and the retrieval tuning. The
 //! `Embedder` trait is off by default and adds one relevance term when attached. See
-//! "Retrieval and the injection budget" and phase 7 in docs/memory-v2.md.
+//! "Retrieval and the injection budget" in docs/memory-v2.md.
 
 use makingrest_memory::{
     Confidence, Embedder, FixOutcome, ManualClock, Origin, Query, RecordBody, RecordId, RecordKind,

@@ -37,6 +37,8 @@ makingrest eval --model <planner> --executor <executor> --baseline <last report.
 
 It exits with an error when fewer than 80 percent of the cases pass, or when a case that passed last time fails now. [evals/README.md](evals/README.md) explains the cases and how to add one.
 
+CI has to pass too: formatting, Clippy, the workspace and front end tests, both installers, and the live menu, Ghidra, and dnSpy checks. By hand, check that the version is the same everywhere it appears and that the README screenshots match the app.
+
 ## License
 
 By contributing you agree that your work is licensed under the Apache License 2.0.

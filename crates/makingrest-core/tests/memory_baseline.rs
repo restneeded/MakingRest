@@ -1,10 +1,10 @@
 //! The memory v2 baseline: the learn then avoid scenario run against the current memory
-//! code, with the numbers docs/memory-v2-baseline.md records. See
+//! code, with the baseline numbers docs/memory-v2-results.md records. See
 //! fixtures/memory/learn-then-avoid/README.md for how the scenario works.
 //!
 //! The assertions pin today's behavior. When a later phase changes what memory injects,
 //! these numbers are expected to move and the test is updated on purpose, together with
-//! the baseline and results documents.
+//! the results document.
 
 #![cfg(feature = "agent")]
 
@@ -170,7 +170,7 @@ fn print(label: &str, n: &RunNumbers) {
     );
 }
 
-/// Memory tokens run 2 injected in phase 0, on Windows. See docs/memory-v2-baseline.md.
+/// Memory tokens run 2 injected in phase 0, on Windows. See docs/memory-v2-results.md.
 const PHASE0_RUN2_MEMORY_TOKENS: u64 = 1_035;
 
 #[test]
