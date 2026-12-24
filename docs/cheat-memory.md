@@ -43,7 +43,7 @@ A game can be chosen before a run starts. The **Game** selector on New run (`--g
 The game brief is deterministic and rendered from stored data with no model call, capped at **500 tokens**.
 
 - At run start with a game selected it is injected as `InjectionPhase::Game` inside the existing `[memory]` start budget: workspace card first, then game brief, then the goal briefing with the remainder.
-- With auto-detect it is injected on the next request after the target is established. The same game+target is briefed once per run.
+- With auto-detect it is injected on the next request after the target is established. When the active game or target changes during a run, the brief of the one before is taken out of the conversation and the new one is shown with the next request. A change of module within a game keeps every module in the brief and puts the active one first.
 - It covers the current build of every module of the game, not only the active target, so a run on the launcher still sees offsets in `client.dll`. Facts closest to the goal come first. Within equals the modules take turns, the active one leading, so one module with many facts does not use up the budget.
 - Order: profile, confirmed current facts and facts the goal names, open crashes, recipe commands, game notes/lessons, other observed/inferred facts, then stale facts. Omitted counts are logged.
 - Each fact and crash names its module and build, such as `[client.dll 1a2b3c4d]`, followed by `[stale]` or `[conflict]` when that applies. Facts and crashes of replaced builds are left out. Only a brief asked for by the hash of an old build shows that build, marked `[old version]`.

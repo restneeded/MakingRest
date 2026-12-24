@@ -49,7 +49,9 @@ use crate::parallel::{
     self, COLLECT_TOOL, ExecutorLaunch, Follower, Job, JobExecutor, Launcher, MAX_PARALLEL,
     PARALLEL_TOOL, STATUS_TOOL,
 };
-use crate::replay::{GAME_BRIEF_AGAIN, drop_game_briefs, png_data_url, replay, unanswered_calls};
+use crate::replay::{
+    GAME_BRIEF_AGAIN, drop_game_briefs, is_game_brief, png_data_url, replay, unanswered_calls,
+};
 use crate::stuck::{EXECUTOR_LADDER, Ladder, Rung, StuckConfig, StuckSignal, StuckState};
 use crate::tokens::{compaction_threshold, estimate_request};
 use crate::usage::{TokenTotals, totals_from_events};
@@ -1745,6 +1747,9 @@ struct Supervisor<'a> {
     settings: SupervisorSettings,
     state: RunState,
     messages: Vec<Message>,
+    /// Which of `messages` the runtime wrote and may have put game memory in, as
+    /// `Replayed::runtime` has it.
+    runtime_messages: Vec<usize>,
     system: Message,
     specs: Vec<ToolSpec>,
     /// Every distinct action this session has taken that worked.
@@ -2091,6 +2096,7 @@ pub fn resume_run(
     sup.update_active_target()?;
     let replayed = replay(events, &sup.system);
     sup.messages = replayed.messages;
+    sup.runtime_messages = replayed.runtime;
     sup.steps = replayed.steps;
     if max_steps.is_some() || max_wall_secs.is_some() || derived {
         // Keep new limits for later resumes too.
@@ -2125,7 +2131,7 @@ pub fn resume_run(
         )?;
     }
     // After the resume is logged, so the time the run was stopped does not count as its own.
-    sup.refresh_replayed_memory(&replayed.runtime)?;
+    sup.refresh_game_memory()?;
     for call in &replayed.interrupted {
         sup.answer(
             sup.steps,
@@ -2391,6 +2397,7 @@ impl<'a> Supervisor<'a> {
             settings,
             state,
             messages: vec![system.clone()],
+            runtime_messages: Vec::new(),
             system,
             specs,
             seen_actions: Default::default(),
@@ -2490,6 +2497,9 @@ impl<'a> Supervisor<'a> {
     /// Adds a user message from the runtime, logged first so a resume sees it too.
     fn say(&mut self, from: &str, text: String) -> Result<(), SupervisorError> {
         self.event(EventKind::UserMessage, json!({"from": from, "text": text}))?;
+        if from == "runtime" {
+            self.runtime_messages.push(self.messages.len());
+        }
         self.messages.push(Message::user(text));
         Ok(())
     }
@@ -2587,6 +2597,7 @@ impl<'a> Supervisor<'a> {
             EventKind::UserMessage,
             json!({"from": "runtime", "text": text, "image_files": files}),
         )?;
+        self.runtime_messages.push(self.messages.len());
         self.messages.push(Message::user_with_images(
             text,
             images.iter().map(ScreenImage::data_url).collect(),
@@ -3082,8 +3093,25 @@ impl<'a> Supervisor<'a> {
         Ok(())
     }
 
-    /// Renders and injects the game brief once per game:target in a run. Returns the
-    /// brief when it was injected, None when it was already shown or there is no game.
+    /// Picks up a change of the active game or target and shows the game brief for it with
+    /// the next request. A brief for the one before is taken out of the conversation, since
+    /// its offsets are for another game, or put another module first.
+    fn follow_target(&mut self) -> Result<(), SupervisorError> {
+        self.update_active_target()?;
+        let key = self
+            .state
+            .game_id
+            .as_deref()
+            .map(|id| self.game_brief_key(id));
+        if self.state.game_brief.is_some() && self.state.game_brief_key != key {
+            return self.refresh_game_memory();
+        }
+        self.maybe_inject_game_brief(GAME_BRIEF_TOKENS)?;
+        Ok(())
+    }
+
+    /// Renders and injects the first game brief of a run, or the first one that could be
+    /// rendered. Returns it, or None when one was shown or there is no game.
     fn maybe_inject_game_brief(
         &mut self,
         budget: usize,
@@ -3140,8 +3168,8 @@ impl<'a> Supervisor<'a> {
         )
     }
 
-    /// The game brief for a reset or a resume, from the store and never from an earlier
-    /// copy. When it can not be rendered the run goes on without one: an old copy may
+    /// The game brief for a reset, a resume, or a new target, from the store and never from
+    /// an earlier copy. When it can not be rendered the run goes on without one: an old copy may
     /// state facts that no longer hold.
     fn live_game_brief(&mut self) -> Result<Option<GameBrief>, SupervisorError> {
         let Some(game_id) = self.state.game_id.clone() else {
@@ -3169,30 +3197,34 @@ impl<'a> Supervisor<'a> {
         Ok(())
     }
 
-    /// On a resume, makes the game memory in the conversation that came back what the store
-    /// has now. Old game briefs are taken out of the messages at `runtime`, whichever
-    /// session, target, or reset they are from, and the block a reset carried over is
-    /// built again. The current brief is then shown, unless a copy of it is still there.
-    /// Every other message stays as it was, and so does the log.
-    fn refresh_replayed_memory(&mut self, runtime: &[usize]) -> Result<(), SupervisorError> {
-        let shown = self.state.game_brief.clone();
-        let mut in_view = self.maybe_inject_game_brief(GAME_BRIEF_TOKENS)?.is_some();
-        let live = if in_view {
-            None
-        } else {
-            self.live_game_brief()?.filter(|b| !b.text.is_empty())
-        };
-        if !in_view {
-            self.state.game_brief = live.as_ref().map(|brief| brief.text.clone());
-        }
-        let current = self.state.game_brief.clone();
+    /// Makes the game memory in the conversation what the store has now, for the game and
+    /// target active now: on a resume, and when either of those changed. Old game briefs
+    /// are taken out of the runtime's messages, whichever session, target, or reset they
+    /// are from, and the block a reset carried over is built again. The current brief is
+    /// then shown, unless a copy of it is still there. Every other message stays as it was,
+    /// replies with their reasoning included, and so does the log. A provider that ties
+    /// reasoning to what came before it and refuses the request gets it again without
+    /// reasoning, as after a trim (see `trim_output`).
+    fn refresh_game_memory(&mut self) -> Result<(), SupervisorError> {
+        // One of a target that was active for part of a step has not been sent yet.
+        self.pending_notes.retain(|note| !is_game_brief(note));
+        let live = self.live_game_brief()?.filter(|b| !b.text.is_empty());
+        let current = live.as_ref().map(|brief| brief.text.clone());
+        let shown = std::mem::replace(&mut self.state.game_brief, current.clone());
+        // Kept when it could not be rendered too, so that is reported once.
+        self.state.game_brief_key = self
+            .state
+            .game_id
+            .as_deref()
+            .map(|id| self.game_brief_key(id));
+        let mut in_view = false;
         let budgets = self.settings.memory.budgets;
         let carried = self.live_carry(budgets.compaction.max(budgets.stuck))?;
 
         let mut dropped = 0;
         let mut carry_rebuilt = false;
         // Newest first, so of several current copies the last one stays.
-        for &index in runtime.iter().rev() {
+        for &index in self.runtime_messages.iter().rev() {
             let Some(ContentPart::Text(text)) = self.messages[index].content.first_mut() else {
                 continue;
             };
@@ -3221,12 +3253,17 @@ impl<'a> Supervisor<'a> {
             )?;
         }
         match live {
+            Some(brief) if !in_view && shown.is_none() => {
+                self.log_game_brief(&brief)?;
+                self.pending_notes.push(brief.text);
+                Ok(())
+            }
             Some(brief) if !in_view => self.show_game_brief_again(brief),
             _ => Ok(()),
         }
     }
 
-    /// Shows the current game brief in place of the copies a resume took out.
+    /// Shows the current game brief in place of the copies that were taken out.
     fn show_game_brief_again(&mut self, brief: GameBrief) -> Result<(), SupervisorError> {
         let mut note =
             format!("{GAME_BRIEF_AGAIN} It takes the place of what this run was shown before.");
@@ -4070,6 +4107,13 @@ impl<'a> Supervisor<'a> {
                 return Ok(outcome);
             }
             self.remind_to_mark(calls.iter().any(|c| c.name == delegate::MARK_TOOL));
+            // An executor may have opened another target in the workbench session.
+            if self
+                .session_target()
+                .is_some_and(|t| self.state.target_hash.as_ref() != Some(&t.hash))
+            {
+                self.follow_target()?;
+            }
             self.flush_notes()?;
             prune_screenshots(&mut self.messages);
             if let Some(outcome) = self.after_step(step)? {
@@ -7532,8 +7576,7 @@ impl<'a> Supervisor<'a> {
         }
         // A probe or workbench session call may have established the game target. Pick it
         // up before this action is captured so recipe commands are linked to the game.
-        self.update_active_target()?;
-        self.maybe_inject_game_brief(GAME_BRIEF_TOKENS)?;
+        self.follow_target()?;
         if crate::checkmemo::changes_state(&call.name, reads_only) {
             crate::checkmemo::something_changed();
         }
@@ -9655,6 +9698,8 @@ impl<'a> Supervisor<'a> {
             }),
         )?;
         self.messages = messages;
+        // Not the brief: it quotes the person, and game memory is never in it.
+        self.runtime_messages = (2..self.messages.len()).collect();
         self.reported_tokens = 0;
         Ok(after)
     }
@@ -9836,7 +9881,7 @@ impl<'a> Supervisor<'a> {
         let mut texts = vec![self.brief(mode.header(), true)?];
         let mut notes = std::mem::take(&mut self.pending_notes);
         // The carry block has the game brief as it is now.
-        notes.retain(|note| self.state.game_brief.as_ref() != Some(note));
+        notes.retain(|note| !is_game_brief(note));
         if !notes.is_empty() {
             texts.push(notes.join("\n\n"));
         }
@@ -18634,6 +18679,297 @@ mod tests {
             assert_eq!(now > shown, session != 1, "session {session}");
             shown = now;
         }
+    }
+
+    /// A model that thinks before every reply, so a test can see the reasoning come back.
+    struct Thinker(FakeModel);
+
+    impl ModelProvider for Thinker {
+        fn name(&self) -> &str {
+            "thinker"
+        }
+
+        fn capabilities(&self) -> makingrest_models::Capabilities {
+            self.0.capabilities()
+        }
+
+        fn complete(
+            &mut self,
+            request: &ModelRequest,
+        ) -> Result<makingrest_models::ModelResponse, makingrest_models::ModelError> {
+            let mut response = self.0.complete(request)?;
+            let count = self.0.requests().len();
+            response.message = response
+                .message
+                .with_reasoning(thought(&format!("thought {count}")));
+            Ok(response)
+        }
+    }
+
+    /// Two games and a second module of the first, each with one offset of its own.
+    struct Targets {
+        demo: String,
+        settings: SupervisorSettings,
+    }
+
+    const DEMO: (&str, &str, &str) = ("d1", "C:\\Games\\Demo\\demo.exe", "+0xd1aa");
+    const ENGINE: (&str, &str, &str) = ("d2", "C:\\Games\\Demo\\engine.dll", "+0xd2aa");
+    const OTHER: (&str, &str, &str) = ("c1", "C:\\Games\\Other\\other.exe", "+0xc1aa");
+
+    fn seed_targets(h: &Harness) -> Targets {
+        let mut games = Vec::new();
+        for (byte, path, value) in [OTHER, DEMO, ENGINE] {
+            let target = ReTarget {
+                hash: byte.repeat(32),
+                path: path.into(),
+                kind: "pe".into(),
+                arch: None,
+                size: 10,
+            };
+            let link = h.memory.re_upsert_target_linked(&target, None).unwrap();
+            games.push(link.game_id.unwrap());
+            h.memory
+                .re_note_fact(&makingrest_memory::NewFact {
+                    target_hash: &target.hash,
+                    kind: makingrest_memory::ReFactKind::Offset,
+                    key: &format!("Mod{byte}.hp"),
+                    value,
+                    status: makingrest_memory::ReStatus::Confirmed,
+                    evidence_id: Some("ev_1"),
+                    run_id: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(games[1], games[2], "two modules of one game");
+        assert_ne!(games[0], games[1]);
+        let mut settings = in_run_dir(h);
+        settings.game_id = Some(games[2].clone());
+        settings.workbench = Some(makingrest_wbcore::WorkbenchSettings {
+            workbench_dir: Some(h.path("wb")),
+            ..Default::default()
+        });
+        Targets {
+            demo: games[2].clone(),
+            settings,
+        }
+    }
+
+    /// A tool call that opens a target in the workbench session, as the workbench would.
+    fn opens((byte, path, _): (&str, &str, &str)) -> Value {
+        let mut session =
+            makingrest_wbcore::WorkbenchSession::new(makingrest_wbcore::Mode::External);
+        session.set_binary(makingrest_wbcore::BinaryInfo {
+            path: path.into(),
+            sha256: byte.repeat(32),
+            size: 10,
+            arch: None,
+            image_base: None,
+            pe_timestamp: None,
+        });
+        let content = serde_json::to_string(&session).unwrap();
+        call(
+            "write_file",
+            json!({"path": "wb/session.json", "content": content}),
+        )
+    }
+
+    fn write(path: &str) -> Value {
+        call("write_file", json!({"path": path, "content": "x"}))
+    }
+
+    /// Whether a message has game memory the runtime put there.
+    fn has_brief(message: &Message) -> bool {
+        let text = message.text();
+        message.role == Role::User
+            && !text.contains(PASTED_MEMORY)
+            && (text.contains("Game memory: ") || text.starts_with(CARRY_HEADER))
+    }
+
+    const PASTED_MEMORY: &str = "Game memory: my own notes say +0xd1aa";
+
+    /// The text of every message with game memory in a request, and a check that nothing
+    /// else changed since the request before it, reasoning included.
+    fn game_memory_in(model: &Thinker, request: usize) -> String {
+        let requests = model.0.requests();
+        let (before, now) = (&requests[request - 1].messages, &requests[request].messages);
+        assert!(now.len() > before.len(), "no reset between the two");
+        for (old, new) in before.iter().zip(now) {
+            assert!(old == new || has_brief(old), "{old:?}\n{new:?}");
+            assert_eq!(old.role, new.role);
+        }
+        let replies = now.iter().filter(|m| m.role == Role::Assistant);
+        assert!(replies.clone().count() > 0);
+        assert!(replies.clone().all(|m| m.reasoning.is_some()));
+        let texts: Vec<String> = now
+            .iter()
+            .filter(|m| has_brief(m))
+            .map(Message::text)
+            .collect();
+        texts.join("\n\n")
+    }
+
+    #[test]
+    fn switching_games_mid_run_swaps_the_game_brief() {
+        for compacted in [false, true] {
+            let mut h = Harness::new();
+            let targets = seed_targets(&h);
+            let reset = call(
+                "write_file",
+                json!({"path": "rd/compact.request", "content": "1"}),
+            );
+            let mut model = Thinker(script(json!([
+                if compacted { reset } else { write("a.txt") },
+                person_says("m1", PASTED_MEMORY),
+                write("b.txt"),
+                opens(OTHER),
+                write("c.txt"),
+                call("finish", json!({"summary": "done"})),
+            ])));
+            let goal = GoalContract::new("draw a bar", 8, 600);
+            h.start(&mut model, goal, targets.settings);
+            assert_eq!(
+                h.events(EventKind::Compaction).len(),
+                usize::from(compacted)
+            );
+
+            let before = game_memory_in(&model, 3);
+            assert!(before.contains("Game memory: demo"), "{before}");
+            assert!(before.contains(DEMO.2) && before.contains(ENGINE.2));
+            // The request right after the switch, and the one after that.
+            for request in [4, 5] {
+                let now = game_memory_in(&model, request);
+                assert!(!now.contains("Game memory: demo"), "{now}");
+                assert!(!now.contains(DEMO.2) && !now.contains(ENGINE.2), "{now}");
+                assert!(now.contains("Game memory: other (other.exe)"), "{now}");
+                assert!(now.contains(OTHER.2), "{now}");
+                let said = user_texts(&model.0, request).join("\n");
+                assert!(said.contains(PASTED_MEMORY), "the person's words stay");
+            }
+            let shown: Vec<&Value> = h
+                .events(EventKind::Memory)
+                .into_iter()
+                .filter(|e| e["phase"] == "game")
+                .collect();
+            assert_eq!(shown.last().unwrap()["game"], "other");
+            assert_ne!(shown.last().unwrap()["game_id"], json!(targets.demo));
+        }
+    }
+
+    #[test]
+    fn switching_modules_mid_run_puts_the_active_one_first_and_keeps_the_others() {
+        for compacted in [false, true] {
+            let mut h = Harness::new();
+            let targets = seed_targets(&h);
+            let reset = call(
+                "write_file",
+                json!({"path": "rd/compact.request", "content": "1"}),
+            );
+            let mut both = opens(ENGINE);
+            let back = opens(DEMO)["tool_calls"][0].clone();
+            both["tool_calls"].as_array_mut().unwrap().push(back);
+            let mut model = Thinker(script(json!([
+                opens(DEMO),
+                if compacted { reset } else { write("a.txt") },
+                write("b.txt"),
+                opens(ENGINE),
+                opens(DEMO),
+                // There and back within one step.
+                both,
+                call("finish", json!({"summary": "done"})),
+            ])));
+            let goal = GoalContract::new("draw a bar", 9, 600);
+            h.start(&mut model, goal, targets.settings);
+            for (request, active, second) in [
+                (3, DEMO, ENGINE),
+                (4, ENGINE, DEMO),
+                (5, DEMO, ENGINE),
+                (6, DEMO, ENGINE),
+            ] {
+                let now = game_memory_in(&model, request);
+                let brief = |hash: &str| format!("target sha256:{}", hash.repeat(6));
+                assert!(now.contains(&brief(active.0)), "{request}: {now}");
+                assert!(!now.contains(&brief(second.0)), "{request}: {now}");
+                // Every copy has both modules, the active one first.
+                let copies = now.matches("Game memory: demo").count();
+                assert!(copies >= 1, "{now}");
+                assert!(copies <= 1 + usize::from(compacted), "{request}: {now}");
+                for copy in now.split("Game memory: demo").skip(1) {
+                    let first = copy.find(active.2).expect("the active module");
+                    let other = copy.find(second.2).expect("the other module");
+                    assert!(first < other, "{request}: {copy}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_target_an_executor_opens_swaps_the_planner_s_brief_at_once() {
+        let mut h = Harness::new();
+        let mut s = seed_targets(&h).settings;
+        s.model_spec = Some("fake:planner.json".into());
+        s.executor_spec = Some("fake:executor.json".into());
+        let mut planner = plan_and_delegate();
+        let mut executor = script(json!([
+            opens(OTHER),
+            call("write_file", json!({"path": "done.txt", "content": "yes"})),
+            call("finish", json!({"summary": "wrote done.txt"})),
+        ]));
+        let services = Services {
+            model: &mut planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut executor),
+            planner: None,
+            launcher: None,
+        };
+        let mut contract = GoalContract::new("create done.txt", 20, 600);
+        contract.add_command(file_exists_check(), 0);
+        start_run(services, "run-1", contract, &[], s).unwrap();
+        let memory = |request: usize| {
+            let messages = &planner.requests()[request].messages;
+            let texts = messages.iter().filter(|m| has_brief(m)).map(Message::text);
+            texts.collect::<Vec<_>>().join("\n")
+        };
+        assert!(memory(1).contains(DEMO.2), "{}", memory(1));
+        // The first request after the handoff.
+        assert!(memory(2).contains(OTHER.2), "{}", memory(2));
+        assert!(!memory(2).contains(DEMO.2), "{}", memory(2));
+    }
+
+    #[test]
+    fn a_new_target_whose_brief_fails_does_not_leave_the_old_one() {
+        let mut h = Harness::new();
+        let mut targets = seed_targets(&h);
+        targets.settings.binary_db = Some(h.path("broken.db"));
+        let mut model = Thinker(script(json!([
+            call(
+                "write_file",
+                json!({"path": "broken.db", "content": "not a database"})
+            ),
+            opens(OTHER),
+            write("a.txt"),
+            write("b.txt"),
+            call("finish", json!({"summary": "done"})),
+        ])));
+        let goal = GoalContract::new("draw a bar", 8, 600);
+        h.start(&mut model, goal, targets.settings);
+        assert!(game_memory_in(&model, 1).contains(DEMO.2));
+        for request in [2, 3, 4] {
+            assert_eq!(game_memory_in(&model, request), "");
+        }
+        let failed = h
+            .events(EventKind::Memory)
+            .iter()
+            .filter(|e| e["action"] == "game_brief_failed")
+            .count();
+        assert_eq!(failed, 1, "reported once");
     }
 
     #[test]

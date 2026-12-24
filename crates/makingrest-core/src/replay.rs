@@ -21,8 +21,8 @@ use std::time::Duration;
 /// Assistant turns, newest first, that keep their reasoning after a replay.
 const REPLAY_KEEP_REASONING: usize = 2;
 
-/// How a game brief starts, and how a note that shows one again after a resume does. The
-/// second of those is from runs of earlier versions.
+/// How a game brief starts, and how a note that shows one in place of an earlier one does.
+/// The last of those is from runs of earlier versions.
 const GAME_BRIEF_STARTS: [&str; 3] = [
     "Game memory: ",
     GAME_BRIEF_AGAIN,
@@ -105,6 +105,14 @@ fn drop_old_reasoning(messages: &mut [Message]) {
     }
 }
 
+/// Whether a note of the runtime is a game brief.
+pub(crate) fn is_game_brief(note: &str) -> bool {
+    let note = note.trim_start_matches('\n');
+    GAME_BRIEF_STARTS
+        .iter()
+        .any(|start| note.starts_with(start))
+}
+
 /// Takes every game brief out of a message the runtime wrote and leaves its other notes as
 /// they were. A copy that says exactly what `current` does stays, once. Returns how many
 /// were taken out and whether the current one stayed.
@@ -115,10 +123,7 @@ pub(crate) fn drop_game_briefs(text: &mut String, current: Option<&str>) -> (usi
     let mut kept: Vec<&str> = Vec::new();
     for note in text.split("\n\n") {
         let body = note.trim_matches('\n');
-        if !GAME_BRIEF_STARTS
-            .iter()
-            .any(|start| body.starts_with(start))
-        {
+        if !is_game_brief(body) {
             kept.push(note);
         } else if !stayed && current.is_some_and(|current| body.ends_with(current)) {
             stayed = true;
