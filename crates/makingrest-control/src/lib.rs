@@ -383,6 +383,12 @@ pub trait Desktop {
     /// Restores and brings a window to the front.
     fn focus(&mut self, window: u64) -> Result<(), ControlError>;
     fn capture(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError>;
+    /// `capture`, but never answered with a frame kept from an earlier call. Telling
+    /// whether the screen has stopped changing needs two real looks at it. Backends that
+    /// keep no frames have nothing to do here.
+    fn capture_fresh(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError> {
+        self.capture(target)
+    }
     fn perform(&mut self, action: &Action) -> Result<(), ControlError>;
     fn ui_tree(&mut self, window: u64, limits: TreeLimits) -> Result<UiNode, ControlError>;
     /// Reads the text in a captured frame with the system's text recognition.
