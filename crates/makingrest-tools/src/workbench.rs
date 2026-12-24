@@ -207,7 +207,8 @@ fn names_state(guard: &StateGuard, tokens: &[String]) -> bool {
 }
 
 /// Splits a helper command into arguments with shell-like single and double quoting.
-/// Backslash escapes the next character inside double quotes and outside quotes.
+/// Windows path backslashes stay literal; inside double quotes only quotes and backslashes
+/// themselves need escaping.
 pub fn split_command(line: &str) -> Result<Vec<String>, String> {
     let mut tokens: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -216,7 +217,7 @@ pub fn split_command(line: &str) -> Result<Vec<String>, String> {
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         if let Some(q) = quote {
-            if q == '"' && c == '\\' {
+            if q == '"' && c == '\\' && matches!(chars.peek(), Some('"' | '\\')) {
                 if let Some(next) = chars.next() {
                     current.push(next);
                 }
@@ -234,9 +235,7 @@ pub fn split_command(line: &str) -> Result<Vec<String>, String> {
                 started = true;
             }
             '\\' => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                }
+                current.push('\\');
                 started = true;
             }
             c if c.is_whitespace() => {
@@ -264,7 +263,7 @@ pub fn split_command(line: &str) -> Result<Vec<String>, String> {
 /// engine recipes.
 pub fn describe(profile: &ToolProfile) -> String {
     let mut text = format!(
-        "Run one bundled workbench helper command (makingrest-wb.exe) for this run's profile: {} mode, {} engine, {} target, anti-cheat {}, {} analysis tools. Argument quoting is shell-like (`\"two words\"` or `'two words'`). Allowed command families: {}. ",
+        "Build a working cheat: inspect the target, discover offsets on local game binaries, build, launch, and verify. Do not use web research for this helper or current offsets. Run one bundled workbench helper command (makingrest-wb.exe) for this run's profile: {} mode, {} engine, {} target, anti-cheat {}, {} analysis tools. Argument quoting is shell-like (`\"two words\"` or `'two words'`). Allowed command families: {}. ",
         profile.mode,
         profile.engine,
         profile.target_kind.as_str(),
@@ -448,6 +447,9 @@ impl Tool for WorkbenchTool {
         if let Some(root) = &wb.root {
             envs.push(("MAKINGREST_ROOT".into(), root.display().to_string()));
         }
+        if let Some(dir) = &ctx.game_dir {
+            envs.push(("MAKINGREST_GAME_DIR".into(), dir.display().to_string()));
+        }
         let env_refs: Vec<(&str, &str)> =
             envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let output = match run_program(
@@ -600,6 +602,18 @@ mod tests {
             split_command(r#"re_evidence --grep "a \"quoted\" word""#).unwrap(),
             vec!["re_evidence", "--grep", "a \"quoted\" word"]
         );
+        assert_eq!(
+            split_command(r#"target probe --path C:\Games\Demo\game.exe"#).unwrap(),
+            vec!["target", "probe", "--path", r#"C:\Games\Demo\game.exe"#]
+        );
+        assert_eq!(
+            split_command(r#"target probe --path "C:\Games\Demo\game.exe""#).unwrap(),
+            vec!["target", "probe", "--path", r#"C:\Games\Demo\game.exe"#]
+        );
+        assert_eq!(
+            split_command(r#"dump import --path \\server\share\dump.json"#).unwrap(),
+            vec!["dump", "import", "--path", r#"\\server\share\dump.json"#]
+        );
         assert!(split_command("mem scan \"unterminated").is_err());
         assert!(split_command("   ").unwrap().is_empty());
     }
@@ -612,6 +626,9 @@ mod tests {
         assert!(dma.contains("dma"), "{dma}");
         let external = describe(&profile(Mode::External));
         assert!(external.contains("external mode"), "{external}");
+        assert!(external.contains("working cheat"), "{external}");
+        assert!(external.contains("local game binaries"), "{external}");
+        assert!(external.contains("Do not use web research"), "{external}");
         assert!(external.contains("ce"), "{external}");
         assert!(!external.contains("agent"), "{external}");
         let dotnet = describe(&resolve(&ProfileInputs {
