@@ -536,7 +536,12 @@ pub fn parse_response(value: &Value) -> Result<ModelResponse, ModelError> {
         completion_tokens: u
             .get("candidatesTokenCount")
             .and_then(Value::as_u64)
-            .unwrap_or(0),
+            .unwrap_or(0)
+            .saturating_add(
+                u.get("thoughtsTokenCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            ),
         cached_tokens: u
             .get("cachedContentTokenCount")
             .and_then(Value::as_u64)
@@ -637,6 +642,34 @@ mod tests {
         assert!(call.id.starts_with(MADE_UP_ID_PREFIX));
         assert_eq!(response.usage.unwrap().completion_tokens, 7);
         assert!(response.message.reasoning.is_none());
+    }
+
+    #[test]
+    fn completion_usage_counts_candidates_and_thoughts_once_each() {
+        let response = parse_response(&json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "done"}]},
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 40,
+                "candidatesTokenCount": 7,
+                "thoughtsTokenCount": 11,
+                "totalTokenCount": 58
+            }
+        }))
+        .unwrap();
+        assert_eq!(response.usage.unwrap().completion_tokens, 18);
+
+        let without_thoughts = parse_response(&json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "done"}]},
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 7}
+        }))
+        .unwrap();
+        assert_eq!(without_thoughts.usage.unwrap().completion_tokens, 7);
     }
 
     #[test]
