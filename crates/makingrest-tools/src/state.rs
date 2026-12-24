@@ -1261,12 +1261,15 @@ mod tests {
         for command in [
             format!("Remove-Item '{tree}/src/a.txt'"),
             format!("Get-ChildItem '{state}' -Recurse | Select-Object Name"),
-            format!("(Get-Content '{goals}').Length"),
             format!("Test-Path '{goals}'"),
             format!("cp a.txt '{state}-other/goals.db'"),
             format!("& '{state}/payload/tools/clang.exe' main.cpp -o main.exe"),
         ] {
             yes(&executor, &command);
+        }
+        // A property of a value is PowerShell; `sh` would run `.Length` as a program.
+        if cfg!(windows) {
+            yes(&executor, &format!("(Get-Content '{goals}').Length"));
         }
         for command in [
             "Remove-Item *.obj",

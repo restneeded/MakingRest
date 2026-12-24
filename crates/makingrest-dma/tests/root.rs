@@ -271,7 +271,10 @@ fn serial_hid_sink_writes_the_line_protocol() {
     assert!(text.contains("K enter"));
     assert!(text.contains("T 6162"));
     // Missing port is a typed HidDeviceMissing.
-    let err = SerialHidSink::open("Z:\\no-such-port").err().unwrap();
+    let missing = dir.path().join("no-such-folder").join("port");
+    let err = SerialHidSink::open(missing.to_str().unwrap())
+        .err()
+        .unwrap();
     assert_eq!(err.code, "HidDeviceMissing");
     // Fake sink failure is typed too.
     let mut failing = FakeHidSink::failing();
