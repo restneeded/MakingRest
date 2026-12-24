@@ -23,6 +23,8 @@ pub struct FakeWindow {
     /// Text the window draws itself, on the desktop, the way a game draws its menus.
     /// A window with drawn text exposes no accessibility tree beyond itself.
     pub drawn: Vec<crate::TextLine>,
+    /// More elements in the window's tree, after its text field and Done button.
+    pub more: Vec<UiNode>,
 }
 
 impl FakeWindow {
@@ -40,6 +42,7 @@ impl FakeWindow {
             },
             text: String::new(),
             drawn: Vec::new(),
+            more: Vec::new(),
         }
     }
 
@@ -82,6 +85,8 @@ struct State {
     last_captured: Option<u64>,
     /// Element trees read so far.
     tree_reads: u32,
+    /// Times every window was listed.
+    window_lists: u32,
     /// Frames drawn so far. Answers from the kept frame are not counted.
     captures: u32,
     /// Every frame drawn differs from the one before it.
@@ -157,6 +162,19 @@ impl FakeDesktop {
     /// performed, as a backend that keeps frames does.
     pub fn keep_frames(&self, kept_for: Duration) {
         self.state.borrow_mut().keep_frames = Some(kept_for);
+    }
+
+    /// How many times every window has been listed.
+    pub fn window_lists(&self) -> u32 {
+        self.state.borrow().window_lists
+    }
+
+    /// Moves a window, the way a person dragging it would.
+    pub fn move_window(&self, id: u64, bounds: Rect) {
+        let mut s = self.state.borrow_mut();
+        if let Some(w) = s.windows.iter_mut().find(|w| w.info.id == id) {
+            w.info.bounds = bounds;
+        }
     }
 
     pub fn actions(&self) -> Vec<Action> {
@@ -314,6 +332,7 @@ impl Desktop for FakeDesktop {
     }
 
     fn windows(&mut self) -> Result<Vec<WindowInfo>, ControlError> {
+        self.state.borrow_mut().window_lists += 1;
         let s = self.state.borrow();
         Ok(s.windows
             .iter()
@@ -323,6 +342,10 @@ impl Desktop for FakeDesktop {
                 info
             })
             .collect())
+    }
+
+    fn window_bounds(&mut self, window: u64) -> Result<Option<Rect>, ControlError> {
+        Ok(self.window(window).map(|w| w.info.bounds))
     }
 
     fn window_at(&mut self, x: i32, y: i32) -> Result<Option<u64>, ControlError> {
@@ -523,7 +546,7 @@ impl Desktop for FakeDesktop {
             bounds: Some(w.info.bounds),
             enabled: true,
             focused: s.foreground == Some(window),
-            children: vec![
+            children: [
                 UiNode {
                     role: "edit".into(),
                     name: "Text".into(),
@@ -541,7 +564,10 @@ impl Desktop for FakeDesktop {
                     enabled: true,
                     ..UiNode::default()
                 },
-            ],
+            ]
+            .into_iter()
+            .chain(w.more.iter().cloned())
+            .collect(),
             ..UiNode::default()
         })
     }

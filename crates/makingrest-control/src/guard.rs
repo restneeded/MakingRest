@@ -27,6 +27,7 @@ use crate::{
     UiNode, WindowInfo, parse_combo,
 };
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 /// Text is typed in chunks of this many characters, with a focus check before each. The
 /// check costs a few system calls, far less than sending the characters, and it is what
@@ -36,6 +37,9 @@ const TYPE_CHUNK: usize = 16;
 /// the pointer. It is checked every `RAISE_POLL_MS`, and is usually there at once.
 const RAISE_SETTLE_MS: u64 = 120;
 const RAISE_POLL_MS: u64 = 10;
+/// How long the window list a UI tree was read with still answers `approved_windows`.
+/// Placing a tree's elements in a screenshot asks where the window is once for each.
+const LISTED_KEPT: Duration = Duration::from_millis(250);
 /// What a window that is not approved looks like in a capture.
 const MASK: [u8; 4] = [0, 0, 0, 255];
 
@@ -131,6 +135,15 @@ pub struct Guard {
     desktop: Box<dyn Desktop>,
     scope: Scope,
     stop: StopSignal,
+    listed: Option<Listed>,
+}
+
+/// The window list the last UI tree was read with, kept while its elements are placed.
+struct Listed {
+    /// The window the tree is of.
+    window: u64,
+    all: Vec<WindowInfo>,
+    at: Instant,
 }
 
 impl Guard {
@@ -139,6 +152,7 @@ impl Guard {
             desktop,
             scope,
             stop,
+            listed: None,
         }
     }
 
@@ -156,6 +170,7 @@ impl Guard {
 
     /// Adds an approval, such as the process of a browser the runtime just started.
     pub fn approve(&mut self, approval: Approval) {
+        self.listed = None;
         if !self.scope.approvals.contains(&approval) {
             self.scope.approvals.push(approval);
         }
@@ -170,13 +185,48 @@ impl Guard {
     }
 
     /// Windows in scope, front to back.
+    ///
+    /// Right after `ui_tree` this is the list the tree was read with, as long as the
+    /// tree's window has not moved, so that placing hundreds of elements does not list
+    /// every window for each. Checks on captures and actions never use that list.
     pub fn approved_windows(&mut self) -> Result<Vec<WindowInfo>, ControlError> {
+        if let Some(listed) = self.listed.take()
+            && self.still_there(&listed)
+        {
+            let approved = self.in_scope(&listed.all);
+            self.listed = Some(listed);
+            return Ok(approved);
+        }
+        self.approved_now()
+    }
+
+    /// Whether a kept window list is recent and its window is still where it was.
+    fn still_there(&mut self, listed: &Listed) -> bool {
+        if listed.at.elapsed() >= LISTED_KEPT {
+            return false;
+        }
+        match self.desktop.window_bounds(listed.window) {
+            Ok(now) => listed
+                .all
+                .iter()
+                .any(|w| w.id == listed.window && Some(w.bounds) == now),
+            // A backend that cannot say is trusted for the short time the list is kept.
+            Err(ControlError::Unsupported(_)) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// `approved_windows`, always listed anew.
+    fn approved_now(&mut self) -> Result<Vec<WindowInfo>, ControlError> {
         let all = self.desktop.windows()?;
-        Ok(all
-            .iter()
-            .filter(|w| self.scope.approves(w, &all))
+        Ok(self.in_scope(&all))
+    }
+
+    fn in_scope(&self, all: &[WindowInfo]) -> Vec<WindowInfo> {
+        all.iter()
+            .filter(|w| self.scope.approves(w, all))
             .cloned()
-            .collect())
+            .collect()
     }
 
     /// Every window on the desktop, for `makingrest windows`. Not offered to the model.
@@ -192,7 +242,7 @@ impl Guard {
     /// front most approved window. When several fit, one that reaches onto the chosen
     /// monitor comes before one that is wholly on another, which could not be captured.
     pub fn pick_window(&mut self, title: Option<&str>) -> Result<WindowInfo, ControlError> {
-        let approved = self.approved_windows()?;
+        let approved = self.approved_now()?;
         let mut fitting: Vec<WindowInfo> = match title.map(str::trim).filter(|t| !t.is_empty()) {
             Some(t) => {
                 let needle = t.to_lowercase();
@@ -230,10 +280,11 @@ impl Guard {
         })
     }
 
-    fn approved_window(&mut self, id: u64) -> Result<WindowInfo, ControlError> {
+    /// Checks that a window is approved, and hands back the window list that says so.
+    fn approved_window(&mut self, id: u64) -> Result<Vec<WindowInfo>, ControlError> {
         let all = self.desktop.windows()?;
         match all.iter().find(|w| w.id == id) {
-            Some(w) if self.scope.approves(w, &all) => Ok(w.clone()),
+            Some(w) if self.scope.approves(w, &all) => Ok(all),
             Some(w) => Err(ControlError::Refused(format!(
                 "window \"{}\" is not one of the approved windows ({})",
                 w.title,
@@ -258,6 +309,7 @@ impl Guard {
         target: &CaptureTarget,
         fresh: bool,
     ) -> Result<Capture, ControlError> {
+        self.listed = None;
         self.check_stop()?;
         match target {
             CaptureTarget::Window(id) => {
@@ -265,7 +317,7 @@ impl Guard {
             }
             CaptureTarget::Region(rect) if !self.scope.full_desktop() => {
                 let inside = self
-                    .approved_windows()?
+                    .approved_now()?
                     .iter()
                     .any(|w| w.bounds.intersect(rect) == Some(*rect));
                 if !inside {
@@ -378,15 +430,37 @@ impl Guard {
     }
 
     pub fn ui_tree(&mut self, window: u64, limits: TreeLimits) -> Result<UiNode, ControlError> {
+        self.listed = None;
         self.check_stop()?;
-        self.approved_window(window)?;
-        self.desktop.ui_tree(window, limits)
+        let all = self.approved_window(window)?;
+        let tree = self.desktop.ui_tree(window, limits)?;
+        self.listed = Some(Listed {
+            window,
+            all,
+            at: Instant::now(),
+        });
+        Ok(tree)
     }
 
     /// Reads the text an approved window shows, with its place on the desktop. Covering
     /// windows that are not approved are blanked out first, as in a screenshot.
     pub fn read_text(&mut self, window: u64) -> Result<Vec<crate::TextLine>, ControlError> {
         let capture = self.capture(&CaptureTarget::Window(window))?;
+        self.text_in(capture)
+    }
+
+    /// `read_text` for the part of the window inside `region`, a rectangle of the
+    /// desktop. Only those pixels are read, which takes less time the fewer they are.
+    pub fn read_text_in(
+        &mut self,
+        window: u64,
+        region: crate::Rect,
+    ) -> Result<Vec<crate::TextLine>, ControlError> {
+        let capture = self.capture(&CaptureTarget::Window(window))?;
+        self.text_in(part_of(capture, region)?)
+    }
+
+    fn text_in(&mut self, capture: Capture) -> Result<Vec<crate::TextLine>, ControlError> {
         let area = capture.area;
         let lines = self.desktop.read_text(&capture.frame)?;
         Ok(lines
@@ -400,6 +474,7 @@ impl Guard {
     }
 
     pub fn focus(&mut self, window: u64) -> Result<(), ControlError> {
+        self.listed = None;
         self.check_stop()?;
         if !self.scope.allow_control {
             return Err(ControlError::Refused(
@@ -411,6 +486,7 @@ impl Guard {
     }
 
     pub fn close_window(&mut self, window: u64) -> Result<(), ControlError> {
+        self.listed = None;
         self.check_stop()?;
         if !self.scope.allow_control {
             return Err(ControlError::Refused(
@@ -632,6 +708,7 @@ impl Guard {
     /// the pointer is checked again after it moves. A window that appears on top between
     /// the check and the press is caught, so the click never lands on it.
     pub fn perform(&mut self, action: &Action, window: Option<u64>) -> Result<(), ControlError> {
+        self.listed = None;
         let all = self.raise_under_points(action)?;
         self.check_with_windows(action, window)?;
         if !action.uses_keyboard() {
@@ -770,6 +847,29 @@ impl Guard {
         }
         Ok(())
     }
+}
+
+/// The part of a capture inside `region`, a rectangle of the desktop.
+fn part_of(capture: Capture, region: crate::Rect) -> Result<Capture, ControlError> {
+    let area = capture.area;
+    let part = region.intersect(&area).ok_or_else(|| {
+        ControlError::Failed(format!(
+            "the region {region} is outside what was captured ({area})"
+        ))
+    })?;
+    if part == area {
+        return Ok(capture);
+    }
+    let local = crate::Rect::new(part.x - area.x, part.y - area.y, part.width, part.height);
+    let frame = capture
+        .frame
+        .crop(local)
+        .map_err(|e| ControlError::Failed(e.to_string()))?;
+    Ok(Capture {
+        frame,
+        area: part,
+        method: capture.method,
+    })
 }
 
 #[cfg(test)]
@@ -988,6 +1088,85 @@ mod tests {
         .0;
         assert!(full.capture(&CaptureTarget::Desktop).is_ok());
         assert!(full.perform(&click(700, 200), None).is_ok());
+    }
+
+    #[test]
+    fn placing_a_trees_elements_lists_the_windows_once() {
+        let (mut g, probe) = guard(helper_scope(true));
+        g.ui_tree(1, TreeLimits::default()).unwrap();
+        for _ in 0..400 {
+            assert_eq!(g.approved_windows().unwrap()[0].bounds.x, 100);
+        }
+        assert_eq!(probe.window_lists(), 1);
+        // A window that moves is seen at once.
+        probe.move_window(1, Rect::new(140, 100, 400, 300));
+        assert_eq!(g.approved_windows().unwrap()[0].bounds.x, 140);
+        assert_eq!(probe.window_lists(), 2);
+    }
+
+    #[test]
+    fn a_kept_window_list_does_not_outlive_what_it_was_for() {
+        let (mut g, probe) = guard(helper_scope(true));
+        type Step = fn(&mut Guard);
+        let steps: [Step; 5] = [
+            |g| g.perform(&click(200, 200), None).unwrap(),
+            |g| drop(g.capture(&CaptureTarget::Window(1)).unwrap()),
+            |g| g.focus(1).unwrap(),
+            |g| g.approve(Approval::Window(2)),
+            |g| g.close_window(2).unwrap(),
+        ];
+        for step in steps {
+            g.ui_tree(1, TreeLimits::default()).unwrap();
+            step(&mut g);
+            let before = probe.window_lists();
+            g.approved_windows().unwrap();
+            assert_eq!(probe.window_lists(), before + 1);
+        }
+        // Picking a window never uses the kept list, and an old list is not used at all.
+        g.ui_tree(1, TreeLimits::default()).unwrap();
+        let before = probe.window_lists();
+        g.pick_window(None).unwrap();
+        assert_eq!(probe.window_lists(), before + 1);
+        g.listed.as_mut().unwrap().at -= LISTED_KEPT;
+        g.approved_windows().unwrap();
+        assert_eq!(probe.window_lists(), before + 2);
+    }
+
+    #[test]
+    fn a_part_of_a_capture_keeps_its_place_on_the_desktop() {
+        // A window that starts on a monitor left of the primary one.
+        let mut frame = crate::Frame::solid(400, 300, [0, 0, 0, 255]);
+        frame.fill(Rect::new(250, 40, 1, 1), [9, 9, 9, 255]);
+        let capture = Capture {
+            frame,
+            area: Rect::new(-300, 100, 400, 300),
+            method: "fake".into(),
+        };
+        let part = part_of(capture.clone(), Rect::new(-50, 140, 2000, 50)).unwrap();
+        assert_eq!(part.area, Rect::new(-50, 140, 150, 50));
+        assert_eq!((part.frame.width, part.frame.height), (150, 50));
+        assert_eq!(part.frame.pixel(0, 0), Some([9, 9, 9, 255]));
+        let whole = part_of(capture.clone(), Rect::new(-1000, 0, 5000, 5000)).unwrap();
+        assert_eq!(whole, capture);
+        assert!(part_of(capture, Rect::new(500, 0, 50, 50)).is_err());
+    }
+
+    #[test]
+    fn text_in_a_part_of_a_window_is_placed_on_the_desktop() {
+        // The fake reads the same lines whatever part it is given, so the line lands
+        // where the part starts.
+        let mut game = FakeWindow::new(1, "Helper game", Rect::new(100, 100, 400, 300));
+        game.drawn = vec![crate::TextLine {
+            text: "PLAY".into(),
+            bounds: Rect::new(110, 105, 60, 20),
+        }];
+        let desktop = FakeDesktop::new(vec![game]);
+        let mut g = Guard::new(Box::new(desktop), helper_scope(false), StopSignal::new());
+        let at = |lines: Vec<crate::TextLine>| lines[0].bounds;
+        assert_eq!(at(g.read_text(1).unwrap()), Rect::new(110, 105, 60, 20));
+        let part = g.read_text_in(1, Rect::new(200, 300, 100, 50)).unwrap();
+        assert_eq!(at(part), Rect::new(210, 305, 60, 20));
+        assert!(g.read_text_in(2, Rect::new(0, 0, 50, 50)).is_err());
     }
 
     #[test]

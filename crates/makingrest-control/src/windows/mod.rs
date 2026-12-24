@@ -114,6 +114,7 @@ impl Drop for PhysicalPixels {
 
 pub struct WindowsDesktop {
     uia: Option<uia::Uia>,
+    ocr: ocr::Reader<ocr::WindowsOcr>,
     capturer: capture::Capturer,
 }
 
@@ -122,6 +123,7 @@ impl WindowsDesktop {
         make_dpi_aware();
         Ok(Self {
             uia: None,
+            ocr: ocr::Reader::new(),
             capturer: capture::Capturer::new(),
         })
     }
@@ -357,6 +359,11 @@ impl Desktop for WindowsDesktop {
             .collect())
     }
 
+    fn window_bounds(&mut self, window: u64) -> Result<Option<Rect>, ControlError> {
+        let _pixels = PhysicalPixels::enter();
+        Ok(window_bounds(hwnd(window)))
+    }
+
     fn window_at(&mut self, x: i32, y: i32) -> Result<Option<u64>, ControlError> {
         let _pixels = PhysicalPixels::enter();
         let h = unsafe { WindowFromPoint(POINT { x, y }) };
@@ -465,7 +472,7 @@ impl Desktop for WindowsDesktop {
     }
 
     fn read_text(&mut self, frame: &crate::Frame) -> Result<Vec<crate::TextLine>, ControlError> {
-        ocr::read(frame)
+        self.ocr.read(frame)
     }
 
     fn identify(&mut self, duration: std::time::Duration) -> Result<(), ControlError> {
