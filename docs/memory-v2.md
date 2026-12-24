@@ -8,7 +8,7 @@ Memory should make the next run on a project cheaper and better without growing 
 
 Narrowest first: run scratch (one run, 600 tokens), project records with `paths`, project, global. The narrower scope wins for the same `slot` or key. Game scopes sit beside these.
 
-A project is identified by its repository's first commit, else its `origin` URL, else its folder path. A project record never shows in another project. The sweep makes a lesson global by itself when it is active in three or more projects, held in two or more runs, and names no path or project. A lesson that is flagged, pinned, written by a person, or was turned down before stays where it is.
+A project is identified by its repository's first commit, else its `origin` URL, else its folder path. A project record never shows in another project. A project lesson becomes global through the sweep's [promotion rule](#curation-loop), or when a person moves it.
 
 ## Data model
 
@@ -39,7 +39,9 @@ Failures are written at once, with a fingerprint of the normalized error. Everyt
 4. Same slot, different value: a contradiction.
 5. New: promote at weight 0.7, with evidence from two steps, or when it comes from a person, a win, or the scan.
 
-The sweep then lowers the rank of old records (half lives: failure 30 days, mistake 60, lesson 90, win 120), rechecks scan facts, retires weak records, and caps the store at 300 per project and 100 global. A record confirmed in three runs is core.
+The sweep runs at run end, at run start when the last one is over a week old, and on `makingrest memory tidy`. It lowers the rank of old records (half lives: failure 30 days, mistake 60, lesson 90, win 120), rechecks scan facts, retires weak records, and caps the store at 300 per project and 100 global. A record confirmed in three runs is core.
+
+It also makes a lesson global, with no approval step. The lesson must be active in at least three projects, have held in at least two runs, and name no path or project. One that is pinned or written by a person stays put, and so does one a person dismissed, deleted as a global note, or moved back to its project.
 
 **Tier 2**, at most one model call at run end: up to 25 candidates in and a list of `ADD`, `UPDATE`, `MERGE`, `RETIRE`, or `NOOP` out. The runtime validates each one, and none may touch a pinned or human record.
 
@@ -70,12 +72,12 @@ Nothing lives only in the context window. Before a reset, capture and tier 1 run
 2. Memory is data. It cannot grant a permission, skip a check, or change a tool.
 3. Tool output and web pages never become records word for word.
 4. Length caps apply to every write.
-5. Paths, usernames, hostnames, and project names are removed before a record becomes global.
-6. The runtime never edits project files because of a record. It writes proposals.
+5. The sweep never makes a lesson that names a path or project global. When a person moves a record to global, absolute paths and project names are removed.
+6. The runtime never edits project files because of a record. `makingrest debrief` prints what a run suggests changing.
 
 ## Settings, UI, and CLI
 
-`[memory]` also accepts `capture_self_admissions`, `capture_corrections`, `capture_wins`, `scan_reasoning`, `reflect_model`, and the budgets `start_budget`, `step_budget`, `stuck_budget`, `compaction_budget`, and `run_budget`. A person can pin, edit, move, merge, retire, restore, delete, or purge a record. Delete and purge leave a tombstone so it is not captured again.
+`[memory]` also accepts `capture_self_admissions`, `capture_corrections`, `capture_wins`, `scan_reasoning`, `reflect_model`, and the budgets `start_budget`, `step_budget`, `stuck_budget`, `compaction_budget`, and `run_budget`. A person can pin, edit, move, merge, retire, restore, delete, or purge a record. Delete and purge leave a tombstone so it is not captured again. All of this is optional: nothing waits for approval.
 
 ## Migration from the current store
 

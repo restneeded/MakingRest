@@ -12,13 +12,15 @@ Choose the game with `--game <id|name|hash>` or the **Game** selector on New run
 
 ## What a run sees
 
-A **game brief** of at most 500 tokens: the profile, facts about the current builds, open crashes, working commands, and lessons. Confirmed facts and facts the goal names come first, and refuted ones are left out. A fact is used as soon as it is recorded, labeled with how well it is known, and only evidence confirms it. Sources that disagree are marked as a conflict. It is built from stored data without a model call, and built again after a compaction or resume. `memory_search` finds the rest.
+A **game brief** of at most 500 tokens: the profile, facts about the current builds, open crashes, working commands, and lessons. It is built from stored data without a model call, and built again after a compaction or resume. `memory_search` finds the rest.
+
+Facts are used as soon as they are recorded; none waits for approval. Each one is labeled `confirmed`, `observed`, or `inferred` by its evidence, plus `[conflict]` when sources disagree and `[stale]` when it may be out of date. Confirmed facts and facts the goal names come first, and refuted ones are left out.
 
 During a run, successful workbench commands are kept as recipes, and findings, failures, and notes are linked to the active game.
 
 ## Looking after it
 
-Memory needs no upkeep and keeps no list of things to approve. The app's Memory page has three tabs for looking and correcting:
+Memory needs no upkeep. The app's Memory page has three tabs for looking and correcting:
 
 - **Games:** profiles, facts with their status, recipes, crashes, and a preview of the brief. A wrong fact can be marked stale or refuted.
 - **Notes:** every record, with search and editing.
