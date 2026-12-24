@@ -578,6 +578,28 @@ impl Default for MemoryBudgets {
     }
 }
 
+/// A handoff's task without what the runtime added to it: the team brief and the area.
+pub fn bare_task(task: &str) -> &str {
+    let cut = [
+        "\n\nThis is one part of a larger goal",
+        "\n\nThe team:",
+        "\n\nThis step's area",
+        "\n\nYou own only",
+        "\n\nAbout the project, for every executor",
+        "\n\nWhy this step, and how it fits",
+        "\n\nYour plan for this step",
+        "\n\nYour area is",
+        "\n\nThis is part of phase",
+        "\n\nWhy this work, and how it fits",
+        "\n\nYour plan, in order",
+    ]
+    .iter()
+    .filter_map(|m| task.find(m))
+    .min()
+    .unwrap_or(task.len());
+    &task[..cut]
+}
+
 /// Most goal records in the start pack, and their tokens. From docs/memory-v2.md.
 pub(crate) const GOAL_RECORDS: usize = 6;
 pub(crate) const GOAL_TOKENS: usize = 600;

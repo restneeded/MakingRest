@@ -44,4 +44,6 @@ windows-core = "0.62"
 # Reverse engineering tools are always built in; the run profile decides which are shown.
 
 [dev-dependencies]
+# The memory preview tests start a supervised run, so they need all of core.
+makingrest-core.workspace = true
 tempfile.workspace = true
