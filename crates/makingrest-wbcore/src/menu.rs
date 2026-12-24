@@ -4,6 +4,13 @@
 //! A template is the source of truth for the menu builder and for generated overlay code.
 //! It holds no absolute paths: coordinates and sizes are logical pixels on its canvas.
 
+mod keys;
+
+pub use keys::{
+    MAX_KEY_NAME, MENU_KEYS, MenuKey, RESERVED_BINDS, RESERVED_NUMBERED_BINDS, is_reserved_bind,
+    menu_key,
+};
+
 use crate::error::TypedFailure;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -151,6 +158,33 @@ impl MenuWidgetKind {
     }
 }
 
+/// How a keybind switches something on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuKeyMode {
+    /// On while the key is down.
+    #[default]
+    Hold,
+    /// Each press switches it on or off.
+    Toggle,
+    /// On whatever the key does.
+    Always,
+}
+
+/// What a button does by itself, besides reporting its click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuAction {
+    /// Hides the menu.
+    Close,
+    /// Puts every setting back to its default.
+    Reset,
+    /// Writes the settings to a file beside the cheat.
+    Save,
+    /// Reads them back.
+    Load,
+}
+
 /// One brick on the canvas. `x`, `y`, `w`, and `h` are logical pixels.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -179,10 +213,27 @@ pub struct MenuWidget {
     pub options: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// How a keybind uses its key; none means hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<MenuKeyMode>,
+    /// The name of this widget's member in the generated `State`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+    /// What a button does when it is clicked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<MenuAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align: Option<MenuAlign>,
+}
+
+impl MenuWidget {
+    /// The key a keybind starts with. `key` is the field the inspector edits, so it wins
+    /// over a `default` left by an older template.
+    pub fn keybind_key(&self) -> Option<&'static MenuKey> {
+        self.key.as_deref().and_then(menu_key)
+    }
 }
 
 /// A complete overlay menu template.
@@ -281,6 +332,7 @@ impl MenuTemplate {
         check_style(&self.style, &mut checks);
 
         let mut seen = std::collections::HashSet::new();
+        let mut binds = std::collections::HashSet::new();
         for widget in &self.widgets {
             let mut checks = Checks {
                 widget: Some(&widget.id),
@@ -288,6 +340,11 @@ impl MenuTemplate {
             };
             if !seen.insert(widget.id.as_str()) {
                 checks.error("id", format!("duplicate widget id `{}`", widget.id));
+            }
+            if let Some(bind) = &widget.bind
+                && !binds.insert(bind.as_str())
+            {
+                checks.error("bind", format!("duplicate bind name `{bind}`"));
             }
             check_widget(widget, &self.canvas, &mut checks);
         }
@@ -482,21 +539,7 @@ fn check_widget(widget: &MenuWidget, canvas: &MenuCanvas, checks: &mut Checks) {
         }
         MenuWidgetKind::Slider => check_slider(widget, checks),
         MenuWidgetKind::Combo => check_combo(widget, checks),
-        MenuWidgetKind::Keybind => {
-            if widget
-                .key
-                .as_deref()
-                .is_none_or(|key| key.trim().is_empty())
-            {
-                checks.error(
-                    "key",
-                    format!("keybind `{id}` needs a key, such as F1 or INSERT"),
-                );
-            }
-            if widget.default.as_ref().is_some_and(|d| !d.is_string()) {
-                checks.error("default", format!("keybind `{id}` default must be text"));
-            }
-        }
+        MenuWidgetKind::Keybind => check_keybind(widget, checks),
         other => {
             if widget.default.is_some() {
                 checks.error(
@@ -505,6 +548,74 @@ fn check_widget(widget: &MenuWidget, canvas: &MenuCanvas, checks: &mut Checks) {
                 );
             }
         }
+    }
+    if widget.mode.is_some() && widget.kind != MenuWidgetKind::Keybind {
+        checks.error(
+            "mode",
+            format!("{} `{id}` does not use a key mode", widget.kind.as_str()),
+        );
+    }
+    if widget.action.is_some() && widget.kind != MenuWidgetKind::Button {
+        checks.error(
+            "action",
+            format!("{} `{id}` does not use an action", widget.kind.as_str()),
+        );
+    }
+    if let Some(bind) = &widget.bind {
+        check_bind(widget, bind, checks);
+    }
+}
+
+fn check_keybind(widget: &MenuWidget, checks: &mut Checks) {
+    let id = &widget.id;
+    let text = widget.key.as_deref().unwrap_or_default().trim();
+    let length = text.chars().count();
+    let key = widget.keybind_key();
+    if text.is_empty() {
+        checks.error(
+            "key",
+            format!("keybind `{id}` needs a key, such as F1 or INSERT"),
+        );
+    } else if length > MAX_KEY_NAME {
+        checks.error(
+            "key",
+            format!("keybind `{id}` key is {length} characters long; key names have at most {MAX_KEY_NAME}"),
+        );
+    } else if key.is_none() {
+        checks.error(
+            "key",
+            format!("keybind `{id}` key `{text}` is not a known key, such as F1, INSERT or MOUSE4"),
+        );
+    }
+    match (&widget.default, key) {
+        (Some(Value::String(default)), Some(key)) if menu_key(default) != Some(key) => checks
+            .warning(
+                "default",
+                format!("keybind `{id}` default is ignored; its key is {}", key.name),
+            ),
+        (None | Some(Value::String(_)), _) => {}
+        (Some(_), _) => checks.error("default", format!("keybind `{id}` default must be text")),
+    }
+}
+
+fn check_bind(widget: &MenuWidget, bind: &str, checks: &mut Checks) {
+    use MenuWidgetKind::*;
+    let id = &widget.id;
+    if matches!(widget.kind, Label | Separator | Group | Panel) {
+        checks.error(
+            "bind",
+            format!("{} `{id}` has no value to bind", widget.kind.as_str()),
+        );
+    } else if !valid_bind(bind) {
+        checks.error(
+            "bind",
+            format!("bind name of `{id}` must be 1 to {MAX_SLUG} lowercase letters, digits or single '_', starting with a letter"),
+        );
+    } else if is_reserved_bind(bind) {
+        checks.error(
+            "bind",
+            format!("bind name `{bind}` is reserved in the generated C++"),
+        );
     }
 }
 
@@ -595,6 +706,17 @@ pub fn valid_slug(text: &str) -> bool {
         && text
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// Whether `text` has the shape of a bind name. `is_reserved_bind` rules out more.
+fn valid_bind(text: &str) -> bool {
+    text.len() <= MAX_SLUG
+        && text.starts_with(|c: char| c.is_ascii_lowercase())
+        && !text.ends_with('_')
+        && !text.contains("__")
+        && text
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 /// Makes a filesystem-safe template id from a display name.
@@ -786,7 +908,8 @@ pub fn load_template(state_dir: &Path, id: &str) -> Result<MenuTemplate, TypedFa
     read_template_file(&path).map(|(template, _, _)| template)
 }
 
-/// Validates and saves a template under its id, atomically replacing an older file.
+/// Validates and saves a template under its id, atomically replacing an older file. Keys
+/// are stored under their canonical names, without an older template's `default`.
 pub fn save_template(
     state_dir: &Path,
     template: &MenuTemplate,
@@ -796,6 +919,12 @@ pub fn save_template(
     let mut normalized = template.clone();
     normalized.schema = MENU_SCHEMA;
     normalized.name = normalized.name.trim().to_string();
+    for widget in &mut normalized.widgets {
+        if let (MenuWidgetKind::Keybind, Some(key)) = (widget.kind, widget.keybind_key()) {
+            widget.key = Some(key.name.to_string());
+            widget.default = None;
+        }
+    }
     let text = serde_json::to_string_pretty(&normalized).map_err(|e| {
         TypedFailure::new("MenuTemplateInvalid", e.to_string(), "report this as a bug")
     })?;
@@ -964,6 +1093,9 @@ mod tests {
             step: Some(0.5),
             options: None,
             key: None,
+            mode: None,
+            bind: None,
+            action: None,
             color: None,
             align: None,
         }
@@ -1042,6 +1174,9 @@ mod tests {
             step: None,
             options: Some(vec!["Boxes".into(), "Skeleton".into()]),
             key: None,
+            mode: None,
+            bind: None,
+            action: None,
             color: None,
             align: None,
         }];
@@ -1072,6 +1207,55 @@ mod tests {
             let blocked = case.expect.iter().any(|d| d.severity == Severity::Error);
             assert_eq!(case.template.validate().is_err(), blocked, "{}", case.name);
         }
+    }
+
+    /// The rules for keys, binds and actions, for the builder to share as well.
+    const KEYBIND_CASES: &str = include_str!("../../../fixtures/menu/keybind-diagnostics.json");
+
+    #[test]
+    fn keys_binds_and_actions_are_checked() {
+        let cases: Vec<DiagnosticCase> = serde_json::from_str(KEYBIND_CASES).unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            assert_eq!(case.template.diagnostics(), case.expect, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn cpp_keywords_and_header_macros_cannot_be_binds() {
+        let mut template = MenuTemplate::blank("test-menu", "Test menu");
+        template.widgets = vec![slider("speed", 10.0)];
+        for bind in ["class", "float", "xor_eq", "near", "small", "rad1", "stc32"] {
+            template.widgets[0].bind = Some(bind.into());
+            let message = template.validate().unwrap_err().message;
+            assert!(message.contains("reserved"), "{bind}: {message}");
+        }
+        for bind in ["aim_speed", "classes", "near_plane", "rad", "x1"] {
+            template.widgets[0].bind = Some(bind.into());
+            template.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_inspector_key_wins_and_is_saved_under_its_canonical_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let template: MenuTemplate = serde_json::from_value(json!({
+            "id": "keys", "name": "Keys",
+            "widgets": [{
+                "id": "aim", "kind": "keybind", "x": 0, "y": 0, "w": 100, "h": 30,
+                "key": "page up", "default": "F1", "mode": "toggle", "bind": "aim_key"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(template.widgets[0].keybind_key().unwrap().name, "PAGEUP");
+        assert_eq!(template.diagnostics()[0].severity, Severity::Warning);
+
+        let saved = save_template(dir.path(), &template).unwrap();
+        assert_eq!(saved.widgets[0].key.as_deref(), Some("PAGEUP"));
+        assert_eq!(saved.widgets[0].default, None);
+        assert_eq!(saved.widgets[0].mode, Some(MenuKeyMode::Toggle));
+        assert!(saved.diagnostics().is_empty());
+        assert_eq!(load_template(dir.path(), "keys").unwrap(), saved);
     }
 
     #[test]

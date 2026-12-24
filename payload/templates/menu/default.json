@@ -91,6 +91,7 @@
       "w": 220,
       "h": 32,
       "key": "F1",
+      "mode": "toggle",
       "z": 1
     },
     {
@@ -167,6 +168,7 @@
     {
       "id": "reset",
       "kind": "button",
+      "action": "reset",
       "label": "Reset",
       "x": 32,
       "y": 516,
@@ -178,6 +180,7 @@
     {
       "id": "close",
       "kind": "button",
+      "action": "close",
       "label": "Close",
       "x": 308,
       "y": 516,
