@@ -367,6 +367,44 @@ pub(crate) fn tool_choice_refused(error: &ModelError) -> bool {
     .any(|word| text.contains(word))
 }
 
+/// The provider refused the reasoning sent back with earlier replies, because an earlier
+/// message changed, a block is missing or out of order, or another model or upstream
+/// wrote it. The request should go once more without that reasoning.
+///
+/// Only the providers' own words for this count, so an error about a tool, a setting, or
+/// the size of the request is never taken for one.
+pub(crate) fn thinking_mismatch(error: &ModelError) -> bool {
+    let text = match error {
+        ModelError::Http {
+            status: 400 | 422,
+            body,
+            ..
+        } => body,
+        ModelError::Rejected(message) => message,
+        _ => return false,
+    };
+    // Field names come in backticks or quotes, which are escaped when a gateway passes the
+    // upstream error on as text.
+    let text = text
+        .to_ascii_lowercase()
+        .replace(['`', '\'', '"', '\\'], "");
+    let has = |words: &str| text.contains(words);
+    // Claude, directly or through a gateway.
+    (has("signature") && (has("thinking block") || has("thinking.signature")))
+        || has("invalid data in redacted_thinking")
+        || (has("redacted_thinking blocks") && has("cannot be modified"))
+        || has("expected thinking or redacted_thinking")
+        || has("final block in an assistant message cannot be thinking")
+        // Gemini.
+        || has("thought signature")
+        || has("thought_signature")
+        || has("thoughtsignature")
+        // OpenAI models behind OpenRouter.
+        || has("invalid_encrypted_content")
+        || (has("encrypted content") && has("could not be verified"))
+        || has("of type reasoning was provided without its required following item")
+}
+
 impl fmt::Display for ModelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -535,6 +573,54 @@ mod tests {
         assert!(!http(400).is_retryable());
         assert!(!ModelError::MissingKey("OPENAI_API_KEY".into()).is_retryable());
         assert!(!ModelError::ScriptExhausted.is_retryable());
+    }
+
+    #[test]
+    fn only_refused_reasoning_counts_as_a_thinking_mismatch() {
+        let http = |status, body: &str| ModelError::Http {
+            status,
+            body: body.into(),
+            retry_after: None,
+        };
+        for refused in [
+            "messages.1.content.0: Invalid `signature` in `thinking` block",
+            r#"Provider returned error: {"error":{"message":"messages.1.content.0: Invalid \"signature\" in \"thinking\" block"}}"#,
+            "messages.1.content.0.thinking.signature: Field required",
+            "messages.3.content.1: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified.",
+            "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`.",
+            "messages.5: The final block in an assistant message cannot be `thinking`.",
+            "Unable to submit request because Thought signature is not valid.",
+            "Corrupted thought signature.",
+            "Function call is missing a thought_signature in functionCall parts.",
+            "The encrypted content for item rs_1 could not be verified.",
+            "Item 'rs_1' of type 'reasoning' was provided without its required following item.",
+        ] {
+            assert!(thinking_mismatch(&http(400, refused)), "{refused}");
+            assert!(
+                thinking_mismatch(&ModelError::Rejected(refused.into())),
+                "{refused}"
+            );
+            for status in [401, 403, 429, 500, 503] {
+                assert!(!thinking_mismatch(&http(status, refused)), "{status}");
+            }
+        }
+        for other in [
+            "invalid x-api-key",
+            "Request had an invalid signature",
+            "prompt is too long: 210000 tokens > 200000 maximum",
+            "tools.3.custom.name: `signature_scan` is not a valid tool name",
+            "Thinking may not be enabled when tool_choice forces tool use.",
+            "`max_tokens` must be greater than `thinking.budget_tokens`",
+            "adaptive thinking is not supported on this model",
+            "The `reasoning_content` in the thinking mode must be passed back to the API.",
+            "Encrypted function output content could not be decrypted or decoded.",
+            "Provider returned error",
+        ] {
+            assert!(!thinking_mismatch(&http(400, other)), "{other}");
+        }
+        assert!(!thinking_mismatch(&ModelError::Transport(
+            "Corrupted thought signature.".into()
+        )));
     }
 
     #[test]
