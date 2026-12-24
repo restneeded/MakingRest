@@ -238,9 +238,49 @@ impl Guard {
         self.desktop.monitors()
     }
 
+    /// An approved window by its exact id, which stays the same while the window exists,
+    /// whatever its title becomes.
+    pub fn window_by_id(&mut self, id: u64) -> Result<WindowInfo, ControlError> {
+        let all = self.desktop.windows()?;
+        match all.iter().find(|w| w.id == id) {
+            Some(w) if self.scope.approves(w, &all) => Ok(w.clone()),
+            // Its title is left out: ids are easy to guess, and the window is not the
+            // model's to know about.
+            Some(_) => Err(ControlError::Refused(format!(
+                "window {id} is not one of the approved windows ({})",
+                self.scope.describe()
+            ))),
+            None => Err(ControlError::NotFound(format!(
+                "no open window has the id {id}. It may have closed; list_windows shows the ids there are now"
+            ))),
+        }
+    }
+
+    /// Whether `window` is `owner` or belongs to it, the way a dialog or a menu belongs
+    /// to the window that opened it.
+    pub fn belongs_to(&mut self, window: u64, owner: u64) -> Result<bool, ControlError> {
+        Ok(window == owner || owned_by(&self.desktop.windows()?, window, owner))
+    }
+
+    /// The approved window with keyboard focus when it belongs to `window`, such as a
+    /// dialog it opened. Keys meant for `window` go there.
+    pub fn front_dialog(&mut self, window: u64) -> Result<Option<u64>, ControlError> {
+        let all = self.desktop.windows()?;
+        Ok(all
+            .iter()
+            .find(|w| w.foreground)
+            .filter(|w| w.id != window && owned_by(&all, w.id, window))
+            .filter(|w| self.scope.approves(w, &all))
+            .map(|w| w.id))
+    }
+
     /// An approved window: the one whose title contains `title` when given, or else the
     /// front most approved window. When several fit, one that reaches onto the chosen
     /// monitor comes before one that is wholly on another, which could not be captured.
+    ///
+    /// A title has to mean one window. The whole title of one window means that window,
+    /// even when others contain it, and anything else that fits several is an error that
+    /// lists them with their ids, since guessing could act on the wrong one.
     pub fn pick_window(&mut self, title: Option<&str>) -> Result<WindowInfo, ControlError> {
         let approved = self.approved_now()?;
         let mut fitting: Vec<WindowInfo> = match title.map(str::trim).filter(|t| !t.is_empty()) {
@@ -259,13 +299,31 @@ impl Guard {
                 .collect(),
         };
         let mut at = 0;
-        if fitting.len() > 1
-            && let Some(area) = self.monitor_area()?
-        {
-            at = fitting
-                .iter()
-                .position(|w| !w.minimized && w.bounds.intersect(&area).is_some())
-                .unwrap_or(0);
+        if fitting.len() > 1 {
+            let area = self.monitor_area()?;
+            let reachable = |i: &usize| {
+                area.is_none_or(|area| {
+                    !fitting[*i].minimized && fitting[*i].bounds.intersect(&area).is_some()
+                })
+            };
+            match title.map(str::trim).filter(|t| !t.is_empty()) {
+                None => at = (0..fitting.len()).find(reachable).unwrap_or(0),
+                Some(t) => {
+                    let whole =
+                        |i: &usize| fitting[*i].title.trim().to_lowercase() == t.to_lowercase();
+                    let mut meant: Vec<usize> = (0..fitting.len()).filter(whole).collect();
+                    if meant.is_empty() {
+                        meant = (0..fitting.len()).collect();
+                    }
+                    if meant.len() > 1 {
+                        meant.retain(reachable);
+                    }
+                    match meant[..] {
+                        [only] => at = only,
+                        _ => return Err(ambiguous(t, &fitting)),
+                    }
+                }
+            }
         }
         let found = (!fitting.is_empty()).then(|| fitting.swap_remove(at));
         found.ok_or_else(|| match title {
@@ -446,7 +504,7 @@ impl Guard {
     /// windows that are not approved are blanked out first, as in a screenshot.
     pub fn read_text(&mut self, window: u64) -> Result<Vec<crate::TextLine>, ControlError> {
         let capture = self.capture(&CaptureTarget::Window(window))?;
-        self.text_in(capture)
+        self.text_in(&capture)
     }
 
     /// `read_text` for the part of the window inside `region`, a rectangle of the
@@ -457,10 +515,25 @@ impl Guard {
         region: crate::Rect,
     ) -> Result<Vec<crate::TextLine>, ControlError> {
         let capture = self.capture(&CaptureTarget::Window(window))?;
-        self.text_in(part_of(capture, region)?)
+        self.text_of(&capture, Some(region))
     }
 
-    fn text_in(&mut self, capture: Capture) -> Result<Vec<crate::TextLine>, ControlError> {
+    /// `read_text`, or with `region` `read_text_in`, for a capture this guard has already
+    /// handed out, so looking at a window and reading it takes one capture and is about
+    /// the same moment. What was blanked out of the capture stays unread.
+    pub fn text_of(
+        &mut self,
+        capture: &Capture,
+        region: Option<crate::Rect>,
+    ) -> Result<Vec<crate::TextLine>, ControlError> {
+        self.check_stop()?;
+        match region {
+            None => self.text_in(capture),
+            Some(region) => self.text_in(&part_of(capture, region)?),
+        }
+    }
+
+    fn text_in(&mut self, capture: &Capture) -> Result<Vec<crate::TextLine>, ControlError> {
         let area = capture.area;
         let lines = self.desktop.read_text(&capture.frame)?;
         Ok(lines
@@ -702,7 +775,9 @@ impl Guard {
     }
 
     /// Checks an action and does it. Keyboard actions go to `window` when given (brought
-    /// to the front first) or to the window in front, which must be approved.
+    /// to the front first) or to the window in front, which must be approved. A pointer
+    /// action given a `window` lands on it or on a dialog or menu of it, or is refused,
+    /// even when what covers it there is approved too.
     ///
     /// For a pointer action the pointer is moved to the point first, and what is under
     /// the pointer is checked again after it moves. A window that appears on top between
@@ -712,7 +787,13 @@ impl Guard {
         let all = self.raise_under_points(action)?;
         self.check_with_windows(action, window)?;
         if !action.uses_keyboard() {
+            if let Some(id) = window {
+                self.raise_for_points(action, id)?;
+            }
             self.place_and_recheck(action, all)?;
+            if let Some(id) = window {
+                self.check_points_on(action, id)?;
+            }
             return self.desktop.perform(action);
         }
         let target = match window {
@@ -835,6 +916,46 @@ impl Guard {
         Ok(Vec::new())
     }
 
+    /// Brings `window` to the front when something else is under one of the points.
+    fn raise_for_points(&mut self, action: &Action, window: u64) -> Result<(), ControlError> {
+        self.window_by_id(window)?;
+        if self.point_off(action, window)?.is_none() {
+            return Ok(());
+        }
+        self.desktop.focus(window)?;
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(RAISE_SETTLE_MS);
+        while self.point_off(action, window)?.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(RAISE_POLL_MS));
+        }
+        self.check_points_on(action, window)
+    }
+
+    fn check_points_on(&mut self, action: &Action, window: u64) -> Result<(), ControlError> {
+        match self.point_off(action, window)? {
+            None => Ok(()),
+            Some((x, y)) => Err(ControlError::Refused(format!(
+                "({x}, {y}) is not on window {window}: another window, or nothing, is there. Take a screenshot of window {window} for current positions"
+            ))),
+        }
+    }
+
+    /// The first point of an action that is not on `window` or a window belonging to it.
+    fn point_off(
+        &mut self,
+        action: &Action,
+        window: u64,
+    ) -> Result<Option<(i32, i32)>, ControlError> {
+        let all = self.desktop.windows()?;
+        for (x, y) in action.points() {
+            let under = self.desktop.window_at_input(x, y)?;
+            if !under.is_some_and(|id| owned_by(&all, id, window)) {
+                return Ok(Some((x, y)));
+            }
+        }
+        Ok(None)
+    }
+
     fn bring_to_front(&mut self, window: u64) -> Result<(), ControlError> {
         if self.desktop.foreground()? == Some(window) || self.scope.full_desktop() {
             return Ok(());
@@ -850,7 +971,7 @@ impl Guard {
 }
 
 /// The part of a capture inside `region`, a rectangle of the desktop.
-fn part_of(capture: Capture, region: crate::Rect) -> Result<Capture, ControlError> {
+fn part_of(capture: &Capture, region: crate::Rect) -> Result<Capture, ControlError> {
     let area = capture.area;
     let part = region.intersect(&area).ok_or_else(|| {
         ControlError::Failed(format!(
@@ -858,7 +979,7 @@ fn part_of(capture: Capture, region: crate::Rect) -> Result<Capture, ControlErro
         ))
     })?;
     if part == area {
-        return Ok(capture);
+        return Ok(capture.clone());
     }
     let local = crate::Rect::new(part.x - area.x, part.y - area.y, part.width, part.height);
     let frame = capture
@@ -868,8 +989,55 @@ fn part_of(capture: Capture, region: crate::Rect) -> Result<Capture, ControlErro
     Ok(Capture {
         frame,
         area: part,
-        method: capture.method,
+        method: capture.method.clone(),
     })
+}
+
+/// Whether `window` is `owner` or is owned by it, directly or through other windows.
+fn owned_by(all: &[WindowInfo], window: u64, owner: u64) -> bool {
+    let mut at = Some(window);
+    for _ in 0..8 {
+        match at {
+            Some(id) if id == owner => return true,
+            Some(id) => at = all.iter().find(|w| w.id == id).and_then(|w| w.owner),
+            None => break,
+        }
+    }
+    false
+}
+
+/// Most windows an ambiguous title lists.
+const AMBIGUOUS_SHOWN: usize = 8;
+
+/// A title that fits several windows, with what tells them apart.
+fn ambiguous(title: &str, fitting: &[WindowInfo]) -> ControlError {
+    let listed: Vec<String> = fitting
+        .iter()
+        .take(AMBIGUOUS_SHOWN)
+        .map(|w| {
+            format!(
+                "{} \"{}\" ({}x{} at {}, {}{})",
+                w.id,
+                w.title,
+                w.bounds.width,
+                w.bounds.height,
+                w.bounds.x,
+                w.bounds.y,
+                if w.foreground { ", has focus" } else { "" }
+            )
+        })
+        .collect();
+    let more = fitting.len().saturating_sub(AMBIGUOUS_SHOWN);
+    ControlError::Failed(format!(
+        "\"{title}\" fits {} approved windows: {}{}. Give window_id with one of these ids, or the whole title",
+        fitting.len(),
+        listed.join("; "),
+        if more > 0 {
+            format!("; and {more} more")
+        } else {
+            String::new()
+        }
+    ))
 }
 
 #[cfg(test)]
@@ -1142,31 +1310,46 @@ mod tests {
             area: Rect::new(-300, 100, 400, 300),
             method: "fake".into(),
         };
-        let part = part_of(capture.clone(), Rect::new(-50, 140, 2000, 50)).unwrap();
+        let part = part_of(&capture, Rect::new(-50, 140, 2000, 50)).unwrap();
         assert_eq!(part.area, Rect::new(-50, 140, 150, 50));
         assert_eq!((part.frame.width, part.frame.height), (150, 50));
         assert_eq!(part.frame.pixel(0, 0), Some([9, 9, 9, 255]));
-        let whole = part_of(capture.clone(), Rect::new(-1000, 0, 5000, 5000)).unwrap();
+        let whole = part_of(&capture, Rect::new(-1000, 0, 5000, 5000)).unwrap();
         assert_eq!(whole, capture);
-        assert!(part_of(capture, Rect::new(500, 0, 50, 50)).is_err());
+        assert!(part_of(&capture, Rect::new(500, 0, 50, 50)).is_err());
     }
 
     #[test]
     fn text_in_a_part_of_a_window_is_placed_on_the_desktop() {
-        // The fake reads the same lines whatever part it is given, so the line lands
-        // where the part starts.
         let mut game = FakeWindow::new(1, "Helper game", Rect::new(100, 100, 400, 300));
-        game.drawn = vec![crate::TextLine {
-            text: "PLAY".into(),
-            bounds: Rect::new(110, 105, 60, 20),
-        }];
+        game.drawn = vec![
+            crate::TextLine {
+                text: "PLAY".into(),
+                bounds: Rect::new(110, 105, 60, 20),
+            },
+            crate::TextLine {
+                text: "QUIT".into(),
+                bounds: Rect::new(210, 305, 60, 20),
+            },
+        ];
         let desktop = FakeDesktop::new(vec![game]);
+        let probe = desktop.clone();
         let mut g = Guard::new(Box::new(desktop), helper_scope(false), StopSignal::new());
         let at = |lines: Vec<crate::TextLine>| lines[0].bounds;
         assert_eq!(at(g.read_text(1).unwrap()), Rect::new(110, 105, 60, 20));
         let part = g.read_text_in(1, Rect::new(200, 300, 100, 50)).unwrap();
+        assert_eq!((part.len(), part[0].text.as_str()), (1, "QUIT"));
         assert_eq!(at(part), Rect::new(210, 305, 60, 20));
         assert!(g.read_text_in(2, Rect::new(0, 0, 50, 50)).is_err());
+        // A capture that has been made already is read without making another.
+        let capture = g.capture(&CaptureTarget::Window(1)).unwrap();
+        let captures = probe.captures();
+        let region = Some(Rect::new(200, 300, 100, 50));
+        assert_eq!(g.text_of(&capture, None).unwrap().len(), 2);
+        assert_eq!(g.text_of(&capture, region).unwrap()[0].text, "QUIT");
+        assert_eq!(probe.captures(), captures);
+        g.stop_signal().request();
+        assert_eq!(g.text_of(&capture, None), Err(ControlError::Stopped));
     }
 
     #[test]
@@ -1434,5 +1617,89 @@ mod tests {
         assert_eq!(pick("all", None), 1);
         // Named outright it is still the one meant, and the capture says why it cannot be.
         assert_eq!(pick("primary", Some("game log")), 1);
+    }
+
+    /// Two windows of one app with the same title, the second partly under the first, and
+    /// a dialog the first one owns.
+    fn twins() -> (Guard, FakeDesktop) {
+        let mut dialog = FakeWindow::new(3, "Save changes?", Rect::new(120, 320, 100, 60));
+        dialog.info.owner = Some(1);
+        let desktop = FakeDesktop::new(vec![
+            FakeWindow::new(1, "Notes", Rect::new(100, 100, 400, 300)),
+            dialog,
+            FakeWindow::new(2, "Notes", Rect::new(300, 200, 400, 300)),
+            FakeWindow::new(4, "Bank", Rect::new(1000, 100, 200, 200)),
+        ]);
+        let probe = desktop.clone();
+        let scope = Scope {
+            approvals: vec![Approval::Title("notes".into())],
+            allow_control: true,
+            ..Default::default()
+        };
+        (
+            Guard::new(Box::new(desktop), scope, StopSignal::new()),
+            probe,
+        )
+    }
+
+    #[test]
+    fn a_title_that_fits_several_windows_is_an_error_that_lists_them() {
+        let (mut g, _) = twins();
+        let why = g.pick_window(Some("note")).unwrap_err().to_string();
+        assert!(why.contains("fits 2 approved windows"), "{why}");
+        assert!(why.contains("1 \"Notes\" (400x300 at 100, 100"), "{why}");
+        assert!(why.contains("2 \"Notes\" (400x300 at 300, 200"), "{why}");
+        assert!(why.contains("window_id"), "{why}");
+        // Without a title the front most one is still meant.
+        assert_eq!(g.pick_window(None).unwrap().id, 1);
+        // The whole title of one window means it, though another contains it too.
+        let mut g = left_and_top(
+            crate::MonitorChoice::All,
+            vec![Approval::Title("game".into())],
+        );
+        assert_eq!(g.pick_window(Some("GAME")).unwrap().id, 2);
+        assert_eq!(g.pick_window(Some("game l")).unwrap().id, 1);
+        assert!(g.pick_window(Some("gam")).is_err());
+    }
+
+    #[test]
+    fn windows_are_found_by_exact_id_only_when_approved() {
+        let (mut g, _) = twins();
+        assert_eq!(g.window_by_id(2).unwrap().bounds.x, 300);
+        assert_eq!(g.window_by_id(3).unwrap().title, "Save changes?");
+        let other = g.window_by_id(4).unwrap_err();
+        assert!(matches!(&other, ControlError::Refused(m) if !m.contains("Bank")));
+        assert!(matches!(g.window_by_id(9), Err(ControlError::NotFound(_))));
+        assert!(g.belongs_to(3, 1).unwrap() && !g.belongs_to(3, 2).unwrap());
+    }
+
+    #[test]
+    fn a_click_aimed_at_a_window_lands_on_it_and_not_on_another_approved_one() {
+        // (350, 250) is on both. Window 1 is in front there.
+        let (mut g, mut probe) = twins();
+        g.perform(&click(350, 250), Some(1)).unwrap();
+        assert_eq!(probe.window_at(350, 250).unwrap(), Some(1));
+        g.perform(&click(350, 250), Some(2)).unwrap();
+        assert_eq!(probe.window_at(350, 250).unwrap(), Some(2), "raised first");
+        // Points off the window are refused though the window there is approved.
+        let presses = |p: &FakeDesktop| {
+            p.actions()
+                .iter()
+                .filter(|a| matches!(a, Action::Click { .. }))
+                .count()
+        };
+        assert_eq!(presses(&probe), 2);
+        let err = g.perform(&click(110, 110), Some(2)).unwrap_err();
+        assert!(matches!(err, ControlError::Refused(m) if m.contains("not on window 2")));
+        assert!(g.perform(&click(1050, 150), Some(4)).is_err());
+        assert_eq!(presses(&probe), 2);
+        // The same holds with the whole desktop approved.
+        g.approve(Approval::FullDesktop);
+        assert!(g.perform(&click(110, 110), Some(2)).is_err());
+        assert_eq!(presses(&probe), 2);
+        // A dialog belongs to the window that opened it.
+        probe.set_foreground(3);
+        assert_eq!(g.front_dialog(1).unwrap(), Some(3));
+        assert_eq!(g.front_dialog(2).unwrap(), None);
     }
 }

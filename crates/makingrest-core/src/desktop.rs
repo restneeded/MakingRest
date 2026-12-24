@@ -23,6 +23,16 @@
 //! another convention, with `coordinate: [x, y]`, xdotool key names, or a single
 //! `computer` tool, is understood instead of being told its call is wrong.
 //!
+//! Waiting happens here too, not in the model: `wait_for_screen` waits for a window to
+//! become still, or for a text, an element, or a change in a part of it, and it works as
+//! a batch step. An action can also show just a part of the window afterwards (`zoom`).
+//!
+//! Text a window draws itself is read off a picture of it, which is slow, so only what is
+//! needed is read: the part a call names, or the rows that changed since the last read.
+//!
+//! A window is named by part of its title or by the exact id `list_windows` gives it. A
+//! title that fits several windows is an error rather than a guess.
+//!
 //! A screenshot lists the window's clickable elements with their ids and where they sit
 //! in the image, so the model can click by id straight from what it was shown, without
 //! reading the tree first.
@@ -34,10 +44,10 @@
 use crate::desktop_args;
 use makingrest_control::{
     Action, Approval, Capture, CaptureTarget, ControlError, Desktop, Guard, MouseButton, Rect,
-    Scope, StopSignal, TreeLimits, UiNode, WindowInfo,
+    Scope, StopSignal, TextLine, TreeLimits, UiNode, WindowInfo,
 };
 use makingrest_models::ToolSpec;
-use makingrest_perception::Frame;
+use makingrest_perception::{Frame, pixel_diff};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -115,6 +125,23 @@ const TREE_CHARS: usize = 12_000;
 /// `timeout_ms`, and the least and most it may say.
 const WAIT_FOR_SCREEN: Duration = Duration::from_secs(3);
 const WAIT_LIMITS_MS: (i64, i64) = (300, 15_000);
+/// The same when it waits for a text, an element, or a change, which take as long as the
+/// app does.
+const WAIT_FOR_CONDITION: Duration = Duration::from_secs(10);
+/// How long a window whose pixels have not changed goes without being read again while
+/// waiting for a text or an element. Reading one costs far more than looking at it.
+const WAIT_REREAD: Duration = Duration::from_secs(1);
+/// How far a color has to move, and how many of the screenshot's pixels have to, for a
+/// region to count as changed. One digit is about forty pixels, a blinking caret fewer
+/// than twenty.
+const REGION_TOLERANCE: u8 = 16;
+const REGION_PIXELS: f64 = 20.0;
+/// Rows of pixels compared at a time to find what changed since text was last read.
+const TEXT_ROWS: usize = 16;
+/// How much room is left around a part that text is read from, since text at the very edge
+/// of a picture is recognized badly, and the least width and height of such a part.
+const TEXT_MARGIN: i32 = 24;
+const TEXT_LEAST: i32 = 64;
 /// How often `wait_for_screen` looks at the screen, which counts as still once it has not
 /// changed for one of these.
 const WAIT_POLL: Duration = Duration::from_millis(130);
@@ -293,6 +320,174 @@ struct Element {
     name: String,
 }
 
+/// Which window a call is about.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum Which {
+    /// The front most approved window, or the whole desktop where that is approved.
+    #[default]
+    Front,
+    /// The one window whose title contains this.
+    Title(String),
+    /// Exactly this window.
+    Id(u64),
+}
+
+impl Which {
+    fn titled(title: Option<&str>) -> Self {
+        title.map_or(Which::Front, |t| Which::Title(t.to_string()))
+    }
+
+    /// The window a call's arguments name. An id wins over a title.
+    fn of(args: &Value) -> Result<Self, ControlError> {
+        let id = match args.get("window_id") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                    .ok_or_else(|| {
+                        ControlError::Failed(format!(
+                            "window_id has to be a number from list_windows, not {v}"
+                        ))
+                    })?,
+            ),
+        };
+        // No window has the id 0. It is what a model fills an unused field with.
+        Ok(match id.filter(|id| *id != 0) {
+            Some(id) => Which::Id(id),
+            None => Self::titled(str_arg(args, "window")),
+        })
+    }
+}
+
+/// What `wait_for_screen` waits for when it is more than a still window. A text and an
+/// element are each enough. A region is where to look for them, or by itself what has to
+/// change.
+struct Until {
+    /// In lower case, with single spaces.
+    text: Option<String>,
+    element: Option<String>,
+    /// In the pixels of the last full screenshot, with where that was taken.
+    region: Option<(Rect, View)>,
+}
+
+/// The text last read off a window, so the next read takes only the rows that changed.
+struct ScreenText {
+    window: u64,
+    area: Rect,
+    /// A key for every `TEXT_ROWS` rows of the capture it was read from.
+    rows: Vec<u64>,
+    /// With bounds on the desktop.
+    lines: Vec<TextLine>,
+    /// What the last read of only some rows gave, or None after a read of the whole
+    /// window. The places recognition gives can be some way off, so a line kept from
+    /// before may be of rows that did change. What is found only in such a line is read
+    /// once more before it is relied on.
+    pieced: Option<Vec<TextLine>>,
+}
+
+impl ScreenText {
+    /// The parts to read again for a capture whose rows are `now`, as top and bottom on
+    /// the desktop, after dropping the lines on rows that changed. Parts run the full
+    /// width of the window, so no line is cut across. None when most of it changed.
+    fn stale_parts(&mut self, now: &[u64]) -> Option<Vec<(i32, i32)>> {
+        let mut parts: Vec<(i32, i32)> = Vec::new();
+        for (i, (before, now)) in self.rows.iter().zip(now).enumerate() {
+            if before == now {
+                continue;
+            }
+            let top = self.area.y + (i * TEXT_ROWS) as i32;
+            let bottom = top + TEXT_ROWS as i32;
+            // A line that changed in part is read again as a whole.
+            let (mut from, mut to) = (top, bottom);
+            self.lines.retain(|line| {
+                let touched = line.bounds.y < bottom && line.bounds.bottom() > top;
+                if touched {
+                    from = from.min(line.bounds.y);
+                    to = to.max(line.bounds.bottom());
+                }
+                !touched
+            });
+            let (from, to) = (from - TEXT_MARGIN, to + TEXT_MARGIN);
+            match parts.last_mut() {
+                Some(last) if from <= last.1 => *last = (last.0.min(from), last.1.max(to)),
+                _ => parts.push((from, to)),
+            }
+        }
+        let height: i32 = parts.iter().map(|(top, bottom)| bottom - top).sum();
+        (height <= self.area.height as i32 / 2).then_some(parts)
+    }
+
+    /// Adds lines read again, in reading order. One that says a part of what a line kept
+    /// in its place says is that line seen in the margin, where it may be cut.
+    fn add(&mut self, read: Vec<TextLine>) {
+        for new in read {
+            let (x, y) = new.bounds.center();
+            if self
+                .lines
+                .iter()
+                .any(|old| old.bounds.contains(x, y) && old.text.contains(&new.text))
+            {
+                continue;
+            }
+            let at = self
+                .lines
+                .iter()
+                .position(|old| old.bounds.y > new.bounds.y)
+                .unwrap_or(self.lines.len());
+            self.lines.insert(at, new);
+        }
+    }
+}
+
+/// A key for every `TEXT_ROWS` rows of a frame, which changes when any pixel in them does.
+fn row_keys(frame: &Frame) -> Vec<u64> {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mix = |h: u64, w: u64| (h ^ w).wrapping_mul(K).rotate_left(29);
+    frame
+        .rgba
+        .chunks((frame.width as usize * 4 * TEXT_ROWS).max(1))
+        .map(|rows| {
+            let (words, rest) = rows.as_chunks::<8>();
+            let h = words
+                .iter()
+                .fold(0, |h, word| mix(h, u64::from_le_bytes(*word)));
+            rest.iter().fold(h, |h, b| mix(h, u64::from(*b)))
+        })
+        .collect()
+}
+
+/// Whether a window has next to nothing in its tree, as games and other apps that draw
+/// their own interface do. Their text is read off the screen instead.
+fn draws_itself(tree: &UiNode) -> bool {
+    tree.walk()
+        .into_iter()
+        .skip(1)
+        .filter(|(_, n)| !n.name.is_empty() || n.value.as_deref().is_some_and(|v| !v.is_empty()))
+        .count()
+        <= 1
+}
+
+impl Until {
+    fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(text) = &self.text {
+            parts.push(format!("the text \"{text}\""));
+        }
+        if let Some(element) = &self.element {
+            parts.push(format!("an element \"{element}\""));
+        }
+        match (parts.is_empty(), self.region.is_some()) {
+            (true, _) => "a change in the region".into(),
+            (false, true) => format!("{} in the region", parts.join(" or ")),
+            (false, false) => parts.join(" or "),
+        }
+    }
+}
+
+/// When a window was last read while waiting, by its id and the pixels it had.
+type Reads = Vec<(u64, u64, Instant)>;
+
 /// A frame of the screen and what it shows.
 struct Seen {
     capture: Capture,
@@ -314,8 +509,8 @@ impl Seen {
 /// What the screen last looked like, which can stand in for another look at it.
 #[derive(Debug, Clone)]
 struct Probe {
-    /// The window title the probe asked for, or None for the front most approved window.
-    title: Option<String>,
+    /// The window the probe asked for.
+    which: Which,
     /// The window it was of, or None for the whole desktop.
     target: Option<u64>,
     at: Instant,
@@ -363,6 +558,9 @@ pub struct DesktopSession {
     workdir: PathBuf,
     images: bool,
     view: Option<View>,
+    /// The window as the model last saw it, shrunk like a screenshot, to tell whether a
+    /// region of it has changed since.
+    shown: Option<Frame>,
     elements: Vec<Element>,
     /// The last element listing a screenshot showed, with what it was read for: the
     /// window, the exact pixels, where the window was, and the image size. A screenshot
@@ -380,6 +578,12 @@ pub struct DesktopSession {
     /// The frame the current call's wait ended on, for the picture its reply shows. It is
     /// dropped when the call returns: a frame is tens of megabytes.
     settled: Option<Seen>,
+    /// The text last read off a window.
+    text: Option<ScreenText>,
+    /// The frame the last call's wait ended on and when, if its picture was not shown and
+    /// it is of a window whose text is read off the screen. A `ui_tree` sent right along
+    /// with that call reads this instead of capturing the same window again.
+    left: Option<(Seen, Instant)>,
     /// A window (None for the whole desktop) that keeps changing with nothing done to it.
     moving: Option<Option<u64>>,
     spent: Spent,
@@ -420,6 +624,37 @@ fn int_arg(args: &Value, key: &str) -> Option<i64> {
         .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
 }
 
+/// A rectangle argument in the pixels of the last screenshot, as `desktop_args` reads it.
+fn rect_arg(args: &Value, key: &str) -> Result<Option<Rect>, ControlError> {
+    let Some(given) = args.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let get = |k: &str| int_arg(given, k);
+    match (get("x"), get("y"), get("width"), get("height")) {
+        (Some(x), Some(y), Some(w), Some(h)) if w > 0 && h > 0 => Ok(Some(pixels(x, y, w, h))),
+        _ => Err(ControlError::Failed(format!(
+            "{key} has to be [left, top, right, bottom] in the pixels of the last screenshot"
+        ))),
+    }
+}
+
+fn pixels(x: i64, y: i64, w: i64, h: i64) -> Rect {
+    Rect::new(
+        x.clamp(0, i32::MAX as i64) as i32,
+        y.clamp(0, i32::MAX as i64) as i32,
+        w.clamp(1, i32::MAX as i64) as u32,
+        h.clamp(1, i32::MAX as i64) as u32,
+    )
+}
+
+/// Text as it is compared: lower case, with single spaces.
+fn plain(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> ToolSpec {
     ToolSpec {
         name: name.into(),
@@ -453,6 +688,7 @@ impl DesktopSession {
             workdir: workdir.into(),
             images,
             view: None,
+            shown: None,
             elements: Vec::new(),
             listing: None,
             shot_pixels: 0,
@@ -462,6 +698,8 @@ impl DesktopSession {
             last_file: None,
             probe: None,
             settled: None,
+            text: None,
+            left: None,
             moving: None,
             spent: Spent::default(),
             batching: false,
@@ -505,7 +743,7 @@ impl DesktopSession {
                  How to use the screen, in as few calls as you can:\n\
                  - Look: screenshot shows the window and lists its clickable elements with ids and where they are, such as [e7] button \"Save\" at (412, 88).");
             if self.images {
-                text.push_str(" After every action you are shown the window again, with that list, once it has settled. So do not take a screenshot after acting: decide from what the action showed you. Give look: false on an action when you do not need to see the result.");
+                text.push_str(" After every action you are shown the window again, with that list, once it has settled. So do not take a screenshot after acting, or of a window you were just shown: decide from what the action showed you. Give look: false on an action whose result you do not need to see, above all a key that only toggles something, such as pause, mute, or an overlay. To read one part closely after an action, give the action zoom: [left, top, right, bottom], in the last full screenshot's pixels, instead of zooming with a second call.");
             } else {
                 text.push_str(" This model does not take images, so read the list, and after acting call ui_tree or screenshot again to see what happened.");
             }
@@ -513,14 +751,15 @@ impl DesktopSession {
                  - Click: click {\"element\": \"e7\"} is the most reliable. Otherwise click {\"x\": 412, \"y\": 88}, in the pixels of the last full screenshot (not the screen's own pixels). Right and double clicks: {\"button\": \"right\"}, {\"clicks\": 2}.\n\
                  - Type: type_text {\"element\": \"e4\", \"text\": \"hello\"} clicks the field and types into it; without element it types where the focus is. A newline in text presses Enter.\n\
                  - Keys: press_key {\"keys\": \"ctrl+s\"}. Several in order: {\"keys\": \"tab tab enter\"}. The same key again: {\"keys\": \"down\", \"repeat\": 5}.\n\
-                 - Several actions you are sure of go in one desktop_batch: {\"actions\": [{\"tool\": \"click\", \"arguments\": {\"element\": \"e4\"}}, {\"tool\": \"type_text\", \"arguments\": {\"text\": \"hi\"}}, {\"tool\": \"press_key\", \"arguments\": {\"keys\": \"enter\"}}]}. Each step waits for the window to settle before the next, so a menu a click opens is there for the next click. That is one call for a whole form instead of one per field.\n\
+                 - Several actions you are sure of go in one desktop_batch: {\"actions\": [{\"tool\": \"click\", \"arguments\": {\"element\": \"e4\"}}, {\"tool\": \"type_text\", \"arguments\": {\"text\": \"hi\"}}, {\"tool\": \"press_key\", \"arguments\": {\"keys\": \"enter\"}}]}. Each step waits for the window to settle before the next, so a menu a click opens is there for the next click. That is one call for a whole form instead of one per field. Call a single action by itself, not as a batch of one.\n\
                  - Small text: screenshot with x, y, width, and height zooms into part of the last screenshot so you can read it. Clicks still use the full screenshot's pixels.\n\
                  - An element the list left out: ui_tree {\"find\": \"Save\"} searches the whole window. Games and apps that draw their own interface have no elements; click them by x and y, or ui_tree reads their text off the screen.\n\
-                 - Loading or animating: wait_for_screen returns once the window is still.\n\
+                 - Loading or animating: wait_for_screen returns once the window is still. When you know what should come, wait for that in one call instead of looking again and again: {\"text\": \"Ready\"}, {\"element\": \"Continue\"}, or {\"region\": [left, top, right, bottom]} for a part of the last screenshot to change. It is a desktop_batch step too: click Play, wait for \"Join\", click Join.\n\
+                 - Windows with like titles: list_windows gives each a window_id, which every tool that takes a window accepts and which stays the same when the title changes.\n\
                  - A program you built in the working directory, such as a game: open_app {\"path\": \"target/release/game.exe\"} starts it and approves its window. open_browser does the same for a web page.\n\
                  These tools are the only way to the screen. Never write or run a script or a shell command that moves the mouse, presses keys, finds, focuses, or resizes windows, or captures the screen (pyautogui, pynput, pywinauto, SendKeys, user32 calls such as SetCursorPos or SendInput, AutoHotkey, and the like): the runtime refuses it before it runs, and it costs a step.");
         } else {
-            text.push_str(" Mouse and keyboard control is off for this run, so you can look but not click or type. screenshot shows a window and lists its elements; screenshot with x, y, width, and height zooms in to read small text; ui_tree {\"find\": \"...\"} searches a window's elements and text; wait_for_screen waits for it to stop changing. open_app starts a program you built in the working directory and open_browser a web page, each with its window approved for this run.\n\
+            text.push_str(" Mouse and keyboard control is off for this run, so you can look but not click or type. screenshot shows a window and lists its elements; screenshot with x, y, width, and height zooms in to read small text; ui_tree {\"find\": \"...\"} searches a window's elements and text; wait_for_screen waits for it to stop changing, or for a text, an element, or a change in a region, so wait once instead of taking screenshots again and again; list_windows gives each window an exact window_id for when titles are alike. open_app starts a program you built in the working directory and open_browser a web page, each with its window approved for this run.\n\
                  These tools are the only way to the screen. Never write or run a script or a shell command that moves the mouse, presses keys, finds, focuses, or resizes windows, or captures the screen (pyautogui, pynput, pywinauto, SendKeys, user32 calls such as SetCursorPos or SendInput, AutoHotkey, and the like): the runtime refuses it before it runs, and it costs a step.");
         }
         match &self.guard.scope().monitor {
@@ -567,13 +806,16 @@ impl DesktopSession {
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {
-        let window = json!({"type": "string", "description": "Part of the title of an approved window. Defaults to the front most approved window."});
+        let window = json!({"type": "string", "description": "Part of the title of an approved window. It must fit only one. Defaults to the front most approved window."});
+        let window_id = json!({"type": "integer", "description": "Exact id of an approved window, from list_windows. Used instead of window."});
+        let look = json!({"type": "boolean", "description": "Whether to be shown the window once this has settled. Default true. Give false when you do not need to see the result, such as for a key that only toggles something."});
+        let zoom = json!({"type": "array", "items": {"type": "integer"}, "description": "Show only this part afterwards, at full resolution: [left, top, right, bottom] in the pixels of the last full screenshot. Saves a second call to zoom."});
         let mut specs = vec![
             spec(
                 SCREENSHOT_TOOL,
                 "Capture an approved window and look at it. The image is shrunk to a size models read well; later click, scroll, and drag coordinates are pixels in this image. Give x, y, width, and height to zoom into part of the last screenshot instead: the full resolution pixels of that part are shown for reading, and click coordinates keep referring to the full screenshot.",
                 json!({
-                    "window": window,
+                    "window": window, "window_id": window_id,
                     "x": {"type": "integer", "description": "Left edge of the part to zoom into, in the pixels of the last screenshot."},
                     "y": {"type": "integer", "description": "Top edge of the part to zoom into, in the pixels of the last screenshot."},
                     "width": {"type": "integer", "description": "Width of the part to zoom into."},
@@ -585,23 +827,34 @@ impl DesktopSession {
                 UI_TREE_TOOL,
                 "Read the accessibility tree of an approved window: buttons, text boxes, menus, and their text and state. Each element gets an id such as e7 that click, type_text, and scroll accept. Use find to list only elements whose name, id, role, or text contains a phrase. Games and other apps that draw their own interface have no tree, so for them the text on screen is read instead and listed as text elements you can click the same way.",
                 json!({
-                    "window": window,
+                    "window": window, "window_id": window_id,
                     "read_text": {"type": "boolean", "description": "Also read the text drawn on screen, even when the window has a tree. It is read anyway when the tree is nearly empty."},
                     "find": {"type": "string", "description": "Only list elements matching this text, ignoring case."},
+                    "region": {"type": "array", "items": {"type": "integer"}, "description": "Only list what is in this part: [left, top, right, bottom] in the pixels of the last full screenshot. Text drawn on screen is read faster from a small part."},
                     "max_depth": {"type": "integer", "description": "How deep to read, 1 to 25. Default 12."}
                 }),
                 &[],
             ),
             spec(
                 LIST_WINDOWS_TOOL,
-                "List the approved windows that are open, with their size and which one has focus.",
+                "List the approved windows that are open, with their window_id, size, and which one has focus. A window keeps its id while it is open, even when its title changes.",
                 json!({}),
                 &[],
             ),
             spec(
                 WAIT_TOOL,
-                "Wait until an approved window stops changing, for an app that is loading or animating. It returns as soon as the screen is still, or fails after 15 seconds. Use it instead of guessing how long to wait, then take a screenshot.",
-                json!({"window": window}),
+                "Wait until an approved window stops changing, for an app that is loading or animating. Or give text, element, or region to wait for exactly that, however much else moves. It returns as soon as it can and shows you the window, or fails when timeout_ms has passed. Use it instead of guessing how long to wait or taking screenshots until something changes.",
+                json!({
+                    "text": {"type": "string", "description": "Wait until the window shows this text, ignoring case. Text a game draws itself is read off the screen."},
+                    "element": {"type": "string", "description": "Wait until the window has an element with this name or role, such as \"Continue\". The next action can then name it as its element."},
+                    "region": {"type": "array", "items": {"type": "integer"}, "description": "By itself: wait until this part looks different from when you last saw it. With text or element: look for them only here, which is faster. [left, top, right, bottom] in the pixels of the last full screenshot."},
+                    "timeout_ms": {"type": "integer", "minimum": WAIT_LIMITS_MS.0, "maximum": WAIT_LIMITS_MS.1, "description": format!(
+                        "Longest to wait. Default {}, or {} with text, element, or region.",
+                        WAIT_FOR_SCREEN.as_millis(),
+                        WAIT_FOR_CONDITION.as_millis()
+                    )},
+                    "window": window, "window_id": window_id, "look": look, "zoom": zoom
+                }),
                 &[],
             ),
             spec(
@@ -624,7 +877,6 @@ impl DesktopSession {
             let element = json!({"type": "string", "description": "An element id from the last ui_tree, such as e7, or its exact role or name, such as \"Done\". Used instead of x and y."});
             let x = json!({"type": "integer", "description": "Pixels from the left of the last screenshot."});
             let y = json!({"type": "integer", "description": "Pixels from the top of the last screenshot."});
-            let look = json!({"type": "boolean", "description": "Whether to be shown a screenshot of the window once the action has settled. Default true."});
             specs.extend([
                 spec(
                     CLICK_TOOL,
@@ -633,14 +885,14 @@ impl DesktopSession {
                         "x": x, "y": y, "element": element,
                         "button": {"type": "string", "enum": ["left", "right", "middle"]},
                         "clicks": {"type": "integer", "description": "2 for a double click, 3 for a triple click. Default 1."},
-                        "look": look
+                        "window_id": window_id, "look": look, "zoom": zoom
                     }),
                     &[],
                 ),
                 spec(
                     TYPE_TOOL,
                     "Type text into an approved window. With element, that element is clicked first so the text goes into it. Newlines press Enter.",
-                    json!({"text": {"type": "string"}, "element": element, "window": window, "look": look}),
+                    json!({"text": {"type": "string"}, "element": element, "window": window, "window_id": window_id, "look": look, "zoom": zoom}),
                     &["text"],
                 ),
                 spec(
@@ -649,31 +901,31 @@ impl DesktopSession {
                     json!({
                         "keys": {"type": "string", "description": "A key, a combination such as ctrl+s, or several separated by spaces."},
                         "repeat": {"type": "integer", "description": "Press them this many times, such as 5 for down five times. Default 1."},
-                        "window": window, "look": look
+                        "window": window, "window_id": window_id, "look": look, "zoom": zoom
                     }),
                     &["keys"],
                 ),
                 spec(
                     SCROLL_TOOL,
                     "Scroll with the mouse wheel at a point in the last screenshot or over an element. dy is notches down (negative is up), dx is notches right.",
-                    json!({"x": x, "y": y, "element": element, "dy": {"type": "integer"}, "dx": {"type": "integer"}, "look": look}),
+                    json!({"x": x, "y": y, "element": element, "dy": {"type": "integer"}, "dx": {"type": "integer"}, "window_id": window_id, "look": look, "zoom": zoom}),
                     &[],
                 ),
                 spec(
                     DRAG_TOOL,
                     "Press the left button at one point of the last screenshot, move to another, and release.",
-                    json!({"from_x": {"type": "integer"}, "from_y": {"type": "integer"}, "to_x": {"type": "integer"}, "to_y": {"type": "integer"}, "look": look}),
+                    json!({"from_x": {"type": "integer"}, "from_y": {"type": "integer"}, "to_x": {"type": "integer"}, "to_y": {"type": "integer"}, "window_id": window_id, "look": look, "zoom": zoom}),
                     &["from_x", "from_y", "to_x", "to_y"],
                 ),
                 spec(
                     HOVER_TOOL,
                     "Move the pointer over a point or an element without pressing anything, so a tooltip or a hover menu appears.",
-                    json!({"x": x, "y": y, "element": element, "look": look}),
+                    json!({"x": x, "y": y, "element": element, "window_id": window_id, "look": look, "zoom": zoom}),
                     &[],
                 ),
                 spec(
                     BATCH_TOOL,
-                    "Run several desktop actions in one call, in order, such as click a field, type, press Tab, type again. Each step waits for the window to settle before the next, so a menu or dialog a step opens is there for the step after it. Each step is checked against the approved windows like any other action, and the batch stops at the first step that fails. It takes up to 20 steps, and you are shown the window once at the end.",
+                    "Run two or more desktop actions in one call, in order, such as click a field, type, press Tab, type again. Call a single action by itself instead. A wait_for_screen step with text or element waits for what a step brings up before the next one uses it. Each step waits for the window to settle before the next, so a menu or dialog a step opens is there for the step after it. Each step is checked against the approved windows like any other action, and the batch stops at the first step that fails. It takes up to 20 steps, and you are shown the window once at the end.",
                     json!({
                         "actions": {
                             "type": "array",
@@ -682,27 +934,26 @@ impl DesktopSession {
                                 "type": "object",
                                 "properties": {
                                     "tool": {"type": "string", "enum": ["click", "type_text", "press_key", "scroll", "drag", "hover", "focus_window", "wait_for_screen"]},
-                                    "arguments": {"type": "object", "description": "The arguments that tool takes, without its window."}
+                                    "arguments": {"type": "object", "description": "The arguments that tool takes. A step without a window of its own uses the batch's."}
                                 },
                                 "required": ["tool", "arguments"],
                                 "additionalProperties": false
                             }
                         },
-                        "window": window,
-                        "look": look
+                        "window": window, "window_id": window_id, "look": look, "zoom": zoom
                     }),
                     &["actions"],
                 ),
                 spec(
                     FOCUS_TOOL,
                     "Bring an approved window to the front and give it keyboard focus, as clicking its title bar would. Use it before press_key when the window may not be in front.",
-                    json!({"window": window, "look": look}),
+                    json!({"window": window, "window_id": window_id, "look": look, "zoom": zoom}),
                     &[],
                 ),
                 spec(
                     CLOSE_TOOL,
                     "Ask an approved window to close, as its close button would. The app may still ask about unsaved work.",
-                    json!({"window": window}),
+                    json!({"window": window, "window_id": window_id}),
                     &[],
                 ),
             ]);
@@ -721,18 +972,26 @@ impl DesktopSession {
             Some((tool, read)) => (tool, read),
             None => (name, args),
         };
+        // A zoom that cannot be shown is said so before anything is done.
+        let looks = LOOK_AFTER.contains(&name) && !self.batching;
+        let zoom = if looks && (self.allow_control() || name == WAIT_TOOL) {
+            match self.zoom_asked(args) {
+                Ok(zoom) => zoom,
+                Err(e) => return DesktopReply::error(e),
+            }
+        } else {
+            None
+        };
+        if name != UI_TREE_TOOL {
+            self.left = None;
+        }
         let started = Instant::now();
         let before = self.spent;
         let result = match name {
             SCREENSHOT_TOOL => self.screenshot_tool(args),
             UI_TREE_TOOL => self.ui_tree(args),
             LIST_WINDOWS_TOOL => self.list_windows(),
-            WAIT_TOOL => {
-                let timeout = int_arg(args, "timeout_ms").map_or(WAIT_FOR_SCREEN, |ms| {
-                    Duration::from_millis(ms.clamp(WAIT_LIMITS_MS.0, WAIT_LIMITS_MS.1) as u64)
-                });
-                self.wait_for_screen(str_arg(args, "window"), timeout, false)
-            }
+            WAIT_TOOL => self.wait_tool(args),
             BROWSER_TOOL => self.open_browser(str_arg(args, "url").unwrap_or("")),
             APP_TOOL => self.open_app(args),
             CLICK_TOOL | TYPE_TOOL | KEY_TOOL | SCROLL_TOOL | DRAG_TOOL | HOVER_TOOL
@@ -750,20 +1009,21 @@ impl DesktopSession {
             DRAG_TOOL => self.drag(args),
             HOVER_TOOL => self.hover(args),
             BATCH_TOOL => self.batch(args),
-            FOCUS_TOOL => self.focus(str_arg(args, "window")),
-            CLOSE_TOOL => self.close(str_arg(args, "window")),
+            FOCUS_TOOL => self.focus(args),
+            CLOSE_TOOL => self.close(args),
             other => Err(ControlError::NotFound(format!("no desktop tool named `{other}`"))),
         };
         let mut reply = result.unwrap_or_else(DesktopReply::error);
-        if reply.ok
-            && !self.batching
-            && LOOK_AFTER.contains(&name)
-            && args.get("look").and_then(Value::as_bool) != Some(false)
-        {
-            self.look_after(&mut reply);
+        if reply.ok && looks && wants_look(args) {
+            self.look_after(&mut reply, zoom);
         }
         if !self.batching {
-            self.settled = None;
+            let read = self.text.as_ref().map(|t| t.window);
+            self.left = self
+                .settled
+                .take()
+                .filter(|seen| read.is_some() && seen.target() == read)
+                .zip(self.probe.as_ref().map(|p| p.at));
             if let Some(probe) = self.probe.as_mut().filter(|p| !p.stale) {
                 probe.returned.get_or_insert_with(Instant::now);
             }
@@ -795,22 +1055,32 @@ impl DesktopSession {
     /// Shows the model the settled window after an action, in the same reply, so it does
     /// not spend a round trip asking for a screenshot. The picture is the frame the wait
     /// ended on. Without images, or when the window could not be captured (it closed),
-    /// the reply stays as it was.
-    fn look_after(&mut self, reply: &mut DesktopReply) {
+    /// the reply stays as it was. With `zoom` only that part of it is shown, unless the
+    /// action left it nothing to show, as when the window shrank.
+    fn look_after(&mut self, reply: &mut DesktopReply, zoom: Option<(Rect, View)>) {
         if !self.images {
             return;
         }
         let Some(seen) = self.settled.take() else {
             return;
         };
-        let Ok(shot) = self.show(seen, None) else {
+        let fits = zoom.filter(|(wanted, view)| {
+            view.window == seen.target()
+                && self.zoom_part(*wanted, *view, seen.capture.area).is_ok()
+        });
+        let note = if zoom.is_some() && fits.is_none() {
+            " The part to zoom into is not there any more, so this is all of it."
+        } else {
+            ""
+        };
+        let Ok(shot) = self.show(seen, fits) else {
             return;
         };
         if let Some(at) = reply.content.rfind("Take a screenshot to") {
             reply.content.truncate(at);
         }
         let done = reply.content.trim_end().to_string();
-        reply.content = format!("{done}\nThe window now: {}", shot.content);
+        reply.content = format!("{done}\nThe window now:{note} {}", shot.content);
         reply.image = shot.image;
         if let (Some(into), Some(from)) = (reply.extra.as_object_mut(), shot.extra.as_object()) {
             for (key, value) in from {
@@ -819,9 +1089,27 @@ impl DesktopSession {
         }
     }
 
+    /// The part of the last screenshot a call asks to be shown afterwards, checked against
+    /// that screenshot.
+    fn zoom_asked(&mut self, args: &Value) -> Result<Option<(Rect, View)>, ControlError> {
+        if !self.images || !wants_look(args) {
+            return Ok(None);
+        }
+        let Some(wanted) = rect_arg(args, "zoom")? else {
+            return Ok(None);
+        };
+        let view = self.view.ok_or_else(|| {
+            ControlError::Failed("take a screenshot before asking to zoom into part of it".into())
+        })?;
+        let (x, y) = self.origin_of(view);
+        let area = Rect::new(x, y, view.area.width, view.area.height);
+        self.zoom_part(wanted, view, area)?;
+        Ok(Some((wanted, view)))
+    }
+
     /// `screenshot`, with an optional region of the last screenshot to zoom into.
     fn screenshot_tool(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
-        let title = str_arg(args, "window");
+        let which = Which::of(args)?;
         let region = match (
             int_arg(args, "x"),
             int_arg(args, "y"),
@@ -834,13 +1122,7 @@ impl DesktopSession {
                         "take a screenshot before asking to zoom into part of it".into(),
                     ));
                 }
-                let (x, y, w, h) = (
-                    x.clamp(0, i32::MAX as i64) as i32,
-                    y.clamp(0, i32::MAX as i64) as i32,
-                    w.clamp(1, i32::MAX as i64) as u32,
-                    h.clamp(1, i32::MAX as i64) as u32,
-                );
-                Some(Rect::new(x, y, w, h))
+                Some(pixels(x, y, w, h))
             }
             (None, None, None, None) => None,
             _ => {
@@ -850,7 +1132,7 @@ impl DesktopSession {
                 ));
             }
         };
-        self.screenshot_of(title, region)
+        self.screenshot_of(&which, region)
     }
 
     fn next_path(&mut self, kind: &str) -> PathBuf {
@@ -864,9 +1146,50 @@ impl DesktopSession {
         self.screens.join(format!("{kind}-{:04}.jpg", self.counter))
     }
 
-    /// The approved window a tool means: by title, or the front most approved one.
-    fn pick(&mut self, title: Option<&str>) -> Result<WindowInfo, ControlError> {
-        self.guard.pick_window(title)
+    /// The approved window a tool means.
+    fn pick(&mut self, which: &Which) -> Result<WindowInfo, ControlError> {
+        match which {
+            Which::Front => self.guard.pick_window(None),
+            Which::Title(title) => self.guard.pick_window(Some(title)),
+            Which::Id(id) => self.guard.window_by_id(*id),
+        }
+    }
+
+    /// The window a call looks at once it is done: the one it names, or for a zoom the
+    /// one the zoom was measured in.
+    fn looks_at(&self, args: &Value) -> Result<Which, ControlError> {
+        let which = Which::of(args)?;
+        let zooms =
+            self.images && wants_look(args) && args.get("zoom").is_some_and(Value::is_object);
+        Ok(match self.view.and_then(|v| v.window) {
+            Some(id) if zooms && which == Which::Front => Which::Id(id),
+            _ => which,
+        })
+    }
+
+    /// The window a pointer action must land on: the one `window_id` names, if any. Its
+    /// point has to have been read from that window, or a dialog of it.
+    fn aim(&mut self, args: &Value) -> Result<Option<u64>, ControlError> {
+        let Which::Id(id) = Which::of(args)? else {
+            return Ok(None);
+        };
+        self.guard.window_by_id(id)?;
+        let from = if let Some(element) = str_arg(args, "element") {
+            Some((self.element(element)?.window, "that element is"))
+        } else if args.get("x").is_some() || args.get("from_x").is_some() {
+            let window = self.view.and_then(|v| v.window);
+            window.map(|w| (w, "the last screenshot, which the point refers to, was"))
+        } else {
+            None
+        };
+        if let Some((window, what)) = from
+            && !self.guard.belongs_to(window, id)?
+        {
+            return Err(ControlError::Failed(format!(
+                "{what} of window {window}, not window {id}. Take a screenshot with window_id {id} first"
+            )));
+        }
+        Ok(Some(id))
     }
 
     /// Captures what a tool or a check should see: a window by title, the front most
@@ -875,20 +1198,20 @@ impl DesktopSession {
         &mut self,
         title: Option<&str>,
     ) -> Result<(Capture, Option<WindowInfo>), ControlError> {
-        self.capture_of(title, false)
+        self.capture_of(&Which::titled(title), false)
     }
 
     /// `capture`, which with `fresh` never answers with a frame kept from a moment ago.
     fn capture_of(
         &mut self,
-        title: Option<&str>,
+        which: &Which,
         fresh: bool,
     ) -> Result<(Capture, Option<WindowInfo>), ControlError> {
-        if title.is_none() && self.guard.scope().full_desktop() {
+        if *which == Which::Front && self.guard.scope().full_desktop() {
             let capture = self.take_frame(&CaptureTarget::Desktop, fresh)?;
             return Ok((capture, None));
         }
-        let window = self.pick(title)?;
+        let window = self.pick(which)?;
         let capture = self.take_frame(&CaptureTarget::Window(window.id), fresh)?;
         Ok((capture, Some(window)))
     }
@@ -905,8 +1228,8 @@ impl DesktopSession {
         capture
     }
 
-    fn see(&mut self, title: Option<&str>, fresh: bool) -> Result<Seen, ControlError> {
-        let (capture, window) = self.capture_of(title, fresh)?;
+    fn see(&mut self, which: &Which, fresh: bool) -> Result<Seen, ControlError> {
+        let (capture, window) = self.capture_of(which, fresh)?;
         let hash = capture.frame.screen_hash();
         Ok(Seen {
             capture,
@@ -921,10 +1244,24 @@ impl DesktopSession {
     fn capture_again(
         &mut self,
         view: View,
-        title: Option<&str>,
+        which: &Which,
     ) -> Result<(Capture, Option<WindowInfo>), ControlError> {
+        let Some(window) = self.viewed_window(view, which)? else {
+            return self.capture_of(which, false);
+        };
+        let capture = self.take_frame(&CaptureTarget::Window(window.id), false)?;
+        Ok((capture, Some(window)))
+    }
+
+    /// The window a screenshot showed, or None when it was of the whole desktop. A region
+    /// measured in it says nothing about another window, so `which` may not name one.
+    fn viewed_window(
+        &mut self,
+        view: View,
+        which: &Which,
+    ) -> Result<Option<WindowInfo>, ControlError> {
         let Some(id) = view.window else {
-            return self.capture(title);
+            return Ok(None);
         };
         let window = self
             .guard
@@ -936,16 +1273,19 @@ impl DesktopSession {
                     "the window in the last screenshot is gone. Take a new screenshot first".into(),
                 )
             })?;
-        if let Some(title) = title
-            && !window.title.to_lowercase().contains(&title.to_lowercase())
-        {
-            return Err(ControlError::Failed(format!(
-                "the last screenshot was of \"{}\", not \"{title}\". Take a screenshot of \"{title}\" first, then zoom into it",
+        let other = match which {
+            Which::Front => None,
+            Which::Title(t) if window.title.to_lowercase().contains(&t.to_lowercase()) => None,
+            Which::Title(t) => Some(format!("\"{t}\"")),
+            Which::Id(named) => (*named != id).then(|| format!("window {named}")),
+        };
+        match other {
+            None => Ok(Some(window)),
+            Some(other) => Err(ControlError::Failed(format!(
+                "the last screenshot was of \"{}\", not {other}. Take a screenshot of {other} first, then give the region in it",
                 window.title
-            )));
+            ))),
         }
-        let capture = self.take_frame(&CaptureTarget::Window(id), false)?;
-        Ok((capture, Some(window)))
     }
 
     /// Where a window's corner was when `area` was captured from it.
@@ -969,7 +1309,9 @@ impl DesktopSession {
         title: Option<&str>,
     ) -> Result<(Frame, PathBuf, String), String> {
         // A check judges what a command or an action just did, so it looks for itself.
-        let (capture, window) = self.capture_of(title, true).map_err(|e| e.to_string())?;
+        let (capture, window) = self
+            .capture_of(&Which::titled(title), true)
+            .map_err(|e| e.to_string())?;
         let path = self.next_path("check");
         capture.frame.save(&path).map_err(|e| e.to_string())?;
         self.last_hash = Some(capture.frame.screen_hash());
@@ -995,7 +1337,7 @@ impl DesktopSession {
             let same = if self.guard.scope().full_desktop() {
                 target.is_none()
             } else {
-                target.is_some() && self.pick(None).ok().map(|w| w.id) == target
+                target.is_some() && self.pick(&Which::Front).ok().map(|w| w.id) == target
             };
             if same {
                 if let Some(kept) = self.probe.as_mut() {
@@ -1005,8 +1347,8 @@ impl DesktopSession {
                 return Some(hash);
             }
         }
-        let seen = self.see(None, false).ok()?;
-        self.note_probe(None, &seen);
+        let seen = self.see(&Which::Front, false).ok()?;
+        self.note_probe(&Which::Front, &seen);
         self.last_hash = Some(seen.hash.clone());
         Some(seen.hash)
     }
@@ -1018,9 +1360,23 @@ impl DesktopSession {
     /// A probe that was taken before an action is never reused after it: the whole point
     /// of the second probe is to see what the action did.
     pub fn probe_window(&mut self, title: Option<&str>) -> Option<String> {
+        self.probe_which(&Which::titled(title))
+    }
+
+    /// `probe_window` for the window a tool call acts on, however the call names it.
+    pub fn probe_call(&mut self, name: &str, args: &Value) -> Option<String> {
+        let read = match desktop_args::read_call(name, args) {
+            Some(Ok((_, read))) => Some(read),
+            _ => None,
+        };
+        let which = self.looks_at(read.as_ref().unwrap_or(args)).ok()?;
+        self.probe_which(&which)
+    }
+
+    fn probe_which(&mut self, which: &Which) -> Option<String> {
         if let Some(kept) = self.probe.as_mut()
             && !kept.stale
-            && kept.title.as_deref() == title
+            && kept.which == *which
         {
             if kept.answers_after && kept.just_returned() {
                 kept.answers_after = false;
@@ -1030,15 +1386,15 @@ impl DesktopSession {
                 return kept.hash.clone();
             }
         }
-        let seen = self.see(title, false).ok()?;
-        self.note_probe(title, &seen);
+        let seen = self.see(which, false).ok()?;
+        self.note_probe(which, &seen);
         Some(seen.hash)
     }
 
     /// Keeps a look that was not part of waiting after an action. When nothing has been
     /// done since the look before it, the two also tell whether the window moves on its
     /// own.
-    fn note_probe(&mut self, title: Option<&str>, seen: &Seen) {
+    fn note_probe(&mut self, which: &Which, seen: &Seen) {
         let target = seen.target();
         if let Some(before) = self.probe.as_ref().filter(|p| !p.stale)
             && before.target == target
@@ -1051,7 +1407,7 @@ impl DesktopSession {
             }
         }
         self.probe = Some(Probe {
-            title: title.map(str::to_string),
+            which: which.clone(),
             target,
             at: Instant::now(),
             hash: Some(seen.hash.clone()),
@@ -1064,7 +1420,7 @@ impl DesktopSession {
 
     /// Keeps what a wait ended on, for the reply's picture and the probes after the call.
     /// `last` is None when the window could not be captured.
-    fn note_settled(&mut self, title: Option<&str>, last: Option<Seen>, still: bool) {
+    fn note_settled(&mut self, which: &Which, last: Option<Seen>, still: bool) {
         if let Some(seen) = &last {
             let target = seen.target();
             if !still {
@@ -1074,7 +1430,7 @@ impl DesktopSession {
             }
         }
         self.probe = Some(Probe {
-            title: title.map(str::to_string),
+            which: which.clone(),
             target: last.as_ref().and_then(Seen::target),
             at: Instant::now(),
             hash: last.as_ref().map(|s| s.hash.clone()),
@@ -1104,12 +1460,12 @@ impl DesktopSession {
 
     /// Whether the current call has already waited for this window, with nothing done to
     /// it since.
-    fn is_settled(&self, title: Option<&str>) -> bool {
+    fn is_settled(&self, which: &Which) -> bool {
         self.settled.is_some()
             && self
                 .probe
                 .as_ref()
-                .is_some_and(|p| !p.stale && p.title.as_deref() == title)
+                .is_some_and(|p| !p.stale && p.which == *which)
     }
 
     /// Waits for the window an action was aimed at to stop changing. Every look is a real
@@ -1121,14 +1477,14 @@ impl DesktopSession {
     /// Returns the hash of the settled screen, which is what the caller compares with the
     /// one from before the action, or None when the window cannot be captured. That is
     /// tried twice, since a dialog that closes can leave nothing to capture for a moment.
-    fn settle(&mut self, title: Option<&str>) -> Option<String> {
+    fn settle(&mut self, which: &Which) -> Option<String> {
         let start = Instant::now();
         let mut last: Option<Seen> = None;
         let mut looks = 0;
         let mut failed = false;
         let still = loop {
             std::thread::sleep(SETTLE_POLL);
-            match self.see(title, true) {
+            match self.see(which, true) {
                 Ok(seen) => {
                     failed = false;
                     looks += 1;
@@ -1155,7 +1511,7 @@ impl DesktopSession {
             }
         };
         let hash = last.as_ref().map(|l| l.hash.clone());
-        self.note_settled(title, last, still);
+        self.note_settled(which, last, still);
         self.spent.settling += start.elapsed();
         hash
     }
@@ -1166,13 +1522,13 @@ impl DesktopSession {
     /// referring to the full screenshot.
     fn screenshot_of(
         &mut self,
-        title: Option<&str>,
+        which: &Which,
         region: Option<Rect>,
     ) -> Result<DesktopReply, ControlError> {
         let zoom = region.zip(self.view);
         let seen = match zoom {
             Some((_, view)) => {
-                let (capture, window) = self.capture_again(view, title)?;
+                let (capture, window) = self.capture_again(view, which)?;
                 let hash = capture.frame.screen_hash();
                 Seen {
                     capture,
@@ -1181,8 +1537,8 @@ impl DesktopSession {
                 }
             }
             None => {
-                let seen = self.see(title, false)?;
-                self.note_probe(title, &seen);
+                let seen = self.see(which, false)?;
+                self.note_probe(which, &seen);
                 if let Some(probe) = self.probe.as_mut() {
                     probe.answers_stuck = true;
                 }
@@ -1190,6 +1546,36 @@ impl DesktopSession {
             }
         };
         self.show(seen, zoom)
+    }
+
+    /// The desktop rectangle a region of the last screenshot covers now, inside the
+    /// captured `area`. It has to be there and large enough to be worth reading.
+    fn zoom_part(&mut self, wanted: Rect, view: View, area: Rect) -> Result<Rect, ControlError> {
+        let part = self
+            .desktop_part(wanted, view)?
+            .intersect(&area)
+            .ok_or_else(|| outside(wanted, view))?;
+        if part.width < MIN_ZOOM || part.height < MIN_ZOOM {
+            return Err(ControlError::Failed(format!(
+                "the region {wanted} is too small to zoom into. Give a region of at least {MIN_ZOOM}x{MIN_ZOOM} pixels"
+            )));
+        }
+        Ok(part)
+    }
+
+    /// The desktop rectangle a region of the last screenshot covers now.
+    fn desktop_part(&mut self, wanted: Rect, view: View) -> Result<Rect, ControlError> {
+        let inside = wanted
+            .intersect(&Rect::new(0, 0, view.width, view.height))
+            .ok_or_else(|| outside(wanted, view))?;
+        let (x, y) = self.origin_of(view);
+        let full = |v: u32| (v as f64 / view.scale).round();
+        Ok(Rect::new(
+            x + full(inside.x as u32) as i32,
+            y + full(inside.y as u32) as i32,
+            (full(inside.width) as u32).max(1),
+            (full(inside.height) as u32).max(1),
+        ))
     }
 
     /// `screenshot_of`, for a frame that has been captured already.
@@ -1208,29 +1594,7 @@ impl DesktopSession {
             None => (capture.area, std::mem::take(&mut capture.frame)),
             Some((wanted, view)) => {
                 let area = capture.area;
-                let part = wanted
-                    .intersect(&Rect::new(0, 0, view.width, view.height))
-                    .and_then(|inside| {
-                        let (x, y) = self.origin_of(view);
-                        let full = |v: u32| (v as f64 / view.scale).round();
-                        Rect::new(
-                            x + full(inside.x as u32) as i32,
-                            y + full(inside.y as u32) as i32,
-                            (full(inside.width) as u32).max(1),
-                            (full(inside.height) as u32).max(1),
-                        )
-                        .intersect(&area)
-                    });
-                let Some(part) = part else {
-                    return Err(ControlError::Failed(format!(
-                        "the region {wanted} is outside the last screenshot"
-                    )));
-                };
-                if part.width < MIN_ZOOM || part.height < MIN_ZOOM {
-                    return Err(ControlError::Failed(format!(
-                        "the region {wanted} is too small to zoom into. Give a region of at least {MIN_ZOOM}x{MIN_ZOOM} pixels"
-                    )));
-                }
+                let part = self.zoom_part(wanted, view, area)?;
                 let local = Rect::new(part.x - area.x, part.y - area.y, part.width, part.height);
                 let piece = capture
                     .frame
@@ -1245,13 +1609,30 @@ impl DesktopSession {
         self.shot_pixels = frame.pixel_key();
         // The picture is shrunk and encoded on another thread while this one reads the
         // window's elements, which is the other slow part of a screenshot.
+        let mut said = String::new();
+        if let Some((_, view)) = zoom
+            && !self.images
+            && let Ok(lines) = self.text_in_part(&capture, shown)
+        {
+            for line in lines {
+                let (x, y) = line.bounds.center();
+                if let Some((x, y)) = self.view_point(view, x, y) {
+                    let text = flatten(&line.text, 120);
+                    said.push_str(&format!("\n\"{text}\" at ({x}, {y})"));
+                }
+            }
+        }
+        let whole = zoom.map(|_| std::mem::take(&mut capture.frame));
         let encoding = std::thread::spawn(move || {
             let (small, _) = frame.fit_into(max_w, max_h);
-            small.to_jpeg(SCREENSHOT_QUALITY)
+            let encoded = small.to_jpeg(SCREENSHOT_QUALITY);
+            // What a later wait for a region compares with is the whole window.
+            let kept = whole.map_or(small, |whole| whole.fit_into(max_w, max_h).0);
+            (encoded, kept)
         });
         let path = self.next_shot_path("screen");
         let what = match &window {
-            Some(w) => format!("window \"{}\"", w.title),
+            Some(w) => format!("window \"{}\" (window_id {})", w.title, w.id),
             None => "the desktop".into(),
         };
         let zoomed = shown != capture.area;
@@ -1298,7 +1679,10 @@ impl DesktopSession {
                 path.display()
             )
         };
-        if !self.images {
+        if !said.is_empty() {
+            content.push_str(" This model does not take images, so the picture is not shown. The text in that part, with where it is in the full screenshot:");
+            content.push_str(&said);
+        } else if !self.images {
             content.push_str(" This model does not take images, so the picture is not shown. Use the elements below, or ui_tree, to read the window.");
         }
         let mut listing = None;
@@ -1310,10 +1694,11 @@ impl DesktopSession {
                 Err(_) => {}
             }
         }
-        let png = encoding
+        let (encoded, kept) = encoding
             .join()
-            .map_err(|_| ControlError::Failed("encoding the screenshot failed".into()))?
-            .map_err(|e| ControlError::Failed(e.to_string()))?;
+            .map_err(|_| ControlError::Failed("encoding the screenshot failed".into()))?;
+        let png = encoded.map_err(|e| ControlError::Failed(e.to_string()))?;
+        self.shown = Some(kept);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| ControlError::Failed(format!("could not save the screenshot: {e}")))?;
@@ -1469,7 +1854,8 @@ impl DesktopSession {
             .iter()
             .map(|w| {
                 format!(
-                    "- \"{}\" ({}, {}x{}{}{})",
+                    "- window_id {}: \"{}\" ({}, {}x{}{}{})",
+                    w.id,
                     w.title,
                     if w.process_name.is_empty() {
                         "unknown app"
@@ -1596,11 +1982,12 @@ impl DesktopSession {
 
     /// Waits for the screen to settle after an action and reports what it did. Inside a
     /// batch the steps run back to back instead, and the batch settles once at the end.
-    fn done(&mut self, what: String, title: Option<&str>) -> DesktopReply {
+    fn done(&mut self, what: String, args: &Value) -> DesktopReply {
         if self.batching {
             return DesktopReply::ok(what);
         }
-        let settled = self.settle(title);
+        let look = self.looks_at(args).unwrap_or_default();
+        let settled = self.settle(&look);
         if let Some(hash) = &settled {
             self.last_hash = Some(hash.clone());
         }
@@ -1625,11 +2012,9 @@ impl DesktopSession {
             button,
             count,
         };
-        self.act(&action, None)?;
-        Ok(self.done(
-            format!("Did a {}", action.describe()),
-            str_arg(args, "window"),
-        ))
+        let aim = self.aim(args)?;
+        self.act(&action, aim)?;
+        Ok(self.done(format!("Did a {}", action.describe()), args))
     }
 
     /// Moves the pointer without pressing anything, so a tooltip or a hover menu can
@@ -1637,20 +2022,425 @@ impl DesktopSession {
     /// click is.
     fn hover(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
         let (x, y) = self.target(args)?;
-        self.act(&Action::MouseMove { x, y }, None)?;
-        Ok(self.done(
-            format!("Moved the pointer to ({x}, {y})"),
-            str_arg(args, "window"),
-        ))
+        let aim = self.aim(args)?;
+        self.act(&Action::MouseMove { x, y }, aim)?;
+        Ok(self.done(format!("Moved the pointer to ({x}, {y})"), args))
     }
 
     /// Brings an approved window to the front and gives it keyboard focus, which is what
     /// a person does by clicking its title bar. Keys then go to it without a click.
-    fn focus(&mut self, title: Option<&str>) -> Result<DesktopReply, ControlError> {
-        let window = self.pick(title)?;
+    fn focus(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
+        let window = self.pick(&Which::of(args)?)?;
         self.invalidate_probe();
         self.guard.focus(window.id)?;
-        Ok(self.done(format!("Brought \"{}\" to the front", window.title), title))
+        Ok(self.done(format!("Brought \"{}\" to the front", window.title), args))
+    }
+
+    /// `wait_for_screen`: for a still window, or for what the call names.
+    fn wait_tool(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
+        let which = Which::of(args)?;
+        let until = self.until(args, &which)?;
+        let default = if until.is_some() {
+            WAIT_FOR_CONDITION
+        } else {
+            WAIT_FOR_SCREEN
+        };
+        let timeout = int_arg(args, "timeout_ms").map_or(default, |ms| {
+            Duration::from_millis(ms.clamp(WAIT_LIMITS_MS.0, WAIT_LIMITS_MS.1) as u64)
+        });
+        let Some(until) = until else {
+            let look = self.looks_at(args)?;
+            return self.wait_for_screen(&look, timeout, false);
+        };
+        let start = Instant::now();
+        let waited = self.watch_until(&which, &until, start, timeout);
+        self.spent.settling += start.elapsed();
+        let happened = waited?;
+        // What was waited for is often still being drawn, so the picture is of the window
+        // once it has settled.
+        Ok(self.done(
+            format!(
+                "{happened} after {:.1} seconds",
+                start.elapsed().as_secs_f64()
+            ),
+            args,
+        ))
+    }
+
+    /// What a `wait_for_screen` call waits for besides a still window, or None.
+    fn until(&mut self, args: &Value, which: &Which) -> Result<Option<Until>, ControlError> {
+        let text = str_arg(args, "text").map(plain);
+        let element = str_arg(args, "element").map(str::to_lowercase);
+        if let Some(e) = &element
+            && e.strip_prefix('e')
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        {
+            return Err(ControlError::Failed(format!(
+                "`{e}` is the id of an element that was already listed. To wait for one, give its name or role, such as \"Continue\""
+            )));
+        }
+        let region = match rect_arg(args, "region")? {
+            None => None,
+            Some(wanted) => {
+                let view = self.view.ok_or_else(|| {
+                    ControlError::Failed(
+                        "take a screenshot first, so the region has something to refer to".into(),
+                    )
+                })?;
+                self.viewed_window(view, which)?;
+                let inside = wanted
+                    .intersect(&Rect::new(0, 0, view.width, view.height))
+                    .ok_or_else(|| outside(wanted, view))?;
+                Some((inside, view))
+            }
+        };
+        let any = text.is_some() || element.is_some() || region.is_some();
+        Ok(any.then_some(Until {
+            text,
+            element,
+            region,
+        }))
+    }
+
+    /// Looks until one of the conditions holds, and says which. A window that cannot be
+    /// read at the start is reported at once, and later when it fails twice in a row,
+    /// since a window that is being replaced can be gone for a moment.
+    fn watch_until(
+        &mut self,
+        which: &Which,
+        until: &Until,
+        start: Instant,
+        timeout: Duration,
+    ) -> Result<String, ControlError> {
+        let mut reads = Reads::new();
+        let mut unread = None;
+        let mut failed = true;
+        loop {
+            match self.happened(which, until, &mut reads, &mut unread) {
+                Ok(Some(what)) => return Ok(what),
+                Ok(None) => failed = false,
+                Err(e) if failed || e == ControlError::Stopped => return Err(e),
+                Err(_) => failed = true,
+            }
+            let left = timeout.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                let unread = unread.map_or_else(String::new, |why| {
+                    format!(" Text drawn on the screen could not be read: {why}.")
+                });
+                return Err(ControlError::Timeout(format!(
+                    "{} did not come within {} seconds.{unread} Take a screenshot to see what the window shows",
+                    until.describe(),
+                    timeout.as_secs_f64()
+                )));
+            }
+            std::thread::sleep(WAIT_POLL.min(left));
+        }
+    }
+
+    /// One look at what is being waited for: what happened, or None while nothing has.
+    /// `reads` is what was read before, and `unread` why text could not be.
+    fn happened(
+        &mut self,
+        which: &Which,
+        until: &Until,
+        reads: &mut Reads,
+        unread: &mut Option<ControlError>,
+    ) -> Result<Option<String>, ControlError> {
+        if let Some((region, view)) = until.region
+            && until.text.is_none()
+            && until.element.is_none()
+        {
+            let target = view
+                .window
+                .map_or(CaptureTarget::Desktop, CaptureTarget::Window);
+            let capture = self.take_frame(&target, true)?;
+            let changed = self.region_changed(region, capture.frame);
+            return Ok(changed.then(|| {
+                format!(
+                    "The region from ({}, {}) to ({}, {}) changed",
+                    region.x,
+                    region.y,
+                    region.right(),
+                    region.bottom()
+                )
+            }));
+        }
+        let (part, viewed) = match until.region {
+            Some((region, view)) => (Some(self.desktop_part(region, view)?), view.window),
+            None => (None, None),
+        };
+        let window = match viewed {
+            Some(window) => window,
+            None => self.pick(which)?.id,
+        };
+        // What is waited for may come in a dialog the window opens. A region is of the
+        // window itself.
+        let dialog = if *which == Which::Front || part.is_some() {
+            None
+        } else {
+            self.guard.front_dialog(window)?
+        };
+        for id in std::iter::once(window).chain(dialog) {
+            let capture = self.take_frame(&CaptureTarget::Window(id), true)?;
+            // Only what is looked at counts as changed.
+            let area = capture.area;
+            let pixels = part
+                .map(|p| Rect::new(p.x - area.x, p.y - area.y, p.width, p.height))
+                .and_then(|local| capture.frame.crop(local).ok())
+                .map_or_else(|| capture.frame.pixel_key(), |piece| piece.pixel_key());
+            if reads
+                .iter()
+                .any(|(w, p, at)| *w == id && *p == pixels && at.elapsed() < WAIT_REREAD)
+            {
+                continue;
+            }
+            reads.retain(|(w, ..)| *w != id);
+            reads.push((id, pixels, Instant::now()));
+            if let Some(found) = self.found_in(id, &capture, part, until, unread)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether a captured window shows the text or has the element being waited for, in
+    /// the `part` of the desktop it is to be in, if any. The window's elements are kept
+    /// when it does, so the next action can name what was found.
+    fn found_in(
+        &mut self,
+        window: u64,
+        capture: &Capture,
+        part: Option<Rect>,
+        until: &Until,
+        unread: &mut Option<ControlError>,
+    ) -> Result<Option<String>, ControlError> {
+        // Read as deep as for a screenshot, so elements get the same ids.
+        let limits = TreeLimits {
+            max_value_chars: TreeLimits::default().max_value_chars,
+            ..LISTING_LIMITS
+        };
+        let tree = match self.guard.ui_tree(window, limits) {
+            Ok(tree) => Some(tree),
+            // Text can still be read off the screen.
+            Err(e) if e != ControlError::Stopped && until.text.is_some() => {
+                *unread = Some(e);
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(tree) = &tree {
+            let there = |b: Rect| !b.is_empty() && part.is_none_or(|p| b.intersect(&p).is_some());
+            // The window itself is left out: its title is not what it shows.
+            let nodes = || {
+                tree.walk()
+                    .into_iter()
+                    .skip(1)
+                    .map(|(_, node)| node)
+                    .filter(|n| n.bounds.is_some_and(there))
+            };
+            let element = until.element.as_ref().and_then(|e| {
+                nodes()
+                    .find(|n| n.name.to_lowercase() == *e || n.role == *e)
+                    .or_else(|| nodes().find(|n| n.name.to_lowercase().contains(e.as_str())))
+            });
+            let shown = until.text.as_ref().and_then(|t| {
+                nodes().find(|n| {
+                    plain(&n.name).contains(t.as_str())
+                        || n.value
+                            .as_deref()
+                            .is_some_and(|v| plain(v).contains(t.as_str()))
+                })
+            });
+            let found = match (element, shown, &until.text) {
+                (Some(node), ..) => Some(format!("Found {}", describe_node(node))),
+                (None, Some(node), Some(text)) => Some(format!(
+                    "Found the text \"{text}\" in {}",
+                    describe_node(node)
+                )),
+                _ => None,
+            };
+            if found.is_some() {
+                self.index_tree(window, tree);
+                return Ok(found);
+            }
+        }
+        // As in ui_tree, text on the screen counts as an element where there are few others.
+        let element = until
+            .element
+            .as_ref()
+            .filter(|_| tree.as_ref().is_some_and(draws_itself));
+        if until.text.is_none() && element.is_none() {
+            return Ok(None);
+        }
+        let read = match part {
+            Some(part) => self.text_in_part(capture, part),
+            None => self.changed_text(window, capture),
+        };
+        let in_lines = |lines: &[TextLine]| {
+            until.text.iter().chain(element).find(|wanted| {
+                lines
+                    .iter()
+                    .any(|l| plain(&l.text).contains(wanted.as_str()))
+            })
+        };
+        let kept_only = |text: &ScreenText| {
+            let pieced = text.pieced.as_ref();
+            pieced.is_some_and(|read| in_lines(read).is_none())
+        };
+        let read = match read {
+            Ok(lines)
+                if part.is_none()
+                    && in_lines(&lines).is_some()
+                    && self.text.as_ref().is_some_and(kept_only) =>
+            {
+                self.all_text(window, capture)
+            }
+            read => read,
+        };
+        let lines = match read {
+            Ok(lines) => lines,
+            Err(ControlError::Stopped) => return Err(ControlError::Stopped),
+            Err(e) => {
+                *unread = Some(e);
+                return Ok(None);
+            }
+        };
+        *unread = None;
+        let found = in_lines(&lines);
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        match &tree {
+            Some(tree) => self.index_tree(window, tree),
+            None => self.elements.clear(),
+        }
+        for line in &lines {
+            self.add_text(window, line);
+        }
+        Ok(Some(format!("Found the text \"{found}\" on the screen")))
+    }
+
+    /// The text in one part of a captured window, a rectangle of the desktop. Only that
+    /// part is read, with some room around it.
+    fn text_in_part(
+        &mut self,
+        capture: &Capture,
+        part: Rect,
+    ) -> Result<Vec<TextLine>, ControlError> {
+        let room = |size: u32| TEXT_MARGIN.max((TEXT_LEAST - size as i32 + 1) / 2);
+        let (across, down) = (room(part.width), room(part.height));
+        let roomy = Rect::new(
+            part.x - across,
+            part.y - down,
+            part.width + 2 * across as u32,
+            part.height + 2 * down as u32,
+        );
+        let mut lines = self.guard.text_of(capture, Some(roomy))?;
+        lines.retain(|l| {
+            let (x, y) = l.bounds.center();
+            part.contains(x, y)
+        });
+        Ok(lines)
+    }
+
+    /// Every line of text in a captured window, reading only the rows that changed since
+    /// its text was last read.
+    fn changed_text(
+        &mut self,
+        window: u64,
+        capture: &Capture,
+    ) -> Result<Vec<TextLine>, ControlError> {
+        let area = capture.area;
+        let rows = row_keys(&capture.frame);
+        let kept = self
+            .text
+            .take()
+            .filter(|t| t.window == window && t.area == area && t.rows.len() == rows.len());
+        if let Some(mut text) = kept
+            && let Some(parts) = text.stale_parts(&rows)
+        {
+            if !parts.is_empty() {
+                let mut pieced = Vec::new();
+                for (top, bottom) in parts {
+                    let part = Rect::new(area.x, top, area.width, (bottom - top) as u32);
+                    let read = self.guard.text_of(capture, Some(part))?;
+                    pieced.extend(read.iter().cloned());
+                    text.add(read);
+                }
+                text.pieced = Some(pieced);
+            }
+            text.rows = rows;
+            let lines = text.lines.clone();
+            self.text = Some(text);
+            return Ok(lines);
+        }
+        self.all_text(window, capture)
+    }
+
+    /// Every line of text in a captured window as one read of all of it gives them, which
+    /// is not repeated while the window looks the same.
+    fn whole_text(
+        &mut self,
+        window: u64,
+        capture: &Capture,
+    ) -> Result<Vec<TextLine>, ControlError> {
+        if let Some(text) = &self.text
+            && text.window == window
+            && text.area == capture.area
+            && text.pieced.is_none()
+            && text.rows == row_keys(&capture.frame)
+        {
+            return Ok(text.lines.clone());
+        }
+        self.all_text(window, capture)
+    }
+
+    /// Every line of text in a captured window, read as one picture.
+    fn all_text(&mut self, window: u64, capture: &Capture) -> Result<Vec<TextLine>, ControlError> {
+        let lines = self.guard.text_of(capture, None)?;
+        self.text = Some(ScreenText {
+            window,
+            area: capture.area,
+            rows: row_keys(&capture.frame),
+            lines: lines.clone(),
+            pieced: None,
+        });
+        Ok(lines)
+    }
+
+    /// Whether part of the window looks different from when the model last saw it.
+    /// `region` is in the screenshot's pixels, and so is the comparison.
+    fn region_changed(&self, region: Rect, now: Frame) -> bool {
+        let (max_w, max_h) = self.settings.max_image;
+        let (now, _) = now.fit_into(max_w, max_h);
+        let Some(before) = &self.shown else {
+            return true;
+        };
+        if (now.width, now.height) != (before.width, before.height) {
+            return true;
+        }
+        let (Ok(before), Ok(now)) = (before.crop(region), now.crop(region)) else {
+            return true;
+        };
+        let pixels = f64::from(now.width) * f64::from(now.height);
+        let moved = pixel_diff(&before, &now, REGION_TOLERANCE).unwrap_or(1.0) * pixels;
+        moved >= REGION_PIXELS.min((pixels / 10.0).max(1.0))
+    }
+
+    /// Lists a line of text read off the screen as an element, and gives its label.
+    fn add_text(&mut self, window: u64, line: &TextLine) -> String {
+        let label = format!(
+            "text \"{}\" (read off the screen)",
+            flatten(&line.text, 120)
+        );
+        self.elements.push(Element {
+            window,
+            bounds: Some(line.bounds),
+            label: label.clone(),
+            role: "text".into(),
+            name: line.text.clone(),
+        });
+        label
     }
 
     /// Waits until the approved window stops changing, then says how long it took. This
@@ -1662,12 +2452,12 @@ impl DesktopSession {
     /// just started and may not have anything to capture yet.
     fn wait_for_screen(
         &mut self,
-        title: Option<&str>,
+        which: &Which,
         timeout: Duration,
         patient: bool,
     ) -> Result<DesktopReply, ControlError> {
         let start = Instant::now();
-        let waited = self.watch(title, start, timeout, patient);
+        let waited = self.watch(which, start, timeout, patient);
         self.spent.settling += start.elapsed();
         let still_for = waited?;
         Ok(DesktopReply::ok(format!(
@@ -1680,7 +2470,7 @@ impl DesktopSession {
     /// The looking part of `wait_for_screen`: how long the screen has been still.
     fn watch(
         &mut self,
-        title: Option<&str>,
+        which: &Which,
         start: Instant,
         timeout: Duration,
         patient: bool,
@@ -1688,7 +2478,7 @@ impl DesktopSession {
         let mut last: Option<Seen> = None;
         let mut still_since = start;
         loop {
-            let error = match self.see(title, true) {
+            let error = match self.see(which, true) {
                 Ok(seen) => {
                     if !last.as_ref().is_some_and(|l| l.same_as(&seen)) {
                         still_since = Instant::now();
@@ -1705,12 +2495,12 @@ impl DesktopSession {
             };
             let still_for = still_since.elapsed();
             if last.is_some() && still_for >= WAIT_POLL {
-                self.note_settled(title, last, true);
+                self.note_settled(which, last, true);
                 return Ok(still_for);
             }
             let left = timeout.saturating_sub(start.elapsed());
             if left.is_zero() {
-                self.note_settled(title, last, false);
+                self.note_settled(which, last, false);
                 return Err(error.unwrap_or_else(|| {
                     ControlError::Timeout(format!(
                         "the screen was still changing after {} seconds. Take a screenshot to see what it shows",
@@ -1731,6 +2521,7 @@ impl DesktopSession {
         }
         let window = if let Some(id) = str_arg(args, "element") {
             let (x, y, window) = self.element_center(id)?;
+            let aim = self.aim(args)?;
             self.act(
                 &Action::Click {
                     x,
@@ -1738,21 +2529,18 @@ impl DesktopSession {
                     button: MouseButton::Left,
                     count: 1,
                 },
-                None,
+                aim,
             )?;
             std::thread::sleep(FOCUS_WAIT);
             window
         } else {
-            self.pick(str_arg(args, "window"))?.id
+            self.pick(&Which::of(args)?)?.id
         };
         let action = Action::TypeText {
             text: text.to_string(),
         };
         self.act(&action, Some(window))?;
-        Ok(self.done(
-            format!("Typed {} characters", text.chars().count()),
-            str_arg(args, "window"),
-        ))
+        Ok(self.done(format!("Typed {} characters", text.chars().count()), args))
     }
 
     fn press_key(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
@@ -1768,8 +2556,7 @@ impl DesktopSession {
                 desktop_args::MAX_PRESSES
             )));
         }
-        let title = str_arg(args, "window");
-        let window = self.pick(title)?.id;
+        let window = self.pick(&Which::of(args)?)?.id;
         for _ in 0..repeat {
             for combo in &presses {
                 self.act(
@@ -1785,16 +2572,16 @@ impl DesktopSession {
         } else {
             format!("Pressed {keys}")
         };
-        Ok(self.done(what, title))
+        Ok(self.done(what, args))
     }
 
     fn scroll(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
         let (x, y) = match self.target(args) {
             Ok(p) => p,
             Err(_) if args.get("x").is_none() && args.get("element").is_none() => {
-                // No point given: scroll in the middle of the front most approved window,
-                // or of the part of it on the chosen monitor.
-                let bounds = self.pick(None)?.bounds;
+                // No point given: scroll in the middle of the window, or of the part of it
+                // on the chosen monitor.
+                let bounds = self.pick(&Which::of(args)?)?.bounds;
                 self.guard
                     .monitor_area()?
                     .and_then(|area| bounds.intersect(&area))
@@ -1811,11 +2598,9 @@ impl DesktopSession {
             ));
         }
         let action = Action::Scroll { x, y, dx, dy };
-        self.act(&action, None)?;
-        Ok(self.done(
-            format!("Scrolled {dy} down and {dx} right"),
-            str_arg(args, "window"),
-        ))
+        let aim = self.aim(args)?;
+        self.act(&action, aim)?;
+        Ok(self.done(format!("Scrolled {dy} down and {dx} right"), args))
     }
 
     fn drag(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
@@ -1824,6 +2609,7 @@ impl DesktopSession {
         let (fx, fy, tx, ty) = (get("from_x")?, get("from_y")?, get("to_x")?, get("to_y")?);
         let (from_x, from_y) = self.map_point(fx, fy)?;
         let (to_x, to_y) = self.map_point(tx, ty)?;
+        let aim = self.aim(args)?;
         self.act(
             &Action::Drag {
                 from_x,
@@ -1831,9 +2617,9 @@ impl DesktopSession {
                 to_x,
                 to_y,
             },
-            None,
+            aim,
         )?;
-        Ok(self.done("Dragged".into(), str_arg(args, "window")))
+        Ok(self.done("Dragged".into(), args))
     }
 
     /// Runs several actions in one call. Each step is checked by the guard exactly as it
@@ -1861,6 +2647,12 @@ impl DesktopSession {
                 steps.len()
             )));
         }
+        // The window is settled on once, so a title that a step changes still means it.
+        let asked = Which::of(args)?;
+        let window = match &asked {
+            Which::Front => Which::Front,
+            named => Which::Id(self.pick(named)?.id),
+        };
         let mut lines = Vec::with_capacity(steps.len());
         self.batching = true;
         let mut stopped = None;
@@ -1885,11 +2677,11 @@ impl DesktopSession {
                 )));
             }
             // The step before may have opened a menu or a dialog; this one should find it.
-            let window = str_arg(args, "window");
-            if index > 0 && tool != WAIT_TOOL && !self.is_settled(window) {
-                self.settle(window);
+            if index > 0 && tool != WAIT_TOOL && !self.is_settled(&window) {
+                self.settle(&window);
             }
-            let reply = self.call(tool, arguments);
+            let arguments = self.step_arguments(tool, arguments, &asked, &window);
+            let reply = self.call(tool, &arguments);
             let what = reply.content.trim_end_matches('.').to_string();
             if !reply.ok {
                 lines.push(format!("{}. {} FAILED: {what}", index + 1, tool));
@@ -1900,9 +2692,12 @@ impl DesktopSession {
         }
         self.batching = false;
         // A last step that was a wait has left the window settled already.
-        let window = str_arg(args, "window");
-        if !self.is_settled(window)
-            && let Some(hash) = self.settle(window)
+        let look = match self.looks_at(args)? {
+            named if named == asked => window,
+            zoomed => zoomed,
+        };
+        if !self.is_settled(&look)
+            && let Some(hash) = self.settle(&look)
         {
             self.last_hash = Some(hash);
         }
@@ -1926,15 +2721,74 @@ impl DesktopSession {
         )))
     }
 
-    fn close(&mut self, title: Option<&str>) -> Result<DesktopReply, ControlError> {
-        let window = self.pick(title)?;
+    /// A batch step's arguments, with the batch's window where the step names none. Keys
+    /// go to a dialog that window has opened when it is in front, as a person's would.
+    /// A pointer step is held to the window only when the batch gave its exact id.
+    fn step_arguments(
+        &mut self,
+        tool: &str,
+        given: &Value,
+        asked: &Which,
+        window: &Which,
+    ) -> Value {
+        let mut out = given.clone();
+        let Which::Id(id) = *window else {
+            return out;
+        };
+        if !matches!(Which::of(given), Ok(Which::Front)) {
+            return out;
+        }
+        let to = match tool {
+            KEY_TOOL => self.guard.front_dialog(id).ok().flatten().unwrap_or(id),
+            TYPE_TOOL if str_arg(given, "element").is_none() => {
+                self.guard.front_dialog(id).ok().flatten().unwrap_or(id)
+            }
+            FOCUS_TOOL | WAIT_TOOL => id,
+            _ if matches!(asked, Which::Id(_)) => id,
+            _ => return out,
+        };
+        if let Some(fields) = out.as_object_mut() {
+            fields.insert("window_id".into(), json!(to));
+        }
+        out
+    }
+
+    fn close(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
+        let window = self.pick(&Which::of(args)?)?;
         self.invalidate_probe();
         self.guard.close_window(window.id)?;
-        Ok(self.done(format!("Asked \"{}\" to close", window.title), title))
+        Ok(self.done(format!("Asked \"{}\" to close", window.title), args))
     }
 
     fn ui_tree(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
-        let window = self.pick(str_arg(args, "window"))?;
+        let which = Which::of(args)?;
+        let mut part = None;
+        let mut viewed = None;
+        if let Some(wanted) = rect_arg(args, "region")? {
+            let view = self.view.ok_or_else(|| {
+                ControlError::Failed(
+                    "take a screenshot first, so the region has something to refer to".into(),
+                )
+            })?;
+            viewed = self.viewed_window(view, &which)?;
+            part = Some(self.desktop_part(wanted, view)?);
+        }
+        let window = match viewed {
+            Some(window) => window,
+            None => self.pick(&which)?,
+        };
+        // Looked at first: reading the tree can take longer than this frame is good for.
+        let left = self
+            .left
+            .take()
+            .filter(|(seen, at)| {
+                at.elapsed() < PROBE_REUSE
+                    && seen
+                        .window
+                        .as_ref()
+                        .is_some_and(|w| w.id == window.id && w.bounds == window.bounds)
+            })
+            .map(|(seen, _)| seen.capture);
         let depth = int_arg(args, "max_depth").unwrap_or(12).clamp(1, 25) as usize;
         let limits = TreeLimits {
             max_depth: depth,
@@ -1945,21 +2799,20 @@ impl DesktopSession {
         self.index_tree(window.id, &tree);
         let mut lines = Vec::new();
         let mut shown = 0usize;
-        // Apps that draw their own interface, such as games, expose a window and little
-        // else. Their text is read off the screen instead.
-        let named = tree
-            .walk()
-            .into_iter()
-            .skip(1)
-            .filter(|(_, n)| {
-                !n.name.is_empty() || n.value.as_deref().is_some_and(|v| !v.is_empty())
-            })
-            .count();
-        let want_text = args.get("read_text").and_then(Value::as_bool) == Some(true) || named <= 1;
+        let want_text =
+            args.get("read_text").and_then(Value::as_bool) == Some(true) || draws_itself(&tree);
         let mut read = 0usize;
         let mut read_note = None;
         let screen_text = if want_text {
-            match self.guard.read_text(window.id) {
+            let capture = match left {
+                Some(capture) => Ok(capture),
+                None => self.take_frame(&CaptureTarget::Window(window.id), false),
+            };
+            let found = capture.and_then(|capture| match part {
+                Some(part) => self.text_in_part(&capture, part),
+                None => self.whole_text(window.id, &capture),
+            });
+            match found {
                 Ok(found) => found,
                 Err(ControlError::Stopped) => return Err(ControlError::Stopped),
                 Err(e) => {
@@ -1986,7 +2839,9 @@ impl DesktopSession {
             let filler = matches!(node.role.as_str(), "pane" | "group" | "custom")
                 && node.name.is_empty()
                 && node.value.is_none();
-            if !matches || (find.is_none() && filler && depth > 0) {
+            let elsewhere =
+                part.is_some_and(|part| node.bounds.is_none_or(|b| b.intersect(&part).is_none()));
+            if !matches || elsewhere || (find.is_none() && filler && depth > 0) {
                 continue;
             }
             shown += 1;
@@ -1999,17 +2854,7 @@ impl DesktopSession {
         }
         for line in screen_text {
             let id = self.elements.len() + 1;
-            let label = format!(
-                "text \"{}\" (read off the screen)",
-                flatten(&line.text, 120)
-            );
-            self.elements.push(Element {
-                window: window.id,
-                bounds: Some(line.bounds),
-                label: label.clone(),
-                role: "text".into(),
-                name: line.text.clone(),
-            });
+            let label = self.add_text(window.id, &line);
             if find
                 .as_ref()
                 .is_some_and(|f| !line.text.to_lowercase().contains(f.as_str()))
@@ -2087,7 +2932,8 @@ impl DesktopSession {
                 return Ok(DesktopReply {
                     ok: true,
                     content: format!(
-                        "Opened {url} in a browser window titled \"{title}\". It is approved for this run. Take a screenshot to look at it."
+                        "Opened {url} in a browser window titled \"{title}\" (window_id {}). It is approved for this run. Take a screenshot to look at it.",
+                        w.id
                     ),
                     image: None,
                     extra: json!({"browser_pid": pid, "url": url}),
@@ -2143,14 +2989,15 @@ impl DesktopSession {
                 let mut reply = DesktopReply {
                     ok: true,
                     content: format!(
-                        "Started {} and its window \"{title}\" is approved for this run. Name it with window: \"{title}\" in other desktop tools. It is closed when the run ends.",
-                        path.display()
+                        "Started {} and its window \"{title}\" is approved for this run. Name it with window_id: {} in other desktop tools. It is closed when the run ends.",
+                        path.display(),
+                        w.id
                     ),
                     image: None,
                     extra: json!({"app_pid": pid, "app": path.display().to_string()}),
                 };
-                let _ = self.wait_for_screen(Some(&title), WAIT_FOR_SCREEN, true);
-                self.look_after(&mut reply);
+                let _ = self.wait_for_screen(&Which::Id(w.id), WAIT_FOR_SCREEN, true);
+                self.look_after(&mut reply, None);
                 return Ok(reply);
             }
             let exited = self
@@ -2201,6 +3048,18 @@ impl Drop for DesktopSession {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn outside(region: Rect, view: View) -> ControlError {
+    ControlError::Failed(format!(
+        "the region {region} is outside the last screenshot, which is {}x{}",
+        view.width, view.height
+    ))
+}
+
+/// Whether a call wants to be shown what it did, which it does unless it says not to.
+fn wants_look(args: &Value) -> bool {
+    args.get("look").and_then(Value::as_bool) != Some(false)
 }
 
 fn describe_node(node: &UiNode) -> String {
@@ -3117,7 +3976,7 @@ mod tests {
         assert!(s.probe_window(None).is_some());
         let captures = fake.captures();
         let started = Instant::now();
-        assert!(s.settle(None).is_some());
+        assert!(s.settle(&Which::Front).is_some());
         let took = started.elapsed();
         assert!(took < Duration::from_millis(400), "{took:?}");
         assert!(
@@ -3126,11 +3985,11 @@ mod tests {
         );
         // Once it is still it is waited for as usual again.
         fake.set_animating(false);
-        assert!(s.settle(None).is_some());
+        assert!(s.settle(&Which::Front).is_some());
         assert_eq!(s.moving, None);
         fake.set_animating(true);
         let started = Instant::now();
-        assert!(s.settle(None).is_some());
+        assert!(s.settle(&Which::Front).is_some());
         let took = started.elapsed();
         assert!(
             took > Duration::from_millis(500) && took < Duration::from_millis(1000),
@@ -3397,5 +4256,719 @@ mod tests {
         );
         assert!(batch.ok, "{}", batch.content);
         assert!(batch.content.contains("Did 4 actions"), "{}", batch.content);
+    }
+
+    fn session_of(
+        windows: Vec<FakeWindow>,
+        title: &str,
+    ) -> (DesktopSession, FakeDesktop, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDesktop::new(windows);
+        let scope = Scope {
+            approvals: vec![Approval::Title(title.into())],
+            allow_control: true,
+            ..Default::default()
+        };
+        let s = DesktopSession::new(
+            Box::new(fake.clone()),
+            DesktopSettings::new(scope),
+            StopSignal::new(),
+            dir.path().join("screens"),
+            dir.path(),
+            true,
+        );
+        (s, fake, dir)
+    }
+
+    fn game(text: &str) -> FakeWindow {
+        let mut game = FakeWindow::new(1, "Game", Rect::new(100, 100, 800, 600));
+        game.text = text.into();
+        game.drawn = vec![makingrest_control::TextLine {
+            text: text.into(),
+            bounds: Rect::new(300, 400, 120, 20),
+        }];
+        game
+    }
+
+    #[test]
+    fn schemas_offer_wait_conditions_window_ids_and_zoomed_looks() {
+        let (s, _, _dir) = session(true);
+        let specs = s.specs();
+        let of = |name: &str| specs.iter().find(|s| s.name == name).unwrap();
+        let wait = of("wait_for_screen");
+        let timeout = &wait.parameters["properties"]["timeout_ms"];
+        assert_eq!(timeout["minimum"], 300);
+        assert_eq!(timeout["maximum"], 15_000);
+        let told = timeout["description"].as_str().unwrap();
+        assert!(told.contains("Default 3000, or 10000 with text"), "{told}");
+        assert!(!wait.description.contains("15 seconds"));
+        for condition in ["text", "element", "region"] {
+            assert!(wait.parameters["properties"][condition].is_object());
+        }
+        assert_eq!(wait.parameters["required"], json!([]));
+        // Every tool that acts on or looks at a window takes its exact id, and every one
+        // that shows the window afterwards can show a part of it.
+        for tool in LOOK_AFTER {
+            let fields = &of(tool).parameters["properties"];
+            assert!(fields["window_id"].is_object(), "{tool}");
+            assert_eq!(fields["look"]["type"], "boolean", "{tool}");
+            assert_eq!(fields["zoom"]["type"], "array", "{tool}");
+        }
+        for tool in [SCREENSHOT_TOOL, UI_TREE_TOOL, CLOSE_TOOL] {
+            assert!(of(tool).parameters["properties"]["window_id"].is_object());
+        }
+        let look = &of("press_key").parameters["properties"]["look"]["description"];
+        assert!(look.as_str().unwrap().contains("only toggles something"));
+        assert!(of("desktop_batch").description.contains("single action"));
+        // Without control the wait and its conditions are still there.
+        let (look, _, _d) = session(false);
+        let wait = look.specs().into_iter().find(|s| s.name == WAIT_TOOL);
+        assert!(wait.unwrap().parameters["properties"]["text"].is_object());
+    }
+
+    #[test]
+    fn the_prompt_says_how_to_save_round_trips() {
+        let (s, _, _dir) = session(true);
+        let told = s.prompt();
+        for part in [
+            "or of a window you were just shown",
+            "Give look: false on an action whose result you do not need",
+            "only toggles something",
+            "zoom: [left, top, right, bottom]",
+            "not as a batch of one",
+            "instead of looking again and again",
+            "{\"text\": \"Ready\"}",
+            "gives each a window_id",
+        ] {
+            assert!(told.contains(part), "{part}: {told}");
+        }
+        let (look, _, _dir) = session(false);
+        assert!(look.prompt().contains("so wait once instead of"));
+    }
+
+    #[test]
+    fn waiting_for_a_text_ends_when_it_shows_even_while_the_window_moves() {
+        let (mut s, fake, _dir) = session_of(vec![game("Loading")], "game");
+        fake.set_animating(true);
+        fake.change_later(Duration::from_millis(400), game("Join  Server"));
+        let started = Instant::now();
+        let wait = s.call("wait_for_screen", &json!({"text": "join server"}));
+        assert!(wait.ok, "{}", wait.content);
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        assert!(
+            wait.content.contains("Found the text \"join server\""),
+            "{}",
+            wait.content
+        );
+        assert!(wait.image.is_some(), "and the window is shown");
+        // The title is not something the window shows, and the wait keeps to its timeout.
+        let started = Instant::now();
+        let title = s.call(
+            "wait_for_screen",
+            &json!({"text": "game", "timeout_ms": 300}),
+        );
+        assert!(!title.ok);
+        assert!(
+            title
+                .content
+                .contains("the text \"game\" did not come within 0.3 seconds"),
+            "{}",
+            title.content
+        );
+        assert!(started.elapsed() < Duration::from_millis(900));
+        // A value in the window's tree is found without reading the screen.
+        let (mut s, _, _dir) = session(true);
+        assert!(s.call("type_text", &json!({"text": "all saved"})).ok);
+        let wait = s.call("wait_for_screen", &json!({"text": "Saved"}));
+        assert!(
+            wait.content.contains("in edit \"Text\""),
+            "{}",
+            wait.content
+        );
+    }
+
+    #[test]
+    fn a_still_window_is_not_read_again_while_waiting() {
+        let (mut s, fake, _dir) = session(true);
+        let wait = s.call(
+            "wait_for_screen",
+            &json!({"element": "Continue", "timeout_ms": 700}),
+        );
+        assert!(!wait.ok, "{}", wait.content);
+        assert_eq!(fake.tree_reads(), 1);
+        assert!(fake.captures() >= 3);
+        // An id says nothing about what is still to come.
+        let id = s.call("wait_for_screen", &json!({"element": "e7"}));
+        assert!(
+            !id.ok && id.content.contains("already listed"),
+            "{}",
+            id.content
+        );
+        // A window that is not approved is not waited for.
+        let started = Instant::now();
+        let other = s.call("wait_for_screen", &json!({"text": "x", "window_id": 2}));
+        assert!(other.refused(), "{}", other.content);
+        assert!(started.elapsed() < Duration::from_millis(200));
+        s.stop_signal().request();
+        assert!(s.call("wait_for_screen", &json!({"text": "x"})).stopped());
+    }
+
+    #[test]
+    fn a_batch_waits_for_what_a_step_brings_up_and_then_uses_it() {
+        let (mut s, fake, _dir) = session_of(vec![game("Loading")], "game");
+        assert!(s.call("screenshot", &json!({})).ok);
+        fake.change_later(Duration::from_millis(300), game("Join server"));
+        let batch = s.call(
+            "desktop_batch",
+            &json!({"actions": [
+                {"tool": "click", "arguments": {"x": 20, "y": 200}},
+                {"tool": "wait_for_screen", "arguments": {"text": "join server"}},
+                {"tool": "click", "arguments": {"element": "join server"}},
+            ]}),
+        );
+        assert!(batch.ok, "{}", batch.content);
+        assert!(batch.image.is_some());
+        assert_eq!(last_click(&fake), (360, 410));
+
+        // An element, in a window that replaces one without any.
+        let (mut s, fake, _dir) = session_of(vec![game("Loading")], "game");
+        let menu = FakeWindow::new(1, "Game", Rect::new(100, 100, 800, 600));
+        let done = menu.close_button().center();
+        fake.change_later(Duration::from_millis(300), menu);
+        let batch = s.call(
+            "desktop_batch",
+            &json!({"actions": [
+                {"tool": "wait_for_screen", "arguments": {"element": "Done"}},
+                {"tool": "click", "arguments": {"element": "Done"}},
+            ], "look": false}),
+        );
+        assert!(batch.ok, "{}", batch.content);
+        assert!(
+            batch.content.contains("Found button \"Done\""),
+            "{}",
+            batch.content
+        );
+        assert_eq!(last_click(&fake), done);
+
+        // What does not come stops the batch before the steps that need it.
+        let (mut s, fake, _dir) = session_of(vec![game("Loading")], "game");
+        let batch = s.call(
+            "desktop_batch",
+            &json!({"actions": [
+                {"tool": "wait_for_screen", "arguments": {"text": "ready", "timeout_ms": 300}},
+                {"tool": "press_key", "arguments": {"keys": "enter"}},
+            ]}),
+        );
+        assert!(!batch.ok);
+        assert!(
+            batch.content.contains("Stopped at step 1 of 2"),
+            "{}",
+            batch.content
+        );
+        assert!(fake.actions().is_empty());
+    }
+
+    #[test]
+    fn waiting_for_a_region_sees_a_change_in_it_and_not_one_elsewhere() {
+        let (mut s, fake, _dir) = session(true);
+        let region = json!([10, 34, 200, 100]);
+        let early = s.call("wait_for_screen", &json!({"region": region}));
+        assert!(!early.ok && early.content.contains("take a screenshot first"));
+        assert!(s.call("screenshot", &json!({})).ok);
+        // Nothing changes.
+        let still = s.call(
+            "wait_for_screen",
+            &json!({"region": region, "timeout_ms": 300}),
+        );
+        assert!(!still.ok, "{}", still.content);
+        assert!(
+            still.content.contains("a change in the region"),
+            "{}",
+            still.content
+        );
+        // The change is in the field, not in the title bar.
+        let mut changed = fake.window(1).unwrap();
+        changed.text = "score 100".into();
+        fake.change_later(Duration::from_millis(200), changed);
+        let bar = s.call(
+            "wait_for_screen",
+            &json!({"region": [0, 0, 400, 20], "timeout_ms": 500}),
+        );
+        assert!(!bar.ok, "{}", bar.content);
+        // It counts from what the model last saw, so one that came before the wait does.
+        let wait = s.call("wait_for_screen", &json!({"region": region}));
+        assert!(wait.ok, "{}", wait.content);
+        assert!(
+            wait.content
+                .contains("The region from (10, 34) to (200, 100) changed"),
+            "{}",
+            wait.content
+        );
+        // The window was shown since, so the same change does not count again.
+        let again = s.call(
+            "wait_for_screen",
+            &json!({"region": region, "timeout_ms": 300}),
+        );
+        assert!(!again.ok, "{}", again.content);
+        let outside = s.call("wait_for_screen", &json!({"region": [900, 0, 990, 50]}));
+        assert!(outside.content.contains("outside the last screenshot"));
+        let wrong = s.call("wait_for_screen", &json!({"region": [1, 2]}));
+        assert!(wrong.content.contains("[left, top, right, bottom]"));
+    }
+
+    #[test]
+    fn an_action_can_show_just_a_part_of_the_window() {
+        let (mut s, fake, _dir) = session(true);
+        let part = json!([0, 0, 200, 150]);
+        // There has to be a screenshot to measure it in, and nothing is done without one.
+        let early = s.call("press_key", &json!({"keys": "tab", "zoom": part}));
+        assert!(!early.ok && fake.actions().is_empty(), "{}", early.content);
+        assert!(s.call("screenshot", &json!({})).ok);
+        let typed = s.call("type_text", &json!({"text": "hi", "zoom": part}));
+        assert!(typed.ok, "{}", typed.content);
+        assert_eq!(typed.extra["shown"], json!(Rect::new(100, 100, 200, 150)));
+        assert!(
+            typed.content.contains("The window now: Zoomed view of"),
+            "{}",
+            typed.content
+        );
+        let image = typed.image.expect("the part");
+        let shown = Frame::from_image_bytes(&image.bytes).unwrap();
+        assert_eq!((shown.width, shown.height), (200, 150));
+        assert_eq!(
+            typed.extra["timing"]["captures"], 2,
+            "no capture of its own"
+        );
+        // Clicks still use the full screenshot.
+        let click = s.call("click", &json!({"x": 300, "y": 200, "look": part}));
+        assert!(click.ok, "{}", click.content);
+        assert_eq!(last_click(&fake), (400, 300));
+        assert_eq!(click.extra["shown"], json!(Rect::new(100, 100, 200, 150)));
+        // A batch shows it at the end, and look: false shows nothing.
+        let batch = s.call(
+            "desktop_batch",
+            &json!({"actions": [
+                {"tool": "press_key", "arguments": {"keys": "tab"}},
+                {"tool": "press_key", "arguments": {"keys": "tab"}},
+            ], "zoom": part}),
+        );
+        assert_eq!(batch.extra["shown"], json!(Rect::new(100, 100, 200, 150)));
+        let quiet = s.call(
+            "press_key",
+            &json!({"keys": "tab", "zoom": part, "look": false}),
+        );
+        assert!(quiet.ok && quiet.image.is_none());
+        // One that is too small is refused before anything is done.
+        let actions = fake.actions().len();
+        let tiny = s.call("press_key", &json!({"keys": "tab", "zoom": [0, 0, 9, 9]}));
+        assert!(
+            !tiny.ok && tiny.content.contains("too small"),
+            "{}",
+            tiny.content
+        );
+        assert_eq!(fake.actions().len(), actions);
+        // The probes around a zoomed action are of the window it shows.
+        let args = json!({"keys": "tab", "zoom": part});
+        let before = s.probe_call("press_key", &args);
+        assert!(s.call("press_key", &args).ok);
+        let captures = fake.captures();
+        assert_eq!(s.probe_call("press_key", &args), before);
+        assert_eq!(fake.captures(), captures);
+    }
+
+    #[test]
+    fn a_zoom_that_no_longer_fits_shows_the_whole_window() {
+        let (mut s, fake, _dir) = session(true);
+        assert!(s.call("screenshot", &json!({})).ok);
+        let mut small = fake.window(1).unwrap();
+        small.info.bounds = Rect::new(100, 100, 200, 150);
+        fake.change_later(Duration::ZERO, small);
+        let key = s.call(
+            "press_key",
+            &json!({"keys": "tab", "zoom": [250, 160, 390, 290]}),
+        );
+        assert!(key.ok && key.image.is_some(), "{}", key.content);
+        assert!(
+            key.content.contains("not there any more"),
+            "{}",
+            key.content
+        );
+        assert_eq!(key.extra["shown"], json!(Rect::new(100, 100, 200, 150)));
+    }
+
+    #[test]
+    fn windows_with_the_same_title_are_told_apart_by_id() {
+        let (mut s, fake, _dir) = session_of(
+            vec![
+                FakeWindow::new(1, "Notes", Rect::new(100, 100, 400, 300)),
+                FakeWindow::new(2, "Notes", Rect::new(600, 100, 420, 320)),
+                FakeWindow::new(3, "Bank", Rect::new(1100, 100, 300, 300)),
+            ],
+            "notes",
+        );
+        let list = s.call("list_windows", &json!({}));
+        assert!(
+            list.content.contains("- window_id 1: \"Notes\"")
+                && list.content.contains("- window_id 2: \"Notes\"")
+                && !list.content.contains("Bank"),
+            "{}",
+            list.content
+        );
+        // The title alone is an error everywhere, and nothing is done.
+        for (tool, args) in [
+            ("screenshot", json!({})),
+            ("ui_tree", json!({})),
+            ("focus_window", json!({})),
+            ("close_window", json!({})),
+            ("wait_for_screen", json!({})),
+            ("wait_for_screen", json!({"text": "x"})),
+            ("press_key", json!({"keys": "tab"})),
+            ("type_text", json!({"text": "x"})),
+            (
+                "desktop_batch",
+                json!({"actions": [{"tool": "press_key", "arguments": {"keys": "tab"}}]}),
+            ),
+        ] {
+            let mut args = args;
+            args["window"] = json!("notes");
+            let reply = s.call(tool, &args);
+            assert!(
+                !reply.ok && reply.content.contains("fits 2 approved windows"),
+                "{tool}: {}",
+                reply.content
+            );
+        }
+        assert!(fake.actions().is_empty() && fake.closed().is_empty());
+        // The id is exact, for looking and for acting, though window 1 is in front.
+        let shot = s.call("screenshot", &json!({"window_id": 2}));
+        assert_eq!(shot.extra["area"], json!(Rect::new(600, 100, 420, 320)));
+        assert!(shot.content.contains("(window_id 2)"), "{}", shot.content);
+        let tree = s.call("ui_tree", &json!({"window_id": "2"}));
+        assert!(tree.ok, "{}", tree.content);
+        let typed = s.call("type_text", &json!({"text": "two", "window_id": 2}));
+        assert!(typed.ok, "{}", typed.content);
+        assert_eq!(typed.extra["area"], json!(Rect::new(600, 100, 420, 320)));
+        assert_eq!(
+            (fake.text_of(1), fake.text_of(2)),
+            (String::new(), "two".into())
+        );
+        let wait = s.call(
+            "wait_for_screen",
+            &json!({"text": "two", "window_id": 1, "timeout_ms": 300}),
+        );
+        assert!(!wait.ok, "the text is in window 2: {}", wait.content);
+        assert!(
+            s.call("wait_for_screen", &json!({"text": "two", "window_id": 2}))
+                .ok
+        );
+        // A point or an element of one window is not used on the other.
+        for args in [json!({"x": 20, "y": 60}), json!({"element": "e2"})] {
+            let mut args = args;
+            args["window_id"] = json!(1);
+            let wrong = s.call("click", &args);
+            assert!(
+                !wrong.ok && wrong.content.contains("not window 1"),
+                "{}",
+                wrong.content
+            );
+            args["window_id"] = json!(2);
+            assert!(s.call("click", &args).ok);
+        }
+        assert!(s.call("focus_window", &json!({"window_id": 1})).ok);
+        assert_eq!(s.pick(&Which::Front).unwrap().id, 1);
+        // An unapproved window is refused by id too, without saying what it is.
+        let bank = s.call("screenshot", &json!({"window_id": 3}));
+        assert!(
+            bank.refused() && !bank.content.contains("Bank"),
+            "{}",
+            bank.content
+        );
+        let gone = s.call("screenshot", &json!({"window_id": 77}));
+        assert!(
+            !gone.ok && gone.content.contains("list_windows"),
+            "{}",
+            gone.content
+        );
+        let wrong = s.call("press_key", &json!({"keys": "tab", "window_id": "notes"}));
+        assert!(
+            wrong.content.contains("has to be a number"),
+            "{}",
+            wrong.content
+        );
+        assert!(
+            s.call("close_window", &json!({"window_id": 2, "look": false}))
+                .ok
+        );
+        assert_eq!(fake.closed(), vec![(2, "two".to_string())]);
+    }
+
+    #[test]
+    fn a_batch_gives_its_window_to_steps_that_name_none() {
+        let windows = || {
+            vec![
+                FakeWindow::new(1, "Notes one", Rect::new(100, 100, 400, 300)),
+                FakeWindow::new(2, "Notes two", Rect::new(600, 100, 400, 300)),
+            ]
+        };
+        for window in [json!({"window": "two"}), json!({"window_id": 2})] {
+            let (mut s, fake, _dir) = session_of(windows(), "notes");
+            let mut args = window.clone();
+            args["actions"] = json!([
+                {"tool": "type_text", "arguments": {"text": "b"}},
+                {"tool": "type_text", "arguments": {"text": "a", "window_id": 1}},
+                {"tool": "type_text", "arguments": {"text": "c"}},
+            ]);
+            let batch = s.call("desktop_batch", &args);
+            assert!(batch.ok, "{}", batch.content);
+            assert_eq!(
+                (fake.text_of(1), fake.text_of(2)),
+                ("a".into(), "bc".into())
+            );
+            assert_eq!(batch.extra["area"], json!(Rect::new(600, 100, 400, 300)));
+        }
+        // Keys go to a dialog the window opened while it is in front.
+        let (mut s, fake, _dir) = session_of(windows(), "notes");
+        let mut dialog = FakeWindow::new(5, "Save as", Rect::new(650, 150, 200, 150));
+        dialog.info.owner = Some(2);
+        fake.change_later(Duration::ZERO, dialog);
+        let batch = s.call(
+            "desktop_batch",
+            &json!({"window_id": 2, "look": false, "actions": [
+                {"tool": "wait_for_screen", "arguments": {"element": "Done"}},
+                {"tool": "type_text", "arguments": {"text": "file.txt"}},
+            ]}),
+        );
+        assert!(batch.ok, "{}", batch.content);
+        assert_eq!(
+            (fake.text_of(5), fake.text_of(2)),
+            ("file.txt".into(), String::new())
+        );
+    }
+
+    fn text_line(text: &str, x: i32, y: i32) -> TextLine {
+        TextLine {
+            text: text.into(),
+            bounds: Rect::new(x, y, 120, 20),
+        }
+    }
+
+    /// A game on a monitor left of and above the primary one, with a title, a score, and
+    /// a button.
+    fn menu(score: &str) -> FakeWindow {
+        let mut game = FakeWindow::new(1, "Game", Rect::new(-900, -150, 800, 600));
+        game.drawn = vec![
+            text_line("Space Game", -800, -100),
+            text_line(score, -800, 200),
+            text_line("Quit", -400, 400),
+        ];
+        game
+    }
+
+    fn texts(s: &DesktopSession) -> Vec<(String, Rect)> {
+        let read = s.elements.iter().filter(|e| e.role == "text");
+        read.map(|e| (e.name.clone(), e.bounds.unwrap())).collect()
+    }
+
+    #[test]
+    fn localized_finds_and_waits_read_a_part_of_the_window_not_all_of_it() {
+        let (mut s, fake, _dir) = on_monitors(
+            vec![menu("Score 10")],
+            Approval::Title("game".into()),
+            "all",
+        );
+        assert!(s.call("screenshot", &json!({})).ok);
+        assert!(fake.text_reads().is_empty());
+        // A find in a region reads the region, on the first try, and gives real places.
+        let region = json!([480, 530, 640, 590]);
+        let found = s.call("ui_tree", &json!({"find": "quit", "region": region}));
+        assert!(found.content.contains("text \"Quit\""), "{}", found.content);
+        assert_eq!(
+            texts(&s),
+            vec![("Quit".into(), Rect::new(-400, 400, 120, 20))]
+        );
+        // So does a wait in one, for a text and for an element.
+        for (what, ok) in [("text", "quit"), ("element", "quit")] {
+            let mut args = json!({"region": region, "look": false});
+            args[what] = json!(ok);
+            let wait = s.call("wait_for_screen", &args);
+            assert!(wait.ok, "{}", wait.content);
+        }
+        // What is elsewhere in the window is not in the region.
+        let args = json!({"text": "score", "region": region, "timeout_ms": 300});
+        let elsewhere = s.call("wait_for_screen", &args);
+        assert!(!elsewhere.ok, "{}", elsewhere.content);
+        assert!(
+            elsewhere
+                .content
+                .contains("\"score\" in the region did not"),
+            "{}",
+            elsewhere.content
+        );
+        let reads = fake.text_reads();
+        assert_eq!(reads.len(), 4);
+        assert!(
+            reads.iter().all(|&(w, h)| w <= 210 && h <= 110),
+            "only the region and room around it: {reads:?}"
+        );
+        assert!(
+            s.call("click", &json!({"element": "quit", "look": false}))
+                .ok
+        );
+        assert_eq!(last_click(&fake), (-340, 410));
+    }
+
+    #[test]
+    fn a_wait_reads_again_only_the_rows_that_changed_and_gets_the_same_text() {
+        let (mut s, fake, _dir) = on_monitors(
+            vec![menu("Score 10")],
+            Approval::Title("game".into()),
+            "all",
+        );
+        fake.change_later(Duration::from_millis(250), menu("Score 25"));
+        let wait = s.call(
+            "wait_for_screen",
+            &json!({"text": "score 25", "look": false}),
+        );
+        assert!(wait.ok, "{}", wait.content);
+        let reads = fake.text_reads();
+        assert_eq!(reads[0], (800, 600), "there is nothing to go by at first");
+        assert_eq!(reads.len(), 2, "{reads:?}");
+        assert!(reads[1].0 == 800 && reads[1].1 <= 100, "{reads:?}");
+        // The lines are those a read of the whole window gives, in the same places.
+        let pieced = texts(&s);
+        assert_eq!(pieced.len(), 3);
+        let all = s.call("ui_tree", &json!({}));
+        assert!(all.ok, "{}", all.content);
+        assert_eq!(fake.text_reads().last(), Some(&(800, 600)));
+        assert_eq!(texts(&s), pieced);
+        // What only a line kept from before says is read again before it is believed.
+        let mut wrong = menu("Score 25");
+        wrong.text = "x".into();
+        fake.change_later(Duration::ZERO, wrong);
+        let text = s.text.as_mut().unwrap();
+        text.lines.push(text_line("Game over", -800, 100));
+        let args = json!({"text": "game over", "timeout_ms": 300, "look": false});
+        let stale = s.call("wait_for_screen", &args);
+        assert!(!stale.ok, "{}", stale.content);
+        assert_eq!(fake.text_reads().last(), Some(&(800, 600)));
+        // A find in a window that has not changed reads nothing.
+        let reads = fake.text_reads().len();
+        let found = s.call("ui_tree", &json!({"find": "score"}));
+        assert!(found.content.contains("Score 25"), "{}", found.content);
+        assert_eq!(fake.text_reads().len(), reads);
+        assert_eq!(texts(&s), pieced);
+    }
+
+    #[test]
+    fn pieced_together_text_drops_what_changed_and_keeps_cut_lines_whole() {
+        let line = |text: &str, y: i32| TextLine {
+            text: text.into(),
+            bounds: Rect::new(-90, y, 60, 20),
+        };
+        let kept = || ScreenText {
+            window: 1,
+            area: Rect::new(-100, -200, 400, 480),
+            rows: vec![0; 30],
+            lines: vec![line("one", -190), line("two", -100), line("six", 200)],
+            pieced: None,
+        };
+        // Row 7 runs from -88 to -72 and takes "two" with it, all of it.
+        let mut now = vec![0; 30];
+        now[7] = 1;
+        let mut text = kept();
+        let parts = text.stale_parts(&now).unwrap();
+        assert_eq!(parts, vec![(-100 - TEXT_MARGIN, -72 + TEXT_MARGIN)]);
+        // "one" cut by the margin is still the "one" that was kept.
+        text.add(vec![line("on", -184), line("2", -98)]);
+        let names =
+            |t: &ScreenText| -> Vec<String> { t.lines.iter().map(|l| l.text.clone()).collect() };
+        assert_eq!(names(&text), vec!["one", "2", "six"]);
+        // Another text there is not lost, whatever the old line's place was.
+        text.add(vec![line("new", 200)]);
+        assert!(names(&text).contains(&"new".to_string()));
+        // Nothing changed, and nearly everything did.
+        assert_eq!(kept().stale_parts(&[0; 30]), Some(Vec::new()));
+        assert_eq!(kept().stale_parts(&[1; 30]), None);
+        // A changed pixel changes the key of its rows alone.
+        let mut frame = Frame::solid(33, 40, [1, 2, 3, 255]);
+        let before = row_keys(&frame);
+        frame.fill(Rect::new(32, 17, 1, 1), [9, 9, 9, 255]);
+        let after = row_keys(&frame);
+        assert_eq!(before.len(), 3);
+        assert_eq!(
+            (before[0], before[2], before[1] == after[1]),
+            (after[0], after[2], false)
+        );
+    }
+
+    #[test]
+    fn a_tree_read_right_after_an_action_uses_the_frame_it_settled_on() {
+        let (mut s, fake, _dir) = on_monitors(
+            vec![menu("Score 10")],
+            Approval::Title("game".into()),
+            "all",
+        );
+        assert!(s.call("ui_tree", &json!({})).ok);
+        assert!(
+            s.call("press_key", &json!({"keys": "tab", "look": false}))
+                .ok
+        );
+        // As good as new, however slow the machine running this is.
+        s.left.as_mut().expect("kept for a tree read").1 = Instant::now();
+        let captures = fake.captures();
+        let tree = s.call("ui_tree", &json!({}));
+        assert!(tree.content.contains("Score 10"), "{}", tree.content);
+        assert_eq!(fake.captures(), captures);
+        // Once only, and not when it is old or the window has moved.
+        assert!(s.call("ui_tree", &json!({})).ok);
+        assert_eq!(fake.captures(), captures + 1);
+        for moved in [false, true] {
+            assert!(
+                s.call("press_key", &json!({"keys": "tab", "look": false}))
+                    .ok
+            );
+            let left = s.left.as_mut().unwrap();
+            left.1 = Instant::now();
+            if moved {
+                fake.move_window(1, Rect::new(-880, -150, 800, 600));
+            } else {
+                left.1 -= PROBE_REUSE;
+            }
+            let captures = fake.captures();
+            assert!(s.call("ui_tree", &json!({})).ok);
+            assert_eq!(fake.captures(), captures + 1, "moved: {moved}");
+        }
+    }
+
+    #[test]
+    fn a_zoom_is_read_to_a_model_that_takes_no_images() {
+        let (mut s, fake, _dir) = on_monitors(
+            vec![menu("Score 10")],
+            Approval::Title("game".into()),
+            "all",
+        );
+        s.set_images(false);
+        assert!(s.call("screenshot", &json!({})).ok);
+        let zoom = s.call(
+            "screenshot",
+            &json!({"x": 60, "y": 320, "width": 200, "height": 100}),
+        );
+        assert!(zoom.ok && zoom.image.is_none(), "{}", zoom.content);
+        assert!(
+            zoom.content.contains("\"Score 10\" at (160, 360)"),
+            "{}",
+            zoom.content
+        );
+        assert!(!zoom.content.contains("Quit"), "{}", zoom.content);
+        let reads = fake.text_reads();
+        assert!(reads.len() == 1 && reads[0].0 < 300, "{reads:?}");
+        // One that is shown is not read.
+        s.set_images(true);
+        let zoom = s.call(
+            "screenshot",
+            &json!({"x": 60, "y": 320, "width": 200, "height": 100}),
+        );
+        assert!(zoom.image.is_some());
+        assert_eq!(fake.text_reads().len(), 1);
     }
 }
