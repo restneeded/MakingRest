@@ -4,7 +4,7 @@ import { runMemoryCard } from "./memory";
 import { Timeline, nowLine, paneGrip, planPanel, setResultReader } from "./steps";
 import { h, clear, status, short, when, duration, toast, errorText, count, costText } from "../dom";
 import { modelPicker } from "../model-picker";
-import { changedGameDir, metricRows, resumeBudget, runLabel, spentLimits, type ResumeChanges, type RunMetrics } from "../run-state.ts";
+import { changedGameDir, metricRows, resumeBudget, runLabel, spentLimits, toolCallTotal, type ResumeChanges, type RunMetrics } from "../run-state.ts";
 import type { Provider } from "../api";
 import type { App } from "../main";
 
@@ -371,7 +371,7 @@ export function runView(app: App, id: string): HTMLElement {
     const m = s.metrics;
     // Time spent working: the hours a stopped run waited for its resume are not its own.
     const active = duration(m.active_ms + (running ? Math.max(0, Date.now() - s.last_event_ms) : 0));
-    const key = JSON.stringify([running, s.status, s.end, s.id, m.steps, m.tool_calls, active,
+    const key = JSON.stringify([running, s.status, s.end, s.id, m.steps, toolCallTotal(m), active,
       s.resumable, s.max_steps, s.max_wall_secs, s.game_dir, stopping, d.run_dir]);
     if (key === barKey) return;
     barKey = key;
@@ -379,7 +379,7 @@ export function runView(app: App, id: string): HTMLElement {
       h("div", { style: "display:flex;gap:calc(18px * var(--space));align-items:center;min-width:0" },
         status(running ? "running" : s.status, runLabel(s)),
         h("span.mono.mute", s.id),
-        h("span.mute", `${m.steps}${s.max_steps ? ` of ${s.max_steps}` : ""} steps \u00b7 ${m.tool_calls} tool calls \u00b7 ${active}`)),
+        h("span.mute", `${m.steps}${s.max_steps ? ` of ${s.max_steps}` : ""} steps \u00b7 ${toolCallTotal(m)} \u00b7 ${active}`)),
       h("div.head-actions",
         h("button.btn.btn-quiet", { onclick: () => api.openFolder(d.run_dir).catch((e) => toast(errorText(e), true)) }, "Folder"),
         h("button.btn.btn-quiet", {
@@ -674,6 +674,7 @@ export function runView(app: App, id: string): HTMLElement {
       detail = d;
       stamp = d.stamp;
       draft = d.draft;
+      steps.delegated = d.summary.metrics.delegated_tool_calls > 0;
       // A long run arrives a page at a time. Its events are added in slices with the
       // window let go between them, so it stays responsive and draws as it fills in.
       if (d.more || d.events.length > LOAD_SLICE) steps.loading = true;
