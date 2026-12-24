@@ -5,7 +5,7 @@ export interface ModelChoice { spec: string; name: string; note: string; }
 
 /** Models worth offering even before anything is configured. */
 export const KNOWN: ModelChoice[] = [
-  { spec: "openrouter:stealth/tinsel-alpha", name: "Tinsel Alpha", note: "free, through OpenRouter" },
+  { spec: "openrouter:google/gemma-4-31b-it:free", name: "Gemma 4 31B", note: "free, through OpenRouter" },
   { spec: "openrouter:minimax/minimax-m4", name: "MiniMax M4", note: "through OpenRouter" },
   { spec: "venice:qwen-4-max", name: "Qwen 4 Max", note: "through Venice" },
   { spec: "venice:venice-uncensored-1-2", name: "Venice Uncensored 1.2", note: "through Venice" },

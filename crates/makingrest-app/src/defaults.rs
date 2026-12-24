@@ -386,7 +386,7 @@ mod tests {
     fn defaults_are_written_into_the_existing_file() {
         let raw = "# my notes\ndefault_model = \"ollama:llama3.2\"\n\n[providers.work]\nkind = \"openai_compat\"\nbase_url = \"http://localhost:1234/v1\"\n";
         let d = Defaults {
-            model: Some("openrouter:stealth/tinsel-alpha".into()),
+            model: Some("openrouter:google/gemma-4-31b-it:free".into()),
             allow_control: true,
             apps: vec!["notepad.exe".into(), " ".into()],
             checks: vec!["cargo test".into()],
@@ -401,7 +401,7 @@ mod tests {
         let config = Config::parse(&text).unwrap();
         assert_eq!(
             config.default_model.as_deref(),
-            Some("openrouter:stealth/tinsel-alpha")
+            Some("openrouter:google/gemma-4-31b-it:free")
         );
         assert_eq!(config.run.allow_control, Some(true));
         assert_eq!(config.run.apps, ["notepad.exe"]);
