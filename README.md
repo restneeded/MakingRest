@@ -54,7 +54,7 @@ More: [goals and checks](docs/usage.md#goals-and-checks), [planner and executors
 | **Menus** | **Settings** |
 | ![Menu builder: bricks, a two-tab menu, and the inspector](docs/assets/app-menu.png) | ![Settings: display and models](docs/assets/app-settings.png) |
 
-[The app](docs/usage.md#the-desktop-app) shows the same runs as the command line. [Memory](docs/usage.md#memory) has Games, Notes, Runs, and Review tabs; see [game memory](docs/cheat-memory.md). Menus builds overlay menus with tabs, keybinds, and conditions.
+[The app](docs/usage.md#the-desktop-app) shows the same runs as the command line. [Memory](docs/usage.md#memory) has Games, Notes, and Runs tabs; see [game memory](docs/cheat-memory.md). Menus builds overlay menus with tabs, keybinds, and conditions.
 
 ## Models
 

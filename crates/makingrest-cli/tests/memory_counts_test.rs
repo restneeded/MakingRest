@@ -1,5 +1,4 @@
-//! The game numbers of `makingrest memory stats`. They come from the same reader as the
-//! app's Memory overview and review, whose tests expect the same counts for the same games.
+//! The game numbers of `makingrest memory stats`.
 
 use makingrest_bindb::BinaryDb;
 use makingrest_bindb::facts::{BinaryRow, FactWrite};
@@ -129,17 +128,24 @@ fn stats(state: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
+/// Nothing in the report is left for a person to do.
+fn assert_no_queue(text: &str) {
+    let lower = text.to_lowercase();
+    for word in ["to confirm", "review", "remaining", "proposed"] {
+        assert!(!lower.contains(word), "asks for a review: {word}\n{text}");
+    }
+}
+
 /// Checks the printed counts, and that they are what the shared reader says: current
-/// targets, their facts, the confirmed ones, stale facts, and facts to confirm.
-fn assert_counts(state: &Path, expected: [usize; 5]) {
-    let [targets, facts, confirmed, stale, to_confirm] = expected;
+/// targets, their facts, the confirmed ones, and stale facts.
+fn assert_counts(state: &Path, expected: [usize; 4]) {
+    let [targets, facts, confirmed, stale] = expected;
     let text = stats(state);
     let games = format!(
         "games: 2 profiles, {targets} current targets, {facts} current-target facts ({confirmed} confirmed), {stale} old-version facts,"
     );
     assert!(text.contains(&games), "expected {games}\n{text}");
-    let review = format!("facts to confirm: {to_confirm}\n");
-    assert!(text.contains(&review), "expected {review}\n{text}");
+    assert_no_queue(&text);
 
     let store = open(state);
     let memory = TargetMemory::new(&store, Some(&state.join("binary.db")));
@@ -149,7 +155,6 @@ fn assert_counts(state: &Path, expected: [usize; 5]) {
         current.facts.len(),
         current.confirmed(),
         current.stale,
-        current.to_confirm().total,
     ];
     assert_eq!(read, expected);
 }
@@ -159,13 +164,13 @@ fn stats_count_every_current_module_once() {
     let state = tempfile::tempdir().unwrap();
     let state = state.path();
     let (_, other) = seed_modules(state);
-    assert_counts(state, [4, 6, 3, 2, 3]);
+    assert_counts(state, [4, 6, 3, 2]);
 
     // The other game ships the same launcher.
     open(state)
         .game_assign_target(&LAUNCHER.repeat(32), &other, None)
         .unwrap();
-    assert_counts(state, [4, 6, 3, 2, 3]);
+    assert_counts(state, [4, 6, 3, 2]);
 
     // A stale confirmed fact moves from the confirmed to the stale ones, once.
     let store = open(state);
@@ -173,42 +178,39 @@ fn stats_count_every_current_module_once() {
     store
         .re_set_fact_state(launcher.unwrap()[0].id, "stale")
         .unwrap();
-    assert_counts(state, [4, 5, 2, 3, 3]);
+    assert_counts(state, [4, 5, 2, 3]);
 
     // A patch to one module takes its facts out and leaves the other modules alone.
     probe(&store, "c2", "C:\\Games\\Demo\\client.dll");
-    assert_counts(state, [4, 4, 2, 4, 2]);
+    assert_counts(state, [4, 4, 2, 4]);
 }
 
 #[test]
-fn stats_say_when_the_review_list_is_cut() {
+fn unconfirmed_facts_are_counted_and_found_but_never_queued() {
     let state = tempfile::tempdir().unwrap();
     let state = state.path();
     let store = open(state);
-    probe(&store, LAUNCHER, "C:\\Games\\Demo\\demo.exe");
+    let game = probe(&store, LAUNCHER, "C:\\Games\\Demo\\demo.exe");
     probe(&store, CLIENT, "C:\\Games\\Demo\\client.dll");
-    let mut last = 0;
     for i in 0..45 {
         let byte = if i % 2 == 0 { LAUNCHER } else { CLIENT };
         let (key, value) = (format!("Field.f{i:02}"), format!("+0x{i:x}"));
-        last = note(&store, byte, &key, &value, ReStatus::Observed);
+        note(&store, byte, &key, &value, ReStatus::Observed);
     }
     let text = stats(state);
-    assert!(
-        text.contains("facts to confirm: 45. Review list limited: 40 of 45 shown, 5 remaining.\n"),
-        "{text}"
-    );
-    // The cut is in the list only.
     assert!(
         text.contains("2 current targets, 45 current-target facts (0 confirmed)"),
         "{text}"
     );
+    assert_no_queue(&text);
 
-    store.re_set_fact_state(last, "confirm").unwrap();
-    let text = stats(state);
-    assert!(text.contains("40 of 44 shown, 4 remaining."), "{text}");
+    // A run finds one as it is, by what was seen and not by who approved it.
+    let memory = TargetMemory::new(&store, None);
+    let found = memory
+        .search_targets("Field.f44", Some(&game), None, 5)
+        .unwrap();
     assert!(
-        text.contains("45 current-target facts (1 confirmed)"),
-        "{text}"
+        found[0].contains("[observed] offset field.f44 = +0x2c"),
+        "{found:?}"
     );
 }

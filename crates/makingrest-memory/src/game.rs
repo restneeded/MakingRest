@@ -137,13 +137,6 @@ pub struct TargetFact {
     pub is_current: bool,
 }
 
-impl TargetFact {
-    /// Whether it states a place or shape in the binary, not a finding or a note.
-    pub fn is_structured(&self) -> bool {
-        is_structured_kind(&self.kind)
-    }
-}
-
 /// One crash linked to a game target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TargetCrash {

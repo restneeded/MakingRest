@@ -1,6 +1,6 @@
 //! What the Memory view, the card editor, and the run view's Memory card need from the
-//! memory store: projects, record actions, the project card and its layout, the Needs a
-//! look list, and what memory did in one run. Like `backend`, none of it depends on
+//! memory store: projects, record actions, the project card and its layout, and what memory
+//! did in one run. Like `backend`, none of it depends on
 //! Tauri. See "Settings, UI, and CLI" in docs/memory-v2.md.
 
 use crate::backend::{MemoryOut, open_memory, project_names};
@@ -8,20 +8,15 @@ use makingrest_bindb::BinaryDb;
 use makingrest_core::eventlog::{EventKind, scan_events};
 use makingrest_core::{bare_task, paths};
 use makingrest_memory::{
-    CardLayout, CardSection, CurrentFacts, GAME_BRIEF_TOKENS, GameBrief, GamePatch, GameProfile,
-    GameRecipe, GameSummary, GameTarget, InjectionPhase, MemoryStore, PlatformTag, ReTarget,
-    RecordId, RecordStatus, Scope, SqliteStore, TargetCrash, TargetFact, TargetMemory,
-    UnlinkedTarget, target_fact_from_db, target_fact_from_re,
+    CardLayout, CardSection, GAME_BRIEF_TOKENS, GameBrief, GamePatch, GameProfile, GameRecipe,
+    GameSummary, GameTarget, InjectionPhase, MemoryStore, PlatformTag, RecordId, Scope,
+    SqliteStore, TargetCrash, TargetFact, TargetMemory, target_fact_from_db, target_fact_from_re,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Contradictions at which a record shows under Needs a look.
-pub const REVIEW_CONTRADICTIONS: u32 = 2;
-/// Times a record misled a run before it shows under Needs a look.
-pub const REVIEW_MISLED: u32 = 2;
 /// Target facts and crashes one `memory_search` call shows a run at most.
 const RUN_SEARCH_LINES: usize = 5;
 
@@ -51,52 +46,6 @@ fn with_targets<R>(
 }
 
 // ----- games -----
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct OverviewOut {
-    pub games: usize,
-    pub current_targets: usize,
-    pub target_facts: usize,
-    pub confirmed_facts: usize,
-    pub stale_facts: usize,
-    pub open_crashes: usize,
-    pub recipes: usize,
-    pub live_lessons: usize,
-    pub review_count: usize,
-    pub state_db: String,
-    pub binary_db: String,
-    pub binary_db_present: bool,
-}
-
-pub fn memory_overview(state_dir: &Path) -> Result<OverviewOut, String> {
-    let state_db = open_memory(state_dir)?
-        .and_then(|s| s.path().map(|p| p.display().to_string()))
-        .unwrap_or_else(|| state_dir.join("memory.db").display().to_string());
-    let bin = binary_db_path(state_dir);
-    let binary_db_present = bin.is_file();
-    let games = memory_games(state_dir)?;
-    let live_lessons = open_memory(state_dir)?
-        .and_then(|store| store.health(None).ok())
-        .map(|h| (h.active + h.flagged) as usize)
-        .unwrap_or(0);
-    // The review already visits every current target. Reuse both its game summaries and
-    // that visit for the overview instead of evaluating the complete game set again.
-    let (review, current) = memory_review_with_games(state_dir, games.clone())?;
-    Ok(OverviewOut {
-        games: games.len(),
-        current_targets: current.targets,
-        target_facts: current.facts.len(),
-        confirmed_facts: current.confirmed(),
-        stale_facts: current.stale,
-        open_crashes: games.iter().map(|g| g.open_crashes).sum(),
-        recipes: games.iter().map(|g| g.recipes).sum(),
-        live_lessons,
-        review_count: review_total(&review),
-        state_db,
-        binary_db: bin.display().to_string(),
-        binary_db_present,
-    })
-}
 
 pub fn memory_games(state_dir: &Path) -> Result<Vec<GameSummary>, String> {
     Ok(with_targets(state_dir, |_store, memory| memory.games().map_err(err))?.unwrap_or_default())
@@ -221,36 +170,8 @@ pub struct GameDetailOut {
     pub stale_targets: usize,
 }
 
-pub fn memory_assign_target(state_dir: &Path, hash: &str, game: &str) -> Result<String, String> {
-    let fallback = binary_db_path(state_dir);
-    let db_bin = BinaryDb::open(&fallback).ok().and_then(|db| {
-        db.binaries()
-            .ok()?
-            .into_iter()
-            .find(|b| b.binary_id == hash)
-            .map(|b| {
-                let lower = b.path.to_ascii_lowercase();
-                let kind = if lower.ends_with(".exe") || lower.ends_with(".dll") {
-                    "pe"
-                } else {
-                    "binary"
-                };
-                ReTarget {
-                    hash: b.binary_id,
-                    path: b.path,
-                    kind: kind.into(),
-                    arch: b.arch,
-                    size: b.size,
-                }
-            })
-    });
-    let mut store = open_for_change(state_dir)?;
-    let profile = store
-        .game_assign_target(hash, game, db_bin.as_ref())
-        .map_err(err)?;
-    Ok(format!("Assigned target to {}.", profile.name))
-}
-
+/// Marks a fact stale or refuted: a correction a person may make. Nothing asks for one, and
+/// a fact is not confirmed here, only by evidence.
 pub fn memory_fact_update(
     state_dir: &Path,
     source: &str,
@@ -258,10 +179,9 @@ pub fn memory_fact_update(
     op: &str,
 ) -> Result<String, String> {
     let labels = match op {
-        "confirm" => "Confirmed fact.",
         "stale" => "Marked fact stale.",
         "refute" => "Refuted fact.",
-        _ => return Err(format!("`{op}` is not confirm, stale, or refute")),
+        _ => return Err(format!("`{op}` is not stale or refute")),
     };
     match source {
         "re" => {
@@ -466,12 +386,6 @@ pub fn memory_merge(state_dir: &Path, keep: u64, other: u64) -> Result<(), Strin
         .map_err(err)
 }
 
-/// Applies or dismisses a proposal to make a project lesson global.
-pub fn memory_proposal(state_dir: &Path, id: u64, accept: bool) -> Result<(), String> {
-    let mut store = open_for_change(state_dir)?;
-    store.settle_proposal(RecordId(id), accept).map_err(err)
-}
-
 // ----- the project card -----
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -594,132 +508,6 @@ pub fn memory_rescan(state_dir: &Path, project_id: &str) -> Result<String, Strin
         n("facts"),
         n("written"),
         n("confirmed")
-    ))
-}
-
-// ----- Needs a look -----
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ProposalOut {
-    pub record: MemoryOut,
-    /// The text the record would have as a global note.
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct ChangedImportOut {
-    pub path: String,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct ReviewOut {
-    pub flagged: Vec<MemoryOut>,
-    pub proposals: Vec<ProposalOut>,
-    /// Contradicted at least `REVIEW_CONTRADICTIONS` times.
-    pub contradicted: Vec<MemoryOut>,
-    /// Misled a run at least `REVIEW_MISLED` times.
-    pub misled: Vec<MemoryOut>,
-    pub changed_imports: Vec<ChangedImportOut>,
-    /// Games with stale facts or older target versions.
-    pub stale_games: Vec<GameSummary>,
-    /// Open or diagnosed crashes across every game.
-    pub open_crashes: Vec<TargetCrash>,
-    /// Targets in either DB that no game owns yet.
-    pub unlinked_targets: Vec<UnlinkedTarget>,
-    /// Observed or inferred structured facts on the current build of every module.
-    /// At most `REVIEW_FACTS` of them.
-    pub facts_to_confirm: Vec<TargetFact>,
-    /// How many there are, listed or not.
-    pub facts_to_confirm_total: usize,
-    /// Says that the list was cut and how many are left out, when it was.
-    pub facts_to_confirm_cutoff: Option<String>,
-}
-
-/// Everything that needs a look, with the facts to confirm that the list leaves out.
-pub(crate) fn review_total(r: &ReviewOut) -> usize {
-    r.flagged.len()
-        + r.proposals.len()
-        + r.contradicted.len()
-        + r.misled.len()
-        + r.changed_imports.len()
-        + r.stale_games.len()
-        + r.open_crashes.len()
-        + r.unlinked_targets.len()
-        + r.facts_to_confirm_total
-}
-
-pub fn memory_review(state_dir: &Path) -> Result<ReviewOut, String> {
-    memory_review_with_games(state_dir, None).map(|(review, _)| review)
-}
-
-/// Builds the review, returning the current facts it was made from for the overview.
-/// `game_rows` avoids repeating the expensive all-games evaluation.
-fn memory_review_with_games(
-    state_dir: &Path,
-    game_rows: impl Into<Option<Vec<GameSummary>>>,
-) -> Result<(ReviewOut, CurrentFacts), String> {
-    let Some(store) = open_memory(state_dir)? else {
-        return Ok((ReviewOut::default(), CurrentFacts::default()));
-    };
-    let names = project_names(&store);
-    let live = store.all(false).map_err(err)?;
-    let pick = |keep: &dyn Fn(&makingrest_memory::MemoryRecord) -> bool| {
-        live.iter()
-            .filter(|r| keep(r))
-            .map(|r| MemoryOut::new(r, &names))
-            .collect::<Vec<_>>()
-    };
-    let proposals = store
-        .global_proposals()
-        .map_err(err)?
-        .into_iter()
-        .filter_map(|(id, text)| {
-            store.get(id).ok().map(|r| ProposalOut {
-                record: MemoryOut::new(&r, &names),
-                text,
-            })
-        })
-        .collect();
-    let db_path = binary_db_path(state_dir);
-    let memory = TargetMemory::new(&store, Some(&db_path));
-    let games = match game_rows.into() {
-        Some(games) => games,
-        None => memory.games().map_err(err)?,
-    };
-    let stale_games: Vec<GameSummary> = games.iter().filter(|g| g.stale).cloned().collect();
-    let mut open_crashes = Vec::new();
-    for game in &games {
-        if game.open_crashes > 0 {
-            for crash in memory.crashes_for_game(&game.id).map_err(err)? {
-                if matches!(crash.fix_status.as_str(), "open" | "diagnosed") {
-                    open_crashes.push(crash);
-                }
-            }
-        }
-    }
-    let current = memory.current_facts().map_err(err)?;
-    let to_confirm = current.to_confirm();
-    Ok((
-        ReviewOut {
-            flagged: pick(&|r| r.status == RecordStatus::Flagged),
-            proposals,
-            contradicted: pick(&|r| r.contradictions >= REVIEW_CONTRADICTIONS),
-            misled: pick(&|r| r.feedback.misled >= REVIEW_MISLED),
-            changed_imports: store
-                .changed_imports()
-                .map_err(err)?
-                .into_iter()
-                .map(|(path, reason)| ChangedImportOut { path, reason })
-                .collect(),
-            stale_games,
-            open_crashes,
-            unlinked_targets: memory.unlinked_targets().map_err(err)?,
-            facts_to_confirm_total: to_confirm.total,
-            facts_to_confirm_cutoff: to_confirm.cutoff_label(),
-            facts_to_confirm: to_confirm.shown,
-        },
-        current,
     ))
 }
 
@@ -1098,8 +886,8 @@ mod tests {
     use crate::backend::{MEMORY_DB, memory_list};
     use makingrest_core::eventlog::{EventLog, JsonlEventLog};
     use makingrest_memory::{
-        Confidence, Evidence, FixOutcome, MemoryStore, Origin, Placed, PredictionOutcome,
-        ProjectIdentity, Proposed, RecordBody, RecordKind, RecordMeta, Source,
+        Confidence, Evidence, FixOutcome, MemoryStore, Origin, PredictionOutcome, ProjectIdentity,
+        RecordBody, RecordKind, RecordMeta, RecordStatus, Source,
     };
     use serde_json::json;
 
@@ -1169,7 +957,7 @@ mod tests {
     fn changes_need_a_store_and_looking_does_not_make_one() {
         let state = tempfile::tempdir().unwrap();
         assert!(memory_projects(state.path()).unwrap().is_empty());
-        assert!(memory_review(state.path()).unwrap().flagged.is_empty());
+        assert!(memory_games(state.path()).unwrap().is_empty());
         assert!(memory_update(state.path(), 1, "pin").is_err());
         assert!(!state.path().join(MEMORY_DB).exists());
     }
@@ -1285,7 +1073,7 @@ mod tests {
     }
 
     #[test]
-    fn needs_a_look_gathers_what_a_person_should_see() {
+    fn doubtful_notes_stay_in_the_list_with_their_label() {
         let s = seed();
         let dir = s.state.path();
         let [a, b, c] = s.ids;
@@ -1309,10 +1097,11 @@ mod tests {
                 store.note_feedback(RecordId(a), true, false).unwrap();
             }
         }
-        let review = memory_review(dir).unwrap();
-        assert!(review.misled.iter().any(|r| r.id == a));
-        assert!(review.contradicted.iter().any(|r| r.id == b));
-        assert!(review.flagged.iter().any(|r| r.id == c));
+        let notes = memory_playbook(dir, &PlaybookFilters::default()).unwrap();
+        let note = |id: u64| notes.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(note(a).misled, 2);
+        assert_eq!(note(b).contradictions, 2);
+        assert_eq!(note(c).status, "flagged");
     }
 
     #[test]
@@ -1367,61 +1156,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn proposals_apply_or_dismiss() {
-        let s = seed();
-        let dir = s.state.path();
-        let (a, b) = {
-            let mut store = open(&s);
-            let mut place = |run: &str, trigger: &str, action: &str| match store
-                .place(Proposed {
-                    run_id: run.into(),
-                    project_id: Some(s.project.clone()),
-                    game_id: None,
-                    target_hash: None,
-                    kind: RecordKind::Lesson,
-                    origin: Origin::SelfAdmission,
-                    topic: None,
-                    slot: None,
-                    trigger: trigger.into(),
-                    action: action.into(),
-                    why: None,
-                    paths: vec![],
-                    check: None,
-                    evidence: vec![],
-                })
-                .unwrap()
-            {
-                Placed::New(id) | Placed::Confirmed(id) => id,
-                other => panic!("{other:?}"),
-            };
-            let a = place(
-                "r1",
-                "quoting paths in a shell",
-                "wrap paths with spaces in quotes",
-            );
-            place(
-                "r2",
-                "quoting paths in a shell",
-                "wrap paths with spaces in quotes",
-            );
-            let b = place("r1", "reading a large log", "read the tail before the head");
-            place("r2", "reading a large log", "read the tail before the head");
-            let report = store.sweep(Some(&s.project), None).unwrap();
-            assert_eq!(report.proposals.len(), 2, "{report:?}");
-            (a.0, b.0)
-        };
-        assert_eq!(memory_review(dir).unwrap().proposals.len(), 2);
-        memory_proposal(dir, a, true).unwrap();
-        memory_proposal(dir, b, false).unwrap();
-        assert!(memory_review(dir).unwrap().proposals.is_empty());
-        assert_eq!(open(&s).get(RecordId(a)).unwrap().body.scope, Scope::Global);
-        assert!(matches!(
-            open(&s).get(RecordId(b)).unwrap().body.scope,
-            Scope::Project(_)
-        ));
-    }
-
     fn game_target(hash: &str, path: &str) -> makingrest_memory::ReTarget {
         makingrest_memory::ReTarget {
             hash: hash.into(),
@@ -1433,16 +1167,9 @@ mod tests {
     }
 
     #[test]
-    fn overview_and_games_work_with_no_memory_and_no_binary_db() {
+    fn games_work_with_no_memory_and_no_binary_db() {
         let state = tempfile::tempdir().unwrap();
-        let overview = memory_overview(state.path()).unwrap();
-        assert_eq!(overview.games, 0);
-        assert_eq!(overview.target_facts, 0);
-        assert!(!overview.binary_db_present);
         assert!(memory_games(state.path()).unwrap().is_empty());
-        let review = memory_review(state.path()).unwrap();
-        assert!(review.unlinked_targets.is_empty());
-        assert_eq!(review_total(&review), 0);
         assert!(!state.path().join(MEMORY_DB).exists());
         assert!(memory_game(state.path(), "nope").is_err());
     }
@@ -1506,9 +1233,6 @@ mod tests {
                 .iter()
                 .any(|f| f.stale && f.value == "+0x10 f32")
         );
-        let review_before_merge = memory_review(dir).unwrap();
-        assert_eq!(review_before_merge.stale_games.len(), 1);
-        assert!(!review_before_merge.facts_to_confirm.is_empty());
 
         let updated = memory_game_update(
             dir,
@@ -1541,13 +1265,10 @@ mod tests {
         let merged = memory_game_merge(dir, &game_id, &other_id).unwrap();
         assert_eq!(merged.targets.len(), 3);
         assert!(memory_games(dir).unwrap().iter().all(|g| g.id != other_id));
-
-        let review = memory_review(dir).unwrap();
-        assert_eq!(review.stale_games.len(), 1);
     }
 
     #[test]
-    fn facts_confirm_stale_refute_playbook_filters_and_target_assignment() {
+    fn facts_go_stale_or_refuted_and_playbook_filters() {
         let state = tempfile::tempdir().unwrap();
         let dir = state.path();
         let hash = "dd".repeat(32);
@@ -1613,14 +1334,15 @@ mod tests {
             let store = SqliteStore::open(dir.join(MEMORY_DB)).unwrap();
             store.re_facts(&hash, None, None, 10).unwrap()[0].id
         };
-        memory_fact_update(dir, "re", fact_id, "confirm").unwrap();
+        // Only evidence confirms a fact.
+        assert!(memory_fact_update(dir, "re", fact_id, "confirm").is_err());
         assert_eq!(
             SqliteStore::open(dir.join(MEMORY_DB))
                 .unwrap()
                 .re_facts(&hash, None, None, 10)
                 .unwrap()[0]
                 .status,
-            makingrest_memory::ReStatus::Confirmed
+            makingrest_memory::ReStatus::Observed
         );
         memory_fact_update(dir, "re", fact_id, "stale").unwrap();
         assert!(
@@ -1663,37 +1385,6 @@ mod tests {
         .unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].scope, "global");
-
-        // A non-executable target stays unlinked until assigned.
-        let loose = "ee".repeat(32);
-        {
-            let store = SqliteStore::open(dir.join(MEMORY_DB)).unwrap();
-            // A non-executable target stays unlinked until assigned.
-            store
-                .re_upsert_target_linked(
-                    &makingrest_memory::ReTarget {
-                        kind: "note".into(),
-                        ..game_target(&loose, "C:\\Games\\notes.md")
-                    },
-                    None,
-                )
-                .unwrap();
-        }
-        assert!(
-            memory_review(dir)
-                .unwrap()
-                .unlinked_targets
-                .iter()
-                .any(|t| t.hash == loose)
-        );
-        memory_assign_target(dir, &loose, "Demo Remastered").unwrap();
-        assert!(
-            !memory_review(dir)
-                .unwrap()
-                .unlinked_targets
-                .iter()
-                .any(|t| t.hash == loose)
-        );
     }
 
     #[test]
@@ -1736,10 +1427,10 @@ mod tests {
                 .unwrap();
             fact.id
         };
-        memory_fact_update(dir, "db", fact_id, "confirm").unwrap();
+        assert!(memory_fact_update(dir, "db", fact_id, "confirm").is_err());
         let db = BinaryDb::open(&db_path).unwrap();
         let fact = db.fact_by_id(fact_id).unwrap().unwrap();
-        assert_eq!(fact.status, FactStatus::Confirmed);
+        assert_eq!(fact.status, FactStatus::Inferred);
         memory_fact_update(dir, "db", fact_id, "stale").unwrap();
         let fact = db.fact_by_id(fact_id).unwrap().unwrap();
         assert!(fact.stale);
@@ -2176,157 +1867,39 @@ mod tests {
     }
 
     #[test]
-    fn counts_and_review_cover_what_a_run_sees_of_every_current_module() {
+    fn a_run_is_given_every_current_fact_without_a_person_confirming_any() {
         let state = tempfile::tempdir().unwrap();
         let dir = state.path();
         let game = seed_modules(dir);
-        // Another value for a fact that is not confirmed: a conflict, listed once.
+        // Another value for a fact that is not confirmed: a conflict, shown once.
         let client = "C:\\Games\\Demo\\client.dll";
         note_in_binary_db(dir, CLIENT, client, "Player.health", "+0xc1fa0b");
 
-        let overview = memory_overview(dir).unwrap();
-        let review = memory_review(dir).unwrap();
-        let listed: Vec<(&str, &str, bool)> = review
-            .facts_to_confirm
-            .iter()
-            .map(|f| (f.value.as_str(), &f.target_hash[..2], f.conflict))
-            .collect();
-        assert_eq!(
-            listed,
-            [
-                ("+0xa1fa0a", ASSEMBLY, false),
-                ("+0xa1fa06", ASSEMBLY, false),
-                ("+0xc1fa03", CLIENT, true),
-            ]
-        );
-        assert!(
-            review
-                .facts_to_confirm
-                .iter()
-                .all(|f| f.game_id.as_deref() == Some(game.as_str()))
-        );
-
-        // Two confirmed in this game, on the launcher and GameAssembly.dll, and one in the
-        // other. The refuted, stale, and replaced ones are in no count.
-        assert_eq!(overview.current_targets, 4);
-        assert_eq!(overview.confirmed_facts, 3);
-        assert_eq!(overview.target_facts, 6);
-        assert_eq!(overview.stale_facts, 2);
-        assert_eq!(
-            overview.target_facts,
-            overview.confirmed_facts + review.facts_to_confirm_total
-        );
-        assert_eq!(overview.review_count, review_total(&review));
-        assert_eq!(review.facts_to_confirm_cutoff, None);
-
-        // The brief of each game shows as many, and the listed ones among them.
-        let games = memory_games(dir).unwrap();
-        let mut in_briefs = 0;
-        for summary in &games {
+        for summary in memory_games(dir).unwrap() {
             let brief = memory_game_brief(dir, &summary.id, None, None, None).unwrap();
             assert_eq!(brief.facts_omitted, 0, "{}", brief.text);
             assert_eq!(brief.facts_included - brief.stale_included, summary.facts);
-            in_briefs += summary.facts;
-            for fact in &review.facts_to_confirm {
-                let here = fact.game_id.as_deref() == Some(summary.id.as_str());
-                assert_eq!(brief.text.contains(&fact.value), here, "{}", brief.text);
-            }
         }
-        assert_eq!(in_briefs, overview.target_facts);
-    }
+        let text = memory_game_brief(dir, &game, None, None, None)
+            .unwrap()
+            .text;
+        for line in [
+            "+0xa1fa0a (inferred, db) [gameassembly.dll a1a1a1a1]",
+            "+0xa1fa06 (observed, re) [gameassembly.dll a1a1a1a1]",
+            "+0xc1fa03 (observed, re) [client.dll c1c1c1c1] [conflict]",
+        ] {
+            assert!(text.contains(line), "missing {line}\n{text}");
+        }
+        assert!(!text.contains("+0xc1fa0b"), "{text}");
 
-    #[test]
-    fn counts_follow_a_patch_and_count_a_shared_build_once() {
-        let state = tempfile::tempdir().unwrap();
-        let dir = state.path();
-        let game = seed_modules(dir);
-        let count = || {
-            let o = memory_overview(dir).unwrap();
-            let listed = memory_review(dir).unwrap().facts_to_confirm.len();
-            [
-                o.current_targets,
-                o.target_facts,
-                o.confirmed_facts,
-                o.stale_facts,
-                listed,
-            ]
+        // Being used does not confirm them, and the profile still shows both sides.
+        let facts = memory_game(dir, &game).unwrap().facts;
+        let status = |value: &str| {
+            let fact = facts.iter().find(|f| f.value == value).unwrap();
+            (fact.status.as_str(), fact.conflict, fact.outranked)
         };
-        assert_eq!(count(), [4, 6, 3, 2, 3]);
-
-        // The other game ships the same launcher.
-        let games = memory_games(dir).unwrap();
-        let other = games.iter().find(|g| g.id != game).unwrap();
-        memory_assign_target(dir, &LAUNCHER.repeat(32), &other.id).unwrap();
-        let games = memory_games(dir).unwrap();
-        assert_eq!(games.iter().map(|g| g.facts).sum::<usize>(), 7);
-        assert_eq!(count(), [4, 6, 3, 2, 3]);
-
-        // A stale confirmed fact is no longer one of the confirmed.
-        let store = SqliteStore::open(dir.join(MEMORY_DB)).unwrap();
-        let launcher = store
-            .re_facts(&LAUNCHER.repeat(32), None, None, 10)
-            .unwrap();
-        memory_fact_update(dir, "re", launcher[0].id, "stale").unwrap();
-        assert_eq!(count(), [4, 5, 2, 3, 3]);
-
-        // A patch to one module takes its facts out and leaves the other modules alone.
-        store
-            .re_upsert_target_linked(
-                &game_target(&"c2".repeat(32), "C:\\Games\\Demo\\client.dll"),
-                None,
-            )
-            .unwrap();
-        assert_eq!(count(), [4, 4, 2, 4, 2]);
-    }
-
-    #[test]
-    fn a_cut_review_list_says_how_many_facts_remain() {
-        let state = tempfile::tempdir().unwrap();
-        let dir = state.path();
-        {
-            let store = SqliteStore::open(dir.join(MEMORY_DB)).unwrap();
-            for (byte, file) in [(LAUNCHER, "demo.exe"), (CLIENT, "client.dll")] {
-                let target = game_target(&byte.repeat(32), &format!("C:\\Games\\Demo\\{file}"));
-                store.re_upsert_target_linked(&target, None).unwrap();
-            }
-            for i in 0..45 {
-                let byte = if i % 2 == 0 { LAUNCHER } else { CLIENT };
-                store
-                    .re_note_fact(&makingrest_memory::NewFact {
-                        target_hash: &byte.repeat(32),
-                        kind: makingrest_memory::ReFactKind::Offset,
-                        key: &format!("Field.f{i:02}"),
-                        value: &format!("+0x{i:x}"),
-                        status: makingrest_memory::ReStatus::Observed,
-                        evidence_id: Some("ev_1"),
-                        run_id: None,
-                    })
-                    .unwrap();
-            }
-        }
-        let review = memory_review(dir).unwrap();
-        assert_eq!(review.facts_to_confirm.len(), 40);
-        assert_eq!(review.facts_to_confirm_total, 45);
-        assert_eq!(
-            review.facts_to_confirm_cutoff.as_deref(),
-            Some("Review list limited: 40 of 45 shown, 5 remaining.")
-        );
-        // The cut is in the list only; the badge counts every fact.
-        let overview = memory_overview(dir).unwrap();
-        assert_eq!(overview.review_count, 45);
-        assert_eq!((overview.target_facts, overview.confirmed_facts), (45, 0));
-
-        // Settling listed facts brings the rest in, and the badge counts down.
-        for (settled, fact) in review.facts_to_confirm[..5].iter().enumerate() {
-            memory_fact_update(dir, &fact.source, fact.id, "confirm").unwrap();
-            let listed = memory_review(dir).unwrap().facts_to_confirm;
-            assert_eq!(listed.len(), 40);
-            assert_eq!(listed[39].key, format!("field.f{}", 40 + settled));
-            assert_eq!(memory_overview(dir).unwrap().review_count, 44 - settled);
-        }
-        let next = memory_review(dir).unwrap();
-        assert_eq!(next.facts_to_confirm.len(), 40);
-        assert_eq!(next.facts_to_confirm_cutoff, None);
-        assert_eq!(next.facts_to_confirm.last().unwrap().key, "field.f44");
+        assert_eq!(status("+0xa1fa06"), ("observed", false, false));
+        assert_eq!(status("+0xc1fa03"), ("observed", true, false));
+        assert_eq!(status("+0xc1fa0b"), ("inferred", true, true));
     }
 }

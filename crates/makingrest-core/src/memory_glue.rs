@@ -1711,7 +1711,7 @@ fn sweep_fields(report: &SweepReport) -> Value {
         "retired": report.retired.iter().map(|(id, why)| json!({"record": id.0, "why": why})).collect::<Vec<_>>(),
         "capped": report.capped,
         "core": report.core,
-        "proposals": report.proposals.iter().map(|r| r.0).collect::<Vec<_>>(),
+        "promoted": report.promoted.iter().map(|r| r.0).collect::<Vec<_>>(),
         "rescan": report.rescan,
     })
 }

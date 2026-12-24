@@ -11,13 +11,6 @@ use crate::{
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-/// The meta key prefix the sweep writes global proposals under.
-const PROPOSAL_PREFIX: &str = "global_proposal:";
-/// The value a proposal gets once a person applied it.
-const PROPOSAL_APPLIED: &str = "applied";
-/// The value a proposal gets once a person said no.
-const PROPOSAL_DISMISSED: &str = "dismissed";
-
 /// A deleted or purged note, kept as its canonical key so the same note is not captured
 /// again from a later run.
 #[derive(Debug, Clone, PartialEq)]
@@ -244,43 +237,6 @@ impl SqliteStore {
             )
             .map_err(backend)?;
         Ok(tombstone)
-    }
-
-    /// Lessons the sweep proposed for global that a person has not settled yet, with the
-    /// text they would have once the project names are stripped.
-    pub fn global_proposals(&self) -> Result<Vec<(RecordId, String)>, MemoryError> {
-        let mut out = Vec::new();
-        for (key, text) in self.meta_with_prefix(PROPOSAL_PREFIX)? {
-            if text == PROPOSAL_APPLIED || text == PROPOSAL_DISMISSED {
-                continue;
-            }
-            let Ok(id) = key.trim_start_matches(PROPOSAL_PREFIX).parse::<u64>() else {
-                continue;
-            };
-            let Ok(record) = self.get(RecordId(id)) else {
-                continue;
-            };
-            if matches!(record.body.scope, Scope::Project(_) | Scope::Game(_))
-                && matches!(record.status, RecordStatus::Active | RecordStatus::Flagged)
-            {
-                out.push((RecordId(id), text));
-            }
-        }
-        Ok(out)
-    }
-
-    /// Applies a global proposal (moves the record to global) or dismisses it. Either
-    /// way the sweep does not propose it again.
-    pub fn settle_proposal(&mut self, id: RecordId, accept: bool) -> Result<(), MemoryError> {
-        if accept {
-            self.set_scope(id, Scope::Global)?;
-        }
-        let value = if accept {
-            PROPOSAL_APPLIED
-        } else {
-            PROPOSAL_DISMISSED
-        };
-        self.set_meta(&format!("{PROPOSAL_PREFIX}{}", id.0), value)
     }
 
     /// The `meta` rows whose key starts with `prefix`, as (key, value).

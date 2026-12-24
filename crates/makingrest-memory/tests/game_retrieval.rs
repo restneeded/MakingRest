@@ -3,8 +3,8 @@
 use makingrest_bindb::BinaryDb;
 use makingrest_bindb::facts::{BinaryRow, FactWrite};
 use makingrest_memory::{
-    CrashSignature, GAME_BRIEF_TOKENS, GameBrief, ManualClock, NewCrash, NewFact, REVIEW_FACTS,
-    ReFactKind, ReStatus, ReTarget, SqliteStore, TargetMemory,
+    CrashSignature, GAME_BRIEF_TOKENS, GameBrief, ManualClock, NewCrash, NewFact, ReFactKind,
+    ReStatus, ReTarget, SqliteStore, TargetMemory,
 };
 use makingrest_wbcore::source::{Provenance, Source as WbSource};
 use makingrest_wbcore::{Confidence as WbConfidence, FactStatus};
@@ -389,29 +389,39 @@ fn current_facts_cover_every_module_and_leave_out_what_no_longer_holds() {
     assert_eq!(current.facts.len(), 3, "{:?}", current.facts);
     assert_eq!(current.confirmed(), 2);
     assert_eq!(current.stale, 2);
-    let to_confirm = current.to_confirm();
-    assert_eq!(to_confirm.total, 1);
-    assert_eq!(to_confirm.shown[0].value, "+0xa2");
-    assert_eq!(to_confirm.cutoff_label(), None);
 }
 
 #[test]
-fn a_review_list_is_labeled_only_when_it_is_cut() {
+fn an_unconfirmed_fact_is_used_at_once_and_a_conflict_stays_open() {
     let f = Fixture::new();
-    let review = |f: &Fixture| {
-        let memory = TargetMemory::new(&f.store, None);
-        memory.current_facts().unwrap().to_confirm()
-    };
-    for i in 0..REVIEW_FACTS {
-        let byte = if i % 2 == 0 { LAUNCHER } else { CLIENT };
-        f.note(byte, &format!("Field.f{i:02}"), "+0x1", ReStatus::Observed);
-    }
-    assert_eq!(review(&f).cutoff_label(), None);
-    f.note(CLIENT, "Field.last", "+0x2", ReStatus::Observed);
-    let cut = review(&f);
-    assert_eq!((cut.shown.len(), cut.total), (40, 41));
-    assert_eq!(
-        cut.cutoff_label().unwrap(),
-        "Review list limited: 40 of 41 shown, 1 remaining."
+    let id = f.note(CLIENT, "Player.health", "+0xa2", ReStatus::Observed);
+    let brief = f.brief(None);
+    assert!(
+        brief.text.contains("player.health = +0xa2 (observed"),
+        "{}",
+        brief.text
     );
+
+    // Two confirmed values disagree: the newer one stands, and says that it is disputed.
+    f.note_from(
+        CLIENT,
+        "Player.health",
+        "+0xa2",
+        ReStatus::Confirmed,
+        "ev_1",
+    );
+    f.note_from(
+        CLIENT,
+        "Player.health",
+        "+0xa8",
+        ReStatus::Confirmed,
+        "ev_2",
+    );
+    let current = TargetMemory::new(&f.store, None).current_facts().unwrap();
+    assert_eq!(current.facts.len(), 1);
+    assert_eq!(current.facts[0].value, "+0xa8");
+    assert!(current.facts[0].conflict);
+    let history = f.store.re_fact_history(id).unwrap();
+    let values: Vec<_> = history.iter().map(|r| r.value.as_str()).collect();
+    assert_eq!(values, ["+0xa2", "+0xa2", "+0xa8"]);
 }

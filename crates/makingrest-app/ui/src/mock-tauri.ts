@@ -32,11 +32,6 @@ const menu: MenuTemplate = {
   ],
 };
 const menus = mockMenus([menu], settings.default_model);
-const emptyOverview = {
-  games: 0, current_targets: 0, target_facts: 0, confirmed_facts: 0, stale_facts: 0,
-  open_crashes: 0, recipes: 0, live_lessons: 0, review_count: 0,
-  state_db: "memory.db", binary_db: "binary.db", binary_db_present: false,
-};
 const tokens = {
   totals: { input: 0, output: 0, cached: 0, requests: 0, cost_micros: 0, unpriced: 0 },
   context_tokens: 0, context_limit: null, compact_at: null,
@@ -99,8 +94,6 @@ Object.assign(window, {
         case "settings": return settings;
         case "get_defaults": return defaults;
         case "memory_games": case "memory_projects": case "memory_list": return [];
-        case "memory_overview": return emptyOverview;
-        case "memory_review": return { flagged: [], proposals: [], contradicted: [], misled: [], changed_imports: [], stale_games: [], open_crashes: [], unlinked_targets: [], facts_to_confirm: [], facts_to_confirm_total: 0, facts_to_confirm_cutoff: null };
         case "list_models": return [];
         case "agent_status": return { paired: false, reachable: false };
         case "list_monitors": return [{ index: 0, name: "DISPLAY1", friendly_name: "Primary", id: "0", bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scale: 1, primary: true }];

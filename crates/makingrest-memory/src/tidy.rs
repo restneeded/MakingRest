@@ -4,13 +4,13 @@
 //! The sweep runs over one project's records, or over the global records: it normalizes
 //! legacy text, merges exact duplicates, re checks facts that carry a check, retires
 //! records that stopped earning their place, holds the store under its caps, counts core
-//! records, and proposes lessons for global. It never deletes: retiring and superseding
-//! keep history.
+//! records, and makes a lesson global once enough projects hold it. Nothing it finds waits
+//! for a person. It never deletes: retiring and superseding keep history.
 
 use crate::sqlite::{backend, half_life_days, insert_evidence, push_history, recency_factor};
 use crate::{
     CORE_RUNS, ChangeKind, CheckKind, Confidence, Evidence, Feedback, MemoryError, MemoryStore,
-    RecordId, RecordStatus, SqliteStore, canonical_key, ckey_tokens, redact,
+    RecordId, RecordStatus, Scope, SqliteStore, canonical_key, ckey_tokens, redact,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
@@ -36,17 +36,22 @@ pub const STALE_BELOW: f32 = 0.5;
 /// but are never retired by it.
 pub const PROJECT_CAP: usize = 300;
 pub const GLOBAL_CAP: usize = 100;
-/// A project lesson whose canonical key is in this many projects is proposed for global.
+/// A project lesson whose canonical key is live in this many projects becomes global.
 pub const GLOBAL_PROJECTS: i64 = 3;
-/// A lesson is only proposed for global once it held in this many distinct runs, so
-/// one run's guess is not offered to every project.
-pub const PROPOSE_AFTER_RUNS: u32 = 2;
+/// A lesson only becomes global once it held in this many distinct runs, so one run's
+/// guess is not given to every project.
+pub const GLOBAL_AFTER_RUNS: u32 = 2;
 /// How long a dropped candidate's key is remembered, so it can count as recurring.
 pub const RECURRENCE_DAYS: i64 = 30;
 
 const DAY_MS: i64 = 86_400_000;
 const LAST_TIDY: &str = "last_tidy";
 const CHECK_FAILED: &str = "check failed";
+/// The `meta` key, with the record's id, that says whether a lesson was made global.
+/// Older versions kept lessons here that waited for a person, with the proposed text as
+/// the value, and `dismissed` for those the person turned down.
+const GLOBAL_PREFIX: &str = "global_proposal:";
+const MADE_GLOBAL: &str = "applied";
 /// The start of the history reason written when a person's record wins a contradiction.
 pub(crate) const PERSON_KEPT: &str = "kept over runtime evidence because a person set it";
 const KEEPS_BEING_CONTRADICTED: &str = "this keeps being contradicted";
@@ -65,8 +70,8 @@ pub struct SweepReport {
     pub capped: u32,
     /// Live records confirmed in `CORE_RUNS` or more runs.
     pub core: u32,
-    /// Lessons proposed for global, waiting for a person.
-    pub proposals: Vec<RecordId>,
+    /// Lessons made global.
+    pub promoted: Vec<RecordId>,
     /// A fact's check failed twice, so the project should be scanned again.
     pub rescan: bool,
 }
@@ -77,7 +82,7 @@ impl SweepReport {
             && self.merged == 0
             && self.flagged.is_empty()
             && self.retired.is_empty()
-            && self.proposals.is_empty()
+            && self.promoted.is_empty()
             && !self.rescan
     }
 }
@@ -100,7 +105,6 @@ struct Row {
     last_used_at: Option<i64>,
     feedback: Feedback,
     check: Option<(CheckKind, String)>,
-    platforms: String,
     evidence: i64,
 }
 
@@ -331,8 +335,8 @@ impl SqliteStore {
     }
 
     /// A person's record met runtime evidence against it. The first time, the person
-    /// wins and the record is left as it is. A second time from another run flags it so
-    /// the person is asked. Returns true when it was flagged.
+    /// wins and the record is left as it is. A second time from another run flags it, so
+    /// runs see it as doubtful. Returns true when it was flagged.
     pub(crate) fn person_contradicted(
         &mut self,
         id: RecordId,
@@ -408,7 +412,7 @@ impl SqliteStore {
             "r.scope = 'global' AND ?1 IS NULL"
         };
         let sql = format!(
-            "SELECT r.id, r.kind, r.source, r.context, r.note, r.fingerprint IS NOT NULL, r.confidence, r.confirmations, r.status, r.pinned, r.ckey, r.distinct_runs, r.recency_at, r.last_used_at, r.shown, r.helped, r.misled, r.check_kind, r.check_arg, r.platforms, (SELECT COUNT(*) FROM evidence e WHERE e.record_id = r.id) FROM records r WHERE r.status IN ('active', 'flagged') AND {filter} ORDER BY r.id"
+            "SELECT r.id, r.kind, r.source, r.context, r.note, r.fingerprint IS NOT NULL, r.confidence, r.confirmations, r.status, r.pinned, r.ckey, r.distinct_runs, r.recency_at, r.last_used_at, r.shown, r.helped, r.misled, r.check_kind, r.check_arg, (SELECT COUNT(*) FROM evidence e WHERE e.record_id = r.id) FROM records r WHERE r.status IN ('active', 'flagged') AND {filter} ORDER BY r.id"
         );
         let mut stmt = self.conn.prepare(&sql).map_err(backend)?;
         let rows = stmt
@@ -440,8 +444,7 @@ impl SqliteStore {
                             misled: row.get::<_, i64>(16)?.max(0) as u32,
                         },
                         check: None,
-                        platforms: row.get(19)?,
-                        evidence: row.get(20)?,
+                        evidence: row.get(19)?,
                     },
                 ))
             })
@@ -526,7 +529,8 @@ impl SqliteStore {
         let mut rows = self.sweep_rows(project_id)?;
 
         // Normalize: every record gets a canonical key, and legacy text over the caps
-        // is cut at a sentence end and flagged for a look.
+        // is cut at a sentence end and flagged, since a part of it is gone. A later
+        // confirmation makes it active again.
         for row in &mut rows {
             let long = row.context.chars().count() > TRIGGER_CHARS
                 || row.note.chars().count() > ACTION_CHARS;
@@ -545,7 +549,7 @@ impl SqliteStore {
                         RecordId(row.id as u64),
                         RecordStatus::Flagged,
                         ChangeKind::Flagged,
-                        "the text was cut to fit; please look it over",
+                        "the text was cut to fit",
                     )?;
                     row.status = "flagged".into();
                     report.flagged.push(RecordId(row.id as u64));
@@ -717,42 +721,39 @@ impl SqliteStore {
 
         report.core = kept.iter().filter(|r| r.distinct_runs >= CORE_RUNS).count() as u32;
 
-        // Propose project lessons for global.
+        // Make a lesson global when enough projects came to it on their own. One that is
+        // doubtful, pinned to its project, or names something of its project stays there.
         if project_id.is_some() {
             let names = self.project_words()?;
             for row in kept.iter().filter(|r| {
                 r.kind == crate::RecordKind::Lesson
                     && r.source != "human"
-                    && r.distinct_runs >= PROPOSE_AFTER_RUNS
+                    && r.status == "active"
+                    && !r.pinned
+                    && r.distinct_runs >= GLOBAL_AFTER_RUNS
             }) {
-                let key = format!("global_proposal:{}", row.id);
-                if self.meta(&key)?.is_some() {
+                let Some(ckey) = &row.ckey else {
+                    continue;
+                };
+                if has_project_words(&format!("{} {}", row.context, row.note), &names)
+                    || sanitize_for_global(&row.note, &names).is_empty()
+                    || !self.may_go_global(ckey)?
+                {
                     continue;
                 }
-                let projects: i64 = match &row.ckey {
-                    Some(ckey) => self
-                        .conn
-                        .query_row(
-                            "SELECT COUNT(DISTINCT project_id) FROM records WHERE ckey = ?1 AND project_id IS NOT NULL AND status IN ('active', 'flagged')",
-                            params![ckey],
-                            |r| r.get(0),
-                        )
-                        .map_err(backend)?,
-                    None => 0,
-                };
-                let text = format!("{} {}", row.context, row.note);
-                let portable = !row.platforms.is_empty() && !has_project_words(&text, &names);
-                if projects >= GLOBAL_PROJECTS || portable {
-                    let proposal = format!(
-                        "{} -> {}",
-                        sanitize_for_global(&row.context, &names),
-                        sanitize_for_global(&row.note, &names)
-                    );
-                    self.set_meta(&key, &proposal)?;
-                    report.proposals.push(RecordId(row.id as u64));
-                }
+                let id = RecordId(row.id as u64);
+                self.set_scope(id, Scope::Global)?;
+                self.set_meta(&format!("{GLOBAL_PREFIX}{}", row.id), MADE_GLOBAL)?;
+                report.promoted.push(id);
             }
         }
+        // What an older version left waiting for a person is settled by the rule above.
+        self.conn
+            .execute(
+                "DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1 AND value NOT IN ('applied', 'dismissed')",
+                params![GLOBAL_PREFIX],
+            )
+            .map_err(backend)?;
 
         // Forget dropped candidate keys past the recurrence window.
         self.conn
@@ -763,6 +764,24 @@ impl SqliteStore {
             .map_err(backend)?;
         self.set_meta(LAST_TIDY, &now.to_string())?;
         Ok(report)
+    }
+
+    /// True when a lesson with this key is active in enough projects, and none of its
+    /// copies was made global, turned down, or deleted as a global note before. A person
+    /// who moved it back to its project is not overruled.
+    fn may_go_global(&self, ckey: &str) -> Result<bool, MemoryError> {
+        let (projects, settled): (i64, bool) = self
+            .conn
+            .query_row(
+                "SELECT (SELECT COUNT(DISTINCT project_id) FROM records
+                          WHERE ckey = ?1 AND project_id IS NOT NULL AND status = 'active'),
+                        EXISTS (SELECT 1 FROM records r JOIN meta m ON m.key = ?2 || r.id
+                          WHERE r.ckey = ?1 AND m.value IN ('applied', 'dismissed'))",
+                params![ckey, GLOBAL_PREFIX],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(backend)?;
+        Ok(projects >= GLOBAL_PROJECTS && !settled && !self.is_tombstoned(None, ckey)?)
     }
 
     fn last_flag_reason(&self, id: i64) -> Result<Option<String>, MemoryError> {
@@ -867,6 +886,104 @@ pub fn sanitize_for_global(text: &str, project_names: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Origin, PredictionOutcome, Proposed, RecordKind};
+
+    /// Writes the same lesson in each project, held in two runs. Returns the ids.
+    fn lesson_in(store: &mut SqliteStore, projects: &[&str], action: &str) -> Vec<RecordId> {
+        let mut ids = Vec::new();
+        for project in projects {
+            for run in ["r1", "r2"] {
+                let placed = store
+                    .place(Proposed {
+                        run_id: format!("{run}-{project}"),
+                        project_id: Some(project.to_string()),
+                        game_id: None,
+                        target_hash: None,
+                        kind: RecordKind::Lesson,
+                        origin: Origin::SelfAdmission,
+                        topic: None,
+                        slot: None,
+                        trigger: "working on this machine".into(),
+                        action: action.into(),
+                        why: None,
+                        paths: vec![],
+                        check: None,
+                        evidence: vec![],
+                    })
+                    .unwrap();
+                if run == "r1" {
+                    ids.push(placed.id());
+                }
+            }
+        }
+        ids
+    }
+
+    fn scope_of(store: &SqliteStore, id: RecordId) -> Scope {
+        store.get(id).unwrap().body.scope
+    }
+
+    #[test]
+    fn the_sweep_settles_what_waited_for_a_person() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let everywhere = lesson_in(&mut store, &["p1", "p2", "p3"], "quote paths with spaces");
+        let here = lesson_in(&mut store, &["p1"], "read the log tail first")[0];
+        // As an older version left them, waiting for a click.
+        for id in [everywhere[0], here] {
+            let key = format!("{GLOBAL_PREFIX}{}", id.0);
+            store.set_meta(&key, "a -> b").unwrap();
+        }
+
+        let report = store.sweep(Some("p1"), None).unwrap();
+        assert_eq!(report.promoted, [everywhere[0]], "{report:?}");
+        assert_eq!(scope_of(&store, everywhere[0]), Scope::Global);
+        // One project's lesson stays with it, in use, and nothing waits any more.
+        assert_eq!(scope_of(&store, here), Scope::Project("p1".into()));
+        assert_eq!(store.get(here).unwrap().status, RecordStatus::Active);
+        let rows = store.meta_with_prefix(GLOBAL_PREFIX).unwrap();
+        let settled = format!("{GLOBAL_PREFIX}{}", everywhere[0].0);
+        assert_eq!(rows, [(settled, MADE_GLOBAL.to_string())]);
+
+        // The copies do not follow it, and a person who moves it back is not overruled.
+        assert!(store.sweep(Some("p2"), None).unwrap().promoted.is_empty());
+        store
+            .set_scope(everywhere[0], Scope::Project("p1".into()))
+            .unwrap();
+        assert!(store.sweep(Some("p1"), None).unwrap().promoted.is_empty());
+    }
+
+    #[test]
+    fn a_doubtful_or_turned_down_lesson_does_not_go_global() {
+        let projects = ["p1", "p2", "p3"];
+        let mut store = SqliteStore::in_memory().unwrap();
+
+        let turned_down = lesson_in(&mut store, &projects, "quote paths with spaces");
+        let key = format!("{GLOBAL_PREFIX}{}", turned_down[1].0);
+        store.set_meta(&key, "dismissed").unwrap();
+
+        let doubtful = lesson_in(&mut store, &projects, "read the log tail first");
+        while store.get(doubtful[0]).unwrap().status == RecordStatus::Active {
+            store
+                .report_prediction(doubtful[0], PredictionOutcome::Contradicted, vec![])
+                .unwrap();
+        }
+        assert_eq!(
+            store.get(doubtful[0]).unwrap().status,
+            RecordStatus::Flagged
+        );
+
+        let pinned = lesson_in(&mut store, &projects, "close the editor before a rename");
+        for id in &pinned {
+            store.set_pinned(*id, true).unwrap();
+        }
+        lesson_in(&mut store, &projects, "run tools/setup.ps1 before anything");
+
+        for project in projects {
+            let report = store.sweep(Some(project), None).unwrap();
+            assert!(report.promoted.is_empty(), "{project}: {report:?}");
+        }
+        assert_eq!(store.meta_with_prefix(GLOBAL_PREFIX).unwrap().len(), 1);
+    }
 
     #[test]
     fn cutting_prefers_a_sentence_end_then_a_space() {

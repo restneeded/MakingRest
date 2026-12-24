@@ -8,7 +8,7 @@ Memory should make the next run on a project cheaper and better without growing 
 
 Narrowest first: run scratch (one run, 600 tokens), project records with `paths`, project, global. The narrower scope wins for the same `slot` or key. Game scopes sit beside these.
 
-A project is identified by its repository's first commit, else its `origin` URL, else its folder path. A project record never shows in another project. Moving one to global is proposed for a person to approve.
+A project is identified by its repository's first commit, else its `origin` URL, else its folder path. A project record never shows in another project. The sweep makes a lesson global by itself when it is active in three or more projects, held in two or more runs, and names no path or project. A lesson that is flagged, pinned, written by a person, or was turned down before stays where it is.
 
 ## Data model
 
