@@ -61,9 +61,9 @@ The Memory tab is rebuilt around four views:
 - **Games** (default): searchable game list and game detail with editable profile, target versions, **Run preview** (the exact brief text and token count, stale markers, omitted counts, and workspace card preview), **Facts** grouped by offsets/fields/bindings, signatures, structs/symbols, findings/notes with source and version filters, conflict badges, and Confirm / Stale / Refute actions, **Recipe & lessons**, **Crashes**, and **Runs** linked to the game. Profiles can be renamed, updated, or merged.
 - **Playbook**: the record browser with filters for game, scope, kind, topic, retired state, and search. It keeps all record actions (pin, edit, change scope including `game:<id>`, merge, retire, restore, delete, purge, history) and exposes the workspace card editor under the Workspace filter.
 - **Runs**: goal, game/mode/target, phase budget including Game, the injected game brief and a current preview, target facts and crashes saved, records shown with outcomes, candidates with fates, and records written. Rows open the game, fact, crash, record, or run.
-- **Needs a look**: stale game versions, open crashes, unlinked targets (one-click assign to an existing or new game), observed/inferred facts to confirm, flagged/contradicted/misled records, global proposals, and changed imports.
+- **Needs a look**: stale game versions, open crashes, unlinked targets (one-click assign to an existing or new game), observed/inferred facts to confirm (40 at a time, with the total and how many more remain), flagged/contradicted/misled records, global proposals, and changed imports.
 
-Header summary counts come from `memory_overview`. Current targets, target facts, and confirmed facts cover the current build of every module, by the same rules as the game brief and the facts to confirm: refuted, stale, and outranked facts do not count, and a fact whose sources conflict counts once. A **What a run sees** button previews any game's exact brief. Empty and error states explain what to do next, and the Games/Playbook layouts stack at narrow widths.
+Header summary counts come from `memory_overview`. Current targets, target facts, and confirmed facts cover the current build of every module, by the same rules as the game brief and the facts to confirm: refuted, stale, and outranked facts do not count, a fact whose sources conflict counts once, and so does a build that several games share. `memory stats` prints the same numbers. A **What a run sees** button previews any game's exact brief. Empty and error states explain what to do next, and the Games/Playbook layouts stack at narrow widths.
 
 ## CLI
 
@@ -79,7 +79,7 @@ makingrest memory note "Player hp is at +0x10" --game demo --topic target
 makingrest memory --add "build needs the external template" --game demo --topic recipe
 makingrest memory scope 12 game:demo
 makingrest memory why <run id>          # now includes the game brief and target facts/crashes saved
-makingrest memory stats                 # now includes games, targets, stale facts, crashes, recipes, and game tokens
+makingrest memory stats                 # now includes games, targets, facts to confirm, stale facts, crashes, recipes, and game tokens
 ```
 
 Run and resume accept `--game <id|name|hash>`.

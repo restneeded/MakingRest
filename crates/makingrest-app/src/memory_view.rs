@@ -75,7 +75,10 @@ pub fn memory_overview(state_dir: &Path) -> Result<OverviewOut, String> {
     let bin = binary_db_path(state_dir);
     let binary_db_present = bin.is_file();
     let games = memory_games(state_dir)?;
-    let current = with_targets(state_dir, CurrentFacts::read)?.unwrap_or_default();
+    let current = with_targets(state_dir, |_store, memory| {
+        memory.current_facts().map_err(err)
+    })?
+    .unwrap_or_default();
     let live_lessons = open_memory(state_dir)?
         .and_then(|store| store.health(None).ok())
         .map(|h| (h.active + h.flagged) as usize)
@@ -86,7 +89,7 @@ pub fn memory_overview(state_dir: &Path) -> Result<OverviewOut, String> {
         current_targets: current.targets,
         target_facts: current.facts.len(),
         confirmed_facts: current.confirmed(),
-        stale_facts: games.iter().map(|g| g.stale_facts).sum(),
+        stale_facts: current.stale,
         open_crashes: games.iter().map(|g| g.open_crashes).sum(),
         recipes: games.iter().map(|g| g.recipes).sum(),
         live_lessons,
@@ -654,7 +657,12 @@ pub struct ReviewOut {
     /// Targets in either DB that no game owns yet.
     pub unlinked_targets: Vec<UnlinkedTarget>,
     /// Observed or inferred structured facts on the current build of every module.
+    /// At most `REVIEW_FACTS` of them.
     pub facts_to_confirm: Vec<TargetFact>,
+    /// How many there are, listed or not.
+    pub facts_to_confirm_total: usize,
+    /// Says that the list was cut and how many are left out, when it was.
+    pub facts_to_confirm_cutoff: Option<String>,
 }
 
 pub(crate) fn review_total(r: &ReviewOut) -> usize {
@@ -667,71 +675,6 @@ pub(crate) fn review_total(r: &ReviewOut) -> usize {
         + r.open_crashes.len()
         + r.unlinked_targets.len()
         + r.facts_to_confirm.len()
-}
-
-/// Most facts to confirm shown under Needs a look.
-const REVIEW_FACTS: usize = 40;
-
-/// What holds now, over the current build of every module of every game. The overview counts
-/// these facts and Needs a look lists from them, so the two agree.
-#[derive(Default)]
-struct CurrentFacts {
-    /// Current builds. One that several games share counts once.
-    targets: usize,
-    /// Their facts by the rules of the game brief: none that is refuted, stale, or outranked.
-    /// Of facts that conflict, the one the brief shows is here.
-    facts: Vec<TargetFact>,
-}
-
-impl CurrentFacts {
-    fn read(store: &SqliteStore, memory: &TargetMemory<'_>) -> Result<Self, String> {
-        let mut current = Self::default();
-        for hash in store.all_game_target_hashes().map_err(err)? {
-            let held = store.game_targets_for_hash(&hash).map_err(err)?;
-            if !held.is_some_and(|(_, is_current)| is_current) {
-                continue;
-            }
-            current.targets += 1;
-            let facts = memory.facts_for_target(&hash).map_err(err)?;
-            current.facts.extend(
-                facts
-                    .into_iter()
-                    .filter(|f| !f.outranked && !f.stale && f.status != "refuted"),
-            );
-        }
-        Ok(current)
-    }
-
-    fn confirmed(&self) -> usize {
-        self.facts
-            .iter()
-            .filter(|f| f.status == "confirmed")
-            .count()
-    }
-
-    /// The structured facts nobody confirmed yet.
-    fn to_confirm(&self) -> Vec<TargetFact> {
-        let mut facts: Vec<TargetFact> = self
-            .facts
-            .iter()
-            .filter(|f| f.status != "confirmed")
-            .filter(|f| {
-                matches!(
-                    f.kind.as_str(),
-                    "offset" | "field" | "binding" | "signature" | "struct" | "symbol"
-                )
-            })
-            .cloned()
-            .collect();
-        facts.sort_by(|a, b| {
-            a.kind
-                .cmp(&b.kind)
-                .then_with(|| a.key.cmp(&b.key))
-                .then_with(|| a.source_id.cmp(&b.source_id))
-        });
-        facts.truncate(REVIEW_FACTS);
-        facts
-    }
 }
 
 pub fn memory_review(state_dir: &Path) -> Result<ReviewOut, String> {
@@ -773,6 +716,7 @@ pub fn memory_review(state_dir: &Path) -> Result<ReviewOut, String> {
             }
         }
     }
+    let to_confirm = memory.current_facts().map_err(err)?.to_confirm();
     Ok(ReviewOut {
         flagged: pick(&|r| r.status == RecordStatus::Flagged),
         proposals,
@@ -787,7 +731,9 @@ pub fn memory_review(state_dir: &Path) -> Result<ReviewOut, String> {
         stale_games,
         open_crashes,
         unlinked_targets: memory.unlinked_targets().map_err(err)?,
-        facts_to_confirm: CurrentFacts::read(&store, &memory)?.to_confirm(),
+        facts_to_confirm_total: to_confirm.total,
+        facts_to_confirm_cutoff: to_confirm.cutoff_label(),
+        facts_to_confirm: to_confirm.shown,
     })
 }
 
@@ -2268,9 +2214,10 @@ mod tests {
         assert_eq!(overview.stale_facts, 2);
         assert_eq!(
             overview.target_facts,
-            overview.confirmed_facts + review.facts_to_confirm.len()
+            overview.confirmed_facts + review.facts_to_confirm_total
         );
         assert_eq!(overview.review_count, review_total(&review));
+        assert_eq!(review.facts_to_confirm_cutoff, None);
 
         // The brief of each game shows as many, and the listed ones among them.
         let games = memory_games(dir).unwrap();
@@ -2296,9 +2243,15 @@ mod tests {
         let count = || {
             let o = memory_overview(dir).unwrap();
             let listed = memory_review(dir).unwrap().facts_to_confirm.len();
-            (o.current_targets, o.target_facts, o.confirmed_facts, listed)
+            [
+                o.current_targets,
+                o.target_facts,
+                o.confirmed_facts,
+                o.stale_facts,
+                listed,
+            ]
         };
-        assert_eq!(count(), (4, 6, 3, 3));
+        assert_eq!(count(), [4, 6, 3, 2, 3]);
 
         // The other game ships the same launcher.
         let games = memory_games(dir).unwrap();
@@ -2306,7 +2259,7 @@ mod tests {
         memory_assign_target(dir, &LAUNCHER.repeat(32), &other.id).unwrap();
         let games = memory_games(dir).unwrap();
         assert_eq!(games.iter().map(|g| g.facts).sum::<usize>(), 7);
-        assert_eq!(count(), (4, 6, 3, 3));
+        assert_eq!(count(), [4, 6, 3, 2, 3]);
 
         // A stale confirmed fact is no longer one of the confirmed.
         let store = SqliteStore::open(dir.join(MEMORY_DB)).unwrap();
@@ -2314,7 +2267,7 @@ mod tests {
             .re_facts(&LAUNCHER.repeat(32), None, None, 10)
             .unwrap();
         memory_fact_update(dir, "re", launcher[0].id, "stale").unwrap();
-        assert_eq!(count(), (4, 5, 2, 3));
+        assert_eq!(count(), [4, 5, 2, 3, 3]);
 
         // A patch to one module takes its facts out and leaves the other modules alone.
         store
@@ -2323,6 +2276,52 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(count(), (4, 4, 2, 2));
+        assert_eq!(count(), [4, 4, 2, 4, 2]);
+    }
+
+    #[test]
+    fn a_cut_review_list_says_how_many_facts_remain() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        {
+            let store = SqliteStore::open(dir.join(MEMORY_DB)).unwrap();
+            for (byte, file) in [(LAUNCHER, "demo.exe"), (CLIENT, "client.dll")] {
+                let target = game_target(&byte.repeat(32), &format!("C:\\Games\\Demo\\{file}"));
+                store.re_upsert_target_linked(&target, None).unwrap();
+            }
+            for i in 0..45 {
+                let byte = if i % 2 == 0 { LAUNCHER } else { CLIENT };
+                store
+                    .re_note_fact(&makingrest_memory::NewFact {
+                        target_hash: &byte.repeat(32),
+                        kind: makingrest_memory::ReFactKind::Offset,
+                        key: &format!("Field.f{i:02}"),
+                        value: &format!("+0x{i:x}"),
+                        status: makingrest_memory::ReStatus::Observed,
+                        evidence_id: Some("ev_1"),
+                        run_id: None,
+                    })
+                    .unwrap();
+            }
+        }
+        let review = memory_review(dir).unwrap();
+        assert_eq!(review.facts_to_confirm.len(), 40);
+        assert_eq!(review.facts_to_confirm_total, 45);
+        assert_eq!(
+            review.facts_to_confirm_cutoff.as_deref(),
+            Some("Review list limited: 40 of 45 shown, 5 remaining.")
+        );
+        // The cut is in the list only.
+        let overview = memory_overview(dir).unwrap();
+        assert_eq!((overview.target_facts, overview.confirmed_facts), (45, 0));
+
+        // Settling listed facts brings the rest in.
+        for fact in &review.facts_to_confirm[..5] {
+            memory_fact_update(dir, &fact.source, fact.id, "confirm").unwrap();
+        }
+        let next = memory_review(dir).unwrap();
+        assert_eq!(next.facts_to_confirm.len(), 40);
+        assert_eq!(next.facts_to_confirm_cutoff, None);
+        assert_eq!(next.facts_to_confirm.last().unwrap().key, "field.f44");
     }
 }

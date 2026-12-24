@@ -133,6 +133,8 @@ export interface MemoryReview {
   flagged: Memory[]; proposals: { record: Memory; text: string }[]; contradicted: Memory[]; misled: Memory[];
   changed_imports: { path: string; reason: string }[];
   stale_games: GameSummary[]; open_crashes: TargetCrash[]; unlinked_targets: UnlinkedTarget[]; facts_to_confirm: TargetFact[];
+  /** All of them, and a note when the list above leaves some out. */
+  facts_to_confirm_total: number; facts_to_confirm_cutoff: string | null;
 }
 export interface RunGameBrief {
   game: string; game_id: string | null; target_hash: string | null; tokens: number;

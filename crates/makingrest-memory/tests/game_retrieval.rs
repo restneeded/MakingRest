@@ -3,8 +3,8 @@
 use makingrest_bindb::BinaryDb;
 use makingrest_bindb::facts::{BinaryRow, FactWrite};
 use makingrest_memory::{
-    CrashSignature, GAME_BRIEF_TOKENS, GameBrief, ManualClock, NewCrash, NewFact, ReFactKind,
-    ReStatus, ReTarget, SqliteStore, TargetMemory,
+    CrashSignature, GAME_BRIEF_TOKENS, GameBrief, ManualClock, NewCrash, NewFact, REVIEW_FACTS,
+    ReFactKind, ReStatus, ReTarget, SqliteStore, TargetMemory,
 };
 use makingrest_wbcore::source::{Provenance, Source as WbSource};
 use makingrest_wbcore::{Confidence as WbConfidence, FactStatus};
@@ -371,4 +371,47 @@ fn binary_db_facts_of_other_modules_are_found_by_natural_words() {
         )
         .unwrap();
     assert!(lines[0].contains("+0xa2 (db) [client.dll"), "{lines:?}");
+}
+
+#[test]
+fn current_facts_cover_every_module_and_leave_out_what_no_longer_holds() {
+    let f = Fixture::new();
+    f.note(LAUNCHER, "Launcher.check", "+0xa0", ReStatus::Confirmed);
+    f.note(CLIENT, "Player.health", "+0xa2", ReStatus::Observed);
+    f.note(CLIENT, "Player.ammo", "+0xa3", ReStatus::Refuted);
+    f.note(CLIENT_OLD, "Player.health", "+0xa1", ReStatus::Confirmed);
+    f.note(OTHER_GAME, "Player.health", "+0xb1", ReStatus::Confirmed);
+    let stale = f.note(LAUNCHER, "Launcher.flags", "+0xa4", ReStatus::Confirmed);
+    f.store.re_set_fact_state(stale, "stale").unwrap();
+
+    let current = TargetMemory::new(&f.store, None).current_facts().unwrap();
+    assert_eq!(current.targets, 3, "the replaced client.dll is not one");
+    assert_eq!(current.facts.len(), 3, "{:?}", current.facts);
+    assert_eq!(current.confirmed(), 2);
+    assert_eq!(current.stale, 2);
+    let to_confirm = current.to_confirm();
+    assert_eq!(to_confirm.total, 1);
+    assert_eq!(to_confirm.shown[0].value, "+0xa2");
+    assert_eq!(to_confirm.cutoff_label(), None);
+}
+
+#[test]
+fn a_review_list_is_labeled_only_when_it_is_cut() {
+    let f = Fixture::new();
+    let review = |f: &Fixture| {
+        let memory = TargetMemory::new(&f.store, None);
+        memory.current_facts().unwrap().to_confirm()
+    };
+    for i in 0..REVIEW_FACTS {
+        let byte = if i % 2 == 0 { LAUNCHER } else { CLIENT };
+        f.note(byte, &format!("Field.f{i:02}"), "+0x1", ReStatus::Observed);
+    }
+    assert_eq!(review(&f).cutoff_label(), None);
+    f.note(CLIENT, "Field.last", "+0x2", ReStatus::Observed);
+    let cut = review(&f);
+    assert_eq!((cut.shown.len(), cut.total), (40, 41));
+    assert_eq!(
+        cut.cutoff_label().unwrap(),
+        "Review list limited: 40 of 41 shown, 1 remaining."
+    );
 }

@@ -38,6 +38,9 @@ pub(crate) struct MemoryStats {
     pub current_targets: usize,
     pub target_facts: usize,
     pub confirmed_facts: usize,
+    pub facts_to_confirm: usize,
+    /// Says that a review does not list all of them, when it does not.
+    pub review_cutoff: Option<String>,
     pub stale_facts: usize,
     pub open_crashes: usize,
     pub recipes: usize,
@@ -124,25 +127,14 @@ pub(crate) fn compute(
     let memory = TargetMemory::new(store, Some(&state_dir.join("binary.db")));
     let game_summaries = memory.games().map_err(|e| e.to_string())?;
     stats.games = game_summaries.len();
-    stats.current_targets = game_summaries
-        .iter()
-        .filter(|g| g.current_hash.is_some())
-        .count();
-    stats.target_facts = game_summaries.iter().map(|g| g.facts).sum();
-    stats.confirmed_facts = {
-        let mut confirmed = 0usize;
-        for game in &game_summaries {
-            if let Some(hash) = &game.current_hash {
-                for fact in memory.facts_for_target(hash).map_err(|e| e.to_string())? {
-                    if !fact.outranked && fact.status == "confirmed" {
-                        confirmed += 1;
-                    }
-                }
-            }
-        }
-        confirmed
-    };
-    stats.stale_facts = game_summaries.iter().map(|g| g.stale_facts).sum();
+    let current = memory.current_facts().map_err(|e| e.to_string())?;
+    let to_confirm = current.to_confirm();
+    stats.current_targets = current.targets;
+    stats.target_facts = current.facts.len();
+    stats.confirmed_facts = current.confirmed();
+    stats.facts_to_confirm = to_confirm.total;
+    stats.review_cutoff = to_confirm.cutoff_label();
+    stats.stale_facts = current.stale;
     stats.open_crashes = game_summaries.iter().map(|g| g.open_crashes).sum();
     stats.recipes = game_summaries.iter().map(|g| g.recipes).sum();
     Ok(stats)
@@ -213,6 +205,11 @@ pub(crate) fn render(stats: &MemoryStats, scope_label: &str) -> String {
         stats.recipes,
         GAME_BRIEF_TOKENS
     ));
+    out.push_str(&format!("facts to confirm: {}", stats.facts_to_confirm));
+    if let Some(cutoff) = &stats.review_cutoff {
+        out.push_str(&format!(". {cutoff}"));
+    }
+    out.push('\n');
     for (scope, n) in &h.by_scope {
         let parsed = Scope::from_db(scope);
         let named = match &parsed {
