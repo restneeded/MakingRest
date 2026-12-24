@@ -242,6 +242,31 @@ fn pairing_code_matches_on_both_sides_and_desktop_conformance_passes() {
 }
 
 #[test]
+fn every_remote_capture_is_a_new_look_at_the_screen() {
+    let _env = ENV_LOCK.lock().unwrap();
+    let mut fixture = Fixture::start(false, env!("CARGO_PKG_VERSION"));
+    // The agent's desktop would answer from its last frame for as long as this test runs,
+    // while the window goes on changing.
+    fixture.probe.keep_frames(Duration::from_secs(600));
+    fixture.probe.set_animating(true);
+    let ((first, second), _) = fixture.drive(|endpoint| {
+        let attempt = client::pair_begin(&endpoint).map_err(|e| e.to_string())?;
+        attempt
+            .wait_until_paired(Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        let pairing = attempt.save().map_err(|e| e.to_string())?;
+        let mut d = RemoteDesktop::connect(&endpoint, pairing).map_err(|e| e.to_string())?;
+        let window = CaptureTarget::Window(10);
+        // What a settle poll does: two looks in a row, compared by their hash.
+        let first = d.capture_fresh(&window).map_err(|e| e.to_string())?;
+        let second = d.capture_fresh(&window).map_err(|e| e.to_string())?;
+        Ok::<_, String>((first.frame.screen_hash(), second.frame.screen_hash()))
+    });
+    assert_ne!(first, second, "the second look got the first one's frame");
+    assert_eq!(fixture.probe.captures(), 2);
+}
+
+#[test]
 fn tls_smoke_handshake() {
     let server_identity = TlsIdentity::generate("server").unwrap();
     let server_fp = server_identity.fingerprint.clone();
