@@ -1,4 +1,4 @@
-// The layout contract, against the cases the overlay generator is to share.
+// The layout contract, against the cases shared with the overlay generator.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

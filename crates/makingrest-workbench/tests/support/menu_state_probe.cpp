@@ -76,7 +76,7 @@ static int check_modes(makingrest_menu::State& state) {
 }
 
 static int check_capture(makingrest_menu::State& state) {
-    click(40, 75);
+    click(180, 75);
     press('K');
     CHECK(!state.esp_key.is_active());
     frame();
@@ -88,7 +88,7 @@ static int check_capture(makingrest_menu::State& state) {
     CHECK(state.esp_key.is_active());
     release('K');
 
-    click(40, 75);
+    click(180, 75);
     press(VK_ESCAPE);
     frame();
     release(VK_ESCAPE);
@@ -97,15 +97,15 @@ static int check_capture(makingrest_menu::State& state) {
     release('J');
     CHECK(state.esp_key.key() == 'K');
 
-    click(40, 75);
-    click(40, 75); // a second click cancels as well
+    click(180, 75);
+    click(180, 75); // a second click cancels as well
     press('J');
     frame();
     release('J');
     CHECK(state.esp_key.key() == 'K');
 
     // Hiding the menu ends it, so the key that shows the menu again is not taken.
-    click(40, 75);
+    click(180, 75);
     makingrest_menu::close();
     frame();
     frame();
@@ -115,7 +115,7 @@ static int check_capture(makingrest_menu::State& state) {
     release(VK_INSERT);
     CHECK(state.esp_key.key() == 'K');
 
-    click(40, 115); // an `always` bind has no key to choose
+    click(180, 115); // an `always` bind has no key to choose
     press('J');
     frame();
     release('J');
