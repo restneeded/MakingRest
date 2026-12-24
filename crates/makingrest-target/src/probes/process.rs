@@ -1,9 +1,9 @@
 //! Process identity: pid, image path, architecture, start time, and binary hash.
 
 use makingrest_access::MemoryAccess;
-use makingrest_access::roots::process::{
-    ProcessRoot, is_alive, list_processes, process_image_path,
-};
+#[cfg(not(windows))]
+use makingrest_access::roots::process::is_alive;
+use makingrest_access::roots::process::{ProcessRoot, list_processes, process_image_path};
 use makingrest_wbcore::{BinaryId, TypedFailure, WbResult};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -25,11 +25,87 @@ pub struct ProcessTarget {
     pub pe_timestamp: Option<u32>,
 }
 
+/// One running process instance, held open. Windows does not give its pid to another
+/// process while the handle is open, so the pid keeps meaning this instance.
+#[derive(Debug)]
+pub struct PinnedProcess {
+    #[cfg(windows)]
+    handle: windows::Win32::Foundation::HANDLE,
+    start_time: Option<u64>,
+}
+
+impl PinnedProcess {
+    /// Holds the running process that has `pid` now. An exited process is not found.
+    pub fn open(pid: u32) -> WbResult<Self> {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{FILETIME, STILL_ACTIVE};
+            use windows::Win32::System::Threading::{
+                GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            };
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+                .map_err(|e| match (e.code().0 as u32) & 0xFFFF {
+                    // 87 = ERROR_INVALID_PARAMETER (no such process); 5 = access denied.
+                    87 => TypedFailure::process_not_found(pid),
+                    5 => TypedFailure::access_denied(pid),
+                    _ => TypedFailure::new(
+                        "ProcessOpenFailed",
+                        format!("could not open process {pid}: {e}"),
+                        "check the pid and try again",
+                    ),
+                })?;
+            // Owns the handle from here, so every early return closes it.
+            let mut pinned = Self {
+                handle,
+                start_time: None,
+            };
+            let mut code = 0u32;
+            let running = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok()
+                && code == STILL_ACTIVE.0 as u32;
+            if !running {
+                return Err(TypedFailure::process_not_found(pid));
+            }
+            let mut creation = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            if unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }
+                .is_ok()
+            {
+                pinned.start_time = Some(
+                    u64::from(creation.dwLowDateTime) | (u64::from(creation.dwHighDateTime) << 32),
+                );
+            }
+            Ok(pinned)
+        }
+        #[cfg(not(windows))]
+        {
+            if !is_alive(pid) {
+                return Err(TypedFailure::process_not_found(pid));
+            }
+            Ok(Self { start_time: None })
+        }
+    }
+
+    /// When this instance started, which tells it apart from a later owner of the pid.
+    pub fn start_time(&self) -> Option<u64> {
+        self.start_time
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PinnedProcess {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
 /// Probes a process by pid. Image hashing reads the file on disk, not target memory.
 pub fn probe_process(pid: u32) -> WbResult<ProcessTarget> {
-    if !is_alive(pid) {
-        return Err(TypedFailure::process_not_found(pid));
-    }
+    // Held until the end so the image, hash, and start time all describe one instance.
+    let pinned = PinnedProcess::open(pid)?;
     let image_path = process_image_path(pid).map_err(|e| {
         if e.code == "ImageUnreadable" {
             TypedFailure::new(
@@ -68,7 +144,7 @@ pub fn probe_process(pid: u32) -> WbResult<ProcessTarget> {
         pid,
         name,
         image_path,
-        start_time: process_start_time(pid),
+        start_time: pinned.start_time(),
         arch: pe
             .as_ref()
             .map(|p| arch_name(p.machine).to_string())
@@ -161,38 +237,6 @@ pub(crate) fn arch_name(machine: u16) -> &'static str {
     }
 }
 
-fn process_start_time(pid: u32) -> Option<u64> {
-    #[cfg(windows)]
-    {
-        use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::System::Threading::{
-            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-        let mut creation = windows::Win32::Foundation::FILETIME::default();
-        let mut exit = windows::Win32::Foundation::FILETIME::default();
-        let mut kernel = windows::Win32::Foundation::FILETIME::default();
-        let mut user = windows::Win32::Foundation::FILETIME::default();
-        let ok =
-            unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }
-                .is_ok();
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        if ok {
-            return Some(
-                u64::from(creation.dwLowDateTime) | (u64::from(creation.dwHighDateTime) << 32),
-            );
-        }
-        None
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = pid;
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +252,17 @@ mod tests {
         let hash = BinaryId::of_file(Path::new(&target.image_path)).unwrap();
         assert_eq!(target.binary_id, hash.0);
         assert!(target.size > 0);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_pinned_process_reports_the_start_time_the_probe_saved() {
+        let pid = std::process::id();
+        let pinned = PinnedProcess::open(pid).unwrap();
+        assert!(pinned.start_time().is_some());
+        assert_eq!(pinned.start_time(), probe_process(pid).unwrap().start_time);
+        let err = PinnedProcess::open(0xFFF0_0000).unwrap_err();
+        assert_eq!(err.code, "ProcessNotFound");
     }
 
     #[test]

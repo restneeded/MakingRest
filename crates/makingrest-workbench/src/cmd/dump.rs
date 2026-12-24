@@ -161,6 +161,8 @@ fn run_target(
 ) -> Result<ExitCode, TypedFailure> {
     let session = common::load_session().ok().flatten();
     let mut pid = pid_override;
+    // The session's pid is only checked if the dumper is going to use it.
+    let mut saved = None;
     let binary_id: Option<String>;
     if let Some(pid_value) = pid {
         let t = makingrest_target::probe_process(pid_value)?;
@@ -175,11 +177,7 @@ fn run_target(
         binary_id = common::binary_arg(Some(target), None)?;
     } else {
         binary_id = common::binary_arg(None, session.as_ref())?;
-        if pid.is_none() {
-            pid = session
-                .as_ref()
-                .and_then(|s| s.process.as_ref().map(|p| p.pid));
-        }
+        saved = session.as_ref().and_then(|s| s.process.as_ref());
     }
     let Some(binary_id) = binary_id.or_else(|| {
         session
@@ -216,6 +214,11 @@ fn run_target(
             "fix": "import an engine dump with `makingrest-wb dump import <file>`; raw scans and the CE bridge still work",
         }))?;
         return Ok(ExitCode::SUCCESS);
+    }
+    if pid.is_none()
+        && let Some(process) = saved
+    {
+        pid = Some(common::verify_session_process(process)?);
     }
     let Some(pid) = pid else {
         return Err(TypedFailure::new(

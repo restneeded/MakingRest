@@ -13,5 +13,5 @@ pub use probes::anticheat::{
 pub use probes::arch::{Arch, probe_arch};
 pub use probes::capture::{CaptureDevice, probe_capture};
 pub use probes::cheat_engine::{CheatEngineStatus, probe_cheat_engine};
-pub use probes::process::{ProcessTarget, find_target, probe_process};
+pub use probes::process::{PinnedProcess, ProcessTarget, find_target, probe_process};
 pub use report::{EnvironmentReport, ProbeField, ProbeState, probe_environment};
