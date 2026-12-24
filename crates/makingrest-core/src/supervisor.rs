@@ -40,15 +40,16 @@ use crate::eventlog::{Event, EventKind, EventLog, EventLogError};
 use crate::finish_audit::{self, Audit, Catalog, NEEDS_PERSON};
 use crate::inbox;
 use crate::memory_glue::{
-    self, BRIEF_RECORDS, CARRY_TOKENS, CaptureState, CarryInput, Ctx, GOAL_RECORDS, GOAL_TOKENS,
-    LEARNED_AFTER, MemoryCapture, ModelReflector, PULL_RECORDS, PULL_TOKENS, STEP_RECORDS,
-    TOUCHED_STEPS, carry_block, curate_checkpoint, curate_run_end, injected_event, memory_note,
+    self, ACTION_CHARS, BRIEF_RECORDS, CARRY_HEADER, CARRY_HEADER_EMPTY, CARRY_TOKENS,
+    CaptureState, CarryInput, Ctx, GOAL_RECORDS, GOAL_TOKENS, LEARNED_AFTER, MemoryCapture,
+    ModelReflector, PULL_RECORDS, PULL_TOKENS, STEP_RECORDS, TOUCHED_STEPS, carry_block,
+    curate_checkpoint, curate_run_end, injected_event, memory_note,
 };
 use crate::parallel::{
     self, COLLECT_TOOL, ExecutorLaunch, Follower, Job, JobExecutor, Launcher, MAX_PARALLEL,
     PARALLEL_TOOL, STATUS_TOOL,
 };
-use crate::replay::{png_data_url, replay, unanswered_calls};
+use crate::replay::{GAME_BRIEF_AGAIN, drop_game_briefs, png_data_url, replay, unanswered_calls};
 use crate::stuck::{EXECUTOR_LADDER, Ladder, Rung, StuckConfig, StuckSignal, StuckState};
 use crate::tokens::{compaction_threshold, estimate_request};
 use crate::usage::{TokenTotals, totals_from_events};
@@ -873,12 +874,12 @@ const STUCK_CHECK_INS: u32 = 2;
 fn runtime_specs(with_checks: bool) -> Vec<ToolSpec> {
     let mut specs = vec![ToolSpec {
         name: NOTE_TOOL.into(),
-        description: "Save a note to long term memory, such as a fix that worked, a fact about this project or machine, a cheat fact about the active game (offset, signature, engine, anti-cheat), a build/launch/verify recipe step, or something that does not work. Notes start as claims and gain or lose confidence as later steps agree or disagree with them. Valid `kind` values: lesson, fact, failure, preference, decision. Valid `topic` values: command, layout, convention, gotcha, decision, preference, process, target, engine, anti_cheat, recipe, menu, tooling.".into(),
+        description: "Save a note to long term memory, or with kind scratch keep a short working note for this run only. Save such things as a fix that worked, a fact about this project or machine, a cheat fact about the active game (offset, signature, engine, anti-cheat), a build/launch/verify recipe step, or something that does not work. Notes start as claims and gain or lose confidence as later steps agree or disagree with them. Valid `kind` values: lesson, fact, failure, preference, decision, scratch. Valid `topic` values: command, layout, convention, gotcha, decision, preference, process, target, engine, anti_cheat, recipe, menu, tooling.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["lesson", "fact", "failure", "preference", "decision"], "description": "lesson: in this situation, do this. fact: something stable about the project, game, or machine. failure: something that does not work. preference: how the person wants things done. decision: a choice with its reason."},
-                "text": {"type": "string", "description": "The note, in one or two sentences."},
+                "kind": {"type": "string", "enum": ["lesson", "fact", "failure", "preference", "decision", "scratch"], "description": "lesson: in this situation, do this. fact: something stable about the project, game, or machine. failure: something that does not work. preference: how the person wants things done. decision: a choice with its reason. scratch: where the work stands or what to do next, kept in view for this run when the conversation is compacted, and not saved to long term memory."},
+                "text": {"type": "string", "description": format!("The note, in one or two sentences. A scratch note holds at most {ACTION_CHARS} characters; send a longer one as several.")},
                 "topic": {"type": "string", "enum": ["command", "layout", "convention", "gotcha", "decision", "preference", "process", "target", "engine", "anti_cheat", "recipe", "menu", "tooling"], "description": "What the note is about."},
                 "scope": {"type": "string", "enum": ["project", "game", "global"], "description": "game for notes about the active game (the default when one is active), project for this workspace folder, or global for notes that hold everywhere."}
             },
@@ -2110,9 +2111,6 @@ pub fn resume_run(
     }
     let mut sup = Supervisor::new(services, run_id, contract, settings, state);
     sup.update_active_target()?;
-    if sup.maybe_inject_game_brief(GAME_BRIEF_TOKENS)?.is_none() {
-        sup.correct_game_brief()?;
-    }
     let replayed = replay(events, &sup.system);
     sup.messages = replayed.messages;
     sup.steps = replayed.steps;
@@ -2148,6 +2146,8 @@ pub fn resume_run(
             json!({"action": "derived", "requirements": sup.contract.requirements}),
         )?;
     }
+    // After the resume is logged, so the time the run was stopped does not count as its own.
+    sup.refresh_replayed_memory(&replayed.runtime)?;
     for call in &replayed.interrupted {
         sup.answer(
             sup.steps,
@@ -3191,18 +3191,67 @@ impl<'a> Supervisor<'a> {
         Ok(())
     }
 
-    /// On a resume, shows the game brief again when the store changed since the run last
-    /// showed it. The conversation that comes back still has the old one.
-    fn correct_game_brief(&mut self) -> Result<(), SupervisorError> {
-        let Some(brief) = self.live_game_brief()? else {
-            return Ok(());
+    /// On a resume, makes the game memory in the conversation that came back what the store
+    /// has now. Old game briefs are taken out of the messages at `runtime`, whichever
+    /// session, target, or reset they are from, and the block a reset carried over is
+    /// built again. The current brief is then shown, unless a copy of it is still there.
+    /// Every other message stays as it was, and so does the log.
+    fn refresh_replayed_memory(&mut self, runtime: &[usize]) -> Result<(), SupervisorError> {
+        let shown = self.state.game_brief.clone();
+        let mut in_view = self.maybe_inject_game_brief(GAME_BRIEF_TOKENS)?.is_some();
+        let live = if in_view {
+            None
+        } else {
+            self.live_game_brief()?.filter(|b| !b.text.is_empty())
         };
-        if self.state.game_brief.as_deref() == Some(brief.text.as_str()) {
-            return Ok(());
+        if !in_view {
+            self.state.game_brief = live.as_ref().map(|brief| brief.text.clone());
         }
-        let mut note = String::from(
-            "Game memory changed since this run last showed it. Use this in place of every earlier copy.",
-        );
+        let current = self.state.game_brief.clone();
+        let budgets = self.settings.memory.budgets;
+        let carried = self.live_carry(budgets.compaction.max(budgets.stuck))?;
+
+        let mut dropped = 0;
+        let mut carry_rebuilt = false;
+        // Newest first, so of several current copies the last one stays.
+        for &index in runtime.iter().rev() {
+            let Some(ContentPart::Text(text)) = self.messages[index].content.first_mut() else {
+                continue;
+            };
+            if text.starts_with(CARRY_HEADER) {
+                in_view |= shown == current;
+                let now = if carried.is_empty() {
+                    CARRY_HEADER_EMPTY
+                } else {
+                    carried.text.as_str()
+                };
+                if text != now {
+                    *text = now.to_string();
+                    carry_rebuilt = true;
+                }
+                continue;
+            }
+            let keep = current.as_deref().filter(|_| !in_view);
+            let (gone, stayed) = drop_game_briefs(text, keep);
+            dropped += gone;
+            in_view |= stayed;
+        }
+        if dropped > 0 || carry_rebuilt {
+            self.event(
+                EventKind::Memory,
+                json!({"step": self.steps, "action": "game_brief_refreshed", "dropped": dropped, "carry_rebuilt": carry_rebuilt}),
+            )?;
+        }
+        match live {
+            Some(brief) if !in_view => self.show_game_brief_again(brief),
+            _ => Ok(()),
+        }
+    }
+
+    /// Shows the current game brief in place of the copies a resume took out.
+    fn show_game_brief_again(&mut self, brief: GameBrief) -> Result<(), SupervisorError> {
+        let mut note =
+            format!("{GAME_BRIEF_AGAIN} It takes the place of what this run was shown before.");
         if let Some(refuted) =
             memory_glue::refuted_line(&*self.memory, &self.run_id, self.state.game_id.as_deref())?
         {
@@ -3210,7 +3259,6 @@ impl<'a> Supervisor<'a> {
         }
         note.push_str(&format!("\n{}", brief.text));
         self.log_game_brief(&brief)?;
-        self.state.game_brief = Some(brief.text);
         self.pending_notes.push(note);
         Ok(())
     }
@@ -9663,6 +9711,22 @@ impl<'a> Supervisor<'a> {
             .filter(|_| brief.is_some())
             .map(|id| self.game_brief_key(id));
         self.state.game_brief = brief;
+        let carried = self.live_carry(max_tokens)?;
+        if carried.is_empty() {
+            return Ok(carried);
+        }
+        let step = self.steps;
+        self.state.budget.used += carried.tokens();
+        self.state
+            .shown
+            .extend(carried.rows.iter().map(|(id, _)| (id.0, step)));
+        self.note_injection(phase, &carried.text, &carried.rows)?;
+        Ok(carried)
+    }
+
+    /// The carry block from the store and the run state as they are now, with
+    /// `state.game_brief` as its brief.
+    fn live_carry(&self, max_tokens: usize) -> Result<Rendered, SupervisorError> {
         let requirements = self.open_requirements()?;
         let input = CarryInput {
             run_id: &self.run_id,
@@ -9677,17 +9741,11 @@ impl<'a> Supervisor<'a> {
             game_brief: self.state.game_brief.as_deref(),
             profile: self.state.profile_note.as_deref(),
         };
-        let carried = carry_block(&*self.memory, &input, max_tokens.min(CARRY_TOKENS))?;
-        if carried.is_empty() {
-            return Ok(carried);
-        }
-        let step = self.steps;
-        self.state.budget.used += carried.tokens();
-        self.state
-            .shown
-            .extend(carried.rows.iter().map(|(id, _)| (id.0, step)));
-        self.note_injection(phase, &carried.text, &carried.rows)?;
-        Ok(carried)
+        Ok(carry_block(
+            &*self.memory,
+            &input,
+            max_tokens.min(CARRY_TOKENS),
+        )?)
     }
 
     /// Rebuilds the project card from the store, not from the conversation, and puts it
@@ -11908,6 +11966,58 @@ mod tests {
             let listed = format!("Valid `{field}` values: {}.", values.join(", "));
             assert!(note.description.contains(&listed), "{}", note.description);
         }
+        let kinds = &note.parameters["properties"]["kind"];
+        assert!(
+            kinds["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("scratch"))
+        );
+        assert!(kinds["description"].as_str().unwrap().contains("scratch: "));
+        let text = note.parameters["properties"]["text"]["description"].as_str();
+        assert!(text.unwrap().contains("at most 240 characters"));
+    }
+
+    /// Every kind the tool offers is one it takes, and scratch notes keep their limits.
+    #[test]
+    fn every_offered_note_kind_is_accepted_and_long_scratch_is_refused() {
+        let kinds = runtime_specs(false)[0].parameters["properties"]["kind"]["enum"].clone();
+        let mut steps: Vec<Value> = kinds
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|kind| {
+                let text = format!(
+                    "the {} build needs the x64 toolchain",
+                    kind.as_str().unwrap()
+                );
+                call("memory_note", json!({"kind": kind, "text": text}))
+            })
+            .collect();
+        let offered = steps.len();
+        let scratch = |text: String| call("memory_note", json!({"kind": "scratch", "text": text}));
+        steps.push(scratch("x".repeat(241)));
+        for i in 0..12 {
+            steps.push(scratch(format!("{i:02} {}", "y".repeat(237))));
+        }
+        steps.push(call("finish", json!({"summary": "noted"})));
+        let mut h = Harness::new();
+        let mut model = script(Value::Array(steps));
+        h.start(
+            &mut model,
+            GoalContract::new("take notes", 30, 60),
+            settings(),
+        );
+        let results = h.events(EventKind::ToolResult);
+        for result in &results[..offered] {
+            assert_eq!(result["ok"], true, "{result}");
+        }
+        assert_eq!(results[offered]["ok"], false);
+        let refused = results[offered]["content"].as_str().unwrap();
+        assert!(refused.contains("at most 240 characters"), "{refused}");
+        assert!(refused.contains("2 or more shorter notes"), "{refused}");
+        let last = results[offered + 12]["content"].as_str().unwrap();
+        assert!(last.contains("dropped to make room"), "{last}");
     }
 
     #[test]
@@ -18370,16 +18480,177 @@ mod tests {
             // Confirmed before the resume, refuted after it.
             assert_eq!(text.contains("+0xbad"), i < 3, "reset {i}: {text}");
         }
-        // The resumed conversation has the last reset's text, and is told what changed.
+        // The resumed conversation keeps what the last reset carried, without the value.
         let resumed = user_texts(&next, 1).join("\n");
         assert!(resumed.contains(REASON), "{resumed}");
         assert!(resumed.contains(HANDLE), "{resumed}");
-        let correction = resumed.find("Game memory changed since").unwrap();
-        assert!(!resumed[correction..].contains("+0xbad"), "{resumed}");
+        for request in next.requests() {
+            for message in &request.messages {
+                assert!(!message.text().contains("+0xbad"), "{}", message.text());
+            }
+        }
+        let again = resumed.find(GAME_BRIEF_AGAIN).unwrap();
         assert!(
-            resumed[correction..].contains("offset player.speed (demo.exe)"),
+            resumed[again..].contains("offset player.speed (demo.exe)"),
             "{resumed}"
         );
+    }
+
+    #[test]
+    fn a_resume_takes_old_game_briefs_out_and_leaves_the_rest_alone() {
+        const PASTED: &str = "Game memory: my own notes say +0xbad";
+        let mut h = Harness::new();
+        let hash = "fc".repeat(32);
+        let game_id = h
+            .memory
+            .re_upsert_target_linked(
+                &ReTarget {
+                    hash: hash.clone(),
+                    path: "C:\\Games\\Demo\\demo.exe".into(),
+                    kind: "pe".into(),
+                    arch: None,
+                    size: 10,
+                },
+                None,
+            )
+            .unwrap()
+            .game_id;
+        let offset = |h: &Harness, key: &str, value: &str, status, evidence: &str| {
+            h.memory
+                .re_note_fact(&makingrest_memory::NewFact {
+                    target_hash: &hash,
+                    kind: makingrest_memory::ReFactKind::Offset,
+                    key,
+                    value,
+                    status,
+                    evidence_id: Some(evidence),
+                    run_id: None,
+                })
+                .unwrap();
+        };
+        use makingrest_memory::ReStatus::{Confirmed, Refuted};
+        offset(&h, "Player.speed", "+0xbad", Confirmed, "ev_1");
+        offset(&h, "Player.hp", "+0x10", Confirmed, "ev_1");
+        let mut s = settings();
+        s.game_id = game_id;
+        let goal = format!("draw a bar\n\n{PASTED}");
+        let mut first = script(writes(2));
+        h.start(&mut first, GoalContract::new(&goal, 2, 600), s.clone());
+        assert!(
+            user_texts(&first, 1)
+                .join("\n")
+                .contains("player.speed = +0xbad")
+        );
+
+        let resume = |h: &mut Harness, steps: u32| {
+            let mut events = h.log.events().to_vec();
+            for (i, event) in events
+                .iter_mut()
+                .filter(|e| e.kind == EventKind::ModelMessage)
+                .enumerate()
+            {
+                event.data["reasoning"] = json!(thought(&format!("thought {i}")));
+            }
+            let replayed = replay(&events, &Message::system("")).messages;
+            // A new file each time: a write that changes nothing is noted as a failure, and
+            // the brief would show that.
+            let path = format!("resumed-{steps}.txt");
+            let step = call("write_file", json!({"path": path, "content": "x"}));
+            let mut model = script(json!([step]));
+            let services = Services {
+                model: &mut model,
+                tools: &h.tools,
+                ctx: &h.ctx,
+                log: &mut h.log,
+                tasks: &mut h.tasks,
+                memory: &mut h.memory,
+                desktop: None,
+                judge: None,
+                reflector: None,
+                stop: None,
+                executor: None,
+                planner: None,
+                launcher: None,
+            };
+            resume_run(services, "run-1", &events, s.clone(), Some(steps), None).unwrap();
+            (replayed, model.requests()[0].messages.clone())
+        };
+        let briefs = |h: &Harness| {
+            h.events(EventKind::Memory)
+                .iter()
+                .filter(|e| e["phase"] == "game")
+                .count()
+        };
+
+        offset(&h, "Player.speed", "+0xbad", Refuted, "ev_2");
+        let mut shown = 0;
+        // Each resume reads the log again, which has the old brief to the end.
+        for session in 0..3 {
+            if session == 2 {
+                offset(&h, "Player.hp", "+0x10", Refuted, "ev_3");
+                offset(&h, "Player.mana", "+0x20", Confirmed, "ev_3");
+            }
+            let (replayed, sent) = resume(&mut h, 3 + session);
+            assert!(replayed.iter().any(|m| m.text().contains("= +0xbad")));
+            for (old, new) in replayed.iter().zip(&sent).skip(1) {
+                let brief = old.text().contains("Game memory: demo");
+                assert!(old == new || brief, "{old:?}\n{new:?}");
+                assert_eq!(old.role, new.role);
+            }
+            assert!(sent.iter().any(|m| m.reasoning.is_some()));
+            assert!(sent[1].text().contains(PASTED), "the person's words stay");
+            let rest: Vec<String> = sent[2..].iter().map(Message::text).collect();
+            let rest = rest.join("\n");
+            assert!(!rest.contains("+0xbad"), "{rest}");
+            assert_eq!(rest.matches("Game memory: demo").count(), 1, "{rest}");
+            assert_eq!(rest.contains("player.hp = +0x10"), session < 2, "{rest}");
+            assert_eq!(rest.contains("player.mana = +0x20"), session == 2);
+            // A brief that still holds is not shown a second time.
+            let now = briefs(&h);
+            assert_eq!(now > shown, session != 1, "session {session}");
+            shown = now;
+        }
+    }
+
+    #[test]
+    fn the_time_a_run_was_stopped_is_not_counted_when_its_brief_changed() {
+        let mut h = Harness::new();
+        let hash = "fd".repeat(32);
+        let target = ReTarget {
+            hash: hash.clone(),
+            path: "C:\\Games\\Demo\\demo.exe".into(),
+            kind: "pe".into(),
+            arch: None,
+            size: 10,
+        };
+        let link = h.memory.re_upsert_target_linked(&target, None).unwrap();
+        let mut s = settings();
+        s.game_id = link.game_id;
+        let mut model = script(writes(1));
+        h.start(&mut model, GoalContract::new("go", 1, 600), s.clone());
+        h.memory
+            .re_note_fact(&makingrest_memory::NewFact {
+                target_hash: &hash,
+                kind: makingrest_memory::ReFactKind::Offset,
+                key: "Player.hp",
+                value: "+0x10",
+                status: makingrest_memory::ReStatus::Confirmed,
+                evidence_id: Some("ev_1"),
+                run_id: None,
+            })
+            .unwrap();
+        let mut model = script(writes(1));
+        h.try_resume(&mut model, s).unwrap();
+        let events = h.log.events();
+        let resumed = events
+            .iter()
+            .position(|e| e.kind == EventKind::RunResumed)
+            .unwrap();
+        let shown = events
+            .iter()
+            .rposition(|e| e.data["phase"] == "game")
+            .unwrap();
+        assert!(resumed < shown, "{resumed} {shown}");
     }
 
     #[test]

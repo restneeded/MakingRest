@@ -19,6 +19,8 @@ use std::path::Path;
 pub(crate) const CARRY_TOKENS: usize = 800;
 /// The carry block's first line.
 pub(crate) const CARRY_HEADER: &str = "Memory carried over from before the reset:";
+/// Stands in for a carry block that has nothing left to say after a resume.
+pub(crate) const CARRY_HEADER_EMPTY: &str = "Memory carried over from before the reset: none.";
 /// Most characters of a candidate's text in the carry block.
 const CARRY_CANDIDATE_CHARS: usize = 160;
 /// Most characters of a requirement and of the reason it is open in the carry block.
