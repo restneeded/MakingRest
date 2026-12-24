@@ -458,3 +458,94 @@ test("a check that cannot run says why and changes nothing", async () => {
   assert.equal(b.page.all("mb-problem").length, 0);
   assert.deepEqual([b.button("Check build").disabled, b.button("Undo").disabled], [false, true]);
 });
+
+test("a bind name is checked as it is typed, undone as one edit, and saved", async () => {
+  const b = await builder([], controls());
+  const select = (n: number) => b.page.all("mb-widget")[n].fire("pointerdown", { button: 0 });
+  const note = () => b.field("Bind name").all("mb-field-note")[0].textContent;
+  select(0);
+  b.input("Bind name").type("class", false);
+  assert.match(note(), /`class` is reserved/);
+  assert.ok(b.field("Bind name").classList.contains("has-error"));
+  b.input("Bind name").type("Aim Key", false);
+  assert.match(note(), /lowercase letters/);
+  b.input("Bind name").type("aim");
+  assert.equal(note(), "");
+
+  select(1);
+  b.input("Bind name").type("aim");
+  assert.equal(note(), "duplicate bind name `aim`");
+  b.button("Save").fire("click");
+  await settled();
+  assert.equal(b.asked("menu_template_save").length, 0);
+  b.button("Undo").fire("click");
+  select(1);
+  assert.equal(b.input("Bind name").value, "");
+
+  b.input("Bind name").type("speed");
+  b.input("Bind name").type(" ");
+  answers.menu_template_save = ({ template }) => template;
+  b.button("Save").fire("click");
+  await settled();
+  const { widgets } = b.asked("menu_template_save")[0].args.template;
+  assert.equal(widgets[0].bind, "aim");
+  assert.ok(!("bind" in widgets[1]), "an emptied box takes the name away");
+});
+
+test("a button's action is one undoable edit, and None takes it away", async () => {
+  const b = await builder([], controls());
+  const select = () => b.page.all("mb-widget")[4].fire("pointerdown", { button: 0 });
+  const action = () => b.field("Action").querySelector("select")!;
+  const choose = (value: string) => { action().value = value; action().fire("change"); };
+  select();
+  assert.equal(action().value, "");
+  for (const value of ["close", "reset", "save", "load"]) {
+    choose(value);
+    assert.equal(action().value, value);
+    assert.equal(b.page.all("mb-problem").length, 0);
+  }
+  b.button("Undo").fire("click");
+  select();
+  assert.equal(action().value, "save");
+  answers.menu_template_save = ({ template }) => template;
+  b.button("Save").fire("click");
+  await settled();
+  assert.equal(b.asked("menu_template_save")[0].args.template.widgets[4].action, "save");
+  choose("");
+  b.button("Save").fire("click");
+  await settled();
+  assert.deepEqual(b.asked("menu_template_save")[1].args.template, controls());
+});
+
+test("a duplicated brick has no bind name, so the menu can still be saved", async () => {
+  const bound = controls();
+  bound.widgets[0].bind = "aim";
+  const b = await builder([], bound);
+  b.page.all("mb-widget")[0].fire("pointerdown", { button: 0 });
+  shortcut({ key: "d", code: "KeyD", ctrlKey: true, target: null, preventDefault() {} });
+  await settled();
+  answers.menu_template_save = ({ template }) => template;
+  b.button("Save").fire("click");
+  await settled();
+  const { widgets } = b.asked("menu_template_save")[0].args.template;
+  assert.deepEqual([widgets.length, widgets.map((w: MenuTemplate["widgets"][number]) => w.bind).filter(Boolean)], [6, ["aim"]]);
+});
+
+test("only bricks with a value offer a bind name, but a misplaced one can be taken away", async () => {
+  const template = blankTemplate("default", "Default menu");
+  addWidget(template, "label", { x: 0, y: 0, w: 100, h: 28 });
+  Object.assign(addWidget(template, "panel", { x: 0, y: 40, w: 100, h: 28 }), { bind: "card", action: "close", mode: "hold" });
+  const b = await builder([], template);
+  const select = (n: number) => b.page.all("mb-widget")[n].fire("pointerdown", { button: 0 });
+  select(0);
+  assert.deepEqual([b.field("Bind name"), b.field("Action"), b.field("Mode")], [undefined, undefined, undefined]);
+  select(1);
+  assert.equal(b.page.all("mb-problem").length, 3);
+  b.input("Bind name").type("");
+  for (const [name, value] of [["Action", ""], ["Mode", "hold"]]) {
+    const list = b.field(name).querySelector("select")!;
+    list.value = value;
+    list.fire("change");
+  }
+  assert.equal(b.page.all("mb-problem").length, 0);
+});

@@ -209,13 +209,18 @@ export type MenuWidgetKind = "label" | "checkbox" | "slider" | "keybind" | "comb
 export type MenuAlign = "left" | "center" | "right";
 /** How a keybind uses its key; without one it is held. */
 export type MenuKeyMode = "hold" | "toggle" | "always";
+/** What a button does by itself, besides reporting its click. */
+export type MenuAction = "close" | "reset" | "save" | "load";
 export interface MenuWidget {
   id: string; kind: MenuWidgetKind; label: string;
   x: number; y: number; w: number; h: number;
   group?: string; z?: number;
   default?: boolean | number | string;
   min?: number; max?: number; step?: number;
-  options?: string[]; key?: string; mode?: MenuKeyMode; color?: string; align?: MenuAlign;
+  options?: string[]; key?: string; mode?: MenuKeyMode; action?: MenuAction;
+  /** The name of the brick's member in the generated `State`. */
+  bind?: string;
+  color?: string; align?: MenuAlign;
 }
 export interface MenuCanvas { width: number; height: number; }
 export interface MenuStyle {
