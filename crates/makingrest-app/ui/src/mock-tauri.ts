@@ -1,5 +1,6 @@
 // Development browser preview, enabled by main.ts only with ?mock=1.
 import type { MenuTemplate } from "./api";
+import { mockMenus } from "./mock-menus.ts";
 
 const defaults = {
   model: "openrouter:test", executor: null, effort: null, executor_effort: null,
@@ -30,7 +31,7 @@ const menu: MenuTemplate = {
     { id: "speed", kind: "slider", label: "Walk speed", x: 65, y: 155, w: 260, h: 36, z: 3, default: 2, min: 1, max: 10 },
   ],
 };
-let menus: MenuTemplate[] = [menu];
+const menus = mockMenus([menu], settings.default_model);
 const emptyOverview = {
   games: 0, current_targets: 0, target_facts: 0, confirmed_facts: 0, stale_facts: 0,
   open_crashes: 0, recipes: 0, live_lessons: 0, review_count: 0,
@@ -84,8 +85,9 @@ Object.assign(window, {
     transformCallback: () => 1,
     unregisterCallback: () => {},
     convertFileSrc: (path: string) => path,
-    invoke: async (command: string, args?: { id?: string; template?: MenuTemplate }) => {
+    invoke: async (command: string, args?: any) => {
       if (command.startsWith("plugin:event|")) return 1;
+      if (menus[command]) return menus[command](args);
       switch (command) {
         case "overview": return { version: "1.6.1", state_dir: "C:\\MakingRest", cli: "makingrest.exe", desktop_dir: "Desktop", platform: "windows" };
         case "list_runs": return [runSummary, spentSummary];
@@ -99,12 +101,6 @@ Object.assign(window, {
         case "memory_games": case "memory_projects": case "memory_list": return [];
         case "memory_overview": return emptyOverview;
         case "memory_review": return { flagged: [], proposals: [], contradicted: [], misled: [], changed_imports: [], stale_games: [], open_crashes: [], unlinked_targets: [], facts_to_confirm: [] };
-        case "menu_templates": return { templates: menus, broken: [] };
-        case "menu_template_save": {
-          const saved = args!.template!;
-          menus = [...menus.filter((m) => m.id !== saved.id), saved];
-          return saved;
-        }
         case "list_models": return [];
         case "agent_status": return { paired: false, reachable: false };
         case "list_monitors": return [{ index: 0, name: "DISPLAY1", friendly_name: "Primary", id: "0", bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scale: 1, primary: true }];

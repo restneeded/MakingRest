@@ -1,3 +1,5 @@
+if (import.meta.env.DEV && new URLSearchParams(location.search).has("mock")) await import("./mock-tauri");
+
 import "@fontsource/instrument-serif/400.css";
 import "@fontsource/instrument-serif/400-italic.css";
 import "@fontsource-variable/manrope";
