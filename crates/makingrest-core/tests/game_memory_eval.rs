@@ -8,6 +8,8 @@
 //! modules while the launcher is the active target.
 //! `what_a_run_learns_is_in_view_after_each_reset` asserts carry: a reset and a resume show
 //! what was found during the run, and no value refuted since.
+//! `a_value_refuted_while_the_run_was_down_is_gone_after_the_resume` asserts replay: the
+//! conversation that comes back from the log does not bring the old value with it.
 
 mod support;
 
@@ -51,6 +53,7 @@ const SPEED_WRONG: &str = "+0xa2fa05";
 const AMMO_REFUTED: &str = "+0xa2fa06";
 const MANA_FOUND: &str = "+0xa2fa07";
 const BETA_HEALTH: &str = "+0xb1fa08";
+const ARMOR_REFUTED: &str = "+0xa2fa09";
 
 fn hash(byte: &str) -> String {
     byte.repeat(32)
@@ -127,6 +130,7 @@ fn seed(path: &Path) -> String {
         (ALPHA_GAME, "Player.health", HEALTH),
         (ALPHA_GAME, "Player.speed", SPEED_WRONG),
         (ALPHA_GAME, "Player.ammo", AMMO_REFUTED),
+        (ALPHA_GAME, "Player.armor", ARMOR_REFUTED),
         (ALPHA_ENGINE, "Engine.tick", TICK),
     ] {
         note(&store, byte, key, value, ReStatus::Confirmed, "ev_3");
@@ -247,6 +251,8 @@ struct LongRun {
     compactions: usize,
     /// Every request, the resumed run's after the first one's.
     requests: Vec<String>,
+    /// How many of `requests` the first run made.
+    before_crash: usize,
     /// Requests that show what a reset left in view, by name.
     checkpoints: Vec<(&'static str, String)>,
     /// Current module versions of the patched game, by the first byte of their hash.
@@ -330,6 +336,8 @@ fn run_scenario() -> LongRun {
     // A new process opens the store again.
     drop(memory);
     let mut memory = SqliteStore::open(&db).unwrap();
+    let (key, value) = ("Player.armor", ARMOR_REFUTED);
+    note(&memory, ALPHA_GAME, key, value, ReStatus::Refuted, "ev_7");
     let events = log.events().to_vec();
     let mut second = Recorder {
         inner: model(
@@ -373,6 +381,7 @@ fn run_scenario() -> LongRun {
         .map(|target| target.target_hash[..2].to_string())
         .collect();
     current.sort();
+    let before_crash = first.requests.len();
     let mut requests = first.requests;
     requests.extend(second.requests);
     LongRun {
@@ -384,6 +393,7 @@ fn run_scenario() -> LongRun {
             .filter(|e| e.kind == EventKind::Compaction)
             .count(),
         requests,
+        before_crash,
         checkpoints,
         current,
     }
@@ -438,6 +448,17 @@ fn every_module_is_in_view_from_the_start() {
         health.contains("[gameassembly.dll a2a2a2a2]"),
         "the fact does not say where it holds: {health}"
     );
+}
+
+#[test]
+fn a_value_refuted_while_the_run_was_down_is_gone_after_the_resume() {
+    let run = long_run();
+    let (before, after) = run.requests.split_at(run.before_crash);
+    assert!(before.last().unwrap().contains(ARMOR_REFUTED));
+    assert!(!after.is_empty());
+    for (i, text) in after.iter().enumerate() {
+        assert!(!text.contains(ARMOR_REFUTED), "resumed request {i}: {text}");
+    }
 }
 
 #[test]

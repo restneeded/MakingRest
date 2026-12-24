@@ -8,6 +8,10 @@
 //! Images attached to the goal are logged by label only, so they are
 //! not sent again after a resume. Screenshots are logged as file paths (`image_files`)
 //! and read back from disk, so the model sees the same pictures after a resume.
+//!
+//! One thing does not come back as it was: game memory. The log has the game briefs as they
+//! were shown, and facts in them may have been refuted since. The supervisor takes them out
+//! of the runtime's messages with `drop_game_briefs` and shows the store's current one.
 
 use crate::eventlog::{Event, EventKind};
 use makingrest_models::{ContentPart, Message, Reasoning, Role, ToolCall};
@@ -17,9 +21,23 @@ use std::time::Duration;
 /// Assistant turns, newest first, that keep their reasoning after a replay.
 const REPLAY_KEEP_REASONING: usize = 2;
 
+/// How a game brief starts, and how a note that shows one again after a resume does. The
+/// second of those is from runs of earlier versions.
+const GAME_BRIEF_STARTS: [&str; 3] = [
+    "Game memory: ",
+    GAME_BRIEF_AGAIN,
+    "Game memory changed since this run last showed it.",
+];
+pub(crate) const GAME_BRIEF_AGAIN: &str = "Game memory as it is now.";
+/// Stands in for a message that was nothing but an old game brief, so turns keep their order.
+const GAME_BRIEF_GONE: &str = "[An earlier copy of the game memory was removed here.]";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Replayed {
     pub messages: Vec<Message>,
+    /// Which of `messages` the runtime wrote and may have put game memory in. Not the
+    /// brief of a reset: it quotes the person, and game memory is never in it.
+    pub runtime: Vec<usize>,
     /// Tool calls the model asked for whose result never reached the log. The process was
     /// killed while they ran, so their effect is unknown.
     pub interrupted: Vec<ToolCall>,
@@ -87,8 +105,42 @@ fn drop_old_reasoning(messages: &mut [Message]) {
     }
 }
 
+/// Takes every game brief out of a message the runtime wrote and leaves its other notes as
+/// they were. A copy that says exactly what `current` does stays, once. Returns how many
+/// were taken out and whether the current one stayed.
+pub(crate) fn drop_game_briefs(text: &mut String, current: Option<&str>) -> (usize, bool) {
+    let mut dropped = 0;
+    let mut stayed = false;
+    // Notes are joined by an empty line, and a brief has none inside it.
+    let mut kept: Vec<&str> = Vec::new();
+    for note in text.split("\n\n") {
+        let body = note.trim_matches('\n');
+        if !GAME_BRIEF_STARTS
+            .iter()
+            .any(|start| body.starts_with(start))
+        {
+            kept.push(note);
+        } else if !stayed && current.is_some_and(|current| body.ends_with(current)) {
+            stayed = true;
+            kept.push(note);
+        } else {
+            dropped += 1;
+        }
+    }
+    if dropped > 0 {
+        let left = kept.join("\n\n");
+        *text = if left.trim().is_empty() {
+            GAME_BRIEF_GONE.to_string()
+        } else {
+            left
+        };
+    }
+    (dropped, stayed)
+}
+
 pub fn replay(events: &[Event], system: &Message) -> Replayed {
     let mut messages = vec![system.clone()];
+    let mut runtime = Vec::new();
     let mut model_replies = 0;
     let mut steps = 0;
     let mut tool_calls = 0;
@@ -114,6 +166,9 @@ pub fn replay(events: &[Event], system: &Message) -> Replayed {
                 sessions += 1;
             }
             EventKind::UserMessage => {
+                if event.data["from"] == "runtime" {
+                    runtime.push(messages.len());
+                }
                 let body = text(&event.data, "text");
                 let files: Vec<&str> = event.data["image_files"]
                     .as_array()
@@ -169,6 +224,7 @@ pub fn replay(events: &[Event], system: &Message) -> Replayed {
                 if let Some(list) = event.data["messages"].as_array() {
                     messages.extend(list.iter().filter_map(Value::as_str).map(Message::user));
                 }
+                runtime = (2..messages.len()).collect();
             }
             _ => {}
         }
@@ -183,6 +239,7 @@ pub fn replay(events: &[Event], system: &Message) -> Replayed {
 
     Replayed {
         messages,
+        runtime,
         interrupted,
         model_replies,
         steps,
@@ -344,6 +401,47 @@ mod tests {
             reasoning_texts(&r.messages),
             [None, Some("four"), Some("five")]
         );
+    }
+
+    #[test]
+    fn only_messages_of_the_runtime_are_open_to_changes() {
+        let said = |seq, from: &str| {
+            let data = json!({"from": from, "text": format!("{from} {seq}")});
+            event(seq, 0, EventKind::UserMessage, data)
+        };
+        let mut events = vec![said(0, "user"), said(1, "runtime"), reply(2, None)];
+        let system = Message::system("sys");
+        assert_eq!(replay(&events, &system).runtime, [2]);
+        let texts = json!({"messages": ["the goal", "notes", "carried"]});
+        events.push(event(3, 0, EventKind::Compaction, texts));
+        events.extend([said(4, "user"), said(5, "runtime")]);
+        assert_eq!(replay(&events, &system).runtime, [2, 3, 5]);
+    }
+
+    #[test]
+    fn game_briefs_are_taken_out_of_the_notes_around_them() {
+        let old = "Game memory: demo (demo.exe) | no target yet\nFacts:\n- offset hp = +0xbad";
+        let now = "Game memory: demo (demo.exe) | no target yet\nFacts:\n- offset hp = +0x10";
+        let mut text = format!(
+            "Checks ran.\n\n{old}\n\nGame memory changed since this run last showed it. Use this.\n- Refuted: mp\n{old}\n\n\n  Kept as is.\n"
+        );
+        assert_eq!(drop_game_briefs(&mut text, Some(now)), (2, false));
+        assert_eq!(text, "Checks ran.\n\n\n  Kept as is.\n");
+
+        // The current brief stays, but only once.
+        let mut text = format!("{old}\n\n{now}\n\n{now}");
+        assert_eq!(drop_game_briefs(&mut text, Some(now)), (2, true));
+        assert_eq!(text, now);
+
+        let mut text = now.to_string();
+        assert_eq!(drop_game_briefs(&mut text, None), (1, false));
+        assert_eq!(text, GAME_BRIEF_GONE);
+
+        // Words about game memory inside a note are not a brief.
+        let note = "I read this:\nGame memory: demo\n\nand more";
+        let mut text = note.to_string();
+        assert_eq!(drop_game_briefs(&mut text, None), (0, false));
+        assert_eq!(text, note);
     }
 
     #[test]
