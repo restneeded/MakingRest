@@ -21,8 +21,8 @@ pub use address::{AddressRef, PointerPath, parse_hex};
 pub use error::{TypedFailure, WbResult, now_ms};
 pub use ids::{BinaryId, FieldId, ModuleId, Rva, SignatureId, StructId, Va, ValueType};
 pub use menu::{
-    DEFAULT_TEMPLATE_ID, MENU_SCHEMA, MenuAlign, MenuCanvas, MenuStyle, MenuTemplate, MenuWidget,
-    MenuWidgetKind,
+    BrokenMenuTemplate, DEFAULT_TEMPLATE_ID, Diagnostic, MENU_SCHEMA, MenuAlign, MenuCanvas,
+    MenuStyle, MenuTemplate, MenuTemplateList, MenuWidget, MenuWidgetKind, Severity,
 };
 pub use mode::Mode;
 pub use profile::{

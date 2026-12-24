@@ -529,14 +529,18 @@ impl ProbeRunner for SystemProbes {
 
     fn menu_templates(&self) -> ProbeOutcome {
         match makingrest_wbcore::menu::list_templates(&self.state_dir) {
-            Ok(templates) => ProbeOutcome::ready(
-                format!(
-                    "{} saved menu template{} \u{00b7} folder writable",
-                    templates.len(),
-                    if templates.len() == 1 { "" } else { "s" }
-                ),
-                None,
-            ),
+            Ok(list) => {
+                let count = list.templates.len();
+                let mut detail = format!(
+                    "{count} saved menu template{} \u{00b7} folder writable",
+                    if count == 1 { "" } else { "s" }
+                );
+                // The other menus still work, so a broken file is named, not a failed check.
+                for broken in &list.broken {
+                    detail.push_str(&format!(" \u{00b7} could not read {}", broken.path));
+                }
+                ProbeOutcome::ready(detail, None)
+            }
             Err(e) => ProbeOutcome::missing(format!("menu template store: {}", e.message), e.fix),
         }
     }

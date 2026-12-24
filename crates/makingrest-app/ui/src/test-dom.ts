@@ -18,10 +18,13 @@ class FakeNode {
 export class FakeElement extends FakeNode {
   className = "";
   dataset: Record<string, string> = {};
-  style: Record<string, string> = {};
+  style: Record<string, any> = { setProperty(name: string, value: string) { this[name] = value; } };
+  title = "";
+  value = "";
   hidden = false;
   disabled = false;
   readonly tag: string;
+  private listeners: Record<string, ((event: any) => void)[]> = {};
   constructor(tag: string) { super(); this.tag = tag; }
 
   private names() { return this.className.split(" ").filter(Boolean); }
@@ -61,18 +64,38 @@ export class FakeElement extends FakeNode {
 
   setAttribute(name: string, value: string) {
     if (name === "hidden" || name === "disabled") this[name] = true;
+    else if (name === "title") this.title = value;
     else if (name.startsWith("data-")) this.dataset[name.slice(5)] = value;
   }
-  addEventListener() {}
+  toggleAttribute(name: string, on: boolean) { if (name === "hidden" || name === "disabled") this[name] = on; }
+  addEventListener(name: string, fn: (event: any) => void) { (this.listeners[name] ??= []).push(fn); }
+  /** Runs this element's own listeners. Events do not bubble here. */
+  fire(name: string, event: Record<string, any> = {}) {
+    const full = { target: this, preventDefault() {}, stopPropagation() {}, ...event };
+    for (const fn of this.listeners[name] ?? []) fn(full);
+  }
+  /** Types into a box, then leaves it when `done`. */
+  type(value: string, done = true) {
+    this.fire("focus");
+    this.value = value;
+    this.fire("input");
+    if (done) this.fire("change");
+  }
+  focus() {}
+  getBoundingClientRect() { return { left: 0, top: 0, width: 0, height: 0 }; }
 
   /** Every element inside with the class, in page order. */
   all(name: string): FakeElement[] {
     return this.children.flatMap((c) => [...(c.classList.contains(name) ? [c] : []), ...c.all(name)]);
   }
-  /** Finds by class alone. */
+  private tagged(tag: string): FakeElement[] {
+    return this.children.flatMap((c) => [...(c.tag === tag ? [c] : []), ...c.tagged(tag)]);
+  }
+  /** Finds by class alone, or by tag for a selector without one. */
   querySelector(selector: string) { return this.querySelectorAll(selector)[0] ?? null; }
   querySelectorAll(selector: string) {
-    return selector.split(",").flatMap((s) => this.all(s.trim().split(".").pop() ?? ""));
+    return selector.split(",").map((s) => s.trim())
+      .flatMap((s) => (s.includes(".") ? this.all(s.split(".").pop()!) : this.tagged(s)));
   }
 }
 

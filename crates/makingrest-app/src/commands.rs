@@ -9,7 +9,7 @@ use crate::menu_ai::{self, MenuAiRequest, MenuAiResult};
 use crate::readiness::{self as ready, ReadinessReport};
 use makingrest_core::paths;
 use makingrest_core::{draft, inbox};
-use makingrest_wbcore::menu::{self, MenuTemplate};
+use makingrest_wbcore::menu::{self, MenuTemplate, MenuTemplateList};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -711,7 +711,7 @@ async fn readiness(state: State<'_, AppState>) -> Result<ReadinessReport, String
 }
 
 #[tauri::command]
-async fn menu_templates(state: State<'_, AppState>) -> Result<Vec<MenuTemplate>, String> {
+async fn menu_templates(state: State<'_, AppState>) -> Result<MenuTemplateList, String> {
     menu::list_templates(&state.state_dir).map_err(|e| e.to_string())
 }
 

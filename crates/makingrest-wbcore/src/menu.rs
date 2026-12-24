@@ -224,234 +224,346 @@ impl MenuTemplate {
         }
     }
 
-    /// Checks every structural rule the builder and overlay generator rely on.
+    /// Checks every structural rule the builder and overlay generator rely on. The failure
+    /// names every error, so one round of fixes is enough.
     pub fn validate(&self) -> Result<(), TypedFailure> {
+        const SHOWN: usize = 6;
+        let errors: Vec<String> = self
+            .diagnostics()
+            .into_iter()
+            .filter(|found| found.severity == Severity::Error)
+            .map(|found| found.message)
+            .collect();
+        if errors.is_empty() {
+            return Ok(());
+        }
+        let mut message = errors[..errors.len().min(SHOWN)].join("; ");
+        if errors.len() > SHOWN {
+            message.push_str(&format!("; and {} more", errors.len() - SHOWN));
+        }
+        Err(invalid(message))
+    }
+
+    /// Every problem in the template, in template then widget order. The menu builder's
+    /// `validateTemplate` applies the same rules while editing, and both are tested against
+    /// `fixtures/menu/diagnostics.json`.
+    pub fn diagnostics(&self) -> Vec<Diagnostic> {
+        let mut found = Vec::new();
+        let mut checks = Checks {
+            widget: None,
+            found: &mut found,
+        };
         if self.schema != MENU_SCHEMA {
-            return Err(invalid(format!(
-                "menu template `{}` uses schema {}; this build supports schema {MENU_SCHEMA}",
-                self.id, self.schema
-            )));
+            checks.error(
+                "schema",
+                format!(
+                    "menu template `{}` uses schema {}; this build supports schema {MENU_SCHEMA}",
+                    self.id, self.schema
+                ),
+            );
         }
         if !valid_slug(&self.id) {
-            return Err(invalid(format!(
-                "menu template id `{}` must be 1 to {MAX_SLUG} lowercase letters, digits, '-' or '_'",
-                self.id
-            )));
+            checks.error(
+                "id",
+                format!(
+                    "menu template id `{}` must be 1 to {MAX_SLUG} lowercase letters, digits, '-' or '_'",
+                    self.id
+                ),
+            );
         }
         let name = self.name.trim();
         if name.is_empty() {
-            return Err(invalid("a menu template needs a name"));
+            checks.error("name", "a menu template needs a name");
+        } else if name.chars().count() > 120 {
+            checks.error("name", "a menu template name can be at most 120 characters");
         }
-        if name.chars().count() > 120 {
-            return Err(invalid(
-                "a menu template name can be at most 120 characters",
-            ));
-        }
-        validate_canvas(&self.canvas)?;
-        validate_style(&self.style)?;
+        check_canvas(&self.canvas, &mut checks);
+        check_style(&self.style, &mut checks);
 
         let mut seen = std::collections::HashSet::new();
         for widget in &self.widgets {
+            let mut checks = Checks {
+                widget: Some(&widget.id),
+                found: &mut found,
+            };
             if !seen.insert(widget.id.as_str()) {
-                return Err(invalid(format!("duplicate widget id `{}`", widget.id)));
+                checks.error("id", format!("duplicate widget id `{}`", widget.id));
             }
-            validate_widget(widget, &self.canvas)?;
+            check_widget(widget, &self.canvas, &mut checks);
         }
-        Ok(())
+        found
     }
 }
 
-fn validate_canvas(canvas: &MenuCanvas) -> Result<(), TypedFailure> {
-    if !canvas.width.is_finite()
-        || !canvas.height.is_finite()
-        || !(160.0..=2000.0).contains(&canvas.width)
-        || !(160.0..=2000.0).contains(&canvas.height)
-    {
-        return Err(invalid(format!(
-            "canvas must be between 160 and 2000 logical pixels, not {}x{}",
-            canvas.width, canvas.height
-        )));
-    }
-    Ok(())
+/// How serious a diagnostic is. Only errors stop a template from being saved or built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Error,
+    Warning,
 }
 
-fn validate_style(style: &MenuStyle) -> Result<(), TypedFailure> {
+/// One problem in a template, tied to the field that has to change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub severity: Severity,
+    /// The widget it is about, or none for the template itself.
+    pub widget: Option<String>,
+    /// The JSON field, such as `max` or `style.accent`.
+    pub field: String,
+    pub message: String,
+}
+
+/// Collects what is found about one widget, or about the template itself.
+struct Checks<'a> {
+    widget: Option<&'a str>,
+    found: &'a mut Vec<Diagnostic>,
+}
+
+impl Checks<'_> {
+    fn add(&mut self, severity: Severity, field: &str, message: String) {
+        self.found.push(Diagnostic {
+            severity,
+            widget: self.widget.map(str::to_string),
+            field: field.to_string(),
+            message,
+        });
+    }
+
+    fn error(&mut self, field: &str, message: impl Into<String>) {
+        self.add(Severity::Error, field, message.into());
+    }
+
+    fn warning(&mut self, field: &str, message: impl Into<String>) {
+        self.add(Severity::Warning, field, message.into());
+    }
+}
+
+fn check_canvas(canvas: &MenuCanvas, checks: &mut Checks) {
+    for (field, name, value) in [
+        ("canvas.width", "width", canvas.width),
+        ("canvas.height", "height", canvas.height),
+    ] {
+        if !(160.0..=2000.0).contains(&value) {
+            checks.error(
+                field,
+                format!("canvas {name} must be between 160 and 2000 logical pixels, not {value}"),
+            );
+        }
+    }
+}
+
+fn check_style(style: &MenuStyle, checks: &mut Checks) {
     for (field, value) in [
-        ("background", &style.background),
-        ("panel", &style.panel),
-        ("text", &style.text),
-        ("accent", &style.accent),
+        ("style.background", &style.background),
+        ("style.panel", &style.panel),
+        ("style.text", &style.text),
+        ("style.accent", &style.accent),
     ] {
         if parse_hex_color(value).is_none() {
-            return Err(invalid(format!(
-                "style.{field} `{value}` is not a #RRGGBB or #RRGGBBAA colour"
-            )));
+            checks.error(
+                field,
+                format!("{field} `{value}` is not a #RRGGBB or #RRGGBBAA colour"),
+            );
         }
     }
-    if !style.radius.is_finite() || !(0.0..=64.0).contains(&style.radius) {
-        return Err(invalid("style.radius must be between 0 and 64"));
+    if !(0.0..=64.0).contains(&style.radius) {
+        checks.error("style.radius", "style.radius must be between 0 and 64");
     }
-    if !style.opacity.is_finite() || !(0.0..=1.0).contains(&style.opacity) {
-        return Err(invalid("style.opacity must be between 0 and 1"));
+    if !(0.0..=1.0).contains(&style.opacity) {
+        checks.error("style.opacity", "style.opacity must be between 0 and 1");
     }
-    Ok(())
 }
 
-fn validate_widget(widget: &MenuWidget, canvas: &MenuCanvas) -> Result<(), TypedFailure> {
+fn check_widget(widget: &MenuWidget, canvas: &MenuCanvas, checks: &mut Checks) {
     let id = &widget.id;
     if !valid_slug(id) {
-        return Err(invalid(format!(
-            "widget id `{id}` must be lowercase letters, digits, '-' or '_'"
-        )));
+        checks.error(
+            "id",
+            format!("widget id `{id}` must be lowercase letters, digits, '-' or '_'"),
+        );
     }
-    let numbers = [
-        ("x", widget.x),
-        ("y", widget.y),
-        ("w", widget.w),
-        ("h", widget.h),
-    ];
-    if numbers.iter().any(|(_, n)| !n.is_finite()) {
-        return Err(invalid(format!(
-            "widget `{id}` has a position or size that is not a finite number"
-        )));
-    }
-    if widget.w <= 0.0 || widget.h <= 0.0 {
-        return Err(invalid(format!(
-            "widget `{id}` must be wider and taller than zero"
-        )));
-    }
-    if widget.x < 0.0 || widget.y < 0.0 {
-        return Err(invalid(format!(
-            "widget `{id}` starts outside the canvas at ({}, {})",
-            widget.x, widget.y
-        )));
-    }
-    let right = widget.x + widget.w;
-    let bottom = widget.y + widget.h;
-    if right > canvas.width + 0.001 || bottom > canvas.height + 0.001 {
-        return Err(invalid(format!(
-            "widget `{id}` ends at ({right}, {bottom}), outside the {}x{} canvas",
-            canvas.width, canvas.height
-        )));
+    for (at_field, at, size_field, size, limit) in [
+        ("x", widget.x, "w", widget.w, canvas.width),
+        ("y", widget.y, "h", widget.h, canvas.height),
+    ] {
+        for (field, value) in [(at_field, at), (size_field, size)] {
+            if !value.is_finite() {
+                checks.error(
+                    field,
+                    format!("widget `{id}` {field} must be a finite number"),
+                );
+            }
+        }
+        if size <= 0.0 {
+            checks.error(
+                size_field,
+                format!("widget `{id}` {size_field} must be greater than zero"),
+            );
+        }
+        let end = at + size;
+        if at < 0.0 {
+            checks.error(
+                at_field,
+                format!("widget `{id}` starts at {at_field} {at}, outside the canvas"),
+            );
+        } else if end > limit + 0.001 {
+            // The size is what has to change only when no position would fit.
+            let field = if size > limit { size_field } else { at_field };
+            checks.error(
+                field,
+                format!("widget `{id}` ends at {at_field} {end}, outside the canvas, which ends at {limit}"),
+            );
+        }
     }
     if let Some(z) = widget.z
         && !(-100..=100).contains(&z)
     {
-        return Err(invalid(format!(
-            "widget `{id}` z-order {z} is outside -100 to 100"
-        )));
+        checks.error(
+            "z",
+            format!("widget `{id}` z-order {z} is outside -100 to 100"),
+        );
     }
     if let Some(color) = &widget.color
         && parse_hex_color(color).is_none()
     {
-        return Err(invalid(format!(
-            "widget `{id}` colour `{color}` is not a #RRGGBB or #RRGGBBAA colour"
-        )));
+        checks.error(
+            "color",
+            format!("widget `{id}` colour `{color}` is not a #RRGGBB or #RRGGBBAA colour"),
+        );
     }
     for (field, value) in [
         ("min", widget.min),
         ("max", widget.max),
         ("step", widget.step),
     ] {
-        if let Some(value) = value
-            && !value.is_finite()
-        {
-            return Err(invalid(format!(
-                "widget `{id}` {field} must be a finite number"
-            )));
+        if value.is_some_and(|value| !value.is_finite()) {
+            checks.error(
+                field,
+                format!("widget `{id}` {field} must be a finite number"),
+            );
         }
     }
-    if let Some(step) = widget.step
-        && step <= 0.0
-    {
-        return Err(invalid(format!("widget `{id}` step must be positive")));
+    if widget.step.is_some_and(|step| step <= 0.0) {
+        checks.error("step", format!("widget `{id}` step must be positive"));
     }
-    if let (Some(min), Some(max)) = (widget.min, widget.max)
+    if widget.kind != MenuWidgetKind::Slider
+        && let (Some(min), Some(max)) = (widget.min, widget.max)
         && max <= min
     {
-        return Err(invalid(format!(
-            "widget `{id}` max ({max}) must be greater than min ({min})"
-        )));
+        checks.error(
+            "max",
+            format!("widget `{id}` max ({max}) must be greater than min ({min})"),
+        );
     }
     if let Some(options) = &widget.options {
         if options.is_empty() {
-            return Err(invalid(format!("widget `{id}` needs at least one option")));
+            checks.error(
+                "options",
+                format!("widget `{id}` needs at least one option"),
+            );
         }
         if options.iter().any(|option| option.trim().is_empty()) {
-            return Err(invalid(format!("widget `{id}` has an empty combo option")));
+            checks.error(
+                "options",
+                format!("widget `{id}` has an empty combo option"),
+            );
         }
     }
 
     match widget.kind {
         MenuWidgetKind::Checkbox => {
-            if let Some(default) = &widget.default
-                && !default.is_boolean()
-            {
-                return Err(invalid(format!(
-                    "checkbox `{id}` default must be true or false"
-                )));
+            if widget.default.as_ref().is_some_and(|d| !d.is_boolean()) {
+                checks.error(
+                    "default",
+                    format!("checkbox `{id}` default must be true or false"),
+                );
             }
         }
-        MenuWidgetKind::Slider => {
-            let min = widget.min.unwrap_or(0.0);
-            let max = widget.max.unwrap_or(100.0);
-            if max <= min {
-                return Err(invalid(format!(
-                    "slider `{id}` max ({max}) must be greater than min ({min})"
-                )));
-            }
-            if let Some(default) = &widget.default {
-                let Some(value) = default.as_f64() else {
-                    return Err(invalid(format!("slider `{id}` default must be a number")));
-                };
-                if value < min || value > max {
-                    return Err(invalid(format!(
-                        "slider `{id}` default {value} is outside {min}..{max}"
-                    )));
-                }
-            }
-        }
-        MenuWidgetKind::Combo => {
-            let Some(options) = &widget.options else {
-                return Err(invalid(format!("combo `{id}` needs an options list")));
-            };
-            if let Some(default) = &widget.default {
-                let Some(text) = default.as_str() else {
-                    return Err(invalid(format!("combo `{id}` default must be text")));
-                };
-                if !options.iter().any(|option| option == text) {
-                    return Err(invalid(format!(
-                        "combo `{id}` default `{text}` is not one of its options"
-                    )));
-                }
-            }
-        }
+        MenuWidgetKind::Slider => check_slider(widget, checks),
+        MenuWidgetKind::Combo => check_combo(widget, checks),
         MenuWidgetKind::Keybind => {
             if widget
                 .key
                 .as_deref()
                 .is_none_or(|key| key.trim().is_empty())
             {
-                return Err(invalid(format!(
-                    "keybind `{id}` needs a key, such as F1 or INSERT"
-                )));
+                checks.error(
+                    "key",
+                    format!("keybind `{id}` needs a key, such as F1 or INSERT"),
+                );
             }
-            if let Some(default) = &widget.default
-                && !default.is_string()
-            {
-                return Err(invalid(format!("keybind `{id}` default must be text")));
+            if widget.default.as_ref().is_some_and(|d| !d.is_string()) {
+                checks.error("default", format!("keybind `{id}` default must be text"));
             }
         }
         other => {
             if widget.default.is_some() {
-                return Err(invalid(format!(
-                    "{} `{id}` does not use a default value",
-                    other.as_str()
-                )));
+                checks.error(
+                    "default",
+                    format!("{} `{id}` does not use a default value", other.as_str()),
+                );
             }
         }
     }
-    Ok(())
+}
+
+fn check_slider(widget: &MenuWidget, checks: &mut Checks) {
+    let id = &widget.id;
+    let min = widget.min.unwrap_or(0.0);
+    let max = widget.max.unwrap_or(100.0);
+    if max <= min {
+        checks.error(
+            "max",
+            format!("slider `{id}` max ({max}) must be greater than min ({min})"),
+        );
+    } else if let Some(step) = widget.step
+        && step > max - min
+    {
+        checks.warning(
+            "step",
+            format!("slider `{id}` step ({step}) is larger than its whole range {min}..{max}"),
+        );
+    }
+    let Some(default) = &widget.default else {
+        return;
+    };
+    match default.as_f64() {
+        None => checks.error("default", format!("slider `{id}` default must be a number")),
+        // Against a backwards range every default is outside; only the range needs fixing.
+        Some(value) if max > min && (value < min || value > max) => checks.error(
+            "default",
+            format!("slider `{id}` default {value} is outside {min}..{max}"),
+        ),
+        Some(_) => {}
+    }
+}
+
+fn check_combo(widget: &MenuWidget, checks: &mut Checks) {
+    let id = &widget.id;
+    let Some(options) = &widget.options else {
+        checks.error("options", format!("combo `{id}` needs an options list"));
+        return;
+    };
+    let mut seen = std::collections::HashSet::new();
+    if let Some(twice) = options.iter().find(|option| !seen.insert(option.as_str())) {
+        checks.warning(
+            "options",
+            format!("combo `{id}` lists `{twice}` more than once"),
+        );
+    }
+    match &widget.default {
+        None => {}
+        Some(Value::String(text)) => {
+            if !options.is_empty() && !options.contains(text) {
+                checks.error(
+                    "default",
+                    format!("combo `{id}` default `{text}` is not one of its options"),
+                );
+            }
+        }
+        Some(_) => checks.error("default", format!("combo `{id}` default must be text")),
+    }
 }
 
 /// Parses `#RRGGBB` or `#RRGGBBAA` into RGBA bytes.
@@ -609,20 +721,47 @@ pub fn read_template_file(path: &Path) -> Result<(MenuTemplate, Vec<u8>, String)
     Ok((template, bytes, hash))
 }
 
-/// Lists every saved template, default first. An invalid stored file is reported with its
-/// path instead of hiding the rest of the store.
-pub fn list_templates(state_dir: &Path) -> Result<Vec<MenuTemplate>, TypedFailure> {
+/// Every readable template, and the files that could not be read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MenuTemplateList {
+    pub templates: Vec<MenuTemplate>,
+    pub broken: Vec<BrokenMenuTemplate>,
+}
+
+/// A stored file that is not a usable template. It is left as it is so it can be repaired.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokenMenuTemplate {
+    /// The id the file name takes up. Saving a template under it would replace the file.
+    pub id: String,
+    pub path: String,
+    pub error: String,
+}
+
+/// Lists every saved template, default first. A file that cannot be read is reported with
+/// its path instead of hiding the rest of the store.
+pub fn list_templates(state_dir: &Path) -> Result<MenuTemplateList, TypedFailure> {
     ensure_store(state_dir)?;
     let dir = store_dir(state_dir);
     let entries = std::fs::read_dir(&dir).map_err(|e| io_failure(&dir, "read folder", e))?;
     let mut templates = Vec::new();
+    let mut broken = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let (template, _, _) = read_template_file(&path)?;
-        templates.push(template);
+        match read_template_file(&path) {
+            Ok((template, _, _)) => templates.push(template),
+            Err(e) => broken.push(BrokenMenuTemplate {
+                id: path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                path: path.display().to_string(),
+                error: e.message,
+            }),
+        }
     }
     templates.sort_by(|a, b| {
         (a.id != DEFAULT_TEMPLATE_ID)
@@ -630,7 +769,8 @@ pub fn list_templates(state_dir: &Path) -> Result<Vec<MenuTemplate>, TypedFailur
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.id.cmp(&b.id))
     });
-    Ok(templates)
+    broken.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(MenuTemplateList { templates, broken })
 }
 
 /// Loads one template by id, seeding the store first.
@@ -832,7 +972,7 @@ mod tests {
     #[test]
     fn default_template_is_valid_and_seeded_first() {
         let dir = tempfile::tempdir().unwrap();
-        let templates = list_templates(dir.path()).unwrap();
+        let templates = list_templates(dir.path()).unwrap().templates;
         assert_eq!(templates.len(), 1);
         assert_eq!(templates[0].id, DEFAULT_TEMPLATE_ID);
         assert!(!templates[0].widgets.is_empty());
@@ -914,6 +1054,111 @@ mod tests {
         );
     }
 
+    /// Shared with the menu builder's `menu-model.test.ts`, so both sides find the same.
+    const DIAGNOSTIC_CASES: &str = include_str!("../../../fixtures/menu/diagnostics.json");
+
+    #[derive(Deserialize)]
+    struct DiagnosticCase {
+        name: String,
+        template: MenuTemplate,
+        expect: Vec<Diagnostic>,
+    }
+
+    #[test]
+    fn diagnostics_match_the_cases_shared_with_the_builder() {
+        let cases: Vec<DiagnosticCase> = serde_json::from_str(DIAGNOSTIC_CASES).unwrap();
+        for case in cases {
+            assert_eq!(case.template.diagnostics(), case.expect, "{}", case.name);
+            let blocked = case.expect.iter().any(|d| d.severity == Severity::Error);
+            assert_eq!(case.template.validate().is_err(), blocked, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn validation_reports_every_error_at_once_and_ignores_warnings() {
+        let mut template = MenuTemplate::blank("test-menu", " ");
+        template.style.accent = "gold".into();
+        template.widgets = vec![slider("range", 10.0), slider("place", 400.0)];
+        template.widgets[0].max = Some(1.0);
+        let found: Vec<(Option<String>, String)> = template
+            .diagnostics()
+            .into_iter()
+            .map(|d| (d.widget, d.field))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (None, "name".to_string()),
+                (None, "style.accent".to_string()),
+                (Some("range".to_string()), "max".to_string()),
+                (Some("place".to_string()), "x".to_string()),
+            ]
+        );
+        let message = template.validate().unwrap_err().message;
+        for part in [
+            "needs a name",
+            "style.accent",
+            "`range` max",
+            "`place` ends",
+        ] {
+            assert!(message.contains(part), "{part} missing from: {message}");
+        }
+
+        template.widgets = (0..9).map(|n| slider(&format!("s{n}"), f64::NAN)).collect();
+        let message = template.validate().unwrap_err().message;
+        assert!(message.ends_with("; and 5 more"), "{message}");
+
+        let mut warned = MenuTemplate::blank("test-menu", "Test menu");
+        warned.widgets = vec![slider("coarse", 10.0)];
+        warned.widgets[0].step = Some(20.0);
+        assert_eq!(warned.diagnostics()[0].severity, Severity::Warning);
+        warned.validate().unwrap();
+    }
+
+    #[test]
+    fn broken_files_are_listed_beside_the_good_templates_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        save_template(dir.path(), &MenuTemplate::blank("good", "Good")).unwrap();
+        let cut = template_path(dir.path(), "cut-off");
+        std::fs::write(&cut, "{\"schema\": 1, \"id\": \"cut-").unwrap();
+        let wrong = template_path(dir.path(), "wrong");
+        std::fs::write(&wrong, INVALID_FIXTURE).unwrap();
+
+        let list = list_templates(dir.path()).unwrap();
+        let ids: Vec<&str> = list.templates.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, [DEFAULT_TEMPLATE_ID, "good"]);
+        let broken: Vec<(&str, &str)> = list
+            .broken
+            .iter()
+            .map(|b| (b.id.as_str(), b.path.as_str()))
+            .collect();
+        let (cut_path, wrong_path) = (cut.display().to_string(), wrong.display().to_string());
+        assert_eq!(
+            broken,
+            [
+                ("cut-off", cut_path.as_str()),
+                ("wrong", wrong_path.as_str())
+            ]
+        );
+        assert!(
+            list.broken[0].error.contains("not a valid menu template"),
+            "{}",
+            list.broken[0].error
+        );
+        assert!(
+            list.broken[1].error.contains("outside"),
+            "{}",
+            list.broken[1].error
+        );
+        assert_eq!(std::fs::read_to_string(&wrong).unwrap(), INVALID_FIXTURE);
+
+        // A broken default is reported too, and is not replaced by the built-in one.
+        std::fs::write(template_path(dir.path(), DEFAULT_TEMPLATE_ID), "oops").unwrap();
+        let list = list_templates(dir.path()).unwrap();
+        assert_eq!(list.templates.len(), 1);
+        assert_eq!(list.broken.len(), 3);
+    }
+
     #[test]
     fn save_list_duplicate_and_delete_round_trip() {
         let dir = tempfile::tempdir().unwrap();
@@ -923,7 +1168,7 @@ mod tests {
         };
         let saved = save_template(dir.path(), &template).unwrap();
         assert_eq!(saved.name, "My menu");
-        let list = list_templates(dir.path()).unwrap();
+        let list = list_templates(dir.path()).unwrap().templates;
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].id, DEFAULT_TEMPLATE_ID);
         assert_eq!(list[1].id, "my-menu");
@@ -937,7 +1182,7 @@ mod tests {
         assert!(copy2.name.ends_with("copy"));
 
         delete_template(dir.path(), &copy.id).unwrap();
-        assert_eq!(list_templates(dir.path()).unwrap().len(), 3);
+        assert_eq!(list_templates(dir.path()).unwrap().templates.len(), 3);
         assert_eq!(
             delete_template(dir.path(), DEFAULT_TEMPLATE_ID)
                 .unwrap_err()
