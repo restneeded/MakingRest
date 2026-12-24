@@ -67,6 +67,8 @@
   Delete "$INSTDIR\payload\tools\die\die.exe"
   Delete "$INSTDIR\payload\tools\die\diel.exe"
   Delete "$INSTDIR\payload\tools\dnspyex\dnSpy.exe"
+  Delete "$INSTDIR\payload\data\engine-signatures.toml"
+  Delete "$INSTDIR\payload\ghidra_scripts\makingrest\ExportSignatures.java"
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL

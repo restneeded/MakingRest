@@ -25,7 +25,7 @@ payload/
   lib/                    imgui, dmalibrary
   ghidra_scripts/         export scripts for headless Ghidra
   templates/              external, internal, dma, overlay-d3d11, menu
-  data/                   anti-cheat and engine signatures, protocol notes, git-revision.json
+  data/                   anti-cheat signatures, protocol notes, git-revision.json
   licenses/               notices for the bundled tools
 ```
 
