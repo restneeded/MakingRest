@@ -5,9 +5,9 @@
   <img src="docs/assets/banner-light.svg" alt="MakingRest. Works toward a goal on its own, sees the screen, and drives the desktop." width="1280">
 </picture>
 
-MakingRest is an open source agent runtime with a built-in game-cheat workbench. You give it a goal and a check, and it works until the check passes. It runs commands, edits files, analyzes binaries, and on Windows can see and control the windows you approve. It remembers what worked, logs every step, and can resume a run that was killed.
+MakingRest is an open source agent runtime with a built-in game-cheat workbench. You give it a goal and a check, and it works until both are shown to be met, or stops and says why. It runs commands, edits files, analyzes binaries, and on Windows can see and control the windows you approve. It remembers what worked, logs every step, and can resume a run that was killed.
 
-![A finished run in the app: the plan and steps on the left, the passed check on the right](docs/assets/app-run.png)
+![A finished run in the app: the planner and two background executors on the left, the passed check on the right](docs/assets/app-run.png)
 
 ## Quick start
 
@@ -44,13 +44,17 @@ For DMA mode, also run `MakingRest_DMA_Helper_2.0.0_x64-setup.exe` on the game P
 
 Stop desktop control at any time with Ctrl+Alt+Backspace.
 
-- [Goals and checks](docs/usage.md#goals-and-checks)
-- [Desktop control](docs/usage.md#seeing-and-driving-the-desktop)
-- [The desktop app](docs/usage.md#the-desktop-app)
-- [Game-cheat workbench and menus](docs/usage.md#game-cheat-workbench-and-overlay-menus)
-- [Binary analysis](docs/usage.md#binary-analysis)
-- [Planner and executor models](docs/usage.md#a-planner-and-an-executor)
-- [Memory](docs/usage.md#memory) and [game memory](docs/cheat-memory.md)
+More: [goals and checks](docs/usage.md#goals-and-checks), [planner and executors](docs/usage.md#a-planner-and-an-executor), [desktop control](docs/usage.md#seeing-and-driving-the-desktop), [binary analysis](docs/usage.md#binary-analysis), and [the workbench](docs/usage.md#game-cheat-workbench-and-overlay-menus).
+
+## The app
+
+| New run | Memory |
+|---|---|
+| ![New run: the goal, cheat setup, and folders](docs/assets/app-new-run.png) | ![Memory: a game's profile and run preview](docs/assets/app-memory.png) |
+| **Menus** | **Settings** |
+| ![Menu builder: bricks, a two-tab menu, and the inspector](docs/assets/app-menu.png) | ![Settings: display and models](docs/assets/app-settings.png) |
+
+[The app](docs/usage.md#the-desktop-app) shows the same runs as the command line. [Memory](docs/usage.md#memory) has Games, Notes, Runs, and Review tabs; see [game memory](docs/cheat-memory.md). Menus builds overlay menus with tabs, keybinds, and conditions.
 
 ## Models
 
@@ -62,10 +66,8 @@ MakingRest works with OpenRouter, OrcaRouter, Silk Compute, Venice, UncensuredAI
 
 **Windows installers.** You need:
 
-- Rust stable
-- Node 20 or newer
-- WebView2 (already on Windows 11)
-- Lazarus/FPC 2.2.6 (`lazbuild.exe`)
+- Rust stable and Node 20 or newer
+- WebView2 (already on Windows 11) and Lazarus/FPC 2.2.6 (`lazbuild.exe`)
 - Visual Studio 2022 with the x64 C++ and Windows kernel-mode driver toolsets
 
 ```powershell
@@ -83,7 +85,7 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-On Linux everything runs except seeing and driving the desktop. [The CI workflow](.github/workflows/ci.yml) lists the packages it needs.
+The app and command line also build on Linux, but desktop control, live game access, and the bundled tools are Windows only. [The CI workflow](.github/workflows/ci.yml) lists the packages it needs.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) to contribute and [docs/bundle.md](docs/bundle.md) for the bundled tools.
 
