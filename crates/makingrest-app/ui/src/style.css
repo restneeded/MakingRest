@@ -771,7 +771,14 @@ dl.kv.tok { font-size: calc(13.5px * var(--text)); margin: calc(2px * var(--spac
   outline: 1px solid transparent; outline-offset: 2px;
 }
 .mb-widget:hover { outline-color: color-mix(in srgb, var(--ink) 35%, transparent); }
-.mb-widget.selected { outline: 1.5px solid var(--ink); outline-offset: 2px; z-index: 999 !important; }
+.mb-widget.selected { outline: 1.5px solid var(--ink); outline-offset: 2px; }
+/* Raised, a panel or group would cover the bricks on it. */
+.mb-widget.selected:not(.kind-panel, .kind-group) { z-index: 999 !important; }
+.mb-widget.along { outline: 1px dashed color-mix(in srgb, var(--ink) 55%, transparent); }
+.mb-marquee {
+  position: absolute; box-sizing: border-box; z-index: 1001; pointer-events: none;
+  border: 1px solid var(--ink); background: color-mix(in srgb, var(--ink) 12%, transparent);
+}
 .mb-widget.has-error { outline: 1.5px solid var(--err); }
 .mb-widget.has-warning { outline: 1.5px dashed var(--err); }
 .mb-widget.has-error::after, .mb-widget.has-warning::after {
@@ -843,6 +850,7 @@ dl.kv.tok { font-size: calc(13.5px * var(--text)); margin: calc(2px * var(--spac
 .mb-problem.warning { border-left-style: dashed; }
 .mb-problem:hover { color: var(--ink); }
 .mb-prop-grid { display: grid; grid-template-columns: 1fr 1fr; gap: calc(8px * var(--space)); align-items: start; }
+.mb-align { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
 .mb-key-row { display: flex; gap: 6px; }
 .mb-key-row input { flex: 1; min-width: 0; }
 .mb-listen { flex: none; }

@@ -549,3 +549,234 @@ test("only bricks with a value offer a bind name, but a misplaced one can be tak
   }
   assert.equal(b.page.all("mb-problem").length, 0);
 });
+
+/** A group with a checkbox and a slider in it, and a button outside, on a canvas shown at its size. */
+async function groupBuilder() {
+  const template = blankTemplate("default", "Default menu");
+  addWidget(template, "group", { x: 40, y: 40, w: 200, h: 120 });
+  addWidget(template, "checkbox", { x: 56, y: 72, w: 120, h: 28 }).bind = "aim";
+  addWidget(template, "slider", { x: 56, y: 112, w: 160, h: 36 });
+  addWidget(template, "button", { x: 296, y: 400, w: 100, h: 32 });
+  const b = await builder([], template);
+  // Undo and switching templates build the canvas again.
+  const canvas = () => Object.assign(b.page.all("mb-canvas")[0], {
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 460, height: 560 }),
+  });
+  const brick = (id: string) => b.page.all("mb-widget").find((w) => w.dataset.id === id)!;
+  const press = (id: string, more = {}) => {
+    canvas();
+    brick(id).fire("pointerdown", { button: 0, clientX: 100, clientY: 100, ...more });
+  };
+  const move = (clientX: number, clientY: number) => dragging.get("pointermove")!({ clientX, clientY });
+  const release = () => dragging.get("pointerup")!({});
+  return {
+    ...b, canvas, press, move, release,
+    click: (id: string, more = {}) => { press(id, more); release(); },
+    key: (key: string, more = {}) => shortcut({ key, code: key, target: null, preventDefault() {}, ...more }),
+    place: (id: string) => /left:(.+?)px;top:(.+?)px/.exec(brick(id).css)!.slice(1).map(Number),
+    selected: () => b.page.all("selected").map((w) => w.dataset.id),
+    along: () => b.page.all("along").map((w) => w.dataset.id),
+    history: () => [!b.button("Undo").disabled, !b.button("Redo").disabled],
+    toasts: () => (document.body as unknown as FakeElement).all("toast").map((el) => el.textContent),
+  };
+}
+
+test("dragging a group moves its contents with it, as one undoable edit", async () => {
+  const b = await groupBuilder();
+  b.press("group-1");
+  assert.deepEqual([b.selected(), b.along()], [["group-1"], ["checkbox-1", "slider-1"]]);
+  for (const x of [110, 130, 117]) b.move(x, 116);
+  assert.deepEqual([b.place("group-1"), b.place("checkbox-1"), b.place("slider-1")], [[56, 56], [72, 88], [72, 128]]);
+  b.release();
+  assert.equal(dragging.size, 0);
+  assert.deepEqual([b.place("checkbox-1"), b.place("button-1"), b.history()], [[72, 88], [296, 400], [true, false]]);
+  b.button("Undo").fire("click");
+  assert.deepEqual([b.place("group-1"), b.place("checkbox-1"), b.history()], [[40, 40], [56, 72], [false, true]]);
+  b.button("Redo").fire("click");
+  assert.deepEqual(b.place("slider-1"), [72, 128]);
+});
+
+test("a drag that is cancelled or ends where it began leaves nothing to undo", async () => {
+  const b = await groupBuilder();
+  const status = b.text("mb-status");
+  b.press("group-1");
+  b.move(200, 200);
+  b.key("d", { ctrlKey: true });
+  assert.equal(b.widgets().length, 4, "nothing else is edited in the middle of a drag");
+  b.key("Escape");
+  assert.deepEqual([b.place("checkbox-1"), b.history(), b.text("mb-status")], [[56, 72], [false, false], status]);
+  b.press("group-1");
+  b.move(200, 200);
+  b.move(101, 101);
+  b.release();
+  assert.deepEqual([b.place("checkbox-1"), b.history(), b.text("mb-status")], [[56, 72], [false, false], status]);
+});
+
+test("a group is nudged, placed, duplicated, and deleted with its contents, one undo each", async () => {
+  const b = await groupBuilder();
+  const start = b.widgets();
+  b.click("group-1");
+  b.key("ArrowRight");
+  assert.deepEqual([b.place("group-1"), b.place("slider-1")], [[41, 40], [57, 112]]);
+  b.input("X").type("100");
+  assert.deepEqual([b.place("group-1"), b.place("slider-1")], [[100, 40], [116, 112]]);
+  b.button("Undo").fire("click");
+  b.button("Undo").fire("click");
+  assert.deepEqual([b.place("slider-1"), b.history()[0]], [[56, 112], false]);
+
+  b.key("d", { ctrlKey: true });
+  assert.deepEqual([b.selected(), b.along()], [["group-copy-1"], ["checkbox-copy-1", "slider-copy-1"]]);
+  assert.deepEqual(b.place("checkbox-copy-1"), [72, 88]);
+  b.button("Undo").fire("click");
+  assert.deepEqual([b.widgets(), b.history()[0]], [start, false]);
+
+  b.click("group-1");
+  b.key("Delete");
+  assert.deepEqual(b.widgets(), ["button-1"]);
+  b.button("Undo").fire("click");
+  assert.deepEqual([b.widgets(), b.history()[0]], [start, false]);
+});
+
+test("Shift-click takes bricks in and out of the selection, which moves as one block", async () => {
+  const b = await groupBuilder();
+  b.click("checkbox-1");
+  assert.equal(b.page.all("mb-handle").length, 8);
+  b.click("button-1", { shiftKey: true });
+  assert.deepEqual(b.selected(), ["checkbox-1", "button-1"]);
+  assert.equal(b.page.all("mb-handle").length, 0);
+  assert.match(b.text("mb-inspector-kind"), /^2 bricks$/);
+  b.press("button-1");
+  b.move(5000, 108);
+  b.move(400, 108);
+  b.release();
+  assert.deepEqual([b.place("checkbox-1"), b.place("button-1")], [[120, 80], [360, 408]], "as far as the button goes");
+  assert.deepEqual(b.selected(), ["checkbox-1", "button-1"]);
+  b.button("Undo").fire("click");
+  assert.deepEqual([b.place("checkbox-1"), b.place("button-1"), b.history()[0]], [[56, 72], [296, 400], false]);
+  b.click("checkbox-1", { shiftKey: true });
+  assert.deepEqual(b.selected(), ["button-1"]);
+  b.click("checkbox-1", { shiftKey: true });
+  b.click("checkbox-1");
+  assert.deepEqual(b.selected(), ["checkbox-1"], "a click without Shift picks one of them");
+  assert.equal(b.history()[0], false);
+});
+
+test("a box drawn on the canvas selects, Shift adds to it, and Escape gives the selection back", async () => {
+  const b = await groupBuilder();
+  const canvas = b.canvas();
+  const draw = (from: number[], to: number[], more = {}) => {
+    canvas.fire("pointerdown", { button: 0, clientX: from[0], clientY: from[1], ...more });
+    b.move(to[0], to[1]);
+  };
+  draw([250, 300], [50, 65]);
+  assert.equal(b.page.all("mb-marquee").length, 1);
+  b.release();
+  assert.equal(b.page.all("mb-marquee").length, 0);
+  assert.deepEqual(b.selected(), ["checkbox-1", "slider-1"]);
+  draw([280, 380], [450, 900], { shiftKey: true });
+  b.release();
+  assert.deepEqual(b.selected(), ["checkbox-1", "slider-1", "button-1"]);
+  draw([10, 10], [20, 20]);
+  b.key("Escape");
+  assert.deepEqual([b.selected().length, dragging.size], [3, 0]);
+  b.press("group-1", { shiftKey: true });
+  b.move(110, 90);
+  b.release();
+  assert.deepEqual(b.selected().length, 3, "with Shift a box can start on a brick");
+  draw([5, 5], [450, 550]);
+  b.release();
+  assert.deepEqual(b.selected(), ["group-1", "button-1"]);
+  canvas.fire("pointerdown", { button: 0, clientX: 5, clientY: 5 });
+  b.release();
+  assert.deepEqual([b.selected(), b.history()[0]], [[], false]);
+});
+
+test("the inspector lines bricks up and spaces them out, one undo each", async () => {
+  const b = await groupBuilder();
+  b.click("checkbox-1");
+  b.click("slider-1", { shiftKey: true });
+  assert.equal(b.button("Across").disabled, true, "two bricks have one gap");
+  b.click("button-1", { shiftKey: true });
+  b.button("Right").fire("click");
+  assert.deepEqual([b.place("checkbox-1"), b.place("slider-1"), b.place("button-1")], [[276, 72], [236, 112], [296, 400]]);
+  b.button("Undo").fire("click");
+  assert.deepEqual([b.place("checkbox-1"), b.history()[0]], [[56, 72], false]);
+  assert.equal(b.selected().length, 3, "undo keeps the selection");
+  b.button("Down").fire("click");
+  assert.deepEqual([b.place("checkbox-1"), b.place("slider-1"), b.place("button-1")], [[56, 72], [56, 232], [296, 400]]);
+  b.button("Down").fire("click");
+  b.button("Undo").fire("click");
+  assert.deepEqual([b.place("slider-1"), b.history()[0]], [[56, 112], false], "a second time changed nothing");
+
+  b.click("group-1");
+  b.click("checkbox-1", { shiftKey: true });
+  assert.equal(b.button("Left").disabled, true, "a group and what is in it are one block");
+});
+
+test("bricks are pasted into another template, with taken bind names changed, in one undo", async () => {
+  const b = await groupBuilder();
+  b.key("c", { ctrlKey: true });
+  b.click("group-1");
+  b.key("c", { ctrlKey: true });
+  assert.match(b.toasts().at(-1)!, /^Copied 3 bricks$/);
+  b.open("Other");
+  b.key("v", { ctrlKey: true });
+  assert.deepEqual(b.widgets(), ["slider-1", "group-1", "checkbox-1", "slider-2"]);
+  assert.deepEqual([b.selected(), b.along()], [["group-1"], ["checkbox-1", "slider-2"]]);
+  assert.deepEqual([b.place("group-1"), b.place("checkbox-1")], [[40, 40], [56, 72]]);
+
+  b.button("Paste").fire("click");
+  assert.match(b.toasts().at(-1)!, /aim to aim_2$/);
+  assert.equal(b.page.all("mb-problem").length, 0);
+  b.button("Undo").fire("click");
+  assert.equal(b.widgets().length, 4);
+  b.button("Undo").fire("click");
+  assert.deepEqual([b.widgets(), b.history()[0]], [["slider-1"], false]);
+  b.button("Redo").fire("click");
+  answers.menu_template_save = ({ template }) => template;
+  b.button("Save").fire("click");
+  await settled();
+  const { id, widgets } = b.asked("menu_template_save")[0].args.template;
+  assert.equal(id, "other");
+  assert.deepEqual(widgets.map((w: MenuTemplate["widgets"][number]) => [w.group, w.bind]),
+    [[undefined, undefined], [undefined, undefined], ["group-1", "aim"], ["group-1", undefined]]);
+});
+
+test("grouped edits make an AI reply and a build check stale, and selecting does not", async () => {
+  const b = await groupBuilder();
+  const reply = await b.ask();
+  b.press("group-1");
+  b.move(120, 120);
+  await reply();
+  assert.match(b.text("waiting"), /was edited after you asked/);
+  b.release();
+  assert.deepEqual([b.widgets().length, b.place("checkbox-1")], [4, [80, 96]]);
+
+  const c = await groupBuilder();
+  c.click("checkbox-1", { shiftKey: true });
+  const next = await c.ask();
+  c.click("button-1", { shiftKey: true });
+  await next();
+  assert.deepEqual(c.widgets(), ["label-1"]);
+
+  answers.menu_template_check = () => ({ diagnostics: [problem("warning", "label", "an odd label", "label-1")] });
+  answers.menu_template_save = ({ template }) => template;
+  c.button("Check build").fire("click");
+  await settled();
+  assert.equal(c.page.all("mb-problem").length, 1);
+  c.click("label-1");
+  assert.equal(c.page.all("mb-problem").length, 1);
+  c.key("ArrowRight");
+  assert.equal(c.page.all("mb-problem").length, 0);
+});
+
+test("copy, paste, and delete leave the menu alone during a preview", async () => {
+  const b = await groupBuilder();
+  b.click("group-1");
+  b.button("Copy").fire("click");
+  b.button("Preview").fire("click");
+  assert.equal(b.button("Paste").disabled, true);
+  for (const key of ["v", "d"]) b.key(key, { ctrlKey: true });
+  b.key("Delete");
+  assert.deepEqual([b.widgets().length, b.history()[0]], [4, false]);
+});

@@ -1,13 +1,13 @@
 import { api, BrokenMenuTemplate, MenuAction, MenuAlign, MenuKeyMode, MenuTemplate, MenuWidget, MenuWidgetKind } from "../api";
 import { clear, errorText, h, toast } from "../dom";
 import {
-  applyMove,
   applyResize,
   clamp,
   clampRect,
   dropRectAt,
   type Handle,
   type Rect,
+  rectBetween,
 } from "../menu-geometry";
 import { canonicalKey, captureKey } from "../menu-keys";
 import {
@@ -15,19 +15,29 @@ import {
 } from "../menu-layout";
 import {
   addWidget as addTo,
+  type AlignEdge,
+  alignWidgets,
   blankTemplate,
+  bricksIn,
   canBind,
   clone,
+  copyWidgets,
   defaultZ,
   type Diagnostic,
-  duplicateWidget,
+  distributeWidgets,
+  duplicateWidgets,
   type EditTag,
   errorsIn,
   isHexColor,
   marker,
   MenuDocument,
+  moveWidgets,
+  outermost,
+  pasteWidgets,
   problemsAt,
+  removeWidgets,
   resizeCanvas,
+  resizeWidget,
   setKey,
   setOptions,
   setSliderValue,
@@ -36,6 +46,7 @@ import {
   uniqueTemplateId,
   uniqueTemplateName,
   validateTemplate,
+  withContents,
 } from "../menu-model";
 import { MenuPreview, startValue } from "../menu-preview";
 import type { App } from "../main";
@@ -78,6 +89,10 @@ function color6(hex: string): string {
   return m ? `#${m[1].toLowerCase()}` : "#000000";
 }
 
+/** Bricks copied in the builder. Kept here, they can be pasted into any template, also after
+ *  the builder was left and opened again. */
+let clipboard: MenuWidget[] = [];
+
 const plural = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 
 function kindTitle(kind: MenuWidgetKind): string {
@@ -88,7 +103,10 @@ export function menuBuilderView(app: App): HTMLElement {
   let templates: MenuTemplate[] = [];
   let broken: BrokenMenuTemplate[] = [];
   const doc = new MenuDocument();
-  let selectedWidgetId: string | null = null;
+  /** The ids of the selected bricks. */
+  let selection: string[] = [];
+  /** The ids of the bricks that go along with the selected ones, as drawn last. */
+  let along: string[] = [];
   /** The menu being tried out, with what its controls hold, or null while editing. */
   let preview: MenuPreview | null = null;
   /** The key that was just bound, whose repeats while it is held must not edit the menu. */
@@ -137,7 +155,7 @@ export function menuBuilderView(app: App): HTMLElement {
     cancelDrag?.();
     const name = generated.name.trim() || "AI menu";
     doc.applyGenerated(generated, isSaved(doc.template.id) ? undefined : { name, id: uniqueTemplateId(name, takenIds()) });
-    selectedWidgetId = null;
+    selection = [];
     preview = null;
     clearStatus();
     renderAll();
@@ -314,7 +332,7 @@ export function menuBuilderView(app: App): HTMLElement {
   function showProblem(d: Diagnostic) {
     if (preview) { preview = null; renderAll(); }
     if (activePanel !== "inspector") showPanel("inspector");
-    if (selectedWidgetId !== d.widget) selectWidget(d.widget);
+    if (selection.length > 1 || (selection[0] ?? null) !== d.widget) select(d.widget === null ? [] : [d.widget]);
     const el = d.widget === null && d.field === "name"
       ? nameEl
       : fields.find((f) => f.widget === d.widget && f.field === d.field)?.el.querySelector<HTMLElement>("input, textarea, select");
@@ -326,7 +344,7 @@ export function menuBuilderView(app: App): HTMLElement {
   function openTemplate(next: MenuTemplate | null, isDirty = false) {
     cancelDrag?.();
     doc.open(next, isDirty);
-    selectedWidgetId = null;
+    selection = [];
     preview = null;
     clearStatus();
   }
@@ -503,7 +521,7 @@ export function menuBuilderView(app: App): HTMLElement {
 
   function step(moved: boolean) {
     if (!moved) return;
-    if (!widgetById(selectedWidgetId)) selectedWidgetId = null;
+    selection = selection.filter((id) => widgetById(id));
     clearStatus();
     preview = null;
     renderAll();
@@ -511,12 +529,15 @@ export function menuBuilderView(app: App): HTMLElement {
   const undo = () => step(doc.undo());
   const redo = () => step(doc.redo());
 
-  function widgetById(id: string | null): MenuWidget | null {
-    return id ? doc.template?.widgets.find((w) => w.id === id) || null : null;
+  function widgetById(id: string): MenuWidget | null {
+    return doc.template?.widgets.find((w) => w.id === id) || null;
   }
 
-  function selectWidget(id: string | null) {
-    selectedWidgetId = id;
+  /** The selected brick, or null when there is none or more than one. */
+  const onlySelected = () => (selection.length === 1 ? widgetById(selection[0]) : null);
+
+  function select(ids: string[]) {
+    selection = ids;
     renderCanvas();
     renderInspector();
   }
@@ -525,7 +546,7 @@ export function menuBuilderView(app: App): HTMLElement {
     if (!doc.template || preview) return;
     const before = clone(doc.template);
     const rect = dropRectAt(x, y, Math.min(def.w, doc.template.canvas.width), Math.min(def.h, doc.template.canvas.height), doc.template.canvas, snap);
-    selectedWidgetId = addTo(doc.template, def.kind, rect).id;
+    selection = [addTo(doc.template, def.kind, rect).id];
     pushUndo(before);
     preview = null;
     renderCanvas();
@@ -609,22 +630,19 @@ export function menuBuilderView(app: App): HTMLElement {
     ev.stopPropagation();
     ev.preventDefault();
     if (!canvasEl) return;
+    if (ev.shiftKey && !handle) { beginMarquee(ev, widget.id); return; }
     canvasEl.focus({ preventScroll: true });
-    if (selectedWidgetId !== widget.id) {
-      selectedWidgetId = widget.id;
-      renderInspector();
-      renderCanvas();
-    }
-    const rect = canvasEl.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const startPoint = {
-      x: ((ev.clientX - rect.left) * doc.template.canvas.width) / rect.width,
-      y: ((ev.clientY - rect.top) * doc.template.canvas.height) / rect.height,
-    };
+    if (!selection.includes(widget.id)) select([widget.id]);
+    const startPoint = logicalPoint(ev.clientX, ev.clientY);
+    if (!startPoint) return;
     const before = clone(doc.template);
     const wasDirty = doc.dirty;
     const start: Rect = { x: widget.x, y: widget.y, w: widget.w, h: widget.h };
+    const ids = handle ? [widget.id] : selection;
+    const moving = handle ? ids : withContents(before, ids).map((w) => w.id);
     let changed = false;
+    /** Whether the bricks are somewhere else than where the drag began. */
+    let away = false;
     const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
@@ -638,27 +656,26 @@ export function menuBuilderView(app: App): HTMLElement {
       const dx = now.x - startPoint.x;
       const dy = now.y - startPoint.y;
       if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01 && !changed) return;
-      const next = handle
-        ? applyResize(start, handle, dx, dy, doc.template.canvas, { snap, keepAspect: e.shiftKey && handle.length === 2 })
-        : applyMove(start, dx, dy, doc.template.canvas, snap);
-      const target = doc.template.widgets.find((w) => w.id === widget.id);
-      if (!target) return;
-      target.x = next.x;
-      target.y = next.y;
-      target.w = next.w;
-      target.h = next.h;
+      // Every step starts over from the first, so bricks passed on the way are left alone.
+      doc.template.widgets = clone(before.widgets);
+      away = handle
+        ? resizeWidget(doc.template, widget.id, applyResize(start, handle, dx, dy, doc.template.canvas, { snap, keepAspect: e.shiftKey && handle.length === 2 }))
+        : moveWidgets(doc.template, ids, dx, dy, snap ? widget.id : undefined);
+      if (!away && !changed) return;
       changed = true;
+      for (const el of [...canvasEl?.children ?? []] as HTMLElement[]) {
+        const id = el.dataset.id;
+        const target = id !== undefined && moving.includes(id) ? widgetById(id) : null;
+        if (target) el.replaceWith(renderWidget(target));
+      }
       markDirty();
-      renderCanvas();
     };
     const onUp = () => {
       cleanup();
-      if (changed) pushUndo(before);
-      preview = null;
-      renderCanvas();
-      renderInspector();
-      renderToolbar();
-      renderTemplateList();
+      if (away) pushUndo(before);
+      else if (changed) doc.revert(before, wasDirty);
+      else if (!handle && selection.length > 1) selection = [widget.id];
+      renderEdit();
     };
     const onCancel = () => {
       cleanup();
@@ -673,54 +690,104 @@ export function menuBuilderView(app: App): HTMLElement {
     window.addEventListener("pointercancel", onCancel);
   }
 
-  function duplicateSelectedWidget() {
-    if (!doc.template || !selectedWidgetId) return;
-    const source = widgetById(selectedWidgetId);
-    if (!source) return;
-    const before = clone(doc.template);
-    selectedWidgetId = duplicateWidget(doc.template, source).id;
-    pushUndo(before);
-    preview = null;
+  /** Draws a selection box from a press on the canvas or beside it. With Shift the box adds
+   *  to the selection and can start on a brick, and a press without a drag takes that brick
+   *  in or out. */
+  function beginMarquee(ev: PointerEvent, pressed: string | null = null) {
+    if (!doc.template || !canvasEl || preview || ev.button !== 0) return;
+    ev.preventDefault();
+    canvasEl.focus({ preventScroll: true });
+    const was = selection;
+    const kept = ev.shiftKey ? selection : [];
+    if (!ev.shiftKey && selection.length) select([]);
+    const from = logicalPoint(ev.clientX, ev.clientY);
+    if (!from) return;
+    const boxEl = h("div.mb-marquee");
+    let box: Rect | null = null;
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      boxEl.remove();
+      cancelDrag = null;
+    };
+    const onMove = (e: PointerEvent) => {
+      const to = logicalPoint(e.clientX, e.clientY);
+      if (!to || (!box && Math.hypot(e.clientX - ev.clientX, e.clientY - ev.clientY) < 4)) return;
+      if (!box) canvasEl?.append(boxEl);
+      box = rectBetween(from, to);
+      for (const [side, size] of [["left", box.x], ["top", box.y], ["width", box.w], ["height", box.h]] as const) {
+        boxEl.style[side] = `${size}px`;
+      }
+    };
+    const onUp = () => {
+      cleanup();
+      if (box && doc.template) select([...new Set([...kept, ...bricksIn(doc.template, box)])]);
+      else if (pressed !== null) select(kept.includes(pressed) ? kept.filter((id) => id !== pressed) : [...kept, pressed]);
+    };
+    const onCancel = () => {
+      cleanup();
+      select(was);
+    };
+    cancelDrag = onCancel;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+  }
+
+  function renderEdit() {
     renderCanvas();
     renderInspector();
     renderToolbar();
     renderTemplateList();
   }
 
-  function removeSelectedWidget() {
-    if (!doc.template || !selectedWidgetId) return;
+  /** Makes one undoable edit. Nothing is recorded when `apply` says it changed nothing. */
+  function edit(apply: (template: MenuTemplate) => boolean) {
+    if (!doc.template || preview) return;
     const before = clone(doc.template);
-    doc.template.widgets = doc.template.widgets.filter((w) => w.id !== selectedWidgetId);
-    selectedWidgetId = null;
+    if (!apply(doc.template)) return;
     pushUndo(before);
-    preview = null;
-    renderCanvas();
-    renderInspector();
-    renderToolbar();
-    renderTemplateList();
+    renderEdit();
   }
+
+  const duplicateSelected = () => edit((template) => {
+    const added = duplicateWidgets(template, selection);
+    if (added.length) selection = added.map((w) => w.id);
+    return added.length > 0;
+  });
+
+  const removeSelected = () => edit((template) => {
+    if (!removeWidgets(template, selection)) return false;
+    selection = [];
+    return true;
+  });
+
+  const nudgeSelected = (dx: number, dy: number) => edit((template) => moveWidgets(template, selection, dx, dy));
+
+  function copySelected() {
+    if (!doc.template || !selection.length) return;
+    clipboard = copyWidgets(doc.template, selection);
+    renderToolbar();
+    toast(`Copied ${plural(clipboard.length, "brick")}`);
+  }
+
+  const paste = () => edit((template) => {
+    const { added, renamed } = pasteWidgets(template, clipboard);
+    if (!added.length) return false;
+    selection = added.map((w) => w.id);
+    if (renamed.length) {
+      toast(`Bind names already used here were changed: ${renamed.map(({ from, to }) => `${from} to ${to}`).join(", ")}`);
+    }
+    return true;
+  });
 
   function changeZ(delta: number) {
     if (!doc.template) return;
-    const widget = widgetById(selectedWidgetId);
+    const widget = onlySelected();
     if (!widget) return;
     const before = clone(doc.template);
     widget.z = clamp((widget.z ?? defaultZ(widget.kind)) + delta, -100, 100);
-    pushUndo(before);
-    renderCanvas();
-    renderInspector();
-    renderToolbar();
-  }
-
-  function nudgeSelected(dx: number, dy: number) {
-    if (!doc.template) return;
-    const widget = widgetById(selectedWidgetId);
-    if (!widget) return;
-    const before = clone(doc.template);
-    const next = applyMove(widget, dx, dy, doc.template.canvas, false);
-    if (next.x === widget.x && next.y === widget.y) return;
-    widget.x = next.x;
-    widget.y = next.y;
     pushUndo(before);
     renderCanvas();
     renderInspector();
@@ -748,6 +815,7 @@ export function menuBuilderView(app: App): HTMLElement {
     canvasEl.classList.toggle("no-grid", !snap || !!preview);
     canvasEl.classList.toggle("snapping", snap);
 
+    along = preview ? [] : withContents(doc.template, selection).map((w) => w.id).filter((id) => !selection.includes(id));
     const children: (HTMLElement | null)[] = doc.template.widgets.map((widget) => renderWidget(widget));
     if (!doc.template.widgets.length) {
       children.push(h("div.mb-empty-hint", "Drag a brick from the left or click one to start."));
@@ -761,7 +829,7 @@ export function menuBuilderView(app: App): HTMLElement {
 
   function renderWidget(widget: MenuWidget): HTMLElement {
     const { style } = doc.template!;
-    const selected = !preview && selectedWidgetId === widget.id;
+    const selected = !preview && selection.includes(widget.id);
     const layout = layoutWidget(widget, style);
     const { control } = layout;
     const own = preview?.value(widget.id) ?? startValue(widget);
@@ -799,14 +867,14 @@ export function menuBuilderView(app: App): HTMLElement {
     }
 
     const z = widget.z ?? defaultZ(widget.kind);
-    return h(`div.mb-widget.kind-${widget.kind}${selected ? ".selected" : ""}${preview?.open === widget.id ? ".open" : ""}`, {
+    return h(`div.mb-widget.kind-${widget.kind}${selected ? ".selected" : along.includes(widget.id) ? ".along" : ""}${preview?.open === widget.id ? ".open" : ""}`, {
       style: `left:${widget.x}px;top:${widget.y}px;width:${widget.w}px;height:${widget.h}px;z-index:${z};`,
       "data-id": widget.id,
       "data-name": `${kindTitle(widget.kind)} \u00b7 ${widget.id}`,
       onpointerdown: (e: PointerEvent) => beginDrag(e, widget, null),
     },
       parts,
-      selected ? HANDLES.map((handle) => h(`div.mb-handle.h-${handle}`, {
+      selected && selection.length === 1 ? HANDLES.map((handle) => h(`div.mb-handle.h-${handle}`, {
         "data-handle": handle,
         onpointerdown: (e: PointerEvent) => beginDrag(e, widget, handle),
       })) : null);
@@ -1010,11 +1078,13 @@ export function menuBuilderView(app: App): HTMLElement {
           h("button.btn.btn-quiet.btn-small", { type: "button", disabled: !doc.template, title: "Zoom out", onclick: zoomOut }, "\u2212"),
           h("button.btn.btn-quiet.btn-small.mb-zoom", { type: "button", disabled: !doc.template, title: "Reset zoom to 100%", onclick: () => { zoom = 1; renderCanvas(); renderToolbar(); } }, `${Math.round(zoom * 100)}%`),
           h("button.btn.btn-quiet.btn-small", { type: "button", disabled: !doc.template, title: "Zoom in", onclick: zoomIn }, "+")),
+        h("div.mb-tool-group",
+          button("Paste", paste, !clipboard.length || !!preview, "btn-quiet", "Paste the copied bricks (Ctrl+V)")),
         h("div.mb-tool-group.mb-tool-grow",
           button(preview ? "Exit preview" : "Preview", () => {
             cancelDrag?.();
             preview = preview || !doc.template ? null : new MenuPreview(doc.template);
-            if (preview) selectedWidgetId = null;
+            if (preview) selection = [];
             renderAll();
           }, false, preview ? "btn-line" : "btn-quiet", "Try the menu's controls without changing it")),
         h("div.mb-tool-group",
@@ -1051,12 +1121,18 @@ export function menuBuilderView(app: App): HTMLElement {
       "aria-label": `${doc.template.name} canvas`,
       onpointerdown: (e: PointerEvent) => {
         if (preview) dismissPreview(e.target as Element);
-        else if (e.target === canvasEl) selectWidget(null);
+        else if (e.target === canvasEl) beginMarquee(e);
       },
     });
     stageEl = h("div.mb-stage", canvasEl);
     clear(workspaceEl,
-      h("div.mb-viewport", stageEl),
+      h("div.mb-viewport", {
+        onpointerdown: (e: PointerEvent) => {
+          const el = e.currentTarget as HTMLElement;
+          const onScrollbar = e.target === el && (e.offsetX >= el.clientWidth || e.offsetY >= el.clientHeight);
+          if (!onScrollbar && (e.target === el || e.target === stageEl)) beginMarquee(e);
+        },
+      }, stageEl),
       h("div.mb-canvas-foot",
         h("span.hint", preview ? "Previewing the menu as it will be drawn." : "Drag a brick onto the canvas. Drag the body to move, the handles to resize. Shift keeps proportions."),
         h("span.hint.mono", `${doc.template.canvas.width} \u00d7 ${doc.template.canvas.height} logical px`)));
@@ -1269,13 +1345,13 @@ export function menuBuilderView(app: App): HTMLElement {
     if (!doc.template) return;
     const commitRect = (patch: Partial<Rect>) => {
       if (!doc.template) return;
-      const before = clone(doc.template);
-      const next = clampRect({ x: widget.x, y: widget.y, w: widget.w, h: widget.h, ...patch }, doc.template.canvas);
-      widget.x = next.x; widget.y = next.y; widget.w = next.w; widget.h = next.h;
-      pushUndo(before);
-      renderCanvas();
+      const { x = widget.x, y = widget.y } = patch;
+      // A place moves what a group holds along with it; a size does not.
+      edit((template) => ("w" in patch || "h" in patch
+        ? resizeWidget(template, widget.id, clampRect({ x, y, w: widget.w, h: widget.h, ...patch }, template.canvas))
+        : moveWidgets(template, [widget.id], x - widget.x, y - widget.y)));
+      // A number that was not taken gives way to the one in use.
       renderInspector();
-      renderToolbar();
     };
     const commitValue = (apply: () => void) => {
       if (!doc.template) return;
@@ -1367,9 +1443,38 @@ export function menuBuilderView(app: App): HTMLElement {
         h("button.btn.btn-quiet.btn-small", { type: "button", title: "Send backward", onclick: () => changeZ(-1) }, "\u2193"),
         h("button.btn.btn-quiet.btn-small", { type: "button", title: "Bring forward", onclick: () => changeZ(1) }, "\u2191"))));
     parts.push(h("div.mb-inspector-actions",
-      h("button.btn.btn-line.btn-small", { type: "button", onclick: duplicateSelectedWidget, title: "Duplicate (Ctrl+D)" }, "Duplicate"),
-      h("button.btn.btn-line.btn-small", { type: "button", onclick: removeSelectedWidget, title: "Delete (Del)" }, "Remove")));
+      selectionActions()));
     clear(inspectorEl, ...parts);
+  }
+
+  const selectionActions = () => [
+    h("button.btn.btn-line.btn-small", { type: "button", onclick: duplicateSelected, title: "Duplicate (Ctrl+D)" }, "Duplicate"),
+    h("button.btn.btn-line.btn-small", { type: "button", onclick: copySelected, title: "Copy (Ctrl+C), to paste here or in another template" }, "Copy"),
+    h("button.btn.btn-line.btn-small", { type: "button", onclick: removeSelected, title: "Delete (Del)" }, "Remove"),
+  ];
+
+  function renderSelectionInspector(template: MenuTemplate) {
+    // What is in a selected group moves with it, so it does not line up by itself.
+    const blocks = outermost(template, selection).length;
+    const tool = (text: string, title: string, least: number, apply: (template: MenuTemplate) => boolean) =>
+      h("button.btn.btn-line.btn-small", { type: "button", title, disabled: blocks < least, onclick: () => edit(apply) }, text);
+    const align = (text: string, edge: AlignEdge, title: string) =>
+      tool(text, title, 2, (t) => alignWidgets(t, selection, edge));
+    clear(inspectorEl,
+      h("div.mb-inspector-title", h("span.mb-inspector-kind", plural(selection.length, "brick"))),
+      h("div.mb-inspector-subhead", "Align"),
+      h("div.mb-align",
+        align("Left", "left", "Line up the left edges"),
+        align("Center", "center", "Line up the middles from left to right"),
+        align("Right", "right", "Line up the right edges"),
+        align("Top", "top", "Line up the top edges"),
+        align("Middle", "middle", "Line up the middles from top to bottom"),
+        align("Bottom", "bottom", "Line up the bottom edges")),
+      h("div.mb-inspector-subhead", "Distribute"),
+      h("div.mb-prop-grid",
+        tool("Across", "Make the gaps from left to right equal", 3, (t) => distributeWidgets(t, selection, "x")),
+        tool("Down", "Make the gaps from top to bottom equal", 3, (t) => distributeWidgets(t, selection, "y"))),
+      h("div.mb-inspector-actions", selectionActions()));
   }
 
   function renderTemplateInspector() {
@@ -1409,7 +1514,7 @@ export function menuBuilderView(app: App): HTMLElement {
   }
 
   function fillInspector() {
-    inspectorHintEl.textContent = preview ? "Preview" : selectedWidgetId ? "Brick" : "Template";
+    inspectorHintEl.textContent = preview ? "Preview" : selection.length > 1 ? "Bricks" : selection.length ? "Brick" : "Template";
     if (!doc.template || loading || loadError) {
       clear(inspectorEl, h("div.hint", loading ? "Loading\u2026" : "No template selected."));
       return;
@@ -1428,8 +1533,9 @@ export function menuBuilderView(app: App): HTMLElement {
         previewNoteEl);
       return;
     }
-    const widget = widgetById(selectedWidgetId);
+    const widget = onlySelected();
     if (widget) renderWidgetInspector(widget);
+    else if (selection.length > 1) renderSelectionInspector(doc.template);
     else renderTemplateInspector();
   }
 
@@ -1461,6 +1567,8 @@ export function menuBuilderView(app: App): HTMLElement {
       && target.classList.contains("mb-ai-input")
       && target.value === "";
     if ((typing && !aiShortcut) || !doc.template) return;
+    // A drag has to end before anything else changes the menu.
+    if (cancelDrag) return;
     if (mod && e.key.toLowerCase() === "s") {
       e.preventDefault();
       void persist();
@@ -1472,11 +1580,19 @@ export function menuBuilderView(app: App): HTMLElement {
       redo();
     } else if (mod && e.key.toLowerCase() === "d") {
       e.preventDefault();
-      duplicateSelectedWidget();
-    } else if ((e.key === "Delete" || e.key === "Backspace") && selectedWidgetId) {
+      duplicateSelected();
+    } else if (mod && e.key.toLowerCase() === "c") {
+      // Text marked elsewhere on the page is copied as usual.
+      if (!selection.length || window.getSelection?.()?.toString()) return;
       e.preventDefault();
-      removeSelectedWidget();
-    } else if (selectedWidgetId && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
+      copySelected();
+    } else if (mod && e.key.toLowerCase() === "v") {
+      e.preventDefault();
+      paste();
+    } else if ((e.key === "Delete" || e.key === "Backspace") && selection.length) {
+      e.preventDefault();
+      removeSelected();
+    } else if (selection.length && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
       e.preventDefault();
       const step = e.shiftKey ? 8 : 1;
       if (e.key === "ArrowLeft") nudgeSelected(-step, 0);
