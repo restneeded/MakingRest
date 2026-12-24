@@ -5,21 +5,18 @@ import {
   GameSummary,
   Memory,
   MemoryOp,
-  MemoryOverview,
   MemoryProject,
-  MemoryReview,
   PlaybookFilters,
   ProjectCard,
   RunMemory,
   RunSummary,
-  TargetCrash,
   TargetFact,
 } from "../api";
 import { h, clear, status, when, ago, toast, errorText, short } from "../dom";
 import { runLabel } from "../run-state.ts";
 import type { App } from "../main";
 
-type Tab = "games" | "playbook" | "runs" | "review";
+type Tab = "games" | "playbook" | "runs";
 
 const SECTION_NAMES: Record<string, string> = {
   commands: "Commands",
@@ -101,12 +98,11 @@ function memRow(m: Memory, on: boolean, pick: () => void): HTMLElement {
 
 export function memoryView(app: App): HTMLElement {
   const page = h("div.page");
-  /** Says why the summary behind the Review count could not be read. */
-  const overviewError = h("div");
+  /** Says why the games could not be read. */
+  const gamesError = h("div");
   const tabs = h("div.tabs");
   const body = h("div");
   let tab: Tab = "games";
-  let overview: MemoryOverview | null = null;
   let games: GameSummary[] = [];
   /** A tab has no count until its list is there. */
   let gamesLoaded = false;
@@ -130,53 +126,38 @@ export function memoryView(app: App): HTMLElement {
   let runId = "";
   let runMemory: RunMemory | null = null;
   let runGameFilter: string | null = null;
-  let review: MemoryReview | null = null;
 
   function renderTabs() {
     const names: [Tab, string, number | null][] = [
       ["games", "Games", gamesLoaded ? games.length : null],
       ["playbook", "Notes", null],
       ["runs", "Runs", runsLoaded ? runs.length : null],
-      ["review", "Review", overview?.review_count ?? (review ? reviewCount(review) : null)],
     ];
     clear(tabs, names.map(([t, label, n]) => h(`button${tab === t ? ".on" : ""}`, {
       onclick: () => { tab = t; if (t === "runs" && !runId && runs.length) runId = pickRunForFilter()?.id || runs[0].id; show(); },
     }, label, n !== null ? h("span.count", String(n)) : null)));
   }
 
-  function reviewCount(r: MemoryReview): number {
-    return r.flagged.length + r.proposals.length + r.contradicted.length + r.misled.length
-      + r.changed_imports.length + r.stale_games.length + r.open_crashes.length
-      + r.unlinked_targets.length + r.facts_to_confirm_total;
-  }
-
-  async function act(work: () => Promise<unknown>, done: string, after?: () => Promise<void> | void) {
+  async function act(work: () => Promise<unknown>, done: string, after: () => Promise<void> | void) {
     try {
       const said = await work();
       toast(typeof said === "string" && said ? said : done);
-      await (after ? after() : loadOverview());
+      await after();
     } catch (e) { toast(errorText(e), true); }
-  }
-
-  async function loadOverview() {
-    try {
-      overview = await api.memoryOverview();
-      clear(overviewError);
-      renderTabs();
-    } catch (e) { clear(overviewError, h("div.notice.err", `Could not read the memory summary: ${errorText(e)}`)); }
   }
 
   async function loadGames() {
     try {
       games = await api.memoryGames();
       gamesLoaded = true;
+      clear(gamesError);
       if (selectedGame && !games.some((g) => g.id === selectedGame)) selectedGame = null;
       if (!selectedGame && games.length) selectedGame = games[0].id;
       renderTabs();
     } catch (e) {
       games = [];
       gamesLoaded = false;
-      toast(errorText(e), true);
+      clear(gamesError, h("div.notice.err", `Could not read the games: ${errorText(e)}`));
     }
   }
 
@@ -371,7 +352,6 @@ export function memoryView(app: App): HTMLElement {
               f.stale_reason ? h("span", f.stale_reason) : null,
               f.target_hash ? h("span.mono", { title: f.target_hash }, `${moduleOf(f.target_hash)} ${f.target_hash.slice(0, 8)}`) : null)),
           h("div.fact-actions",
-            h("button.btn.btn-quiet", { onclick: () => act(() => api.memoryFactUpdate(f.source, f.id, "confirm"), "Confirmed fact", reloadGame) }, "Confirm"),
             h("button.btn.btn-quiet", { onclick: () => act(() => api.memoryFactUpdate(f.source, f.id, "stale"), "Marked stale", reloadGame) }, "Stale"),
             h("button.btn.btn-quiet", { onclick: () => act(() => api.memoryFactUpdate(f.source, f.id, "refute"), "Refuted fact", reloadGame) }, "Refute")));
       }
@@ -490,7 +470,7 @@ export function memoryView(app: App): HTMLElement {
 
   async function reloadGame() {
     const mine = ++gameSeq;
-    await Promise.all([loadGames(), loadOverview()]);
+    await loadGames();
     if (selectedGame) {
       try {
         const next = await api.memoryGame(selectedGame);
@@ -625,7 +605,7 @@ export function memoryView(app: App): HTMLElement {
     show();
   }
 
-  // ----- record detail and card editor (shared Playbook / review actions) -----
+  // ----- record detail and card editor (Notes) -----
 
   function scopeOptions(): HTMLElement[] {
     return [
@@ -640,7 +620,7 @@ export function memoryView(app: App): HTMLElement {
       if (confirmText && !window.confirm(confirmText)) return;
       if (which === "purge") playbookSelected = null;
       act(() => api.memoryUpdate(m.id, which), "Done", async () => {
-        await Promise.all([loadOverview(), loadGames()]);
+        await loadGames();
         await reloadAfterRecordChange(m.id);
       });
     } }, label);
@@ -648,7 +628,6 @@ export function memoryView(app: App): HTMLElement {
 
   async function reloadAfterRecordChange(_changedId?: number) {
     if (tab === "playbook") await loadPlaybookAfterAction();
-    else if (tab === "review") await loadReview();
     else if (tab === "games" && selectedGame) await reloadGame();
   }
 
@@ -656,7 +635,6 @@ export function memoryView(app: App): HTMLElement {
     try { playbook = await api.memoryPlaybook(playbookFilters); } catch { playbook = []; }
     if (playbookSelected !== null && !playbook.some((m) => m.id === playbookSelected)) playbookSelected = null;
     if (tab === "playbook") renderPlaybook();
-    else if (tab === "review") show();
   }
 
   function editForm(m: Memory, box: HTMLElement) {
@@ -666,10 +644,7 @@ export function memoryView(app: App): HTMLElement {
       h("div.hint", "Your edit is checked for secrets again and saved as your note at 80% confidence."),
       trigger, action,
       h("div", { style: "display:flex;gap:calc(8px * var(--space))" },
-        h("button.btn.btn-dark", { onclick: () => act(() => api.memoryEdit(m.id, trigger.value, action.value), "Saved your edit", async () => {
-          await loadOverview();
-          await reloadAfterRecordChange(m.id);
-        }) }, "Save"),
+        h("button.btn.btn-dark", { onclick: () => act(() => api.memoryEdit(m.id, trigger.value, action.value), "Saved your edit", () => reloadAfterRecordChange(m.id)) }, "Save"),
         h("button.btn.btn-quiet", { onclick: () => clear(box) }, "Cancel"))));
   }
 
@@ -679,7 +654,7 @@ export function memoryView(app: App): HTMLElement {
     if (![...to.options].some((o) => o.value === to.value)) to.value = "global";
     clear(box, h("div", { style: "display:flex;gap:calc(8px * var(--space));align-items:center;flex-wrap:wrap" }, to,
       h("button.btn.btn-dark", { onclick: () => act(() => api.memoryScope(m.id, to.value), "Moved", async () => {
-        await Promise.all([loadOverview(), loadGames()]);
+        await loadGames();
         await reloadAfterRecordChange(m.id);
       }) }, "Move"),
       h("button.btn.btn-quiet", { onclick: () => clear(box) }, "Cancel")));
@@ -793,7 +768,7 @@ export function memoryView(app: App): HTMLElement {
             try { card = await api.memorySaveLayout(projectId, layout); toast("Saved the card layout"); openCard(projectId, container); } catch (e) { toast(errorText(e), true); }
           } }, "Save layout"),
           h("button.btn.btn-line", { onclick: async () => {
-            try { toast(await api.memoryRescan(projectId)); await Promise.all([loadOverview(), loadGames()]); openCard(projectId, container); } catch (e) { toast(errorText(e), true); }
+            try { toast(await api.memoryRescan(projectId)); await loadGames(); openCard(projectId, container); } catch (e) { toast(errorText(e), true); }
           } }, "Rescan the workspace"))))));
   }
 
@@ -809,7 +784,6 @@ export function memoryView(app: App): HTMLElement {
           try {
             toast(await api.addMemory(text.value, kindSel.value, project.value) || "Saved");
             text.value = "";
-            await Promise.all([loadOverview()]);
             if (tab === "playbook") { await loadPlaybookAfterAction(); }
           } catch (e) { toast(errorText(e), true); }
         } }, "Save note")))));
@@ -956,98 +930,6 @@ export function memoryView(app: App): HTMLElement {
     loadRun();
   }
 
-  // ----- needs a look tab -----
-
-  async function loadReview() {
-    try { review = await api.memoryReview(); } catch (e) { review = null; clear(body, h("div.notice.err", errorText(e))); return; }
-    if (tab === "review") renderReview();
-  }
-
-  function renderReview() {
-    const r = review;
-    if (!r) { clear(body, h("div.empty", "Loading\u2026")); return; }
-    const gamesById = new Map(games.map((g) => [g.id, g]));
-    const group = (title: string, help: string, items: HTMLElement[], total = items.length) => items.length
-      ? [h("div.review-group", h("div.card-head", h("h3", title), h("span.label", total > items.length ? `${items.length} of ${total}` : String(items.length))),
-          h("div.hint", { style: "padding:calc(8px * var(--space)) 18px" }, help), h("div", items))] : [];
-
-    const staleRows = r.stale_games.map((g) => h("div.note.review-row",
-      h("div.k", h("span.label", g.name), h("span.mute", `${g.stale_facts} old-version facts · ${g.targets} versions`)),
-      h("div", g.exe_name || "no executable"),
-      h("div.mem-actions", h("button.btn.btn-quiet", { onclick: () => selectGameAndShow(g.id) }, "Open game"))));
-
-    const crashRows = r.open_crashes.map((c: TargetCrash) => h("div.note.review-row",
-      h("div.k", h("span.label.mono", c.signature), status(c.fix_status), h("span.mute", `x${c.count}`)),
-      h("div", `${c.exception_name}${c.root_cause ? `: ${c.root_cause}` : ""}`),
-      h("div.mem-actions", c.game_id ? h("button.btn.btn-quiet", { onclick: () => selectGameAndShow(c.game_id!) }, `Open ${gamesById.get(c.game_id)?.name || "game"}`) : null,
-        c.run_id ? h("button.btn.btn-quiet", { onclick: () => openRunInTab(c.run_id!) }, "Open run") : null)));
-
-    const unlinkedRows = r.unlinked_targets.map((u) => {
-      const suggested = (u.path.split(/[\\/]/).pop() || "game").replace(/\.[^.]+$/, "");
-      const pick = h("select", { style: "width:auto" },
-        h("option", { value: "" }, "New game named\u2026"),
-        games.map((g) => h("option", { value: g.id }, g.name))) as HTMLSelectElement;
-      const name = h("input", { type: "text", value: suggested, placeholder: "Game name", style: "width:170px" }) as HTMLInputElement;
-      return h("div.note.review-row",
-        h("div.k", h("span.label.mono", hashShort(u.hash, 16)), h("span.chip", u.source), h("span.mute", `${u.facts} facts`)),
-        h("div.mono", { style: "font-size:calc(12px * var(--text));overflow-wrap:anywhere" }, u.path || "(no path)"),
-        h("div", { style: "display:flex;gap:calc(8px * var(--space));align-items:center;flex-wrap:wrap;margin-top:calc(6px * var(--space))" },
-          pick, name,
-          h("button.btn.btn-dark.btn-small", { onclick: () => {
-            const target = pick.value || name.value.trim();
-            if (!target) { toast("Pick a game or type a new game name", true); return; }
-            act(() => api.memoryAssignTarget(u.hash, target), "Assigned target", async () => {
-              await loadReview();
-              await Promise.all([loadGames(), loadOverview()]);
-            });
-          } }, "Assign target")));
-    });
-
-    const factRows = r.facts_to_confirm.map((f) => h("div.fact-row",
-      h("div.fact-main",
-        h("div.fact-head", h("span.chip", f.source), h("span.chip", f.kind), h("span.fact-key.mono", f.key), h("span.fact-status", factStatusLine(f))),
-        h("div.fact-val.mono", f.value),
-        h("div.fact-meta", f.game_id ? h("span", gamesById.get(f.game_id)?.name || "game") : null,
-          f.run_id ? h("span", `run ${f.run_id}`) : null,
-          f.evidence ? h("span", `evidence ${f.evidence}`) : null)),
-      h("div.fact-actions",
-        h("button.btn.btn-quiet", { onclick: () => act(() => api.memoryFactUpdate(f.source, f.id, "confirm"), "Confirmed fact", loadReviewThenGames) }, "Confirm"),
-        h("button.btn.btn-quiet", { onclick: () => act(() => api.memoryFactUpdate(f.source, f.id, "stale"), "Marked stale", loadReviewThenGames) }, "Stale"),
-        h("button.btn.btn-quiet", { onclick: () => act(() => api.memoryFactUpdate(f.source, f.id, "refute"), "Refuted fact", loadReviewThenGames) }, "Refute"),
-        f.game_id ? h("button.btn.btn-quiet", { onclick: () => selectGameAndShow(f.game_id!) }, "Open game") : null)));
-    async function loadReviewThenGames() { await Promise.all([loadGames(), loadOverview()]); await loadReview(); }
-
-    const rows = (ms: Memory[]) => ms.map((m) => h("div.note.review-row", { onclick: () => openRecordInPlaybook(m.id) },
-      h("div.k", h("span.label", `${m.kind} m${m.id}`), status(m.status), h("span.mute", m.scope)),
-      h("div", short(m.note || m.context, 180)),
-      h("div.mute", { style: "font-size:calc(12px * var(--text))" }, `${short(m.context || "", 90)} · helped ${m.helped}, misled ${m.misled}`)));
-
-    const parts = [
-      ...group("Stale after a game update", "Older target versions and their facts. Confirm or stale individual facts in the game profile.",
-        staleRows),
-      ...group("Open crashes", "Crash signatures with no fix yet. Open the game or the run for the dump and diagnosis.",
-        crashRows),
-      ...group("Unlinked targets", "Targets in memory.db or binary.db that no game owns yet. Assign one to a game profile.",
-        unlinkedRows),
-      ...group("Facts to confirm", ["Observed or inferred offsets, signatures, and symbols on current targets.", r.facts_to_confirm_cutoff].filter(Boolean).join(" "),
-        factRows.map((row) => h("div.review-fact", row)), r.facts_to_confirm_total),
-      ...group("Proposed for every project", "These held up in more than one place. Apply makes them global, with project names taken out.",
-        r.proposals.map((p) => h("div.note.review-row",
-          h("div", p.text),
-          h("div.mute", { style: "font-size:calc(12.5px * var(--text))" }, `m${p.record.id} · ${p.record.scope}`),
-          h("div.mem-actions",
-            h("button.btn.btn-quiet", { onclick: () => act(() => api.memoryProposal(p.record.id, true), "Made global", async () => { await loadOverview(); await loadReview(); }) }, "Apply"),
-            h("button.btn.btn-quiet", { onclick: () => act(() => api.memoryProposal(p.record.id, false), "Dismissed", loadReview) }, "Dismiss"))))),
-      ...group("Flagged", "Unsure notes. Runs see them marked with a question mark.", rows(r.flagged)),
-      ...group("Keeps being contradicted", "Results went against these more than once.", rows(r.contradicted)),
-      ...group("Misled twice", "Runs that followed these went wrong at least twice.", rows(r.misled)),
-      ...group("Imported files that changed", "Import them again to pick up the changes.",
-        r.changed_imports.map((c) => h("div.note.review-row", h("div.mono", c.path), h("div.mute", c.reason)))),
-    ];
-    clear(body, parts.length ? h("div.review-list", parts) : h("div.card", h("div.card-pad", h("div.empty",
-      h("div.big", "All clear"), "Nothing needs a look right now."))));
-  }
-
   // ----- what a run sees preview -----
 
   function openPreviewModal() {
@@ -1154,19 +1036,16 @@ export function memoryView(app: App): HTMLElement {
     } else if (tab === "playbook") {
       await loadProjects();
       if (tab === "playbook") renderPlaybook();
-    } else if (tab === "runs") {
+    } else {
       await loadRuns();
       if (tab === "runs") renderRuns();
-    } else {
-      if (!games.length) await loadGames();
-      await loadReview();
     }
   }
 
   async function loadAll() {
     // Reading every run can take a while, so the first tab does not wait for it.
     void loadRuns();
-    await Promise.all([loadOverview(), loadProjects()]);
+    await loadProjects();
     renderTabs();
     await show();
   }
@@ -1181,7 +1060,7 @@ export function memoryView(app: App): HTMLElement {
           if (!window.confirm("Clean memory?\n\nThis deletes the memory database: lessons, facts, preferences, game profiles, recipes, project cards, and notes you added. The binary database stays. It cannot be undone.")) return;
           try { toast(await api.memoryWipe()); detail = null; playbookSelected = null; await loadAll(); } catch (e) { toast(errorText(e), true); }
         } }, "Clean"))),
-    overviewError,
+    gamesError,
     tabs,
     body);
   loadAll();

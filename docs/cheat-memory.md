@@ -6,24 +6,23 @@ Memory about games and their binaries: offsets, signatures, structs, working com
 
 A **game profile** holds a name, install folder, engine, anti-cheat, and preferred mode. Its **targets** are the binaries, each identified by SHA-256. Every module has its own current build, so `client.dll` and `GameAssembly.dll` sit side by side.
 
-Probing a binary links it to a game by its path, or creates a new profile. When a new build of a module appears, facts about the old one are marked stale until you confirm them again.
+Probing a binary links it to a game by its path, or creates a new profile. When a new build of a module appears, facts about the old one are marked stale, and runs record the new values as they find them.
 
 Choose the game with `--game <id|name|hash>` or the **Game** selector on New run. Without it, the game is detected from the first binary probed. `--game none` turns game memory off for the run.
 
 ## What a run sees
 
-A **game brief** of at most 500 tokens: the profile, facts about the current builds, open crashes, working commands, and lessons. Confirmed facts and facts the goal names come first, and refuted ones are left out. It is built from stored data without a model call, and built again after a compaction or resume. `memory_search` finds the rest.
+A **game brief** of at most 500 tokens: the profile, facts about the current builds, open crashes, working commands, and lessons. Confirmed facts and facts the goal names come first, and refuted ones are left out. A fact is used as soon as it is recorded, labeled with how well it is known, and only evidence confirms it. Sources that disagree are marked as a conflict. It is built from stored data without a model call, and built again after a compaction or resume. `memory_search` finds the rest.
 
 During a run, successful workbench commands are kept as recipes, and findings, failures, and notes are linked to the active game.
 
 ## Looking after it
 
-The app's Memory page has four tabs:
+Memory needs no upkeep and keeps no list of things to approve. The app's Memory page has three tabs for looking and correcting:
 
-- **Games:** profiles, facts to confirm, mark stale, or refute, recipes, crashes, and a preview of the brief.
+- **Games:** profiles, facts with their status, recipes, crashes, and a preview of the brief. A wrong fact can be marked stale or refuted.
 - **Notes:** every record, with search and editing.
 - **Runs:** what each run was shown and what it saved.
-- **Review:** stale builds, open crashes, unlinked targets, and facts to confirm.
 
 ```
 makingrest memory games

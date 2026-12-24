@@ -954,7 +954,7 @@ dl.kv.tok { font-size: calc(13.5px * var(--text)); margin: calc(2px * var(--spac
   .onboard-ready-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
-/* ---------- memory tab: games, playbook, runs, review ---------- */
+/* ---------- memory tab: games, playbook, runs ---------- */
 .mem-games-layout { display: grid; grid-template-columns: minmax(230px, 310px) minmax(0, 1fr); gap: calc(22px * var(--space)); align-items: start; }
 .game-list { overflow: hidden; }
 .game-list > .card-pad input { width: 100%; }
@@ -1003,12 +1003,6 @@ dl.kv.tok { font-size: calc(13.5px * var(--text)); margin: calc(2px * var(--spac
 .playbook-filters select { width: auto; max-width: 220px; }
 .playbook-workspace { display: flex; gap: calc(8px * var(--space)); align-items: center; flex-wrap: wrap; margin-left: auto; }
 .playbook-workspace select { width: auto; max-width: 200px; }
-.review-list { display: flex; flex-direction: column; gap: calc(16px * var(--space)); }
-.review-group { border: 1px solid var(--line); background: var(--panel); border-radius: 2px; overflow: hidden; }
-.review-row { cursor: pointer; }
-.review-row:hover { background: var(--bg-2); }
-.review-fact { border-bottom: 1px solid var(--line); }
-.review-fact:last-child { border-bottom: 0; }
 .mem-modal-overlay { position: fixed; inset: 0; z-index: 140; background: color-mix(in srgb, var(--bg) 78%, transparent); display: flex; align-items: center; justify-content: center; padding: calc(24px * var(--space)); animation: rise .18s var(--ease); }
 .mem-modal-card { width: min(880px, 100%); max-height: 88vh; overflow: auto; border: 1px solid var(--line); background: var(--panel); border-radius: 2px; }
 @media (max-width: 1100px) {

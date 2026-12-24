@@ -1,10 +1,8 @@
-//! What is known about the current build of every module of every game. The app and the CLI
-//! both count and list from here, so their numbers agree.
+//! What is known about the current build of every module of every game, for the counts of
+//! `makingrest memory stats`. A fact's status says how well it is known. None waits for a
+//! person: the brief and the search use a fact from the moment it is recorded.
 
 use crate::{MemoryError, TargetFact, TargetMemory};
-
-/// Most facts to confirm a review lists at once.
-pub const REVIEW_FACTS: usize = 40;
 
 /// The facts that hold now, over all games. A build that several games share is here once.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -19,48 +17,12 @@ pub struct CurrentFacts {
     pub stale: usize,
 }
 
-/// The facts nobody confirmed yet: the first `REVIEW_FACTS` of them, and how many there are.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FactsToConfirm {
-    pub shown: Vec<TargetFact>,
-    pub total: usize,
-}
-
 impl CurrentFacts {
     pub fn confirmed(&self) -> usize {
         self.facts
             .iter()
             .filter(|fact| fact.status == "confirmed")
             .count()
-    }
-
-    /// The offsets, signatures, and other structured facts that are only observed or
-    /// inferred, by kind and key.
-    pub fn to_confirm(&self) -> FactsToConfirm {
-        let mut facts: Vec<&TargetFact> = self
-            .facts
-            .iter()
-            .filter(|fact| fact.status != "confirmed" && fact.is_structured())
-            .collect();
-        facts.sort_by_key(|fact| (&fact.kind, &fact.key, &fact.source_id));
-        FactsToConfirm {
-            total: facts.len(),
-            shown: facts.into_iter().take(REVIEW_FACTS).cloned().collect(),
-        }
-    }
-}
-
-impl FactsToConfirm {
-    /// Says that the list was cut and how many facts it leaves out, when it was.
-    pub fn cutoff_label(&self) -> Option<String> {
-        let shown = self.shown.len();
-        (shown < self.total).then(|| {
-            format!(
-                "Review list limited: {shown} of {} shown, {} remaining.",
-                self.total,
-                self.total - shown
-            )
-        })
     }
 }
 

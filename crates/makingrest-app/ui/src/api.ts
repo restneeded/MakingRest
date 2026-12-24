@@ -118,21 +118,6 @@ export interface GameDetail {
   profile: GameProfile; targets: GameTarget[]; facts: TargetFact[]; crashes: TargetCrash[];
   recipe: GameRecipe; records: Memory[]; brief: GameBrief; stale_facts: number; stale_targets: number;
 }
-export interface MemoryOverview {
-  games: number; current_targets: number; target_facts: number; confirmed_facts: number; stale_facts: number;
-  open_crashes: number; recipes: number; live_lessons: number; review_count: number;
-  state_db: string; binary_db: string; binary_db_present: boolean;
-}
-export interface UnlinkedTarget {
-  hash: string; path: string; kind: string; arch: string | null; size: number; source: string; facts: number; last_seen: number;
-}
-export interface MemoryReview {
-  flagged: Memory[]; proposals: { record: Memory; text: string }[]; contradicted: Memory[]; misled: Memory[];
-  changed_imports: { path: string; reason: string }[];
-  stale_games: GameSummary[]; open_crashes: TargetCrash[]; unlinked_targets: UnlinkedTarget[]; facts_to_confirm: TargetFact[];
-  /** All of them, and a note when the list above leaves some out. */
-  facts_to_confirm_total: number; facts_to_confirm_cutoff: string | null;
-}
 export interface RunGameBrief {
   game: string; game_id: string | null; target_hash: string | null; tokens: number;
   facts: number; facts_omitted: number; stale: number; crashes: number; notes: number;
@@ -342,14 +327,12 @@ export const api = {
   history: (id: number) => invoke<History[]>("memory_history", { id }),
   addMemory: (text: string, kind: string, project?: string) => invoke<string>("memory_add", { text, kind, project }),
   memoryProjects: () => invoke<MemoryProject[]>("memory_projects"),
-  memoryOverview: () => invoke<MemoryOverview>("memory_overview"),
   memoryGames: () => invoke<GameSummary[]>("memory_games"),
   memoryGame: (id: string) => invoke<GameDetail>("memory_game", { id }),
   memoryGameUpdate: (id: string, patch: GamePatch) => invoke<GameDetail>("memory_game_update", { id, patch }),
   memoryGameMerge: (keep: string, other: string) => invoke<GameDetail>("memory_game_merge", { keep, other }),
-  memoryFactUpdate: (source: string, id: number, op: "confirm" | "stale" | "refute") =>
+  memoryFactUpdate: (source: string, id: number, op: "stale" | "refute") =>
     invoke<string>("memory_fact_update", { source, id, op }),
-  memoryAssignTarget: (hash: string, game: string) => invoke<string>("memory_assign_target", { hash, game }),
   /** The brief a run shows its model. Without a target it is the one a new run starts on. */
   memoryGameBrief: (id: string, run: { targetHash?: string; goal?: string; mode?: string } = {}) =>
     invoke<GameBrief>("memory_game_brief", { id, targetHash: run.targetHash || null, goal: run.goal || null, mode: run.mode || null }),
@@ -362,11 +345,9 @@ export const api = {
   memoryScope: (id: number, scope: string) => invoke<void>("memory_set_scope", { id, scope }),
   memoryEdit: (id: number, trigger: string, action: string) => invoke<void>("memory_edit", { id, trigger, action }),
   memoryMerge: (keep: number, other: number) => invoke<void>("memory_merge", { keep, other }),
-  memoryProposal: (id: number, accept: boolean) => invoke<void>("memory_proposal", { id, accept }),
   memoryCard: (projectId: string) => invoke<ProjectCard>("memory_card", { projectId }),
   memorySaveLayout: (projectId: string, sections: CardSection[]) => invoke<ProjectCard>("memory_save_layout", { projectId, sections }),
   memoryRescan: (projectId: string) => invoke<string>("memory_rescan", { projectId }),
-  memoryReview: () => invoke<MemoryReview>("memory_review"),
   memoryRun: (id: string) => invoke<RunMemory>("memory_run", { id }),
   settings: () => invoke<Settings>("settings"),
   saveSettings: (raw: string) => invoke<Settings>("save_settings", { raw }),

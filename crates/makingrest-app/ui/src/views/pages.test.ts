@@ -142,10 +142,10 @@ const gameMemory = () => ({
   memory_games: () => games, memory_game: ({ id }: { id: string }) => detail(id),
 }) as Record<string, (args: any) => unknown>;
 
-test("a memory summary that cannot be read says why, until it can be", async () => {
-  answers = { memory_overview: fail("memory.db is locked") };
+test("memory that cannot be read says why, until it can be", async () => {
+  answers = { memory_games: fail("memory.db is locked") };
   const v = await open(memoryView);
-  assert.equal(v.text("err"), "Could not read the memory summary: memory.db is locked");
+  assert.equal(v.text("err"), "Could not read the games: memory.db is locked");
   answers = {};
   await v.press("Clean");
   assert.equal(v.text("err"), "");
@@ -155,11 +155,11 @@ test("the memory tabs have no counts until their lists have loaded", async () =>
   const list = later<unknown[]>();
   answers = { ...gameMemory(), list_runs: () => list.promise };
   const v = await open(memoryView);
-  assert.deepEqual(v.tabs(), ["Games2", "Notes", "Runs", "Review0"]);
+  assert.deepEqual(v.tabs(), ["Games2", "Notes", "Runs"]);
   assert.match(v.page.textContent, /Loading runs/, "the open game does not wait for the runs");
 
   await list.give([{ ...runs[0], game_id: "g1" }, runs[1]]);
-  assert.deepEqual(v.tabs(), ["Games2", "Notes", "Runs2", "Review0"]);
+  assert.deepEqual(v.tabs(), ["Games2", "Notes", "Runs2"]);
   assert.equal(v.page.all("mem-run-row").length, 1, "the game's own run is listed once the runs are there");
 
   answers.list_runs = fail("no access");
@@ -168,13 +168,21 @@ test("the memory tabs have no counts until their lists have loaded", async () =>
   assert.equal(v.text("err"), "no access");
 });
 
-test("a game opened from Review is shown, though it was the open game already", async () => {
-  answers = {
-    ...gameMemory(),
-    memory_review: async () => ({ ...(await preview("memory_review")), stale_games: [games[0]] }),
-  };
+/** What a run saved: one fact of a game. */
+const savedIn = (game_id: string) => ({
+  phases: [], total_tokens: 0, shown: [], candidates: [], game_id, game: null, target_hash: null, mode: null,
+  game_brief: null, brief_preview: null, target_facts: [fact({ game_id })], target_crashes: [], written: [],
+});
+const fact = (over: object) => ({
+  source: "re", id: 7, source_id: "re:7", game_id: "g1", target_hash: "c1".repeat(32), kind: "offset",
+  key: "player.health", value: "+0x10", status: "observed", confidence: null, evidence: "ev_1", run_id: null, tool: null,
+  updated_at: 0, stale: false, stale_reason: null, outranked: false, conflict: false, is_current: true, ...over,
+});
+
+test("a game opened from a run is shown, though it was the open game already", async () => {
+  answers = { ...gameMemory(), memory_run: () => savedIn("g1") };
   const v = await open(memoryView);
-  await v.tab("Review");
+  await v.tab("Runs");
   assert.equal(v.page.all("game-detail").length, 0);
   await v.press("Open game");
   assert.equal(v.page.all("game-head").length, 1);
@@ -185,14 +193,34 @@ test("a game that loads late does not replace the one opened since", async () =>
   const first = later<unknown>();
   answers = {
     ...gameMemory(), memory_game: ({ id }) => (id === "g1" ? first.promise : detail(id)),
-    memory_review: async () => ({ ...(await preview("memory_review")), stale_games: [games[1]] }),
+    memory_run: () => savedIn("g2"),
   };
   const v = await open(memoryView);
-  await v.tab("Review");
+  await v.tab("Runs");
   await v.press("Open game");
   assert.match(v.text("game-head"), /Second/);
   await first.give(detail("g1"));
   assert.match(v.text("game-head"), /Second/);
+});
+
+test("facts show their standing and wait for nobody", async () => {
+  const facts = [
+    fact({}), fact({ id: 8, key: "player.armor", conflict: true }),
+    fact({ id: 9, key: "player.ammo", stale: true, stale_reason: "replaced build" }),
+  ];
+  answers = { ...gameMemory(), memory_game: ({ id }) => ({ ...detail(id), facts }), memory_fact_update: () => "Marked fact stale." };
+  const v = await open(memoryView);
+  assert.equal(v.text("fact-status"), "observed|observed \u00b7 conflict");
+  const version = v.page.all("fact-toolbar")[0].querySelectorAll("select")[1];
+  version.value = "all";
+  version.fire("change");
+  assert.match(v.text("fact-status"), /observed \u00b7 old version/);
+
+  const labels = v.page.querySelectorAll("button").map((b) => b.textContent);
+  assert.ok(!labels.some((label) => /\b(confirm|review)/i.test(label)), labels.join(", "));
+  assert.deepEqual(calls.filter((c) => /review|overview|proposal|assign/.test(c.command)), []);
+  await v.press("Stale");
+  assert.deepEqual(asked("memory_fact_update"), [{ source: "re", id: 7, op: "stale" }]);
 });
 
 test("a tab that loads late does not replace the one opened since", async () => {

@@ -554,12 +554,6 @@ async fn memory_projects(
 }
 
 #[tauri::command]
-async fn memory_overview(state: State<'_, AppState>) -> Result<memory_view::OverviewOut, String> {
-    let dir = state.state_dir.clone();
-    blocking(move || memory_view::memory_overview(&dir)).await
-}
-
-#[tauri::command]
 async fn memory_games(
     state: State<'_, AppState>,
 ) -> Result<Vec<makingrest_memory::GameSummary>, String> {
@@ -605,16 +599,6 @@ async fn memory_fact_update(
 ) -> Result<String, String> {
     let dir = state.state_dir.clone();
     blocking(move || memory_view::memory_fact_update(&dir, &source, id, &op)).await
-}
-
-#[tauri::command]
-async fn memory_assign_target(
-    state: State<'_, AppState>,
-    hash: String,
-    game: String,
-) -> Result<String, String> {
-    let dir = state.state_dir.clone();
-    blocking(move || memory_view::memory_assign_target(&dir, &hash, &game)).await
 }
 
 #[tauri::command]
@@ -713,12 +697,6 @@ async fn memory_merge(state: State<'_, AppState>, keep: u64, other: u64) -> Resu
 }
 
 #[tauri::command]
-async fn memory_proposal(state: State<'_, AppState>, id: u64, accept: bool) -> Result<(), String> {
-    let dir = state.state_dir.clone();
-    blocking(move || memory_view::memory_proposal(&dir, id, accept)).await
-}
-
-#[tauri::command]
 async fn memory_card(
     state: State<'_, AppState>,
     project_id: String,
@@ -741,12 +719,6 @@ async fn memory_save_layout(
 async fn memory_rescan(state: State<'_, AppState>, project_id: String) -> Result<String, String> {
     let dir = state.state_dir.clone();
     blocking(move || memory_view::memory_rescan(&dir, &project_id)).await
-}
-
-#[tauri::command]
-async fn memory_review(state: State<'_, AppState>) -> Result<memory_view::ReviewOut, String> {
-    let dir = state.state_dir.clone();
-    blocking(move || memory_view::memory_review(&dir)).await
 }
 
 #[tauri::command]
@@ -1262,13 +1234,11 @@ pub fn run_app() {
             memory_history,
             memory_add,
             memory_projects,
-            memory_overview,
             memory_games,
             memory_game,
             memory_game_update,
             memory_game_merge,
             memory_fact_update,
-            memory_assign_target,
             memory_game_brief,
             memory_game_search,
             memory_playbook,
@@ -1277,11 +1247,9 @@ pub fn run_app() {
             memory_set_scope,
             memory_edit,
             memory_merge,
-            memory_proposal,
             memory_card,
             memory_save_layout,
             memory_rescan,
-            memory_review,
             memory_run,
             settings,
             save_settings,
