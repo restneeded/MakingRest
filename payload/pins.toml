@@ -5,7 +5,7 @@ schema = 1
 payload_revision = 1
 
 [entries.makingrest-wb]
-version = "1.6.1"
+version = "2.0.0"
 kind = "file"
 path = "bin/makingrest-wb.exe"
 entry = "bin/makingrest-wb.exe"
@@ -13,7 +13,7 @@ source = "bundle"
 built = true
 
 [entries.makingrest-agent]
-version = "1.6.1"
+version = "2.0.0"
 protocol = 1
 kind = "file"
 path = "bin/makingrest-agent.exe"
@@ -194,7 +194,7 @@ size = 2931134
 strip = 1
 
 [entries.dma-templates]
-version = "1.6.1"
+version = "2.0.0"
 kind = "tree"
 path = "templates/dma"
 entry = "templates/dma/cheat.toml"
