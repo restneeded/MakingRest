@@ -33,7 +33,7 @@ Extend:
 
 1. `RecordKind` gains `mistake`, `win`, and `decision`. `RecordBody` gains topic, slot, why, paths, origin, pinned, and project id (see the schema).
 2. `capture.rs` and `improve.rs`: signals write candidates first, and the debrief goes through the same curation as everything else.
-3. `memory_note`: gains `topic`, `about` (a record id) and `verdict` (wrong or helped), a `decision` kind, and a `scratch` kind that writes the run scratch block (one line per note, oldest dropped past 600 tokens, never stored in the database).
+3. `memory_note`: gains `topic`, `about` (a record id) and `verdict` (wrong or helped), a `decision` kind, and a `scratch` kind that writes the run scratch block (one line per note, at most 240 characters; a longer one is refused; past 600 tokens the oldest are dropped and named in the reply; never stored in the database).
 
 Replace:
 
@@ -270,7 +270,7 @@ Every injection writes rows to `injections` (phase, record, tokens), and a `Memo
 The rule: nothing is only in the context window. Capture happens when a step is observed, into the store, so the transcript that compaction drops never holds the only copy.
 
 1. Pre compaction flush (new, in `maybe_compact` before `reset_conversation`): capture the last step, run tier 1 curation on this run's candidates, and write the debrief style win and mistake candidates found so far. No model call.
-2. The brief keeps the v1 parts (goal, open failures, forbidden approaches, worked and dead ends, recent actions) and adds a carry block of at most 800 tokens: this run's scratch notes; the one line text of records that helped in this run; pinned record lines; the ids of candidates not yet promoted.
+2. The brief keeps the v1 parts (goal, open failures, forbidden approaches, worked and dead ends, recent actions) and adds a carry block of at most 800 tokens. Six parts have a reserved share, in this order: requirements the last finish audit found open, with why (20%); the game's current facts and the names of refuted ones (25%); findings about the binaries the run touched, the active one first (15%); scratch notes, newest first (20%); handles of saved analysis results (10%); and the tool profile (10%). What a part leaves unused goes to the others in that order, then to records that helped in this run, records it wrote, pinned records, and candidates not yet promoted. A part that is cut says how much was left out. The game brief, findings, and handles are read from the store at each reset, so a refuted or replaced fact does not come back. A resume shows the brief again when the store changed while the run was stopped.
 3. The project card is rebuilt from the store, not from messages, and sits in the system message again. This mirrors how a project `CLAUDE.md` is re read after `/compact`.
 4. Right after the reset, a fresh retrieval for the current criterion and the latest fingerprint is queued, within the 1,500 token limit.
 5. Compaction summaries are never a source of memory. Lessons are never extracted from a summary, which avoids drift from summaries of summaries.

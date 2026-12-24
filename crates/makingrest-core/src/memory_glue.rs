@@ -21,13 +21,32 @@ pub(crate) const CARRY_TOKENS: usize = 800;
 pub(crate) const CARRY_HEADER: &str = "Memory carried over from before the reset:";
 /// Most characters of a candidate's text in the carry block.
 const CARRY_CANDIDATE_CHARS: usize = 160;
+/// Most characters of a requirement and of the reason it is open in the carry block.
+const REQUIREMENT_CHARS: usize = 60;
+const REASON_CHARS: usize = 120;
+/// Most refuted facts named after a reset, and most characters naming them takes.
+const CARRY_REFUTED: usize = 6;
+const CARRY_REFUTED_CHARS: usize = 280;
+/// Most saved results listed after a reset.
+const CARRY_HANDLES: usize = 12;
 
-/// A carry block line, with the record it shows when it shows one.
-type CarryLine = (Option<RecordId>, String);
+/// The percent of the carry block kept for each part, so a full part never pushes out
+/// another. What a part leaves unused goes to the others, the earlier ones first.
+const REQUIREMENTS_SHARE: usize = 20;
+const FACTS_SHARE: usize = 25;
+const FINDINGS_SHARE: usize = 15;
+const SCRATCH_SHARE: usize = 20;
+const HANDLES_SHARE: usize = 10;
+const PROFILE_SHARE: usize = 10;
 
 /// What the carry block is built from.
 pub(crate) struct CarryInput<'a> {
     pub run_id: &'a str,
+    /// The active game and target, whose current facts and findings go first.
+    pub game_id: Option<&'a str>,
+    pub target_hash: Option<&'a str>,
+    /// Requirements not met yet, each with why, from the last finish audit.
+    pub requirements: &'a [String],
     pub scratch: &'a [String],
     /// What showing each record did in this run.
     pub feedback: &'a FeedbackMap,
@@ -35,64 +54,290 @@ pub(crate) struct CarryInput<'a> {
     pub in_card: &'a [u64],
     pub scope: &'a Scope,
     pub platform: PlatformTag,
-    /// The last rendered game brief, kept across a reset.
+    /// The game brief, rendered from the store for this reset.
     pub game_brief: Option<&'a str>,
     /// The last tool-profile update note, kept across a reset.
     pub profile: Option<&'a str>,
 }
 
+/// One line of the carry block.
+struct CarryLine {
+    /// The record it shows, when it shows one.
+    record: Option<RecordId>,
+    /// The fact it states, so the brief and the findings do not both state it.
+    claim: Option<String>,
+    text: String,
+}
+
+impl CarryLine {
+    fn new(text: impl Into<String>) -> Self {
+        Self {
+            record: None,
+            claim: None,
+            text: text.into(),
+        }
+    }
+
+    fn record(record: &makingrest_memory::MemoryRecord) -> Self {
+        Self {
+            record: Some(record.id),
+            ..Self::new(render_compact_line(record))
+        }
+    }
+
+    fn fact(text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self {
+            claim: claim_in(&text),
+            ..Self::new(text)
+        }
+    }
+
+    fn cost(&self) -> usize {
+        line_cost(&self.text)
+    }
+}
+
+fn line_cost(text: &str) -> usize {
+    estimate_tokens(&format!("\n{text}"))
+}
+
+/// The `kind key = value` part of a line about a fact, without its status and labels.
+fn claim_in(line: &str) -> Option<String> {
+    let line = line.trim_start_matches(['-', ' ']);
+    let end = ["confirmed", "inferred", "observed"]
+        .iter()
+        .filter_map(|status| line.rfind(&format!(" ({status}")))
+        .max()?;
+    let claim = &line[..end];
+    claim.contains(" = ").then(|| claim.to_string())
+}
+
+/// A part of the carry block and which of its lines made it in.
+struct CarrySection {
+    heading: String,
+    share: usize,
+    /// Most important first.
+    lines: Vec<CarryLine>,
+    /// The lines run from new to old, and are shown from old to new.
+    newest_first: bool,
+    /// What to say, after a count, when lines are left out.
+    rest: Option<&'static str>,
+    picked: Vec<usize>,
+    used: usize,
+}
+
+impl CarrySection {
+    fn new(heading: impl Into<String>, share: usize, lines: Vec<CarryLine>) -> Self {
+        Self {
+            heading: heading.into(),
+            share,
+            lines,
+            newest_first: false,
+            rest: None,
+            picked: Vec::new(),
+            used: 0,
+        }
+    }
+
+    fn rest(mut self, rest: &'static str) -> Self {
+        self.rest = Some(rest);
+        self
+    }
+
+    /// Picks the lines that still fit in `room` tokens, heading included.
+    fn fill(&mut self, room: usize, claims: &mut Vec<String>) {
+        for (index, line) in self.lines.iter().enumerate() {
+            if self.picked.contains(&index)
+                || line.claim.as_ref().is_some_and(|c| claims.contains(c))
+            {
+                continue;
+            }
+            let heading = if self.picked.is_empty() {
+                line_cost(&self.heading)
+            } else {
+                0
+            };
+            let cost = line.cost() + heading;
+            if self.used + cost > room {
+                continue;
+            }
+            self.used += cost;
+            self.picked.push(index);
+            claims.extend(line.claim.clone());
+        }
+    }
+
+    /// Lines left out that no other part shows.
+    fn left_out(&self, claims: &[String]) -> usize {
+        (0..self.lines.len())
+            .filter(|index| !self.picked.contains(index))
+            .filter(|index| {
+                let claim = &self.lines[*index].claim;
+                !claim.as_ref().is_some_and(|c| claims.contains(c))
+            })
+            .count()
+    }
+
+    /// Says how many lines are left out, dropping the least important ones shown until
+    /// that fits too. Returns the tokens of `spare` that are still free.
+    fn note_rest(&mut self, claims: &mut Vec<String>, mut spare: usize) -> (Option<String>, usize) {
+        let Some(rest) = self.rest else {
+            return (None, spare);
+        };
+        loop {
+            let left = self.left_out(claims);
+            if left == 0 || self.picked.is_empty() {
+                return (None, spare);
+            }
+            let note = format!("- {left} more {rest}");
+            let cost = line_cost(&note);
+            if cost <= spare {
+                self.used += cost;
+                return (Some(note), spare - cost);
+            }
+            if self.picked.len() == 1 {
+                return (None, spare);
+            }
+            self.picked.sort_unstable();
+            let dropped = &self.lines[self.picked.pop().expect("two or more are picked")];
+            claims.retain(|c| Some(c) != dropped.claim.as_ref());
+            self.used -= dropped.cost();
+            spare += dropped.cost();
+        }
+    }
+}
+
+/// Names the facts refuted lately on the game's current builds and the run's binaries,
+/// so a value the model still has in mind is not used again. The value is not repeated.
+pub(crate) fn refuted_line(
+    store: &SqliteStore,
+    run_id: &str,
+    game_id: Option<&str>,
+) -> Result<Option<String>, MemoryError> {
+    let mut names = String::new();
+    for name in store.re_refuted_names(run_id, game_id, CARRY_REFUTED)? {
+        if names.chars().count() + name.chars().count() > CARRY_REFUTED_CHARS {
+            break;
+        }
+        if !names.is_empty() {
+            names.push_str(", ");
+        }
+        names.push_str(&name);
+    }
+    Ok((!names.is_empty())
+        .then(|| format!("- Refuted, so do not use a value seen earlier for: {names}")))
+}
+
+/// The game brief's heading and its lines that hold for the current builds. Lines about
+/// stale facts, and the brief's own headings and count of what it left out, are dropped.
+fn brief_lines(brief: &str) -> (String, Vec<CarryLine>) {
+    let mut heading = String::new();
+    let mut lines = Vec::new();
+    for line in brief.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if heading.is_empty() {
+            heading = line.to_string();
+        } else if line.starts_with("- ")
+            && !line.contains(" [stale]")
+            && !line.contains(" [old version]")
+        {
+            lines.push(CarryLine::fact(line));
+        }
+    }
+    (heading, lines)
+}
+
 /// The carry block: what a run keeps across a compaction or a fresh context, within
-/// `max_tokens` (never more than `CARRY_TOKENS`). In order: the run's scratch notes, the
-/// lines of records that helped in this run, records this run wrote (newest first),
+/// `max_tokens` (never more than `CARRY_TOKENS`). In order: requirements not met and why,
+/// the game's current facts and what was refuted, findings about the binaries the run
+/// touched (the active one first), the run's scratch notes, handles of saved results, the
+/// tool profile, records that helped in this run, records this run wrote (newest first),
 /// pinned records not on the card, and the candidates this run staged that are not yet
-/// promoted. A part that does not fit is cut
-/// line by line, so the earlier parts win. See "Surviving compaction" in
-/// docs/memory-v2.md.
+/// promoted. The first six each have a reserved share, and what is left over goes to the
+/// earlier parts first. Facts, findings, and handles are read from the store, so nothing
+/// refuted or replaced since comes back. See "Surviving compaction" in docs/memory-v2.md.
 pub(crate) fn carry_block(
     store: &SqliteStore,
     input: &CarryInput<'_>,
     max_tokens: usize,
 ) -> Result<Rendered, MemoryError> {
     let max = max_tokens.min(CARRY_TOKENS);
-    let mut sections: Vec<(&str, Vec<CarryLine>)> = Vec::new();
+    let bullets = |lines: Vec<String>| -> Vec<CarryLine> {
+        lines
+            .into_iter()
+            .map(|line| CarryLine::new(format!("- {line}")))
+            .collect()
+    };
+    let mut sections: Vec<CarrySection> = Vec::new();
 
-    let scratch = input
-        .scratch
-        .iter()
-        .map(|line| (None, format!("- {line}")))
-        .collect();
-    sections.push(("Your scratch notes for this run:", scratch));
+    sections.push(
+        CarrySection::new(
+            "Not shown to be met at the last finish audit, and why:",
+            REQUIREMENTS_SHARE,
+            bullets(input.requirements.to_vec()),
+        )
+        .rest("are open; see what the goal asks for"),
+    );
 
-    if let Some(brief) = input.game_brief.filter(|text| !text.trim().is_empty()) {
-        let lines = brief
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(|line| (None, line.to_string()))
-            .collect();
-        sections.push(("Game memory:", lines));
+    let (heading, mut facts) = brief_lines(input.game_brief.unwrap_or_default());
+    if let Some(refuted) = refuted_line(store, input.run_id, input.game_id)? {
+        facts.insert(0, CarryLine::new(refuted));
     }
-
-    if let Some(profile) = input.profile.filter(|text| !text.trim().is_empty()) {
-        let lines = profile
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(|line| (None, line.to_string()))
-            .collect();
-        sections.push(("Tool profile:", lines));
-    }
+    let heading = if heading.is_empty() {
+        "Corrected facts:".to_string()
+    } else if facts.is_empty() {
+        // Nothing is known about the game yet, but which one it is still matters.
+        facts.push(CarryLine::new(heading));
+        "Active game:".to_string()
+    } else {
+        heading
+    };
+    sections.push(
+        CarrySection::new(heading, FACTS_SHARE, facts)
+            .rest("are in memory; memory_search finds them"),
+    );
 
     // What RE mode saved about the binaries this run touched. Nothing for other runs.
     let findings = store
-        .re_digest_lines(input.run_id, crate::re_profile::DIGEST_LINES)?
+        .re_digest_lines(
+            input.run_id,
+            input.target_hash,
+            crate::re_profile::DIGEST_LINES,
+        )?
         .into_iter()
-        .map(|line| (None, format!("- {line}")))
+        .map(|line| CarryLine::fact(format!("- {}", line.trim_start())))
         .collect();
-    sections.push((
+    sections.push(CarrySection::new(
         "Reverse engineering findings saved so far (re_evidence with the path lists all):",
+        FINDINGS_SHARE,
         findings,
     ));
+
+    let mut scratch = CarrySection::new(
+        "Your scratch notes for this run:",
+        SCRATCH_SHARE,
+        bullets(input.scratch.iter().rev().cloned().collect()),
+    )
+    .rest("scratch notes did not fit after this reset");
+    scratch.newest_first = true;
+    sections.push(scratch);
+
+    let handles = store.re_handle_lines(input.run_id, input.target_hash, CARRY_HANDLES)?;
+    sections.push(CarrySection::new(
+        "Saved results (re_evidence with the handle reads one):",
+        HANDLES_SHARE,
+        bullets(handles),
+    ));
+
+    let profile = input
+        .profile
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(CarryLine::new)
+        .collect();
+    sections.push(CarrySection::new("Tool profile:", PROFILE_SHARE, profile));
 
     let mut helped: Vec<(u32, RecordId)> = input
         .feedback
@@ -101,6 +346,7 @@ pub(crate) fn carry_block(
         .map(|(id, f)| (f.helped, RecordId(*id)))
         .collect();
     helped.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.0.cmp(&b.1.0)));
+    let mut listed: Vec<RecordId> = Vec::new();
     let mut lines = Vec::new();
     for (_, id) in helped {
         let Ok(record) = store.get(id) else {
@@ -112,19 +358,21 @@ pub(crate) fn carry_block(
         ) {
             continue;
         }
-        lines.push((Some(id), render_compact_line(&record)));
+        listed.push(id);
+        lines.push(CarryLine::record(&record));
     }
-    sections.push(("Notes that helped in this run:", lines));
+    sections.push(CarrySection::new(
+        "Notes that helped in this run:",
+        0,
+        lines,
+    ));
 
     // Notes this run already wrote to memory, such as a lesson promoted at a checkpoint.
     // They are safe in the store, but the reset takes them out of the model's sight.
     // Failures are left out: the brief lists the open ones.
     let mut written = Vec::new();
     for record in store.records_for_run(input.run_id)?.into_iter().rev() {
-        let listed = sections
-            .iter()
-            .any(|(_, l)| l.iter().any(|(id, _)| *id == Some(record.id)));
-        if listed
+        if listed.contains(&record.id)
             || record.body.kind == RecordKind::Failure
             || input.in_card.contains(&record.id.0)
             || matches!(
@@ -134,73 +382,101 @@ pub(crate) fn carry_block(
         {
             continue;
         }
-        written.push((Some(record.id), render_compact_line(&record)));
+        listed.push(record.id);
+        written.push(CarryLine::record(&record));
     }
-    sections.push(("Notes written to memory in this run:", written));
+    sections.push(CarrySection::new(
+        "Notes written to memory in this run:",
+        0,
+        written,
+    ));
 
     let pinned = store
         .pinned_records(input.scope, input.platform)?
-        .into_iter()
-        .filter(|r| !input.in_card.contains(&r.id.0))
-        .filter(|r| {
-            !sections
-                .iter()
-                .any(|(_, l)| l.iter().any(|(id, _)| *id == Some(r.id)))
-        })
-        .map(|r| (Some(r.id), render_compact_line(&r)))
+        .iter()
+        .filter(|r| !input.in_card.contains(&r.id.0) && !listed.contains(&r.id))
+        .map(CarryLine::record)
         .collect();
-    sections.push(("Pinned notes:", pinned));
+    sections.push(CarrySection::new("Pinned notes:", 0, pinned));
 
     let waiting = store
         .candidates_for_run(input.run_id)?
         .into_iter()
         .filter(|c| c.state == CandidateState::New)
         .map(|c| {
-            (
-                None,
-                format!(
-                    "c{} {}: {}",
-                    c.id,
-                    c.body.kind,
-                    cap(&c.body.action, CARRY_CANDIDATE_CHARS)
-                ),
-            )
+            CarryLine::new(format!(
+                "c{} {}: {}",
+                c.id,
+                c.body.kind,
+                cap(&c.body.action, CARRY_CANDIDATE_CHARS)
+            ))
         })
         .collect();
-    sections.push(("Notes staged in this run, reviewed at run end:", waiting));
+    sections.push(CarrySection::new(
+        "Notes staged in this run, reviewed at run end:",
+        0,
+        waiting,
+    ));
+
+    let room = max.saturating_sub(estimate_tokens(CARRY_HEADER));
+    let mut claims = Vec::new();
+    for section in &mut sections {
+        section.fill(room * section.share / 100, &mut claims);
+    }
+    let mut spare = room - sections.iter().map(|s| s.used).sum::<usize>();
+    for section in &mut sections {
+        let before = section.used;
+        section.fill(before + spare, &mut claims);
+        spare -= section.used - before;
+    }
 
     let mut text = String::from(CARRY_HEADER);
-    let mut used = estimate_tokens(&text);
     let mut rows = Vec::new();
-    let mut any = false;
-    for (heading, lines) in sections {
-        let heading_line = format!("\n{heading}");
-        let heading_cost = estimate_tokens(&heading_line);
-        let mut started = false;
-        for (id, line) in lines {
-            let line = format!("\n{line}");
-            let cost = estimate_tokens(&line);
-            let extra = if started { 0 } else { heading_cost };
-            if used + extra + cost > max {
-                continue;
-            }
-            if !started {
-                text.push_str(&heading_line);
-                used += heading_cost;
-                started = true;
-            }
-            text.push_str(&line);
-            used += cost;
-            any = true;
-            if let Some(id) = id {
-                rows.push((id, cost));
+    for mut section in sections {
+        let (rest, free) = section.note_rest(&mut claims, spare);
+        spare = free;
+        if section.picked.is_empty() {
+            continue;
+        }
+        section.picked.sort_unstable();
+        if section.newest_first {
+            section.picked.reverse();
+        }
+        text.push_str(&format!("\n{}", section.heading));
+        for index in &section.picked {
+            let line = &section.lines[*index];
+            text.push_str(&format!("\n{}", line.text));
+            if let Some(id) = line.record {
+                rows.push((id, line.cost()));
             }
         }
+        if let Some(rest) = rest {
+            text.push_str(&format!("\n{rest}"));
+        }
     }
-    if !any {
+    if text == CARRY_HEADER {
         return Ok(Rendered::default());
     }
     Ok(Rendered { text, rows })
+}
+
+/// A carry line for a requirement that is still open: what it asks for, cut short since
+/// the goal message has it in full, and why it is open.
+pub(crate) fn open_requirement(text: &str, why: &str) -> String {
+    format!(
+        "{}: {}",
+        shorten(text, REQUIREMENT_CHARS),
+        shorten(why, REASON_CHARS)
+    )
+}
+
+/// Like `cap`, but shows that something was cut.
+fn shorten(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    format!("{}…", cap(&flat, max - 1))
 }
 
 /// The data of the `Memory` event written for each injection. `tokens` is the estimate
@@ -222,7 +498,8 @@ pub(crate) fn injected_event(
     })
 }
 
-/// Most tokens the run scratch block holds. Older lines drop first. From docs/memory-v2.md.
+/// Most tokens the run scratch block holds. Older notes drop first, and the model is told
+/// which. From docs/memory-v2.md.
 pub(crate) const SCRATCH_TOKENS: usize = 600;
 /// Most win candidates one run stages (fixes, verified approaches, commands found).
 /// From docs/memory-v2.md.
@@ -899,12 +1176,20 @@ impl CaptureState {
             .any(|s| s.tool != "read_file" && s.step + 2 > step)
     }
 
-    /// Adds a line to the scratch block, dropping the oldest lines past the cap.
-    pub fn add_scratch(&mut self, line: &str) {
-        self.scratch.push(cap(line, ACTION_CHARS));
-        while self.scratch.len() > 1 && estimate_tokens(&self.scratch.join("\n")) > SCRATCH_TOKENS {
-            self.scratch.remove(0);
+    /// Adds a note to the scratch block. Returns the oldest notes, which were dropped to
+    /// stay within the cap, or as an error the length of a note that is too long to keep.
+    pub fn add_scratch(&mut self, note: &str) -> Result<Vec<String>, usize> {
+        let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
+        let length = note.chars().count();
+        if length > ACTION_CHARS {
+            return Err(length);
         }
+        self.scratch.push(note);
+        let mut dropped = Vec::new();
+        while self.scratch.len() > 1 && estimate_tokens(&self.scratch.join("\n")) > SCRATCH_TOKENS {
+            dropped.push(self.scratch.remove(0));
+        }
+        Ok(dropped)
     }
 
     /// The checks the pending wins belong to, which must be confirmed at run end.
@@ -1017,6 +1302,41 @@ fn refused(step: u32, reason: &str, reply: &str) -> (bool, String, Value) {
     )
 }
 
+/// Keeps a scratch note whole or refuses it, and says which older notes made way for it.
+fn scratch_note(state: &mut CaptureState, step: u32, text: &str) -> (bool, String, Value) {
+    let dropped = match state.add_scratch(redact(text).as_str()) {
+        Ok(dropped) => dropped,
+        Err(length) => {
+            return refused(
+                step,
+                "length",
+                &format!(
+                    "error: not kept: a scratch note holds at most {ACTION_CHARS} characters and this one has {length}. Send it as {} or more shorter notes that each make sense alone.",
+                    length.div_ceil(ACTION_CHARS)
+                ),
+            );
+        }
+    };
+    let lines = state.scratch.len();
+    let mut reply = format!(
+        "kept in this run's scratch notes ({lines} lines). Scratch is not saved to long term memory."
+    );
+    if !dropped.is_empty() {
+        reply.push_str(&format!(
+            " Scratch is full, so the oldest {} dropped to make room. Save as a lesson or fact what you still need of:",
+            if dropped.len() == 1 { "note was" } else { "notes were" }
+        ));
+        for note in &dropped {
+            reply.push_str(&format!("\n- {note}"));
+        }
+    }
+    (
+        true,
+        reply,
+        json!({"step": step, "action": "scratch", "lines": lines, "dropped": dropped}),
+    )
+}
+
 /// Handles a `memory_note` call: a scratch line, a candidate, or feedback on a record.
 /// Returns whether it worked, the reply for the model, and the event data.
 pub(crate) fn memory_note(
@@ -1032,22 +1352,14 @@ pub(crate) fn memory_note(
         .trim();
     let step = ctx.step;
     let usage = "error: memory_note needs kind (lesson, fact, failure, preference, decision, or scratch) and text, and optionally topic (command, layout, convention, gotcha, decision, preference, process, target, engine, anti_cheat, recipe, menu, tooling), scope (project, game, global), and about with verdict (wrong or helped)";
+    if kind_text == "scratch" && !text.is_empty() {
+        return Ok(scratch_note(state, step, text));
+    }
     if text.is_empty() || text.chars().count() > 2_000 {
         return Ok(refused(
             step,
             "length",
             "error: the note text must be between 1 and 2000 characters",
-        ));
-    }
-    if kind_text == "scratch" {
-        state.add_scratch(redact(text).as_str());
-        let lines = state.scratch.len();
-        return Ok((
-            true,
-            format!(
-                "kept in this run's scratch notes ({lines} lines). Scratch is not saved to long term memory."
-            ),
-            json!({"step": step, "action": "scratch", "lines": lines}),
         ));
     }
     let kind = match kind_text {
@@ -1639,6 +1951,9 @@ mod tests {
         let in_card = vec![on_card.0];
         let input = CarryInput {
             run_id: "r1",
+            game_id: None,
+            target_hash: None,
+            requirements: &[],
             scratch: &scratch,
             feedback: &feedback,
             in_card: &in_card,
@@ -1665,6 +1980,9 @@ mod tests {
 
         let empty = CarryInput {
             run_id: "nothing",
+            game_id: None,
+            target_hash: None,
+            requirements: &[],
             scratch: &[],
             feedback: &FeedbackMap::new(),
             in_card: &[],
@@ -1687,6 +2005,9 @@ mod tests {
         let feedback = FeedbackMap::new();
         let input = CarryInput {
             run_id: "r1",
+            game_id: None,
+            target_hash: None,
+            requirements: &[],
             scratch: &[],
             feedback: &feedback,
             in_card: &[],
@@ -1741,6 +2062,9 @@ mod tests {
         let feedback = FeedbackMap::new();
         let input = |run_id| CarryInput {
             run_id,
+            game_id: None,
+            target_hash: None,
+            requirements: &[],
             scratch: &[],
             feedback: &feedback,
             in_card: &[],
@@ -1786,10 +2110,12 @@ mod tests {
             let run = format!("r{trial}");
             let mut state = CaptureState::default();
             for i in 0..next(40) {
-                state.add_scratch(&format!(
-                    "scratch line {i} {}",
-                    "word ".repeat(next(30) as usize)
-                ));
+                state
+                    .add_scratch(&format!(
+                        "scratch line {i} {}",
+                        "word ".repeat(next(30) as usize)
+                    ))
+                    .unwrap();
             }
             let mut feedback = FeedbackMap::new();
             for i in 0..next(30) {
@@ -1814,6 +2140,9 @@ mod tests {
             }
             let input = CarryInput {
                 run_id: &run,
+                game_id: None,
+                target_hash: None,
+                requirements: &[],
                 scratch: &state.scratch,
                 feedback: &feedback,
                 in_card: &[],
@@ -1831,6 +2160,222 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A run with more of everything than the block holds.
+    fn crowded_store(dir: &Path) -> (SqliteStore, String, String) {
+        let store = SqliteStore::in_memory().unwrap();
+        let hash = "ab".repeat(32);
+        let game = store
+            .re_upsert_target_linked(
+                &makingrest_memory::ReTarget {
+                    hash: hash.clone(),
+                    path: "C:\\Games\\Demo\\demo.exe".into(),
+                    kind: "pe".into(),
+                    arch: None,
+                    size: 1,
+                },
+                Some("r1"),
+            )
+            .unwrap()
+            .game_id
+            .unwrap();
+        for i in 0..60 {
+            offset(&store, &hash, &format!("Known.f{i:02}"), "+0x10", None);
+        }
+        offset(&store, &hash, "Fresh.find", "+0x77", Some("r1"));
+        for i in 0..20 {
+            let file = dir.join(format!("{i}.json"));
+            std::fs::write(&file, "{}").unwrap();
+            store
+                .re_record_spill(
+                    &format!("rs_{i:012}"),
+                    &file.display().to_string(),
+                    &format!("re_decompile pseudocode fn{i}"),
+                    Some(&hash),
+                    50_000,
+                )
+                .unwrap();
+        }
+        (store, game, hash)
+    }
+
+    fn offset(store: &SqliteStore, hash: &str, key: &str, value: &str, run: Option<&str>) {
+        // A run's own finding is less sure than what was known, which ranks it last in
+        // the game brief.
+        let status = if run.is_some() {
+            makingrest_memory::ReStatus::Inferred
+        } else {
+            makingrest_memory::ReStatus::Confirmed
+        };
+        store
+            .re_note_fact(&makingrest_memory::NewFact {
+                target_hash: hash,
+                kind: makingrest_memory::ReFactKind::Offset,
+                key,
+                value,
+                status,
+                evidence_id: Some("ev_1"),
+                run_id: run,
+            })
+            .unwrap();
+    }
+
+    fn live_brief(store: &SqliteStore, game: &str, hash: &str) -> String {
+        makingrest_memory::TargetMemory::new(store, None)
+            .game_brief(game, Some(hash), None, None, 500)
+            .unwrap()
+            .text
+    }
+
+    #[test]
+    fn every_part_of_a_full_carry_block_keeps_its_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, game, hash) = crowded_store(dir.path());
+        let mut state = CaptureState::default();
+        for i in 0..20 {
+            let note = format!("scratch {i:02} {}", "word ".repeat(40));
+            state.add_scratch(&note).unwrap();
+        }
+        assert!(estimate_tokens(&state.scratch.join("\n")) > SCRATCH_TOKENS - 80);
+        let requirements: Vec<String> = (0..8)
+            .map(|i| {
+                open_requirement(
+                    &format!("requirement {i} {}", "asks ".repeat(30)),
+                    &format!("reason {i} {}", "because ".repeat(30)),
+                )
+            })
+            .collect();
+        let brief = live_brief(&store, &game, &hash);
+        let scope = Scope::Project("p".into());
+        let feedback = FeedbackMap::new();
+        let input = CarryInput {
+            run_id: "r1",
+            game_id: Some(&game),
+            target_hash: Some(&hash),
+            requirements: &requirements,
+            scratch: &state.scratch,
+            feedback: &feedback,
+            in_card: &[],
+            scope: &scope,
+            platform: PlatformTag::current(),
+            game_brief: Some(&brief),
+            profile: Some("Tool profile update: external mode"),
+        };
+        for max in [CARRY_TOKENS, 600] {
+            let carried = carry_block(&store, &input, max).unwrap();
+            let text = &carried.text;
+            assert!(carried.tokens() <= max, "{} over {max}", carried.tokens());
+            let at = |needle: &str| {
+                text.find(needle)
+                    .unwrap_or_else(|| panic!("{needle} is not in\n{text}"))
+            };
+            assert!(at("reason 0") < at("Game memory: demo"));
+            assert!(at("Game memory: demo") < at("fresh.find = +0x77"));
+            assert!(at("fresh.find = +0x77") < at("scratch 19"));
+            assert!(at("scratch 19") < at("rs_000000000019"));
+            assert!(at("rs_000000000019") < at("Tool profile update"));
+            assert!(text.matches("offset known.f").count() >= 4, "{text}");
+            // What is left out is said, not silently gone.
+            assert!(text.contains("more are open"), "{text}");
+            assert!(text.contains("more scratch notes did not fit"), "{text}");
+            assert!(text.contains("memory_search finds them"), "{text}");
+            // The brief and the findings do not both state a fact.
+            for i in 0..60 {
+                let fact = format!("known.f{i:02} =");
+                assert!(text.matches(&fact).count() <= 1, "{fact} twice in\n{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fact_refuted_or_replaced_since_the_last_reset_does_not_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, game, hash) = crowded_store(dir.path());
+        offset(&store, &hash, "Aim.wrong", "+0xbad", Some("r1"));
+        let scope = Scope::Project("p".into());
+        let feedback = FeedbackMap::new();
+        let carry = |store: &SqliteStore| {
+            let brief = live_brief(store, &game, &hash);
+            let input = CarryInput {
+                run_id: "r1",
+                game_id: Some(&game),
+                target_hash: Some(&hash),
+                requirements: &[],
+                scratch: &[],
+                feedback: &feedback,
+                in_card: &[],
+                scope: &scope,
+                platform: PlatformTag::current(),
+                game_brief: Some(&brief),
+                profile: None,
+            };
+            carry_block(store, &input, CARRY_TOKENS).unwrap().text
+        };
+        assert!(carry(&store).contains("aim.wrong = +0xbad"));
+        store
+            .re_note_fact(&makingrest_memory::NewFact {
+                target_hash: &hash,
+                kind: makingrest_memory::ReFactKind::Offset,
+                key: "Aim.wrong",
+                value: "+0xbad",
+                status: makingrest_memory::ReStatus::Refuted,
+                evidence_id: Some("ev_2"),
+                run_id: Some("r1"),
+            })
+            .unwrap();
+        let text = carry(&store);
+        assert!(!text.contains("+0xbad"), "{text}");
+        assert!(
+            text.contains("Refuted, so do not use a value seen earlier for: offset aim.wrong"),
+            "{text}"
+        );
+        // A patch makes every fact of the old build stale.
+        store.re_mark_target_facts_stale(&hash, "patched").unwrap();
+        let text = carry(&store);
+        assert!(!text.contains("known.f"), "{text}");
+        assert!(!text.contains("fresh.find"), "{text}");
+    }
+
+    #[test]
+    fn a_long_scratch_note_is_refused_and_dropped_ones_are_named() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let mut state = CaptureState::default();
+        let mut ctx = Ctx {
+            store: &mut store,
+            run_id: "r1",
+            project_id: Some("p1"),
+            game_id: None,
+            target_hash: None,
+            step: 1,
+            seq: 1,
+            switches: MemoryCapture::default(),
+        };
+        let mut note = |state: &mut CaptureState, text: &str| {
+            memory_note(state, &mut ctx, &json!({"kind": "scratch", "text": text})).unwrap()
+        };
+        for length in [ACTION_CHARS + 1, 5_000] {
+            let (ok, reply, data) = note(&mut state, &"x".repeat(length));
+            assert!(!ok);
+            assert_eq!(data["reason"], "length");
+            assert!(reply.contains(&format!("this one has {length}")), "{reply}");
+            assert!(state.scratch.is_empty());
+        }
+        let text = |i: usize| format!("{i:02} {}", "y".repeat(ACTION_CHARS - 3));
+        let mut kept = 0;
+        let (reply, data) = loop {
+            let (ok, reply, data) = note(&mut state, &text(kept));
+            assert!(ok);
+            kept += 1;
+            if data["dropped"] != json!([]) {
+                break (reply, data);
+            }
+            assert_eq!(state.scratch.len(), kept, "nothing is dropped unsaid");
+        };
+        assert_eq!(data["dropped"], json!([text(0)]));
+        assert!(reply.contains(&text(0)), "{reply}");
+        assert_eq!(state.scratch.last(), Some(&text(kept - 1)));
+        assert!(estimate_tokens(&state.scratch.join("\n")) <= SCRATCH_TOKENS);
     }
 
     #[test]
@@ -1972,6 +2517,9 @@ mod tests {
         let note = "Tool profile update: external mode, dotnet engine, unknown anti-cheat, target dotnet. Use re_inspect view=types|native.";
         let input = CarryInput {
             run_id: "r1",
+            game_id: None,
+            target_hash: None,
+            requirements: &[],
             scratch: &[],
             feedback: &feedback,
             in_card: &[],
@@ -1997,6 +2545,9 @@ mod tests {
                 &store,
                 &CarryInput {
                     run_id: "r1",
+                    game_id: None,
+                    target_hash: None,
+                    requirements: &[],
                     scratch: &[],
                     feedback: &feedback,
                     in_card: &[],

@@ -1,8 +1,8 @@
 //! Reverse engineering evidence and crash records, keyed by target hash.
 
 use makingrest_memory::{
-    CrashSignature, FactOutcome, FixStatus, NewCrash, NewFact, ReEvidence, ReFact, ReFactKind,
-    ReStatus, ReTarget, SqliteStore, normalize_key,
+    CrashSignature, FactOutcome, FixStatus, ManualClock, NewCrash, NewFact, ReEvidence, ReFact,
+    ReFactKind, ReStatus, ReTarget, SqliteStore, normalize_key,
 };
 use std::sync::{Arc, Barrier};
 
@@ -353,7 +353,7 @@ fn executors_sharing_the_file_see_each_others_findings() {
 #[test]
 fn the_digest_lists_what_a_run_touched_and_nothing_otherwise() {
     let store = SqliteStore::in_memory().unwrap();
-    assert!(store.re_digest_lines("run-1", 10).unwrap().is_empty());
+    assert!(store.re_digest_lines("run-1", None, 10).unwrap().is_empty());
     store
         .re_upsert_target(&target(GAME, "C:\\Games\\game.exe"), Some("run-1"))
         .unwrap();
@@ -364,10 +364,96 @@ fn the_digest_lists_what_a_run_touched_and_nothing_otherwise() {
             .re_note_fact(&fact(ReFactKind::Symbol, &key, &value, ReStatus::Observed))
             .unwrap();
     }
-    let lines = store.re_digest_lines("run-1", 8).unwrap();
+    let lines = store.re_digest_lines("run-1", None, 8).unwrap();
     assert_eq!(lines.len(), 8);
     assert!(lines[0].starts_with("target game.exe sha256:a3f1c0de0000: 30 facts"));
-    assert!(store.re_digest_lines("run-2", 8).unwrap().is_empty());
+    assert!(store.re_digest_lines("run-2", None, 8).unwrap().is_empty());
+}
+
+#[test]
+fn the_digest_and_handles_put_the_newest_target_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let store = SqliteStore::in_memory().unwrap().with_clock(clock.clone());
+    let hashes = ["1a", "2b", "3c"].map(|byte| byte.repeat(32));
+    for (i, hash) in hashes.iter().enumerate() {
+        clock.advance(10);
+        store
+            .re_upsert_target(&target(hash, &format!("mod{i}.dll")), Some("run-1"))
+            .unwrap();
+        for n in 0..40 {
+            store
+                .re_note_fact(&NewFact {
+                    target_hash: hash,
+                    run_id: None,
+                    ..fact(
+                        ReFactKind::Offset,
+                        &format!("m{i}.known{n}"),
+                        "+0x1",
+                        ReStatus::Confirmed,
+                    )
+                })
+                .unwrap();
+        }
+        for (key, status) in [("found", ReStatus::Inferred), ("wrong", ReStatus::Refuted)] {
+            store
+                .re_note_fact(&NewFact {
+                    target_hash: hash,
+                    run_id: Some("run-1"),
+                    ..fact(ReFactKind::Offset, &format!("m{i}.{key}"), "+0x2", status)
+                })
+                .unwrap();
+        }
+        let file = dir.path().join(format!("{i}.json"));
+        std::fs::write(&file, "{}").unwrap();
+        store
+            .re_record_spill(
+                &format!("rs_{i:012}"),
+                &file.display().to_string(),
+                &format!("re_decompile pseudocode fn{i}"),
+                Some(hash),
+                9_000,
+            )
+            .unwrap();
+    }
+    store
+        .re_record_spill(
+            "rs_ffffffffffff",
+            "gone.json",
+            "re_search",
+            Some(&hashes[2]),
+            1,
+        )
+        .unwrap();
+
+    let lines = store.re_digest_lines("run-1", None, 8).unwrap();
+    assert!(lines[0].starts_with("target mod2.dll"), "{lines:#?}");
+    // What this run found comes before what was already known, and nothing refuted.
+    assert!(lines[1].contains("m2.found"), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains("wrong")), "{lines:#?}");
+    // The older targets keep a line each.
+    assert!(lines.iter().any(|l| l.starts_with("target mod1.dll")));
+    assert!(lines.iter().any(|l| l.starts_with("target mod0.dll")));
+    assert_eq!(lines.len(), 8);
+    let active = store.re_digest_lines("run-1", Some(&hashes[0]), 8).unwrap();
+    assert!(active[0].starts_with("target mod0.dll"), "{active:#?}");
+
+    let handles = store.re_handle_lines("run-1", None, 10).unwrap();
+    assert_eq!(
+        handles[0],
+        "rs_000000000002 re_decompile pseudocode fn2, 9 KB (mod2.dll)"
+    );
+    assert_eq!(handles.len(), 3, "a result whose file is gone is left out");
+    assert_eq!(
+        store.re_refuted_names("run-1", None, 2).unwrap(),
+        ["offset m2.wrong (mod2.dll)", "offset m1.wrong (mod1.dll)"]
+    );
+    // Facts of a replaced build are not findings any more.
+    store
+        .re_mark_target_facts_stale(&hashes[2], "patched")
+        .unwrap();
+    let stale = store.re_digest_lines("run-1", None, 8).unwrap();
+    assert!(!stale.iter().any(|l| l.contains("m2.")), "{stale:#?}");
 }
 
 #[test]

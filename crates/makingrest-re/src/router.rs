@@ -177,7 +177,7 @@ pub fn specs() -> Vec<ReSpec> {
         },
         ReSpec {
             name: "re_evidence",
-            description: "The evidence store. With handle (rs_...): read a large result back a page of lines at a time or by grep. With evidence_id (ev_...): resolve a legacy cached handle or show the saved row. With path and record: save findings about that binary (kept across compactions, shared with parallel executors, and shown to later runs). With path alone: list what is known about it, optionally filtered by kind and query.",
+            description: "The evidence store. With handle (rs_...): read a large result back a page of lines at a time or by grep. With evidence_id (ev_...): resolve a legacy cached handle or show the saved row. With path and record: save findings about that binary (kept across compactions, shared with parallel executors, and shown to later runs). With path alone: list what is known about it, saved result handles included, optionally filtered by kind and query.",
             parameters: object(
                 json!({
                     "handle": {"type": "string"},
@@ -308,6 +308,8 @@ struct Inner {
     last_target: Option<PathBuf>,
     /// The hash of the target the current call is about, for indexing its evidence.
     current: Option<String>,
+    /// What the current call asked for, kept with a saved result.
+    asked: String,
     store: Option<SqliteStore>,
     store_failed: bool,
     /// Spill counters; analysis counters come from the engine.
@@ -384,6 +386,7 @@ impl ReToolkit {
     ) -> ReOutput {
         let mut inner = self.lock();
         inner.current = None;
+        inner.asked = asked_for(args);
         let result = match name {
             "re_probe" => self.re_probe(&mut inner, args, workdir),
             "re_inspect" => self.re_inspect(&mut inner, args, workdir, cancel),
@@ -1223,11 +1226,13 @@ impl ReToolkit {
         inner.spilled += 1;
         inner.bytes_kept_out += kept_out as u64;
         let target = inner.current.clone();
+        // The tool alone does not say which of many results a handle is.
+        let made_by = format!("{label} {}", inner.asked);
         if let Some(store) = self.store(inner) {
             let _ = store.re_record_spill(
                 handle,
                 &path.display().to_string(),
-                label,
+                made_by.trim_end(),
                 target.as_deref(),
                 bytes,
             );
@@ -1443,14 +1448,45 @@ impl ReToolkit {
             .re_evidence_for(hash, 20)
             .map_err(|e| e.to_string())?
             .iter()
-            .map(|e| format!("{} {} {}", e.evidence_id, e.tool, clip(&e.summary, 100)))
+            .map(|e| {
+                let handle = e.handle.as_deref().map(|h| format!(" [{h}]"));
+                format!(
+                    "{} {} {}{}",
+                    e.evidence_id,
+                    e.tool,
+                    clip(&e.summary, 100),
+                    handle.unwrap_or_default()
+                )
+            })
+            .collect();
+        let saved: Vec<String> = store
+            .re_spills_for(hash, 20)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map(|s| s.line())
             .collect();
         let mut value = json!({"target": &hash[..16], "facts": facts, "crashes": crashes, "recent_evidence": evidence});
+        if !saved.is_empty() {
+            value["handles"] = json!(saved);
+        }
         if !conflicts.is_empty() {
             value["conflicts"] = json!(conflicts);
         }
         Ok(self.spilled(inner, "re_evidence", &value))
     }
+}
+
+/// What a call asked for, in a few words, to tell its saved result from others.
+fn asked_for(args: &Value) -> String {
+    let words: Vec<&str> = [
+        "view", "kind", "mode", "function", "address", "query", "filter", "start", "goal",
+    ]
+    .iter()
+    .filter_map(|key| args[*key].as_str())
+    .map(str::trim)
+    .filter(|word| !word.is_empty())
+    .collect();
+    clip(&words.join(" "), 60)
 }
 
 /// What to do next, by target kind and tool availability.
@@ -2036,6 +2072,19 @@ mod tests {
         );
         assert!(ok, "{by_id}");
         assert_eq!(by_id["handle"], json!(handle));
+        // Listing the target names the saved result and what it is, whoever made it.
+        let (ok, listed) = run(
+            "re_evidence",
+            json!({"path": "game.exe", "query": "player"}),
+        );
+        assert!(ok, "{listed}");
+        let saved = listed["result"]["handles"][0].as_str().unwrap();
+        assert!(
+            saved.starts_with(&format!("{handle} re_decompile big, ")),
+            "{saved}"
+        );
+        let evidence = listed["result"]["recent_evidence"][0].as_str().unwrap();
+        assert!(evidence.ends_with(&format!("[{handle}]")), "{evidence}");
         assert_eq!(next.stats().analysis_runs, 0);
     }
 
