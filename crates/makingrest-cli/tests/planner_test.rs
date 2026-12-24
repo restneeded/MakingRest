@@ -77,10 +77,12 @@ fn the_shell_starts_after_the_run_environment_on_start_and_resume() {
     let planner = scripts.path().join("planner.json");
     let executor = scripts.path().join("executor.json");
     let look = |name: &str| {
-        call(
-            "shell",
-            json!({"command": format!("Get-Content env:{name}")}),
-        )
+        let command = if cfg!(windows) {
+            format!("Get-Content env:{name}")
+        } else {
+            format!("printenv {name}")
+        };
+        call("shell", json!({"command": command}))
     };
     let session = |summary: &str| {
         [
