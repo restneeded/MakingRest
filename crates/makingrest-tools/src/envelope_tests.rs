@@ -653,7 +653,7 @@ fn a_failed_search_says_whether_trying_again_may_help() {
 #[test]
 fn reverse_engineering_errors_are_envelopes() {
     use crate::re::{ReConfig, ReToolkit};
-    let (dir, mut ctx) = folder();
+    let (dir, ctx) = folder();
     fs::write(dir.path().join("a.txt"), "plain words\n").unwrap();
     let mut cfg = ReConfig::new(dir.path().join("scratch"));
     cfg.cache_dir = dir.path().join("cache");
@@ -737,18 +737,83 @@ fn reverse_engineering_errors_are_envelopes() {
         .filter(|name| !covered.contains(name))
         .collect();
     assert_eq!(missing, ["re_crash_logs"], "it has no errors of its own");
+}
 
-    // The same call works until the run is stopped, so only the stop can refuse it.
-    let strings = text("view", "strings");
+/// The run's stop reaches an analysis that is already under way, and comes back as an
+/// envelope. The engine is a stand-in that asks about the stop a few times as it works.
+#[cfg(feature = "re")]
+#[test]
+fn stopping_the_run_cancels_an_inspection_under_way() {
+    use crate::re::{Analysis, DecompileRequest, ReConfig, ReToolkit, TraceRequest};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct Steps;
+
+    impl Analysis for Steps {
+        fn tools(&self) -> Value {
+            json!({})
+        }
+
+        fn inspect(
+            &self,
+            _path: &Path,
+            _view: &str,
+            _filter: Option<&str>,
+            _limit: Option<usize>,
+            cancel: &dyn Fn() -> bool,
+        ) -> Result<Value, String> {
+            for _ in 0..3 {
+                if cancel() {
+                    return Err("analysis was cancelled".into());
+                }
+            }
+            Ok(json!({"steps": 3}))
+        }
+
+        fn search(
+            &self,
+            _path: &Path,
+            _kind: &str,
+            _query: &str,
+            _limit: Option<usize>,
+            _cancel: &dyn Fn() -> bool,
+        ) -> Result<Value, String> {
+            unreachable!()
+        }
+
+        fn decompile(
+            &self,
+            _req: &DecompileRequest,
+            _cancel: &dyn Fn() -> bool,
+        ) -> Result<Value, String> {
+            unreachable!()
+        }
+
+        fn trace(&self, _req: &TraceRequest, _cancel: &dyn Fn() -> bool) -> Result<Value, String> {
+            unreachable!()
+        }
+    }
+
+    let (dir, mut ctx) = folder();
+    fs::write(dir.path().join("a.txt"), "plain words\n").unwrap();
+    let mut cfg = ReConfig::new(dir.path().join("scratch"));
+    cfg.cache_dir = dir.path().join("cache");
+    let kit = ReToolkit::with_analysis(cfg, Arc::new(Steps));
+    let tools = Toolbox::standard().with_re(Arc::new(kit));
+    let args = json!({"path": "a.txt"});
+
+    // The same call works while the run goes on, so only the stop can refuse it.
     ctx.cancel = Some(Cancel::new(|| false));
-    let result = tools.call(&ctx, "re_inspect", &strings.to_string());
+    let result = tools.call(&ctx, "re_inspect", &args.to_string());
     assert!(result.ok, "{}", result.content);
-    ctx.cancel = Some(Cancel::new(|| true));
-    refuse(
-        &tools,
-        &ctx,
-        vec![("re_inspect", strings, "Cancelled", false)],
-    );
+
+    let asked = Arc::new(AtomicUsize::new(0));
+    let seen = asked.clone();
+    ctx.cancel = Some(Cancel::new(move || seen.fetch_add(1, Ordering::SeqCst) > 0));
+    refuse(&tools, &ctx, vec![("re_inspect", args, "Cancelled", false)]);
+    assert_eq!(asked.load(Ordering::SeqCst), 2, "it stopped part way");
 }
 
 mod workbench {
