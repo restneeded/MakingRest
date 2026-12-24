@@ -19,6 +19,7 @@ use crate::state::{
     self, CHANGE_FOLDER, MOVERS, READERS, REMOVERS, Root, StateGuard, Variables, absolute, fits,
     home, is_value, real, regex, tokens,
 };
+use crate::workbench::INPUTS;
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -102,6 +103,30 @@ const SINKS: &[&str] = &[
     "export-clixml",
 ];
 const STARTERS: &[&str] = &["start-process", "saps", "start", "invoke-item", "ii"];
+
+/// Options that name where the workbench helper writes. `--to` is also what `db carry` reads.
+const HELPER_OUTPUTS: &[&str] = &["--out", "--dest", "--to"];
+
+/// Options of the workbench helper, besides `workbench::INPUTS`, that may name the game's
+/// folder: files and folders it reads, and text that is not used as a path.
+const HELPER_INPUTS: &[&str] = &[
+    "--spec",
+    "--template",
+    "--from",
+    "--pins",
+    "--stage",
+    "--leechcore",
+    "--fake-card",
+    "--dma-root",
+    "--path",
+    "--name",
+    "--module",
+    "--window",
+    "--overlay",
+    "--value",
+    "--query",
+    "--goal",
+];
 
 static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| regex(r"^\$[\w:]+[-+*/]?="));
 static SH_ASSIGNED: LazyLock<Regex> = LazyLock::new(|| regex(r"^\w+="));
@@ -205,30 +230,22 @@ impl GameGuard {
         walk.changes || (walk.touched && walk.doubt)
     }
 
-    /// Whether `path`, taken from the working directory as a program without a shell takes
-    /// it, is in the game's folder.
-    pub(crate) fn holds(&self, path: &str) -> bool {
-        self.folders
-            .protects(&as_given(&self.folders.workdir, path))
-    }
-
-    /// Whether the folder's full path is somewhere in `code`.
-    pub(crate) fn is_spelled_out_in(&self, code: &str) -> bool {
-        self.folders.spelled_out(code)
-    }
-
-    /// Whether the arguments of a program tell it to write to the game's folder.
-    pub(crate) fn is_output_of(&self, args: &[&str]) -> bool {
+    /// Whether the workbench helper, given these arguments by its own tool, could change
+    /// the game's folder.
+    pub(crate) fn helper_changes_game(&self, args: &[String]) -> bool {
         let args: Vec<Arg> = args
             .iter()
             .map(|text| Arg {
-                raw: text.to_string(),
-                text: text.to_string(),
-                quoted: true,
+                raw: text.clone(),
+                text: text.clone(),
+                quoted: text.is_empty() || text.contains(char::is_whitespace),
                 joined: false,
             })
             .collect();
-        self.walk(Variables::of("")).outputs(&args)
+        let mut walk = self.walk(Variables::of(""));
+        walk.touched = args.iter().any(|arg| walk.names(arg));
+        walk.helper(&args);
+        walk.changes || (walk.touched && walk.doubt)
     }
 
     fn walk(&self, variables: Variables) -> Walk<'_> {
@@ -596,14 +613,18 @@ impl Walk<'_> {
 
     /// Whether a file written to `text` ends up in the game's folder.
     fn lands(&self, text: &str) -> bool {
-        self.spells_out(text)
-            || self.path(text).is_some_and(|path| {
-                if is_pattern(&path) {
-                    self.pattern(&path) == Some(true)
-                } else {
-                    self.folders.protects(&path)
-                }
-            })
+        self.spells_out(text) || self.holds(text)
+    }
+
+    /// Whether `text`, which is a path and nothing else, is in the game's folder.
+    fn holds(&self, text: &str) -> bool {
+        self.path(text).is_some_and(|path| {
+            if is_pattern(&path) {
+                self.pattern(&path) == Some(true)
+            } else {
+                self.folders.protects(&path)
+            }
+        })
     }
 
     /// Whether `text` is the name of something in the game's folder. A plain word is one
@@ -733,7 +754,7 @@ impl Walk<'_> {
         let file = lower.rsplit(['/', '\\']).next().unwrap_or("");
         let name = file.strip_suffix(".exe").unwrap_or(file);
         if name == "makingrest-wb" || first.raw.contains("MAKINGREST_WB") {
-            self.doubt |= self.outputs(rest);
+            self.helper(rest);
             return;
         }
         if first.is_unknown() {
@@ -787,7 +808,10 @@ impl Walk<'_> {
             };
             match found.get(1) {
                 Some(value) => self.lands(value.as_str()),
-                None => args.get(i + 1).is_some_and(|next| self.lands(&next.text)),
+                // `-log -windowed` gives it no value.
+                None => args
+                    .get(i + 1)
+                    .is_some_and(|next| !next.is_flag() && self.lands(&next.text)),
             }
         })
     }
@@ -798,6 +822,116 @@ impl Walk<'_> {
         self.touched = true;
         let name = program.rsplit(['/', '\\']).next().unwrap_or("");
         self.doubt |= name.to_lowercase().starts_with("unins") || self.outputs(args);
+    }
+
+    /// The workbench helper. An argument that is not known to be only read may not name the
+    /// game's folder, and neither may the spec of a build without `--out`, which writes
+    /// beside it.
+    fn helper(&mut self, args: &[Arg]) {
+        let Some((family, args)) = args.split_first() else {
+            return;
+        };
+        let family = family.text.to_lowercase();
+        let mut args = args.iter();
+        let mut option = "";
+        let (mut spec, mut out, mut exe, mut folder) = (None, false, None, None);
+        let mut passed: Vec<Arg> = Vec::new();
+        while let Some(arg) = args.next() {
+            let (name, value) = match arg.text.split_once('=') {
+                Some((name, value)) if name.starts_with("--") => {
+                    let value = Arg {
+                        raw: value.to_string(),
+                        text: value.to_string(),
+                        ..arg.clone()
+                    };
+                    (name, value)
+                }
+                // The rest is for the program that is launched.
+                _ if family == "launch" && arg.text == "--args" => {
+                    passed.extend(args.cloned());
+                    break;
+                }
+                None if arg.text.starts_with("--") => {
+                    option = &arg.text;
+                    continue;
+                }
+                _ => (option, arg.clone()),
+            };
+            option = "";
+            match (family.as_str(), name) {
+                ("launch", "--args") => passed.push(value),
+                ("launch", "--exe") => exe = Some(value),
+                ("launch", "--workdir") => folder = Some(value),
+                ("build", "--spec") => spec = Some(value),
+                // `dump <binary>`
+                ("db", "--to") | ("dump", "") => {}
+                (_, "--lua") => self.changes |= self.folders.spelled_out(&value.text),
+                (_, name) if HELPER_OUTPUTS.contains(&name) => {
+                    out |= name == "--out";
+                    self.changes |= self.holds(&value.text);
+                    self.doubt |= value.is_unknown() || self.base.is_none();
+                }
+                (_, name) if INPUTS.contains(&name) || HELPER_INPUTS.contains(&name) => {}
+                // A plain word is only sure to be a path where one is expected.
+                _ => self.changes |= value.text.contains(['/', '\\']) && self.holds(&value.text),
+            }
+        }
+        if let Some(spec) = spec.filter(|_| !out) {
+            let dir = Path::new(&spec.text).parent().unwrap_or(Path::new(""));
+            self.changes |= self.holds(&dir.join("build").to_string_lossy());
+            self.doubt |= spec.is_unknown() || self.base.is_none();
+        }
+        if family == "launch" {
+            self.child(exe.as_ref(), folder.as_ref(), &passed);
+        }
+    }
+
+    /// A program the workbench helper launches, which runs in `folder` or else beside itself.
+    /// One from the working directory, or the build when there is no `exe`, is the run's own
+    /// and may be told where the game is, but not to write there. Any other is judged as if
+    /// the command ran it.
+    fn child(&mut self, exe: Option<&Arg>, folder: Option<&Arg>, args: &[Arg]) {
+        let path = exe.and_then(|exe| self.path(&exe.text));
+        if exe.is_some_and(Arg::is_unknown) {
+            self.doubt = true;
+            return;
+        }
+        if let Some(path) = path.as_ref().filter(|path| self.folders.protects(path)) {
+            self.launch(&path.to_string_lossy(), args);
+            return;
+        }
+        let into = match (folder, &path) {
+            (Some(folder), _) if folder.is_unknown() => None,
+            (Some(folder), _) => self.path(&folder.text),
+            (None, Some(path)) => path.parent().map(Path::to_path_buf),
+            (None, None) => self.base.clone(),
+        };
+        // A path meant from the folder the helper runs in counts too.
+        let named = self.outputs(args);
+        let before = std::mem::replace(&mut self.base, into);
+        let shell = path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .is_some_and(|name| {
+                ["cmd", "powershell", "pwsh"]
+                    .iter()
+                    .any(|shell| name.eq_ignore_ascii_case(shell))
+            });
+        match path {
+            Some(path) if shell || !is_inside(&self.folders.workdir, &path) => {
+                let text = path.to_string_lossy().into_owned();
+                let program = Arg {
+                    raw: text.clone(),
+                    text,
+                    quoted: true,
+                    joined: false,
+                };
+                self.touched |= self.is_here() || args.iter().any(|arg| self.names(arg));
+                self.program(&program, args, false);
+            }
+            _ => self.changes |= named || self.outputs(args),
+        }
+        self.base = before;
     }
 
     fn enter(&mut self, name: &str, args: &[Arg]) {
@@ -872,7 +1006,8 @@ impl Walk<'_> {
             [only] => only.text.clone(),
             words => {
                 let word = |arg: &Arg| {
-                    if arg.quoted {
+                    // `C:\"My Game"\x` is not marked as quoted.
+                    if arg.quoted || arg.text.contains(char::is_whitespace) {
                         format!("\"{}\"", arg.text)
                     } else {
                         arg.text.clone()

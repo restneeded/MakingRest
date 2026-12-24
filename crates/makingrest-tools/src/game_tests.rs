@@ -206,6 +206,10 @@ fn the_game_can_be_started() {
         format!("& '{game}\\unins000.exe' /S"),
         format!("Start-Process cmd -ArgumentList '/c','del','{start}'"),
         format!("cmd /c 'del \"{start}\"'"),
+        format!(
+            "cmd /c del {}\\\"My Game\"\\settings.ini",
+            place.outer.display()
+        ),
         format!("cmd /c 'cd /d \"{game}\" & del settings.ini'"),
         format!("powershell -Command \"Remove-Item '{start}'\""),
         format!("$r = & 'tool.exe' '{start}'"),
@@ -747,6 +751,155 @@ fn workbench_output_in_a_project_inside_the_game_is_open() {
         ctx.game_dir = game;
         place.wb_yes(&ctx, &format!("db export --out '{own}'"));
     }
+}
+
+/// How a shell command names the bundled helper.
+const WB: &str = if cfg!(windows) {
+    "& $env:MAKINGREST_WB"
+} else {
+    "$MAKINGREST_WB"
+};
+
+#[test]
+fn the_helper_run_from_the_shell_does_not_write_to_the_folder() {
+    let place = Place::new();
+    link_folder(&place.work.join("link"), &place.game);
+    let ctx = place.ctx();
+    let before = place.files();
+    let game = place.game.display().to_string();
+    for dir in [game.as_str(), "../My Game", "link"] {
+        for args in [
+            format!("db export --out '{dir}/facts.jsonl'"),
+            format!("db export --out='{dir}/facts.jsonl'"),
+            format!("menu generate --out '{dir}'"),
+            format!("agent copy --dest '{dir}'"),
+            format!("agent copy --dest='{dir}'"),
+            format!("agent copy --to '{dir}'"),
+            format!("build --spec cheat.toml --out '{dir}'"),
+            format!("build --spec '{dir}/cheat.toml'"),
+            format!("build --json --spec='{dir}/cheat.toml'"),
+            format!("dump import --file '{dir}/d.json' --save '{dir}/e.json'"),
+        ] {
+            check::error(&shell(&ctx, &format!("{WB} {args}")), "GameReadOnly", false);
+            no(&ctx, &format!("makingrest-wb {args}"));
+        }
+        for args in [
+            format!("dump import --file '{dir}/d.json' --binary '{dir}/game.exe'"),
+            format!("dump run '{dir}/game.exe'"),
+            format!("db carry --from '{dir}/old.exe' --to '{dir}/game.exe'"),
+            format!("build --spec '{dir}/cheat.toml' --out build"),
+            format!("static inspect --binary '{dir}/game.exe'; {WB} db export --out facts.jsonl"),
+            format!("goal plan --goal 'more ammo in {dir}'"),
+            format!("agent copy --dest build; ls '{dir}'"),
+        ] {
+            yes(&ctx, &format!("{WB} {args}"));
+        }
+    }
+    // From the folder the command changes to.
+    for command in [
+        format!("cd '{game}'; {WB} build --spec cheat.toml"),
+        format!("cd '{game}/bin'; {WB} agent copy --dest ."),
+        format!("cd ..; {WB} db export --out 'My Game/facts.jsonl'"),
+    ] {
+        no(&ctx, &command);
+    }
+    yes(
+        &ctx,
+        &format!("cd '{game}'; {WB} static inspect --binary game.exe"),
+    );
+    yes(&ctx, &format!("cd build; {WB} build --spec ../cheat.toml"));
+    // A project inside the game's folder is open, and the rest of it is not.
+    let mut own = ToolContext::new(place.game.join("bin"));
+    own.game_dir = Some(place.game.clone());
+    yes(
+        &own,
+        &format!("{WB} build --spec cheat.toml; {WB} agent copy --to out"),
+    );
+    no(&own, &format!("{WB} build --spec ../cheat.toml"));
+    assert_eq!(place.files(), before);
+}
+
+#[cfg(windows)]
+#[test]
+fn the_helper_is_known_by_variables_and_in_other_shells() {
+    let place = Place::new();
+    let ctx = place.ctx();
+    let game = place.game.display().to_string();
+    for command in [
+        "& \"$env:MAKINGREST_WB\" agent copy --dest $env:MAKINGREST_GAME_DIR".into(),
+        format!("$out = '{game}'; {WB} agent copy --dest \"$out\\bin\""),
+        format!("{WB} agent copy --dest (Join-Path '{game}' 'bin')"),
+        format!("cmd /c '%MAKINGREST_WB% build --spec \"{game}\\cheat.toml\"'"),
+        format!("powershell -Command \"{WB} agent copy --to '{game}'\""),
+        format!("$r = {WB} build --spec '{game}\\cheat.toml' | ConvertFrom-Json"),
+        format!("& 'C:\\Tools\\makingrest-wb.exe' agent copy --dest '{game}'"),
+    ] {
+        no(&ctx, &command);
+    }
+}
+
+/// Both ways to run the helper judge what it launches alike.
+#[cfg(windows)]
+#[test]
+fn programs_the_helper_launches_leave_the_folder_alone() {
+    let place = Place::new();
+    link_folder(&place.work.join("link"), &place.game);
+    let ctx = place.ctx();
+    let before = place.files();
+    let game = place.game.display().to_string();
+    let system = r"C:\Windows\System32";
+    let cmd = format!(r"{system}\cmd.exe");
+    let pwsh = format!(r"{system}\WindowsPowerShell\v1.0\powershell.exe");
+    for args in [
+        format!("--exe build/a.exe --args --log '{game}\\a.log'"),
+        "--exe build/a.exe --args --out=link/a.txt".into(),
+        format!("--exe build/a.exe --args=--out='{game}\\a.txt'"),
+        "--exe build/a.exe --args --out ../link/a.txt --workdir x".into(),
+        format!("--exe build/a.exe --workdir '{game}' --args --out bin/a.txt"),
+        format!("--spec cheat.toml --args -o '{game}\\a.txt'"),
+        format!("--exe '{game}\\game.cmd' --args --log '{game}\\a.log'"),
+        format!("--exe '{game}\\unins000.exe' --args /S"),
+        format!("--exe '{cmd}' --args /c del '{game}\\settings.ini'"),
+        format!("--exe '{cmd}' --args /c 'del \"{game}\\settings.ini\"'"),
+        format!("--exe '{cmd}' --args=/c --args=del --args='{game}\\settings.ini'"),
+        format!("--exe '{cmd}' --args /d /c 'echo x > \"{game}\\new.txt\"'"),
+        format!("--exe '{cmd}' --args /c copy build\\a.dll '{game}'"),
+        format!("--exe '{cmd}' --workdir '{game}' --args /c del settings.ini"),
+        format!("--exe '{cmd}' --workdir . --args /c del link\\settings.ini"),
+        format!(
+            "--exe '{cmd}' --args /c rd /s /q '{}'",
+            place.outer.display()
+        ),
+        format!("--exe ./cmd.exe --args /c del '{game}\\settings.ini'"),
+        format!("--exe '{pwsh}' --args -NoProfile -Command \"Remove-Item '{game}\\settings.ini'\""),
+        format!("--exe '{system}\\robocopy.exe' --args build '{game}' /MIR"),
+        format!("--exe 'C:\\Python\\python.exe' --args patch.py '{game}\\settings.ini'"),
+    ] {
+        no(&ctx, &format!("{WB} launch {args}"));
+        place.wb_no(&ctx, &format!("launch {args}"));
+    }
+    for args in [
+        format!("--exe '{game}\\game.cmd'"),
+        format!("--exe '{game}\\game.cmd' --workdir '{game}' --args -log -windowed -dir '{game}'"),
+        "--exe link/game.cmd".into(),
+        // The run's own program may be told where the game is.
+        format!("--exe build/a.exe --args --game '{game}\\game.exe'"),
+        format!("--exe build/a.exe --workdir '{game}' --args -log -windowed"),
+        "--exe build/a.exe --args --log a.log".into(),
+        format!("--spec cheat.toml --args --game '{game}'"),
+        format!("--spec '{game}\\cheat.toml'"),
+        format!("--exe '{cmd}' --args /c type '{game}\\settings.ini'"),
+        format!("--exe '{cmd}' --args /c '\"{game}\\game.cmd\"'"),
+        format!("--exe '{cmd}' --args /c del build\\a.dll"),
+        format!(
+            "--exe '{system}\\robocopy.exe' --args '{game}\\bin' '{}' /E",
+            place.work.display()
+        ),
+    ] {
+        yes(&ctx, &format!("{WB} launch {args}"));
+        place.wb_yes(&ctx, &format!("launch {args}"));
+    }
+    assert_eq!(place.files(), before);
 }
 
 /// The limit the module and docs/usage.md describe. If one of these is caught one day, say
