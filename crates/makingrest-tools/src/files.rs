@@ -3,7 +3,7 @@
 //! the main working tree is the copy in the run's own worktree.
 
 use crate::failure::ToolFailure;
-use crate::guard::{in_workdir, io_failure, needed_text, owned, readable};
+use crate::guard::{io_failure, needed_text, owned, readable, writable};
 use crate::paths::{rewrite_note, shown};
 use crate::search::count_arg;
 use crate::{Tool, ToolContext, ToolResult, object_schema};
@@ -442,7 +442,7 @@ impl WriteFile {
     fn run(ctx: &ToolContext, args: &Value) -> Result<String, ToolFailure> {
         let requested = needed_text(args, "path")?;
         let content = needed_text(args, "content")?;
-        let path = in_workdir(ctx, requested)?;
+        let path = writable(ctx, requested)?;
         let requested = &*shown(requested, &path);
         owned(ctx, &path, requested)?;
         if let Some(parent) = path.parent() {
@@ -500,7 +500,7 @@ impl EditFile {
                 "set `old_text` to the text to replace, or use write_file to write the whole file",
             ));
         }
-        let path = in_workdir(ctx, requested)?;
+        let path = writable(ctx, requested)?;
         let requested = &*shown(requested, &path);
         owned(ctx, &path, requested)?;
         // UTF-16 text is decoded, and written back as it was found.

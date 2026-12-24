@@ -7,7 +7,8 @@
 //! over the output cap is saved whole to a file and answered with a short JSON preview.
 
 use crate::failure::ToolFailure;
-use crate::guard::needed_text;
+use crate::guard::{needed_text, state_failure};
+use crate::state::StateGuard;
 use crate::{
     DEFAULT_OUTPUT_CAP, DEFAULT_WORKBENCH_CAP, Tool, ToolContext, ToolResult, Toolbox,
     object_schema, parse_cap, shell::run_program,
@@ -182,6 +183,27 @@ fn take_cap(tokens: &mut Vec<String>) -> Result<usize, ToolFailure> {
         cap = parse_cap(&value).map_err(bad)?;
     }
     Ok(cap)
+}
+
+/// Options that name a file the helper only reads.
+const INPUTS: &[&str] = &[
+    "--file",
+    "--binary",
+    "--manifest",
+    "--old-dump",
+    "--new-dump",
+    "--ghidra-export",
+];
+
+/// Whether an argument other than an input file names MakingRest's state folder. What the
+/// helper keeps there on its own account is not named on its command line.
+fn names_state(guard: &StateGuard, tokens: &[String]) -> bool {
+    let input = |text: &str| INPUTS.contains(&text);
+    tokens.iter().enumerate().any(|(i, token)| {
+        let read = i > 0 && input(&tokens[i - 1])
+            || token.split_once('=').is_some_and(|(name, _)| input(name));
+        !read && guard.is_named_in(&format!("\"{token}\""))
+    })
 }
 
 /// Splits a helper command into arguments with shell-like single and double quoting.
@@ -388,6 +410,11 @@ impl Tool for WorkbenchTool {
                 ),
             )
             .into();
+        }
+        if let Some(guard) = StateGuard::of(ctx)
+            && names_state(&guard, &tokens)
+        {
+            return state_failure(&guard, "the command could write to").into();
         }
         if !wb.helper.is_file() {
             return ToolFailure::new(
@@ -662,6 +689,46 @@ mod tests {
             profile,
         });
         tools.call(&ctx, "workbench", &json!({"command": command}).to_string())
+    }
+
+    #[test]
+    fn the_helper_is_not_told_to_write_into_the_state_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(state.join("runs/r")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(state.join("goals.db"), "keep").unwrap();
+        let profile = profile(Mode::External);
+        let tools = Toolbox::standard().with_workbench(&profile);
+        let mut ctx = ToolContext::new(&work);
+        ctx.workbench = Some(WorkbenchToolContext {
+            helper: fake_helper(dir.path(), "echo ran"),
+            state_dir: state.clone(),
+            workbench_dir: state.join("runs/r/workbench"),
+            root: None,
+            profile,
+        });
+        let run = |command: String| {
+            tools.call(&ctx, "workbench", &json!({"command": command}).to_string())
+        };
+        let goals = state.join("goals.db").display().to_string();
+        for command in [
+            format!("db export --out '{goals}'"),
+            format!("db export '--out={goals}'"),
+            "db export --out ../state/goals.db".into(),
+        ] {
+            crate::failure::check::error(&run(command), "StateProtected", false);
+        }
+        // An export elsewhere, and reading a file from there, still run.
+        for command in [
+            "db export --out facts.jsonl".to_string(),
+            format!("db import --file '{goals}'"),
+        ] {
+            let out = run(command);
+            assert!(out.ok && out.content.contains("ran"), "{}", out.content);
+        }
+        assert_eq!(std::fs::read_to_string(&goals).unwrap(), "keep");
     }
 
     fn regions_body(count: usize) -> String {

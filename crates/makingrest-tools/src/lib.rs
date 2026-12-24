@@ -10,7 +10,8 @@
 //! worktree (see `paths`). That check is lexical: it resolves `.` and `..` but does not
 //! follow symbolic links. The shell tool is not sandboxed. It runs with the user's own
 //! permissions, starting in the working directory, so point runs at a directory you are
-//! willing to let it change.
+//! willing to let it change. No tool changes MakingRest's own state folder: writes there
+//! are refused, and so are commands that name it and do more than read (see `state`).
 
 mod failure;
 mod files;
@@ -27,6 +28,7 @@ pub mod re;
 pub mod research;
 mod search;
 mod shell;
+mod state;
 mod steps;
 #[cfg(test)]
 mod testserver;
@@ -85,6 +87,9 @@ pub struct ToolContext {
     pub workbench: Option<WorkbenchToolContext>,
     /// The current run's data folder, whose event log says which step the run is in.
     pub run_dir: Option<PathBuf>,
+    /// MakingRest's state folder, which holds goals.db and every run's data. Tools may read
+    /// it and never change it. Without it, the folder is told from `run_dir`.
+    pub state_dir: Option<PathBuf>,
     /// What each step of the run changed, kept by the toolbox for `diff_since` and for
     /// `read_file` with `since`.
     pub steps: StepHistory,
@@ -104,8 +109,20 @@ impl ToolContext {
             only_in: Vec::new(),
             workbench: None,
             run_dir: None,
+            state_dir: None,
             steps: StepHistory::default(),
             jobs: Jobs::default(),
+        }
+    }
+
+    /// Refuses a shell command that names MakingRest's state folder and does more than
+    /// read. The shell tool asks this itself; checks, which run without a tool, ask it too.
+    pub fn check_command(&self, command: &str) -> Result<(), String> {
+        match state::StateGuard::of(self) {
+            Some(guard) if guard.command_changes_state(command) => {
+                Err(guard.refusal("the command could change"))
+            }
+            _ => Ok(()),
         }
     }
 

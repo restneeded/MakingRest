@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 
 /// A path's parts in a form that compares. On Windows letter case does not count, and
 /// `\\?\C:\x` is the same as `C:\x`.
-fn key(path: &Path) -> Vec<String> {
+pub(crate) fn key(path: &Path) -> Vec<String> {
     let fold = |s: &std::ffi::OsStr| {
         let s = s.to_string_lossy();
         if cfg!(windows) {
@@ -41,7 +41,7 @@ fn key(path: &Path) -> Vec<String> {
 
 /// What is left of `path` below `root`, or None when it is not inside it. Both must be
 /// normalized.
-fn below(root: &Path, path: &Path) -> Option<PathBuf> {
+pub(crate) fn below(root: &Path, path: &Path) -> Option<PathBuf> {
     let root = key(root);
     key(path)
         .starts_with(&root)
@@ -55,6 +55,10 @@ fn under(root: &Path, rest: &Path) -> PathBuf {
     } else {
         root.join(rest)
     }
+}
+
+pub(crate) fn is_inside(root: &Path, path: &Path) -> bool {
+    below(&normalize(root), &normalize(path)).is_some()
 }
 
 /// The linked worktree `dir` is in: its top folder, and the top of the repository's main
