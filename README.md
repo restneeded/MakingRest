@@ -12,7 +12,7 @@ MakingRest is an open source agent runtime with a built-in game-cheat workbench.
 ## Quick start
 
 1. **Install.** Pick one:
-   - **Download:** get `MakingRest_2.0.0_x64-setup.exe` from [GitHub Releases](../../releases) and run it. It needs no admin rights and adds the app and the `makingrest` command. If 2.0.0 is not listed yet, build it instead.
+   - **Download:** get `MakingRest_2.0.0_x64-setup.exe` from the [2.0.0 release](../../releases/tag/v2.0.0) and run it. It needs no admin rights and adds the app and the `makingrest` command.
    - **Build:** follow [Build from source](#build-from-source), then run the same installer from `target\installer-output`.
 
    MakingRest's own programs are not packed, obfuscated, or protected, so you can inspect, reverse engineer, or even crack them to check what they do; they are not meant to look like a virus. This does not cover the bundled third-party tools. The exe is unsigned, so Windows SmartScreen may ask first: choose More info, then Run anyway.
