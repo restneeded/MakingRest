@@ -200,7 +200,39 @@ impl GameGuard {
         variables
             .values
             .retain(|name, _| is_plainly_set(&command, name));
-        let mut walk = Walk {
+        let mut walk = self.walk(variables);
+        walk.command(&command);
+        walk.changes || (walk.touched && walk.doubt)
+    }
+
+    /// Whether `path`, taken from the working directory as a program without a shell takes
+    /// it, is in the game's folder.
+    pub(crate) fn holds(&self, path: &str) -> bool {
+        self.folders
+            .protects(&as_given(&self.folders.workdir, path))
+    }
+
+    /// Whether the folder's full path is somewhere in `code`.
+    pub(crate) fn is_spelled_out_in(&self, code: &str) -> bool {
+        self.folders.spelled_out(code)
+    }
+
+    /// Whether the arguments of a program tell it to write to the game's folder.
+    pub(crate) fn is_output_of(&self, args: &[&str]) -> bool {
+        let args: Vec<Arg> = args
+            .iter()
+            .map(|text| Arg {
+                raw: text.to_string(),
+                text: text.to_string(),
+                quoted: true,
+                joined: false,
+            })
+            .collect();
+        self.walk(Variables::of("")).outputs(&args)
+    }
+
+    fn walk(&self, variables: Variables) -> Walk<'_> {
+        Walk {
             folders: &self.folders,
             variables,
             base: Some(self.folders.workdir.clone()),
@@ -211,9 +243,7 @@ impl GameGuard {
             touched: false,
             doubt: false,
             changes: false,
-        };
-        walk.command(&command);
-        walk.changes || (walk.touched && walk.doubt)
+        }
     }
 }
 

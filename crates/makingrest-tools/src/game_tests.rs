@@ -1,4 +1,4 @@
-//! What shell commands may do with the selected game's folder.
+//! What shell commands and the workbench helper may do with the selected game's folder.
 
 use super::*;
 use crate::failure::check;
@@ -532,6 +532,220 @@ fn a_game_in_the_working_folder_and_a_project_in_the_game() {
         ctx.game_dir = game;
         yes(&ctx, &format!("rm '{}'", place.at("settings.ini")));
         yes(&ctx, "echo x > new.txt; git clean -fdx");
+    }
+}
+
+impl Place {
+    /// Runs a workbench command with a helper that only says `ran`.
+    #[track_caller]
+    fn workbench(&self, ctx: &ToolContext, command: &str) -> ToolResult {
+        let helper = self
+            .outer
+            .join(if cfg!(windows) { "wb.bat" } else { "wb.sh" });
+        let text = if cfg!(windows) {
+            "@echo ran\r\n"
+        } else {
+            "#!/bin/sh\necho ran\n"
+        };
+        fs::write(&helper, text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let state = self.outer.join("state");
+        let mut profile = makingrest_wbcore::resolve(&makingrest_wbcore::ProfileInputs::default());
+        for family in ["agent", "payload"] {
+            profile.helper_commands.push(family.into());
+        }
+        let mut ctx = ctx.clone();
+        ctx.workbench = Some(crate::workbench::context_for(
+            helper,
+            &state,
+            state.join("runs/r/workbench"),
+            None,
+            profile.clone(),
+        ));
+        Toolbox::standard().with_workbench(&profile).call(
+            &ctx,
+            "workbench",
+            &json!({"command": command}).to_string(),
+        )
+    }
+
+    #[track_caller]
+    fn wb_no(&self, ctx: &ToolContext, command: &str) {
+        let out = self.workbench(ctx, command);
+        assert!(!out.ok, "let through: {command}");
+        check::error(&out, "GameReadOnly", false);
+    }
+
+    #[track_caller]
+    fn wb_yes(&self, ctx: &ToolContext, command: &str) {
+        let out = self.workbench(ctx, command);
+        assert!(
+            out.ok && out.content.contains("ran"),
+            "refused: {command}: {}",
+            out.content
+        );
+    }
+}
+
+#[test]
+fn workbench_output_does_not_go_to_the_folder() {
+    let place = Place::new();
+    let ctx = place.ctx();
+    let game = place.game.display().to_string();
+    let mut spelled = vec![
+        game.clone(),
+        game.replace('\\', "/"),
+        format!("{}/work/../My Game/bin", place.outer.display()),
+        "../My Game".into(),
+        "./build/../../My Game/not/there/yet".into(),
+    ];
+    if cfg!(windows) {
+        spelled.extend([game.to_uppercase(), r"..\MY GAME\bin".into()]);
+        // A verbatim path is only split at backslashes.
+        for command in [
+            format!(r"db export --out '\\?\{game}\facts.jsonl'"),
+            format!(r"build --spec '\\?\{game}\cheat.toml'"),
+        ] {
+            place.wb_no(&ctx, &command);
+        }
+    }
+    for dir in &spelled {
+        for command in [
+            format!("db export --out '{dir}/facts.jsonl'"),
+            format!("db export '--out={dir}/facts.jsonl' --format md"),
+            format!("build --spec cheat.toml --out '{dir}'"),
+            format!("build '--out={dir}' --spec cheat.toml --json"),
+            format!("menu generate --template default --out '{dir}'"),
+            format!("agent copy --dest '{dir}'"),
+            format!("agent copy --to '{dir}'"),
+            format!("payload manifest --pins p.toml --stage s --out '{dir}/m.json'"),
+            // Without `--out` a build goes beside its spec.
+            format!("build --spec '{dir}/cheat.toml'"),
+            format!("launch --exe build/a.exe --args --log '{dir}/a.log'"),
+            // An option that is not known to be only read.
+            format!("dump import --file d.json --save '{dir}/d.json'"),
+        ] {
+            place.wb_no(&ctx, &command);
+        }
+    }
+    place.wb_no(
+        &ctx,
+        &format!("ce script --lua \"io.open([[{game}/a.ini]], 'w')\""),
+    );
+    for command in [
+        "db export --out facts.jsonl".into(),
+        "db export --out ../facts.jsonl".into(),
+        "build --spec cheat.toml".into(),
+        "build --spec cheat.toml --out build/menu".into(),
+        "menu generate".into(),
+        // Folders whose names only start the same.
+        format!("build --spec cheat.toml --out '{game} 2'"),
+        format!("db export --out '{game} (old)/facts.jsonl'"),
+    ] {
+        place.wb_yes(&ctx, &command);
+    }
+}
+
+#[test]
+fn the_workbench_reads_and_launches_from_the_folder() {
+    let place = Place::new();
+    let ctx = place.ctx();
+    let before = place.files();
+    for dir in [place.game.display().to_string(), "../My Game".into()] {
+        for command in [
+            format!("dump import --file '{dir}/dump.json' --binary '{dir}/bin/x64/client.dll'"),
+            format!("dump import '--file={dir}/dump.json'"),
+            format!("dump show --file '{dir}/dump.json'"),
+            format!("dump run '{dir}/game.exe'"),
+            format!("dump '{dir}/game.exe'"),
+            format!("db import --file '{dir}/facts.jsonl'"),
+            format!(
+                "db carry --from '{dir}/old.exe' --to '{dir}/game.exe' --old-dump '{dir}/a' --new-dump '{dir}/b'"
+            ),
+            format!("static decompile --binary '{dir}/game.exe' --rva 0x10"),
+            format!("session init --binary '{dir}/game.exe'"),
+            format!("menu check --template '{dir}/menu.json'"),
+            format!("build --spec '{dir}/cheat.toml' --out build"),
+            format!(
+                "launch --exe '{dir}/game.exe' --workdir '{dir}' --args -windowed -game '{dir}'"
+            ),
+            format!("launch --spec '{dir}/cheat.toml'"),
+            format!("mem scan --type cstr --value '{dir}/bin'"),
+            format!("goal plan --goal 'more ammo in {dir}'"),
+        ] {
+            place.wb_yes(&ctx, &command);
+        }
+        // Reading from there is no leave to write there.
+        for command in [
+            format!("dump import --file '{dir}/dump.json' --out '{dir}/facts'"),
+            format!("build --spec '{dir}/cheat.toml' --out '{dir}/build'"),
+        ] {
+            place.wb_no(&ctx, &command);
+        }
+    }
+    assert_eq!(place.files(), before);
+}
+
+#[test]
+fn workbench_output_through_links_is_refused() {
+    let place = Place::new();
+    link_folder(&place.work.join("link"), &place.game);
+    link_folder(&place.work.join("deep"), &place.game.join("bin"));
+    link_folder(&place.outer.join("Alias"), &place.game);
+    let alias = place.outer.join("Alias");
+    let mut ctx = place.ctx();
+    for selected in [place.game.clone(), alias.clone()] {
+        ctx.game_dir = Some(selected);
+        for command in [
+            "db export --out link/facts.jsonl".into(),
+            "build --spec cheat.toml --out deep".into(),
+            "build --spec link/cheat.toml".into(),
+            "menu generate --out=deep/x64/new".into(),
+            format!("db export --out '{}'", alias.join("facts.jsonl").display()),
+            format!("db export --out '{}'", place.at("facts.jsonl")),
+        ] {
+            place.wb_no(&ctx, &command);
+        }
+        place.wb_yes(&ctx, "dump import --file link/dump.json");
+        place.wb_yes(&ctx, "launch --exe link/game.cmd");
+    }
+    // The default folder of a build may be a link too.
+    fs::remove_dir_all(place.work.join("build")).unwrap();
+    link_folder(&place.work.join("build"), &place.game);
+    place.wb_no(&ctx, "build --spec cheat.toml");
+}
+
+#[test]
+fn workbench_output_in_a_project_inside_the_game_is_open() {
+    // The game kept inside the working folder, where a plain word can name it.
+    let place = Place::with_game("work/game");
+    let ctx = place.ctx();
+    place.wb_no(&ctx, "build --spec cheat.toml --out game");
+    place.wb_no(&ctx, "db export --out game/facts.jsonl");
+    place.wb_yes(&ctx, "session init --name game");
+
+    let mut ctx = ToolContext::new(place.game.join("bin"));
+    ctx.game_dir = Some(place.game.clone());
+    let own = place.at("bin/out");
+    for command in [
+        "build --spec cheat.toml".to_string(),
+        "db export --out facts.jsonl".into(),
+        format!("menu generate --out '{own}'"),
+    ] {
+        place.wb_yes(&ctx, &command);
+    }
+    place.wb_no(&ctx, "db export --out ../facts.jsonl");
+    place.wb_no(&ctx, "build --spec ../cheat.toml");
+
+    // With the game's folder itself to work on, or no game, nothing is refused.
+    for game in [Some(place.game.clone()), Some(PathBuf::new()), None] {
+        let mut ctx = ToolContext::new(&place.game);
+        ctx.game_dir = game;
+        place.wb_yes(&ctx, &format!("db export --out '{own}'"));
     }
 }
 
