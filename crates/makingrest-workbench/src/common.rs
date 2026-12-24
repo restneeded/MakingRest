@@ -6,9 +6,10 @@ use makingrest_bindb::{BinaryDb, FactRecord, FactWrite};
 use makingrest_dma::MemProcFsRoot;
 use makingrest_dma::memprocfs::MemProcFsConfig;
 use makingrest_payload::{Payload, PayloadError};
+use makingrest_target::PinnedProcess;
 use makingrest_wbcore::address::AddressRef;
 use makingrest_wbcore::{
-    BinaryId, Confidence, FactStatus, Source, TypedFailure, WbResult, WorkbenchSession,
+    BinaryId, Confidence, FactStatus, ProcessInfo, Source, TypedFailure, WbResult, WorkbenchSession,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -190,8 +191,8 @@ pub fn resolve_pid(pid: Option<u32>, use_session: bool) -> WbResult<u32> {
     }
     if use_session {
         let session = require_session()?;
-        if let Some(p) = session.process {
-            return Ok(p.pid);
+        if let Some(process) = session.process {
+            return verify_session_process(&process);
         }
         return Err(TypedFailure::new(
             "SessionNoProcess",
@@ -203,6 +204,57 @@ pub fn resolve_pid(pid: Option<u32>, use_session: bool) -> WbResult<u32> {
         "no target pid was given",
         "pass --pid <pid> (or --session after `session init`)",
     ))
+}
+
+/// Returns the saved pid only while it still belongs to the process the session recorded.
+/// The process stays held until the helper exits, so the pid cannot pass to another one
+/// between this check and the command's reads and writes.
+pub fn verify_session_process(saved: &ProcessInfo) -> WbResult<u32> {
+    let pid = saved.pid;
+    let label = if saved.name.is_empty() {
+        format!("pid {pid}")
+    } else {
+        format!("{} (pid {pid})", saved.name)
+    };
+    let find = if saved.name.is_empty() {
+        "find the game's pid".to_string()
+    } else {
+        format!(
+            "run `makingrest-wb target probe --name \"{}\"` to find the running game's pid",
+            saved.name
+        )
+    };
+    let fix = format!(
+        "start the game if it is not running, {find}, then run `makingrest-wb session attach --pid <pid>`"
+    );
+    let pinned = PinnedProcess::open(pid).map_err(|e| {
+        let message = if e.code == "ProcessNotFound" {
+            format!("the session's process {label} is no longer running")
+        } else {
+            format!(
+                "could not verify the session's process {label}: {}",
+                e.message
+            )
+        };
+        TypedFailure::new(e.code, message, fix.clone())
+    })?;
+    let (Some(expected), Some(actual)) = (saved.start_time, pinned.start_time()) else {
+        return Err(TypedFailure::new(
+            "SessionProcessUnverified",
+            format!("the start time of the session's process {label} is unknown"),
+            fix,
+        ));
+    };
+    if expected != actual {
+        return Err(TypedFailure::new(
+            "SessionProcessChanged",
+            format!("{label} now belongs to a different process than the session recorded"),
+            fix,
+        ));
+    }
+    // Deliberately never closed: the handle is what reserves the pid.
+    std::mem::forget(pinned);
+    Ok(pid)
 }
 
 /// Resolves `--module`+`--rva` or `--addr` to a virtual address and a stable reference.

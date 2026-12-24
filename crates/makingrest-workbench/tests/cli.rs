@@ -259,6 +259,100 @@ version = "12.2"
     assert!(output.status.success());
 }
 
+#[cfg(windows)]
+fn edit_saved_process(env: &Env, edit: impl FnOnce(&mut Value)) {
+    let path = env.workbench.join("session.json");
+    let mut session: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    edit(&mut session["process"]);
+    std::fs::write(&path, serde_json::to_vec(&session).unwrap()).unwrap();
+}
+
+/// Every command that takes the pid from the session, `mem write` among them.
+#[cfg(windows)]
+fn assert_saved_pid_refused(env: &Env, rva: &str, code: &str) {
+    let module = "makingrest-target-fixture.exe";
+    let commands: [&[&str]; 4] = [
+        &["mem", "read", "--session", "--module", module, "--rva", rva],
+        &[
+            "mem",
+            "write",
+            "--session",
+            "--module",
+            module,
+            "--rva",
+            rva,
+            "--value",
+            "9999",
+        ],
+        &["static", "sig", "find", "--session", "--pattern", "4D 5A"],
+        &["dump", "run", "game", "--engine", "unity"],
+    ];
+    for args in commands {
+        let (exit, stdout, _) = env.run(args);
+        assert_eq!(exit, 1, "{args:?}: {stdout}");
+        let failure: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(failure["code"], code, "{args:?}: {stdout}");
+        let fix = failure["fix"].as_str().unwrap();
+        assert!(fix.contains("target probe"), "{fix}");
+        assert!(fix.contains("session attach --pid"), "{fix}");
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn a_saved_pid_is_only_trusted_for_the_process_the_session_recorded() {
+    let env = Env::new();
+    let original = Fixture::start();
+    let rva = original.rva("HEALTH_RVA");
+    let module = "makingrest-target-fixture.exe";
+    env.ok_json(&["session", "init", "--pid", &original.pid().to_string()]);
+    let write = |value: &str| {
+        env.ok_json(&[
+            "mem",
+            "write",
+            "--session",
+            "--module",
+            module,
+            "--rva",
+            &rva,
+            "--value",
+            value,
+        ])
+    };
+    let read = |target: &[&str]| {
+        let mut args = vec!["mem", "read", "--module", module, "--rva", &rva];
+        args.extend_from_slice(target);
+        env.ok_json(&args)["value"].clone()
+    };
+
+    // The recorded process is still running.
+    write("4321");
+    assert_eq!(read(&["--session"]), 4321);
+
+    // It has exited.
+    drop(original);
+    assert_saved_pid_refused(&env, &rva, "ProcessNotFound");
+
+    // Its pid now belongs to a new process: the start time on record is the old one.
+    let replacement = Fixture::start();
+    let new_pid = replacement.pid().to_string();
+    edit_saved_process(&env, |process| process["pid"] = replacement.pid().into());
+    let untouched = read(&["--pid", &new_pid]);
+    assert_saved_pid_refused(&env, &rva, "SessionProcessChanged");
+    assert_eq!(read(&["--pid", &new_pid]), untouched);
+
+    // Re-attaching records the new instance.
+    env.ok_json(&["session", "attach", "--pid", &new_pid]);
+    write("1234");
+    assert_eq!(read(&["--session"]), 1234);
+
+    // A record without a start time cannot be checked.
+    edit_saved_process(&env, |process| {
+        process.as_object_mut().unwrap().remove("start_time");
+    });
+    assert_saved_pid_refused(&env, &rva, "SessionProcessUnverified");
+}
+
 #[test]
 #[cfg(windows)]
 fn session_memory_commands_work_against_the_fixture_target() {
