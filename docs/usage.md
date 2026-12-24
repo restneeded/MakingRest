@@ -38,7 +38,7 @@ makingrest run --goal "Make the tests pass" --verify "cargo test" --model <provi
 | Read the log | `makingrest log --run <id>` |
 | See every option | `makingrest <command> --help` |
 
-Models and keys: [providers.md](providers.md). Defaults, runs, and memory live in `%LOCALAPPDATA%\MakingRest`, or `~/.local/state/makingrest` on Linux.
+Models and keys: [providers.md](providers.md). Settings, environment variables, and exit codes: [config.md](config.md). Defaults, runs, and memory live in `%LOCALAPPDATA%\MakingRest`, or `~/.local/state/makingrest` on Linux.
 
 ## Goals and checks
 
