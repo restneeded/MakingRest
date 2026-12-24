@@ -1,0 +1,85 @@
+// As much of a page as the views need to be built in a test, where there is no browser.
+// Importing it puts `document` and `Node` in place.
+
+class FakeNode {
+  childNodes: FakeNode[] = [];
+  parent: FakeNode | null = null;
+  text = "";
+  get textContent(): string { return this.text + this.childNodes.map((n) => n.textContent).join(""); }
+  set textContent(text: string) { this.replaceChildren(); this.text = String(text); }
+  remove() {
+    const kept = this.parent?.childNodes.filter((n) => n !== this);
+    if (this.parent && kept) this.parent.childNodes = kept;
+    this.parent = null;
+  }
+  replaceChildren() { for (const n of [...this.childNodes]) n.remove(); this.text = ""; }
+}
+
+export class FakeElement extends FakeNode {
+  className = "";
+  dataset: Record<string, string> = {};
+  style: Record<string, string> = {};
+  hidden = false;
+  disabled = false;
+  readonly tag: string;
+  constructor(tag: string) { super(); this.tag = tag; }
+
+  private names() { return this.className.split(" ").filter(Boolean); }
+  get classList() {
+    const has = (name: string) => this.names().includes(name);
+    const toggle = (name: string, on = !has(name)) => {
+      this.className = [...this.names().filter((n) => n !== name), ...(on ? [name] : [])].join(" ");
+      return on;
+    };
+    return {
+      contains: has, toggle,
+      add: (...names: string[]) => names.forEach((n) => toggle(n, true)),
+      remove: (...names: string[]) => names.forEach((n) => toggle(n, false)),
+    };
+  }
+
+  get children() { return this.childNodes.filter((n) => n instanceof FakeElement) as FakeElement[]; }
+  get childElementCount() { return this.children.length; }
+  get firstElementChild() { return this.children[0] ?? null; }
+  get nextElementSibling() {
+    const all = (this.parent as FakeElement | null)?.children ?? [];
+    return all[all.indexOf(this) + 1] ?? null;
+  }
+
+  private place(at: number, nodes: FakeNode[]) {
+    for (const n of nodes) { n.remove(); n.parent = this; }
+    this.childNodes.splice(at, 0, ...nodes);
+  }
+  append(...nodes: FakeNode[]) { this.place(this.childNodes.length, nodes); }
+  prepend(...nodes: FakeNode[]) { this.place(0, nodes); }
+  insertBefore(node: FakeNode, next: FakeNode) { this.place(this.childNodes.indexOf(next), [node]); }
+  after(...nodes: FakeNode[]) {
+    const parent = this.parent as FakeElement | null;
+    parent?.place(parent.childNodes.indexOf(this) + 1, nodes);
+  }
+  replaceWith(node: FakeNode) { this.after(node); this.remove(); }
+
+  setAttribute(name: string, value: string) {
+    if (name === "hidden" || name === "disabled") this[name] = true;
+    else if (name.startsWith("data-")) this.dataset[name.slice(5)] = value;
+  }
+  addEventListener() {}
+
+  /** Every element inside with the class, in page order. */
+  all(name: string): FakeElement[] {
+    return this.children.flatMap((c) => [...(c.classList.contains(name) ? [c] : []), ...c.all(name)]);
+  }
+  /** Finds by class alone. */
+  querySelector(selector: string) { return this.querySelectorAll(selector)[0] ?? null; }
+  querySelectorAll(selector: string) {
+    return selector.split(",").flatMap((s) => this.all(s.trim().split(".").pop() ?? ""));
+  }
+}
+
+Object.assign(globalThis, {
+  Node: FakeNode,
+  document: {
+    createElement: (tag: string) => new FakeElement(tag),
+    createTextNode: (text: string) => Object.assign(new FakeNode(), { text }),
+  },
+});

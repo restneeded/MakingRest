@@ -85,6 +85,15 @@ interface Handoff {
   stopping: boolean;
 }
 
+/** Work handed out in the background. The planner goes on while its executors work, so
+ *  what the planner does next says nothing about them: only their own ends, the end of the
+ *  job, and the end of the run do. */
+interface Job {
+  executors: number[];
+  /** The call that handed it out, when that is in view. */
+  slot: CallSlot | null;
+}
+
 /** The pending call the Now line talks about. `executor` is set when an executor runs it. */
 export interface Running {
   name: string; label: string; startedMs: number; step: number;
@@ -169,6 +178,8 @@ export class Timeline {
   private cards = new Map<number, StepCard>();
   private slots = new Map<string, CallSlot>();
   private handoffs = new Map<number, Handoff>();
+  /** The background jobs, by id. */
+  private jobs = new Map<string, Job>();
   private ghost: HTMLElement | null = null;
   private reasoningOpen = false;
   /** When the newest event was written. */
@@ -221,6 +232,7 @@ export class Timeline {
     this.cards.clear();
     this.slots.clear();
     this.handoffs.clear();
+    this.jobs.clear();
     this.ghost = null;
     this.hidden = [];
     this.dropped = 0;
@@ -251,11 +263,14 @@ export class Timeline {
     for (const handoff of this.handoffs.values()) handoff.timeline.setFilter(filter);
   }
 
-  /** The newest call that has started and has no result yet. During a handoff, the
-   *  executor's own running call when it has one. */
   /** The executors still working, by number. */
   working(): number[] {
     return [...this.handoffs.values()].filter((x) => !x.end).map((x) => x.number);
+  }
+
+  /** Those of them the planner waits for: not the ones in the background. */
+  waitedFor(): number[] {
+    return this.working().filter((n) => !this.jobOf(n));
   }
 
   /** Paints each executor chat's own Now line from its own calls and its own draft. */
@@ -276,6 +291,8 @@ export class Timeline {
     }
   }
 
+  /** The newest call that has started and has no result yet. During a handoff, the
+   *  executor's own running call when it has one. */
   running(): Running | null {
     let found: CallSlot | null = null;
     for (const slot of this.slots.values()) {
@@ -297,11 +314,13 @@ export class Timeline {
   add(e: RunEvent) {
     this.lastEventMs = Math.max(this.lastEventMs, e.at_ms);
     const d = e.data || {};
-    // The planner waits while a handoff is out, so its next step, a resume, or the end of
-    // the run means no executor is still working, even one whose process died before it
-    // could log its end.
-    if (!this.nested && (e.kind === "model_message" || e.kind === "run_resumed" || e.kind === "run_ended")) {
-      this.endOpenExecutors();
+    // The planner waits while a handoff is out, so its next step or a resume means no such
+    // executor is still working, even one whose process died before it could log its end.
+    // One in the background works on through both, and only the end of the run ends it too.
+    if (!this.nested && (e.kind === "model_message" || e.kind === "run_resumed")) {
+      this.endOpenExecutors((n) => !this.jobOf(n));
+    } else if (!this.nested && e.kind === "run_ended") {
+      this.endOpenExecutors(() => true);
     }
     switch (e.kind) {
       case "model_message": return this.addStep(e, d);
@@ -319,6 +338,9 @@ export class Timeline {
       }
       case "tool_result": {
         const slot = this.slot(d.step, d.id);
+        // Handed out in the background: this is only its start, and its executors' chats
+        // open under this call as they report.
+        if (d.background === true && Array.isArray(d.executors)) this.noteJob(d.job, d.executors, slot);
         if (!slot) {
           const more = Number(d.content_chars) > 0 ? `\n[${count(Number(d.content_chars))} characters in all]` : "";
           return this.row(e, "step", d.ok === false ? ".bad.problem" : "", `${d.ok === false ? "Error" : "Result"} ${d.name || ""}`,
@@ -408,6 +430,14 @@ export class Timeline {
         return this.row(e, "runtime", "", d.task ? `Checkpoint after check #${d.task}` : "Checkpoint at the start",
           d.git_commit ? h("div.text.mono", `git ${String(d.git_commit).slice(0, 10)}`) : null);
       case "memory": {
+        // Logged before anything of the job's executors is.
+        if (d.action === "delegate_started" && Array.isArray(d.job?.executors)) {
+          this.noteJob(d.job.id, d.job.executors.map((x: any) => x?.number), null);
+        } else if (d.action === "delegate_ended") {
+          // Settled, so one that logged no end of its own has died.
+          const job = this.jobs.get(String(d.job));
+          if (job) this.endOpenExecutors((n) => job.executors.includes(n));
+        }
         // The planner checking in on an executor at the end of its steps, or before the
         // stuck ladder ends it: always shown, since it decides whether the executor goes on.
         if (d.action === "check_in" || d.action === "stuck_check_in") {
@@ -583,10 +613,22 @@ export class Timeline {
     }
   }
 
-  /** Ends every executor still shown as working, as stopped without a report. */
-  private endOpenExecutors() {
+  private noteJob(id: unknown, executors: unknown[], slot: CallSlot | null) {
+    const known = this.jobs.get(String(id));
+    this.jobs.set(String(id), { executors: known?.executors ?? executors.map(Number), slot: slot ?? known?.slot ?? null });
+  }
+
+  /** The background job an executor works in, if it does. */
+  private jobOf(number: number): Job | null {
+    for (const job of this.jobs.values()) if (job.executors.includes(number)) return job;
+    return null;
+  }
+
+  /** Ends the executors `which` picks that are still shown as working, as stopped without
+   *  a report. */
+  private endOpenExecutors(which: (executor: number) => boolean) {
     for (const handoff of this.handoffs.values()) {
-      if (handoff.end) continue;
+      if (handoff.end || !which(handoff.number)) continue;
       this.endHandoff(handoff, "stopped without a report");
       if (this.loading) this.unpainted.add(handoff);
       else this.paintHandoff(handoff);
@@ -608,9 +650,12 @@ export class Timeline {
     // The handoff call with room for another executor run: a delegate call with none
     // yet, or a delegate_parallel call with fewer than it has tasks. It is the first such
     // call of the newest step, since several delegate calls in one reply start their
-    // executors in the order they were written.
-    let slot: CallSlot | null = null;
+    // executors in the order they were written. One in the background has its own call,
+    // which has its result by now, and is not taken for one the planner waits on.
+    const job = this.jobOf(number);
+    let slot: CallSlot | null = job?.slot ?? null;
     for (const s of this.slots.values()) {
+      if (job) break;
       if (s.ok !== null) continue;
       const tasks = Array.isArray(s.args?.tasks) ? s.args.tasks : [];
       const room = (s.name === "delegate" && !s.handoffs.length)
@@ -622,7 +667,10 @@ export class Timeline {
     timeline.setFilter(this.filter);
     const head = h("span.handoff-head");
     let task = "";
-    if (slot && slot.name === "delegate_parallel") task = String(slot.args.tasks[slot.handoffs.length]?.task ?? "");
+    if (slot && slot.name === "delegate_parallel") {
+      const index = job ? job.executors.indexOf(number) : slot.handoffs.length;
+      task = String(slot.args?.tasks?.[index]?.task ?? "");
+    }
     else if (slot) task = String(slot.args?.task ?? "");
     let handoff: Handoff;
     if (this.chats && !this.nested) {
@@ -708,7 +756,7 @@ export class Timeline {
         const last = slot.handoffs[slot.handoffs.length - 1];
         (last?.link ?? slot.el).after(link);
         slot.handoffs.push(handoff);
-        if (slot.ok !== null) setOpen(false);
+        if (slot.ok !== null && !job) setOpen(false);
       } else {
         this.put(h("div.cat-step", link));
       }
@@ -721,7 +769,7 @@ export class Timeline {
         const last = slot.handoffs[slot.handoffs.length - 1];
         (last ? last.el : slot.el).after(el);
         slot.handoffs.push(handoff);
-        if (slot.ok !== null) setOpen(false);
+        if (slot.ok !== null && !job) setOpen(false);
       } else {
         this.put(h("div.cat-step", el));
       }
