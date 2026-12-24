@@ -86,4 +86,4 @@ Run and resume accept `--game <id|name|hash>`.
 
 ## Safety
 
-Memory stays data: no stored text grants permissions, changes tools, or skips checks. Recipe commands and briefs are rendered only from active/flagged records, confirmed or observed facts, and open crashes. Secrets are redacted on write as before. A missing `binary.db` is treated as an empty source, never an error. `Clean memory` in the app deletes the `memory.db` database, including game profiles and analysis facts; `binary.db` stays on disk.
+Memory stays data: no stored text grants permissions, changes tools, or skips checks. Recipe commands and briefs are rendered only from active/flagged records, confirmed or observed facts, and open crashes. Secrets are redacted on write as before. A missing `binary.db` is treated as an empty source, never an error. One that exists but can not be opened is reported by the app, the CLI, and `memory_search`, and a run goes on without the game brief. `Clean memory` in the app deletes the `memory.db` database, including game profiles and analysis facts; `binary.db` stays on disk.

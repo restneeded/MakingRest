@@ -1457,6 +1457,18 @@ impl SqliteStore {
         rows.collect::<Result<_, _>>().map_err(backend)
     }
 
+    /// How many facts are stored about a target, refuted and stale ones included.
+    pub fn re_fact_count(&self, target_hash: &str) -> Result<usize, MemoryError> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM re_facts WHERE target_hash = ?1",
+                params![target_hash],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count as usize)
+            .map_err(backend)
+    }
+
     pub fn re_target_summary(&self, target_hash: &str) -> Result<ReTargetSummary, MemoryError> {
         let count = |sql: &str| -> Result<usize, MemoryError> {
             self.conn

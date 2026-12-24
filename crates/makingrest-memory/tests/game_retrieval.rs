@@ -307,6 +307,32 @@ fn other_games_and_replaced_builds_stay_out() {
 }
 
 #[test]
+fn an_unlinked_target_counts_every_stored_fact() {
+    let f = Fixture::new();
+    let notes = ReTarget {
+        hash: hash("c1"),
+        path: "D:\\Work\\dump.bin".into(),
+        kind: "binary".into(),
+        arch: None,
+        size: 10,
+    };
+    f.store.re_upsert_target(&notes, None).unwrap();
+    assert_eq!(f.store.re_fact_count(&notes.hash).unwrap(), 0);
+    f.note("c1", "Header.magic", "0x10", ReStatus::Confirmed);
+    f.note("c1", "Header.size", "0x20", ReStatus::Refuted);
+    let stale = f.note("c1", "Header.flags", "0x30", ReStatus::Observed);
+    f.store.re_set_fact_state(stale, "stale").unwrap();
+    f.note(CLIENT, "Player.health", "+0xa2", ReStatus::Confirmed);
+
+    assert_eq!(f.store.re_fact_count(&notes.hash).unwrap(), 3);
+    let unlinked = TargetMemory::new(&f.store, None)
+        .unlinked_targets()
+        .unwrap();
+    assert_eq!(unlinked.len(), 1, "{unlinked:?}");
+    assert_eq!((&unlinked[0].hash, unlinked[0].facts), (&notes.hash, 3));
+}
+
+#[test]
 fn binary_db_facts_of_other_modules_are_found_by_natural_words() {
     let f = Fixture::new();
     let mut db = BinaryDb::open_in_memory().unwrap();
