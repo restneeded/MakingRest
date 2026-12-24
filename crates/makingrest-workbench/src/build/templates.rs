@@ -8,14 +8,52 @@ pub fn template_dir(payload_dir: Option<&Path>, mode: &str) -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
-pub fn overlay_include(payload_dir: Option<&Path>) -> Option<PathBuf> {
-    let dir = payload_dir?.join("templates").join("overlay-d3d11");
-    dir.is_dir().then_some(dir)
+fn overlay_dir(payload_dir: Option<&Path>) -> Option<PathBuf> {
+    Some(payload_dir?.join("templates").join("overlay-d3d11"))
 }
 
-pub fn imgui_include(payload_dir: Option<&Path>) -> Option<PathBuf> {
-    let dir = payload_dir?.join("lib").join("imgui");
-    dir.is_dir().then_some(dir)
+fn imgui_dir(payload_dir: Option<&Path>) -> Option<PathBuf> {
+    Some(payload_dir?.join("lib").join("imgui"))
+}
+
+/// Include folders for an overlay build: ImGui, its backends, and the overlay host.
+pub fn overlay_includes(payload_dir: Option<&Path>) -> Vec<PathBuf> {
+    let imgui = imgui_dir(payload_dir);
+    [
+        imgui.clone(),
+        imgui.map(|dir| dir.join("backends")),
+        overlay_dir(payload_dir),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|dir| dir.is_dir())
+    .collect()
+}
+
+/// Sources compiled into an overlay build: ImGui, its Win32 and DX11 backends, and the
+/// host that owns the window and frame loop.
+pub fn overlay_sources(payload_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(imgui) = imgui_dir(payload_dir) {
+        out.extend(
+            [
+                "imgui.cpp",
+                "imgui_draw.cpp",
+                "imgui_tables.cpp",
+                "imgui_widgets.cpp",
+            ]
+            .map(|file| imgui.join(file)),
+        );
+        out.extend(
+            ["imgui_impl_win32.cpp", "imgui_impl_dx11.cpp"]
+                .map(|file| imgui.join("backends").join(file)),
+        );
+    }
+    if let Some(overlay) = overlay_dir(payload_dir) {
+        out.push(overlay.join("overlay_host.cpp"));
+    }
+    out.retain(|source| source.is_file());
+    out
 }
 
 pub fn dma_include(payload_dir: Option<&Path>) -> Option<PathBuf> {

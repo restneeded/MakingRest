@@ -1,31 +1,43 @@
 // External cheat scaffold. The harness never injects: this EXE opens the game with a
 // process handle (or reads through the CE/driver root via makingrest-wb) itself.
+//
+// Usage: cheat.exe [pid]. Without a pid the overlay covers the primary monitor.
 #include <windows.h>
 #include <cstdio>
 #include <cstdlib>
 
-#ifdef MAKINGREST_MENU
-#include "generated-menu.hpp"
+#ifdef MAKINGREST_OVERLAY
+#include "overlay.hpp"
+
+static HANDLE g_process = nullptr;
+
+// Runs once per frame after the generated menu is drawn. `state` holds its widget values.
+static void on_frame(makingrest_overlay::State& state) {
+    (void)state;
+    if (!g_process) return;
+    // Read the bound field here, for example through the address saved with
+    // `makingrest-wb goal bind`, and draw with ImGui::GetBackgroundDrawList().
+}
 #endif
 
 int main(int argc, char** argv) {
-    DWORD pid = 0;
-    if (argc > 1) {
-        pid = (DWORD)strtoul(argv[1], nullptr, 0);
-    }
+    DWORD pid = argc > 1 ? (DWORD)strtoul(argv[1], nullptr, 0) : 0;
     HANDLE process = pid ? OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid) : nullptr;
-    if (process) {
-        // Read the bound field here, for example through the address saved with
-        // `makingrest-wb goal bind`, then draw an overlay or print the value.
-        CloseHandle(process);
+    if (pid && !process) {
+        fprintf(stderr, "could not open process %lu (error %lu)\n", pid, GetLastError());
+        return 1;
     }
-#ifdef MAKINGREST_MENU
-    // The generated menu uses the bundled ImGui headers. Supply an ImGui context and
-    // backend in the overlay loop, then call:
-    makingrest_menu::draw();
-#endif
+    int result = 0;
 #ifdef MAKINGREST_OVERLAY
-    // Include the ImGui + D3D11 overlay base from templates/overlay-d3d11.
+    g_process = process;
+    makingrest_overlay::Options options;
+    options.target_pid = pid;
+    // Insert shows or hides the menu; End closes the overlay.
+    result = makingrest_overlay::run(options, on_frame);
+    if (result != 0) fprintf(stderr, "the overlay stopped with code %d\n", result);
+#else
+    // Read the bound field here and print the value.
 #endif
-    return 0;
+    if (process) CloseHandle(process);
+    return result;
 }

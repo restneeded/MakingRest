@@ -358,6 +358,12 @@ fn compile_args(
         args.push(format!("--ld-path={}", lld.display()));
     }
     if let Some(sysroot) = &toolchain.sysroot {
+        // The sysroot's MSVC intrinsic headers only declare the SSE functions ImGui uses;
+        // clang's own headers define them, so they have to be found first.
+        if let Some(headers) = toolchain::clang_headers(&toolchain.clang) {
+            args.push("-isystem".into());
+            args.push(headers.to_string_lossy().into_owned());
+        }
         args.push("-isystem".into());
         args.push(sysroot.join("include").to_string_lossy().into_owned());
         args.push("-L".into());
@@ -368,24 +374,16 @@ fn compile_args(
         args.push(inc.to_string_lossy().into_owned());
     }
     if overlay {
-        if let Some(imgui) = templates::imgui_include(toolchain.payload_dir.as_deref()) {
+        args.push("-DMAKINGREST_OVERLAY".into());
+        for include in templates::overlay_includes(toolchain.payload_dir.as_deref()) {
             args.push("-I".into());
-            args.push(imgui.to_string_lossy().into_owned());
-            for file in [
-                "imgui.cpp",
-                "imgui_draw.cpp",
-                "imgui_tables.cpp",
-                "imgui_widgets.cpp",
-            ] {
-                let source = imgui.join(file);
-                if source.is_file() {
-                    args.push(source.to_string_lossy().into_owned());
-                }
-            }
+            args.push(include.to_string_lossy().into_owned());
         }
-        if let Some(overlay_dir) = templates::overlay_include(toolchain.payload_dir.as_deref()) {
-            args.push("-I".into());
-            args.push(overlay_dir.to_string_lossy().into_owned());
+        for source in templates::overlay_sources(toolchain.payload_dir.as_deref()) {
+            // A spec that already lists its own copy would otherwise link it twice.
+            if !sources.iter().any(|s| s.file_name() == source.file_name()) {
+                args.push(source.to_string_lossy().into_owned());
+            }
         }
     }
     if mode == "dma"
@@ -411,8 +409,9 @@ fn compile_args(
         }
     }
     if overlay {
-        args.push("-ld3d11".into());
-        args.push("-ldxgi".into());
+        for lib in ["d3d11", "dxgi", "d3dcompiler", "dwmapi", "gdi32", "user32"] {
+            args.push(format!("-l{lib}"));
+        }
     }
     args.extend(spec.link_flags.iter().cloned());
     Ok(args)

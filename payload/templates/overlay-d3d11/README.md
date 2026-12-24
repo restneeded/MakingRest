@@ -1,23 +1,51 @@
-# D3D11 + ImGui overlay base
+# D3D11 + ImGui overlay host
 
-The overlay is a separate window owned by the produced cheat (or the loader). It must be
-click-through and must not take focus so the guard's input checks let clicks and keys
-reach the game:
+`makingrest-wb build` compiles `overlay_host.cpp`, the bundled ImGui sources, and ImGui's
+Win32 and DX11 backends (`payload/lib/imgui`) into the cheat whenever the spec sets
+`overlay = true` or has a menu. It also defines `MAKINGREST_OVERLAY` and puts this folder on
+the include path. The host owns the window, the D3D11 device, the ImGui context, and the frame
+loop, so a cheat only supplies a per-frame callback:
 
-- `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`
-- `WS_EX_TOPMOST` when you want it above a borderless game.
+```cpp
+#include "overlay.hpp"
 
-Use `ImGui_ImplWin32_Init` and `ImGui_ImplDX11_Init` against the bundled ImGui sources at
-`payload/lib/imgui`. Fullscreen-exclusive games can hide external overlays; use borderless
+static void on_frame(makingrest_overlay::State& state) {
+    // Read game values, use the menu's widget values in `state`, and draw with ImGui.
+}
+
+makingrest_overlay::Options options;
+options.target_pid = pid; // 0 covers the primary monitor
+int result = makingrest_overlay::run(options, on_frame);
+```
+
+`run` blocks until the exit key, `makingrest_overlay::request_stop()`, or the target's exit,
+then releases everything and returns 0. A nonzero `ExitCode` means the window or the device
+failed. All three scaffolds use it.
+
+## Window
+
+- The overlay covers the client area of the target's largest window, follows it, and hides
+  while it is minimized.
+- It is topmost and never takes focus (`WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST`), so
+  the guard's input checks let clicks and keys reach the game.
+- `WS_EX_TRANSPARENT` is set, making it click-through, except while the pointer is over an open
+  menu. Because it never takes focus, text fields in a menu do not receive typing.
+
+Fullscreen-exclusive games can hide external overlays; use borderless
 windowed or the capture-card fallback.
 
-## Menu templates
+## Menu
 
 When a run pins a menu template, `makingrest-wb build` writes `generated-menu.hpp` into the
-build output and defines `MAKINGREST_MENU`. The scaffolds include that header and call
-`makingrest_menu::draw(origin_x, origin_y, scale)`. The header only supplies the draw
-calls and state; the cheat owns the ImGui/D3D11 backend and the normal overlay loop.
-`overlay.hpp` exposes `makingrest_overlay_menu_visible()` and
-`makingrest_overlay_menu_scale()` so the cheat can hide or scale the menu at runtime.
-Changing the menu to accept clicks means briefly clearing `WS_EX_TRANSPARENT` while the
-menu is open and restoring it afterwards.
+build output and defines `MAKINGREST_MENU`. The host draws that menu before each `on_frame`,
+and `State` is the template's widget values. A button's `_pressed` value stays true until
+`on_frame` clears it. Without a menu, `State` is empty and only `on_frame` draws.
+
+- Insert shows or hides the menu and End stops the overlay. Change them with
+  `Options::menu_key` and `Options::exit_key`; they work only while the target is in front.
+- `makingrest_overlay_menu_visible()` and `makingrest_overlay_menu_scale()` can be set from
+  `on_frame`. The menu window resizes with the scale and is moved back inside the overlay when
+  it no longer fits where it was.
+
+Set `Options::max_frames`, or `MAKINGREST_OVERLAY_MAX_FRAMES` in the environment, to stop after
+a number of frames. A smoke test can use that to run a cheat without a game.
