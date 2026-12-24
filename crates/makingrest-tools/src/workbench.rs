@@ -563,6 +563,7 @@ pub fn env_mode(profile: &ToolProfile) -> &'static str {
 mod tests {
     use super::*;
     use makingrest_wbcore::{ProfileInputs, resolve};
+    #[cfg(windows)]
     use std::time::Duration;
 
     fn profile(mode: Mode) -> ToolProfile {
@@ -754,6 +755,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&goals).unwrap(), "keep");
     }
 
+    #[cfg(windows)]
     fn regions_body(count: usize) -> String {
         let regions: Vec<Value> = (0..count)
             .map(|i| json!({"base": i * 4096, "size": 4096, "protect": "rw"}))

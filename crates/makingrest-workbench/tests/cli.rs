@@ -3,10 +3,14 @@ use serde_json::Value;
 use std::collections::HashMap;
 #[cfg(windows)]
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+#[cfg(windows)]
+use std::process::Stdio;
 #[cfg(windows)]
 use std::process::{Child, ChildStdin};
-use std::process::{Command, Stdio};
 
 fn wb_exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_makingrest-wb"))

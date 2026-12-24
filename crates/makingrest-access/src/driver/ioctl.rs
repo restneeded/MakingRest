@@ -11,7 +11,9 @@
 //!
 //! The constants are below in one place so the fork patch and the harness cannot drift.
 
+#[cfg(windows)]
 use crate::driver::DriverIo;
+#[cfg(windows)]
 use makingrest_wbcore::{TypedFailure, WbResult};
 
 /// Control codes added by the MakingRest CE fork patch.

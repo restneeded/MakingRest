@@ -63,7 +63,8 @@ pub fn create_shortcut(
             lnk,
             format!(
                 "target={}\nargs={}\ndescription={description}\n",
-                target.display()
+                target.display(),
+                args
             ),
         )
         .map_err(|e| {

@@ -4,7 +4,10 @@ use crate::protocol::CONTROL_PIPE;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
+#[cfg(windows)]
 use std::time::Duration;
 
 fn pipe_path() -> PathBuf {

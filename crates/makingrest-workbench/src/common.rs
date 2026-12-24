@@ -253,6 +253,8 @@ pub fn verify_session_process(saved: &ProcessInfo) -> WbResult<u32> {
         ));
     }
     // Deliberately never closed: the handle is what reserves the pid.
+    // Only Windows holds a handle here.
+    #[cfg_attr(not(windows), allow(clippy::forget_non_drop))]
     std::mem::forget(pinned);
     Ok(pid)
 }

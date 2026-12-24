@@ -2,10 +2,12 @@
 //! stable code, and whether the same call may work again. The shell and its background
 //! jobs have theirs beside them, in `shell` and `jobs`.
 
+#[cfg(windows)]
+use crate::ToolResult;
 use crate::failure::check;
 use crate::github::GitHub;
 use crate::testserver::serve;
-use crate::{Cancel, ResearchKeys, Tool, ToolContext, ToolResult, Toolbox};
+use crate::{Cancel, ResearchKeys, Tool, ToolContext, Toolbox};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;

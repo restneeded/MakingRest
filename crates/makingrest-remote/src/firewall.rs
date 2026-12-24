@@ -133,6 +133,12 @@ pub fn remove_rule_with(
     runner.run(netsh, &remove_rule_args(program))
 }
 
+/// Never reached: both callers check `cfg!(windows)` first.
+#[cfg(not(windows))]
+fn run_elevated(_netsh: &Path, _args: &[String]) -> WbResult<bool> {
+    Ok(false)
+}
+
 #[cfg(windows)]
 fn run_elevated(netsh: &Path, args: &[String]) -> WbResult<bool> {
     use windows::Win32::Foundation::CloseHandle;
