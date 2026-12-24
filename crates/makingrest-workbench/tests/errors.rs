@@ -89,6 +89,8 @@ fn a_refused_command_line_is_an_envelope_and_still_exits_2() {
         &["agent", "approve"],
         &["db", "explain", "x"],
         &["build"],
+        &["menu"],
+        &["menu", "check", "--bogus"],
     ] {
         let value = env.fails(args, 2, "InvalidArgument");
         assert_eq!(value["retryable"], false);
@@ -319,6 +321,20 @@ fn every_command_family_fails_with_the_envelope() {
         // build, launch, agent
         (&["build", "--spec", gone], "BuildSpecInvalid"),
         (&["build", "--spec", exe], "BuildSpecInvalid"),
+        (
+            &["menu", "check", "--template", "nope"],
+            "MenuTemplateMissing",
+        ),
+        (
+            &["menu", "check", "--template", gone],
+            "MenuTemplateMissing",
+        ),
+        (&["menu", "check", "--template", exe], "MenuTemplateInvalid"),
+        (
+            &["menu", "generate", "--template", exe],
+            "MenuTemplateInvalid",
+        ),
+        (&["menu", "generate"], "BuildToolMissing"),
         (&["launch"], "InvalidArgument"),
         (&["launch", "--capture-card"], "LaunchUnsupported"),
         (&["launch", "--exe", gone], "FileNotFound"),
