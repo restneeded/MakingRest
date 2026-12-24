@@ -8,7 +8,7 @@
 //!   copied out of it.
 //! * Window captures ask the window to draw itself with `PrintWindow`, so a window that
 //!   other windows cover is still captured. A window that will not draw falls back to the
-//!   screen pixels where it sits.
+//!   screen pixels where it sits, and is not asked again for a while (`PrintRefusals`).
 //!
 //! Every frame is in physical desktop pixels, so frame pixel (0, 0) is the top left of
 //! the area it covers and the two map one to one.
@@ -17,7 +17,7 @@ use super::{hwnd, list_monitors, window_bounds};
 use crate::monitors::{desktop_bounds, outputs_cover};
 use crate::{Capture, CaptureTarget, ControlError, Frame, Monitor, Rect, clip_to_monitor};
 use std::ffi::c_void;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
@@ -41,17 +41,19 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_PER_MONITOR_AWARE, GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor,
     GetDpiForWindow, GetWindowDpiAwarenessContext, MDT_EFFECTIVE_DPI,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+};
 use windows::core::Interface;
 
 /// `PrintWindow` flag that asks DirectComposition apps (most modern ones) to draw too.
 const PW_RENDERFULLCONTENT: u32 = 2;
-/// Longest wait for a new frame before reusing the last one.
-const FRAME_WAIT_MS: u32 = 250;
-/// How many times a wait is repeated before settling for the last frame.
-const FRAME_WAIT_TRIES: u32 = 3;
+/// Longest wait for the duplication to hand out a frame. A new duplication has the
+/// current screen ready at once, so running out of this means it has nothing to give, and
+/// GDI is asked instead.
+const FRAME_WAIT: Duration = Duration::from_millis(100);
 /// How many times a black frame is re-read before it is taken as a real black screen.
-const BLACK_FRAME_TRIES: u32 = 4;
+const BLACK_FRAME_TRIES: u32 = 3;
 /// Refuse areas larger than this, which would only ever be a mistake. A 16K by 16K
 /// desktop is far beyond anything real and would need a gigabyte of memory.
 const MAX_PIXELS: u64 = 16_384 * 16_384;
@@ -74,6 +76,7 @@ pub(crate) struct Capturer {
     /// It lets go of itself once it is too old to reuse: a full screen frame is tens of
     /// megabytes, and between steps the model thinks for seconds at a time.
     last: KeptFrame,
+    refusals: PrintRefusals,
 }
 
 /// How long a kept frame may be reused as "the screen has not changed" before the
@@ -87,7 +90,24 @@ impl Capturer {
         Self {
             devices: Vec::new(),
             last: KeptFrame::default(),
+            refusals: PrintRefusals::default(),
         }
+    }
+
+    /// Lets go of the kept frame, so the next capture looks at the screen. Called for
+    /// every input, because what was captured before it is no longer what is there.
+    pub(crate) fn forget_frame(&self) {
+        self.last.forget();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keep_frame(&self, area: Rect, frame: Frame) {
+        self.last.keep(area, frame);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept_frame(&self, area: Rect) -> Option<Frame> {
+        self.last.fresh(area)
     }
 
     pub(crate) fn capture(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError> {
@@ -166,20 +186,33 @@ impl Capturer {
         }
         let bounds = window_bounds(h)
             .ok_or_else(|| ControlError::Failed("could not read the window's position".into()))?;
-        match print_window(id, bounds) {
-            Ok((frame, area)) if !looks_blank(&frame) => Ok(Capture {
-                frame,
-                area,
-                method: "print_window".into(),
-            }),
-            _ => {
-                // Some windows do not draw for PrintWindow. Take the screen pixels where
-                // the window is instead. That only works when nothing covers it.
-                let mut c = self.capture_area(bounds)?;
-                c.method = format!("{} (window area)", c.method);
-                Ok(c)
+        let mut process = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut process)) };
+        let window = (id, process);
+        let drawn = if self.refusals.refuses(window) {
+            None
+        } else {
+            match print_window(id, bounds) {
+                Ok((frame, area)) if !looks_blank(&frame) => {
+                    return Ok(Capture {
+                        frame,
+                        area,
+                        method: "print_window".into(),
+                    });
+                }
+                other => Some(other.is_ok()),
             }
+        };
+        // Some windows do not draw for PrintWindow. Take the screen pixels where the
+        // window is instead. That only works when nothing covers it.
+        let mut c = self.capture_area(bounds)?;
+        c.method = format!("{} (window area)", c.method);
+        if let Some(blank) = drawn
+            && refused_to_draw(blank, &c.frame)
+        {
+            self.refusals.note(window);
         }
+        Ok(c)
     }
 
     /// Captures `area` with DXGI desktop duplication, output by output.
@@ -277,10 +310,43 @@ impl Capturer {
     }
 }
 
+/// Whether a window that gave no usable drawing will not draw for `PrintWindow`, going by
+/// what the screen shows in its place. `blank` says it drew one flat color rather than
+/// failing outright. An app that is still starting really is one flat color, on screen
+/// too, and it is asked again next time.
+fn refused_to_draw(blank: bool, on_screen: &Frame) -> bool {
+    !blank || !looks_blank(on_screen)
+}
+
+/// How long a window that would not draw for `PrintWindow` is captured from the screen
+/// without asking it again. It is asked again now and then, because what covered it may
+/// have made a blank window look like one that refuses, and because only a window that
+/// draws itself can be captured while it is covered.
+const REFUSAL_KEPT: Duration = Duration::from_secs(30);
+
+/// Windows, by handle and process, that would not draw for `PrintWindow`, and when. The
+/// process is part of it because Windows gives a closed window's handle out again.
+#[derive(Default)]
+struct PrintRefusals(Vec<((u64, u32), Instant)>);
+
+impl PrintRefusals {
+    fn refuses(&self, window: (u64, u32)) -> bool {
+        self.0
+            .iter()
+            .any(|(w, at)| *w == window && at.elapsed() < REFUSAL_KEPT)
+    }
+
+    fn note(&mut self, window: (u64, u32)) {
+        self.0
+            .retain(|(w, at)| *w != window && at.elapsed() < REFUSAL_KEPT);
+        self.0.push((window, Instant::now()));
+    }
+}
+
 /// The last frame and when it was taken, emptied by a short lived thread once it is too
 /// old to reuse.
 #[derive(Default)]
-struct KeptFrame(std::sync::Arc<std::sync::Mutex<Option<(Rect, std::time::Instant, Frame)>>>);
+struct KeptFrame(std::sync::Arc<std::sync::Mutex<Option<(Rect, Instant, Frame)>>>);
 
 impl KeptFrame {
     fn fresh(&self, area: Rect) -> Option<Frame> {
@@ -293,8 +359,12 @@ impl KeptFrame {
         }
     }
 
+    fn forget(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     fn keep(&self, area: Rect, frame: Frame) {
-        let at = std::time::Instant::now();
+        let at = Instant::now();
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((area, at, frame));
         let slot = std::sync::Arc::downgrade(&self.0);
         let _ = std::thread::Builder::new()
@@ -337,14 +407,42 @@ fn create_device(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, ID3D11DeviceC
 }
 
 /// Why a frame could not be read.
-struct FrameError {
-    message: String,
+#[derive(Debug)]
+enum FrameError {
+    /// The whole output was black, which the next frame may not be.
+    Black,
+    /// Anything else. Reading again from the same duplication gives the same answer, so
+    /// the caller goes to GDI straight away.
+    Failed(String),
 }
 
 impl From<String> for FrameError {
     fn from(message: String) -> Self {
-        Self { message }
+        Self::Failed(message)
     }
+}
+
+/// Reads a frame, reading again only after a black one.
+fn read_past_black(mut read: impl FnMut() -> Result<Frame, FrameError>) -> Result<Frame, String> {
+    for _ in 0..BLACK_FRAME_TRIES {
+        match read() {
+            Ok(frame) => return Ok(frame),
+            Err(FrameError::Black) => {}
+            Err(FrameError::Failed(message)) => return Err(message),
+        }
+    }
+    Err("the duplicated frame was all black".into())
+}
+
+/// `part` counts in the monitor's pixels, so in a frame of another size, such as while a
+/// game runs in its own display mode, it would be some other part of the screen.
+fn check_frame_size(width: u32, height: u32, bounds: Rect) -> Result<(), FrameError> {
+    if (width, height) == (bounds.width, bounds.height) {
+        return Ok(());
+    }
+    Err(FrameError::Failed(format!(
+        "the duplicated frame is {width}x{height}, but the monitor is {bounds}"
+    )))
 }
 
 /// A desktop duplication of one monitor output, for one capture.
@@ -374,44 +472,37 @@ impl OutputDuplication {
     ///
     /// The first frame a fresh duplication hands out is sometimes black, before the
     /// desktop has been composited into it, so a black frame is retried before it is
-    /// taken as a real black screen.
+    /// taken as a real black screen. Nothing else is retried: GDI answers sooner.
     fn frame(&self, bounds: Rect, part: Rect) -> Result<Frame, String> {
-        let mut last = "no frame was read".to_string();
-        for _ in 0..BLACK_FRAME_TRIES {
-            match self.acquire_and_read(bounds, part) {
-                Ok(frame) => return Ok(frame),
-                Err(e) => last = e,
-            }
-        }
-        Err(last)
+        read_past_black(|| self.acquire_and_read(bounds, part))
     }
 
-    fn acquire_and_read(&self, bounds: Rect, part: Rect) -> Result<Frame, String> {
+    fn acquire_and_read(&self, bounds: Rect, part: Rect) -> Result<Frame, FrameError> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
-        let mut tries = 0;
-        loop {
-            match unsafe {
-                self.duplication
-                    .AcquireNextFrame(FRAME_WAIT_MS, &mut info, &mut resource)
-            } {
-                Ok(()) => break,
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT && tries < FRAME_WAIT_TRIES => {
-                    tries += 1
-                }
-                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                    return Err(format!(
-                        "the capture was lost while reading the screen: {e}"
-                    ));
-                }
-                Err(e) => return Err(format!("AcquireNextFrame: {e}")),
-            }
+        unsafe {
+            self.duplication.AcquireNextFrame(
+                FRAME_WAIT.as_millis() as u32,
+                &mut info,
+                &mut resource,
+            )
         }
+        .map_err(|e| {
+            FrameError::Failed(match e.code() {
+                DXGI_ERROR_WAIT_TIMEOUT => {
+                    format!("no frame came within {} ms", FRAME_WAIT.as_millis())
+                }
+                DXGI_ERROR_ACCESS_LOST => {
+                    format!("the capture was lost while reading the screen: {e}")
+                }
+                _ => format!("AcquireNextFrame: {e}"),
+            })
+        })?;
         let result = self.read(&resource, bounds, part);
         let _ = unsafe { self.duplication.ReleaseFrame() };
-        let (frame, black) = result.map_err(|e| e.message)?;
+        let (frame, black) = result?;
         if black {
-            return Err("the duplicated frame was all black".into());
+            return Err(FrameError::Black);
         }
         Ok(frame)
     }
@@ -433,6 +524,8 @@ impl OutputDuplication {
                 .map_err(|e| FrameError::from(e.to_string()))?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
+            let (w, h) = (desc.Width, desc.Height);
+            check_frame_size(w, h, bounds)?;
             let staging_desc = D3D11_TEXTURE2D_DESC {
                 Usage: D3D11_USAGE_STAGING,
                 BindFlags: 0,
@@ -453,14 +546,6 @@ impl OutputDuplication {
             self.context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(|e| FrameError::from(format!("Map: {e}")))?;
-            let (w, h) = (desc.Width, desc.Height);
-            if (w, h) != (bounds.width, bounds.height) {
-                // `part` counts in the monitor's pixels, so in a frame of another size it
-                // would be some other part of the screen.
-                return Err(FrameError::from(format!(
-                    "the duplicated frame is {w}x{h}, but the monitor is {bounds}"
-                )));
-            }
             let base = mapped.pData as *const u8;
             let pitch = mapped.RowPitch as usize;
             let line = |row: usize, from: usize, pixels: usize| {
@@ -781,6 +866,71 @@ mod tests {
                 assert_eq!(whole.pixel(fx, fy), want, "({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn only_a_black_frame_is_read_again() {
+        let frame = Frame::solid(4, 4, [9, 9, 9, 255]);
+        let bounds = Rect::new(0, 0, 1920, 1080);
+        // Another display mode's frame size goes straight to the fallback.
+        let mut reads = 0;
+        let error = read_past_black(|| {
+            reads += 1;
+            check_frame_size(1280, 720, bounds)?;
+            Ok(frame.clone())
+        })
+        .unwrap_err();
+        assert_eq!(reads, 1, "{error}");
+        assert!(error.contains("1280x720"), "{error}");
+        assert!(check_frame_size(1920, 1080, bounds).is_ok());
+        // The black frame a new duplication can start with is read past.
+        let mut reads = 0;
+        let read = read_past_black(|| {
+            reads += 1;
+            if reads == 1 {
+                Err(FrameError::Black)
+            } else {
+                Ok(frame.clone())
+            }
+        });
+        assert_eq!((read.unwrap(), reads), (frame, 2));
+        // A screen that stays black is given up on.
+        let mut reads = 0;
+        let black = read_past_black(|| {
+            reads += 1;
+            Err(FrameError::Black)
+        });
+        assert!(black.is_err());
+        assert_eq!(reads, BLACK_FRAME_TRIES);
+    }
+
+    #[test]
+    fn a_window_that_will_not_draw_is_remembered_but_a_blank_one_is_not() {
+        let flat = Frame::solid(8, 8, [0, 0, 0, 255]);
+        let mut shown = flat.clone();
+        shown.fill(Rect::new(0, 0, 4, 8), [200, 10, 10, 255]);
+        assert!(refused_to_draw(false, &flat), "PrintWindow itself failed");
+        assert!(refused_to_draw(true, &shown), "blank, but not on screen");
+        assert!(!refused_to_draw(true, &flat), "blank on screen as well");
+
+        let mut refusals = PrintRefusals::default();
+        assert!(!refusals.refuses((7, 100)));
+        refusals.note((7, 100));
+        refusals.note((8, 100));
+        refusals.note((7, 100));
+        assert!(refusals.refuses((7, 100)) && refusals.refuses((8, 100)));
+        assert_eq!(refusals.0.len(), 2);
+        // The same handle, given to another program's window later, starts over.
+        assert!(!refusals.refuses((7, 200)));
+        // It is asked again after a while.
+        for (_, at) in &mut refusals.0 {
+            if let Some(earlier) = at.checked_sub(REFUSAL_KEPT) {
+                *at = earlier;
+                assert!(at.elapsed() >= REFUSAL_KEPT);
+            }
+        }
+        refusals.note((9, 100));
+        assert!(refusals.refuses((9, 100)));
     }
 
     #[test]

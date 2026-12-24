@@ -395,6 +395,7 @@ impl Desktop for WindowsDesktop {
         Ok((!h.is_invalid()).then(|| id_of(h)))
     }
     fn focus(&mut self, window: u64) -> Result<(), ControlError> {
+        self.capturer.forget_frame();
         let h = hwnd(window);
         unsafe {
             if !IsWindow(Some(h)).as_bool() {
@@ -443,7 +444,15 @@ impl Desktop for WindowsDesktop {
         self.capturer.capture(target)
     }
 
+    fn capture_fresh(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError> {
+        self.capturer.forget_frame();
+        self.capture(target)
+    }
+
     fn perform(&mut self, action: &Action) -> Result<(), ControlError> {
+        // Whatever was captured before this is not what the screen shows after it, even
+        // when only part of the input gets through.
+        self.capturer.forget_frame();
         let _pixels = PhysicalPixels::enter();
         // Keys are interpreted with the keyboard layout of the window that has focus.
         let focus = unsafe { GetForegroundWindow() };
@@ -486,6 +495,7 @@ impl Desktop for WindowsDesktop {
     }
 
     fn close_window(&mut self, window: u64) -> Result<(), ControlError> {
+        self.capturer.forget_frame();
         unsafe {
             PostMessageW(Some(hwnd(window)), WM_CLOSE, WPARAM(0), LPARAM(0))
                 .map_err(|e| failed("could not ask the window to close", e))
@@ -572,6 +582,34 @@ mod tests {
                 "the thread gets its own awareness back"
             );
         }
+    }
+
+    #[test]
+    fn a_frame_from_before_an_input_is_never_handed_out_after_it() {
+        let area = Rect::new(0, 0, 8, 8);
+        let old = Frame::solid(8, 8, [1, 2, 3, 255]);
+        let mut desktop = WindowsDesktop::new().unwrap();
+        // None of these reach the real desktop: there is no text, and no such window.
+        let inputs: [fn(&mut WindowsDesktop); 3] = [
+            |d| {
+                let _ = d.perform(&Action::TypeText {
+                    text: String::new(),
+                });
+            },
+            |d| assert!(d.focus(0).is_err()),
+            |d| assert!(d.close_window(u64::from(u32::MAX) - 1).is_err()),
+        ];
+        for (i, input) in inputs.into_iter().enumerate() {
+            desktop.capturer.keep_frame(area, old.clone());
+            assert!(desktop.capturer.kept_frame(area).is_some());
+            input(&mut desktop);
+            assert!(desktop.capturer.kept_frame(area).is_none(), "input {i}");
+        }
+        // A fresh capture does not answer from the kept frame either, and one that is
+        // refused before it reaches the screen still lets go of it.
+        desktop.capturer.keep_frame(area, old);
+        let _ = desktop.capture_fresh(&CaptureTarget::Region(Rect::default()));
+        assert!(desktop.capturer.kept_frame(area).is_none());
     }
 
     /// The colors of the live test's window: one for each quarter.

@@ -244,6 +244,20 @@ impl Guard {
     }
 
     pub fn capture(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError> {
+        self.capture_with(target, false)
+    }
+
+    /// `capture`, looking at the screen for real rather than reusing a frame the backend
+    /// kept from a moment ago.
+    pub fn capture_fresh(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError> {
+        self.capture_with(target, true)
+    }
+
+    fn capture_with(
+        &mut self,
+        target: &CaptureTarget,
+        fresh: bool,
+    ) -> Result<Capture, ControlError> {
         self.check_stop()?;
         match target {
             CaptureTarget::Window(id) => {
@@ -288,7 +302,11 @@ impl Guard {
             _ => None,
         };
         let target = narrowed.as_ref().unwrap_or(target);
-        let mut capture = self.desktop.capture(target)?;
+        let mut capture = if fresh {
+            self.desktop.capture_fresh(target)?
+        } else {
+            self.desktop.capture(target)?
+        };
         if !self.scope.full_desktop() {
             self.mask_unapproved(target, &mut capture)?;
         }

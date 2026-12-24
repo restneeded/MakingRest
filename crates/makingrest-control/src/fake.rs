@@ -11,6 +11,7 @@ use crate::{
 };
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 const TITLE_BAR: u32 = 24;
 
@@ -81,6 +82,19 @@ struct State {
     last_captured: Option<u64>,
     /// Element trees read so far.
     tree_reads: u32,
+    /// Frames drawn so far. Answers from the kept frame are not counted.
+    captures: u32,
+    /// Every frame drawn differs from the one before it.
+    animating: bool,
+    /// Why every capture fails.
+    capture_error: Option<String>,
+    /// How long after the next click the window shows what it did, and when that is.
+    change_after_click: Option<Duration>,
+    changes_at: Option<Instant>,
+    /// Keep the last frame this long and answer `capture` with it, as the Windows
+    /// backend does for frames read off the screen.
+    keep_frames: Option<Duration>,
+    kept: Option<(CaptureTarget, Instant, Capture)>,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +130,33 @@ impl FakeDesktop {
     /// How many element trees have been read.
     pub fn tree_reads(&self) -> u32 {
         self.state.borrow().tree_reads
+    }
+
+    /// How many frames have been drawn for captures.
+    pub fn captures(&self) -> u32 {
+        self.state.borrow().captures
+    }
+
+    /// Makes every capture show something else, the way a game or a video does.
+    pub fn set_animating(&self, on: bool) {
+        self.state.borrow_mut().animating = on;
+    }
+
+    /// Makes every capture fail with this message, or work again.
+    pub fn fail_captures(&self, why: Option<&str>) {
+        self.state.borrow_mut().capture_error = why.map(str::to_string);
+    }
+
+    /// The window changes this long after the next click, the way an app that takes a
+    /// moment to react does.
+    pub fn change_after_click(&self, delay: Duration) {
+        self.state.borrow_mut().change_after_click = Some(delay);
+    }
+
+    /// Answers `capture` with the last frame until it is this old or an action is
+    /// performed, as a backend that keeps frames does.
+    pub fn keep_frames(&self, kept_for: Duration) {
+        self.state.borrow_mut().keep_frames = Some(kept_for);
     }
 
     pub fn actions(&self) -> Vec<Action> {
@@ -198,7 +239,15 @@ impl FakeDesktop {
                 [60, 60, 70, 255],
             );
             let field = w.field();
-            frame.fill(local(field), [255, 255, 255, 255]);
+            let changed = s.changes_at.is_some_and(|at| Instant::now() >= at);
+            let paper = if s.animating {
+                [30, 95, 160, 225][s.captures as usize % 4]
+            } else if changed {
+                120
+            } else {
+                255
+            };
+            frame.fill(local(field), [paper, paper, paper, 255]);
             // Each typed character becomes a small dark block, wrapping at the field edge.
             let per_row = (field.width / 8).max(1) as usize;
             for (i, c) in w.text.chars().filter(|c| *c != '\n').enumerate() {
@@ -300,10 +349,23 @@ impl Desktop for FakeDesktop {
     }
 
     fn capture(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError> {
-        self.state.borrow_mut().last_captured = match target {
-            CaptureTarget::Window(id) => Some(*id),
-            _ => None,
-        };
+        {
+            let mut s = self.state.borrow_mut();
+            s.last_captured = match target {
+                CaptureTarget::Window(id) => Some(*id),
+                _ => None,
+            };
+            if let (Some(kept_for), Some((of, at, kept))) = (s.keep_frames, &s.kept)
+                && of == target
+                && at.elapsed() < kept_for
+            {
+                return Ok(kept.clone());
+            }
+            s.captures += 1;
+            if let Some(why) = &s.capture_error {
+                return Err(ControlError::Failed(why.clone()));
+            }
+        }
         let s = self.state.borrow();
         let frame = Self::draw(&s);
         let area = match target {
@@ -336,11 +398,22 @@ impl Desktop for FakeDesktop {
                 area.height,
             ))
             .map_err(|e| ControlError::Failed(e.to_string()))?;
-        Ok(Capture {
+        let capture = Capture {
             frame,
             area,
             method: "fake".into(),
-        })
+        };
+        drop(s);
+        let mut s = self.state.borrow_mut();
+        if s.keep_frames.is_some() {
+            s.kept = Some((target.clone(), Instant::now(), capture.clone()));
+        }
+        Ok(capture)
+    }
+
+    fn capture_fresh(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError> {
+        self.state.borrow_mut().kept = None;
+        self.capture(target)
     }
 
     fn perform(&mut self, action: &Action) -> Result<(), ControlError> {
@@ -351,6 +424,12 @@ impl Desktop for FakeDesktop {
             s.windows.insert(0, window);
         }
         s.actions.push(action.clone());
+        s.kept = None;
+        if matches!(action, Action::Click { .. })
+            && let Some(delay) = s.change_after_click.take()
+        {
+            s.changes_at = Some(Instant::now() + delay);
+        }
         match action {
             Action::Click { x, y, .. } => {
                 let hit = s

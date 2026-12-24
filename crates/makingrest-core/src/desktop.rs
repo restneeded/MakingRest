@@ -103,17 +103,20 @@ const APP_WINDOW_WAIT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_IMAGE: (u32, u32) = (1280, 800);
 /// Longest an action waits for the screen to stop changing before it gives up waiting.
 const SETTLE_MAX: Duration = Duration::from_millis(700);
-/// How often the screen is looked at while waiting for it to settle.
-const SETTLE_POLL: Duration = Duration::from_millis(30);
-/// Two captures in a row have to match before the screen counts as settled.
-const SETTLE_MATCHES: usize = 2;
+/// The same for a window that was already moving before the action, such as a game or a
+/// video. It will not become still, so waiting only makes what is shown later.
+const SETTLE_MOVING: Duration = Duration::from_millis(250);
+/// How long before each look at the screen while waiting for it to settle. Two looks in a
+/// row have to match, so what an app does within twice this of the input is always seen.
+const SETTLE_POLL: Duration = Duration::from_millis(40);
 /// Longest UI tree listing shown to the model.
 const TREE_CHARS: usize = 12_000;
-/// How long `wait_for_screen` waits before giving up.
-const WAIT_FOR_SCREEN: Duration = Duration::from_secs(15);
-/// How often the screen is looked at while waiting for it to settle: just past
-/// `PROBE_REUSE`, so every look is a fresh capture, and the screen counts as still once
-/// it has not changed for one of these.
+/// How long `wait_for_screen` waits before giving up, unless the call says otherwise with
+/// `timeout_ms`, and the least and most it may say.
+const WAIT_FOR_SCREEN: Duration = Duration::from_secs(3);
+const WAIT_LIMITS_MS: (i64, i64) = (300, 15_000);
+/// How often `wait_for_screen` looks at the screen, which counts as still once it has not
+/// changed for one of these.
 const WAIT_POLL: Duration = Duration::from_millis(130);
 /// How often a starting program is checked for its first window. Listing windows takes
 /// about a millisecond, so a short poll costs nothing and the model is told sooner.
@@ -290,23 +293,68 @@ struct Element {
     name: String,
 }
 
-/// A screen probe that can be reused for a moment.
+/// A frame of the screen and what it shows.
+struct Seen {
+    capture: Capture,
+    /// The window, or None for the whole desktop.
+    window: Option<WindowInfo>,
+    hash: String,
+}
+
+impl Seen {
+    fn target(&self) -> Option<u64> {
+        self.window.as_ref().map(|w| w.id)
+    }
+
+    fn same_as(&self, other: &Seen) -> bool {
+        self.hash == other.hash && self.target() == other.target()
+    }
+}
+
+/// What the screen last looked like, which can stand in for another look at it.
 #[derive(Debug, Clone)]
 struct Probe {
     /// The window title the probe asked for, or None for the front most approved window.
-    window: Option<String>,
+    title: Option<String>,
+    /// The window it was of, or None for the whole desktop.
+    target: Option<u64>,
     at: Instant,
-    hash: String,
+    /// None when the window could not be captured.
+    hash: Option<String>,
     /// Whether an action has happened since this was taken. A probe taken before an
     /// action must never stand in for one taken after it: that would report "the screen
     /// did not change" when nobody has looked yet.
     stale: bool,
+    /// When the tool call that took it returned. The supervisor asks right after a call
+    /// what the action did, and once more at the end of the step for stuck detection.
+    /// Both are about the screen that call ended on, so each is answered from here once.
+    returned: Option<Instant>,
+    answers_after: bool,
+    answers_stuck: bool,
+}
+
+impl Probe {
+    fn just_returned(&self) -> bool {
+        !self.stale && self.returned.is_some_and(|at| at.elapsed() < STEP_REUSE)
+    }
 }
 
 /// How long a probe is reused as "the screen has not changed" before the window is
 /// captured again. The probes around one action are microseconds apart, so this only
 /// ever saves work; anything the model or the person does shows up on the next capture.
 const PROBE_REUSE: Duration = Duration::from_millis(120);
+/// How long after a tool call returns the screen it ended on still answers the
+/// supervisor's probes about that call.
+const STEP_REUSE: Duration = Duration::from_secs(1);
+
+/// What desktop calls have spent on looking at the screen.
+#[derive(Debug, Clone, Copy, Default)]
+struct Spent {
+    captures: u32,
+    capturing: Duration,
+    /// Waiting for the screen to stop changing, the captures that takes included.
+    settling: Duration,
+}
 
 pub struct DesktopSession {
     guard: Guard,
@@ -328,7 +376,13 @@ pub struct DesktopSession {
     apps: Vec<Child>,
     last_hash: Option<String>,
     last_file: Option<PathBuf>,
-    probe_at: Option<Probe>,
+    probe: Option<Probe>,
+    /// The frame the current call's wait ended on, for the picture its reply shows. It is
+    /// dropped when the call returns: a frame is tens of megabytes.
+    settled: Option<Seen>,
+    /// A window (None for the whole desktop) that keeps changing with nothing done to it.
+    moving: Option<Option<u64>>,
+    spent: Spent,
     /// Set while `desktop_batch` runs its steps, so they do not wait for the screen
     /// between each other.
     batching: bool,
@@ -406,7 +460,10 @@ impl DesktopSession {
             apps: Vec::new(),
             last_hash: None,
             last_file: None,
-            probe_at: None,
+            probe: None,
+            settled: None,
+            moving: None,
+            spent: Spent::default(),
             batching: false,
         }
     }
@@ -664,11 +721,18 @@ impl DesktopSession {
             Some((tool, read)) => (tool, read),
             None => (name, args),
         };
+        let started = Instant::now();
+        let before = self.spent;
         let result = match name {
             SCREENSHOT_TOOL => self.screenshot_tool(args),
             UI_TREE_TOOL => self.ui_tree(args),
             LIST_WINDOWS_TOOL => self.list_windows(),
-            WAIT_TOOL => self.wait_for_screen(str_arg(args, "window")),
+            WAIT_TOOL => {
+                let timeout = int_arg(args, "timeout_ms").map_or(WAIT_FOR_SCREEN, |ms| {
+                    Duration::from_millis(ms.clamp(WAIT_LIMITS_MS.0, WAIT_LIMITS_MS.1) as u64)
+                });
+                self.wait_for_screen(str_arg(args, "window"), timeout, false)
+            }
             BROWSER_TOOL => self.open_browser(str_arg(args, "url").unwrap_or("")),
             APP_TOOL => self.open_app(args),
             CLICK_TOOL | TYPE_TOOL | KEY_TOOL | SCROLL_TOOL | DRAG_TOOL | HOVER_TOOL
@@ -696,19 +760,50 @@ impl DesktopSession {
             && LOOK_AFTER.contains(&name)
             && args.get("look").and_then(Value::as_bool) != Some(false)
         {
-            self.look_after(&mut reply, str_arg(args, "window"));
+            self.look_after(&mut reply);
+        }
+        if !self.batching {
+            self.settled = None;
+            if let Some(probe) = self.probe.as_mut().filter(|p| !p.stale) {
+                probe.returned.get_or_insert_with(Instant::now);
+            }
+            if reply.ok {
+                self.note_time(&mut reply, started, before);
+            }
         }
         reply
     }
 
+    /// Says in the reply's log fields where a call's time went. A failed reply is left as
+    /// it is, since callers read its fields to tell the failures apart.
+    fn note_time(&self, reply: &mut DesktopReply, started: Instant, before: Spent) {
+        let Some(extra) = reply.extra.as_object_mut() else {
+            return;
+        };
+        let ms = |d: Duration| d.as_millis() as u64;
+        extra.insert(
+            "timing".into(),
+            json!({
+                "total_ms": ms(started.elapsed()),
+                "settle_ms": ms(self.spent.settling - before.settling),
+                "capture_ms": ms(self.spent.capturing - before.capturing),
+                "captures": self.spent.captures - before.captures,
+            }),
+        );
+    }
+
     /// Shows the model the settled window after an action, in the same reply, so it does
-    /// not spend a round trip asking for a screenshot. Without images, or when the window
-    /// cannot be captured (it closed), the reply stays as it was.
-    fn look_after(&mut self, reply: &mut DesktopReply, title: Option<&str>) {
+    /// not spend a round trip asking for a screenshot. The picture is the frame the wait
+    /// ended on. Without images, or when the window could not be captured (it closed),
+    /// the reply stays as it was.
+    fn look_after(&mut self, reply: &mut DesktopReply) {
         if !self.images {
             return;
         }
-        let Ok(shot) = self.screenshot_of(title, None) else {
+        let Some(seen) = self.settled.take() else {
+            return;
+        };
+        let Ok(shot) = self.show(seen, None) else {
             return;
         };
         if let Some(at) = reply.content.rfind("Take a screenshot to") {
@@ -780,13 +875,44 @@ impl DesktopSession {
         &mut self,
         title: Option<&str>,
     ) -> Result<(Capture, Option<WindowInfo>), ControlError> {
+        self.capture_of(title, false)
+    }
+
+    /// `capture`, which with `fresh` never answers with a frame kept from a moment ago.
+    fn capture_of(
+        &mut self,
+        title: Option<&str>,
+        fresh: bool,
+    ) -> Result<(Capture, Option<WindowInfo>), ControlError> {
         if title.is_none() && self.guard.scope().full_desktop() {
-            let capture = self.guard.capture(&CaptureTarget::Desktop)?;
+            let capture = self.take_frame(&CaptureTarget::Desktop, fresh)?;
             return Ok((capture, None));
         }
         let window = self.pick(title)?;
-        let capture = self.guard.capture(&CaptureTarget::Window(window.id))?;
+        let capture = self.take_frame(&CaptureTarget::Window(window.id), fresh)?;
         Ok((capture, Some(window)))
+    }
+
+    fn take_frame(&mut self, target: &CaptureTarget, fresh: bool) -> Result<Capture, ControlError> {
+        let started = Instant::now();
+        let capture = if fresh {
+            self.guard.capture_fresh(target)
+        } else {
+            self.guard.capture(target)
+        };
+        self.spent.captures += 1;
+        self.spent.capturing += started.elapsed();
+        capture
+    }
+
+    fn see(&mut self, title: Option<&str>, fresh: bool) -> Result<Seen, ControlError> {
+        let (capture, window) = self.capture_of(title, fresh)?;
+        let hash = capture.frame.screen_hash();
+        Ok(Seen {
+            capture,
+            window,
+            hash,
+        })
     }
 
     /// Captures what a zoom should cut its part from: the window the last screenshot
@@ -818,7 +944,7 @@ impl DesktopSession {
                 window.title
             )));
         }
-        let capture = self.guard.capture(&CaptureTarget::Window(id))?;
+        let capture = self.take_frame(&CaptureTarget::Window(id), false)?;
         Ok((capture, Some(window)))
     }
 
@@ -842,7 +968,8 @@ impl DesktopSession {
         &mut self,
         title: Option<&str>,
     ) -> Result<(Frame, PathBuf, String), String> {
-        let (capture, window) = self.capture(title).map_err(|e| e.to_string())?;
+        // A check judges what a command or an action just did, so it looks for itself.
+        let (capture, window) = self.capture_of(title, true).map_err(|e| e.to_string())?;
         let path = self.next_path("check");
         capture.frame.save(&path).map_err(|e| e.to_string())?;
         self.last_hash = Some(capture.frame.screen_hash());
@@ -854,77 +981,183 @@ impl DesktopSession {
         Ok((capture.frame, path, label))
     }
 
-    /// A quiet capture for stuck detection: the screen hash of the front most approved
-    /// window, or None when nothing can be captured right now.
+    /// A quiet look for stuck detection: the screen hash of the front most approved
+    /// window, or None when nothing can be captured right now. Right after a tool call
+    /// that ended on a look at that window, that look is the answer.
     pub fn probe_hash(&mut self) -> Option<String> {
-        let hash = self
-            .capture(None)
-            .ok()
-            .map(|(c, _)| c.frame.screen_hash())?;
-        self.last_hash = Some(hash.clone());
-        Some(hash)
+        if let Some(kept) = self
+            .probe
+            .as_ref()
+            .filter(|p| p.answers_stuck && p.just_returned())
+            && let Some(hash) = kept.hash.clone()
+        {
+            let target = kept.target;
+            let same = if self.guard.scope().full_desktop() {
+                target.is_none()
+            } else {
+                target.is_some() && self.pick(None).ok().map(|w| w.id) == target
+            };
+            if same {
+                if let Some(kept) = self.probe.as_mut() {
+                    kept.answers_stuck = false;
+                }
+                self.last_hash = Some(hash.clone());
+                return Some(hash);
+            }
+        }
+        let seen = self.see(None, false).ok()?;
+        self.note_probe(None, &seen);
+        self.last_hash = Some(seen.hash.clone());
+        Some(seen.hash)
     }
 
-    /// The hash of the window an action would land on, before or after it runs. A capture
-    /// taken a moment ago for the same window is reused, so the two probes around one
-    /// action cost one real capture when the screen has not changed in between.
+    /// The hash of the window an action would land on, before or after it runs. A look
+    /// taken a moment ago at the same window is reused, and right after an action the one
+    /// its wait ended on is, so the probes around an action add one capture to it.
     ///
     /// A probe that was taken before an action is never reused after it: the whole point
     /// of the second probe is to see what the action did.
     pub fn probe_window(&mut self, title: Option<&str>) -> Option<String> {
-        if let Some(kept) = self.probe_at.as_ref()
+        if let Some(kept) = self.probe.as_mut()
             && !kept.stale
-            && kept.window.as_deref() == title
-            && kept.at.elapsed() < PROBE_REUSE
+            && kept.title.as_deref() == title
         {
-            return Some(kept.hash.clone());
-        }
-        let hash = self
-            .capture(title)
-            .ok()
-            .map(|(c, _)| c.frame.screen_hash())?;
-        self.probe_at = Some(Probe {
-            window: title.map(str::to_string),
-            at: Instant::now(),
-            hash: hash.clone(),
-            stale: false,
-        });
-        Some(hash)
-    }
-
-    /// Marks the probe taken so far as out of date, because something has just been done
-    /// to the screen. The next probe captures for real.
-    fn invalidate_probe(&mut self) {
-        if let Some(kept) = self.probe_at.as_mut() {
-            kept.stale = true;
-        }
-    }
-
-    /// Waits for the window an action was aimed at to stop changing, and says how the
-    /// screen moved. A window that is already still is confirmed in one poll, so a quick
-    /// click costs about forty milliseconds rather than a fixed wait, and an app that is
-    /// still redrawing is given up to `SETTLE_MAX` to finish.
-    ///
-    /// Returns the hash of the settled screen, which is what the caller compares with the
-    /// one from before the action.
-    fn settle(&mut self, title: Option<&str>) -> Option<String> {
-        let start = Instant::now();
-        let mut last = self.probe_window(title);
-        let mut matches = 0usize;
-        while start.elapsed() < SETTLE_MAX {
-            std::thread::sleep(SETTLE_POLL);
-            let now = self.probe_window(title);
-            if now.is_some() && now == last {
-                matches += 1;
-                if matches >= SETTLE_MATCHES {
-                    return now;
-                }
-            } else {
-                matches = 0;
-                last = now;
+            if kept.answers_after && kept.just_returned() {
+                kept.answers_after = false;
+                return kept.hash.clone();
+            }
+            if kept.hash.is_some() && kept.at.elapsed() < PROBE_REUSE {
+                return kept.hash.clone();
             }
         }
-        last
+        let seen = self.see(title, false).ok()?;
+        self.note_probe(title, &seen);
+        Some(seen.hash)
+    }
+
+    /// Keeps a look that was not part of waiting after an action. When nothing has been
+    /// done since the look before it, the two also tell whether the window moves on its
+    /// own.
+    fn note_probe(&mut self, title: Option<&str>, seen: &Seen) {
+        let target = seen.target();
+        if let Some(before) = self.probe.as_ref().filter(|p| !p.stale)
+            && before.target == target
+            && let Some(hash) = &before.hash
+        {
+            if *hash != seen.hash {
+                self.moving = Some(target);
+            } else if before.at.elapsed() >= PROBE_REUSE && self.moving == Some(target) {
+                self.moving = None;
+            }
+        }
+        self.probe = Some(Probe {
+            title: title.map(str::to_string),
+            target,
+            at: Instant::now(),
+            hash: Some(seen.hash.clone()),
+            stale: false,
+            returned: None,
+            answers_after: false,
+            answers_stuck: false,
+        });
+    }
+
+    /// Keeps what a wait ended on, for the reply's picture and the probes after the call.
+    /// `last` is None when the window could not be captured.
+    fn note_settled(&mut self, title: Option<&str>, last: Option<Seen>, still: bool) {
+        if let Some(seen) = &last {
+            let target = seen.target();
+            if !still {
+                self.moving = Some(target);
+            } else if self.moving == Some(target) {
+                self.moving = None;
+            }
+        }
+        self.probe = Some(Probe {
+            title: title.map(str::to_string),
+            target: last.as_ref().and_then(Seen::target),
+            at: Instant::now(),
+            hash: last.as_ref().map(|s| s.hash.clone()),
+            stale: false,
+            returned: None,
+            answers_after: true,
+            answers_stuck: last.is_some(),
+        });
+        self.settled = last;
+    }
+
+    /// Marks what was seen so far as out of date, because something is being done to the
+    /// screen. The next look captures for real.
+    fn invalidate_probe(&mut self) {
+        if let Some(kept) = self.probe.as_mut() {
+            kept.stale = true;
+        }
+        self.settled = None;
+    }
+
+    /// Sends an action through the guard. What was seen before it is out of date even if
+    /// it fails, since part of it may have been done.
+    fn act(&mut self, action: &Action, window: Option<u64>) -> Result<(), ControlError> {
+        self.invalidate_probe();
+        self.guard.perform(action, window)
+    }
+
+    /// Whether the current call has already waited for this window, with nothing done to
+    /// it since.
+    fn is_settled(&self, title: Option<&str>) -> bool {
+        self.settled.is_some()
+            && self
+                .probe
+                .as_ref()
+                .is_some_and(|p| !p.stale && p.title.as_deref() == title)
+    }
+
+    /// Waits for the window an action was aimed at to stop changing. Every look is a real
+    /// capture. A window that is already still takes two of them, so a quick click costs
+    /// about a tenth of a second, and an app that is still redrawing is given up to
+    /// `SETTLE_MAX` to finish. A window that was moving before the action gets
+    /// `SETTLE_MOVING`, which is still long enough for frames newer than the action.
+    ///
+    /// Returns the hash of the settled screen, which is what the caller compares with the
+    /// one from before the action, or None when the window cannot be captured. That is
+    /// tried twice, since a dialog that closes can leave nothing to capture for a moment.
+    fn settle(&mut self, title: Option<&str>) -> Option<String> {
+        let start = Instant::now();
+        let mut last: Option<Seen> = None;
+        let mut looks = 0;
+        let mut failed = false;
+        let still = loop {
+            std::thread::sleep(SETTLE_POLL);
+            match self.see(title, true) {
+                Ok(seen) => {
+                    failed = false;
+                    looks += 1;
+                    let matched = last.as_ref().is_some_and(|l| l.same_as(&seen));
+                    last = Some(seen);
+                    if matched {
+                        break true;
+                    }
+                }
+                Err(e) => {
+                    last = None;
+                    if failed || e == ControlError::Stopped {
+                        break false;
+                    }
+                    failed = true;
+                }
+            }
+            let moving = last
+                .as_ref()
+                .is_some_and(|l| self.moving == Some(l.target()));
+            let limit = if moving { SETTLE_MOVING } else { SETTLE_MAX };
+            if looks >= 2 && start.elapsed() + SETTLE_POLL > limit {
+                break false;
+            }
+        };
+        let hash = last.as_ref().map(|l| l.hash.clone());
+        self.note_settled(title, last, still);
+        self.spent.settling += start.elapsed();
+        hash
     }
 
     /// Captures a window and shows it to the model. `region` is in the pixels of the last
@@ -937,11 +1170,39 @@ impl DesktopSession {
         region: Option<Rect>,
     ) -> Result<DesktopReply, ControlError> {
         let zoom = region.zip(self.view);
-        let (mut capture, window) = match zoom {
-            Some((_, view)) => self.capture_again(view, title)?,
-            None => self.capture(title)?,
+        let seen = match zoom {
+            Some((_, view)) => {
+                let (capture, window) = self.capture_again(view, title)?;
+                let hash = capture.frame.screen_hash();
+                Seen {
+                    capture,
+                    window,
+                    hash,
+                }
+            }
+            None => {
+                let seen = self.see(title, false)?;
+                self.note_probe(title, &seen);
+                if let Some(probe) = self.probe.as_mut() {
+                    probe.answers_stuck = true;
+                }
+                seen
+            }
         };
-        let hash = capture.frame.screen_hash();
+        self.show(seen, zoom)
+    }
+
+    /// `screenshot_of`, for a frame that has been captured already.
+    fn show(
+        &mut self,
+        seen: Seen,
+        zoom: Option<(Rect, View)>,
+    ) -> Result<DesktopReply, ControlError> {
+        let Seen {
+            mut capture,
+            window,
+            hash,
+        } = seen;
         let (shown, frame) = match zoom {
             // The capture is not needed after this, so its frame is moved, not copied.
             None => (capture.area, std::mem::take(&mut capture.frame)),
@@ -1336,9 +1597,6 @@ impl DesktopSession {
     /// Waits for the screen to settle after an action and reports what it did. Inside a
     /// batch the steps run back to back instead, and the batch settles once at the end.
     fn done(&mut self, what: String, title: Option<&str>) -> DesktopReply {
-        // Whatever was probed before the action is out of date now, so the wait below
-        // looks at the screen for real.
-        self.invalidate_probe();
         if self.batching {
             return DesktopReply::ok(what);
         }
@@ -1367,7 +1625,7 @@ impl DesktopSession {
             button,
             count,
         };
-        self.guard.perform(&action, None)?;
+        self.act(&action, None)?;
         Ok(self.done(
             format!("Did a {}", action.describe()),
             str_arg(args, "window"),
@@ -1379,7 +1637,7 @@ impl DesktopSession {
     /// click is.
     fn hover(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
         let (x, y) = self.target(args)?;
-        self.guard.perform(&Action::MouseMove { x, y }, None)?;
+        self.act(&Action::MouseMove { x, y }, None)?;
         Ok(self.done(
             format!("Moved the pointer to ({x}, {y})"),
             str_arg(args, "window"),
@@ -1390,6 +1648,7 @@ impl DesktopSession {
     /// a person does by clicking its title bar. Keys then go to it without a click.
     fn focus(&mut self, title: Option<&str>) -> Result<DesktopReply, ControlError> {
         let window = self.pick(title)?;
+        self.invalidate_probe();
         self.guard.focus(window.id)?;
         Ok(self.done(format!("Brought \"{}\" to the front", window.title), title))
     }
@@ -1397,46 +1656,69 @@ impl DesktopSession {
     /// Waits until the approved window stops changing, then says how long it took. This
     /// is for apps that load or animate: it saves the model from guessing with sleeps and
     /// from reading a half drawn screen.
-    fn wait_for_screen(&mut self, title: Option<&str>) -> Result<DesktopReply, ControlError> {
+    ///
+    /// Every look is a real capture, and two in a row have to match. A window that cannot
+    /// be captured is reported at once, unless `patient`, which is for an app that has
+    /// just started and may not have anything to capture yet.
+    fn wait_for_screen(
+        &mut self,
+        title: Option<&str>,
+        timeout: Duration,
+        patient: bool,
+    ) -> Result<DesktopReply, ControlError> {
         let start = Instant::now();
-        let mut last = self.probe_window(title);
-        let mut stable_since = Instant::now();
-        // Two captures in a row have to match, and the screen has to have been still for
-        // one poll interval, so a single repeated frame is not mistaken for settled.
+        let waited = self.watch(title, start, timeout, patient);
+        self.spent.settling += start.elapsed();
+        let still_for = waited?;
+        Ok(DesktopReply::ok(format!(
+            "The screen stopped changing after {:.1} seconds. It has been still for {}. Take a screenshot to see it.",
+            start.elapsed().as_secs_f64(),
+            still_for.as_millis()
+        )))
+    }
+
+    /// The looking part of `wait_for_screen`: how long the screen has been still.
+    fn watch(
+        &mut self,
+        title: Option<&str>,
+        start: Instant,
+        timeout: Duration,
+        patient: bool,
+    ) -> Result<Duration, ControlError> {
+        let mut last: Option<Seen> = None;
+        let mut still_since = start;
         loop {
-            if self.guard.stop_signal().is_stopped() {
-                return Err(ControlError::Stopped);
-            }
-            std::thread::sleep(WAIT_POLL);
-            let now = self.probe_window(title);
-            if now != last {
-                last = now;
-                stable_since = Instant::now();
-                continue;
-            }
-            if stable_since.elapsed() >= WAIT_POLL && last.is_some() {
-                let took = start.elapsed();
-                let screen = match &last {
-                    Some(hash) => {
-                        self.last_hash = Some(hash.clone());
-                        format!(
-                            " It has been still for {}.",
-                            stable_since.elapsed().as_millis()
-                        )
+            let error = match self.see(title, true) {
+                Ok(seen) => {
+                    if !last.as_ref().is_some_and(|l| l.same_as(&seen)) {
+                        still_since = Instant::now();
                     }
-                    None => String::new(),
-                };
-                return Ok(DesktopReply::ok(format!(
-                    "The screen stopped changing after {:.1} seconds.{screen} Take a screenshot to see it.",
-                    took.as_secs_f64()
-                )));
+                    self.last_hash = Some(seen.hash.clone());
+                    last = Some(seen);
+                    None
+                }
+                Err(e) if !patient || e == ControlError::Stopped => return Err(e),
+                Err(e) => {
+                    last = None;
+                    Some(e)
+                }
+            };
+            let still_for = still_since.elapsed();
+            if last.is_some() && still_for >= WAIT_POLL {
+                self.note_settled(title, last, true);
+                return Ok(still_for);
             }
-            if start.elapsed() >= WAIT_FOR_SCREEN {
-                return Err(ControlError::Timeout(format!(
-                    "the screen was still changing after {} seconds. Take a screenshot to see what it shows",
-                    WAIT_FOR_SCREEN.as_secs()
-                )));
+            let left = timeout.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                self.note_settled(title, last, false);
+                return Err(error.unwrap_or_else(|| {
+                    ControlError::Timeout(format!(
+                        "the screen was still changing after {} seconds. Take a screenshot to see what it shows",
+                        timeout.as_secs_f64()
+                    ))
+                }));
             }
+            std::thread::sleep(WAIT_POLL.min(left));
         }
     }
 
@@ -1449,7 +1731,7 @@ impl DesktopSession {
         }
         let window = if let Some(id) = str_arg(args, "element") {
             let (x, y, window) = self.element_center(id)?;
-            self.guard.perform(
+            self.act(
                 &Action::Click {
                     x,
                     y,
@@ -1466,7 +1748,7 @@ impl DesktopSession {
         let action = Action::TypeText {
             text: text.to_string(),
         };
-        self.guard.perform(&action, Some(window))?;
+        self.act(&action, Some(window))?;
         Ok(self.done(
             format!("Typed {} characters", text.chars().count()),
             str_arg(args, "window"),
@@ -1490,7 +1772,7 @@ impl DesktopSession {
         let window = self.pick(title)?.id;
         for _ in 0..repeat {
             for combo in &presses {
-                self.guard.perform(
+                self.act(
                     &Action::Key {
                         combo: combo.clone(),
                     },
@@ -1529,7 +1811,7 @@ impl DesktopSession {
             ));
         }
         let action = Action::Scroll { x, y, dx, dy };
-        self.guard.perform(&action, None)?;
+        self.act(&action, None)?;
         Ok(self.done(
             format!("Scrolled {dy} down and {dx} right"),
             str_arg(args, "window"),
@@ -1542,7 +1824,7 @@ impl DesktopSession {
         let (fx, fy, tx, ty) = (get("from_x")?, get("from_y")?, get("to_x")?, get("to_y")?);
         let (from_x, from_y) = self.map_point(fx, fy)?;
         let (to_x, to_y) = self.map_point(tx, ty)?;
-        self.guard.perform(
+        self.act(
             &Action::Drag {
                 from_x,
                 from_y,
@@ -1603,9 +1885,9 @@ impl DesktopSession {
                 )));
             }
             // The step before may have opened a menu or a dialog; this one should find it.
-            if index > 0 && tool != WAIT_TOOL {
-                self.invalidate_probe();
-                self.settle(str_arg(args, "window"));
+            let window = str_arg(args, "window");
+            if index > 0 && tool != WAIT_TOOL && !self.is_settled(window) {
+                self.settle(window);
             }
             let reply = self.call(tool, arguments);
             let what = reply.content.trim_end_matches('.').to_string();
@@ -1617,10 +1899,12 @@ impl DesktopSession {
             lines.push(format!("{}. {}: {what}", index + 1, tool));
         }
         self.batching = false;
-        self.invalidate_probe();
-        let settled = self.settle(str_arg(args, "window"));
-        if let Some(hash) = &settled {
-            self.last_hash = Some(hash.clone());
+        // A last step that was a wait has left the window settled already.
+        let window = str_arg(args, "window");
+        if !self.is_settled(window)
+            && let Some(hash) = self.settle(window)
+        {
+            self.last_hash = Some(hash);
         }
         if let Some(extra) = stopped {
             return Ok(DesktopReply {
@@ -1644,6 +1928,7 @@ impl DesktopSession {
 
     fn close(&mut self, title: Option<&str>) -> Result<DesktopReply, ControlError> {
         let window = self.pick(title)?;
+        self.invalidate_probe();
         self.guard.close_window(window.id)?;
         Ok(self.done(format!("Asked \"{}\" to close", window.title), title))
     }
@@ -1864,8 +2149,8 @@ impl DesktopSession {
                     image: None,
                     extra: json!({"app_pid": pid, "app": path.display().to_string()}),
                 };
-                let _ = self.wait_for_screen(Some(&title));
-                self.look_after(&mut reply, Some(&title));
+                let _ = self.wait_for_screen(Some(&title), WAIT_FOR_SCREEN, true);
+                self.look_after(&mut reply);
                 return Ok(reply);
             }
             let exited = self
@@ -2701,6 +2986,156 @@ mod tests {
         let blind = s.call("press_key", &json!({"keys": "tab"}));
         assert!(blind.ok && blind.image.is_none(), "{}", blind.content);
         assert!(s.prompt().contains("call ui_tree or screenshot again"));
+    }
+
+    #[test]
+    fn a_screen_that_never_stops_changing_is_given_up_on_by_the_deadline() {
+        let (mut s, fake, _dir) = session(true);
+        fake.set_animating(true);
+        let started = Instant::now();
+        let wait = s.call("wait_for_screen", &json!({"timeout_ms": 500}));
+        let took = started.elapsed();
+        assert!(!wait.ok, "{}", wait.content);
+        assert_eq!(
+            wait.content,
+            "timed out: the screen was still changing after 0.5 seconds. Take a screenshot to see what it shows"
+        );
+        assert_eq!(wait.extra, json!({}), "failed replies keep their shape");
+        assert!(
+            took >= Duration::from_millis(500) && took < Duration::from_millis(1000),
+            "{took:?}"
+        );
+        // Without a timeout of its own it is the default, well short of the 15 seconds
+        // it used to be.
+        let started = Instant::now();
+        assert!(!s.call("wait_for_screen", &json!({})).ok);
+        let took = started.elapsed();
+        assert!(
+            took >= WAIT_FOR_SCREEN && took < WAIT_FOR_SCREEN + Duration::from_secs(1),
+            "{took:?}"
+        );
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_captured_is_reported_at_once() {
+        let (mut s, fake, _dir) = session(true);
+        assert!(s.call("screenshot", &json!({})).ok);
+        fake.fail_captures(Some("the screen could not be read"));
+        let captures = fake.captures();
+        let started = Instant::now();
+        let wait = s.call("wait_for_screen", &json!({}));
+        let took = started.elapsed();
+        assert!(!wait.ok);
+        assert!(
+            wait.content.contains("the screen could not be read"),
+            "{}",
+            wait.content
+        );
+        assert!(took < Duration::from_millis(200), "{took:?}");
+        assert_eq!(fake.captures() - captures, 1);
+        assert!(
+            !s.call("wait_for_screen", &json!({"window": "mail"})).ok,
+            "nor is a window that is not approved waited for"
+        );
+        // An action was still done, so it succeeds, without a picture and without going
+        // on trying to take one.
+        let captures = fake.captures();
+        let click = s.call("click", &json!({"x": 50, "y": 60}));
+        assert!(click.ok && click.image.is_none(), "{}", click.content);
+        assert_eq!(s.probe_window(None), None);
+        assert_eq!(fake.captures() - captures, 2);
+    }
+
+    #[test]
+    fn a_change_soon_after_a_click_is_in_the_picture_it_returns() {
+        let (mut s, fake, _dir) = session(true);
+        // A backend that would answer from a kept frame for longer than settling takes.
+        fake.keep_frames(Duration::from_secs(5));
+        let before = s.call("screenshot", &json!({})).image.unwrap();
+        fake.change_after_click(Duration::from_millis(50));
+        let click = s.call("click", &json!({"x": 50, "y": 60}));
+        assert!(click.ok, "{}", click.content);
+        let shown = click.image.unwrap();
+        assert_ne!(shown.hash, before.hash);
+        std::thread::sleep(Duration::from_millis(50));
+        fake.keep_frames(Duration::ZERO);
+        let later = s.call("screenshot", &json!({})).image.unwrap();
+        assert_eq!(shown.bytes, later.bytes, "the picture shows the end result");
+    }
+
+    #[test]
+    fn a_click_on_a_still_window_and_the_probes_around_it_take_three_captures() {
+        let (mut s, fake, _dir) = session(true);
+        assert!(s.call("screenshot", &json!({})).ok);
+        std::thread::sleep(PROBE_REUSE);
+        let captures = fake.captures();
+        // What the supervisor does around an action, and at the end of the step.
+        let before = s.probe_window(None);
+        let click = s.call("click", &json!({"x": 50, "y": 60}));
+        let after = s.probe_window(None);
+        let stuck = s.probe_hash();
+        assert!(click.ok && click.image.is_some(), "{}", click.content);
+        assert_eq!(fake.captures() - captures, 3);
+        assert_eq!(click.extra["timing"]["captures"], 2);
+        assert!(click.extra["timing"]["settle_ms"].as_u64() >= Some(80));
+        assert!(before.is_some() && before == after && after == stuck);
+        // The step is over, so the next look is a new one.
+        std::thread::sleep(PROBE_REUSE);
+        assert!(s.probe_hash().is_some());
+        assert_eq!(fake.captures() - captures, 4);
+        // What was seen before an action never answers for after it, even when the
+        // action failed on the way.
+        s.act(
+            &Action::Key {
+                combo: "win+r".into(),
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(s.probe_hash().is_some());
+        assert_eq!(fake.captures() - captures, 5);
+        // A batch that ends with a wait does not wait again after it.
+        let captures = fake.captures();
+        let batch = s.call(
+            "desktop_batch",
+            &json!({"actions": [
+                {"tool": "press_key", "arguments": {"keys": "tab"}},
+                {"tool": "wait_for_screen", "arguments": {}},
+            ]}),
+        );
+        assert!(batch.ok && batch.image.is_some(), "{}", batch.content);
+        assert_eq!(fake.captures() - captures, 2);
+    }
+
+    #[test]
+    fn a_window_that_was_already_moving_is_not_waited_for_as_long() {
+        let (mut s, fake, _dir) = session(true);
+        fake.set_animating(true);
+        assert!(s.call("screenshot", &json!({})).ok);
+        std::thread::sleep(PROBE_REUSE);
+        // The window changed between the screenshot and the look before the click.
+        assert!(s.probe_window(None).is_some());
+        let captures = fake.captures();
+        let started = Instant::now();
+        assert!(s.settle(None).is_some());
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(400), "{took:?}");
+        assert!(
+            fake.captures() - captures >= 2,
+            "frames newer than the action"
+        );
+        // Once it is still it is waited for as usual again.
+        fake.set_animating(false);
+        assert!(s.settle(None).is_some());
+        assert_eq!(s.moving, None);
+        fake.set_animating(true);
+        let started = Instant::now();
+        assert!(s.settle(None).is_some());
+        let took = started.elapsed();
+        assert!(
+            took > Duration::from_millis(500) && took < Duration::from_millis(1000),
+            "{took:?}"
+        );
     }
 
     #[test]
