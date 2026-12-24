@@ -2,6 +2,9 @@
 //! across the steps of a run, `memory_search` answers from memory, the first touch of a
 //! path and the start of a new criterion bring their records, and the run cap holds.
 
+mod support;
+
+use makingrest_core::finish_audit::AUDIT_MARK;
 use makingrest_core::stuck::StuckConfig;
 use makingrest_core::{
     Event, EventKind, InMemoryEventLog, MemoryCapture, Services, SupervisorSettings, start_run,
@@ -99,7 +102,7 @@ fn run(
     let ctx = ToolContext::new(dir.to_path_buf());
     let mut log = InMemoryEventLog::new();
     let mut tasks = TaskStore::in_memory().unwrap();
-    let mut model = ReactiveModel::from_json(rules).unwrap();
+    let mut model = ReactiveModel::from_json(&support::with_audit_rule(rules)).unwrap();
     {
         let services = Services {
             model: &mut model,
@@ -119,11 +122,18 @@ fn run(
         start_run(services, run_id, contract, &[], settings(context_window)).unwrap();
     }
     Ran {
-        fired: model.fired().to_vec(),
+        fired: model
+            .fired()
+            .iter()
+            .filter(|r| *r != support::AUDIT_RULE)
+            .cloned()
+            .collect(),
         events: log.events().to_vec(),
         systems: model
             .requests()
             .iter()
+            // The finish audit is made outside the conversation, so it has none.
+            .filter(|r| !r.messages[0].text().starts_with(AUDIT_MARK))
             .map(|r| {
                 assert_eq!(r.messages[0].role, Role::System);
                 r.messages[0].text()

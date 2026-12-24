@@ -30,6 +30,9 @@ fn shown(out: &Output) -> String {
     )
 }
 
+/// Exit code of a run the model finished with nothing to prove it: no checks here.
+const NEEDS_REVIEW: Option<i32> = Some(8);
+
 #[test]
 fn a_run_migrates_a_v2_store_and_claims_its_folder_records() {
     let base = tempfile::tempdir().unwrap();
@@ -60,7 +63,7 @@ fn a_run_migrates_a_v2_store_and_claims_its_folder_records() {
         ],
         state.path(),
     );
-    assert!(out.status.success(), "{}", shown(&out));
+    assert_eq!(out.status.code(), NEEDS_REVIEW, "{}", shown(&out));
     let stderr = String::from_utf8_lossy(&out.stderr);
     let identity = ProjectIdentity::resolve(&work);
     assert!(

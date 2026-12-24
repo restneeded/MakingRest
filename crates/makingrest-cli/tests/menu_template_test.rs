@@ -48,6 +48,9 @@ fn finish_script(work: &Path, steps: usize) -> String {
     format!("fake:{}", script.display())
 }
 
+/// Exit code of a run the model finished with nothing to prove it: no checks here.
+const NEEDS_REVIEW: Option<i32> = Some(8);
+
 #[test]
 fn a_run_pins_the_menu_snapshot_and_resume_keeps_it() {
     let work = tempfile::tempdir().unwrap();
@@ -70,7 +73,7 @@ fn a_run_pins_the_menu_snapshot_and_resume_keeps_it() {
         ],
         state.path(),
     );
-    assert!(out.status.success(), "{}", shown(&out));
+    assert_eq!(out.status.code(), NEEDS_REVIEW, "{}", shown(&out));
 
     let run_id = only_run_id(state.path());
     let snapshot = state
@@ -92,14 +95,14 @@ fn a_run_pins_the_menu_snapshot_and_resume_keeps_it() {
 
     // Resume without a flag: the snapshot stays authoritative.
     let resumed = makingrest(&["resume", "--run", &run_id, "--quiet"], state.path());
-    assert!(resumed.status.success(), "{}", shown(&resumed));
+    assert_eq!(resumed.status.code(), NEEDS_REVIEW, "{}", shown(&resumed));
     let still: Value = serde_json::from_str(&fs::read_to_string(&snapshot).unwrap()).unwrap();
     assert_eq!(still["name"], "Default menu");
 
     // Deleting the saved template later still leaves this run's pinned copy intact.
     fs::remove_file(&saved).unwrap();
     let resumed = makingrest(&["resume", "--run", &run_id, "--quiet"], state.path());
-    assert!(resumed.status.success(), "{}", shown(&resumed));
+    assert_eq!(resumed.status.code(), NEEDS_REVIEW, "{}", shown(&resumed));
     assert!(snapshot.is_file());
 
     // Removing the run's snapshot is a typed failure with a concrete fix.
@@ -161,7 +164,7 @@ fn a_missing_template_at_start_or_on_resume_is_a_typed_failure() {
         ],
         state.path(),
     );
-    assert!(out.status.success(), "{}", shown(&out));
+    assert_eq!(out.status.code(), NEEDS_REVIEW, "{}", shown(&out));
     let run_id = only_run_id(state.path());
     let failed = makingrest(
         &[

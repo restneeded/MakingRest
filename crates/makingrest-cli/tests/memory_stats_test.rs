@@ -28,6 +28,9 @@ fn shown(out: &Output) -> String {
     )
 }
 
+/// Exit code of a run the model finished with nothing to prove it: no checks here.
+const NEEDS_REVIEW: Option<i32> = Some(8);
+
 #[test]
 fn memory_stats_prints_numbers_for_a_state_folder() {
     let work = tempfile::tempdir().unwrap();
@@ -58,7 +61,7 @@ fn memory_stats_prints_numbers_for_a_state_folder() {
             ],
             state.path(),
         );
-        assert!(out.status.success(), "{}", shown(&out));
+        assert_eq!(out.status.code(), NEEDS_REVIEW, "{}", shown(&out));
     }
 
     let out = makingrest(&["memory", "stats"], state.path());

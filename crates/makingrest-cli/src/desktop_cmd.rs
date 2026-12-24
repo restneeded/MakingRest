@@ -824,7 +824,8 @@ pub fn cmd_drive(args: DriveArgs) -> Result<ExitCode, String> {
             )
         })
         .collect();
-    let finished = matches!(report.outcome, Outcome::Finished { .. });
+    // The demo has no checks of its own: what the helper received is looked at here.
+    let finished = matches!(report.outcome, Outcome::NeedsReview { .. });
     println!(
         "the helper received: {}",
         received

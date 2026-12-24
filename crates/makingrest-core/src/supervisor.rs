@@ -2,9 +2,11 @@
 //!
 //! The model gets the Phase 1 tools plus `verify` (run the checks now) and `memory_note`
 //! (save a note). When the run has desktop access, it also gets the desktop tools from
-//! `crate::desktop`, and their screenshots are shown to the model in the next message. Its `finish` call is only a claim: the supervisor runs every open check
-//! and the run ends as verified only when all of them pass. A run with no checks ends on
-//! `finish`, as in Phase 1, and is reported as finished rather than verified.
+//! `crate::desktop`, and their screenshots are shown to the model in the next message. Its `finish` call is only a claim: the supervisor reruns every check,
+//! and when they pass a finish audit in a fresh context (`crate::finish_audit`) matches
+//! everything the goal asks for to a result of the run. Only then does the run end as
+//! verified. A run with no checks, or with something only the person can confirm, ends as
+//! needing review. An executor's run has no audit: its planner looks at the work.
 //!
 //! Along the way the supervisor:
 //!
@@ -35,6 +37,7 @@ use crate::delegate::{
 use crate::desktop::{DesktopSession, DesktopSettings, ScreenImage};
 use crate::draft::Draft;
 use crate::eventlog::{Event, EventKind, EventLog, EventLogError};
+use crate::finish_audit::{self, Audit, Catalog, NEEDS_PERSON};
 use crate::inbox;
 use crate::memory_glue::{
     self, BRIEF_RECORDS, CARRY_TOKENS, CaptureState, CarryInput, Ctx, GOAL_RECORDS, GOAL_TOKENS,
@@ -42,16 +45,17 @@ use crate::memory_glue::{
     TOUCHED_STEPS, carry_block, curate_checkpoint, curate_run_end, injected_event, memory_note,
 };
 use crate::parallel::{self, ChildSummary, ExecutorLaunch, Launcher, LogTail, PARALLEL_TOOL};
-use crate::replay::{replay, unanswered_calls};
+use crate::replay::{png_data_url, replay, unanswered_calls};
 use crate::stuck::{EXECUTOR_LADDER, Ladder, Rung, StuckConfig, StuckSignal, StuckState};
 use crate::tokens::{compaction_threshold, estimate_request};
 use crate::usage::{TokenTotals, totals_from_events};
-use crate::worktree::{file_hash, largest_since, tree_hash, tree_size};
+use crate::worktree::{file_hash, largest_since, newest_change, tree_hash, tree_size};
 use makingrest_control::StopSignal;
 use makingrest_goal::{
-    GoalContract, RunStatus, StoreError, TaskStatus, TaskStore, Verdict, Verifier, add_worktree,
-    apply_patch, changed_files, commit_checkpoint, diff as git_diff, diff_commits, init_repo,
-    is_git_repo, patch_is_applied, remove_worktree, repo_root, rollback_to, run_verifier, snapshot,
+    GoalContract, Proof, Requirement, RequirementStatus, RunStatus, StoreError, TaskStatus,
+    TaskStore, Verdict, Verifier, add_worktree, apply_patch, changed_files, commit_checkpoint,
+    diff as git_diff, diff_commits, init_repo, is_git_repo, patch_is_applied, remove_worktree,
+    repo_root, rollback_to, run_verifier, snapshot,
 };
 use makingrest_memory::Verdict as AttemptVerdict;
 use makingrest_memory::{
@@ -85,6 +89,15 @@ type CoupledPairs = Vec<(Vec<String>, Vec<String>)>;
 pub const VERIFY_TOOL: &str = "verify";
 pub const NOTE_TOOL: &str = "memory_note";
 pub const SEARCH_TOOL: &str = "memory_search";
+/// Claims the finish audit sends back for more work before the person is asked instead.
+const AUDIT_REJECTIONS: u32 = 2;
+/// Audits made without a claim, because every check passed.
+const EARLY_AUDITS: u32 = 2;
+/// Most characters of evidence shown to the audit, and most pictures.
+const AUDIT_CHARS: usize = 60_000;
+const AUDIT_PICTURES: usize = 2;
+/// What the model is told when the audit found something unproven.
+const SHOW_IT: &str = "Do what is left, then show each of these with a result from after your last file change: a command that succeeds, log output, a screenshot, or a test of the real thing, whichever it needs. Commands an executor ran count. Edits, notes, and your summary are not evidence. If one cannot be done or shown here, call finish again and say why: the person then decides.";
 /// After this many replies in a row with no tool call, the run ends.
 const MAX_IDLE_REPLIES: u32 = 2;
 const NUDGE: &str = "Your last reply had no tool call. Use a tool to make progress, or call finish with a short summary if you believe the goal is met.";
@@ -393,13 +406,19 @@ fn default_research() -> bool {
 /// How a supervised run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// Every check passed. `summary` is the model's claim, or a note from the runtime.
+    /// Every check passed, and the finish audit matched everything the goal asks for to
+    /// evidence. `summary` is the model's claim, or a note from the runtime.
     Verified {
         summary: String,
     },
-    /// The model called finish on a run with no checks.
+    /// An executor called finish on work with no checks. Its planner looks at the result.
     Finished {
         summary: String,
+    },
+    /// The model called finish, but nothing proves all of what the goal asks for. `report`
+    /// is written for the person, who accepts the run or resumes it.
+    NeedsReview {
+        report: String,
     },
     StepBudgetExhausted,
     WallClockExhausted,
@@ -429,6 +448,7 @@ impl Outcome {
         match self {
             Outcome::Verified { .. } => "verified",
             Outcome::Finished { .. } => "finished",
+            Outcome::NeedsReview { .. } => "needs_review",
             Outcome::StepBudgetExhausted => "step_budget",
             Outcome::WallClockExhausted => "wall_clock",
             Outcome::ModelStopped { .. } => "model_stopped",
@@ -444,7 +464,7 @@ impl Outcome {
             Outcome::Verified { summary } | Outcome::Finished { summary } => Some(summary),
             Outcome::ModelStopped { last_text } => Some(last_text),
             Outcome::ModelFailed { message } => Some(message),
-            Outcome::Stuck { report } => Some(report),
+            Outcome::Stuck { report } | Outcome::NeedsReview { report } => Some(report),
             Outcome::ContextExhausted { detail, .. } => Some(detail),
             Outcome::Stopped { reason } => Some(reason),
             Outcome::StepBudgetExhausted | Outcome::WallClockExhausted => None,
@@ -455,6 +475,7 @@ impl Outcome {
         match self {
             Outcome::Verified { .. } => RunStatus::Verified,
             Outcome::Finished { .. } => RunStatus::Finished,
+            Outcome::NeedsReview { .. } => RunStatus::NeedsReview,
             Outcome::Stuck { .. } => RunStatus::Stuck,
             Outcome::ModelFailed { .. } => RunStatus::Failed,
             Outcome::StepBudgetExhausted
@@ -624,6 +645,10 @@ struct RunState {
     /// Check lists already refused once for passing before any work; the planner meant them.
     #[serde(default)]
     passing_checks_allowed: Vec<String>,
+    /// Claims the finish audit has sent back since the person last said something.
+    audit_rejections: u32,
+    /// Audits made without a claim since then.
+    early_audits: u32,
     /// Records already put in front of the model in this conversation. A briefing does
     /// not show them again until a compaction starts the conversation over.
     #[serde(default)]
@@ -778,7 +803,8 @@ fn system_prompt(workdir: &Path, planner: bool) -> String {
          Operating system: {}. The shell tool runs {shell}.\n\n\
          {how}\n\
          Calls that do not depend on each other, such as reading several files, go in one reply: the runtime runs them together. Keep the text of a reply to a line or two on what you are doing next; your work is in the calls.\n\
-         The goal comes with checks that the runtime runs itself. Calling finish is a claim that the goal is met: the runtime then runs every open check, and the run only ends when they all pass. If a check fails you will see its output, and you {failing}. You can run the checks at any time with the verify tool.\n\
+         The goal comes with checks that the runtime runs itself. Calling finish is a claim that the goal is met: the runtime then reruns every check, and the run only ends when they all pass. If a check fails you will see its output, and you {failing}. You can run the checks at any time with the verify tool.\n\
+         When the goal comes with a list of what it asks for, finishing also takes proof: an audit that sees the goal and this run's results, but none of your reasoning, matches each item to a result from after the last file change. So test the finished work, the real thing where the goal names it, and only then call finish.\n\
          {MEMORY_FRAMING}\n\
          The runtime refuses an exact repeat of an approach that memory is confident does not work. When that happens, try something different.\n\
          When you learn something worth keeping, such as a fix that worked, a cheat fact about this game (offsets, signatures, engine, anti-cheat), a recipe step, or something that does not work, save it with memory_note. To look up what memory knows about something, such as how this project runs its tests or a game's offsets, signatures, and crashes, use memory_search.\n\
@@ -858,7 +884,7 @@ fn runtime_specs(with_checks: bool) -> Vec<ToolSpec> {
     if with_checks {
         specs.push(ToolSpec {
             name: VERIFY_TOOL.into(),
-            description: "Run the goal's open checks now and see which pass. If every check passes, the run ends as done.".into(),
+            description: "Run the goal's open checks now and see which pass. If every check passes and the run's results show everything the goal asks for, the run ends as done.".into(),
             parameters: json!({"type": "object", "properties": {}, "additionalProperties": false}),
         });
     }
@@ -902,7 +928,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Whether a call starts a shell command as a background job instead of running it.
-fn starts_job(name: &str, args: &Value) -> bool {
+pub(crate) fn starts_job(name: &str, args: &Value) -> bool {
     name == "shell" && args["background"] == true
 }
 
@@ -931,7 +957,7 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> &'a str {
 
 /// A short readable description of a tool call. It doubles as the memory context for
 /// failures of that call, so it is kept stable for the same call.
-fn describe_call(name: &str, args: &Value) -> String {
+pub(crate) fn describe_call(name: &str, args: &Value) -> String {
     match name {
         // Failures are matched by this text, so a job's start must not read like a run
         // of its command.
@@ -1612,6 +1638,18 @@ impl std::ops::DerefMut for ModelSlot<'_> {
     }
 }
 
+/// What the finish audit found.
+enum Gate {
+    /// Every check passed and every requirement has evidence.
+    Proven,
+    /// Something the model can still do or show is left.
+    Unmet(String),
+    /// What is left is for the person.
+    Review(String),
+    /// The person stopped the run during the audit.
+    Stopped,
+}
+
 struct Supervisor<'a> {
     model: ModelSlot<'a>,
     reflector: Option<&'a mut dyn ModelProvider>,
@@ -1706,7 +1744,7 @@ struct Supervisor<'a> {
 pub fn start_run(
     services: Services<'_>,
     run_id: &str,
-    contract: GoalContract,
+    mut contract: GoalContract,
     images: &[GoalImage],
     settings: SupervisorSettings,
 ) -> Result<SupervisedReport, SupervisorError> {
@@ -1716,6 +1754,9 @@ pub fn start_run(
     // An executor's run shares the planner's folder, and the planner already keeps it
     // marked as live.
     let child = settings.executor_of.is_some();
+    if !child {
+        contract.ensure_requirements();
+    }
     let _live = inbox::mark_live(settings.run_dir.as_deref().filter(|_| !child));
     let settings_json =
         serde_json::to_value(&settings).map_err(|e| SupervisorError::Setup(e.to_string()))?;
@@ -1733,6 +1774,10 @@ pub fn start_run(
         EventKind::RunStarted,
         json!({
             "goal": sup.contract.goal,
+            // The complete machine-readable start data lets a damaged task store be
+            // rebuilt without flattening visual checks or desktop/workbench settings.
+            "contract": serde_json::to_value(&sup.contract).unwrap_or(Value::Null),
+            "settings": settings_json,
             "model": sup.model.name(),
             "workdir": sup.ctx.workdir.display().to_string(),
             "os": std::env::consts::OS,
@@ -1837,11 +1882,15 @@ pub fn start_run(
 
     let mut early = None;
     if !sup.contract.criteria.is_empty() {
+        let (changed_at, round) = sup.before_checks();
         let (all, report) = sup.verify("start", false)?;
         if all {
-            early = Some(Outcome::Verified {
-                summary: "Every check already passed before the first step.".into(),
-            });
+            early = sup.end_if_proven(
+                "start",
+                "Every check already passed before the first step.",
+                changed_at,
+                round,
+            )?;
         } else {
             sup.pending_notes.push(format!(
                 "Before you started, the runtime ran the checks.\n{report}"
@@ -1920,7 +1969,8 @@ pub fn resume_run(
         .map_or(0, |dir| inbox::pending(dir).len());
     // A run that ended done, resumed with no message, is one the person wants carried on:
     // it goes on rather than ending again as soon as its checks pass.
-    let reopened = record.status.is_done() && queued == 0;
+    let reopened =
+        (record.status.is_done() || record.status == RunStatus::NeedsReview) && queued == 0;
     let carry_on = queued > 0 || reopened;
     if settings.run_dir.as_deref().is_some_and(inbox::is_live) {
         return Err(SupervisorError::Setup(format!(
@@ -1935,6 +1985,8 @@ pub fn resume_run(
     if let Some(secs) = max_wall_secs {
         contract.max_wall_secs = secs;
     }
+    // A run from before the ledger gets one now.
+    let derived = settings.executor_of.is_none() && contract.ensure_requirements();
     let mut state: RunState = serde_json::from_value(record.state.clone()).unwrap_or_default();
     if settings.game_id.is_some() && settings.game_id != state.game_id {
         state.game_id = if settings.game_id.as_deref() == Some("none") {
@@ -1951,6 +2003,10 @@ pub fn resume_run(
         // A person has had a look. Give the ladder a fresh start.
         state.ladder.reset();
     }
+    if carry_on {
+        state.audit_rejections = 0;
+        state.early_audits = 0;
+    }
     let mut sup = Supervisor::new(services, run_id, contract, settings, state);
     sup.update_active_target()?;
     sup.maybe_inject_game_brief(GAME_BRIEF_TOKENS)?;
@@ -1958,7 +2014,7 @@ pub fn resume_run(
     sup.messages = replayed.messages;
     sup.steps = replayed.steps;
     sup.session_step_base = replayed.steps;
-    if max_steps.is_some() {
+    if max_steps.is_some() || derived {
         // Keep the new limit for later resumes too.
         let stored = serde_json::to_value(&sup.contract)
             .map_err(|e| SupervisorError::Setup(e.to_string()))?;
@@ -1984,6 +2040,12 @@ pub fn resume_run(
             "target_hash": sup.state.target_hash,
         }),
     )?;
+    if derived {
+        sup.event(
+            EventKind::Requirements,
+            json!({"action": "derived", "requirements": sup.contract.requirements}),
+        )?;
+    }
     for call in &replayed.interrupted {
         sup.answer(
             sup.steps,
@@ -1998,43 +2060,51 @@ pub fn resume_run(
     prune_screenshots(&mut sup.messages);
     sup.settle_interrupted_delegation()?;
     let open_claim = sup.tasks.open_claim(run_id)?;
-    let mut early = None;
-    if sup.contract.criteria.is_empty() {
-        if let Some(claim) = &open_claim {
-            sup.tasks.settle_claim(claim.id, "accepted")?;
-            if !carry_on {
-                early = Some(Outcome::Finished {
-                    summary: claim.summary.clone(),
-                });
-            }
-        }
-    } else {
-        let (all, report) = sup.verify("resume", true)?;
-        if let Some(claim) = &open_claim {
-            sup.tasks
-                .settle_claim(claim.id, if all { "accepted" } else { "rejected" })?;
-        }
-        if all && !carry_on {
-            early = Some(Outcome::Verified {
-                summary: open_claim.map_or_else(
-                    || "Every check passed when the run was resumed.".to_string(),
-                    |c| c.summary,
-                ),
-            });
-        } else if !reopened {
-            sup.pending_notes.push(format!(
-                "This run was stopped and has now been resumed. The runtime ran the checks again.\n{report}"
-            ));
+    let has_checks = !sup.contract.criteria.is_empty();
+    let (changed_at, round) = sup.before_checks();
+    let mut all = true;
+    if has_checks {
+        let (passed, report) = sup.verify("resume", true)?;
+        all = passed;
+        sup.pending_notes.push(if reopened {
+            format!("The runtime ran the checks again.\n{report}")
         } else {
-            sup.pending_notes
-                .push(format!("The runtime ran the checks again.\n{report}"));
-        }
+            format!(
+                "This run was stopped and has now been resumed. The runtime ran the checks again.\n{report}"
+            )
+        });
     }
+    // The kill may have come between a claim and its verdict. It is settled now, as it
+    // would have been then, unless the person has asked for more since.
+    let early = match open_claim {
+        Some(claim) if !all => {
+            sup.tasks.settle_claim(claim.id, "rejected")?;
+            None
+        }
+        Some(claim) if carry_on => {
+            sup.tasks.settle_claim(claim.id, "superseded")?;
+            None
+        }
+        Some(claim) => sup.settle_by_audit(claim.id, claim.summary, changed_at, round)?,
+        None if has_checks && all && !carry_on => sup.end_if_proven(
+            "resume",
+            "Every check passed when the run was resumed.",
+            changed_at,
+            round,
+        )?,
+        None => None,
+    };
     if reopened {
         sup.pending_notes.push(format!(
             "The person resumed this run after it ended as {}, so they want it carried on. Look over the goal and the work as it stands: finish what is left undone, fix what is wrong or weak, and finish again when the work is truly done.",
             record.status.as_str()
         ));
+        if record.status == RunStatus::NeedsReview
+            && let Some(why) = &record.detail
+        {
+            sup.pending_notes
+                .push(format!("What was left for the person to review:\n{why}"));
+        }
     }
     if early.is_none() {
         sup.flush_notes()?;
@@ -2401,6 +2471,9 @@ impl<'a> Supervisor<'a> {
             self.memory_events(events)?;
         }
         self.answering_person = true;
+        // The goal has moved, so the audit's patience starts over.
+        self.state.audit_rejections = 0;
+        self.state.early_audits = 0;
         self.save()
     }
 
@@ -2624,9 +2697,13 @@ impl<'a> Supervisor<'a> {
     fn goal_message(&self) -> Result<String, SupervisorError> {
         let tasks = self.tasks.tasks(&self.run_id)?;
         let mut text = format!("Goal: {}\n\n", self.contract.goal);
-        if tasks.is_empty() {
+        if tasks.is_empty() && self.contract.requirements.is_empty() {
             text.push_str(
                 "There are no automatic checks for this goal, so the run ends when you call finish.",
+            );
+        } else if tasks.is_empty() {
+            text.push_str(
+                "There are no automatic checks for this goal, so the person reviews the result after you call finish.",
             );
         } else {
             text.push_str("Checks. The run ends only when every one of these passes:");
@@ -2636,6 +2713,18 @@ impl<'a> Supervisor<'a> {
                     TaskStatus::Verified => "passed",
                 };
                 text.push_str(&format!("\n{}. {} [{status}]", task.id, task.description));
+            }
+        }
+        let ledger = self.tasks.requirements(&self.run_id)?;
+        if !ledger.is_empty() {
+            text.push_str("\n\nWhat the goal asks for, and what shows that each is met:");
+            for item in ledger {
+                text.push_str(&format!(
+                    "\n- {} [{}, needs {}]",
+                    item.requirement.text,
+                    item.status.as_str(),
+                    item.requirement.proof.describe()
+                ));
             }
         }
         Ok(text)
@@ -3219,7 +3308,12 @@ impl<'a> Supervisor<'a> {
         let timeout = Duration::from_secs(self.settings.verify_timeout_secs);
         for criterion in self.state.capture.criteria_to_confirm() {
             if criterion == 0 {
-                let done = matches!(outcome, Outcome::Verified { .. } | Outcome::Finished { .. });
+                let done = matches!(
+                    outcome,
+                    Outcome::Verified { .. }
+                        | Outcome::Finished { .. }
+                        | Outcome::NeedsReview { .. }
+                );
                 holds.insert(0, done);
                 continue;
             }
@@ -5103,7 +5197,12 @@ impl<'a> Supervisor<'a> {
                 let _ = remove_worktree(&top, Path::new(tree));
             }
         }
-        if self.tasks.run(&open.run_id)?.is_some() {
+        // One that had already ended keeps its outcome: the kill came after it.
+        if self
+            .tasks
+            .run(&open.run_id)?
+            .is_some_and(|r| r.status == RunStatus::Running)
+        {
             self.tasks.set_run_status(
                 &open.run_id,
                 RunStatus::Stopped,
@@ -5133,31 +5232,32 @@ impl<'a> Supervisor<'a> {
             self.answer(step, call, false, &result.content, json!({}))?;
             return Ok(None);
         };
-        let content = if self.contract.criteria.is_empty() {
-            format!("finished: {summary}")
-        } else {
+        let content = if !self.contract.criteria.is_empty() {
             "claim received. The runtime is running the checks now.".to_string()
+        } else if self.audited() {
+            "claim received. The runtime is matching it to the run's results now.".to_string()
+        } else {
+            format!("finished: {summary}")
         };
         let seq = self.answer(step, call, true, &content, json!({"claim": true}))?;
         let claim_id = self.tasks.record_claim(&self.run_id, step, seq, &summary)?;
         Ok(Some((claim_id, summary)))
     }
 
-    /// Settles a `finish` claim. With no checks it is accepted as is. Otherwise every open
-    /// check runs, and only a full pass ends the run.
+    /// Settles a `finish` claim. Every check runs again, and once they all pass the finish
+    /// audit decides. With neither checks nor an audit it is accepted as is.
     fn check_claim(
         &mut self,
         claim_id: u64,
         summary: String,
     ) -> Result<Option<Outcome>, SupervisorError> {
+        let (changed_at, round) = self.before_checks();
         if self.contract.criteria.is_empty() {
-            self.tasks.settle_claim(claim_id, "accepted")?;
-            return Ok(Some(Outcome::Finished { summary }));
+            return self.settle_by_audit(claim_id, summary, changed_at, round);
         }
-        let (all, report) = self.verify("claim", false)?;
+        let (all, report) = self.verify("claim", true)?;
         if all {
-            self.tasks.settle_claim(claim_id, "accepted")?;
-            return Ok(Some(Outcome::Verified { summary }));
+            return self.settle_by_audit(claim_id, summary, changed_at, round);
         }
         self.tasks.settle_claim(claim_id, "rejected")?;
         self.pending_notes.push(format!(
@@ -5172,11 +5272,301 @@ impl<'a> Supervisor<'a> {
         call: &ToolCall,
     ) -> Result<Option<Outcome>, SupervisorError> {
         self.log_call(step, call)?;
-        let (all, report) = self.verify("tool", false)?;
+        let (changed_at, round) = self.before_checks();
+        let (all, report) = self.verify("tool", true)?;
         self.answer(step, call, true, &report, json!({}))?;
-        Ok(all.then(|| Outcome::Verified {
-            summary: "Every check passed when the model ran verify.".into(),
+        if !all {
+            return Ok(None);
+        }
+        self.end_if_proven(
+            "verify",
+            "Every check passed when the model ran verify.",
+            changed_at,
+            round,
+        )
+    }
+
+    /// Whether this run's end is held to the requirement ledger. An executor's is not: it
+    /// does one piece of the goal, and its planner looks at the work.
+    fn audited(&self) -> bool {
+        self.settings.executor_of.is_none()
+    }
+
+    /// When the files last changed and where the log stands, taken before the checks run,
+    /// since a check may write files of its own.
+    fn before_checks(&self) -> (u64, u64) {
+        let changed_at = if self.audited() {
+            newest_change(&self.ctx.workdir, self.settings.run_dir.as_deref())
+        } else {
+            0
+        };
+        (changed_at, self.log.len())
+    }
+
+    /// Settles a claim whose checks, if there are any, all passed. This is the only way a
+    /// claim ends a run.
+    fn settle_by_audit(
+        &mut self,
+        claim_id: u64,
+        summary: String,
+        changed_at: u64,
+        round: u64,
+    ) -> Result<Option<Outcome>, SupervisorError> {
+        let has_checks = !self.contract.criteria.is_empty();
+        if !self.audited() {
+            self.tasks.settle_claim(claim_id, "accepted")?;
+            return Ok(Some(if has_checks {
+                Outcome::Verified { summary }
+            } else {
+                Outcome::Finished { summary }
+            }));
+        }
+        let why = match self.audit_finish("claim", Some(&summary), changed_at, round)? {
+            // The claim stays open, so a resume settles it.
+            Gate::Stopped => return Ok(Some(Self::stopped())),
+            Gate::Proven => {
+                self.tasks.settle_claim(claim_id, "accepted")?;
+                return Ok(Some(Outcome::Verified { summary }));
+            }
+            Gate::Unmet(why) if self.state.audit_rejections < AUDIT_REJECTIONS => {
+                self.state.audit_rejections += 1;
+                self.tasks.settle_claim(claim_id, "rejected")?;
+                self.pending_notes.push(format!(
+                    "You called finish, but the run's results do not show all of what the goal asks for, so the run goes on.\n{why}\n\n{SHOW_IT}"
+                ));
+                return Ok(None);
+            }
+            Gate::Unmet(why) | Gate::Review(why) => why,
+        };
+        self.tasks.settle_claim(claim_id, "needs_review")?;
+        Ok(Some(Outcome::NeedsReview {
+            report: format!("{summary}\n\nNot proven, so this needs your review:\n{why}"),
         }))
+    }
+
+    /// Ends the run, without a claim, when every check passed and the audit finds the rest
+    /// of the goal shown too. Otherwise the model is told what is not and goes on.
+    fn end_if_proven(
+        &mut self,
+        trigger: &str,
+        summary: &str,
+        changed_at: u64,
+        round: u64,
+    ) -> Result<Option<Outcome>, SupervisorError> {
+        let verified = Outcome::Verified {
+            summary: summary.to_string(),
+        };
+        if !self.audited() {
+            return Ok(Some(verified));
+        }
+        let waits = self
+            .contract
+            .requirements
+            .iter()
+            .any(|r| r.proof == Proof::UserConfirmation);
+        if waits || self.state.early_audits >= EARLY_AUDITS {
+            self.pending_notes.push(
+                "Every check passes. Call finish once everything the goal asks for is done and shown by a result from after your last file change.".into(),
+            );
+            return Ok(None);
+        }
+        self.state.early_audits += 1;
+        match self.audit_finish(trigger, None, changed_at, round)? {
+            Gate::Stopped => Ok(Some(Self::stopped())),
+            Gate::Proven => Ok(Some(verified)),
+            Gate::Unmet(why) | Gate::Review(why) => {
+                self.pending_notes.push(format!(
+                    "Every check passes, but the run's results do not show all of what the goal asks for.\n{why}\n\n{SHOW_IT}"
+                ));
+                Ok(None)
+            }
+        }
+    }
+
+    /// Matches every requirement to a result of the run, in a fresh context, and records
+    /// where each stands. Every audit judges all of them again.
+    fn audit_finish(
+        &mut self,
+        trigger: &str,
+        claim: Option<&str>,
+        changed_at: u64,
+        round: u64,
+    ) -> Result<Gate, SupervisorError> {
+        let requirements = self.contract.requirements.clone();
+        let mut catalog = Catalog::new(changed_at, round);
+        self.log.scan_from(0, &mut |event| {
+            catalog.note(event);
+            true
+        })?;
+        let window = self
+            .settings
+            .context_window
+            .unwrap_or_else(|| self.model.capabilities().context_window as usize);
+        // Half the window, at four characters a token.
+        catalog.trim(window.saturating_mul(2).min(AUDIT_CHARS));
+
+        let mut data = json!({"step": self.steps, "action": "audit", "trigger": trigger});
+        let mut problem = None;
+        let provable = requirements
+            .iter()
+            .any(|r| r.proof != Proof::UserConfirmation);
+        let nothing_to_show = catalog.is_empty();
+        let audit = if !provable || nothing_to_show {
+            finish_audit::all_open(
+                &requirements,
+                "the run has no result from after the last file change that could show it",
+            )
+        } else {
+            let Some((reply, usage)) = self.ask_audit(claim, &requirements, &catalog)? else {
+                return Ok(Gate::Stopped);
+            };
+            data["replied"] = json!(reply.is_ok());
+            data["usage"] = usage;
+            reply
+                .and_then(|text| finish_audit::judge(&text, &requirements, &catalog))
+                .unwrap_or_else(|error| {
+                    data["error"] = json!(error);
+                    problem = Some(format!("The finish audit did not work: {error}"));
+                    finish_audit::all_open(&requirements, "the finish audit did not work")
+                })
+        };
+        data["items"] = audit
+            .findings
+            .iter()
+            .map(|f| {
+                json!({
+                    "id": f.id,
+                    "status": f.status.as_str(),
+                    "note": f.note,
+                    "evidence_event": f.event,
+                })
+            })
+            .collect();
+        data["missing"] = json!(audit.missing);
+        data["totals"] = json!(self.state.tokens);
+        self.event(EventKind::Requirements, data)?;
+        for f in &audit.findings {
+            self.tasks
+                .set_requirement(&self.run_id, f.id, f.status, Some(&f.note), f.event)?;
+        }
+
+        if let Some(problem) = problem {
+            return Ok(Gate::Review(problem));
+        }
+        let Audit { findings, missing } = audit;
+        let mut lines = Vec::new();
+        let mut unmet = !missing.is_empty();
+        for (finding, requirement) in findings.iter().zip(&requirements) {
+            if finding.status == RequirementStatus::Open {
+                unmet |= finding.note != NEEDS_PERSON;
+                lines.push(format!("- {}: {}", requirement.text, finding.note));
+            }
+        }
+        lines.extend(
+            missing
+                .iter()
+                .map(|m| format!("- {m}: asked for, and nothing shows it")),
+        );
+        let has_checks = !self.contract.criteria.is_empty();
+        if !has_checks {
+            lines.push("- The goal has no automatic checks.".into());
+        }
+        let why = lines.join("\n");
+        Ok(if unmet && !nothing_to_show {
+            Gate::Unmet(why)
+        } else if lines.is_empty() && !requirements.is_empty() {
+            Gate::Proven
+        } else {
+            Gate::Review(why)
+        })
+    }
+
+    /// The audit's one model call: the run's own model, with no tools and none of the
+    /// conversation. Gives the reply or why there is none, with the usage to log, or None
+    /// when the person stopped the run meanwhile.
+    #[allow(clippy::type_complexity)]
+    fn ask_audit(
+        &mut self,
+        claim: Option<&str>,
+        requirements: &[Requirement],
+        catalog: &Catalog,
+    ) -> Result<Option<(Result<String, String>, Value)>, SupervisorError> {
+        let mut message = Message::user(finish_audit::prompt(
+            &self.contract.goal,
+            &self.state.person_messages,
+            requirements,
+            claim,
+            catalog,
+        ));
+        if self.model.capabilities().images
+            && !self.text_only
+            && requirements.iter().any(|r| r.proof == Proof::Screenshot)
+        {
+            for (label, file) in catalog.pictures(AUDIT_PICTURES) {
+                if let Ok(bytes) = std::fs::read(&file) {
+                    message
+                        .content
+                        .push(ContentPart::Text(format!("The picture of [{label}]:")));
+                    message
+                        .content
+                        .push(ContentPart::ImageUrl(png_data_url(&bytes)));
+                }
+            }
+        }
+        let mut messages = vec![message];
+        if let Some(limit) = self.image_limit {
+            fit_images(&mut messages, limit);
+        }
+        let request = ModelRequest {
+            messages,
+            tools: Vec::new(),
+        };
+        let budget = Budget {
+            max_steps: self.contract.max_steps,
+            max_wall: self.max_wall(),
+        };
+        let signals: Vec<StopSignal> = self
+            .stop
+            .iter()
+            .cloned()
+            .chain(self.desktop.as_deref().map(|d| d.stop_signal().clone()))
+            .collect();
+        let stop = move || signals.iter().any(StopSignal::is_stopped);
+        self.model.require_tool_calls(false);
+        // Streamed, so a slow reply is not cut off as a quiet connection, but not shown:
+        // it is not a step of the run.
+        let mut draft = Draft::new(None, self.steps);
+        let reply = complete_with_retry(
+            &mut *self.model,
+            &request,
+            &mut *self.log,
+            self.steps,
+            self.session_start,
+            budget,
+            &stop,
+            Some(&mut draft),
+        )?;
+        let response = match reply {
+            Ok(response) => response,
+            Err(_) if self.stop_requested() => return Ok(None),
+            Err(error) => return Ok(Some((Err(error.to_string()), Value::Null))),
+        };
+        let cost = response
+            .usage
+            .and_then(|u| u.cost_at(self.model.capabilities().price));
+        let usage = response.usage.map_or(Value::Null, |u| {
+            self.state
+                .tokens
+                .add(u.prompt_tokens, u.completion_tokens, u.cached_tokens);
+            self.state.tokens.add_cost(cost);
+            json!({
+                "prompt_tokens": u.prompt_tokens,
+                "completion_tokens": u.completion_tokens,
+                "cached_tokens": u.cached_tokens,
+                "cost_micros": cost,
+            })
+        });
+        Ok(Some((Ok(response.message.text()), usage)))
     }
 
     /// Runs the checks. Checks that already passed are skipped unless `include_verified`
@@ -8916,7 +9306,7 @@ mod tests {
         };
         let report = run_shy(&mut h, &mut shy);
         assert!(
-            matches!(report.outcome, Outcome::Finished { .. }),
+            matches!(report.outcome, Outcome::NeedsReview { .. }),
             "{report:?}"
         );
         assert_eq!(shy.refused, 1);
@@ -8942,7 +9332,7 @@ mod tests {
         };
         let report = run_shy(&mut h, &mut shy);
         assert!(
-            matches!(report.outcome, Outcome::Finished { .. }),
+            matches!(report.outcome, Outcome::NeedsReview { .. }),
             "{report:?}"
         );
         assert_eq!(shy.refused, 1);
@@ -8961,7 +9351,7 @@ mod tests {
             refused: 0,
         };
         let report = run_shy(&mut h2, &mut again);
-        assert!(matches!(report.outcome, Outcome::Finished { .. }));
+        assert!(matches!(report.outcome, Outcome::NeedsReview { .. }));
         assert_eq!(again.refused, 0);
     }
 
@@ -9277,7 +9667,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(report.outcome, Outcome::Finished { .. }),
+            matches!(report.outcome, Outcome::NeedsReview { .. }),
             "{report:?}"
         );
         assert_eq!(model.refused, 1);
@@ -9774,12 +10164,47 @@ mod tests {
         json!({"tool_calls": [{"name": name, "arguments": arguments}]})
     }
 
+    /// A check that passes once `file` exists, in the shell the tools use.
+    fn path_exists_check(file: &str) -> String {
+        if cfg!(windows) {
+            format!("if (Test-Path {file}) {{ exit 0 }} else {{ exit 1 }}")
+        } else {
+            format!("test -f {file}")
+        }
+    }
+
+    /// A finish audit that finds everything the goal asks for in the first check.
+    fn audit_passes() -> Value {
+        audit((1..=6).map(
+            |id| json!({"id": id, "met": true, "evidence": ["C1"], "why": "the check shows it"}),
+        ))
+    }
+
+    /// A finish audit reply with these entries.
+    fn audit(entries: impl IntoIterator<Item = Value>) -> Value {
+        let entries: Vec<Value> = entries.into_iter().collect();
+        json!({"text": json!({"requirements": entries, "missing": []}).to_string()})
+    }
+
+    fn assert_needs_review(report: &SupervisedReport, summary: &str) {
+        let Outcome::NeedsReview { report: text } = &report.outcome else {
+            panic!("{report:?}");
+        };
+        assert!(text.starts_with(summary), "{text}");
+        assert!(text.contains("needs your review"), "{text}");
+    }
+
     /// A check that passes once `done.txt` exists, in the shell the tools use.
     fn file_exists_check() -> String {
+        path_exists_check("done.txt")
+    }
+
+    /// Makes the second of two file checks pass while breaking the first.
+    fn swap_check_files() -> String {
         if cfg!(windows) {
-            "if (Test-Path done.txt) { exit 0 } else { exit 1 }".into()
+            "Set-Content -NoNewline -Path b.txt -Value b; Remove-Item -Path a.txt".into()
         } else {
-            "test -f done.txt".into()
+            "printf b > b.txt && rm a.txt".into()
         }
     }
 
@@ -9792,6 +10217,7 @@ mod tests {
             call("finish", json!({"summary": "done already"})),
             call("write_file", json!({"path": "done.txt", "content": "yes"})),
             call("finish", json!({"summary": "created done.txt"})),
+            audit_passes(),
         ]));
         let report = h.start(&mut model, contract, settings());
         assert_eq!(
@@ -9834,6 +10260,331 @@ mod tests {
         let checkpoints = h.tasks.checkpoints("run-1").unwrap();
         assert_eq!(checkpoints.len(), 2);
         assert_eq!(checkpoints[1].task, Some(1));
+    }
+
+    /// Plays a script, and answers a finish audit by naming the first result in its list
+    /// whose line has `cite` in it for every requirement, as a trusting auditor would.
+    struct Citing {
+        inner: FakeModel,
+        cite: &'static str,
+        audits: Vec<ModelRequest>,
+    }
+
+    impl Citing {
+        fn new(steps: Value, cite: &'static str) -> Self {
+            Self {
+                inner: script(steps),
+                cite,
+                audits: Vec::new(),
+            }
+        }
+    }
+
+    impl ModelProvider for Citing {
+        fn name(&self) -> &str {
+            "citing"
+        }
+        fn capabilities(&self) -> makingrest_models::Capabilities {
+            self.inner.capabilities()
+        }
+        fn complete(
+            &mut self,
+            request: &ModelRequest,
+        ) -> Result<makingrest_models::ModelResponse, makingrest_models::ModelError> {
+            let text = request.messages[0].text();
+            if !text.starts_with(finish_audit::AUDIT_MARK) {
+                return self.inner.complete(request);
+            }
+            self.audits.push(request.clone());
+            let label = text
+                .lines()
+                .find(|l| l.starts_with('[') && l.contains(self.cite))
+                .and_then(|l| l[1..].split(']').next())
+                .unwrap_or("E0");
+            let reply =
+                audit((1..=6).map(|id| json!({"id": id, "met": true, "evidence": [label]})));
+            script(json!([reply])).complete(request)
+        }
+    }
+
+    /// A goal with a check, and a condition the check does not show.
+    fn server_goal() -> GoalContract {
+        let mut contract = GoalContract::new(
+            "create done.txt with sv_allowcslua 0 on the server",
+            20,
+            600,
+        );
+        contract.add_command(file_exists_check(), 0);
+        contract
+    }
+
+    fn ledger(h: &Harness) -> Vec<RequirementStatus> {
+        let items = h.tasks.requirements("run-1").unwrap();
+        items.iter().map(|i| i.status).collect()
+    }
+
+    #[test]
+    fn a_finish_with_an_unmet_requirement_is_sent_back_until_a_result_shows_it() {
+        let mut h = Harness::new();
+        let unproven = audit([
+            json!({"id": 1, "met": true, "evidence": ["C1"]}),
+            json!({"id": 2, "met": false, "evidence": [], "why": "the server was never started"}),
+        ]);
+        let mut model = script(json!([
+            call("write_file", json!({"path": "done.txt", "content": "yes"})),
+            call("finish", json!({"summary": "all done, trust me"})),
+            unproven,
+            call("shell", json!({"command": "echo sv_allowcslua is 0"})),
+            call("finish", json!({"summary": "played on the server"})),
+            audit_passes(),
+        ]));
+        let report = h.start(&mut model, server_goal(), settings());
+        assert_eq!(
+            report.outcome,
+            Outcome::Verified {
+                summary: "played on the server".into()
+            }
+        );
+
+        // The audit saw the goal, the claim, and the results, and nothing else.
+        let request = &model.requests()[2];
+        assert_eq!(request.messages.len(), 1);
+        assert!(request.tools.is_empty());
+        let asked = request.messages[0].text();
+        assert!(asked.starts_with(finish_audit::AUDIT_MARK));
+        assert!(asked.contains("sv_allowcslua 0 on the server (needs a live test)"));
+        assert!(asked.contains("its claim, not evidence:\nall done, trust me"));
+        assert!(asked.contains("[C1] check run by the runtime"), "{asked}");
+        // The model was told what is missing, and the second claim was judged afresh.
+        let told = user_texts(&model, 3).join("\n");
+        assert!(told.contains("the server was never started"), "{told}");
+        assert!(told.contains("so the run goes on"), "{told}");
+        let audits = h.events(EventKind::Requirements);
+        assert_eq!(audits.len(), 2);
+        assert_eq!(audits[0]["items"][1]["status"], "open");
+        assert_eq!(audits[1]["items"][1]["status"], "met");
+        assert_eq!(ledger(&h), [RequirementStatus::Met; 2]);
+    }
+
+    #[test]
+    fn a_requirement_that_stays_unproven_ends_the_run_for_review() {
+        let mut h = Harness::new();
+        let mut steps = vec![call(
+            "write_file",
+            json!({"path": "done.txt", "content": "yes"}),
+        )];
+        for _ in 0..=AUDIT_REJECTIONS {
+            steps.push(call(
+                "finish",
+                json!({"summary": "there is no server here"}),
+            ));
+            steps.push(audit([
+                json!({"id": 1, "met": true, "evidence": ["C1"]}),
+                json!({"id": 2, "met": false, "why": "never tried"}),
+            ]));
+        }
+        let mut model = script(Value::Array(steps));
+        let report = h.start(&mut model, server_goal(), settings());
+        assert_needs_review(&report, "there is no server here");
+        let detail = report.outcome.detail().unwrap();
+        assert!(
+            detail.contains("sv_allowcslua 0 on the server: never tried"),
+            "{detail}"
+        );
+        assert!(!detail.contains("no automatic checks"), "{detail}");
+        let run = h.tasks.run("run-1").unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::NeedsReview);
+        assert_eq!(h.events(EventKind::RunEnded)[0]["end"], "needs_review");
+        assert_eq!(
+            ledger(&h),
+            [RequirementStatus::Met, RequirementStatus::Open]
+        );
+    }
+
+    #[test]
+    fn a_run_without_checks_is_never_verified_even_when_the_audit_is_happy() {
+        let mut h = Harness::new();
+        let mut model = Citing::new(
+            json!([
+                call("write_file", json!({"path": "done.txt", "content": "yes"})),
+                call("shell", json!({"command": "echo it is there"})),
+                call("finish", json!({"summary": "made it"})),
+            ]),
+            "echo it is there",
+        );
+        let goal = GoalContract::new("create done.txt", 20, 600);
+        let report = h.start(&mut model, goal, settings());
+        assert_needs_review(&report, "made it");
+        assert_eq!(model.audits.len(), 1);
+        // What was shown is kept, so the person sees the checks are all that lack.
+        assert_eq!(ledger(&h), [RequirementStatus::Met]);
+        assert!(
+            report
+                .outcome
+                .detail()
+                .unwrap()
+                .contains("no automatic checks")
+        );
+    }
+
+    #[test]
+    fn a_result_from_before_the_last_change_is_no_evidence() {
+        let run = |last: Value| {
+            let mut h = Harness::new();
+            let sleep = if cfg!(windows) {
+                "Start-Sleep -Milliseconds 50"
+            } else {
+                "sleep 0.05"
+            };
+            let mut model = Citing::new(
+                json!([
+                    call("write_file", json!({"path": "done.txt", "content": "one"})),
+                    call("shell", json!({"command": "echo tested on the server"})),
+                    call("shell", json!({"command": sleep})),
+                    last,
+                    call("finish", json!({"summary": "tested"})),
+                ]),
+                "echo tested on the server",
+            );
+            let report = h.start(&mut model, server_goal(), settings());
+            let listed = model.audits[0].messages[0].text();
+            (
+                matches!(report.outcome, Outcome::Verified { .. }),
+                listed.contains("echo tested on the server"),
+            )
+        };
+        assert_eq!(
+            run(call("read_file", json!({"path": "done.txt"}))),
+            (true, true)
+        );
+        // The same run with an edit after the test: the test has to be run again.
+        let edit = call("write_file", json!({"path": "done.txt", "content": "two"}));
+        assert_eq!(run(edit), (false, false));
+    }
+
+    #[test]
+    fn checks_that_already_pass_do_not_end_a_run_that_was_asked_for_more() {
+        let mut h = Harness::new();
+        fs_write(&h.path("done.txt"), "old");
+        let mut model = script(json!([
+            audit([json!({"id": 1, "met": true, "evidence": ["C1"]})]),
+            call("shell", json!({"command": "echo sv_allowcslua is 0"})),
+            call("finish", json!({"summary": "now it is"})),
+            audit_passes(),
+        ]));
+        let report = h.start(&mut model, server_goal(), settings());
+        assert!(
+            matches!(&report.outcome, Outcome::Verified { summary } if summary == "now it is"),
+            "{report:?}"
+        );
+        let told = user_texts(&model, 1).join("\n");
+        assert!(told.contains("Every check passes, but"), "{told}");
+    }
+
+    #[test]
+    fn a_claim_cut_off_before_its_audit_is_audited_when_the_run_resumes() {
+        let mut h = Harness::new();
+        let mut model = script(json!([]));
+        let goal = GoalContract::new("create done.txt", 20, 600);
+        h.start(&mut model, goal, settings());
+        // As if the process had died right after the model called finish.
+        h.tasks.record_claim("run-1", 1, 1, "I made it").unwrap();
+        let report = h.resume(&mut script(json!([])), None);
+        assert_needs_review(&report, "I made it");
+        assert!(h.tasks.open_claim("run-1").unwrap().is_none());
+        let run = h.tasks.run("run-1").unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::NeedsReview);
+        assert_eq!(ledger(&h), [RequirementStatus::Open]);
+
+        // Resumed again with nothing said, it is carried on with what was left.
+        let mut model = script(json!([]));
+        h.resume(&mut model, None);
+        let told = user_texts(&model, 0).join("\n");
+        assert!(told.contains("after it ended as needs_review"), "{told}");
+        assert!(told.contains("What was left for the person"), "{told}");
+    }
+
+    #[test]
+    fn the_person_can_accept_a_run_without_proof_and_the_ledger_says_so() {
+        let mut h = Harness::new();
+        let mut model = script(json!([call("finish", json!({"summary": "looks right"}))]));
+        let goal = GoalContract::new("create done.txt", 20, 600);
+        let report = h.start(&mut model, goal, in_run_dir(&h));
+        assert_needs_review(&report, "looks right");
+        let dir = h.path("rd");
+        let accept = |h: &mut Harness| crate::accept_run(&mut h.tasks, &mut h.log, "run-1", &dir);
+
+        let live = inbox::mark_live(Some(&dir));
+        let error = accept(&mut h).unwrap_err().to_string();
+        assert!(error.contains("running right now"), "{error}");
+        drop(live);
+
+        let before = replay(h.log.events(), &Message::system("")).elapsed;
+        let open = accept(&mut h).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(ledger(&h), [RequirementStatus::Accepted]);
+        let run = h.tasks.run("run-1").unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::Finished);
+        assert!(run.detail.unwrap().starts_with("Accepted by the person."));
+        let ended = h.events(EventKind::RunEnded);
+        assert_eq!(ended.len(), 2);
+        assert_eq!(ended[1]["end"], "finished");
+        assert_eq!(ended[1]["accepted_by"], "person");
+        assert_eq!(ended[1]["steps"], ended[0]["steps"]);
+        // Deciding later does not use up the run's time.
+        assert_eq!(replay(h.log.events(), &Message::system("")).elapsed, before);
+        assert!(accept(&mut h).is_err());
+    }
+
+    fn two_checks_with_one_newly_broken(final_call: &str) -> Vec<(u64, String, bool)> {
+        let mut h = Harness::new();
+        fs_write(&h.path("a.txt"), "a");
+        let mut contract = GoalContract::new("both files must exist", 20, 600);
+        contract.add_command(path_exists_check("a.txt"), 0);
+        contract.add_command(path_exists_check("b.txt"), 0);
+        let mut model = script(json!([
+            call("shell", json!({"command": swap_check_files()})),
+            call(final_call, json!({"summary": "both done"})),
+        ]));
+        h.start(&mut model, contract, settings());
+        h.events(EventKind::Verification)
+            .into_iter()
+            .map(|event| {
+                (
+                    event["task"].as_u64().unwrap(),
+                    event["trigger"].as_str().unwrap().to_string(),
+                    event["passed"] == true,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn finish_reruns_a_previously_verified_check() {
+        let checks = two_checks_with_one_newly_broken("finish");
+        assert_eq!(
+            checks,
+            vec![
+                (1, "start".into(), true),
+                (2, "start".into(), false),
+                (1, "claim".into(), false),
+                (2, "claim".into(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn explicit_verify_reruns_a_previously_verified_check() {
+        let checks = two_checks_with_one_newly_broken("verify");
+        assert_eq!(
+            checks,
+            vec![
+                (1, "start".into(), true),
+                (2, "start".into(), false),
+                (1, "tool".into(), false),
+                (2, "tool".into(), true),
+            ]
+        );
     }
 
     #[test]
@@ -9934,6 +10685,7 @@ mod tests {
             // Outside the approved window: refused, and the refusal is logged.
             call("click", json!({"x": 5000, "y": 5000})),
             call("finish", json!({"summary": "typed it"})),
+            audit_passes(),
         ]));
         let report = h.start_on_desktop(&mut model, contract, &mut desktop, &mut judge);
         assert_eq!(
@@ -10003,7 +10755,7 @@ mod tests {
             call("finish", json!({"summary": "done"})),
         ]));
         let report = h.start(&mut model, GoalContract::new("write", 5, 60), settings());
-        assert!(matches!(report.outcome, Outcome::Finished { .. }));
+        assert!(matches!(report.outcome, Outcome::NeedsReview { .. }));
         assert!(!h.path("half.txt").exists());
         let results = h.events(EventKind::ToolResult);
         assert_eq!(results[0]["truncated"], true);
@@ -10037,12 +10789,7 @@ mod tests {
         let mut h = Harness::new();
         let mut model = script(json!([call("finish", json!({"summary": "nothing to do"}))]));
         let report = h.start(&mut model, GoalContract::new("say hi", 5, 60), settings());
-        assert_eq!(
-            report.outcome,
-            Outcome::Finished {
-                summary: "nothing to do".into()
-            }
-        );
+        assert_needs_review(&report, "nothing to do");
         assert!(h.events(EventKind::Verification).is_empty());
     }
 
@@ -10238,12 +10985,7 @@ mod tests {
         steps.push(call("finish", json!({"summary": "gave up"})));
         let mut model = script(Value::Array(steps));
         let report = h.start(&mut model, contract, settings());
-        assert_eq!(
-            report.outcome,
-            Outcome::Finished {
-                summary: "gave up".into()
-            }
-        );
+        assert_needs_review(&report, "gave up");
 
         // The third identical attempt was refused, and the fourth was too.
         let refused: Vec<&Value> = h
@@ -10492,6 +11234,7 @@ mod tests {
         let write = call("write_file", json!({"path": "done.txt", "content": "yes"}));
         let mut steps = vec![write.clone(), write.clone(), write.clone(), write.clone()];
         steps.push(call("finish", json!({"summary": "written"})));
+        steps.push(audit_passes());
         let mut model = script(Value::Array(steps));
         let report = h.start(&mut model, contract, settings());
         assert!(matches!(report.outcome, Outcome::Verified { .. }));
@@ -10569,6 +11312,7 @@ mod tests {
         let mut model = script(json!([
             call("write_file", json!({"path": "done.txt", "content": "yes"})),
             call("finish", json!({"summary": "created done.txt"})),
+            audit_passes(),
         ]));
         let report = h.start(&mut model, contract, settings());
         assert!(matches!(report.outcome, Outcome::Verified { .. }));
@@ -10838,7 +11582,7 @@ mod tests {
             call("finish", json!({"summary": "done"})),
         ]));
         let report = h.start(&mut model, GoalContract::new(goal, 10, 600), in_run_dir(&h));
-        assert!(matches!(report.outcome, Outcome::Finished { .. }));
+        assert!(matches!(report.outcome, Outcome::NeedsReview { .. }));
         let compactions = h.events(EventKind::Compaction);
         assert_eq!(compactions.len(), 1, "{compactions:?}");
         assert_eq!(compactions[0]["reason"], "manual");
@@ -10918,7 +11662,7 @@ mod tests {
         s.compact_at_tokens = 75_000;
         let report = h.start(&mut model, GoalContract::new(goal, 30, 600), s);
         assert!(
-            matches!(report.outcome, Outcome::Finished { .. }),
+            matches!(report.outcome, Outcome::NeedsReview { .. }),
             "{report:?}"
         );
         assert!(h.events(EventKind::Compaction).is_empty());
@@ -11104,7 +11848,7 @@ mod tests {
         };
         let report = resume_run(services, "run-1", &events, tight, Some(10), None).unwrap();
         assert!(
-            matches!(report.outcome, Outcome::Finished { .. }),
+            matches!(report.outcome, Outcome::NeedsReview { .. }),
             "{report:?}"
         );
         assert!(h.events(EventKind::Compaction).is_empty());
@@ -11220,7 +11964,7 @@ mod tests {
             };
             let report = run_refusing(&mut h, &mut model);
             assert!(
-                matches!(report.outcome, Outcome::Finished { .. }),
+                matches!(report.outcome, Outcome::NeedsReview { .. }),
                 "{report:?}"
             );
             // Still on disk while the step was sent again, used up before the next one.
@@ -11332,7 +12076,7 @@ mod tests {
             GoalContract::new("tidy", 10, 600),
             in_run_dir(&h),
         );
-        assert!(matches!(report.outcome, Outcome::Finished { .. }));
+        assert!(matches!(report.outcome, Outcome::NeedsReview { .. }));
         // The first request could not have it. The second one did.
         assert!(!user_texts(&model, 0).iter().any(|t| t.contains("use tabs")));
         assert!(
@@ -11513,7 +12257,7 @@ mod tests {
         .unwrap();
         pressing.join().unwrap();
         assert!(
-            matches!(report.outcome, Outcome::Finished { .. }),
+            matches!(report.outcome, Outcome::NeedsReview { .. }),
             "{:?}",
             report.outcome
         );
@@ -11560,7 +12304,7 @@ mod tests {
         // Two text only replies in a row would stop the run, but the first one answered
         // the person.
         assert!(
-            matches!(report.outcome, Outcome::Finished { .. }),
+            matches!(report.outcome, Outcome::NeedsReview { .. }),
             "{:?}",
             report.outcome
         );
@@ -11631,7 +12375,7 @@ mod tests {
             GoalContract::new("make a thing", 10, 600),
             in_run_dir(&h),
         );
-        assert!(matches!(first.outcome, Outcome::Finished { .. }));
+        assert!(matches!(first.outcome, Outcome::NeedsReview { .. }));
 
         inbox::push(&h.path("rd"), "also write notes.txt").unwrap();
         let mut model = script(json!([
@@ -11642,12 +12386,7 @@ mod tests {
             call("finish", json!({"summary": "added notes"})),
         ]));
         let second = h.try_resume(&mut model, in_run_dir(&h)).unwrap();
-        assert_eq!(
-            second.outcome,
-            Outcome::Finished {
-                summary: "added notes".into()
-            }
-        );
+        assert_needs_review(&second, "added notes");
         assert!(h.path("notes.txt").exists());
         assert!(
             user_texts(&model, 0)
@@ -11666,6 +12405,7 @@ mod tests {
         let mut model = script(json!([
             call("write_file", json!({"path": "done.txt", "content": "x"})),
             call("finish", json!({"summary": "made it"})),
+            audit_passes(),
         ]));
         let first = h.start(&mut model, contract, in_run_dir(&h));
         assert!(
@@ -11678,6 +12418,7 @@ mod tests {
         let mut model = script(json!([
             call("write_file", json!({"path": "more.txt", "content": "more"})),
             call("finish", json!({"summary": "and more"})),
+            audit_passes(),
         ]));
         let again = h.try_resume(&mut model, in_run_dir(&h)).unwrap();
         assert!(
@@ -11702,6 +12443,7 @@ mod tests {
         let mut model = script(json!([
             call("write_file", json!({"path": "done.txt", "content": "x"})),
             call("finish", json!({"summary": "made it"})),
+            audit_passes(),
         ]));
         let first = h.start(&mut model, contract, in_run_dir(&h));
         assert!(matches!(first.outcome, Outcome::Verified { .. }));
@@ -11709,6 +12451,7 @@ mod tests {
         let mut model = script(json!([
             call("write_file", json!({"path": "b.txt", "content": "y"})),
             call("finish", json!({"summary": "made b"})),
+            audit_passes(),
         ]));
         let second = h.try_resume(&mut model, in_run_dir(&h)).unwrap();
         // The check still passes, but the model got to act on the message first.
@@ -11847,6 +12590,7 @@ mod tests {
                 json!({"task": "Create done.txt containing yes.", "step": 1})
             ),
             call("finish", json!({"summary": "done.txt is in place"})),
+            audit_passes(),
         ]))
     }
 
@@ -11871,7 +12615,10 @@ mod tests {
 
         // The planner plans and delegates; the executor runs the tools. While every
         // handoff succeeds the planner can read but never gets the tools that write.
-        for request in 0..planner.requests().len() {
+        // The last request is the finish audit, which has no tools at all.
+        let turns = planner.requests().len() - 1;
+        assert!(tool_names(&planner, turns).is_empty());
+        for request in 0..turns {
             let planner_tools = tool_names(&planner, request);
             assert!(planner_tools.contains(&"delegate".to_string()));
             assert!(planner_tools.contains(&"update_plan".to_string()));
@@ -12113,7 +12860,7 @@ mod tests {
             .set_run_status("run-1-x1", RunStatus::Running, None)
             .unwrap();
 
-        let mut next = script(json!([]));
+        let mut next = script(json!([audit_passes()]));
         let resumed = h.resume(&mut next, None);
         // The executor had made the file before the kill, so the resume finds it done.
         assert!(matches!(resumed.outcome, Outcome::Verified { .. }));
@@ -12286,7 +13033,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(report.outcome, Outcome::Finished { .. }),
+            matches!(report.outcome, Outcome::NeedsReview { .. }),
             "{:?}",
             report.outcome
         );
@@ -12405,7 +13152,7 @@ mod tests {
             let report =
                 start_run(services, "run-1", GoalContract::new("g", 10, 600), &[], s).unwrap();
             assert!(
-                matches!(report.outcome, Outcome::Finished { .. }),
+                matches!(report.outcome, Outcome::NeedsReview { .. }),
                 "{:?}",
                 report.outcome
             );
@@ -12514,7 +13261,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(report.outcome, Outcome::Finished { .. }),
+            matches!(report.outcome, Outcome::NeedsReview { .. }),
             "{:?}",
             report.outcome
         );
@@ -12667,7 +13414,7 @@ mod tests {
         ]));
         let report = run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
         assert!(
-            matches!(report.outcome, Outcome::Finished { .. }),
+            matches!(report.outcome, Outcome::NeedsReview { .. }),
             "{:?}",
             report.outcome
         );
@@ -12879,7 +13626,7 @@ mod tests {
         ]));
         let report = run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
         assert!(
-            matches!(report.outcome, Outcome::Finished { .. }),
+            matches!(report.outcome, Outcome::NeedsReview { .. }),
             "{:?}",
             report.outcome
         );
@@ -14052,7 +14799,7 @@ mod tests {
         ]));
         let report = run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
         assert!(
-            matches!(report.outcome, Outcome::Finished { .. }),
+            matches!(report.outcome, Outcome::NeedsReview { .. }),
             "{:?}",
             report.outcome
         );
@@ -14166,6 +14913,7 @@ mod tests {
             call("delegate", json!({"task": "Create done.txt."})),
             {"text": "Write yes into done.txt."},
             call("finish", json!({"summary": "done.txt is in place"})),
+            audit_passes(),
         ]));
         let mut executor = script(json!([
             call("ask_planner", json!({"question": "What goes in done.txt?"})),
@@ -14252,7 +15000,7 @@ mod tests {
         ]));
         let report = h.start_planning(&mut planner, &mut executor, contract);
         assert!(
-            matches!(report.outcome, Outcome::Finished { .. }),
+            matches!(report.outcome, Outcome::NeedsReview { .. }),
             "{:?}",
             report.outcome
         );
@@ -14308,7 +15056,7 @@ mod tests {
         };
         let report = start_run(services, "run-1", contract, &[], s).unwrap();
         assert!(
-            matches!(report.outcome, Outcome::Finished { .. }),
+            matches!(report.outcome, Outcome::NeedsReview { .. }),
             "{:?}",
             report.outcome
         );
@@ -14401,7 +15149,7 @@ mod tests {
         };
         let report = start_run(services, "run-1", contract, &[], s).unwrap();
         assert!(
-            matches!(report.outcome, Outcome::Finished { .. }),
+            matches!(report.outcome, Outcome::NeedsReview { .. }),
             "{:?}",
             report.outcome
         );

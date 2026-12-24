@@ -381,7 +381,9 @@ export class Timeline {
         return this.row(e, "milestone", ".good", `Resumed, session ${d.session ?? ""}`, h("div.text", `Model ${d.model || "?"} after ${d.steps ?? 0} steps`));
       case "run_ended": {
         const good = d.end === "verified" || d.end === "finished";
-        return this.row(e, "milestone", good ? ".good" : ".bad.problem", `${this.nested ? "Executor run" : "Run"} ended: ${String(d.end || "").replace(/_/g, " ")}`,
+        // One that needs a person's look did not fail, but belongs with what to look at.
+        const cls = good ? ".good" : d.end === "needs_review" ? ".problem" : ".bad.problem";
+        return this.row(e, "milestone", cls, `${this.nested ? "Executor run" : "Run"} ended: ${String(d.end || "").replace(/_/g, " ")}`,
           h("div.text", `${d.steps ?? 0} steps, ${d.tool_calls ?? 0} tool calls${d.detail ? `. ${d.detail}` : ""}`));
       }
       case "model_error":

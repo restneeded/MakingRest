@@ -7,6 +7,8 @@
 //! Memory off is what `[memory] enabled = false` gives a run: an empty store of its own
 //! and no capture, scan, or curation.
 
+mod support;
+
 use makingrest_core::stuck::StuckConfig;
 use makingrest_core::usage::{self, MemoryTokens};
 use makingrest_core::{
@@ -246,7 +248,8 @@ fn run_once(
     let mut log = InMemoryEventLog::new();
     let mut rules: Vec<serde_json::Value> = serde_json::from_str(&scenario.rules).unwrap();
     rules.insert(0, serde_json::from_str(REFLECT_NOOP).unwrap());
-    let mut model = ReactiveModel::from_json(&serde_json::to_string(&rules).unwrap())
+    let rules = support::with_audit_rule(&serde_json::to_string(&rules).unwrap());
+    let mut model = ReactiveModel::from_json(&rules)
         .unwrap()
         .with_estimated_usage();
     let mut contract = GoalContract::new(scenario.goal, 20, 600);

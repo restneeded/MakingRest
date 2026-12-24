@@ -118,7 +118,7 @@ The code is a Rust workspace under `crates`.
 * `makingrest-control` holds the `Desktop` trait, the Windows backend (capture, UI Automation, `SendInput`), the guard that keeps actions in approved windows, the stop hotkey, and an in memory desktop for tests.
 * `makingrest-app` is the desktop app: a Tauri 2 window with a small TypeScript front end in `ui`, the NSIS installer settings and hooks in `installer`, and `scripts/build-installer.ps1` to build it. New Run keeps advanced setup collapsed, Menus edits overlay templates, and System owns readiness and the DMA helper connection.
 * `makingrest-helper` is the small window that the drive demo and the headed tests type into.
-* `makingrest-cli` builds the `makingrest` program: `run`, `resume`, `log`, `runs`, `memory`, `debrief`, `providers`, `say`, `status`, and the desktop commands `windows`, `capture`, `drive`, `verify-visual`, and `stop`. Runs can pass `--mode`, `--game`, and `--no-workbench`.
+* `makingrest-cli` builds the `makingrest` program: `run`, `resume`, `accept`, `log`, `runs`, `memory`, `debrief`, `providers`, `say`, `status`, and the desktop commands `windows`, `capture`, `drive`, `verify-visual`, and `stop`. Runs can pass `--mode`, `--game`, and `--no-workbench`.
 * `makingrest-re` provides the model-facing binary analysis tools through direct Ghidra, dnSpyEx, capstone, Detect It Easy, and local PE/minidump readers.
 * `makingrest-workbench` builds `makingrest-wb`, the model-facing workbench helper: `payload`, `mem`, `ce`, `session`, `target`, `dump`, `goal`, `db`, `static`, `build`, `launch`, `verify`, `agent`, `dma`, and `mode`.
 * `makingrest-payload` resolves and lazily verifies the bundled tool manifest and install root.

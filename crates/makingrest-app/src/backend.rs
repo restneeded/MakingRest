@@ -525,8 +525,8 @@ pub fn launch(
 pub struct RunSummary {
     pub id: String,
     pub goal: String,
-    /// running, interrupted, verified, finished, stopped, stuck, failed, or the Phase 1
-    /// end reason for runs without a task store record.
+    /// running, interrupted, verified, finished, needs_review, stopped, stuck, failed, or
+    /// the Phase 1 end reason for runs without a task store record.
     pub status: String,
     pub detail: Option<String>,
     pub model: String,
@@ -964,6 +964,7 @@ impl FactsReader {
                         | "model_message"
                         | "memory"
                         | "compaction"
+                        | "requirements"
                         | "plan"
                 ) || (outer == "executor"
                     && matches!(
@@ -2625,6 +2626,8 @@ mod tests {
     fn deleting_a_run_removes_folders_executors_and_rows_but_keeps_memory() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path();
+        // Opened before the logs are written, as a run does, or it would rebuild them.
+        let mut tasks = TaskStore::open(&state.join(GOALS_DB)).unwrap();
         for id in ["run-a", "run-b"] {
             fs::create_dir_all(paths::run_dir(state, id)).unwrap();
             fs::write(
@@ -2642,7 +2645,6 @@ mod tests {
         .unwrap();
         fs::write(state.join(MEMORY_DB), b"memory").unwrap();
         fs::write(state.join("binary.db"), b"binary").unwrap();
-        let mut tasks = TaskStore::open(&state.join(GOALS_DB)).unwrap();
         let contract = makingrest_goal::GoalContract::new("g", 5, 60);
         for id in ["run-a", exec, "run-b"] {
             tasks
@@ -2686,6 +2688,8 @@ mod tests {
     fn clear_runs_removes_stopped_runs_and_skips_live_ones() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path();
+        // Opened before the logs are written, as a run does, or it would rebuild them.
+        let mut tasks = TaskStore::open(&state.join(GOALS_DB)).unwrap();
         for id in ["run-1", "run-2"] {
             fs::create_dir_all(paths::run_dir(state, id)).unwrap();
             fs::write(
@@ -2703,7 +2707,6 @@ mod tests {
         .unwrap();
         fs::write(state.join(MEMORY_DB), b"memory").unwrap();
         fs::write(state.join("binary.db"), b"binary").unwrap();
-        let mut tasks = TaskStore::open(&state.join(GOALS_DB)).unwrap();
         let contract = makingrest_goal::GoalContract::new("g", 5, 60);
         for id in ["run-1", exec, "run-2", "orphan-run"] {
             tasks

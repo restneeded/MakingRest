@@ -202,6 +202,88 @@ pub fn tree_size(root: &Path, max_files: usize) -> (usize, u64) {
     (files, bytes)
 }
 
+/// Folders and files a build, a test, or a run of the program writes. Writing one changes
+/// nothing that was being tested.
+const OUTPUT_DIRS: [&str; 5] = ["out", "bin", "obj", "logs", "coverage"];
+const OUTPUT_FILES: [&str; 24] = [
+    "log",
+    "tmp",
+    "obj",
+    "o",
+    "pdb",
+    "ilk",
+    "lib",
+    "a",
+    "exp",
+    "dll",
+    "so",
+    "exe",
+    "tlog",
+    "idb",
+    "png",
+    "jpg",
+    "jpeg",
+    "bmp",
+    "db",
+    "sqlite",
+    "db-wal",
+    "db-shm",
+    "db-journal",
+    "dmp",
+];
+
+/// When a file of the work under `root` was last changed, in milliseconds since the Unix
+/// epoch, or 0 for an empty folder. Build and tool folders, folders whose name starts with
+/// a dot, and files that are output are left out, and so is the folder `skip` lies in,
+/// which is where the run keeps its own data. Reads no content.
+pub fn newest_change(root: &Path, skip: Option<&Path>) -> u64 {
+    let now = std::time::SystemTime::now();
+    let full = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let root = full(root);
+    let skip = skip.map(full);
+    let mut newest = 0u64;
+    let mut files = 0usize;
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let path = entry.path();
+            if kind.is_dir() {
+                if !name.starts_with('.')
+                    && !SKIP_DIRS.contains(&name.as_str())
+                    && !OUTPUT_DIRS.contains(&name.as_str())
+                    && !skip.as_ref().is_some_and(|s| s.starts_with(&path))
+                {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+            if !kind.is_file() || extension.is_some_and(|e| OUTPUT_FILES.contains(&e.as_str())) {
+                continue;
+            }
+            files += 1;
+            if files > MAX_FILES {
+                return newest;
+            }
+            // A time in the future says nothing about when the file changed.
+            if let Ok(at) = entry.metadata().and_then(|m| m.modified())
+                && at <= now
+                && let Ok(since) = at.duration_since(UNIX_EPOCH)
+            {
+                newest = newest.max(since.as_millis() as u64);
+            }
+        }
+    }
+    newest
+}
+
 fn walk(root: &Path, dir: &Path, hasher: &mut Sha256, count: &mut usize) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -269,6 +351,32 @@ mod tests {
         assert_ne!(first, tree_hash(dir.path()));
         assert!(file_hash(&dir.path().join("a.txt")).is_some());
         assert!(file_hash(&dir.path().join("missing.txt")).is_none());
+    }
+
+    #[test]
+    fn the_newest_change_leaves_out_output_and_the_runs_own_data() {
+        use std::time::{Duration, SystemTime};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(newest_change(root, None), 0);
+        let put = |name: &str, at: SystemTime| {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let file = fs::File::create(&path).unwrap();
+            file.set_modified(at).unwrap();
+        };
+        let start = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let later = start + Duration::from_secs(60);
+        put("src/a.c", start);
+        for output in ["target/x.c", "Out/x.c", ".git/x", "game.LOG", "a.dll"] {
+            put(output, later);
+        }
+        put("state/runs/r1/notes.txt", later);
+        put("future.c", SystemTime::now() + Duration::from_secs(3600));
+        let run_dir = root.join("state/runs/r1");
+        assert_eq!(newest_change(root, Some(&run_dir)), 1_700_000_000_000);
+        put("src/b.c", later);
+        assert_eq!(newest_change(root, Some(&run_dir)), 1_700_000_060_000);
     }
 
     #[test]

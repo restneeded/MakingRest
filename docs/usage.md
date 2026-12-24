@@ -36,7 +36,7 @@ Options:
 * `--quiet` stops events being printed while the run goes.
 * `--window <title>`, `--process <exe>`, `--full-screen`, `--allow-control`, `--visual "<description>"`, and `--judge-model` are the desktop options. See [Seeing and driving the desktop](#seeing-and-driving-the-desktop).
 
-The run ends when every check passes, when the model calls `finish` on a run with no checks, when a budget runs out, when the model replies twice in a row without calling a tool, when the model keeps failing, or when the run is stuck and has tried everything on the escalation ladder. The exit code is 0 for verified or finished, 3 for stopped without finishing, 4 for a model error, 5 for stuck, 7 for stopped by you with the stop hotkey or `makingrest stop`, and 1 for a setup problem such as a missing key. When a run stops without finishing, the last line says how to resume it.
+The run ends when every check passes and every requirement of the goal is shown (see [What the goal asks for](#what-the-goal-asks-for)), when the model says it is done and something is left for you to judge, when a budget runs out, when the model replies twice in a row without calling a tool, when the model keeps failing, or when the run is stuck and has tried everything on the escalation ladder. The exit code is 0 for verified, 8 for needs review, 3 for stopped without finishing, 4 for a model error, 5 for stuck, 7 for stopped by you with the stop hotkey or `makingrest stop`, and 1 for a setup problem such as a missing key. When a run stops without finishing, the last line says how to resume it.
 
 ## Goals and checks
 
@@ -46,7 +46,7 @@ A check is a command that runs in the working folder, in the same shell the shel
 makingrest run --goal "Make the tests pass" --verify "cargo test" --model <provider>:<model> --workdir <project>
 ```
 
-The model's `finish` call is only a claim. When it calls `finish`, the runtime runs every open check. If one fails, the model sees the output and keeps working. The run ends as verified only when all of them pass. The model can also call `verify` to run the checks at any time. The checks run once before the first step too, and a goal whose checks already pass ends right away. A check failing then is expected, since the work is what makes it pass, so it is shown as not passing yet rather than as a failure. Memory still keeps it, so it learns what made the check pass and which attempts did not; a check that fails after the work has started is reported as a failure.
+The model's `finish` call is only a claim. When it calls `finish`, the runtime runs every check again. If one fails, the model sees the output and keeps working. The run ends as verified only when all of them pass and the finish audit, below, finds the rest of the goal shown too. The model can also call `verify` to run the checks at any time. The checks run once before the first step too, and a goal whose checks already pass, and show all it asks for, ends right away. A check failing then is expected, since the work is what makes it pass, so it is shown as not passing yet rather than as a failure. Memory still keeps it, so it learns what made the check pass and which attempts did not; a check that fails after the work has started is reported as a failure.
 
 A goal file has this shape:
 
@@ -59,6 +59,41 @@ A goal file has this shape:
   ]
 }
 ```
+
+### What the goal asks for
+
+Checks prove what they test, which is often less than the goal. So when a run starts, the runtime also splits the goal's own words into requirements, without a model: one for each sentence or list item, and one more for each condition inside a sentence, such as `clean /W4`, `sv_allowcslua 0`, or `map-change persistence`. Each names what can prove it:
+
+* `command`: a check or a command that succeeds. This is the default.
+* `live_test`: the real thing, tried while it runs. Used for a real server, a map change, a server or client variable, and the like.
+* `log`: log or console output.
+* `screenshot`: a visual check, or something seen on screen.
+* `user_confirmation`: only you can say. Used for questions, and for wishes such as "looks good".
+
+To write them yourself, add `requirements` to the goal file. They replace the ones read from the goal:
+
+```
+"requirements": [
+  {"text": "Builds clean at /W4", "kind": "constraint", "proof": "command"},
+  {"text": "Keeps working after a map change on the real server", "proof": "live_test"}
+]
+```
+
+When the model says it is done and the checks pass, a finish audit runs: one more call to the run's own model, in a fresh context with no tools. It sees the goal, the requirements, and the results of the run, and none of the model's reasoning; the finish summary goes in as a claim. For each requirement it names the results that show it. The runtime then checks each name itself: the result has to exist, to have succeeded, to be of the right kind, and to come from after the last change to the files. Edits, notes, and an executor's report are not evidence.
+
+* Everything shown, and the checks pass: the run ends as `verified`.
+* Something not shown: the model is told what, and goes on. After two such rejections the run ends as `needs_review`.
+* Only you can confirm what is left, the goal has no checks, or the audit itself failed: the run ends as `needs_review`. A run without checks never ends as verified.
+
+A run that needs review lists what was not proven. Resume it to have the model go on, or take it as it is:
+
+```
+makingrest accept --run <run id>
+```
+
+That ends the run as `finished`, and the ledger keeps what you accepted apart from what was proven. `makingrest status --run <run id>` shows each requirement and what proved it. An executor's run is not audited: it does one piece of the goal, and its planner checks the work.
+
+"After the last change" goes by the times of the files in the working folder. Build output, logs, pictures, and folders whose name starts with a dot do not count as changes. A file that was only deleted is not noticed.
 
 A visual check looks at an image and decides whether it shows something:
 
@@ -86,9 +121,9 @@ If a run is killed or stops, continue it with:
 makingrest resume --run <run id>
 ```
 
-Resume rebuilds the conversation from the event log and the run state from the task store. Any tool call that never got a result is answered as interrupted, so the model knows its effect is unknown. Then every check runs again, including ones that had passed, because the kill may have landed in the middle of a change. Steps already in the log are not taken again.
+Resume rebuilds the conversation from the event log and the run state from the task store. Any tool call that never got a result is answered as interrupted, so the model knows its effect is unknown. Then every check runs again, including ones that had passed, because the kill may have landed in the middle of a change. Steps already in the log are not taken again. The task store is integrity-checked before it opens; a malformed database is preserved, a verified clean backup is restored when available, and missing runs are rebuilt from their event logs. New logs retain the full contract and settings for exact recovery.
 
-Resume uses the model the run started with unless `--model` says otherwise. `--max-steps` and `--max-time` replace the budget for the whole run, counting what was already used. A run that ended as verified or finished can be resumed too: it does not end again because its checks still pass, and the model is told you want it carried on, to finish what is left, fix what is wrong or weak, and finish again when the work is truly done. A message (see `say` below) is the way to say what to do next. A run that got stuck can be resumed, after you have had a look, and its escalation ladder starts over.
+Resume uses the model the run started with unless `--model` says otherwise. `--max-steps` and `--max-time` replace the budget for the whole run, counting what was already used. A claim that was cut off before its audit is audited then. A run that ended as verified, finished, or needing review can be resumed too: it does not end again because its checks still pass, and the model is told you want it carried on, to finish what is left, fix what is wrong or weak, and finish again when the work is truly done. A message (see `say` below) is the way to say what to do next. A run that got stuck can be resumed, after you have had a look, and its escalation ladder starts over.
 
 ## A planner and an executor
 
@@ -398,7 +433,7 @@ Each run gets `runs/<run id>/events.jsonl` in that folder. The task store and ch
 {"seq":4,"at_ms":1796741068123,"kind":"tool_result","data":{"step":1,"id":"fake_1_0","name":"write_file","ok":true,"content":"wrote 5 bytes to hello.txt"}}
 ```
 
-Event kinds are `run_started`, `user_message`, `model_message`, `tool_call`, `tool_result`, `model_error`, `run_ended`, `run_resumed`, `verification`, `checkpoint`, `memory`, `stuck`, `compaction`, and `desktop`. A `desktop` event is written for every mouse or keyboard action and for every refusal, with the reason. Messages the runtime adds, such as check reports and memory briefings, are `user_message` events from `runtime`. A `model_message` includes any reasoning the model returned with the reply. Each line is written out before the next step, so the log is readable after the process is killed; it is forced onto the disk at once for starts, ends, resumes, checkpoints, and compactions, and otherwise at most every two seconds. Images attached with `--image` are logged by name and size only. Screenshots are saved as JPEG files, at the size the model saw, in `runs/<run id>/screens` and logged by path, so a resumed run shows the model the same pictures.
+Event kinds are `run_started`, `user_message`, `model_message`, `tool_call`, `tool_result`, `model_error`, `run_ended`, `run_resumed`, `verification`, `checkpoint`, `memory`, `stuck`, `compaction`, `requirements`, and `desktop`. A `requirements` event is written for every finish audit and when you accept a run. A `desktop` event is written for every mouse or keyboard action and for every refusal, with the reason. Messages the runtime adds, such as check reports and memory briefings, are `user_message` events from `runtime`. A `model_message` includes any reasoning the model returned with the reply. Each line is written out before the next step, so the log is readable after the process is killed; it is forced onto the disk at once for starts, ends, resumes, checkpoints, and compactions, and otherwise at most every two seconds. Images attached with `--image` are logged by name and size only. Screenshots are saved as JPEG files, at the size the model saw, in `runs/<run id>/screens` and logged by path, so a resumed run shows the model the same pictures.
 
 To read a log:
 

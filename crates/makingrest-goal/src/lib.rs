@@ -8,6 +8,8 @@
 
 mod contract;
 mod git;
+mod replay;
+mod requirements;
 mod store;
 mod verify;
 
@@ -15,6 +17,9 @@ pub use contract::{ContractError, Criterion, GoalContract, Verifier};
 pub use git::{
     GitError, add_worktree, apply_patch, changed_files, commit_checkpoint, diff, diff_commits,
     init_repo, is_git_repo, patch_is_applied, remove_worktree, repo_root, rollback_to, snapshot,
+};
+pub use requirements::{
+    LedgerItem, Proof, Requirement, RequirementKind, RequirementStatus, derive_requirements,
 };
 pub use store::{Checkpoint, Claim, RunRecord, RunStatus, StoreError, Task, TaskStatus, TaskStore};
 pub use verify::{Verdict, VerifyError, run_verifier};

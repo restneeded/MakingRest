@@ -1,6 +1,7 @@
 //! The goal contract: what the run is for, the checks that decide when it is done, and
 //! its budget in steps and wall clock time. There is no money budget.
 
+use crate::requirements::{Proof, Requirement, RequirementKind, derive_requirements};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -80,6 +81,11 @@ pub struct Criterion {
 pub struct GoalContract {
     pub goal: String,
     pub criteria: Vec<Criterion>,
+    /// What the goal asks for, each with how it is proven (see `requirements`). Checks are
+    /// evidence for these. Empty in contracts from before the ledger, and until the run
+    /// is set up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<Requirement>,
     /// Model calls allowed across every session of the run.
     pub max_steps: u32,
     /// Wall clock seconds allowed across every session of the run. Time between a kill
@@ -112,6 +118,18 @@ struct GoalFile {
     goal: String,
     #[serde(default)]
     criteria: Vec<FileCriterion>,
+    /// Replaces the requirements read from the goal's words.
+    #[serde(default)]
+    requirements: Vec<FileRequirement>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileRequirement {
+    text: String,
+    #[serde(default)]
+    kind: Option<RequirementKind>,
+    proof: Proof,
 }
 
 #[derive(Deserialize)]
@@ -127,6 +145,7 @@ impl GoalContract {
         Self {
             goal: goal.into(),
             criteria: Vec::new(),
+            requirements: Vec::new(),
             max_steps,
             max_wall_secs,
         }
@@ -142,6 +161,16 @@ impl GoalContract {
             verifier,
         });
         id
+    }
+
+    /// Fills in the requirements from the goal's words when it has none yet. Returns
+    /// whether it did.
+    pub fn ensure_requirements(&mut self) -> bool {
+        if !self.requirements.is_empty() {
+            return false;
+        }
+        self.requirements = derive_requirements(&self.goal);
+        !self.requirements.is_empty()
     }
 
     /// Adds a visual check of the front most approved window, judged by a model.
@@ -191,6 +220,14 @@ impl GoalContract {
         for criterion in file.criteria {
             contract.add(criterion.description, criterion.verify);
         }
+        for (index, wanted) in file.requirements.into_iter().enumerate() {
+            contract.requirements.push(Requirement {
+                id: index as u32 + 1,
+                text: wanted.text,
+                kind: wanted.kind.unwrap_or(RequirementKind::Deliverable),
+                proof: wanted.proof,
+            });
+        }
         Ok(contract)
     }
 
@@ -198,6 +235,12 @@ impl GoalContract {
     pub fn validate(&self) -> Result<(), ContractError> {
         if self.goal.trim().is_empty() {
             return Err(ContractError::Invalid("the goal is empty".into()));
+        }
+        if let Some(blank) = self.requirements.iter().find(|r| r.text.trim().is_empty()) {
+            return Err(ContractError::Invalid(format!(
+                "requirement {} has no text",
+                blank.id
+            )));
         }
         for criterion in &self.criteria {
             match &criterion.verifier {
@@ -316,6 +359,31 @@ mod tests {
         ));
         assert!(GoalContract::from_json(r#"{"goal": "g", "extra": 1}"#, 1, 1).is_err());
         assert!(GoalContract::new("  ", 1, 1).validate().is_err());
+    }
+
+    #[test]
+    fn requirements_come_from_the_goal_file_or_else_from_the_goal() {
+        let text = r#"{"goal": "ship it", "requirements": [
+            {"text": "runs on the real server", "proof": "live_test"},
+            {"text": "no new warnings", "kind": "constraint", "proof": "command"}
+        ]}"#;
+        let mut contract = GoalContract::from_json(text, 10, 60).unwrap();
+        assert_eq!(contract.requirements.len(), 2);
+        assert_eq!(contract.requirements[1].id, 2);
+        assert_eq!(contract.requirements[1].kind, RequirementKind::Constraint);
+        // What the person wrote is kept.
+        assert!(!contract.ensure_requirements());
+        assert_eq!(contract.requirements[0].proof, Proof::LiveTest);
+        contract.requirements[0].text = " ".into();
+        assert!(contract.validate().is_err());
+
+        let mut contract = GoalContract::new("create done.txt", 5, 60);
+        assert!(contract.ensure_requirements());
+        assert_eq!(contract.requirements[0].text, "create done.txt");
+        // A contract stored before the ledger still reads.
+        let old = r#"{"goal": "g", "criteria": [], "max_steps": 5, "max_wall_secs": 60}"#;
+        let old: GoalContract = serde_json::from_str(old).unwrap();
+        assert!(old.requirements.is_empty());
     }
 
     #[test]

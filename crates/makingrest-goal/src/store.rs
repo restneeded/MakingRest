@@ -2,11 +2,13 @@
 //! claims, and checkpoints. The event log says what happened. This store says where a run
 //! stands, so `makingrest resume` can pick it up after a kill.
 
-use crate::{GoalContract, Verifier};
+use crate::replay::{LoggedRun, read_runs};
+use crate::{GoalContract, LedgerItem, RequirementStatus, Verifier};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Checkpoints kept per run.
@@ -56,6 +58,15 @@ CREATE TABLE IF NOT EXISTS checkpoints (
   snapshot TEXT NOT NULL,
   git_commit TEXT
 );
+CREATE TABLE IF NOT EXISTS requirements (
+  run_id TEXT NOT NULL REFERENCES runs(run_id),
+  requirement_id INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  note TEXT,
+  evidence_event INTEGER,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (run_id, requirement_id)
+);
 PRAGMA user_version = 1;
 ";
 
@@ -88,10 +99,14 @@ fn now_ms() -> i64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStatus {
     Running,
-    /// Every check passed.
+    /// Every check passed, and the finish audit matched every requirement to evidence.
     Verified,
-    /// The model finished a run that had no checks.
+    /// The person accepted the run as it was. An executor's run without checks ends this
+    /// way too, for its planner to look at.
     Finished,
+    /// The model says it is done, but nothing proves all of it: there were no checks, or
+    /// requirements are left without evidence. The person can accept or resume it.
+    NeedsReview,
     /// A budget ran out, the model stopped calling tools, or the context could not be
     /// made small enough. Can be resumed.
     Stopped,
@@ -108,6 +123,7 @@ impl RunStatus {
             RunStatus::Running => "running",
             RunStatus::Verified => "verified",
             RunStatus::Finished => "finished",
+            RunStatus::NeedsReview => "needs_review",
             RunStatus::Stopped => "stopped",
             RunStatus::Stuck => "stuck",
             RunStatus::Failed => "failed",
@@ -119,11 +135,26 @@ impl RunStatus {
             "running" => RunStatus::Running,
             "verified" => RunStatus::Verified,
             "finished" => RunStatus::Finished,
+            "needs_review" => RunStatus::NeedsReview,
             "stopped" => RunStatus::Stopped,
             "stuck" => RunStatus::Stuck,
             "failed" => RunStatus::Failed,
             _ => return None,
         })
+    }
+
+    /// The status for the `end` label of a `run_ended` event. The run did end, so a label
+    /// this version does not know counts as stopped, which can be resumed.
+    pub fn from_end(label: &str) -> Self {
+        match label {
+            "verified" => RunStatus::Verified,
+            "finished" => RunStatus::Finished,
+            "needs_review" => RunStatus::NeedsReview,
+            "stuck" => RunStatus::Stuck,
+            "model_failed" => RunStatus::Failed,
+            // stopped, step_budget, wall_clock, model_stopped, context_exhausted
+            _ => RunStatus::Stopped,
+        }
     }
 
     /// Verified and finished runs are over. Anything else can be resumed.
@@ -193,7 +224,8 @@ pub struct Claim {
     pub step: u32,
     pub event_seq: u64,
     pub summary: String,
-    /// `accepted`, `rejected`, or None while the checks have not finished.
+    /// `accepted`, `rejected`, `needs_review`, `superseded` when the person had already
+    /// asked for more, or None while the checks have not finished.
     pub result: Option<String>,
 }
 
@@ -220,6 +252,11 @@ fn delete_run_in(tx: &rusqlite::Transaction<'_>, run_id: &str) -> Result<bool, S
         .map_err(db)?;
     tx.execute("DELETE FROM tasks WHERE run_id = ?1", params![run_id])
         .map_err(db)?;
+    tx.execute(
+        "DELETE FROM requirements WHERE run_id = ?1",
+        params![run_id],
+    )
+    .map_err(db)?;
     let removed = tx
         .execute("DELETE FROM runs WHERE run_id = ?1", params![run_id])
         .map_err(db)?;
@@ -228,6 +265,7 @@ fn delete_run_in(tx: &rusqlite::Transaction<'_>, run_id: &str) -> Result<bool, S
 
 pub struct TaskStore {
     conn: Connection,
+    path: Option<PathBuf>,
 }
 
 impl fmt::Debug for TaskStore {
@@ -242,12 +280,380 @@ impl TaskStore {
             std::fs::create_dir_all(parent)
                 .map_err(|e| StoreError(format!("{}: {e}", parent.display())))?;
         }
-        let conn = Connection::open(path).map_err(db)?;
+        let conn = match Self::open_clean(path)? {
+            Some(conn) => conn,
+            None => {
+                // One process recovers the store. Others wait, then open what it made.
+                let _lock = Self::lock_recovery(path)?;
+                match Self::open_clean(path)? {
+                    Some(conn) => conn,
+                    None => return Self::recover(path),
+                }
+            }
+        };
         // Write-ahead logging lets an executor in another process write while this one
         // reads and writes. It sticks to the file, so this only does work the first time.
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(db)?;
-        Self::init(conn)
+        let mut store = Self::init(conn)?;
+        store.path = Some(path.to_path_buf());
+        Ok(store)
+    }
+
+    /// Opens the database file, or answers None when it has to be recovered: it is
+    /// damaged, or it is missing or empty while a backup or event logs still tell of runs.
+    fn open_clean(path: &Path) -> Result<Option<Connection>, StoreError> {
+        if !path.exists() && Self::has_records(path) {
+            return Ok(None);
+        }
+        let conn = Connection::open(path).map_err(db)?;
+        let integrity: Result<String, _> =
+            conn.query_row("PRAGMA integrity_check", [], |row| row.get(0));
+        if integrity.as_deref() != Ok("ok") {
+            return Ok(None);
+        }
+        let has_runs: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db)?;
+        Ok((has_runs || !Self::has_records(path)).then_some(conn))
+    }
+
+    /// Whether anything beside the database can say which runs there were.
+    fn has_records(path: &Path) -> bool {
+        path.with_extension("bak").is_file()
+            || Self::runs_dir(path)
+                .and_then(|dir| std::fs::read_dir(dir).ok())
+                .is_some_and(|entries| {
+                    entries
+                        .flatten()
+                        .any(|entry| entry.path().join("events.jsonl").is_file())
+                })
+    }
+
+    fn runs_dir(path: &Path) -> Option<PathBuf> {
+        path.parent().map(|state_dir| state_dir.join("runs"))
+    }
+
+    /// Held while the store is recovered. The system lets go of it if the process dies.
+    fn lock_recovery(path: &Path) -> Result<std::fs::File, StoreError> {
+        let lock_path = path.with_extension("recovery.lock");
+        let failed = |e| StoreError(format!("{}: {e}", lock_path.display()));
+        let file = std::fs::File::create(&lock_path).map_err(failed)?;
+        match file.lock() {
+            Err(e) if e.kind() != std::io::ErrorKind::Unsupported => Err(failed(e)),
+            _ => Ok(file),
+        }
+    }
+
+    fn backup_clean(&self) -> Result<(), StoreError> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let temp = path.with_extension(format!(
+            "bak.{}.{}.tmp",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let backup = path.with_extension("bak");
+        let result = (|| {
+            self.conn
+                .backup(rusqlite::MAIN_DB, &temp, rusqlite::backup::NO_PROGRESS)
+                .map_err(db)?;
+            let check = Connection::open(&temp).map_err(db)?;
+            let integrity: Result<String, _> =
+                check.query_row("PRAGMA integrity_check", [], |row| row.get(0));
+            if integrity.as_deref() != Ok("ok") {
+                return Err(StoreError(
+                    "the database backup failed its integrity check".into(),
+                ));
+            }
+            drop(check);
+            std::fs::rename(&temp, &backup)
+                .map_err(|e| StoreError(format!("could not finish the database backup: {e}")))
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(temp);
+        }
+        result
+    }
+
+    fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+        let mut path = path.as_os_str().to_os_string();
+        path.push(suffix);
+        PathBuf::from(path)
+    }
+
+    /// Makes the store again from its backup and the event logs. The new database is built
+    /// beside the old one and moved into place whole, so a recovery that is cut off starts
+    /// over at the next open.
+    fn recover(path: &Path) -> Result<Self, StoreError> {
+        let backup = path.with_extension("bak");
+        let fresh = path.with_extension("recovering");
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let left = Self::sidecar(&fresh, suffix);
+            if left.exists() {
+                std::fs::remove_file(&left)
+                    .map_err(|e| StoreError(format!("{}: {e}", left.display())))?;
+            }
+        }
+        if backup.is_file() {
+            let clean = Connection::open(&backup).ok().is_some_and(|conn| {
+                conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                    .as_deref()
+                    == Ok("ok")
+            });
+            if clean {
+                std::fs::copy(&backup, &fresh).map_err(|e| {
+                    StoreError(format!("could not restore the clean database backup: {e}"))
+                })?;
+            }
+        }
+        let conn = Connection::open(&fresh).map_err(db)?;
+        // Everything in the one file, so it can be moved.
+        conn.pragma_update(None, "journal_mode", "DELETE")
+            .map_err(db)?;
+        let mut store = Self::init(conn)?;
+        if let Some(runs_dir) = Self::runs_dir(path) {
+            store.rebuild_from_events(&runs_dir)?;
+        }
+        drop(store);
+
+        // The old files are kept. A log left behind by a database that is gone moves too,
+        // or SQLite would replay it into the new one.
+        let corrupt = path.with_extension(format!("corrupt-{}", now_ms()));
+        for suffix in ["", "-wal", "-shm"] {
+            let old = Self::sidecar(path, suffix);
+            if old.exists() {
+                std::fs::rename(&old, Self::sidecar(&corrupt, suffix)).map_err(|e| {
+                    StoreError(format!("could not preserve the corrupt database: {e}"))
+                })?;
+            }
+        }
+        std::fs::rename(&fresh, path)
+            .map_err(|e| StoreError(format!("could not put the recovered database back: {e}")))?;
+        let conn = Connection::open(path).map_err(db)?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(db)?;
+        let mut store = Self::init(conn)?;
+        store.path = Some(path.to_path_buf());
+        store.backup_clean()?;
+        Ok(store)
+    }
+
+    /// Adds the runs the event logs tell of that the store does not have, and gives each
+    /// run the outcome its log ends with. A run whose log has no end was cut off: it is
+    /// added as running, as a kill leaves it, so it can be resumed.
+    fn rebuild_from_events(&mut self, runs_dir: &Path) -> Result<(), StoreError> {
+        let runs = read_runs(runs_dir);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        for (run_id, logged) in &runs {
+            let stored: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM runs WHERE run_id = ?1",
+                    params![run_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db)?;
+            match (&stored, &logged.end) {
+                (None, _) => Self::insert_logged_run(&tx, run_id, logged)?,
+                // The backup was taken before the run ended.
+                (Some(stored), Some((status, _))) if stored != status.as_str() => {}
+                _ => continue,
+            }
+            Self::apply_logged_outcome(&tx, run_id, logged)?;
+            Self::apply_logged_ledger(&tx, run_id, logged)?;
+        }
+        tx.commit().map_err(db)
+    }
+
+    fn apply_logged_outcome(
+        conn: &Connection,
+        run_id: &str,
+        logged: &LoggedRun,
+    ) -> Result<(), StoreError> {
+        let at = logged.updated_ms.unwrap_or_else(now_ms);
+        let (status, detail) = match &logged.end {
+            Some((status, detail)) => (*status, detail.as_deref()),
+            None => (RunStatus::Running, None),
+        };
+        conn.execute(
+            "UPDATE runs SET status = ?1, detail = ?2, updated_at = ?3 WHERE run_id = ?4",
+            params![status.as_str(), detail, at, run_id],
+        )
+        .map_err(db)?;
+        for (task_id, check) in &logged.checks {
+            let status = match check.verified_event {
+                Some(_) => TaskStatus::Verified,
+                None => TaskStatus::Open,
+            };
+            conn.execute(
+                "UPDATE tasks SET status = ?1, attempts = ?2, last_output = ?3, verified_event = ?4, updated_at = ?5 WHERE run_id = ?6 AND task_id = ?7",
+                params![
+                    status.as_str(),
+                    check.attempts,
+                    check.last_output,
+                    check.verified_event.map(|seq| seq as i64),
+                    at,
+                    run_id,
+                    task_id
+                ],
+            )
+            .map_err(db)?;
+        }
+        Ok(())
+    }
+
+    /// Puts back the ledger a log tells of. Requirements derived after the run started, as
+    /// on a resume of an older run, are not in its first event, so they come from here.
+    fn apply_logged_ledger(
+        conn: &Connection,
+        run_id: &str,
+        logged: &LoggedRun,
+    ) -> Result<(), StoreError> {
+        if logged.requirements.is_array()
+            && let Ok(requirements) = serde_json::from_value(logged.requirements.clone())
+        {
+            let stored: String = conn
+                .query_row(
+                    "SELECT contract FROM runs WHERE run_id = ?1",
+                    params![run_id],
+                    |row| row.get(0),
+                )
+                .map_err(db)?;
+            let mut contract: GoalContract = serde_json::from_str(&stored).map_err(json_error)?;
+            contract.requirements = requirements;
+            conn.execute(
+                "UPDATE runs SET contract = ?1 WHERE run_id = ?2",
+                params![
+                    serde_json::to_string(&contract).map_err(json_error)?,
+                    run_id
+                ],
+            )
+            .map_err(db)?;
+        }
+        let at = logged.updated_ms.unwrap_or_else(now_ms);
+        for (id, item) in &logged.ledger {
+            Self::put_requirement(
+                conn,
+                run_id,
+                *id,
+                item.status,
+                item.note.as_deref(),
+                item.evidence_event,
+                at,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn put_requirement(
+        conn: &Connection,
+        run_id: &str,
+        id: u32,
+        status: RequirementStatus,
+        note: Option<&str>,
+        evidence_event: Option<u64>,
+        at: i64,
+    ) -> Result<(), StoreError> {
+        conn.execute(
+            "INSERT INTO requirements (run_id, requirement_id, status, note, evidence_event, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (run_id, requirement_id) DO UPDATE SET status = ?3, note = ?4, evidence_event = ?5, updated_at = ?6",
+            params![
+                run_id,
+                id,
+                status.as_str(),
+                note,
+                evidence_event.map(|seq| seq as i64),
+                at
+            ],
+        )
+        .map_err(db)?;
+        Ok(())
+    }
+
+    fn insert_logged_run(
+        conn: &Connection,
+        run_id: &str,
+        logged: &LoggedRun,
+    ) -> Result<(), StoreError> {
+        let data = &logged.started;
+        let goal = data["goal"].as_str().unwrap_or_default();
+        let mut contract = data
+            .get("contract")
+            .and_then(|value| serde_json::from_value::<GoalContract>(value.clone()).ok())
+            .unwrap_or_else(|| {
+                GoalContract::new(
+                    goal,
+                    data["max_steps"].as_u64().unwrap_or(50) as u32,
+                    data["max_wall_secs"].as_u64().unwrap_or(1800),
+                )
+            });
+        if contract.criteria.is_empty() {
+            for check in data["checks"].as_array().into_iter().flatten() {
+                if let Some(command) = check.as_str() {
+                    contract.add_command(command, 0);
+                }
+            }
+        }
+        let settings = data
+            .get("settings")
+            .filter(|value| value.is_object())
+            .cloned()
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "project": data["project"],
+                    "project_id": data["project_id"],
+                    "compact_at_tokens": data["compact_at_tokens"],
+                    "context_window": data["context_window"],
+                    "verify_timeout_secs": 60,
+                    "git_checkpoints": false,
+                    "desktop": data["desktop"].is_object().then(|| serde_json::json!({
+                        "scope": {
+                            "approvals": data["desktop"]["scope"],
+                            "allow_control": data["desktop"]["allow_control"],
+                        }
+                    })),
+                    "judge_spec": data["judge"],
+                    "research": data["research"],
+                    "model_spec": data["model"],
+                    "executor_spec": data["executor"],
+                    "executor_of": data["executor_of"],
+                    "game_id": data["game_id"],
+                    "workbench": data["profile"].is_object().then(|| serde_json::json!({
+                        "mode": data["profile"]["mode"],
+                        "profile": {
+                            "schema": 1,
+                            "mode": data["profile"]["mode"],
+                            "engine": data["profile"]["engine"],
+                            "anti_cheat": data["profile"]["anti_cheat"],
+                            "target_kind": data["profile"]["target_kind"],
+                            "capabilities": data["profile"]["capabilities"],
+                            "re_tools": data["profile"]["re_tools"],
+                            "helper_commands": data["profile"]["helper_commands"],
+                            "notes": [],
+                        },
+                    })),
+                })
+            });
+        Self::insert_run(
+            conn,
+            run_id,
+            &contract,
+            Path::new(data["workdir"].as_str().unwrap_or(".")),
+            data["project"].as_str().unwrap_or("recovered"),
+            data["model"].as_str().unwrap_or("recovered"),
+            &settings,
+            logged.started_ms.unwrap_or_else(now_ms),
+        )
     }
 
     pub fn in_memory() -> Result<Self, StoreError> {
@@ -257,7 +663,7 @@ impl TaskStore {
     fn init(conn: Connection) -> Result<Self, StoreError> {
         conn.busy_timeout(Duration::from_secs(5)).map_err(db)?;
         conn.execute_batch(SCHEMA).map_err(db)?;
-        Ok(Self { conn })
+        Ok(Self { conn, path: None })
     }
 
     /// Writes a new run and its task list.
@@ -270,12 +676,37 @@ impl TaskStore {
         model: &str,
         settings: &Value,
     ) -> Result<(), StoreError> {
-        let now = now_ms();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
-        tx.execute(
+        Self::insert_run(
+            &tx,
+            run_id,
+            contract,
+            workdir,
+            project,
+            model,
+            settings,
+            now_ms(),
+        )?;
+        tx.commit().map_err(db)?;
+        self.backup_clean()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_run(
+        conn: &Connection,
+        run_id: &str,
+        contract: &GoalContract,
+        workdir: &Path,
+        project: &str,
+        model: &str,
+        settings: &Value,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        conn.execute(
             "INSERT INTO runs (run_id, goal, contract, workdir, project, model, settings, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', ?8, ?8)",
             params![
                 run_id,
@@ -290,7 +721,7 @@ impl TaskStore {
         )
         .map_err(db)?;
         for criterion in &contract.criteria {
-            tx.execute(
+            conn.execute(
                 "INSERT INTO tasks (run_id, task_id, description, verifier, status, updated_at) VALUES (?1, ?2, ?3, ?4, 'open', ?5)",
                 params![
                     run_id,
@@ -302,7 +733,7 @@ impl TaskStore {
             )
             .map_err(db)?;
         }
-        tx.commit().map_err(db)
+        Ok(())
     }
 
     /// Every run id in the store, newest first. Used together with the run folders to
@@ -406,6 +837,7 @@ impl TaskStore {
                 params![status.as_str(), detail, now_ms(), run_id],
             )
             .map_err(db)?;
+        self.backup_clean()?;
         Ok(())
     }
 
@@ -499,6 +931,70 @@ impl TaskStore {
             )
             .map_err(db)?;
         Ok(())
+    }
+
+    /// The run's requirements and where each stands, in the order of the contract. One the
+    /// store has no row for is open.
+    pub fn requirements(&self, run_id: &str) -> Result<Vec<LedgerItem>, StoreError> {
+        let Some(run) = self.run(run_id)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT status, note, evidence_event FROM requirements WHERE run_id = ?1 AND requirement_id = ?2",
+            )
+            .map_err(db)?;
+        let mut items = Vec::new();
+        for requirement in run.contract.requirements {
+            let row = stmt
+                .query_row(params![run_id, requirement.id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                })
+                .optional()
+                .map_err(db)?;
+            let (status, note, event) = match row {
+                Some((status, note, event)) => (
+                    RequirementStatus::parse(&status).ok_or_else(|| {
+                        StoreError(format!("unknown requirement status `{status}`"))
+                    })?,
+                    note,
+                    event,
+                ),
+                None => (RequirementStatus::Open, None, None),
+            };
+            items.push(LedgerItem {
+                requirement,
+                status,
+                note,
+                evidence_event: event.map(|seq| seq as u64),
+            });
+        }
+        Ok(items)
+    }
+
+    /// Records where a requirement stands, with what proved it or why it is open.
+    pub fn set_requirement(
+        &self,
+        run_id: &str,
+        id: u32,
+        status: RequirementStatus,
+        note: Option<&str>,
+        evidence_event: Option<u64>,
+    ) -> Result<(), StoreError> {
+        Self::put_requirement(
+            &self.conn,
+            run_id,
+            id,
+            status,
+            note,
+            evidence_event,
+            now_ms(),
+        )
     }
 
     /// Counts a failed check and keeps the end of its output.
@@ -689,6 +1185,400 @@ mod tests {
     }
 
     #[test]
+    fn a_clean_backup_restores_committed_runs_after_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.db");
+        let mut store = TaskStore::open(&path).unwrap();
+        store
+            .create_run(
+                "kept-run",
+                &contract(),
+                dir.path(),
+                "project",
+                "model",
+                &json!({}),
+            )
+            .unwrap();
+        drop(store);
+        let backup = Connection::open(path.with_extension("bak")).unwrap();
+        assert_eq!(
+            backup.query_row("SELECT COUNT(*) FROM runs", [], |row| row.get::<_, i64>(0)),
+            Ok(1)
+        );
+        drop(backup);
+        std::fs::write(&path, vec![0u8; 8192]).unwrap();
+        let store = TaskStore::open(&path).unwrap();
+        assert!(store.run("kept-run").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_corrupt_store_is_rebuilt_from_event_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.db");
+        let run_dir = dir.path().join("runs").join("run-1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(
+            run_dir.join("events.jsonl"),
+            serde_json::to_string(&json!({
+                "seq": 0,
+                "kind": "run_started",
+                "data": {
+                    "goal": "make a cheat",
+                    "model": "fake:planner",
+                    "executor": "fake:executor",
+                    "workdir": "H:\\gmod stuff",
+                    "project": "gmod stuff",
+                    "project_id": "project-1",
+                    "max_steps": 100,
+                    "max_wall_secs": 600,
+                    "checks": [],
+                    "desktop": {
+                        "backend": "windows",
+                        "allow_control": true,
+                        "scope": [{"kind": "full_desktop"}],
+                    },
+                    "profile": {
+                        "mode": "internal",
+                        "engine": "unknown",
+                        "anti_cheat": "unknown",
+                        "target_kind": "unknown",
+                        "capabilities": [],
+                        "re_tools": ["re_probe"],
+                        "helper_commands": ["target"],
+                    },
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(&path, vec![0u8; 8192]).unwrap();
+        let store = TaskStore::open(&path).unwrap();
+        let run = store.run("run-1").unwrap().unwrap();
+        // Its log has no end, so it was cut off and stands as a killed run does.
+        assert_eq!(run.status, RunStatus::Running);
+        assert_eq!(run.contract.goal, "make a cheat");
+        assert_eq!(run.contract.max_steps, 100);
+        assert_eq!(run.settings["model_spec"], "fake:planner");
+        assert_eq!(run.settings["workbench"]["mode"], "internal");
+        assert_eq!(run.settings["workbench"]["profile"]["schema"], 1);
+        assert_eq!(run.settings["verify_timeout_secs"], 60);
+        assert_eq!(run.settings["git_checkpoints"], false);
+        assert_eq!(run.settings["desktop"]["scope"]["allow_control"], true);
+        assert_eq!(
+            run.settings["desktop"]["scope"]["approvals"][0]["kind"],
+            "full_desktop"
+        );
+        assert!(path.with_extension("bak").is_file());
+        assert!(
+            dir.path()
+                .join("runs")
+                .join("run-1")
+                .join("events.jsonl")
+                .is_file()
+        );
+    }
+
+    fn started(goal: &str) -> Value {
+        json!({
+            "goal": goal,
+            "contract": contract(),
+            "settings": {"compact_at": 1000},
+            "model": "fake",
+            "workdir": "/work",
+            "project": "demo",
+        })
+    }
+
+    fn check(task: u32, passed: bool) -> Value {
+        json!({"task": task, "passed": passed, "output": format!("check {task}")})
+    }
+
+    /// An executor's event as its planner logs it.
+    fn wrapped(number: u32, kind: &str, data: Value) -> (&'static str, Value) {
+        (
+            "executor",
+            json!({"executor": number, "kind": kind, "data": data}),
+        )
+    }
+
+    fn write_log(state: &Path, run_id: &str, events: &[(&str, Value)]) {
+        let dir = state.join("runs").join(run_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text: String = events
+            .iter()
+            .enumerate()
+            .map(|(seq, (kind, data))| {
+                let at_ms = 1_000 + seq;
+                format!(
+                    "{}\n",
+                    json!({"seq": seq, "at_ms": at_ms, "kind": kind, "data": data})
+                )
+            })
+            .collect();
+        std::fs::write(dir.join("events.jsonl"), text).unwrap();
+    }
+
+    /// A planner cut off with one executor done, one stuck, and one still working.
+    fn write_planner_log(state: &Path) {
+        write_log(
+            state,
+            "plan",
+            &[
+                ("run_started", started("the whole goal")),
+                wrapped(1, "run_started", started("first piece")),
+                wrapped(1, "verification", check(1, false)),
+                wrapped(1, "verification", check(1, true)),
+                wrapped(1, "verification", check(2, true)),
+                wrapped(
+                    1,
+                    "run_ended",
+                    json!({"end": "verified", "detail": "did it"}),
+                ),
+                wrapped(2, "run_started", started("second piece")),
+                wrapped(
+                    2,
+                    "run_ended",
+                    json!({"end": "stuck", "detail": "no way on"}),
+                ),
+                wrapped(3, "run_started", started("third piece")),
+                wrapped(3, "verification", check(1, false)),
+            ],
+        );
+    }
+
+    fn assert_planner_rebuilt(store: &TaskStore) {
+        let run = |id: &str| store.run(id).unwrap().unwrap();
+        assert_eq!(run("plan").status, RunStatus::Running);
+        let done = run("plan-x1");
+        assert_eq!(done.status, RunStatus::Verified);
+        assert_eq!(done.detail.as_deref(), Some("did it"));
+        assert_eq!(done.contract, contract());
+        assert_eq!(done.settings["compact_at"], 1000);
+        assert_eq!(done.created_at, to_time(1_001));
+        assert_eq!(done.updated_at, to_time(1_005));
+        let tasks = store.tasks("plan-x1").unwrap();
+        assert!(tasks.iter().all(|t| t.status == TaskStatus::Verified));
+        assert_eq!(tasks[0].attempts, 1);
+        assert_eq!(tasks[0].verified_event, Some(3));
+        assert_eq!(run("plan-x2").status, RunStatus::Stuck);
+        let cut_off = run("plan-x3");
+        assert_eq!(cut_off.status, RunStatus::Running);
+        assert!(!cut_off.status.is_done());
+        assert_eq!(cut_off.detail, None);
+        assert_eq!(
+            store.tasks("plan-x3").unwrap()[0].last_output.as_deref(),
+            Some("check 1")
+        );
+    }
+
+    #[test]
+    fn a_missing_or_malformed_store_gets_each_executors_outcome_from_the_planners_log() {
+        for damage in [None, Some(vec![0u8; 8192]), Some(Vec::new())] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("goals.db");
+            write_planner_log(dir.path());
+            if let Some(bytes) = damage {
+                std::fs::write(&path, bytes).unwrap();
+            }
+            assert_planner_rebuilt(&TaskStore::open(&path).unwrap());
+            // It is an ordinary store from here on.
+            let store = TaskStore::open(&path).unwrap();
+            store
+                .set_run_status("plan", RunStatus::Finished, None)
+                .unwrap();
+            drop(store);
+            let store = TaskStore::open(&path).unwrap();
+            assert_eq!(
+                store.run("plan").unwrap().unwrap().status,
+                RunStatus::Finished
+            );
+        }
+    }
+
+    #[test]
+    fn rebuilding_again_gives_the_same_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.db");
+        write_planner_log(dir.path());
+        let shown = |store: &TaskStore| -> Vec<(RunRecord, Vec<Task>)> {
+            store
+                .run_ids()
+                .unwrap()
+                .iter()
+                .map(|id| (store.run(id).unwrap().unwrap(), store.tasks(id).unwrap()))
+                .collect()
+        };
+        let first = shown(&TaskStore::open(&path).unwrap());
+        assert_eq!(first.len(), 4);
+        // Once over the backup, once from the logs alone, and once more in place.
+        std::fs::write(&path, vec![0u8; 8192]).unwrap();
+        assert_eq!(shown(&TaskStore::open(&path).unwrap()), first);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(path.with_extension("bak")).unwrap();
+        let mut store = TaskStore::open(&path).unwrap();
+        assert_eq!(shown(&store), first);
+        store.rebuild_from_events(&dir.path().join("runs")).unwrap();
+        assert_eq!(shown(&store), first);
+    }
+
+    #[test]
+    fn every_logged_end_is_restored_and_a_resume_after_it_reopens_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let ends = [
+            ("verified", RunStatus::Verified),
+            ("finished", RunStatus::Finished),
+            ("stuck", RunStatus::Stuck),
+            ("model_failed", RunStatus::Failed),
+            ("stopped", RunStatus::Stopped),
+            ("step_budget", RunStatus::Stopped),
+            ("wall_clock", RunStatus::Stopped),
+            ("model_stopped", RunStatus::Stopped),
+            ("context_exhausted", RunStatus::Stopped),
+        ];
+        for (end, _) in ends {
+            let ended = ("run_ended", json!({"end": end, "detail": null}));
+            write_log(
+                dir.path(),
+                end,
+                &[("run_started", started("g")), ended.clone()],
+            );
+            write_log(
+                dir.path(),
+                &format!("{end}-resumed"),
+                &[
+                    ("run_started", started("g")),
+                    ended,
+                    ("run_resumed", json!({"session": 2})),
+                ],
+            );
+        }
+        let store = TaskStore::open(&dir.path().join("goals.db")).unwrap();
+        for (end, status) in ends {
+            assert_eq!(store.run(end).unwrap().unwrap().status, status, "{end}");
+            let resumed = store.run(&format!("{end}-resumed")).unwrap().unwrap();
+            assert_eq!(resumed.status, RunStatus::Running, "{end}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_line_does_not_hide_how_a_run_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        write_log(
+            dir.path(),
+            "r1",
+            &[
+                ("run_started", started("g")),
+                ("run_ended", json!({"end": "verified"})),
+            ],
+        );
+        let log = dir.path().join("runs").join("r1").join("events.jsonl");
+        let text = std::fs::read_to_string(&log).unwrap();
+        let (first, last) = text.split_once('\n').unwrap();
+        let mut bytes = format!("{first}\n{{\"kind\":\"verification\",\n").into_bytes();
+        bytes.extend(b"\xff\xfe\n");
+        bytes.extend(last.as_bytes());
+        // Cut off while the next event was written.
+        bytes.extend(b"{\"seq\":2,\"at_ms\":5,\"kind\":\"run_resu");
+        std::fs::write(&log, bytes).unwrap();
+        let store = TaskStore::open(&dir.path().join("goals.db")).unwrap();
+        assert_eq!(
+            store.run("r1").unwrap().unwrap().status,
+            RunStatus::Verified
+        );
+    }
+
+    #[test]
+    fn an_executors_own_log_counts_over_the_planners_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        write_log(
+            dir.path(),
+            "plan",
+            &[
+                ("run_started", started("g")),
+                wrapped(1, "run_started", started("piece")),
+            ],
+        );
+        write_log(
+            dir.path(),
+            "plan-x1",
+            &[
+                ("run_started", started("piece")),
+                ("run_ended", json!({"end": "verified"})),
+            ],
+        );
+        let store = TaskStore::open(&dir.path().join("goals.db")).unwrap();
+        assert_eq!(
+            store.run("plan-x1").unwrap().unwrap().status,
+            RunStatus::Verified
+        );
+        assert_eq!(
+            store.run("plan").unwrap().unwrap().status,
+            RunStatus::Running
+        );
+    }
+
+    #[test]
+    fn a_backup_from_before_a_run_ended_is_brought_up_to_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.db");
+        let mut store = TaskStore::open(&path).unwrap();
+        for id in ["done", "going"] {
+            store
+                .create_run(
+                    id,
+                    &contract(),
+                    Path::new("/work"),
+                    "demo",
+                    "fake",
+                    &json!({}),
+                )
+                .unwrap();
+        }
+        drop(store);
+        write_log(
+            dir.path(),
+            "done",
+            &[
+                ("run_started", started("g")),
+                ("verification", check(1, true)),
+                ("verification", check(2, true)),
+                ("run_ended", json!({"end": "verified"})),
+            ],
+        );
+        write_log(dir.path(), "going", &[("run_started", started("g"))]);
+        std::fs::remove_file(&path).unwrap();
+        let store = TaskStore::open(&path).unwrap();
+        assert_eq!(
+            store.run("done").unwrap().unwrap().status,
+            RunStatus::Verified
+        );
+        let tasks = store.tasks("done").unwrap();
+        assert!(tasks.iter().all(|t| t.status == TaskStatus::Verified));
+        assert_eq!(
+            store.run("going").unwrap().unwrap().status,
+            RunStatus::Running
+        );
+    }
+
+    #[test]
+    fn processes_that_find_the_store_missing_together_all_see_the_rebuilt_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.db");
+        write_planner_log(dir.path());
+        let openers: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    assert_planner_rebuilt(&TaskStore::open(&path).unwrap());
+                })
+            })
+            .collect();
+        for opener in openers {
+            opener.join().unwrap();
+        }
+    }
+
+    #[test]
     fn runs_and_tasks_round_trip() {
         let mut store = TaskStore::in_memory().unwrap();
         store
@@ -728,6 +1618,99 @@ mod tests {
         assert_eq!(run.state["steps"], 4);
         assert_eq!(run.status, RunStatus::Stuck);
         assert!(!run.status.is_done());
+    }
+
+    #[test]
+    fn the_requirement_ledger_is_kept_with_the_run_and_deleted_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.db");
+        let mut contract = contract();
+        contract.goal = "Build it. It must survive a map change.".into();
+        contract.ensure_requirements();
+        let mut store = TaskStore::open(&path).unwrap();
+        store
+            .create_run("r1", &contract, dir.path(), "demo", "fake", &json!({}))
+            .unwrap();
+        assert!(
+            store
+                .requirements("r1")
+                .unwrap()
+                .iter()
+                .all(|item| item.status == RequirementStatus::Open)
+        );
+        store
+            .set_requirement("r1", 1, RequirementStatus::Open, Some("no proof"), None)
+            .unwrap();
+        store
+            .set_requirement("r1", 1, RequirementStatus::Met, Some("C1"), Some(9))
+            .unwrap();
+        drop(store);
+
+        let mut store = TaskStore::open(&path).unwrap();
+        let ledger = store.requirements("r1").unwrap();
+        assert_eq!(ledger.len(), 2);
+        assert_eq!(ledger[0].status, RequirementStatus::Met);
+        assert_eq!(ledger[0].note.as_deref(), Some("C1"));
+        assert_eq!(ledger[0].evidence_event, Some(9));
+        assert_eq!(ledger[1].status, RequirementStatus::Open);
+        assert_eq!(ledger[1].requirement.text, "It must survive a map change");
+        assert!(store.delete_run("r1").unwrap());
+        assert!(store.requirements("r1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_rebuilt_store_has_the_ledger_and_the_review_outcome_from_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut with_ledger = contract();
+        with_ledger.goal = "Build it. It must survive a map change.".into();
+        with_ledger.ensure_requirements();
+        let audit = json!({"action": "audit", "items": [
+            {"id": 1, "status": "met", "note": "C1", "evidence_event": 4},
+            {"id": 2, "status": "open", "note": "never tried"},
+        ]});
+        let mut data = started("g");
+        data["contract"] = json!(with_ledger);
+        write_log(
+            dir.path(),
+            "new",
+            &[
+                ("run_started", data),
+                ("requirements", audit.clone()),
+                (
+                    "run_ended",
+                    json!({"end": "needs_review", "detail": "look"}),
+                ),
+            ],
+        );
+        // An older run, whose requirements were derived when it was resumed.
+        write_log(
+            dir.path(),
+            "old",
+            &[
+                ("run_started", started("g")),
+                ("run_resumed", json!({})),
+                (
+                    "requirements",
+                    json!({"action": "derived", "requirements": with_ledger.requirements}),
+                ),
+                ("requirements", audit),
+            ],
+        );
+        let store = TaskStore::open(&dir.path().join("goals.db")).unwrap();
+        let new = store.run("new").unwrap().unwrap();
+        assert_eq!(new.status, RunStatus::NeedsReview);
+        assert!(!new.status.is_done());
+        assert_eq!(
+            store.run("old").unwrap().unwrap().status,
+            RunStatus::Running
+        );
+        for id in ["new", "old"] {
+            let ledger = store.requirements(id).unwrap();
+            assert_eq!(ledger.len(), 2, "{id}");
+            assert_eq!(ledger[0].status, RequirementStatus::Met);
+            assert_eq!(ledger[0].evidence_event, Some(4));
+            assert_eq!(ledger[1].note.as_deref(), Some("never tried"));
+        }
     }
 
     #[test]

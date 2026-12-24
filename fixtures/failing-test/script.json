@@ -23,5 +23,8 @@
   },
   {
     "tool_calls": [{"name": "finish", "arguments": {"summary": "Fixed add to use a + b. cargo test passes."}}]
+  },
+  {
+    "text": "{\"requirements\": [{\"id\": 1, \"met\": true, \"evidence\": [\"C1\"], \"why\": \"cargo test passes\"}], \"missing\": []}"
   }
 ]
