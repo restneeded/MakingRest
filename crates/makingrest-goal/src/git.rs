@@ -237,6 +237,21 @@ pub fn apply_patch(dir: &Path, patch: &str) -> Result<(), GitError> {
         return Ok(());
     }
     let (top, _) = repo_root(dir)?;
+    // Probe the whole patch first. The real apply is atomic too (no --reject or per-file
+    // invocation), so a multi-file patch either lands completely or changes nothing.
+    git_with(
+        &top,
+        &[
+            "-c",
+            "core.autocrlf=false",
+            "apply",
+            "--check",
+            "--whitespace=nowarn",
+            "-",
+        ],
+        &[],
+        Some(patch),
+    )?;
     git_with(
         &top,
         &[
@@ -524,6 +539,35 @@ mod tests {
         assert!(apply_patch(main, &patch).is_err());
         // All or nothing: b.txt is untouched too.
         assert_eq!(fs::read_to_string(main.join("b.txt")).unwrap(), "b\n");
+        remove_worktree(main, &tree).unwrap();
+    }
+
+    #[test]
+    fn a_patch_that_fails_on_its_last_file_leaves_the_earlier_ones_alone() {
+        let Some(dir) = repo() else {
+            eprintln!("git is not available, skipping");
+            return;
+        };
+        let main = dir.path();
+        fs::write(main.join("a.txt"), "a\n").unwrap();
+        fs::write(main.join("z.txt"), "one\ntwo\nthree\n").unwrap();
+        commit_checkpoint(main, "start").unwrap();
+        let base = snapshot(main, "base").unwrap();
+        let copies = tempfile::tempdir().unwrap();
+        let tree = copies.path().join("x1");
+        add_worktree(main, &tree, &base).unwrap();
+        fs::write(tree.join("a.txt"), "A\n").unwrap();
+        fs::write(tree.join("made.txt"), "made\n").unwrap();
+        fs::write(tree.join("z.txt"), "one\nTWO\nthree\n").unwrap();
+        let done = snapshot(&tree, "done").unwrap();
+        fs::write(main.join("z.txt"), "one\n2\nthree\n").unwrap();
+        let before = changed_files(main).unwrap();
+        let patch = diff_commits(main, &base, &done).unwrap();
+        let error = apply_patch(main, &patch).unwrap_err();
+        assert!(error.0.contains("z.txt"), "{error}");
+        assert_eq!(fs::read_to_string(main.join("a.txt")).unwrap(), "a\n");
+        assert!(!main.join("made.txt").exists());
+        assert_eq!(changed_files(main).unwrap(), before);
         remove_worktree(main, &tree).unwrap();
     }
 
