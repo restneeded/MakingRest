@@ -72,6 +72,47 @@ jobs:
           if (-not (Test-Path target/installer-stage/payload/manifest.json)) {
             throw 'the payload manifest is missing from the installer stage'
           }
+      # The live tests compile this checkout's templates; the loop after them uses only staged
+      # files, so a payload that ships old templates or an old workbench fails here too.
+      - name: Test generated menu overlays with the staged toolchain
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          $payload = 'target/installer-stage/payload'
+          $required = @(
+            "$payload/bin/makingrest-wb.exe",
+            "$payload/toolchains/llvm/bin/clang++.exe",
+            "$payload/sysroot/win-x64/include",
+            "$payload/lib/imgui/imgui.cpp",
+            "$payload/templates/overlay-d3d11/overlay_host.cpp"
+          )
+          foreach ($path in $required) {
+            if (-not (Test-Path $path)) { throw "required staged menu build file missing: $path" }
+          }
+          $env:MAKINGREST_ROOT = (Resolve-Path target/installer-stage).Path
+          cargo test -p makingrest-workbench --locked --test build_menu live:: -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "live menu tests failed with $LASTEXITCODE" }
+
+          $work = Join-Path $env:RUNNER_TEMP 'menu-overlays'
+          $env:MAKINGREST_PAYLOAD_ONLY = '1'
+          $env:MAKINGREST_HOME = Join-Path $work 'home'
+          $env:MAKINGREST_WORKBENCH_DIR = Join-Path $work 'workbench'
+          $env:MAKINGREST_OVERLAY_MAX_FRAMES = '5'
+          New-Item -ItemType Directory -Force $env:MAKINGREST_HOME, $env:MAKINGREST_WORKBENCH_DIR | Out-Null
+          $wb = (Resolve-Path "$payload/bin/makingrest-wb.exe").Path
+          $menus = [ordered]@{ default = 'default'; widgets = (Resolve-Path fixtures/menu/widgets.json).Path }
+          foreach ($name in $menus.Keys) {
+            $out = Join-Path $work $name
+            & $wb menu generate --template $menus[$name] --out $out
+            if ($LASTEXITCODE -ne 0) { throw "staged menu generate ($name) failed with $LASTEXITCODE" }
+            $overlay = Start-Process (Join-Path $out 'cheat.exe') -PassThru
+            $null = $overlay.Handle
+            if (-not $overlay.WaitForExit(60000)) {
+              $overlay.Kill()
+              throw "the generated $name overlay did not stop"
+            }
+            if ($overlay.ExitCode -ne 0) { throw "the generated $name overlay exited $($overlay.ExitCode)" }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: makingrest-windows-installer
