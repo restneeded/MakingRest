@@ -568,8 +568,26 @@ async fn memory_game_brief(
     state: State<'_, AppState>,
     id: String,
     target_hash: Option<String>,
+    goal: Option<String>,
+    mode: Option<String>,
 ) -> Result<makingrest_memory::GameBrief, String> {
-    memory_view::memory_game_brief(&state.state_dir, &id, target_hash.as_deref())
+    memory_view::memory_game_brief(
+        &state.state_dir,
+        &id,
+        target_hash.as_deref(),
+        goal.as_deref(),
+        mode.as_deref(),
+    )
+}
+
+#[tauri::command]
+async fn memory_game_search(
+    state: State<'_, AppState>,
+    id: String,
+    query: String,
+    target_hash: Option<String>,
+) -> Result<Vec<String>, String> {
+    memory_view::memory_game_search(&state.state_dir, &id, &query, target_hash.as_deref())
 }
 
 #[tauri::command]
@@ -1160,6 +1178,7 @@ pub fn run_app() {
             memory_unlinked_targets,
             memory_assign_target,
             memory_game_brief,
+            memory_game_search,
             memory_playbook,
             memory_update,
             memory_wipe,

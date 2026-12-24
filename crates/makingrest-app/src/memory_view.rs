@@ -7,6 +7,7 @@ use crate::backend::{MemoryOut, open_memory, project_names};
 use makingrest_bindb::BinaryDb;
 use makingrest_core::eventlog::{EventKind, scan_events};
 use makingrest_core::paths;
+use makingrest_core::supervisor::bare_task;
 use makingrest_memory::{
     CardLayout, CardSection, GAME_BRIEF_TOKENS, GameBrief, GamePatch, GameProfile, GameRecipe,
     GameSummary, GameTarget, InjectionPhase, MemoryStore, PlatformTag, ReTarget, RecordId,
@@ -22,6 +23,8 @@ use std::path::{Path, PathBuf};
 pub const REVIEW_CONTRADICTIONS: u32 = 2;
 /// Times a record misled a run before it shows under Needs a look.
 pub const REVIEW_MISLED: u32 = 2;
+/// Target facts and crashes one `memory_search` call shows a run at most.
+const RUN_SEARCH_LINES: usize = 5;
 
 /// Opens the store for a change. Unlike looking, a change needs a store that exists.
 fn open_for_change(state_dir: &Path) -> Result<SqliteStore, String> {
@@ -200,14 +203,48 @@ pub fn memory_game_merge(
     game_detail_out(state_dir, keep, GAME_BRIEF_TOKENS)
 }
 
+/// The brief a run on this game shows its model. It covers the current build of every
+/// module. Facts the goal names come first, and `target_hash`, the module the run works on,
+/// goes first among equals. A new run works on the one used when there is none given.
 pub fn memory_game_brief(
     state_dir: &Path,
     id: &str,
     target_hash: Option<&str>,
+    goal: Option<&str>,
+    mode: Option<&str>,
 ) -> Result<GameBrief, String> {
     with_targets(state_dir, |_store, memory| {
         memory
-            .game_brief(id, target_hash, None, None, GAME_BRIEF_TOKENS)
+            .game_brief(id, target_hash, goal, mode, GAME_BRIEF_TOKENS)
+            .map_err(err)
+    })?
+    .ok_or_else(|| "There is no memory yet.".to_string())
+}
+
+/// The target facts and crashes `memory_search` finds for a run on this game, as the lines
+/// the run gets. `target_hash` means the same as in `memory_game_brief`.
+pub fn memory_game_search(
+    state_dir: &Path,
+    id: &str,
+    query: &str,
+    target_hash: Option<&str>,
+) -> Result<Vec<String>, String> {
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    with_targets(state_dir, |store, memory| {
+        let Some(game) = store.game_profile(id).map_err(err)? else {
+            return Err(format!("no game has the id `{id}`"));
+        };
+        let active = match target_hash {
+            Some(hash) => Some(hash.to_string()),
+            None => store
+                .game_current_target(&game.id)
+                .map_err(err)?
+                .map(|target| target.target_hash),
+        };
+        memory
+            .search_targets(query, Some(&game.id), active.as_deref(), RUN_SEARCH_LINES)
             .map_err(err)
     })?
     .ok_or_else(|| "There is no memory yet.".to_string())
@@ -803,7 +840,8 @@ pub struct RunMemoryOut {
     pub target_hash: Option<String>,
     pub mode: Option<String>,
     pub game_brief: Option<RunGameBriefOut>,
-    /// The game brief as memory renders it now, for comparison with what was injected.
+    /// The game brief as this run would show it now, after a compaction or a resume, for
+    /// comparison with what was injected.
     pub brief_preview: Option<GameBrief>,
     pub target_facts: Vec<TargetFact>,
     pub target_crashes: Vec<TargetCrash>,
@@ -812,33 +850,66 @@ pub struct RunMemoryOut {
     pub profile: Option<makingrest_wbcore::ProfileView>,
 }
 
+/// The game and module a run works on, from the newest event that says. A run can find its
+/// game late, move to another module, or be resumed on another game.
+#[derive(Default)]
+struct RunTarget {
+    game_id: Option<String>,
+    game: Option<String>,
+    target_hash: Option<String>,
+}
+
+impl RunTarget {
+    fn read(&mut self, data: &Value) {
+        // Logs from before runs had games say nothing about them.
+        if data.get("game_id").is_none() && data.get("target_hash").is_none() {
+            return;
+        }
+        let text = |key: &str| data[key].as_str().map(str::to_string);
+        self.game_id = text("game_id");
+        self.game = text("game");
+        self.target_hash = text("target_hash");
+    }
+}
+
+/// What the run ranks its game brief by: its goal, or an executor's own task without what
+/// the runtime added to it.
+fn brief_focus(started: &Value) -> Option<&str> {
+    let goal = started["goal"].as_str()?;
+    Some(if started["executor_of"].is_null() {
+        goal
+    } else {
+        bare_task(goal)
+    })
+}
+
 /// What memory did in one run: tokens by phase from the event log, the records shown
 /// with their outcome, each candidate with what became of it, and the game facts,
 /// crashes, and records the run touched.
 pub fn memory_run(state_dir: &Path, run_id: &str) -> Result<RunMemoryOut, String> {
-    // Only the memory events and the start event are parsed: the rest of a long log is
+    // Only the memory, start, and resume events are parsed: the rest of a long log is
     // passed over line by line, since this runs every time the run view refreshes.
     let mut memory_data: Vec<Value> = Vec::new();
+    let mut started: Option<Value> = None;
+    let mut target = RunTarget::default();
     let path = paths::events_path(state_dir, run_id);
     let _ = scan_events(
         &path,
         0,
-        |outer, _| outer == "memory",
-        |e| {
-            if e.kind == EventKind::Memory {
+        |outer, _| matches!(outer, "memory" | "run_started" | "run_resumed"),
+        |e| match e.kind {
+            EventKind::Memory => {
+                if e.data["action"] == "injected" && e.data["phase"] == "game" {
+                    target.read(&e.data);
+                }
                 memory_data.push(e.data);
             }
-        },
-    );
-    let mut started: Option<Value> = None;
-    let _ = scan_events(
-        &path,
-        0,
-        |outer, _| outer == "run_started",
-        |e| {
-            if e.kind == EventKind::RunStarted && started.is_none() {
+            EventKind::RunStarted if started.is_none() => {
+                target.read(&e.data);
                 started = Some(e.data);
             }
+            EventKind::RunResumed => target.read(&e.data),
+            _ => {}
         },
     );
     let memory_events: Vec<&Value> = memory_data.iter().collect();
@@ -903,29 +974,19 @@ pub fn memory_run(state_dir: &Path, run_id: &str) -> Result<RunMemoryOut, String
         .collect();
     let store = open_memory(state_dir)?;
     let names = store.as_ref().map(project_names).unwrap_or_default();
-    let game_id = started
-        .as_ref()
-        .and_then(|e| e["game_id"].as_str())
-        .map(str::to_string)
-        .or_else(|| game_brief.as_ref().and_then(|b| b.game_id.clone()));
-    let game = started
-        .as_ref()
-        .and_then(|e| e["game"].as_str())
-        .map(str::to_string)
-        .or_else(|| game_brief.as_ref().map(|b| b.game.clone()))
-        .or_else(|| {
-            game_id.as_deref().and_then(|id| {
-                store
-                    .as_ref()
-                    .and_then(|s| s.game_profile(id).ok().flatten())
-                    .map(|g| g.name)
-            })
-        });
-    let target_hash = started
-        .as_ref()
-        .and_then(|e| e["target_hash"].as_str())
-        .map(str::to_string)
-        .or_else(|| game_brief.as_ref().and_then(|b| b.target_hash.clone()));
+    let RunTarget {
+        game_id,
+        game,
+        target_hash,
+    } = target;
+    let game = game.or_else(|| {
+        game_id.as_deref().and_then(|id| {
+            store
+                .as_ref()
+                .and_then(|s| s.game_profile(id).ok().flatten())
+                .map(|g| g.name)
+        })
+    });
     let mode = started
         .as_ref()
         .and_then(|e| e["workbench_mode"].as_str())
@@ -1051,7 +1112,7 @@ pub fn memory_run(state_dir: &Path, run_id: &str) -> Result<RunMemoryOut, String
                 .game_brief(
                     gid,
                     target_hash.as_deref(),
-                    None,
+                    started.as_ref().and_then(brief_focus),
                     mode.as_deref(),
                     GAME_BRIEF_TOKENS,
                 )
@@ -1832,5 +1893,324 @@ mod tests {
         assert_eq!(out.target_crashes[0].signature, "demo.dll+0x1234:c0000005");
         assert!(out.written.iter().any(|m| m.id == record_id));
         assert!(out.brief_preview.is_some());
+    }
+
+    const LAUNCHER: &str = "e0";
+    const CLIENT_OLD: &str = "c0";
+    const CLIENT: &str = "c1";
+    const ASSEMBLY: &str = "a1";
+    const OTHER_CLIENT: &str = "b1";
+
+    /// A game with a launcher, a patched `client.dll`, and a `GameAssembly.dll`, next to
+    /// another game with a `client.dll` of its own. Returns the first one's id.
+    fn seed_modules(dir: &Path) -> String {
+        use makingrest_bindb::facts::{BinaryRow, FactWrite};
+        use makingrest_memory::{ManualClock, NewFact, ReFactKind, ReStatus};
+        use makingrest_wbcore::source::{Provenance, Source as WbSource};
+        use makingrest_wbcore::{Confidence as WbConfidence, FactStatus};
+        let clock = std::sync::Arc::new(ManualClock::new(1_000));
+        let store = SqliteStore::open(dir.join(MEMORY_DB))
+            .unwrap()
+            .with_clock(clock.clone());
+        let probe = |byte: &str, path: &str| {
+            clock.advance(10);
+            let target = game_target(&byte.repeat(32), path);
+            let link = store.re_upsert_target_linked(&target, None).unwrap();
+            link.game_id.unwrap()
+        };
+        let note = |byte: &str, key: &str, value: &str, status: ReStatus| {
+            store
+                .re_note_fact(&NewFact {
+                    target_hash: &byte.repeat(32),
+                    kind: ReFactKind::Offset,
+                    key,
+                    value,
+                    status,
+                    evidence_id: Some("ev_1"),
+                    run_id: None,
+                })
+                .unwrap()
+        };
+        let game = probe(LAUNCHER, "C:\\Games\\Demo\\demo.exe");
+        assert_eq!(probe(CLIENT_OLD, "C:\\Games\\Demo\\client.dll"), game);
+        note(
+            CLIENT_OLD,
+            "Player.health",
+            "+0xc0fa01",
+            ReStatus::Confirmed,
+        );
+        assert_eq!(probe(CLIENT, "C:\\Games\\Demo\\client.dll"), game);
+        assert_eq!(probe(ASSEMBLY, "C:\\Games\\Demo\\GameAssembly.dll"), game);
+        assert_ne!(probe(OTHER_CLIENT, "C:\\Games\\Other\\client.dll"), game);
+        note(LAUNCHER, "Launcher.check", "+0xe0fa02", ReStatus::Confirmed);
+        note(CLIENT, "Player.health", "+0xc1fa03", ReStatus::Observed);
+        note(CLIENT, "Player.ammo", "+0xc1fa04", ReStatus::Confirmed);
+        note(CLIENT, "Player.ammo", "+0xc1fa04", ReStatus::Refuted);
+        note(ASSEMBLY, "Health.max", "+0xa1fa05", ReStatus::Confirmed);
+        note(ASSEMBLY, "Health.regen", "+0xa1fa06", ReStatus::Observed);
+        let stale = note(ASSEMBLY, "Health.decay", "+0xa1fa07", ReStatus::Observed);
+        store.re_set_fact_state(stale.0, "stale").unwrap();
+        note(
+            OTHER_CLIENT,
+            "Player.health",
+            "+0xb1fa08",
+            ReStatus::Confirmed,
+        );
+
+        // The workbench read another value for one fact and one it alone knows.
+        let mut db = BinaryDb::open(&dir.join("binary.db")).unwrap();
+        db.upsert_binary(&BinaryRow {
+            binary_id: ASSEMBLY.repeat(32),
+            path: "C:\\Games\\Demo\\GameAssembly.dll".into(),
+            size: 10,
+            arch: Some("x86_64".into()),
+            image_base: None,
+            pe_timestamp: None,
+            engine: None,
+            anti_cheat: None,
+            first_seen: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+        for (key, value) in [("Health.max", "+0xa1fa09"), ("Health.shield", "+0xa1fa0a")] {
+            db.record_fact(&FactWrite {
+                binary_id: ASSEMBLY.repeat(32),
+                kind: "offset".into(),
+                key: key.into(),
+                value: json!(value),
+                status: FactStatus::Inferred,
+                confidence: WbConfidence::Low,
+                source: WbSource::new("makingrest-wb", "1.0.0", Provenance::RuntimeRead),
+                evidence: None,
+                carried_from: None,
+            })
+            .unwrap();
+        }
+        game
+    }
+
+    /// Starts a supervised run that makes one `memory_search`, with its log where the app
+    /// reads it. Returns the text of its first model request and what the search gave back.
+    fn run_and_search(
+        dir: &Path,
+        run: &str,
+        game: &str,
+        goal: &str,
+        executor_of: Value,
+        query: &str,
+    ) -> (String, String) {
+        use makingrest_core::{Services, start_run};
+        use makingrest_goal::{GoalContract, TaskStore};
+        use makingrest_models::FakeModel;
+        use makingrest_tools::{ToolContext, Toolbox};
+        let work = tempfile::tempdir().unwrap();
+        let settings = serde_json::from_value(json!({
+            "project": "demo",
+            "compact_at_tokens": 100_000,
+            "verify_timeout_secs": 60,
+            "git_checkpoints": false,
+            "game_id": game,
+            "workbench": {"mode": "internal"},
+            "executor_of": executor_of,
+        }))
+        .unwrap();
+        let script = json!([
+            {"tool_calls": [{"name": "memory_search", "arguments": {"query": query}}]},
+            {"tool_calls": [{"name": "finish", "arguments": {"summary": "searched"}}]},
+        ]);
+        let mut model = FakeModel::from_json(&script.to_string()).unwrap();
+        let mut log = JsonlEventLog::create(&paths::events_path(dir, run)).unwrap();
+        let mut tasks = TaskStore::in_memory().unwrap();
+        let mut memory = SqliteStore::open(dir.join(MEMORY_DB)).unwrap();
+        let services = Services {
+            model: &mut model,
+            tools: &Toolbox::standard(),
+            ctx: &ToolContext::new(work.path().to_path_buf()),
+            log: &mut log,
+            tasks: &mut tasks,
+            memory: &mut memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: None,
+            planner: None,
+            launcher: None,
+        };
+        start_run(services, run, GoalContract::new(goal, 5, 60), &[], settings).unwrap();
+        let text = |at: usize| {
+            let messages = &model.requests()[at].messages;
+            let parts: Vec<_> = messages.iter().map(|m| m.text()).collect();
+            parts.join("\n")
+        };
+        let (first, second) = (text(0), text(1));
+        let result = second[second.rfind("Memory search results:").unwrap()..].to_string();
+        (first, result)
+    }
+
+    #[test]
+    fn the_preview_is_the_brief_a_run_shows_its_model() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        let game = seed_modules(dir);
+        let run = "20261224T100000Z-aaaa";
+        let goal = "draw a health bar";
+        let (first, _) = run_and_search(dir, run, &game, goal, Value::Null, "health");
+
+        let preview = memory_run(dir, run).unwrap().brief_preview.unwrap();
+        assert!(
+            first.contains(&preview.text),
+            "{first}\n---\n{}",
+            preview.text
+        );
+        let modal = memory_game_brief(dir, &game, None, Some(goal), Some("internal")).unwrap();
+        assert_eq!(modal, preview);
+        // The goal decides the order, so a preview without it is another text.
+        assert_ne!(
+            memory_game_brief(dir, &game, None, None, Some("internal"))
+                .unwrap()
+                .text,
+            preview.text
+        );
+
+        let text = &preview.text;
+        assert!(text.contains("target sha256:e0e0e0e0e0e0"), "{text}");
+        assert!(text.contains("mode internal"), "{text}");
+        for line in [
+            "launcher.check = +0xe0fa02 (confirmed, re) [demo.exe e0e0e0e0]",
+            "player.health = +0xc1fa03 (observed, re) [client.dll c1c1c1c1]",
+            "health.max = +0xa1fa05 (confirmed, re) [gameassembly.dll a1a1a1a1] [conflict]",
+            "+0xa1fa0a (inferred, db) [gameassembly.dll a1a1a1a1]",
+            "health.decay = +0xa1fa07 (observed, re) [gameassembly.dll a1a1a1a1] [stale]",
+        ] {
+            assert!(text.contains(line), "missing {line}\n{text}");
+        }
+        for (what, value) in [
+            ("a replaced build", "+0xc0fa01"),
+            ("a refuted fact", "+0xc1fa04"),
+            ("another game", "+0xb1fa08"),
+            ("an outranked value", "+0xa1fa09"),
+        ] {
+            assert!(!text.contains(value), "shows {what}\n{text}");
+        }
+    }
+
+    #[test]
+    fn an_executors_preview_ranks_by_its_own_task() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        let game = seed_modules(dir);
+        let run = "20261224T100000Z-bbbb";
+        let task = "draw a health bar";
+        let goal = format!("{task}\n\nThis is one part of a larger goal: fix the launcher check");
+        let planner = json!({"run": "20261224T095900Z-cccc", "number": 1});
+        let (first, _) = run_and_search(dir, run, &game, &goal, planner, "health");
+        let preview = memory_run(dir, run).unwrap().brief_preview.unwrap();
+        assert!(
+            first.contains(&preview.text),
+            "{first}\n---\n{}",
+            preview.text
+        );
+        let brief = |goal: &str| {
+            memory_game_brief(dir, &game, None, Some(goal), Some("internal"))
+                .unwrap()
+                .text
+        };
+        assert_eq!(preview.text, brief(task));
+        assert_ne!(preview.text, brief(&goal));
+    }
+
+    #[test]
+    fn the_app_search_gives_the_lines_a_run_gets() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        let game = seed_modules(dir);
+        let run = "20261224T100000Z-dddd";
+        let (_, result) = run_and_search(dir, run, &game, "draw a bar", Value::Null, "health");
+        let lines = memory_game_search(dir, &game, "health", None).unwrap();
+        assert_eq!(lines.len(), RUN_SEARCH_LINES, "{lines:?}");
+        let shown: Vec<&str> = result
+            .lines()
+            .filter_map(|line| line.strip_prefix("- "))
+            .filter(|line| line.starts_with("fact ") || line.starts_with("crash "))
+            .collect();
+        assert_eq!(shown, lines);
+        let text = lines.join("\n");
+        for label in ["[client.dll c1c1c1c1]", "[conflict]", "[stale]"] {
+            assert!(text.contains(label), "missing {label}\n{text}");
+        }
+        for value in ["+0xc0fa01", "+0xb1fa08", "+0xa1fa09"] {
+            assert!(!text.contains(value), "{text}");
+        }
+
+        assert!(
+            memory_game_search(dir, &game, "  ", None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(memory_game_search(dir, "nope", "health", None).is_err());
+    }
+
+    #[test]
+    fn the_preview_follows_the_run_to_another_module() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        let game = seed_modules(dir);
+        let run = "20261224T100000Z-eeee";
+        let (launcher, client) = (LAUNCHER.repeat(32), CLIENT.repeat(32));
+        let mut log = JsonlEventLog::create(&paths::events_path(dir, run)).unwrap();
+        let mut event = |kind: EventKind, data: Value| {
+            log.append(kind, data).unwrap();
+        };
+        let injected = |hash: &str| {
+            json!({
+                "step": 0, "action": "injected", "phase": "game", "game": "demo",
+                "game_id": game, "target_hash": hash, "tokens": 80, "records": [],
+            })
+        };
+        event(
+            EventKind::RunStarted,
+            json!({
+                "goal": "find offsets", "game_id": game, "game": "demo",
+                "target_hash": launcher, "workbench_mode": "external",
+            }),
+        );
+        event(EventKind::Memory, injected(&launcher));
+        let before = memory_run(dir, run).unwrap();
+        assert_eq!(before.target_hash.as_deref(), Some(launcher.as_str()));
+
+        // The run probed client.dll and showed the brief again for it.
+        event(EventKind::Memory, injected(&client));
+        let after = memory_run(dir, run).unwrap();
+        assert_eq!(after.target_hash.as_deref(), Some(client.as_str()));
+        let preview = after.brief_preview.unwrap();
+        let expected = memory_game_brief(
+            dir,
+            &game,
+            Some(&client),
+            Some("find offsets"),
+            Some("external"),
+        )
+        .unwrap();
+        assert_eq!(preview, expected);
+        assert!(
+            preview.text.contains("target sha256:c1c1c1c1c1c1"),
+            "{}",
+            preview.text
+        );
+        // The module in use goes first among equals and hides nothing.
+        let at = |text: &str, value: &str| text.find(value).unwrap_or_else(|| panic!("{text}"));
+        let text = &preview.text;
+        assert!(at(text, "+0xc1fa03") < at(text, "+0xa1fa06"), "{text}");
+        assert!(text.contains("+0xe0fa02"), "{text}");
+
+        // A resume without a game leaves nothing to preview.
+        event(
+            EventKind::RunResumed,
+            json!({"game_id": null, "game": null, "target_hash": null}),
+        );
+        let resumed = memory_run(dir, run).unwrap();
+        assert_eq!(resumed.game_id, None);
+        assert!(resumed.brief_preview.is_none());
     }
 }
