@@ -609,6 +609,8 @@ impl ShellTool {
         if command.trim().is_empty() {
             return Err(needs_command("`command` is empty".into()));
         }
+        // Before either way of running it, in the foreground or as a job.
+        crate::guard::command(ctx, command)?;
         // A shell kept running would run the command in another folder instead.
         if !ctx.workdir.is_dir() {
             return Err(ToolFailure::new(

@@ -2,6 +2,8 @@
 //! owns it, and what an input or output error means for the next call.
 
 use crate::failure::ToolFailure;
+use crate::paths::as_given;
+use crate::state::{self, StateGuard};
 use crate::{ToolContext, resolve_in_workdir, string_arg};
 use serde_json::Value;
 use std::io;
@@ -23,6 +25,31 @@ pub(crate) fn in_workdir(ctx: &ToolContext, requested: &str) -> Result<PathBuf, 
             "use a path inside the working directory, such as one relative to it",
         )
     })
+}
+
+/// A path a tool may change: one in the working directory, and not in MakingRest's own
+/// state folder. The path is judged as it was given too, so one that names the state
+/// folder is refused rather than rewritten to a copy of it in the run's worktree.
+pub(crate) fn writable(ctx: &ToolContext, requested: &str) -> Result<PathBuf, ToolFailure> {
+    let path = in_workdir(ctx, requested);
+    if !requested.trim().is_empty()
+        && let Some(guard) = StateGuard::of(ctx)
+        && (guard.protects(&as_given(&ctx.workdir, requested))
+            || path.as_ref().is_ok_and(|path| guard.protects(path)))
+    {
+        return Err(state_failure(&guard, &format!("`{requested}` is inside")));
+    }
+    path
+}
+
+/// Refuses a shell command that could change MakingRest's state folder.
+pub(crate) fn command(ctx: &ToolContext, command: &str) -> Result<(), ToolFailure> {
+    ctx.check_command(command)
+        .map_err(|message| ToolFailure::new("StateProtected", message, state::FIX))
+}
+
+pub(crate) fn state_failure(guard: &StateGuard, what: &str) -> ToolFailure {
+    ToolFailure::new("StateProtected", guard.refusal(what), state::FIX)
 }
 
 /// A path a tool may read.

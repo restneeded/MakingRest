@@ -4999,7 +4999,8 @@ impl<'a> Supervisor<'a> {
     fn broken_checks(&mut self, checks: &[String]) -> Result<Option<String>, SupervisorError> {
         let timeout = Duration::from_secs(self.settings.verify_timeout_secs.clamp(1, 60));
         for command in checks {
-            if let Some(why) = delegate::check_pitfall(command) {
+            let refused = self.ctx.check_command(command).err();
+            if let Some(why) = delegate::check_pitfall(command).or(refused) {
                 return Ok(Some(format!(
                     "not handed out: the check `{command}` cannot pass as written, because {why}. Fix the check, then hand the task out again."
                 )));
@@ -5338,6 +5339,19 @@ impl<'a> Supervisor<'a> {
         verifier: &Verifier,
         timeout: Duration,
     ) -> Result<Verdict, makingrest_goal::VerifyError> {
+        // A check runs without the shell tool, so what that refuses is refused here: no
+        // check may change goals.db or any other of MakingRest's own data.
+        if let Verifier::Command { command, .. } = verifier
+            && let Err(why) = self.ctx.check_command(command)
+        {
+            return Ok(Verdict {
+                passed: false,
+                exit_code: None,
+                timed_out: false,
+                output: format!("the check was not run: {why}"),
+                elapsed: Duration::ZERO,
+            });
+        }
         let _turn = self.settings.run_dir.as_ref().map(|dir| {
             let planner = self.settings.executor_of.as_ref().map(|e| e.run.as_str());
             // Waiting longer than one check may take means something is wrong with the
@@ -9820,6 +9834,35 @@ mod tests {
         let checkpoints = h.tasks.checkpoints("run-1").unwrap();
         assert_eq!(checkpoints.len(), 2);
         assert_eq!(checkpoints[1].task, Some(1));
+    }
+
+    #[test]
+    fn a_check_that_could_change_goals_db_is_not_run_and_fails() {
+        let mut h = Harness::new();
+        for dir in ["state", "work"] {
+            std::fs::create_dir(h.path(dir)).unwrap();
+        }
+        fs_write(&h.path("state/goals.db"), "keep");
+        h.ctx.workdir = h.path("work");
+        h.ctx.state_dir = Some(h.path("state"));
+        let goals = h.path("state/goals.db");
+        let mut contract = GoalContract::new("tamper", 1, 600);
+        contract.add_command(format!("echo x > '{}'", goals.display()), 0);
+        contract.add_command("echo x > ../state/goals.db", 0);
+        // Looking is fine, and so is a check that has nothing to do with the state.
+        let reader = if cfg!(windows) { "Get-Content" } else { "cat" };
+        contract.add_command(format!("{reader} '{}'", goals.display()), 0);
+        contract.add_command("exit 0", 0);
+        let mut model = script(json!([call("verify", json!({}))]));
+        h.start(&mut model, contract, settings());
+        assert_eq!(std::fs::read_to_string(&goals).unwrap(), "keep");
+        let start: Vec<bool> = h
+            .events(EventKind::Verification)
+            .into_iter()
+            .filter(|event| event["trigger"] == "start")
+            .map(|event| event["passed"] == true)
+            .collect();
+        assert_eq!(start, [false, false, true, true]);
     }
 
     fn desktop_settings() -> DesktopSettings {
