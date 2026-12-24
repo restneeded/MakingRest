@@ -3,16 +3,21 @@
 //!
 //! `shell` stays available for scripts, quoting, and raw fallback. This tool runs the
 //! bundled `makingrest-wb.exe` directly (no PATH lookup), rejects command families the
-//! profile does not allow, and applies the same timeout, cancel, and output cap as
-//! `shell`.
+//! profile does not allow, and applies the same timeout and cancel as `shell`. A body
+//! over the output cap is saved whole to a file and answered with a short JSON preview.
 
 use crate::{
-    Tool, ToolContext, ToolResult, Toolbox, object_schema, shell::run_program, string_arg,
+    DEFAULT_OUTPUT_CAP, DEFAULT_WORKBENCH_CAP, Tool, ToolContext, ToolResult, Toolbox,
+    object_schema, parse_cap, shell::run_program, string_arg,
 };
 use makingrest_models::ToolSpec;
-use makingrest_wbcore::{Mode, ToolProfile};
-use serde_json::{Value, json};
-use std::path::PathBuf;
+use makingrest_wbcore::{Mode, ToolProfile, now_ms};
+use serde_json::{Map, Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const PREVIEW_ENTRIES: usize = 10;
+const PREVIEW_CHARS: usize = 400;
 
 /// What the tool needs to run helper commands for one run. Filled by the CLI after the
 /// workbench environment is prepared; tests inject a fake helper path.
@@ -51,6 +56,132 @@ fn cap_middle(text: &str, cap: usize) -> String {
         "{head_text}\n... ({} bytes omitted) ...\n{tail_text}",
         text.len().saturating_sub(head + tail)
     )
+}
+
+/// Returns `text` whole when it fits in `cap`. Otherwise saves it under `dir` and returns
+/// JSON with the file's path, the first entries of the body's largest list, and how many
+/// entries that list has.
+fn cap_body(text: &str, cap: usize, dir: &Path, family: &str) -> String {
+    if text.len() <= cap {
+        return text.to_string();
+    }
+    let body: Option<Value> = serde_json::from_str(text).ok();
+    let mut preview = Map::new();
+    if let Some(Value::Object(fields)) = &body {
+        for (key, value) in fields {
+            if let Some(value) = preview_field(key, value) {
+                preview.insert(key.clone(), value);
+            }
+        }
+    }
+    let mut largest = None;
+    if let Some(body) = &body {
+        largest_list(body, "", &mut largest);
+    }
+    let (key, count, mut entries) = match largest {
+        Some((_, key, Value::Array(items))) => (
+            key,
+            items.len(),
+            items.iter().take(PREVIEW_ENTRIES).cloned().collect(),
+        ),
+        Some((_, key, Value::String(lines))) => (key, lines.lines().count(), first_lines(lines)),
+        _ => ("lines".into(), text.lines().count(), first_lines(text)),
+    };
+    preview.insert("overflow".into(), json!(true));
+    preview.insert("body_bytes".into(), json!(text.len()));
+    preview.insert("entries_key".into(), json!(key));
+    preview.insert("count".into(), json!(count));
+    let ext = if body.is_some() { "json" } else { "txt" };
+    match save_body(text, dir, family, ext) {
+        Ok(path) => preview.insert("path".into(), json!(path)),
+        Err(e) => {
+            preview.insert("path".into(), Value::Null);
+            preview.insert("path_error".into(), json!(e.to_string()))
+        }
+    };
+    // Entries can be large themselves, so whole ones are dropped from the end if needed.
+    loop {
+        preview.insert("entries".into(), json!(entries));
+        let out = Value::Object(preview.clone()).to_string();
+        if out.len() <= cap.max(DEFAULT_OUTPUT_CAP) || entries.pop().is_none() {
+            return out;
+        }
+    }
+}
+
+/// The body's own short fields, such as `ok` and `error`, which the preview keeps.
+fn preview_field(key: &str, value: &Value) -> Option<Value> {
+    match value {
+        Value::String(text) => Some(json!(clip_chars(text, PREVIEW_CHARS))),
+        Value::Object(fields) if key == "error" => Some(Value::Object(
+            fields
+                .iter()
+                .filter_map(|(k, v)| Some((k.clone(), preview_field(k, v)?)))
+                .collect(),
+        )),
+        Value::Array(_) | Value::Object(_) => None,
+        other => Some(other.clone()),
+    }
+}
+
+/// Finds the array or multi-line text that takes the most room, with its dotted key.
+fn largest_list<'a>(value: &'a Value, key: &str, best: &mut Option<(usize, String, &'a Value)>) {
+    let size = match value {
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                let key = if key.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{key}.{name}")
+                };
+                largest_list(field, &key, best);
+            }
+            return;
+        }
+        Value::Array(_) => value.to_string().len(),
+        Value::String(text) if text.contains('\n') => text.len(),
+        _ => return,
+    };
+    if best.as_ref().is_none_or(|(most, _, _)| size > *most) {
+        *best = Some((size, key.to_string(), value));
+    }
+}
+
+fn first_lines(text: &str) -> Vec<Value> {
+    text.lines()
+        .take(PREVIEW_ENTRIES)
+        .map(|line| json!(clip_chars(line, PREVIEW_CHARS)))
+        .collect()
+}
+
+fn save_body(text: &str, dir: &Path, family: &str, ext: &str) -> std::io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!(
+        "{family}-{}-{}.{ext}",
+        now_ms(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&path, text)?;
+    Ok(path)
+}
+
+/// Takes `--cap <size>` out of a helper command. It is read here, not by the helper.
+fn take_cap(tokens: &mut Vec<String>) -> Result<usize, String> {
+    let mut cap = DEFAULT_WORKBENCH_CAP;
+    while let Some(i) = tokens
+        .iter()
+        .position(|t| t == "--cap" || t.starts_with("--cap="))
+    {
+        let flag = tokens.remove(i);
+        let value = match flag.strip_prefix("--cap=") {
+            Some(value) => value.to_string(),
+            None if i < tokens.len() => tokens.remove(i),
+            None => return Err("--cap needs a size, such as `--cap 16K`".into()),
+        };
+        cap = parse_cap(&value)?;
+    }
+    Ok(cap)
 }
 
 /// Splits a helper command into arguments with shell-like single and double quoting.
@@ -122,6 +253,7 @@ pub fn describe(profile: &ToolProfile) -> String {
     let notes = profile.notes.join(" ");
     text.push_str(&clip_chars(&notes, 900));
     text.push_str(" To read code in a local binary, drop the `static` workbench call and call the analysis tool directly: for `static disasm` use `re_decompile` with view `assembly`; for `static xrefs` use `re_decompile` with view `callers`; to check a byte signature use `re_search` with kind `bytes`. Keep `static sig make` only to store a signature in the binary database.");
+    text.push_str(" A result over 4K is saved to a file: the reply is then JSON with its `path`, the first 10 `entries`, and the total `count`. Add `--cap 16K` to a command to raise that limit.");
     text.push_str(" Example: `mem scan --type u32 --value 100 --root process`. Use `shell` for files, scripts, and raw helper fallback.");
     text
 }
@@ -170,11 +302,17 @@ impl Tool for WorkbenchTool {
                 "the workbench helper is not configured for this run (`--no-workbench` or workbench disabled)",
             );
         };
-        let tokens = match split_command(command) {
-            Ok(t) if !t.is_empty() => t,
-            Ok(_) => return ToolResult::error("workbench command is empty"),
+        let mut tokens = match split_command(command) {
+            Ok(t) => t,
             Err(e) => return ToolResult::error(e),
         };
+        let cap = match take_cap(&mut tokens) {
+            Ok(cap) => cap,
+            Err(e) => return ToolResult::error(e),
+        };
+        if tokens.is_empty() {
+            return ToolResult::error("workbench command is empty");
+        }
         let family = tokens[0].to_ascii_lowercase();
         let allowed = wb
             .profile
@@ -226,7 +364,7 @@ impl Tool for WorkbenchTool {
             &env_refs,
             &ctx.workdir,
             ctx.shell_timeout,
-            ctx.output_cap,
+            usize::MAX,
             ctx.cancel.as_ref(),
         ) {
             Ok(out) => out,
@@ -234,8 +372,12 @@ impl Tool for WorkbenchTool {
                 return ToolResult::error(format!("could not run {}: {e}", wb.helper.display()));
             }
         };
-        let cap = ctx.output_cap.max(512);
-        let stdout = cap_middle(output.stdout.trim_end(), cap);
+        let stdout = cap_body(
+            output.stdout.trim_end(),
+            cap,
+            &wb.workbench_dir.join("output"),
+            &family,
+        );
         let stderr = cap_middle(output.stderr.trim_end(), cap / 2);
         if output.cancelled {
             return ToolResult::error(format!(
@@ -424,6 +566,137 @@ mod tests {
         let out = tools.call(&ctx, "workbench", r#"{"command": "target probe --json"}"#);
         assert!(out.ok, "{}", out.content);
         assert!(out.content.contains("ok"), "{}", out.content);
+    }
+
+    /// Calls the tool with a helper that prints `body` and its arguments to stderr.
+    #[cfg(windows)]
+    fn call_printing(dir: &Path, body: &str, command: &str) -> ToolResult {
+        std::fs::write(dir.join("body.txt"), body).unwrap();
+        let profile = profile(Mode::External);
+        let tools = Toolbox::standard().with_workbench(&profile);
+        let mut ctx = ToolContext::new(dir);
+        ctx.workbench = Some(WorkbenchToolContext {
+            helper: fake_helper(dir, "type body.txt\r\necho %* > args.txt"),
+            state_dir: dir.to_path_buf(),
+            workbench_dir: dir.join("run").join("workbench"),
+            root: None,
+            profile,
+        });
+        tools.call(&ctx, "workbench", &json!({"command": command}).to_string())
+    }
+
+    fn regions_body(count: usize) -> String {
+        let regions: Vec<Value> = (0..count)
+            .map(|i| json!({"base": i * 4096, "size": 4096, "protect": "rw"}))
+            .collect();
+        serde_json::to_string_pretty(&json!({
+            "ok": true, "pid": 42, "root": {"kind": "process"}, "count": count, "regions": regions,
+        }))
+        .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_long_region_list_goes_to_a_file_with_a_parseable_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = regions_body(2000);
+        let out = call_printing(dir.path(), &body, "mem regions --pid 42");
+        assert!(out.ok, "{}", out.content);
+        assert!(out.content.len() <= DEFAULT_WORKBENCH_CAP);
+        let preview: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(preview["ok"], true);
+        assert_eq!(preview["pid"], 42);
+        assert_eq!(preview["overflow"], true);
+        assert_eq!(preview["entries_key"], "regions");
+        assert_eq!(preview["count"], 2000);
+        assert_eq!(preview["body_bytes"], body.len());
+        let whole: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            preview["entries"].as_array().unwrap()[..],
+            whole["regions"].as_array().unwrap()[..10]
+        );
+        let path = PathBuf::from(preview["path"].as_str().unwrap());
+        assert!(path.starts_with(dir.path().join("run").join("workbench")));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+
+        // A second overflow does not replace the first file.
+        let again = call_printing(dir.path(), &body, "mem regions --pid 42");
+        let again: Value = serde_json::from_str(&again.content).unwrap();
+        assert_ne!(again["path"], preview["path"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_workbench_cap_defaults_to_4k_and_is_not_passed_to_the_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let fits = "x".repeat(DEFAULT_WORKBENCH_CAP);
+        assert_eq!(
+            call_printing(dir.path(), &fits, "mem regions").content,
+            fits
+        );
+        let over = "x".repeat(DEFAULT_WORKBENCH_CAP + 1);
+        let out = call_printing(dir.path(), &over, "mem regions");
+        assert!(out.content.contains("\"overflow\":true"), "{}", out.content);
+
+        for command in [
+            "mem regions --cap 8K --pid 1",
+            "mem --cap=8192 regions --pid 1",
+        ] {
+            let out = call_printing(dir.path(), &over, command);
+            assert_eq!(out.content, over, "{command}");
+            let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
+            assert_eq!(args.trim(), "mem regions --pid 1");
+        }
+        let out = call_printing(dir.path(), &regions_body(20), "mem regions --cap 512");
+        assert!(out.content.contains("\"count\":20"), "{}", out.content);
+        for command in ["mem regions --cap", "mem regions --cap lots"] {
+            let out = call_printing(dir.path(), &fits, command);
+            assert!(!out.ok, "{command}: {}", out.content);
+        }
+    }
+
+    #[test]
+    fn previews_cover_nested_lists_text_and_unsaved_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let preview = |body: &str, dir: &Path| -> Value {
+            serde_json::from_str(&cap_body(body, 512, dir, "mem")).unwrap()
+        };
+        let changes: Vec<Value> = (0..300).map(|i| json!({"address": i})).collect();
+        let nested = preview(
+            &json!({"ok": true, "tags": ["a"], "result": {"changes": changes}}).to_string(),
+            dir.path(),
+        );
+        assert_eq!(nested["entries_key"], "result.changes");
+        assert_eq!(nested["count"], 300);
+        assert_eq!(nested["entries"].as_array().unwrap().len(), 10);
+
+        let log: String = (0..500).map(|i| format!("line {i}\n")).collect();
+        let failed = preview(
+            &json!({"ok": false, "error": {"code": "BuildFailed", "message": log}}).to_string(),
+            dir.path(),
+        );
+        assert_eq!(failed["ok"], false);
+        assert_eq!(failed["error"]["code"], "BuildFailed");
+        assert_eq!(failed["entries_key"], "error.message");
+        assert_eq!(failed["count"], 500);
+        assert_eq!(failed["entries"][9], "line 9");
+
+        let text = preview(&log, dir.path());
+        assert_eq!(text["entries_key"], "lines");
+        assert_eq!(text["count"], 500);
+        assert!(text["path"].as_str().unwrap().ends_with(".txt"));
+
+        let huge = vec![json!("y".repeat(6000)); 12];
+        let huge = preview(&json!({"items": huge}).to_string(), dir.path());
+        assert_eq!(huge["count"], 12);
+        assert_eq!(huge["entries"].as_array().unwrap().len(), 2);
+
+        let blocked = dir.path().join("file");
+        std::fs::write(&blocked, "").unwrap();
+        let unsaved = preview(&log, &blocked);
+        assert!(unsaved["path"].is_null());
+        assert!(unsaved["path_error"].is_string());
+        assert_eq!(unsaved["count"], 500);
     }
 
     #[cfg(windows)]

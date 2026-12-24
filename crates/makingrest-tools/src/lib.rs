@@ -41,6 +41,9 @@ pub const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(120);
 /// kept is sent to the model and stays in the conversation, so this is small: a command
 /// that prints more is better narrowed with a filter than read whole.
 pub const DEFAULT_OUTPUT_CAP: usize = 16 * 1024;
+/// Workbench output returned whole. A longer body goes to a file in the run folder.
+pub const DEFAULT_WORKBENCH_CAP: usize = 4 * 1024;
+const MIN_OUTPUT_CAP: usize = 512;
 
 #[derive(Debug, Clone)]
 pub struct ToolContext {
@@ -332,6 +335,28 @@ pub(crate) fn string_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, Stri
         .ok_or_else(|| format!("missing string argument `{key}`"))
 }
 
+/// Reads an output cap: a number of bytes, or one with a `K` or `M` suffix.
+pub(crate) fn parse_cap(text: &str) -> Result<usize, String> {
+    let t = text.trim();
+    let (digits, unit) = if let Some(n) = t.strip_suffix(['k', 'K']) {
+        (n, 1024)
+    } else if let Some(n) = t.strip_suffix(['m', 'M']) {
+        (n, 1024 * 1024)
+    } else {
+        (t, 1)
+    };
+    digits
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .filter(|n| *n >= MIN_OUTPUT_CAP)
+        .ok_or_else(|| {
+            format!(
+                "`{text}` is not an output cap: use {MIN_OUTPUT_CAP} bytes or more, such as 2048, 16K, or 1M"
+            )
+        })
+}
+
 pub(crate) fn object_schema(properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
@@ -393,6 +418,36 @@ mod tests {
         assert!(resolve_in_workdir(root, outside.to_str().unwrap()).is_err());
         let inside = root.join("ok.txt");
         assert!(resolve_in_workdir(root, inside.to_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn output_caps_parse_bytes_and_suffixes_and_have_their_defaults() {
+        assert_eq!(DEFAULT_WORKBENCH_CAP, 4096);
+        assert_eq!(DEFAULT_OUTPUT_CAP, 16384);
+        assert_eq!(ToolContext::new(".").output_cap, DEFAULT_OUTPUT_CAP);
+        for (text, bytes) in [
+            ("512", 512),
+            (" 8192 ", 8192),
+            ("4K", 4096),
+            ("16k", 16384),
+            ("1M", 1024 * 1024),
+        ] {
+            assert_eq!(parse_cap(text), Ok(bytes), "{text}");
+        }
+        for text in [
+            "",
+            "K",
+            "0",
+            "511",
+            "-1",
+            "4KB",
+            "1.5K",
+            "99999999999999999999",
+            "18446744073709551615K",
+        ] {
+            let error = parse_cap(text).unwrap_err();
+            assert!(error.contains("is not an output cap"), "{error}");
+        }
     }
 
     #[test]

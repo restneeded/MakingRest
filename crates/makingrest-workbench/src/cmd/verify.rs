@@ -4,12 +4,12 @@
 use crate::common;
 use clap::{Args, Subcommand};
 use makingrest_control::{
-    Action, CaptureTarget, ControlError, Desktop, TreeLimits, UiNode, native_desktop,
+    Action, CaptureTarget, ControlError, Desktop, TreeLimits, UiNode, WindowInfo, native_desktop,
 };
 use makingrest_remote::RemoteDesktop;
 use makingrest_wbcore::ids::ValueType;
 use makingrest_wbcore::{TypedFailure, WbResult};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -27,9 +27,13 @@ pub enum VerifyAction {
 
 #[derive(Args)]
 pub struct VerifyNumberArgs {
-    /// Window title (substring, ignoring case) whose screen shows the number.
-    #[arg(long)]
-    pub window: String,
+    /// Window title (substring, ignoring case) whose screen shows the number. It must match
+    /// exactly one window.
+    #[arg(long, required_unless_present = "window_id")]
+    pub window: Option<String>,
+    /// Exact window id, for when a title matches more than one window.
+    #[arg(long, conflicts_with = "window")]
+    pub window_id: Option<u64>,
     /// Optional overlay window title; its UI tree/OCR is used when the game window has no number.
     #[arg(long)]
     pub overlay: Option<String>,
@@ -123,6 +127,91 @@ impl Expected {
         }
         false
     }
+
+    /// How far `n` is from the expected value, or from the nearest end of the range.
+    fn distance(&self, n: f64) -> f64 {
+        match (self.expect, self.range) {
+            (Some(e), _) => (n - e).abs(),
+            (None, Some((a, b))) => (a - n).max(n - b).max(0.0),
+            (None, None) => f64::INFINITY,
+        }
+    }
+
+    /// The `NEAREST_SHOWN` distinct numbers closest to the expected value, closest first.
+    /// Equally close numbers keep reading order.
+    fn nearest(&self, mut seen: Vec<Candidate>) -> Vec<Candidate> {
+        seen.retain(|c| c.value.is_finite());
+        seen.sort_by(|a, b| self.distance(a.value).total_cmp(&self.distance(b.value)));
+        let mut out: Vec<Candidate> = Vec::new();
+        for candidate in seen {
+            if out.len() == NEAREST_SHOWN {
+                break;
+            }
+            if !out.iter().any(|c| c.value == candidate.value) {
+                out.push(candidate);
+            }
+        }
+        out
+    }
+}
+
+/// How many near misses a failed check reports.
+const NEAREST_SHOWN: usize = 3;
+
+/// A number read off the screen and where it was read.
+#[derive(Debug, Clone, PartialEq)]
+struct Candidate {
+    value: f64,
+    via: &'static str,
+}
+
+/// Picks the window to check: the exact id when one is given, otherwise the only window
+/// whose title contains `title`.
+fn select_window(
+    windows: &[WindowInfo],
+    title: Option<&str>,
+    id: Option<u64>,
+) -> WbResult<WindowInfo> {
+    if let Some(id) = id {
+        return windows.iter().find(|w| w.id == id).cloned().ok_or_else(|| {
+            TypedFailure::new(
+                "WindowNotFound",
+                format!("no visible window has id {id}"),
+                "list windows with the desktop tools, or fix --window-id",
+            )
+        });
+    }
+    let title = title.unwrap_or_default();
+    let needle = title.to_lowercase();
+    let matches: Vec<&WindowInfo> = windows
+        .iter()
+        .filter(|w| w.title.to_lowercase().contains(&needle))
+        .collect();
+    match matches.as_slice() {
+        [] => Err(TypedFailure::new(
+            "WindowNotFound",
+            format!("no visible window title contains `{title}`"),
+            "list windows with the desktop tools, or fix --window",
+        )),
+        [only] => Ok((*only).clone()),
+        many => {
+            let list = many
+                .iter()
+                .map(|w| {
+                    format!(
+                        "{} `{}` ({}, pid {})",
+                        w.id, w.title, w.process_name, w.process_id
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(TypedFailure::new(
+                "WindowAmbiguous",
+                format!("`{title}` matches {} windows: {list}", many.len()),
+                "pass --window-id <id> with one of the listed ids, or a longer --window title",
+            ))
+        }
+    }
 }
 
 fn verify_number(args: VerifyNumberArgs) -> Result<ExitCode, TypedFailure> {
@@ -142,21 +231,7 @@ fn verify_number(args: VerifyNumberArgs) -> Result<ExitCode, TypedFailure> {
         })?
     };
     let windows = desktop.windows().map_err(desktop_error)?;
-    let target_window = windows
-        .iter()
-        .find(|w| {
-            w.title
-                .to_ascii_lowercase()
-                .contains(&args.window.to_ascii_lowercase())
-        })
-        .cloned()
-        .ok_or_else(|| {
-            TypedFailure::new(
-                "WindowNotFound",
-                format!("no visible window title contains `{}`", args.window),
-                "list windows with the desktop tools, or fix --window",
-            )
-        })?;
+    let target_window = select_window(&windows, args.window.as_deref(), args.window_id)?;
     let overlay_window = args.overlay.as_ref().and_then(|title| {
         windows
             .iter()
@@ -181,49 +256,64 @@ fn verify_number(args: VerifyNumberArgs) -> Result<ExitCode, TypedFailure> {
         }
     }
 
+    let report = check_number(
+        desktop.as_mut(),
+        &args,
+        &expected,
+        timeout,
+        target_window.id,
+        overlay_window.as_ref().map(|w| w.id),
+    )?;
+    common::print_json(&report)?;
+    Ok(if report["passed"] == true {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// Polls until the number matches twice in a row or the timeout passes, reverts on failure
+/// when asked to, and returns the JSON report. A failed check has the same fields whether
+/// or not a revert ran.
+fn check_number(
+    desktop: &mut dyn Desktop,
+    args: &VerifyNumberArgs,
+    expected: &Expected,
+    timeout: Duration,
+    window: u64,
+    overlay: Option<u64>,
+) -> WbResult<Value> {
     let start = Instant::now();
     let deadline = start + timeout;
     let mut consecutive = 0u32;
     let mut reads = 0u32;
-    let mut observed: Option<(f64, String)> = None;
-    let mut last_seen: Option<f64> = None;
+    let mut matched = false;
+    // Everything seen on the latest read that showed any number.
+    let mut seen: Vec<Candidate> = Vec::new();
 
     loop {
         reads += 1;
-        let found = detect_number(
-            desktop.as_mut(),
-            target_window.id,
-            overlay_window.as_ref().map(|w| w.id),
-            &expected,
-        );
-        match found {
-            Some((value, via)) => {
-                consecutive += 1;
-                observed = Some((value, via.clone()));
-                if consecutive >= 2 {
-                    let elapsed = start.elapsed().as_millis();
-                    common::print_json(&json!({
-                        "ok": true,
-                        "passed": true,
-                        "value": value,
-                        "via": via,
-                        "reads": reads,
-                        "consecutive": consecutive,
-                        "elapsed_ms": elapsed,
-                    }))?;
-                    return Ok(ExitCode::SUCCESS);
-                }
+        let mut now = Vec::new();
+        let found = detect_number(desktop, window, overlay, expected, &mut now);
+        if !now.is_empty() {
+            seen = now;
+        }
+        if let Some(Candidate { value, via }) = found {
+            matched = true;
+            consecutive += 1;
+            if consecutive >= 2 {
+                return Ok(json!({
+                    "ok": true,
+                    "passed": true,
+                    "value": value,
+                    "via": via,
+                    "reads": reads,
+                    "consecutive": consecutive,
+                    "elapsed_ms": start.elapsed().as_millis(),
+                }));
             }
-            None => {
-                consecutive = 0;
-                if let Some(n) = last_number_seen(
-                    desktop.as_mut(),
-                    target_window.id,
-                    overlay_window.as_ref().map(|w| w.id),
-                ) {
-                    last_seen = Some(n);
-                }
-            }
+        } else {
+            consecutive = 0;
         }
         if Instant::now() >= deadline {
             break;
@@ -231,61 +321,60 @@ fn verify_number(args: VerifyNumberArgs) -> Result<ExitCode, TypedFailure> {
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    let observed_text = observed
-        .as_ref()
-        .map(|(v, _)| v.to_string())
-        .or_else(|| last_seen.map(|v| v.to_string()))
-        .unwrap_or_else(|| "no number".into());
-
-    let revert_spec = args.revert.as_deref();
-    if let Some(spec) = revert_spec {
-        match revert(desktop.as_mut(), &args, spec)? {
-            RevertOutcome::Written { value, address } => {
-                common::print_json(&json!({
-                    "ok": false,
-                    "passed": false,
-                    "error": {
-                        "code": "VerifyFailed",
-                        "message": format!("expected {} but observed {}", expected.text, observed_text),
-                        "fix": "the value did not reach the expected number; check the cheat and the verification window",
-                    },
-                    "reverted": true,
-                    "revert": {"kind": "write", "address": address, "after_revert": value},
-                    "observed": observed_text,
-                    "expected": expected.text,
-                    "reads": reads,
-                    "elapsed_ms": start.elapsed().as_millis(),
-                }))?;
-                return Ok(ExitCode::FAILURE);
-            }
-            RevertOutcome::Keyed { combo, after } => {
-                common::print_json(&json!({
-                    "ok": false,
-                    "passed": false,
-                    "error": {
-                        "code": "VerifyFailed",
-                        "message": format!("expected {} but observed {}", expected.text, observed_text),
-                        "fix": "the value did not reach the expected number; the configured key revert was sent",
-                    },
-                    "reverted": true,
-                    "revert": {"kind": "key", "combo": combo, "after": after},
-                    "observed": observed_text,
-                    "expected": expected.text,
-                    "reads": reads,
-                    "elapsed_ms": start.elapsed().as_millis(),
-                }))?;
-                return Ok(ExitCode::FAILURE);
-            }
-        }
-    }
-    Err(TypedFailure::new(
-        "VerifyFailed",
+    let nearest = expected.nearest(seen);
+    let numbers = nearest
+        .iter()
+        .map(|c| c.value.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut message = if matched {
         format!(
-            "expected {} but observed {} within {:?}",
-            expected.text, observed_text, timeout
+            "expected {} but it did not hold for two reads in a row",
+            expected.text
+        )
+    } else {
+        format!("expected {} but it was not seen", expected.text)
+    };
+    message.push_str(&if numbers.is_empty() {
+        format!(" within {timeout:?}; no number was visible")
+    } else {
+        format!(" within {timeout:?}; nearest numbers: {numbers}")
+    });
+
+    let (revert, fix) = match args.revert.as_deref() {
+        Some(spec) => match revert(desktop, args, spec, window)? {
+            RevertOutcome::Written { value, address } => (
+                json!({"kind": "write", "address": address, "after_revert": value}),
+                "the value did not reach the expected number; check the cheat and the verification window",
+            ),
+            RevertOutcome::Keyed { combo, after } => (
+                json!({"kind": "key", "combo": combo, "after": after}),
+                "the value did not reach the expected number; the configured key revert was sent",
+            ),
+        },
+        None => (
+            Value::Null,
+            "check the cheat updates the target and the number is visible on the verified window; configure --revert to restore the original value",
         ),
-        "check the cheat updates the target and the number is visible on the verified window; configure --revert to restore the original value",
-    ))
+    };
+    Ok(json!({
+        "ok": false,
+        "passed": false,
+        "error": {"code": "VerifyFailed", "message": message, "fix": fix},
+        "reverted": !revert.is_null(),
+        "revert": revert,
+        "nearest": nearest
+            .iter()
+            .map(|c| json!({
+                "value": c.value,
+                "distance": expected.distance(c.value),
+                "via": c.via,
+            }))
+            .collect::<Vec<_>>(),
+        "expected": expected.text,
+        "reads": reads,
+        "elapsed_ms": start.elapsed().as_millis(),
+    }))
 }
 
 enum RevertOutcome {
@@ -297,6 +386,7 @@ fn revert(
     desktop: &mut dyn Desktop,
     args: &VerifyNumberArgs,
     spec: &str,
+    window: u64,
 ) -> WbResult<RevertOutcome> {
     if let Some(rest) = spec.strip_prefix("write:") {
         let (addr_text, old_value) = rest.split_once('=').ok_or_else(|| {
@@ -349,7 +439,7 @@ fn revert(
             })
             .map_err(desktop_error)?;
         std::thread::sleep(Duration::from_millis(250));
-        let after = capture_text(desktop, 0).unwrap_or_default();
+        let after = capture_text(desktop, window).unwrap_or_default();
         Ok(RevertOutcome::Keyed { combo, after })
     } else {
         Err(TypedFailure::invalid_argument(
@@ -402,52 +492,50 @@ fn collect_numbers(node: &UiNode, out: &mut Vec<f64>) {
     }
 }
 
+/// Reads the screen once and returns the first number that matches. Every number read on
+/// the way is added to `seen`, so a failed check can say what was on screen.
 fn detect_number(
     desktop: &mut dyn Desktop,
     window: u64,
     overlay: Option<u64>,
     expected: &Expected,
-) -> Option<(f64, String)> {
-    // 1. Accessibility tree.
-    if let Ok(tree) = desktop.ui_tree(window, TreeLimits::default()) {
+    seen: &mut Vec<Candidate>,
+) -> Option<Candidate> {
+    // The accessibility tree first, then OCR. The overlay comes last (ImGui has no UI
+    // tree, so OCR is its usual fallback).
+    let sources = [
+        (Some(window), "ui_tree", "ocr"),
+        (overlay, "overlay_ui_tree", "overlay_ocr"),
+    ];
+    for (id, tree_via, ocr_via) in sources {
+        let Some(id) = id else { continue };
         let mut numbers = Vec::new();
-        collect_numbers(&tree, &mut numbers);
-        if let Some(n) = numbers.into_iter().find(|n| expected.matches(*n)) {
-            return Some((n, "ui_tree".into()));
-        }
-    }
-    // 2. OCR on the window capture.
-    if let Some(n) = ocr_number(desktop, window, expected) {
-        return Some((n, "ocr".into()));
-    }
-    // 3. The overlay window (ImGui has no UI tree; OCR is the usual fallback).
-    if let Some(overlay) = overlay {
-        if let Ok(tree) = desktop.ui_tree(overlay, TreeLimits::default()) {
-            let mut numbers = Vec::new();
+        if let Ok(tree) = desktop.ui_tree(id, TreeLimits::default()) {
             collect_numbers(&tree, &mut numbers);
-            if let Some(n) = numbers.into_iter().find(|n| expected.matches(*n)) {
-                return Some((n, "overlay_ui_tree".into()));
-            }
         }
-        if let Some(n) = ocr_number(desktop, overlay, expected) {
-            return Some((n, "overlay_ocr".into()));
+        if let Some(hit) = first_match(numbers, tree_via, expected, seen) {
+            return Some(hit);
+        }
+        let numbers = extract_numbers(&capture_text(desktop, id).unwrap_or_default());
+        if let Some(hit) = first_match(numbers, ocr_via, expected, seen) {
+            return Some(hit);
         }
     }
     None
 }
 
-fn ocr_number(desktop: &mut dyn Desktop, window: u64, expected: &Expected) -> Option<f64> {
-    let capture = desktop.capture(&CaptureTarget::Window(window)).ok()?;
-    let lines = desktop.read_text(&capture.frame).ok()?;
-    for line in lines {
-        if let Some(n) = extract_numbers(&line.text)
-            .into_iter()
-            .find(|n| expected.matches(*n))
-        {
-            return Some(n);
-        }
-    }
-    None
+fn first_match(
+    numbers: Vec<f64>,
+    via: &'static str,
+    expected: &Expected,
+    seen: &mut Vec<Candidate>,
+) -> Option<Candidate> {
+    let from = seen.len();
+    seen.extend(numbers.into_iter().map(|value| Candidate { value, via }));
+    seen[from..]
+        .iter()
+        .find(|c| expected.matches(c.value))
+        .cloned()
 }
 
 fn capture_text(desktop: &mut dyn Desktop, window: u64) -> Option<String> {
@@ -460,23 +548,6 @@ fn capture_text(desktop: &mut dyn Desktop, window: u64) -> Option<String> {
             .collect::<Vec<_>>()
             .join(" "),
     )
-}
-
-fn last_number_seen(desktop: &mut dyn Desktop, window: u64, overlay: Option<u64>) -> Option<f64> {
-    let mut numbers = Vec::new();
-    for id in [Some(window), overlay].into_iter().flatten() {
-        if let Ok(tree) = desktop.ui_tree(id, TreeLimits::default()) {
-            collect_numbers(&tree, &mut numbers);
-        }
-        if let Ok(capture) = desktop.capture(&CaptureTarget::Window(id))
-            && let Ok(lines) = desktop.read_text(&capture.frame)
-        {
-            for line in lines {
-                numbers.extend(extract_numbers(&line.text));
-            }
-        }
-    }
-    numbers.into_iter().next_back()
 }
 
 /// Extracts numeric tokens from text, tolerating signs, decimal separators, and thousands
@@ -560,6 +631,167 @@ fn normalize_number(token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+    use makingrest_control::{FakeDesktop, FakeWindow, Rect, TextLine};
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: VerifyNumberArgs,
+    }
+
+    fn parse(args: &[&str]) -> Result<VerifyNumberArgs, clap::Error> {
+        TestCli::try_parse_from([&["verify"], args].concat()).map(|cli| cli.args)
+    }
+
+    /// A window that draws its own text, so its numbers are only readable through OCR.
+    fn drawn(id: u64, title: &str, lines: &[&str]) -> FakeWindow {
+        let bounds = Rect::new(10, 10, 400, 300);
+        let mut window = FakeWindow::new(id, title, bounds);
+        window.drawn = lines
+            .iter()
+            .map(|text| TextLine {
+                text: (*text).into(),
+                bounds,
+            })
+            .collect();
+        window
+    }
+
+    /// One read of window 7, with a window in front of it that shows other numbers.
+    fn check(lines: &[&str], args: &[&str]) -> (Value, FakeDesktop) {
+        let mut desktop = FakeDesktop::new(vec![
+            drawn(3, "Decoy", &["decoy 101"]),
+            drawn(7, "Game", lines),
+        ]);
+        let args = parse(&[&["--window-id", "7"], args].concat()).unwrap();
+        let expected = Expected::parse(&args).unwrap();
+        let report = check_number(&mut desktop, &args, &expected, Duration::ZERO, 7, None).unwrap();
+        (report, desktop)
+    }
+
+    fn values(report: &Value) -> Vec<f64> {
+        report["nearest"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["value"].as_f64().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_failed_check_reports_the_three_nearest_numbers() {
+        let lines = ["ammo 500 hp 98", "gold 110 hp 98", "level 95", "fps 7"];
+        let (report, _) = check(&lines, &["--expect", "100"]);
+        assert_eq!(values(&report), [98.0, 95.0, 110.0], "{report}");
+        assert_eq!(report["nearest"][0]["distance"], 2.0);
+        assert_eq!(report["nearest"][0]["via"], "ocr");
+        let message = report["error"]["message"].as_str().unwrap();
+        assert!(
+            message.ends_with("nearest numbers: 98, 95, 110"),
+            "{message}"
+        );
+
+        let (report, _) = check(&["80 130 94 300"], &["--range", "100..120"]);
+        assert_eq!(values(&report), [94.0, 130.0, 80.0], "{report}");
+
+        let (report, _) = check(&["loading"], &["--expect", "100"]);
+        assert_eq!(report["nearest"], json!([]));
+        let message = report["error"]["message"].as_str().unwrap();
+        assert!(message.ends_with("no number was visible"), "{message}");
+    }
+
+    #[test]
+    fn a_number_seen_once_is_not_reported_as_missing() {
+        let (report, _) = check(&["hp 100"], &["--expect", "100"]);
+        assert_eq!(report["passed"], false);
+        let message = report["error"]["message"].as_str().unwrap();
+        assert!(message.contains("did not hold for two reads"), "{message}");
+    }
+
+    #[test]
+    fn two_matching_reads_pass() {
+        let mut desktop = FakeDesktop::new(vec![drawn(7, "Game", &["hp 100"])]);
+        let args = parse(&["--window", "game", "--expect", "100"]).unwrap();
+        let expected = Expected::parse(&args).unwrap();
+        let timeout = Duration::from_secs(5);
+        let report = check_number(&mut desktop, &args, &expected, timeout, 7, None).unwrap();
+        assert_eq!(report["passed"], true, "{report}");
+        assert_eq!(report["reads"], 2);
+        assert_eq!(report["via"], "ocr");
+    }
+
+    #[test]
+    fn a_failed_check_has_one_envelope_with_and_without_a_revert() {
+        let (plain, _) = check(&["hp 98"], &["--expect", "100"]);
+        let (reverted, _) = check(&["hp 98"], &["--expect", "100", "--revert", "key:f5"]);
+        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&plain), keys(&reverted));
+        assert_eq!(keys(&plain["error"]), keys(&reverted["error"]));
+        for report in [&plain, &reverted] {
+            assert_eq!(report["ok"], false);
+            assert_eq!(report["passed"], false);
+            assert_eq!(report["error"]["code"], "VerifyFailed");
+        }
+        assert_eq!(plain["reverted"], false);
+        assert!(plain["revert"].is_null());
+        assert_eq!(reverted["reverted"], true);
+    }
+
+    #[test]
+    fn a_key_revert_captures_the_target_window_afterwards() {
+        let (report, desktop) = check(&["hp 98"], &["--expect", "100", "--revert", "key:f5"]);
+        assert_eq!(
+            report["revert"],
+            json!({"kind": "key", "combo": "f5", "after": "hp 98"})
+        );
+        assert_eq!(desktop.actions(), [Action::Key { combo: "f5".into() }]);
+    }
+
+    #[test]
+    fn a_window_is_picked_by_exact_id_or_by_a_title_only_it_has() {
+        let windows = FakeDesktop::new(vec![
+            drawn(12, "Game Launcher", &[]),
+            drawn(1, "GAME", &[]),
+            drawn(2, "Notes", &[]),
+        ])
+        .windows()
+        .unwrap();
+        assert_eq!(select_window(&windows, None, Some(1)).unwrap().id, 1);
+        assert_eq!(select_window(&windows, Some("note"), None).unwrap().id, 2);
+
+        let error = select_window(&windows, Some("game"), None).unwrap_err();
+        assert_eq!(error.code, "WindowAmbiguous");
+        assert!(error.message.contains("matches 2 windows"), "{error}");
+        assert!(
+            error
+                .message
+                .contains("12 `Game Launcher` (fake.exe, pid 1012)"),
+            "{error}"
+        );
+        assert!(
+            error.message.contains("1 `GAME` (fake.exe, pid 1001)"),
+            "{error}"
+        );
+        assert!(!error.message.contains("Notes"), "{error}");
+        assert!(error.fix.contains("--window-id"), "{error}");
+
+        for (title, id) in [(Some("absent"), None), (None, Some(99))] {
+            let error = select_window(&windows, title, id).unwrap_err();
+            assert_eq!(error.code, "WindowNotFound");
+        }
+    }
+
+    #[test]
+    fn exactly_one_window_selector_is_required() {
+        assert_eq!(parse(&["--window-id", "7"]).unwrap().window_id, Some(7));
+        assert_eq!(
+            parse(&["--window", "Game"]).unwrap().window.as_deref(),
+            Some("Game")
+        );
+        assert!(parse(&["--expect", "1"]).is_err());
+        assert!(parse(&["--window", "Game", "--window-id", "7"]).is_err());
+    }
 
     #[test]
     fn numbers_are_extracted_from_ui_text() {

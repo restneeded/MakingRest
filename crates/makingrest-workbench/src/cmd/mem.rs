@@ -704,7 +704,8 @@ fn scan(args: MemScanArgs) -> Result<ExitCode, TypedFailure> {
         }
     }
     common::print_json(&json!({
-        "ok": true,
+        "ok": !matches.is_empty(),
+        "empty": matches.is_empty(),
         "type": ty.to_string(),
         "encoded_hex": makingrest_wbcore::ids::hex(&needle),
         "scanned_bytes": scanned,
@@ -753,7 +754,8 @@ fn diff(args: MemDiffArgs) -> Result<ExitCode, TypedFailure> {
     };
     let result = makingrest_access::diff(&before, &after, &filter);
     common::print_json(&json!({
-        "ok": true,
+        "ok": !result.changes.is_empty(),
+        "empty": result.changes.is_empty(),
         "before": args.before,
         "after": args.after,
         "result": result,
