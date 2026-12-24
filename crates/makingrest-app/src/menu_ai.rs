@@ -1,5 +1,5 @@
 //! The AI helper inside the overlay menu builder. It turns a short conversation into a
-//! reply and a complete schema 1 `MenuTemplate`, using the default model from Settings.
+//! reply and a complete schema 2 `MenuTemplate`, using the default model from Settings.
 
 use crate::backend;
 use makingrest_models::config::Config;
@@ -23,9 +23,9 @@ current template when one is given.
 Reply with ONE strict JSON object and nothing else, in this exact shape:
 {"reply":"short message to the user","template":{...}}
 
-The template must use schema 1:
+The template must use schema 2:
 {
-  "schema": 1,
+  "schema": 2,
   "id": "lowercase-slug",
   "name": "Display name",
   "canvas": {"width": 460, "height": 560},
@@ -53,12 +53,20 @@ Rules:
 - "keybind" requires "key", one of the key names listed at the end. Do not give it a "default": "key" is the starting key.
 - "keybind" has an optional "mode": "hold" (on while the key is down, used when left out), "toggle" (each press switches it), or "always" (always on; "key" is still required).
 - "combo" requires a non-empty "options" array of non-empty strings; "default" is optional and must be one of the options.
+- "int_slider" is a slider whose value is a whole number, for counts and distances; its "min", "max", "step", and "default" must be whole numbers.
+- "multi_select" is a list in which any number of options can be on, such as an item filter. It requires "options" without repeats; "default" is an optional array of the options that start on.
+- "color_picker" lets the user choose a colour, such as an ESP colour; "default" is an optional #RRGGBB or #RRGGBBAA.
+- "status" is one line of live text that the cheat's code changes while it runs, such as a player count, with its "label" beside it; "default" is optional starting text. Without any text it shows whether the game is attached.
+- "tabs" is a row of page names. It requires "options", the names without repeats; "default" is the page open at first. It has no label.
+- "page" puts a widget of any kind on a page: {"tabs": "<id of the tabs>", "name": "<one of its options>"}. It is shown only while that page is open. Widgets on different pages may use the same place. Give every widget of a page its own "page", also those in front of a panel or group; a widget without one is on every page.
+- "visible_when" on any widget shows it only while something holds, and "enabled_when" on a control dims and locks it otherwise. Each is one object: {"attached": true} or {"attached": false} for whether a game is attached, or {"control": "<widget id>", "is": <value>}. "is" is true or false for a checkbox or keybind (true when left out), one of the options for a combo or tabs, and an option that has to be on for a multi_select (any option when left out). Other kinds cannot be used as the control.
+- "page", "visible_when", and "enabled_when" name widgets by "id", not by "bind". The widget must exist, and two widgets must not depend on each other, directly or through others.
 - "button" has "label", optional "align" ("left", "center", or "right"), and optional "action": "close" hides the menu, "reset" restores every default, "save" writes the settings to a file, and "load" reads them back. There are no other actions; leave "action" out for a button the cheat's own code handles.
-- "bind" is an optional, readable name for the widget in the cheat's code, such as "aim_key" or "esp_enabled". Give one to every checkbox, slider, keybind, combo, and button you add; labels, separators, groups, and panels cannot have one.
+- "bind" is an optional, readable name for the widget in the cheat's code, such as "aim_key" or "esp_enabled". Give one to every checkbox, slider, int_slider, keybind, combo, multi_select, color_picker, status, and button you add; labels, separators, groups, and panels cannot have one.
 - A bind is 1 to 64 lowercase letters, digits, or single '_', starting with a letter and not ending with '_'. Every bind in the template must be different. C++ keywords ("class", "float", "default") and Windows header names ("near", "far", "small", "interface") are rejected, and so is a bind that starts with "w_" or "consume_" or ends with "_pressed".
 - The code reads a keybind with aim_key.is_active() and a button with consume_refresh(), which is true once for each click. So bind a button to what it does ("refresh"), and do not add a checkbox to remember that it was clicked.
-- "separator", "group", and "panel" do not use "default". Labels, checkboxes, sliders, keybinds, combos, and buttons are the interactive bricks.
-- Optional fields on any widget: "group", "z", "color", "align". Only sliders use "min", "max", and "step"; only combos use "options"; only keybinds use "key" and "mode"; only buttons use "action".
+- "label", "button", "separator", "group", and "panel" do not use "default".
+- Optional fields on any widget: "group", "z", "color", "align". Only "slider" and "int_slider" use "min", "max", and "step"; only "combo", "multi_select", and "tabs" use "options"; only keybinds use "key" and "mode"; only buttons use "action".
 - Keep the menu readable and comfortably spaced inside the canvas. Place a panel or group behind controls when it suits the design.
 - When a current template is given, preserve its existing bricks, binds, and style unless the user asks to change or replace them. A copied brick needs its own id and its own bind.
 
@@ -71,6 +79,12 @@ Examples of valid widgets that can be used together:
 {"id": "load", "kind": "button", "label": "Load", "x": 128, "y": 224, "w": 96, "h": 32, "action": "load", "bind": "load_settings"}
 {"id": "reset", "kind": "button", "label": "Reset", "x": 232, "y": 224, "w": 96, "h": 32, "action": "reset", "bind": "reset_settings"}
 {"id": "close", "kind": "button", "label": "Close", "x": 336, "y": 224, "w": 96, "h": 32, "action": "close", "bind": "close_menu"}
+{"id": "pages", "kind": "tabs", "x": 24, "y": 272, "w": 408, "h": 30, "options": ["ESP", "Info"]}
+{"id": "esp-on", "kind": "checkbox", "label": "Enable ESP", "x": 24, "y": 312, "w": 200, "h": 28, "bind": "esp_enabled", "page": {"tabs": "pages", "name": "ESP"}}
+{"id": "box-color", "kind": "color_picker", "label": "Box colour", "x": 24, "y": 348, "w": 200, "h": 30, "default": "#FF4040", "bind": "box_color", "page": {"tabs": "pages", "name": "ESP"}, "enabled_when": {"control": "esp-on"}}
+{"id": "loot", "kind": "multi_select", "label": "Loot", "x": 24, "y": 386, "w": 200, "h": 30, "options": ["Weapons", "Ammo", "Armor"], "default": ["Weapons"], "bind": "loot_filter", "page": {"tabs": "pages", "name": "ESP"}}
+{"id": "ammo-range", "kind": "int_slider", "label": "Ammo range", "x": 24, "y": 424, "w": 200, "h": 34, "min": 0, "max": 500, "step": 10, "default": 100, "bind": "ammo_range", "page": {"tabs": "pages", "name": "ESP"}, "visible_when": {"control": "loot", "is": "Ammo"}}
+{"id": "players", "kind": "status", "label": "Players", "x": 24, "y": 312, "w": 200, "h": 24, "default": "none", "bind": "players", "page": {"tabs": "pages", "name": "Info"}, "visible_when": {"attached": true}}
 
 The template field must always be a complete, valid template, even for a small edit.
 Keep "reply" to one or two short sentences."##;
@@ -461,6 +475,15 @@ mod tests {
         for part in ["close", "reset", "save", "load"] {
             assert!(used.contains(&format!("\"action\":\"{part}\"")), "{part}");
         }
+        for part in ["page", "visible_when", "enabled_when", "attached"] {
+            assert!(used.contains(&format!("\"{part}\":")), "{part}");
+        }
+        for kind in menu::MenuWidgetKind::ALL {
+            let name = format!("\"{}\"", kind.as_str());
+            assert!(prompt.contains(&name), "{name}");
+        }
+        assert!(prompt.contains(&format!("must use schema {MENU_SCHEMA}:")));
+        assert!(prompt.contains(&format!("\"schema\": {MENU_SCHEMA},")));
         assert!(prompt.contains("Key names: MOUSE1, "), "{prompt}");
     }
 
@@ -483,6 +506,17 @@ mod tests {
     }
 
     #[test]
+    fn a_schema_1_template_reaches_the_model_and_comes_back_as_schema_2() {
+        let request: MenuAiRequest =
+            serde_json::from_value(json!({ "template": valid_template() })).unwrap();
+        let prompt = prompt_with_context(request.template.as_ref());
+        let (_, current) = prompt.split_once("Current template JSON").unwrap();
+        assert!(current.contains("\"schema\":2"), "{current}");
+        let reply = json!({ "reply": "Done.", "template": valid_template() }).to_string();
+        assert_eq!(parse_reply(&reply).unwrap().1.schema, MENU_SCHEMA);
+    }
+
+    #[test]
     fn bad_keys_binds_and_actions_are_sent_back_with_the_reason() {
         let good = json!({ "reply": "Fixed.", "template": valid_template() }).to_string();
         for (change, reason) in [
@@ -502,6 +536,14 @@ mod tests {
                 "`close`, `reset`, `save`, `load`",
             ),
             (json!([{ "mode": "toggle" }, {}]), "does not use a key mode"),
+            (
+                json!([{ "visible_when": { "control": "gone" } }, {}]),
+                "which is not in this menu",
+            ),
+            (
+                json!([{ "enabled_when": { "control": "enable-aimbot" } }, {}]),
+                "is circular",
+            ),
         ] {
             let mut bad = valid_template();
             for (index, fields) in change.as_array().unwrap().iter().enumerate() {

@@ -3,8 +3,13 @@
 //!
 //! A template is the source of truth for the menu builder and for generated overlay code.
 //! It holds no absolute paths: coordinates and sizes are logical pixels on its canvas.
+//!
+//! Schema 2 added tabs, whole-number sliders, multi-selects, colour pickers, live status text,
+//! and the `page`, `visible_when`, and `enabled_when` fields. A schema 1 template is read as
+//! schema 2 wherever it comes from, and its file is only rewritten when it is saved.
 
 mod keys;
+mod links;
 
 pub use keys::{
     MAX_KEY_NAME, MENU_KEYS, MenuKey, RESERVED_BINDS, RESERVED_NUMBERED_BINDS, is_reserved_bind,
@@ -12,12 +17,12 @@ pub use keys::{
 };
 
 use crate::error::TypedFailure;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-pub const MENU_SCHEMA: u32 = 1;
+pub const MENU_SCHEMA: u32 = 2;
 pub const DEFAULT_TEMPLATE_ID: &str = "default";
 pub const DEFAULT_CANVAS_WIDTH: f64 = 460.0;
 pub const DEFAULT_CANVAS_HEIGHT: f64 = 560.0;
@@ -29,6 +34,15 @@ const SEED_DEFAULT: &str = include_str!("../../../payload/templates/menu/default
 
 fn default_schema() -> u32 {
     MENU_SCHEMA
+}
+
+/// Everything schema 1 had means the same in schema 2, so moving up is only the number. Other
+/// versions are kept for `diagnostics` to report.
+fn migrate_schema<'de, D: Deserializer<'de>>(from: D) -> Result<u32, D::Error> {
+    Ok(match u32::deserialize(from)? {
+        1 => MENU_SCHEMA,
+        other => other,
+    })
 }
 
 fn default_canvas_width() -> f64 {
@@ -128,10 +142,19 @@ pub enum MenuWidgetKind {
     Separator,
     Group,
     Panel,
+    /// A row of page names. Widgets go on a page with their `page` field.
+    Tabs,
+    /// A slider over whole numbers.
+    IntSlider,
+    /// A list in which any number of options can be on.
+    MultiSelect,
+    ColorPicker,
+    /// Text the cheat changes while it runs.
+    Status,
 }
 
 impl MenuWidgetKind {
-    pub const ALL: [MenuWidgetKind; 9] = [
+    pub const ALL: [MenuWidgetKind; 14] = [
         MenuWidgetKind::Label,
         MenuWidgetKind::Checkbox,
         MenuWidgetKind::Slider,
@@ -141,6 +164,11 @@ impl MenuWidgetKind {
         MenuWidgetKind::Separator,
         MenuWidgetKind::Group,
         MenuWidgetKind::Panel,
+        MenuWidgetKind::Tabs,
+        MenuWidgetKind::IntSlider,
+        MenuWidgetKind::MultiSelect,
+        MenuWidgetKind::ColorPicker,
+        MenuWidgetKind::Status,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -154,7 +182,18 @@ impl MenuWidgetKind {
             MenuWidgetKind::Separator => "separator",
             MenuWidgetKind::Group => "group",
             MenuWidgetKind::Panel => "panel",
+            MenuWidgetKind::Tabs => "tabs",
+            MenuWidgetKind::IntSlider => "int_slider",
+            MenuWidgetKind::MultiSelect => "multi_select",
+            MenuWidgetKind::ColorPicker => "color_picker",
+            MenuWidgetKind::Status => "status",
         }
+    }
+
+    /// Whether the user can change or click it.
+    pub fn is_control(self) -> bool {
+        use MenuWidgetKind::*;
+        !matches!(self, Label | Separator | Group | Panel | Status)
     }
 }
 
@@ -183,6 +222,33 @@ pub enum MenuAction {
     Save,
     /// Reads them back.
     Load,
+}
+
+/// The page of a tabs widget that a widget is on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MenuPage {
+    /// The id of the tabs widget.
+    pub tabs: String,
+    /// One of its options.
+    pub name: String,
+}
+
+/// Something that is true or false while the menu runs: either what `control` is set to, or
+/// whether a game is attached.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MenuCondition {
+    /// The id of a checkbox, keybind, combo, tabs, or multi-select.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<String>,
+    /// What the control has to be: true or false for a checkbox or keybind (none means true),
+    /// the chosen option of a combo or tabs, or an option that is on in a multi-select (none
+    /// means any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached: Option<bool>,
 }
 
 /// One brick on the canvas. `x`, `y`, `w`, and `h` are logical pixels.
@@ -226,6 +292,15 @@ pub struct MenuWidget {
     pub color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align: Option<MenuAlign>,
+    /// Shown only while this page is open, and its tabs are shown themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<MenuPage>,
+    /// Shown only while this holds. A hidden control keeps its value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_when: Option<MenuCondition>,
+    /// Dimmed and not usable unless this holds. A disabled control keeps its value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_when: Option<MenuCondition>,
 }
 
 impl MenuWidget {
@@ -240,7 +315,7 @@ impl MenuWidget {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MenuTemplate {
-    #[serde(default = "default_schema")]
+    #[serde(default = "default_schema", deserialize_with = "migrate_schema")]
     pub schema: u32,
     pub id: String,
     pub name: String,
@@ -347,8 +422,14 @@ impl MenuTemplate {
                 checks.error("bind", format!("duplicate bind name `{bind}`"));
             }
             check_widget(widget, &self.canvas, &mut checks);
+            links::check_links(widget, self, &mut checks);
         }
         found
+    }
+
+    /// The first widget with this id.
+    pub fn widget(&self, id: &str) -> Option<&MenuWidget> {
+        self.widgets.iter().find(|widget| widget.id == id)
     }
 }
 
@@ -504,8 +585,10 @@ fn check_widget(widget: &MenuWidget, canvas: &MenuCanvas, checks: &mut Checks) {
     if widget.step.is_some_and(|step| step <= 0.0) {
         checks.error("step", format!("widget `{id}` step must be positive"));
     }
-    if widget.kind != MenuWidgetKind::Slider
-        && let (Some(min), Some(max)) = (widget.min, widget.max)
+    if !matches!(
+        widget.kind,
+        MenuWidgetKind::Slider | MenuWidgetKind::IntSlider
+    ) && let (Some(min), Some(max)) = (widget.min, widget.max)
         && max <= min
     {
         checks.error(
@@ -521,10 +604,11 @@ fn check_widget(widget: &MenuWidget, canvas: &MenuCanvas, checks: &mut Checks) {
             );
         }
         if options.iter().any(|option| option.trim().is_empty()) {
-            checks.error(
-                "options",
-                format!("widget `{id}` has an empty combo option"),
-            );
+            let what = match widget.kind {
+                MenuWidgetKind::Tabs | MenuWidgetKind::MultiSelect => "option",
+                _ => "combo option",
+            };
+            checks.error("options", format!("widget `{id}` has an empty {what}"));
         }
     }
 
@@ -538,8 +622,25 @@ fn check_widget(widget: &MenuWidget, canvas: &MenuCanvas, checks: &mut Checks) {
             }
         }
         MenuWidgetKind::Slider => check_slider(widget, checks),
-        MenuWidgetKind::Combo => check_combo(widget, checks),
+        MenuWidgetKind::IntSlider => check_int_slider(widget, checks),
+        MenuWidgetKind::Combo | MenuWidgetKind::Tabs | MenuWidgetKind::MultiSelect => {
+            check_choices(widget, checks);
+        }
         MenuWidgetKind::Keybind => check_keybind(widget, checks),
+        MenuWidgetKind::ColorPicker => {
+            let color = |default: &Value| default.as_str().and_then(parse_hex_color);
+            if widget.default.as_ref().is_some_and(|d| color(d).is_none()) {
+                checks.error(
+                    "default",
+                    format!("color_picker `{id}` default must be a #RRGGBB or #RRGGBBAA colour"),
+                );
+            }
+        }
+        MenuWidgetKind::Status => {
+            if widget.default.as_ref().is_some_and(|d| !d.is_string()) {
+                checks.error("default", format!("status `{id}` default must be text"));
+            }
+        }
         other => {
             if widget.default.is_some() {
                 checks.error(
@@ -620,60 +721,109 @@ fn check_bind(widget: &MenuWidget, bind: &str, checks: &mut Checks) {
 }
 
 fn check_slider(widget: &MenuWidget, checks: &mut Checks) {
-    let id = &widget.id;
+    let (id, kind) = (&widget.id, widget.kind.as_str());
     let min = widget.min.unwrap_or(0.0);
     let max = widget.max.unwrap_or(100.0);
     if max <= min {
         checks.error(
             "max",
-            format!("slider `{id}` max ({max}) must be greater than min ({min})"),
+            format!("{kind} `{id}` max ({max}) must be greater than min ({min})"),
         );
     } else if let Some(step) = widget.step
         && step > max - min
     {
         checks.warning(
             "step",
-            format!("slider `{id}` step ({step}) is larger than its whole range {min}..{max}"),
+            format!("{kind} `{id}` step ({step}) is larger than its whole range {min}..{max}"),
         );
     }
     let Some(default) = &widget.default else {
         return;
     };
     match default.as_f64() {
-        None => checks.error("default", format!("slider `{id}` default must be a number")),
+        None => checks.error("default", format!("{kind} `{id}` default must be a number")),
         // Against a backwards range every default is outside; only the range needs fixing.
         Some(value) if max > min && (value < min || value > max) => checks.error(
             "default",
-            format!("slider `{id}` default {value} is outside {min}..{max}"),
+            format!("{kind} `{id}` default {value} is outside {min}..{max}"),
         ),
         Some(_) => {}
     }
 }
 
-fn check_combo(widget: &MenuWidget, checks: &mut Checks) {
+/// Whole numbers a C++ `int` can hold, and otherwise the rules of a slider.
+fn check_int_slider(widget: &MenuWidget, checks: &mut Checks) {
     let id = &widget.id;
+    let default = widget.default.as_ref().and_then(Value::as_f64);
+    let mut whole = true;
+    for (field, value) in [
+        ("min", widget.min),
+        ("max", widget.max),
+        ("step", widget.step),
+        ("default", default),
+    ] {
+        let fits =
+            |n: f64| n.fract() == 0.0 && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&n);
+        // One that is not finite has been reported already.
+        if value.is_some_and(|n| n.is_finite() && !fits(n)) {
+            whole = false;
+            checks.error(
+                field,
+                format!(
+                    "int_slider `{id}` {field} must be a whole number from {} to {}",
+                    i32::MIN,
+                    i32::MAX
+                ),
+            );
+        }
+    }
+    if whole {
+        check_slider(widget, checks);
+    }
+}
+
+/// The options and default of a combo, tabs, or multi-select.
+fn check_choices(widget: &MenuWidget, checks: &mut Checks) {
+    let (id, kind) = (&widget.id, widget.kind.as_str());
     let Some(options) = &widget.options else {
-        checks.error("options", format!("combo `{id}` needs an options list"));
+        checks.error("options", format!("{kind} `{id}` needs an options list"));
         return;
     };
     let mut seen = std::collections::HashSet::new();
     if let Some(twice) = options.iter().find(|option| !seen.insert(option.as_str())) {
-        checks.warning(
+        // Pages and the options of a multi-select are found by name.
+        let severity = match widget.kind {
+            MenuWidgetKind::Combo => Severity::Warning,
+            _ => Severity::Error,
+        };
+        checks.add(
+            severity,
             "options",
-            format!("combo `{id}` lists `{twice}` more than once"),
+            format!("{kind} `{id}` lists `{twice}` more than once"),
         );
     }
-    match &widget.default {
-        None => {}
-        Some(Value::String(text)) => {
-            if !options.is_empty() && !options.contains(text) {
-                checks.error(
-                    "default",
-                    format!("combo `{id}` default `{text}` is not one of its options"),
-                );
-            }
-        }
-        Some(_) => checks.error("default", format!("combo `{id}` default must be text")),
+    let Some(default) = &widget.default else {
+        return;
+    };
+    let several = widget.kind == MenuWidgetKind::MultiSelect;
+    let chosen: Option<Vec<&str>> = match default {
+        Value::String(text) if !several => Some(vec![text]),
+        Value::Array(list) if several => list.iter().map(Value::as_str).collect(),
+        _ => None,
+    };
+    let Some(chosen) = chosen else {
+        let wanted = if several { "a list of text" } else { "text" };
+        checks.error("default", format!("{kind} `{id}` default must be {wanted}"));
+        return;
+    };
+    let unknown = |text: &&&str| !options.iter().any(|option| option == **text);
+    if let Some(text) = chosen.iter().find(unknown)
+        && !options.is_empty()
+    {
+        checks.error(
+            "default",
+            format!("{kind} `{id}` default `{text}` is not one of its options"),
+        );
     }
 }
 
@@ -1098,6 +1248,9 @@ mod tests {
             action: None,
             color: None,
             align: None,
+            page: None,
+            visible_when: None,
+            enabled_when: None,
         }
     }
 
@@ -1158,28 +1311,13 @@ mod tests {
         assert!(err.message.contains("outside"), "{}", err.message);
 
         let mut combo = MenuTemplate::blank("test-menu", "Test menu");
-        combo.widgets = vec![MenuWidget {
-            id: "style".into(),
-            kind: MenuWidgetKind::Combo,
-            label: "Style".into(),
-            x: 10.0,
-            y: 10.0,
-            w: 180.0,
-            h: 30.0,
-            group: None,
-            z: None,
-            default: Some(json!("Triangle")),
-            min: None,
-            max: None,
-            step: None,
-            options: Some(vec!["Boxes".into(), "Skeleton".into()]),
-            key: None,
-            mode: None,
-            bind: None,
-            action: None,
-            color: None,
-            align: None,
-        }];
+        combo.widgets = vec![
+            serde_json::from_value(json!({
+                "id": "style", "kind": "combo", "label": "Style", "x": 10, "y": 10, "w": 180, "h": 30,
+                "options": ["Boxes", "Skeleton"], "default": "Triangle"
+            }))
+            .unwrap(),
+        ];
         assert!(
             combo
                 .validate()
@@ -1219,6 +1357,77 @@ mod tests {
         for case in cases {
             assert_eq!(case.template.diagnostics(), case.expect, "{}", case.name);
         }
+    }
+
+    /// Schema 2 kinds, pages and conditions, for the builder to share as well.
+    const SCHEMA_2_CASES: &str = include_str!("../../../fixtures/menu/diagnostics-2.json");
+
+    #[test]
+    fn schema_2_kinds_pages_and_conditions_are_checked() {
+        let cases: Vec<DiagnosticCase> = serde_json::from_str(SCHEMA_2_CASES).unwrap();
+        for case in &cases {
+            assert_eq!(case.template.diagnostics(), case.expect, "{}", case.name);
+        }
+        for kind in MenuWidgetKind::ALL {
+            assert_eq!(json!(kind), kind.as_str());
+        }
+    }
+
+    #[test]
+    fn schema_1_templates_are_read_as_schema_2_and_rewritten_only_when_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_store(dir.path()).unwrap();
+        let path = template_path(dir.path(), "fixture-valid");
+        let old: Value = serde_json::from_str(VALID_FIXTURE).unwrap();
+        assert_eq!(old["schema"], 1, "the fixture stands for an older file");
+        std::fs::write(&path, VALID_FIXTURE).unwrap();
+
+        let loaded = load_template(dir.path(), "fixture-valid").unwrap();
+        assert_eq!(loaded.schema, MENU_SCHEMA);
+        assert_eq!(loaded.diagnostics(), []);
+        assert_eq!(list_templates(dir.path()).unwrap().templates.len(), 2);
+        // Nothing but the version changes. Numbers are compared as numbers, since 460 is
+        // written as 460.0.
+        let mut expected = old.clone();
+        expected["schema"] = json!(MENU_SCHEMA);
+        assert_eq!(
+            serde_json::from_value::<MenuTemplate>(expected).unwrap(),
+            loaded
+        );
+
+        // A run's snapshot keeps its exact bytes, so its pinned hash still holds.
+        let pinned = dir.path().join("menu.json");
+        let (_, hash) = snapshot_template(dir.path(), "fixture-valid", &pinned).unwrap();
+        assert_eq!(std::fs::read_to_string(&pinned).unwrap(), VALID_FIXTURE);
+        assert_eq!(verify_snapshot(&pinned, Some(&hash)).unwrap(), hash);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), VALID_FIXTURE);
+
+        save_template(dir.path(), &loaded).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["schema"], MENU_SCHEMA);
+        for field in ["page", "visible_when", "enabled_when"] {
+            assert!(saved["widgets"][0].get(field).is_none(), "{field}");
+        }
+
+        for schema in [0, MENU_SCHEMA + 1] {
+            let text = json!({"schema": schema, "id": "other", "name": "Other"}).to_string();
+            std::fs::write(template_path(dir.path(), "other"), text).unwrap();
+            let message = load_template(dir.path(), "other").unwrap_err().message;
+            assert!(message.contains("supports schema 2"), "{message}");
+        }
+    }
+
+    #[test]
+    fn schema_2_fields_survive_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = include_str!("../../../fixtures/menu/widgets.json");
+        let template: MenuTemplate = serde_json::from_str(text).unwrap();
+        assert_eq!(template.diagnostics(), []);
+        for kind in MenuWidgetKind::ALL {
+            assert!(template.widgets.iter().any(|w| w.kind == kind), "{kind:?}");
+        }
+        assert_eq!(save_template(dir.path(), &template).unwrap(), template);
+        assert_eq!(load_template(dir.path(), &template.id).unwrap(), template);
     }
 
     #[test]

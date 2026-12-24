@@ -19,7 +19,7 @@
   {
     "name": "template fields",
     "template": {
-      "schema": 2,
+      "schema": 1,
       "id": "Bad Id",
       "name": "  ",
       "canvas": {"width":100,"height":560},
@@ -27,7 +27,6 @@
       "widgets": []
     },
     "expect": [
-      {"severity":"error","widget":null,"field":"schema","message":"menu template `Bad Id` uses schema 2; this build supports schema 1"},
       {"severity":"error","widget":null,"field":"id","message":"menu template id `Bad Id` must be 1 to 64 lowercase letters, digits, '-' or '_'"},
       {"severity":"error","widget":null,"field":"name","message":"a menu template needs a name"},
       {"severity":"error","widget":null,"field":"canvas.width","message":"canvas width must be between 160 and 2000 logical pixels, not 100"},

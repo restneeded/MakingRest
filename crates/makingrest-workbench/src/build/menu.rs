@@ -12,14 +12,19 @@
 //! A widget with a `bind` name gets a member of that name; the others are named after their
 //! id. Keybinds are `Keybind` members with `is_active()`, buttons get a `consume_<member>()`,
 //! and `reset()`, `save()`, `load()`, and `close()` do what the built-in button actions do.
+//! A `Color` can be passed to an `ImDrawList`, a `MultiSelect` is asked with `has("Option")`,
+//! and a status is a `std::string` for the cheat to change.
+//!
+//! What `page`, `visible_when`, and `enabled_when` say is worked out once at the start of
+//! `draw()`. `attached()` is set by the overlay host.
 
 mod layout;
 
 use layout::{Rect, Rgba, layout_widget, rgba, slider_default, slider_range};
 use makingrest_wbcore::WbResult;
 use makingrest_wbcore::menu::{
-    MENU_KEYS, MenuAction, MenuAlign, MenuKeyMode, MenuStyle, MenuTemplate, MenuWidget,
-    MenuWidgetKind,
+    MENU_KEYS, MenuAction, MenuAlign, MenuCondition, MenuKeyMode, MenuStyle, MenuTemplate,
+    MenuWidget, MenuWidgetKind, parse_hex_color,
 };
 
 pub const GENERATED_MENU_FILE: &str = "generated-menu.hpp";
@@ -46,9 +51,42 @@ inline bool& makingrest_overlay_menu_visible(); // in overlay.hpp, included at t
 "#;
 
 /// The part of the header that is the same for every template, after the key table.
-const RUNTIME: &str = r#"template <size_t N>
+const RUNTIME: &str = r##"template <size_t N>
 const char* option_text(const char* const (&options)[N], int index) {
     return options[index >= 0 && index < static_cast<int>(N) ? index : 0];
+}
+
+// The options of a multi-select, any number of which can be on.
+template <size_t N>
+struct MultiSelect {
+    const char* const* options;
+    bool on[N];
+
+    // Whether the option of this name is on.
+    bool has(std::string_view name) const {
+        for (size_t i = 0; i < N; ++i) {
+            if (name == options[i]) return on[i];
+        }
+        return false;
+    }
+    int count() const {
+        int found = 0;
+        for (const bool value : on) found += value ? 1 : 0;
+        return found;
+    }
+    bool any() const { return count() > 0; }
+};
+
+// Each part is from 0 to 1. It can be passed to ImDrawList where that takes a colour.
+struct Color {
+    float r, g, b, a;
+    operator ImU32() const { return ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, a)); }
+};
+
+// Takes 0xRRGGBBAA.
+constexpr Color color_from(unsigned hex) {
+    return {((hex >> 24) & 0xFF) / 255.0f, ((hex >> 16) & 0xFF) / 255.0f, ((hex >> 8) & 0xFF) / 255.0f,
+            (hex & 0xFF) / 255.0f};
 }
 
 // A rectangle on the screen.
@@ -69,8 +107,9 @@ struct Canvas {
     }
 };
 
+// Colours go through ImGui::GetColorU32, which dims what is disabled.
 inline void draw_fill(const Area& area, ImU32 color, float rounding) {
-    ImGui::GetWindowDrawList()->AddRectFilled(area.p0, area.p1, color, rounding);
+    ImGui::GetWindowDrawList()->AddRectFilled(area.p0, area.p1, ImGui::GetColorU32(color), rounding);
 }
 
 // One line of text, cut at the edges of its area. `align` is 0 for left, 0.5 for center, and
@@ -80,8 +119,8 @@ inline void draw_text(const Area& area, float align, ImU32 color, const char* te
     const ImVec2 pos(area.p0.x + (spare > 0.0f ? spare * align : 0.0f),
                      area.p0.y + (area.height() - ImGui::GetTextLineHeight()) * 0.5f);
     const ImVec4 clip(area.p0.x, area.p0.y, area.p1.x, area.p1.y);
-    ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize(), pos, color, text,
-                                        nullptr, 0.0f, &clip);
+    ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize(), pos,
+                                        ImGui::GetColorU32(color), text, nullptr, 0.0f, &clip);
 }
 
 // Fills `control` and reacts to the pointer in `hit`. True when it was clicked.
@@ -108,8 +147,9 @@ inline void draw_checkbox(const char* id, const Area& hit, const Area& control, 
     };
     ImDrawList* draw_list = ImGui::GetWindowDrawList();
     const float thickness = control.height() * 0.11f;
-    draw_list->AddLine(point(0.27f, 0.52f), point(0.44f, 0.69f), kCheck, thickness);
-    draw_list->AddLine(point(0.44f, 0.69f), point(0.74f, 0.32f), kCheck, thickness);
+    const ImU32 check = ImGui::GetColorU32(kCheck);
+    draw_list->AddLine(point(0.27f, 0.52f), point(0.44f, 0.69f), check, thickness);
+    draw_list->AddLine(point(0.44f, 0.69f), point(0.74f, 0.32f), check, thickness);
 }
 
 struct SliderRange {
@@ -131,8 +171,10 @@ inline double snap_slider(double raw, const SliderRange& range) {
     return std::round(on * unit) / unit + 0.0; // never -0
 }
 
-inline void draw_slider(const char* id, const Area& control, const Area& number, float& value,
-                        const SliderRange& range, ImU32 fill, ImU32 mark, float scale) {
+// `T` is float, or int for a slider over whole numbers.
+template <class T>
+void draw_slider(const char* id, const Area& control, const Area& number, T& value,
+                 const SliderRange& range, ImU32 fill, ImU32 mark, float scale) {
     draw_button(id, control, control, fill, scale);
     const float pad = 2.0f * scale;
     const float room = control.width() > pad * 2.0f ? control.width() - pad * 2.0f : 0.0f;
@@ -142,7 +184,7 @@ inline void draw_slider(const char* id, const Area& control, const Area& number,
         // The middle of the grab goes to the pointer.
         const float moved = ImGui::GetMousePos().x - control.p0.x - pad - grab * 0.5f;
         const double part = !(travel > 0.0f) || moved < 0.0f ? 0.0 : (moved > travel ? 1.0 : moved / travel);
-        value = static_cast<float>(snap_slider(range.low + part * (range.high - range.low), range));
+        value = static_cast<T>(snap_slider(range.low + part * (range.high - range.low), range));
     }
     const double part = range.high > range.low ? (value - range.low) / (range.high - range.low) : 0.0;
     const float x = control.p0.x + pad + travel * static_cast<float>(!(part > 0.0) ? 0.0 : (part > 1.0 ? 1.0 : part));
@@ -150,20 +192,20 @@ inline void draw_slider(const char* id, const Area& control, const Area& number,
         draw_fill({ImVec2(x, control.p0.y + pad), ImVec2(x + grab, control.p1.y - pad)}, mark, 2.0f * scale);
     }
     char text[64];
-    std::snprintf(text, sizeof(text), "%.*f", range.places, value);
+    std::snprintf(text, sizeof(text), "%.*f", range.places, static_cast<double>(value));
     draw_text(number, 1.0f, kText, text);
 }
 
-template <size_t N>
-void draw_combo(const char* id, const Area& control, const Area& choice, const Area& arrow,
-                const char* const (&options)[N], int& index, ImU32 fill, ImU32 mark, float scale) {
+// A field that opens a list. When it returns true, the list is open and needs EndCombo().
+inline bool begin_list(const char* id, const Area& control, const Area& choice, const Area& arrow,
+                       const char* text, ImU32 fill, ImU32 mark, float scale) {
     draw_fill(control, fill, 3.0f * scale);
-    draw_text(choice, 0.0f, kText, option_text(options, index));
+    draw_text(choice, 0.0f, kText, text);
     const ImVec2 mid((arrow.p0.x + arrow.p1.x) * 0.5f, (arrow.p0.y + arrow.p1.y) * 0.5f);
     const float wide = arrow.width() < 14.0f * scale ? arrow.width() * 0.25f : 3.5f * scale;
     ImGui::GetWindowDrawList()->AddTriangleFilled(ImVec2(mid.x - wide, mid.y - wide * 0.5f),
                                                   ImVec2(mid.x + wide, mid.y - wide * 0.5f),
-                                                  ImVec2(mid.x, mid.y + wide * 0.5f), mark);
+                                                  ImVec2(mid.x, mid.y + wide * 0.5f), ImGui::GetColorU32(mark));
     // ImGui opens and places the list. The padding makes its box as high as the control.
     ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, kHovered);
@@ -175,7 +217,13 @@ void draw_combo(const char* id, const Area& control, const Area& choice, const A
     const bool open = ImGui::BeginCombo(id, "", ImGuiComboFlags_NoArrowButton);
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
-    if (!open) return;
+    return open;
+}
+
+template <size_t N>
+void draw_combo(const char* id, const Area& control, const Area& choice, const Area& arrow,
+                const char* const (&options)[N], int& index, ImU32 fill, ImU32 mark, float scale) {
+    if (!begin_list(id, control, choice, arrow, option_text(options, index), fill, mark, scale)) return;
     for (int i = 0; i < static_cast<int>(N); ++i) {
         ImGui::PushID(i);
         if (ImGui::Selectable(options[i], i == index)) index = i;
@@ -183,6 +231,77 @@ void draw_combo(const char* id, const Area& control, const Area& choice, const A
         ImGui::PopID();
     }
     ImGui::EndCombo();
+}
+
+// The list stays open while its options are switched on and off.
+template <size_t N>
+void draw_multi_select(const char* id, const Area& control, const Area& choice, const Area& arrow,
+                       MultiSelect<N>& value, ImU32 fill, ImU32 mark, float scale) {
+    const int count = value.count();
+    char several[32];
+    std::snprintf(several, sizeof(several), "%d of %d", count, static_cast<int>(N));
+    const char* text = count == 0 ? "None" : (count == static_cast<int>(N) ? "All" : several);
+    for (size_t i = 0; count == 1 && i < N; ++i) {
+        if (value.on[i]) text = value.options[i];
+    }
+    if (!begin_list(id, control, choice, arrow, text, fill, mark, scale)) return;
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, fill);
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, kPressed);
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, kPressed);
+    ImGui::PushStyleColor(ImGuiCol_CheckMark, mark);
+    for (size_t i = 0; i < N; ++i) {
+        ImGui::PushID(static_cast<int>(i));
+        ImGui::Checkbox(value.options[i], &value.on[i]);
+        ImGui::PopID();
+    }
+    ImGui::PopStyleColor(4);
+    ImGui::EndCombo();
+}
+
+// The pages share the control in equal widths.
+template <size_t N>
+void draw_tabs(const char* id, const Area& control, const char* const (&pages)[N], int& index,
+               ImU32 text, ImU32 fill, ImU32 mark, float scale) {
+    draw_fill(control, fill, 3.0f * scale);
+    const float wide = control.width() / static_cast<float>(N);
+    const int open = index;
+    ImGui::PushID(id);
+    for (int i = 0; i < static_cast<int>(N); ++i) {
+        const float x = control.p0.x + wide * static_cast<float>(i);
+        const Area tab{ImVec2(x, control.p0.y), ImVec2(x + wide, control.p1.y)};
+        ImGui::PushID(i);
+        if (draw_button("tab", tab, tab, 0, scale)) index = i;
+        ImGui::PopID();
+        if (i == open) draw_fill({ImVec2(tab.p0.x, tab.p1.y - 2.0f * scale), tab.p1}, mark, 0.0f);
+        draw_text(tab, 0.5f, text, pages[i]);
+    }
+    ImGui::PopID();
+}
+
+// Shows the colour, and opens a picker when it is clicked. The picker has no text fields,
+// because the overlay never takes the keyboard from the game.
+inline void draw_color(const char* id, const Area& control, Color& value, ImU32 fill, float scale) {
+    const bool clicked = draw_button(id, control, control, fill, scale);
+    const float edge = 2.0f * scale;
+    if (control.width() > edge * 2.0f && control.height() > edge * 2.0f) {
+        draw_fill({ImVec2(control.p0.x + edge, control.p0.y + edge),
+                   ImVec2(control.p1.x - edge, control.p1.y - edge)}, value, 2.0f * scale);
+    }
+    ImGui::PushID(id);
+    if (clicked) ImGui::OpenPopup("picker");
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * scale, 8.0f * scale));
+    if (ImGui::BeginPopup("picker")) {
+        float parts[4] = {value.r, value.g, value.b, value.a};
+        ImGui::SetNextItemWidth(200.0f * scale);
+        if (ImGui::ColorPicker4("color", parts,
+                                ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel |
+                                    ImGuiColorEditFlags_NoOptions | ImGuiColorEditFlags_NoSidePreview)) {
+            value = {parts[0], parts[1], parts[2], parts[3]};
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar();
+    ImGui::PopID();
 }
 
 inline const char* key_name(int code) {
@@ -223,6 +342,11 @@ inline bool is_capturing(const Keybind& bind) {
     const KeyCapture& capture = key_capture();
     return capture.target == &bind && ImGui::GetCurrentContext() &&
            ImGui::GetFrameCount() <= capture.frame + 1;
+}
+
+// For a keybind that is disabled while it waits for a key.
+inline void stop_capture(const Keybind& bind) {
+    if (key_capture().target == &bind) key_capture().target = nullptr;
 }
 
 // A key and how it switches something on. Keys are read from Windows instead of ImGui, so
@@ -310,6 +434,19 @@ inline bool& visible() {
 
 inline void close() { visible() = false; }
 
+// Whether a game is attached, for the conditions of the template and for a status without a
+// text. The overlay host sets it while it runs with a target_pid. A cheat that reaches its game
+// another way, such as over DMA, sets it: attached() = true;
+inline bool& attached() {
+    static bool value = false;
+    return value;
+}
+
+inline const char* status_text(const std::string& text) {
+    if (!text.empty()) return text.c_str();
+    return attached() ? "attached" : "not attached";
+}
+
 // Settings files hold one `widget-id=value` per line after this first line.
 inline constexpr std::string_view kSettingsHeader = "makingrest-menu-settings 1";
 
@@ -320,6 +457,22 @@ inline void add_setting(std::string& text, const char* id, std::string_view valu
 inline std::string number_text(float value) {
     char text[32];
     return std::string(text, std::to_chars(text, text + sizeof(text), value).ptr);
+}
+
+inline std::string color_text(ImU32 color) {
+    const auto part = [&](int shift) { return static_cast<unsigned>((color >> shift) & 0xFF); };
+    char text[16];
+    std::snprintf(text, sizeof(text), "#%02X%02X%02X%02X", part(IM_COL32_R_SHIFT),
+                  part(IM_COL32_G_SHIFT), part(IM_COL32_B_SHIFT), part(IM_COL32_A_SHIFT));
+    return text;
+}
+
+// One line for each option, so that one added to the template later keeps its default.
+template <size_t N>
+void add_choices(std::string& text, const char* id, const MultiSelect<N>& value) {
+    for (size_t i = 0; i < N; ++i) {
+        add_setting(text, id, std::string(value.on[i] ? "on " : "off ") + value.options[i]);
+    }
 }
 
 inline bool next_line(std::istream& file, std::string& line) {
@@ -333,8 +486,9 @@ inline void read_bool(std::string_view text, bool& value) {
     if (text == "true" || text == "false") value = text == "true";
 }
 
-inline void read_number(std::string_view text, float& value, float low, float high) {
-    float number = 0.0f;
+template <class T>
+void read_number(std::string_view text, T& value, T low, T high) {
+    T number{};
     const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
     if (error != std::errc() || end != text.data() + text.size() || number != number) return;
     value = number < low ? low : (number > high ? high : number);
@@ -350,11 +504,31 @@ void read_option(std::string_view text, const char* const (&options)[N], int& va
     }
 }
 
+template <size_t N>
+void read_choice(std::string_view text, MultiSelect<N>& value) {
+    const bool on = text.starts_with("on ");
+    if (!on && !text.starts_with("off ")) return;
+    text.remove_prefix(on ? 3 : 4);
+    for (size_t i = 0; i < N; ++i) {
+        if (text == value.options[i]) value.on[i] = on;
+    }
+}
+
+// Takes #RRGGBB or #RRGGBBAA.
+inline void read_color(std::string_view text, Color& value) {
+    if ((text.size() != 7 && text.size() != 9) || text.front() != '#') return;
+    const char* const end = text.data() + text.size();
+    unsigned hex = 0;
+    const auto [stop, error] = std::from_chars(text.data() + 1, end, hex, 16);
+    if (error != std::errc() || stop != end) return;
+    value = color_from(text.size() == 7 ? hex << 8 | 0xFF : hex);
+}
+
 inline void read_key(std::string_view text, Keybind& value) {
     if (const int code = key_code(text)) value.set_key(code);
 }
 
-"#;
+"##;
 
 /// Where settings go by default, and how a file is replaced without ever being half written.
 const SETTINGS_FILE: &str = r#"
@@ -435,6 +609,7 @@ pub fn generate(template: &MenuTemplate) -> WbResult<String> {
     out.push_str("};\n\n");
     out.push_str(RUNTIME);
 
+    emit_options(&mut out, template);
     out.push_str("struct State {\n");
     let mut has_state = false;
     for widget in &template.widgets {
@@ -466,10 +641,50 @@ pub fn generate(template: &MenuTemplate) -> WbResult<String> {
                     "    Keybind {name}{{0x{code:02X}, KeyMode::{mode}}}; // {key}\n"
                 ));
             }
-            MenuWidgetKind::Combo => {
+            MenuWidgetKind::Combo | MenuWidgetKind::Tabs => {
                 has_state = true;
-                let index = combo_default_index(widget);
-                out.push_str(&format!("    int {name} = {index};\n"));
+                let index = default_index(widget);
+                let what = match widget.kind {
+                    MenuWidgetKind::Tabs => " // the open page",
+                    _ => "",
+                };
+                out.push_str(&format!("    int {name} = {index};{what}\n"));
+            }
+            MenuWidgetKind::IntSlider => {
+                has_state = true;
+                let value = slider_default(widget);
+                out.push_str(&format!("    int {name} = {value};\n"));
+            }
+            MenuWidgetKind::MultiSelect => {
+                has_state = true;
+                let options = widget.options.as_deref().unwrap_or(&[]);
+                let chosen = widget.default.as_ref().and_then(|v| v.as_array());
+                let on = options.iter().map(|option| {
+                    let mut chosen = chosen.into_iter().flatten();
+                    bool_lit(chosen.any(|value| value == option.as_str()))
+                });
+                out.push_str(&format!(
+                    "    MultiSelect<{}> {name}{{kOptions_{name}, {{{}}}}};\n",
+                    options.len(),
+                    on.collect::<Vec<_>>().join(", ")
+                ));
+            }
+            MenuWidgetKind::ColorPicker => {
+                has_state = true;
+                let own = widget.default.as_ref().and_then(|v| v.as_str());
+                let color = own.and_then(parse_hex_color).unwrap_or([255; 4]);
+                out.push_str(&format!(
+                    "    Color {name} = color_from(0x{:08X});\n",
+                    u32::from_be_bytes(color)
+                ));
+            }
+            MenuWidgetKind::Status => {
+                has_state = true;
+                let text = widget.default.as_ref().and_then(|v| v.as_str());
+                out.push_str(&format!(
+                    "    std::string {name} = {}; // shown in the menu; while empty, whether a game is attached\n",
+                    cpp_string(&one_line(text.unwrap_or_default()))
+                ));
             }
             MenuWidgetKind::Button => {
                 has_state = true;
@@ -486,33 +701,6 @@ pub fn generate(template: &MenuTemplate) -> WbResult<String> {
     }
     out.push_str("};\n\n");
     out.push_str("inline State& state() {\n    static State value;\n    return value;\n}\n\n");
-
-    // Option tables for combo boxes live at namespace scope so pointers stay stable.
-    for widget in &template.widgets {
-        if widget.kind != MenuWidgetKind::Combo {
-            continue;
-        }
-        let options = widget.options.as_deref().unwrap_or(&[]);
-        out.push_str(&format!(
-            "inline const char* const kOptions_{}[] = {{",
-            member(widget)
-        ));
-        for (index, option) in options.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            // One line each, as the list draws them and the settings file stores them.
-            out.push_str(&cpp_string(&comment_text(option)));
-        }
-        out.push_str("};\n");
-    }
-    if template
-        .widgets
-        .iter()
-        .any(|w| w.kind == MenuWidgetKind::Combo)
-    {
-        out.push('\n');
-    }
 
     emit_settings(&mut out, template);
 
@@ -564,8 +752,9 @@ pub fn generate(template: &MenuTemplate) -> WbResult<String> {
     let mut ordered: Vec<&MenuWidget> = template.widgets.iter().collect();
     // Widgets on the same level overlap in template order, as on the builder's canvas.
     ordered.sort_by_key(|widget| z_order(widget));
+    emit_conditions(&mut out, &ordered, template);
     for widget in ordered {
-        emit_widget(&mut out, widget, style);
+        emit_when(&mut out, widget, style);
     }
 
     out.push_str("    }\n");
@@ -582,14 +771,48 @@ pub fn generate(template: &MenuTemplate) -> WbResult<String> {
     Ok(out)
 }
 
+/// The options of every list and the pages of every tabs, at namespace scope so that pointers
+/// to them stay good.
+fn emit_options(out: &mut String, template: &MenuTemplate) {
+    use MenuWidgetKind::*;
+    let lists = template.widgets.iter();
+    for widget in lists.filter(|w| matches!(w.kind, Combo | Tabs | MultiSelect)) {
+        // One line each, as the list draws them and the settings file stores them.
+        let options = widget.options.iter().flatten();
+        let options: Vec<String> = options.map(|o| cpp_string(&comment_text(o))).collect();
+        out.push_str(&format!(
+            "inline const char* const kOptions_{}[] = {{{}}};\n",
+            member(widget),
+            options.join(", ")
+        ));
+    }
+    out.push('\n');
+}
+
 /// `reset`, `save`, and `load` over every widget that holds a setting. Clicks that have not
-/// been consumed are left alone, and a toggle's on or off is not saved.
+/// been consumed, the open pages, and the text of a status are left alone, and a toggle's on
+/// or off is not saved.
 fn emit_settings(out: &mut String, template: &MenuTemplate) {
     let (mut reset, mut save, mut load) = (String::new(), String::new(), String::new());
     for widget in &template.widgets {
         let name = member(widget);
         let id = cpp_string(&widget.id);
         let (text, read) = match widget.kind {
+            MenuWidgetKind::MultiSelect => (String::new(), format!("read_choice(value, s.{name})")),
+            MenuWidgetKind::ColorPicker => (
+                format!("color_text(s.{name})"),
+                format!("read_color(value, s.{name})"),
+            ),
+            MenuWidgetKind::IntSlider => {
+                let range = slider_range(widget);
+                (
+                    format!("std::to_string(s.{name})"),
+                    format!(
+                        "read_number<int>(value, s.{name}, {}, {})",
+                        range.min, range.max
+                    ),
+                )
+            }
             MenuWidgetKind::Checkbox => (
                 format!("s.{name} ? \"true\" : \"false\""),
                 format!("read_bool(value, s.{name})"),
@@ -613,7 +836,10 @@ fn emit_settings(out: &mut String, template: &MenuTemplate) {
             _ => continue,
         };
         reset.push_str(&format!("    s.{name} = defaults.{name};\n"));
-        save.push_str(&format!("    add_setting(text, {id}, {text});\n"));
+        save.push_str(&match widget.kind {
+            MenuWidgetKind::MultiSelect => format!("    add_choices(text, {id}, s.{name});\n"),
+            _ => format!("    add_setting(text, {id}, {text});\n"),
+        });
         load.push_str(&format!("        if (name == {id}) {read};\n"));
     }
     out.push_str(&format!(
@@ -630,6 +856,99 @@ fn emit_settings(out: &mut String, template: &MenuTemplate) {
     out.push_str(&format!(
         "// False, changing nothing, when there is no settings file. Settings it does not have, or\n// has with a value that makes no sense, stay as they are.\ninline bool load(const std::filesystem::path& path = settings_path()) {{\n    std::ifstream file(path, std::ios::binary);\n    std::string line;\n    if (!next_line(file, line) || line != kSettingsHeader) return false;\n    key_capture().target = nullptr;\n    [[maybe_unused]] State& s = state();\n    while (next_line(file, line)) {{\n        const size_t split = line.find('=');\n        if (split == std::string::npos) continue;\n        const std::string_view name(line.data(), split);\n        const std::string_view value = std::string_view(line).substr(split + 1);\n{load}    }}\n    return true;\n}}\n\n"
     ));
+}
+
+/// Whether each widget with a page or a condition is shown and enabled, as constants. They are
+/// settled before anything is drawn, so that a click never leaves a frame with half of two
+/// pages.
+fn emit_conditions(out: &mut String, widgets: &[&MenuWidget], template: &MenuTemplate) {
+    for widget in widgets {
+        let name = member(widget);
+        let shown = shown_when(widget, template);
+        if !shown.is_empty() {
+            out.push_str(&format!(
+                "        const bool shown_{name} = {};\n",
+                shown.join(" && ")
+            ));
+        }
+        if let Some(when) = &widget.enabled_when {
+            out.push_str(&format!(
+                "        const bool enabled_{name} = {};\n",
+                condition(when, template)
+            ));
+        }
+    }
+}
+
+/// Everything that has to be true for a widget to be shown. One on a page needs its tabs to be
+/// shown as well; validation has made sure that this comes to an end.
+fn shown_when(widget: &MenuWidget, template: &MenuTemplate) -> Vec<String> {
+    let mut all = Vec::new();
+    if let Some(page) = &widget.page {
+        let open = MenuCondition {
+            control: Some(page.tabs.clone()),
+            is: Some(page.name.as_str().into()),
+            attached: None,
+        };
+        if let Some(tabs) = template.widget(&page.tabs) {
+            all.extend(shown_when(tabs, template));
+        }
+        all.push(condition(&open, template));
+    }
+    all.extend(
+        widget
+            .visible_when
+            .iter()
+            .map(|when| condition(when, template)),
+    );
+    all
+}
+
+/// A validated condition as C++.
+fn condition(when: &MenuCondition, template: &MenuTemplate) -> String {
+    let not = |wanted: bool| if wanted { "" } else { "!" };
+    let Some(control) = when.control.as_deref().and_then(|id| template.widget(id)) else {
+        return format!("{}attached()", not(when.attached != Some(false)));
+    };
+    let name = member(control);
+    let on = not(when.is != Some(false.into()));
+    let option = when.is.as_ref().and_then(|is| is.as_str());
+    let index = option.and_then(|text| option_index(control, text));
+    match (control.kind, index) {
+        (MenuWidgetKind::Keybind, _) => format!("{on}state().{name}.is_active()"),
+        (MenuWidgetKind::MultiSelect, Some(index)) => format!("state().{name}.on[{index}]"),
+        (MenuWidgetKind::MultiSelect, None) => format!("state().{name}.any()"),
+        (_, Some(index)) => format!("state().{name} == {index}"),
+        (_, None) => format!("{on}state().{name}"),
+    }
+}
+
+/// Draws a widget, inside its conditions when it has any.
+fn emit_when(out: &mut String, widget: &MenuWidget, style: &MenuStyle) {
+    let name = member(widget);
+    let mut body = String::new();
+    let enabled = widget.enabled_when.is_some();
+    if enabled {
+        if widget.kind == MenuWidgetKind::Keybind {
+            body.push_str(&format!(
+                "        if (!enabled_{name}) stop_capture(state().{name});\n"
+            ));
+        }
+        body.push_str(&format!("        ImGui::BeginDisabled(!enabled_{name});\n"));
+    }
+    emit_widget(&mut body, widget, style);
+    if enabled {
+        body.push_str("        ImGui::EndDisabled();\n");
+    }
+    if widget.page.is_none() && widget.visible_when.is_none() {
+        out.push_str(&body);
+    } else if !body.is_empty() {
+        out.push_str(&format!("        if (shown_{name}) {{\n"));
+        for line in body.lines() {
+            out.push_str(&format!("    {line}\n"));
+        }
+        out.push_str("        }\n");
+    }
 }
 
 fn emit_widget(out: &mut String, widget: &MenuWidget, style: &MenuStyle) {
@@ -678,7 +997,7 @@ fn emit_widget(out: &mut String, widget: &MenuWidget, style: &MenuStyle) {
                 "        draw_checkbox({id}, {hit}, {control}, state().{name}, {fill}, {mark}, scale);\n"
             ));
         }
-        MenuWidgetKind::Slider => {
+        MenuWidgetKind::Slider | MenuWidgetKind::IntSlider => {
             let range = slider_range(widget);
             out.push_str(&format!(
                 "        draw_slider({id}, {control}, {value}, state().{name}, {{{:?}, {:?}, {:?}, {}}}, {fill}, {mark}, scale);\n",
@@ -694,6 +1013,29 @@ fn emit_widget(out: &mut String, widget: &MenuWidget, style: &MenuStyle) {
             let arrow = parts.arrow.map(area).unwrap_or_default();
             out.push_str(&format!(
                 "        draw_combo({id}, {control}, {value}, {arrow}, kOptions_{name}, state().{name}, {fill}, {mark}, scale);\n"
+            ));
+        }
+        MenuWidgetKind::MultiSelect => {
+            let arrow = parts.arrow.map(area).unwrap_or_default();
+            out.push_str(&format!(
+                "        draw_multi_select({id}, {control}, {value}, {arrow}, state().{name}, {fill}, {mark}, scale);\n"
+            ));
+        }
+        MenuWidgetKind::Tabs => {
+            let ink = parts.text.map(im_u32).unwrap_or_default();
+            out.push_str(&format!(
+                "        draw_tabs({id}, {control}, kOptions_{name}, state().{name}, {ink}, {fill}, {mark}, scale);\n"
+            ));
+        }
+        MenuWidgetKind::ColorPicker => {
+            out.push_str(&format!(
+                "        draw_color({id}, {control}, state().{name}, {fill}, scale);\n"
+            ));
+        }
+        MenuWidgetKind::Status => {
+            let align = align_lit(parts.value_align.unwrap_or(MenuAlign::Left));
+            out.push_str(&format!(
+                "        draw_text({value}, {align}, {mark}, status_text(state().{name}));\n"
             ));
         }
         MenuWidgetKind::Button => {
@@ -718,11 +1060,7 @@ fn emit_widget(out: &mut String, widget: &MenuWidget, style: &MenuStyle) {
         }
     }
     if let (Some(label), Some(color)) = (parts.label, parts.text) {
-        let align = match parts.align {
-            MenuAlign::Left => "0.0f",
-            MenuAlign::Center => "0.5f",
-            MenuAlign::Right => "1.0f",
-        };
+        let align = align_lit(parts.align);
         out.push_str(&format!(
             "        draw_text({}, {align}, {}, {});\n",
             area(label),
@@ -747,16 +1085,23 @@ fn z_order(widget: &MenuWidget) -> i32 {
     })
 }
 
-fn combo_default_index(widget: &MenuWidget) -> usize {
-    let Some(options) = widget.options.as_deref() else {
-        return 0;
-    };
-    widget
-        .default
-        .as_ref()
-        .and_then(|v| v.as_str())
-        .and_then(|text| options.iter().position(|option| option == text))
+fn align_lit(align: MenuAlign) -> &'static str {
+    match align {
+        MenuAlign::Left => "0.0f",
+        MenuAlign::Center => "0.5f",
+        MenuAlign::Right => "1.0f",
+    }
+}
+
+fn default_index(widget: &MenuWidget) -> usize {
+    let text = widget.default.as_ref().and_then(|v| v.as_str());
+    text.and_then(|text| option_index(widget, text))
         .unwrap_or(0)
+}
+
+fn option_index(widget: &MenuWidget, text: &str) -> Option<usize> {
+    let options = widget.options.as_deref()?;
+    options.iter().position(|option| option == text)
 }
 
 /// The widget's name in `State`. A bind cannot start with `w_`, so the two never clash.
@@ -840,84 +1185,17 @@ fn im_vec4(c: Rgba) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use makingrest_wbcore::menu::MenuCanvas;
 
     fn sample() -> MenuTemplate {
-        MenuTemplate {
-            schema: 1,
-            id: "sample".into(),
-            name: "Sample \"menu\"".into(),
-            canvas: MenuCanvas::default(),
-            style: MenuStyle::default(),
-            widgets: vec![
-                MenuWidget {
-                    id: "title".into(),
-                    kind: MenuWidgetKind::Label,
-                    label: "Hello".into(),
-                    x: 20.0,
-                    y: 20.0,
-                    w: 200.0,
-                    h: 28.0,
-                    group: None,
-                    z: None,
-                    default: None,
-                    min: None,
-                    max: None,
-                    step: None,
-                    options: None,
-                    key: None,
-                    mode: None,
-                    bind: None,
-                    action: None,
-                    color: None,
-                    align: Some(MenuAlign::Center),
-                },
-                MenuWidget {
-                    id: "toggle".into(),
-                    kind: MenuWidgetKind::Checkbox,
-                    label: "On".into(),
-                    x: 20.0,
-                    y: 60.0,
-                    w: 160.0,
-                    h: 28.0,
-                    group: None,
-                    z: None,
-                    default: Some(serde_json::json!(true)),
-                    min: None,
-                    max: None,
-                    step: None,
-                    options: None,
-                    key: None,
-                    mode: None,
-                    bind: None,
-                    action: None,
-                    color: None,
-                    align: None,
-                },
-                MenuWidget {
-                    id: "style".into(),
-                    kind: MenuWidgetKind::Combo,
-                    label: "Style".into(),
-                    x: 20.0,
-                    y: 100.0,
-                    w: 180.0,
-                    h: 32.0,
-                    group: None,
-                    z: None,
-                    default: Some(serde_json::json!("Both")),
-                    min: None,
-                    max: None,
-                    step: None,
-                    options: Some(vec!["Boxes".into(), "Skeleton".into(), "Both".into()]),
-                    key: None,
-                    mode: None,
-                    bind: None,
-                    action: None,
-                    color: None,
-                    align: None,
-                },
-            ],
-        }
+        serde_json::from_value(serde_json::json!({
+            "id": "sample", "name": "Sample \"menu\"", "widgets": [
+                {"id": "title", "kind": "label", "label": "Hello", "x": 20, "y": 20, "w": 200, "h": 28, "align": "center"},
+                {"id": "toggle", "kind": "checkbox", "label": "On", "x": 20, "y": 60, "w": 160, "h": 28, "default": true},
+                {"id": "style", "kind": "combo", "label": "Style", "x": 20, "y": 100, "w": 180, "h": 32,
+                 "options": ["Boxes", "Skeleton", "Both"], "default": "Both"}
+            ]
+        }))
+        .unwrap()
     }
 
     #[test]
@@ -936,147 +1214,14 @@ mod tests {
 
     #[test]
     fn every_widget_kind_has_a_draw_call() {
-        let template = MenuTemplate {
-            schema: 1,
-            id: "all".into(),
-            name: "All".into(),
-            canvas: MenuCanvas::default(),
-            style: MenuStyle::default(),
-            widgets: vec![
-                MenuWidget {
-                    id: "panel".into(),
-                    kind: MenuWidgetKind::Panel,
-                    label: "".into(),
-                    x: 0.0,
-                    y: 0.0,
-                    w: 460.0,
-                    h: 560.0,
-                    group: None,
-                    z: Some(-5),
-                    default: None,
-                    min: None,
-                    max: None,
-                    step: None,
-                    options: None,
-                    key: None,
-                    mode: None,
-                    bind: None,
-                    action: None,
-                    color: None,
-                    align: None,
-                },
-                MenuWidget {
-                    id: "slider".into(),
-                    kind: MenuWidgetKind::Slider,
-                    label: "Volume".into(),
-                    x: 20.0,
-                    y: 40.0,
-                    w: 200.0,
-                    h: 32.0,
-                    group: None,
-                    z: None,
-                    default: Some(serde_json::json!(0.5)),
-                    min: Some(0.0),
-                    max: Some(1.0),
-                    step: Some(0.1),
-                    options: None,
-                    key: None,
-                    mode: None,
-                    bind: None,
-                    action: None,
-                    color: None,
-                    align: None,
-                },
-                MenuWidget {
-                    id: "key".into(),
-                    kind: MenuWidgetKind::Keybind,
-                    label: "Key".into(),
-                    x: 20.0,
-                    y: 80.0,
-                    w: 180.0,
-                    h: 32.0,
-                    group: None,
-                    z: None,
-                    default: None,
-                    min: None,
-                    max: None,
-                    step: None,
-                    options: None,
-                    key: Some("INSERT".into()),
-                    mode: None,
-                    bind: None,
-                    action: None,
-                    color: None,
-                    align: None,
-                },
-                MenuWidget {
-                    id: "btn".into(),
-                    kind: MenuWidgetKind::Button,
-                    label: "Save".into(),
-                    x: 20.0,
-                    y: 120.0,
-                    w: 120.0,
-                    h: 32.0,
-                    group: None,
-                    z: None,
-                    default: None,
-                    min: None,
-                    max: None,
-                    step: None,
-                    options: None,
-                    key: None,
-                    mode: None,
-                    bind: None,
-                    action: None,
-                    color: None,
-                    align: None,
-                },
-                MenuWidget {
-                    id: "rule".into(),
-                    kind: MenuWidgetKind::Separator,
-                    label: "".into(),
-                    x: 20.0,
-                    y: 170.0,
-                    w: 300.0,
-                    h: 2.0,
-                    group: None,
-                    z: None,
-                    default: None,
-                    min: None,
-                    max: None,
-                    step: None,
-                    options: None,
-                    key: None,
-                    mode: None,
-                    bind: None,
-                    action: None,
-                    color: None,
-                    align: None,
-                },
-                MenuWidget {
-                    id: "heading".into(),
-                    kind: MenuWidgetKind::Label,
-                    label: "Heading".into(),
-                    x: 20.0,
-                    y: 190.0,
-                    w: 200.0,
-                    h: 26.0,
-                    group: None,
-                    z: None,
-                    default: None,
-                    min: None,
-                    max: None,
-                    step: None,
-                    options: None,
-                    key: None,
-                    mode: None,
-                    bind: None,
-                    action: None,
-                    color: None,
-                    align: None,
-                },
-            ],
-        };
+        let template = from_widgets(serde_json::json!([
+            {"id": "panel", "kind": "panel", "x": 0, "y": 0, "w": 460, "h": 560, "z": -5},
+            {"id": "slider", "kind": "slider", "label": "Volume", "x": 20, "y": 40, "w": 200, "h": 32, "min": 0, "max": 1, "step": 0.1, "default": 0.5},
+            {"id": "key", "kind": "keybind", "label": "Key", "x": 20, "y": 80, "w": 180, "h": 32, "key": "INSERT"},
+            {"id": "btn", "kind": "button", "label": "Save", "x": 20, "y": 120, "w": 120, "h": 32},
+            {"id": "rule", "kind": "separator", "x": 20, "y": 170, "w": 300, "h": 2},
+            {"id": "heading", "kind": "label", "label": "Heading", "x": 20, "y": 190, "w": 200, "h": 26}
+        ]));
         let text = generate(&template).unwrap();
         assert!(text.contains("Keybind w_key{0x2D, KeyMode::Hold}; // INSERT"));
         // Neither exists once ImGui is built without its obsolete functions.
@@ -1260,5 +1405,130 @@ mod tests {
         }
         assert!(!text.contains("defaults.w_go"));
         assert!(!text.contains("name == \"go\""));
+    }
+
+    fn every_kind() -> MenuTemplate {
+        let text = include_str!("../../../../fixtures/menu/widgets.json");
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn schema_2_kinds_have_readable_members_and_draw_calls() {
+        let text = generate(&every_kind()).unwrap();
+        for line in [
+            "    int page = 0; // the open page\n",
+            "    int max_bones = 3;\n",
+            "    int w_ammo_2d_range = 0;\n",
+            "    MultiSelect<3> loot_filter{kOptions_loot_filter, {false, false, true}};\n",
+            "    Color box_color = color_from(0xFF404080);\n",
+            "    Color w_loot_2d_color = color_from(0xFFFFFFFF);\n",
+            "    std::string players = \"none yet\"; ",
+            "    std::string w_game = \"\"; ",
+        ] {
+            assert!(text.contains(line), "{line}");
+        }
+        // The tables come before the members that point at them.
+        assert!(
+            text.find("kOptions_loot_filter[] = {").unwrap() < text.find("struct State").unwrap()
+        );
+        for call in [
+            "draw_tabs(\"##pages\", canvas.at(20.0f, 20.0f, 420.0f, 30.0f), kOptions_page, state().page, ",
+            "state().max_bones, {1.0, 9.0, 2.0, 0}, ",
+            "draw_multi_select(\"##loot\", ",
+            "draw_color(\"##box-color\", ",
+            "status_text(state().players));",
+        ] {
+            assert!(draw_body(&text).contains(call), "{call}");
+        }
+        for line in [
+            "    s.max_bones = defaults.max_bones;",
+            "    add_setting(text, \"bones\", std::to_string(s.max_bones));",
+            "        if (name == \"bones\") read_number<int>(value, s.max_bones, 1, 9);",
+            "    add_choices(text, \"loot\", s.loot_filter);",
+            "        if (name == \"loot\") read_choice(value, s.loot_filter);",
+            "    add_setting(text, \"box-color\", color_text(s.box_color));",
+            "        if (name == \"box-color\") read_color(value, s.box_color);",
+        ] {
+            assert!(text.contains(line), "{line}");
+        }
+        // The open page and live text are not settings.
+        for name in ["page", "players", "w_game", "w_inner"] {
+            assert!(!text.contains(&format!("defaults.{name};")), "{name}");
+        }
+    }
+
+    #[test]
+    fn pages_and_conditions_are_settled_before_anything_is_drawn() {
+        let text = generate(&every_kind()).unwrap();
+        let draw = draw_body(&text);
+        for line in [
+            "const bool shown_aim_enabled = state().page == 0;",
+            "const bool shown_max_bones = state().page == 0 && state().aim_enabled;",
+            "const bool enabled_smoothing = state().aim_enabled;",
+            "const bool shown_box_color = state().page == 1 && state().esp_style == 1;",
+            "const bool shown_w_ammo_2d_range = state().page == 1 && state().loot_filter.on[2];",
+            "const bool enabled_w_loot_2d_color = state().loot_filter.any();",
+            "const bool shown_players = state().page == 2 && attached();",
+            "const bool shown_w_wait = state().page == 2 && !attached();",
+            // A page is only open while its own tabs are shown.
+            "const bool shown_deep = state().page == 2 && state().w_inner == 1;",
+        ] {
+            assert!(draw.contains(line), "{line}");
+        }
+        let last = draw.rfind("        const bool ").unwrap();
+        assert!(last < draw.find("draw_fill(").unwrap());
+        assert!(draw.contains(
+            "        if (shown_aim_key) {\n            if (!enabled_aim_key) stop_capture(state().aim_key);\n            ImGui::BeginDisabled(!enabled_aim_key);\n            draw_keybind("
+        ));
+
+        let text = generate(&from_widgets(serde_json::json!([
+            {"id": "on", "kind": "checkbox", "x": 0, "y": 0, "w": 90, "h": 30},
+            {"id": "key", "kind": "keybind", "x": 0, "y": 40, "w": 90, "h": 30, "key": "F1"},
+            {"id": "a", "kind": "label", "label": "A", "x": 0, "y": 80, "w": 90, "h": 30, "visible_when": {"control": "on", "is": false}},
+            {"id": "b", "kind": "label", "label": "B", "x": 0, "y": 120, "w": 90, "h": 30, "visible_when": {"control": "key", "is": false}},
+            {"id": "silent", "kind": "label", "x": 0, "y": 160, "w": 90, "h": 30, "visible_when": {"control": "key"}}
+        ])))
+        .unwrap();
+        assert!(text.contains("shown_w_a = !state().w_on;"));
+        assert!(text.contains("shown_w_b = !state().w_key.is_active();"));
+        assert!(!text.contains("if (shown_w_silent)"));
+    }
+
+    /// Every ImGui call that opens something, against the ones that close it.
+    #[test]
+    fn begins_and_ends_are_balanced() {
+        let templates = [sample(), every_kind(), from_widgets(serde_json::json!([]))];
+        for text in templates.map(|template| generate(&template).unwrap()) {
+            let count = |call: &str| text.matches(&format!("ImGui::{call}(")).count();
+            for (begin, end) in [
+                ("Begin", "End"),
+                ("BeginCombo", "EndCombo"),
+                ("BeginPopup", "EndPopup"),
+                ("BeginDisabled", "EndDisabled"),
+                ("PushID", "PopID"),
+                ("PushFont", "PopFont"),
+            ] {
+                // Both lists end the combo that begin_list() began.
+                let lists = usize::from(begin == "BeginCombo");
+                assert_eq!(count(begin) + lists, count(end), "{begin}");
+            }
+            for (push, pop) in [
+                ("PushStyleColor", "ImGui::PopStyleColor("),
+                ("PushStyleVar", "ImGui::PopStyleVar("),
+            ] {
+                let popped = text.split(pop).skip(1).map(|rest| {
+                    let number = &rest[..rest.find(')').unwrap()];
+                    if number.is_empty() {
+                        1
+                    } else {
+                        number.parse().unwrap()
+                    }
+                });
+                assert_eq!(count(push), popped.sum::<usize>(), "{push}");
+            }
+            assert_eq!(text.matches('{').count(), text.matches('}').count());
+        }
+        let text = generate(&every_kind()).unwrap();
+        assert_eq!(draw_body(&text).matches("ImGui::BeginDisabled(").count(), 4);
     }
 }

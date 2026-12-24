@@ -400,9 +400,11 @@ fn menu_check_passes_the_default_the_fixture_and_the_pinned_template() {
 #[test]
 fn menu_check_reports_every_diagnostic_and_fails_only_on_errors() {
     let env = Env::new();
-    let cases = fixture_template().with_file_name("diagnostics.json");
-    let mut cases: Vec<Value> =
-        serde_json::from_str(&std::fs::read_to_string(cases).unwrap()).unwrap();
+    let mut cases: Vec<Value> = Vec::new();
+    for file in ["diagnostics.json", "diagnostics-2.json"] {
+        let text = std::fs::read_to_string(menu_fixture(file)).unwrap();
+        cases.append(&mut serde_json::from_str(&text).unwrap());
+    }
     cases.push(serde_json::json!({
         "name": "only a warning",
         "template": template_with_a_warning(),
@@ -721,6 +723,25 @@ mod live {
         );
     }
 
+    /// Every kind of widget, with pages and conditions. The probe opens no window.
+    #[test]
+    #[ignore = "needs the staged clang, sysroot, and ImGui"]
+    fn every_widget_kind_page_and_condition_works_when_compiled() {
+        let env = Env::new();
+        let probe =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/menu_widgets_probe.cpp");
+        let menu = menu_fixture("widgets.json");
+        let out = build_with_menu(&env, "external", Some(&probe), &menu, "");
+        let output = Command::new(out.join("cheat.exe")).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}\n{}{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     const NO_OBSOLETE: &str = "IMGUI_DISABLE_OBSOLETE_FUNCTIONS";
 
     /// The shared layout cases as C++ tables for `menu_layout_probe.cpp`.
@@ -834,9 +855,12 @@ mod live {
     #[test]
     #[ignore = "needs the staged clang, sysroot, and ImGui"]
     fn overlay_renders_a_menu_without_obsolete_imgui() {
-        let env = Env::new();
-        let out = build_with_menu(&env, "external", None, &fixture_template(), NO_OBSOLETE);
-        let status = run_overlay(&out.join("cheat.exe"), "5");
-        assert_eq!(status.code(), Some(0));
+        for menu in ["valid.json", "widgets.json"] {
+            let env = Env::new();
+            let menu = menu_fixture(menu);
+            let out = build_with_menu(&env, "external", None, &menu, NO_OBSOLETE);
+            let status = run_overlay(&out.join("cheat.exe"), "5");
+            assert_eq!(status.code(), Some(0), "{}", menu.display());
+        }
     }
 }

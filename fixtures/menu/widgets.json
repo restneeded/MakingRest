@@ -1,0 +1,29 @@
+{
+  "schema": 2,
+  "id": "fixture-widgets",
+  "name": "Fixture widgets",
+  "widgets": [
+    {"id": "backdrop", "kind": "panel", "label": "", "x": 8, "y": 8, "w": 444, "h": 544},
+    {"id": "pages", "kind": "tabs", "label": "", "x": 20, "y": 20, "w": 420, "h": 30, "options": ["Aim", "Visuals", "Info"], "bind": "page"},
+    {"id": "aim-group", "kind": "group", "label": "Aim", "x": 20, "y": 60, "w": 420, "h": 200, "page": {"tabs": "pages", "name": "Aim"}},
+    {"id": "aim-on", "kind": "checkbox", "label": "Enable", "x": 32, "y": 90, "w": 200, "h": 28, "bind": "aim_enabled", "page": {"tabs": "pages", "name": "Aim"}},
+    {"id": "smoothing", "kind": "slider", "label": "Smoothing", "x": 32, "y": 126, "w": 200, "h": 34, "min": 1, "max": 10, "step": 0.5, "default": 4.5, "bind": "smoothing", "page": {"tabs": "pages", "name": "Aim"}, "enabled_when": {"control": "aim-on"}},
+    {"id": "bones", "kind": "int_slider", "label": "Bones", "x": 32, "y": 170, "w": 200, "h": 34, "min": 1, "max": 9, "step": 2, "default": 3, "bind": "max_bones", "page": {"tabs": "pages", "name": "Aim"}, "visible_when": {"control": "aim-on"}},
+    {"id": "aim-key", "kind": "keybind", "label": "Key", "x": 240, "y": 90, "w": 188, "h": 30, "key": "F1", "mode": "toggle", "bind": "aim_key", "page": {"tabs": "pages", "name": "Aim"}, "enabled_when": {"control": "aim-on"}},
+    {"id": "style", "kind": "combo", "label": "Style", "x": 32, "y": 90, "w": 200, "h": 30, "options": ["None", "Boxes", "Skeleton"], "bind": "esp_style", "page": {"tabs": "pages", "name": "Visuals"}},
+    {"id": "box-color", "kind": "color_picker", "label": "Box", "x": 32, "y": 130, "w": 200, "h": 30, "default": "#FF404080", "bind": "box_color", "page": {"tabs": "pages", "name": "Visuals"}, "visible_when": {"control": "style", "is": "Boxes"}},
+    {"id": "loot", "kind": "multi_select", "label": "Loot", "x": 32, "y": 170, "w": 200, "h": 30, "options": ["Weapons", "Armor = \"Heavy\"", "Ammo"], "default": ["Ammo"], "bind": "loot_filter", "page": {"tabs": "pages", "name": "Visuals"}},
+    {"id": "ammo-range", "kind": "int_slider", "label": "Ammo range", "x": 32, "y": 210, "w": 200, "h": 34, "max": 500, "step": 50, "page": {"tabs": "pages", "name": "Visuals"}, "visible_when": {"control": "loot", "is": "Ammo"}},
+    {"id": "loot-color", "kind": "color_picker", "label": "Colour", "x": 240, "y": 170, "w": 188, "h": 30, "page": {"tabs": "pages", "name": "Visuals"}, "enabled_when": {"control": "loot"}},
+    {"id": "game", "kind": "status", "label": "Game", "x": 32, "y": 90, "w": 300, "h": 24, "page": {"tabs": "pages", "name": "Info"}},
+    {"id": "players", "kind": "status", "label": "Players", "x": 32, "y": 120, "w": 300, "h": 24, "default": "none yet", "bind": "players", "page": {"tabs": "pages", "name": "Info"}, "visible_when": {"attached": true}},
+    {"id": "refresh", "kind": "button", "label": "Refresh", "x": 32, "y": 160, "w": 120, "h": 30, "bind": "refresh", "page": {"tabs": "pages", "name": "Info"}, "enabled_when": {"attached": true}},
+    {"id": "wait", "kind": "label", "label": "Start the game", "x": 32, "y": 200, "w": 200, "h": 20, "page": {"tabs": "pages", "name": "Info"}, "visible_when": {"attached": false}},
+    {"id": "inner", "kind": "tabs", "label": "", "x": 32, "y": 240, "w": 300, "h": 28, "options": ["One", "Two"], "default": "Two", "page": {"tabs": "pages", "name": "Info"}},
+    {"id": "deep", "kind": "button", "label": "Deep", "x": 32, "y": 280, "w": 120, "h": 30, "bind": "deep", "page": {"tabs": "inner", "name": "Two"}},
+    {"id": "rule", "kind": "separator", "label": "", "x": 20, "y": 500, "w": 420, "h": 8},
+    {"id": "save", "kind": "button", "label": "Save", "x": 20, "y": 514, "w": 100, "h": 30, "action": "save"},
+    {"id": "load", "kind": "button", "label": "Load", "x": 130, "y": 514, "w": 100, "h": 30, "action": "load"},
+    {"id": "reset", "kind": "button", "label": "Reset", "x": 240, "y": 514, "w": 100, "h": 30, "action": "reset"}
+  ]
+}

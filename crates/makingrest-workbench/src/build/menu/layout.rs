@@ -1,9 +1,10 @@
 //! Where the parts of a widget go, in which colours, and which values a slider can take.
 //!
 //! The menu builder's canvas follows the same rules in `menu-layout.ts`, and both have to
-//! match `fixtures/menu/layout.json`. Rectangles are logical pixels on the menu's canvas and
-//! never depend on how wide a text turns out, since the two sides measure text differently.
-//! What depends on a value, such as the slider grab, is in the generated C++ instead.
+//! match `layout.json` and `layout-2.json` in `fixtures/menu`. Rectangles are logical pixels on
+//! the menu's canvas and never depend on how wide a text turns out, since the two sides measure
+//! text differently. What depends on a value, such as the slider grab, is in the generated C++
+//! instead.
 
 use makingrest_wbcore::menu::{MenuAlign, MenuStyle, MenuWidget, MenuWidgetKind, parse_hex_color};
 
@@ -15,7 +16,7 @@ const INSET: f64 = 8.0;
 const ROW: f64 = 16.0;
 const CHECK: f64 = 18.0;
 const SLIDER_VALUE: f64 = 64.0;
-/// A keybind or combo narrower than this has no room for its label.
+/// A widget narrower than this has no room for a label beside its control.
 const SPLIT_MIN: f64 = 48.0;
 const CONTROL_SHARE: f64 = 0.55;
 
@@ -49,17 +50,17 @@ pub struct WidgetLayout {
     pub align: MenuAlign,
     /// The part that is filled, and that reacts to the pointer on a control.
     pub control: Option<Rect>,
-    /// Where a slider's number, a keybind's key, or a combo's choice goes, in the style's
-    /// text colour.
+    /// Where a slider's number, a keybind's key, or a list's choice goes, in the style's text
+    /// colour, or a status's text, in the mark colour.
     pub value: Option<Rect>,
     pub value_align: Option<MenuAlign>,
-    /// The square at the right end of a combo with its arrow.
+    /// The square at the right end of a combo or multi-select with its arrow.
     pub arrow: Option<Rect>,
     /// The label text.
     pub text: Option<Rgba>,
     pub fill: Option<Rgba>,
     pub border: Option<Rgba>,
-    /// The check mark, slider grab, or combo arrow.
+    /// The check mark, slider grab, arrow, line under the open tab, or text of a status.
     pub mark: Option<Rgba>,
 }
 
@@ -97,11 +98,19 @@ pub fn layout_widget(widget: &MenuWidget, style: &MenuStyle) -> WidgetLayout {
     if !matches!(widget.kind, Panel | Group | Separator) {
         out.text = Some(own.unwrap_or_else(|| rgba(&style.text, 1.0)));
     }
-    if matches!(widget.kind, Checkbox | Slider | Keybind | Combo) {
+    if widget.kind.is_control() && widget.kind != Button {
         out.fill = Some(rgba(&style.text, 0.12));
     }
-    if matches!(widget.kind, Checkbox | Slider | Combo) {
+    if !matches!(
+        widget.kind,
+        Label | Separator | Group | Panel | Button | Keybind | ColorPicker
+    ) {
         out.mark = Some(rgba(&style.accent, 1.0));
+    }
+    if widget.kind == Status {
+        // Its own colour is for the text that changes.
+        out.text = Some(rgba(&style.text, 1.0));
+        out.mark = own.or(out.mark);
     }
 
     match widget.kind {
@@ -130,7 +139,7 @@ pub fn layout_widget(widget: &MenuWidget, style: &MenuStyle) -> WidgetLayout {
             let used = side + GAP;
             out.label = (named && w > used).then(|| Rect::new(x + used, y, w - used, h));
         }
-        Slider => {
+        Slider | IntSlider => {
             // The label and the number share a row above the slider, which takes the rest.
             let row = ROW.min(h / 2.0);
             let value_w = SLIDER_VALUE.min(w / 2.0);
@@ -140,7 +149,9 @@ pub fn layout_widget(widget: &MenuWidget, style: &MenuStyle) -> WidgetLayout {
             let label_w = w - value_w - GAP;
             out.label = (named && label_w > 0.0).then(|| Rect::new(x, y, label_w, row));
         }
-        Keybind | Combo => {
+        // The pages share the control in equal widths.
+        Tabs => out.control = Some(bounds),
+        Keybind | Combo | MultiSelect | ColorPicker | Status => {
             let split = named && w >= SPLIT_MIN;
             let control_w = if split {
                 ((w - GAP) * CONTROL_SHARE).round()
@@ -148,12 +159,21 @@ pub fn layout_widget(widget: &MenuWidget, style: &MenuStyle) -> WidgetLayout {
                 w
             };
             let control = Rect::new(x + w - control_w, y, control_w, h);
-            out.control = Some(control);
             out.label = split.then(|| Rect::new(x, y, w - GAP - control_w, h));
+            if widget.kind == Status {
+                out.value = Some(control);
+                out.value_align = Some(if split {
+                    MenuAlign::Right
+                } else {
+                    MenuAlign::Left
+                });
+                return out;
+            }
+            out.control = Some(control);
             if widget.kind == Keybind {
                 out.value = Some(control.inset());
                 out.value_align = Some(MenuAlign::Center);
-            } else {
+            } else if widget.kind != ColorPicker {
                 let arrow_w = h.min(control_w / 2.0);
                 let value_w = (control_w - INSET - arrow_w).max(0.0);
                 out.arrow = Some(Rect::new(x + w - arrow_w, y, arrow_w, h));
@@ -209,6 +229,10 @@ mod tests {
         serde_json::from_str(include_str!("../../../../../fixtures/menu/layout.json")).unwrap()
     }
 
+    fn schema_2_fixture() -> Value {
+        serde_json::from_str(include_str!("../../../../../fixtures/menu/layout-2.json")).unwrap()
+    }
+
     fn assert_rect(found: Option<Rect>, expected: &Value, what: &str) {
         let found = found.map(|r| [r.x, r.y, r.w, r.h]);
         let expected: Option<[f64; 4]> = serde_json::from_value(expected.clone()).unwrap();
@@ -221,32 +245,34 @@ mod tests {
 
     #[test]
     fn layout_agrees_with_the_cases_shared_with_the_builder() {
-        let fixture = fixture();
-        let template: MenuTemplate = serde_json::from_value(fixture["template"].clone()).unwrap();
-        template.validate().unwrap();
-        let cases = fixture["widgets"].as_array().unwrap();
-        assert_eq!(cases.len(), template.widgets.len());
-        for (widget, expected) in template.widgets.iter().zip(cases) {
-            let id = &widget.id;
-            assert_eq!(expected["id"], json!(id));
-            let found = layout_widget(widget, &template.style);
-            for (part, rect) in [
-                ("label", found.label),
-                ("control", found.control),
-                ("value", found.value),
-                ("arrow", found.arrow),
-            ] {
-                assert_rect(rect, &expected[part], &format!("{id} {part}"));
-            }
-            assert_eq!(json!(found.align), expected["align"], "{id}");
-            assert_eq!(json!(found.value_align), expected["value_align"], "{id}");
-            for (part, color) in [
-                ("text", found.text),
-                ("fill", found.fill),
-                ("border", found.border),
-                ("mark", found.mark),
-            ] {
-                assert_eq!(json!(color), expected[part], "{id} {part}");
+        for fixture in [fixture(), schema_2_fixture()] {
+            let template: MenuTemplate =
+                serde_json::from_value(fixture["template"].clone()).unwrap();
+            template.validate().unwrap();
+            let cases = fixture["widgets"].as_array().unwrap();
+            assert_eq!(cases.len(), template.widgets.len());
+            for (widget, expected) in template.widgets.iter().zip(cases) {
+                let id = &widget.id;
+                assert_eq!(expected["id"], json!(id));
+                let found = layout_widget(widget, &template.style);
+                for (part, rect) in [
+                    ("label", found.label),
+                    ("control", found.control),
+                    ("value", found.value),
+                    ("arrow", found.arrow),
+                ] {
+                    assert_rect(rect, &expected[part], &format!("{id} {part}"));
+                }
+                assert_eq!(json!(found.align), expected["align"], "{id}");
+                assert_eq!(json!(found.value_align), expected["value_align"], "{id}");
+                for (part, color) in [
+                    ("text", found.text),
+                    ("fill", found.fill),
+                    ("border", found.border),
+                    ("mark", found.mark),
+                ] {
+                    assert_eq!(json!(color), expected[part], "{id} {part}");
+                }
             }
         }
     }

@@ -97,6 +97,8 @@ struct Step {
 };
 
 static const Step kSteps[] = {
+    {"the menu knows that a game is attached", [](Probe&) {},
+     [](const Probe&) { return makingrest_menu::attached(); }},
     {"the target in front: hold", [](Probe& p) { g_front = p.target; press(VK_F1); },
      [](const Probe& p) { return p.aim && !p.esp; }},
     {"the target in front: toggle", [](Probe&) { release(VK_F1); tap(VK_F2); },
@@ -213,7 +215,9 @@ static int run_probe(const char* exe) {
     press(VK_F1);
     const bool open = makingrest_overlay::key_state(VK_F1) != 0;
     if (!open) printf("keys stayed off after the overlay stopped\n");
-    return !failed && result == 0 && step == std::size(kSteps) && open ? 0 : 1;
+    const bool detached = !makingrest_menu::attached();
+    if (!detached) printf("the game stayed attached after the overlay stopped\n");
+    return !failed && result == 0 && step == std::size(kSteps) && open && detached ? 0 : 1;
 }
 
 int main(int argc, char** argv) {

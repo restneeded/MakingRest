@@ -1,0 +1,210 @@
+[
+  {
+    "name": "a newer schema",
+    "template": {
+      "schema": 3,
+      "id": "case",
+      "name": "Case",
+      "widgets": []
+    },
+    "expect": [
+      {"severity":"error","widget":null,"field":"schema","message":"menu template `case` uses schema 3; this build supports schema 2"}
+    ]
+  },
+  {
+    "name": "every new kind, page and condition used well",
+    "template": {
+      "schema": 2,
+      "id": "case",
+      "name": "Case",
+      "widgets": [
+        {"id":"pages","kind":"tabs","x":20,"y":20,"w":200,"h":32,"options":["Aim","Visuals"],"default":"Visuals","bind":"page"},
+        {"id":"inner","kind":"tabs","x":20,"y":20,"w":200,"h":32,"options":["One","Two"],"page":{"tabs":"pages","name":"Aim"}},
+        {"id":"on","kind":"checkbox","x":20,"y":20,"w":200,"h":32,"bind":"esp_enabled"},
+        {"id":"key","kind":"keybind","x":20,"y":20,"w":200,"h":32,"key":"F1"},
+        {"id":"style","kind":"combo","x":20,"y":20,"w":200,"h":32,"options":["Boxes","Lines"]},
+        {"id":"amount","kind":"int_slider","x":20,"y":20,"w":200,"h":32,"min":-5,"max":5,"step":2,"default":1,"bind":"amount"},
+        {"id":"plain","kind":"int_slider","x":20,"y":20,"w":200,"h":32},
+        {"id":"loot","kind":"multi_select","x":20,"y":20,"w":200,"h":32,"options":["Ammo","Armor"],"default":["Armor"],"bind":"loot"},
+        {"id":"nothing","kind":"multi_select","x":20,"y":20,"w":200,"h":32,"options":["Ammo"],"default":[]},
+        {"id":"ink","kind":"color_picker","x":20,"y":20,"w":200,"h":32,"default":"#FF000080","bind":"ink","page":{"tabs":"inner","name":"Two"}},
+        {"id":"text","kind":"status","x":20,"y":20,"w":200,"h":32,"default":"waiting","bind":"game","visible_when":{"attached":true}},
+        {"id":"a","kind":"label","x":20,"y":20,"w":200,"h":32,"visible_when":{"control":"on"}},
+        {"id":"b","kind":"checkbox","x":20,"y":20,"w":200,"h":32,"visible_when":{"control":"on","is":false},"enabled_when":{"attached":false}},
+        {"id":"c","kind":"button","x":20,"y":20,"w":200,"h":32,"visible_when":{"control":"style","is":"Lines"},"enabled_when":{"control":"key","is":true}},
+        {"id":"d","kind":"slider","x":20,"y":20,"w":200,"h":32,"visible_when":{"control":"loot"},"enabled_when":{"control":"loot","is":"Ammo"}},
+        {"id":"e","kind":"panel","x":20,"y":20,"w":200,"h":32,"visible_when":{"control":"pages","is":"Aim"}}
+      ]
+    },
+    "expect": []
+  },
+  {
+    "name": "whole numbers",
+    "template": {
+      "schema": 2,
+      "id": "case",
+      "name": "Case",
+      "widgets": [
+        {"id":"half","kind":"int_slider","x":20,"y":20,"w":200,"h":32,"min":0.5,"max":10,"step":1.5,"default":2.5},
+        {"id":"huge","kind":"int_slider","x":20,"y":20,"w":200,"h":32,"max":2147483648},
+        {"id":"backwards","kind":"int_slider","x":20,"y":20,"w":200,"h":32,"min":10,"max":5},
+        {"id":"outside","kind":"int_slider","x":20,"y":20,"w":200,"h":32,"min":0,"max":10,"default":11},
+        {"id":"still","kind":"int_slider","x":20,"y":20,"w":200,"h":32,"step":0},
+        {"id":"coarse","kind":"int_slider","x":20,"y":20,"w":200,"h":32,"min":0,"max":10,"step":11},
+        {"id":"words","kind":"int_slider","x":20,"y":20,"w":200,"h":32,"default":"5"}
+      ]
+    },
+    "expect": [
+      {"severity":"error","widget":"half","field":"min","message":"int_slider `half` min must be a whole number from -2147483648 to 2147483647"},
+      {"severity":"error","widget":"half","field":"step","message":"int_slider `half` step must be a whole number from -2147483648 to 2147483647"},
+      {"severity":"error","widget":"half","field":"default","message":"int_slider `half` default must be a whole number from -2147483648 to 2147483647"},
+      {"severity":"error","widget":"huge","field":"max","message":"int_slider `huge` max must be a whole number from -2147483648 to 2147483647"},
+      {"severity":"error","widget":"backwards","field":"max","message":"int_slider `backwards` max (5) must be greater than min (10)"},
+      {"severity":"error","widget":"outside","field":"default","message":"int_slider `outside` default 11 is outside 0..10"},
+      {"severity":"error","widget":"still","field":"step","message":"widget `still` step must be positive"},
+      {"severity":"warning","widget":"coarse","field":"step","message":"int_slider `coarse` step (11) is larger than its whole range 0..10"},
+      {"severity":"error","widget":"words","field":"default","message":"int_slider `words` default must be a number"}
+    ]
+  },
+  {
+    "name": "options, colours and text",
+    "template": {
+      "schema": 2,
+      "id": "case",
+      "name": "Case",
+      "widgets": [
+        {"id":"bare","kind":"tabs","x":20,"y":20,"w":200,"h":32},
+        {"id":"empty","kind":"tabs","x":20,"y":20,"w":200,"h":32,"options":[]},
+        {"id":"blank","kind":"multi_select","x":20,"y":20,"w":200,"h":32,"options":["A"," "]},
+        {"id":"twice","kind":"multi_select","x":20,"y":20,"w":200,"h":32,"options":["A","A"]},
+        {"id":"pages","kind":"tabs","x":20,"y":20,"w":200,"h":32,"options":["A","B","B"],"default":"C"},
+        {"id":"one","kind":"multi_select","x":20,"y":20,"w":200,"h":32,"options":["A"],"default":"A"},
+        {"id":"number","kind":"multi_select","x":20,"y":20,"w":200,"h":32,"options":["A"],"default":["A",1]},
+        {"id":"gone","kind":"multi_select","x":20,"y":20,"w":200,"h":32,"options":["A"],"default":["A","B"]},
+        {"id":"list","kind":"tabs","x":20,"y":20,"w":200,"h":32,"options":["A"],"default":["A"]},
+        {"id":"ink","kind":"color_picker","x":20,"y":20,"w":200,"h":32,"default":"red"},
+        {"id":"inks","kind":"color_picker","x":20,"y":20,"w":200,"h":32,"default":16711680},
+        {"id":"text","kind":"status","x":20,"y":20,"w":200,"h":32,"default":5}
+      ]
+    },
+    "expect": [
+      {"severity":"error","widget":"bare","field":"options","message":"tabs `bare` needs an options list"},
+      {"severity":"error","widget":"empty","field":"options","message":"widget `empty` needs at least one option"},
+      {"severity":"error","widget":"blank","field":"options","message":"widget `blank` has an empty option"},
+      {"severity":"error","widget":"twice","field":"options","message":"multi_select `twice` lists `A` more than once"},
+      {"severity":"error","widget":"pages","field":"options","message":"tabs `pages` lists `B` more than once"},
+      {"severity":"error","widget":"pages","field":"default","message":"tabs `pages` default `C` is not one of its options"},
+      {"severity":"error","widget":"one","field":"default","message":"multi_select `one` default must be a list of text"},
+      {"severity":"error","widget":"number","field":"default","message":"multi_select `number` default must be a list of text"},
+      {"severity":"error","widget":"gone","field":"default","message":"multi_select `gone` default `B` is not one of its options"},
+      {"severity":"error","widget":"list","field":"default","message":"tabs `list` default must be text"},
+      {"severity":"error","widget":"ink","field":"default","message":"color_picker `ink` default must be a #RRGGBB or #RRGGBBAA colour"},
+      {"severity":"error","widget":"inks","field":"default","message":"color_picker `inks` default must be a #RRGGBB or #RRGGBBAA colour"},
+      {"severity":"error","widget":"text","field":"default","message":"status `text` default must be text"}
+    ]
+  },
+  {
+    "name": "bind names of the new kinds",
+    "template": {
+      "schema": 2,
+      "id": "case",
+      "name": "Case",
+      "widgets": [
+        {"id":"a","kind":"color_picker","x":20,"y":20,"w":200,"h":32,"bind":"ink"},
+        {"id":"b","kind":"status","x":20,"y":20,"w":200,"h":32,"bind":"ink"},
+        {"id":"c","kind":"multi_select","x":20,"y":20,"w":200,"h":32,"options":["A"],"bind":"ink"},
+        {"id":"d","kind":"tabs","x":20,"y":20,"w":200,"h":32,"options":["A"],"bind":"class"},
+        {"id":"e","kind":"int_slider","x":20,"y":20,"w":200,"h":32,"bind":"Max Bones"},
+        {"id":"f","kind":"status","x":20,"y":20,"w":200,"h":32,"mode":"hold","action":"save"}
+      ]
+    },
+    "expect": [
+      {"severity":"error","widget":"b","field":"bind","message":"duplicate bind name `ink`"},
+      {"severity":"error","widget":"c","field":"bind","message":"duplicate bind name `ink`"},
+      {"severity":"error","widget":"d","field":"bind","message":"bind name `class` is reserved in the generated C++"},
+      {"severity":"error","widget":"e","field":"bind","message":"bind name of `e` must be 1 to 64 lowercase letters, digits or single '_', starting with a letter"},
+      {"severity":"error","widget":"f","field":"mode","message":"status `f` does not use a key mode"},
+      {"severity":"error","widget":"f","field":"action","message":"status `f` does not use an action"}
+    ]
+  },
+  {
+    "name": "references to nothing",
+    "template": {
+      "schema": 2,
+      "id": "case",
+      "name": "Case",
+      "widgets": [
+        {"id":"on","kind":"checkbox","x":20,"y":20,"w":200,"h":32},
+        {"id":"pages","kind":"tabs","x":20,"y":20,"w":200,"h":32,"options":["Aim","Visuals"]},
+        {"id":"a","kind":"label","x":20,"y":20,"w":200,"h":32,"page":{"tabs":"gone","name":"Aim"}},
+        {"id":"b","kind":"label","x":20,"y":20,"w":200,"h":32,"page":{"tabs":"on","name":"Aim"}},
+        {"id":"c","kind":"label","x":20,"y":20,"w":200,"h":32,"page":{"tabs":"pages","name":"aim"}},
+        {"id":"d","kind":"checkbox","x":20,"y":20,"w":200,"h":32,"visible_when":{"control":"gone"},"enabled_when":{"control":"gone","is":true}}
+      ]
+    },
+    "expect": [
+      {"severity":"error","widget":"a","field":"page","message":"page of `a` names `gone`, which is not in this menu"},
+      {"severity":"error","widget":"b","field":"page","message":"page of `b` names checkbox `on`, which is not tabs"},
+      {"severity":"error","widget":"c","field":"page","message":"page of `c` is `aim`, which is not one of the pages of `pages`"},
+      {"severity":"error","widget":"d","field":"visible_when","message":"visible_when of `d` names `gone`, which is not in this menu"},
+      {"severity":"error","widget":"d","field":"enabled_when","message":"enabled_when of `d` names `gone`, which is not in this menu"}
+    ]
+  },
+  {
+    "name": "conditions that cannot be tested",
+    "template": {
+      "schema": 2,
+      "id": "case",
+      "name": "Case",
+      "widgets": [
+        {"id":"on","kind":"checkbox","x":20,"y":20,"w":200,"h":32},
+        {"id":"pages","kind":"tabs","x":20,"y":20,"w":200,"h":32,"options":["Aim","Visuals"]},
+        {"id":"speed","kind":"slider","x":20,"y":20,"w":200,"h":32},
+        {"id":"loot","kind":"multi_select","x":20,"y":20,"w":200,"h":32,"options":["Ammo"]},
+        {"id":"a","kind":"label","x":20,"y":20,"w":200,"h":32,"visible_when":{}},
+        {"id":"b","kind":"label","x":20,"y":20,"w":200,"h":32,"visible_when":{"control":"on","attached":true}},
+        {"id":"c","kind":"label","x":20,"y":20,"w":200,"h":32,"visible_when":{"attached":true,"is":true}},
+        {"id":"d","kind":"label","x":20,"y":20,"w":200,"h":32,"visible_when":{"control":"speed","is":5}},
+        {"id":"e","kind":"label","x":20,"y":20,"w":200,"h":32,"visible_when":{"control":"on","is":"yes"}},
+        {"id":"f","kind":"label","x":20,"y":20,"w":200,"h":32,"visible_when":{"control":"pages"}},
+        {"id":"g","kind":"label","x":20,"y":20,"w":200,"h":32,"visible_when":{"control":"pages","is":"Misc"}},
+        {"id":"h","kind":"label","x":20,"y":20,"w":200,"h":32,"visible_when":{"control":"loot","is":true}},
+        {"id":"i","kind":"label","x":20,"y":20,"w":200,"h":32,"enabled_when":{"control":"on"}}
+      ]
+    },
+    "expect": [
+      {"severity":"error","widget":"a","field":"visible_when","message":"visible_when of `a` needs either `control` or `attached`"},
+      {"severity":"error","widget":"b","field":"visible_when","message":"visible_when of `b` needs either `control` or `attached`"},
+      {"severity":"error","widget":"c","field":"visible_when","message":"visible_when of `c` uses `is`, which only goes with `control`"},
+      {"severity":"error","widget":"d","field":"visible_when","message":"visible_when of `d` names slider `speed`, which cannot be used in a condition"},
+      {"severity":"error","widget":"e","field":"visible_when","message":"visible_when of `e` needs `is` to be true or false for checkbox `on`"},
+      {"severity":"error","widget":"f","field":"visible_when","message":"visible_when of `f` needs `is` to be one of the options of tabs `pages`"},
+      {"severity":"error","widget":"g","field":"visible_when","message":"visible_when of `g` needs `is` to be one of the options of tabs `pages`"},
+      {"severity":"error","widget":"h","field":"visible_when","message":"visible_when of `h` needs `is` to be one of the options of multi_select `loot`"},
+      {"severity":"error","widget":"i","field":"enabled_when","message":"label `i` has nothing to enable"}
+    ]
+  },
+  {
+    "name": "circles",
+    "template": {
+      "schema": 2,
+      "id": "case",
+      "name": "Case",
+      "widgets": [
+        {"id":"self","kind":"checkbox","x":20,"y":20,"w":200,"h":32,"enabled_when":{"control":"self"}},
+        {"id":"a","kind":"checkbox","x":20,"y":20,"w":200,"h":32,"visible_when":{"control":"b"}},
+        {"id":"b","kind":"checkbox","x":20,"y":20,"w":200,"h":32,"enabled_when":{"control":"c"}},
+        {"id":"c","kind":"tabs","x":20,"y":20,"w":200,"h":32,"options":["One"],"page":{"tabs":"d","name":"One"}},
+        {"id":"d","kind":"tabs","x":20,"y":20,"w":200,"h":32,"options":["One"],"visible_when":{"control":"a"}},
+        {"id":"outside","kind":"checkbox","x":20,"y":20,"w":200,"h":32,"visible_when":{"control":"a"}}
+      ]
+    },
+    "expect": [
+      {"severity":"error","widget":"self","field":"enabled_when","message":"enabled_when of `self` is circular: `self` depends on itself through `self`"},
+      {"severity":"error","widget":"a","field":"visible_when","message":"visible_when of `a` is circular: `a` depends on itself through `b`"},
+      {"severity":"error","widget":"b","field":"enabled_when","message":"enabled_when of `b` is circular: `b` depends on itself through `c`"},
+      {"severity":"error","widget":"c","field":"page","message":"page of `c` is circular: `c` depends on itself through `d`"},
+      {"severity":"error","widget":"d","field":"visible_when","message":"visible_when of `d` is circular: `d` depends on itself through `a`"}
+    ]
+  }
+]
