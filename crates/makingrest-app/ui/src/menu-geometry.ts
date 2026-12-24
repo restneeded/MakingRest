@@ -1,4 +1,4 @@
-// Pure geometry for the overlay menu builder: snapping, clamping, moving, resizing from
+// Pure geometry for the overlay menu builder: snapping, clamping, fitting, resizing from
 // any of the eight handles, and hit testing. No DOM here, so Node's test runner covers it.
 
 export interface Rect { x: number; y: number; w: number; h: number; }
@@ -35,24 +35,37 @@ export function clampRect(rect: Rect, canvas: CanvasSize, minW = MIN_WIDGET_W, m
   return { x, y, w, h };
 }
 
-/** Moves without resizing. The grid snap applies to the new top-left corner. */
-export function applyMove(
-  start: Rect,
-  dx: number,
-  dy: number,
-  canvas: CanvasSize,
-  snap = true,
-  grid = GRID,
-): Rect {
-  let x = start.x + dx;
-  let y = start.y + dy;
-  if (snap) {
-    x = snapValue(x, grid);
-    y = snapValue(y, grid);
-  }
-  x = clamp(x, 0, Math.max(0, canvas.width - start.w));
-  y = clamp(y, 0, Math.max(0, canvas.height - start.h));
-  return { x, y, w: start.w, h: start.h };
+/** The smallest rectangle around all of these. */
+export function boundsOf(rects: Rect[]): Rect {
+  const x = Math.min(...rects.map((r) => r.x));
+  const y = Math.min(...rects.map((r) => r.y));
+  return { x, y, w: Math.max(...rects.map((r) => r.x + r.w)) - x, h: Math.max(...rects.map((r) => r.y + r.h)) - y };
+}
+
+/** The rectangle between two corners, in any order. */
+export function rectBetween(a: { x: number; y: number }, b: { x: number; y: number }): Rect {
+  return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) };
+}
+
+export function touches(a: Rect, b: Rect): boolean {
+  return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+}
+
+/** Whether `inner` lies wholly inside `outer`. */
+export function holds(outer: Rect, inner: Rect): boolean {
+  const slack = 0.001;
+  return inner.x >= outer.x - slack && inner.y >= outer.y - slack
+    && inner.x + inner.w <= outer.x + outer.w + slack && inner.y + inner.h <= outer.y + outer.h + slack;
+}
+
+export interface Offset { dx: number; dy: number; }
+
+/** As much of a move as keeps the whole block on the canvas. */
+export function fitOffset(block: Rect, { dx, dy }: Offset, canvas: CanvasSize): Offset {
+  return {
+    dx: clamp(block.x + dx, 0, canvas.width - block.w) - block.x,
+    dy: clamp(block.y + dy, 0, canvas.height - block.h) - block.y,
+  };
 }
 
 /** Resizes from an edge or corner handle and keeps the rectangle on the canvas. */

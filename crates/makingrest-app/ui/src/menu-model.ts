@@ -2,7 +2,7 @@
 // so Node's test runner covers it. The rules are those of `MenuTemplate::diagnostics` in
 // makingrest-wbcore, and both are tested against fixtures/menu/diagnostics.json.
 import type { MenuStyle, MenuTemplate, MenuWidget, MenuWidgetKind } from "./api";
-import { clamp, clampRect, type Rect } from "./menu-geometry.ts";
+import { boundsOf, clamp, clampRect, fitOffset, GRID, holds, type Offset, type Rect, snapValue, touches } from "./menu-geometry.ts";
 import { isBind, isReservedBind } from "./menu-binds.ts";
 import { canonicalKey, MAX_KEY_NAME } from "./menu-keys.ts";
 
@@ -242,7 +242,259 @@ const STARTING: Record<MenuWidgetKind, Partial<MenuWidget> & { label: string }> 
   separator: { label: "" },
 };
 
+// ----- groups -----
+// A group brick holds the bricks whose `group` names it, and they go where it goes. The
+// functions below keep that name up to date: a brick joins the group it is put into, and a
+// group passing over other bricks does not pick them up.
+
+/** Whether `a` is drawn before, and so below, `b`. */
+function isUnder({ widgets }: MenuTemplate, a: MenuWidget, b: MenuWidget): boolean {
+  const by = (a.z ?? defaultZ(a.kind)) - (b.z ?? defaultZ(b.kind));
+  return by ? by < 0 : widgets.indexOf(a) < widgets.indexOf(b);
+}
+
+const area = (r: Rect) => r.w * r.h;
+
+/** The group a brick names. One that is not the larger of the two does not count, so groups
+ *  never hold each other in a ring. */
+function groupOf(template: MenuTemplate, widget: MenuWidget): MenuWidget | undefined {
+  if (widget.group == null) return undefined;
+  return template.widgets.find((g) => g.kind === "group" && g.id === widget.group && g !== widget
+    && (area(g) > area(widget) || (area(g) === area(widget) && isUnder(template, g, widget))));
+}
+
+/** Names the group each of these bricks is in. A brick that was `moved` belongs to the
+ *  smallest group it now lies wholly inside; any other stays in its own while its middle is
+ *  still there. */
+function regroup(template: MenuTemplate, widgets: MenuWidget[], moved: boolean) {
+  const groups = template.widgets.filter((w) => w.kind === "group");
+  if (!groups.length) return;
+  for (const widget of widgets) {
+    const own = groupOf(template, widget);
+    const middle = { x: widget.x + widget.w / 2, y: widget.y + widget.h / 2, w: 0, h: 0 };
+    const kept = own && holds(own, middle) ? own : undefined;
+    const around = groups
+      .filter((g) => g !== widget && holds(g, widget) && isUnder(template, g, widget))
+      .sort((a, b) => area(a) - area(b) || Number(b === own) - Number(a === own) || (isUnder(template, a, b) ? 1 : -1));
+    const group = moved ? around[0] ?? kept : kept ?? around[0];
+    if (group) widget.group = group.id;
+    // A name that is no group here is not ours to drop.
+    else if (groups.some((g) => g.id === widget.group)) delete widget.group;
+  }
+}
+
+/** The bricks with these ids and everything inside the groups among them, in template order. */
+export function withContents(template: MenuTemplate, ids: string[]): MenuWidget[] {
+  const inside = (widget: MenuWidget): boolean => {
+    if (ids.includes(widget.id)) return true;
+    const group = groupOf(template, widget);
+    return !!group && inside(group);
+  };
+  return template.widgets.filter(inside);
+}
+
+/** Those of the bricks that are not already inside another one of them. */
+export function outermost(template: MenuTemplate, ids: string[]): MenuWidget[] {
+  return template.widgets.filter((widget) => {
+    if (!ids.includes(widget.id)) return false;
+    for (let g = groupOf(template, widget); g; g = groupOf(template, g)) if (ids.includes(g.id)) return false;
+    return true;
+  });
+}
+
+/** The bricks a selection box picks: those it touches, except that a panel or group, which
+ *  lies behind others, has to be wholly inside. A group stands for its contents. */
+export function bricksIn(template: MenuTemplate, box: Rect): string[] {
+  const hit = template.widgets.filter((w) => (w.kind === "panel" || w.kind === "group" ? holds(box, w) : touches(box, w)));
+  return outermost(template, hit.map((w) => w.id)).map((w) => w.id);
+}
+
 // ----- edits -----
+// Each changes the template in place. One that returns false changed nothing.
+
+/** Without the last bits of a sum of fractions, which could put a brick off the canvas. */
+const tidy = (n: number) => Math.round(n * 1000) / 1000 + 0;
+
+function shift(widgets: MenuWidget[], { dx, dy }: Offset) {
+  for (const widget of widgets) {
+    if (dx) widget.x = tidy(widget.x + dx);
+    if (dy) widget.y = tidy(widget.y + dy);
+  }
+}
+
+/** Moves each brick by its own offset, with its contents and only as far as they all fit. */
+function moveEach(template: MenuTemplate, moves: [MenuWidget, Offset][]): boolean {
+  const fitted = moves
+    .map(([widget, by]) => {
+      const block = withContents(template, [widget.id]);
+      return { widget, block, by: fitOffset(boundsOf(block), by, template.canvas) };
+    })
+    .filter(({ by }) => tidy(by.dx) || tidy(by.dy));
+  for (const { block, by } of fitted) shift(block, by);
+  regroup(template, fitted.map(({ widget }) => widget), true);
+  return fitted.length > 0;
+}
+
+/** Moves bricks and their contents as one block. With `snapTo`, that brick lands on the grid. */
+export function moveWidgets(template: MenuTemplate, ids: string[], dx: number, dy: number, snapTo?: string): boolean {
+  const lead = template.widgets.find((w) => w.id === snapTo);
+  const wanted = lead ? { dx: snapValue(lead.x + dx) - lead.x, dy: snapValue(lead.y + dy) - lead.y } : { dx, dy };
+  const block = withContents(template, ids);
+  if (!block.length) return false;
+  const by = fitOffset(boundsOf(block), wanted, template.canvas);
+  return moveEach(template, outermost(template, ids).map((widget) => [widget, by]));
+}
+
+/** Gives one brick another place and size, leaving its contents where they are. A group
+ *  takes in the loose bricks it then surrounds and lets go of those it no longer does. */
+export function resizeWidget(template: MenuTemplate, id: string, { x, y, w, h }: Rect): boolean {
+  const widget = template.widgets.find((other) => other.id === id);
+  if (!widget || (widget.x === x && widget.y === y && widget.w === w && widget.h === h)) return false;
+  const contents = template.widgets.filter((other) => groupOf(template, other) === widget);
+  Object.assign(widget, { x, y, w, h });
+  regroup(template, [widget], true);
+  if (widget.kind === "group") {
+    const loose = template.widgets.filter((other) => !groupOf(template, other) && holds(widget, other));
+    regroup(template, [...contents, ...loose], false);
+  }
+  return true;
+}
+
+export function removeWidgets(template: MenuTemplate, ids: string[]): boolean {
+  const gone = withContents(template, ids);
+  template.widgets = template.widgets.filter((w) => !gone.includes(w));
+  return gone.length > 0;
+}
+
+export type AlignEdge = "left" | "center" | "right" | "top" | "middle" | "bottom";
+
+/** Lines bricks up on one edge or middle of the space they take together. */
+export function alignWidgets(template: MenuTemplate, ids: string[], edge: AlignEdge): boolean {
+  const widgets = outermost(template, ids);
+  if (widgets.length < 2) return false;
+  const all = boundsOf(widgets);
+  const offset = (w: MenuWidget): Offset => {
+    switch (edge) {
+      case "left": return { dx: all.x - w.x, dy: 0 };
+      case "center": return { dx: all.x + (all.w - w.w) / 2 - w.x, dy: 0 };
+      case "right": return { dx: all.x + all.w - w.w - w.x, dy: 0 };
+      case "top": return { dx: 0, dy: all.y - w.y };
+      case "middle": return { dx: 0, dy: all.y + (all.h - w.h) / 2 - w.y };
+      case "bottom": return { dx: 0, dy: all.y + all.h - w.h - w.y };
+    }
+  };
+  return moveEach(template, widgets.map((w) => [w, offset(w)]));
+}
+
+/** Makes the gaps between bricks equal. The first and the last stay where they are. */
+export function distributeWidgets(template: MenuTemplate, ids: string[], axis: "x" | "y"): boolean {
+  const size = axis === "x" ? "w" : "h";
+  const widgets = outermost(template, ids).sort((a, b) => a[axis] + a[size] / 2 - b[axis] - b[size] / 2);
+  if (widgets.length < 3) return false;
+  const first = widgets[0];
+  const last = widgets[widgets.length - 1];
+  const middle = widgets.slice(1, -1);
+  let at = first[axis] + first[size];
+  const gap = (last[axis] - at - middle.reduce((sum, w) => sum + w[size], 0)) / (middle.length + 1);
+  return moveEach(template, middle.map((w) => {
+    at += gap;
+    const by = at - w[axis];
+    at += w[size];
+    return [w, axis === "x" ? { dx: by, dy: 0 } : { dx: 0, dy: by }];
+  }));
+}
+
+/** Copies of bricks and their contents, to put into this or another template. */
+export function copyWidgets(template: MenuTemplate, ids: string[]): MenuWidget[] {
+  const outer = outermost(template, ids);
+  return withContents(template, ids).map((widget) => {
+    const copy = clone(widget);
+    if (outer.includes(widget)) delete copy.group;
+    return copy;
+  });
+}
+
+/** Adds copied bricks as one block, `start` pixels down and right of where they came from,
+ *  or further where a brick already is. Returns the outermost of the new ones. */
+function insert(template: MenuTemplate, copied: MenuWidget[], start: number, newId: (source: MenuWidget) => string): MenuWidget[] {
+  if (!copied.length) return [];
+  const { canvas } = template;
+  const block = boundsOf(copied);
+  const lead = copied.find((w) => w.group == null) ?? copied[0];
+  const steps = Array.from({ length: 8 }, (_, n) => n * GRID * 2);
+  const tries = [...steps.map((n) => start + n), ...steps.slice(1).map((n) => -n)]
+    .map((n) => fitOffset(block, { dx: n, dy: n }, canvas));
+  const free = ({ dx, dy }: Offset) => !template.widgets.some((w) =>
+    w.x === tidy(lead.x + dx) && w.y === tidy(lead.y + dy) && w.w === lead.w && w.h === lead.h);
+  const by = tries.find(free) ?? tries[0];
+
+  const ids = new Map<string, string>();
+  const added = copied.map((source) => {
+    const copy = clone(source);
+    copy.id = newId(source);
+    ids.set(source.id, copy.id);
+    template.widgets.push(copy);
+    return copy;
+  });
+  shift(added, by);
+  const outer: MenuWidget[] = [];
+  for (const copy of added) {
+    // Only a block larger than the canvas still has bricks to bring in here.
+    Object.assign(copy, clampRect(copy, canvas, 0, 0));
+    const group = copy.group == null ? undefined : ids.get(copy.group);
+    if (group) copy.group = group;
+    else { delete copy.group; outer.push(copy); }
+  }
+  regroup(template, outer, true);
+  return outer;
+}
+
+/** Duplicates bricks with their contents, beside the originals. */
+export function duplicateWidgets(template: MenuTemplate, ids: string[]): MenuWidget[] {
+  const copied = copyWidgets(template, ids);
+  // Two bricks cannot share a member of the generated state.
+  for (const copy of copied) delete copy.bind;
+  return insert(template, copied, GRID * 2, (source) => uniqueWidgetId(template, `${source.kind}-copy`));
+}
+
+/** A bind name not in `taken`: `aim` becomes `aim_2`, and `aim_2` becomes `aim_3`. */
+export function uniqueBind(name: string, taken: Set<string>): string {
+  if (!taken.has(name)) return name;
+  const base = name.replace(/_\d+$/, "");
+  for (let n = 2; ; n += 1) {
+    const end = `_${n}`;
+    const bind = base.slice(0, 64 - end.length).replace(/_+$/, "") + end;
+    if (!taken.has(bind)) return bind;
+  }
+}
+
+export interface Pasted {
+  /** The outermost of the new bricks. */
+  added: MenuWidget[];
+  /** Bind names that were taken here, with what they became. */
+  renamed: { from: string; to: string }[];
+}
+
+/** Adds copied bricks to a template. They keep their ids and bind names where those are free. */
+export function pasteWidgets(template: MenuTemplate, copied: MenuWidget[]): Pasted {
+  const taken = new Set(template.widgets.flatMap((w) => w.bind ?? []));
+  const renamed: Pasted["renamed"] = [];
+  const sources = clone(copied);
+  // A new name must not take one that another copied brick can keep.
+  const coming = sources.flatMap((w) => w.bind ?? []);
+  for (const source of sources) {
+    if (source.bind == null) continue;
+    const from = source.bind;
+    if (taken.has(from)) {
+      source.bind = uniqueBind(from, new Set([...taken, ...coming]));
+      renamed.push({ from, to: source.bind });
+    }
+    taken.add(source.bind);
+  }
+  const added = insert(template, sources, 0, ({ id, kind }) =>
+    (isSlug(id) && !template.widgets.some((w) => w.id === id) ? id : uniqueWidgetId(template, kind)));
+  return { added, renamed };
+}
 
 export function addWidget(template: MenuTemplate, kind: MenuWidgetKind, rect: Rect): MenuWidget {
   const widget: MenuWidget = {
@@ -251,25 +503,17 @@ export function addWidget(template: MenuTemplate, kind: MenuWidgetKind, rect: Re
     ...clone(STARTING[kind]),
   };
   template.widgets.push(widget);
+  regroup(template, [widget], true);
   return widget;
 }
 
-export function duplicateWidget(template: MenuTemplate, source: MenuWidget): MenuWidget {
-  const copy = clone(source);
-  copy.id = uniqueWidgetId(template, `${source.kind}-copy`);
-  // Two bricks cannot share a member of the generated state.
-  delete copy.bind;
-  copy.x = clamp(source.x + 16, 0, Math.max(0, template.canvas.width - source.w));
-  copy.y = clamp(source.y + 16, 0, Math.max(0, template.canvas.height - source.h));
-  template.widgets.push(copy);
-  return copy;
-}
-
-/** Sets one side of the canvas and keeps every brick on it. False when nothing changed. */
+/** Sets one side of the canvas and keeps every brick on it, groups as a whole if they fit. */
 export function resizeCanvas(template: MenuTemplate, side: "width" | "height", raw: number): boolean {
   const value = clamp(Math.round(raw), 160, 2000);
   if (template.canvas[side] === value) return false;
   template.canvas[side] = value;
+  const loose = outermost(template, template.widgets.map((w) => w.id));
+  moveEach(template, loose.map((w) => [w, { dx: 0, dy: 0 }]));
   template.widgets = template.widgets.map((w) => ({ ...w, ...clampRect(w, template.canvas) }));
   return true;
 }
@@ -327,6 +571,8 @@ export class MenuDocument {
   /** Opens a copy of a template, or nothing, and forgets the history of the last one. */
   open(template: MenuTemplate | null, dirty = false) {
     this.template = template && clone(template);
+    // Templates drawn by hand or by the AI helper seldom say which bricks a group holds.
+    if (this.template) regroup(this.template, this.template.widgets, false);
     this.dirty = dirty;
     this.revision += 1;
     this.undoStack = [];
@@ -394,6 +640,7 @@ export class MenuDocument {
     const before = clone(this.template);
     const { canvas, style, widgets } = clone(generated);
     Object.assign(this.template, { canvas, style, widgets }, rename);
+    regroup(this.template, this.template.widgets, false);
     this.commit(before);
     return true;
   }

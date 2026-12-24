@@ -1,19 +1,24 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyMove, applyResize, clampRect, dropRectAt, hitHandle, snapValue, type Rect } from "./menu-geometry.ts";
+import { applyResize, boundsOf, clampRect, dropRectAt, fitOffset, hitHandle, holds, rectBetween, snapValue, touches, type Rect } from "./menu-geometry.ts";
 
 const canvas = { width: 460, height: 560 };
 const base: Rect = { x: 20, y: 20, w: 100, h: 50 };
 
-test("snap and move clamp inside the canvas", () => {
+test("a move is cut short where the block would leave the canvas", () => {
   assert.equal(snapValue(13), 16);
   assert.equal(snapValue(11), 8);
-  const moved = applyMove(base, 13, 7, canvas, true);
-  assert.deepEqual(moved, { x: 32, y: 24, w: 100, h: 50 });
-  const free = applyMove(base, 13, 7, canvas, false);
-  assert.deepEqual(free, { x: 33, y: 27, w: 100, h: 50 });
-  const clamped = applyMove({ x: 400, y: 500, w: 100, h: 50 }, 200, 200, canvas, false);
-  assert.deepEqual(clamped, { x: 360, y: 510, w: 100, h: 50 });
+  const block = boundsOf([base, { x: 300, y: 60, w: 60, h: 40 }]);
+  assert.deepEqual(block, { x: 20, y: 20, w: 340, h: 80 });
+  assert.deepEqual(fitOffset(block, { dx: 13, dy: -7 }, canvas), { dx: 13, dy: -7 });
+  assert.deepEqual(fitOffset(block, { dx: 200, dy: -200 }, canvas), { dx: 100, dy: -20 });
+});
+
+test("a box drawn in any direction finds what it touches and what it holds", () => {
+  const box = rectBetween({ x: 60, y: 90 }, { x: 10, y: 10 });
+  assert.deepEqual(box, { x: 10, y: 10, w: 50, h: 80 });
+  assert.deepEqual([touches(box, base), holds(box, base)], [true, false]);
+  assert.deepEqual([touches(box, { x: 60, y: 10, w: 5, h: 5 }), holds({ x: 10, y: 10, w: 110, h: 60 }, base)], [false, true]);
 });
 
 test("each of the eight handles moves the right edges", () => {

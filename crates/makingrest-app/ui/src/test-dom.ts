@@ -19,6 +19,8 @@ export class FakeElement extends FakeNode {
   className = "";
   dataset: Record<string, string> = {};
   style: Record<string, any> = { setProperty(name: string, value: string) { this[name] = value; } };
+  /** The inline style as it was given in one text. */
+  css = "";
   title = "";
   value = "";
   hidden = false;
@@ -66,6 +68,7 @@ export class FakeElement extends FakeNode {
     if (name === "hidden" || name === "disabled") this[name] = true;
     else if (name === "title") this.title = value;
     else if (name.startsWith("data-")) this.dataset[name.slice(5)] = value;
+    else if (name === "style") this.css = value;
   }
   toggleAttribute(name: string, on: boolean) { if (name === "hidden" || name === "disabled") this[name] = on; }
   addEventListener(name: string, fn: (event: any) => void) { (this.listeners[name] ??= []).push(fn); }
