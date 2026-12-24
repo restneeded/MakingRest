@@ -725,7 +725,7 @@ pub fn wrap(number: u32, kind: EventKind, data: Value) -> Value {
 pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
     let handoff = if side_by_side {
         format!(
-            "- delegate_parallel: your main tool. Hands two to {max} pieces out at once, each to its own executor, so they work at the same time in a git repository: each gets its own copy and only the changes to its own files are merged back when all are done. Outside a git repository it is refused, so use delegate there. An executor beside others can change only the files it owns. Several delegate calls in one reply also go out together like this.\n\
+            "- delegate_parallel: your main tool. Hands two to {max} pieces out at once, each to its own executor, so they work at the same time in a git repository: each gets its own copy and only the changes to its own files are merged back when all are done. Outside a git repository the runtime first makes the project folder one, so no git setup is needed. An executor beside others can change only the files it owns. Several delegate calls in one reply also go out together like this.\n\
              - delegate: hands one piece to one executor, for work that cannot be split, that needs an earlier piece's result, or that needs the screen (executors side by side cannot use it).\n",
             max = crate::parallel::MAX_PARALLEL
         )
@@ -1667,6 +1667,20 @@ mod tests {
                 "{prompt}"
             );
         }
+    }
+
+    #[test]
+    fn the_planner_prompt_says_parallel_work_makes_a_repository() {
+        let prompt = planner_prompt(None, true);
+        assert!(
+            prompt.contains("the runtime first makes the project folder one"),
+            "{prompt}"
+        );
+        assert!(
+            !prompt.contains("Outside a git repository it is refused"),
+            "{prompt}"
+        );
+        assert!(!planner_prompt(None, false).contains("git repository"));
     }
 
     #[test]
