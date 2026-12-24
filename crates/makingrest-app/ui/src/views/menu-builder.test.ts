@@ -10,14 +10,21 @@ import { FakeElement } from "../test-dom.ts";
 /** What the page asked the backend for, by command. A command without an answer waits. */
 let calls: { command: string; args: any; settle: (value: unknown) => void }[] = [];
 let answers: Record<string, (args: any) => unknown> = {};
+/** What the page listens for on the window during a drag. */
+const dragging = new Map<string, (event: any) => void>();
+/** The page's own keyboard shortcuts. */
+let shortcut: (event: any) => void = () => {};
 
 Object.assign(document, {
-  body: new FakeElement("body"), querySelector: () => null, addEventListener() {}, removeEventListener() {},
+  body: new FakeElement("body"), querySelector: () => null, removeEventListener() {},
+  addEventListener: (_: string, fn: (event: any) => void) => { shortcut = fn; },
 });
 Object.assign(globalThis, {
   window: {
     // Toasts are never taken down, so no timer keeps the test alive.
-    setTimeout: () => 0, addEventListener() {}, removeEventListener() {},
+    setTimeout: () => 0,
+    addEventListener: (name: string, fn: (event: any) => void) => dragging.set(name, fn),
+    removeEventListener: (name: string) => dragging.delete(name),
     __TAURI_INTERNALS__: {
       invoke: (command: string, args: any) => new Promise((settle) => {
         calls.push({ command, args: clone(args ?? null), settle });
@@ -38,10 +45,10 @@ function menu(id: string, name: string): MenuTemplate {
 }
 const settled = () => new Promise((done) => setImmediate(done));
 
-async function builder(broken: { id: string; path: string; error: string }[] = []) {
+async function builder(broken: { id: string; path: string; error: string }[] = [], first = menu("default", "Default menu")) {
   calls = [];
   answers = {
-    menu_templates: () => ({ templates: [menu("default", "Default menu"), menu("other", "Other")], broken }),
+    menu_templates: () => ({ templates: [first, menu("other", "Other")], broken }),
     settings: () => ({ default_model: "test:model", providers: [] }),
   };
   const leave: (() => void)[] = [];
@@ -203,4 +210,251 @@ test("edits made while a save runs stay, unsaved", async () => {
   await settled();
   assert.equal(b.page.all("mb-name")[0].value, "Second");
   assert.match(b.text("mb-status"), /^Unsaved/);
+});
+
+function controls(): MenuTemplate {
+  const template = blankTemplate("default", "Default menu");
+  for (const kind of ["checkbox", "slider", "keybind", "combo", "button"] as const) {
+    addWidget(template, kind, { x: 0, y: 0, w: 280, h: 36 });
+  }
+  return template;
+}
+const pressed = (code: string, more = {}) => ({ code, key: code, ...more });
+
+test("the preview's controls work, and change neither the menu nor its undo history", async () => {
+  const b = await builder([], controls());
+  b.rename("Mine");
+  b.button("Undo").fire("click");
+  b.button("Save").fire("click");
+  const [save] = b.asked("menu_template_save");
+  save.settle(save.args.template);
+  await settled();
+  b.rename("Once more");
+  b.button("Undo").fire("click");
+  const history = () => [b.button("Undo").disabled, b.button("Redo").disabled, b.text("mb-status")];
+  const before = history();
+
+  b.button("Preview").fire("click");
+  const states = () => b.page.all("mb-states")[0].children.map((row) => row.children[1].textContent);
+  const control = (n: number) => b.page.all("mb-control")[n];
+  assert.deepEqual(states(), ["On", "5", "F1 (hold)", "Option 1", "Pressed 0 times"]);
+
+  control(0).fire("click");
+  b.page.all("mb-canvas")[0].getBoundingClientRect = () => ({ left: 0, top: 0, width: 920, height: 1120 });
+  control(1).fire("pointerdown", { button: 0, clientX: 280, clientY: 40 });
+  assert.equal(states()[1], "5", "half way, on a canvas drawn at twice its size");
+  dragging.get("pointermove")!({ clientX: 5000, clientY: 900 });
+  assert.equal(states()[1], "10", "it follows the pointer off the canvas");
+  dragging.get("pointerup")!({});
+  assert.equal(dragging.size, 0);
+
+  control(2).fire("click");
+  assert.match(b.text("kind-keybind"), /press a key/);
+  control(2).fire("keydown", pressed("Insert"));
+  control(3).fire("click");
+  assert.equal(b.page.all("mb-combo-option").length, 2);
+  b.page.all("mb-combo-option")[1].fire("click");
+  assert.equal(b.page.all("mb-combo-option").length, 0);
+  control(4).fire("click");
+  assert.deepEqual(states(), ["Off", "10", "INSERT (hold)", "Option 2", "Pressed 1 time"]);
+
+  control(2).fire("click");
+  const reset = b.button("Reset controls");
+  control(2).fire("blur");
+  assert.equal(b.button("Reset controls"), reset, "leaving a waiting keybind keeps the button being pressed");
+  assert.doesNotMatch(b.text("kind-keybind"), /press a key/);
+  reset.fire("click");
+  assert.deepEqual(states(), ["On", "5", "F1 (hold)", "Option 1", "Pressed 0 times"]);
+  control(0).fire("click");
+  b.button("Exit preview").fire("click");
+  assert.deepEqual(history(), before);
+  assert.equal(b.page.all("mb-control").length, 0);
+  b.button("Preview").fire("click");
+  assert.equal(states()[0], "On", "each preview starts as the menu does");
+  b.button("Save").fire("click");
+  assert.deepEqual(b.asked("menu_template_save")[1].args.template, controls());
+});
+
+test("the inspector binds the next usable key as one undoable edit", async () => {
+  const b = await builder([], controls());
+  const select = () => b.page.all("mb-widget")[2].fire("pointerdown", { button: 0 });
+  const listen = () => b.page.all("mb-listen")[0];
+  select();
+  listen().fire("click");
+  assert.equal(listen().textContent, "Press a key\u2026");
+  listen().fire("keydown", pressed("MetaLeft"));
+  assert.match(b.text("mb-key-note"), /MetaLeft cannot be used/);
+  listen().fire("keydown", pressed("Escape"));
+  assert.equal(b.input("Default key").value, "F1");
+  assert.equal(b.button("Undo").disabled, true, "nothing changed yet");
+
+  listen().fire("click");
+  listen().fire("keydown", pressed("Delete"));
+  assert.equal(b.input("Default key").value, "DELETE");
+  shortcut(pressed("Delete", { repeat: true, target: null, preventDefault() {} }));
+  assert.equal(b.widgets().length, 5, "holding the key does not go on to delete the brick");
+  b.button("Undo").fire("click");
+  select();
+  assert.equal(b.input("Default key").value, "F1");
+
+  listen().fire("click");
+  listen().fire("blur");
+  listen().fire("keydown", pressed("KeyA"));
+  assert.equal(b.input("Default key").value, "F1", "it stops waiting when the focus leaves");
+});
+
+test("a typed key gets its stored name, and an unknown one says so", async () => {
+  const b = await builder([], controls());
+  b.page.all("mb-widget")[2].fire("pointerdown", { button: 0 });
+  b.input("Default key").type("page up");
+  assert.equal(b.input("Default key").value, "PAGEUP");
+  b.input("Default key").type("F99");
+  assert.match(b.field("Default key").all("mb-field-note")[0].textContent, /`F99` is not a known key/);
+  b.button("Undo").fire("click");
+  b.button("Undo").fire("click");
+  assert.equal(b.button("Undo").disabled, true);
+});
+
+test("the mode of a keybind is one undoable edit, and hold needs none", async () => {
+  const b = await builder([], controls());
+  const select = () => b.page.all("mb-widget")[2].fire("pointerdown", { button: 0 });
+  const mode = () => b.field("Mode").querySelector("select")!;
+  const choose = (value: string) => { mode().value = value; mode().fire("change"); };
+  select();
+  assert.equal(mode().value, "hold");
+  choose("always");
+  assert.match(b.text("kind-keybind"), /always/);
+  choose("hold");
+  answers.menu_template_save = ({ template }) => template;
+  b.button("Undo").fire("click");
+  b.button("Undo").fire("click");
+  select();
+  choose("toggle");
+  b.button("Save").fire("click");
+  await settled();
+  assert.equal(b.asked("menu_template_save")[0].args.template.widgets[2].mode, "toggle");
+  choose("hold");
+  assert.ok(b.button("Save"));
+  b.button("Save").fire("click");
+  await settled();
+  assert.deepEqual(b.asked("menu_template_save")[1].args.template, controls());
+});
+
+const problem = (severity: string, field: string, message: string, widget: string | null = "slider-1") =>
+  ({ severity, widget, field, message });
+
+test("Check build saves edits first, keeps the undo history, and shows what was found", async () => {
+  const b = await builder();
+  b.rename("Mine");
+  b.button("Check build").fire("click");
+  assert.equal(b.button("Checking\u2026").disabled, true);
+  assert.equal(b.asked("menu_template_check").length, 0, "the edit is not on disk yet");
+  const [save] = b.asked("menu_template_save");
+  assert.equal(save.args.template.name, "Mine");
+  save.settle(save.args.template);
+  await settled();
+  const [check] = b.asked("menu_template_check");
+  assert.deepEqual(check.args, { id: "default" });
+  check.settle({ diagnostics: [
+    problem("error", "max", "the sysroot dislikes this range"),
+    problem("warning", "name", "an odd name", null),
+  ] });
+  await settled();
+
+  assert.equal(b.text("mb-status"), "1 problem to fix");
+  assert.deepEqual(b.page.all("mb-problem").map((p) => p.textContent), ["the sysroot dislikes this range", "an odd name"]);
+  assert.ok(b.page.all("mb-widget")[0].classList.contains("has-error"));
+  assert.ok(b.page.all("mb-name")[0].classList.contains("has-warning"));
+  b.page.all("mb-problem")[0].fire("click");
+  assert.match(b.field("Max").all("mb-field-note")[0].textContent, /dislikes this range/);
+
+  assert.equal(b.asked("menu_template_save").length, 1, "nothing is saved again");
+  assert.equal(b.page.all("mb-name")[0].value, "Mine");
+  b.button("Undo").fire("click");
+  assert.equal(b.page.all("mb-name")[0].value, "Default menu", "the edit can still be undone");
+  assert.equal(b.page.all("mb-problem").length, 0, "the findings were about the menu before the undo");
+});
+
+test("a saved menu is checked without saving it again, and a clean one is ready", async () => {
+  const b = await builder();
+  answers.menu_template_check = () => ({ diagnostics: [] });
+  b.button("Check build").fire("click");
+  await settled();
+  assert.equal(b.asked("menu_template_save").length, 0);
+  assert.equal(b.text("mb-status"), "Ready to build");
+  assert.equal(b.button("Check build").disabled, false);
+
+  answers.menu_template_check = () => ({ diagnostics: [problem("warning", "step", "a wide step")] });
+  b.button("Preview").fire("click");
+  b.button("Check build").fire("click");
+  await settled();
+  assert.equal(b.text("mb-status"), "Ready to build, with 1 warning");
+  assert.equal(b.page.all("mb-control").length, 0, "the preview gives way to the markers");
+  assert.ok(b.page.all("mb-widget")[0].classList.contains("has-warning"));
+  assert.equal(b.button("Undo").disabled, true);
+});
+
+test("a problem the builder already shows is not listed twice", async () => {
+  const wide = menu("default", "Default menu");
+  wide.widgets[0].step = 20;
+  const b = await builder([], wide);
+  const shown = b.text("mb-problem");
+  answers.menu_template_check = () => ({ diagnostics: [problem("warning", "step", shown)] });
+  b.button("Check build").fire("click");
+  await settled();
+  assert.deepEqual(b.page.all("mb-problem").map((p) => p.textContent), [shown]);
+});
+
+test("a menu that cannot be saved is not checked", async () => {
+  const b = await builder();
+  b.select();
+  b.input("Max").type("0");
+  b.button("Check build").fire("click");
+  await settled();
+  assert.equal(b.asked("menu_template_save").length, 0);
+  assert.equal(b.asked("menu_template_check").length, 0);
+  assert.equal(b.text("mb-status"), "Not saved: 1 problem to fix");
+  assert.equal(b.button("Check build").disabled, false);
+});
+
+test("a menu edited while it is saved for a check stays unsaved and is not checked", async () => {
+  const b = await builder();
+  b.rename("First");
+  b.button("Check build").fire("click");
+  b.rename("Second");
+  const [save] = b.asked("menu_template_save");
+  save.settle(save.args.template);
+  await settled();
+  assert.equal(b.asked("menu_template_check").length, 0);
+  assert.equal(b.page.all("mb-name")[0].value, "Second");
+  assert.match(b.text("mb-status"), /^Unsaved/);
+});
+
+test("a check that ends after an edit or a switch shows nothing", async () => {
+  const late = { diagnostics: [problem("error", "max", "too late")] };
+  for (const change of [
+    (b: Awaited<ReturnType<typeof builder>>) => b.rename("Newer"),
+    (b: Awaited<ReturnType<typeof builder>>) => b.open("Other"),
+    (b: Awaited<ReturnType<typeof builder>>) => b.leave.forEach((fn) => fn()),
+  ]) {
+    const b = await builder();
+    b.button("Check build").fire("click");
+    await settled();
+    change(b);
+    const before = [b.text("mb-name"), b.text("mb-status"), b.text("mb-template")];
+    b.asked("menu_template_check")[0].settle(late);
+    await settled();
+    assert.equal(b.page.all("mb-problem").length, 0);
+    assert.deepEqual([b.text("mb-name"), b.text("mb-status"), b.text("mb-template")], before);
+  }
+});
+
+test("a check that cannot run says why and changes nothing", async () => {
+  const b = await builder();
+  answers.menu_template_check = () => Promise.reject("makingrest-wb was not found");
+  b.button("Check build").fire("click");
+  await settled();
+  assert.equal(b.text("mb-status"), "Not checked: makingrest-wb was not found");
+  assert.equal(b.page.all("mb-problem").length, 0);
+  assert.deepEqual([b.button("Check build").disabled, b.button("Undo").disabled], [false, true]);
 });

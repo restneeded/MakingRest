@@ -207,13 +207,15 @@ export interface StartRequest {
 
 export type MenuWidgetKind = "label" | "checkbox" | "slider" | "keybind" | "combo" | "button" | "separator" | "group" | "panel";
 export type MenuAlign = "left" | "center" | "right";
+/** How a keybind uses its key; without one it is held. */
+export type MenuKeyMode = "hold" | "toggle" | "always";
 export interface MenuWidget {
   id: string; kind: MenuWidgetKind; label: string;
   x: number; y: number; w: number; h: number;
   group?: string; z?: number;
   default?: boolean | number | string;
   min?: number; max?: number; step?: number;
-  options?: string[]; key?: string; color?: string; align?: MenuAlign;
+  options?: string[]; key?: string; mode?: MenuKeyMode; color?: string; align?: MenuAlign;
 }
 export interface MenuCanvas { width: number; height: number; }
 export interface MenuStyle {
@@ -227,6 +229,10 @@ export interface MenuTemplate {
 /** A saved file that is not a usable template. Its id is taken: saving under it replaces the file. */
 export interface BrokenMenuTemplate { id: string; path: string; error: string; }
 export interface MenuTemplateList { templates: MenuTemplate[]; broken: BrokenMenuTemplate[]; }
+/** What the workbench found wrong with a saved template. `widget` is null for the template itself. */
+export interface MenuCheck {
+  diagnostics: { severity: "error" | "warning"; widget: string | null; field: string; message: string; }[];
+}
 export interface MenuAiMessage { role: "user" | "assistant"; content: string; }
 export interface MenuAiRequest { messages: MenuAiMessage[]; template?: MenuTemplate | null; model?: string | null; }
 export interface MenuAiResult { reply: string; template: MenuTemplate | null; model: string; }
@@ -369,6 +375,8 @@ export const api = {
   menuTemplates: () => invoke<MenuTemplateList>("menu_templates"),
   menuTemplateGet: (id: string) => invoke<MenuTemplate>("menu_template_get", { id }),
   menuTemplateSave: (template: MenuTemplate) => invoke<MenuTemplate>("menu_template_save", { template }),
+  /** Checks the saved file, so save edits first. */
+  menuTemplateCheck: (id: string) => invoke<MenuCheck>("menu_template_check", { id }),
   menuTemplateDelete: (id: string) => invoke<void>("menu_template_delete", { id }),
   menuTemplateDuplicate: (id: string, name?: string) => invoke<MenuTemplate>("menu_template_duplicate", { id, name: name ?? null }),
   menuAiChat: (request: MenuAiRequest) => invoke<MenuAiResult>("menu_ai_chat", { request }),

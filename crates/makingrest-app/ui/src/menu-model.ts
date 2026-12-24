@@ -3,6 +3,7 @@
 // makingrest-wbcore, and both are tested against fixtures/menu/diagnostics.json.
 import type { MenuStyle, MenuTemplate, MenuWidget, MenuWidgetKind } from "./api";
 import { clamp, clampRect, type Rect } from "./menu-geometry.ts";
+import { canonicalKey, MAX_KEY_NAME } from "./menu-keys.ts";
 
 const SCHEMA = 1;
 const MAX_UNDO = 50;
@@ -130,13 +131,21 @@ function checkWidget(widget: MenuWidget, { canvas }: MenuTemplate, error: Report
       else if (options.length && !options.includes(value)) error("default", `combo \`${id}\` default \`${value}\` is not one of its options`);
       break;
     }
-    case "keybind":
-      if (!widget.key?.trim()) error("key", `keybind \`${id}\` needs a key, such as F1 or INSERT`);
+    case "keybind": {
+      const text = widget.key?.trim() ?? "";
+      const key = canonicalKey(text);
+      const length = [...text].length;
+      if (!text) error("key", `keybind \`${id}\` needs a key, such as F1 or INSERT`);
+      else if (length > MAX_KEY_NAME) error("key", `keybind \`${id}\` key is ${length} characters long; key names have at most ${MAX_KEY_NAME}`);
+      else if (!key) error("key", `keybind \`${id}\` key \`${text}\` is not a known key, such as F1, INSERT or MOUSE4`);
       if (value !== undefined && typeof value !== "string") error("default", `keybind \`${id}\` default must be text`);
+      else if (value !== undefined && key && canonicalKey(value) !== key) warning("default", `keybind \`${id}\` default is ignored; its key is ${key}`);
       break;
+    }
     default:
       if (value !== undefined) error("default", `${kind} \`${id}\` does not use a default value`);
   }
+  if (widget.mode != null && kind !== "keybind") error("mode", `${kind} \`${id}\` does not use a key mode`);
 }
 
 export const errorsIn = (found: Diagnostic[]) => found.filter((d) => d.severity === "error");
@@ -272,6 +281,12 @@ export function setOptions(widget: MenuWidget, text: string) {
   if (typeof widget.default !== "string" || !options.includes(widget.default)) widget.default = options[0];
 }
 
+/** Sets the key a keybind starts with. An older template's `default` no longer counts, so it goes. */
+export function setKey(widget: MenuWidget, key: string) {
+  widget.key = key;
+  delete widget.default;
+}
+
 // ----- the open template -----
 
 /** Which template something was read from, and how far its editing had come. */
@@ -340,13 +355,16 @@ export class MenuDocument {
   }
 
   /** Takes the stored form of a template saved at `tag`. False, changing nothing, when it
-   *  was edited or another was opened while it was being saved. */
-  saved(stored: MenuTemplate, tag: EditTag): boolean {
+   *  was edited or another was opened while it was being saved. A save someone asked for
+   *  starts a new history; one made on the way to something else keeps it. */
+  saved(stored: MenuTemplate, tag: EditTag, keepHistory = false): boolean {
     if (!this.isCurrent(tag)) return false;
     this.template = clone(stored);
     this.dirty = false;
-    this.undoStack = [];
-    this.redoStack = [];
+    if (!keepHistory) {
+      this.undoStack = [];
+      this.redoStack = [];
+    }
     return true;
   }
 

@@ -132,6 +132,21 @@ test("a save does not replace edits made while it ran", () => {
   assert.deepEqual([doc.template!.name, doc.dirty], ["Menu", false]);
 });
 
+test("a save on the way to something else keeps the undo history", () => {
+  const doc = new MenuDocument();
+  doc.open(blankTemplate("menu", "Menu"));
+  const before = clone(doc.template!);
+  doc.template!.name = "Renamed";
+  doc.commit(before);
+  assert.equal(doc.saved(clone(doc.template!), doc.tag()!, true), true);
+  assert.deepEqual([doc.dirty, doc.canUndo], [false, true]);
+  doc.undo();
+  assert.deepEqual([doc.template!.name, doc.dirty], ["Menu", true]);
+  doc.redo();
+  doc.saved(clone(doc.template!), doc.tag()!);
+  assert.equal(doc.canUndo, false);
+});
+
 test("a generated design is one undoable edit and keeps the name unless renamed", () => {
   const generated = withSlider().template;
   generated.name = "Generated";

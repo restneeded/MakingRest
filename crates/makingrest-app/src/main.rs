@@ -7,6 +7,7 @@ mod defaults;
 mod keys;
 mod memory_view;
 mod menu_ai;
+mod menu_check;
 mod readiness;
 
 fn main() {
