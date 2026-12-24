@@ -121,12 +121,12 @@ pub fn ready(plan: &[PlanStep], index: usize) -> bool {
             .all(|n| plan.get(*n as usize - 1).is_some_and(PlanStep::settled))
 }
 
-/// An action in an executor's plan is at least this long: long enough to name a file, the
-/// function or section, and the exact change.
+/// An action in an edit handoff is at least this long: long enough to name a file, the
+/// function or section, and the exact change. Outcomes may be as short as they are clear.
 pub const MIN_ACTION_CHARS: usize = 30;
 /// A lean executor plan has at most this many actions; more is two executors.
 pub const MAX_LEAN_ACTIONS: usize = 8;
-/// An executor's briefing, its `detail`, is at least this long.
+/// The briefing of an edit handoff, its `detail`, is at least this long.
 pub const MIN_STEP_BRIEF_CHARS: usize = 60;
 /// The plan's `brief` for every executor is at least this long.
 pub const MIN_PLAN_BRIEF_CHARS: usize = 120;
@@ -134,11 +134,46 @@ pub const MIN_PLAN_BRIEF_CHARS: usize = 120;
 /// A lean executor plan owns at most this many files or folders.
 pub const MAX_STEP_OWNS: usize = 6;
 
-/// What makes an executor's plan too vague to hand out: no area, or the whole project or
-/// too much of it; no briefing; too few, too many, or vague actions; no check; and no
-/// brief about the project for the whole team, when there is a team (`needs_brief`). The
-/// planner's own plan, its phases, may be as broad as it likes: the precision goes into
-/// each handoff.
+/// How a handoff is briefed, its `kind`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HandoffKind {
+    /// The planner knows the changes: each action names a file and what to change in it.
+    #[default]
+    Edit,
+    /// The cause or the fix is still to be found, as in diagnosis and live debugging: the
+    /// actions say what to establish, and the executor inspects to get there.
+    Outcome,
+}
+
+/// What is wrong with the area a handoff names, when it names one.
+fn owns_problem(owns: &[String]) -> Option<String> {
+    let broad: Vec<String> = owns
+        .iter()
+        .filter(|p| crate::parallel::claim_key(p).is_none())
+        .map(|p| format!("`{p}`"))
+        .collect();
+    if !broad.is_empty() {
+        return Some(format!(
+            "its `owns` has {}, which is the whole project or outside it: name the files or folders it changes, relative to the working directory",
+            broad.join(", ")
+        ));
+    }
+    (owns.len() > MAX_STEP_OWNS).then(|| {
+        format!(
+            "its `owns` has {} paths and may have {MAX_STEP_OWNS}: name the folder that holds them, or split the work into executors for separate files",
+            owns.len()
+        )
+    })
+}
+
+/// What is missing or wrong in a handoff, each naming the field and how to fix it. All of
+/// it is said at once, so one corrected call is enough.
+///
+/// An edit handoff needs an area, a briefing, two or more exact changes inside the area,
+/// and a check. An outcome handoff needs only what is known and what to establish; when it
+/// may change files too (it has `owns`), it needs a usable area and a check. When there is
+/// a team (`needs_brief`), work that changes files also needs the plan's brief. The
+/// planner's own phases may be as broad as it likes: the precision goes into each handoff.
 pub fn vague_handoff(
     ask: &DelegateArgs,
     brief: &str,
@@ -146,84 +181,122 @@ pub fn vague_handoff(
     screen: bool,
 ) -> Vec<String> {
     let mut problems = Vec::new();
-    if ask.owns.is_empty() {
-        problems.push(
-            "it has no `owns`, the few files or folders only this executor changes".to_string(),
-        );
-    } else if let Some(broad) = ask
-        .owns
-        .iter()
-        .find(|p| crate::parallel::claim_key(p).is_none())
-    {
-        problems.push(format!(
-            "it owns `{broad}`, which is the whole project or outside it"
-        ));
-    } else if ask.owns.len() > MAX_STEP_OWNS {
-        problems.push(format!(
-            "it owns {} paths; a lean executor plan owns {MAX_STEP_OWNS} or fewer",
-            ask.owns.len()
-        ));
+    let outcome = ask.kind == HandoffKind::Outcome;
+    if !ask.report_only {
+        if ask.owns.is_empty() {
+            problems.push(
+                "it has no `owns`: list the few files or folders only this executor changes"
+                    .to_string(),
+            );
+        } else {
+            problems.extend(owns_problem(&ask.owns));
+        }
     }
-    if ask.detail.chars().count() < MIN_STEP_BRIEF_CHARS {
+    if outcome && ask.detail.is_empty() {
         problems.push(
-            "it needs `detail`, the executor's briefing: why this work exists, how it connects to the other areas (what it uses and what uses it), the conventions to follow, and what to avoid".to_string(),
+            "it needs `detail`: the symptom, what is known so far, and what is ruled out"
+                .to_string(),
         );
+    } else if !outcome && ask.detail.chars().count() < MIN_STEP_BRIEF_CHARS {
+        problems.push(format!(
+            "it needs `detail`, the executor's briefing, in {MIN_STEP_BRIEF_CHARS} characters or more: why this work exists, how it connects to the other areas (what it uses and what uses it), the conventions to follow, and what to avoid"
+        ));
     }
     if ask.actions.len() > MAX_LEAN_ACTIONS {
         problems.push(format!(
-            "it has {} actions; a lean executor plan has {MAX_LEAN_ACTIONS} or fewer, so split it into executors for separate files",
+            "its `actions` has {} actions and may have {MAX_LEAN_ACTIONS}: split it into executors for separate files or questions",
             ask.actions.len()
         ));
-    } else if ask.actions.len() < 2 {
-        problems.push(
-            "it needs `actions`, the executor's plan: two or more concrete changes in order, each naming the file and what to add or change in it".to_string(),
-        );
-    } else if let Some(short) = ask
-        .actions
-        .iter()
-        .find(|a| a.chars().count() < MIN_ACTION_CHARS)
-    {
-        problems.push(format!(
-            "its action \"{short}\" is too vague: name the file, the function or section, and the exact change"
-        ));
-    } else if !screen && !ask.owns.is_empty() {
-        // Each action says where its change goes, and it goes inside the executor's own
-        // files: an executor that has to find the place wastes steps, and one that changes
-        // another's file does crosswork. Work on the screen names windows, not files.
-        for (i, action) in ask.actions.iter().enumerate() {
-            let named = action_files(action);
-            if named.is_empty() {
-                problems.push(format!(
-                    "action {} names no file: start it with the file it changes, such as \"In src/config.rs, ...\"",
-                    i + 1
-                ));
-                break;
-            }
-            if !named.iter().any(|f| in_owns(f, &ask.owns)) {
-                problems.push(format!(
-                    "action {} changes {}, outside its `owns` ({}): add the file to `owns`, or give the change to the executor that owns it",
-                    i + 1,
-                    named.join(", "),
-                    ask.owns.join(", ")
-                ));
-                break;
-            }
+    } else if outcome {
+        if ask.actions.is_empty() {
+            problems.push(
+                "it needs `actions`: one or more outcomes to reach, such as \"Find which call drops the second packet, with the log lines that show it\"".to_string(),
+            );
+        }
+    } else {
+        let found = edit_action_problems(ask, screen);
+        if !found.is_empty() {
+            problems.extend(found);
+            problems.push(
+                "or, if the cause or the change is still to be found, set `kind` to \"outcome\", and `actions` may say what to establish instead".to_string(),
+            );
         }
     }
-    if ask.checks.is_empty() {
-        problems.push("it has no check".to_string());
+    if ask.checks.is_empty() && !ask.report_only {
+        problems.push(if outcome {
+            "it has no `checks`: give a shell command that fails now and passes once the problem is fixed, or leave `owns` out when it should only report".to_string()
+        } else {
+            "it has no `checks`: give a shell command that fails now and passes only once the work is done".to_string()
+        });
     }
-    if needs_brief && brief.trim().chars().count() < MIN_PLAN_BRIEF_CHARS {
-        problems.push(
-            "the plan needs `brief` (update_plan), what every executor is told first: what the project is and how it is laid out, the conventions its code follows, and the names, signatures, and formats the areas share".to_string(),
-        );
+    if needs_brief && !ask.report_only && brief.trim().chars().count() < MIN_PLAN_BRIEF_CHARS {
+        problems.push(format!(
+            "the plan needs `brief` (send it with update_plan, not here), in {MIN_PLAN_BRIEF_CHARS} characters or more: what the project is and how it is laid out, the conventions its code follows, and the names, signatures, and formats the areas share"
+        ));
+    }
+    problems
+}
+
+/// What keeps the actions of an edit handoff from being exact changes. Each says where its
+/// change goes, and it goes inside the executor's own files: an executor that has to find
+/// the place wastes steps, and one that changes another's file does crosswork. Work on the
+/// screen names windows, not files.
+fn edit_action_problems(ask: &DelegateArgs, screen: bool) -> Vec<String> {
+    if ask.actions.len() < 2 {
+        return vec![
+            "it needs `actions`, the executor's plan: two or more concrete changes in order, each naming the file and what to add or change in it".to_string(),
+        ];
+    }
+    let (mut short, mut nameless, mut outside) = (Vec::new(), Vec::new(), Vec::new());
+    for (n, action) in (1..).zip(&ask.actions) {
+        if action.chars().count() < MIN_ACTION_CHARS {
+            short.push(format!("action {n} \"{action}\" is too vague"));
+            continue;
+        }
+        if screen || ask.owns.is_empty() {
+            continue;
+        }
+        let named = action_files(action);
+        if named.is_empty() {
+            nameless.push(format!("action {n} names no file"));
+        } else if !named.iter().any(|f| in_owns(f, &ask.owns)) {
+            outside.push(format!("action {n} changes {}", named.join(", ")));
+        }
+    }
+    let mut problems = Vec::new();
+    if !short.is_empty() {
+        problems.push(format!(
+            "in `actions`, {}: name the file, the function or section, and the exact change, in {MIN_ACTION_CHARS} characters or more",
+            short.join(", ")
+        ));
+    }
+    if !nameless.is_empty() {
+        problems.push(format!(
+            "in `actions`, {}: start it with the file it changes, such as \"In src/config.rs, ...\"",
+            nameless.join(", ")
+        ));
+    }
+    if !outside.is_empty() {
+        problems.push(format!(
+            "in `actions`, {}, outside its `owns` ({}): add the file to `owns`, or give the change to the executor that owns it",
+            outside.join(", "),
+            ask.owns.join(", ")
+        ));
     }
     problems
 }
 
 /// The handoff fields a model may write into its `task` text instead of giving them on
 /// their own.
-const TASK_TEXT_FIELDS: [&str; 6] = ["step", "owns", "detail", "actions", "checks", "max_steps"];
+const TASK_TEXT_FIELDS: [&str; 7] = [
+    "step",
+    "kind",
+    "owns",
+    "detail",
+    "actions",
+    "checks",
+    "max_steps",
+];
 
 /// Takes handoff fields a model wrote as lines of its `task` text, such as
 /// `owns: ["calc/ops.py"]`, `detail: ...`, or `actions:` with a numbered list below it,
@@ -260,7 +333,7 @@ pub fn unpack_task_fields(args: &mut Value) -> Vec<&'static str> {
     if head.is_empty()
         || !fields
             .iter()
-            .any(|(key, _)| !matches!(*key, "step" | "max_steps"))
+            .any(|(key, _)| !matches!(*key, "step" | "kind" | "max_steps"))
     {
         return Vec::new();
     }
@@ -274,6 +347,7 @@ pub fn unpack_task_fields(args: &mut Value) -> Vec<&'static str> {
         }
         let value = match key {
             "step" | "max_steps" => lines[0].parse::<u64>().ok().map(Value::from),
+            "kind" => Some(Value::from(lines[0].trim_matches(['`', '"', '\'']))),
             "detail" => Some(lines.join("\n").trim().to_string())
                 .filter(|d| !d.is_empty())
                 .map(Value::String),
@@ -293,7 +367,7 @@ pub fn unpack_task_fields(args: &mut Value) -> Vec<&'static str> {
 }
 
 /// A list written as text: a JSON array, items on the lines below it (with or without
-/// bullets or numbers), or, for `owns`, names separated by commas.
+/// bullets or numbers), or, for `owns` and `reads`, names separated by commas.
 fn text_list(key: &str, lines: &[String]) -> Vec<String> {
     let mut items = Vec::new();
     let first = lines[0].trim();
@@ -301,7 +375,7 @@ fn text_list(key: &str, lines: &[String]) -> Vec<String> {
         && let Ok(list) = serde_json::from_str::<Vec<String>>(first)
     {
         items.extend(list);
-    } else if key == "owns" {
+    } else if matches!(key, "owns" | "reads") {
         items.extend(
             first
                 .split(',')
@@ -559,6 +633,11 @@ pub struct DelegateArgs {
     /// The files it reads before it starts, so it goes straight to work instead of looking
     /// around.
     pub reads: Vec<String>,
+    /// Whether its actions are exact changes or outcomes to reach.
+    pub kind: HandoffKind,
+    /// An outcome handoff sent without `owns`: it only reports what it finds. Kept from
+    /// what the planner sent, since the runtime may fill in `owns` afterwards.
+    pub report_only: bool,
 }
 
 /// The executor's events, written into the planner's log.
@@ -661,12 +740,13 @@ pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
     let mut text = format!(
         "## Your role\n\
          Executors are cheaper models with the file, shell, and research tools, and the screen when the run has one. They do all of the hands-on work: every file written or edited, every command that builds, installs, tests, or runs the project, every click. You do none of it, not even a one line fix. You have no tool that changes anything, and a call that tries is refused and costs a step. When something needs doing, however small, hand it out.\n\
-         What makes a run go well is your judgment, not your typing: how the work is split, how well each executor is briefed, and how hard you check what comes back. A vague handoff wastes an executor; a precise one gets the work right the first time.\n\
+         What makes a run go well is your judgment, not your typing: how the work is split, how well each executor is briefed, and how hard you check what comes back. When you know the change, say it exactly; when you do not, say what has to be found out and let the executor look.\n\
          \n\
          ## Your tools\n\
          - update_plan: your phases of the whole goal, and the `brief` every executor is told first.\n\
          {handoff}\
-         - read_file, and the shell for commands that only read (Get-Content, Select-String, git status, git diff, git log): look at the project before you plan, and look at each executor's work after it reports.\n\
+         - grep, list_dir, and read_file with `lines`, and the shell for commands that only read (Get-Content, Select-String, git status, git diff, git log): find the few lines a decision needs.\n\
+         - diff_since: what changed since a step of your run, to review an executor's work without reading its files again.\n\
          - verify: runs the goal's checks, when the goal has any.\n\
          - memory_search and memory_note: what earlier steps and runs learned, and what you learn now.\n\
          - web_search and web_fetch: documentation and facts from outside the project.\n\
@@ -674,15 +754,18 @@ pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
          Executors also reach you on their own: one may ask you a question, and one that has used the steps you gave it is checked in on. Each time you answer in a single message from what you are shown.\n\
          \n\
          ## How you work\n\
-         1. Understand. Read the goal and its checks. Look at the project yourself with read_file and read-only commands; for a large project you do not know, hand out a short look-around that changes nothing and reports what it finds. Plan from facts, not guesses.\n\
+         1. Understand. Read the goal and its checks. Look at the project yourself, only as far as you need to split the work: find lines with grep and list_dir and read those, not whole files. Put what you learn in `brief` and do not read it again before each handoff; read again only what changed or what a report leaves in doubt. For a large project you do not know, hand out a short look-around that changes nothing and reports what it finds. Plan from facts, not guesses.\n\
          2. Plan. Write your plan with update_plan: the phases of the whole goal, in order, a line or two each. It is yours and may stay broad; it shows the person where the run is. Add `brief`, what every executor is told first: what the project is and how it is laid out, the conventions its code follows, and the names, signatures, and formats the pieces share.\n\
-         3. Split and brief. Divide each phase into pieces that own separate files, so executors never do each other's work or undo it. Settle what the pieces share (a type, a function signature, a file format, where things live) before you split, in an earlier handoff or word for word in every plan that uses it, and hand out the piece that joins the others after them. Each handoff is one executor's own plan: `task`, what it does in a line; `step`, the phase it belongs to; `owns`, every file or folder it changes, its tests included, and nothing another executor changes; `reads`, the files it needs to read, so it reads them at once and does not search; `detail`, its briefing as for a new colleague who knows nothing of this project (why the work exists, how it connects to the other pieces, what it uses and what uses it, the conventions to follow, what to avoid), with the exact names, signatures, and current lines it needs pasted in, so it does not have to look them up; `actions`, two to eight changes in order, each starting with the file it changes, which must be one it owns, then the function or section, and exactly what to add or change: names, signatures, literal strings, and the code itself where it matters, so each action is one or two tool calls and nothing is left to work out; and `checks`, shell commands that fail now and pass only once its work is done. The more exact the plan, the fewer steps the executor takes: an executor that has to explore, guess a name, or find where a change goes spends steps you could have saved with one line. Each executor gets the configured number of steps before you check in; give `max_steps` only to let a large piece run longer, since it cannot give fewer. The executor sees only what you write, never this conversation.\n\
+         3. Split and brief. Divide each phase into pieces that own separate files, so executors never do each other's work or undo it. Settle what the pieces share (a type, a function signature, a file format, where things live) before you split, in an earlier handoff or word for word in every plan that uses it, and hand out the piece that joins the others after them. Each handoff is one executor's own plan: `task`, what it does in a line; `step`, the phase it belongs to; `reads`, the files it needs to read, so it reads them at once; and the rest by its `kind`:\n\
+         - `edit`, when you know the change. `owns`, every file or folder it changes, its tests included, and nothing another executor changes; `detail`, its briefing as for a new colleague who knows nothing of this project (why the work exists, how it connects to the other pieces, what it uses and what uses it, the conventions to follow, what to avoid), with the exact names and signatures it needs; `actions`, two to eight changes in order, each starting with the file it changes, which must be one it owns, then the function or section, and exactly what to add or change: names, signatures, literal strings, and the code itself where it matters, so each action is one or two tool calls and nothing is left to work out; and `checks`, shell commands that fail now and pass only once its work is done.\n\
+         - `outcome`, for diagnosis and live debugging, when the cause or the fix is still to be found. Do not read through the source to turn it into exact edits first: finding out is the executor's work, and it has the tools for it. `detail`, the symptom, what is known, and what is ruled out; `actions`, one to eight outcomes to reach, as short as they are clear, with no files or edits to name. Without `owns` and `checks` it changes nothing and reports what it found: hand it out with delegate, and give `step` only when it is the whole phase, since its end settles the phase. With `owns` and a check it also fixes what it finds, inside that area. Write the next edit handoff from its report.\n\
+         Each executor gets the configured number of steps before you check in; give `max_steps` only to let a large piece run longer, since it cannot give fewer. The executor sees only what you write, never this conversation. A refused call names each field to correct and how: correct those fields and keep the rest.\n\
          4. Hand out. {hand_out} Every executor is told what the team has done so far and who is working on which files beside it.\n\
-         5. Check. Read each report and the diff in it. Do not take an executor's word for its work: when the report or the checks leave any doubt, open the files it changed, run read-only commands, and run verify. A report of files changed outside an executor's area (crosswork) means the split was wrong; fix the split, not just the files.\n\
+         5. Check. Review the evidence, not the whole source: each report, the diff in it, and its checks' output. Do not take an executor's word for its work: when these leave a doubt, or the diff was cut short, use diff_since from the step you handed the work out in, grep for the lines in question, and run verify. Do not reread files the diff already shows. A report of files changed outside an executor's area (crosswork) means the split was wrong; fix the split, not just the files.\n\
          6. Steer. When an executor has used its steps, you are shown its work: answer CONTINUE with how many more steps, at least 10, and what to finish (CONTINUE 20: wire the loader into main.rs), or STOP when it is going in circles or the piece was too big. When a piece fails, read what it did to find out why, then hand out a narrower plan that says what you found and what to do differently. Never hand out the same plan again unchanged.\n\
          7. Finish. When the goal's checks pass and the work is what the goal asked for, call finish with what was done.\n\
          \n\
-         ## One executor's plan, done well\n\
+         ## An edit handoff, done well\n\
          task: Add the config loader\n\
          step: 2\n\
          owns: src/config.rs\n\
@@ -695,10 +778,20 @@ pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
          checks: cargo test config\n\
          Not: \"task: add config support\" with no area, no briefing, and no actions. That executor would guess, and you would pay for the guess.\n\
          \n\
+         ## An outcome handoff, done well\n\
+         task: Find why the client drops the connection after login\n\
+         kind: outcome\n\
+         reads: logs/client.log\n\
+         detail: Since the retry change, the client closes about two seconds after a good login. The server log shows no error, so the client closes it. The password path is ruled out.\n\
+         actions:\n\
+         1. Reproduce the drop and note what is logged just before it.\n\
+         2. Name the code that closes the connection and why it runs.\n\
+         3. Say what fix you would make, and where.\n\
+         \n\
          ## Rules that do not bend\n\
          - You never write, edit, build, install, or run the project. Executors do.\n\
          - No two executors own the same file, or a folder and something inside it, at the same time. An executor beside others cannot change a file it does not own, and changes outside its files are not merged, so put every file a piece changes in its `owns`.\n\
-         - Every handoff has a check that fails now and passes only once its work is done. One that already passes, such as testing that a file exists, proves nothing.\n\
+         - Every implementation handoff has a check that fails now and passes only once its work is done. One that already passes, such as testing that a file exists, proves nothing. An `outcome` handoff that only reports needs no check.\n\
          - A plan is how you reach the goal, not the goal. When the goal asks you to plan first, write the plan, then carry it out. Stop at a written plan only when the goal says to make a plan and not do the work."
     );
     match desktop {
@@ -739,16 +832,17 @@ pub fn planner_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: DELEGATE_TOOL.into(),
-            description: "Hand one piece of work to an executor, a cheaper model with the file, shell, and research tools, with its own precise plan. It sees only what you write here: its area, its briefing, its actions in order, and its checks. The executor keeps working until the checks pass. Returns a report of how it went and which files changed. For pieces in separate files, delegate_parallel runs them at the same time, when it is offered.".into(),
+            description: "Hand one piece of work to an executor, a cheaper model with the file, shell, and research tools, with its own plan: exact changes when you know them, or outcomes to reach (`kind` \"outcome\") for diagnosis and live debugging. It sees only what you write here. The executor keeps working until its checks pass. Returns a report of how it went and which files changed. For pieces in separate files, delegate_parallel runs them at the same time, when it is offered.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "task": {"type": "string", "description": "What this executor does, in a line."},
-                    "owns": {"type": "array", "items": {"type": "string"}, "description": "Every file or folder, relative to the working directory, that this executor changes, its tests included, and that no other executor changes."},
-                    "detail": {"type": "string", "description": "Its briefing, as for a new colleague: why this work exists, how it connects to the other areas (what it uses and what uses it), the conventions to follow, and what to avoid."},
-                    "actions": {"type": "array", "items": {"type": "string"}, "description": "Its plan: two to eight changes in order, each starting with the file it changes (one it owns), then the function, type, or section, and exactly what to add or change, with names, signatures, and code where it matters, so each is one or two tool calls. Shown to the person as the executor's plan."},
+                    "kind": {"type": "string", "enum": ["edit", "outcome"], "description": "edit, the default: you know the changes, and `actions` names each one exactly. outcome: the cause or the fix is still to be found, as in diagnosis and live debugging, and `actions` says what to establish."},
+                    "owns": {"type": "array", "items": {"type": "string"}, "description": "Every file or folder, relative to the working directory, that this executor changes, its tests included, and that no other executor changes. Left out for an outcome handoff that only reports."},
+                    "detail": {"type": "string", "description": "For an edit, its briefing, as for a new colleague: why this work exists, how it connects to the other areas (what it uses and what uses it), the conventions to follow, and what to avoid. For an outcome, the symptom, what is known, and what is ruled out."},
+                    "actions": {"type": "array", "items": {"type": "string"}, "description": "Its plan. For an edit, two to eight changes in order, each starting with the file it changes (one it owns), then the function, type, or section, and exactly what to add or change, with names, signatures, and code where it matters, so each is one or two tool calls. For an outcome, one to eight things to find out or make true, with no files needed. Shown to the person as the executor's plan."},
                     "reads": {"type": "array", "items": {"type": "string"}, "description": "The files it needs to read before it starts, which it reads all at once instead of searching. Put the exact lines it needs in `detail` when they are short."},
-                    "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands, run in the working directory, that must exit 0 for the work to count as done."},
+                    "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands, run in the working directory, that must exit 0 for the work to count as done. Left out for an outcome handoff that only reports."},
                     "step": {"type": "integer", "description": "The phase of your plan this is part of, counted from 1."},
                     "max_steps": {"type": "integer", "description": "Only to let a large piece run longer than the configured number of steps before you check in on it. It cannot give fewer: a smaller number is raised to the configured one. Usually left out."}
                 },
@@ -774,29 +868,61 @@ const MAX_STEP_ACTIONS: usize = 12;
 const MAX_READS: usize = 12;
 
 /// A step's `needs`: earlier steps only, so the plan has no cycles.
-fn needs(value: &Value, index: usize) -> Result<Vec<u32>, String> {
+fn needs(value: &Value, index: usize, problems: &mut Vec<String>) -> Vec<u32> {
     let mut out = Vec::new();
+    if !value.is_null() && !value.is_array() {
+        problems.push("`needs` must be a list of step numbers, such as [1]".into());
+    }
     for n in value.as_array().into_iter().flatten() {
-        let Some(n) = n.as_u64() else {
-            return Err(format!("step {}: `needs` lists step numbers", index + 1));
-        };
-        if n == 0 || n as usize > index {
-            return Err(format!(
-                "step {} needs step {n}; a step can only need steps before it",
-                index + 1
-            ));
-        }
-        if !out.contains(&(n as u32)) {
-            out.push(n as u32);
+        match n.as_u64() {
+            None => problems.push(format!(
+                "`needs` has {n}, which is not a step number: list numbers, such as [1]"
+            )),
+            Some(n) if n == 0 || n as usize > index => problems.push(format!(
+                "`needs` has step {n}, but a step can only need steps before it: remove {n}, or move the steps"
+            )),
+            Some(n) if !out.contains(&(n as u32)) => out.push(n as u32),
+            Some(_) => {}
         }
     }
-    Ok(out)
+    out
+}
+
+/// A field that is a list of strings. A lone string is read as the list it stands for, and
+/// null as none; anything else is a problem that names the field.
+fn list_field(args: &Value, key: &str, problems: &mut Vec<String>) -> Vec<String> {
+    let value = &args[key];
+    let wrong = match value {
+        Value::Null => return Vec::new(),
+        Value::String(text) => return text_list(key, std::slice::from_ref(text)),
+        Value::Array(items) => match items.iter().position(|i| !i.is_string()) {
+            None => return strings(value),
+            Some(at) => format!("item {} is not a string", at + 1),
+        },
+        _ => "it is not a list".to_string(),
+    };
+    problems.push(format!(
+        "`{key}` must be a list of strings, and {wrong}: send [\"...\", \"...\"]"
+    ));
+    Vec::new()
+}
+
+/// A field that is text, trimmed; empty when it is left out.
+fn text_field<'a>(args: &'a Value, key: &str, problems: &mut Vec<String>) -> &'a str {
+    match &args[key] {
+        Value::Null => "",
+        Value::String(text) => text.trim(),
+        _ => {
+            problems.push(format!("`{key}` must be a string"));
+            ""
+        }
+    }
 }
 
 /// Checks as the planner wrote them, each made runnable where it can be without asking:
 /// see [`plain_check`].
-fn check_strings(value: &Value) -> Vec<String> {
-    strings(value)
+fn check_list(args: &Value, problems: &mut Vec<String>) -> Vec<String> {
+    list_field(args, "checks", problems)
         .into_iter()
         .map(|c| plain_check(&c))
         .collect()
@@ -856,102 +982,161 @@ fn strings(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Reads an `update_plan` call.
+/// Reads an `update_plan` call. Everything wrong with its shape is said at once, by step
+/// and field: a phase's `owns` and `checks` go to the handoffs that name it, so one that
+/// cannot work there is better corrected here than after a handoff is refused for it.
 pub fn parse_plan(args: &Value) -> Result<Vec<PlanStep>, String> {
     let Some(items) = args.get("steps").and_then(Value::as_array) else {
-        return Err("update_plan needs `steps`, a list of steps with a title each".into());
+        return Err("update_plan needs `steps`, a list of steps with a `title` each, such as [{\"title\": \"Add the parser\"}]".into());
     };
     if items.is_empty() {
-        return Err("the plan has no steps".into());
+        return Err("`steps` is empty: give the plan at least one step with a `title`".into());
     }
     if items.len() > MAX_PLAN_STEPS {
         return Err(format!(
-            "the plan has {} steps; keep it to {MAX_PLAN_STEPS} or fewer by making steps larger",
+            "`steps` has {} steps; keep it to {MAX_PLAN_STEPS} or fewer by making steps larger",
             items.len()
         ));
     }
-    items
-        .iter()
-        .enumerate()
-        .map(|(index, item)| {
-            let title = item.get("title").and_then(Value::as_str).unwrap_or("").trim();
-            if title.is_empty() {
-                return Err(format!("step {} has no title", index + 1));
-            }
-            let status = match item.get("status").and_then(Value::as_str) {
-                None => StepStatus::Pending,
-                Some(text) => StepStatus::parse(text).ok_or_else(|| {
-                    format!(
-                        "step {} has status `{text}`; use pending, running, done, failed, or skipped",
-                        index + 1
-                    )
-                })?,
-            };
-            Ok(PlanStep {
-                title: clip(title, MAX_TITLE_CHARS),
-                detail: clip(
-                    item.get("detail").and_then(Value::as_str).unwrap_or(""),
-                    MAX_DETAIL_CHARS,
-                ),
-                checks: check_strings(&item["checks"]),
-                owns: strings(&item["owns"]),
-                actions: strings(&item["actions"])
-                    .into_iter()
-                    .take(MAX_STEP_ACTIONS)
-                    .map(|a| clip(&a, MAX_DETAIL_CHARS))
-                    .collect(),
-                needs: needs(&item["needs"], index)?,
-                status,
-            })
-        })
-        .collect()
+    let mut problems = Vec::new();
+    text_field(args, "brief", &mut problems);
+    let mut plan = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let mut found = Vec::new();
+        plan.push(plan_step(item, index, &mut found));
+        problems.extend(
+            found
+                .into_iter()
+                .map(|problem| format!("step {}: {problem}", index + 1)),
+        );
+    }
+    if problems.is_empty() {
+        return Ok(plan);
+    }
+    Err(format!(
+        "the plan was not changed. Correct these fields and send update_plan again:\n- {}",
+        problems.join("\n- ")
+    ))
 }
 
-/// Reads a `delegate` call. A step the plan does not have is refused.
+/// One step of an `update_plan` call, with what is wrong with its fields.
+fn plan_step(item: &Value, index: usize, problems: &mut Vec<String>) -> PlanStep {
+    if !item.is_object() {
+        problems.push("it must be an object with a `title`, such as {\"title\": \"...\"}".into());
+    }
+    let title = text_field(item, "title", problems);
+    if title.is_empty() && problems.is_empty() {
+        problems.push("`title` is missing: name the phase in a few words".into());
+    }
+    let status = match text_field(item, "status", problems) {
+        "" => StepStatus::Pending,
+        text => StepStatus::parse(text).unwrap_or_else(|| {
+            problems.push(format!(
+                "`status` is `{text}`: use pending, running, done, failed, or skipped"
+            ));
+            StepStatus::Pending
+        }),
+    };
+    let owns = list_field(item, "owns", problems);
+    for path in &owns {
+        if crate::parallel::claim_key(path).is_none() {
+            problems.push(format!(
+                "`owns` has `{path}`, which is the whole project or outside it: name files or folders relative to the working directory, or leave `owns` out"
+            ));
+        }
+    }
+    let checks = check_list(item, problems);
+    for check in &checks {
+        if let Some(why) = check_pitfall(check) {
+            problems.push(format!(
+                "`checks` has `{check}`, which cannot pass as written, because {why}"
+            ));
+        }
+    }
+    PlanStep {
+        title: clip(title, MAX_TITLE_CHARS),
+        detail: clip(text_field(item, "detail", problems), MAX_DETAIL_CHARS),
+        checks,
+        owns,
+        actions: list_field(item, "actions", problems)
+            .into_iter()
+            .take(MAX_STEP_ACTIONS)
+            .map(|a| clip(&a, MAX_DETAIL_CHARS))
+            .collect(),
+        needs: needs(&item["needs"], index, problems),
+        status,
+    }
+}
+
+/// Reads a `delegate` call. Fields that cannot be read, and a step the plan does not have,
+/// are refused together, each named with its fix.
 pub fn parse_delegate(args: &Value, plan_len: usize) -> Result<DelegateArgs, String> {
-    let task = args
-        .get("task")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if task.is_empty() {
-        return Err("delegate needs `task`: the work, written so it stands on its own".into());
+    let mut problems = Vec::new();
+    let task = text_field(args, "task", &mut problems);
+    if task.is_empty() && problems.is_empty() {
+        problems.push(
+            "`task` is missing: say what the executor does, in a line that stands on its own"
+                .into(),
+        );
     }
     // A step number with no plan at all says nothing, so it is left out rather than
     // refused: the handoff stands on its own.
-    let step = args
-        .get("step")
-        .and_then(Value::as_u64)
-        .map(|n| n as u32)
-        .filter(|_| plan_len > 0);
-    if let Some(n) = step
-        && (n == 0 || n as usize > plan_len)
-    {
-        return Err(format!("the plan has steps 1 to {plan_len}, not {n}"));
-    }
-    Ok(DelegateArgs {
+    let step = match &args["step"] {
+        _ if plan_len == 0 => None,
+        Value::Null => None,
+        value => {
+            let step = value
+                .as_u64()
+                .filter(|n| (1..=plan_len as u64).contains(n))
+                .map(|n| n as u32);
+            if step.is_none() {
+                problems.push(format!(
+                    "`step` is {value}, but the plan has steps 1 to {plan_len}: use one of those numbers, or leave `step` out"
+                ));
+            }
+            step
+        }
+    };
+    let kind = match text_field(args, "kind", &mut problems) {
+        "" | "edit" => HandoffKind::Edit,
+        "outcome" => HandoffKind::Outcome,
+        other => {
+            problems.push(format!(
+                "`kind` is `{other}`: use \"edit\" for changes you can name exactly, or \"outcome\" for diagnosis and live debugging"
+            ));
+            HandoffKind::Edit
+        }
+    };
+    let owns = list_field(args, "owns", &mut problems);
+    let ask = DelegateArgs {
         task: task.to_string(),
-        checks: check_strings(&args["checks"]),
+        checks: check_list(args, &mut problems),
         step,
         max_steps: args
             .get("max_steps")
             .and_then(Value::as_u64)
             .map(|n| n.clamp(1, MAX_HANDOFF_STEPS as u64) as u32),
-        owns: strings(&args["owns"]),
-        detail: clip(
-            args.get("detail").and_then(Value::as_str).unwrap_or(""),
-            MAX_DETAIL_CHARS,
-        ),
-        actions: strings(&args["actions"])
+        detail: clip(text_field(args, "detail", &mut problems), MAX_DETAIL_CHARS),
+        actions: list_field(args, "actions", &mut problems)
             .into_iter()
             .take(MAX_STEP_ACTIONS)
             .map(|a| clip(&a.replace('\n', " "), MAX_DETAIL_CHARS))
             .collect(),
-        reads: strings(&args["reads"])
+        reads: list_field(args, "reads", &mut problems)
             .into_iter()
             .take(MAX_READS)
             .collect(),
-    })
+        report_only: kind == HandoffKind::Outcome && owns.is_empty(),
+        kind,
+        owns,
+    };
+    if problems.is_empty() {
+        return Ok(ask);
+    }
+    Err(format!(
+        "not handed out. Correct these fields and send the whole handoff again: {}",
+        problems.join("; ")
+    ))
 }
 
 /// Files a patch touches, relative to the repository's top: the `b/` side of each
@@ -1210,7 +1395,7 @@ impl Report<'_> {
 pub fn executor_prompt() -> String {
     format!(
         "## You are the executor\n\
-         A planner model handed you this task. It knows the whole goal and the plan; you see only your task. Your plan is meant to be exact, so work fast: read the files it names all in one reply, then make its changes in order, sending calls that do not depend on each other together in one reply. Do not explore the project beyond what a step needs, and do not run your checks over and over: they are run when you call finish. If something about the task is unclear, or you are unsure which of two approaches it wants, ask it with {ASK_TOOL} instead of guessing. Each question costs a call to a larger model, so you get {PLANNER_QUESTIONS} for this task: ask when it matters, not to confirm what you can check yourself. When you finish, the planner reads your summary and looks at what changed."
+         A planner model handed you this task. It knows the whole goal and the plan; you see only your task. When your plan names files and exact changes, work fast: read the files it names all in one reply, then make its changes in order, and do not explore the project beyond what a step needs. When it names outcomes instead, as in diagnosis and live debugging, how to reach them is up to you: inspect with your own tools, start with the cheapest test that tells the possible causes apart, and report what you found with the evidence for it (file and line, command output, values), what you ruled out, and what is still open. If it only asks you to find something out, change no files. Either way, send calls that do not depend on each other together in one reply, and do not run your checks over and over: they are run when you call finish. If something about the task is unclear, or you are unsure which of two approaches it wants, ask it with {ASK_TOOL} instead of guessing. Each question costs a call to a larger model, so you get {PLANNER_QUESTIONS} for this task: ask when it matters, not to confirm what you can check yourself. When you finish, the planner reads your summary and looks at what changed."
     )
 }
 
@@ -1525,6 +1710,179 @@ mod tests {
     }
 
     #[test]
+    fn a_diagnosis_says_outcomes_and_needs_no_files_checks_or_length() {
+        let sent = json!({
+            "task": "Find why the client drops after login",
+            "kind": "outcome",
+            "detail": "Closes 2s after login.",
+            "actions": ["Reproduce it", "Name the cause"],
+        });
+        let ask = parse_delegate(&sent, 0).unwrap();
+        assert!(ask.report_only);
+        assert_eq!(
+            vague_handoff(&ask, "", true, false),
+            Vec::<String>::new(),
+            "a report-only diagnosis goes out as it is"
+        );
+        // An area the runtime fills in from the task does not turn it into an edit.
+        let mut filled = ask.clone();
+        filled.owns = vec!["src/net.rs".into()];
+        assert!(vague_handoff(&filled, "", true, false).is_empty());
+        // The same words as an edit are refused, and the refusal says the other way.
+        let mut edit = sent.clone();
+        edit["kind"] = json!("edit");
+        let found = vague_handoff(&parse_delegate(&edit, 0).unwrap(), "", true, false).join("; ");
+        assert!(
+            found.contains("action 1 \"Reproduce it\" is too vague")
+                && found.contains("set `kind` to \"outcome\""),
+            "{found}"
+        );
+        // It still has to say what is known and what to establish.
+        let empty = parse_delegate(&json!({"task": "Debug it", "kind": "outcome"}), 0).unwrap();
+        let found = vague_handoff(&empty, "", true, false);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].contains("needs `detail`"), "{found:?}");
+        assert!(found[1].contains("needs `actions`"), "{found:?}");
+    }
+
+    #[test]
+    fn live_debugging_that_changes_files_keeps_its_area_and_check() {
+        let brief = "x".repeat(MIN_PLAN_BRIEF_CHARS);
+        let ask = |owns: Value, checks: Value| {
+            let args = json!({
+                "task": "Find and fix the drop after login",
+                "kind": "outcome",
+                "owns": owns,
+                "detail": "Closes 2s after login.",
+                "actions": ["Find the cause and fix it"],
+                "checks": checks,
+            });
+            let ask = parse_delegate(&args, 0).unwrap();
+            assert!(!ask.report_only);
+            vague_handoff(&ask, &brief, true, false)
+        };
+        let check = json!(["cargo test login"]);
+        assert!(ask(json!(["src/net"]), check.clone()).is_empty());
+        assert!(ask(json!(["."]), check)[0].contains("whole project"));
+        let unchecked = ask(json!(["src/net"]), json!([]));
+        assert!(unchecked[0].contains("no `checks`"), "{unchecked:?}");
+        assert!(unchecked[0].contains("leave `owns` out"), "{unchecked:?}");
+    }
+
+    #[test]
+    fn a_handoff_is_told_every_field_to_correct_at_once() {
+        let ask = parse_delegate(
+            &json!({
+                "task": "Add the loader",
+                "owns": ["src/config.rs"],
+                "actions": [
+                    "add config",
+                    "Add a test that loads a file which sets the port.",
+                    "In src/main.rs, call config::load at the start of main.",
+                    "wire it",
+                ],
+            }),
+            0,
+        )
+        .unwrap();
+        let found = vague_handoff(&ask, "", true, false).join("\n");
+        for part in [
+            "needs `detail`",
+            "action 1 \"add config\" is too vague, action 4 \"wire it\" is too vague",
+            "action 2 names no file",
+            "action 3 changes src/main.rs, outside its `owns` (src/config.rs)",
+            "no `checks`",
+            "the plan needs `brief`",
+        ] {
+            assert!(found.contains(part), "no {part:?} in:\n{found}");
+        }
+
+        // Fields that cannot be read are named together too.
+        let said = parse_delegate(
+            &json!({"step": 4, "kind": "debug", "owns": {"a": 1}, "checks": ["ok", 2]}),
+            3,
+        )
+        .unwrap_err();
+        for part in [
+            "`task` is missing",
+            "`step` is 4, but the plan has steps 1 to 3",
+            "`kind` is `debug`",
+            "`owns` must be a list of strings, and it is not a list",
+            "`checks` must be a list of strings, and item 2 is not a string",
+        ] {
+            assert!(said.contains(part), "no {part:?} in: {said}");
+        }
+        // A list sent as text is read as the list it stands for.
+        let text = parse_delegate(
+            &json!({"task": "x", "owns": "a.rs, b.rs", "checks": "cargo test a, b", "actions": "[\"one\", \"two\"]"}),
+            0,
+        )
+        .unwrap();
+        assert_eq!(text.owns, vec!["a.rs", "b.rs"]);
+        assert_eq!(text.checks, vec!["cargo test a, b"]);
+        assert_eq!(text.actions, vec!["one", "two"]);
+    }
+
+    #[test]
+    fn a_plan_s_shape_is_corrected_by_step_and_field_when_it_is_written() {
+        let said = parse_plan(&json!({"brief": ["x"], "steps": [
+            {"title": "Fine"},
+            {"detail": "no title", "status": "later", "owns": ["../other", "src"]},
+            {"title": "Join", "needs": [3], "checks": 7},
+            "Finish",
+        ]}))
+        .unwrap_err();
+        for part in [
+            "the plan was not changed",
+            "- `brief` must be a string",
+            "- step 2: `title` is missing",
+            "- step 2: `status` is `later`: use pending",
+            "- step 2: `owns` has `../other`, which is the whole project or outside it",
+            "- step 3: `needs` has step 3, but a step can only need steps before it",
+            "- step 3: `checks` must be a list of strings",
+            "- step 4: it must be an object with a `title`",
+        ] {
+            assert!(said.contains(part), "no {part:?} in:\n{said}");
+        }
+        assert!(
+            !said.contains("step 1:") && !said.contains("`src`"),
+            "{said}"
+        );
+        // A check no work could make pass is caught before a handoff inherits it.
+        if cfg!(windows) {
+            let nested = r#"powershell -Command "$a = 1; exit $a" ; echo done"#;
+            let said =
+                parse_plan(&json!({"steps": [{"title": "a", "checks": [nested]}]})).unwrap_err();
+            assert!(said.contains("step 1: `checks` has") && said.contains("outer shell"));
+        }
+    }
+
+    #[test]
+    fn the_prompts_offer_exact_edits_and_outcomes() {
+        for side_by_side in [false, true] {
+            let prompt = planner_prompt(None, side_by_side);
+            for part in [
+                "`edit`, when you know the change",
+                "`outcome`, for diagnosis and live debugging",
+                "do not read it again before each handoff",
+                "use diff_since from the step",
+                "grep, list_dir, and read_file with `lines`",
+            ] {
+                assert!(prompt.contains(part), "no {part:?} in:\n{prompt}");
+            }
+        }
+        let delegate = planner_specs()
+            .into_iter()
+            .find(|s| s.name == DELEGATE_TOOL)
+            .unwrap();
+        assert_eq!(
+            delegate.parameters["properties"]["kind"]["enum"],
+            json!(["edit", "outcome"])
+        );
+        assert!(executor_prompt().contains("When it names outcomes instead"));
+    }
+
+    #[test]
     fn a_phased_plan_is_free_but_each_executor_plan_is_precise() {
         // The planner's phases need no area, actions, or checks.
         let phases = parse_plan(&json!({"steps": [
@@ -1567,7 +1925,7 @@ mod tests {
         assert!(with("owns", json!([]))[0].contains("no `owns`"));
         assert!(with("owns", json!(["./"]))[0].contains("whole project"));
         assert!(
-            with("owns", json!(["a", "b", "c", "d", "e", "f", "g"]))[0].contains("owns 7 paths")
+            with("owns", json!(["a", "b", "c", "d", "e", "f", "g"]))[0].contains("has 7 paths")
         );
         assert!(with("detail", json!("do the loader"))[0].contains("needs `detail`"));
         assert!(
@@ -1586,7 +1944,7 @@ mod tests {
             .map(|i| format!("In src/config.rs, add helper number {i}"))
             .collect();
         assert!(with("actions", json!(fat))[0].contains("has 9 actions"));
-        assert!(with("checks", json!([]))[0].contains("no check"));
+        assert!(with("checks", json!([]))[0].contains("no `checks`"));
     }
 
     #[test]
@@ -1960,6 +2318,12 @@ mod tests {
         assert_eq!(args["owns"], json!(["cli.py", "report.py"]));
         assert_eq!(args["detail"], "given");
         assert_eq!(args["task"], "Rename it");
+
+        // The kind of handoff comes out with them.
+        let mut args =
+            json!({"task": "Find the drop\nkind: `outcome`\ndetail: closes after login"});
+        assert_eq!(unpack_task_fields(&mut args), vec!["kind", "detail"]);
+        assert_eq!(args["kind"], "outcome");
 
         // Plain prose, and a task that is all fields, stay as they are.
         let mut args = json!({"task": "Fix the pager: it shows one page too few"});
