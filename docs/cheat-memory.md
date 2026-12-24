@@ -11,11 +11,11 @@ There are two physical stores behind one read model:
 
 `TargetMemory` in `makingrest-memory` reads both and merges them. A fact from `binary.db` and a fact from analysis findings about the same key are both visible with their source badge. Confirmed facts outrank observed, observed outrank inferred, and refuted facts stay visible but are not put in the brief.
 
-The schema is **v4**. Opening a v3 store backs it up once as `memory.db.bak-v3`, then adds the game tables, `game_id` and `target_hash` columns on records and candidates, and `stale`/`stale_reason` on analysis facts. Existing records, evidence, history, and injections are kept unchanged. Existing executable-like analysis targets are backfilled into games, grouped by normalized executable path first and unique executable name second; older target versions have their facts marked stale. Non-executable probes (notes, source files) stay unlinked.
+The schema is **v6**. Opening an older store backs it up once, then settles game identity in a single transaction: every target gets a module name, every game gets one install root, profiles of the same install merge, and executable analysis targets that no game holds yet are linked. Records, evidence, history, and injections are kept, and old profile IDs and names continue to resolve as aliases. Later opens change nothing. Two mistakes of v5 are repaired on the way: facts it marked stale because a sibling DLL was probed are fresh again, and games it joined only because both had a file such as `GameAssembly.dll` are separated, with the records written about each binary. Non-executable probes (notes, source files) stay unlinked.
 
 ## Games, targets, scopes
 
-A **game profile** has an id, name, executable name, optional engine, anti-cheat, preferred mode, and notes. A game has one or more **target versions**, each keyed by the binary SHA-256 with its path, arch, size, optional version label, `is_current`, and first/last seen times.
+A **game profile** has an id, name, executable name, canonical install root, optional engine, anti-cheat, preferred mode, and notes. A game has one or more **target versions**, each keyed by the binary SHA-256 with its path, arch, size, optional version label, target role, `is_current`, and first/last seen times. Versions are compared per module file name and architecture, so `GameAssembly.dll`, `UnityPlayer.dll`, and any other DLL of a game are all current side by side, and only a new build of the same module replaces one. The role (launcher, engine, client, server, module) is a label.
 
 Records and candidates have `game_id` and `target_hash` links. New 1.3 scopes are:
 
@@ -29,8 +29,8 @@ Cheat topics extend the original seven: `target`, `engine`, `anti_cheat`, `recip
 
 When a run probes a binary (`re_probe`) or the workbench writes `session.json`, the target is linked to a game:
 
-- The executable path matches an existing game target first, then a unique executable name, otherwise a new profile is created from the executable stem.
-- A new hash for a game becomes current. Older target facts are marked stale with a reason, ready to confirm in **Needs a look**.
+- The executable path matches an existing game target first, then the install root of a game. The root comes from the path: technical folders are skipped and Steam and other store libraries, Unity `<Game>_Data`, Unreal `<Project>\Binaries`, and Source and Source 2 layouts are recognized, so every module of an install lands in one profile. A folder many games share, such as Downloads, is never a root. Last, a distinctive launcher name matches when nothing says it is another install: one of the roots is unknown, or the install folder has the same name in another library. Names many games use, such as `game.exe`, and DLL names never match on their own. Otherwise a new profile is created.
+- A new hash for a module and architecture becomes current for that pair. Older facts for that pair are marked stale with a reason, ready to confirm in **Needs a look**. A build that is still current in another game keeps its facts fresh.
 - A remembered recipe command from a successful `$env:MAKINGREST_WB build|launch|verify|menu` command fills the matching `wb.*` recipe slot for the game. Other helper subcommands (`ce`, `mem`, `static`, `dump`, `goal`, `db`, `session`) fill `Topic::Tooling` slots. A later successful command replaces the older slot.
 - At run end, a pinned menu template fills `wb.menu`.
 - Failures, wins, corrections, self-admissions, and `memory_note` calls become game-scoped or target-linked while a game is active. `memory_note` accepts the new topics and `scope: "game"` (the default when a game is active); `scope: "project"` keeps a workspace note, and `scope: "global"` keeps a preference for everywhere.

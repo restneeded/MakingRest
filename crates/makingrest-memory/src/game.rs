@@ -6,6 +6,10 @@
 //! deterministic game brief a cheat run receives.
 
 use crate::briefing::{estimate_tokens, render_compact_line};
+use crate::identity::{
+    file_name, install_root, is_distinctive_launcher, is_generic_module, module_name,
+    normalized_arch, normalized_path, roots_agree, stem_of, target_role,
+};
 use crate::re_evidence::{ReFact, ReTarget, ReTargetSeen};
 use crate::sqlite::backend;
 use crate::{
@@ -13,7 +17,7 @@ use crate::{
     Topic, normalize_key,
 };
 use makingrest_bindb::BinaryDb;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -43,6 +47,7 @@ pub struct GameProfile {
     pub anti_cheat: Option<String>,
     pub preferred_mode: Option<String>,
     pub notes: Option<String>,
+    pub install_root: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -67,6 +72,11 @@ pub struct GameTarget {
     pub arch: Option<String>,
     pub size: u64,
     pub version_label: Option<String>,
+    /// Launcher, engine, client, server, or module. A label only: versions are compared
+    /// per `module` and `arch`.
+    pub role: String,
+    /// Lower case file name. One version of each module and architecture is current.
+    pub module: String,
     pub is_current: bool,
     pub first_seen: i64,
     pub last_seen: i64,
@@ -180,6 +190,15 @@ pub struct GameDetail {
     pub stale_targets: usize,
 }
 
+struct LoadedGame {
+    profile: GameProfile,
+    targets: Vec<GameTarget>,
+    facts: Vec<TargetFact>,
+    crashes: Vec<TargetCrash>,
+    recipe: GameRecipe,
+    records: Vec<MemoryRecord>,
+}
+
 /// A rendered game brief with its budget and what was left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameBrief {
@@ -247,7 +266,7 @@ pub fn target_fact_from_re(fact: &ReFact, game_id: Option<String>, is_current: b
         stale: fact.stale,
         stale_reason: fact.stale_reason.clone(),
         outranked: false,
-        conflict: false,
+        conflict: fact.conflict,
         is_current,
     }
 }
@@ -293,26 +312,11 @@ pub fn target_fact_from_db(
     }
 }
 
-fn normalized_path(path: &str) -> String {
-    path.replace('\\', "/").to_ascii_lowercase()
-}
-
 pub fn exe_name_of(path: &str) -> String {
-    path.rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(path)
-        .trim()
-        .to_string()
+    file_name(path).to_string()
 }
 
-fn stem_of(exe_name: &str) -> String {
-    match exe_name.rsplit_once('.') {
-        Some((stem, _)) if !stem.is_empty() => stem.to_string(),
-        _ => exe_name.to_string(),
-    }
-}
-
-fn slugify(text: &str) -> String {
+pub(crate) fn slugify(text: &str) -> String {
     let mut out = String::new();
     let mut last_dash = false;
     for c in text.chars() {
@@ -338,6 +342,38 @@ fn game_name_from_exe(exe_name: &str) -> String {
     } else {
         stem.to_string()
     }
+}
+
+pub(crate) fn generic_profile_name(name: &str, exe_name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    let stem = game_name_from_exe(exe_name).to_ascii_lowercase();
+    name.is_empty()
+        || name == "game"
+        || name == stem
+        || name.ends_with("-cheat")
+        || name.ends_with("-cheats")
+        || name.ends_with("_cheat")
+        || name.ends_with("_cheats")
+}
+
+/// Names a target after its executable, or after its install folder when the file name is
+/// one that many games share. CS2's client.dll is named from the game folder.
+pub(crate) fn game_name_from_target(path: &str) -> String {
+    let name = game_name_from_exe(&exe_name_of(path));
+    if !is_generic_module(&name) {
+        return name;
+    }
+    install_root(path).folder.unwrap_or(name)
+}
+fn canonical_game_id(conn: &Connection, id: &str) -> Result<String, MemoryError> {
+    conn.query_row(
+        "SELECT game_id FROM game_aliases WHERE old_id = ?1",
+        params![id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(backend)
+    .map(|found| found.unwrap_or_else(|| id.to_string()))
 }
 
 pub fn is_executable_kind(kind: &str) -> bool {
@@ -386,20 +422,22 @@ fn is_structured_kind(kind: &str) -> bool {
     )
 }
 
-fn unique_game_id(conn: &Connection, base: &str) -> Result<String, MemoryError> {
+/// A free id for a new game. The ids of merged profiles stay taken, since they still
+/// lead to the game they were merged into.
+pub(crate) fn unique_game_id(conn: &Connection, base: &str) -> Result<String, MemoryError> {
     let base = slugify(base);
     let mut candidate = base.clone();
     let mut n = 2;
     loop {
-        let exists: Option<i64> = conn
+        let taken: bool = conn
             .query_row(
-                "SELECT 1 FROM games WHERE id = ?1",
+                "SELECT EXISTS (SELECT 1 FROM games WHERE id = ?1)
+                     OR EXISTS (SELECT 1 FROM game_aliases WHERE old_id = ?1)",
                 params![candidate],
                 |row| row.get(0),
             )
-            .optional()
             .map_err(backend)?;
-        if exists.is_none() {
+        if !taken {
             return Ok(candidate);
         }
         candidate = format!("{base}-{n}");
@@ -407,185 +445,356 @@ fn unique_game_id(conn: &Connection, base: &str) -> Result<String, MemoryError> 
     }
 }
 
-fn insert_game(
+pub(crate) fn insert_game(
     conn: &Connection,
     id: &str,
     name: &str,
     exe_name: &str,
+    install_root: &str,
     created_at: i64,
     updated_at: i64,
 ) -> Result<(), MemoryError> {
     conn.execute(
-        "INSERT INTO games (id, name, exe_name, engine, anti_cheat, preferred_mode, notes, created_at, updated_at)
-         VALUES (?1, ?2, ?3, NULL, NULL, NULL, NULL, ?4, ?5)",
-        params![id, name, exe_name, created_at, updated_at],
+        "INSERT INTO games (id, name, exe_name, engine, anti_cheat, preferred_mode, notes, install_root, created_at, updated_at)
+         VALUES (?1, ?2, ?3, NULL, NULL, NULL, NULL, ?4, ?5, ?6)",
+        params![id, name, exe_name, install_root, created_at, updated_at],
     )
     .map_err(backend)?;
     Ok(())
 }
 
-/// Backfills games and target links from `re_targets` during the v3 to v4 migration.
-/// Groups by normalized executable path first and by a unique executable file name
-/// second; non-executable probes stay unlinked.
-pub(crate) fn backfill_games(conn: &Connection) -> Result<(), MemoryError> {
+pub(crate) fn game_ids(conn: &Connection) -> Result<Vec<String>, MemoryError> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM games ORDER BY id")
+        .map_err(backend)?;
+    let rows = stmt.query_map([], |row| row.get(0)).map_err(backend)?;
+    rows.collect::<Result<_, _>>().map_err(backend)
+}
+
+/// The game a binary at `path` belongs to: the one that already holds this path, then the
+/// one installed in its folder, then the one whose distinctive launcher name it has, as
+/// long as nothing says they are different installs.
+pub(crate) fn matching_game(conn: &Connection, path: &str) -> Result<Option<String>, MemoryError> {
+    let held: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT game_id, exe_path FROM game_targets
+             ORDER BY is_current DESC, last_seen DESC, game_id, target_hash",
+        )
+        .map_err(backend)?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(backend)?
+        .collect::<Result<_, _>>()
+        .map_err(backend)?;
+    let want = normalized_path(path);
+    if let Some((game, _)) = held.iter().find(|(_, seen)| normalized_path(seen) == want) {
+        return Ok(Some(game.clone()));
+    }
+
+    // Every root each game is known at. An install that moved has more than one.
+    let profiles: Vec<(String, String, String)> = conn
+        .prepare("SELECT id, exe_name, install_root FROM games ORDER BY id")
+        .map_err(backend)?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .map_err(backend)?
+        .collect::<Result<_, _>>()
+        .map_err(backend)?;
+    let mut roots: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (game, _, root) in &profiles {
+        roots.entry(game).or_default().push(root.clone());
+    }
+    for (game, seen) in &held {
+        roots.entry(game).or_default().push(install_root(seen).key);
+    }
+    let root = install_root(path).key;
+    if !root.is_empty() {
+        let owner = profiles
+            .iter()
+            .map(|(game, _, own)| {
+                let here = roots[game.as_str()].iter().filter(|r| **r == root).count();
+                (game, *own == root, here)
+            })
+            .filter(|(_, _, here)| *here > 0)
+            .max_by_key(|(game, own, here)| (*own, *here, std::cmp::Reverse(*game)));
+        if let Some((game, _, _)) = owner {
+            return Ok(Some(game.clone()));
+        }
+    }
+
+    let module = module_name(path);
+    if !is_distinctive_launcher(&module) {
+        return Ok(None);
+    }
+    let mut named = profiles.iter().filter(|(game, exe_name, _)| {
+        let same_name = module_name(exe_name) == module
+            || held
+                .iter()
+                .any(|(holder, seen)| holder == game && module_name(seen) == module);
+        let known: Vec<&String> = roots[game.as_str()]
+            .iter()
+            .filter(|known| !known.is_empty())
+            .collect();
+        same_name
+            && (known.is_empty() || known.iter().any(|known| roots_agree(known.as_str(), &root)))
+    });
+    Ok(match (named.next(), named.next()) {
+        (Some((game, _, _)), None) => Some(game.clone()),
+        _ => None,
+    })
+}
+
+/// How the stale reason of a fact about a replaced build starts. Only marks that start
+/// this way are ever cleared again by a version change.
+pub(crate) const NEWER_VERSION: &str = "newer version ";
+
+/// The module and architecture pairs of a game. Each has its own current version.
+pub(crate) fn module_slots(
+    conn: &Connection,
+    game: &str,
+) -> Result<Vec<(String, String)>, MemoryError> {
     let mut stmt = conn
         .prepare(
-            "SELECT hash, path, kind, arch, size, first_seen, last_seen FROM re_targets ORDER BY last_seen, hash",
+            "SELECT DISTINCT module, arch FROM game_targets WHERE game_id = ?1 ORDER BY module, arch",
         )
         .map_err(backend)?;
     let rows = stmt
-        .query_map(params![], |row| {
-            Ok((
-                ReTarget {
-                    hash: row.get(0)?,
-                    path: row.get(1)?,
-                    kind: row.get(2)?,
-                    arch: row.get(3)?,
-                    size: row.get::<_, i64>(4)? as u64,
-                },
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-            ))
-        })
+        .query_map(params![game], |row| Ok((row.get(0)?, row.get(1)?)))
         .map_err(backend)?;
-    let targets: Vec<(ReTarget, i64, i64)> =
-        rows.collect::<Result<Vec<_>, _>>().map_err(backend)?;
+    rows.collect::<Result<_, _>>().map_err(backend)
+}
 
-    // Existing game targets, by normalized path.
-    let mut path_game: BTreeMap<String, String> = BTreeMap::new();
-    {
-        let mut stmt = conn
-            .prepare("SELECT game_id, exe_path FROM game_targets")
-            .map_err(backend)?;
-        let rows = stmt
-            .query_map(params![], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(backend)?;
-        for row in rows {
-            let (game, path) = row.map_err(backend)?;
-            path_game.insert(normalized_path(&path), game);
-        }
-    }
-
-    let mut game_first_last: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-    let mut game_targets: BTreeMap<String, Vec<(String, i64, i64)>> = BTreeMap::new();
-
-    for (target, first_seen, last_seen) in &targets {
-        if !is_executable_kind(&target.kind) {
-            continue;
-        }
-        let exe_name = exe_name_of(&target.path);
-        let norm = normalized_path(&target.path);
-        let game_id = if let Some(id) = path_game.get(&norm) {
-            id.clone()
-        } else if let Some(id) = unique_exe_game(conn, &exe_name)? {
-            path_game.insert(norm.clone(), id.clone());
-            id
-        } else {
-            let stem = game_name_from_exe(&exe_name);
-            let id = unique_game_id(conn, &stem)?;
-            insert_game(conn, &id, &stem, &exe_name, *first_seen, *last_seen)?;
-            path_game.insert(norm.clone(), id.clone());
-            id
-        };
-        let entry = game_first_last
-            .entry(game_id.clone())
-            .or_insert((*first_seen, *last_seen));
-        entry.0 = entry.0.min(*first_seen);
-        entry.1 = entry.1.max(*last_seen);
-        game_targets.entry(game_id.clone()).or_default().push((
-            target.hash.clone(),
-            *first_seen,
-            *last_seen,
-        ));
+/// Makes `hash` the only current version of a module, or the build seen last when no hash
+/// is given. Returns the current hash.
+pub(crate) fn set_current(
+    conn: &Connection,
+    game: &str,
+    module: &str,
+    arch: &str,
+    hash: Option<&str>,
+) -> Result<Option<String>, MemoryError> {
+    let current = match hash {
+        Some(hash) => Some(hash.to_string()),
+        None => conn
+            .query_row(
+                "SELECT target_hash FROM game_targets WHERE game_id = ?1 AND module = ?2 AND arch = ?3
+                 ORDER BY last_seen DESC, is_current DESC, first_seen DESC, target_hash LIMIT 1",
+                params![game, module, arch],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(backend)?,
+    };
+    if let Some(current) = &current {
+        // The old one goes first: the index allows one current version at a time.
         conn.execute(
-            "INSERT OR IGNORE INTO game_targets (game_id, target_hash, exe_path, arch, size, version_label, is_current, first_seen, last_seen)
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0, ?6, ?7)",
-            params![
-                game_id,
-                target.hash,
-                target.path,
-                target.arch,
-                target.size as i64,
-                *first_seen,
-                *last_seen
-            ],
+            "UPDATE game_targets SET is_current = 0
+              WHERE game_id = ?1 AND module = ?2 AND arch = ?3 AND is_current <> 0 AND target_hash <> ?4",
+            params![game, module, arch, current],
+        )
+        .map_err(backend)?;
+        conn.execute(
+            "UPDATE game_targets SET is_current = 1
+              WHERE game_id = ?1 AND target_hash = ?2 AND is_current <> 1",
+            params![game, current],
         )
         .map_err(backend)?;
     }
+    Ok(current)
+}
 
-    for (game_id, hashes) in &game_targets {
-        let mut sorted = hashes.clone();
-        sorted.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
-        let Some((current_hash, _, _)) = sorted.first() else {
-            continue;
-        };
-        for (hash, _, _) in &sorted {
-            let is_current = if hash == current_hash { 1 } else { 0 };
-            conn.execute(
-                "UPDATE game_targets SET is_current = ?1 WHERE game_id = ?2 AND target_hash = ?3",
-                params![is_current, game_id, hash],
-            )
-            .map_err(backend)?;
-        }
-        let short = &current_hash[..current_hash.len().min(12)];
-        for (hash, _, _) in sorted.iter().skip(1) {
-            let reason = format!("newer version {short} is current");
-            conn.execute(
-                "UPDATE re_facts SET stale = 1, stale_reason = ?2 WHERE target_hash = ?1 AND stale = 0",
-                params![hash, reason],
-            )
-            .map_err(backend)?;
-        }
-        if let Some((_, last_seen)) = game_first_last.get(game_id) {
-            conn.execute(
-                "UPDATE games SET updated_at = ?2 WHERE id = ?1",
-                params![game_id, last_seen],
-            )
-            .map_err(backend)?;
-        }
+/// Marks facts about replaced builds of a module stale and returns how many it marked. A
+/// build that is still current in another game keeps its facts.
+pub(crate) fn stale_old_versions(
+    conn: &Connection,
+    game: &str,
+    module: &str,
+    arch: &str,
+    current: &str,
+    now: Option<i64>,
+) -> Result<usize, MemoryError> {
+    let short: String = current.chars().take(12).collect();
+    conn.execute(
+        "UPDATE re_facts SET stale = 1, stale_reason = ?5, updated_at = COALESCE(?6, updated_at)
+          WHERE stale = 0
+            AND target_hash IN (SELECT target_hash FROM game_targets
+                                 WHERE game_id = ?1 AND module = ?2 AND arch = ?3 AND target_hash <> ?4)
+            AND target_hash NOT IN (SELECT target_hash FROM game_targets WHERE is_current = 1)",
+        params![
+            game,
+            module,
+            arch,
+            current,
+            format!("{NEWER_VERSION}{short} is current"),
+            now
+        ],
+    )
+    .map_err(backend)
+}
+
+/// Settles which build of a module is current and what that means for stored facts.
+/// Returns how many facts became stale.
+fn settle_module(
+    conn: &Connection,
+    game: &str,
+    module: &str,
+    arch: &str,
+    hash: Option<&str>,
+    now: Option<i64>,
+) -> Result<usize, MemoryError> {
+    let Some(current) = set_current(conn, game, module, arch, hash)? else {
+        return Ok(0);
+    };
+    conn.execute(
+        "UPDATE re_facts SET stale = 0, stale_reason = NULL
+          WHERE target_hash = ?1 AND stale = 1 AND stale_reason LIKE ?2 || '%'",
+        params![current, NEWER_VERSION],
+    )
+    .map_err(backend)?;
+    stale_old_versions(conn, game, module, arch, &current, now)
+}
+
+struct Placed {
+    /// The build this one replaced as current.
+    previous: Option<String>,
+    stale_facts: usize,
+}
+
+/// Stores a target under its game and module. It becomes current when `take_over` is set
+/// or the module has no current version.
+fn place_target(
+    conn: &Connection,
+    game: &str,
+    target: &ReTarget,
+    take_over: bool,
+    now: i64,
+) -> Result<Placed, MemoryError> {
+    let module = module_name(&target.path);
+    let arch = normalized_arch(target.arch.as_deref());
+    let old_slot: Option<(String, String)> = conn
+        .query_row(
+            "SELECT module, arch FROM game_targets WHERE game_id = ?1 AND target_hash = ?2",
+            params![game, target.hash],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(backend)?;
+    let current: Option<String> = conn
+        .query_row(
+            "SELECT target_hash FROM game_targets
+              WHERE game_id = ?1 AND module = ?2 AND arch = ?3 AND is_current = 1",
+            params![game, module, arch],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(backend)?;
+    // Written as not current first, so a target that changes slot can not collide with
+    // the current version there.
+    conn.execute(
+        "INSERT INTO game_targets (game_id, target_hash, exe_path, arch, size, version_label, role, module, is_current, first_seen, last_seen)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, 0, ?8, ?8)
+         ON CONFLICT(game_id, target_hash) DO UPDATE SET
+           exe_path = excluded.exe_path, arch = excluded.arch, role = excluded.role,
+           module = excluded.module, is_current = 0, last_seen = excluded.last_seen,
+           size = CASE WHEN excluded.size <> 0 THEN excluded.size ELSE game_targets.size END",
+        params![
+            game,
+            target.hash,
+            target.path,
+            arch,
+            target.size as i64,
+            target_role(&target.path),
+            module,
+            now
+        ],
+    )
+    .map_err(backend)?;
+    let next = current
+        .clone()
+        .filter(|_| !take_over)
+        .unwrap_or_else(|| target.hash.clone());
+    let stale_facts = settle_module(conn, game, &module, arch, Some(&next), Some(now))?;
+    if let Some((old_module, old_arch)) = old_slot
+        && (old_module != module || old_arch != arch)
+    {
+        settle_module(conn, game, &old_module, &old_arch, None, Some(now))?;
     }
+    Ok(Placed {
+        previous: current.filter(|current| *current != next),
+        stale_facts,
+    })
+}
+
+/// Moves everything `other` holds into `keep` and leaves its id and name as aliases. The
+/// caller holds the transaction and settles the versions afterwards.
+pub(crate) fn merge_game_rows(
+    conn: &Connection,
+    keep: &str,
+    other: &str,
+    now: i64,
+) -> Result<(), MemoryError> {
+    conn.execute(
+        "INSERT INTO game_targets (game_id, target_hash, exe_path, arch, size, version_label, role, module, is_current, first_seen, last_seen)
+         SELECT ?1, target_hash, exe_path, arch, size, version_label, role, module, 0, first_seen, last_seen
+         FROM game_targets WHERE game_id = ?2
+         ON CONFLICT(game_id, target_hash) DO UPDATE SET
+           first_seen = MIN(first_seen, excluded.first_seen),
+           last_seen = MAX(last_seen, excluded.last_seen)",
+        params![keep, other],
+    )
+    .map_err(backend)?;
+    conn.execute(
+        "DELETE FROM game_targets WHERE game_id = ?1",
+        params![other],
+    )
+    .map_err(backend)?;
+    conn.execute(
+        "UPDATE records SET scope = ?1, project_id = NULL, game_id = ?2, updated_at = ?3 WHERE scope = ?4",
+        params![format!("game:{keep}"), keep, now, format!("game:{other}")],
+    )
+    .map_err(backend)?;
+    conn.execute(
+        "UPDATE records SET game_id = ?1, project_id = CASE WHEN scope LIKE 'game:%' THEN NULL ELSE project_id END, updated_at = ?2 WHERE game_id = ?3",
+        params![keep, now, other],
+    )
+    .map_err(backend)?;
+    conn.execute(
+        "UPDATE candidates SET game_id = ?1 WHERE game_id = ?2",
+        params![keep, other],
+    )
+    .map_err(backend)?;
+    conn.execute(
+        "UPDATE game_aliases SET game_id = ?1 WHERE game_id = ?2",
+        params![keep, other],
+    )
+    .map_err(backend)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO game_aliases (old_id, old_name, game_id)
+         SELECT id, name, ?1 FROM games WHERE id = ?2",
+        params![keep, other],
+    )
+    .map_err(backend)?;
+    conn.execute(
+        "UPDATE games SET
+           engine = COALESCE(games.engine, old.engine),
+           anti_cheat = COALESCE(games.anti_cheat, old.anti_cheat),
+           preferred_mode = COALESCE(games.preferred_mode, old.preferred_mode),
+           notes = COALESCE(games.notes, old.notes),
+           install_root = COALESCE(NULLIF(games.install_root, ''), old.install_root),
+           updated_at = ?3
+         FROM games AS old WHERE games.id = ?1 AND old.id = ?2",
+        params![keep, other, now],
+    )
+    .map_err(backend)?;
+    conn.execute("DELETE FROM games WHERE id = ?1", params![other])
+        .map_err(backend)?;
     Ok(())
 }
 
-fn unique_exe_game(conn: &Connection, exe_name: &str) -> Result<Option<String>, MemoryError> {
-    let want = exe_name.to_ascii_lowercase();
-    let mut stmt = conn
-        .prepare("SELECT id, exe_name FROM games ORDER BY id")
-        .map_err(backend)?;
-    let rows = stmt
-        .query_map(params![], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(backend)?;
-    let mut found = Vec::new();
-    for row in rows {
-        let (id, name) = row.map_err(backend)?;
-        if name.to_ascii_lowercase() == want {
-            found.push(id);
-        }
-    }
-    Ok(if found.len() == 1 { found.pop() } else { None })
-}
-
-fn path_game(conn: &Connection, path: &str) -> Result<Option<String>, MemoryError> {
-    let want = normalized_path(path);
-    let mut stmt = conn
-        .prepare("SELECT game_id, exe_path FROM game_targets")
-        .map_err(backend)?;
-    let rows = stmt
-        .query_map(params![], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(backend)?;
-    for row in rows {
-        let (game, seen) = row.map_err(backend)?;
-        if normalized_path(&seen) == want {
-            return Ok(Some(game));
-        }
-    }
-    Ok(None)
+fn game_profile_name(conn: &Connection, id: &str) -> Result<Option<String>, MemoryError> {
+    conn.query_row("SELECT name FROM games WHERE id = ?1", params![id], |row| {
+        row.get(0)
+    })
+    .optional()
+    .map_err(backend)
 }
 
 fn profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GameProfile> {
@@ -597,13 +806,13 @@ fn profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GameProfile> {
         anti_cheat: row.get(4)?,
         preferred_mode: row.get(5)?,
         notes: row.get(6)?,
-        created_at: row.get(7)?,
-        updated_at: row.get(8)?,
+        install_root: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
     })
 }
 
-const PROFILE_COLUMNS: &str =
-    "id, name, exe_name, engine, anti_cheat, preferred_mode, notes, created_at, updated_at";
+const PROFILE_COLUMNS: &str = "id, name, exe_name, engine, anti_cheat, preferred_mode, notes, install_root, created_at, updated_at";
 
 fn target_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GameTarget> {
     Ok(GameTarget {
@@ -613,21 +822,35 @@ fn target_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GameTarget> {
         arch: row.get(3)?,
         size: row.get::<_, i64>(4)? as u64,
         version_label: row.get(5)?,
-        is_current: row.get::<_, i64>(6)? != 0,
-        first_seen: row.get(7)?,
-        last_seen: row.get(8)?,
+        role: row.get(6)?,
+        is_current: row.get::<_, i64>(7)? != 0,
+        first_seen: row.get(8)?,
+        last_seen: row.get(9)?,
+        module: row.get(10)?,
     })
 }
 
-const TARGET_COLUMNS: &str =
-    "game_id, target_hash, exe_path, arch, size, version_label, is_current, first_seen, last_seen";
+const TARGET_COLUMNS: &str = "game_id, target_hash, exe_path, arch, size, version_label, role, is_current, first_seen, last_seen, module";
+
+fn preferred_current_target(targets: &[GameTarget]) -> Option<&GameTarget> {
+    targets
+        .iter()
+        .filter(|target| target.is_current && target.role == "launcher")
+        .max_by_key(|target| target.last_seen)
+        .or_else(|| {
+            targets
+                .iter()
+                .filter(|target| target.is_current)
+                .max_by_key(|target| target.last_seen)
+        })
+}
 
 impl SqliteStore {
     /// One game profile by id.
     pub fn game_profile(&self, id: &str) -> Result<Option<GameProfile>, MemoryError> {
         self.conn
             .query_row(
-                &format!("SELECT {PROFILE_COLUMNS} FROM games WHERE id = ?1"),
+                &format!("SELECT {PROFILE_COLUMNS} FROM games WHERE id = COALESCE((SELECT game_id FROM game_aliases WHERE old_id = ?1), ?1)"),
                 params![id],
                 profile_from_row,
             )
@@ -654,7 +877,7 @@ impl SqliteStore {
         self.conn
             .query_row(
                 &format!(
-                    "SELECT {PROFILE_COLUMNS} FROM games WHERE id = (SELECT game_id FROM game_targets WHERE target_hash = ?1 LIMIT 1)"
+                    "SELECT {PROFILE_COLUMNS} FROM games WHERE id = (SELECT game_id FROM game_targets WHERE target_hash = ?1 ORDER BY is_current DESC, last_seen DESC LIMIT 1)"
                 ),
                 params![hash],
                 profile_from_row,
@@ -680,6 +903,17 @@ impl SqliteStore {
                 return Ok(Some(game));
             }
         }
+        if let Some(id) = self.conn
+            .query_row(
+                "SELECT game_id FROM game_aliases WHERE old_name = ?1 COLLATE NOCASE ORDER BY old_id LIMIT 1",
+                params![q],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(backend)?
+        {
+            return self.game_profile(&id);
+        }
         self.conn
             .query_row(
                 &format!(
@@ -694,6 +928,7 @@ impl SqliteStore {
 
     /// The target versions of one game, newest current target first.
     pub fn game_targets(&self, game_id: &str) -> Result<Vec<GameTarget>, MemoryError> {
+        let game_id = canonical_game_id(&self.conn, game_id)?;
         let mut stmt = self
             .conn
             .prepare(&format!(
@@ -708,10 +943,7 @@ impl SqliteStore {
 
     /// The current target of a game, if one is marked current.
     pub fn game_current_target(&self, game_id: &str) -> Result<Option<GameTarget>, MemoryError> {
-        Ok(self
-            .game_targets(game_id)?
-            .into_iter()
-            .find(|t| t.is_current))
+        Ok(preferred_current_target(&self.game_targets(game_id)?).cloned())
     }
 
     /// Updates editable profile fields from a patch. Empty strings clear optional ones
@@ -753,7 +985,7 @@ impl SqliteStore {
             .execute(
                 "UPDATE games SET name = ?2, exe_name = ?3, engine = ?4, anti_cheat = ?5, preferred_mode = ?6, notes = ?7, updated_at = ?8 WHERE id = ?1",
                 params![
-                    id,
+                    game.id,
                     game.name,
                     game.exe_name,
                     game.engine,
@@ -768,263 +1000,87 @@ impl SqliteStore {
         Ok(game)
     }
 
-    /// Merges `other` into `keep`: target links, game-scoped records, and candidates move
-    /// over, and `other` is removed. Returns the updated keep profile.
+    /// Merges `other` into `keep`, preserving old profile ids and names as aliases.
     pub fn game_merge(&mut self, keep: &str, other: &str) -> Result<GameProfile, MemoryError> {
+        let resolve = |id: &str| -> Result<String, MemoryError> {
+            self.game_profile(id)?
+                .map(|game| game.id)
+                .ok_or_else(|| MemoryError::Backend(format!("no game has the id `{id}`")))
+        };
+        let (keep, other) = (resolve(keep)?, resolve(other)?);
         if keep == other {
             return Err(MemoryError::Backend(
-                "a game cannot be merged with itself".into(),
+                "a game can not be merged with itself".into(),
             ));
         }
-        let keep_game = self
-            .game_profile(keep)?
-            .ok_or_else(|| MemoryError::Backend(format!("no game has the id `{keep}`")))?;
-        let other_game = self
-            .game_profile(other)?
-            .ok_or_else(|| MemoryError::Backend(format!("no game has the id `{other}`")))?;
         let now = self.clock.now_ms();
         let tx = self
             .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(backend)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO game_targets (game_id, target_hash, exe_path, arch, size, version_label, is_current, first_seen, last_seen)
-             SELECT ?1, target_hash, exe_path, arch, size, version_label, is_current, first_seen, last_seen FROM game_targets WHERE game_id = ?2",
-            params![keep, other],
-        )
-        .map_err(backend)?;
-        tx.execute(
-            "DELETE FROM game_targets WHERE game_id = ?1",
-            params![other],
-        )
-        .map_err(backend)?;
-        let other_scope = format!("game:{other}");
-        let keep_scope = format!("game:{keep}");
-        tx.execute(
-            "UPDATE records SET scope = ?1, game_id = ?2, updated_at = ?3 WHERE scope = ?4 OR game_id = ?5",
-            params![keep_scope, keep, now, other_scope, other],
-        )
-        .map_err(backend)?;
-        tx.execute(
-            "UPDATE candidates SET game_id = ?1 WHERE game_id = ?2",
-            params![keep, other],
-        )
-        .map_err(backend)?;
-        tx.execute(
-            "UPDATE games SET engine = COALESCE(engine, ?2), anti_cheat = COALESCE(anti_cheat, ?3), preferred_mode = COALESCE(preferred_mode, ?4), notes = COALESCE(notes, ?5), updated_at = ?6 WHERE id = ?1",
-            params![
-                keep,
-                other_game.engine,
-                other_game.anti_cheat,
-                other_game.preferred_mode,
-                other_game.notes,
-                now
-            ],
-        )
-        .map_err(backend)?;
-        tx.execute("DELETE FROM games WHERE id = ?1", params![other])
-            .map_err(backend)?;
+        merge_game_rows(&tx, &keep, &other, now)?;
+        for (module, arch) in module_slots(&tx, &keep)? {
+            settle_module(&tx, &keep, &module, &arch, None, None)?;
+        }
         tx.commit().map_err(backend)?;
-        self.refresh_game_current(keep)?;
-        let mut game = keep_game;
-        game.updated_at = now;
-        self.game_profile(keep)?
+        self.game_profile(&keep)?
             .ok_or_else(|| MemoryError::Backend("the kept game vanished".into()))
     }
 
-    /// Recomputes which target of a game is current (newest `last_seen`) and marks other
-    /// targets' facts stale.
-    fn refresh_game_current(&self, game_id: &str) -> Result<(), MemoryError> {
-        let targets = self.game_targets(game_id)?;
-        if targets.is_empty() {
-            return Ok(());
-        }
-        let current = targets
-            .iter()
-            .max_by(|a, b| {
-                a.last_seen
-                    .cmp(&b.last_seen)
-                    .then(b.target_hash.cmp(&a.target_hash))
-            })
-            .map(|t| t.target_hash.clone());
-        let Some(current) = current else {
-            return Ok(());
-        };
-        let short = &current[..current.len().min(12)];
-        for target in &targets {
-            let is_current = if target.target_hash == current { 1 } else { 0 };
-            self.conn
-                .execute(
-                    "UPDATE game_targets SET is_current = ?1 WHERE game_id = ?2 AND target_hash = ?3",
-                    params![is_current, game_id, target.target_hash],
-                )
-                .map_err(backend)?;
-            if is_current == 0 {
-                let reason = format!("newer version {short} is current");
-                self.conn
-                    .execute(
-                        "UPDATE re_facts SET stale = 1, stale_reason = ?2 WHERE target_hash = ?1 AND stale = 0",
-                        params![target.target_hash, reason],
-                    )
-                    .map_err(backend)?;
-            } else {
-                self.conn
-                    .execute(
-                        "UPDATE re_facts SET stale = 0, stale_reason = NULL WHERE target_hash = ?1 AND stale_reason LIKE 'newer version%'",
-                        params![target.target_hash],
-                    )
-                    .map_err(backend)?;
-            }
-        }
-        Ok(())
+    /// Links a probed target to a game, creating the game when needed. A new hash becomes
+    /// the current version of its module and marks facts about older versions stale.
+    pub fn link_target_to_game(&self, target: &ReTarget) -> Result<TargetLink, MemoryError> {
+        let now = self.clock.now_ms();
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let link = Self::link_target_to_game_inner(&tx, target, now)?;
+        tx.commit().map_err(backend)?;
+        Ok(link)
     }
 
-    /// Links a probed target to a game, creating the game when needed. A new hash becomes
-    /// the current version and marks older target facts stale.
-    pub fn link_target_to_game(&self, target: &ReTarget) -> Result<TargetLink, MemoryError> {
+    pub(crate) fn link_target_to_game_inner(
+        conn: &Connection,
+        target: &ReTarget,
+        now: i64,
+    ) -> Result<TargetLink, MemoryError> {
         if !is_executable_kind(&target.kind) {
             return Ok(TargetLink::default());
         }
-        let now = self.clock.now_ms();
         let exe_name = exe_name_of(&target.path);
-        let (game_id, game_name, created_game) =
-            if let Some(id) = path_game(&self.conn, &target.path)? {
-                let name = self
-                    .game_profile(&id)?
-                    .map(|g| g.name)
-                    .unwrap_or_else(|| game_name_from_exe(&exe_name));
+        let root = install_root(&target.path).key;
+        let (game_id, game_name, created_game) = match matching_game(conn, &target.path)? {
+            Some(id) => {
+                let name =
+                    game_profile_name(conn, &id)?.unwrap_or_else(|| game_name_from_exe(&exe_name));
                 (id, name, false)
-            } else if let Some(id) = unique_exe_game(&self.conn, &exe_name)? {
-                let name = self
-                    .game_profile(&id)?
-                    .map(|g| g.name)
-                    .unwrap_or_else(|| game_name_from_exe(&exe_name));
-                (id, name, false)
-            } else {
-                let name = game_name_from_exe(&exe_name);
-                let id = unique_game_id(&self.conn, &name)?;
-                insert_game(&self.conn, &id, &name, &exe_name, now, now)?;
+            }
+            None => {
+                let name = game_name_from_target(&target.path);
+                let id = unique_game_id(conn, &name)?;
+                insert_game(conn, &id, &name, &exe_name, &root, now, now)?;
                 (id, name, true)
-            };
-
-        let existing: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT is_current FROM game_targets WHERE game_id = ?1 AND target_hash = ?2",
-                params![game_id, target.hash],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(backend)?;
-        let previous: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT target_hash FROM game_targets WHERE game_id = ?1 AND is_current = 1 ORDER BY last_seen DESC LIMIT 1",
-                params![game_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(backend)?;
-
-        let mut new_version = false;
-        let mut stale_facts = 0;
-        let previous_hash = if previous.as_deref() != Some(target.hash.as_str()) {
-            previous.clone()
-        } else {
-            None
+            }
         };
-
-        if let Some(is_current) = existing {
-            if is_current == 1 {
-                self.conn
-                    .execute(
-                        "UPDATE game_targets SET exe_path = ?3, arch = ?4, size = ?5, last_seen = ?6 WHERE game_id = ?1 AND target_hash = ?2",
-                        params![
-                            game_id,
-                            target.hash,
-                            target.path,
-                            target.arch,
-                            target.size as i64,
-                            now
-                        ],
-                    )
-                    .map_err(backend)?;
-            } else {
-                new_version = previous.is_some();
-                self.conn
-                    .execute(
-                        "UPDATE game_targets SET is_current = 0 WHERE game_id = ?1",
-                        params![game_id],
-                    )
-                    .map_err(backend)?;
-                self.conn
-                    .execute(
-                        "UPDATE game_targets SET is_current = 1, exe_path = ?3, arch = ?4, size = ?5, last_seen = ?6 WHERE game_id = ?1 AND target_hash = ?2",
-                        params![
-                            game_id,
-                            target.hash,
-                            target.path,
-                            target.arch,
-                            target.size as i64,
-                            now
-                        ],
-                    )
-                    .map_err(backend)?;
-            }
-        } else {
-            new_version = previous.is_some();
-            if previous.is_some() {
-                self.conn
-                    .execute(
-                        "UPDATE game_targets SET is_current = 0 WHERE game_id = ?1",
-                        params![game_id],
-                    )
-                    .map_err(backend)?;
-            }
-            self.conn
-                .execute(
-                    "INSERT INTO game_targets (game_id, target_hash, exe_path, arch, size, version_label, is_current, first_seen, last_seen)
-                     VALUES (?1, ?2, ?3, ?4, ?5, NULL, 1, ?6, ?6)",
-                    params![
-                        game_id,
-                        target.hash,
-                        target.path,
-                        target.arch,
-                        target.size as i64,
-                        now
-                    ],
-                )
-                .map_err(backend)?;
-        }
-
-        if let Some(old) = &previous_hash {
-            let short = &target.hash[..target.hash.len().min(12)];
-            let reason = format!("newer version {short} is current");
-            stale_facts = self.re_mark_target_facts_stale(old, &reason)?;
-        }
-        self.conn
-            .execute(
-                "UPDATE re_facts SET stale = 0, stale_reason = NULL WHERE target_hash = ?1 AND stale_reason LIKE 'newer version%'",
-                params![target.hash],
-            )
-            .map_err(backend)?;
-        self.conn
-            .execute(
-                "UPDATE games SET updated_at = ?2 WHERE id = ?1",
-                params![game_id, now],
-            )
-            .map_err(backend)?;
+        let placed = place_target(conn, &game_id, target, true, now)?;
+        conn.execute(
+            "UPDATE games SET updated_at = ?2,
+                    install_root = CASE WHEN install_root = '' THEN ?3 ELSE install_root END
+              WHERE id = ?1",
+            params![game_id, now, root],
+        )
+        .map_err(backend)?;
         Ok(TargetLink {
             game_id: Some(game_id),
             game_name: Some(game_name),
             created_game,
-            new_version,
-            previous_hash,
-            stale_facts,
+            new_version: placed.previous.is_some(),
+            previous_hash: placed.previous,
+            stale_facts: placed.stale_facts,
         })
     }
 
-    /// Assigns a target to an existing game or a new one named from `game_ref`.
+    /// Assigns a target to an existing game or a new one named from `game_ref`. It only
+    /// becomes the current version when its module has none.
     pub fn game_assign_target(
         &mut self,
         hash: &str,
@@ -1037,7 +1093,7 @@ impl SqliteStore {
                 "choose a game to assign the target to".into(),
             ));
         }
-        let target = if let Some(t) = self.re_target(hash)? {
+        let mut target = if let Some(t) = self.re_target(hash)? {
             t
         } else if let Some(t) = fallback {
             t.clone()
@@ -1046,71 +1102,37 @@ impl SqliteStore {
                 "no target with the hash `{hash}` was found"
             )));
         };
-        let profile = if let Some(found) = self.find_game(game_ref)? {
-            found
-        } else {
-            let now = self.clock.now_ms();
-            let exe_name = exe_name_of(&target.path);
-            let name = game_ref.to_string();
-            let id = unique_game_id(&self.conn, &name)?;
-            insert_game(&self.conn, &id, &name, &exe_name, now, now)?;
-            self.game_profile(&id)?
-                .ok_or_else(|| MemoryError::Backend("the new game was not stored".into()))?
-        };
+        target.hash = hash.to_string();
+        let found = self.find_game(game_ref)?;
         let now = self.clock.now_ms();
-        let previous: Option<String> = self
+        let tx = self
             .conn
-            .query_row(
-                "SELECT target_hash FROM game_targets WHERE game_id = ?1 AND is_current = 1 LIMIT 1",
-                params![profile.id],
-                |row| row.get(0),
-            )
-            .optional()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(backend)?;
-        let is_current = previous.as_deref().is_none_or(|p| p == hash);
-        if is_current && previous.as_deref() != Some(hash) {
-            self.conn
-                .execute(
-                    "UPDATE game_targets SET is_current = 0 WHERE game_id = ?1",
-                    params![profile.id],
-                )
-                .map_err(backend)?;
-        }
-        self.conn
-            .execute(
-                "INSERT INTO game_targets (game_id, target_hash, exe_path, arch, size, version_label, is_current, first_seen, last_seen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?7)
-                 ON CONFLICT(game_id, target_hash) DO UPDATE SET
-                   exe_path = CASE WHEN excluded.exe_path <> '' THEN excluded.exe_path ELSE game_targets.exe_path END,
-                   arch = COALESCE(excluded.arch, game_targets.arch),
-                   size = CASE WHEN excluded.size <> 0 THEN excluded.size ELSE game_targets.size END,
-                   is_current = MAX(game_targets.is_current, excluded.is_current),
-                   last_seen = MAX(game_targets.last_seen, excluded.last_seen)",
-                params![
-                    profile.id,
-                    hash,
-                    target.path,
-                    target.arch,
-                    target.size as i64,
-                    is_current as i64,
-                    now
-                ],
-            )
-            .map_err(backend)?;
-        if is_current
-            && let Some(old) = &previous
-            && old != hash
-        {
-            let short = &hash[..hash.len().min(12)];
-            self.re_mark_target_facts_stale(old, &format!("newer version {short} is current"))?;
-        }
-        self.conn
-            .execute(
-                "UPDATE games SET updated_at = ?2 WHERE id = ?1",
-                params![profile.id, now],
-            )
-            .map_err(backend)?;
-        self.game_profile(&profile.id)?
+        let game_id = match found {
+            Some(game) => game.id,
+            None => {
+                let id = unique_game_id(&tx, game_ref)?;
+                insert_game(
+                    &tx,
+                    &id,
+                    game_ref,
+                    &exe_name_of(&target.path),
+                    &install_root(&target.path).key,
+                    now,
+                    now,
+                )?;
+                id
+            }
+        };
+        place_target(&tx, &game_id, &target, false, now)?;
+        tx.execute(
+            "UPDATE games SET updated_at = ?2 WHERE id = ?1",
+            params![game_id, now],
+        )
+        .map_err(backend)?;
+        tx.commit().map_err(backend)?;
+        self.game_profile(&game_id)?
             .ok_or_else(|| MemoryError::Backend("the game vanished".into()))
     }
 
@@ -1156,6 +1178,7 @@ impl SqliteStore {
         game_id: &str,
         include_inactive: bool,
     ) -> Result<Vec<MemoryRecord>, MemoryError> {
+        let game_id = canonical_game_id(&self.conn, game_id)?;
         let scope = format!("game:{game_id}");
         let sql = if include_inactive {
             "SELECT id FROM records WHERE (scope = ?1 OR game_id = ?2) ORDER BY id DESC"
@@ -1213,6 +1236,15 @@ impl<'a> TargetMemory<'a> {
             .store
             .game_targets_for_hash(target_hash)?
             .is_none_or(|(_, current)| current);
+        self.facts_for_target_as(target_hash, game_id, is_current)
+    }
+
+    fn facts_for_target_as(
+        &self,
+        target_hash: &str,
+        game_id: Option<String>,
+        is_current: bool,
+    ) -> Result<Vec<TargetFact>, MemoryError> {
         let mut facts = Vec::new();
         for fact in self.store.re_facts(target_hash, None, None, 100_000)? {
             facts.push(target_fact_from_re(&fact, game_id.clone(), is_current));
@@ -1255,6 +1287,7 @@ impl<'a> TargetMemory<'a> {
                 let fb = &facts[b];
                 rank_status(&fa.status)
                     .cmp(&rank_status(&fb.status))
+                    .then_with(|| fa.stale.cmp(&fb.stale))
                     .then_with(|| {
                         if structured {
                             let a_db = fa.source == "db";
@@ -1291,8 +1324,16 @@ impl<'a> TargetMemory<'a> {
     /// Crashes of every target hash in the game.
     pub fn crashes_for_game(&self, game_id: &str) -> Result<Vec<TargetCrash>, MemoryError> {
         let targets = self.store.game_targets(game_id)?;
+        self.crashes_for_targets(game_id, &targets)
+    }
+
+    fn crashes_for_targets(
+        &self,
+        game_id: &str,
+        targets: &[GameTarget],
+    ) -> Result<Vec<TargetCrash>, MemoryError> {
         let mut out = Vec::new();
-        for target in &targets {
+        for target in targets {
             for crash in self
                 .store
                 .re_crashes(Some(&target.target_hash), None, 500)?
@@ -1322,16 +1363,24 @@ impl<'a> TargetMemory<'a> {
 
     /// Recipe slots and mode/target for a game.
     pub fn recipe_for_game(&self, game_id: &str) -> Result<GameRecipe, MemoryError> {
-        let records = self.store.records_for_game(game_id, false)?;
+        let profile = self
+            .store
+            .game_profile(game_id)?
+            .ok_or_else(|| MemoryError::Backend(format!("no game has the id `{game_id}`")))?;
+        let game_id = profile.id.clone();
+        let targets = self.store.game_targets(&game_id)?;
+        let records = self.store.records_for_game(&game_id, false)?;
+        Ok(Self::recipe_from_records(&profile, &targets, &records))
+    }
+
+    fn recipe_from_records(
+        profile: &GameProfile,
+        targets: &[GameTarget],
+        records: &[MemoryRecord],
+    ) -> GameRecipe {
         let mut recipe = GameRecipe {
-            mode: self
-                .store
-                .game_profile(game_id)?
-                .and_then(|g| g.preferred_mode),
-            target_hash: self
-                .store
-                .game_current_target(game_id)?
-                .map(|t| t.target_hash),
+            mode: profile.preferred_mode.clone(),
+            target_hash: preferred_current_target(targets).map(|target| target.target_hash.clone()),
             ..Default::default()
         };
         for record in records {
@@ -1360,7 +1409,7 @@ impl<'a> TargetMemory<'a> {
                 _ => {}
             }
         }
-        Ok(recipe)
+        recipe
     }
 
     /// Per-game summary for the game list.
@@ -1369,13 +1418,17 @@ impl<'a> TargetMemory<'a> {
         let mut out = Vec::with_capacity(profiles.len());
         for profile in profiles {
             let targets = self.store.game_targets(&profile.id)?;
-            let current = targets.iter().find(|t| t.is_current).cloned();
+            let current = preferred_current_target(&targets).cloned();
             let mut facts = 0usize;
             let mut offsets = 0usize;
             let mut signatures = 0usize;
             let mut stale_facts = 0usize;
             for target in &targets {
-                for fact in self.facts_for_target(&target.target_hash)? {
+                for fact in self.facts_for_target_as(
+                    &target.target_hash,
+                    Some(profile.id.clone()),
+                    target.is_current,
+                )? {
                     if fact.outranked || fact.status == "refuted" {
                         continue;
                     }
@@ -1393,17 +1446,17 @@ impl<'a> TargetMemory<'a> {
                     }
                 }
             }
-            let crashes = self.crashes_for_game(&profile.id)?;
+            let crashes = self.crashes_for_targets(&profile.id, &targets)?;
             let open_crashes = crashes
                 .iter()
                 .filter(|c| matches!(c.fix_status.as_str(), "open" | "diagnosed"))
                 .count();
-            let recipe = self.recipe_for_game(&profile.id)?;
+            let records = self.store.records_for_game(&profile.id, false)?;
+            let recipe = Self::recipe_from_records(&profile, &targets, &records);
             let recipes = [recipe.build, recipe.launch, recipe.verify, recipe.menu]
                 .into_iter()
                 .flatten()
                 .count();
-            let records = self.store.records_for_game(&profile.id, false)?;
             let lessons = records
                 .iter()
                 .filter(|r| {
@@ -1442,34 +1495,60 @@ impl<'a> TargetMemory<'a> {
         Ok(out)
     }
 
-    /// Everything known about one game. `budget` caps the included brief preview.
-    pub fn game(&self, game_id: &str, budget: usize) -> Result<Option<GameDetail>, MemoryError> {
+    fn load_game(&self, game_id: &str) -> Result<Option<LoadedGame>, MemoryError> {
         let Some(profile) = self.store.game_profile(game_id)? else {
             return Ok(None);
         };
-        let targets = self.store.game_targets(game_id)?;
+        let game_id = profile.id.clone();
+        let targets = self.store.game_targets(&game_id)?;
         let mut facts = Vec::new();
-        let mut stale_facts = 0;
         for target in &targets {
-            for fact in self.facts_for_target(&target.target_hash)? {
-                if fact.stale || !target.is_current {
-                    stale_facts += 1;
-                }
-                facts.push(fact);
-            }
+            facts.extend(self.facts_for_target_as(
+                &target.target_hash,
+                Some(game_id.clone()),
+                target.is_current,
+            )?);
         }
-        let crashes = self.crashes_for_game(game_id)?;
-        let recipe = self.recipe_for_game(game_id)?;
-        let records = self.store.records_for_game(game_id, false)?;
-        let brief = self.game_brief(game_id, None, None, None, budget)?;
-        Ok(Some(GameDetail {
+        let crashes = self.crashes_for_targets(&game_id, &targets)?;
+        let records = self.store.records_for_game(&game_id, false)?;
+        let recipe = Self::recipe_from_records(&profile, &targets, &records);
+        Ok(Some(LoadedGame {
             profile,
-            stale_targets: targets.iter().filter(|t| !t.is_current).count(),
             targets,
             facts,
             crashes,
             recipe,
             records,
+        }))
+    }
+
+    /// Everything known about one game. `budget` caps the included brief preview.
+    pub fn game(&self, game_id: &str, budget: usize) -> Result<Option<GameDetail>, MemoryError> {
+        let Some(loaded) = self.load_game(game_id)? else {
+            return Ok(None);
+        };
+        let stale_facts = loaded
+            .facts
+            .iter()
+            .filter(|fact| {
+                fact.stale
+                    || loaded
+                        .targets
+                        .iter()
+                        .find(|target| target.target_hash == fact.target_hash)
+                        .is_some_and(|target| !target.is_current)
+            })
+            .count();
+        let stale_targets = loaded.targets.iter().filter(|t| !t.is_current).count();
+        let brief = self.render_game_brief(&loaded, None, None, None, budget)?;
+        Ok(Some(GameDetail {
+            profile: loaded.profile,
+            stale_targets,
+            targets: loaded.targets,
+            facts: loaded.facts,
+            crashes: loaded.crashes,
+            recipe: loaded.recipe,
+            records: loaded.records,
             brief,
             stale_facts,
         }))
@@ -1484,35 +1563,47 @@ impl<'a> TargetMemory<'a> {
         mode: Option<&str>,
         budget: usize,
     ) -> Result<GameBrief, MemoryError> {
-        let profile = self
-            .store
-            .game_profile(game_id)?
+        let loaded = self
+            .load_game(game_id)?
             .ok_or_else(|| MemoryError::Backend(format!("no game has the id `{game_id}`")))?;
-        let targets = self.store.game_targets(game_id)?;
-        let current_hash = targets
-            .iter()
-            .find(|t| t.is_current)
-            .map(|t| t.target_hash.clone());
+        self.render_game_brief(&loaded, target_hash, goal, mode, budget)
+    }
+
+    fn render_game_brief(
+        &self,
+        loaded: &LoadedGame,
+        target_hash: Option<&str>,
+        goal: Option<&str>,
+        mode: Option<&str>,
+        budget: usize,
+    ) -> Result<GameBrief, MemoryError> {
+        let profile = &loaded.profile;
+        let targets = &loaded.targets;
+        let current_hash = preferred_current_target(targets).map(|t| t.target_hash.clone());
         let selected = target_hash
             .map(str::to_string)
             .or_else(|| current_hash.clone());
-        let crash_list = self.crashes_for_game(game_id)?;
+        let crash_list = &loaded.crashes;
 
         // Facts: primary rows for the selected/current target, then stale rows.
         let mut primary: Vec<(TargetFact, bool)> = Vec::new();
-        for target in &targets {
+        for target in targets {
             if let Some(hash) = target_hash
                 && target.target_hash != *hash
             {
                 continue;
             }
             let is_old = !target.is_current;
-            for fact in self.facts_for_target(&target.target_hash)? {
+            for fact in loaded
+                .facts
+                .iter()
+                .filter(|fact| fact.target_hash == target.target_hash)
+            {
                 if fact.outranked || fact.status == "refuted" {
                     continue;
                 }
                 let stale = fact.stale || is_old;
-                primary.push((fact, stale));
+                primary.push((fact.clone(), stale));
             }
         }
         let terms = goal.map(goal_terms).unwrap_or_default();
@@ -1531,10 +1622,9 @@ impl<'a> TargetMemory<'a> {
                 .then_with(|| fa.key.cmp(&fb.key))
         });
 
-        let mut records: Vec<MemoryRecord> = self
-            .store
-            .records_for_game(game_id, false)?
-            .into_iter()
+        let mut records: Vec<MemoryRecord> = loaded
+            .records
+            .iter()
             .filter(|r| {
                 let topic = r.body.meta.topic;
                 !matches!(
@@ -1548,6 +1638,7 @@ impl<'a> TargetMemory<'a> {
                         | RecordKind::Failure
                 )
             })
+            .cloned()
             .collect();
         records.sort_by(|a, b| {
             b.pinned
@@ -1560,7 +1651,7 @@ impl<'a> TargetMemory<'a> {
                 })
                 .then_with(|| a.id.cmp(&b.id))
         });
-        let recipe = self.recipe_for_game(game_id)?;
+        let recipe = &loaded.recipe;
 
         let mut brief = GameBrief {
             game_id: profile.id.clone(),

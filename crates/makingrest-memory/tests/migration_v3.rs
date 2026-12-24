@@ -139,7 +139,7 @@ fn migrated() -> (tempfile::TempDir, PathBuf, SqliteStore, Value) {
 #[test]
 fn a_v2_store_migrates_with_ids_history_and_feedback_intact() {
     let (_dir, path, store, expected) = migrated();
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), 6);
     assert_eq!(store.meta("migrated_from").unwrap().as_deref(), Some("2"));
 
     let records = expected["records"].as_array().unwrap();
@@ -281,7 +281,7 @@ fn claiming_keeps_search_results_under_the_new_id() {
     let before = std::fs::metadata(&backup).unwrap().modified().unwrap();
     drop(store);
     let store = SqliteStore::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), 6);
     assert_eq!(
         std::fs::metadata(&backup).unwrap().modified().unwrap(),
         before
@@ -293,11 +293,11 @@ fn claiming_keeps_search_results_under_the_new_id() {
 }
 
 #[test]
-fn a_new_store_starts_at_v4_without_a_backup() {
+fn a_new_store_starts_at_the_newest_schema_without_a_backup() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("memory.db");
     let store = SqliteStore::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), 6);
     assert_eq!(store.meta("migrated_from").unwrap(), None);
     assert!(!SqliteStore::backup_path_for(&path).exists());
 }
@@ -389,6 +389,18 @@ fn a_v3_store_backfills_games_and_keeps_records_and_injections() {
         store
             .re_upsert_target(
                 &makingrest_memory::ReTarget {
+                    hash: "ee".repeat(32),
+                    path: "C:\\Games\\Demo\\bin\\engine.dll".into(),
+                    kind: "pe".into(),
+                    arch: Some("x86_64".into()),
+                    size: 12,
+                },
+                Some("r3"),
+            )
+            .unwrap();
+        store
+            .re_upsert_target(
+                &makingrest_memory::ReTarget {
                     hash: "dd".repeat(32),
                     path: "C:\\notes\\readme.md".into(),
                     kind: "note".into(),
@@ -405,7 +417,7 @@ fn a_v3_store_backfills_games_and_keeps_records_and_injections() {
             .unwrap();
     }
     let store = SqliteStore::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), 6);
     assert!(path.with_file_name("memory.db.bak-v3").exists());
     assert_eq!(store.meta("migrated_from").unwrap().as_deref(), Some("3"));
     assert_eq!(
@@ -417,11 +429,18 @@ fn a_v3_store_backfills_games_and_keeps_records_and_injections() {
     assert_eq!(games.len(), 2, "{games:?}");
     let demo = store.find_game("demo").unwrap().unwrap();
     let targets = store.game_targets(&demo.id).unwrap();
-    assert_eq!(targets.len(), 2);
+    assert_eq!(targets.len(), 3);
     assert!(
         targets
             .iter()
             .find(|t| t.target_hash == new_hash)
+            .unwrap()
+            .is_current
+    );
+    assert!(
+        targets
+            .iter()
+            .find(|t| t.target_hash == "ee".repeat(32))
             .unwrap()
             .is_current
     );
