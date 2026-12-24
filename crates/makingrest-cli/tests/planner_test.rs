@@ -291,6 +291,21 @@ fn a_planner_hands_off_two_steps_across_a_resume() {
     );
     assert!(text.contains("[done]; 2. Make b.txt [done]"), "{text}");
     assert!(text.contains("executor 2 | run ended: verified"), "{text}");
+    // The end of the run says its count leaves the executors out, in the log and as it goes.
+    for shown in [&text, &String::from_utf8_lossy(&resumed.stderr)] {
+        let ends: Vec<&str> = shown.lines().filter(|l| l.contains("run ended:")).collect();
+        let (executors, own): (Vec<&str>, Vec<&str>) =
+            ends.iter().partition(|l| l.contains("executor "));
+        assert!(!executors.is_empty() && !own.is_empty(), "{shown}");
+        assert!(
+            own.iter().all(|l| l.contains(" tool calls by the planner")),
+            "{shown}"
+        );
+        assert!(
+            !executors.iter().any(|l| l.contains("by the planner")),
+            "{shown}"
+        );
+    }
     // Executor runs live inside the planner's run, not as runs of their own.
     assert_eq!(only_run_id(state.path()), run_id);
 }
