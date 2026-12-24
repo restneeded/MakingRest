@@ -100,7 +100,7 @@ Object.assign(window, {
         case "get_defaults": return defaults;
         case "memory_games": case "memory_projects": case "memory_list": return [];
         case "memory_overview": return emptyOverview;
-        case "memory_review": return { flagged: [], proposals: [], contradicted: [], misled: [], changed_imports: [], stale_games: [], open_crashes: [], unlinked_targets: [], facts_to_confirm: [] };
+        case "memory_review": return { flagged: [], proposals: [], contradicted: [], misled: [], changed_imports: [], stale_games: [], open_crashes: [], unlinked_targets: [], facts_to_confirm: [], facts_to_confirm_total: 0, facts_to_confirm_cutoff: null };
         case "list_models": return [];
         case "agent_status": return { paired: false, reachable: false };
         case "list_monitors": return [{ index: 0, name: "DISPLAY1", friendly_name: "Primary", id: "0", bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scale: 1, primary: true }];
