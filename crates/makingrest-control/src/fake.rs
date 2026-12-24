@@ -96,6 +96,8 @@ struct State {
     animating: bool,
     /// Why every capture fails.
     capture_error: Option<String>,
+    /// From which capture on every one fails, and with what message.
+    capture_error_from: Option<(u32, String)>,
     /// How long after the next click the window shows what it did, and when that is.
     change_after_click: Option<Duration>,
     changes_at: Option<Instant>,
@@ -160,6 +162,12 @@ impl FakeDesktop {
     /// Makes every capture fail with this message, or work again.
     pub fn fail_captures(&self, why: Option<&str>) {
         self.state.borrow_mut().capture_error = why.map(str::to_string);
+    }
+
+    /// Makes every capture after the next `count` fail with this message.
+    pub fn fail_captures_after(&self, count: u32, why: &str) {
+        let mut s = self.state.borrow_mut();
+        s.capture_error_from = Some((s.captures + count, why.to_string()));
     }
 
     /// The window changes this long after the next click, the way an app that takes a
@@ -427,6 +435,9 @@ impl Desktop for FakeDesktop {
             }
             s.captures += 1;
             if let Some(why) = &s.capture_error {
+                return Err(ControlError::Failed(why.clone()));
+            }
+            if let Some((_, why)) = s.capture_error_from.as_ref().filter(|f| s.captures > f.0) {
                 return Err(ControlError::Failed(why.clone()));
             }
         }

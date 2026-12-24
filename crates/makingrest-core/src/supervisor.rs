@@ -7577,6 +7577,12 @@ impl<'a> Supervisor<'a> {
         } else if kind == Some(ActionKind::Desktop) && after.is_some() {
             self.step_screen = after.clone();
         }
+        // What went wrong, for memory and the ledger, without the window shown after it.
+        let said = if on_desktop {
+            crate::desktop::error_part(&result.content)
+        } else {
+            &result.content
+        };
         let refused = extra["refused"] == true;
         let unchanged = self.unchanged_read(step, call, &result);
         let shown = unchanged.as_deref().unwrap_or(&result.content);
@@ -7637,7 +7643,7 @@ impl<'a> Supervisor<'a> {
             } else {
                 None
             };
-            let signature = error_signature(&what_failed(&result.content));
+            let signature = error_signature(&what_failed(said));
             kind.map(|k| fingerprint(k, &program, exit, &signature))
         } else if no_effect {
             kind.map(|k| no_effect_fingerprint(k, &description))
@@ -7697,7 +7703,7 @@ impl<'a> Supervisor<'a> {
             if job_started { &no_command } else { &args },
             &description,
             result.ok && !no_effect,
-            &result.content,
+            said,
             (before.as_deref(), after.as_deref()),
             failing.as_deref(),
         )?;
@@ -7710,7 +7716,7 @@ impl<'a> Supervisor<'a> {
             } else if no_effect {
                 format!("{description} ran but left the file unchanged")
             } else {
-                what_failed(&result.content).into_owned()
+                what_failed(said).into_owned()
             };
             if own_slip(&text) {
                 // A slip in how the tool was called teaches nothing about the project, so
@@ -7748,7 +7754,7 @@ impl<'a> Supervisor<'a> {
             verdict,
             observed.as_ref().map(Fingerprint::as_str),
             failure_record.map(|id| id.0),
-            (!succeeded).then_some(result.content.as_str()),
+            (!succeeded).then_some(said),
         );
         if changed && !failed && !job_started {
             for open in &mut self.state.open_failures {
@@ -11825,6 +11831,46 @@ mod tests {
             true,
         );
         (session, fake)
+    }
+
+    #[test]
+    fn a_failed_batch_shows_the_model_the_window_and_memory_keeps_only_the_error() {
+        let mut h = Harness::new();
+        let (mut desktop, fake) = fake_session(h.dir.path());
+        let mut judge = FieldJudge {
+            fake: fake.clone(),
+            want: "MakingRest",
+        };
+        let mut contract = GoalContract::new("type MakingRest into the helper", 20, 600);
+        contract.add_visual("the text field reads MakingRest");
+        let mut model = script(json!([
+            call(
+                "desktop_batch",
+                json!({"actions": [
+                    {"tool": "type_text", "arguments": {"text": "Making"}},
+                    {"tool": "wait_for_screen", "arguments": {"text": "ready", "timeout_ms": 300}},
+                ]})
+            ),
+            call("type_text", json!({"text": "Rest"})),
+            call("finish", json!({"summary": "typed it"})),
+            audit_passes(),
+        ]));
+        let report = h.start_on_desktop(&mut model, contract, &mut desktop, &mut judge);
+        assert!(matches!(report.outcome, Outcome::Verified { .. }));
+        // The picture is in the very next request, with the error in the call's result.
+        let next = &model.requests()[1];
+        assert!(next.messages.last().unwrap().has_images());
+        let results = h.events(EventKind::ToolResult);
+        assert_eq!(results[0]["ok"], false);
+        assert!(results[0]["screenshot"].is_string());
+        let content = results[0]["content"].as_str().unwrap();
+        let error = crate::desktop::error_part(content);
+        assert!(error.contains("FAILED: timed out") && error.len() < content.len());
+        // What was on the screen is no part of what went wrong.
+        let records = h.memory.records_for_run("run-1").unwrap();
+        let kept = format!("{records:?}");
+        assert!(kept.contains("did not come within"), "{kept}");
+        assert!(!kept.contains("when last captured"), "{kept}");
     }
 
     #[test]
