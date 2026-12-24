@@ -51,7 +51,9 @@ jobs:
 
   installer:
     name: windows installer
-    runs-on: windows-latest
+    # Pinned: the payload needs Visual Studio 2022 and the WDK kernel headers, and the
+    # windows-latest image has neither.
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -64,7 +66,27 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/payload-cache
-          key: payload-${{ hashFiles('payload/pins.toml') }}
+          key: payload-${{ hashFiles('payload/pins.toml', 'scripts/build-cheat-engine.ps1') }}
+      - name: Install the pinned Lazarus toolchain
+        shell: pwsh
+        run: |
+          $url = 'https://download.lazarus-ide.org/Lazarus%20Windows%2064%20bits/Lazarus%202.2.6/lazarus-2.2.6-fpc-3.2.2-win64.exe'
+          $archive = 'target/payload-cache/lazarus-2.2.6-fpc-3.2.2-win64.exe'
+          $expected = '97461dfe6e282b172f33b80b00d771f2780b2d76bd346beccc43bc98e1a80a8d'
+          $size = 203577750
+          New-Item -ItemType Directory -Force target/payload-cache | Out-Null
+          $valid = (Test-Path $archive) -and (Get-Item $archive).Length -eq $size -and (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower() -eq $expected
+          if (-not $valid) {
+            Remove-Item $archive -Force -ErrorAction SilentlyContinue
+            Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
+          }
+          if ((Get-Item $archive).Length -ne $size -or (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower() -ne $expected) {
+            throw 'Lazarus installer size or SHA-256 mismatch'
+          }
+          $process = Start-Process $archive -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/DIR=C:\lazarus' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Lazarus installer exited $($process.ExitCode)" }
+          if (-not (Test-Path C:\lazarus\lazbuild.exe)) { throw 'lazbuild.exe is missing after Lazarus setup' }
+          'C:\lazarus' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Build the installer
         shell: pwsh
         run: |
@@ -72,6 +94,8 @@ jobs:
           if (-not (Test-Path target/installer-stage/payload/manifest.json)) {
             throw 'the payload manifest is missing from the installer stage'
           }
+          $installers = @(Get-ChildItem target/installer-output/*-setup.exe -ErrorAction SilentlyContinue)
+          if ($installers.Count -ne 2) { throw "expected two installers, found $($installers.Count)" }
       # The live tests compile this checkout's templates; the loop after them uses only staged
       # files, so a payload that ships old templates or an old workbench fails here too.
       - name: Test generated menu overlays with the staged toolchain
@@ -113,9 +137,23 @@ jobs:
             }
             if ($overlay.ExitCode -ne 0) { throw "the generated $name overlay exited $($overlay.ExitCode)" }
           }
+      - name: Test live Ghidra and dnSpy from the staged payload
+        shell: pwsh
+        run: |
+          $required = @(
+            'target/installer-stage/payload/tools/ghidra/support/analyzeHeadless.bat',
+            'target/installer-stage/payload/tools/jdk/bin/java.exe',
+            'target/installer-stage/payload/tools/dnspyex/dnSpy.Console.exe'
+          )
+          foreach ($path in $required) {
+            if (-not (Test-Path $path)) { throw "required staged analysis tool missing: $path" }
+          }
+          $env:MAKINGREST_ROOT = (Resolve-Path target/installer-stage).Path
+          cargo test -p makingrest-re --test live_ghidra -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "live Ghidra/dnSpy tests failed with $LASTEXITCODE" }
       - uses: actions/upload-artifact@v4
         with:
           name: makingrest-windows-installer
-          path: target/release/bundle/nsis/*-setup.exe
+          path: target/installer-output/*-setup.exe
           if-no-files-found: error
           retention-days: 14

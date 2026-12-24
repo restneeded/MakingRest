@@ -1,0 +1,11 @@
+Dumper-7
+=========
+
+Source: https://github.com/Encryqed/Dumper-7
+Pinned release: v7.1.0 (commit 4dafbe5487e144d7fdc85b5dae1e641995d734ec)
+Release asset: Dumper-7.dll
+
+The pinned upstream source tree and release asset contain no LICENSE, COPYING, or NOTICE
+file. The upstream project identifies itself as "SDK Generator for all Unreal Engine
+games" and attributes authorship to Fischsalat. This notice records that upstream state;
+it does not claim a license grant that upstream did not publish.

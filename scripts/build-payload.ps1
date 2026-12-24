@@ -4,9 +4,9 @@
 #                                  [-Wb <makingrest-wb.exe>] [-Version <x>]
 #                                  [-SkipDownloads] [-AllowMissing]
 #
-# Downloads are cached by archive name in -Cache and verified when pins.toml records a
-# SHA-256. Signing runs BEFORE the manifest is generated so manifest hashes describe the
-# signed bytes.
+# Downloads are cached by archive name in -Cache and always verified against the exact
+# size and SHA-256 in pins.toml. -SkipDownloads reuses extracted pin assets while refreshing
+# built content and removing retired paths. Signing runs BEFORE manifest generation.
 
 param(
     [string]$Root = (Split-Path -Parent $PSScriptRoot),
@@ -22,20 +22,27 @@ $ErrorActionPreference = 'Stop'
 if (-not $Stage) { $Stage = Join-Path $Root 'target\installer-stage\payload' }
 if (-not $Cache) { $Cache = Join-Path $Root 'target\payload-cache' }
 if (-not $Wb) { $Wb = Join-Path $Root 'target\release\makingrest-wb.exe' }
-if (-not $Version) { $Version = '1.3.5' }
+if (-not $Version) {
+    $versionLine = Select-String -Path (Join-Path $Root 'Cargo.toml') -Pattern '^version = "([^"]+)"' | Select-Object -First 1
+    if (-not $versionLine) { throw 'workspace version missing from Cargo.toml' }
+    $Version = $versionLine.Matches[0].Groups[1].Value
+}
 $pinsPath = Join-Path $Root 'payload\pins.toml'
 $sevenZip = Join-Path $env:SystemRoot 'System32\tar.exe'
 $regExe = Join-Path $env:SystemRoot 'System32\reg.exe'
 # Start from a clean stage so tools removed from the payload (REA, Node) cannot survive
 # in a reused stage folder.
-if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
+if (-not $SkipDownloads -and (Test-Path $Stage)) { Remove-Item -Recurse -Force $Stage }
 New-Item -ItemType Directory -Force $Stage, $Cache | Out-Null
+foreach ($stale in 'tools\rea', 'tools\node', 'lib\lief', 'lib\capstone', 'tools\x64dbg') {
+    Remove-Item -Recurse -Force (Join-Path $Stage $stale) -ErrorAction SilentlyContinue
+}
 
 function Step($text) { Write-Host "== $text" }
 
 # 1. Repository content (data, templates, licenses, scripts, sysroot skeleton).
 Step 'Staging repository payload content'
-foreach ($dir in 'data', 'templates', 'licenses', 'ghidra_scripts', 'patches', 'forks', 'sysroot') {
+foreach ($dir in 'data', 'templates', 'licenses', 'ghidra_scripts', 'patches', 'sysroot') {
     $from = Join-Path $Root "payload\$dir"
     if (Test-Path $from) {
         $to = Join-Path $Stage $dir
@@ -56,47 +63,78 @@ foreach ($exe in 'makingrest-wb.exe', 'makingrest-agent.exe') {
     }
 }
 $builtCheat = Join-Path $Root 'target\payload-build\cheat-engine'
-if (Test-Path $builtCheat) {
-    foreach ($sub in 'cheat-engine', 'cheat-engine-driver') {
-        $from = Join-Path $builtCheat $sub
-        if (Test-Path $from) {
-            $to = Join-Path $Stage ("tools\" + $(if ($sub -eq 'cheat-engine') { 'cheat-engine' } else { 'cheat-engine-driver' }))
-            New-Item -ItemType Directory -Force $to | Out-Null
-            Copy-Item -Recurse -Force (Join-Path $from '*') $to
-        }
-    }
-    $cheatStage = Join-Path $Stage 'tools\cheat-engine'
-    if (Test-Path $cheatStage) {
-        $drop = @(
-            'Cheat Engine.exe', 'cheatengine-i386.exe', 'cheatengine-i386.exe.sig',
-            'cheatengine-x86_64.exe', 'cheatengine-x86_64.exe.sig',
-            'cheatengine-x86_64-SSE4-AVX2.exe', 'cheatengine-x86_64-SSE4-AVX2.exe.sig',
-            'gtutorial-i386.exe', 'gtutorial-x86_64.exe', 'Tutorial-x86_64.exe',
-            'Tutorial-i386.cepack', 'unins000.exe', 'unins000.dat', 'unins000.msg',
-            'windowsrepair.exe', 'ceregreset.exe', 'Kernelmoduleunloader.exe',
-            'DotNetDataCollector32.exe', 'DotNetDataCollector64.exe', 'CheatEngine.chm',
-            'allochook-i386.dll', 'ced3d10hook.dll', 'ced3d9hook.dll', 'd3dhook.dll',
-            'libipt-32.dll', 'libmikmod32.dll', 'lua53-32.dll', 'luaclient-i386.dll',
-            'vehdebug-i386.dll', 'winhook-i386.dll', 'dbk32.cepack',
-            'tcc32-32.dll', 'tcc32-64.dll', 'tcc64-32.dll', 'tcc64-arm64.dll',
-            'tcc32-arm64.dll', 'tcc32-32-linux.dll', 'tcc32-64-linux.dll',
-            'tcc32-arm-linux.dll', 'tcc32-arm64-linux.dll', 'tcc64-32-linux.dll',
-            'tcc64-64-linux.dll', 'tcc64-arm-linux.dll', 'tcc64-arm64-linux.dll',
-            'vmdisk.img', 'vmdisk.img.sig'
-        )
-        foreach ($name in $drop) { Remove-Item -Force (Join-Path $cheatStage $name) -ErrorAction SilentlyContinue }
-        Remove-Item -Recurse -Force (Join-Path $cheatStage 'win32') -ErrorAction SilentlyContinue
-    }
+& (Join-Path $PSScriptRoot 'build-cheat-engine.ps1') -Root $Root -Out $builtCheat -Cache $Cache
+if ($LASTEXITCODE -ne 0) { throw 'build-cheat-engine failed' }
+foreach ($sub in 'cheat-engine', 'cheat-engine-driver') {
+    $from = Join-Path $builtCheat $sub
+    $to = Join-Path $Stage "tools\$sub"
+    if (Test-Path $to) { Remove-Item -Recurse -Force $to }
+    New-Item -ItemType Directory -Force $to | Out-Null
+    Copy-Item -Recurse -Force (Join-Path $from '*') $to
 }
+$cheatStage = Join-Path $Stage 'tools\cheat-engine'
+$drop = @(
+    'Cheat Engine.exe', 'cheatengine-i386.exe', 'cheatengine-i386.exe.sig',
+    'cheatengine-x86_64.exe', 'cheatengine-x86_64.exe.sig',
+    'cheatengine-x86_64-SSE4-AVX2.exe', 'cheatengine-x86_64-SSE4-AVX2.exe.sig',
+    'gtutorial-i386.exe', 'gtutorial-x86_64.exe', 'Tutorial-x86_64.exe',
+    'Tutorial-i386.cepack', 'unins000.exe', 'unins000.dat', 'unins000.msg',
+    'windowsrepair.exe', 'ceregreset.exe', 'Kernelmoduleunloader.exe',
+    'DotNetDataCollector32.exe', 'DotNetDataCollector64.exe', 'CheatEngine.chm',
+    'allochook-i386.dll', 'ced3d10hook.dll', 'ced3d9hook.dll', 'd3dhook.dll',
+    'libipt-32.dll', 'libmikmod32.dll', 'lua53-32.dll', 'luaclient-i386.dll',
+    'vehdebug-i386.dll', 'winhook-i386.dll', 'dbk32.cepack',
+    'tcc32-32.dll', 'tcc32-64.dll', 'tcc64-32.dll', 'tcc64-arm64.dll',
+    'tcc32-arm64.dll', 'tcc32-32-linux.dll', 'tcc32-64-linux.dll',
+    'tcc32-arm-linux.dll', 'tcc32-arm64-linux.dll', 'tcc64-32-linux.dll',
+    'tcc64-64-linux.dll', 'tcc64-arm-linux.dll', 'tcc64-arm64-linux.dll',
+    'vmdisk.img', 'vmdisk.img.sig', 'cheatengine-x86_64.dbg', 'MakingRestDbk.pdb', 'MakingRestDbk.cer'
+)
+foreach ($name in $drop) { Remove-Item -Force (Join-Path $cheatStage $name) -ErrorAction SilentlyContinue }
+Remove-Item -Recurse -Force (Join-Path $cheatStage 'win32') -ErrorAction SilentlyContinue
 
 # 3. Pins as JSON, then download/extract every non-built row with a URL.
 $pinsJson = & $Wb payload pins --pins $pinsPath
 if ($LASTEXITCODE -ne 0) { throw 'makingrest-wb payload pins failed' }
 $pins = $pinsJson | ConvertFrom-Json
+foreach ($id in 'makingrest-wb', 'makingrest-agent', 'dma-templates') {
+    $pin = $pins.entries.$id
+    if ($pin -and $pin.version -and $pin.version -ne $Version) {
+        throw "$id built pin version $($pin.version) does not match workspace $Version"
+    }
+}
+foreach ($prop in $pins.entries.PSObject.Properties) {
+    $pin = $prop.Value
+    if ($pin.built -or -not $pin.url) { continue }
+    if (-not $pin.sha256 -or $pin.sha256 -notmatch '^[0-9a-fA-F]{64}$') {
+        throw "$($prop.Name) download pin needs a SHA-256"
+    }
+    if ($null -eq $pin.size -or [uint64]$pin.size -le 0) {
+        throw "$($prop.Name) download pin needs an exact byte size"
+    }
+    if ($pin.url -match '(-latest(\.zip)?$|/Beta/|/refs/tags/|/master/|/main/)') {
+        throw "$($prop.Name) download URL is not immutable: $($pin.url)"
+    }
+}
 
 function Get-Sha256($path) {
     if (-not (Test-Path $path)) { return $null }
     return (Get-FileHash $path -Algorithm SHA256).Hash.ToLower()
+}
+
+function Test-DownloadCache($id, $pin, $path) {
+    if (-not (Test-Path $path)) { return $false }
+    $length = (Get-Item $path).Length
+    if ($length -ne [uint64]$pin.size) {
+        Write-Warning "$id cached archive size mismatch: expected $($pin.size), got $length"
+        return $false
+    }
+    $actual = Get-Sha256 $path
+    if ($actual -ne $pin.sha256.ToLower()) {
+        Write-Warning "$id cached archive hash mismatch: expected $($pin.sha256), got $actual"
+        return $false
+    }
+    return $true
 }
 
 function Strip-Prefix($dir, $count) {
@@ -136,13 +174,17 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
     if ($SkipDownloads) { continue }
     $archiveName = if ($pin.archive) { $pin.archive } else { Split-Path -Leaf $pin.url }
     $archive = Join-Path $Cache $archiveName
-    if (-not (Test-Path $archive)) {
+    if (-not (Test-DownloadCache $id $pin $archive)) {
+        if (Test-Path $archive) { Remove-Item -Force $archive }
         Step "Downloading $id ($archiveName)"
-        Invoke-WebRequest -Uri $pin.url -OutFile $archive -UseBasicParsing
+        $downloadArgs = @{ Uri = $pin.url; OutFile = $archive; UseBasicParsing = $true }
+        if ($pin.url -match '^https://api\.github\.com/') {
+            $downloadArgs.Headers = @{ Accept = 'application/octet-stream'; 'X-GitHub-Api-Version' = '2022-11-28' }
+        }
+        Invoke-WebRequest @downloadArgs
     }
-    if ($pin.sha256) {
-        $actual = Get-Sha256 $archive
-        if ($actual -ne $pin.sha256.ToLower()) { throw "$id archive hash mismatch: expected $($pin.sha256), got $actual" }
+    if (-not (Test-DownloadCache $id $pin $archive)) {
+        throw "$id downloaded archive size or SHA-256 mismatch"
     }
     New-Item -ItemType Directory -Force (Split-Path -Parent $target) | Out-Null
     $ext = [IO.Path]::GetExtension($archiveName).ToLower()
@@ -233,25 +275,68 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
     if ($id -eq 'jdk') {
         foreach ($rel in 'lib\src.zip', 'lib\ct.sym') { Remove-Item -Force (Join-Path $target $rel) -ErrorAction SilentlyContinue }
     }
-    if ($id -eq 'x64dbg') {
-        foreach ($rel in 'release\x32', 'release\translations', 'release\themes', 'pluginsdk') {
-            Remove-Item -Recurse -Force (Join-Path $target $rel) -ErrorAction SilentlyContinue
-        }
-    }
     if ($id -eq 'dnspyex') {
         $langs = 'cs', 'de', 'es', 'es-ES', 'fa', 'fr', 'hu', 'it', 'pt-BR', 'pt-PT', 'ru', 'tr', 'uk', 'vi', 'zh-CN'
         foreach ($lang in $langs) { Remove-Item -Recurse -Force (Join-Path $target "bin\$lang") -ErrorAction SilentlyContinue }
+        Remove-Item -Force (Join-Path $target 'dnSpy.exe') -ErrorAction SilentlyContinue
     }
 }
 
-# 4. Sysroot headers and import libs from the installed Windows SDK + MSVC tools.
+# Debug symbols are never runtime dependencies, and the harness does not use GUI-only
+# binaries. This runs after the downloads so freshly extracted tools are pruned too.
+Get-ChildItem $Stage -Recurse -File -Include *.pdb,*.dbg,*.cer -ErrorAction SilentlyContinue | Remove-Item -Force
+Remove-Item -Force (Join-Path $Stage 'tools\zircon\zircon-gui.exe') -ErrorAction SilentlyContinue
+Remove-Item -Force (Join-Path $Stage 'tools\die\die.exe') -ErrorAction SilentlyContinue
+Remove-Item -Force (Join-Path $Stage 'tools\die\diel.exe') -ErrorAction SilentlyContinue
+Remove-Item -Force (Join-Path $Stage 'tools\dnspyex\dnSpy.exe') -ErrorAction SilentlyContinue
+
+# 4. Aggregate upstream notices after pruning. Binary-only releases use the pinned
+# notices checked into payload/licenses/upstream; every downloaded row must have one.
+Step 'Checking and aggregating third-party notices'
+$licenseStage = Join-Path $Stage 'licenses'
+Copy-Item -Force (Join-Path $Root 'LICENSE') (Join-Path $licenseStage 'MakingRest-LICENSE.txt')
+Copy-Item -Force (Join-Path $Root 'NOTICE') (Join-Path $licenseStage 'MakingRest-NOTICE.txt')
+foreach ($prop in $pins.entries.PSObject.Properties) {
+    $id = $prop.Name
+    $pin = $prop.Value
+    if ($pin.built -or -not $pin.url) { continue }
+    $target = Join-Path $Stage $pin.path
+    $found = @()
+    if ((Test-Path $target) -and (Get-Item $target).PSIsContainer) {
+        $targetRoot = (Get-Item $target).FullName.TrimEnd('\')
+        $found = @(Get-ChildItem $targetRoot -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -match 'license|licence|copying|notice|eula|copyright'
+        })
+        if ($found.Count -gt 0) {
+            foreach ($file in $found) {
+                $relative = $file.FullName.Substring($targetRoot.Length).TrimStart('\')
+                $destination = Join-Path (Join-Path $licenseStage $id) $relative
+                New-Item -ItemType Directory -Force (Split-Path -Parent $destination) | Out-Null
+                Copy-Item -Force $file.FullName $destination
+            }
+        }
+    }
+    if ($found.Count -eq 0) {
+        $staticNotice = @(Get-ChildItem (Join-Path $Root 'payload\licenses\upstream') -File -Filter "$id-*" -ErrorAction SilentlyContinue)
+        if ($staticNotice.Count -eq 0 -and -not $AllowMissing) {
+            throw "$id has no redistributed license or required pinned notice"
+        }
+    }
+}
+$cheatLicense = Join-Path $Stage 'tools\cheat-engine\license.txt'
+if (Test-Path $cheatLicense) {
+    New-Item -ItemType Directory -Force (Join-Path $licenseStage 'cheat-engine') | Out-Null
+    Copy-Item -Force $cheatLicense (Join-Path $licenseStage 'cheat-engine\license.txt')
+}
+
+# 5. Sysroot headers and import libs from the installed Windows SDK + MSVC tools.
 Step 'Staging the Windows x64 sysroot'
 $sysrootOut = Join-Path $Stage 'sysroot\win-x64'
 $sysrootScript = Join-Path $PSScriptRoot 'build-sysroot.ps1'
 & (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -ExecutionPolicy Bypass -File $sysrootScript -Out $sysrootOut
 if ($LASTEXITCODE -ne 0) { throw 'build-sysroot failed' }
 
-# 5. Sign payload executables before hashing.
+# 6. Sign payload executables before hashing.
 if ($env:MAKINGREST_SIGN_COMMAND) {
     Step 'Signing payload executables'
     $candidates = @()
@@ -265,7 +350,7 @@ if ($env:MAKINGREST_SIGN_COMMAND) {
     }
 }
 
-# 6. Manifest last, so every hash describes the final staged bytes.
+# 7. Manifest last, so every hash describes the final staged bytes.
 Step 'Writing payload manifest'
 $manifestArgs = @('payload', 'manifest', '--pins', $pinsPath, '--stage', $Stage, '--out', (Join-Path $Stage 'manifest.json'), '--version', $Version)
 if ($AllowMissing) { $manifestArgs += '--allow-missing' }
