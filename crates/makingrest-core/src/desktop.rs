@@ -47,7 +47,7 @@ use makingrest_control::{
     Scope, StopSignal, TextLine, TreeLimits, UiNode, WindowInfo,
 };
 use makingrest_models::ToolSpec;
-use makingrest_perception::{Frame, pixel_diff};
+use makingrest_perception::{Cells, Frame, pixel_diff};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -145,6 +145,10 @@ const TEXT_LEAST: i32 = 64;
 /// How often `wait_for_screen` looks at the screen, which counts as still once it has not
 /// changed for one of these.
 const WAIT_POLL: Duration = Duration::from_millis(130);
+
+/// Longest the elements of a window are read for the picture that comes with a wait that
+/// timed out, when the wait has not read them itself.
+const LATE_LISTING: Duration = Duration::from_millis(150);
 /// How often a starting program is checked for its first window. Listing windows takes
 /// about a millisecond, so a short poll costs nothing and the model is told sooner.
 const WINDOW_POLL: Duration = Duration::from_millis(40);
@@ -498,8 +502,52 @@ impl Until {
     }
 }
 
-/// When a window was last read while waiting, by its id and the pixels it had.
-type Reads = Vec<(u64, u64, Instant)>;
+/// What a wait for a text, an element, or a change has done so far.
+struct Watch {
+    /// When it has to be over. Nothing is started after this, and what is known to take
+    /// longer than is left is not started either.
+    deadline: Instant,
+    /// When each window was last read, by its id and the pixels it had.
+    reads: Vec<(u64, u64, Instant)>,
+    /// Why text could not be read off the screen, if it could not.
+    unread: Option<ControlError>,
+    /// How long the last tree read took. Not every backend stops when its time is up, so
+    /// no other one is started with less time than this.
+    tree_took: Duration,
+}
+
+impl Watch {
+    fn left(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+}
+
+/// Until when text may be read off the screen, and whether this wait has read any yet. The
+/// first read is only held to starting in time, since what is on screen already should be
+/// found however short the wait. Later ones also have to be expected to end in time.
+#[derive(Debug, Clone, Copy)]
+struct ReadBy {
+    deadline: Instant,
+    read: bool,
+}
+
+/// The tree a wait last read, with what it was read for. When the wait fails, the picture
+/// shown is of the same window, whose elements then need no second read.
+struct WaitedTree {
+    window: u64,
+    pixels: u64,
+    area: Rect,
+    tree: UiNode,
+}
+
+/// How the elements are listed for the picture that comes with a wait that timed out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LateListing {
+    /// Read for no longer than `LATE_LISTING`.
+    Brief,
+    /// Not read, since this window's tree takes long and not every backend can stop early.
+    Skip,
+}
 
 /// The last frame a wait captured, with the window it is of, or None for the desktop.
 type LastFrame = Option<(Capture, Option<WindowInfo>)>;
@@ -526,8 +574,10 @@ impl Seen {
         self.window.as_ref().map(|w| w.id)
     }
 
+    /// Whether nothing visible moved between two looks. The hash alone would miss a small
+    /// spinner.
     fn same_as(&self, other: &Seen) -> bool {
-        self.hash == other.hash && self.target() == other.target()
+        self.target() == other.target() && !self.capture.frame.moved_since(&other.capture.frame)
     }
 }
 
@@ -541,6 +591,8 @@ struct Probe {
     at: Instant,
     /// None when the window could not be captured.
     hash: Option<String>,
+    /// The same screen, fine enough to tell whether something small on it moves.
+    cells: Option<Cells>,
     /// Whether an action has happened since this was taken. A probe taken before an
     /// action must never stand in for one taken after it: that would report "the screen
     /// did not change" when nobody has looked yet.
@@ -609,6 +661,14 @@ pub struct DesktopSession {
     /// it is of a window whose text is read off the screen. A `ui_tree` sent right along
     /// with that call reads this instead of capturing the same window again.
     left: Option<(Seen, Instant)>,
+    /// The tree the current call's wait last read.
+    waited_tree: Option<WaitedTree>,
+    /// Until when text may be read off the screen, during a wait.
+    read_by: Option<ReadBy>,
+    /// Seconds that reading a pixel of text takes here, going by the reads so far.
+    read_pace: f64,
+    /// Set when the current call's wait timed out, for the picture that comes with it.
+    late: Option<LateListing>,
     /// A window (None for the whole desktop) that keeps changing with nothing done to it.
     moving: Option<Option<u64>>,
     spent: Spent,
@@ -725,6 +785,10 @@ impl DesktopSession {
             settled: None,
             text: None,
             left: None,
+            waited_tree: None,
+            read_by: None,
+            read_pace: 0.0,
+            late: None,
             moving: None,
             spent: Spent::default(),
             batching: false,
@@ -1045,6 +1109,8 @@ impl DesktopSession {
             self.look_after(&mut reply, zoom);
         }
         if !self.batching {
+            self.waited_tree = None;
+            self.late = None;
             let read = self.text.as_ref().map(|t| t.window);
             self.left = self
                 .settled
@@ -1425,13 +1491,20 @@ impl DesktopSession {
     /// own.
     fn note_probe(&mut self, which: &Which, seen: &Seen) {
         let target = seen.target();
+        let cells = seen.capture.frame.cells();
         if let Some(before) = self.probe.as_ref().filter(|p| !p.stale)
             && before.target == target
             && let Some(hash) = &before.hash
         {
+            // Something large has to change for a window to count as moving, since a caret
+            // or a clock does not keep it from settling. A small spinner a wait ran into
+            // has to stop before the window counts as still again.
             if *hash != seen.hash {
                 self.moving = Some(target);
-            } else if before.at.elapsed() >= PROBE_REUSE && self.moving == Some(target) {
+            } else if before.at.elapsed() >= PROBE_REUSE
+                && self.moving == Some(target)
+                && before.cells.as_ref().is_some_and(|b| !b.differ(&cells))
+            {
                 self.moving = None;
             }
         }
@@ -1440,6 +1513,7 @@ impl DesktopSession {
             target,
             at: Instant::now(),
             hash: Some(seen.hash.clone()),
+            cells: Some(cells),
             stale: false,
             returned: None,
             answers_after: false,
@@ -1463,6 +1537,7 @@ impl DesktopSession {
             target: last.as_ref().and_then(Seen::target),
             at: Instant::now(),
             hash: last.as_ref().map(|s| s.hash.clone()),
+            cells: last.as_ref().map(|s| s.capture.frame.cells()),
             stale: false,
             returned: None,
             answers_after: true,
@@ -1478,6 +1553,8 @@ impl DesktopSession {
             kept.stale = true;
         }
         self.settled = None;
+        self.waited_tree = None;
+        self.late = None;
     }
 
     /// Sends an action through the guard. What was seen before it is out of date even if
@@ -1513,6 +1590,7 @@ impl DesktopSession {
         let mut failed = false;
         let still = loop {
             std::thread::sleep(SETTLE_POLL);
+            let looked = Instant::now();
             match self.see(which, true) {
                 Ok(seen) => {
                     failed = false;
@@ -1535,7 +1613,8 @@ impl DesktopSession {
                 .as_ref()
                 .is_some_and(|l| self.moving == Some(l.target()));
             let limit = if moving { SETTLE_MOVING } else { SETTLE_MAX };
-            if looks >= 2 && start.elapsed() + SETTLE_POLL > limit {
+            // Another look has to fit in as well, not only the wait before it.
+            if looks >= 2 && start.elapsed() + SETTLE_POLL + looked.elapsed() > limit {
                 break false;
             }
         };
@@ -1815,15 +1894,52 @@ impl DesktopSession {
             self.elements = elements.clone();
             return Ok(text.clone());
         }
-        let text = self.read_clickable(window, view)?;
-        self.listing = Some((key, text.clone(), self.elements.clone(), Instant::now()));
+        let waited = self.waited_tree.take().filter(|t| {
+            t.window == window
+                && t.pixels == key.pixels
+                && t.area == view.area
+                && (t.area.x, t.area.y) == key.origin
+                && (self.late.is_some() || !t.tree.truncated)
+        });
+        // What was read in a hurry may lack elements, so it is not kept for later.
+        let (tree, keep, cut) = match (waited, self.late) {
+            (Some(waited), _) => {
+                let cut = waited.tree.truncated;
+                (waited.tree, false, cut)
+            }
+            (None, None) => (self.guard.ui_tree(window, LISTING_LIMITS)?, true, false),
+            (None, Some(LateListing::Brief)) => {
+                let tree = self
+                    .guard
+                    .ui_tree_within(window, LISTING_LIMITS, LATE_LISTING)?;
+                let cut = tree.truncated;
+                (tree, false, cut)
+            }
+            (None, Some(LateListing::Skip)) => {
+                self.elements.clear();
+                return Ok(Some(
+                    "Its elements are not listed, since this window is slow to give them. ui_tree reads them."
+                        .into(),
+                ));
+            }
+        };
+        let mut text = self.clickable_in(window, view, &tree);
+        if keep {
+            self.listing = Some((key, text.clone(), self.elements.clone(), Instant::now()));
+        }
+        if cut {
+            let text = text.get_or_insert_default();
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str("(Not all elements were read. ui_tree with find searches them all.)");
+        }
         Ok(text)
     }
 
-    /// `list_clickable`, read from the window's tree.
-    fn read_clickable(&mut self, window: u64, view: View) -> Result<Option<String>, ControlError> {
-        let tree = self.guard.ui_tree(window, LISTING_LIMITS)?;
-        self.index_tree(window, &tree);
+    /// `list_clickable`, from the window's tree.
+    fn clickable_in(&mut self, window: u64, view: View, tree: &UiNode) -> Option<String> {
+        self.index_tree(window, tree);
         let mut lines = Vec::new();
         let mut more = 0usize;
         for (index, (_, node)) in tree.walk().into_iter().enumerate() {
@@ -1852,7 +1968,7 @@ impl DesktopSession {
             lines.push(format!("[e{}] {label} at ({x}, {y})", index + 1));
         }
         if lines.is_empty() {
-            return Ok(None);
+            return None;
         }
         let mut text = format!("Clickable here, by id or by point:\n{}", lines.join("\n"));
         if more > 0 {
@@ -1860,7 +1976,7 @@ impl DesktopSession {
                 "\n({more} more not listed. ui_tree with find searches them all.)"
             ));
         }
-        Ok(Some(text))
+        Some(text)
     }
 
     fn list_windows(&mut self) -> Result<DesktopReply, ControlError> {
@@ -2071,11 +2187,20 @@ impl DesktopSession {
         });
         let Some(until) = until else {
             let look = self.looks_at(args)?;
-            return self.wait_for_screen(&look, timeout, false);
+            let waited = self.wait_for_screen(&look, timeout, false);
+            if let Err(ControlError::Timeout(_)) = &waited {
+                self.late = Some(LateListing::Brief);
+            }
+            return waited;
         };
         let start = Instant::now();
         let mut last = None;
+        self.read_by = Some(ReadBy {
+            deadline: start + timeout,
+            read: false,
+        });
         let waited = self.watch_until(&which, &until, start, timeout, &mut last);
+        self.read_by = None;
         if waited.is_err() {
             self.settled = last.map(Seen::new);
             // A zoom is of the window the last screenshot showed, which need not be the
@@ -2149,12 +2274,19 @@ impl DesktopSession {
         timeout: Duration,
         last: &mut LastFrame,
     ) -> Result<String, ControlError> {
-        let mut reads = Reads::new();
-        let mut unread = None;
+        let mut watch = Watch {
+            deadline: start + timeout,
+            reads: Vec::new(),
+            unread: None,
+            tree_took: Duration::ZERO,
+        };
         let mut first = true;
         let mut failed = None;
+        let mut last_look = false;
         loop {
-            match self.happened(which, until, &mut reads, &mut unread, last) {
+            let looked = Instant::now();
+            let capturing = self.spent.capturing;
+            match self.happened(which, until, &mut watch, last) {
                 Ok(Some(what)) => return Ok(what),
                 Ok(None) => failed = None,
                 Err(e) if first || failed.is_some() || e == ControlError::Stopped => {
@@ -2163,13 +2295,23 @@ impl DesktopSession {
                 Err(e) => failed = Some(e),
             }
             first = false;
-            let left = timeout.saturating_sub(start.elapsed());
-            if left.is_zero() {
+            let left = watch.left();
+            // The next look is to be over by the deadline, with the reading if there is
+            // time for as much as this one did, and otherwise just the capture.
+            let capture = self.spent.capturing - capturing;
+            let look = Some(looked.elapsed()).filter(|look| *look < left);
+            let spare = left.saturating_sub(look.unwrap_or(capture));
+            if (last_look && left < WAIT_POLL) || spare.is_zero() {
+                self.late = Some(if watch.tree_took > LATE_LISTING * 2 {
+                    LateListing::Skip
+                } else {
+                    LateListing::Brief
+                });
                 // That the window could not be read says more than that time ran out.
                 if let Some(why) = failed {
                     return Err(why);
                 }
-                let unread = unread.map_or_else(String::new, |why| {
+                let unread = watch.unread.map_or_else(String::new, |why| {
                     format!(" Text drawn on the screen could not be read: {why}.")
                 });
                 return Err(ControlError::Timeout(format!(
@@ -2178,19 +2320,18 @@ impl DesktopSession {
                     timeout.as_secs_f64()
                 )));
             }
-            std::thread::sleep(WAIT_POLL.min(left));
+            last_look = spare < WAIT_POLL;
+            std::thread::sleep(WAIT_POLL.min(spare));
         }
     }
 
     /// One look at what is being waited for: what happened, or None while nothing has.
-    /// `reads` is what was read before, `unread` why text could not be, and `last` the
-    /// frame this look took of the window.
+    /// `last` is left with the frame this look took of the window.
     fn happened(
         &mut self,
         which: &Which,
         until: &Until,
-        reads: &mut Reads,
-        unread: &mut Option<ControlError>,
+        watch: &mut Watch,
         last: &mut LastFrame,
     ) -> Result<Option<String>, ControlError> {
         if let Some((region, view)) = until.region
@@ -2233,6 +2374,9 @@ impl DesktopSession {
             self.guard.front_dialog(window.id)?
         };
         for id in std::iter::once(window.id).chain(dialog) {
+            if id != window.id && watch.left().is_zero() {
+                break;
+            }
             let capture = self.take_frame(&CaptureTarget::Window(id), true)?;
             // Only what is looked at counts as changed.
             let area = capture.area;
@@ -2240,15 +2384,16 @@ impl DesktopSession {
                 .map(|p| Rect::new(p.x - area.x, p.y - area.y, p.width, p.height))
                 .and_then(|local| capture.frame.crop(local).ok())
                 .map_or_else(|| capture.frame.pixel_key(), |piece| piece.pixel_key());
-            let known = reads
+            let known = watch
+                .reads
                 .iter()
                 .any(|(w, p, at)| *w == id && *p == pixels && at.elapsed() < WAIT_REREAD);
             let found = if known {
                 Ok(None)
             } else {
-                reads.retain(|(w, ..)| *w != id);
-                reads.push((id, pixels, Instant::now()));
-                self.found_in(id, &capture, part, until, unread)
+                watch.reads.retain(|(w, ..)| *w != id);
+                watch.reads.push((id, pixels, Instant::now()));
+                self.found_in(id, &capture, part, until, watch)
             };
             if id == window.id {
                 *last = Some((capture, Some(window.clone())));
@@ -2269,23 +2414,58 @@ impl DesktopSession {
         capture: &Capture,
         part: Option<Rect>,
         until: &Until,
-        unread: &mut Option<ControlError>,
+        watch: &mut Watch,
     ) -> Result<Option<String>, ControlError> {
         // Read as deep as for a screenshot, so elements get the same ids.
         let limits = TreeLimits {
             max_value_chars: TreeLimits::default().max_value_chars,
             ..LISTING_LIMITS
         };
-        let tree = match self.guard.ui_tree(window, limits) {
-            Ok(tree) => Some(tree),
+        // A slow tree leaves time to read the text off the screen instead.
+        let time = match until.text {
+            Some(_) => watch.left() / 2,
+            None => watch.left(),
+        };
+        let too_slow = time.is_zero() || watch.tree_took > time;
+        let read = (!too_slow).then(|| {
+            let asked = Instant::now();
+            let read = self.guard.ui_tree_within(window, limits, time);
+            watch.tree_took = asked.elapsed();
+            read
+        });
+        let tree = match read {
+            None => None,
+            Some(Ok(tree)) => Some(tree),
             // Text can still be read off the screen.
-            Err(e) if e != ControlError::Stopped && until.text.is_some() => {
-                *unread = Some(e);
+            Some(Err(e)) if e != ControlError::Stopped && until.text.is_some() => {
+                watch.unread = Some(e);
                 None
             }
-            Err(e) => return Err(e),
+            Some(Err(e)) => return Err(e),
         };
-        if let Some(tree) = &tree {
+        let found = self.found_with(window, capture, part, until, watch, tree.as_ref());
+        if let Some(tree) = tree {
+            self.waited_tree = Some(WaitedTree {
+                window,
+                pixels: capture.frame.pixel_key(),
+                area: capture.area,
+                tree,
+            });
+        }
+        found
+    }
+
+    /// `found_in`, with the window's tree if it could be read.
+    fn found_with(
+        &mut self,
+        window: u64,
+        capture: &Capture,
+        part: Option<Rect>,
+        until: &Until,
+        watch: &mut Watch,
+        tree: Option<&UiNode>,
+    ) -> Result<Option<String>, ControlError> {
+        if let Some(tree) = tree {
             let there = |b: Rect| !b.is_empty() && part.is_none_or(|p| b.intersect(&p).is_some());
             // The window itself is left out: its title is not what it shows.
             let nodes = || {
@@ -2325,7 +2505,7 @@ impl DesktopSession {
         let element = until
             .element
             .as_ref()
-            .filter(|_| tree.as_ref().is_some_and(draws_itself));
+            .filter(|_| tree.is_some_and(draws_itself));
         if until.text.is_none() && element.is_none() {
             return Ok(None);
         }
@@ -2357,17 +2537,21 @@ impl DesktopSession {
         let lines = match read {
             Ok(lines) => lines,
             Err(ControlError::Stopped) => return Err(ControlError::Stopped),
+            // Text was read before, only not once more at the very end.
+            Err(ControlError::Timeout(_)) if self.read_by.is_some_and(|by| by.read) => {
+                return Ok(None);
+            }
             Err(e) => {
-                *unread = Some(e);
+                watch.unread = Some(e);
                 return Ok(None);
             }
         };
-        *unread = None;
+        watch.unread = None;
         let found = in_lines(&lines);
         let Some(found) = found else {
             return Ok(None);
         };
-        match &tree {
+        match tree {
             Some(tree) => self.index_tree(window, tree),
             None => self.elements.clear(),
         }
@@ -2375,6 +2559,41 @@ impl DesktopSession {
             self.add_text(window, line);
         }
         Ok(Some(format!("Found the text \"{found}\" on the screen")))
+    }
+
+    /// Reads text off a capture, or the `part` of it. During a wait this fails with a
+    /// timeout when there is no time for it.
+    fn text_off(
+        &mut self,
+        capture: &Capture,
+        part: Option<Rect>,
+    ) -> Result<Vec<TextLine>, ControlError> {
+        let read = part.map_or(Some(capture.area), |p| p.intersect(&capture.area));
+        let pixels = read.map_or(0.0, |r| f64::from(r.width) * f64::from(r.height));
+        if let Some(by) = self.read_by {
+            let left = by.deadline.saturating_duration_since(Instant::now());
+            let needs = if by.read {
+                pixels * self.read_pace
+            } else {
+                0.0
+            };
+            if left.is_zero() || needs > left.as_secs_f64() {
+                return Err(ControlError::Timeout(
+                    "there was no time left to read it".into(),
+                ));
+            }
+        }
+        let started = Instant::now();
+        let lines = self.guard.text_of(capture, part)?;
+        if let Some(by) = &mut self.read_by {
+            by.read = true;
+        }
+        if pixels > 0.0 {
+            // One read answered from what the backend kept does not make the next quick.
+            let pace = started.elapsed().as_secs_f64() / pixels;
+            self.read_pace = pace.max(self.read_pace / 2.0);
+        }
+        Ok(lines)
     }
 
     /// The text in one part of a captured window, a rectangle of the desktop. Only that
@@ -2392,7 +2611,7 @@ impl DesktopSession {
             part.width + 2 * across as u32,
             part.height + 2 * down as u32,
         );
-        let mut lines = self.guard.text_of(capture, Some(roomy))?;
+        let mut lines = self.text_off(capture, Some(roomy))?;
         lines.retain(|l| {
             let (x, y) = l.bounds.center();
             part.contains(x, y)
@@ -2420,7 +2639,7 @@ impl DesktopSession {
                 let mut pieced = Vec::new();
                 for (top, bottom) in parts {
                     let part = Rect::new(area.x, top, area.width, (bottom - top) as u32);
-                    let read = self.guard.text_of(capture, Some(part))?;
+                    let read = self.text_off(capture, Some(part))?;
                     pieced.extend(read.iter().cloned());
                     text.add(read);
                 }
@@ -2454,7 +2673,7 @@ impl DesktopSession {
 
     /// Every line of text in a captured window, read as one picture.
     fn all_text(&mut self, window: u64, capture: &Capture) -> Result<Vec<TextLine>, ControlError> {
-        let lines = self.guard.text_of(capture, None)?;
+        let lines = self.text_off(capture, None)?;
         self.text = Some(ScreenText {
             window,
             area: capture.area,
@@ -2534,7 +2753,11 @@ impl DesktopSession {
     ) -> Result<Duration, ControlError> {
         let mut last: Option<Seen> = None;
         let mut still_since = start;
+        // Looks in a row that could be compared, and whether there is time for no more.
+        let mut looks = 0;
+        let mut last_look = false;
         loop {
+            let looked = Instant::now();
             let error = match self.see(which, true) {
                 Ok(seen) => {
                     if !last.as_ref().is_some_and(|l| l.same_as(&seen)) {
@@ -2542,6 +2765,7 @@ impl DesktopSession {
                     }
                     self.last_hash = Some(seen.hash.clone());
                     last = Some(seen);
+                    looks += 1;
                     None
                 }
                 Err(e) if !patient || e == ControlError::Stopped => {
@@ -2550,6 +2774,7 @@ impl DesktopSession {
                 }
                 Err(e) => {
                     last = None;
+                    looks = 0;
                     Some(e)
                 }
             };
@@ -2559,16 +2784,32 @@ impl DesktopSession {
                 return Ok(still_for);
             }
             let left = timeout.saturating_sub(start.elapsed());
-            if left.is_zero() {
+            // The next look is to be over by the deadline. With only one so far it is
+            // enough that it starts before, as long as it can still show the window still.
+            let spare = match looks {
+                0 | 1 if left <= WAIT_POLL => Duration::ZERO,
+                0 | 1 => left,
+                _ => left.saturating_sub(looked.elapsed()),
+            };
+            if (last_look && left < WAIT_POLL) || spare.is_zero() {
+                let moving = self.moving;
                 self.note_settled(which, last, false);
+                let seconds = timeout.as_secs_f64();
+                let why = if looks > 1 {
+                    format!("the screen was still changing after {seconds} seconds")
+                } else {
+                    // One look does not say that anything moves.
+                    self.moving = moving;
+                    format!(
+                        "there was time to look at the screen only once in {seconds} seconds, which does not tell whether it is still"
+                    )
+                };
                 return Err(error.unwrap_or_else(|| {
-                    ControlError::Timeout(format!(
-                        "the screen was still changing after {} seconds. Take a screenshot to see what it shows",
-                        timeout.as_secs_f64()
-                    ))
+                    ControlError::Timeout(format!("{why}. Take a screenshot to see what it shows"))
                 }));
             }
-            std::thread::sleep(WAIT_POLL.min(left));
+            last_look = spare < WAIT_POLL;
+            std::thread::sleep(WAIT_POLL.min(spare));
         }
     }
 
@@ -3947,6 +4188,172 @@ mod tests {
         );
     }
 
+    /// A ring of small dots with one lit, the next one on every capture.
+    fn spinner(captures: u32, frame: &mut Frame) {
+        const RING: [(i32, i32); 8] = [
+            (0, -12),
+            (8, -8),
+            (12, 0),
+            (8, 8),
+            (0, 12),
+            (-8, 8),
+            (-12, 0),
+            (-8, -8),
+        ];
+        for (i, (x, y)) in RING.into_iter().enumerate() {
+            let shade = if i as u32 == captures % 8 { 90 } else { 200 };
+            frame.fill(
+                Rect::new(200 + x, 150 + y, 4, 4),
+                [shade, shade, shade, 255],
+            );
+        }
+    }
+
+    #[test]
+    fn a_small_animation_is_waited_out_like_a_large_one() {
+        // A button that changes its shade a little is an animation too.
+        let blinking: fn(u32, &mut Frame) = |captures, frame| {
+            let shade = 200 + 12 * (captures % 2) as u8;
+            frame.fill(Rect::new(150, 200, 60, 20), [shade, shade, shade, 255]);
+        };
+        for draw in [spinner, blinking] {
+            let (mut s, fake, _dir) = session(true);
+            fake.draw_over(draw);
+            let wait = s.call("wait_for_screen", &json!({"timeout_ms": 600}));
+            assert!(!wait.ok, "{}", wait.content);
+            assert!(wait.content.contains("still changing after 0.6 seconds"));
+            shown_with_failure(&wait);
+            // An action does not wait for it as long each time, though a look at the
+            // window gives the same coarse hash every time.
+            let first = s.probe_window(None);
+            std::thread::sleep(PROBE_REUSE);
+            assert_eq!(s.probe_window(None), first);
+            let click = s.call("click", &json!({"x": 50, "y": 60, "look": false}));
+            assert!(click.ok, "{}", click.content);
+            assert!(click.extra["timing"]["settle_ms"].as_u64() < Some(600));
+        }
+        // It is still once the spinner is gone, and not before.
+        let (mut s, fake, _dir) = session(true);
+        fake.draw_over(|captures, frame| {
+            if captures < 6 {
+                spinner(captures, frame);
+            }
+        });
+        let wait = s.call("wait_for_screen", &json!({}));
+        assert!(wait.ok, "{}", wait.content);
+        assert_eq!(fake.captures(), 7);
+    }
+
+    #[test]
+    fn static_text_and_jpeg_noise_are_still_after_two_looks() {
+        let noisy: fn(u32, &mut Frame) = |captures, frame| {
+            let quality = [75, 85, 70][captures as usize % 3];
+            *frame = Frame::from_image_bytes(&frame.to_jpeg(quality).unwrap()).unwrap();
+        };
+        for draw in [None, Some(noisy)] {
+            let (mut s, fake, _dir) = session(true);
+            assert!(s.call("type_text", &json!({"text": "all is saved"})).ok);
+            if let Some(draw) = draw {
+                fake.draw_over(draw);
+            }
+            let captures = fake.captures();
+            let wait = s.call("wait_for_screen", &json!({}));
+            assert!(wait.ok, "{}", wait.content);
+            assert_eq!(fake.captures() - captures, 2);
+        }
+    }
+
+    /// How long a call takes that shows no picture, so only waiting counts.
+    fn timed(s: &mut DesktopSession, args: Value) -> (DesktopReply, Duration) {
+        s.set_images(false);
+        let started = Instant::now();
+        let reply = s.call("wait_for_screen", &args);
+        let took = started.elapsed();
+        s.set_images(true);
+        (reply, took)
+    }
+
+    #[test]
+    fn no_capture_starts_that_cannot_end_by_the_deadline() {
+        for what in [json!({}), json!({"text": "ready"})] {
+            let (mut s, fake, _dir) = session(true);
+            fake.set_animating(true);
+            fake.slow_captures(Duration::from_millis(400));
+            let mut args = what.clone();
+            args["timeout_ms"] = json!(1100);
+            let (wait, took) = timed(&mut s, args);
+            assert!(wait.content.contains("timed out"), "{}", wait.content);
+            // At 0 and at 530 ms. A third would run from the deadline to 1500 ms.
+            assert_eq!(fake.captures(), 2, "{what}");
+            assert!(took < Duration::from_millis(1400), "{what}: {took:?}");
+        }
+        // One look is too few to say that a window moves.
+        let (mut s, fake, _dir) = session(true);
+        fake.slow_captures(Duration::from_millis(350));
+        let (wait, took) = timed(&mut s, json!({"timeout_ms": 300}));
+        assert!(
+            wait.content.contains("only once in 0.3"),
+            "{}",
+            wait.content
+        );
+        assert_eq!((fake.captures(), s.moving), (1, None));
+        assert!(took < Duration::from_millis(650), "{took:?}");
+    }
+
+    #[test]
+    fn a_wait_on_a_window_slow_to_give_its_elements_keeps_to_its_time() {
+        let second = Duration::from_secs(1);
+        // A backend that cannot stop reading: one read, and none after it. The picture
+        // lists the elements that read gave.
+        let (mut s, fake, _dir) = session(true);
+        fake.slow_trees(second, false);
+        let started = Instant::now();
+        let args = json!({"text": "ready", "timeout_ms": 300});
+        let wait = s.call("wait_for_screen", &args);
+        let took = started.elapsed();
+        shown_with_failure(&wait);
+        assert!(wait.content.contains("[e3] button"), "{}", wait.content);
+        assert!(
+            wait.content.contains("there was no time left to read it"),
+            "{}",
+            wait.content
+        );
+        assert_eq!((fake.tree_reads(), fake.text_reads().len()), (1, 0));
+        assert!(took < Duration::from_millis(1700), "{took:?}");
+        // With time left after it the text is still looked for, not the tree again.
+        let args = json!({"text": "ready", "timeout_ms": 2400});
+        let (wait, took) = timed(&mut s, args);
+        assert!(!wait.ok);
+        assert_eq!(fake.tree_reads(), 2);
+        assert!(!fake.text_reads().is_empty());
+        assert!(
+            took > Duration::from_millis(2000) && took < Duration::from_millis(2900),
+            "{took:?}"
+        );
+        // Moving, so the read is of an older frame: the picture comes without a list.
+        fake.draw_over(|captures, frame| {
+            let shade = (captures * 7) as u8;
+            frame.fill(Rect::new(150, 100, 60, 60), [shade, 0, 0, 255]);
+        });
+        let wait = s.call("wait_for_screen", &args_of("ready", 1500));
+        shown_with_failure(&wait);
+        assert!(wait.content.contains("not listed"), "{}", wait.content);
+        assert_eq!(fake.tree_reads(), 3);
+
+        // One that can stop leaves time to read the text, which is there from the start.
+        let (mut s, fake, _dir) = session_of(vec![game("Ready")], "game");
+        fake.slow_trees(second, true);
+        let wait = s.call("wait_for_screen", &args_of("ready", 600));
+        assert!(wait.ok, "{}", wait.content);
+        let (wait, took) = timed(&mut s, args_of("never", 600));
+        assert!(!wait.ok);
+        assert!(took < Duration::from_millis(900), "{took:?}");
+    }
+
+    fn args_of(text: &str, timeout: u64) -> Value {
+        json!({"text": text, "timeout_ms": timeout})
+    }
+
     #[test]
     fn a_window_that_cannot_be_captured_is_reported_at_once() {
         let (mut s, fake, _dir) = session(true);
@@ -4475,8 +4882,8 @@ mod tests {
         assert!(!wait.ok, "{}", wait.content);
         assert_eq!(
             fake.tree_reads(),
-            2,
-            "once while waiting, and once for what is shown at the end"
+            1,
+            "once while waiting, which also does for what is shown at the end"
         );
         assert!(fake.captures() >= 3);
         // An id says nothing about what is still to come.

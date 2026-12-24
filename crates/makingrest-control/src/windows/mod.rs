@@ -468,7 +468,17 @@ impl Desktop for WindowsDesktop {
 
     fn ui_tree(&mut self, window: u64, limits: TreeLimits) -> Result<UiNode, ControlError> {
         let _pixels = PhysicalPixels::enter();
-        self.uia()?.tree(hwnd(window), limits)
+        self.uia()?.tree(hwnd(window), limits, None)
+    }
+
+    fn ui_tree_within(
+        &mut self,
+        window: u64,
+        limits: TreeLimits,
+        time: std::time::Duration,
+    ) -> Result<UiNode, ControlError> {
+        let _pixels = PhysicalPixels::enter();
+        self.uia()?.tree(hwnd(window), limits, Some(time))
     }
 
     fn read_text(&mut self, frame: &crate::Frame) -> Result<Vec<crate::TextLine>, ControlError> {

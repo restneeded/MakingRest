@@ -488,10 +488,30 @@ impl Guard {
     }
 
     pub fn ui_tree(&mut self, window: u64, limits: TreeLimits) -> Result<UiNode, ControlError> {
+        self.tree_with(window, |desktop| desktop.ui_tree(window, limits))
+    }
+
+    /// `ui_tree`, cut short after `time` where the backend can do that.
+    pub fn ui_tree_within(
+        &mut self,
+        window: u64,
+        limits: TreeLimits,
+        time: Duration,
+    ) -> Result<UiNode, ControlError> {
+        self.tree_with(window, |desktop| {
+            desktop.ui_tree_within(window, limits, time)
+        })
+    }
+
+    fn tree_with(
+        &mut self,
+        window: u64,
+        read: impl FnOnce(&mut dyn Desktop) -> Result<UiNode, ControlError>,
+    ) -> Result<UiNode, ControlError> {
         self.listed = None;
         self.check_stop()?;
         let all = self.approved_window(window)?;
-        let tree = self.desktop.ui_tree(window, limits)?;
+        let tree = read(self.desktop.as_mut())?;
         self.listed = Some(Listed {
             window,
             all,

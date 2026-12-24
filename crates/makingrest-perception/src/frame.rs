@@ -532,6 +532,46 @@ impl Frame {
         Some(changed as f64 / a.len() as f64)
     }
 
+    /// The average color of every small square of the frame, for telling later whether
+    /// something small has moved since. See `Cells`.
+    pub fn cells(&self) -> Cells {
+        let mut means = Vec::new();
+        for band in self.bands() {
+            band_means(band, self.width, &mut means);
+        }
+        Cells {
+            width: self.width,
+            height: self.height,
+            means,
+        }
+    }
+
+    /// Whether something visible moved between two frames, however small: a dot of a
+    /// spinner, a caret, a control that changes its shade. This is `cells().differ(..)`
+    /// without working out more than it takes. Rows that are the same in both, which is
+    /// all of them on a still screen, are only compared.
+    pub fn moved_since(&self, before: &Frame) -> bool {
+        if (self.width, self.height) != (before.width, before.height) {
+            return true;
+        }
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        self.bands().zip(before.bands()).any(|(now, then)| {
+            if now == then {
+                return false;
+            }
+            a.clear();
+            b.clear();
+            band_means(now, self.width, &mut a);
+            band_means(then, self.width, &mut b);
+            means_differ(&a, &b)
+        })
+    }
+
+    /// The frame's bytes, `CELL` rows at a time.
+    fn bands(&self) -> std::slice::Chunks<'_, u8> {
+        self.rgba.chunks((self.width as usize * 4 * CELL).max(1))
+    }
+
     /// A hash of every pixel and the size. Equal only for identical frames.
     pub fn exact_hash(&self) -> String {
         let mut hasher = Sha256::new();
@@ -540,6 +580,60 @@ impl Frame {
         hasher.update(&self.rgba);
         hex(&hasher.finalize()[..8])
     }
+}
+
+/// Side in pixels of the squares `Cells` averages. JPEG codes a picture in blocks of the
+/// same size.
+const CELL: usize = 8;
+/// How far the average red, green, or blue of one square has to move, out of 255, to count
+/// as a change. Two pixels going from black to white are enough. Noise is not: it goes
+/// both ways inside a square and mostly evens out. JPEG keeps blue the least exactly:
+/// between two codings of small text it is up to 9 off, red 6, and green 5.
+const CELL_MOVED: [u8; 3] = [8, 6, 12];
+
+/// The average color of every 8 by 8 square of a frame.
+///
+/// It is far finer than `screen_hash`, which cannot see a spinner in a large window, and
+/// unlike a hash of the pixels it does not change with the noise of a JPEG or a capture
+/// card. It takes little over a hundredth of the frame's memory, so it can be kept in its
+/// place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cells {
+    width: u32,
+    height: u32,
+    means: Vec<[u8; 3]>,
+}
+
+impl Cells {
+    /// Whether something visible differs between the two frames these are of.
+    pub fn differ(&self, other: &Cells) -> bool {
+        (self.width, self.height) != (other.width, other.height)
+            || means_differ(&self.means, &other.means)
+    }
+}
+
+fn means_differ(a: &[[u8; 3]], b: &[[u8; 3]]) -> bool {
+    a.iter()
+        .zip(b)
+        .any(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) >= CELL_MOVED[c]))
+}
+
+/// Adds the average color of each square in a band of up to `CELL` rows. A square cut off
+/// by the frame's edge is averaged as if the rest of it were black, so the few pixels it
+/// has do not count for more than others.
+fn band_means(band: &[u8], width: u32, means: &mut Vec<[u8; 3]>) {
+    let mut sums = vec![[0u16; 4]; (width as usize).div_ceil(CELL)];
+    for row in band.chunks((width as usize * 4).max(1)) {
+        for (sum, square) in sums.iter_mut().zip(row.chunks(CELL * 4)) {
+            for pixel in square.as_chunks::<4>().0 {
+                for (sum, value) in sum.iter_mut().zip(pixel) {
+                    *sum += u16::from(*value);
+                }
+            }
+        }
+    }
+    let mean = |sum: u16| (sum / (CELL * CELL) as u16) as u8;
+    means.extend(sums.iter().map(|s| [mean(s[0]), mean(s[1]), mean(s[2])]));
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -830,6 +924,111 @@ mod tests {
         // A small frame is not reduced at all.
         let small = Frame::solid(20, 10, [1, 2, 3, 255]);
         assert_eq!(small.thumbnail(), small);
+    }
+
+    /// A dark window with lines of small text on it, which is what JPEG blurs most.
+    fn window_of_text() -> Frame {
+        let mut frame = Frame::solid(1280, 800, [24, 26, 32, 255]);
+        for line in 0..30 {
+            for letter in 0..90 {
+                let (x, y) = (40 + letter * 9, 30 + line * 22);
+                let ink = [230, 230, (90 + letter) as u8, 255];
+                frame.fill(Rect::new(x, y, 2, 12), ink);
+                frame.fill(Rect::new(x, y + (letter + line) % 11, 6, 1), ink);
+            }
+        }
+        frame
+    }
+
+    /// `moved_since`, checked to say the same as the kept averages do.
+    fn moved(now: &Frame, before: &Frame) -> bool {
+        let moved = now.moved_since(before);
+        assert_eq!(now.cells().differ(&before.cells()), moved);
+        assert_eq!(before.moved_since(now), moved);
+        moved
+    }
+
+    #[test]
+    fn a_small_spinner_moves_wherever_it_is() {
+        let base = window_of_text();
+        // The next of eight dots lights up, 6 pixels wide or only 3.
+        for (at, size) in [(0, 6), (3, 6), (5, 6), (7, 6), (4, 3), (7, 3)] {
+            let step = |lit: i32| {
+                let mut frame = base.clone();
+                for dot in 0..8 {
+                    let shade = if dot == lit { 255 } else { 70 };
+                    let place = Rect::new(900 + at + dot * 10, 500 + at, size, size);
+                    frame.fill(place, [shade, shade, shade, 255]);
+                }
+                frame
+            };
+            assert!(moved(&step(1), &step(0)), "{size} pixels at {at}");
+            assert_eq!(step(1).screen_hash(), step(0).screen_hash());
+        }
+    }
+
+    #[test]
+    fn a_control_that_blinks_a_little_moves() {
+        let base = window_of_text();
+        let button = |shade: [u8; 4]| {
+            let mut frame = base.clone();
+            frame.fill(Rect::new(901, 603, 80, 24), shade);
+            frame
+        };
+        let rest = button([60, 60, 70, 255]);
+        assert!(moved(&button([70, 70, 80, 255]), &rest), "a shade lighter");
+        assert!(moved(&button([60, 60, 84, 255]), &rest), "only bluer");
+        assert_eq!(button([70, 70, 80, 255]).screen_hash(), rest.screen_hash());
+        assert!(
+            !moved(&button([62, 62, 72, 255]), &rest),
+            "nobody sees that"
+        );
+        // A window of another size is another picture.
+        assert!(moved(
+            &base.crop(Rect::new(0, 0, 1280, 799)).unwrap(),
+            &base
+        ));
+    }
+
+    #[test]
+    fn static_text_and_its_jpeg_noise_are_still() {
+        let base = window_of_text();
+        assert!(!moved(&base.clone(), &base));
+        let coded = |frame: &Frame, quality: u8| {
+            Frame::from_image_bytes(&frame.to_jpeg(quality).unwrap()).unwrap()
+        };
+        // The same picture coded at other qualities, as a stream does from frame to frame.
+        let first = coded(&base, 80);
+        for quality in [60, 70, 75, 85, 90, 95] {
+            let next = coded(&base, quality);
+            let worst = next.rgba.iter().zip(&first.rgba);
+            let worst = worst.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(worst > 16, "pixels do change at {quality}: {worst}");
+            assert_ne!(next.pixel_key(), first.pixel_key());
+            assert!(!moved(&next, &first), "{quality}");
+            // A window cut out of a coded screen does not line up with its blocks.
+            for (x, y) in [(3, 5), (4, 4), (7, 1)] {
+                let cut = |f: &Frame| f.crop(Rect::new(x, y, 1200, 780)).unwrap();
+                assert!(!moved(&cut(&next), &cut(&first)), "{quality} at {x}, {y}");
+            }
+        }
+        // Sensor noise on every pixel, coded again.
+        let mut seed = 7u32;
+        let mut noisy = || {
+            let mut frame = base.clone();
+            for pixel in frame.rgba.as_chunks_mut::<4>().0 {
+                for value in &mut pixel[..3] {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *value = value.saturating_add((seed >> 24) as u8 % 9);
+                }
+            }
+            coded(&frame, 80)
+        };
+        assert!(!moved(&noisy(), &noisy()));
+        // A spinner is still seen through the noise.
+        let mut lit = base.clone();
+        lit.fill(Rect::new(1100, 500, 6, 6), [255, 255, 255, 255]);
+        assert!(moved(&coded(&lit, 75), &first));
     }
 
     #[test]

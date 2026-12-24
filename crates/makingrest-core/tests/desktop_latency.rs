@@ -65,6 +65,8 @@ struct Game {
     /// Loading shows only a ring of small dots with one lit, as many apps do.
     spinner: bool,
     tree_cost: Duration,
+    /// Whether a tree read stops when the caller cannot wait longer, as on Windows.
+    tree_stops: bool,
     /// The scene loading ends in, and when it does.
     next: Option<(Scene, Instant)>,
     moving_until: Option<Instant>,
@@ -81,6 +83,7 @@ impl ScriptedDesktop {
             scene: Scene::Title,
             spinner: false,
             tree_cost: TREE_COST,
+            tree_stops: false,
             next: None,
             moving_until: None,
             clicks: 0,
@@ -125,6 +128,7 @@ impl ScriptedDesktop {
             scene: g.scene,
             spinner: g.spinner,
             tree_cost: g.tree_cost,
+            tree_stops: g.tree_stops,
             next: g.next,
             moving_until: g.moving_until,
             clicks: g.clicks,
@@ -262,6 +266,23 @@ impl Desktop for ScriptedDesktop {
             enabled: true,
             ..UiNode::default()
         })
+    }
+
+    fn ui_tree_within(
+        &mut self,
+        window: u64,
+        limits: TreeLimits,
+        time: Duration,
+    ) -> Result<UiNode, ControlError> {
+        let (cost, stops) = (self.0.borrow().tree_cost, self.0.borrow().tree_stops);
+        if !stops {
+            return self.ui_tree(window, limits);
+        }
+        // The window itself is all this app has, so a read cut short gives as much.
+        self.0.borrow_mut().tree_cost = cost.min(time);
+        let tree = self.ui_tree(window, limits);
+        self.0.borrow_mut().tree_cost = cost;
+        tree
     }
 
     fn read_text(&mut self, frame: &Frame) -> Result<Vec<TextLine>, ControlError> {
@@ -653,19 +674,27 @@ fn a_small_spinner() {
 #[test]
 #[ignore = "a benchmark"]
 fn missed_waits_on_a_window_that_does_not_answer() {
+    slow_to_answer("missed waits, each tree read taking a second", false);
+}
+
+/// The same with a backend that stops reading when it is told to.
+#[test]
+#[ignore = "a benchmark"]
+fn missed_waits_on_a_window_whose_tree_read_can_stop() {
+    slow_to_answer("missed waits, tree reads of a second that can stop", true);
+}
+
+fn slow_to_answer(name: &str, stops: bool) {
     let game = ScriptedDesktop::new();
     game.0.borrow_mut().tree_cost = Duration::from_millis(1000);
+    game.0.borrow_mut().tree_stops = stops;
     let waits = [300, 1000, 3000].map(|ms| {
         call(
             "wait_for_screen",
             json!({"text": "NEVER", "timeout_ms": ms}),
         )
     });
-    run_on(
-        game,
-        "missed waits, each tree read taking a second",
-        json!(waits),
-    );
+    run_on(game, name, json!(waits));
 }
 
 #[test]
