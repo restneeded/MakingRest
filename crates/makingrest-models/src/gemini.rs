@@ -18,12 +18,17 @@ use crate::media::{mime_from_url, parse_data_url};
 use crate::registry::ProviderSettings;
 use crate::{
     Capabilities, ContentPart, LiveDelta, Message, ModelError, ModelProvider, ModelRequest,
-    ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage, tool_choice_refused,
+    ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage, thinking_mismatch,
+    tool_choice_refused,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
 const MADE_UP_ID_PREFIX: &str = "gemini_call_";
+
+/// Google's documented stand-in for a function call whose signature is lost. It costs some
+/// quality, so it is only sent after the real signatures were refused.
+const SKIP_SIGNATURE: &str = "skip_thought_signature_validator";
 
 /// Schema keywords Gemini's `parameters` field accepts.
 const SCHEMA_KEYS: &[&str] = &[
@@ -64,6 +69,8 @@ pub struct Gemini {
     capabilities: Capabilities,
     /// Send `toolConfig` with mode `ANY` when tools are on offer.
     require_tool: bool,
+    /// Gemini 3 and later refuse a function call that has no signature.
+    needs_signatures: bool,
 }
 
 impl Gemini {
@@ -93,6 +100,9 @@ impl Gemini {
             max_output_tokens: settings.max_output_tokens,
             capabilities: settings.capabilities,
             require_tool: false,
+            needs_signatures: !["gemini-1", "gemini-2"]
+                .iter()
+                .any(|old| path_model.starts_with(old)),
         }
     }
 
@@ -270,15 +280,25 @@ impl ModelProvider for Gemini {
         request: &ModelRequest,
         live: &mut dyn FnMut(LiveDelta),
     ) -> Result<ModelResponse, ModelError> {
-        let body = self.request_body(request);
-        let answer = match self.send(&body, live) {
-            Err(error) if body.get("toolConfig").is_some() && tool_choice_refused(&error) => {
-                self.require_tool = false;
-                let body = self.request_body(request);
-                self.send(&body, live)
-            }
-            other => other,
-        };
+        let mut body = self.request_body(request);
+        let mut answer = self.send(&body, live);
+        if let Err(error) = &answer
+            && body.get("toolConfig").is_some()
+            && tool_choice_refused(error)
+        {
+            self.require_tool = false;
+            body = self.request_body(request);
+            answer = self.send(&body, live);
+        }
+        // The signatures sent back no longer check out, or some are missing because old
+        // reasoning was dropped. Send this one request again without them; the next one
+        // carries them as usual.
+        if let Err(error) = &answer
+            && thinking_mismatch(error)
+            && strip_signatures(&mut body, self.needs_signatures)
+        {
+            answer = self.send(&body, live);
+        }
         answer.map_err(|e| match e {
             ModelError::Rejected(m) => ModelError::Rejected(self.http.scrub(&m)),
             other => other,
@@ -307,6 +327,38 @@ impl Gemini {
         };
         parse_response(&reply)
     }
+}
+
+/// Removes the thoughts and signatures from every earlier reply, which keeps its text and
+/// function calls. With `placeholder`, the first call of each reply gets
+/// `SKIP_SIGNATURE`, the only call of a step that needs a signature. Returns whether
+/// anything changed.
+fn strip_signatures(body: &mut Value, placeholder: bool) -> bool {
+    let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for content in contents.iter_mut().filter(|c| c["role"] == "model") {
+        let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let before = parts.clone();
+        for part in parts.iter_mut().filter_map(Value::as_object_mut) {
+            part.remove("thoughtSignature");
+        }
+        // A signature can come on a text part of its own, which is empty without it.
+        parts.retain(|part| part["thought"] != true && part["text"] != "");
+        if parts.is_empty() {
+            parts.push(json!({ "text": "(no reply)" }));
+        }
+        if placeholder
+            && let Some(call) = parts.iter_mut().find(|p| p.get("functionCall").is_some())
+        {
+            call["thoughtSignature"] = json!(SKIP_SIGNATURE);
+        }
+        changed |= *parts != before;
+    }
+    changed
 }
 
 /// A streamed `generateContent` reply put back together into the JSON a plain request
@@ -508,6 +560,7 @@ mod tests {
     use crate::ToolSpec;
     use crate::registry::ProviderKind;
     use crate::testutil::{dead_address, serve};
+    use std::time::Duration;
 
     fn provider(base: &str) -> Gemini {
         Gemini::new(
@@ -650,6 +703,134 @@ mod tests {
                 .get("id")
                 .is_none()
         );
+    }
+
+    /// A conversation with an image, one reply that thought and called two tools, and
+    /// their results. Without `parts` the reply has lost its reasoning.
+    fn signed_request(parts: Option<&Value>) -> ModelRequest {
+        let call = |id: &str, path: &str| ToolCall {
+            id: id.into(),
+            name: "read_file".into(),
+            arguments: json!({ "path": path }).to_string(),
+        };
+        ModelRequest {
+            messages: vec![
+                Message::user_with_images("look", vec!["data:image/png;base64,iVBO".into()]),
+                Message::assistant(
+                    Some("Reading both.".into()),
+                    vec![call("gemini_call_0", "a"), call("gemini_call_1", "b")],
+                )
+                .with_reasoning(parts.map(|parts| Reasoning {
+                    format: ReasoningFormat::Gemini,
+                    text: Some("Hm.".into()),
+                    blocks: parts.as_array().unwrap().clone(),
+                })),
+                Message::tool_result("gemini_call_0", "A"),
+                Message::tool_result("gemini_call_1", "B"),
+            ],
+            tools: tools(),
+        }
+    }
+
+    fn signed_parts() -> Value {
+        json!([
+            {"text": "Hm.", "thought": true},
+            {"text": "Reading both."},
+            {"functionCall": {"name": "read_file", "args": {"path": "a"}}, "thoughtSignature": "sig-1"},
+            {"functionCall": {"name": "read_file", "args": {"path": "b"}}},
+            {"text": "", "thoughtSignature": "sig-2"}
+        ])
+    }
+
+    fn refusal(message: &str) -> String {
+        json!({"error": {"code": 400, "message": message, "status": "INVALID_ARGUMENT"}})
+            .to_string()
+    }
+
+    fn done() -> String {
+        json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "done"}]}, "finishReason": "STOP"}]})
+            .to_string()
+    }
+
+    #[test]
+    fn refused_signatures_are_left_out_and_the_request_tried_once_more() {
+        let with_placeholder = json!([
+            {"text": "Reading both."},
+            {"functionCall": {"name": "read_file", "args": {"path": "a"}}, "thoughtSignature": SKIP_SIGNATURE},
+            {"functionCall": {"name": "read_file", "args": {"path": "b"}}}
+        ]);
+        let mut bare = with_placeholder.clone();
+        bare[1].as_object_mut().unwrap().remove("thoughtSignature");
+        let signed = signed_parts();
+        // Gemini 3 needs a signature on the first call of a step, and Gemini 2.5 does not.
+        for (model, parts, error, expected) in [
+            (
+                "gemini-3-pro",
+                Some(&signed),
+                "Corrupted thought signature.",
+                &with_placeholder,
+            ),
+            (
+                "gemini-2.5-pro",
+                Some(&signed),
+                "Thought signature is not valid",
+                &bare,
+            ),
+            (
+                "gemini-3-pro",
+                None,
+                "Function call is missing a thought_signature in functionCall parts.",
+                &with_placeholder,
+            ),
+        ] {
+            let (base, seen) = serve(vec![(400, refusal(error)), (200, done()), (200, done())]);
+            let s = ProviderSettings::new("gemini", ProviderKind::Gemini, &base).with_key("k");
+            let mut p = Gemini::new(model, s);
+            let request = signed_request(parts);
+            assert_eq!(p.complete(&request).unwrap().message.text(), "done");
+
+            let first = seen.recv().unwrap().body;
+            assert_eq!(&first["contents"][1]["parts"], parts.unwrap_or(&bare));
+            let second = seen.recv().unwrap().body;
+            assert_eq!(&second["contents"][1]["parts"], expected, "{model}");
+            // The image, the tool results, and the tools are the same.
+            assert_eq!(second["contents"][0], first["contents"][0]);
+            assert_eq!(second["contents"][2], first["contents"][2]);
+            assert_eq!(second["tools"], first["tools"]);
+
+            // The next request carries its signatures as before.
+            p.complete(&request).unwrap();
+            assert_eq!(seen.recv().unwrap().body, first);
+        }
+    }
+
+    #[test]
+    fn signatures_are_dropped_at_most_once_and_only_when_they_were_refused() {
+        // Each server has answers left over, so a request too many would be counted.
+        let attempts = |status: u16, message: &str| {
+            let error = refusal(message);
+            let (base, seen) = serve(vec![
+                (status, error.clone()),
+                (status, error),
+                (200, done()),
+            ]);
+            provider(&base)
+                .complete(&signed_request(Some(&signed_parts())))
+                .unwrap_err();
+            std::iter::from_fn(|| seen.recv_timeout(Duration::from_millis(200)).ok()).count()
+        };
+        for (status, message) in [
+            (401, "API key not valid"),
+            (429, "Resource has been exhausted"),
+            (400, "The input token count exceeds the maximum"),
+            (400, "Invalid function name: signature_scan"),
+            (400, "Thinking level is not supported for this model."),
+            (503, "Thought signature service is overloaded"),
+        ] {
+            assert_eq!(attempts(status, message), 1, "{message}");
+        }
+        // The second refusal is the answer.
+        assert_eq!(attempts(400, "Corrupted thought signature."), 2);
     }
 
     #[test]

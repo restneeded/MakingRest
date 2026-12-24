@@ -22,7 +22,7 @@ use crate::registry::ProviderSettings;
 use crate::{
     Capabilities, Claude, ClaudeThinking, ContentPart, Effort, LiveDelta, Message, ModelError,
     ModelProvider, ModelRequest, ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage,
-    tool_choice_refused,
+    thinking_mismatch, tool_choice_refused,
 };
 use serde_json::{Map, Value, json};
 
@@ -291,20 +291,6 @@ impl Anthropic {
         } else {
             self.http.post_json(&self.url, body)
         }
-    }
-}
-
-/// The 400 Claude gives when a thinking block sent back is bound to a different
-/// conversation or model.
-fn thinking_mismatch(error: &ModelError) -> bool {
-    match error {
-        ModelError::Http {
-            status: 400, body, ..
-        } => {
-            let body = body.to_ascii_lowercase();
-            body.contains("thinking") && body.contains("signature")
-        }
-        _ => false,
     }
 }
 

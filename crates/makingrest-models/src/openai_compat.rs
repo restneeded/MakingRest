@@ -14,7 +14,8 @@ use crate::http::{HeaderValue, Http, Secret, merge_extra};
 use crate::registry::{ProviderKind, ProviderSettings, ReasoningPassback};
 use crate::{
     Capabilities, ContentPart, Effort, LiveDelta, Message, ModelError, ModelProvider, ModelRequest,
-    ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage, tool_choice_refused,
+    ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage, thinking_mismatch,
+    tool_choice_refused,
 };
 use serde_json::{Map, Value, json};
 
@@ -152,25 +153,38 @@ impl ModelProvider for OpenAiCompatible {
         live: &mut dyn FnMut(LiveDelta),
     ) -> Result<ModelResponse, ModelError> {
         let mut tries = 0;
+        let mut without_reasoning = false;
         let answer = loop {
             tries += 1;
-            let body = self.request_body(request);
+            let mut body = self.request_body(request);
+            if without_reasoning {
+                strip_reasoning(&mut body);
+            }
             match self.send(&body, live) {
                 // This server does not take the usage request on a stream, or a tool
                 // choice. Stop sending it and go again.
                 Err(error)
-                    if tries < 3
+                    if tries < 4
                         && body.get("stream_options").is_some()
                         && refused(&error, "stream_options") =>
                 {
                     self.stream_usage = false;
                 }
                 Err(error)
-                    if tries < 3
+                    if tries < 4
                         && body.get("tool_choice").is_some()
                         && tool_choice_refused(&error) =>
                 {
                     self.require_tool = false;
+                }
+                // The reasoning sent back no longer matches the conversation. Send this
+                // one request again without it; the next one carries it as usual.
+                Err(error)
+                    if !without_reasoning
+                        && carries_reasoning(&body)
+                        && thinking_mismatch(&error) =>
+                {
+                    without_reasoning = true;
                 }
                 other => break other,
             }
@@ -214,6 +228,31 @@ fn refused(error: &ModelError, word: &str) -> bool {
         } => body.to_ascii_lowercase().contains(word),
         ModelError::Rejected(message) => message.to_ascii_lowercase().contains(word),
         _ => false,
+    }
+}
+
+/// The message fields reasoning goes back in.
+const REASONING_FIELDS: [&str; 2] = ["reasoning_details", "reasoning_content"];
+
+fn carries_reasoning(body: &Value) -> bool {
+    body["messages"].as_array().is_some_and(|messages| {
+        messages
+            .iter()
+            .any(|m| REASONING_FIELDS.iter().any(|field| m.get(field).is_some()))
+    })
+}
+
+/// Removes the reasoning from every earlier reply. Text, tool calls, and images stay.
+/// Plain reasoning text goes too, since a gateway in front of Claude turns it into a
+/// thinking block with no signature, which is refused just the same.
+fn strip_reasoning(body: &mut Value) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for message in messages.iter_mut().filter_map(Value::as_object_mut) {
+        for field in REASONING_FIELDS {
+            message.remove(field);
+        }
     }
 }
 
@@ -677,6 +716,7 @@ mod tests {
     use super::*;
     use crate::ToolSpec;
     use crate::testutil::{dead_address, serve};
+    use std::time::Duration;
 
     fn settings(provider: &str, base_url: &str) -> ProviderSettings {
         ProviderSettings::new(provider, ProviderKind::OpenAiCompat, base_url).with_key("test-key")
@@ -910,6 +950,138 @@ mod tests {
         assert_eq!(m[3]["reasoning_details"], json!([signed, sealed]));
         // The latest reply goes back whole.
         assert_eq!(m[5]["reasoning_details"], json!([plain]));
+    }
+
+    /// A conversation with an image, one signed reply that called a tool, and its result.
+    fn signed_request(details: Value) -> ModelRequest {
+        let mut request = sample_request();
+        request.messages[2].content = vec![ContentPart::Text("Reading it.".into())];
+        request.messages[2].reasoning = Some(Reasoning {
+            format: ReasoningFormat::OpenAiCompat,
+            text: Some("Need a.".into()),
+            blocks: details.as_array().unwrap().clone(),
+        });
+        request
+    }
+
+    /// The error OpenRouter answers with when the upstream provider gives a 400.
+    fn upstream_error(provider: &str, message: &str) -> String {
+        let raw = json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}});
+        json!({"error": {
+            "message": "Provider returned error",
+            "code": 400,
+            "metadata": {"raw": raw.to_string(), "provider_name": provider},
+        }})
+        .to_string()
+    }
+
+    fn claude_details() -> Value {
+        json!([{"type": "reasoning.text", "text": "Need a.", "signature": "sig", "format": "anthropic-claude-v1", "index": 0}])
+    }
+
+    const CLAUDE_MISMATCH: &str = "messages.1.content.0: Invalid `signature` in `thinking` block";
+
+    #[test]
+    fn openrouter_reasoning_refused_upstream_is_left_out_and_tried_once_more() {
+        let gemini = json!([
+            {"type": "reasoning.text", "text": "Need a.", "format": "google-gemini-v1", "index": 0},
+            {"type": "reasoning.encrypted", "data": "c2ln", "id": "call_a", "format": "google-gemini-v1", "index": 1}
+        ]);
+        for (details, error) in [
+            (
+                claude_details(),
+                upstream_error("Anthropic", CLAUDE_MISMATCH),
+            ),
+            (
+                gemini,
+                upstream_error("Google AI Studio", "Corrupted thought signature."),
+            ),
+        ] {
+            let (base, seen) = serve(vec![(400, error), (200, tool_reply()), (200, tool_reply())]);
+            let mut provider = OpenAiCompatible::new("m", settings("openrouter", &base));
+            let request = signed_request(details.clone());
+            let reply = provider.complete(&request).unwrap();
+            assert_eq!(reply.message.tool_calls[0].name, "write_file");
+
+            let mut first = seen.recv().unwrap().body;
+            assert_eq!(first["messages"][2]["reasoning_details"], details);
+            let second = seen.recv().unwrap().body;
+            // Only the reasoning is gone: text, tool calls, images, and tools are the same.
+            first["messages"][2]
+                .as_object_mut()
+                .unwrap()
+                .remove("reasoning_details");
+            assert_eq!(second, first);
+            assert_eq!(second["messages"][2]["content"], "Reading it.");
+            assert_eq!(second["messages"][2]["tool_calls"][0]["id"], "call_a");
+            assert_eq!(second["messages"][1]["content"][1]["type"], "image_url");
+
+            // The next request carries its reasoning as before.
+            provider.complete(&request).unwrap();
+            let third = seen.recv().unwrap().body;
+            assert_eq!(third["messages"][2]["reasoning_details"], details);
+        }
+    }
+
+    #[test]
+    fn a_refusal_inside_a_stream_is_tried_again_without_the_reasoning() {
+        let error: Value =
+            serde_json::from_str(&upstream_error("Anthropic", CLAUDE_MISMATCH)).unwrap();
+        let (base, seen) = serve(vec![(200, chunks(&[error])), (200, tool_reply())]);
+        streaming("openrouter", &base)
+            .complete(&signed_request(claude_details()))
+            .unwrap();
+        assert!(carries_reasoning(&seen.recv().unwrap().body));
+        assert!(!carries_reasoning(&seen.recv().unwrap().body));
+    }
+
+    #[test]
+    fn plain_reasoning_content_is_left_out_only_after_a_signature_error() {
+        let mismatch = upstream_error("Anthropic", CLAUDE_MISMATCH);
+        let (base, seen) = serve(vec![(400, mismatch), (200, tool_reply())]);
+        let mut s = settings("gateway", &base);
+        s.reasoning_passback = ReasoningPassback::Content;
+        OpenAiCompatible::new("m", s)
+            .complete(&signed_request(json!([])))
+            .unwrap();
+        let first = seen.recv().unwrap().body;
+        assert_eq!(first["messages"][2]["reasoning_content"], "Need a.");
+        assert!(!carries_reasoning(&seen.recv().unwrap().body));
+    }
+
+    #[test]
+    fn reasoning_is_dropped_at_most_once_and_only_when_it_was_refused() {
+        // Each server has answers left over, so a request too many would be counted.
+        let attempts = |status: u16, error: String, request: &ModelRequest| {
+            let (base, seen) = serve(vec![
+                (status, error.clone()),
+                (status, error),
+                (200, tool_reply()),
+            ]);
+            let mut provider = OpenAiCompatible::new("m", settings("openrouter", &base));
+            provider.complete(request).unwrap_err();
+            std::iter::from_fn(|| seen.recv_timeout(Duration::from_millis(200)).ok()).count()
+        };
+        let signed = signed_request(claude_details());
+        for (status, message) in [
+            (401, "No auth credentials found"),
+            (429, "Rate limit exceeded"),
+            (400, "prompt is too long: 210000 tokens > 200000 maximum"),
+            (
+                400,
+                "tools.0.custom.name: `signature_scan` is not a valid tool name",
+            ),
+            (400, "Thinking may not be enabled with these settings."),
+            (503, CLAUDE_MISMATCH),
+        ] {
+            let error = upstream_error("Anthropic", message);
+            assert_eq!(attempts(status, error, &signed), 1, "{message}");
+        }
+        // The second refusal is the answer.
+        let mismatch = upstream_error("Anthropic", CLAUDE_MISMATCH);
+        assert_eq!(attempts(400, mismatch.clone(), &signed), 2);
+        // With no reasoning to leave out, sending the same thing again gains nothing.
+        assert_eq!(attempts(400, mismatch, &sample_request()), 1);
     }
 
     #[test]

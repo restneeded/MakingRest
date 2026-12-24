@@ -10117,7 +10117,7 @@ fn trimmed(message: &Message) -> Option<Vec<ContentPart>> {
 /// the characters freed, 0 when nothing changed. Reasoning from the first changed message
 /// on is dropped, for the reason `prune_screenshots` gives, except in the last
 /// `TRIM_KEEP_REASONING` messages. A provider that refuses what is kept gets the request
-/// again without it (see `thinking_mismatch` in the Anthropic adapter).
+/// again without it (see `thinking_mismatch` in makingrest-models).
 fn trim_output(messages: &mut [Message], min_chars: usize) -> usize {
     let end = messages.len().saturating_sub(TRIM_KEEP_RECENT);
     // The system message and the goal stay as they are.
