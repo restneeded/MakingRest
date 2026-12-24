@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "node --test src/menu-geometry.test.ts",
+    "test": "node --test src/menu-geometry.test.ts src/run-state.test.ts",
     "tauri": "tauri"
   },
   "dependencies": {

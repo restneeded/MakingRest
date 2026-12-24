@@ -388,7 +388,8 @@ struct ResumeArgs {
     /// that limit.
     #[arg(long)]
     max_steps: Option<u32>,
-    /// New time budget for the whole run, counting the time already spent.
+    /// New time budget for the whole run, counting the time already spent. Needed when the
+    /// run has used up its stored one.
     #[arg(long, value_parser = parse_duration)]
     max_time: Option<Duration>,
     #[arg(long)]
@@ -447,6 +448,9 @@ struct SayArgs {
     /// already used. Needed when the run has used up its limit.
     #[arg(long)]
     max_steps: Option<u32>,
+    /// New time budget for the whole run when the message continues it.
+    #[arg(long, value_parser = parse_duration)]
+    max_time: Option<Duration>,
     #[arg(long)]
     state_dir: Option<PathBuf>,
     #[arg(long)]
@@ -1510,8 +1514,46 @@ fn print_outcome(report: &SupervisedReport, run_id: &str, max_steps: u32) -> Exi
             EXIT_USER_STOPPED
         }
     };
-    println!("continue it with: makingrest resume --run {run_id}");
+    // A run out of steps or time only ends again under the same limit.
+    let limit = match &report.outcome {
+        Outcome::StepBudgetExhausted => format!(" --max-steps <more than {steps}>"),
+        Outcome::WallClockExhausted => {
+            format!(" --max-time <more than {}s>", report.elapsed.as_secs())
+        }
+        _ => String::new(),
+    };
+    println!("continue it with: makingrest resume --run {run_id}{limit}");
     ExitCode::from(code)
+}
+
+/// Why a run cannot go on under the limits it would be resumed with, or None when it can.
+/// Both limits count the whole run, so one that is used up would end it again at once. The
+/// person names the larger one; it is never raised for them.
+fn spent_budget_refusal(
+    run: &str,
+    used: &usage::RunMetrics,
+    contract: &GoalContract,
+    max_steps: Option<u32>,
+    max_time: Option<Duration>,
+) -> Option<String> {
+    let steps = max_steps.unwrap_or(contract.max_steps);
+    let secs = max_time.map_or(contract.max_wall_secs, |d| d.as_secs());
+    let spent = used.spent(steps, secs)?;
+    let mut why = Vec::new();
+    let mut flags = String::new();
+    if spent.steps {
+        why.push(format!("{} steps of a limit of {steps}", used.steps));
+        flags.push_str(&format!(" --max-steps <more than {}>", used.steps));
+    }
+    if spent.time {
+        let active = used.active_ms / 1000;
+        why.push(format!("{active}s of a time limit of {secs}s"));
+        flags.push_str(&format!(" --max-time <more than {active}s>"));
+    }
+    Some(format!(
+        "run `{run}` has used {}. The limits count the whole run, so it needs a larger one to go on:{flags}",
+        why.join(" and ")
+    ))
 }
 
 fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
@@ -1917,8 +1959,40 @@ fn token_line(stats: &usage::TokenStats) -> String {
     line
 }
 
+/// One line about what the whole run did: calls, conversation resets, handoffs, and the
+/// time it worked.
+fn metrics_line(m: &usage::RunMetrics) -> String {
+    let part = |delegated: u64| match delegated {
+        0 => String::new(),
+        n => format!(" ({n} by executors)"),
+    };
+    let mut line = format!(
+        "calls: {} model{}, {} tool{}; {} compaction{}",
+        m.model_calls,
+        part(m.delegated_model_calls),
+        m.tool_calls,
+        part(m.delegated_tool_calls),
+        m.compactions,
+        if m.compactions == 1 { "" } else { "s" },
+    );
+    if m.delegated_runs > 0 {
+        line.push_str(&format!(", {} executor runs", m.delegated_runs));
+    }
+    if m.sessions > 1 {
+        line.push_str(&format!(", {} sessions", m.sessions));
+    }
+    let secs = m.active_ms / 1000;
+    line.push_str(&match (secs / 3600, secs / 60 % 60, secs % 60) {
+        (0, 0, s) => format!("; active {s}s"),
+        (0, min, s) => format!("; active {min}m {s}s"),
+        (h, min, _) => format!("; active {h}h {min}m"),
+    });
+    line
+}
+
 fn print_tokens(state_dir: &Path, run_id: &str) {
     let events = read_events(&paths::events_path(state_dir, run_id)).unwrap_or_default();
+    println!("{}", metrics_line(&usage::metrics_from_events(&events)));
     let mut stats = usage::stats_from_events(&events);
     let roles = usage::role_totals(&events);
     if roles.len() > 1 {
@@ -1961,6 +2035,27 @@ fn cmd_say(args: SayArgs) -> Result<ExitCode, String> {
             state_dir.display()
         ));
     }
+    // Said before the message is queued, so saying it again with a limit does not leave the
+    // run two copies of it.
+    let goals = state_dir.join(GOALS_DB);
+    if !args.no_resume && !inbox::is_live(&run_dir) && goals.is_file() {
+        let record = TaskStore::open(&goals)
+            .and_then(|tasks| tasks.run(&args.run))
+            .map_err(|e| e.to_string())?;
+        if let Some(record) = record {
+            let events = read_events(&paths::events_path(&state_dir, &args.run))
+                .map_err(|e| e.to_string())?;
+            if let Some(refusal) = spent_budget_refusal(
+                &args.run,
+                &usage::metrics_from_events(&events),
+                &record.contract,
+                args.max_steps,
+                args.max_time,
+            ) {
+                return Err(format!("{refusal}. The message was not sent"));
+            }
+        }
+    }
     inbox::push(&run_dir, &args.message.join(" "))?;
     if inbox::is_live(&run_dir) {
         println!(
@@ -1988,7 +2083,7 @@ fn cmd_say(args: SayArgs) -> Result<ExitCode, String> {
         api_key_env: None,
         config: None,
         max_steps: args.max_steps,
-        max_time: None,
+        max_time: args.max_time,
         compact_at: None,
         allow_control: false,
         no_allow_control: false,
@@ -2279,6 +2374,16 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
             args.run
         ));
     }
+    let events = read_events(&log_path).map_err(|e| e.to_string())?;
+    if let Some(refusal) = spent_budget_refusal(
+        &args.run,
+        &usage::metrics_from_events(&events),
+        &record.contract,
+        args.max_steps,
+        args.max_time,
+    ) {
+        return Err(refusal);
+    }
     settings.run_dir = Some(run_dir.clone());
     settings.binary_db = Some(state_dir.join("binary.db"));
     let profile_changed =
@@ -2353,7 +2458,6 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
         .ok_or_else(|| {
             "this run has no stored model. Pass --model <provider>:<model>".to_string()
         })?;
-    let events = read_events(&log_path).map_err(|e| e.to_string())?;
     let parsed = parse_model_spec(&spec)?;
     // A fake script does not look at the conversation, so it has to skip the replies the
     // run already used.
@@ -3331,6 +3435,7 @@ mod tests {
                 no_resume,
                 model: None,
                 max_steps: None,
+                max_time: None,
                 state_dir: Some(state.path().to_path_buf()),
                 quiet: true,
             })
@@ -3353,10 +3458,62 @@ mod tests {
             no_resume: true,
             model: None,
             max_steps: None,
+            max_time: None,
             state_dir: Some(state.path().to_path_buf()),
             quiet: true,
         });
         assert!(missing.is_err());
+    }
+
+    #[test]
+    fn a_spent_limit_is_refused_until_the_person_names_a_larger_one() {
+        let contract = GoalContract::new("g", 50, 1800);
+        let used = usage::RunMetrics {
+            steps: 50,
+            active_ms: 90_000,
+            ..Default::default()
+        };
+        let refusal = |steps, time| spent_budget_refusal("r", &used, &contract, steps, time);
+        let why = refusal(None, None).unwrap();
+        assert!(why.contains("50 steps of a limit of 50"), "{why}");
+        assert!(why.contains("--max-steps <more than 50>"), "{why}");
+        assert!(!why.contains("--max-time"), "{why}");
+        // The limit counts the whole run, so the steps already used are not a new budget.
+        assert!(refusal(Some(50), None).is_some());
+        assert_eq!(refusal(Some(51), None), None);
+        // A larger step limit does not stand in for spent time.
+        let late = refusal(Some(80), Some(Duration::from_secs(90))).unwrap();
+        assert!(late.contains("--max-time <more than 90s>"), "{late}");
+        assert!(!late.contains("--max-steps"), "{late}");
+    }
+
+    #[test]
+    fn a_runs_metrics_read_well() {
+        let mut m = usage::RunMetrics {
+            steps: 4,
+            model_calls: 4,
+            tool_calls: 7,
+            compactions: 1,
+            sessions: 1,
+            active_ms: 42_900,
+            ..Default::default()
+        };
+        assert_eq!(
+            metrics_line(&m),
+            "calls: 4 model, 7 tool; 1 compaction; active 42s"
+        );
+        m.model_calls = 90;
+        m.delegated_model_calls = 60;
+        m.tool_calls = 200;
+        m.delegated_tool_calls = 180;
+        m.compactions = 0;
+        m.delegated_runs = 3;
+        m.sessions = 2;
+        m.active_ms = 3_725_000;
+        assert_eq!(
+            metrics_line(&m),
+            "calls: 90 model (60 by executors), 200 tool (180 by executors); 0 compactions, 3 executor runs, 2 sessions; active 1h 2m"
+        );
     }
 
     #[test]

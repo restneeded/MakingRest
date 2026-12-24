@@ -5,7 +5,7 @@
 
 use base64::Engine;
 use makingrest_core::eventlog::{Event, EventKind, read_events_page, read_events_tail};
-use makingrest_core::usage::{RoleTokens, TokenStats};
+use makingrest_core::usage::{RoleTokens, RunMetrics, TokenStats};
 use makingrest_core::{draft, inbox, paths};
 use makingrest_goal::{RunStatus, TaskStatus, TaskStore};
 use makingrest_memory::{
@@ -347,8 +347,11 @@ pub struct ResumeRequest {
     /// control it had.
     pub allow_control: bool,
     pub no_allow_control: bool,
-    /// Step limit for the resumed session. Empty keeps the run's stored limit.
+    /// New step limit for the whole run, counting the steps already used. Empty keeps the
+    /// run's stored limit.
     pub max_steps: Option<u32>,
+    /// New time limit for the whole run, such as 2h, counting the time already spent.
+    pub max_time: Option<String>,
 }
 
 /// Reads an image for a thumbnail in the window. Refuses files that are not images or
@@ -410,7 +413,32 @@ pub fn resume_args(req: &ResumeRequest) -> Result<Vec<String>, String> {
         args.push("--max-steps".into());
         args.push(steps.to_string());
     }
+    if let Some(time) = filled(&req.max_time) {
+        args.push("--max-time".into());
+        args.push(time.into());
+    }
     Ok(args)
+}
+
+/// Why a stopped run cannot be continued as asked: it has used up a limit, which counts
+/// the whole run, and the request names no larger one. The CLI refuses the same; asked
+/// here first, a message is not left queued for a run that did not go on.
+pub fn spent_budget_refusal(summary: &RunSummary, req: &ResumeRequest) -> Option<String> {
+    let steps = req.max_steps.or(summary.max_steps)?;
+    // A new time limit is text the CLI reads, and it says so when that is too small.
+    let secs = match filled(&req.max_time) {
+        Some(_) => u64::MAX,
+        None => summary.max_wall_secs?,
+    };
+    let spent = summary.metrics.spent(steps, secs)?;
+    Some(if spent.steps {
+        format!(
+            "This run has used {} steps, and its limit of {steps} counts the whole run. Set a higher step limit to continue it.",
+            summary.metrics.steps
+        )
+    } else {
+        "This run has used up its time limit, which counts the whole run. Set a longer time limit to continue it.".into()
+    })
 }
 
 /// The run id from the CLI's first lines of output: `run <id>` for a new run and
@@ -528,6 +556,9 @@ pub struct RunSummary {
     /// running, interrupted, verified, finished, needs_review, stopped, stuck, failed, or
     /// the Phase 1 end reason for runs without a task store record.
     pub status: String,
+    /// Why the run last ended, such as step_budget, which `status` only calls stopped.
+    /// None while it goes, after a kill, and once it has been resumed.
+    pub end: Option<String>,
     pub detail: Option<String>,
     pub model: String,
     pub workdir: String,
@@ -539,8 +570,12 @@ pub struct RunSummary {
     pub checks_total: usize,
     pub checks_passed: usize,
     pub resumable: bool,
-    /// The run's step limit, counted per session.
+    /// The run's step limit, counted over all its sessions.
     pub max_steps: Option<u32>,
+    /// The run's time limit in seconds, counted over all its sessions.
+    pub max_wall_secs: Option<u64>,
+    /// Calls, resets, handoffs, and time for the whole run, executors included.
+    pub metrics: RunMetrics,
     /// A process is running this run: one the app started, or one from the command line.
     pub live: bool,
     /// Tokens spent so far and how full the conversation is.
@@ -825,6 +860,7 @@ struct LogFacts {
     last_event_ms: u64,
     tokens: TokenStats,
     roles: Vec<RoleTokens>,
+    metrics: RunMetrics,
 }
 
 /// Each log's reader, by path, with what it has read so far.
@@ -913,6 +949,8 @@ struct FactsReader {
     ended: Option<Event>,
     steps: u64,
     tool_calls: u64,
+    /// Tool calls its executors made, counted like its own without being parsed.
+    executor_tool_calls: u64,
     last_ms: u64,
     usage: makingrest_core::usage::UsageFold,
     facts: LogFacts,
@@ -936,6 +974,7 @@ impl FactsReader {
             ended: None,
             steps: 0,
             tool_calls: 0,
+            executor_tool_calls: 0,
             last_ms: 0,
             usage: Default::default(),
             facts: LogFacts::default(),
@@ -943,10 +982,11 @@ impl FactsReader {
     }
 
     fn read_on(&mut self, stamp: Option<(u64, u128)>) {
-        let mut tool_calls = 0u64;
+        let (mut tool_calls, mut executor_tool_calls) = (0u64, 0u64);
         // Only what the summary needs is parsed: a step's reply for its tokens, the
-        // start, resume, and end, memory injections, compactions, and an executor's
-        // start, replies, and the planner's answers to it. Tool calls are only counted.
+        // start, resume, and end, failed model calls, which use up a step, memory
+        // injections, compactions, and an executor's start, replies, compactions, and the
+        // planner's answers to it. Tool calls are only counted.
         let (mut started, mut ended) = (self.started.take(), self.ended.take());
         let (mut steps, mut last_ms) = (self.steps, self.last_ms);
         let usage = &mut self.usage;
@@ -955,6 +995,8 @@ impl FactsReader {
             |outer, inner| {
                 if outer == "tool_call" {
                     tool_calls += 1;
+                } else if outer == "executor" && inner == "tool_call" {
+                    executor_tool_calls += 1;
                 }
                 matches!(
                     outer,
@@ -962,6 +1004,7 @@ impl FactsReader {
                         | "run_resumed"
                         | "run_ended"
                         | "model_message"
+                        | "model_error"
                         | "memory"
                         | "compaction"
                         | "requirements"
@@ -969,7 +1012,12 @@ impl FactsReader {
                 ) || (outer == "executor"
                     && matches!(
                         inner,
-                        "run_started" | "model_message" | "advice" | "plan" | "run_ended"
+                        "run_started"
+                            | "model_message"
+                            | "advice"
+                            | "compaction"
+                            | "plan"
+                            | "run_ended"
                     ))
             },
             |event| {
@@ -1003,6 +1051,8 @@ impl FactsReader {
                 match event.kind {
                     EventKind::RunStarted if started.is_none() => started = Some(event),
                     EventKind::RunEnded => ended = Some(event),
+                    // Resumed since, so how it ended before is no longer how it stands.
+                    EventKind::RunResumed => ended = None,
                     EventKind::ModelMessage => steps += 1,
                     EventKind::Plan => *plan = Some(event),
                     _ => {}
@@ -1011,6 +1061,7 @@ impl FactsReader {
         );
         (self.started, self.ended, self.steps, self.last_ms) = (started, ended, steps, last_ms);
         self.tool_calls += tool_calls;
+        self.executor_tool_calls += executor_tool_calls;
         self.stamp = stamp;
         self.facts = LogFacts {
             started: self.started.clone(),
@@ -1021,6 +1072,11 @@ impl FactsReader {
             last_event_ms: self.last_ms.max(stamp.map_or(0, |(_, m)| m as u64)),
             tokens: self.usage.stats(),
             roles: self.usage.roles(),
+            metrics: RunMetrics {
+                tool_calls: self.tool_calls + self.executor_tool_calls,
+                delegated_tool_calls: self.executor_tool_calls,
+                ..self.usage.metrics()
+            },
         };
     }
 }
@@ -1051,6 +1107,10 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
         id: id.to_string(),
         goal: field("goal"),
         status: String::new(),
+        end: ended
+            .filter(|_| !live)
+            .and_then(|e| e.data["end"].as_str())
+            .map(str::to_string),
         detail: None,
         model: field("model"),
         workdir: field("workdir"),
@@ -1066,6 +1126,8 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
             .count(),
         resumable: false,
         max_steps: None,
+        max_wall_secs: None,
+        metrics: facts.metrics,
         live,
         tokens: facts.tokens,
         executor: started
@@ -1111,6 +1173,7 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
             // A finished run can be resumed too, to carry it on.
             summary.resumable = !live;
             summary.max_steps = Some(record.contract.max_steps);
+            summary.max_wall_secs = Some(record.contract.max_wall_secs);
             if let Some(workbench) = record.settings.get("workbench") {
                 summary.workbench_mode = workbench["mode"].as_str().map(str::to_string);
                 summary.menu_template = workbench["menu_template"].as_str().map(str::to_string);
@@ -2218,7 +2281,113 @@ mod tests {
             })
             .is_err()
         );
+        let longer = resume_args(&ResumeRequest {
+            run: "20261207T143100Z-3f2a".into(),
+            max_time: Some(" 2h ".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(&longer[longer.len() - 2..], ["--max-time", "2h"]);
+        // Left out, neither limit is touched.
+        let keep = resume_args(&ResumeRequest {
+            run: "20261207T143100Z-3f2a".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!keep.iter().any(|a| a.starts_with("--max")), "{keep:?}");
     }
+
+    #[test]
+    fn a_run_out_of_steps_says_so_and_needs_a_larger_limit_to_go_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let id = "20261207T143100Z-3f32";
+        let events = paths::events_path(state, id);
+        fs::create_dir_all(events.parent().unwrap()).unwrap();
+        let x = |seq: u64, kind: &str, data: Value| json!({"seq": seq, "at_ms": seq * 1000, "kind": "executor", "data": {"executor": 1, "kind": kind, "data": data}});
+        let mut lines = vec![
+            json!({"seq": 0, "at_ms": 0, "kind": "run_started", "data": {"goal": "g", "model": "m"}}),
+            json!({"seq": 1, "at_ms": 1000, "kind": "model_message", "data": {"step": 1}}),
+            json!({"seq": 2, "at_ms": 2000, "kind": "tool_call", "data": {"step": 1, "id": "a", "name": "delegate"}}),
+            x(3, "run_started", json!({"model": "e"})),
+            x(4, "model_message", json!({"step": 1})),
+            x(5, "tool_call", json!({"step": 1, "id": "b"})),
+            x(6, "tool_call", json!({"step": 1, "id": "c"})),
+            json!({"seq": 7, "at_ms": 7000, "kind": "compaction", "data": {"step": 1, "after_tokens": 5}}),
+            // The second step was used by a model call that failed.
+            json!({"seq": 8, "at_ms": 8000, "kind": "model_error", "data": {"step": 2, "message": "busy"}}),
+            json!({"seq": 9, "at_ms": 9000, "kind": "run_ended", "data": {"end": "step_budget", "steps": 2}}),
+        ];
+        // Written as the log writes them: the kinds are read by where they are on a line.
+        let write = |lines: &[Value]| {
+            let line = |l: &Value| {
+                let event: Event = serde_json::from_value(l.clone()).unwrap();
+                format!("{}\n", serde_json::to_string(&event).unwrap())
+            };
+            fs::write(&events, lines.iter().map(line).collect::<String>()).unwrap();
+        };
+        // Opened before the log is there, or the store would rebuild the run from it.
+        let mut tasks = TaskStore::open(&state.join(GOALS_DB)).unwrap();
+        write(&lines);
+        let contract = makingrest_goal::GoalContract::new("g", 2, 60);
+        tasks
+            .create_run(id, &contract, state, "p", "fake", &json!({}))
+            .unwrap();
+        tasks.set_run_status(id, RunStatus::Stopped, None).unwrap();
+
+        let summary = summarize(state, id, Some(&tasks), false);
+        // The stored status is only `stopped`; the end says why.
+        assert_eq!(summary.status, "stopped");
+        assert_eq!(summary.end.as_deref(), Some("step_budget"));
+        assert_eq!(
+            (summary.max_steps, summary.max_wall_secs),
+            (Some(2), Some(60))
+        );
+        assert_eq!(
+            summary.metrics,
+            RunMetrics {
+                steps: 2,
+                model_calls: 2,
+                delegated_model_calls: 1,
+                tool_calls: 3,
+                delegated_tool_calls: 2,
+                compactions: 1,
+                delegated_runs: 1,
+                sessions: 1,
+                active_ms: 9000,
+            }
+        );
+        let ask = |max_steps, max_time: Option<&str>| {
+            spent_budget_refusal(
+                &summary,
+                &ResumeRequest {
+                    run: id.into(),
+                    max_steps,
+                    max_time: max_time.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(ask(None, None).unwrap().contains("has used 2 steps"));
+        assert!(ask(Some(2), None).is_some());
+        assert!(ask(None, Some("2h")).is_some(), "time is not steps");
+        assert_eq!(ask(Some(3), None), None);
+
+        // Resumed, how it ended before is no longer how it stands, and the totals go on.
+        lines.push(json!({"seq": 10, "at_ms": 900_000, "kind": "run_resumed", "data": {"session": 2, "steps": 2}}));
+        lines.push(
+            json!({"seq": 11, "at_ms": 901_000, "kind": "model_message", "data": {"step": 3}}),
+        );
+        write(&lines);
+        let on = summarize(state, id, Some(&tasks), true);
+        assert_eq!(on.end, None);
+        assert_eq!(
+            (on.metrics.steps, on.metrics.sessions, on.metrics.active_ms),
+            (3, 2, 10_000)
+        );
+        assert_eq!((on.metrics.tool_calls, on.metrics.compactions), (3, 1));
+    }
+
     #[test]
     fn resume_can_turn_control_off() {
         let off = resume_args(&ResumeRequest {

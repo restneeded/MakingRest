@@ -1,5 +1,6 @@
 // Typed wrappers for the commands in src/commands.rs.
 import { invoke } from "@tauri-apps/api/core";
+import type { Budget, RunMetrics } from "./run-state.ts";
 
 export interface Overview { version: string; state_dir: string; cli: string | null; desktop_dir: string; platform: string; }
 export interface TokenStats {
@@ -34,7 +35,11 @@ export interface RunSummary {
   id: string; goal: string; status: string; detail: string | null; model: string; workdir: string;
   project: string | null; started_ms: number; last_event_ms: number; steps: number; tool_calls: number;
   checks_total: number; checks_passed: number; resumable: boolean; live: boolean;
-  max_steps: number | null;
+  /** Why it last ended, such as step_budget, which `status` only calls stopped. */
+  end: string | null;
+  /** Both limits count the whole run, over all its sessions. */
+  max_steps: number | null; max_wall_secs: number | null;
+  metrics: RunMetrics;
   tokens: TokenStats;
   /** The executor model, when the run's model plans and hands the work to it. */
   executor: string | null;
@@ -293,12 +298,13 @@ export const api = {
   screenshot: (id: string, name: string, maxWidth?: number) => invoke<string>("screenshot", { id, name, maxWidth }),
   start: (request: StartRequest) => invoke<string>("start_run", { request }),
   // control: true turns the mouse and keyboard on, false turns them off, null keeps
-  // what the run had.
-  resume: (run: string, control: boolean | null, maxSteps?: number) =>
-    invoke<string>("resume_run", { request: { run, allow_control: control === true, no_allow_control: control === false, max_steps: maxSteps } }),
-  /** With `executor`, the message goes to that executor of the planner's run. */
-  send: (id: string, text: string, executor?: number) =>
-    invoke<SendResult>("send_message", { id, text, executor: executor ?? null }),
+  // what the run had. A limit left out of `budget` stays as it was.
+  resume: (run: string, control: boolean | null, budget: Budget = {}) =>
+    invoke<string>("resume_run", { request: { run, allow_control: control === true, no_allow_control: control === false, max_steps: budget.maxSteps, max_time: budget.maxTime } }),
+  /** With `executor`, the message goes to that executor of the planner's run. `budget` is
+   *  the new limits of a run that is not going and is continued with the message. */
+  send: (id: string, text: string, executor?: number, budget: Budget = {}) =>
+    invoke<SendResult>("send_message", { id, text, executor: executor ?? null, maxSteps: budget.maxSteps ?? null, maxTime: budget.maxTime ?? null }),
   imagePreview: (path: string) => invoke<string>("image_preview", { path }),
   /** Changes the executor model of a planner's run: now when it is going, else for its resume. */
   setExecutor: (id: string, model: string) => invoke<string>("set_executor", { id, model }),

@@ -88,9 +88,10 @@ export function costText(t: { requests: number; cost_micros?: number; unpriced?:
   return unpriced > 0 ? `at least ${money}` : money;
 }
 
-export function status(text: string): HTMLElement {
+/** A status in its color. `label` is what it says when that is more than the status name. */
+export function status(text: string, label?: string): HTMLElement {
   const cls = text.replace(/[^a-z_]/g, "");
-  return h(`span.status.${cls || "unknown"}`, text.replace(/_/g, " "));
+  return h(`span.status.${cls || "unknown"}`, label ?? text.replace(/_/g, " "));
 }
 
 let toastTimer = 0;

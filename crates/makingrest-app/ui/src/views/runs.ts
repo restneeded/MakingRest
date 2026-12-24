@@ -1,9 +1,16 @@
 import { api, RunSummary } from "../api";
 import { h, clear, status, short, when, errorText, count, costText, toast } from "../dom";
+import { runLabel, spentLimits } from "../run-state.ts";
 import type { App } from "../main";
 
 type Filter = "all" | "active" | "attention" | "done";
 const ATTENTION = ["needs_review", "stuck", "failed", "stopped", "interrupted", "not ended"];
+
+/** What a run that is not done needs to go on. */
+function resumeNote(r: RunSummary): string {
+  const spent = spentLimits(r);
+  return spent.steps ? "needs a new step limit" : spent.time ? "needs a new time limit" : "can resume";
+}
 
 /** Tokens burned, with how full the conversation is underneath. A run that handed work
  *  to an executor counts both models. */
@@ -70,7 +77,7 @@ export function runsView(app: App): HTMLElement {
         h("td", String(r.steps)),
         tokenCell(r),
         memoryCell(r),
-        h("td", status(isActive(r) ? "running" : r.status), r.resumable && !isActive(r) && r.status !== "finished" && r.status !== "verified" ? h("span.sub", "can resume") : null),
+        h("td", status(isActive(r) ? "running" : r.status, runLabel(r)), r.resumable && !isActive(r) && r.status !== "finished" && r.status !== "verified" ? h("span.sub", resumeNote(r)) : null),
         h("td.actions", h("button.btn.btn-quiet.btn-small.row-delete", {
           type: "button",
           disabled: isActive(r),

@@ -8,6 +8,7 @@
 // links to the chats it started.
 import type { DraftView, PlanStep, RunEvent } from "../api";
 import { h, clear, short, duration, count, dollars } from "../dom";
+import { endLabel } from "../run-state.ts";
 
 /** Reads the whole of a long tool result when its call is opened; the run view sets it.
  *  A page of events carries only the start of each result, so a long run's output is
@@ -383,7 +384,7 @@ export class Timeline {
         const good = d.end === "verified" || d.end === "finished";
         // One that needs a person's look did not fail, but belongs with what to look at.
         const cls = good ? ".good" : d.end === "needs_review" ? ".problem" : ".bad.problem";
-        return this.row(e, "milestone", cls, `${this.nested ? "Executor run" : "Run"} ended: ${String(d.end || "").replace(/_/g, " ")}`,
+        return this.row(e, "milestone", cls, `${this.nested ? "Executor run" : "Run"} ended: ${endLabel(String(d.end || "")).toLowerCase()}`,
           h("div.text", `${d.steps ?? 0} steps, ${d.tool_calls ?? 0} tool calls${d.detail ? `. ${d.detail}` : ""}`));
       }
       case "model_error":
@@ -731,7 +732,7 @@ export class Timeline {
 
   private paintHandoff(handoff: Handoff) {
     const steps = handoff.timeline.lastStep;
-    const state = handoff.end ? handoff.end.replace(/_/g, " ") : "working";
+    const state = handoff.end ? endLabel(handoff.end).toLowerCase() : "working";
     const bad = !!handoff.end && handoff.end !== "verified" && handoff.end !== "finished";
     handoff.el.classList.toggle("bad", bad);
     handoff.el.classList.toggle("problem", bad);
