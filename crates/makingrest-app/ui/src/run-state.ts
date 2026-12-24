@@ -105,14 +105,22 @@ export function resumeBudget(s: Limits, stepsText: string, timeText: string): { 
   return { budget };
 }
 
+/** A count over the whole run, naming the executors' part when they had one. */
+function withExecutors(all: number, delegated: number, unit = ""): string {
+  return all.toLocaleString("en-US") + unit + (delegated ? ` (${delegated.toLocaleString("en-US")} by executors)` : "");
+}
+
+/** The run's tool calls for its top bar: the planner's and its executors' together. */
+export function toolCallTotal(m: RunMetrics): string {
+  return withExecutors(m.tool_calls, m.delegated_tool_calls, " tool calls");
+}
+
 /** The rows of the Usage tab that count what the run did. */
 export function metricRows(m: RunMetrics | undefined): [string, string][] {
   if (!m) return [];
-  const calls = (all: number, delegated: number) =>
-    all.toLocaleString("en-US") + (delegated ? ` (${delegated.toLocaleString("en-US")} by executors)` : "");
   const rows: [string, string][] = [
-    ["Model calls", calls(m.model_calls, m.delegated_model_calls)],
-    ["Tool calls", calls(m.tool_calls, m.delegated_tool_calls)],
+    ["Model calls", withExecutors(m.model_calls, m.delegated_model_calls)],
+    ["Tool calls", withExecutors(m.tool_calls, m.delegated_tool_calls)],
     ["Compactions", String(m.compactions)],
   ];
   if (m.delegated_runs) rows.push(["Executor runs", String(m.delegated_runs)]);

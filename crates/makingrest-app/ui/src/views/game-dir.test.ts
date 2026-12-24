@@ -1,4 +1,5 @@
-// The game folder on the New run and run pages, on the backend of the ?mock=1 preview.
+// The game folder on the New run and run pages, and the run page's tool call counts, on the
+// backend of the ?mock=1 preview.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
@@ -107,6 +108,18 @@ test("run details name the game folder, when there is one", async () => {
   const without = await stoppedRun(null);
   assert.doesNotMatch(without.meta, /Game folder/);
   assert.equal(without.box.value, "");
+});
+
+test("the top bar and the end of the run say whose tool calls they count", async () => {
+  answers = {};
+  // No executor is in the events shown, as when a long run opens at its newest part, so
+  // only the metrics tell of them.
+  const { page } = await open((app) => runView(app, "demo-spent"));
+  assert.match(page.textContent, /420 tool calls \(359 by executors\)/);
+  assert.match(page.textContent, /50 steps, 61 tool calls by the planner/);
+
+  const alone = await open((app) => runView(app, "demo-run"));
+  assert.match(alone.page.textContent, /2 steps \u00b7 1 tool calls \u00b7/);
 });
 
 test("a run that is going does not offer another game folder", async () => {

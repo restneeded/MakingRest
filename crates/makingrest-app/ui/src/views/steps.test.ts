@@ -108,6 +108,19 @@ test("a foreground executor that died is ended by the planner's next step or a r
   }
 });
 
+test("the end of a run says whose tool calls it counts, once it has executors", () => {
+  const { steps, chats } = view();
+  for (const e of run.events) steps.add(e);
+  const last = (el: any) => (el as FakeElement).all("ev").at(-1)!.textContent;
+  assert.match(last(steps.el), /7 steps, 7 tool calls by the planner$/);
+  // An executor's own end counts its own calls.
+  assert.match(last(chats), /1 tool calls$/);
+
+  const alone = view().steps;
+  alone.add({ seq: 0, at_ms: 0, kind: "run_ended", data: { end: "verified", steps: 2, tool_calls: 1 } });
+  assert.match(last(alone.el), /2 steps, 1 tool calls$/);
+});
+
 test("starting over forgets the jobs of before", () => {
   const { steps } = view();
   for (const e of run.events.slice(0, ends(4))) steps.add(e);

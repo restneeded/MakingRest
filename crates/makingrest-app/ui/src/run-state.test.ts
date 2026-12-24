@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { changedGameDir, endLabel, metricRows, parseTime, resumeBudget, runLabel, spentLimits, type RunMetrics } from "./run-state.ts";
+import { changedGameDir, endLabel, metricRows, parseTime, resumeBudget, runLabel, spentLimits, toolCallTotal, type RunMetrics } from "./run-state.ts";
 
 const metrics = (over: Partial<RunMetrics> = {}): RunMetrics => ({
   steps: 50, model_calls: 50, delegated_model_calls: 0, tool_calls: 61, delegated_tool_calls: 0,
@@ -61,6 +61,11 @@ test("a run out of time needs a longer limit, and more steps do not stand in for
   assert.deepEqual(resumeBudget(s, "", "2m"), { budget: { maxTime: "2m" } });
   assert.equal(parseTime("90"), 90);
   assert.equal(parseTime("soon"), null);
+});
+
+test("the tool calls of the whole run name the executors' part, when there is one", () => {
+  assert.equal(toolCallTotal(metrics()), "61 tool calls");
+  assert.equal(toolCallTotal(metrics({ tool_calls: 10, delegated_tool_calls: 4 })), "10 tool calls (4 by executors)");
 });
 
 test("the metrics show calls, compactions, executor runs, sessions, and active time", () => {

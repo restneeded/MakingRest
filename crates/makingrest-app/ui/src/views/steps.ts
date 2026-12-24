@@ -188,6 +188,9 @@ export class Timeline {
   lastStep = 0;
   /** The plan as the newest plan event has it, when the run has one. */
   plan: PlanStep[] | null = null;
+  /** Whether executors made some of the run's tool calls. The run view sets it, since a long
+   *  run opened at its newest part does not load the executors that ended before it. */
+  delegated = false;
 
   private filter: "all" | "steps" | "problems" = "steps";
   /** Set while a long run's history is read in. Executor chats are then neither measured
@@ -406,8 +409,10 @@ export class Timeline {
         const good = d.end === "verified" || d.end === "finished";
         // One that needs a person's look did not fail, but belongs with what to look at.
         const cls = good ? ".good" : d.end === "needs_review" ? ".problem" : ".bad.problem";
+        // The log counts the planner's own calls here; the top bar counts the whole run's.
+        const whose = !this.nested && (this.delegated || this.handoffs.size) ? " by the planner" : "";
         return this.row(e, "milestone", cls, `${this.nested ? "Executor run" : "Run"} ended: ${endLabel(String(d.end || "")).toLowerCase()}`,
-          h("div.text", `${d.steps ?? 0} steps, ${d.tool_calls ?? 0} tool calls${d.detail ? `. ${d.detail}` : ""}`));
+          h("div.text", `${d.steps ?? 0} steps, ${d.tool_calls ?? 0} tool calls${whose}${d.detail ? `. ${d.detail}` : ""}`));
       }
       case "model_error":
         return this.row(e, "runtime", d.retrying ? ".bad" : ".bad.problem",
