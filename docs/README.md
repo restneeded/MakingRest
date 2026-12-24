@@ -1,6 +1,7 @@
 # Documentation
 
 - [Using MakingRest](usage.md): commands, checks, desktop control, and settings
+- [Configuration](config.md): `config.toml`, environment variables, and exit codes
 - [Model providers](providers.md): choosing a model, keys, and prices
 - [Cheat memory](cheat-memory.md): what is remembered about games
 
