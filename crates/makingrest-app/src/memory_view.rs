@@ -6,8 +6,7 @@
 use crate::backend::{MemoryOut, open_memory, project_names};
 use makingrest_bindb::BinaryDb;
 use makingrest_core::eventlog::{EventKind, scan_events};
-use makingrest_core::paths;
-use makingrest_core::supervisor::bare_task;
+use makingrest_core::{bare_task, paths};
 use makingrest_memory::{
     CardLayout, CardSection, GAME_BRIEF_TOKENS, GameBrief, GamePatch, GameProfile, GameRecipe,
     GameSummary, GameTarget, InjectionPhase, MemoryStore, PlatformTag, ReTarget, RecordId,

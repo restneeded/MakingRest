@@ -42,7 +42,7 @@ use crate::inbox;
 use crate::memory_glue::{
     self, ACTION_CHARS, BRIEF_RECORDS, CARRY_HEADER, CARRY_HEADER_EMPTY, CARRY_TOKENS,
     CaptureState, CarryInput, Ctx, GOAL_RECORDS, GOAL_TOKENS, LEARNED_AFTER, MemoryCapture,
-    ModelReflector, PULL_RECORDS, PULL_TOKENS, STEP_RECORDS, TOUCHED_STEPS, carry_block,
+    ModelReflector, PULL_RECORDS, PULL_TOKENS, STEP_RECORDS, TOUCHED_STEPS, bare_task, carry_block,
     curate_checkpoint, curate_run_end, injected_event, memory_note,
 };
 use crate::parallel::{
@@ -309,28 +309,6 @@ fn goal_area(goal: &str) -> Vec<String> {
         }
     }
     Vec::new()
-}
-
-/// A handoff's task without what the runtime added to it: the team brief and the area.
-pub fn bare_task(task: &str) -> &str {
-    let cut = [
-        "\n\nThis is one part of a larger goal",
-        "\n\nThe team:",
-        "\n\nThis step's area",
-        "\n\nYou own only",
-        "\n\nAbout the project, for every executor",
-        "\n\nWhy this step, and how it fits",
-        "\n\nYour plan for this step",
-        "\n\nYour area is",
-        "\n\nThis is part of phase",
-        "\n\nWhy this work, and how it fits",
-        "\n\nYour plan, in order",
-    ]
-    .iter()
-    .filter_map(|m| task.find(m))
-    .min()
-    .unwrap_or(task.len());
-    &task[..cut]
 }
 
 /// Characters of the plan's brief kept and sent to each executor.
