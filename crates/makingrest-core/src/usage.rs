@@ -256,6 +256,38 @@ pub fn stats_from_events(events: &[Event]) -> TokenStats {
     fold.stats()
 }
 
+/// What a run has done so far, across all its sessions, read from its log. Kept beside
+/// the token totals so a run that takes more calls, resets, or time than it used to shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct RunMetrics {
+    /// Steps used by the whole run, which is what its step limit is measured against. A
+    /// step whose model call failed counts, so this can be more than the replies.
+    pub steps: u64,
+    /// Model replies, the executors' and the planner's answers to them included.
+    pub model_calls: u64,
+    /// The part of `model_calls` executors made.
+    pub delegated_model_calls: u64,
+    /// Tool calls, the executors' included.
+    pub tool_calls: u64,
+    /// The part of `tool_calls` executors made.
+    pub delegated_tool_calls: u64,
+    /// Conversation resets, the executors' included.
+    pub compactions: u64,
+    /// Executor runs started.
+    pub delegated_runs: u64,
+    /// 1 for the first run, plus one per resume.
+    pub sessions: u64,
+    /// Time spent working. The gaps between sessions do not count, as for the time limit.
+    pub active_ms: u64,
+}
+
+/// What a run's log says it did.
+pub fn metrics_from_events(events: &[Event]) -> RunMetrics {
+    let mut fold = UsageFold::default();
+    events.iter().for_each(|e| fold.add(e));
+    fold.metrics()
+}
+
 /// The `end` label of a run's log, or None while it goes, after a kill, and once it has
 /// been resumed.
 pub fn last_end(events: &[Event]) -> Option<&str> {
@@ -283,6 +315,90 @@ pub fn end_label(end: &str) -> String {
     .to_string()
 }
 
+/// Which of a run's limits leave it nothing to do, given what it has used. Both count the
+/// whole run, so resuming it under a spent limit would only end it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpentBudget {
+    pub steps: bool,
+    pub time: bool,
+}
+
+impl RunMetrics {
+    /// None when a run with these limits can go on.
+    pub fn spent(&self, max_steps: u32, max_wall_secs: u64) -> Option<SpentBudget> {
+        let spent = SpentBudget {
+            steps: self.steps >= u64::from(max_steps),
+            time: self.active_ms >= max_wall_secs.saturating_mul(1000),
+        };
+        (spent.steps || spent.time).then_some(spent)
+    }
+}
+
+/// Follows the sessions and steps of a run for `RunMetrics`.
+#[derive(Debug, Clone, Default)]
+struct MetricsFold {
+    seen: RunMetrics,
+    /// When the current session started.
+    session_start: Option<u64>,
+    /// Time spent in the sessions before it.
+    earlier_ms: u64,
+    last_ms: u64,
+}
+
+impl MetricsFold {
+    fn add(&mut self, event: &Event) {
+        let d = &event.data;
+        // The person accepting a run is no part of a session, however long after it came.
+        if d.get("accepted_by").is_some() {
+            return;
+        }
+        let m = &mut self.seen;
+        if let Some(step) = number(d, "step") {
+            m.steps = m.steps.max(step);
+        }
+        match event.kind {
+            EventKind::RunStarted | EventKind::RunResumed => {
+                if let Some(start) = self.session_start {
+                    self.earlier_ms += self.last_ms.saturating_sub(start);
+                }
+                self.session_start = Some(event.at_ms);
+                m.sessions += 1;
+            }
+            EventKind::ModelMessage => m.model_calls += 1,
+            EventKind::Requirements if d["replied"] == true => m.model_calls += 1,
+            EventKind::ToolCall => m.tool_calls += 1,
+            EventKind::Compaction => m.compactions += 1,
+            // Only the inner kind is needed, so its data is not copied out.
+            EventKind::Executor => match d["kind"].as_str().unwrap_or("") {
+                "run_started" => m.delegated_runs += 1,
+                "model_message" => {
+                    m.model_calls += 1;
+                    m.delegated_model_calls += 1;
+                }
+                "tool_call" => {
+                    m.tool_calls += 1;
+                    m.delegated_tool_calls += 1;
+                }
+                "compaction" => m.compactions += 1,
+                "advice" if d["data"]["usage"].is_object() => m.model_calls += 1,
+                _ => {}
+            },
+            _ => {}
+        }
+        self.last_ms = event.at_ms;
+    }
+
+    fn metrics(&self) -> RunMetrics {
+        let session = self
+            .session_start
+            .map_or(0, |start| self.last_ms.saturating_sub(start));
+        RunMetrics {
+            active_ms: self.earlier_ms + session,
+            ..self.seen
+        }
+    }
+}
+
 /// Whose spend a role entry is, before it is known whether the run handed work off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Spender {
@@ -303,10 +419,12 @@ pub struct UsageFold {
     executor_models: Vec<(u32, String)>,
     delegated: bool,
     roles: Vec<(Spender, String, TokenTotals)>,
+    metrics: MetricsFold,
 }
 
 impl UsageFold {
     pub fn add(&mut self, event: &Event) {
+        self.metrics.add(event);
         let d = &event.data;
         match event.kind {
             EventKind::RunStarted => {
@@ -426,6 +544,11 @@ impl UsageFold {
 
     pub fn stats(&self) -> TokenStats {
         self.stats
+    }
+
+    /// What the events taken in so far say the run did.
+    pub fn metrics(&self) -> RunMetrics {
+        self.metrics.metrics()
     }
 
     /// As `role_totals` gives them. The run's own spend is named once it is known
@@ -700,6 +823,80 @@ mod tests {
         assert_eq!(totals_from_events(&events).input, 200);
         assert_eq!(stats_from_events(&events).totals.input, 200);
         assert_eq!(role_totals(&events)[0].totals.requests, 2);
+        let metrics = metrics_from_events(&events);
+        assert_eq!((metrics.model_calls, metrics.steps), (2, 1));
+        assert_eq!(metrics.active_ms, 2_000);
+    }
+
+    #[test]
+    fn metrics_count_the_whole_run_and_leave_out_the_gaps_between_sessions() {
+        let at = |at_ms, kind, data| Event {
+            seq: 0,
+            at_ms,
+            kind,
+            data,
+        };
+        let inner = |at_ms, kind: &str, data: serde_json::Value| {
+            at(
+                at_ms,
+                EventKind::Executor,
+                json!({"executor": 1, "kind": kind, "data": data}),
+            )
+        };
+        let mut events = vec![
+            at(1_000, EventKind::RunStarted, json!({})),
+            at(1_500, EventKind::ModelMessage, json!({"step": 1})),
+            at(1_600, EventKind::ToolCall, json!({"step": 1})),
+            inner(1_700, "run_started", json!({})),
+            // An executor's own steps are not the run's.
+            inner(1_800, "model_message", json!({"step": 9})),
+            inner(1_850, "tool_call", json!({"step": 9})),
+            inner(1_900, "advice", json!({"usage": {"prompt_tokens": 1}})),
+            inner(1_950, "advice", json!({"error": "no answer"})),
+            at(2_000, EventKind::Compaction, json!({"step": 1})),
+            // The step was used although no reply came.
+            at(3_000, EventKind::ModelError, json!({"step": 2})),
+            at(3_000, EventKind::RunEnded, json!({"end": "step_budget"})),
+        ];
+        let first = metrics_from_events(&events);
+        assert_eq!(
+            first,
+            RunMetrics {
+                steps: 2,
+                model_calls: 3,
+                delegated_model_calls: 1,
+                tool_calls: 2,
+                delegated_tool_calls: 1,
+                compactions: 1,
+                delegated_runs: 1,
+                sessions: 1,
+                active_ms: 2_000,
+            }
+        );
+        assert_eq!(last_end(&events), Some("step_budget"));
+        // Resumed an hour later: only the time it worked is added, and it has not ended.
+        events.push(at(3_603_000, EventKind::RunResumed, json!({"steps": 2})));
+        events.push(at(3_603_500, EventKind::ModelMessage, json!({"step": 3})));
+        let second = metrics_from_events(&events);
+        assert_eq!(
+            (second.steps, second.sessions, second.active_ms),
+            (3, 2, 2_500)
+        );
+        assert_eq!(last_end(&events), None);
+    }
+
+    #[test]
+    fn a_limit_is_spent_once_the_whole_run_has_used_it() {
+        let used = RunMetrics {
+            steps: 50,
+            active_ms: 60_000,
+            ..Default::default()
+        };
+        assert_eq!(used.spent(51, 61), None);
+        let steps = used.spent(50, 61).unwrap();
+        assert!(steps.steps && !steps.time);
+        let time = used.spent(51, 60).unwrap();
+        assert!(!time.steps && time.time);
     }
 
     #[test]

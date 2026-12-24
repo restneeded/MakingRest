@@ -1,8 +1,9 @@
-import { api, DraftView, ProfileView, RoleTokens, RunDetail, Task, TokenStats } from "../api";
+import { api, DraftView, RoleTokens, RunDetail, Task, TokenStats } from "../api";
 import { runMemoryCard } from "./memory";
 import { Timeline, nowLine, paneGrip, planPanel, setResultReader } from "./steps";
 import { h, clear, status, short, when, duration, toast, errorText, count, costText } from "../dom";
 import { modelPicker } from "../model-picker";
+import { metricRows, resumeBudget, runLabel, spentLimits, type Budget, type RunMetrics } from "../run-state.ts";
 import type { Provider } from "../api";
 import type { App } from "../main";
 
@@ -24,9 +25,9 @@ async function shot(id: string, name: string, maxWidth?: number): Promise<string
   return src;
 }
 
-/** How full the conversation is, and the tokens the run has burned. A run that handed
- *  work off also shows what the planner and the executor each spent. */
-function contextCard(t: TokenStats, running: boolean, roles: RoleTokens[]): HTMLElement {
+/** How full the conversation is, the tokens the run has burned, and what it did: calls,
+ *  compactions, handoffs, and the time it worked. */
+function contextCard(t: TokenStats, roles: RoleTokens[], metrics: RunMetrics | undefined): HTMLElement {
   const split = roles.length > 1;
   const sum = (pick: (r: RoleTokens) => number) => roles.reduce((n, r) => n + pick(r), 0);
   const used = split ? sum((r) => r.totals.input + r.totals.output) : t.totals.input + t.totals.output;
@@ -35,38 +36,27 @@ function contextCard(t: TokenStats, running: boolean, roles: RoleTokens[]): HTML
     cost_micros: sum((r) => r.totals.cost_micros ?? 0),
     unpriced: sum((r) => r.totals.unpriced ?? r.totals.requests),
   } : t.totals);
-  if (!t.totals.requests && !t.context_tokens) {
+  // A provider that reports no tokens still leaves calls to count.
+  if (!t.totals.requests && !t.context_tokens && !metrics?.model_calls) {
     return h("div.card",
-      h("div.card-head", h("h3", "Context and tokens"), h("span.label", "waiting")),
-      h("div.empty", "Token counts show up after the first reply from the model."));
+      h("div.card-head", h("h3", "Usage")),
+      h("div.empty", "Waiting"));
   }
   const limit = t.context_limit || t.compact_at || 0;
   const pct = limit ? Math.min(100, Math.round((t.context_tokens * 100) / limit)) : 0;
   const mark = t.context_limit && t.compact_at && t.compact_at < t.context_limit
     ? Math.round((t.compact_at * 100) / t.context_limit) : null;
-  const near = t.compact_at ? t.context_tokens >= t.compact_at * 0.9 : false;
   return h("div.card.ctx",
-    h("div.card-head", h("h3", "Context and tokens"), h("span.label", limit ? `${pct}% full` : "")),
+    h("div.card-head", h("h3", "Usage"), h("span.label", limit ? `${pct}%` : "")),
     h("div.ctx-body",
       limit ? h(`div.ctx-bar${pct >= 85 ? ".hot" : ""}`,
         h("div.fill", { style: `width:${pct}%` }),
         mark !== null ? h("div.mark", { style: `left:${mark}%`, title: `Auto compaction at ${t.compact_at!.toLocaleString()} tokens` }) : null) : null,
-      h("div.ctx-line", h("b", count(t.context_tokens)), limit ? ` of ${count(limit)} tokens in the window` : " tokens in the window"),
-      t.compact_at ? h("div.hint", near
-        ? `Close to ${count(t.compact_at)}, where older steps are summarized to make room.`
-        : `Older steps are summarized automatically at ${count(t.compact_at)} tokens.`) : null,
+      h("div.ctx-line", h("b", count(t.context_tokens)), limit ? ` / ${count(limit)}` : " tokens"),
       h("dl.kv.tok",
-        h("dt", "Burned in total"), h("dd", `${count(used)}${running ? " so far" : ""}`),
-        h("dt", "Sent to the model"), h("dd", count(t.totals.input)),
-        h("dt", "Written by the model"), h("dd", count(t.totals.output)),
-        t.totals.cached ? h("dt", "Served from cache") : null, t.totals.cached ? h("dd", count(t.totals.cached)) : null,
-        h("dt", "Model calls"), h("dd", String(split ? sum((r) => r.totals.requests) : t.totals.requests)),
-        cost ? h("dt", "Cost") : null, cost ? h("dd", { title: "What the provider reported, or the price set in the config file" }, cost) : null),
-      split ? h("dl.kv.tok.roles", roles.flatMap((r) => [
-        h("dt", { title: r.model }, `${r.role[0].toUpperCase()}${r.role.slice(1)}`),
-        h("dd", `${count(r.totals.input + r.totals.output)} (${count(r.totals.input)} in${r.totals.cached ? `, ${count(r.totals.cached)} cached` : ""}, ${count(r.totals.output)} out)${costText(r.totals) ? `, ${costText(r.totals)}` : ""}`),
-      ])) : null,
-      split ? h("div.hint", "The context bar is the planner's conversation. Each executor run starts its own.") : null));
+        h("dt", "Total"), h("dd", count(used)),
+        cost ? h("dt", "Cost") : null, cost ? h("dd", cost) : null,
+        metricRows(metrics).map(([label, value]) => [h("dt", label), h("dd", value)]))));
 }
 
 function checksCard(tasks: Task[]): HTMLElement {
@@ -79,36 +69,7 @@ function checksCard(tasks: Task[]): HTMLElement {
           h("div.cmd", t.check),
           t.attempts ? h("div.hint.mute", `${t.attempts} failed attempt${t.attempts === 1 ? "" : "s"}`) : null,
           t.status !== "verified" && t.last_output ? h("pre", { style: "margin:calc(4px * var(--space)) 0 0;max-height:120px;overflow:auto;font-family:var(--mono);font-size:calc(11.5px * var(--text));color:var(--mute);white-space:pre-wrap" }, t.last_output) : null))
-      : h("div.empty", "This run has no checks. It ends when the model calls finish."));
-}
-
-const ENGINE_LABELS: Record<string, string> = {
-  unknown: "Unknown target", native_pe: "Native PE", dotnet: ".NET", dot_net: ".NET",
-  unity_mono: "Unity Mono", unity_il2cpp: "Unity IL2CPP", unreal: "Unreal", source: "Source",
-};
-
-function engineLabel(name: string): string {
-  return ENGINE_LABELS[name] || (name || "unknown").replace(/_/g, " ");
-}
-
-/** A compact line for the run header: mode, engine, tool count, and the main bridge. */
-function profileLine(p: ProfileView): string {
-  const bits = [
-    `${p.mode.charAt(0).toUpperCase()}${p.mode.slice(1)}`,
-    engineLabel(p.engine),
-    `${p.tool_count} tools`,
-  ];
-  const memory = p.groups.find((g) => g.id === "memory");
-  const extras = p.groups.find((g) => g.id === "extras");
-  if (memory?.items.some((i) => i.id === "memory_ce_bridge")) bits.push("CE bridge");
-  if (memory?.items.some((i) => i.id === "memory_dma")) bits.push("DMA reads");
-  if (extras?.items.some((i) => i.id === "overlay_menu")) bits.push("Pinned menu");
-  return bits.join(" \u00b7 ");
-}
-
-function profileTitle(p: ProfileView): string {
-  const groups = p.groups.map((g) => `${g.title}: ${g.items.map((i) => i.label).join(", ")}`);
-  return [...groups, ...p.hints].join("\n");
+      : h("div.empty", "No checks"));
 }
 
 export function runView(app: App, id: string): HTMLElement {
@@ -195,12 +156,15 @@ export function runView(app: App, id: string): HTMLElement {
   const skippedBox = h("div");
   const trail = h("div.trail", skippedBox, timeline, queuedBox, jump);
   const side = h("div.stack");
+  const sideTabs = h("div.tabs");
+  let sideTab = "checks";
+  let memStamp = "";
   const contextBox = h("div");
   // Chat box. Messages go to the run the way the person typed them, and a run that has
   // ended is continued with the message.
   const sayInput = h("textarea.say-input", {
     rows: "2", spellcheck: "true",
-    placeholder: "Message the run. It reads this at its next step.",
+    placeholder: "Message the run",
     onkeydown: (e: KeyboardEvent) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); }
     },
@@ -211,8 +175,20 @@ export function runView(app: App, id: string): HTMLElement {
   const checksBox = h("div");
   const memBox = h("div");
   const outputBox = h("div");
-  side.append(contextBox, checksBox, shotsBox, memBox, outputBox);
-  const trailTitle = h("h3", "Steps and chat");
+  const sidePanels: Record<string, HTMLElement> = { usage: contextBox, checks: checksBox, shots: shotsBox, memory: memBox, output: outputBox };
+  function renderSideTabs() {
+    clear(sideTabs, Object.entries({ usage: "Usage", checks: "Checks", shots: "Shots", memory: "Memory", output: "Output" }).map(([name, label]) =>
+      h(`button${sideTab === name ? ".on" : ""}`, { onclick: () => {
+        sideTab = name;
+        if (name === "memory") memStamp = "";
+        renderSideTabs();
+        timer = window.setTimeout(poll, 0);
+      } }, label)));
+    for (const [name, panel] of Object.entries(sidePanels)) panel.hidden = sideTab !== name;
+  }
+  side.append(sideTabs, contextBox, checksBox, shotsBox, memBox, outputBox);
+  renderSideTabs();
+  const trailTitle = h("h3", "Activity");
   // The planner's chat is a pane: its plan stays on top while its trail scrolls, and the
   // bar at its bottom sets its height once executors' chats are below it.
   const plannerPane = h("div.card.trail-card.pane",
@@ -253,8 +229,7 @@ export function runView(app: App, id: string): HTMLElement {
     if (key === lastScreens) return;
     lastScreens = key;
     if (!screens.length) {
-      clear(shotsBox, h("div.card-head", h("h3", "Screenshots"), h("span.label", "0")),
-        h("div.empty", "Screenshots the agent takes show up here."));
+      clear(shotsBox, h("div.card-head", h("h3", "Screenshots"), h("span.label", "0")));
       return;
     }
     if (follow || !selected || !screens.includes(selected)) selected = screens[screens.length - 1];
@@ -369,39 +344,42 @@ export function runView(app: App, id: string): HTMLElement {
     // person is typing into. It is drawn when the list closes.
     if (key === headKey || planner.pick.isOpen() || executor.pick.isOpen()) return;
     headKey = key;
+    const goal = s.goal || "Untitled run";
+    const goalNode = goal.length > 160
+      ? h("details.run-goal",
+          h("summary", { title: "Show or hide the full goal" }, h("h1", short(goal, 220))),
+          h("div.run-goal-full", goal))
+      : h("h1", goal);
     clear(headBox, h("header.head.run-head",
       h("div",
         h("div.label", `Run \u00b7 started ${when(s.started_ms)}`),
-        h("h1", s.goal || "Untitled run"),
+        goalNode,
         h("div.meta",
           planner.meta(s.executor ? "Planner" : "Model", s.model, running || s.resumable,
             "Change the model of this conversation. A running run uses it from its next step; a stopped one when resumed."),
           s.executor ? executor.meta("Executor", s.executor, running || s.resumable,
             "Change the executor. A running run hands its next work to it; a stopped one uses it when resumed.") : null,
           h("span", h("b", "Folder"), s.workdir || "?"),
-          s.profile ? h("span.run-tools", { title: profileTitle(s.profile) }, h("b", "Tools"), profileLine(s.profile)) : null,
-          s.workbench_mode ? h("span", h("b", "Cheat mode"), s.workbench_mode) : null,
-          s.menu_template ? h("span", h("b", "Menu"), s.menu_template) : null,
-          s.game ? h("span", h("b", "Game"), s.game) : null,
-          s.project ? h("span", h("b", "Memory scope"), s.project) : null,
           s.detail ? h("span", h("b", "Note"), short(s.detail, 160)) : null))));
   }
 
   function renderBar(d: RunDetail) {
     const s = d.summary;
     const running = s.live || s.status === "running";
-    const end = running ? Date.now() : s.last_event_ms;
-    const key = JSON.stringify([running, s.status, s.id, s.steps, s.tool_calls, duration(end - s.started_ms),
-      s.resumable, s.max_steps, stopping, d.run_dir]);
+    const m = s.metrics;
+    // Time spent working: the hours a stopped run waited for its resume are not its own.
+    const active = duration(m.active_ms + (running ? Math.max(0, Date.now() - s.last_event_ms) : 0));
+    const key = JSON.stringify([running, s.status, s.end, s.id, m.steps, m.tool_calls, active,
+      s.resumable, s.max_steps, s.max_wall_secs, stopping, d.run_dir]);
     if (key === barKey) return;
     barKey = key;
     clear(bar,
       h("div", { style: "display:flex;gap:calc(18px * var(--space));align-items:center;min-width:0" },
-        status(running ? "running" : s.status),
+        status(running ? "running" : s.status, runLabel(s)),
         h("span.mono.mute", s.id),
-        h("span.mute", `${s.steps} steps \u00b7 ${s.tool_calls} tool calls \u00b7 ${duration(end - s.started_ms)}`)),
+        h("span.mute", `${m.steps}${s.max_steps ? ` of ${s.max_steps}` : ""} steps \u00b7 ${m.tool_calls} tool calls \u00b7 ${active}`)),
       h("div.head-actions",
-        h("button.btn.btn-quiet", { onclick: () => api.openFolder(d.run_dir).catch((e) => toast(errorText(e), true)) }, "Open run folder"),
+        h("button.btn.btn-quiet", { onclick: () => api.openFolder(d.run_dir).catch((e) => toast(errorText(e), true)) }, "Folder"),
         h("button.btn.btn-quiet", {
           type: "button",
           disabled: running,
@@ -409,45 +387,83 @@ export function runView(app: App, id: string): HTMLElement {
           onclick: () => void deleteThis(),
         }, "Delete"),
         resumeControls(s, running),
-        running || s.resumable ? h("button.btn.btn-line", {
-          onclick: () => compact(running),
-          title: running
-            ? "Summarize the conversation into a short brief at the next step, to free up context"
-            : "Summarize the conversation into a short brief at the first step after the run is resumed",
-        }, running ? "Compact now" : "Compact on resume") : null,
-        running ? h("button.btn.btn-stop", { onclick: stop, disabled: stopping }, stopping ? "Stopping\u2026" : "Stop run", h("span.kbd", "Ctrl+Alt+Backspace")) : null));
+        resumeOptions(s, running),
+        running ? h("button.btn.btn-stop", { onclick: stop, disabled: stopping }, stopping ? "Stopping\u2026" : "Stop") : null));
   }
 
-  // Resume lets the person set the step limit for the resumed session, prefilled with
-  // the run's current limit.
-  let resumeLimit = "";
-  let resumeLimitFor: number | null | undefined = undefined;
-  function resumeControls(s: RunDetail["summary"], running: boolean): HTMLElement[] {
-    if (!s.resumable || running) return [];
-    if (resumeLimitFor !== s.max_steps) {
-      resumeLimitFor = s.max_steps;
-      resumeLimit = s.max_steps ? String(s.max_steps) : "";
-    }
+  // Resume lets the person set the run's limits, which count the whole run. The step limit
+  // is prefilled with the current one. A limit that is used up is asked for beside Resume
+  // and left empty, since the run needs a larger one and only the person can say how much.
+  let resumeSteps = "";
+  let resumeTime = "";
+  let resumeFor = "";
+  let limitInputs: Partial<Record<"steps" | "time", HTMLInputElement>> = {};
+  function limitField(kind: "steps" | "time", s: RunDetail["summary"], spent: boolean): HTMLElement {
+    const steps = kind === "steps";
+    const label = steps ? (spent ? "New step limit" : "Step limit") : spent ? "New time limit" : "Time limit";
     const input = h("input", {
-      type: "number", min: "1", value: resumeLimit, placeholder: "50", title: "Steps this resumed session may take",
-      oninput: (e: Event) => { resumeLimit = (e.target as HTMLInputElement).value; },
-    });
-    return [h("label.resume-limit", h("span", "Step limit"), input),
-      h("button.btn.btn-line", { onclick: () => resume(null), title: "Keeps the mouse and keyboard control the run had" }, "Resume"),
-      h("button.btn.btn-line", { onclick: () => resume(true) }, "With control"),
-      h("button.btn.btn-line", { onclick: () => resume(false) }, "Without control")];
+      ...(steps ? { type: "number", min: String(s.metrics.steps + 1) } : { type: "text" }),
+      value: steps ? resumeSteps : resumeTime,
+      placeholder: spent ? `over ${steps ? s.metrics.steps : duration(s.metrics.active_ms)}`
+        : steps ? "50" : s.max_wall_secs ? duration(s.max_wall_secs * 1000) : "30m",
+      title: `Counts the whole run: ${steps ? `${s.metrics.steps} steps` : duration(s.metrics.active_ms)} used so far`,
+      oninput: (e: Event) => {
+        const value = (e.target as HTMLInputElement).value;
+        if (steps) resumeSteps = value; else resumeTime = value;
+      },
+      onkeydown: (e: KeyboardEvent) => { if (e.key === "Enter") { e.preventDefault(); void resume(null); } },
+    }) as HTMLInputElement;
+    limitInputs[kind] = input;
+    return h("label.resume-limit", h("span", label), input);
+  }
+
+  /** The limits the person asked for, or null after saying what is missing. */
+  function askedBudget(): Budget | null {
+    if (!detail) return {};
+    const asked = resumeBudget(detail.summary, resumeSteps, resumeTime);
+    if ("budget" in asked) return asked.budget;
+    toast(asked.error, true);
+    const input = limitInputs[asked.field];
+    const fold = input?.closest("details");
+    if (fold) fold.open = true;
+    input?.focus();
+    return null;
+  }
+
+  function resumeControls(s: RunDetail["summary"], running: boolean): HTMLElement[] {
+    limitInputs = {};
+    if (!s.resumable || running) return [];
+    const spent = spentLimits(s);
+    const key = JSON.stringify([s.max_steps, s.max_wall_secs, spent]);
+    if (resumeFor !== key) {
+      resumeFor = key;
+      resumeSteps = s.max_steps && !spent.steps ? String(s.max_steps) : "";
+      resumeTime = "";
+    }
+    return [
+      ...(spent.steps ? [limitField("steps", s, true)] : []),
+      ...(spent.time ? [limitField("time", s, true)] : []),
+      h("button.btn.btn-line", { onclick: () => resume(null) }, "Resume")];
+  }
+
+  function resumeOptions(s: RunDetail["summary"], running: boolean): HTMLElement | null {
+    if (!s.resumable && !running) return null;
+    const spent = spentLimits(s);
+    return h("details.more.resume-options",
+      h("summary", "Options"),
+      h("div.more-body.head-actions",
+        s.resumable && !running && !spent.steps ? limitField("steps", s, false) : null,
+        s.resumable && !running && !spent.time ? limitField("time", s, false) : null,
+        s.resumable && !running ? h("button.btn.btn-line", { onclick: () => resume(true) }, "With control") : null,
+        s.resumable && !running ? h("button.btn.btn-line", { onclick: () => resume(false) }, "Without control") : null,
+        h("button.btn.btn-line", { onclick: () => compact(running) }, "Compact")));
   }
 
   async function resume(control: boolean | null) {
-    const text = resumeLimit.trim();
-    // Not named steps: that is the run's timeline, which is reset below.
-    const limit = text ? parseInt(text) : undefined;
-    if (text && (!Number.isFinite(limit) || (limit as number) < 1)) {
-      toast("The step limit must be a whole number of at least 1", true);
-      return;
-    }
+    const budget = askedBudget();
+    if (!budget) return;
     try {
-      await api.resume(id, control, limit);
+      await api.resume(id, control, budget);
       toast("Run resumed");
       app.refreshSide();
       startOver();
@@ -459,10 +475,14 @@ export function runView(app: App, id: string): HTMLElement {
   async function send() {
     const text = sayInput.value.trim();
     if (!text || sending) return;
+    // A message continues a run that is not going, which needs the same limits as Resume.
+    const s = detail?.summary;
+    const budget = s && !s.live && s.status !== "running" ? askedBudget() : {};
+    if (!budget) return;
     sending = true;
     sayBtn.disabled = true;
     try {
-      const r = await api.send(id, text);
+      const r = await api.send(id, text, undefined, budget);
       sayInput.value = "";
       toast(r.continued ? "The run was not going, so it continues with your message" : "Sent. The run reads it at its next step");
       if (r.continued) app.refreshSide();
@@ -528,7 +548,7 @@ export function runView(app: App, id: string): HTMLElement {
           working.length === 1 ? `Waiting on executor ${working[0]}` : `Waiting on executors ${working.join(", ")}`),
           h("span.now-detail", "Each one's progress is in its own chat below."))
       : nowLine({
-          running, stopping, status: s.status, detail: s.detail, pending,
+          running, stopping, status: runLabel(s), detail: s.detail, pending,
           draft: running && !draft?.executor ? draft : null, lastEventMs: steps.lastEventMs, step: steps.lastStep,
         }));
     steps.paintNows(running, stopping, running ? draft : null);
@@ -657,28 +677,31 @@ export function runView(app: App, id: string): HTMLElement {
       const running = d.summary.live || d.summary.status === "running";
       if (!running) stopping = false;
       renderHead(d);
-      clear(contextBox, contextCard(d.summary.tokens, running, d.summary.roles || []));
-      trailTitle.textContent = chats.childElementCount ? "Planner chat" : "Steps and chat";
+      clear(contextBox, contextCard(d.summary.tokens, d.summary.roles || [], d.summary.metrics));
+      trailTitle.textContent = chats.childElementCount ? "Planner" : "Activity";
       if (d.more) trailTitle.textContent += ` \u00b7 loading, ${nextSeq.toLocaleString()} events so far`;
       column.classList.toggle("has-exec", chats.childElementCount > 0);
       page.classList.toggle("has-exec", chats.childElementCount > 0);
       renderPlan();
       clear(queuedBox, d.queued.map((q) => h("div.chat.you.waiting", h("div.bubble",
         h("div.who", "You \u00b7 waiting for the next step"), h("div.text", q.text)))));
-      sayInput.placeholder = running
-        ? "Message the run. It reads this at its next step."
-        : "Message this run to continue it from where it stopped.";
+      sayInput.placeholder = running ? "Message the run" : "Continue the run";
       clear(checksBox, checksCard(d.tasks));
-      renderShots(d.screens);
+      if (sideTab === "shots") renderShots(d.screens);
       renderLive();
       // Read the next page straight away; memory and the output wait for the last one.
       if (d.more) { again = true; return true; }
-      const mem = await api.memoryRun(id).catch(() => null);
-      if (left) return false;
-      clear(memBox, runMemoryCard(mem, d.memory));
-      clear(outputBox, !running && d.output && d.output.trim()
-        ? h("div.card", h("div.card-head", h("h3", "CLI output"), h("span.label", "last lines")), h("pre", { style: "margin:0;padding:calc(14px * var(--space)) 18px;font-family:var(--mono);font-size:calc(12.5px * var(--text));white-space:pre-wrap;color:var(--ink-3);max-height:260px;overflow:auto" }, d.output.split("\n").slice(-30).join("\n")))
-        : null);
+      if (sideTab === "memory" && memStamp !== stamp) {
+        const mem = await api.memoryRun(id).catch(() => null);
+        if (left) return false;
+        clear(memBox, runMemoryCard(mem, d.memory));
+        memStamp = stamp;
+      }
+      if (sideTab === "output") {
+        clear(outputBox, !running && d.output && d.output.trim()
+          ? h("div.card", h("div.card-head", h("h3", "Output")), h("pre", { style: "margin:0;padding:calc(14px * var(--space)) 18px;font-family:var(--mono);font-size:calc(12.5px * var(--text));white-space:pre-wrap;color:var(--ink-3);max-height:260px;overflow:auto" }, d.output.split("\n").slice(-30).join("\n")))
+          : null);
+      }
       return true;
     } catch (e) {
       if (left) return false;

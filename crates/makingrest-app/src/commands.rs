@@ -281,12 +281,16 @@ struct SendResult {
 /// Sends a message to a run. A run that is going reads it at its next step. A run that
 /// has ended or stopped is continued with it, as a follow up. With `executor`, the message
 /// goes to that executor of the planner's run instead, which reads it at its next step.
+/// `max_steps` and `max_time` are the new limits of a run that is continued; one that has
+/// used up its limits is not continued without them.
 #[tauri::command]
 async fn send_message(
     state: State<'_, AppState>,
     id: String,
     text: String,
     executor: Option<u32>,
+    max_steps: Option<u32>,
+    max_time: Option<String>,
 ) -> Result<SendResult, String> {
     if !backend::valid_run_id(&id) {
         return Err(format!("`{id}` is not a run id"));
@@ -304,6 +308,20 @@ async fn send_message(
             queued: true,
             continued: false,
         });
+    }
+    let request = ResumeRequest {
+        run: id.clone(),
+        max_steps,
+        max_time,
+        ..ResumeRequest::default()
+    };
+    if !state.live(&id) {
+        let dir = &state.state_dir;
+        let tasks = backend::open_tasks(dir);
+        let summary = backend::summarize(dir, &id, tasks.as_ref(), false);
+        if let Some(refusal) = backend::spent_budget_refusal(&summary, &request) {
+            return Err(refusal);
+        }
     }
     inbox::push(&run_dir, &text)?;
     let live = {
@@ -328,10 +346,7 @@ async fn send_message(
             continued: false,
         });
     }
-    let args = backend::resume_args(&ResumeRequest {
-        run: id.clone(),
-        ..ResumeRequest::default()
-    })?;
+    let args = backend::resume_args(&request)?;
     let cli = state.cli()?;
     let dir = state.state_dir.clone();
     let launched =

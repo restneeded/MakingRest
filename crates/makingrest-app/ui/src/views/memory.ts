@@ -16,6 +16,7 @@ import {
   TargetFact,
 } from "../api";
 import { h, clear, status, when, ago, toast, errorText, short } from "../dom";
+import { runLabel } from "../run-state.ts";
 import type { App } from "../main";
 
 type Tab = "games" | "playbook" | "runs" | "review";
@@ -427,7 +428,7 @@ export function memoryView(app: App): HTMLElement {
       const gameRuns = runsForGame(d);
       const runsBox = gameRuns.length
         ? gameRuns.map((r) => h("div.note.mem-run-row", { onclick: () => openRunInTab(r.id) },
-            h("div.k", h("span.label", short(r.goal || "Untitled run", 80)), status(r.status)),
+            h("div.k", h("span.label", short(r.goal || "Untitled run", 80)), status(r.status, runLabel(r))),
             h("div.mute", { style: "font-size:calc(12px * var(--text))" },
               `${when(r.started_ms)} · ${r.workbench_mode || "no mode"}${r.target_hash ? ` · target ${hashShort(r.target_hash, 10)}` : ""}`)))
         : [h("div.empty", "No runs are linked to this game yet.")];
@@ -859,7 +860,7 @@ export function memoryView(app: App): HTMLElement {
       clear(list, filtered.map((r) => h(`div.mem-item${r.id === runId ? ".on" : ""}`, {
         onclick: () => { runId = r.id; picker.value = runId; renderRunList(); loadRun(); },
       },
-        h("div.top", h("span.label", short(r.goal || "Untitled run", 90)), status(r.status)),
+        h("div.top", h("span.label", short(r.goal || "Untitled run", 90)), status(r.status, runLabel(r))),
         h("div.mem-meta",
           h("span", when(r.started_ms)),
           r.game ? h("span", r.game) : null,
@@ -897,7 +898,7 @@ export function memoryView(app: App): HTMLElement {
             h("div", h("div.label", "Run memory"),
               h("h3", { style: "font-size:calc(18px * var(--text));margin-top:4px" }, short(summary?.goal || runId, 120)),
               h("div.mute", { style: "font-size:calc(12px * var(--text))" }, `${runId}${gameName ? ` · ${gameName}` : ""}${mem.mode ? ` · ${mem.mode}` : ""}${mem.target_hash ? ` · sha256:${hashShort(mem.target_hash)}` : ""}`)),
-            summary ? status(summary.status) : null),
+            summary ? status(summary.status, runLabel(summary)) : null),
           h("div.card-pad", h("div.stack", { style: "gap:calc(12px * var(--space))" },
             phases.length
               ? h("dl.kv.tok", phases.map((p) => [h("dt", PHASE_NAMES[p.phase] || p.phase), h("dd", `${p.tokens.toLocaleString()} tokens in ${p.injections}`)]))

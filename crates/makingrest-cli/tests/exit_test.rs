@@ -140,7 +140,57 @@ fn step_budget_ends_the_run_with_exit_code_3() {
         state.path(),
     );
     assert_eq!(out.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("step budget"));
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("step budget"), "{said}");
+    assert!(said.contains("--max-steps <more than 2>"), "{said}");
+    assert!(
+        said.contains("calls: 2 model, 2 tool; 0 compactions"),
+        "{said}"
+    );
+
+    let run_id = only_run_id(state.path());
+    let events_path = state.path().join("runs").join(&run_id).join("events.jsonl");
+    let inbox = state.path().join("runs").join(&run_id).join("inbox");
+    let log = || fs::read_to_string(&events_path).unwrap();
+    let before = log();
+    let status = makingrest(&["status", "--run", &run_id], state.path());
+    let shown = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(shown.contains("state step limit reached"), "{shown}");
+
+    // Under the limit it used up it would only end again, so it is not started, and the
+    // limit is not raised for the person.
+    for args in [
+        vec!["resume", "--run", &run_id, "--quiet"],
+        vec!["resume", "--run", &run_id, "--quiet", "--max-steps", "2"],
+        vec!["say", &run_id, "go on", "--quiet"],
+    ] {
+        let refused = makingrest(&args, state.path());
+        assert_eq!(refused.status.code(), Some(1), "{args:?}");
+        let why = String::from_utf8_lossy(&refused.stderr);
+        assert!(why.contains("--max-steps <more than 2>"), "{args:?}: {why}");
+    }
+    assert_eq!(log(), before);
+    let waiting = fs::read_dir(&inbox).map_or(0, |d| d.count());
+    assert_eq!(waiting, 0, "a message that was refused is not left queued");
+
+    // A larger limit counts the two steps already used, so 3 gives it one more.
+    let resumed = makingrest(
+        &["resume", "--run", &run_id, "--quiet", "--max-steps", "3"],
+        state.path(),
+    );
+    assert_eq!(resumed.status.code(), Some(3));
+    let said = String::from_utf8_lossy(&resumed.stdout);
+    assert!(said.contains("calls: 3 model"), "{said}");
+    assert!(said.contains("2 sessions"), "{said}");
+
+    // A message goes on the same way, and the run reads it.
+    let told = makingrest(
+        &["say", &run_id, "go on", "--quiet", "--max-steps", "4"],
+        state.path(),
+    );
+    assert_eq!(told.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&told.stdout).contains("calls: 4 model"));
+    assert!(log().contains(r#""say":"go on""#));
 }
 
 #[test]
