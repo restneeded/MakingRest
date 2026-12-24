@@ -871,9 +871,9 @@ fn the_golden_corpus_meets_recall_and_precision_targets() {
 }
 
 /// The phase 7 tuning sweep: the floor and the diversity cut over the golden corpus. It
-/// prints the table docs/memory-v2-results.md records, and checks that no other setting
-/// that keeps recall at its target and still finds the weak record and the path only
-/// record has better precision than the default.
+/// prints a table and checks that no other setting that keeps recall at its target and
+/// still finds the weak record and the path only record has better precision than the
+/// default.
 #[test]
 fn the_tuning_sweep_keeps_the_defaults_on_the_frontier() {
     let base = RetrievalTuning::default();

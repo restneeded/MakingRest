@@ -1,4 +1,4 @@
-//! Stuck detection and the escalation ladder from docs/design/memory.md.
+//! Stuck detection and the escalation ladder.
 //!
 //! Stuck is something the runtime measures, not something the model reports. Three
 //! signals, all configurable:

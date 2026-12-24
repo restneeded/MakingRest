@@ -11,7 +11,7 @@
 //! Along the way the supervisor:
 //!
 //! * writes failures to memory in the step that sees them, links the next attempts to
-//!   them, and writes a lesson when a fix works (docs/design/memory.md, Capture);
+//!   them, and writes a lesson when a fix works (docs/memory-v2.md, Capture);
 //! * briefs the model before risky or repeated actions and cross checks memory against
 //!   what happened (Cross checking);
 //! * refuses identical repeats of approaches memory is confident do not work (Forbid);
@@ -3556,7 +3556,7 @@ impl<'a> Supervisor<'a> {
                     // rule: the runtime refuses the forbidden action anyway, with the
                     // record named, so showing the line every step only costs tokens.
                     // Phase 7 found it shown three steps running in the config key
-                    // scenario; see docs/memory-v2-results.md.
+                    // scenario.
                     !self.recently_shown(id, step)
                         && !self.state.briefed.contains(&id.0)
                         && !restates_own_failure(&item.record.body, &self.run_id)

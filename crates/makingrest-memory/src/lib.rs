@@ -1,4 +1,4 @@
-//! Living memory for MakingRest, as described in docs/design/memory.md.
+//! Living memory for MakingRest, as described in docs/memory-v2.md.
 //!
 //! The crate holds the record types, the confidence rule, and the `MemoryStore` and
 //! `CrossCheck` traits, plus the pieces the runtime uses to keep memory honest:

@@ -33,6 +33,13 @@ This applies to new commits. Published history keeps its older messages and is n
 
 Keep changes focused, add tests for new behavior, and describe what you changed and why. CI builds and tests on Windows and Linux, so check both when your change touches platform code.
 
+## UI and writing style
+
+* Warm grey and nearly monochrome, with no accent color. Use the CSS variables in `crates/makingrest-app/ui/src/style.css`, and `--err` only for real errors.
+* Instrument Serif for headings and Manrope for everything else. MakingRest is a typographic mark, so do not add a pictorial logo.
+* Short labels, essential actions first, advanced setup collapsed. No feature tours, stat cards, or instructions under ordinary controls.
+* Write plainly: say what a thing does and does not do. No dashes as punctuation.
+
 ## Releases
 
 Before a release, run the eval suite with the models you test with, and compare it with the last release's report:
