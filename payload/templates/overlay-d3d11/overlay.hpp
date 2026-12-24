@@ -104,7 +104,11 @@ int run(const Options& options, OnFrame on_frame) {
         const Options& options;
         OnFrame& on_frame;
     } frame{options, on_frame};
-    return run_host(
+#ifdef MAKINGREST_MENU
+    // The loop ends when the target exits. Without a target_pid the cheat sets this itself.
+    if (options.target_pid) makingrest_menu::attached() = true;
+#endif
+    const int result = run_host(
         options,
         [](void* context) {
             Frame& current = *static_cast<Frame*>(context);
@@ -116,6 +120,10 @@ int run(const Options& options, OnFrame on_frame) {
             current.on_frame(state());
         },
         &frame);
+#ifdef MAKINGREST_MENU
+    if (options.target_pid) makingrest_menu::attached() = false;
+#endif
+    return result;
 }
 
 } // namespace makingrest_overlay

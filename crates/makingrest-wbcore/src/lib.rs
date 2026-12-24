@@ -22,7 +22,8 @@ pub use error::{TypedFailure, WbResult, now_ms};
 pub use ids::{BinaryId, FieldId, ModuleId, Rva, SignatureId, StructId, Va, ValueType};
 pub use menu::{
     BrokenMenuTemplate, DEFAULT_TEMPLATE_ID, Diagnostic, MENU_SCHEMA, MenuAlign, MenuCanvas,
-    MenuStyle, MenuTemplate, MenuTemplateList, MenuWidget, MenuWidgetKind, Severity,
+    MenuCondition, MenuPage, MenuStyle, MenuTemplate, MenuTemplateList, MenuWidget, MenuWidgetKind,
+    Severity,
 };
 pub use mode::Mode;
 pub use profile::{

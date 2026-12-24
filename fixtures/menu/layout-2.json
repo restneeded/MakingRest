@@ -1,0 +1,30 @@
+{
+  "about": "Where the parts of the schema 2 bricks go, in the form of layout.json. The pages of tabs share its control in equal widths, each name centered, with a 2 pixel line in the mark colour under the open one. The colour of a picker fills its control but for 2 pixels at each edge. The value of a status is drawn in the mark colour. A multi-select shows None, All, the one option that is on, or a count such as 2 of 5.",
+  "template": {
+    "schema": 2,
+    "id": "layout-2",
+    "name": "Layout 2",
+    "canvas": { "width": 460, "height": 560 },
+    "style": {
+      "background": "#0E0E10", "panel": "#17171A", "text": "#F2F2F0", "accent": "#D7C7A3", "radius": 6, "opacity": 0.94
+    },
+    "widgets": [
+      {"id": "pages", "kind": "tabs", "label": "Not shown", "x": 16, "y": 16, "w": 428, "h": 30, "options": ["Aim", "Visuals"]},
+      {"id": "bones", "kind": "int_slider", "label": "Bones", "x": 32, "y": 60, "w": 280, "h": 34, "min": 0, "max": 10, "default": 5},
+      {"id": "loot", "kind": "multi_select", "label": "Loot", "x": 32, "y": 100, "w": 220, "h": 34, "options": ["Ammo", "Armor"]},
+      {"id": "ink", "kind": "color_picker", "label": "Colour", "x": 32, "y": 140, "w": 220, "h": 32, "default": "#FF0000"},
+      {"id": "bare-ink", "kind": "color_picker", "label": "", "x": 270, "y": 140, "w": 40, "h": 32},
+      {"id": "game", "kind": "status", "label": "Game", "x": 32, "y": 180, "w": 220, "h": 24, "color": "#00FF00"},
+      {"id": "bare-game", "kind": "status", "label": "", "x": 270, "y": 180, "w": 100, "h": 24}
+    ]
+  },
+  "widgets": [
+    {"id": "pages", "align": "left", "control": [16, 16, 428, 30], "text": [242, 242, 240, 255], "fill": [242, 242, 240, 31], "mark": [215, 199, 163, 255]},
+    {"id": "bones", "align": "left", "label": [32, 60, 208, 16], "control": [32, 76, 280, 18], "value": [248, 60, 64, 16], "value_align": "right", "grab": [166, 78, 12, 14], "text": [242, 242, 240, 255], "fill": [242, 242, 240, 31], "mark": [215, 199, 163, 255]},
+    {"id": "loot", "align": "left", "label": [32, 100, 95, 34], "control": [135, 100, 117, 34], "value": [143, 100, 75, 34], "value_align": "left", "arrow": [218, 100, 34, 34], "text": [242, 242, 240, 255], "fill": [242, 242, 240, 31], "mark": [215, 199, 163, 255]},
+    {"id": "ink", "align": "left", "label": [32, 140, 95, 32], "control": [135, 140, 117, 32], "text": [242, 242, 240, 255], "fill": [242, 242, 240, 31]},
+    {"id": "bare-ink", "align": "left", "control": [270, 140, 40, 32], "text": [242, 242, 240, 255], "fill": [242, 242, 240, 31]},
+    {"id": "game", "align": "left", "label": [32, 180, 95, 24], "value": [135, 180, 117, 24], "value_align": "right", "text": [242, 242, 240, 255], "mark": [0, 255, 0, 255]},
+    {"id": "bare-game", "align": "left", "value": [270, 180, 100, 24], "value_align": "left", "text": [242, 242, 240, 255], "mark": [215, 199, 163, 255]}
+  ]
+}
