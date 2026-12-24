@@ -769,6 +769,60 @@ fn migration_repairs_legacy_multiple_current_targets() {
 }
 
 #[test]
+fn binary_only_targets_are_included_in_unified_search() {
+    let store = SqliteStore::in_memory().unwrap();
+    let hash = "ba".repeat(32);
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    db.upsert_binary(&BinaryRow {
+        binary_id: hash.clone(),
+        path: "binary-only.exe".into(),
+        size: 10,
+        arch: Some("x86_64".into()),
+        image_base: None,
+        pe_timestamp: None,
+        engine: None,
+        anti_cheat: None,
+        first_seen: 1,
+        updated_at: 1,
+    })
+    .unwrap();
+    db.record_fact(&FactWrite {
+        binary_id: hash,
+        kind: "offset".into(),
+        key: "BinaryOnly.health".into(),
+        value: serde_json::json!("+0x4242 f32"),
+        status: FactStatus::Confirmed,
+        confidence: WbConfidence::High,
+        source: WbSource::new("makingrest-wb", "1.6.0", Provenance::RuntimeRead),
+        evidence: None,
+        carried_from: None,
+    })
+    .unwrap();
+    let memory = TargetMemory::with_db(&store, db);
+    let lines = memory.search_targets("BinaryOnly", None, None, 10).unwrap();
+    assert!(
+        lines.iter().any(|line| line.contains("+0x4242")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn an_existing_corrupt_binary_db_returns_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("binary.db");
+    std::fs::write(&path, b"not a sqlite database").unwrap();
+    let store = SqliteStore::in_memory().unwrap();
+    let memory = TargetMemory::new(&store, Some(&path));
+    let error = memory
+        .search_targets("anything", None, None, 10)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("could not open binary DB"),
+        "{error}"
+    );
+}
+
+#[test]
 fn merging_games_preserves_project_scope_and_rewrites_game_links() {
     let mut store = SqliteStore::in_memory().unwrap();
     let keep = store

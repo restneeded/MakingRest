@@ -1305,17 +1305,33 @@ pub struct TargetMemory<'a> {
     store: &'a SqliteStore,
     db: Option<BinaryDb>,
     db_path: Option<PathBuf>,
+    db_error: Option<String>,
 }
 
 impl<'a> TargetMemory<'a> {
     /// Opens the read model. A missing `binary.db` is normal and yields an empty source.
     pub fn new(store: &'a SqliteStore, binary_db_path: Option<&Path>) -> Self {
         let db_path = binary_db_path.map(Path::to_path_buf);
-        let db = db_path
-            .as_deref()
-            .filter(|p| p.is_file())
-            .and_then(|p| BinaryDb::open(p).ok());
-        Self { store, db, db_path }
+        let mut db_error = None;
+        let db = match db_path.as_deref() {
+            Some(path) => match path.try_exists() {
+                Ok(true) => BinaryDb::open(path)
+                    .map_err(|e| db_error = Some(e.to_string()))
+                    .ok(),
+                Ok(false) => None,
+                Err(error) => {
+                    db_error = Some(error.to_string());
+                    None
+                }
+            },
+            None => None,
+        };
+        Self {
+            store,
+            db,
+            db_path,
+            db_error,
+        }
     }
 
     /// Uses an already opened binary DB, for tests.
@@ -1324,6 +1340,20 @@ impl<'a> TargetMemory<'a> {
             store,
             db: Some(db),
             db_path: None,
+            db_error: None,
+        }
+    }
+
+    fn check_db(&self) -> Result<(), MemoryError> {
+        match &self.db_error {
+            Some(error) => Err(MemoryError::Backend(format!(
+                "could not open binary DB{}: {error}",
+                self.db_path
+                    .as_deref()
+                    .map(|p| format!(" {}", p.display()))
+                    .unwrap_or_default()
+            ))),
+            None => Ok(()),
         }
     }
 
@@ -1341,6 +1371,7 @@ impl<'a> TargetMemory<'a> {
 
     /// Facts about one target hash from both stores, merged and annotated.
     pub fn facts_for_target(&self, target_hash: &str) -> Result<Vec<TargetFact>, MemoryError> {
+        self.check_db()?;
         let game_id = self.store.game_for_target(target_hash)?.map(|g| g.id);
         let is_current = self
             .store
@@ -1355,6 +1386,7 @@ impl<'a> TargetMemory<'a> {
         game_id: Option<String>,
         is_current: bool,
     ) -> Result<Vec<TargetFact>, MemoryError> {
+        self.check_db()?;
         let mut facts = Vec::new();
         for fact in self.store.re_facts(target_hash, None, None, 100_000)? {
             facts.push(target_fact_from_re(&fact, game_id.clone(), is_current));
@@ -1524,6 +1556,7 @@ impl<'a> TargetMemory<'a> {
 
     /// Per-game summary for the game list.
     pub fn games(&self) -> Result<Vec<GameSummary>, MemoryError> {
+        self.check_db()?;
         let profiles = self.store.games()?;
         let mut out = Vec::with_capacity(profiles.len());
         for profile in profiles {
@@ -1606,6 +1639,7 @@ impl<'a> TargetMemory<'a> {
     }
 
     fn load_game(&self, game_id: &str) -> Result<Option<LoadedGame>, MemoryError> {
+        self.check_db()?;
         let Some(profile) = self.store.game_profile(game_id)? else {
             return Ok(None);
         };
@@ -1995,6 +2029,7 @@ impl<'a> TargetMemory<'a> {
         target_hash: Option<&str>,
         limit: usize,
     ) -> Result<Vec<String>, MemoryError> {
+        self.check_db()?;
         let query = FactQuery::new(query);
         let mut hits: Vec<SearchHit> = Vec::new();
         for target in self.search_scope(game_id, target_hash)? {
@@ -2072,6 +2107,7 @@ impl<'a> TargetMemory<'a> {
 
     /// Targets in either database that are not linked to a game yet.
     pub fn unlinked_targets(&self) -> Result<Vec<UnlinkedTarget>, MemoryError> {
+        self.check_db()?;
         let linked: std::collections::HashSet<String> =
             self.store.all_game_target_hashes()?.into_iter().collect();
         let mut out: Vec<UnlinkedTarget> = Vec::new();
@@ -2079,10 +2115,7 @@ impl<'a> TargetMemory<'a> {
             if linked.contains(&seen.target.hash) {
                 continue;
             }
-            let facts = self
-                .store
-                .re_facts(&seen.target.hash, None, None, 10_000)?
-                .len();
+            let facts = self.store.re_fact_count(&seen.target.hash)?;
             out.push(UnlinkedTarget {
                 hash: seen.target.hash,
                 path: seen.target.path,

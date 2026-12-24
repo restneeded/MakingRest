@@ -3120,7 +3120,15 @@ impl<'a> Supervisor<'a> {
         if self.state.game_brief_key.as_deref() == Some(key.as_str()) {
             return Ok(None);
         }
-        let brief = self.render_game_brief(&game_id, budget)?;
+        let brief = match self.render_game_brief(&game_id, budget) {
+            Ok(brief) => brief,
+            Err(error) => {
+                // Such as a corrupt binary.db. Remembered, so it is reported once.
+                self.state.game_brief_key = Some(key);
+                self.game_brief_failed(&game_id, &error)?;
+                return Ok(None);
+            }
+        };
         let full = if budget == GAME_BRIEF_TOKENS {
             brief.text.clone()
         } else {
@@ -3164,13 +3172,23 @@ impl<'a> Supervisor<'a> {
         match self.render_game_brief(&game_id, GAME_BRIEF_TOKENS) {
             Ok(brief) => Ok(Some(brief)),
             Err(error) => {
-                self.event(
-                    EventKind::Memory,
-                    json!({"step": self.steps, "action": "game_brief_failed", "game_id": game_id, "error": error.to_string()}),
-                )?;
+                self.game_brief_failed(&game_id, &error)?;
                 Ok(None)
             }
         }
+    }
+
+    /// Logs that the game brief could not be rendered. The run goes on without it.
+    fn game_brief_failed(
+        &mut self,
+        game_id: &str,
+        error: &MemoryError,
+    ) -> Result<(), SupervisorError> {
+        self.event(
+            EventKind::Memory,
+            json!({"step": self.steps, "action": "game_brief_failed", "game_id": game_id, "error": error.to_string()}),
+        )?;
+        Ok(())
     }
 
     /// On a resume, shows the game brief again when the store changed since the run last
@@ -7048,8 +7066,14 @@ impl<'a> Supervisor<'a> {
                     self.state.game_id.as_deref(),
                     self.state.target_hash.as_deref(),
                     PULL_RECORDS,
-                )?
+                )
             };
+            // Notes can still answer when target facts can not be read, but not finding
+            // any must not look like there are none.
+            let lines = lines.unwrap_or_else(|error| {
+                let error = flatten(&error.to_string(), HEADING_CHARS);
+                vec![format!("target facts could not be read: {error}")]
+            });
             for line in lines {
                 let add = if target_text.is_empty() {
                     format!("Memory search results:\n- {line}")
@@ -18146,6 +18170,46 @@ mod tests {
             .find(|e| e["action"] == "injected" && e["phase"] == "pull")
             .expect("pull injection event");
         assert!(pull["target_facts"].as_u64().unwrap() >= 1, "{pull}");
+    }
+
+    #[test]
+    fn a_corrupt_binary_db_is_reported_and_does_not_end_the_run() {
+        let mut h = Harness::new();
+        let target = ReTarget {
+            hash: "e2".repeat(32),
+            path: "C:\\Games\\Demo\\demo.exe".into(),
+            kind: "pe".into(),
+            arch: None,
+            size: 10,
+        };
+        let link = h.memory.re_upsert_target_linked(&target, None).unwrap();
+        let db = h.dir.path().join("broken.db");
+        std::fs::write(&db, b"not a sqlite database").unwrap();
+        let mut s = settings();
+        s.game_id = link.game_id;
+        s.binary_db = Some(db);
+        let mut model = script(json!([
+            call("memory_search", json!({"query": "player hp"})),
+            call("finish", json!({"summary": "searched"})),
+        ]));
+        h.start(&mut model, GoalContract::new("draw a bar", 5, 60), s);
+        assert_eq!(model.requests().len(), 2, "the run went on");
+        let failed: Vec<Value> = h
+            .events(EventKind::Memory)
+            .into_iter()
+            .filter(|e| e["action"] == "game_brief_failed")
+            .cloned()
+            .collect();
+        assert_eq!(failed.len(), 1, "reported once: {failed:?}");
+        let error = failed[0]["error"].as_str().unwrap();
+        assert!(error.contains("could not open binary DB"), "{error}");
+        let result = h.events(EventKind::ToolResult)[0]["content"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            result.contains("target facts could not be read"),
+            "{result}"
+        );
     }
 
     #[test]
