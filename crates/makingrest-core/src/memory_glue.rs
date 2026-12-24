@@ -1484,6 +1484,10 @@ fn only_reads(description: &str) -> bool {
     matches!(
         description.split_whitespace().next().unwrap_or(""),
         "read_file"
+            | "grep"
+            | "list_dir"
+            | "diff_since"
+            | "job_output"
             | "memory_search"
             | "web_search"
             | "web_fetch"
@@ -1501,6 +1505,24 @@ fn only_reads(description: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn searches_and_job_output_are_reads_but_ending_a_job_is_not() {
+        for read in [
+            r#"grep {"pattern":"needle"}"#,
+            "list_dir {}",
+            r#"diff_since {"step":1}"#,
+            r#"job_output {"job_id":"job-1"}"#,
+        ] {
+            assert!(only_reads(read), "{read}");
+        }
+        for acts in [
+            r#"job_kill {"job_id":"job-1"}"#,
+            "start background job: npm run dev",
+        ] {
+            assert!(!only_reads(acts), "{acts}");
+        }
+    }
 
     #[test]
     fn a_win_names_what_changed_things_not_what_was_read() {

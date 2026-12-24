@@ -795,7 +795,12 @@ const PLANNER_KEEPS: &[&str] = &[
     "web_search",
     "web_fetch",
     "read_file",
+    "grep",
+    "list_dir",
+    "diff_since",
     "shell",
+    "job_output",
+    "job_kill",
     "git_status",
     "git_diff",
     "git_log",
@@ -893,12 +898,23 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Whether a call starts a shell command as a background job instead of running it.
+fn starts_job(name: &str, args: &Value) -> bool {
+    name == "shell" && args["background"] == true
+}
+
 /// Identifies an exact action: the tool and its arguments, with shell commands
-/// whitespace normalized and their timeout ignored.
+/// whitespace normalized and their timeout ignored. A command started in the background
+/// is another action than the same command waited for.
 fn approach_key(name: &str, args: &Value) -> String {
     let canonical = if name == "shell" {
         let command = args.get("command").and_then(Value::as_str).unwrap_or("");
-        json!({ "command": command.split_whitespace().collect::<Vec<_>>().join(" ") })
+        let mut shell =
+            json!({ "command": command.split_whitespace().collect::<Vec<_>>().join(" ") });
+        if starts_job(name, args) {
+            shell["background"] = json!(true);
+        }
+        shell
     } else {
         args.clone()
     };
@@ -914,6 +930,12 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> &'a str {
 /// failures of that call, so it is kept stable for the same call.
 fn describe_call(name: &str, args: &Value) -> String {
     match name {
+        // Failures are matched by this text, so a job's start must not read like a run
+        // of its command.
+        "shell" if starts_job(name, args) => format!(
+            "start background job: {}",
+            flatten(str_arg(args, "command"), 200)
+        ),
         "shell" => format!("shell: {}", flatten(str_arg(args, "command"), 200)),
         "write_file" => format!(
             "write_file {} ({} bytes)",
@@ -980,11 +1002,37 @@ fn bears_on(item: &BriefingItem, description: &str) -> bool {
 /// something about the project: an argument left out, or a command the shell could not
 /// parse. One executor's syntax mistakes filled memory with nine records of them.
 fn own_slip(output: &str) -> bool {
-    let start = output.trim_start();
-    (start.starts_with("missing ") && start.contains(" argument `"))
-        || output.contains("ParserError")
-        || output.contains("ParseException")
-        || output.contains("is not a valid statement separator")
+    let said = what_failed(output);
+    let said = said.trim_start();
+    (said.starts_with("missing ") && said.contains(" argument `"))
+        || said.contains("ParserError")
+        || said.contains("ParseException")
+        || said.contains("is not a valid statement separator")
+}
+
+/// The part of a failed call's result that says what went wrong. A tool's own error is
+/// `{ok, code, message, fix, retryable}`, and only its `message` does, with its line
+/// breaks back. Anything else, such as a command's output, is taken whole.
+fn what_failed(output: &str) -> std::borrow::Cow<'_, str> {
+    match serde_json::from_str::<Value>(output) {
+        Ok(Value::Object(mut e))
+            if e.get("ok") == Some(&json!(false)) && e.contains_key("code") =>
+        {
+            match e.remove("message") {
+                Some(Value::String(message)) => message.into(),
+                _ => output.into(),
+            }
+        }
+        _ => output.into(),
+    }
+}
+
+/// Whether what `job_output` returned shows a job getting on: it still runs, or it printed
+/// something since the last read. The first paragraph is the job's state, and the rest is
+/// its new output or a note that there is none.
+fn job_moved(content: &str) -> bool {
+    let (state, printed) = content.split_once("\n\n").unwrap_or((content, ""));
+    state.contains(" is still running after ") || printed != "(no new output)"
 }
 
 /// The unchanged read of the same thing, counted from the first repeat, from which on it
@@ -997,9 +1045,13 @@ const VAGUE_REFUSALS: u32 = 2;
 const TREE_KEPT: Duration = Duration::from_secs(30);
 /// Tools whose calls only read and take long enough to be worth running side by side
 /// when a reply asks for several. The shell is left out: a read-only command is quick
-/// in the shell kept running, and several at once would each wait for a new one.
+/// in the shell kept running, and several at once would each wait for a new one. So is
+/// `job_output`, which can wait and hands out each piece of output only once.
 const PREFETCH_TOOLS: &[&str] = &[
     "read_file",
+    "grep",
+    "list_dir",
+    "diff_since",
     "git_status",
     "git_diff",
     "git_log",
@@ -6009,8 +6061,17 @@ impl<'a> Supervisor<'a> {
         let seq = self.answer(step, call, result.ok, shown, extra.clone())?;
         // A successful action the run has not taken before brings new information, which
         // is progress even when nothing on disk or on screen changes (reading, surveying).
-        if result.ok && self.seen_actions.insert(key.clone()) {
-            self.step_learned = true;
+        // Waiting on a job repeats one call, so a read of a job is judged by what it
+        // returned: once the job has ended and its output is read, more reads are not news.
+        if result.ok {
+            self.step_learned |= if call.name == "job_output" {
+                job_moved(&result.content)
+                    || self
+                        .seen_actions
+                        .insert(format!("job_output: {}", result.content))
+            } else {
+                self.seen_actions.insert(key.clone())
+            };
         }
         if kind == Some(ActionKind::Desktop) || refused || extra["stopped"] == true {
             self.event(
@@ -6054,27 +6115,34 @@ impl<'a> Supervisor<'a> {
             } else {
                 None
             };
-            kind.map(|k| fingerprint(k, &program, exit, &error_signature(&result.content)))
+            let signature = error_signature(&what_failed(&result.content));
+            kind.map(|k| fingerprint(k, &program, exit, &signature))
         } else if no_effect {
             kind.map(|k| no_effect_fingerprint(k, &description))
         } else {
             None
         };
         let succeeded = observed.is_none();
-        let fixed_since = self.fixed_since(&description);
-        let mut checked = self.cross_check(
-            &briefing,
-            succeeded,
-            !no_effect,
-            observed.clone(),
-            seq,
-            fixed_since,
-        )?;
-        checked.extend(self.settle_consult(&description, succeeded, observed.clone(), seq)?);
+        // A job that started says nothing yet about how its command goes, so it neither
+        // confirms nor contradicts what memory predicts of the command.
+        let job_started = result.ok && starts_job(&call.name, &args);
+        let mut checked = Vec::new();
+        if !job_started {
+            let fixed_since = self.fixed_since(&description);
+            checked = self.cross_check(
+                &briefing,
+                succeeded,
+                !no_effect,
+                observed.clone(),
+                seq,
+                fixed_since,
+            )?;
+            checked.extend(self.settle_consult(&description, succeeded, observed.clone(), seq)?);
+        }
 
         // Whether memory's advice helped, measured from what just happened. This is only
         // counted for actions memory was consulted about, which is what the briefing was.
-        if !briefing.is_empty() {
+        if !briefing.is_empty() && !job_started {
             let records = briefing.record_ids();
             let followed = briefing
                 .items
@@ -6098,10 +6166,13 @@ impl<'a> Supervisor<'a> {
             seq,
             switches: self.settings.memory,
         };
+        // Memory learns from commands that worked. It is not shown the one a job started,
+        // only whether files changed.
+        let no_command = Value::Null;
         let events = self.state.capture.on_action(
             &mut ctx,
             &call.name,
-            &args,
+            if job_started { &no_command } else { &args },
             &description,
             result.ok && !no_effect,
             &result.content,
@@ -6117,7 +6188,7 @@ impl<'a> Supervisor<'a> {
             } else if no_effect {
                 format!("{description} ran but left the file unchanged")
             } else {
-                result.content.clone()
+                what_failed(&result.content).into_owned()
             };
             if own_slip(&text) {
                 // A slip in how the tool was called teaches nothing about the project, so
@@ -6157,7 +6228,7 @@ impl<'a> Supervisor<'a> {
             failure_record.map(|id| id.0),
             (!succeeded).then_some(result.content.as_str()),
         );
-        if changed && !failed {
+        if changed && !failed && !job_started {
             for open in &mut self.state.open_failures {
                 if open.key != description {
                     open.attempts.push(TriedAction {
@@ -8894,6 +8965,71 @@ mod tests {
     }
 
     #[test]
+    fn a_planner_searches_lists_compares_and_manages_its_jobs() {
+        let mut h = Harness::new();
+        std::fs::write(h.path("notes.txt"), "one\nneedle\n").unwrap();
+        // `diff_since` finds the step it is in from the log in the run folder.
+        let run = tempfile::tempdir().unwrap();
+        std::fs::write(
+            run.path().join("events.jsonl"),
+            "{\"seq\":0,\"at_ms\":0,\"kind\":\"model_message\",\"data\":{\"step\":1}}\n",
+        )
+        .unwrap();
+        h.ctx.run_dir = Some(run.path().to_path_buf());
+        let look = if cfg!(windows) {
+            "Get-Content notes.txt"
+        } else {
+            "cat notes.txt"
+        };
+        let mut planner = script(json!([
+            {"tool_calls": [
+                {"name": "grep", "arguments": {"pattern": "needle"}},
+                {"name": "list_dir", "arguments": {}},
+                {"name": "diff_since", "arguments": {"step": 1}},
+            ]},
+            call("shell", json!({"command": look, "background": true})),
+            call("job_output", json!({"job_id": "job-1", "wait_secs": 20})),
+            call("job_kill", json!({"job_id": "job-1"})),
+            // The background is no way around the rule that a planner only reads.
+            call("shell", json!({"command": "echo x > made.txt", "background": true})),
+            call("finish", json!({"summary": "looked"})),
+        ]));
+        let mut executor = script(json!([]));
+        h.start_planning(
+            &mut planner,
+            &mut executor,
+            GoalContract::new("look", 30, 600),
+        );
+        let results = h.events(EventKind::ToolResult);
+        for (result, (name, said)) in results.iter().zip([
+            ("grep", "notes.txt:2: needle"),
+            ("list_dir", "notes.txt"),
+            ("diff_since", "no files changed since step 1"),
+            ("shell", "job-1"),
+            ("job_output", "needle"),
+            ("job_kill", "job-1"),
+        ]) {
+            assert_eq!(result["name"], name);
+            assert_eq!(result["ok"], true, "{result:?}");
+            assert!(
+                result["content"].as_str().unwrap().contains(said),
+                "{result:?}"
+            );
+        }
+        assert_eq!(results[6]["refused"], true, "{:?}", results[6]);
+        assert!(!h.path("made.txt").exists());
+        let offered = tool_names(&planner, 0);
+        for tool in ["grep", "list_dir", "diff_since"] {
+            assert!(offered.contains(&tool.to_string()), "{tool}");
+            assert!(PREFETCH_TOOLS.contains(&tool), "{tool}");
+        }
+        for tool in ["job_output", "job_kill"] {
+            assert!(offered.contains(&tool.to_string()), "{tool}");
+            assert!(!PREFETCH_TOOLS.contains(&tool), "{tool}");
+        }
+    }
+
+    #[test]
     fn a_handoff_that_repeats_a_failed_one_is_refused_once() {
         let mut h = Harness::new();
         let contract = GoalContract::new("create done.txt", 30, 600);
@@ -9899,6 +10035,215 @@ mod tests {
     }
 
     #[test]
+    fn a_command_refused_after_timeouts_may_still_start_in_the_background() {
+        let mut h = Harness::new();
+        let sleep = if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        };
+        let wait = call("shell", json!({"command": sleep, "timeout_secs": 1}));
+        let mut model = script(json!([
+            wait.clone(),
+            wait.clone(),
+            wait,
+            call("shell", json!({"command": sleep, "background": true})),
+            call("job_kill", json!({"job_id": "job-1"})),
+            call("finish", json!({"summary": "started it"})),
+        ]));
+        h.start(
+            &mut model,
+            GoalContract::new("start the server", 20, 600),
+            settings(),
+        );
+        let results = h.events(EventKind::ToolResult);
+        for timed_out in &results[..2] {
+            let said = timed_out["content"].as_str().unwrap();
+            assert!(said.contains("timed out"), "{said}");
+        }
+        assert_eq!(results[2]["repeat"], true, "{:?}", results[2]);
+        assert_eq!(results[3]["ok"], true, "{:?}", results[3]);
+        assert!(results[3]["content"].as_str().unwrap().contains("job-1"));
+        assert_eq!(results[4]["ok"], true, "{:?}", results[4]);
+        // Neither the start nor the end of the job says the command works now.
+        assert!(
+            !h.events(EventKind::Memory)
+                .iter()
+                .any(|m| m["action"] == "failure_cleared" || m["action"] == "lesson_recorded")
+        );
+    }
+
+    #[test]
+    fn waiting_on_a_running_job_is_not_stuck_but_rereading_an_ended_one_is() {
+        assert!(job_moved(
+            "job-1 is still running after 9s\n\n(no new output)"
+        ));
+        assert!(job_moved(
+            "job-1 ended with exit code 0\n\nstdout:\n(no new output)"
+        ));
+        assert!(!job_moved(
+            "job-1 ended with exit code 0\n\n(no new output)"
+        ));
+
+        let mut h = Harness::new();
+        let sleep = if cfg!(windows) {
+            "Start-Sleep -Seconds 120"
+        } else {
+            "sleep 120"
+        };
+        let mut steps = vec![call("shell", json!({"command": sleep, "background": true}))];
+        // Steps 2 to 10 wait on the running job with one repeated call.
+        for _ in 2..=10 {
+            steps.push(call("job_output", json!({"job_id": "job-1"})));
+        }
+        steps.push(call("job_kill", json!({"job_id": "job-1"})));
+        // Step 12 learns that it ended. The rest learn nothing, however long they wait.
+        for wait in 12..=17 {
+            steps.push(call(
+                "job_output",
+                json!({"job_id": "job-1", "wait_secs": wait}),
+            ));
+        }
+        let mut contract = GoalContract::new("wait for the build", 17, 600);
+        contract.add_command("exit 1", 0);
+        h.start(&mut script(Value::Array(steps)), contract, settings());
+        let results = h.events(EventKind::ToolResult);
+        for wait in &results[1..10] {
+            let said = wait["content"].as_str().unwrap();
+            assert!(said.contains("is still running after"), "{said}");
+        }
+        let stuck: Vec<(u64, String)> = h
+            .events(EventKind::Stuck)
+            .iter()
+            .map(|e| {
+                (
+                    e["step"].as_u64().unwrap(),
+                    e["signal"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(stuck, vec![(17, "no_progress".to_string())]);
+    }
+
+    #[test]
+    fn starting_a_job_does_not_count_as_its_command_working() {
+        let mut h = Harness::new();
+        let command = if cfg!(windows) {
+            "if (Test-Path ready.flag) { exit 0 } else { Write-Output 'ready.flag is missing'; exit 3 }"
+        } else {
+            "test -f ready.flag || { echo 'ready.flag is missing'; exit 3; }"
+        };
+        let run = call("shell", json!({"command": command}));
+        let mut model = script(json!([
+            run.clone(),
+            call("shell", json!({"command": command, "background": true})),
+            call("job_output", json!({"job_id": "job-1", "wait_secs": 20})),
+            call("job_kill", json!({"job_id": "job-1"})),
+            call(
+                "write_file",
+                json!({"path": "ready.flag", "content": "yes"})
+            ),
+            run,
+            call("finish", json!({"summary": "ready"})),
+        ]));
+        h.start(
+            &mut model,
+            GoalContract::new("make it ready", 20, 600),
+            settings(),
+        );
+        let results = h.events(EventKind::ToolResult);
+        assert_eq!(results[0]["ok"], false, "{:?}", results[0]);
+        for job in &results[1..4] {
+            assert_eq!(job["ok"], true, "{job:?}");
+        }
+        assert!(
+            results[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("ready.flag is missing"),
+            "{:?}",
+            results[2]
+        );
+        assert_eq!(results[5]["ok"], true, "{:?}", results[5]);
+
+        // The failure stays open through the job's whole life, and memory is not told the
+        // command's outcome from it. The command itself working closes the failure.
+        let learned: Vec<(u64, &str)> = h
+            .events(EventKind::Memory)
+            .into_iter()
+            .filter_map(|m| Some((m["step"].as_u64()?, m["action"].as_str()?)))
+            .filter(|(_, action)| {
+                [
+                    "cross_check",
+                    "failure_cleared",
+                    "lesson_recorded",
+                    "command_found",
+                ]
+                .contains(action)
+            })
+            .collect();
+        assert!(learned.iter().all(|(step, _)| *step == 6), "{learned:?}");
+        assert!(learned.contains(&(6, "lesson_recorded")), "{learned:?}");
+        // The start is in the ledger as a start, apart from the command's own tries.
+        let run = h.tasks.run("run-1").unwrap().unwrap();
+        let state: RunState = serde_json::from_value(run.state).unwrap();
+        let tried = |args: Value| {
+            let entry = state.ledger.get(&approach_key("shell", &args)).unwrap();
+            (entry.description.clone(), entry.tries, entry.failures)
+        };
+        assert_eq!(
+            tried(json!({"command": command})),
+            (format!("shell: {command}"), 2, 1)
+        );
+        assert_eq!(
+            tried(json!({"command": command, "background": true})),
+            (format!("start background job: {command}"), 1, 0)
+        );
+    }
+
+    #[test]
+    fn starting_a_job_does_not_score_what_an_earlier_run_learned_of_its_command() {
+        // The advice scores a second run ends with, after the first saw the command fail.
+        let scored = |second: Value| {
+            let mut h = Harness::new();
+            let fail = call(
+                "shell",
+                json!({"command": "echo server port taken; exit 3"}),
+            );
+            let mut first = script(json!([fail, call("finish", json!({"summary": "failed"}))]));
+            h.start(
+                &mut first,
+                GoalContract::new("start the server", 5, 600),
+                settings(),
+            );
+            let mut model = script(json!([second, call("finish", json!({"summary": "done"}))]));
+            let services = Services {
+                model: &mut model,
+                tools: &h.tools,
+                ctx: &h.ctx,
+                log: &mut h.log,
+                tasks: &mut h.tasks,
+                memory: &mut h.memory,
+                desktop: None,
+                judge: None,
+                reflector: None,
+                stop: None,
+                executor: None,
+                planner: None,
+                launcher: None,
+            };
+            let contract = GoalContract::new("start the server", 5, 600);
+            start_run(services, "run-2", contract, &[], settings()).unwrap();
+            let run = h.tasks.run("run-2").unwrap().unwrap();
+            let state: RunState = serde_json::from_value(run.state).unwrap();
+            state.feedback.len()
+        };
+        let command = "echo server port taken; exit 3";
+        assert_eq!(scored(call("shell", json!({"command": command}))), 1);
+        let job = json!({"command": command, "background": true});
+        assert_eq!(scored(call("shell", job)), 0);
+    }
+    #[test]
     fn an_action_that_worked_is_never_refused_however_often_it_repeats() {
         let mut h = Harness::new();
         let mut contract = GoalContract::new("write the file", 40, 600);
@@ -10064,6 +10409,16 @@ mod tests {
         let b = approach_key("shell", &json!({"command": "cargo test"}));
         assert_eq!(a, b);
         assert_ne!(a, approach_key("shell", &json!({"command": "cargo build"})));
+        // In the background it is another approach; saying it is not one changes nothing.
+        let job = json!({"command": "cargo test", "background": true});
+        assert_ne!(a, approach_key("shell", &job));
+        assert_eq!(
+            describe_call("shell", &job),
+            "start background job: cargo test"
+        );
+        let waited = json!({"command": "cargo test", "background": false});
+        assert_eq!(a, approach_key("shell", &waited));
+        assert_eq!(describe_call("shell", &waited), "shell: cargo test");
         assert_eq!(
             describe_call("write_file", &json!({"path": "a.txt", "content": "abc"})),
             "write_file a.txt (3 bytes)"
@@ -12367,6 +12722,20 @@ mod tests {
         assert!(!own_slip(
             "could not read `a.py` as text: The system cannot find the file specified."
         ));
+        // A tool's own error is judged by its message alone, not by its other fields.
+        let error = |code: &str, message: &str, fix: &str| json!({"ok": false, "code": code, "message": message, "fix": fix, "retryable": false});
+        let missing = "missing string argument `command`";
+        assert!(own_slip(
+            &error("InvalidArgument", missing, "set `command`").to_string()
+        ));
+        assert!(!own_slip(
+            &error("FileNotFound", "could not read `a.py`", missing).to_string()
+        ));
+        let mut timeout = error("Timeout", "timed out after 1s", "use `background`");
+        timeout["stderr"] = json!("ParserError: raised by the project's own parser");
+        assert!(!own_slip(&timeout.to_string()));
+        // JSON that is not a tool's error is read whole, as any other text is.
+        assert!(own_slip(r#"{"message": "x", "stderr": "ParserError"}"#));
 
         let mut h = Harness::new();
         let mut model = script(json!([
@@ -12375,12 +12744,91 @@ mod tests {
             call("finish", json!({"summary": "-"})),
         ]));
         h.start(&mut model, GoalContract::new("slip", 10, 60), settings());
+        let said = h.events(EventKind::ToolResult)[0]["content"].clone();
+        let said: Value = serde_json::from_str(said.as_str().unwrap()).unwrap();
+        assert_eq!(said["code"], "InvalidArgument", "{said}");
+        assert_eq!(said["message"], missing, "{said}");
         assert!(
             !h.events(EventKind::Memory)
                 .iter()
                 .any(|m| m["action"] == "failure_recorded" || m["action"] == "failure_repeated"),
             "{:?}",
             h.events(EventKind::Memory)
+        );
+    }
+
+    #[test]
+    fn a_failure_signature_reads_an_envelope_s_message_and_plain_output_whole() {
+        let signature = |content: &str| error_signature(&what_failed(content));
+        let output = "running 3 tests\ntest adds ... FAILED\ntest subs ... ok\ntest divides ... FAILED\n\ntest result: FAILED";
+        let envelope = |fix: &str| {
+            json!({"ok": false, "code": "HookFailed", "message": output, "fix": fix, "retryable": false, "stdout": "test other ... FAILED"})
+                .to_string()
+        };
+        // The message has its lines back, and no other field changes the signature.
+        assert_eq!(signature(&envelope("x")), "failing tests: adds, divides");
+        assert_eq!(signature(&envelope("x")), signature(&envelope("error: y")));
+        // A command that ran and failed is plain text, as before.
+        let plain = format!("exit code 101\n\nstdout:\n{output}");
+        assert_eq!(what_failed(&plain), plain);
+        assert_eq!(signature(&plain), "failing tests: adds, divides");
+        // So is JSON a command printed that is not a tool's error.
+        for other in [
+            r#"{"ok": true, "code": "X", "message": "m"}"#,
+            r#"{"ok": false, "message": "m"}"#,
+            r#"{"ok": false, "code": "X"}"#,
+            "[1]",
+        ] {
+            assert_eq!(what_failed(other), other);
+        }
+
+        // In a run: a command that fails, and one that is cut short after some output.
+        let mut h = Harness::new();
+        let (fails, hangs) = if cfg!(windows) {
+            (
+                "Write-Output 'test adds ... FAILED'; Write-Output 'test subs ... ok'; exit 3",
+                "Write-Output 'one'; Write-Output 'two'; Start-Sleep -Seconds 30",
+            )
+        } else {
+            (
+                "echo 'test adds ... FAILED'; echo 'test subs ... ok'; exit 3",
+                "echo one; echo two; sleep 30",
+            )
+        };
+        let mut model = script(json!([
+            call("shell", json!({"command": fails})),
+            call("shell", json!({"command": hangs, "timeout_secs": 2})),
+            call("finish", json!({"summary": "-"})),
+        ]));
+        h.start(&mut model, GoalContract::new("sign", 10, 60), settings());
+        let results = h.events(EventKind::ToolResult);
+        assert!(
+            results[0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("exit code 3")
+        );
+        let cut: Value = serde_json::from_str(results[1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(cut["code"], "Timeout", "{cut}");
+        let notes: Vec<String> = h
+            .memory
+            .all(true)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.body.kind == RecordKind::Failure)
+            .map(|r| r.body.note)
+            .collect();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.ends_with("failed: failing tests: adds")),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("timed out") && !n.contains("\"code\"")),
+            "{notes:?}"
         );
     }
 

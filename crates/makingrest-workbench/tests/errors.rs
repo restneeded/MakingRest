@@ -1,0 +1,502 @@
+//! Every way a workbench command can fail prints the one error envelope.
+
+#[path = "support/envelope_check.rs"]
+mod envelope_check;
+
+use envelope_check::{assert_error, assert_failed_result, assert_only_envelopes};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct Env {
+    dir: tempfile::TempDir,
+}
+
+impl Env {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["home", "wb", "root"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        Self { dir }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn file(&self, name: &str, content: &str) -> String {
+        std::fs::write(self.path(name), content).unwrap();
+        self.path(name).to_string_lossy().into_owned()
+    }
+
+    /// Runs the helper with no payload, session, agent, or bridge to find.
+    fn run(&self, args: &[&str]) -> (i32, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_makingrest-wb"))
+            .args(args)
+            .env("MAKINGREST_HOME", self.path("home"))
+            .env("MAKINGREST_WORKBENCH_DIR", self.path("wb"))
+            .env("MAKINGREST_DB", self.path("home").join("binary.db"))
+            .env("MAKINGREST_ROOT", self.path("root"))
+            .env(
+                "MAKINGREST_CE_PIPE",
+                format!("makingrest-no-bridge-{}", std::process::id()),
+            )
+            .env_remove("MAKINGREST_CLANG")
+            .env_remove("MAKINGREST_DMA_ROOT")
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn json(&self, args: &[&str]) -> (i32, Value) {
+        let (exit, stdout, stderr) = self.run(args);
+        let value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{args:?}: {e}\nstdout:\n{stdout}\nstderr:\n{stderr}"));
+        (exit, value)
+    }
+
+    /// The command prints one bare envelope and exits with `exit`.
+    #[track_caller]
+    fn fails(&self, args: &[&str], exit: i32, code: &str) -> Value {
+        let (got, value) = self.json(args);
+        assert_error(&value);
+        assert_eq!(value["code"], code, "{args:?}: {value}");
+        assert_eq!(got, exit, "{args:?}: {value}");
+        value
+    }
+}
+
+#[test]
+fn a_refused_command_line_is_an_envelope_and_still_exits_2() {
+    let env = Env::new();
+    for args in [
+        &[][..],
+        &["nope"],
+        &["mem"],
+        &["static", "sig"],
+        &["mem", "read", "--bogus"],
+        &["mem", "read", "--pid", "abc"],
+        &["mem", "write", "--pid", "1"],
+        &["verify", "number", "--expect", "1"],
+        &["verify", "number", "--window", "a", "--window-id", "1"],
+        &["static", "disasm"],
+        &["agent", "approve"],
+        &["db", "explain", "x"],
+        &["build"],
+    ] {
+        let value = env.fails(args, 2, "InvalidArgument");
+        assert_eq!(value["retryable"], false);
+        assert!(env.run(args).2.is_empty(), "{args:?} also wrote to stderr");
+    }
+
+    let value = env.fails(&["mem", "read", "--bogus"], 2, "InvalidArgument");
+    let text = |key: &str| value[key].as_str().unwrap().to_string();
+    assert!(text("message").contains("--bogus"), "{value}");
+    assert!(text("fix").contains("makingrest-wb"), "{value}");
+    let value = env.fails(&["mem"], 2, "InvalidArgument");
+    assert!(
+        value["message"].as_str().unwrap().contains("trace-writer"),
+        "{value}"
+    );
+}
+
+#[test]
+fn help_and_version_are_answers_not_errors() {
+    let env = Env::new();
+    for args in [&["--help"][..], &["--version"], &["mem", "read", "--help"]] {
+        let (exit, stdout, _) = env.run(args);
+        assert_eq!(exit, 0, "{args:?}");
+        assert!(stdout.contains("makingrest-wb"), "{args:?}: {stdout}");
+        assert!(serde_json::from_str::<Value>(&stdout).is_err());
+    }
+}
+
+#[test]
+fn every_command_family_fails_with_the_envelope() {
+    let env = Env::new();
+    let gone = env.path("gone").to_string_lossy().into_owned();
+    let gone = gone.as_str();
+    let exe = env.file("not-a-pe.exe", "plain text");
+    let exe = exe.as_str();
+    let hash = "0".repeat(64);
+    let hash = hash.as_str();
+
+    let cases: &[(&[&str], &str)] = &[
+        // mem
+        (&["mem", "read", "--addr", "1"], "InvalidArgument"),
+        (&["mem", "read", "--session"], "SessionMissing"),
+        (
+            &["mem", "read", "--pid", "1", "--root", "x"],
+            "InvalidArgument",
+        ),
+        (
+            &["mem", "regions", "--pid", "1", "--root", "dma"],
+            "DmaUnavailable",
+        ),
+        (
+            &["mem", "modules", "--pid", "1", "--root", "ce"],
+            "CeUnavailable",
+        ),
+        (&["mem", "write", "--value", "1"], "InvalidArgument"),
+        (&["mem", "ptr", "--base", "0x1"], "InvalidArgument"),
+        (&["mem", "struct"], "InvalidArgument"),
+        (&["mem", "scan", "--value", "1"], "InvalidArgument"),
+        (&["mem", "snap", "--tag", "../x"], "InvalidArgument"),
+        (
+            &["mem", "diff", "--before", "a", "--after", "b"],
+            "SnapshotReadFailed",
+        ),
+        (&["mem", "trace-writer", "--addr", "1"], "InvalidArgument"),
+        // static
+        (&["static", "inspect", "--binary", gone], "FileReadFailed"),
+        (&["static", "inspect", "--binary", exe], "InvalidPe"),
+        (
+            &[
+                "static", "disasm", "--binary", gone, "--rva", "1", "--len", "4",
+            ],
+            "FileReadFailed",
+        ),
+        (
+            &[
+                "static", "disasm", "--binary", exe, "--rva", "z", "--len", "4",
+            ],
+            "InvalidArgument",
+        ),
+        (
+            &["static", "xrefs", "--binary", gone, "--to", "1"],
+            "FileReadFailed",
+        ),
+        (
+            &["static", "xrefs", "--binary", exe, "--to", "z"],
+            "InvalidArgument",
+        ),
+        (
+            &[
+                "static",
+                "xrefs",
+                "--binary",
+                exe,
+                "--to",
+                "1",
+                "--ghidra-export",
+                exe,
+            ],
+            "GhidraFailed",
+        ),
+        (
+            &["static", "decompile", "--binary", exe, "--rva", "1"],
+            "PayloadNotInstalled",
+        ),
+        (
+            &[
+                "static",
+                "decompile",
+                "--binary",
+                exe,
+                "--rva",
+                "1",
+                "--ghidra-export",
+                gone,
+            ],
+            "FileReadFailed",
+        ),
+        (
+            &[
+                "static", "sig", "make", "--binary", gone, "--at", "1", "--len", "4",
+            ],
+            "FileReadFailed",
+        ),
+        (&["static", "sig", "find"], "InvalidArgument"),
+        (&["static", "sig", "find", "--name", "x"], "SessionMissing"),
+        (
+            &["static", "sig", "find", "--name", "x", "--binary", hash],
+            "SignatureNotFound",
+        ),
+        // verify
+        (&["verify", "number", "--window", "x"], "InvalidArgument"),
+        (
+            &["verify", "number", "--window", "x", "--range", "1"],
+            "InvalidArgument",
+        ),
+        (
+            &[
+                "verify",
+                "number",
+                "--window",
+                "x",
+                "--expect",
+                "1",
+                "--timeout",
+                "z",
+            ],
+            "InvalidArgument",
+        ),
+        (
+            &[
+                "verify", "number", "--window", "x", "--expect", "1", "--remote",
+            ],
+            "AgentUnpaired",
+        ),
+        // payload
+        (&["payload", "path", "llvm"], "PayloadNotInstalled"),
+        (&["payload", "verify", "llvm"], "PayloadNotInstalled"),
+        (&["payload", "verify-all"], "PayloadNotInstalled"),
+        (&["payload", "list"], "PayloadNotInstalled"),
+        (&["payload", "pins", "--pins", gone], "PinsInvalid"),
+        (
+            &[
+                "payload", "manifest", "--pins", gone, "--stage", gone, "--out", gone,
+            ],
+            "PinsInvalid",
+        ),
+        // ce
+        (&["ce", "status"], "CeUnavailable"),
+        (&["ce", "stop"], "CeUnavailable"),
+        (&["ce", "script"], "InvalidArgument"),
+        (&["ce", "script", "--file", gone], "FileReadFailed"),
+        (&["ce", "start"], "PayloadNotInstalled"),
+        // session and mode
+        (&["session", "show"], "SessionMissing"),
+        (&["session", "attach", "--pid", "1"], "SessionMissing"),
+        (&["session", "init"], "InvalidArgument"),
+        (&["session", "init", "--mode", "x"], "InvalidArgument"),
+        (
+            &["session", "init", "--name", "no-such-game.exe"],
+            "ProcessNotRunning",
+        ),
+        (&["mode", "show", "--mode", "x"], "InvalidArgument"),
+        // dump, goal, db
+        (&["dump", "import", "--file", exe], "DumpImportInvalid"),
+        (&["dump", "show"], "SessionMissing"),
+        (&["dump", "run", "x"], "EngineUnknown"),
+        (&["dump", "x"], "EngineUnknown"),
+        (
+            &["dump", "run", exe, "--engine", "unity"],
+            "DumpUnavailable",
+        ),
+        (
+            &["goal", "plan", "--goal", "hp", "--binary", "x"],
+            "InvalidArgument",
+        ),
+        (
+            &[
+                "goal",
+                "bind",
+                "--struct",
+                "A",
+                "--field",
+                "b",
+                "--address",
+                "1",
+                "--evidence",
+                "x",
+            ],
+            "SessionMissing",
+        ),
+        (&["db", "brief", "--binary", "x"], "InvalidArgument"),
+        (&["db", "stale", "--binary", "x"], "InvalidArgument"),
+        (&["db", "explain", "999"], "FactNotFound"),
+        (
+            &["db", "export", "--format", "x", "--out", gone],
+            "InvalidArgument",
+        ),
+        (&["db", "import", "--file", gone], "ImportReadFailed"),
+        (&["db", "import", "--file", exe], "DbImportInvalid"),
+        (
+            &["db", "carry", "--from", "x", "--to", exe],
+            "InvalidArgument",
+        ),
+        (
+            &["db", "carry", "--from", hash, "--to", gone],
+            "FileReadFailed",
+        ),
+        // build, launch, agent
+        (&["build", "--spec", gone], "BuildSpecInvalid"),
+        (&["build", "--spec", exe], "BuildSpecInvalid"),
+        (&["launch"], "InvalidArgument"),
+        (&["launch", "--capture-card"], "LaunchUnsupported"),
+        (&["launch", "--exe", gone], "FileNotFound"),
+        (&["launch", "--manifest", gone], "BuildManifestMissing"),
+        (&["launch", "--manifest", exe], "BuildManifestInvalid"),
+        (&["launch", "--exe", exe, "--remote"], "AgentUnpaired"),
+        (&["agent", "probe"], "AgentUnpaired"),
+        (&["agent", "unpair"], "AgentUnpaired"),
+        (&["agent", "approve", "--window", "1"], "AgentUnpaired"),
+        (&["agent", "copy", "--dest", gone], "PayloadNotInstalled"),
+        (
+            &[
+                "agent",
+                "pair",
+                "--endpoint",
+                "127.0.0.1:1",
+                "--timeout",
+                "z",
+            ],
+            "InvalidArgument",
+        ),
+    ];
+    for (args, code) in cases {
+        let value = env.fails(args, 1, code);
+        assert_eq!(value["retryable"], false, "{args:?}: {value}");
+    }
+}
+
+#[test]
+fn an_agent_that_does_not_answer_is_retryable_but_a_bad_endpoint_is_not() {
+    let env = Env::new();
+    // A port that was free a moment ago, so nothing answers on it.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let pair = |endpoint: &str| {
+        env.fails(
+            &["agent", "pair", "--endpoint", endpoint, "--yes"],
+            1,
+            "AgentUnreachable",
+        )
+    };
+    assert_eq!(pair(&format!("127.0.0.1:{port}"))["retryable"], true);
+    assert_eq!(pair("127.0.0.1:notaport")["retryable"], false);
+}
+
+#[test]
+fn damaged_saved_state_fails_with_the_envelope() {
+    let env = Env::new();
+    std::fs::write(env.path("wb").join("session.json"), "{").unwrap();
+    env.fails(&["session", "show"], 1, "SessionInvalid");
+    std::fs::write(
+        env.path("home").join("binary.db"),
+        "not a database".repeat(100),
+    )
+    .unwrap();
+    let (exit, value) = env.json(&["db", "stats"]);
+    assert_eq!(exit, 1);
+    assert_error(&value);
+}
+
+#[test]
+fn probes_that_fail_inside_a_report_are_envelopes_and_the_report_exits_0() {
+    let env = Env::new();
+    for (args, failure) in [
+        (&["target", "probe"][..], "/target/failure"),
+        (&["target", "probe"], "/arch/failure"),
+        (&["target", "probe"], "/cheat_engine/failure"),
+        (&["target", "probe"], "/agent/failure"),
+        (&["agent", "status"], "/failure"),
+        // The app asks with `--json`.
+        (&["agent", "status", "--json"], "/failure"),
+        (&["dma", "probe"], "/failure"),
+    ] {
+        let (exit, report) = env.json(args);
+        assert_eq!(exit, 0, "{args:?}: {report}");
+        assert_error(report.pointer(failure).unwrap());
+        assert_only_envelopes(&report);
+    }
+}
+
+#[test]
+fn verify_all_reports_each_failed_entry_and_the_whole_in_the_envelope() {
+    let env = Env::new();
+    let payload = env.path("root").join("payload");
+    std::fs::create_dir_all(payload.join("bin")).unwrap();
+    for name in ["good", "bad"] {
+        std::fs::write(payload.join("bin").join(name), name).unwrap();
+    }
+    let pins = env.file(
+        "pins.toml",
+        &format!(
+            "schema = 1\npayload_revision = 1\n{}",
+            ["good", "bad"]
+                .map(|n| format!(
+                    "[entries.{n}]\nversion = \"1\"\nkind = \"file\"\npath = \"bin/{n}\"\nentry = \"bin/{n}\"\n"
+                ))
+                .concat()
+        ),
+    );
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    let (exit, made) = env.json(&[
+        "payload",
+        "manifest",
+        "--pins",
+        &pins,
+        "--stage",
+        &path(&payload),
+        "--out",
+        &path(&payload.join("manifest.json")),
+    ]);
+    assert_eq!(exit, 0, "{made}");
+    let (exit, all) = env.json(&["payload", "verify-all"]);
+    assert_eq!(exit, 0, "{all}");
+    assert_eq!(all["ok"], true);
+
+    std::fs::write(payload.join("bin").join("bad"), "tampered").unwrap();
+    let (exit, all) = env.json(&["payload", "verify-all"]);
+    assert_eq!(exit, 1, "{all}");
+    assert_failed_result(&all);
+    assert_eq!(all["code"], "PayloadVerifyFailed");
+    assert_eq!(all["entries"]["good"]["ok"], true);
+    assert_error(&all["entries"]["bad"]);
+    assert_eq!(all["entries"]["bad"]["code"], "PayloadHashMismatch");
+}
+
+/// Reads this test's own process, so no target has to be started.
+#[test]
+#[cfg(windows)]
+fn live_memory_failures_use_the_envelope_and_empty_scans_do_not() {
+    let env = Env::new();
+    let pid = std::process::id().to_string();
+    let live = |command: &str, rest: &[&str]| {
+        let mut args = vec!["mem", command, "--pid", &pid, "--root", "process"];
+        args.extend(rest);
+        env.json(&args)
+    };
+    for (command, rest) in [
+        ("read", &["--addr", "0x10"][..]),
+        ("read", &["--addr", "0x10", "--type", "nope"]),
+        ("read", &["--addr", "zz"]),
+        ("read", &["--module", "no-such.dll", "--rva", "1"]),
+        ("write", &["--addr", "0x10", "--value", "1"]),
+        ("write", &["--addr", "0x10", "--value", "nope"]),
+        ("ptr", &["--base", "0x10", "--offsets", "1"]),
+        ("struct", &["--addr", "0x10"]),
+        ("struct", &["--addr", "0x10", "--layout", "a"]),
+        ("struct", &["--addr", "0x10", "--struct", "A"]),
+        ("scan", &["--value", "nope"]),
+        ("scan", &["--value", "1", "--module", "no-such.dll"]),
+        ("trace-writer", &["--addr", "0x10"]),
+    ] {
+        let (exit, value) = live(command, rest);
+        assert_error(&value);
+        assert_eq!(exit, 1, "{command} {rest:?}: {value}");
+    }
+
+    // A struct with an unreadable field is still a report on all of them.
+    let (exit, report) = live("struct", &["--addr", "0x10", "--layout", "a=0:u32"]);
+    assert_eq!(exit, 0, "{report}");
+    assert_eq!(report["ok"], true);
+    assert_failed_result(&report["fields"][0]);
+    assert_eq!(report["fields"][0]["name"], "a");
+
+    // Matching nothing is a result: exit 0, `empty`, and none of the error fields.
+    let exe = std::env::current_exe().unwrap();
+    let module = exe.file_name().unwrap().to_str().unwrap();
+    let value = "0xfedcba9876543217";
+    let (exit, none) = live(
+        "scan",
+        &["--module", module, "--type", "u64", "--value", value],
+    );
+    assert_eq!(exit, 0, "{none}");
+    assert_eq!(none["ok"], false);
+    assert_eq!(none["empty"], true);
+    for field in ["code", "message", "fix", "retryable"] {
+        assert!(none.get(field).is_none(), "{none}");
+    }
+}

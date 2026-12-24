@@ -2,6 +2,7 @@
 //! revert through a configured write or key action on failure.
 
 use crate::common;
+use crate::envelope::ErrorEnvelope;
 use clap::{Args, Subcommand};
 use makingrest_control::{
     Action, CaptureTarget, ControlError, Desktop, TreeLimits, UiNode, WindowInfo, native_desktop,
@@ -357,10 +358,9 @@ fn check_number(
             "check the cheat updates the target and the number is visible on the verified window; configure --revert to restore the original value",
         ),
     };
-    Ok(json!({
-        "ok": false,
+    let failure = ErrorEnvelope::from(TypedFailure::new("VerifyFailed", message, fix));
+    Ok(failure.with_result(json!({
         "passed": false,
-        "error": {"code": "VerifyFailed", "message": message, "fix": fix},
         "reverted": !revert.is_null(),
         "revert": revert,
         "nearest": nearest
@@ -374,7 +374,7 @@ fn check_number(
         "expected": expected.text,
         "reads": reads,
         "elapsed_ms": start.elapsed().as_millis(),
-    }))
+    })))
 }
 
 enum RevertOutcome {
@@ -437,7 +437,7 @@ fn revert(
             .perform(&Action::Key {
                 combo: combo.clone(),
             })
-            .map_err(desktop_error)?;
+            .map_err(revert_key_error)?;
         std::thread::sleep(Duration::from_millis(250));
         let after = capture_text(desktop, window).unwrap_or_default();
         Ok(RevertOutcome::Keyed { combo, after })
@@ -446,6 +446,18 @@ fn revert(
             format!("unknown revert `{spec}`"),
             "use --revert write:<addr>=<old> or --revert key:<combo>",
         ))
+    }
+}
+
+/// No answer does not mean the key was not pressed, so a timeout here is not one to retry.
+fn revert_key_error(e: ControlError) -> TypedFailure {
+    match e {
+        ControlError::Timeout(m) => TypedFailure::new(
+            "DeliveredUnknown",
+            m,
+            "check on screen whether the revert key took effect before sending it again",
+        ),
+        e => desktop_error(e),
     }
 }
 
@@ -459,8 +471,7 @@ fn desktop_error(e: ControlError) -> TypedFailure {
         ControlError::Refused(m) => TypedFailure::new(
             "Refused",
             m,
-            "approve the window on the game machine (`
-makingrest-wb agent approve --window <id>`)",
+            "approve the window on the game machine (`makingrest-wb agent approve --window <id>`)",
         ),
         ControlError::Timeout(m) => TypedFailure::new("Timeout", m, "retry the action"),
         ControlError::NotFound(m) => TypedFailure::new("NotFound", m, "check the window title"),
@@ -686,7 +697,7 @@ mod tests {
         assert_eq!(values(&report), [98.0, 95.0, 110.0], "{report}");
         assert_eq!(report["nearest"][0]["distance"], 2.0);
         assert_eq!(report["nearest"][0]["via"], "ocr");
-        let message = report["error"]["message"].as_str().unwrap();
+        let message = report["message"].as_str().unwrap();
         assert!(
             message.ends_with("nearest numbers: 98, 95, 110"),
             "{message}"
@@ -697,7 +708,7 @@ mod tests {
 
         let (report, _) = check(&["loading"], &["--expect", "100"]);
         assert_eq!(report["nearest"], json!([]));
-        let message = report["error"]["message"].as_str().unwrap();
+        let message = report["message"].as_str().unwrap();
         assert!(message.ends_with("no number was visible"), "{message}");
     }
 
@@ -705,7 +716,7 @@ mod tests {
     fn a_number_seen_once_is_not_reported_as_missing() {
         let (report, _) = check(&["hp 100"], &["--expect", "100"]);
         assert_eq!(report["passed"], false);
-        let message = report["error"]["message"].as_str().unwrap();
+        let message = report["message"].as_str().unwrap();
         assert!(message.contains("did not hold for two reads"), "{message}");
     }
 
@@ -727,15 +738,38 @@ mod tests {
         let (reverted, _) = check(&["hp 98"], &["--expect", "100", "--revert", "key:f5"]);
         let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
         assert_eq!(keys(&plain), keys(&reverted));
-        assert_eq!(keys(&plain["error"]), keys(&reverted["error"]));
         for report in [&plain, &reverted] {
-            assert_eq!(report["ok"], false);
+            crate::envelope_check::assert_failed_result(report);
             assert_eq!(report["passed"], false);
-            assert_eq!(report["error"]["code"], "VerifyFailed");
+            assert_eq!(report["code"], "VerifyFailed");
+            assert_eq!(report["retryable"], false);
         }
         assert_eq!(plain["reverted"], false);
         assert!(plain["revert"].is_null());
         assert_eq!(reverted["reverted"], true);
+    }
+
+    #[test]
+    fn desktop_failures_are_envelopes_and_an_unanswered_revert_key_is_not_retryable() {
+        let envelope = |failure| json!(ErrorEnvelope::from(failure));
+        for error in [
+            ControlError::Unsupported("m".into()),
+            ControlError::Refused("m".into()),
+            ControlError::Timeout("m".into()),
+            ControlError::NotFound("m".into()),
+            ControlError::Gone("m".into()),
+            ControlError::Stopped,
+            ControlError::Failed("m".into()),
+        ] {
+            let retryable = matches!(error, ControlError::Timeout(_));
+            let value = envelope(desktop_error(error));
+            crate::envelope_check::assert_error(&value);
+            assert_eq!(value["retryable"], retryable, "{value}");
+        }
+        let value = envelope(revert_key_error(ControlError::Timeout("m".into())));
+        crate::envelope_check::assert_error(&value);
+        assert_eq!(value["code"], "DeliveredUnknown");
+        assert_eq!(value["retryable"], false);
     }
 
     #[test]

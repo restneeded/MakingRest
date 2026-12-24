@@ -6,9 +6,11 @@
 //! profile does not allow, and applies the same timeout and cancel as `shell`. A body
 //! over the output cap is saved whole to a file and answered with a short JSON preview.
 
+use crate::failure::ToolFailure;
+use crate::guard::needed_text;
 use crate::{
     DEFAULT_OUTPUT_CAP, DEFAULT_WORKBENCH_CAP, Tool, ToolContext, ToolResult, Toolbox,
-    object_schema, parse_cap, shell::run_program, string_arg,
+    object_schema, parse_cap, shell::run_program,
 };
 use makingrest_models::ToolSpec;
 use makingrest_wbcore::{Mode, ToolProfile, now_ms};
@@ -69,7 +71,7 @@ fn cap_body(text: &str, cap: usize, dir: &Path, family: &str) -> String {
     let mut preview = Map::new();
     if let Some(Value::Object(fields)) = &body {
         for (key, value) in fields {
-            if let Some(value) = preview_field(key, value) {
+            if let Some(value) = preview_field(value) {
                 preview.insert(key.clone(), value);
             }
         }
@@ -109,16 +111,11 @@ fn cap_body(text: &str, cap: usize, dir: &Path, family: &str) -> String {
     }
 }
 
-/// The body's own short fields, such as `ok` and `error`, which the preview keeps.
-fn preview_field(key: &str, value: &Value) -> Option<Value> {
+/// The body's own top-level text, numbers, and flags, which the preview keeps. That covers
+/// a whole helper error: `ok`, `code`, `message`, `fix`, and `retryable`.
+fn preview_field(value: &Value) -> Option<Value> {
     match value {
         Value::String(text) => Some(json!(clip_chars(text, PREVIEW_CHARS))),
-        Value::Object(fields) if key == "error" => Some(Value::Object(
-            fields
-                .iter()
-                .filter_map(|(k, v)| Some((k.clone(), preview_field(k, v)?)))
-                .collect(),
-        )),
         Value::Array(_) | Value::Object(_) => None,
         other => Some(other.clone()),
     }
@@ -167,7 +164,10 @@ fn save_body(text: &str, dir: &Path, family: &str, ext: &str) -> std::io::Result
 }
 
 /// Takes `--cap <size>` out of a helper command. It is read here, not by the helper.
-fn take_cap(tokens: &mut Vec<String>) -> Result<usize, String> {
+fn take_cap(tokens: &mut Vec<String>) -> Result<usize, ToolFailure> {
+    let bad = |message: String| {
+        ToolFailure::invalid_argument(message, "give a size, such as `--cap 16K`, or leave it out")
+    };
     let mut cap = DEFAULT_WORKBENCH_CAP;
     while let Some(i) = tokens
         .iter()
@@ -177,9 +177,9 @@ fn take_cap(tokens: &mut Vec<String>) -> Result<usize, String> {
         let value = match flag.strip_prefix("--cap=") {
             Some(value) => value.to_string(),
             None if i < tokens.len() => tokens.remove(i),
-            None => return Err("--cap needs a size, such as `--cap 16K`".into()),
+            None => return Err(bad("--cap needs a size, such as `--cap 16K`".into())),
         };
-        cap = parse_cap(&value)?;
+        cap = parse_cap(&value).map_err(bad)?;
     }
     Ok(cap)
 }
@@ -258,6 +258,46 @@ pub fn describe(profile: &ToolProfile) -> String {
     text
 }
 
+/// A helper command that ended with a code other than 0. The helper prints its errors in
+/// the envelope already, so one is passed on with its own code and fix, and what else came
+/// of the command beside it. Anything else it printed is kept as text.
+fn helper_failure(
+    family: &str,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+) -> ToolResult {
+    if let Ok(Value::Object(mut fields)) = serde_json::from_str(&stdout)
+        && is_envelope(&fields)
+    {
+        fields.entry("exit_code").or_insert(json!(exit_code));
+        if !stderr.is_empty() {
+            fields.entry("stderr").or_insert(json!(stderr));
+        }
+        return ToolResult::error(Value::Object(fields).to_string());
+    }
+    ToolFailure::new(
+        "HelperFailed",
+        format!("workbench `{family}` exited with code {exit_code:?}"),
+        format!("read `stdout` and `stderr`, correct the command, then run it again; `{family} --help` lists its options"),
+    )
+    .with_result("stdout", stdout)
+    .with_result("stderr", stderr)
+    .into()
+}
+
+fn is_envelope(fields: &Map<String, Value>) -> bool {
+    let text = |key: &str| {
+        fields
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+    };
+    fields.get("ok") == Some(&json!(false))
+        && ["code", "message", "fix"].into_iter().all(text)
+        && fields.get("retryable").is_some_and(Value::is_boolean)
+}
+
 /// One tool for the run's workbench helper.
 pub struct WorkbenchTool {
     description: String,
@@ -293,25 +333,38 @@ impl Tool for WorkbenchTool {
     }
 
     fn call(&self, ctx: &ToolContext, args: &Value) -> ToolResult {
-        let command = match string_arg(args, "command") {
+        let command = match needed_text(args, "command") {
             Ok(c) => c.trim(),
-            Err(e) => return ToolResult::error(e),
+            Err(e) => return e.into(),
         };
         let Some(wb) = &ctx.workbench else {
-            return ToolResult::error(
+            return ToolFailure::new(
+                "WorkbenchUnavailable",
                 "the workbench helper is not configured for this run (`--no-workbench` or workbench disabled)",
-            );
+                "go on with the other tools",
+            )
+            .into();
         };
         let mut tokens = match split_command(command) {
             Ok(t) => t,
-            Err(e) => return ToolResult::error(e),
+            Err(e) => {
+                return ToolFailure::invalid_argument(
+                    e,
+                    "close every quote, and put a backslash before a \" inside double quotes",
+                )
+                .into();
+            }
         };
         let cap = match take_cap(&mut tokens) {
             Ok(cap) => cap,
-            Err(e) => return ToolResult::error(e),
+            Err(e) => return e.into(),
         };
         if tokens.is_empty() {
-            return ToolResult::error("workbench command is empty");
+            return ToolFailure::invalid_argument(
+                "workbench command is empty",
+                "set `command` to a helper command, such as `target probe --json`",
+            )
+            .into();
         }
         let family = tokens[0].to_ascii_lowercase();
         let allowed = wb
@@ -321,19 +374,31 @@ impl Tool for WorkbenchTool {
             .any(|c| c.eq_ignore_ascii_case(&family));
         if !allowed {
             let profile = &wb.profile;
-            return ToolResult::error(format!(
-                "command `{family}` is not available for this profile ({} mode, {} engine, {} target). Available helper commands: {}",
-                profile.mode,
-                profile.engine,
-                profile.target_kind.as_str(),
-                profile.helper_commands.join(", ")
-            ));
+            return ToolFailure::new(
+                "CommandNotAllowed",
+                format!(
+                    "command `{family}` is not available for this profile ({} mode, {} engine, {} target)",
+                    profile.mode,
+                    profile.engine,
+                    profile.target_kind.as_str(),
+                ),
+                format!(
+                    "use one of the available helper commands: {}",
+                    profile.helper_commands.join(", ")
+                ),
+            )
+            .into();
         }
         if !wb.helper.is_file() {
-            return ToolResult::error(format!(
-                "bundled makingrest-wb.exe was not found at {}. Reinstall MakingRest, or use `shell` with $env:MAKINGREST_WB",
-                wb.helper.display()
-            ));
+            return ToolFailure::new(
+                "HelperMissing",
+                format!(
+                    "bundled makingrest-wb.exe was not found at {}",
+                    wb.helper.display()
+                ),
+                "reinstall MakingRest, or use `shell` with $env:MAKINGREST_WB",
+            )
+            .into();
         }
         let helper = wb.helper.to_string_lossy().into_owned();
         let arg_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
@@ -369,7 +434,12 @@ impl Tool for WorkbenchTool {
         ) {
             Ok(out) => out,
             Err(e) => {
-                return ToolResult::error(format!("could not run {}: {e}", wb.helper.display()));
+                return ToolFailure::new(
+                    "LaunchFailed",
+                    format!("could not run {}: {e}", wb.helper.display()),
+                    "check that the working directory exists and that nothing blocks the helper; reinstalling MakingRest restores it",
+                )
+                .into();
             }
         };
         let stdout = cap_body(
@@ -379,16 +449,28 @@ impl Tool for WorkbenchTool {
             &family,
         );
         let stderr = cap_middle(output.stderr.trim_end(), cap / 2);
-        if output.cancelled {
-            return ToolResult::error(format!(
-                "workbench `{family}` was stopped before it finished\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            ));
-        }
-        if output.timed_out {
-            return ToolResult::error(format!(
-                "workbench `{family}` timed out after {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-                ctx.shell_timeout
-            ));
+        // A command cut short may have done part of its work, so neither is retryable.
+        if output.cancelled || output.timed_out {
+            let failure = if output.cancelled {
+                ToolFailure::new(
+                    "Cancelled",
+                    format!("workbench `{family}` was stopped before it finished"),
+                    "make no more calls; if the run goes on, check what the command did first",
+                )
+            } else {
+                ToolFailure::new(
+                    "Timeout",
+                    format!(
+                        "workbench `{family}` timed out after {:?}",
+                        ctx.shell_timeout
+                    ),
+                    "check what the command did, then run it with less to do, such as a narrower scan",
+                )
+            };
+            return failure
+                .with_result("stdout", stdout)
+                .with_result("stderr", stderr)
+                .into();
         }
         if output.exit_code == Some(0) {
             let mut content = stdout;
@@ -404,10 +486,7 @@ impl Tool for WorkbenchTool {
             }
             ToolResult::ok(content)
         } else {
-            ToolResult::error(format!(
-                "workbench `{family}` exited with code {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-                output.exit_code
-            ))
+            helper_failure(&family, output.exit_code, stdout, stderr)
         }
     }
 }
@@ -671,15 +750,24 @@ mod tests {
         assert_eq!(nested["entries"].as_array().unwrap().len(), 10);
 
         let log: String = (0..500).map(|i| format!("line {i}\n")).collect();
-        let failed = preview(
-            &json!({"ok": false, "error": {"code": "BuildFailed", "message": log}}).to_string(),
-            dir.path(),
-        );
+        let body = json!({
+            "ok": false, "code": "BuildFailed", "message": log, "fix": "check the build spec",
+            "retryable": false,
+        })
+        .to_string();
+        let failed = preview(&body, dir.path());
         assert_eq!(failed["ok"], false);
-        assert_eq!(failed["error"]["code"], "BuildFailed");
-        assert_eq!(failed["entries_key"], "error.message");
+        assert_eq!(failed["code"], "BuildFailed");
+        assert_eq!(failed["fix"], "check the build spec");
+        assert_eq!(failed["retryable"], false);
+        let message = failed["message"].as_str().unwrap();
+        assert!(message.starts_with("line 0\n"), "{message}");
+        assert_eq!(message.chars().count(), PREVIEW_CHARS);
+        assert_eq!(failed["entries_key"], "message");
         assert_eq!(failed["count"], 500);
         assert_eq!(failed["entries"][9], "line 9");
+        let saved = std::fs::read_to_string(failed["path"].as_str().unwrap()).unwrap();
+        assert_eq!(saved, body);
 
         let text = preview(&log, dir.path());
         assert_eq!(text["entries_key"], "lines");

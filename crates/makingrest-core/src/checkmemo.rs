@@ -38,8 +38,11 @@ struct Kept {
 }
 
 /// Tools that only look, so they leave every kept verdict good.
-const READ_ONLY_TOOLS: [&str; 20] = [
+const READ_ONLY_TOOLS: [&str; 23] = [
     "read_file",
+    "grep",
+    "list_dir",
+    "diff_since",
     "list_files",
     "search_files",
     "git_status",
@@ -163,7 +166,9 @@ mod tests {
 
     #[test]
     fn only_tools_that_look_leave_verdicts_good() {
-        assert!(!changes_state("read_file", false));
+        for tool in ["read_file", "grep", "list_dir", "diff_since"] {
+            assert!(!changes_state(tool, false), "{tool}");
+        }
         assert!(!changes_state("verify", false));
         assert!(!changes_state("shell", true));
         assert!(changes_state("shell", false));

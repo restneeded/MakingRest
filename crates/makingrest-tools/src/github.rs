@@ -7,6 +7,7 @@
 //! a pull request) needs a token and is only offered when writes are allowed, since it
 //! acts in public under the person's account.
 
+use crate::failure::ToolFailure;
 use crate::git::{current_branch, git};
 use crate::{Tool, ToolContext, ToolResult, object_schema};
 use makingrest_models::ToolSpec;
@@ -80,7 +81,7 @@ impl GitHub {
         req
     }
 
-    fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value, String> {
+    fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value, ToolFailure> {
         let mut req = self.request("GET", path);
         for (k, v) in query {
             req = req.query(k, v);
@@ -88,46 +89,51 @@ impl GitHub {
         read_json(req.call().map_err(|e| self.describe(e))?)
     }
 
-    fn get_text(&self, path: &str, accept: &str) -> Result<String, String> {
+    fn get_text(&self, path: &str, accept: &str) -> Result<String, ToolFailure> {
         let response = self.request("GET", path).set("Accept", accept).call();
         let response = response.map_err(|e| self.describe(e))?;
-        let mut body = Vec::new();
-        response
-            .into_reader()
-            .take(MAX_BYTES)
-            .read_to_end(&mut body)
-            .map_err(|e| format!("could not read GitHub's answer: {e}"))?;
+        let body = read_body(response, "GitHub's answer")?;
         Ok(String::from_utf8_lossy(&body).into_owned())
     }
 
-    fn send(&self, method: &str, path: &str, body: Value) -> Result<Value, String> {
+    fn send(&self, method: &str, path: &str, body: Value) -> Result<Value, ToolFailure> {
         let response = self
             .request(method, path)
             .set("Content-Type", "application/json")
             .send_string(&body.to_string())
-            .map_err(|e| self.describe(e))?;
-        read_json(response)
+            .map_err(|e| {
+                // Without an answer, or with a server's own error, it may have been done.
+                let unsure = match &e {
+                    ureq::Error::Status(code, _) => *code >= 500,
+                    ureq::Error::Transport(_) => true,
+                };
+                let failure = self.describe(e);
+                if unsure { maybe_sent(failure) } else { failure }
+            })?;
+        read_json(response).map_err(maybe_sent)
     }
 
-    fn describe(&self, error: ureq::Error) -> String {
+    fn describe(&self, error: ureq::Error) -> ToolFailure {
         describe(error, self.token.is_some())
     }
 
-    fn run(&self, ctx: &ToolContext, args: &Value) -> Result<String, String> {
-        let action = text(args, "action").ok_or("`action` is needed")?;
+    fn run(&self, ctx: &ToolContext, args: &Value) -> Result<String, ToolFailure> {
+        let action = needed(args, "action", "`action` is needed")?;
         let writing = WRITE_ACTIONS.contains(&action);
         if writing && !self.writes {
-            return Err(format!(
-                "`{action}` writes to GitHub, which is turned off for this run. The person can allow it in the app's settings or with `github_writes = true` under [run] in config.toml"
+            return Err(ToolFailure::new(
+                "WritesDisabled",
+                format!("`{action}` writes to GitHub, which is turned off for this run"),
+                "go on without it, and say so in your summary; the person can allow it in the app's settings or with `github_writes = true` under [run] in config.toml",
             ));
         }
         if writing && self.token.is_none() {
-            return Err(no_token());
+            return Err(no_token(&format!("`{action}`")));
         }
         if !READ_ACTIONS.contains(&action) && !writing {
-            return Err(format!(
-                "unknown action `{action}`. Use one of: {}",
-                self.actions().join(", ")
+            return Err(ToolFailure::invalid_argument(
+                format!("unknown action `{action}`"),
+                format!("use one of: {}", self.actions().join(", ")),
             ));
         }
         let repo = match text(args, "repo") {
@@ -137,7 +143,10 @@ impl GitHub {
         let r = format!("/repos/{repo}");
         let n = || {
             args.get("number").and_then(Value::as_u64).ok_or_else(|| {
-                format!("`{action}` needs the `number` of the issue or pull request")
+                ToolFailure::invalid_argument(
+                    format!("`{action}` needs the `number` of the issue or pull request"),
+                    "set `number`; issues and pulls list them",
+                )
             })
         };
         let count = args
@@ -147,7 +156,12 @@ impl GitHub {
             .clamp(1, MAX_ITEMS);
         let state = match text(args, "state").unwrap_or("open") {
             s @ ("open" | "closed" | "all") => s.to_string(),
-            other => return Err(format!("`state` is open, closed, or all, not `{other}`")),
+            other => {
+                return Err(ToolFailure::invalid_argument(
+                    format!("`state` is open, closed, or all, not `{other}`"),
+                    "set `state` to open, closed, or all, or leave it out for open",
+                ));
+            }
         };
         match action {
             "repo" => self.get(&r, &[]).map(|v| show_repo(&v)),
@@ -207,7 +221,13 @@ impl GitHub {
                 let sha = match args.get("number").and_then(Value::as_u64) {
                     Some(number) => self.get(&format!("{r}/pulls/{number}"), &[])?["head"]["sha"]
                         .as_str()
-                        .ok_or("GitHub gave no head commit for that pull request")?
+                        .ok_or_else(|| {
+                            ToolFailure::new(
+                                "BadResponse",
+                                "GitHub gave no head commit for that pull request",
+                                "give the commit or branch to check as `ref` instead of `number`",
+                            )
+                        })?
                         .to_string(),
                     None => match text(args, "ref") {
                         Some(r) => crate::git::check_ref(r)?.to_string(),
@@ -222,9 +242,12 @@ impl GitHub {
                 Ok(show_checks(&sha, &runs, &status))
             }
             "file" => {
-                let path = text(args, "path").ok_or("`file` needs a `path`")?;
+                let path = needed(args, "path", "`file` needs a `path`")?;
                 if path.split('/').any(|p| p == "..") {
-                    return Err("the path may not go up with ..".into());
+                    return Err(ToolFailure::invalid_argument(
+                        "the path may not go up with ..",
+                        "give the file's path from the top of the repository",
+                    ));
                 }
                 let mut q = Vec::new();
                 if let Some(at) = text(args, "ref") {
@@ -237,21 +260,16 @@ impl GitHub {
                     req = req.query(k, v);
                 }
                 let response = req.call().map_err(|e| self.describe(e))?;
-                let mut body = Vec::new();
-                response
-                    .into_reader()
-                    .take(MAX_BYTES)
-                    .read_to_end(&mut body)
-                    .map_err(|e| format!("could not read the file: {e}"))?;
+                let body = read_body(response, "the file")?;
                 Ok(clip(
                     &String::from_utf8_lossy(&body),
                     ctx.output_cap.max(MAX_BODY) * 2,
                 ))
             }
             "search_code" | "search_issues" => {
-                let query = text(args, "query").ok_or("a search needs a `query`")?;
+                let query = needed(args, "query", "a search needs a `query`")?;
                 if action == "search_code" && self.token.is_none() {
-                    return Err(format!("searching code {}", no_token()));
+                    return Err(no_token("searching code"));
                 }
                 let kind = if action == "search_code" {
                     "code"
@@ -280,7 +298,7 @@ impl GitHub {
             }
             "comment" => {
                 let number = n()?;
-                let body = text(args, "body").ok_or("a comment needs a `body`")?;
+                let body = needed(args, "body", "a comment needs a `body`")?;
                 let made = self.send(
                     "POST",
                     &format!("{r}/issues/{number}/comments"),
@@ -292,7 +310,7 @@ impl GitHub {
                 ))
             }
             "create_issue" => {
-                let title = text(args, "title").ok_or("an issue needs a `title`")?;
+                let title = needed(args, "title", "an issue needs a `title`")?;
                 let mut body = json!({ "title": title, "body": text(args, "body").unwrap_or("") });
                 if let Some(labels) = text(args, "labels") {
                     body["labels"] = json!(labels.split(',').map(str::trim).collect::<Vec<_>>());
@@ -305,10 +323,16 @@ impl GitHub {
                 ))
             }
             "create_pull" => {
-                let title = text(args, "title").ok_or("a pull request needs a `title`")?;
+                let title = needed(args, "title", "a pull request needs a `title`")?;
                 let head = match text(args, "head") {
                     Some(h) => h.to_string(),
-                    None => current_branch(ctx).ok_or("HEAD is not on a branch, so give `head`")?,
+                    None => current_branch(ctx).ok_or_else(|| {
+                        ToolFailure::new(
+                            "DetachedHead",
+                            "HEAD is not on a branch, so give `head`",
+                            "set `head` to the branch with the changes, which must be pushed first",
+                        )
+                    })?,
                 };
                 let base = match text(args, "base") {
                     Some(b) => b.to_string(),
@@ -318,8 +342,9 @@ impl GitHub {
                         .to_string(),
                 };
                 if head == base {
-                    return Err(format!(
-                        "the pull request would merge `{head}` into itself. Push your work on its own branch first"
+                    return Err(ToolFailure::invalid_argument(
+                        format!("the pull request would merge `{head}` into itself"),
+                        "push your work on its own branch first, and give that branch as `head`",
                     ));
                 }
                 let made = self.send(
@@ -343,7 +368,7 @@ impl GitHub {
         }
     }
 
-    fn comments(&self, repo_path: &str, number: u64) -> Result<String, String> {
+    fn comments(&self, repo_path: &str, number: u64) -> Result<String, ToolFailure> {
         let comments = self.get(
             &format!("{repo_path}/issues/{number}/comments"),
             &[("per_page", "100".into())],
@@ -423,21 +448,57 @@ impl Tool for GitHub {
     }
 }
 
-fn no_token() -> String {
-    "needs a GitHub token. The person can save one under Keys in the app, set GITHUB_TOKEN, or sign in with `gh auth login`".into()
+fn no_token(what: &str) -> ToolFailure {
+    ToolFailure::new(
+        "TokenRequired",
+        format!("{what} needs a GitHub token"),
+        "go on without it, and say so in your summary; the person can save a token under Keys in the app, set GITHUB_TOKEN, or sign in with `gh auth login`",
+    )
 }
 
-fn read_json(response: ureq::Response) -> Result<Value, String> {
+/// A write that GitHub may have done before it failed, so it must not simply be sent again.
+fn maybe_sent(failure: ToolFailure) -> ToolFailure {
+    failure.retryable(false).with_fix(
+        "GitHub may have done it already: look for it with a read action before sending it again",
+    )
+}
+
+/// The text an action cannot do without.
+fn needed<'a>(args: &'a Value, key: &str, message: &str) -> Result<&'a str, ToolFailure> {
+    text(args, key).ok_or_else(|| {
+        ToolFailure::invalid_argument(message, format!("set `{key}` to text that is not empty"))
+    })
+}
+
+fn read_body(response: ureq::Response, what: &str) -> Result<Vec<u8>, ToolFailure> {
     let mut body = Vec::new();
     response
         .into_reader()
         .take(MAX_BYTES)
         .read_to_end(&mut body)
-        .map_err(|e| format!("could not read GitHub's answer: {e}"))?;
-    serde_json::from_slice(&body).map_err(|e| format!("GitHub's answer was not JSON: {e}"))
+        .map_err(|e| {
+            ToolFailure::new(
+                "NetworkFailed",
+                format!("could not read {what}: {e}"),
+                "check the network connection, then try again",
+            )
+            .retryable(true)
+        })?;
+    Ok(body)
 }
 
-fn describe(error: ureq::Error, has_token: bool) -> String {
+fn read_json(response: ureq::Response) -> Result<Value, ToolFailure> {
+    let body = read_body(response, "GitHub's answer")?;
+    serde_json::from_slice(&body).map_err(|e| {
+        ToolFailure::new(
+            "BadResponse",
+            format!("GitHub's answer was not JSON: {e}"),
+            "check that GITHUB_API_URL, if it is set, names a GitHub API address",
+        )
+    })
+}
+
+fn describe(error: ureq::Error, has_token: bool) -> ToolFailure {
     match error {
         ureq::Error::Status(code, response) => {
             let limited = response.header("x-ratelimit-remaining") == Some("0");
@@ -447,30 +508,64 @@ fn describe(error: ureq::Error, has_token: bool) -> String {
                 .and_then(|t| serde_json::from_str::<Value>(&t).ok())
                 .and_then(|v| v["message"].as_str().map(String::from))
                 .unwrap_or_default();
+            // A second limit, on bursts, leaves requests over and says so only in words.
+            let slow_down = limited || code == 429 || said.to_lowercase().contains("rate limit");
             let said = if said.is_empty() {
                 String::new()
             } else {
                 format!(": {said}")
             };
             match code {
-                401 => format!("GitHub refused the token (401){said}"),
-                403 | 429 if limited => format!(
-                    "GitHub's rate limit is used up{}",
-                    if has_token {
-                        ", try again later"
-                    } else {
-                        "; a token raises it"
-                    }
+                401 => ToolFailure::new(
+                    "TokenRefused",
+                    format!("GitHub refused the token (401){said}"),
+                    "go on without GitHub, and say in your summary that the person must save a new token under Keys in the app",
                 ),
-                403 => format!("GitHub refused this (403){said}"),
-                404 if !has_token => {
-                    format!("not found (404). A private repository needs a GitHub token{said}")
-                }
-                404 => format!("not found (404), or the token cannot see it{said}"),
-                code => format!("GitHub answered {code}{said}"),
+                403 | 429 if slow_down => ToolFailure::new(
+                    "RateLimited",
+                    if !limited {
+                        format!("GitHub is limiting requests ({code}){said}")
+                    } else if has_token {
+                        "GitHub's rate limit is used up, try again later".into()
+                    } else {
+                        "GitHub's rate limit is used up; a token raises it".into()
+                    },
+                    "wait before trying again, and make fewer requests",
+                )
+                .retryable(true),
+                403 => ToolFailure::new(
+                    "AccessDenied",
+                    format!("GitHub refused this (403){said}"),
+                    "the token may lack the permission for this; go on without it, and say so in your summary",
+                ),
+                404 => ToolFailure::new(
+                    "NotFound",
+                    if has_token {
+                        format!("not found (404), or the token cannot see it{said}")
+                    } else {
+                        format!("not found (404). A private repository needs a GitHub token{said}")
+                    },
+                    "check `repo`, `number`, `path`, and `ref`",
+                ),
+                500.. => ToolFailure::new(
+                    "ServiceUnavailable",
+                    format!("GitHub answered {code}{said}"),
+                    "wait a moment, then try again",
+                )
+                .retryable(true),
+                code => ToolFailure::new(
+                    "RequestRejected",
+                    format!("GitHub answered {code}{said}"),
+                    "correct what the message names, then call again",
+                ),
             }
         }
-        ureq::Error::Transport(t) => format!("could not reach GitHub: {t}"),
+        ureq::Error::Transport(t) => ToolFailure::new(
+            "NetworkFailed",
+            format!("could not reach GitHub: {t}"),
+            "check the network connection, then try again",
+        )
+        .retryable(true),
     }
 }
 
@@ -688,8 +783,10 @@ fn encode_path(path: &str) -> String {
     out
 }
 
+const NAME_REPO: &str = "set `repo` to the repository as owner/name";
+
 /// `owner/name`, checked so it cannot change the address it goes into.
-fn check_repo(repo: &str) -> Result<String, String> {
+fn check_repo(repo: &str) -> Result<String, ToolFailure> {
     let ok = |s: &str| {
         !s.is_empty()
             && s != "."
@@ -699,19 +796,30 @@ fn check_repo(repo: &str) -> Result<String, String> {
     };
     match repo.trim().trim_end_matches(".git").split_once('/') {
         Some((owner, name)) if ok(owner) && ok(name) => Ok(format!("{owner}/{name}")),
-        _ => Err(format!("`{repo}` is not a repository as owner/name")),
+        _ => Err(ToolFailure::invalid_argument(
+            format!("`{repo}` is not a repository as owner/name"),
+            NAME_REPO,
+        )),
     }
 }
 
 /// The repository the work folder's origin remote points at.
-fn origin_repo(ctx: &ToolContext) -> Result<String, String> {
+fn origin_repo(ctx: &ToolContext) -> Result<String, ToolFailure> {
     let url = git(ctx, &["remote", "get-url", "origin"]).map_err(|_| {
-        "this folder has no origin remote, so name the repository as `repo`, owner/name".to_string()
+        ToolFailure::new(
+            "NoRepository",
+            "this folder has no origin remote, so name the repository as `repo`, owner/name",
+            NAME_REPO,
+        )
     })?;
     parse_remote(url.trim()).ok_or_else(|| {
-        format!(
-            "the origin remote `{}` is not a GitHub repository; name one as `repo`",
-            url.trim()
+        ToolFailure::new(
+            "NoRepository",
+            format!(
+                "the origin remote `{}` is not a GitHub repository; name one as `repo`",
+                url.trim()
+            ),
+            NAME_REPO,
         )
     })
 }
@@ -745,10 +853,10 @@ pub fn gh_cli_token() -> Option<String> {
     (out.status.success() && !token.is_empty()).then_some(token)
 }
 
-/// Checks a token: who it signs in as.
+/// Checks a token: who it signs in as, or why not in words for the person.
 pub fn check_token(token: &str) -> Result<String, String> {
     let hub = GitHub::new(Some(token.to_string()), false);
-    let user = hub.get("/user", &[])?;
+    let user = hub.get("/user", &[]).map_err(|e| e.message().to_string())?;
     Ok(user["login"].as_str().unwrap_or("?").to_string())
 }
 
@@ -865,6 +973,19 @@ mod tests {
         );
         let posted = server.seen.lock().unwrap().last().unwrap().clone();
         assert!(posted.starts_with("POST ") && posted.contains("Fixed in #7"));
+    }
+
+    #[test]
+    fn a_used_up_rate_limit_is_retryable() {
+        for (has_token, said) in [(true, "try again later"), (false, "a token raises it")] {
+            let response: ureq::Response =
+                "HTTP/1.1 403 X\r\nX-RateLimit-Remaining: 0\r\n\r\n{\"message\": \"used up\"}"
+                    .parse()
+                    .unwrap();
+            let failure = describe(ureq::Error::Status(403, response), has_token);
+            let value = crate::failure::check::error(&failure.into(), "RateLimited", true);
+            assert!(value["message"].as_str().unwrap().ends_with(said));
+        }
     }
 
     #[test]

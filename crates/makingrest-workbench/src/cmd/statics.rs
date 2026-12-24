@@ -1,6 +1,7 @@
 //! `makingrest-wb static inspect|disasm|xrefs|decompile|sig make|sig find`
 
 use crate::common;
+use crate::envelope::ErrorEnvelope;
 use clap::Subcommand;
 use makingrest_bindb::FactWrite;
 use makingrest_static::{
@@ -194,7 +195,7 @@ fn inspect_cmd(binary: &std::path::Path, want_die: bool) -> Result<ExitCode, Typ
         "ok": true,
         "inspect": report,
         "die": die,
-        "die_error": die_error,
+        "die_error": die_error.map(ErrorEnvelope::from),
     }))?;
     Ok(ExitCode::SUCCESS)
 }

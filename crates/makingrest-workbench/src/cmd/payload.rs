@@ -1,6 +1,7 @@
 //! `makingrest-wb payload ...`
 
 use crate::common;
+use crate::envelope::ErrorEnvelope;
 use clap::Subcommand;
 use makingrest_payload::Pins;
 use makingrest_payload::manifest::Manifest;
@@ -58,7 +59,7 @@ pub fn run(cmd: PayloadCmd) -> Result<ExitCode, TypedFailure> {
         PayloadCmd::VerifyAll => {
             let payload = common::payload()?;
             let mut results = serde_json::Map::new();
-            let mut all_ok = true;
+            let mut failed = Vec::new();
             for (id, result) in payload.verify_all() {
                 match result {
                     Ok(resolved) => {
@@ -68,17 +69,27 @@ pub fn run(cmd: PayloadCmd) -> Result<ExitCode, TypedFailure> {
                         );
                     }
                     Err(e) => {
-                        all_ok = false;
-                        results.insert(id, json!({"ok": false, "error": common::payload_error(e)}));
+                        failed.push(id.clone());
+                        results.insert(id, json!(ErrorEnvelope::from(common::payload_error(e))));
                     }
                 }
             }
-            common::print_json(&json!({"ok": all_ok, "entries": results}))?;
-            Ok(if all_ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            })
+            if failed.is_empty() {
+                common::print_json(&json!({"ok": true, "entries": results}))?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            let failure = ErrorEnvelope::from(TypedFailure::new(
+                "PayloadVerifyFailed",
+                format!(
+                    "{} of {} payload entries failed: {}",
+                    failed.len(),
+                    results.len(),
+                    failed.join(", ")
+                ),
+                "see each failed entry's own `fix`, or reinstall MakingRest",
+            ));
+            common::print_json(&failure.with_result(json!({"entries": results})))?;
+            Ok(ExitCode::FAILURE)
         }
         PayloadCmd::List => {
             let payload = common::payload()?;

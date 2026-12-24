@@ -232,6 +232,6 @@ fn a_missing_explicit_menu_template_is_a_typed_failure() {
     let out = env.build(&spec, &dir.join("build"));
     assert_eq!(out.status.code(), Some(1));
     let failure: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(failure["error"]["code"], "MenuTemplateMissing");
-    assert!(failure["error"]["fix"].as_str().unwrap().contains("Menus"));
+    assert_eq!(failure["code"], "MenuTemplateMissing");
+    assert!(failure["fix"].as_str().unwrap().contains("Menus"));
 }

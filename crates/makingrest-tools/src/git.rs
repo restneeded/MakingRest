@@ -8,7 +8,10 @@
 //! working directory. The model gets the same output a person would, cut to the tool
 //! output limit.
 
-use crate::{Tool, ToolContext, ToolResult, object_schema, resolve_in_workdir, run_program};
+use crate::failure::ToolFailure;
+use crate::guard::in_workdir;
+use crate::paths::rewrite_note;
+use crate::{Tool, ToolContext, ToolResult, object_schema, run_program};
 use makingrest_models::ToolSpec;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -30,11 +33,12 @@ const QUIET_ENV: &[(&str, &str)] = &[
 ];
 
 /// Runs git in the working directory. A non zero exit is an error with git's own words.
-pub fn git(ctx: &ToolContext, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(ctx: &ToolContext, args: &[&str]) -> Result<String, ToolFailure> {
     git_with(ctx, args, ctx.shell_timeout)
 }
 
-fn git_with(ctx: &ToolContext, args: &[&str], timeout: Duration) -> Result<String, String> {
+fn git_with(ctx: &ToolContext, args: &[&str], timeout: Duration) -> Result<String, ToolFailure> {
+    let command = args.first().copied().unwrap_or("");
     let mut all = vec!["-c", "color.ui=never", "-c", "core.quotepath=false"];
     all.extend_from_slice(args);
     let out = run_program(
@@ -46,15 +50,33 @@ fn git_with(ctx: &ToolContext, args: &[&str], timeout: Duration) -> Result<Strin
         ctx.output_cap,
         ctx.cancel.as_ref(),
     )
-    .map_err(|e| format!("could not run git: {e}. Is git installed and on PATH?"))?;
+    .map_err(|e| {
+        ToolFailure::new(
+            "LaunchFailed",
+            format!("could not run git: {e}"),
+            "check that the working directory exists and that git is installed and on PATH",
+        )
+    })?;
     if out.cancelled {
-        return Err("stopped: the run is stopping".into());
+        return Err(ToolFailure::new(
+            "Cancelled",
+            "stopped: the run is stopping",
+            "make no more calls; if the run goes on, look at git_status before running it again",
+        ));
     }
     if out.timed_out {
-        return Err(format!(
-            "git {} took too long and was stopped",
-            args.join(" ")
-        ));
+        // Part of a commit or a switch may have been done. The rest can simply run again.
+        let repeats = !["commit", "switch"].contains(&command);
+        return Err(ToolFailure::new(
+            "Timeout",
+            format!("git {} took too long and was stopped", args.join(" ")),
+            if repeats {
+                "try again, and ask for less if the call can be narrowed"
+            } else {
+                "look at git_status and git_log to see what was done before running it again"
+            },
+        )
+        .retryable(repeats));
     }
     let text = |s: &str| s.trim_end().to_string();
     match out.exit_code {
@@ -74,35 +96,95 @@ fn git_with(ctx: &ToolContext, args: &[&str], timeout: Duration) -> Result<Strin
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n");
-            Err(format!(
-                "git {} failed{}: {}",
-                args.first().copied().unwrap_or(""),
+            let (kind, fix, retryable) = diagnose(&said);
+            let message = format!(
+                "git {command} failed{}: {}",
                 code.map(|c| format!(" (exit {c})")).unwrap_or_default(),
                 if said.is_empty() {
                     "no output".into()
                 } else {
                     said
                 }
-            ))
+            );
+            Err(ToolFailure::new(kind, message, fix).retryable(retryable))
         }
+    }
+}
+
+/// What git's own words, which `QUIET_ENV` keeps in English, say about a failure: its
+/// code, what to do, and whether it may pass by itself.
+fn diagnose(said: &str) -> (&'static str, &'static str, bool) {
+    let said = said.to_ascii_lowercase();
+    let has = |marks: &[&str]| marks.iter().any(|mark| said.contains(mark));
+    if has(&["index.lock", "another git process"]) {
+        (
+            "GitFailed",
+            "wait for the other git command to finish, then try again",
+            true,
+        )
+    } else if has(&[
+        "could not resolve host",
+        "failed to connect",
+        "connection timed out",
+        "connection was reset",
+        "connection reset",
+    ]) {
+        (
+            "GitFailed",
+            "check the network connection, then try again",
+            true,
+        )
+    } else if has(&["not a git repository"]) {
+        (
+            "NotARepository",
+            "work without the git tools, or run `git init` with shell if the task calls for a repository",
+            false,
+        )
+    } else if has(&[
+        "unknown revision",
+        "bad revision",
+        "invalid object name",
+        "invalid reference",
+    ]) {
+        (
+            "RefNotFound",
+            "pick a commit from git_log or a branch from git_branch",
+            false,
+        )
+    } else {
+        (
+            "GitFailed",
+            "read what git said, correct the call or the repository, then run it again",
+            false,
+        )
     }
 }
 
 /// A ref, range, or branch name the model gave. It may not look like an option or hold
 /// spaces or control characters, which no real ref does.
-pub(crate) fn check_ref(value: &str) -> Result<&str, String> {
+pub(crate) fn check_ref(value: &str) -> Result<&str, ToolFailure> {
+    let bad = |message: String| {
+        ToolFailure::invalid_argument(
+            message,
+            "give a branch, tag, or commit, such as main or HEAD~1",
+        )
+    };
     let value = value.trim();
     if value.is_empty() {
-        return Err("the ref is empty".into());
+        return Err(bad("the ref is empty".into()));
     }
     if value.starts_with('-') || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(format!("`{value}` is not a ref git would accept here"));
+        return Err(bad(format!("`{value}` is not a ref git would accept here")));
     }
     Ok(value)
 }
 
 /// Paths from the model, made relative to the working directory, refusing any outside it.
-fn check_paths(ctx: &ToolContext, args: &Value) -> Result<Vec<String>, String> {
+/// The text says which were rewritten from the main working tree, one per line.
+fn check_paths(ctx: &ToolContext, args: &Value) -> Result<(Vec<String>, String), ToolFailure> {
+    let bad = |message: &str| {
+        ToolFailure::invalid_argument(message, "set `paths` to a list such as [\"src/main.rs\"]")
+    };
     let wanted: Vec<String> = match args.get("paths").or_else(|| args.get("path")) {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::String(one)) => vec![one.clone()],
@@ -111,18 +193,19 @@ fn check_paths(ctx: &ToolContext, args: &Value) -> Result<Vec<String>, String> {
             .map(|v| {
                 v.as_str()
                     .map(String::from)
-                    .ok_or("each path must be a string")
+                    .ok_or_else(|| bad("each path must be a string"))
             })
             .collect::<Result<_, _>>()?,
-        Some(_) => return Err("`paths` must be a list of strings".into()),
+        Some(_) => return Err(bad("`paths` must be a list of strings")),
     };
-    wanted
-        .iter()
-        .map(|p| {
-            let full = resolve_in_workdir(&ctx.workdir, p)?;
-            Ok(relative(&ctx.workdir, &full))
-        })
-        .collect()
+    let mut notes = String::new();
+    let mut paths = Vec::new();
+    for p in &wanted {
+        let full = in_workdir(ctx, p)?;
+        notes.extend(rewrite_note(&ctx.workdir, p, &full));
+        paths.push(relative(&ctx.workdir, &full));
+    }
+    Ok((paths, notes))
 }
 
 fn relative(workdir: &Path, full: &Path) -> String {
@@ -150,6 +233,17 @@ fn text_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+/// The branch a create or a switch is about.
+fn branch_name(args: &Value) -> Result<&str, ToolFailure> {
+    let name = text_arg(args, "name").ok_or_else(|| {
+        ToolFailure::invalid_argument(
+            "`name` is needed",
+            "set `name` to the branch to create or switch to",
+        )
+    })?;
+    check_ref(name)
 }
 
 fn or_none(text: String, none: &str) -> String {
@@ -220,7 +314,7 @@ impl Tool for GitDiff {
     }
 
     fn call(&self, ctx: &ToolContext, args: &Value) -> ToolResult {
-        let run = || -> Result<String, String> {
+        let run = || -> Result<String, ToolFailure> {
             let mut cmd: Vec<String> = vec!["diff".into()];
             if flag(args, "staged") {
                 cmd.push("--cached".into());
@@ -232,9 +326,10 @@ impl Tool for GitDiff {
                 cmd.push(check_ref(base)?.into());
             }
             cmd.push("--".into());
-            cmd.extend(check_paths(ctx, args)?);
+            let (paths, notes) = check_paths(ctx, args)?;
+            cmd.extend(paths);
             let refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
-            git(ctx, &refs).map(|t| or_none(t, "no changes"))
+            git(ctx, &refs).map(|t| notes + &or_none(t, "no changes"))
         };
         ToolResult::from_result(run())
     }
@@ -264,7 +359,7 @@ impl Tool for GitLog {
     }
 
     fn call(&self, ctx: &ToolContext, args: &Value) -> ToolResult {
-        let run = || -> Result<String, String> {
+        let run = || -> Result<String, ToolFailure> {
             let mut cmd: Vec<String> = vec![
                 "log".into(),
                 format!("-n{}", number(args, "n", DEFAULT_LOG, MAX_LOG)),
@@ -280,9 +375,10 @@ impl Tool for GitLog {
                 cmd.push(check_ref(r)?.into());
             }
             cmd.push("--".into());
-            cmd.extend(check_paths(ctx, args)?);
+            let (paths, notes) = check_paths(ctx, args)?;
+            cmd.extend(paths);
             let refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
-            git(ctx, &refs).map(|t| or_none(t, "no commits"))
+            git(ctx, &refs).map(|t| notes + &or_none(t, "no commits"))
         };
         ToolResult::from_result(run())
     }
@@ -311,14 +407,15 @@ impl Tool for GitShow {
     }
 
     fn call(&self, ctx: &ToolContext, args: &Value) -> ToolResult {
-        let run = || -> Result<String, String> {
+        let run = || -> Result<String, ToolFailure> {
             let r = check_ref(text_arg(args, "ref").unwrap_or("HEAD"))?;
             if let Some(path) = text_arg(args, "path") {
-                let full = resolve_in_workdir(&ctx.workdir, path)?;
+                let full = in_workdir(ctx, path)?;
                 // A path in `ref:path` is from the repository's top, not the work folder.
                 let prefix = git(ctx, &["rev-parse", "--show-prefix"]).unwrap_or_default();
                 let rel = format!("{}{}", prefix.trim(), relative(&ctx.workdir, &full));
-                return git(ctx, &["show", &format!("{r}:{rel}")]);
+                let note = rewrite_note(&ctx.workdir, path, &full).unwrap_or_default();
+                return git(ctx, &["show", &format!("{r}:{rel}")]).map(|t| note + &t);
             }
             let mut cmd = vec![
                 "show",
@@ -371,14 +468,16 @@ impl Tool for GitBranch {
     }
 
     fn call(&self, ctx: &ToolContext, args: &Value) -> ToolResult {
-        let run = || -> Result<String, String> {
+        let run = || -> Result<String, ToolFailure> {
             match text_arg(args, "action").unwrap_or("list") {
                 "list" => git(ctx, &["branch", "--all", "-vv", "--no-color"]),
-                "create" | "switch" if !self.can_switch => Err(
-                    "this run works in a copy of the project that is merged back as a diff, so it cannot change branch".into(),
-                ),
+                "create" | "switch" if !self.can_switch => Err(ToolFailure::new(
+                    "BranchLocked",
+                    "this run works in a copy of the project that is merged back as a diff, so it cannot change branch",
+                    "stay on this branch; your changes are merged when you finish",
+                )),
                 "create" => {
-                    let name = check_ref(text_arg(args, "name").ok_or("`name` is needed")?)?;
+                    let name = branch_name(args)?;
                     let mut cmd = vec!["switch", "-c", name];
                     if let Some(from) = text_arg(args, "from") {
                         cmd.push(check_ref(from)?);
@@ -386,10 +485,13 @@ impl Tool for GitBranch {
                     git(ctx, &cmd).map(|t| or_none(t, &format!("on new branch {name}")))
                 }
                 "switch" => {
-                    let name = check_ref(text_arg(args, "name").ok_or("`name` is needed")?)?;
+                    let name = branch_name(args)?;
                     git(ctx, &["switch", name]).map(|t| or_none(t, &format!("on branch {name}")))
                 }
-                other => Err(format!("unknown action `{other}`: use list, create, or switch")),
+                other => Err(ToolFailure::invalid_argument(
+                    format!("unknown action `{other}`"),
+                    "use list, create, or switch",
+                )),
             }
         };
         ToolResult::from_result(run())
@@ -419,9 +521,14 @@ impl Tool for GitCommit {
     }
 
     fn call(&self, ctx: &ToolContext, args: &Value) -> ToolResult {
-        let run = || -> Result<String, String> {
-            let message = text_arg(args, "message").ok_or("a commit needs a `message`")?;
-            let paths = check_paths(ctx, args)?;
+        let run = || -> Result<String, ToolFailure> {
+            let message = text_arg(args, "message").ok_or_else(|| {
+                ToolFailure::invalid_argument(
+                    "a commit needs a `message`",
+                    "set `message` to a subject line saying what changed",
+                )
+            })?;
+            let (paths, notes) = check_paths(ctx, args)?;
             if flag(args, "all") {
                 git(ctx, &["add", "--all"])?;
             } else if !paths.is_empty() {
@@ -431,9 +538,11 @@ impl Tool for GitCommit {
             }
             let staged = git(ctx, &["diff", "--cached", "--name-only"])?;
             if staged.trim().is_empty() {
-                return Err(
-                    "nothing is staged, so there is nothing to commit. Pass `paths`, or `all`, to stage changes first".into(),
-                );
+                return Err(ToolFailure::new(
+                    "NothingStaged",
+                    "nothing is staged, so there is nothing to commit",
+                    "pass `paths`, or `all`, to stage changes first",
+                ));
             }
             git(
                 ctx,
@@ -443,6 +552,12 @@ impl Tool for GitCommit {
                 ctx,
                 &["log", "-n1", "--stat", "--format=committed %h on %D: %s"],
             )
+            .map(|t| notes + &t)
+            .map_err(|e| {
+                e.retryable(false).with_fix(
+                    "the commit was made; look at it with git_log, and do not commit again",
+                )
+            })
         };
         ToolResult::from_result(run())
     }
@@ -470,23 +585,32 @@ impl Tool for GitPush {
     }
 
     fn call(&self, ctx: &ToolContext, args: &Value) -> ToolResult {
-        let run = || -> Result<String, String> {
+        let run = || -> Result<String, ToolFailure> {
             let branch = match text_arg(args, "branch") {
                 Some(b) => check_ref(b)?.to_string(),
-                None => current_branch(ctx)
-                    .ok_or("HEAD is not on a branch. Create one with git_branch first")?,
+                None => current_branch(ctx).ok_or_else(|| {
+                    ToolFailure::new(
+                        "DetachedHead",
+                        "HEAD is not on a branch",
+                        "create one with git_branch first, or name the `branch` to push",
+                    )
+                })?,
             };
             let remote = check_ref(text_arg(args, "remote").unwrap_or("origin"))?;
             if branch.starts_with('+') || branch.contains(':') {
-                return Err(
-                    "push a plain branch name; force pushes and refspecs are refused".into(),
-                );
+                return Err(ToolFailure::new(
+                    "PushRefused",
+                    "push a plain branch name; force pushes and refspecs are refused",
+                    "set `branch` to the branch's name alone, without + or :",
+                ));
             }
             let default = default_branch(ctx, remote);
             if ["main", "master"].contains(&branch.as_str()) || default.as_deref() == Some(&branch)
             {
-                return Err(format!(
-                    "`{branch}` is the default branch, which is not pushed to directly. Create a branch with git_branch, push that, and open a pull request"
+                return Err(ToolFailure::new(
+                    "PushRefused",
+                    format!("`{branch}` is the default branch, which is not pushed to directly"),
+                    "create a branch with git_branch, push that, and open a pull request",
                 ));
             }
             git_with(
