@@ -11,15 +11,74 @@ fn failed(what: &str) -> impl Fn(windows::core::Error) -> ControlError + '_ {
     move |e| ControlError::Failed(format!("text recognition could not {what}: {e}"))
 }
 
-/// Reads every line of text in `frame`, with bounds in frame pixels.
-pub fn read(frame: &Frame) -> Result<Vec<TextLine>, ControlError> {
-    if frame.width == 0 || frame.height == 0 {
-        return Ok(Vec::new());
+/// How many frames' text is kept. A run mostly looks at one window, sometimes going back
+/// and forth between a few looks, such as a menu that opens and closes.
+const KEPT: usize = 4;
+
+/// What reads text out of a part of a frame: the Windows engine, or a scripted one in
+/// tests.
+pub(crate) trait Recognizer: Sized {
+    /// Starts the engine, which is kept from then on.
+    fn start() -> Result<Self, ControlError>;
+    /// The largest width and height it takes.
+    fn limit(&self) -> u32;
+    /// Every line of text in a tile of the frame, with bounds in tile pixels.
+    fn read_tile(
+        &self,
+        frame: &Frame,
+        x0: u32,
+        y0: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<Vec<TextLine>, ControlError>;
+}
+
+/// Reads text with one engine for as long as it lives, and remembers what the last few
+/// frames said, so a screen that has not changed is not read again.
+pub(crate) struct Reader<R> {
+    engine: Option<R>,
+    /// Text by `Frame::pixel_key` and size, the most recently used last.
+    kept: Vec<((u64, u32, u32), Vec<TextLine>)>,
+}
+
+impl<R: Recognizer> Reader<R> {
+    pub(crate) fn new() -> Self {
+        Self {
+            engine: None,
+            kept: Vec::new(),
+        }
     }
-    let limit = OcrEngine::MaxImageDimension()
-        .map_err(failed("start"))?
-        .max(1);
-    // Large frames are read in tiles the engine accepts.
+
+    /// Reads every line of text in `frame`, with bounds in frame pixels.
+    pub(crate) fn read(&mut self, frame: &Frame) -> Result<Vec<TextLine>, ControlError> {
+        if frame.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key = (frame.pixel_key(), frame.width, frame.height);
+        if let Some(at) = self.kept.iter().position(|(k, _)| *k == key) {
+            let hit = self.kept.remove(at);
+            let lines = hit.1.clone();
+            self.kept.push(hit);
+            return Ok(lines);
+        }
+        // An engine that failed is let go, so the next read starts a new one.
+        let engine = match self.engine.take() {
+            Some(engine) => engine,
+            None => R::start()?,
+        };
+        let lines = read_tiles(&engine, frame)?;
+        self.engine = Some(engine);
+        if self.kept.len() == KEPT {
+            self.kept.remove(0);
+        }
+        self.kept.push((key, lines.clone()));
+        Ok(lines)
+    }
+}
+
+/// Reads a frame, in tiles the engine accepts when it is large.
+fn read_tiles<R: Recognizer>(engine: &R, frame: &Frame) -> Result<Vec<TextLine>, ControlError> {
+    let limit = engine.limit().max(1);
     let mut lines = Vec::new();
     let mut y = 0;
     while y < frame.height {
@@ -27,7 +86,7 @@ pub fn read(frame: &Frame) -> Result<Vec<TextLine>, ControlError> {
         let mut x = 0;
         while x < frame.width {
             let w = (frame.width - x).min(limit);
-            for mut line in read_tile(frame, x, y, w, h)? {
+            for mut line in engine.read_tile(frame, x, y, w, h)? {
                 line.bounds.x += x as i32;
                 line.bounds.y += y as i32;
                 lines.push(line);
@@ -39,7 +98,41 @@ pub fn read(frame: &Frame) -> Result<Vec<TextLine>, ControlError> {
     Ok(lines)
 }
 
-fn read_tile(
+/// The engine built into Windows, for the languages of the person's profile.
+pub(crate) struct WindowsOcr {
+    engine: OcrEngine,
+    limit: u32,
+}
+
+impl Recognizer for WindowsOcr {
+    fn start() -> Result<Self, ControlError> {
+        let limit = OcrEngine::MaxImageDimension().map_err(failed("start"))?;
+        let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|e| {
+            ControlError::Unsupported(format!(
+                "Windows has no text recognition language installed ({e}). Add one under Settings, Time & language, Language, with Optical character recognition"
+            ))
+        })?;
+        Ok(Self { engine, limit })
+    }
+
+    fn limit(&self) -> u32 {
+        self.limit
+    }
+
+    fn read_tile(
+        &self,
+        frame: &Frame,
+        x0: u32,
+        y0: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<Vec<TextLine>, ControlError> {
+        recognize(&self.engine, frame, x0, y0, w, h)
+    }
+}
+
+fn recognize(
+    engine: &OcrEngine,
     frame: &Frame,
     x0: u32,
     y0: u32,
@@ -63,11 +156,6 @@ fn read_tile(
     let bitmap =
         SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, w as i32, h as i32)
             .map_err(failed("copy the image"))?;
-    let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|e| {
-        ControlError::Unsupported(format!(
-            "Windows has no text recognition language installed ({e}). Add one under Settings, Time & language, Language, with Optical character recognition"
-        ))
-    })?;
     let result = engine
         .RecognizeAsync(&bitmap)
         .and_then(|op| op.join())
@@ -109,6 +197,7 @@ fn read_tile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use windows::Win32::Graphics::Gdi::*;
     use windows::core::w;
 
@@ -173,7 +262,8 @@ mod tests {
     #[test]
     fn reads_text_a_window_drew_itself() {
         let frame = rendered("JOIN SERVER", 640, 200);
-        let lines = match read(&frame) {
+        let mut reader = Reader::<WindowsOcr>::new();
+        let lines = match reader.read(&frame) {
             Ok(lines) => lines,
             // A machine without an OCR language cannot run this.
             Err(ControlError::Unsupported(why)) => {
@@ -190,5 +280,130 @@ mod tests {
         // Drawn at (40, 60), 48 pixels tall.
         assert!((30..60).contains(&line.bounds.x), "{line:?}");
         assert!((50..100).contains(&line.bounds.y), "{line:?}");
+        // Neither what is kept nor an engine that has been used changes the answer.
+        assert_eq!(reader.read(&frame).unwrap(), lines);
+        reader.kept.clear();
+        assert_eq!(reader.read(&frame).unwrap(), lines);
+    }
+
+    thread_local! {
+        /// Engines started, and tiles read, on this test's thread.
+        static STARTED: Cell<u32> = const { Cell::new(0) };
+        static TILES: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// Reads one line per tile: its first pixel's red. A tile that starts with red 13
+    /// cannot be read.
+    struct Scripted;
+
+    impl Recognizer for Scripted {
+        fn start() -> Result<Self, ControlError> {
+            STARTED.set(STARTED.get() + 1);
+            Ok(Self)
+        }
+
+        fn limit(&self) -> u32 {
+            100
+        }
+
+        fn read_tile(
+            &self,
+            frame: &Frame,
+            x0: u32,
+            y0: u32,
+            w: u32,
+            h: u32,
+        ) -> Result<Vec<TextLine>, ControlError> {
+            TILES.set(TILES.get() + 1);
+            let red = frame.pixel(x0, y0).unwrap()[0];
+            if red == 13 {
+                return Err(ControlError::Failed("scripted".into()));
+            }
+            Ok(vec![TextLine {
+                text: red.to_string(),
+                bounds: Rect::new(1, 2, w - 1, h - 2),
+            }])
+        }
+    }
+
+    fn shade(red: u8) -> Frame {
+        Frame::solid(50, 40, [red, 0, 0, 255])
+    }
+
+    #[test]
+    fn one_engine_reads_every_tile_of_every_frame() {
+        let mut reader = Reader::<Scripted>::new();
+        let mut large = Frame::solid(150, 120, [1, 0, 0, 255]);
+        large.fill(Rect::new(100, 100, 50, 20), [2, 0, 0, 255]);
+        let lines = reader.read(&large).unwrap();
+        let got: Vec<_> = lines.iter().map(|l| (l.text.as_str(), l.bounds)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("1", Rect::new(1, 2, 99, 98)),
+                ("1", Rect::new(101, 2, 49, 98)),
+                ("1", Rect::new(1, 102, 99, 18)),
+                ("2", Rect::new(101, 102, 49, 18)),
+            ]
+        );
+        reader.read(&shade(7)).unwrap();
+        assert_eq!((STARTED.get(), TILES.get()), (1, 5));
+    }
+
+    #[test]
+    fn a_frame_with_the_same_pixels_is_not_read_again() {
+        let mut reader = Reader::<Scripted>::new();
+        let first = reader.read(&shade(1)).unwrap();
+        assert_eq!(reader.read(&shade(1)).unwrap(), first);
+        assert_eq!(TILES.get(), 1);
+        // One pixel is enough to read it again.
+        let mut changed = shade(1);
+        changed.fill(Rect::new(49, 39, 1, 1), [2, 0, 0, 255]);
+        reader.read(&changed).unwrap();
+        assert_eq!(TILES.get(), 2);
+        // The frame used longest ago makes room; the first was just used again.
+        reader.read(&shade(1)).unwrap();
+        for red in 3..=5 {
+            reader.read(&shade(red)).unwrap();
+        }
+        assert_eq!((reader.kept.len(), TILES.get()), (KEPT, 5));
+        reader.read(&shade(1)).unwrap();
+        assert_eq!(TILES.get(), 5);
+        reader.read(&changed).unwrap();
+        assert_eq!((STARTED.get(), TILES.get()), (1, 6));
+    }
+
+    #[test]
+    fn a_failed_read_is_not_kept_and_starts_a_new_engine() {
+        let mut reader = Reader::<Scripted>::new();
+        assert!(reader.read(&shade(13)).is_err());
+        assert!(reader.read(&shade(13)).is_err());
+        assert_eq!((STARTED.get(), TILES.get()), (2, 2));
+        assert_eq!(reader.read(&Frame::default()).unwrap(), Vec::new());
+        assert_eq!(STARTED.get(), 2, "an empty frame needs no engine");
+    }
+
+    /// `cargo test --release -p makingrest-control -- --ignored --nocapture live_ocr`
+    #[test]
+    #[ignore = "a benchmark"]
+    fn live_ocr_times() {
+        let frame = rendered("JOIN SERVER", 1920, 1080);
+        let part = frame.crop(Rect::new(0, 0, 640, 200)).unwrap();
+        let mut reader = Reader::<WindowsOcr>::new();
+        for (what, frame) in [
+            ("new engine", &frame),
+            ("same engine", &frame),
+            ("same engine, a 640x200 part", &part),
+        ] {
+            reader.kept.clear();
+            let start = std::time::Instant::now();
+            reader.read(frame).unwrap();
+            eprintln!("{what}: {:?}", start.elapsed());
+        }
+        reader.read(&frame).unwrap();
+        let start = std::time::Instant::now();
+        reader.read(&frame).unwrap();
+        eprintln!("same pixels: {:?}", start.elapsed());
+        eprintln!("tile limit {}", reader.engine.unwrap().limit);
     }
 }

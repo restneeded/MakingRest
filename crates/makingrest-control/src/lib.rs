@@ -367,6 +367,14 @@ pub trait Desktop {
     fn monitors(&mut self) -> Result<Vec<Monitor>, ControlError>;
     /// Visible top level windows with a title, front to back.
     fn windows(&mut self) -> Result<Vec<WindowInfo>, ControlError>;
+    /// Where one window's visible frame is now, or None when the window is gone. It is
+    /// for checking on a window already listed, and costs far less than listing them all.
+    /// Backends that cannot ask about one window say it is unsupported.
+    fn window_bounds(&mut self, _window: u64) -> Result<Option<Rect>, ControlError> {
+        Err(ControlError::Unsupported(
+            "this backend only lists every window".into(),
+        ))
+    }
     /// The top level window under a desktop point.
     fn window_at(&mut self, x: i32, y: i32) -> Result<Option<u64>, ControlError>;
     /// The top level window that would receive mouse input at a point, skipping
