@@ -304,6 +304,40 @@ fn session_memory_commands_work_against_the_fixture_target() {
     assert_eq!(read["binary_sha256"], session["binary"]["sha256"]);
     assert_eq!(read["source"]["tool"], "makingrest-wb");
 
+    let health_address = format!(
+        "0x{:x}",
+        fixture.values["BASE"] + fixture.values["HEALTH_RVA"]
+    );
+    let (code, stdout, _) = env.run(&[
+        "mem",
+        "read",
+        "--pid",
+        &pid,
+        "--module",
+        module,
+        "--addr",
+        &health_address,
+    ]);
+    assert_eq!(code, 1);
+    let failure: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(failure["code"], "InvalidArgument");
+
+    let (code, stdout, _) = env.run(&[
+        "mem",
+        "read",
+        "--pid",
+        &pid,
+        "--module",
+        module,
+        "--rva",
+        "0x0",
+        "--addr",
+        &health_address,
+    ]);
+    assert_eq!(code, 1);
+    let failure: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(failure["code"], "InvalidArgument");
+
     let write = env.ok_json(&[
         "mem",
         "write",
@@ -370,6 +404,19 @@ fn session_memory_commands_work_against_the_fixture_target() {
         ])["ok"]
             == true
     );
+    let (code, stdout, _) = env.run(&[
+        "mem",
+        "struct",
+        "--pid",
+        &pid,
+        "--addr",
+        "0xffffffffffffffff",
+        "--layout",
+        "overflow=1:u32",
+    ]);
+    assert_eq!(code, 1);
+    let failure: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(failure["code"], "InvalidArgument");
 
     let regions = env.ok_json(&["mem", "regions", "--pid", &pid]);
     assert!(
@@ -450,6 +497,33 @@ fn session_memory_commands_work_against_the_fixture_target() {
 
     // Fixture identity/binary path is readable.
     assert!(Path::new(&exe_path).is_file());
+
+    // Switching a PID-backed session to a different file clears stale process state.
+    let other_binary = env.dir.path().join("different.bin");
+    std::fs::write(&other_binary, b"a different target").unwrap();
+    let switched = env.ok_json(&[
+        "session",
+        "init",
+        "--binary",
+        other_binary.to_str().unwrap(),
+    ]);
+    assert!(switched["process"].is_null());
+    assert_eq!(switched["root_kind"], "file");
+    assert_ne!(switched["binary"]["sha256"], session["binary"]["sha256"]);
+    // Nothing probed or looked up for the old binary carries over.
+    for fact in ["engine", "anti_cheat"] {
+        assert_eq!(switched[fact]["status"], "inferred", "{fact}");
+    }
+    let (code, stdout, _) = env.run(&["mem", "read", "--session", "--addr", &health_address]);
+    assert_eq!(code, 1);
+    let failure: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(failure["code"], "SessionNoProcess");
+
+    // Attaching to the original process again makes it a process session once more.
+    env.ok_json(&["session", "init", "--binary", &exe_path]);
+    let attached = env.ok_json(&["session", "attach", "--pid", &pid]);
+    assert_eq!(attached["root_kind"], "process");
+    assert_eq!(attached["process"]["pid"].as_u64(), pid.parse().ok());
 }
 
 #[test]
@@ -614,6 +688,21 @@ fn snapshots_diff_goal_binding_dump_and_db_commands_work() {
     ]);
     assert_eq!(inspect["inspect"]["arch"], "x64");
     assert!(inspect["inspect"]["sections"].as_array().unwrap().len() >= 3);
+    let writer_rva = fixture.rva("WRITER_RVA");
+    let disasm = env.ok_json(&[
+        "static",
+        "disasm",
+        "--binary",
+        &fixture.path.to_string_lossy(),
+        "--rva",
+        &writer_rva,
+        "--len",
+        "16",
+    ]);
+    assert_eq!(
+        disasm["report"]["instructions"][0]["rva"].as_u64(),
+        Some(fixture.values["WRITER_RVA"])
+    );
     let xrefs = env.ok_json(&[
         "static",
         "xrefs",

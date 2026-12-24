@@ -226,7 +226,7 @@ fn disasm_cmd(
     let mut report = disasm(raw, pe.image_base + rva, x64)?;
     report.module_rva = Some(rva);
     for insn in &mut report.instructions {
-        insn.rva = Some(rva + (insn.address - pe.image_base));
+        insn.rva = insn.address.checked_sub(pe.image_base);
     }
     common::print_json(&json!({
         "ok": true,

@@ -578,7 +578,12 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
         None
     };
     for (name, offset, ty) in &fields {
-        let va = base_va + offset;
+        let va = base_va.checked_add(*offset).ok_or_else(|| {
+            TypedFailure::invalid_argument(
+                format!("field `{name}` offset 0x{offset:x} overflows base 0x{base_va:x}"),
+                "check the struct base and field offsets",
+            )
+        })?;
         let entry = match makingrest_access::read_value_at(root.as_ref(), va, *ty, 256) {
             Ok((decoded, raw, _region, _module)) => {
                 if let (Some(db), Some(id), Some(class)) = (
@@ -716,6 +721,7 @@ fn scan(args: MemScanArgs) -> Result<ExitCode, TypedFailure> {
 }
 
 fn snap(args: MemSnapArgs) -> Result<ExitCode, TypedFailure> {
+    let path = common::snapshot_path(&args.tag)?;
     let (pid, root) = args.target.open()?;
     let session = common::load_session().ok().flatten();
     let binary_id = session.and_then(|s| s.binary.map(|b| b.sha256));
@@ -727,7 +733,6 @@ fn snap(args: MemSnapArgs) -> Result<ExitCode, TypedFailure> {
         args.max_region_bytes,
         args.max_total_bytes,
     )?;
-    let path = common::snapshot_path(&args.tag);
     snapshot.save(&path)?;
     common::print_json(&json!({
         "ok": true,
@@ -742,8 +747,8 @@ fn snap(args: MemSnapArgs) -> Result<ExitCode, TypedFailure> {
 }
 
 fn diff(args: MemDiffArgs) -> Result<ExitCode, TypedFailure> {
-    let before = Snapshot::load(&common::snapshot_path(&args.before))?;
-    let after = Snapshot::load(&common::snapshot_path(&args.after))?;
+    let before = Snapshot::load(&common::snapshot_path(&args.before)?)?;
+    let after = Snapshot::load(&common::snapshot_path(&args.after)?)?;
     let filter = DiffFilter {
         int_delta_min: args.int_delta_min,
         float_eps: args.float_eps,
@@ -751,7 +756,7 @@ fn diff(args: MemDiffArgs) -> Result<ExitCode, TypedFailure> {
         max_results: args.max,
         module: args.module,
     };
-    let result = makingrest_access::diff(&before, &after, &filter);
+    let result = makingrest_access::diff(&before, &after, &filter)?;
     common::print_json(&json!({
         "ok": !result.changes.is_empty(),
         "empty": result.changes.is_empty(),

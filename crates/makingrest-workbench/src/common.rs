@@ -26,8 +26,14 @@ pub fn session_path() -> PathBuf {
     workbench_dir().join("session.json")
 }
 
-pub fn snapshot_path(tag: &str) -> PathBuf {
-    workbench_dir().join("snaps").join(format!("{tag}.json"))
+pub fn snapshot_path(tag: &str) -> WbResult<PathBuf> {
+    if !makingrest_wbcore::menu::valid_slug(tag) {
+        return Err(TypedFailure::invalid_argument(
+            format!("snapshot tag `{tag}` is not a safe slug"),
+            "use lowercase letters, digits, '-' or '_', starting with a letter or digit",
+        ));
+    }
+    Ok(workbench_dir().join("snaps").join(format!("{tag}.json")))
 }
 
 pub fn db_path() -> PathBuf {
@@ -207,7 +213,7 @@ pub fn resolve_address(
     addr: Option<u64>,
 ) -> WbResult<(u64, AddressRef)> {
     match (module, rva, addr) {
-        (Some(module), Some(rva), _) => {
+        (Some(module), Some(rva), None) => {
             let modules = root.modules()?;
             if let Some(session) = load_session().ok().flatten()
                 && let Some(binary) = session.binary.as_ref()
@@ -222,10 +228,9 @@ pub fn resolve_address(
             Ok((va, AddressRef::module_rva(module, rva)))
         }
         (None, None, Some(addr)) => Ok((addr, AddressRef::absolute(addr))),
-        (Some(module), None, Some(addr)) => Ok((addr, AddressRef::module_rva(module, addr))),
         _ => Err(TypedFailure::invalid_argument(
-            "no address was given",
-            "pass --module <name> --rva <hex>, or --addr <hex>",
+            "the address arguments are incomplete or ambiguous",
+            "pass --module <name> --rva <hex>, or --addr <hex> without --module",
         )),
     }
 }
@@ -281,6 +286,9 @@ pub fn parse_duration(text: &str) -> Result<Duration, String> {
         .trim()
         .parse()
         .map_err(|_| format!("`{text}` is not a duration, e.g. 500ms, 5s, or 2m"))?;
+    if !value.is_finite() {
+        return Err(format!("`{text}` is not a finite duration"));
+    }
     if value < 0.0 {
         return Err(format!("`{text}` is negative"));
     }
@@ -291,7 +299,8 @@ pub fn parse_duration(text: &str) -> Result<Duration, String> {
         "h" => value * 3600.0,
         _ => value,
     };
-    Ok(Duration::from_secs_f64(secs))
+    Duration::try_from_secs_f64(secs)
+        .map_err(|_| format!("`{text}` is not a representable duration"))
 }
 
 /// Wraps `std::env::args()` into a readable source command string.
@@ -322,4 +331,27 @@ pub fn record_discovery(
         evidence,
     )?;
     Ok(Some(fact.id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_accept_boundaries_and_reject_non_finite_or_overflowing_values() {
+        assert_eq!(parse_duration("0s").unwrap(), Duration::ZERO);
+        assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
+        for text in ["NaNs", "infs", "-infs", "1e308h", "-1s"] {
+            assert!(parse_duration(text).is_err(), "accepted {text}");
+        }
+    }
+
+    #[test]
+    fn snapshot_tags_cannot_escape_the_snapshot_directory() {
+        for tag in ["../escape", "..\\escape", "/tmp/escape", "Upper", "", "a/b"] {
+            assert!(snapshot_path(tag).is_err(), "accepted {tag}");
+        }
+        assert!(snapshot_path("before-2_ok").is_ok());
+    }
 }
