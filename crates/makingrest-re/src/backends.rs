@@ -1,5 +1,5 @@
 //! Locating the bundled direct-analysis tools: Ghidra headless, the JDK it runs on,
-//! dnSpyEx console, x64dbg, and Detect It Easy. A `[re] ghidra` folder in config wins
+//! dnSpyEx console, and Detect It Easy. A `[re] ghidra` folder in config wins
 //! over detection; everything else comes from the installed payload.
 
 use makingrest_static::GhidraTool;
@@ -13,7 +13,6 @@ pub struct AnalysisTools {
     pub ghidra: Option<PathBuf>,
     pub java_home: Option<PathBuf>,
     pub dnspy: Option<PathBuf>,
-    pub x64dbg: Option<PathBuf>,
     pub die: Option<PathBuf>,
     pub script_dir: Option<PathBuf>,
 }
@@ -79,9 +78,6 @@ impl AnalysisTools {
         let dnspy = payload
             .as_ref()
             .and_then(|p| payload_entry(p, "dnspyex", false));
-        let x64dbg = payload
-            .as_ref()
-            .and_then(|p| payload_entry(p, "x64dbg", false));
         let die = payload
             .as_ref()
             .and_then(|p| payload_entry(p, "detect-it-easy", false));
@@ -90,7 +86,6 @@ impl AnalysisTools {
             ghidra,
             java_home,
             dnspy,
-            x64dbg,
             die,
             script_dir,
         }
@@ -118,7 +113,6 @@ impl AnalysisTools {
             "ghidra": path(&self.ghidra),
             "jdk": path(&self.java_home),
             "dnspy": path(&self.dnspy),
-            "x64dbg": path(&self.x64dbg),
             "die": path(&self.die),
         })
     }
@@ -152,9 +146,11 @@ mod tests {
     fn summary_names_every_direct_tool() {
         let tools = AnalysisTools::default();
         let v = tools.summary();
-        for key in ["ghidra", "jdk", "dnspy", "x64dbg", "die"] {
+        for key in ["ghidra", "jdk", "dnspy", "die"] {
             assert!(v.get(key).is_some(), "{key}: {v}");
         }
+        // Retired from the payload, so it must not be advertised as a missing backend.
+        assert!(v.get("x64dbg").is_none(), "{v}");
         assert!(!v.to_string().contains("rea"));
         assert!(!v.to_string().contains("node"));
     }

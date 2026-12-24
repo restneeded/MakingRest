@@ -59,7 +59,7 @@ impl FakeAnalysis {
 
 impl Analysis for FakeAnalysis {
     fn tools(&self) -> Value {
-        json!({"ghidra":"ghidra","jdk":"jdk","dnspy":"dnspy","x64dbg":"x64dbg","die":"die"})
+        json!({"ghidra":"ghidra","jdk":"jdk","dnspy":"dnspy","die":"die"})
     }
 
     fn inspect(

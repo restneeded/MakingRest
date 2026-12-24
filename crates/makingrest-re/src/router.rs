@@ -1613,7 +1613,6 @@ mod tests {
                 "ghidra": if self.ghidra_present { json!("ghidra") } else { Value::Null },
                 "jdk": "jdk",
                 "dnspy": "dnspy",
-                "x64dbg": "x64dbg",
                 "die": "die",
             })
         }
