@@ -234,6 +234,19 @@ impl ScreenImage {
 /// is usually around 100 KB.
 const SCREENSHOT_QUALITY: u8 = 80;
 
+/// Comes between a failed call's error and the window it is shown with. The error itself
+/// stays word for word what it is without a picture.
+const LAST_CAPTURED: &str =
+    "\nThe window when last captured, so you need no screenshot to see it now:";
+
+/// The error in a failed call's reply, without the window shown after it. What memory
+/// keeps of a failure must not depend on what was on the screen.
+pub fn error_part(content: &str) -> &str {
+    content
+        .split_once(LAST_CAPTURED)
+        .map_or(content, |(error, _)| error)
+}
+
 /// What a desktop tool hands back.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DesktopReply {
@@ -488,6 +501,9 @@ impl Until {
 /// When a window was last read while waiting, by its id and the pixels it had.
 type Reads = Vec<(u64, u64, Instant)>;
 
+/// The last frame a wait captured, with the window it is of, or None for the desktop.
+type LastFrame = Option<(Capture, Option<WindowInfo>)>;
+
 /// A frame of the screen and what it shows.
 struct Seen {
     capture: Capture,
@@ -497,6 +513,15 @@ struct Seen {
 }
 
 impl Seen {
+    fn new((capture, window): (Capture, Option<WindowInfo>)) -> Self {
+        let hash = capture.frame.screen_hash();
+        Self {
+            capture,
+            window,
+            hash,
+        }
+    }
+
     fn target(&self) -> Option<u64> {
         self.window.as_ref().map(|w| w.id)
     }
@@ -743,7 +768,7 @@ impl DesktopSession {
                  How to use the screen, in as few calls as you can:\n\
                  - Look: screenshot shows the window and lists its clickable elements with ids and where they are, such as [e7] button \"Save\" at (412, 88).");
             if self.images {
-                text.push_str(" After every action you are shown the window again, with that list, once it has settled. So do not take a screenshot after acting, or of a window you were just shown: decide from what the action showed you. Give look: false on an action whose result you do not need to see, above all a key that only toggles something, such as pause, mute, or an overlay. To read one part closely after an action, give the action zoom: [left, top, right, bottom], in the last full screenshot's pixels, instead of zooming with a second call.");
+                text.push_str(" After every action you are shown the window again, with that list, once it has settled. So do not take a screenshot after acting, or of a window you were just shown: decide from what the action showed you. A wait or a batch that fails shows it too. Give look: false on an action whose result you do not need to see, above all a key that only toggles something, such as pause, mute, or an overlay. To read one part closely after an action, give the action zoom: [left, top, right, bottom], in the last full screenshot's pixels, instead of zooming with a second call.");
             } else {
                 text.push_str(" This model does not take images, so read the list, and after acting call ui_tree or screenshot again to see what happened.");
             }
@@ -808,7 +833,7 @@ impl DesktopSession {
     pub fn specs(&self) -> Vec<ToolSpec> {
         let window = json!({"type": "string", "description": "Part of the title of an approved window. It must fit only one. Defaults to the front most approved window."});
         let window_id = json!({"type": "integer", "description": "Exact id of an approved window, from list_windows. Used instead of window."});
-        let look = json!({"type": "boolean", "description": "Whether to be shown the window once this has settled. Default true. Give false when you do not need to see the result, such as for a key that only toggles something."});
+        let look = json!({"type": "boolean", "description": "Whether to be shown the window once this has settled. Default true. Give false when you do not need to see the result, such as for a key that only toggles something. A wait or a batch that fails shows it anyway."});
         let zoom = json!({"type": "array", "items": {"type": "integer"}, "description": "Show only this part afterwards, at full resolution: [left, top, right, bottom] in the pixels of the last full screenshot. Saves a second call to zoom."});
         let mut specs = vec![
             spec(
@@ -843,7 +868,7 @@ impl DesktopSession {
             ),
             spec(
                 WAIT_TOOL,
-                "Wait until an approved window stops changing, for an app that is loading or animating. Or give text, element, or region to wait for exactly that, however much else moves. It returns as soon as it can and shows you the window, or fails when timeout_ms has passed. Use it instead of guessing how long to wait or taking screenshots until something changes.",
+                "Wait until an approved window stops changing, for an app that is loading or animating. Or give text, element, or region to wait for exactly that, however much else moves. It returns as soon as it can and shows you the window, or fails when timeout_ms has passed and shows you the window as it was last captured. Use it instead of guessing how long to wait or taking screenshots until something changes.",
                 json!({
                     "text": {"type": "string", "description": "Wait until the window shows this text, ignoring case. Text a game draws itself is read off the screen."},
                     "element": {"type": "string", "description": "Wait until the window has an element with this name or role, such as \"Continue\". The next action can then name it as its element."},
@@ -925,7 +950,7 @@ impl DesktopSession {
                 ),
                 spec(
                     BATCH_TOOL,
-                    "Run two or more desktop actions in one call, in order, such as click a field, type, press Tab, type again. Call a single action by itself instead. A wait_for_screen step with text or element waits for what a step brings up before the next one uses it. Each step waits for the window to settle before the next, so a menu or dialog a step opens is there for the step after it. Each step is checked against the approved windows like any other action, and the batch stops at the first step that fails. It takes up to 20 steps, and you are shown the window once at the end.",
+                    "Run two or more desktop actions in one call, in order, such as click a field, type, press Tab, type again. Call a single action by itself instead. A wait_for_screen step with text or element waits for what a step brings up before the next one uses it. Each step waits for the window to settle before the next, so a menu or dialog a step opens is there for the step after it. Each step is checked against the approved windows like any other action, and the batch stops at the first step that fails. It takes up to 20 steps, and you are shown the window once, at the end or where it stopped.",
                     json!({
                         "actions": {
                             "type": "array",
@@ -1014,7 +1039,9 @@ impl DesktopSession {
             other => Err(ControlError::NotFound(format!("no desktop tool named `{other}`"))),
         };
         let mut reply = result.unwrap_or_else(DesktopReply::error);
-        if reply.ok && looks && wants_look(args) {
+        // A wait or a batch that failed shows what it last captured even when the call asked
+        // not to look, since what to do next depends on it.
+        if looks && !reply.stopped() && (!reply.ok || wants_look(args)) {
             self.look_after(&mut reply, zoom);
         }
         if !self.batching {
@@ -1057,6 +1084,8 @@ impl DesktopSession {
     /// ended on. Without images, or when the window could not be captured (it closed),
     /// the reply stays as it was. With `zoom` only that part of it is shown, unless the
     /// action left it nothing to show, as when the window shrank.
+    ///
+    /// A failed reply keeps its error and its fields, and the window comes after them.
     fn look_after(&mut self, reply: &mut DesktopReply, zoom: Option<(Rect, View)>) {
         if !self.images {
             return;
@@ -1076,11 +1105,17 @@ impl DesktopSession {
         let Ok(shot) = self.show(seen, fits) else {
             return;
         };
-        if let Some(at) = reply.content.rfind("Take a screenshot to") {
-            reply.content.truncate(at);
+        if reply.ok {
+            if let Some(at) = reply.content.rfind("Take a screenshot to") {
+                reply.content.truncate(at);
+            }
+            let done = reply.content.trim_end().to_string();
+            reply.content = format!("{done}\nThe window now:{note} {}", shot.content);
+        } else {
+            reply
+                .content
+                .push_str(&format!("{LAST_CAPTURED}{note} {}", shot.content));
         }
-        let done = reply.content.trim_end().to_string();
-        reply.content = format!("{done}\nThe window now:{note} {}", shot.content);
         reply.image = shot.image;
         if let (Some(into), Some(from)) = (reply.extra.as_object_mut(), shot.extra.as_object()) {
             for (key, value) in from {
@@ -1229,13 +1264,7 @@ impl DesktopSession {
     }
 
     fn see(&mut self, which: &Which, fresh: bool) -> Result<Seen, ControlError> {
-        let (capture, window) = self.capture_of(which, fresh)?;
-        let hash = capture.frame.screen_hash();
-        Ok(Seen {
-            capture,
-            window,
-            hash,
-        })
+        Ok(Seen::new(self.capture_of(which, fresh)?))
     }
 
     /// Captures what a zoom should cut its part from: the window the last screenshot
@@ -1527,15 +1556,7 @@ impl DesktopSession {
     ) -> Result<DesktopReply, ControlError> {
         let zoom = region.zip(self.view);
         let seen = match zoom {
-            Some((_, view)) => {
-                let (capture, window) = self.capture_again(view, which)?;
-                let hash = capture.frame.screen_hash();
-                Seen {
-                    capture,
-                    window,
-                    hash,
-                }
-            }
+            Some((_, view)) => Seen::new(self.capture_again(view, which)?),
             None => {
                 let seen = self.see(which, false)?;
                 self.note_probe(which, &seen);
@@ -2053,7 +2074,21 @@ impl DesktopSession {
             return self.wait_for_screen(&look, timeout, false);
         };
         let start = Instant::now();
-        let waited = self.watch_until(&which, &until, start, timeout);
+        let mut last = None;
+        let waited = self.watch_until(&which, &until, start, timeout, &mut last);
+        if waited.is_err() {
+            self.settled = last.map(Seen::new);
+            // A zoom is of the window the last screenshot showed, which need not be the
+            // one that was waited on.
+            let look = self.looks_at(args)?;
+            if let (Some(seen), Which::Id(id)) = (&self.settled, &look)
+                && look != which
+                && seen.target() != Some(*id)
+                && let Ok(seen) = self.see(&look, true)
+            {
+                self.settled = Some(seen);
+            }
+        }
         self.spent.settling += start.elapsed();
         let happened = waited?;
         // What was waited for is often still being drawn, so the picture is of the window
@@ -2104,26 +2139,36 @@ impl DesktopSession {
 
     /// Looks until one of the conditions holds, and says which. A window that cannot be
     /// read at the start is reported at once, and later when it fails twice in a row,
-    /// since a window that is being replaced can be gone for a moment.
+    /// since a window that is being replaced can be gone for a moment. `last` is left with
+    /// the last frame there was, for a reply that has to say it did not come.
     fn watch_until(
         &mut self,
         which: &Which,
         until: &Until,
         start: Instant,
         timeout: Duration,
+        last: &mut LastFrame,
     ) -> Result<String, ControlError> {
         let mut reads = Reads::new();
         let mut unread = None;
-        let mut failed = true;
+        let mut first = true;
+        let mut failed = None;
         loop {
-            match self.happened(which, until, &mut reads, &mut unread) {
+            match self.happened(which, until, &mut reads, &mut unread, last) {
                 Ok(Some(what)) => return Ok(what),
-                Ok(None) => failed = false,
-                Err(e) if failed || e == ControlError::Stopped => return Err(e),
-                Err(_) => failed = true,
+                Ok(None) => failed = None,
+                Err(e) if first || failed.is_some() || e == ControlError::Stopped => {
+                    return Err(e);
+                }
+                Err(e) => failed = Some(e),
             }
+            first = false;
             let left = timeout.saturating_sub(start.elapsed());
             if left.is_zero() {
+                // That the window could not be read says more than that time ran out.
+                if let Some(why) = failed {
+                    return Err(why);
+                }
                 let unread = unread.map_or_else(String::new, |why| {
                     format!(" Text drawn on the screen could not be read: {why}.")
                 });
@@ -2138,23 +2183,30 @@ impl DesktopSession {
     }
 
     /// One look at what is being waited for: what happened, or None while nothing has.
-    /// `reads` is what was read before, and `unread` why text could not be.
+    /// `reads` is what was read before, `unread` why text could not be, and `last` the
+    /// frame this look took of the window.
     fn happened(
         &mut self,
         which: &Which,
         until: &Until,
         reads: &mut Reads,
         unread: &mut Option<ControlError>,
+        last: &mut LastFrame,
     ) -> Result<Option<String>, ControlError> {
         if let Some((region, view)) = until.region
             && until.text.is_none()
             && until.element.is_none()
         {
-            let target = view
+            let window = view
                 .window
-                .map_or(CaptureTarget::Desktop, CaptureTarget::Window);
+                .map(|id| self.guard.window_by_id(id))
+                .transpose()?;
+            let target = window
+                .as_ref()
+                .map_or(CaptureTarget::Desktop, |w| CaptureTarget::Window(w.id));
             let capture = self.take_frame(&target, true)?;
-            let changed = self.region_changed(region, capture.frame);
+            let changed = self.region_changed(region, &capture.frame);
+            *last = Some((capture, window));
             return Ok(changed.then(|| {
                 format!(
                     "The region from ({}, {}) to ({}, {}) changed",
@@ -2170,17 +2222,17 @@ impl DesktopSession {
             None => (None, None),
         };
         let window = match viewed {
-            Some(window) => window,
-            None => self.pick(which)?.id,
+            Some(id) => self.guard.window_by_id(id)?,
+            None => self.pick(which)?,
         };
         // What is waited for may come in a dialog the window opens. A region is of the
         // window itself.
         let dialog = if *which == Which::Front || part.is_some() {
             None
         } else {
-            self.guard.front_dialog(window)?
+            self.guard.front_dialog(window.id)?
         };
-        for id in std::iter::once(window).chain(dialog) {
+        for id in std::iter::once(window.id).chain(dialog) {
             let capture = self.take_frame(&CaptureTarget::Window(id), true)?;
             // Only what is looked at counts as changed.
             let area = capture.area;
@@ -2188,15 +2240,20 @@ impl DesktopSession {
                 .map(|p| Rect::new(p.x - area.x, p.y - area.y, p.width, p.height))
                 .and_then(|local| capture.frame.crop(local).ok())
                 .map_or_else(|| capture.frame.pixel_key(), |piece| piece.pixel_key());
-            if reads
+            let known = reads
                 .iter()
-                .any(|(w, p, at)| *w == id && *p == pixels && at.elapsed() < WAIT_REREAD)
-            {
-                continue;
+                .any(|(w, p, at)| *w == id && *p == pixels && at.elapsed() < WAIT_REREAD);
+            let found = if known {
+                Ok(None)
+            } else {
+                reads.retain(|(w, ..)| *w != id);
+                reads.push((id, pixels, Instant::now()));
+                self.found_in(id, &capture, part, until, unread)
+            };
+            if id == window.id {
+                *last = Some((capture, Some(window.clone())));
             }
-            reads.retain(|(w, ..)| *w != id);
-            reads.push((id, pixels, Instant::now()));
-            if let Some(found) = self.found_in(id, &capture, part, until, unread)? {
+            if let Some(found) = found? {
                 return Ok(Some(found));
             }
         }
@@ -2410,9 +2467,9 @@ impl DesktopSession {
 
     /// Whether part of the window looks different from when the model last saw it.
     /// `region` is in the screenshot's pixels, and so is the comparison.
-    fn region_changed(&self, region: Rect, now: Frame) -> bool {
+    fn region_changed(&self, region: Rect, now: &Frame) -> bool {
         let (max_w, max_h) = self.settings.max_image;
-        let (now, _) = now.fit_into(max_w, max_h);
+        let (now, _) = now.fit_within(max_w, max_h);
         let Some(before) = &self.shown else {
             return true;
         };
@@ -2487,7 +2544,10 @@ impl DesktopSession {
                     last = Some(seen);
                     None
                 }
-                Err(e) if !patient || e == ControlError::Stopped => return Err(e),
+                Err(e) if !patient || e == ControlError::Stopped => {
+                    self.settled = last;
+                    return Err(e);
+                }
                 Err(e) => {
                     last = None;
                     Some(e)
@@ -2671,6 +2731,10 @@ impl DesktopSession {
                     | WAIT_TOOL
             ) {
                 self.batching = false;
+                // The steps before it were done, so what they led to is shown.
+                if index > 0 && self.settled.is_none() {
+                    self.settle(&window);
+                }
                 return Err(ControlError::Failed(format!(
                     "step {} names `{tool}`, which desktop_batch cannot run. It takes click, type_text, press_key, scroll, drag, hover, focus_window, and wait_for_screen",
                     index + 1
@@ -2692,11 +2756,15 @@ impl DesktopSession {
         }
         self.batching = false;
         // A last step that was a wait has left the window settled already.
-        let look = match self.looks_at(args)? {
-            named if named == asked => window,
-            zoomed => zoomed,
+        // One that failed has left the last frame there was, which shows why, unless a zoom
+        // is to be cut from another window.
+        let (look, zoomed) = match self.looks_at(args)? {
+            named if named == asked => (window, false),
+            viewed => (viewed, true),
         };
-        if !self.is_settled(&look)
+        let kept = stopped.is_some() && !zoomed && self.settled.is_some();
+        if !kept
+            && !self.is_settled(&look)
             && let Some(hash) = self.settle(&look)
         {
             self.last_hash = Some(hash);
@@ -3855,11 +3923,15 @@ mod tests {
         let wait = s.call("wait_for_screen", &json!({"timeout_ms": 500}));
         let took = started.elapsed();
         assert!(!wait.ok, "{}", wait.content);
+        // The error is what it always was, and the window comes after it.
         assert_eq!(
-            wait.content,
+            error_part(&wait.content),
             "timed out: the screen was still changing after 0.5 seconds. Take a screenshot to see what it shows"
         );
-        assert_eq!(wait.extra, json!({}), "failed replies keep their shape");
+        let image = shown_with_failure(&wait);
+        assert_eq!(wait.extra["screen_hash"], json!(image.hash));
+        assert!(wait.extra.get("timing").is_none());
+        assert!(!wait.refused() && !wait.stopped());
         assert!(
             took >= Duration::from_millis(500) && took < Duration::from_millis(1000),
             "{took:?}"
@@ -3892,6 +3964,12 @@ mod tests {
         );
         assert!(took < Duration::from_millis(200), "{took:?}");
         assert_eq!(fake.captures() - captures, 1);
+        assert_eq!(
+            wait.image, None,
+            "nothing was captured, so nothing is shown"
+        );
+        assert_eq!(wait.extra, json!({}));
+        assert_eq!(error_part(&wait.content), wait.content);
         assert!(
             !s.call("wait_for_screen", &json!({"window": "mail"})).ok,
             "nor is a window that is not approved waited for"
@@ -4395,7 +4473,11 @@ mod tests {
             &json!({"element": "Continue", "timeout_ms": 700}),
         );
         assert!(!wait.ok, "{}", wait.content);
-        assert_eq!(fake.tree_reads(), 1);
+        assert_eq!(
+            fake.tree_reads(),
+            2,
+            "once while waiting, and once for what is shown at the end"
+        );
         assert!(fake.captures() >= 3);
         // An id says nothing about what is still to come.
         let id = s.call("wait_for_screen", &json!({"element": "e7"}));
@@ -4495,7 +4577,14 @@ mod tests {
             &json!({"region": [0, 0, 400, 20], "timeout_ms": 500}),
         );
         assert!(!bar.ok, "{}", bar.content);
+        // The model was shown that change with the failure, so it does not count again.
+        shown_with_failure(&bar);
+        let seen = json!({"region": region, "timeout_ms": 300});
+        assert!(!s.call("wait_for_screen", &seen).ok);
         // It counts from what the model last saw, so one that came before the wait does.
+        let mut changed = fake.window(1).unwrap();
+        changed.text = "score 2000000".into();
+        fake.change_later(Duration::ZERO, changed);
         let wait = s.call("wait_for_screen", &json!({"region": region}));
         assert!(wait.ok, "{}", wait.content);
         assert!(
@@ -4793,6 +4882,11 @@ mod tests {
             let wait = s.call("wait_for_screen", &args);
             assert!(wait.ok, "{}", wait.content);
         }
+        assert!(
+            s.call("click", &json!({"element": "quit", "look": false}))
+                .ok
+        );
+        assert_eq!(last_click(&fake), (-340, 410));
         // What is elsewhere in the window is not in the region.
         let args = json!({"text": "score", "region": region, "timeout_ms": 300});
         let elsewhere = s.call("wait_for_screen", &args);
@@ -4810,11 +4904,6 @@ mod tests {
             reads.iter().all(|&(w, h)| w <= 210 && h <= 110),
             "only the region and room around it: {reads:?}"
         );
-        assert!(
-            s.call("click", &json!({"element": "quit", "look": false}))
-                .ok
-        );
-        assert_eq!(last_click(&fake), (-340, 410));
     }
 
     #[test]
@@ -4970,5 +5059,170 @@ mod tests {
         );
         assert!(zoom.image.is_some());
         assert_eq!(fake.text_reads().len(), 1);
+    }
+
+    /// The picture that came with a failure, after checking that the reply says so.
+    fn shown_with_failure(reply: &DesktopReply) -> &ScreenImage {
+        assert!(!reply.ok, "{}", reply.content);
+        assert!(reply.content.contains(LAST_CAPTURED), "{}", reply.content);
+        let image = reply.image.as_ref().expect("the last captured frame");
+        assert_eq!(
+            reply.extra["screenshot"],
+            json!(image.path.display().to_string())
+        );
+        assert_eq!(std::fs::read(&image.path).unwrap(), image.bytes);
+        image
+    }
+
+    #[test]
+    fn a_wait_that_times_out_shows_the_last_frame_it_captured() {
+        let region = json!([10, 34, 200, 100]);
+        for (what, error) in [
+            (
+                json!({"text": "ready"}),
+                "the text \"ready\" did not come within 0.3 seconds",
+            ),
+            (
+                json!({"element": "continue"}),
+                "did not come within 0.3 seconds",
+            ),
+            (
+                json!({"region": region}),
+                "a change in the region did not come within 0.3 seconds",
+            ),
+            (
+                json!({"text": "ready", "region": region}),
+                "in the region did not come within 0.3 seconds",
+            ),
+        ] {
+            let (mut s, fake, _dir) = session(true);
+            let before = s.call("screenshot", &json!({})).image.unwrap();
+            let mut args = what.clone();
+            args["timeout_ms"] = json!(300);
+            let wait = s.call("wait_for_screen", &args);
+            assert_eq!(shown_with_failure(&wait).bytes, before.bytes, "{what}");
+            let said = error_part(&wait.content);
+            assert!(said.starts_with("timed out: "), "{said}");
+            assert!(said.contains(error), "{said}");
+            assert!(said.ends_with("Take a screenshot to see what the window shows"));
+            // What is shown lists elements that can be used at once.
+            assert!(wait.content.contains("[e"), "{}", wait.content);
+            let captures = fake.captures();
+            // Only the part asked for, cut from a frame the wait took.
+            args["zoom"] = json!([0, 0, 200, 150]);
+            let zoomed = s.call("wait_for_screen", &args);
+            let part = Frame::from_image_bytes(&shown_with_failure(&zoomed).bytes).unwrap();
+            assert_eq!((part.width, part.height), (200, 150), "{what}");
+            assert_eq!(zoomed.extra["shown"], json!(Rect::new(100, 100, 200, 150)));
+            assert_eq!(error_part(&zoomed.content), said);
+            assert!(fake.captures() > captures);
+            // What went wrong is shown even to a call that did not want to look.
+            args.as_object_mut().unwrap().remove("zoom");
+            args["look"] = json!(false);
+            shown_with_failure(&s.call("wait_for_screen", &args));
+            // A model that takes no images gets the error alone.
+            s.set_images(false);
+            let blind = s.call("wait_for_screen", &args);
+            assert!(blind.image.is_none() && !blind.ok);
+            assert_eq!(blind.content, said);
+            assert_eq!(blind.extra, json!({}));
+        }
+    }
+
+    #[test]
+    fn a_capture_that_fails_during_a_wait_keeps_its_error_and_the_frame_before_it() {
+        for args in [
+            json!({}),
+            json!({"text": "ready"}),
+            json!({"element": "continue"}),
+            json!({"region": [10, 34, 200, 100]}),
+        ] {
+            let (mut s, fake, _dir) = session(true);
+            let before = s.call("screenshot", &json!({})).image.unwrap();
+            // Anything that moves would end a wait for a region.
+            let moves = args.get("region").is_none();
+            fake.set_animating(moves);
+            fake.fail_captures_after(1, "the screen could not be read");
+            let wait = s.call("wait_for_screen", &args);
+            let said = error_part(&wait.content);
+            assert!(said.contains("the screen could not be read"), "{said}");
+            assert!(!said.contains("timed out"), "{said}");
+            let image = shown_with_failure(&wait);
+            assert_eq!(image.bytes != before.bytes, moves, "{args}");
+        }
+        // Also when time runs out on the first look that fails.
+        let (mut s, fake, _dir) = session(true);
+        assert!(s.call("screenshot", &json!({})).ok);
+        fake.fail_captures_after(3, "the screen could not be read");
+        let wait = s.call(
+            "wait_for_screen",
+            &json!({"element": "continue", "timeout_ms": 300}),
+        );
+        let said = error_part(&wait.content);
+        assert!(said.contains("the screen could not be read"), "{said}");
+        shown_with_failure(&wait);
+        // Nothing is shown once the run is stopped.
+        let (mut s, _, _dir) = session(true);
+        assert!(s.call("screenshot", &json!({})).ok);
+        s.stop_signal().request();
+        let stopped = s.call("wait_for_screen", &json!({"text": "ready"}));
+        assert!(stopped.stopped() && stopped.image.is_none());
+        assert_eq!(stopped.extra, json!({"stopped": true}));
+    }
+
+    #[test]
+    fn a_batch_that_stops_shows_the_window_and_keeps_its_error_fields() {
+        let (mut s, fake, _dir) = session(true);
+        assert!(s.call("screenshot", &json!({})).ok);
+        // A wait that times out: its last frame is shown, without another capture.
+        let steps = json!([
+            {"tool": "type_text", "arguments": {"text": "hello"}},
+            {"tool": "wait_for_screen", "arguments": {"text": "ready", "timeout_ms": 300}},
+            {"tool": "press_key", "arguments": {"keys": "enter"}},
+        ]);
+        let batch = s.call("desktop_batch", &json!({"actions": steps}));
+        let image = shown_with_failure(&batch).clone();
+        let said = error_part(&batch.content);
+        assert!(said.starts_with("Stopped at step 2 of 3."), "{said}");
+        assert!(said.contains("wait_for_screen FAILED: timed out"), "{said}");
+        assert!(said.ends_with("Fix the cause and carry on from there."));
+        assert!(!batch.refused());
+        let now = s.call("screenshot", &json!({})).image.unwrap();
+        assert_eq!(image.bytes, now.bytes, "with what the first step typed");
+        // A refused step keeps saying so, with the part that was asked for.
+        let refused = s.call(
+            "desktop_batch",
+            &json!({"actions": [
+                {"tool": "press_key", "arguments": {"keys": "tab"}},
+                {"tool": "press_key", "arguments": {"keys": "win+r"}},
+            ], "zoom": [0, 0, 200, 150], "look": true}),
+        );
+        shown_with_failure(&refused);
+        assert!(refused.refused() && refused.extra["reason"].is_string());
+        assert_eq!(refused.extra["shown"], json!(Rect::new(100, 100, 200, 150)));
+        // A step the batch cannot run, after one it did.
+        let wrong = s.call(
+            "desktop_batch",
+            &json!({"actions": [
+                {"tool": "press_key", "arguments": {"keys": "tab"}},
+                {"tool": "screenshot", "arguments": {}},
+            ]}),
+        );
+        shown_with_failure(&wrong);
+        assert!(error_part(&wrong.content).contains("cannot run"));
+        // One that did nothing has nothing new to show.
+        let empty = s.call("desktop_batch", &json!({"actions": []}));
+        assert!(!empty.ok && empty.image.is_none());
+        // The window cannot be captured: the step's own error stays, and no old picture
+        // passes for what the steps did.
+        fake.fail_captures(Some("the screen could not be read"));
+        let blind = s.call("desktop_batch", &json!({"actions": steps}));
+        assert!(!blind.ok && blind.image.is_none());
+        assert!(
+            blind.content.contains("the screen could not be read"),
+            "{}",
+            blind.content
+        );
+        assert_eq!(blind.extra, json!({}));
     }
 }
