@@ -4,15 +4,18 @@
 //! and runtime messages as `user_message`, model replies as `model_message`, tool results
 //! as `tool_result`, and conversation resets as `compaction` with the new messages in
 //! full. Replaying those events in order gives back the conversation the model had when
-//! the process stopped, including any provider reasoning that has to be sent back.
+//! the process stopped, including the provider reasoning of the newest assistant turns.
 //! Images attached to the goal are logged by label only, so they are
 //! not sent again after a resume. Screenshots are logged as file paths (`image_files`)
 //! and read back from disk, so the model sees the same pictures after a resume.
 
 use crate::eventlog::{Event, EventKind};
-use makingrest_models::{ContentPart, Message, Reasoning, ToolCall};
+use makingrest_models::{ContentPart, Message, Reasoning, Role, ToolCall};
 use serde_json::Value;
 use std::time::Duration;
+
+/// Assistant turns, newest first, that keep their reasoning after a replay.
+const REPLAY_KEEP_REASONING: usize = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Replayed {
@@ -53,6 +56,35 @@ fn text(data: &Value, key: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string()
+}
+
+/// The calls of the latest assistant message with tool calls that have no result yet.
+pub(crate) fn unanswered_calls(messages: &[Message]) -> Vec<&ToolCall> {
+    let Some(index) = messages.iter().rposition(|m| !m.tool_calls.is_empty()) else {
+        return Vec::new();
+    };
+    let answered: Vec<&str> = messages[index + 1..]
+        .iter()
+        .filter_map(|m| m.tool_call_id.as_deref())
+        .collect();
+    messages[index]
+        .tool_calls
+        .iter()
+        .filter(|call| !answered.contains(&call.id.as_str()))
+        .collect()
+}
+
+/// Drops the reasoning of all but the newest `REPLAY_KEEP_REASONING` assistant turns. A
+/// turn that came without reasoning still counts as one.
+fn drop_old_reasoning(messages: &mut [Message]) {
+    for message in messages
+        .iter_mut()
+        .rev()
+        .filter(|m| m.role == Role::Assistant)
+        .skip(REPLAY_KEEP_REASONING)
+    {
+        message.reasoning = None;
+    }
 }
 
 pub fn replay(events: &[Event], system: &Message) -> Replayed {
@@ -141,21 +173,8 @@ pub fn replay(events: &[Event], system: &Message) -> Replayed {
         elapsed_ms += last_at.saturating_sub(start);
     }
 
-    let interrupted = match messages.iter().rposition(|m| !m.tool_calls.is_empty()) {
-        Some(index) => {
-            let answered: Vec<&str> = messages[index + 1..]
-                .iter()
-                .filter_map(|m| m.tool_call_id.as_deref())
-                .collect();
-            messages[index]
-                .tool_calls
-                .iter()
-                .filter(|call| !answered.contains(&call.id.as_str()))
-                .cloned()
-                .collect()
-        }
-        None => Vec::new(),
-    };
+    drop_old_reasoning(&mut messages);
+    let interrupted = unanswered_calls(&messages).into_iter().cloned().collect();
 
     Replayed {
         messages,
@@ -171,7 +190,6 @@ pub fn replay(events: &[Event], system: &Message) -> Replayed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use makingrest_models::Role;
     use serde_json::json;
 
     fn event(seq: u64, at_ms: u64, kind: EventKind, data: Value) -> Event {
@@ -254,6 +272,73 @@ mod tests {
         ];
         let r = replay(&events, &Message::system("sys"));
         assert!(r.messages[2].is_error);
+    }
+
+    fn reply(seq: u64, reasoning: Option<&str>) -> Event {
+        event(
+            seq,
+            0,
+            EventKind::ModelMessage,
+            json!({
+                "step": seq,
+                "text": format!("reply {seq}"),
+                "tool_calls": [],
+                "reasoning": reasoning.map(|t| json!({"format": "openai_compat", "text": t})),
+            }),
+        )
+    }
+
+    fn reasoning_texts(messages: &[Message]) -> Vec<Option<&str>> {
+        messages
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .map(|m| m.reasoning.as_ref().and_then(|r| r.text.as_deref()))
+            .collect()
+    }
+
+    #[test]
+    fn only_the_newest_two_assistant_turns_keep_their_reasoning() {
+        let system = Message::system("sys");
+        let events = vec![
+            reply(1, Some("one")),
+            reply(2, Some("two")),
+            event(3, 0, EventKind::UserMessage, json!({"text": "go on"})),
+            reply(4, Some("four")),
+        ];
+        let r = replay(&events, &system);
+        assert_eq!(
+            reasoning_texts(&r.messages),
+            [None, Some("two"), Some("four")]
+        );
+
+        // A turn without reasoning counts, so an older one does not keep its own instead.
+        let events = vec![
+            reply(1, Some("one")),
+            reply(2, Some("two")),
+            reply(3, None),
+            reply(4, Some("four")),
+        ];
+        let r = replay(&events, &system);
+        assert_eq!(
+            reasoning_texts(&r.messages),
+            [None, None, None, Some("four")]
+        );
+    }
+
+    #[test]
+    fn reasoning_is_counted_from_after_a_compaction() {
+        let events = vec![
+            reply(1, Some("one")),
+            event(2, 0, EventKind::Compaction, json!({"messages": ["brief"]})),
+            reply(3, Some("three")),
+            reply(4, Some("four")),
+            reply(5, Some("five")),
+        ];
+        let r = replay(&events, &Message::system("sys"));
+        assert_eq!(
+            reasoning_texts(&r.messages),
+            [None, Some("four"), Some("five")]
+        );
     }
 
     #[test]

@@ -42,7 +42,7 @@ use crate::memory_glue::{
     TOUCHED_STEPS, carry_block, curate_checkpoint, curate_run_end, injected_event, memory_note,
 };
 use crate::parallel::{self, ChildSummary, ExecutorLaunch, Launcher, LogTail, PARALLEL_TOOL};
-use crate::replay::replay;
+use crate::replay::{replay, unanswered_calls};
 use crate::stuck::{EXECUTOR_LADDER, Ladder, Rung, StuckConfig, StuckSignal, StuckState};
 use crate::tokens::{compaction_threshold, estimate_request};
 use crate::usage::{TokenTotals, totals_from_events};
@@ -130,6 +130,9 @@ const MAX_OPEN_FAILURES: usize = 20;
 /// Open failures, and attempts per failure, that a compaction brief lists.
 const BRIEF_FAILURES: usize = 8;
 const BRIEF_ATTEMPTS: usize = 3;
+/// Most characters of the model's last reasoning quoted in the brief after a reset.
+const BRIEF_REASONING_CHARS: usize = 4_000;
+const REASONING_CUT: &str = "[... earlier reasoning left out ...]\n";
 /// Output from a check kept in the log and shown to the model.
 const CHECK_OUTPUT_LOGGED: usize = 4_000;
 const CHECK_OUTPUT_SHOWN: usize = 1_500;
@@ -1546,6 +1549,43 @@ fn exit_code_of(content: &str) -> Option<i32> {
         .ok()
 }
 
+/// Why `maybe_compact` is called.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompactMode {
+    /// The check before each step. It compacts only at the size limit.
+    Automatic,
+    /// The person asked for it.
+    Requested,
+    /// The provider refused the request as too long, whatever the estimate says.
+    TooLong,
+}
+
+impl CompactMode {
+    /// The reason logged with the compaction.
+    fn reason(self) -> &'static str {
+        match self {
+            CompactMode::Automatic => "token_limit",
+            CompactMode::Requested => "manual",
+            CompactMode::TooLong => "too_long",
+        }
+    }
+
+    /// The first line of the brief.
+    fn header(self) -> &'static str {
+        match self {
+            CompactMode::Automatic => {
+                "The conversation was compacted to stay under the context limit. This brief replaces it."
+            }
+            CompactMode::Requested => {
+                "The person asked for the conversation to be compacted. This brief replaces it."
+            }
+            CompactMode::TooLong => {
+                "The conversation was compacted because the model provider said it was too long. This brief replaces it."
+            }
+        }
+    }
+}
+
 /// The run's own model: the one it was started with, or one the person changed to
 /// during this session.
 enum ModelSlot<'a> {
@@ -1953,6 +1993,9 @@ pub fn resume_run(
             json!({"interrupted": true}),
         )?;
     }
+    // The replay brings back every screenshot since the last reset. Dropping the old ones
+    // waits until each call has its result, and comes before anything counts their tokens.
+    prune_screenshots(&mut sup.messages);
     sup.settle_interrupted_delegation()?;
     let open_claim = sup.tasks.open_claim(run_id)?;
     let mut early = None;
@@ -3355,6 +3398,8 @@ impl<'a> Supervisor<'a> {
     }
 
     fn drive(&mut self) -> Result<Outcome, SupervisorError> {
+        // Set when the provider refused a request and the same step goes again.
+        let mut same_step_retry = false;
         loop {
             if self.stop_requested() {
                 return Ok(Self::stopped());
@@ -3369,12 +3414,16 @@ impl<'a> Supervisor<'a> {
             }
             // Compact first, so a message taken now goes into the new conversation rather
             // than being dropped with the old one.
-            let asked = self
-                .settings
-                .run_dir
-                .as_deref()
-                .is_some_and(inbox::take_compact_request);
-            if let Some(end) = self.maybe_compact(asked)? {
+            let mode = if take_manual_compaction(
+                self.settings.run_dir.as_deref(),
+                &self.messages,
+                std::mem::take(&mut same_step_retry),
+            ) {
+                CompactMode::Requested
+            } else {
+                CompactMode::Automatic
+            };
+            if let Some(end) = self.maybe_compact(mode)? {
                 return Ok(end);
             }
             self.take_messages()?;
@@ -3383,7 +3432,6 @@ impl<'a> Supervisor<'a> {
             self.steps += 1;
             let step = self.steps;
             self.step_screen = None;
-            prune_screenshots(&mut self.messages);
             self.trim_old_output()?;
             if let Some(end) = self.check_disk()? {
                 return Ok(end);
@@ -3436,6 +3484,7 @@ impl<'a> Supervisor<'a> {
                     if self.recover_from_images(&message)? {
                         // The same step again, with pictures the model takes.
                         self.steps -= 1;
+                        same_step_retry = true;
                         continue;
                     }
                     if crate::quirks::too_long(&message) && self.length_retries == 0 {
@@ -3444,6 +3493,7 @@ impl<'a> Supervisor<'a> {
                             return Ok(end);
                         }
                         self.steps -= 1;
+                        same_step_retry = true;
                         continue;
                     }
                     return Ok(Outcome::ModelFailed { message });
@@ -3692,6 +3742,7 @@ impl<'a> Supervisor<'a> {
             }
             self.remind_to_mark(calls.iter().any(|c| c.name == delegate::MARK_TOOL));
             self.flush_notes()?;
+            prune_screenshots(&mut self.messages);
             if let Some(outcome) = self.after_step(step)? {
                 return Ok(outcome);
             }
@@ -7306,7 +7357,7 @@ impl<'a> Supervisor<'a> {
             EventKind::ModelError,
             json!({"step": self.steps, "message": flatten(message, 300), "retrying": true, "window": window}),
         )?;
-        self.maybe_compact(true)
+        self.maybe_compact(CompactMode::TooLong)
     }
 
     /// A handoff that is nearly the same task as one that failed in this run is refused
@@ -8077,6 +8128,11 @@ impl<'a> Supervisor<'a> {
                 text.push_str(&format!("\n- step {}: {} ({how})", a.step, a.description));
             }
         }
+        if let Some(reasoning) = last_reasoning(&self.messages) {
+            text.push_str(&format!(
+                "\n\nYour last reasoning before the reset:\n{reasoning}"
+            ));
+        }
         Ok(text)
     }
 
@@ -8209,21 +8265,22 @@ impl<'a> Supervisor<'a> {
     /// step that observes something, so nothing is buffered; the flush here consolidates
     /// memory and saves the run state before the transcript is dropped. The brief keeps
     /// the goal, the checks and their status, open failures with their memory ids, refused
-    /// approaches, recent actions, and a fresh memory briefing.
+    /// approaches, recent actions, the model's last reasoning, and a fresh memory briefing.
     ///
-    /// `asked` is a compaction the person asked for. It runs whatever the size and does
-    /// not count toward the thrash guard.
-    fn maybe_compact(&mut self, asked: bool) -> Result<Option<Outcome>, SupervisorError> {
+    /// Only an `Automatic` compaction waits for the size limit. One the person asked for
+    /// does not count toward the thrash guard.
+    fn maybe_compact(&mut self, mode: CompactMode) -> Result<Option<Outcome>, SupervisorError> {
         let limit = self.settings.compact_at_tokens;
         let before = self.estimate_tokens();
-        if before < limit && !asked {
+        if before < limit && mode == CompactMode::Automatic {
             return Ok(None);
         }
         let step = self.steps;
         self.state
             .compactions
             .retain(|s| step.saturating_sub(*s) < THRASH_WINDOW);
-        if !asked && self.state.compactions.len() + 1 >= THRASH_LIMIT {
+        let counts = mode != CompactMode::Requested;
+        if counts && self.state.compactions.len() + 1 >= THRASH_LIMIT {
             return Ok(Some(Outcome::ContextExhausted {
                 tokens: before,
                 detail: format!(
@@ -8238,17 +8295,15 @@ impl<'a> Supervisor<'a> {
         self.curate_now("a compaction is coming")?;
         self.save()?;
         self.refresh_card()?;
-        let header = if asked {
-            "The person asked for the conversation to be compacted. This brief replaces it."
-        } else {
-            "The conversation was compacted to stay under the context limit. This brief replaces it."
-        };
-        let mut texts = vec![self.brief(header, true)?];
+        let mut texts = vec![self.brief(mode.header(), true)?];
         let notes = std::mem::take(&mut self.pending_notes);
         if !notes.is_empty() {
             texts.push(notes.join("\n\n"));
         }
+        // The reset drops what was read and shown, so nothing counts as seen now.
         self.state.shown.clear();
+        self.reads.clear();
+        self.state.briefed.clear();
         let budget = self.settings.memory.budgets.compaction;
         let carried = self.carry(InjectionPhase::Compaction, budget)?;
         let room = budget.saturating_sub(carried.tokens());
@@ -8260,9 +8315,8 @@ impl<'a> Supervisor<'a> {
             self.note_injection(InjectionPhase::Compaction, &briefing.text, &briefing.rows)?;
             texts.push(briefing.text);
         }
-        let reason = if asked { "manual" } else { "token_limit" };
-        let after = self.reset_conversation(reason, texts, before)?;
-        if !asked {
+        let after = self.reset_conversation(mode.reason(), texts, before)?;
+        if counts {
             self.state.compactions.push(step);
         }
         if after >= limit {
@@ -8284,14 +8338,50 @@ fn to_attempt(tried: &TriedAction) -> Attempt {
     }
 }
 
+/// The newest readable reasoning in the conversation, cut to its last
+/// `BRIEF_REASONING_CHARS` characters, the note that says so included.
+fn last_reasoning(messages: &[Message]) -> Option<String> {
+    let text = messages
+        .iter()
+        .rev()
+        .filter_map(|m| m.reasoning.as_ref()?.text.as_deref())
+        .map(str::trim)
+        .find(|t| !t.is_empty())?;
+    let count = text.chars().count();
+    if count <= BRIEF_REASONING_CHARS {
+        return Some(text.to_string());
+    }
+    let keep = BRIEF_REASONING_CHARS - REASONING_CUT.chars().count();
+    let kept: String = text.chars().skip(count - keep).collect();
+    Some(format!("{REASONING_CUT}{kept}"))
+}
+
+/// True when the person asked for a compaction and the run is between steps, using the
+/// request up. While a step is being sent again or a tool call has no result, the request
+/// stays on disk for the next clean boundary.
+fn take_manual_compaction(
+    run_dir: Option<&Path>,
+    messages: &[Message],
+    same_step_retry: bool,
+) -> bool {
+    !same_step_retry
+        && unanswered_calls(messages).is_empty()
+        && run_dir.is_some_and(inbox::take_compact_request)
+}
+
 /// Once more than `KEEP_SCREENSHOTS + SCREENSHOT_BATCH` screenshot messages still hold
 /// their images, replaces the images in all but the last `KEEP_SCREENSHOTS` with a note.
+/// Changes nothing while a tool call has no result, since the reasoning behind an open
+/// call has to go back as it came.
 ///
 /// The provider signs the reasoning it sends back against everything before it, so
 /// after an earlier message changes, the reasoning in later replies no longer checks
 /// out and Claude refuses the request. That reasoning is dropped here. Reasoning from
 /// before the first changed message stays, since what came before it is unchanged.
 fn prune_screenshots(messages: &mut [Message]) {
+    if !unanswered_calls(messages).is_empty() {
+        return;
+    }
     let is_shot =
         |m: &Message| m.role == Role::User && m.has_images() && m.text().contains(SCREENSHOT_MARK);
     let shots: Vec<usize> = (0..messages.len())
@@ -8400,6 +8490,9 @@ const TRIM_AT_SHARE: f64 = 0.6;
 const TRIM_MIN_SHARE: f64 = 0.15;
 /// The most recent messages are never trimmed.
 const TRIM_KEEP_RECENT: usize = 16;
+/// The most recent messages keep their reasoning through a trim, so the model does not
+/// lose its train of thought in the middle of a chain of tool calls.
+const TRIM_KEEP_REASONING: usize = 8;
 /// Tool output up to this many characters is left alone.
 const TRIM_MIN_CHARS: usize = 2_000;
 const TRIM_HEAD: usize = 700;
@@ -8435,7 +8528,9 @@ fn trimmed(message: &Message) -> Option<Vec<ContentPart>> {
 /// Shortens large tool output and drops memory briefings in all but the last
 /// `TRIM_KEEP_RECENT` messages, when that frees at least `min_chars` characters. Returns
 /// the characters freed, 0 when nothing changed. Reasoning from the first changed message
-/// on is dropped, for the reason `prune_screenshots` gives.
+/// on is dropped, for the reason `prune_screenshots` gives, except in the last
+/// `TRIM_KEEP_REASONING` messages. A provider that refuses what is kept gets the request
+/// again without it (see `thinking_mismatch` in the Anthropic adapter).
 fn trim_output(messages: &mut [Message], min_chars: usize) -> usize {
     let end = messages.len().saturating_sub(TRIM_KEEP_RECENT);
     // The system message and the goal stay as they are.
@@ -8464,7 +8559,9 @@ fn trim_output(messages: &mut [Message], min_chars: usize) -> usize {
     for (i, content) in plan {
         messages[i].content = content;
     }
-    for message in &mut messages[first..] {
+    // Only messages older than `TRIM_KEEP_RECENT` change, so `first` is below this.
+    let keep_from = messages.len() - TRIM_KEEP_REASONING;
+    for message in &mut messages[first..keep_from] {
         message.reasoning = None;
     }
     freed
@@ -9170,7 +9267,15 @@ mod tests {
             "{report:?}"
         );
         assert_eq!(model.refused, 1);
-        assert_eq!(h.events(EventKind::Compaction).len(), 1);
+        let compactions = h.events(EventKind::Compaction);
+        assert_eq!(compactions.len(), 1);
+        // Nobody asked for it, so neither the log nor the model is told so.
+        assert_eq!(compactions[0]["reason"], "too_long");
+        let brief = compactions[0]["messages"][0].as_str().unwrap();
+        assert!(brief.starts_with(CompactMode::TooLong.header()), "{brief}");
+        assert!(!brief.contains("The person asked"), "{brief}");
+        let state = h.tasks.run("run-1").unwrap().unwrap().state;
+        assert_eq!(state["compactions"].as_array().unwrap().len(), 1);
         let known = crate::quirks::load(&h.path("state"), "cramped:model");
         assert_eq!(known.context_window, Some(6_000));
     }
@@ -9296,6 +9401,55 @@ mod tests {
         assert_eq!(trim_output(&mut messages, 1_000), 0);
     }
 
+    fn thought(text: &str) -> Option<makingrest_models::Reasoning> {
+        Some(makingrest_models::Reasoning {
+            format: makingrest_models::ReasoningFormat::Anthropic,
+            text: Some(text.into()),
+            blocks: vec![],
+        })
+    }
+
+    #[test]
+    fn a_trim_drops_old_reasoning_but_not_that_of_the_newest_messages() {
+        let mut messages = vec![Message::system("sys"), Message::user("goal")];
+        for i in 0..20 {
+            messages
+                .push(Message::assistant(None, vec![]).with_reasoning(thought(&format!("t{i}"))));
+            messages.push(Message::tool_result(format!("c{i}"), "x".repeat(10_000)));
+        }
+        let before = messages.clone();
+        assert!(trim_output(&mut messages, 1_000) > 0);
+        // The first message changed is the first tool result, at 3.
+        assert_eq!(messages[2].reasoning, before[2].reasoning);
+        let keep_from = messages.len() - TRIM_KEEP_REASONING;
+        assert!(messages[3..keep_from].iter().all(|m| m.reasoning.is_none()));
+        assert_eq!(messages[keep_from..], before[keep_from..]);
+        assert_eq!(
+            messages[keep_from..]
+                .iter()
+                .filter(|m| m.reasoning.is_some())
+                .count(),
+            TRIM_KEEP_REASONING / 2
+        );
+    }
+
+    #[test]
+    fn the_brief_quotes_the_end_of_the_newest_readable_reasoning() {
+        let reply = |text: &str| Message::assistant(None, vec![]).with_reasoning(thought(text));
+        assert_eq!(last_reasoning(&[Message::user("goal")]), None);
+        // Blank reasoning is passed over for the newest that says something.
+        let messages = [reply("older"), reply("newer"), reply("  \n")];
+        assert_eq!(last_reasoning(&messages).as_deref(), Some("newer"));
+
+        let whole = "é".repeat(BRIEF_REASONING_CHARS);
+        assert_eq!(last_reasoning(&[reply(&whole)]), Some(whole.clone()));
+        let long = last_reasoning(&[reply(&format!("start {whole} end"))]).unwrap();
+        assert!(long.starts_with(REASONING_CUT));
+        assert!(long.ends_with("é end"));
+        assert!(!long.contains("start"));
+        assert_eq!(long.chars().count(), BRIEF_REASONING_CHARS);
+    }
+
     #[test]
     fn the_nudge_quotes_a_step_the_model_announced() {
         let text = nudge("Now I will delegate the parser fix.");
@@ -9351,6 +9505,50 @@ mod tests {
         assert_eq!(with_images(&messages), KEEP_SCREENSHOTS + 2);
     }
 
+    fn open_call(id: &str) -> Message {
+        Message::assistant(
+            None,
+            vec![ToolCall {
+                id: id.into(),
+                name: "shell".into(),
+                arguments: "{}".into(),
+            }],
+        )
+    }
+
+    #[test]
+    fn screenshots_are_not_dropped_while_a_tool_call_has_no_result() {
+        let mut messages = screenshot_turns(KEEP_SCREENSHOTS + SCREENSHOT_BATCH + 1);
+        messages.push(open_call("a").with_reasoning(thought("why a")));
+        let before = messages.clone();
+        prune_screenshots(&mut messages);
+        assert_eq!(messages, before);
+
+        messages.push(Message::tool_result("a", "done"));
+        prune_screenshots(&mut messages);
+        assert_eq!(
+            messages.iter().filter(|m| m.has_images()).count(),
+            KEEP_SCREENSHOTS
+        );
+    }
+
+    #[test]
+    fn a_compaction_request_waits_on_disk_for_a_clean_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("compact.request");
+        let mut messages = vec![Message::user("goal"), open_call("a")];
+        assert!(!take_manual_compaction(Some(dir.path()), &[], false));
+
+        inbox::request_compact(dir.path()).unwrap();
+        assert!(!take_manual_compaction(Some(dir.path()), &messages, false));
+        assert!(file.exists());
+        messages.push(Message::tool_result("a", "done"));
+        assert!(!take_manual_compaction(Some(dir.path()), &messages, true));
+        assert!(file.exists());
+        assert!(take_manual_compaction(Some(dir.path()), &messages, false));
+        assert!(!file.exists());
+    }
+
     #[test]
     fn reasoning_before_the_first_dropped_screenshot_is_kept() {
         let mut messages = vec![
@@ -9403,7 +9601,7 @@ mod tests {
 
         fn start(
             &mut self,
-            model: &mut FakeModel,
+            model: &mut dyn ModelProvider,
             contract: GoalContract,
             settings: SupervisorSettings,
         ) -> SupervisedReport {
@@ -10614,6 +10812,469 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("asked for the conversation to be compacted"))
         );
+    }
+
+    /// A scripted model whose replies each carry their own reasoning: `thought-01`,
+    /// `thought-02`, and so on.
+    struct Thoughtful {
+        inner: FakeModel,
+        replies: usize,
+    }
+
+    impl Thoughtful {
+        fn new(steps: Value) -> Self {
+            Self {
+                inner: script(steps),
+                replies: 0,
+            }
+        }
+    }
+
+    impl ModelProvider for Thoughtful {
+        fn name(&self) -> &str {
+            "thoughtful"
+        }
+        fn capabilities(&self) -> makingrest_models::Capabilities {
+            self.inner.capabilities()
+        }
+        fn complete(
+            &mut self,
+            request: &ModelRequest,
+        ) -> Result<makingrest_models::ModelResponse, makingrest_models::ModelError> {
+            let mut response = self.inner.complete(request)?;
+            self.replies += 1;
+            response.message = response
+                .message
+                .with_reasoning(thought(&format!("thought-{:02}", self.replies)));
+            Ok(response)
+        }
+    }
+
+    /// The reasoning text of each assistant message, oldest first.
+    fn thoughts(messages: &[Message]) -> Vec<Option<&str>> {
+        messages
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .map(|m| m.reasoning.as_ref().and_then(|r| r.text.as_deref()))
+            .collect()
+    }
+
+    #[test]
+    fn a_trim_in_the_middle_of_a_chain_keeps_recent_reasoning() {
+        let mut h = Harness::new();
+        let filler: String = (0..800).map(|i| format!("filler line {i}\n")).collect();
+        fs_write(&h.path("big.txt"), &filler);
+        let goal = "read big.txt in pieces";
+        // A different window each time, so no read is answered as unchanged.
+        let mut steps: Vec<Value> = (0..16)
+            .map(|i| call("read_file", json!({"path": "big.txt", "offset": i + 1})))
+            .collect();
+        steps.push(call("finish", json!({"summary": "read"})));
+        let mut model = Thoughtful::new(Value::Array(steps));
+        let mut s = settings();
+        s.compact_at_tokens = 75_000;
+        let report = h.start(&mut model, GoalContract::new(goal, 30, 600), s);
+        assert!(
+            matches!(report.outcome, Outcome::Finished { .. }),
+            "{report:?}"
+        );
+        assert!(h.events(EventKind::Compaction).is_empty());
+
+        let trim = h
+            .events(EventKind::Memory)
+            .into_iter()
+            .find(|m| m["action"] == "output_trimmed")
+            .expect("old output was trimmed");
+        let step = trim["step"].as_u64().unwrap() as usize;
+        let sent = &model.inner.requests()[step - 1].messages;
+        assert!(
+            sent.iter()
+                .any(|m| m.text().contains("were removed to save context"))
+        );
+        // The model is still going from one tool result to the next.
+        assert_eq!(sent.last().unwrap().role, Role::Tool);
+        let kept = thoughts(&sent[sent.len() - TRIM_KEEP_REASONING..]);
+        assert!(kept.len() >= 2, "{kept:?}");
+        let all = thoughts(sent);
+        assert_eq!(all.len(), step - 1);
+        for (i, text) in all.iter().enumerate().skip(all.len() - kept.len()) {
+            assert_eq!(*text, Some(format!("thought-{:02}", i + 1).as_str()));
+        }
+        // Between the first trimmed result and those, it is gone.
+        assert!(
+            all[1..all.len() - kept.len()].iter().all(Option::is_none),
+            "{all:?}"
+        );
+    }
+
+    #[test]
+    fn a_reset_brief_carries_the_latest_reasoning_only() {
+        let mut h = Harness::new();
+        let mut model = Thoughtful::new(json!([
+            call("write_file", json!({"path": "a.txt", "content": "x"})),
+            call(
+                "write_file",
+                json!({"path": "rd/compact.request", "content": "1"})
+            ),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        h.start(
+            &mut model,
+            GoalContract::new("write", 10, 600),
+            in_run_dir(&h),
+        );
+        let brief = h.events(EventKind::Compaction)[0]["messages"][0]
+            .as_str()
+            .unwrap();
+        let quoted = "Your last reasoning before the reset:\nthought-02";
+        assert!(brief.contains(quoted), "{brief}");
+        assert!(!brief.contains("thought-01"), "{brief}");
+        assert!(
+            user_texts(&model.inner, 2)
+                .iter()
+                .any(|t| t.contains(quoted))
+        );
+
+        // A fresh context for a stuck run has it too.
+        let mut h = Harness::new();
+        let mut contract = GoalContract::new("make the check pass", 300, 600);
+        contract.add_command("exit 1", 0);
+        let steps = vec![call("verify", json!({})); 100];
+        let mut model = Thoughtful::new(Value::Array(steps));
+        h.start(&mut model, contract, settings());
+        let fresh = h
+            .events(EventKind::Compaction)
+            .into_iter()
+            .find(|c| c["reason"] == "fresh_context")
+            .expect("a fresh context happened");
+        let brief = fresh["messages"][0].as_str().unwrap();
+        let last = format!("thought-{:02}", fresh["step"].as_u64().unwrap());
+        assert!(
+            brief.contains(&format!("Your last reasoning before the reset:\n{last}")),
+            "{brief}"
+        );
+        assert_eq!(brief.matches("thought-").count(), 1, "{brief}");
+    }
+
+    #[test]
+    fn a_resumed_run_still_has_the_reasoning_of_its_last_two_turns() {
+        let mut h = Harness::new();
+        let mut model = Thoughtful::new(writes(4));
+        h.start(&mut model, GoalContract::new("write", 4, 600), settings());
+        // As if the process had died while the fourth call ran.
+        let mut events = h.log.events().to_vec();
+        let last_call = events
+            .iter()
+            .rposition(|e| e.kind == EventKind::ToolCall)
+            .unwrap();
+        events.truncate(last_call + 1);
+
+        let mut next = script(json!([call("finish", json!({"summary": "done"}))]));
+        let services = Services {
+            model: &mut next,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: None,
+            planner: None,
+            launcher: None,
+        };
+        resume_run(services, "run-1", &events, settings(), Some(10), None).unwrap();
+        let sent = &next.requests()[0].messages;
+        assert_eq!(
+            thoughts(sent),
+            [None, None, Some("thought-03"), Some("thought-04")]
+        );
+        assert!(sent.iter().any(|m| m.text() == INTERRUPTED));
+    }
+
+    #[test]
+    fn a_resumed_run_drops_old_screenshots_before_they_can_cause_a_compaction() {
+        let mut h = Harness::new();
+        let mut model = script(writes(2));
+        h.start(&mut model, GoalContract::new("look", 2, 600), settings());
+        let first = &model.requests()[0];
+        let base = estimate_request(&first.messages, &first.tools);
+
+        // As if the process had died while the second call ran, after a step that left more
+        // screenshots than a batch.
+        let count = KEEP_SCREENSHOTS + SCREENSHOT_BATCH + 4;
+        let png = Frame::new(2, 2, vec![120u8; 2 * 2 * 4])
+            .unwrap()
+            .to_png()
+            .unwrap();
+        let mut events = h.log.events().to_vec();
+        let last_call = events
+            .iter()
+            .rposition(|e| e.kind == EventKind::ToolCall)
+            .unwrap();
+        events.truncate(last_call + 1);
+        let last_reply = events
+            .iter()
+            .rposition(|e| e.kind == EventKind::ModelMessage)
+            .unwrap();
+        let (seq, at_ms) = (events[last_reply].seq, events[last_reply].at_ms);
+        let shots = (0..count).map(|i| {
+            let file = h.path(&format!("shot-{i}.png"));
+            std::fs::write(&file, &png).unwrap();
+            Event {
+                seq,
+                at_ms,
+                kind: EventKind::UserMessage,
+                data: json!({
+                    "from": "runtime",
+                    "text": format!("{SCREENSHOT_MARK} shot {i}"),
+                    "image_files": [file],
+                }),
+            }
+        });
+        events.splice(last_reply..last_reply, shots);
+
+        // Room for the screenshots that are kept, but not for all of them.
+        let mut tight = settings();
+        tight.compact_at_tokens = base + (count - 4) * crate::tokens::IMAGE_TOKENS;
+        let replayed = replay(&events, &first.messages[0]);
+        assert_eq!(replayed.interrupted.len(), 1);
+        assert!(estimate_request(&replayed.messages, &first.tools) > tight.compact_at_tokens);
+
+        let mut next = script(json!([call("finish", json!({"summary": "done"}))]));
+        let services = Services {
+            model: &mut next,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: None,
+            planner: None,
+            launcher: None,
+        };
+        let report = resume_run(services, "run-1", &events, tight, Some(10), None).unwrap();
+        assert!(
+            matches!(report.outcome, Outcome::Finished { .. }),
+            "{report:?}"
+        );
+        assert!(h.events(EventKind::Compaction).is_empty());
+        let sent = &next.requests()[0].messages;
+        assert!(sent.iter().any(|m| m.text() == INTERRUPTED));
+        let shown: Vec<bool> = sent
+            .iter()
+            .filter(|m| m.text().contains(SCREENSHOT_MARK))
+            .map(Message::has_images)
+            .collect();
+        let mut expected = vec![false; count - KEEP_SCREENSHOTS];
+        expected.extend([true; KEEP_SCREENSHOTS]);
+        assert_eq!(shown, expected);
+        assert_eq!(
+            sent.iter()
+                .filter(|m| m.text().contains(SCREENSHOT_DROPPED))
+                .count(),
+            count - KEEP_SCREENSHOTS
+        );
+    }
+
+    /// A provider that refuses the first try of a step with `error`, `times` times over.
+    /// With a run folder, the person asks for a compaction during each refused try.
+    struct Refusing {
+        inner: FakeModel,
+        error: &'static str,
+        times: u32,
+        retrying: bool,
+        run_dir: Option<PathBuf>,
+        /// For each request answered, whether a compaction was still waiting.
+        waiting: Vec<bool>,
+    }
+
+    impl ModelProvider for Refusing {
+        fn name(&self) -> &str {
+            "refusing:model"
+        }
+        fn capabilities(&self) -> makingrest_models::Capabilities {
+            self.inner.capabilities()
+        }
+        fn complete(
+            &mut self,
+            request: &ModelRequest,
+        ) -> Result<makingrest_models::ModelResponse, makingrest_models::ModelError> {
+            if !self.retrying && self.times > 0 {
+                self.retrying = true;
+                self.times -= 1;
+                if let Some(dir) = &self.run_dir {
+                    inbox::request_compact(dir).unwrap();
+                }
+                return Err(makingrest_models::ModelError::Http {
+                    status: 400,
+                    body: self.error.into(),
+                    retry_after: None,
+                });
+            }
+            self.retrying = false;
+            if let Some(dir) = &self.run_dir {
+                self.waiting.push(dir.join("compact.request").exists());
+            }
+            self.inner.complete(request)
+        }
+    }
+
+    const NO_IMAGES: &str = "This model does not support image input";
+    const TOO_LONG: &str = "This model's maximum context length is 100000 tokens. However, your messages resulted in 100001 tokens.";
+
+    fn run_refusing(h: &mut Harness, model: &mut Refusing) -> SupervisedReport {
+        let mut s = settings();
+        s.run_dir = Some(h.path("state/runs/run-1"));
+        let services = Services {
+            model,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: None,
+            planner: None,
+            launcher: None,
+        };
+        start_run(
+            services,
+            "run-1",
+            GoalContract::new("look", 10, 600),
+            &goal_pictures(1),
+            s,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_compaction_asked_for_during_a_retry_waits_for_the_step_to_end() {
+        for (error, reasons) in [
+            (NO_IMAGES, vec!["manual"]),
+            (TOO_LONG, vec!["too_long", "manual"]),
+        ] {
+            let mut h = Harness::new();
+            let mut model = Refusing {
+                inner: script(json!([
+                    call("write_file", json!({"path": "a.txt", "content": "x"})),
+                    call("finish", json!({"summary": "done"})),
+                ])),
+                error,
+                times: 1,
+                retrying: false,
+                run_dir: Some(h.path("state/runs/run-1")),
+                waiting: vec![],
+            };
+            let report = run_refusing(&mut h, &mut model);
+            assert!(
+                matches!(report.outcome, Outcome::Finished { .. }),
+                "{report:?}"
+            );
+            // Still on disk while the step was sent again, used up before the next one.
+            assert_eq!(model.waiting, [true, false], "{error}");
+            let logged: Vec<&str> = h
+                .events(EventKind::Compaction)
+                .iter()
+                .map(|c| c["reason"].as_str().unwrap())
+                .collect();
+            assert_eq!(logged, reasons, "{error}");
+            let asked = |request: usize| {
+                user_texts(&model.inner, request)
+                    .iter()
+                    .any(|t| t.contains("asked for the conversation to be compacted"))
+            };
+            assert!(!asked(0), "{error}");
+            assert!(asked(1), "{error}");
+        }
+    }
+
+    #[test]
+    fn requests_refused_as_too_long_over_and_over_stop_the_run() {
+        let mut h = Harness::new();
+        let mut model = Refusing {
+            inner: script(writes(10)),
+            error: TOO_LONG,
+            times: 10,
+            retrying: false,
+            run_dir: None,
+            waiting: vec![],
+        };
+        let report = run_refusing(&mut h, &mut model);
+        assert!(
+            matches!(report.outcome, Outcome::ContextExhausted { .. }),
+            "{report:?}"
+        );
+        assert_eq!(h.events(EventKind::Compaction).len(), THRASH_LIMIT - 1);
+    }
+
+    #[test]
+    fn a_compaction_forgets_what_was_read_and_briefed() {
+        let mut h = Harness::new();
+        let text: String = (1..=60)
+            .map(|i| format!("line {i} of the pager\n"))
+            .collect();
+        fs_write(&h.path("pager.py"), &text);
+        // Without a topic it is briefed, not put on the project card.
+        let lesson = "The pager loses its last line unless the buffer is flushed.";
+        h.memory
+            .record(RecordBody {
+                kind: RecordKind::Lesson,
+                source: Source::Human,
+                scope: Scope::Project("test".into()),
+                platforms: vec![],
+                fingerprint: None,
+                context: "fix the pager".into(),
+                error: None,
+                note: lesson.into(),
+                attempted_fix: None,
+                outcome: FixOutcome::Worked,
+                evidence: vec![],
+                linked: vec![],
+                meta: RecordMeta::new(Origin::Note),
+            })
+            .unwrap();
+        let read = || call("read_file", json!({"path": "pager.py"}));
+        let mut model = script(json!([
+            read(),
+            call(
+                "write_file",
+                json!({"path": "rd/compact.request", "content": "1"})
+            ),
+            read(),
+            call("finish", json!({"summary": "read"})),
+        ]));
+        h.start(
+            &mut model,
+            GoalContract::new("fix the pager that loses its last line", 10, 600),
+            in_run_dir(&h),
+        );
+        let told = |request: usize| {
+            model.requests()[request]
+                .messages
+                .iter()
+                .filter(|m| m.role == Role::User)
+                .any(|m| m.text().contains(lesson))
+        };
+        assert!(told(0), "the lesson was briefed at the start");
+        assert!(told(2), "the lesson was briefed again after the compaction");
+        let reads: Vec<&str> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .filter(|r| r["name"] == "read_file")
+            .map(|r| r["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(reads.len(), 2);
+        assert!(reads[1].starts_with("line 1 "), "{}", reads[1]);
     }
 
     #[test]
