@@ -1,4 +1,4 @@
-//! Long run game memory: the baseline. Two Unity games share their DLL names, one of them
+//! Long run game memory. Two Unity games share their DLL names, one of them
 //! is patched, a claim is refuted, and a run on the patched game goes through several
 //! compactions, a crash, and a resume while the store changes under it.
 //!
@@ -6,12 +6,8 @@
 //! other game, no replaced offset shown as current, and the run still finishes.
 //! `every_module_is_in_view_from_the_start` asserts retrieval: the brief covers all current
 //! modules while the launcher is the active target.
-//! `what_a_run_learns_is_in_view_after_each_reset` asserts the goal for carry. It fails
-//! today, so it is ignored. Its output lists what is missing:
-//!
-//! ```text
-//! cargo test -p makingrest-core --test game_memory_eval -- --ignored --nocapture
-//! ```
+//! `what_a_run_learns_is_in_view_after_each_reset` asserts carry: a reset and a resume show
+//! what was found during the run, and no value refuted since.
 
 mod support;
 
@@ -445,7 +441,6 @@ fn every_module_is_in_view_from_the_start() {
 }
 
 #[test]
-#[ignore = "baseline for carry: the brief is not refreshed when the store changes"]
 fn what_a_run_learns_is_in_view_after_each_reset() {
     let run = long_run();
     let mut gaps = Vec::new();

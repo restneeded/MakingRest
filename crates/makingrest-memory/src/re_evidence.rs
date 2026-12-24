@@ -141,6 +141,8 @@ CREATE TABLE re_crashes (
 
 /// Longest stored fact value and finding. Longer text belongs in a scratch file.
 pub const RE_VALUE_CHARS: usize = 600;
+/// Binaries after the first that keep a line of their own in a run's digest.
+const DIGEST_OTHER_TARGETS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -317,6 +319,29 @@ pub struct ReEvidence {
     pub summary: String,
     pub handle: Option<String>,
     pub run_id: Option<String>,
+}
+
+/// A result too large to send whole, kept in a file and read back by its handle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReSpill {
+    pub handle: String,
+    pub path: String,
+    /// The tool that made it and what it was asked for.
+    pub tool: String,
+    pub target_hash: Option<String>,
+    pub bytes: usize,
+}
+
+impl ReSpill {
+    /// One short line: `rs_3f9a0c12d4e5 re_decompile pseudocode Player::Update, 48 KB`.
+    pub fn line(&self) -> String {
+        format!(
+            "{} {}, {} KB",
+            self.handle,
+            clip(&self.tool, 80),
+            self.bytes.div_ceil(1024)
+        )
+    }
 }
 
 /// What identifies a crash: where it faulted and how.
@@ -1099,7 +1124,8 @@ impl SqliteStore {
     }
 
     /// Remembers where a spilled result was written, so any run sharing this store (a
-    /// planner reading an executor's output, say) can read it by handle.
+    /// planner reading an executor's output, say) can read it by handle. The same result
+    /// made again counts as new and points at its newest file.
     pub fn re_record_spill(
         &self,
         handle: &str,
@@ -1110,9 +1136,18 @@ impl SqliteStore {
     ) -> Result<(), MemoryError> {
         self.conn
             .execute(
-                "INSERT OR IGNORE INTO re_spills (handle, path, tool, target_hash, bytes, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![handle, path, tool, target_hash, bytes as i64, self.clock.now_ms()],
+                "INSERT INTO re_spills (handle, path, tool, target_hash, bytes, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(handle) DO UPDATE SET path = ?2, tool = ?3,
+                   target_hash = COALESCE(?4, target_hash), created_at = ?6",
+                params![
+                    handle,
+                    path,
+                    tool,
+                    target_hash,
+                    bytes as i64,
+                    self.clock.now_ms()
+                ],
             )
             .map_err(backend)?;
         Ok(())
@@ -1127,6 +1162,39 @@ impl SqliteStore {
             )
             .optional()
             .map_err(backend)
+    }
+
+    /// Large results kept about a target, newest first. One whose file is gone is left out.
+    pub fn re_spills_for(
+        &self,
+        target_hash: &str,
+        limit: usize,
+    ) -> Result<Vec<ReSpill>, MemoryError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT handle, path, tool, target_hash, bytes FROM re_spills
+                 WHERE target_hash = ?1 ORDER BY created_at DESC, rowid DESC",
+            )
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map(params![target_hash], |row| {
+                Ok(ReSpill {
+                    handle: row.get(0)?,
+                    path: row.get(1)?,
+                    tool: row.get(2)?,
+                    target_hash: row.get(3)?,
+                    bytes: row.get::<_, i64>(4)? as usize,
+                })
+            })
+            .map_err(backend)?;
+        rows.filter(|row| {
+            row.as_ref()
+                .map_or(true, |spill| std::path::Path::new(&spill.path).is_file())
+        })
+        .take(limit)
+        .collect::<Result<_, _>>()
+        .map_err(backend)
     }
 
     /// Records a fact, deduplicated by target, kind, and normalized key. A confirmed fact
@@ -1409,49 +1477,161 @@ impl SqliteStore {
         })
     }
 
-    /// Short lines for what a run learned about the binaries it touched, strongest
-    /// first, for the brief after a compaction. Empty for a run that did no reverse
-    /// engineering, at the cost of one indexed query.
-    pub fn re_digest_lines(&self, run_id: &str, max: usize) -> Result<Vec<String>, MemoryError> {
+    /// The binaries a run touched: the active one, then the most recently touched.
+    fn re_run_targets(
+        &self,
+        run_id: &str,
+        active: Option<&str>,
+    ) -> Result<Vec<String>, MemoryError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT target_hash FROM re_target_runs WHERE run_id = ?1 ORDER BY at")
+            .prepare(
+                "SELECT target_hash FROM re_target_runs WHERE run_id = ?1
+                 ORDER BY target_hash IS ?2 DESC, at DESC, rowid DESC",
+            )
             .map_err(backend)?;
-        let hashes: Vec<String> = stmt
-            .query_map(params![run_id], |row| row.get(0))
-            .map_err(backend)?
-            .collect::<Result<_, _>>()
+        let rows = stmt
+            .query_map(params![run_id, active], |row| row.get(0))
             .map_err(backend)?;
+        rows.collect::<Result<_, _>>().map_err(backend)
+    }
+
+    /// The file name of a stored target, or nothing for an unknown one.
+    fn re_target_name(&self, hash: &str) -> Result<String, MemoryError> {
+        Ok(self
+            .re_target(hash)?
+            .map(|t| {
+                t.path
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(&t.path)
+                    .to_string()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Claims about a target that still stand, the run's own first, then strongest and
+    /// newest. Refuted facts and those of a replaced version are left out.
+    fn re_standing_facts(
+        &self,
+        target_hash: &str,
+        run_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ReFact>, MemoryError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {FACT_COLUMNS} FROM re_facts
+                 WHERE target_hash = ?1 AND status <> 'refuted' AND stale = 0
+                 ORDER BY EXISTS (SELECT 1 FROM re_fact_observations o
+                                  WHERE o.fact_id = re_facts.id AND o.run_id = ?2) DESC,
+                          CASE status WHEN 'confirmed' THEN 0 WHEN 'inferred' THEN 1 ELSE 2 END,
+                          updated_at DESC, id DESC
+                 LIMIT ?3"
+            ))
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map(params![target_hash, run_id, limit as i64], fact_from_row)
+            .map_err(backend)?;
+        rows.collect::<Result<_, _>>().map_err(backend)
+    }
+
+    /// Facts refuted on the binaries a run touched or its game's current ones, newest
+    /// first, such as `offset player.speed (game.dll)`. The wrong value is not repeated.
+    pub fn re_refuted_names(
+        &self,
+        run_id: &str,
+        game_id: Option<&str>,
+        max: usize,
+    ) -> Result<Vec<String>, MemoryError> {
+        let mut hashes = self.re_run_targets(run_id, None)?;
+        if let Some(game) = game_id {
+            for target in self.game_targets(game)? {
+                if target.is_current && !hashes.contains(&target.target_hash) {
+                    hashes.push(target.target_hash);
+                }
+            }
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT updated_at, id, kind, key FROM re_facts
+                 WHERE target_hash = ?1 AND status = 'refuted' AND stale = 0
+                 ORDER BY updated_at DESC, id DESC LIMIT ?2",
+            )
+            .map_err(backend)?;
+        let mut found: Vec<(i64, i64, String)> = Vec::new();
+        for hash in &hashes {
+            let name = self.re_target_name(hash)?;
+            let rows = stmt
+                .query_map(params![hash, max as i64], |row| {
+                    let (kind, key): (String, String) = (row.get(2)?, row.get(3)?);
+                    let text = format!("{kind} {} ({name})", clip(&key, 60));
+                    Ok((row.get(0)?, row.get(1)?, text))
+                })
+                .map_err(backend)?;
+            for row in rows {
+                found.push(row.map_err(backend)?);
+            }
+        }
+        found.sort_by(|a, b| b.cmp(a));
+        Ok(found.into_iter().take(max).map(|(_, _, t)| t).collect())
+    }
+
+    /// Lines for the large results kept about the binaries a run touched, the active
+    /// binary's first and then newest first, so they can be read back after a reset.
+    pub fn re_handle_lines(
+        &self,
+        run_id: &str,
+        active: Option<&str>,
+        max: usize,
+    ) -> Result<Vec<String>, MemoryError> {
         let mut lines = Vec::new();
-        for hash in hashes {
+        for hash in self.re_run_targets(run_id, active)? {
             if lines.len() >= max {
                 break;
             }
+            let name = self.re_target_name(&hash)?;
+            for spill in self.re_spills_for(&hash, max - lines.len())? {
+                lines.push(format!("{} ({name})", spill.line()));
+            }
+        }
+        Ok(lines)
+    }
+
+    /// Short lines for what a run learned about the binaries it touched, for the brief
+    /// after a compaction: the active binary first, then the most recently touched, each
+    /// with the run's own findings first. The next few binaries keep a line each, however
+    /// much there is about the first. Empty for a run that did no reverse engineering, at
+    /// the cost of one indexed query.
+    pub fn re_digest_lines(
+        &self,
+        run_id: &str,
+        active: Option<&str>,
+        max: usize,
+    ) -> Result<Vec<String>, MemoryError> {
+        let hashes = self.re_run_targets(run_id, active)?;
+        let mut lines = Vec::new();
+        for (index, hash) in hashes.iter().enumerate() {
+            if lines.len() >= max {
+                break;
+            }
+            let waiting = (hashes.len() - index - 1).min(DIGEST_OTHER_TARGETS);
+            let max = max.saturating_sub(waiting);
             let short = &hash[..hash.len().min(12)];
-            let name = self
-                .re_target(&hash)?
-                .map(|t| {
-                    t.path
-                        .rsplit(['\\', '/'])
-                        .next()
-                        .unwrap_or(&t.path)
-                        .to_string()
-                })
-                .unwrap_or_default();
-            let summary = self.re_target_summary(&hash)?;
+            let name = self.re_target_name(hash)?;
+            let summary = self.re_target_summary(hash)?;
             lines.push(format!(
                 "target {name} sha256:{short}: {} facts ({} confirmed), {} evidence ids, {} open crashes",
                 summary.facts, summary.confirmed, summary.evidence, summary.open_crashes
             ));
-            for fact in self.re_facts(&hash, None, None, max)? {
-                if lines.len() >= max {
-                    break;
-                }
-                if fact.status != ReStatus::Refuted {
-                    lines.push(format!("  {}", fact.line()));
-                }
+            let crashes = self.re_crashes(Some(hash), None, 3)?;
+            let room = max.saturating_sub(lines.len());
+            let for_facts = room.saturating_sub(crashes.len());
+            for fact in self.re_standing_facts(hash, run_id, for_facts)? {
+                lines.push(format!("  {}", fact.line()));
             }
-            for crash in self.re_crashes(Some(&hash), None, 3)? {
+            for crash in crashes {
                 if lines.len() >= max {
                     break;
                 }

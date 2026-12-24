@@ -151,7 +151,7 @@ macro_rules! text_enum {
 mod re_evidence;
 pub use re_evidence::{
     CrashRecord, CrashSignature, FactOutcome, FixStatus, NewCrash, NewFact, RE_VALUE_CHARS,
-    ReEvidence, ReFact, ReFactKind, ReFactRevision, ReStatus, ReTarget, ReTargetSeen,
+    ReEvidence, ReFact, ReFactKind, ReFactRevision, ReSpill, ReStatus, ReTarget, ReTargetSeen,
     ReTargetSummary, normalize_key,
 };
 

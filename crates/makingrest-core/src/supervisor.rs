@@ -651,6 +651,10 @@ struct RunState {
     passed_at_start: Vec<u32>,
     /// Claims the finish audit has sent back since the person last said something.
     audit_rejections: u32,
+    /// What the last finish audit found the person asked for that no requirement covers
+    /// and nothing shows. The requirements themselves are in the task store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    audit_missing: Vec<String>,
     /// Audits made without a claim since then.
     early_audits: u32,
     /// Records already put in front of the model in this conversation. A briefing does
@@ -721,7 +725,8 @@ struct RunState {
     game_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target_hash: Option<String>,
-    /// The last rendered game brief and the game:target key it was shown for.
+    /// The game brief as last shown, at its full budget, and the game:target key it was
+    /// shown for. Only compared with the store's: a reset or resume renders it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     game_brief: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1996,29 +2001,16 @@ pub fn start_run(
             sup.state.budget.used += card.tokens;
             sup.note_injection(InjectionPhase::Start, &card.text, &card.rows)?;
         }
-        if sup.state.game_id.is_some() {
-            let game_room = GAME_BRIEF_TOKENS.min(
-                sup.settings
-                    .memory
-                    .budgets
-                    .start
-                    .saturating_sub(sup.card.tokens),
-            );
-            let _ = sup.maybe_inject_game_brief(game_room)?;
-        }
+        let game_room = GAME_BRIEF_TOKENS.min(
+            sup.settings
+                .memory
+                .budgets
+                .start
+                .saturating_sub(sup.card.tokens),
+        );
         let game_tokens = sup
-            .state
-            .game_brief
-            .as_deref()
-            .map(makingrest_memory::estimate_tokens)
-            .unwrap_or(0)
-            .min(
-                sup.settings
-                    .memory
-                    .budgets
-                    .start
-                    .saturating_sub(sup.card.tokens),
-            );
+            .maybe_inject_game_brief(game_room)?
+            .map_or(0, |brief| brief.tokens);
         let room = sup
             .settings
             .memory
@@ -2118,7 +2110,9 @@ pub fn resume_run(
     }
     let mut sup = Supervisor::new(services, run_id, contract, settings, state);
     sup.update_active_target()?;
-    sup.maybe_inject_game_brief(GAME_BRIEF_TOKENS)?;
+    if sup.maybe_inject_game_brief(GAME_BRIEF_TOKENS)?.is_none() {
+        sup.correct_game_brief()?;
+    }
     let replayed = replay(events, &sup.system);
     sup.messages = replayed.messages;
     sup.steps = replayed.steps;
@@ -3122,23 +3116,89 @@ impl<'a> Supervisor<'a> {
         if budget == 0 {
             return Ok(None);
         }
-        let key = format!(
-            "{game_id}:{}",
-            self.state.target_hash.as_deref().unwrap_or("")
-        );
+        let key = self.game_brief_key(&game_id);
         if self.state.game_brief_key.as_deref() == Some(key.as_str()) {
             return Ok(None);
         }
-        let brief = {
-            let memory = TargetMemory::new(&*self.memory, self.binary_db_path().as_deref());
-            memory.game_brief(
-                &game_id,
-                self.state.target_hash.as_deref(),
-                Some(self.memory_focus()),
-                self.workbench_mode().as_deref(),
-                budget,
-            )?
+        let brief = self.render_game_brief(&game_id, budget)?;
+        let full = if budget == GAME_BRIEF_TOKENS {
+            brief.text.clone()
+        } else {
+            self.render_game_brief(&game_id, GAME_BRIEF_TOKENS)?.text
         };
+        self.log_game_brief(&brief)?;
+        self.state.game_brief = Some(full);
+        self.state.game_brief_key = Some(key);
+        if !brief.text.is_empty() {
+            self.pending_notes.push(brief.text.clone());
+        }
+        Ok(Some(brief))
+    }
+
+    fn game_brief_key(&self, game_id: &str) -> String {
+        format!(
+            "{game_id}:{}",
+            self.state.target_hash.as_deref().unwrap_or("")
+        )
+    }
+
+    /// The game brief as the store has it now.
+    fn render_game_brief(&self, game_id: &str, budget: usize) -> Result<GameBrief, MemoryError> {
+        let memory = TargetMemory::new(&*self.memory, self.binary_db_path().as_deref());
+        memory.game_brief(
+            game_id,
+            self.state.target_hash.as_deref(),
+            Some(self.memory_focus()),
+            self.workbench_mode().as_deref(),
+            budget,
+        )
+    }
+
+    /// The game brief for a reset or a resume, from the store and never from an earlier
+    /// copy. When it can not be rendered the run goes on without one: an old copy may
+    /// state facts that no longer hold.
+    fn live_game_brief(&mut self) -> Result<Option<GameBrief>, SupervisorError> {
+        let Some(game_id) = self.state.game_id.clone() else {
+            return Ok(None);
+        };
+        match self.render_game_brief(&game_id, GAME_BRIEF_TOKENS) {
+            Ok(brief) => Ok(Some(brief)),
+            Err(error) => {
+                self.event(
+                    EventKind::Memory,
+                    json!({"step": self.steps, "action": "game_brief_failed", "game_id": game_id, "error": error.to_string()}),
+                )?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// On a resume, shows the game brief again when the store changed since the run last
+    /// showed it. The conversation that comes back still has the old one.
+    fn correct_game_brief(&mut self) -> Result<(), SupervisorError> {
+        let Some(brief) = self.live_game_brief()? else {
+            return Ok(());
+        };
+        if self.state.game_brief.as_deref() == Some(brief.text.as_str()) {
+            return Ok(());
+        }
+        let mut note = String::from(
+            "Game memory changed since this run last showed it. Use this in place of every earlier copy.",
+        );
+        if let Some(refuted) =
+            memory_glue::refuted_line(&*self.memory, &self.run_id, self.state.game_id.as_deref())?
+        {
+            note.push_str(&format!("\n{refuted}"));
+        }
+        note.push_str(&format!("\n{}", brief.text));
+        self.log_game_brief(&brief)?;
+        self.state.game_brief = Some(brief.text);
+        self.pending_notes.push(note);
+        Ok(())
+    }
+
+    /// Logs a game brief on its way to the model and counts its tokens.
+    fn log_game_brief(&mut self, brief: &GameBrief) -> Result<(), SupervisorError> {
         let step = self.steps;
         let rows: Vec<(RecordId, usize)> = brief
             .record_ids
@@ -3168,12 +3228,7 @@ impl<'a> Supervisor<'a> {
             }),
         )?;
         self.state.budget.used += brief.tokens;
-        self.state.game_brief = Some(brief.text.clone());
-        self.state.game_brief_key = Some(key);
-        if !brief.text.is_empty() {
-            self.pending_notes.push(brief.text.clone());
-        }
-        Ok(Some(brief))
+        Ok(())
     }
 
     /// What memory is about in this run: the goal, or for an executor its own task,
@@ -6359,6 +6414,7 @@ impl<'a> Supervisor<'a> {
             self.tasks
                 .set_requirement(&self.run_id, f.id, f.status, Some(&f.note), f.event)?;
         }
+        self.state.audit_missing = audit.missing.clone();
 
         if let Some(problem) = problem {
             return Ok(Gate::Review(problem));
@@ -9550,16 +9606,48 @@ impl<'a> Supervisor<'a> {
         Ok(after)
     }
 
+    /// What the last finish audit left open, and why. The goal message lists every
+    /// requirement, those only the person can confirm included, but not the reasons.
+    fn open_requirements(&self) -> Result<Vec<String>, SupervisorError> {
+        let mut lines = Vec::new();
+        for item in self.tasks.requirements(&self.run_id)? {
+            let why = item.note.as_deref().map(str::trim).unwrap_or_default();
+            if item.status == RequirementStatus::Open && !why.is_empty() && why != NEEDS_PERSON {
+                lines.push(memory_glue::open_requirement(&item.requirement.text, why));
+            }
+        }
+        for missing in &self.state.audit_missing {
+            lines.push(memory_glue::open_requirement(
+                missing,
+                "asked for, and nothing shows it",
+            ));
+        }
+        Ok(lines)
+    }
+
     /// The carry block for a reset, within `max_tokens` and `CARRY_TOKENS`. It is
     /// counted against the run's memory total but not cut by the run cap, since the
-    /// scratch notes must survive a reset. What it shows is logged and marked as shown.
+    /// scratch notes must survive a reset. The game brief in it is rendered from the store
+    /// as it is now. What it shows is logged and marked as shown.
     fn carry(
         &mut self,
         phase: InjectionPhase,
         max_tokens: usize,
     ) -> Result<Rendered, SupervisorError> {
+        let brief = self.live_game_brief()?.map(|brief| brief.text);
+        self.state.game_brief_key = self
+            .state
+            .game_id
+            .as_deref()
+            .filter(|_| brief.is_some())
+            .map(|id| self.game_brief_key(id));
+        self.state.game_brief = brief;
+        let requirements = self.open_requirements()?;
         let input = CarryInput {
             run_id: &self.run_id,
+            game_id: self.state.game_id.as_deref(),
+            target_hash: self.state.target_hash.as_deref(),
+            requirements: &requirements,
             scratch: &self.state.capture.scratch,
             feedback: &self.state.feedback,
             in_card: &self.state.in_card,
@@ -9683,7 +9771,9 @@ impl<'a> Supervisor<'a> {
         self.save()?;
         self.refresh_card()?;
         let mut texts = vec![self.brief(mode.header(), true)?];
-        let notes = std::mem::take(&mut self.pending_notes);
+        let mut notes = std::mem::take(&mut self.pending_notes);
+        // The carry block has the game brief as it is now.
+        notes.retain(|note| self.state.game_brief.as_ref() != Some(note));
         if !notes.is_empty() {
             texts.push(notes.join("\n\n"));
         }
@@ -9714,6 +9804,8 @@ impl<'a> Supervisor<'a> {
                 ),
             }));
         }
+        // A kill before the next save must not lose what this reset showed.
+        self.save()?;
         Ok(None)
     }
 }
@@ -18103,6 +18195,130 @@ mod tests {
             assert!(text.contains("player.hp = +0x10 f32"), "{text}");
             assert!(text.contains("[client.dll e1e1e1e1]"), "{text}");
         }
+    }
+
+    #[test]
+    fn audit_reasons_and_saved_handles_survive_three_resets_and_a_resume() {
+        const REASON: &str = "the server was never started";
+        const HANDLE: &str = "rs_3f9a0c12d4e5";
+        let mut h = Harness::new();
+        let hash = "fb".repeat(32);
+        h.memory
+            .re_upsert_target_linked(
+                &ReTarget {
+                    hash: hash.clone(),
+                    path: "C:\\Games\\Demo\\demo.exe".into(),
+                    kind: "pe".into(),
+                    arch: None,
+                    size: 10,
+                },
+                Some("run-1"),
+            )
+            .unwrap();
+        let saved = h.path("saved.json");
+        fs_write(&saved, "{}");
+        h.memory
+            .re_record_spill(
+                HANDLE,
+                &saved.display().to_string(),
+                "re_decompile pseudocode Player::Update",
+                Some(&hash),
+                50_000,
+            )
+            .unwrap();
+        let speed = |h: &Harness, status, evidence| {
+            h.memory
+                .re_note_fact(&makingrest_memory::NewFact {
+                    target_hash: &hash,
+                    kind: makingrest_memory::ReFactKind::Offset,
+                    key: "Player.speed",
+                    value: "+0xbad",
+                    status,
+                    evidence_id: Some(evidence),
+                    run_id: Some("run-1"),
+                })
+                .unwrap();
+        };
+        speed(&h, makingrest_memory::ReStatus::Confirmed, "ev_1");
+        let unproven = || {
+            let mut reply = audit([
+                json!({"id": 1, "met": true, "evidence": ["C1"]}),
+                json!({"id": 2, "met": false, "evidence": [], "why": REASON}),
+            ]);
+            let mut body: Value = serde_json::from_str(reply["text"].as_str().unwrap()).unwrap();
+            body["missing"] = json!(["a changelog entry"]);
+            reply["text"] = json!(body.to_string());
+            reply
+        };
+        let reset = call(
+            "write_file",
+            json!({"path": "rd/compact.request", "content": "1"}),
+        );
+        let mut contract = server_goal();
+        contract.max_steps = 6;
+        let mut model = script(json!([
+            call("write_file", json!({"path": "done.txt", "content": "yes"})),
+            call("finish", json!({"summary": "done"})),
+            unproven(),
+            reset,
+            reset,
+            reset,
+            call("read_file", json!({"path": "done.txt"})),
+        ]));
+        let in_dir = in_run_dir(&h);
+        let report = h.start(&mut model, contract, in_dir.clone());
+        assert_eq!(report.outcome, Outcome::StepBudgetExhausted);
+
+        // Refuted while the run was stopped.
+        speed(&h, makingrest_memory::ReStatus::Refuted, "ev_2");
+        let mut next = script(json!([
+            unproven(),
+            reset,
+            call("finish", json!({"summary": "done"})),
+            audit_passes(),
+        ]));
+        let events = h.log.events().to_vec();
+        let services = Services {
+            model: &mut next,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: None,
+            planner: None,
+            launcher: None,
+        };
+        resume_run(services, "run-1", &events, in_dir, Some(20), None).unwrap();
+
+        let resets: Vec<String> = h
+            .events(EventKind::Compaction)
+            .iter()
+            .map(|e| e["messages"].to_string())
+            .collect();
+        assert_eq!(resets.len(), 4);
+        for (i, text) in resets.iter().enumerate() {
+            assert!(text.contains(REASON), "reset {i}: {text}");
+            assert!(text.contains("a changelog entry"), "reset {i}: {text}");
+            assert!(text.contains(HANDLE), "reset {i}: {text}");
+            assert!(text.contains("Player::Update"), "reset {i}: {text}");
+            // Confirmed before the resume, refuted after it.
+            assert_eq!(text.contains("+0xbad"), i < 3, "reset {i}: {text}");
+        }
+        // The resumed conversation has the last reset's text, and is told what changed.
+        let resumed = user_texts(&next, 1).join("\n");
+        assert!(resumed.contains(REASON), "{resumed}");
+        assert!(resumed.contains(HANDLE), "{resumed}");
+        let correction = resumed.find("Game memory changed since").unwrap();
+        assert!(!resumed[correction..].contains("+0xbad"), "{resumed}");
+        assert!(
+            resumed[correction..].contains("offset player.speed (demo.exe)"),
+            "{resumed}"
+        );
     }
 
     #[test]
