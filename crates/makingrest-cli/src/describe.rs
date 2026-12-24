@@ -18,7 +18,9 @@ fn str_field<'a>(data: &'a Value, key: &str) -> &'a str {
     data.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-pub fn line(event: &Event) -> String {
+/// `has_executors` says whether the run handed work out. Its end counts only the planner's own
+/// tool calls, so it then says whose they are.
+pub fn line(event: &Event, has_executors: bool) -> String {
     let d = &event.data;
     let body = match event.kind {
         EventKind::RunStarted => format!(
@@ -80,10 +82,11 @@ pub fn line(event: &Event) -> String {
         EventKind::RunEnded => {
             let detail = shorten(str_field(d, "detail"), 200);
             let mut out = format!(
-                "run ended: {} after {} steps and {} tool calls",
+                "run ended: {} after {} steps and {} tool calls{}",
                 makingrest_core::usage::end_label(str_field(d, "end")),
                 d["steps"],
-                d["tool_calls"]
+                d["tool_calls"],
+                if has_executors { " by the planner" } else { "" }
             );
             if !detail.is_empty() {
                 out.push_str(&format!(". {detail}"));
@@ -259,7 +262,8 @@ pub fn line(event: &Event) -> String {
         }
         EventKind::Executor => match makingrest_core::delegate::unwrap(event) {
             Some((number, inner)) => {
-                let text = line(&inner);
+                // An executor's own end counts its own calls.
+                let text = line(&inner, false);
                 let text = text
                     .split_once("] ")
                     .map_or(text.as_str(), |(_, rest)| rest);
@@ -291,7 +295,7 @@ mod tests {
             data: json!({"name": "write_file", "ok": true, "content": "wrote 5 bytes to hello.txt"}),
         };
         assert_eq!(
-            line(&event),
+            line(&event, false),
             "[  4]   ok write_file: wrote 5 bytes to hello.txt"
         );
     }
@@ -305,16 +309,44 @@ mod tests {
             data,
         };
         assert_eq!(
-            line(&ended(
-                json!({"end": "step_budget", "detail": null, "steps": 50, "tool_calls": 61})
-            )),
+            line(
+                &ended(
+                    json!({"end": "step_budget", "detail": null, "steps": 50, "tool_calls": 61})
+                ),
+                false
+            ),
             "[  5] run ended: step limit reached after 50 steps and 61 tool calls"
         );
         assert_eq!(
-            line(&ended(
-                json!({"end": "needs_review", "detail": "no checks", "steps": 3, "tool_calls": 2})
-            )),
+            line(
+                &ended(
+                    json!({"end": "needs_review", "detail": "no checks", "steps": 3, "tool_calls": 2})
+                ),
+                false
+            ),
             "[  5] run ended: needs review after 3 steps and 2 tool calls. no checks"
+        );
+    }
+
+    #[test]
+    fn the_end_of_a_run_with_executors_counts_only_the_planners_calls() {
+        let event = |kind, data| Event {
+            seq: 5,
+            at_ms: 0,
+            kind,
+            data,
+        };
+        let end =
+            json!({"end": "needs_review", "detail": "no checks", "steps": 5, "tool_calls": 6});
+        assert_eq!(
+            line(&event(EventKind::RunEnded, end.clone()), true),
+            "[  5] run ended: needs review after 5 steps and 6 tool calls by the planner. no checks"
+        );
+        // An executor's end counts its own.
+        let inner = json!({"executor": 1, "kind": "run_ended", "data": end});
+        assert_eq!(
+            line(&event(EventKind::Executor, inner), true),
+            "[  5]   executor 1 | run ended: needs review after 5 steps and 6 tool calls. no checks"
         );
     }
 
@@ -327,18 +359,20 @@ mod tests {
             data,
         };
         assert_eq!(
-            line(&event(
-                json!({"action": "audit", "trigger": "claim", "items": [
+            line(
+                &event(json!({"action": "audit", "trigger": "claim", "items": [
                     {"id": 1, "status": "met", "note": "C1"},
                     {"id": 2, "status": "open", "note": "never tried"},
-                ]})
-            )),
+                ]})),
+                false
+            ),
             "[  5] finish audit (claim): 1 of 2 requirements shown. Open: #2 never tried"
         );
         assert_eq!(
-            line(&event(
-                json!({"action": "accepted", "items": [{"id": 2, "status": "accepted"}]})
-            )),
+            line(
+                &event(json!({"action": "accepted", "items": [{"id": 2, "status": "accepted"}]})),
+                false
+            ),
             "[  5] the person accepted the run, with 1 requirements unproven"
         );
     }
@@ -354,7 +388,7 @@ mod tests {
                 "new": {"kind": "command", "command": "cargo test b", "expect_exit": 0}}),
         };
         assert_eq!(
-            line(&changed),
+            line(&changed, false),
             "[  7] check #2 changed (stale): cargo test a -> cargo test b. Why: renamed"
         );
     }
@@ -368,7 +402,7 @@ mod tests {
             data: json!({"task": 1, "trigger": "claim", "check": "cargo test", "passed": false, "exit_code": 101}),
         };
         assert_eq!(
-            line(&check),
+            line(&check, false),
             "[  9] check #1 (claim): FAILED (exit code 101): cargo test"
         );
         let memory = Event {
@@ -378,7 +412,7 @@ mod tests {
             data: json!({"action": "failure_recorded", "record": 3, "context": "verify #1: cargo test"}),
         };
         assert_eq!(
-            line(&memory),
+            line(&memory, false),
             "[ 10] memory: failure recorded #3 (verify #1: cargo test)"
         );
         let refused = Event {
@@ -388,7 +422,7 @@ mod tests {
             data: json!({"tool": "click", "action": "click {\"x\":5}", "ok": false, "refused": true, "reason": "the point is outside the approved windows"}),
         };
         assert_eq!(
-            line(&refused),
+            line(&refused, false),
             "[ 11] desktop click: REFUSED (the point is outside the approved windows)"
         );
     }

@@ -1042,7 +1042,16 @@ impl EventLog for EchoLog {
                 kind,
                 data,
             };
-            eprintln!("{}", describe::line(&event));
+            // Read from the log, so a resumed run knows of the executors before it. The event is
+            // written by now, so a log that cannot be read only leaves the words out.
+            let mut executors = false;
+            if kind == EventKind::RunEnded {
+                let _ = self.inner.scan_from(0, &mut |e| {
+                    executors = e.kind == EventKind::Executor;
+                    !executors
+                });
+            }
+            eprintln!("{}", describe::line(&event, executors));
         }
         Ok(seq)
     }
@@ -3199,8 +3208,10 @@ fn cmd_log(run_id: &str, json: bool, state_dir: Option<PathBuf>) -> Result<ExitC
         print!("{text}");
         return Ok(ExitCode::SUCCESS);
     }
-    for event in read_events(&path).map_err(|e| e.to_string())? {
-        println!("{}", describe::line(&event));
+    let events = read_events(&path).map_err(|e| e.to_string())?;
+    let executors = events.iter().any(|e| e.kind == EventKind::Executor);
+    for event in &events {
+        println!("{}", describe::line(event, executors));
     }
     Ok(ExitCode::SUCCESS)
 }
