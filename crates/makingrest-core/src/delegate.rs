@@ -10,6 +10,7 @@
 //! ends, the planner gets a report: how it ended, its summary, which checks passed, and
 //! which files changed.
 
+pub use crate::eventlog::unwrap_executor as unwrap;
 use crate::eventlog::{Event, EventKind, EventLog, EventLogError};
 use crate::usage::TokenTotals;
 use makingrest_models::ToolSpec;
@@ -126,7 +127,7 @@ pub fn ready(plan: &[PlanStep], index: usize) -> bool {
 pub const MIN_ACTION_CHARS: usize = 30;
 /// A lean executor plan has at most this many actions; more is two executors.
 pub const MAX_LEAN_ACTIONS: usize = 8;
-/// The briefing of an edit handoff, its `detail`, is at least this long.
+/// The briefing of an edit handoff or a probe, its `detail`, is at least this long.
 pub const MIN_STEP_BRIEF_CHARS: usize = 60;
 /// The plan's `brief` for every executor is at least this long.
 pub const MIN_PLAN_BRIEF_CHARS: usize = 120;
@@ -171,9 +172,10 @@ fn owns_problem(owns: &[String]) -> Option<String> {
 ///
 /// An edit handoff needs an area, a briefing, two or more exact changes inside the area,
 /// and a check. An outcome handoff needs only what is known and what to establish; when it
-/// may change files too (it has `owns`), it needs a usable area and a check. When there is
-/// a team (`needs_brief`), work that changes files also needs the plan's brief. The
-/// planner's own phases may be as broad as it likes: the precision goes into each handoff.
+/// may change files too (it has `owns`), it needs a usable area and a check. A probe needs
+/// what to inspect. When there is a team (`needs_brief`), work that changes files also
+/// needs the plan's brief. The planner's own phases may be as broad as it likes: the
+/// precision goes into each handoff.
 pub fn vague_handoff(
     ask: &DelegateArgs,
     brief: &str,
@@ -181,6 +183,20 @@ pub fn vague_handoff(
     screen: bool,
 ) -> Vec<String> {
     let mut problems = Vec::new();
+    if ask.probe {
+        if ask.detail.chars().count() < MIN_STEP_BRIEF_CHARS {
+            problems.push(format!(
+                "a probe needs `detail`: what the executor should inspect and report, in {MIN_STEP_BRIEF_CHARS} characters or more"
+            ));
+        }
+        if ask.actions.is_empty() || ask.actions.len() > 2 {
+            problems.push(format!(
+                "a probe has one or two read-only `actions`, not {}; split larger setup work into separate probes",
+                ask.actions.len()
+            ));
+        }
+        return problems;
+    }
     let outcome = ask.kind == HandoffKind::Outcome;
     if !ask.report_only {
         if ask.owns.is_empty() {
@@ -633,6 +649,8 @@ pub struct DelegateArgs {
     /// The files it reads before it starts, so it goes straight to work instead of looking
     /// around.
     pub reads: Vec<String>,
+    /// A short read-only environment probe: no files, report, or git required.
+    pub probe: bool,
     /// Whether its actions are exact changes or outcomes to reach.
     pub kind: HandoffKind,
     /// An outcome handoff sent without `owns`: it only reports what it finds. Kept from
@@ -701,31 +719,13 @@ pub fn wrap(number: u32, kind: EventKind, data: Value) -> Value {
     json!({"executor": number, "kind": kind_name(kind), "data": data})
 }
 
-/// The executor event inside an `Executor` event, with its executor number.
-pub fn unwrap(event: &Event) -> Option<(u32, Event)> {
-    if event.kind != EventKind::Executor {
-        return None;
-    }
-    let number = event.data["executor"].as_u64()? as u32;
-    let kind: EventKind = serde_json::from_value(event.data["kind"].clone()).ok()?;
-    Some((
-        number,
-        Event {
-            seq: event.seq,
-            at_ms: event.at_ms,
-            kind,
-            data: event.data["data"].clone(),
-        },
-    ))
-}
-
 /// The prompt section that tells the planner how to work.
 /// `desktop` is None without a screen, else whether executors may use the mouse and
 /// keyboard.
 pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
     let handoff = if side_by_side {
         format!(
-            "- delegate_parallel: your main tool. Hands two to {max} pieces out at once, each to its own executor, so they work at the same time: in a git repository each gets its own copy and only the changes to its own files are merged back when all are done; elsewhere they share the project folder, each inside its own area. An executor beside others can change only the files it owns. Several delegate calls in one reply also go out together like this.\n\
+            "- delegate_parallel: your main tool. Hands two to {max} pieces out at once, each to its own executor, so they work at the same time in a git repository: each gets its own copy and only the changes to its own files are merged back when all are done. Outside a git repository it is refused, so use delegate there. An executor beside others can change only the files it owns. Several delegate calls in one reply also go out together like this.\n\
              - delegate: hands one piece to one executor, for work that cannot be split, that needs an earlier piece's result, or that needs the screen (executors side by side cannot use it).\n",
             max = crate::parallel::MAX_PARALLEL
         )
@@ -754,7 +754,7 @@ pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
          Executors also reach you on their own: one may ask you a question, and one that has used the steps you gave it is checked in on. Each time you answer in a single message from what you are shown.\n\
          \n\
          ## How you work\n\
-         1. Understand. Read the goal and its checks. Look at the project yourself, only as far as you need to split the work: find lines with grep and list_dir and read those, not whole files. Put what you learn in `brief` and do not read it again before each handoff; read again only what changed or what a report leaves in doubt. For a large project you do not know, hand out a short look-around that changes nothing and reports what it finds. Plan from facts, not guesses.\n\
+         1. Understand. Read the goal and its checks. Look at the project yourself, only as far as you need to split the work: find lines with grep and list_dir and read those, not whole files. Put what you learn in `brief` and do not read it again before each handoff; read again only what changed or what a report leaves in doubt. For a large project you do not know, hand out a short look-around that changes nothing and reports what it finds. For workbench or game setup, do that look-around immediately with `delegate` and `probe: true`: session init, helper schema, target architecture, and compiler discovery need at most two read-only actions, no report file, and no git setup. Do not spend steps planning the architecture before this setup is done. Plan from facts, not guesses.\n\
          2. Plan. Write your plan with update_plan: the phases of the whole goal, in order, a line or two each. It is yours and may stay broad; it shows the person where the run is. Add `brief`, what every executor is told first: what the project is and how it is laid out, the conventions its code follows, and the names, signatures, and formats the pieces share.\n\
          3. Split and brief. Divide each phase into pieces that own separate files, so executors never do each other's work or undo it. Settle what the pieces share (a type, a function signature, a file format, where things live) before you split, in an earlier handoff or word for word in every plan that uses it, and hand out the piece that joins the others after them. Each handoff is one executor's own plan: `task`, what it does in a line; `step`, the phase it belongs to; `reads`, the files it needs to read, so it reads them at once; and the rest by its `kind`:\n\
          - `edit`, when you know the change. `owns`, every file or folder it changes, its tests included, and nothing another executor changes; `detail`, its briefing as for a new colleague who knows nothing of this project (why the work exists, how it connects to the other pieces, what it uses and what uses it, the conventions to follow, what to avoid), with the exact names and signatures it needs; `actions`, two to eight changes in order, each starting with the file it changes, which must be one it owns, then the function or section, and exactly what to add or change: names, signatures, literal strings, and the code itself where it matters, so each action is one or two tool calls and nothing is left to work out; and `checks`, shell commands that fail now and pass only once its work is done.\n\
@@ -791,7 +791,7 @@ pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
          ## Rules that do not bend\n\
          - You never write, edit, build, install, or run the project. Executors do.\n\
          - No two executors own the same file, or a folder and something inside it, at the same time. An executor beside others cannot change a file it does not own, and changes outside its files are not merged, so put every file a piece changes in its `owns`.\n\
-         - Every implementation handoff has a check that fails now and passes only once its work is done. One that already passes, such as testing that a file exists, proves nothing. An `outcome` handoff that only reports needs no check.\n\
+         - Every implementation handoff has a check that fails now and passes only once its work is done. One that already passes, such as testing that a file exists, proves nothing. A read-only `probe`, and an `outcome` handoff that only reports, need no check.\n\
          - A plan is how you reach the goal, not the goal. When the goal asks you to plan first, write the plan, then carry it out. Stop at a written plan only when the goal says to make a plan and not do the work."
     );
     match desktop {
@@ -844,7 +844,8 @@ pub fn planner_specs() -> Vec<ToolSpec> {
                     "reads": {"type": "array", "items": {"type": "string"}, "description": "The files it needs to read before it starts, which it reads all at once instead of searching. Put the exact lines it needs in `detail` when they are short."},
                     "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands, run in the working directory, that must exit 0 for the work to count as done. Left out for an outcome handoff that only reports."},
                     "step": {"type": "integer", "description": "The phase of your plan this is part of, counted from 1."},
-                    "max_steps": {"type": "integer", "description": "Only to let a large piece run longer than the configured number of steps before you check in on it. It cannot give fewer: a smaller number is raised to the configured one. Usually left out."}
+                    "max_steps": {"type": "integer", "description": "Only to let a large piece run longer than the configured number of steps before you check in on it. It cannot give fewer: a smaller number is raised to the configured one. Usually left out."},
+                    "probe": {"type": "boolean", "description": "For a short read-only environment probe: no owns, checks, report file, or git required; at most two actions and six steps. Use for session setup and tool/compiler discovery."}
                 },
                 "required": []
             }),
@@ -1126,6 +1127,7 @@ pub fn parse_delegate(args: &Value, plan_len: usize) -> Result<DelegateArgs, Str
             .into_iter()
             .take(MAX_READS)
             .collect(),
+        probe: args["probe"].as_bool().unwrap_or(false),
         report_only: kind == HandoffKind::Outcome && owns.is_empty(),
         kind,
         owns,
@@ -1134,7 +1136,7 @@ pub fn parse_delegate(args: &Value, plan_len: usize) -> Result<DelegateArgs, Str
         return Ok(ask);
     }
     Err(format!(
-        "not handed out. Correct these fields and send the whole handoff again: {}",
+        "not handed out. Correct these fields and send the call again with only them, since the runtime keeps the rest of this handoff (null drops a field): {}",
         problems.join("; ")
     ))
 }
@@ -1255,9 +1257,14 @@ pub fn broken_check(command: &str, output: &str) -> Option<String> {
 }
 
 /// The goal the executor's run gets.
-pub fn executor_goal(task: &str, overall: &str) -> String {
+pub fn executor_goal(task: &str, overall: &str, probe: bool) -> String {
+    let shape = if probe {
+        "This is a short read-only probe: inspect only what the task names. Do not write a report file, initialize git, or make other changes. When done, call finish with the facts you found."
+    } else {
+        "Do only this part. When it is done, call finish with a short report: what you changed, in which files, and anything the planner should know, such as a problem you saw but did not fix."
+    };
     format!(
-        "{task}\n\nThis is one part of a larger goal that a planner is working through: {overall}\nDo only this part. When it is done, call finish with a short report: what you changed, in which files, and anything the planner should know, such as a problem you saw but did not fix."
+        "{task}\n\nThis is one part of a larger goal that a planner is working through: {overall}\n{shape}"
     )
 }
 
@@ -1710,6 +1717,29 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_needs_no_owns_checks_or_git_report() {
+        let ask = parse_delegate(&json!({
+            "task": "Inspect the workbench and compiler environment",
+            "detail": "Discover the helper schema, target architecture, and compiler path, then report them without creating files.",
+            "actions": ["Run session init and the compiler probe"],
+            "probe": true,
+        }), 0)
+        .unwrap();
+        assert!(vague_handoff(&ask, "", true, false).is_empty());
+        let goal = executor_goal(&ask.task, "Make a cheat", ask.probe);
+        assert!(goal.contains("read-only probe"));
+        assert!(goal.contains("Do not write a report file"));
+        let too_many = parse_delegate(&json!({
+            "task": "Inspect everything",
+            "detail": "Discover every part of the environment and write a detailed report with seven phases.",
+            "actions": ["Inspect the helper", "Inspect the compiler", "Inspect the game"],
+            "probe": true,
+        }), 0)
+        .unwrap();
+        assert!(!vague_handoff(&too_many, "", true, false).is_empty());
+    }
+
+    #[test]
     fn a_diagnosis_says_outcomes_and_needs_no_files_checks_or_length() {
         let sent = json!({
             "task": "Find why the client drops after login",
@@ -1972,6 +2002,7 @@ mod tests {
                 "Add the loader\n\n{PLAN_MARKER}\n1. In src/config.rs, add load()\n2. In src/main.rs, call it\n\nThe team: alone."
             ),
             "Build the tool",
+            false,
         );
         assert_eq!(
             goal_actions(&goal),

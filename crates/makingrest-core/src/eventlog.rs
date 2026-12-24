@@ -345,6 +345,107 @@ impl EventLog for JsonlEventLog {
     }
 }
 
+/// Reads a JSON lines event log as it grows, a whole line at a time.
+#[derive(Debug)]
+pub struct LogTail {
+    path: PathBuf,
+    offset: u64,
+    /// The bytes of a line still being written. Kept as bytes, since a read can end in
+    /// the middle of a character.
+    pub(crate) partial: Vec<u8>,
+}
+
+impl LogTail {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            offset: 0,
+            partial: Vec::new(),
+        }
+    }
+
+    /// The events written since the last call. A line still being written waits for the
+    /// next call. A missing file reads as nothing yet.
+    pub fn read_new(&mut self) -> Vec<Event> {
+        self.read_new_where(|_, _| true)
+    }
+
+    /// How far into the file it has read, in bytes.
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// `read_new`, parsing only the lines `wanted` accepts. It is given each new line's
+    /// kind and, for an executor's event, the kind it wraps, read without parsing the
+    /// line, so a reader that needs a few kinds passes over the rest for almost nothing.
+    pub fn read_new_where(&mut self, wanted: impl FnMut(&str, &str) -> bool) -> Vec<Event> {
+        let mut events = Vec::new();
+        self.read_new_each(wanted, |event| events.push(event));
+        events
+    }
+
+    /// `read_new_where`, handing each event to `each` as it is read. The file is read a
+    /// block at a time, so a long log read for the first time is never all in memory.
+    pub fn read_new_each(
+        &mut self,
+        mut wanted: impl FnMut(&str, &str) -> bool,
+        mut each: impl FnMut(Event),
+    ) {
+        const BLOCK: u64 = 1 << 20;
+        let Ok(mut file) = std::fs::File::open(&self.path) else {
+            return;
+        };
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return;
+        }
+        loop {
+            let read = match (&mut file).take(BLOCK).read_to_end(&mut self.partial) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            self.offset += read as u64;
+            let mut start = 0;
+            while let Some(end) = self.partial[start..].iter().position(|&b| b == b'\n') {
+                let line = self.partial[start..start + end].trim_ascii();
+                let parse = match std::str::from_utf8(line) {
+                    Ok(text) => {
+                        let (outer, inner) = line_kinds(text);
+                        wanted(outer, inner)
+                    }
+                    Err(_) => true,
+                };
+                if parse && let Ok(event) = serde_json::from_slice::<Event>(line) {
+                    each(event);
+                }
+                start += end + 1;
+            }
+            self.partial.drain(..start);
+        }
+        // Between reads it holds only a line still being written, usually nothing. A
+        // block's worth kept for every log followed, as the app does for each run it
+        // lists, came to a gigabyte with a few hundred long runs.
+        self.partial.shrink_to_fit();
+    }
+}
+
+/// The executor event inside an `Executor` event, with its executor number.
+pub fn unwrap_executor(event: &Event) -> Option<(u32, Event)> {
+    if event.kind != EventKind::Executor {
+        return None;
+    }
+    let number = event.data["executor"].as_u64()? as u32;
+    let kind: EventKind = serde_json::from_value(event.data["kind"].clone()).ok()?;
+    Some((
+        number,
+        Event {
+            seq: event.seq,
+            at_ms: event.at_ms,
+            kind,
+            data: event.data["data"].clone(),
+        },
+    ))
+}
+
 /// Reads every event in a log file. A last line that was cut off mid write (no newline at
 /// the end and not valid JSON) is skipped, since that is what a crash during append leaves.
 /// Any other bad line is an error.

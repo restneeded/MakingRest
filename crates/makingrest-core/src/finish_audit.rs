@@ -7,9 +7,8 @@
 //! only names labels: whether a label exists, is recent enough, and is the kind of result
 //! the requirement needs is decided here, not by the model.
 
-use crate::delegate::unwrap as unwrap_executor;
 use crate::desktop_args;
-use crate::eventlog::{Event, EventKind};
+use crate::eventlog::{Event, EventKind, unwrap_executor};
 use makingrest_goal::{Proof, Requirement, RequirementKind, RequirementStatus};
 use serde_json::Value;
 use std::collections::HashMap;
