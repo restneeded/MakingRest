@@ -22,7 +22,8 @@ pub(crate) trait Recognizer: Sized {
     fn start() -> Result<Self, ControlError>;
     /// The largest width and height it takes.
     fn limit(&self) -> u32;
-    /// Every line of text in a tile of the frame, with bounds in tile pixels.
+    /// Every line of text in a tile of the frame, with bounds over the text's own pixels,
+    /// counted from the tile's corner.
     fn read_tile(
         &self,
         frame: &Frame,
@@ -160,6 +161,8 @@ fn recognize(
         .RecognizeAsync(&bitmap)
         .and_then(|op| op.join())
         .map_err(failed("read the image"))?;
+    // No angle at all means the engine could not tell, and turned nothing.
+    let angle = result.TextAngle().and_then(|a| a.Value()).unwrap_or(0.0);
     let mut lines = Vec::new();
     for line in result.Lines().map_err(failed("read the result"))? {
         let text = line
@@ -170,40 +173,72 @@ fn recognize(
         if text.is_empty() {
             continue;
         }
-        let (mut left, mut top, mut right, mut bottom) = (f32::MAX, f32::MAX, 0f32, 0f32);
+        let mut bounds: Option<Rect> = None;
         for word in line.Words().map_err(failed("read the result"))? {
             let r = word.BoundingRect().map_err(failed("read the result"))?;
-            left = left.min(r.X);
-            top = top.min(r.Y);
-            right = right.max(r.X + r.Width);
-            bottom = bottom.max(r.Y + r.Height);
+            let Some(at) = place_in_image(r, angle, w, h) else {
+                continue;
+            };
+            bounds = Some(bounds.map_or(at, |b| b.union(&at)));
         }
-        if right <= left || bottom <= top {
-            continue;
+        if let Some(bounds) = bounds {
+            lines.push(TextLine { text, bounds });
         }
-        lines.push(TextLine {
-            text,
-            bounds: Rect::new(
-                left.floor() as i32,
-                top.floor() as i32,
-                (right - left).ceil() as u32,
-                (bottom - top).ceil() as u32,
-            ),
-        });
     }
     Ok(lines)
+}
+
+/// Where a word is in the image that was read, `w` by `h` pixels.
+///
+/// The engine turns an image to make its text level before it reads it, and gives each
+/// word's place in the turned image. `angle` is how far the text was tilted, in degrees
+/// clockwise, so turning the place back by it around the middle of the image puts it over
+/// the word's own pixels. This matters for level text too: on an image that is mostly
+/// blank the engine often takes it to be tilted by a few degrees, which moves a word near
+/// the edge of a window by more than its own height.
+fn place_in_image(word: windows::Foundation::Rect, angle: f64, w: u32, h: u32) -> Option<Rect> {
+    let (x, y) = (f64::from(word.X), f64::from(word.Y));
+    let (width, height) = (f64::from(word.Width), f64::from(word.Height));
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let (mid_x, mid_y) = (f64::from(w) / 2.0, f64::from(h) / 2.0);
+    // The word's middle, and how far the turned word reaches from it each way.
+    let (dx, dy) = (x + width / 2.0 - mid_x, y + height / 2.0 - mid_y);
+    let (at_x, at_y) = (mid_x + dx * cos - dy * sin, mid_y + dx * sin + dy * cos);
+    let reach_x = (width * cos.abs() + height * sin.abs()) / 2.0;
+    let reach_y = (width * sin.abs() + height * cos.abs()) / 2.0;
+    let (left, top) = ((at_x - reach_x).floor(), (at_y - reach_y).floor());
+    let (right, bottom) = ((at_x + reach_x).ceil(), (at_y + reach_y).ceil());
+    Rect::new(
+        left as i32,
+        top as i32,
+        (right - left) as u32,
+        (bottom - top) as u32,
+    )
+    .intersect(&Rect::new(0, 0, w, h))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        Action, Approval, Capture, CaptureTarget, Desktop, FakeDesktop, FakeWindow, Guard, Monitor,
+        MonitorChoice, MouseButton, Scope, StopSignal, TreeLimits, UiNode, WindowInfo,
+    };
     use std::cell::Cell;
     use windows::Win32::Graphics::Gdi::*;
     use windows::core::w;
 
-    /// Draws black text on white into an off screen bitmap, the way a game's menu draws
-    /// its own text, and reads it back.
+    /// Text to draw: what, the top left it starts at, its height in pixels, and how many
+    /// degrees it is turned clockwise around that corner.
+    type Drawn<'a> = (&'a str, i32, i32, i32, f32);
+
+    /// Black text on white, the way a game's menu draws its own.
     fn rendered(text: &str, width: i32, height: i32) -> Frame {
+        drawn(&[(text, 40, 60, 48, 0.0)], width, height)
+    }
+
+    /// Draws black text on white into an off screen bitmap.
+    fn drawn(texts: &[Drawn], width: i32, height: i32) -> Frame {
         unsafe {
             let dc = CreateCompatibleDC(None);
             let info = BITMAPINFO {
@@ -225,37 +260,288 @@ mod tests {
             let pixels =
                 std::slice::from_raw_parts_mut(bits as *mut u8, (width * height * 4) as usize);
             pixels.fill(255);
-            let font = CreateFontW(
-                48,
-                0,
-                0,
-                0,
-                700,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                ANTIALIASED_QUALITY,
-                (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-                w!("Arial"),
-            );
-            let old_font = SelectObject(dc, font.into());
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, windows::Win32::Foundation::COLORREF(0));
-            let wide: Vec<u16> = text.encode_utf16().collect();
-            let _ = TextOutW(dc, 40, 60, &wide);
+            SetGraphicsMode(dc, GM_ADVANCED);
+            for &(text, x, y, size, degrees) in texts {
+                // Fonts are turned counterclockwise, in tenths of a degree.
+                let turned = (-degrees * 10.0).round() as i32;
+                let font = CreateFontW(
+                    size,
+                    0,
+                    turned,
+                    turned,
+                    700,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_TT_ONLY_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    ANTIALIASED_QUALITY,
+                    (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+                    w!("Arial"),
+                );
+                let old_font = SelectObject(dc, font.into());
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                let _ = TextOutW(dc, x, y, &wide);
+                SelectObject(dc, old_font);
+                let _ = DeleteObject(font.into());
+            }
+            let _ = GdiFlush();
             let mut rgba = Vec::with_capacity(pixels.len());
             for px in pixels.as_chunks::<4>().0 {
                 rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
             }
-            SelectObject(dc, old_font);
             SelectObject(dc, old);
-            let _ = DeleteObject(font.into());
             let _ = DeleteObject(bitmap.into());
             let _ = DeleteDC(dc);
             Frame::new(width as u32, height as u32, rgba).unwrap()
+        }
+    }
+
+    /// The smallest rectangle around everything dark in a frame.
+    fn ink(frame: &Frame) -> Rect {
+        let (mut left, mut top, mut right, mut bottom) = (i32::MAX, i32::MAX, 0, 0);
+        for (i, px) in frame.rgba.as_chunks::<4>().0.iter().enumerate() {
+            if px[0] < 128 {
+                let (x, y) = (i as i32 % frame.width as i32, i as i32 / frame.width as i32);
+                (left, top) = (left.min(x), top.min(y));
+                (right, bottom) = (right.max(x + 1), bottom.max(y + 1));
+            }
+        }
+        Rect::new(left, top, (right - left) as u32, (bottom - top) as u32)
+    }
+
+    /// What a new reader finds, or None on a machine without an OCR language.
+    fn read(frame: &Frame) -> Option<Vec<TextLine>> {
+        match Reader::<WindowsOcr>::new().read(frame) {
+            Ok(lines) => Some(lines),
+            Err(ControlError::Unsupported(why)) => {
+                eprintln!("skipped: {why}");
+                None
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
+    fn find<'a>(lines: &'a [TextLine], text: &str) -> &'a TextLine {
+        lines
+            .iter()
+            .find(|l| l.text == text)
+            .unwrap_or_else(|| panic!("no {text:?} in {lines:?}"))
+    }
+
+    /// Whether anything dark is within `reach` pixels of a point.
+    fn hits_ink(frame: &Frame, (x, y): (i32, i32), reach: i32) -> bool {
+        (y - reach..=y + reach).any(|y| {
+            (x - reach..=x + reach).any(|x| {
+                x >= 0 && y >= 0 && frame.pixel(x as u32, y as u32).is_some_and(|p| p[0] < 128)
+            })
+        })
+    }
+
+    #[test]
+    fn a_words_place_is_turned_back_around_the_middle_of_the_image() {
+        let word = |x: f32, y: f32| windows::Foundation::Rect {
+            X: x,
+            Y: y,
+            Width: 40.0,
+            Height: 20.0,
+        };
+        // Level text stays exactly where it is, and nothing reaches out of the image.
+        assert_eq!(
+            place_in_image(word(10.0, 30.0), 0.0, 400, 200),
+            Some(Rect::new(10, 30, 40, 20))
+        );
+        assert_eq!(
+            place_in_image(word(380.0, -5.0), 0.0, 400, 200),
+            Some(Rect::new(380, 0, 20, 15))
+        );
+        assert_eq!(place_in_image(word(500.0, 0.0), 0.0, 400, 200), None);
+        // Right of the middle, turned a quarter clockwise, is below it, and on its side.
+        let turned = place_in_image(word(250.0, 90.0), 90.0, 400, 200).unwrap();
+        assert_eq!(turned.center(), (200, 170));
+        assert!(turned.width <= 22 && turned.height >= 40, "{turned}");
+        // Measured: "Quit" drawn at (1701, 904), 38 by 16, which the engine took to be
+        // tilted by 4 degrees.
+        let quit = windows::Foundation::Rect {
+            X: 1725.0,
+            Y: 849.0,
+            Width: 39.0,
+            Height: 18.0,
+        };
+        let (x, y) = place_in_image(quit, 4.0, 1920, 1080).unwrap().center();
+        assert!((x - 1720).abs() <= 1 && (y - 912).abs() <= 1, "({x}, {y})");
+    }
+
+    #[test]
+    fn level_text_on_a_mostly_blank_image_is_found_where_it_is() {
+        let menus: [(i32, i32, &[Drawn]); 4] = [
+            (1920, 1080, &[("Quit", 1700, 900, 24, 0.0)]),
+            (1280, 720, &[("Quit", 600, 500, 32, 0.0)]),
+            (
+                1280,
+                720,
+                &[("Play", 100, 100, 32, 0.0), ("Quit", 100, 600, 32, 0.0)],
+            ),
+            (
+                1280,
+                720,
+                &[("Play", 100, 100, 32, 0.0), ("Quit", 1100, 160, 32, 0.0)],
+            ),
+        ];
+        for (width, height, texts) in menus {
+            let Some(lines) = read(&drawn(texts, width, height)) else {
+                return;
+            };
+            for text in texts {
+                let real = ink(&drawn(&[*text], width, height));
+                let got = find(&lines, text.0).bounds;
+                let off = [
+                    got.x - real.x,
+                    got.y - real.y,
+                    got.right() - real.right(),
+                    got.bottom() - real.bottom(),
+                ];
+                assert!(off.iter().all(|o| o.abs() <= 6), "{got}, not {real}");
+            }
+        }
+    }
+
+    #[test]
+    fn tilted_text_is_found_where_it_is() {
+        for (x, y, degrees) in [(300, 300, 5.0), (700, 500, -8.0), (300, 200, 20.0)] {
+            let frame = drawn(&[("JOIN SERVER NOW", x, y, 40, degrees)], 1280, 720);
+            let Some(lines) = read(&frame) else { return };
+            let (real, got) = (ink(&frame), find(&lines, "JOIN SERVER NOW").bounds);
+            let ((rx, ry), (gx, gy)) = (real.center(), got.center());
+            assert!(
+                (rx - gx).abs() <= 6 && (ry - gy).abs() <= 6,
+                "{degrees} degrees: {got}, not {real}"
+            );
+            assert!(
+                got.width.abs_diff(real.width) <= 16 && got.height.abs_diff(real.height) <= 16,
+                "{degrees} degrees: {got}, not {real}"
+            );
+        }
+    }
+
+    /// A desktop whose one window shows `frame`, read by the real engine.
+    struct Showing {
+        fake: FakeDesktop,
+        frame: Frame,
+        reader: Reader<WindowsOcr>,
+    }
+
+    impl Desktop for Showing {
+        fn backend(&self) -> &str {
+            "showing"
+        }
+        fn monitors(&mut self) -> Result<Vec<Monitor>, ControlError> {
+            self.fake.monitors()
+        }
+        fn windows(&mut self) -> Result<Vec<WindowInfo>, ControlError> {
+            self.fake.windows()
+        }
+        fn window_at(&mut self, x: i32, y: i32) -> Result<Option<u64>, ControlError> {
+            self.fake.window_at(x, y)
+        }
+        fn foreground(&mut self) -> Result<Option<u64>, ControlError> {
+            self.fake.foreground()
+        }
+        fn focus(&mut self, window: u64) -> Result<(), ControlError> {
+            self.fake.focus(window)
+        }
+        fn capture(&mut self, _: &CaptureTarget) -> Result<Capture, ControlError> {
+            Ok(Capture {
+                frame: self.frame.clone(),
+                area: self.fake.windows()?[0].bounds,
+                method: "print_window".into(),
+            })
+        }
+        fn perform(&mut self, action: &Action) -> Result<(), ControlError> {
+            self.fake.perform(action)
+        }
+        fn ui_tree(&mut self, window: u64, limits: TreeLimits) -> Result<UiNode, ControlError> {
+            self.fake.ui_tree(window, limits)
+        }
+        fn read_text(&mut self, frame: &Frame) -> Result<Vec<TextLine>, ControlError> {
+            self.reader.read(frame)
+        }
+        fn close_window(&mut self, window: u64) -> Result<(), ControlError> {
+            self.fake.close_window(window)
+        }
+    }
+
+    #[test]
+    fn a_click_on_text_that_was_read_lands_on_the_word() {
+        let level = [("Play", 700, 100, 32, 0.0), ("Quit", 1100, 560, 32, 0.0)];
+        let tilted = [("Quit", 1000, 500, 40, 12.0)];
+        let monitor = |index: usize, x: i32| Monitor {
+            index,
+            name: format!("FAKE{index}"),
+            friendly_name: String::new(),
+            id: format!("fake-{index}"),
+            bounds: Rect::new(x, 0, 1920, 1080),
+            work_area: Rect::new(x, 0, 1920, 1080),
+            scale: 1.0,
+            primary: x == 0,
+        };
+        for texts in [&level[..], &tilted[..]] {
+            let frame = drawn(texts, 1280, 720);
+            // On the primary monitor, on one to its left, and across both, seen whole and
+            // cut to the primary one.
+            for (corner, choice) in [
+                ((200, 150), MonitorChoice::Primary),
+                ((-1800, 40), MonitorChoice::All),
+                ((-600, 90), MonitorChoice::All),
+                ((-600, 90), MonitorChoice::Primary),
+            ] {
+                let window = Rect::new(corner.0, corner.1, 1280, 720);
+                let fake = FakeDesktop::new(vec![FakeWindow::new(1, "Game", window)]);
+                fake.set_monitors(vec![monitor(0, 0), monitor(1, -1920)]);
+                let scope = Scope {
+                    approvals: vec![Approval::Title("game".into())],
+                    allow_control: true,
+                    monitor: choice.clone(),
+                };
+                let showing = Showing {
+                    fake: fake.clone(),
+                    frame: frame.clone(),
+                    reader: Reader::new(),
+                };
+                let mut guard = Guard::new(Box::new(showing), scope, StopSignal::new());
+                // The whole window, and a part of it with the word off to one side.
+                let part = Rect::new(corner.0 + 640, corner.1 + 300, 640, 420);
+                for region in [None, Some(part)] {
+                    let read = match region {
+                        None => guard.read_text(1),
+                        Some(region) => guard.read_text_in(1, region),
+                    };
+                    let lines = match read {
+                        Ok(lines) => lines,
+                        Err(ControlError::Unsupported(_)) => return,
+                        Err(e) => panic!("{e:?}"),
+                    };
+                    let (x, y) = find(&lines, "Quit").bounds.center();
+                    let click = Action::Click {
+                        x,
+                        y,
+                        button: MouseButton::Left,
+                        count: 1,
+                    };
+                    guard.perform(&click, None).unwrap();
+                    assert_eq!(fake.actions().last(), Some(&click));
+                    let at = (x - corner.0, y - corner.1);
+                    let quit = drawn(&texts[texts.len() - 1..], 1280, 720);
+                    assert!(
+                        ink(&quit).contains(at.0, at.1) && hits_ink(&quit, at, 8),
+                        "{corner:?} {choice:?} {region:?}: clicked {at:?}, not {}",
+                        ink(&quit)
+                    );
+                }
+            }
         }
     }
 
