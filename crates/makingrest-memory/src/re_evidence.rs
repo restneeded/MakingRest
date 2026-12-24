@@ -790,25 +790,27 @@ impl SqliteStore {
         run_id: Option<&str>,
     ) -> Result<crate::TargetLink, MemoryError> {
         let now = self.clock.now_ms();
-        self.conn
-            .execute(
-                "INSERT INTO re_targets (hash, path, kind, arch, size, first_seen, last_seen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
-                 ON CONFLICT(hash) DO UPDATE SET path = ?2, kind = ?3, arch = ?4, size = ?5, last_seen = ?6",
-                params![
-                    target.hash,
-                    target.path,
-                    target.kind,
-                    target.arch,
-                    target.size as i64,
-                    now
-                ],
-            )
-            .map_err(backend)?;
+        let tx = immediate(&self.conn)?;
+        tx.execute(
+            "INSERT INTO re_targets (hash, path, kind, arch, size, first_seen, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(hash) DO UPDATE SET path = ?2, kind = ?3, arch = ?4, size = ?5, last_seen = ?6",
+            params![
+                target.hash,
+                target.path,
+                target.kind,
+                target.arch,
+                target.size as i64,
+                now
+            ],
+        )
+        .map_err(backend)?;
         if let Some(run) = run_id {
-            self.re_touch_target(&target.hash, run)?;
+            touch_target(&tx, &target.hash, run, now)?;
         }
-        self.link_target_to_game(target)
+        let link = SqliteStore::link_target_to_game_inner(&tx, target, now)?;
+        tx.commit().map_err(backend)?;
+        Ok(link)
     }
 
     /// Records that a target was seen, and by which run.

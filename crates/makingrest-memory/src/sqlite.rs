@@ -94,7 +94,7 @@ CREATE INDEX IF NOT EXISTS tombstones_ckey ON tombstones(ckey);
 ";
 
 /// The schema version this code writes. See docs/memory-v2.md, data model.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 6;
 
 /// Schema v3, from docs/memory-v2.md. Applied once, in one transaction, to a store at an
 /// older version. Every new column is nullable or has a default, so old rows keep their
@@ -162,6 +162,7 @@ CREATE TABLE IF NOT EXISTS games (
   anti_cheat TEXT,
   preferred_mode TEXT,
   notes TEXT,
+  install_root TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -172,13 +173,29 @@ CREATE TABLE IF NOT EXISTS game_targets (
   arch TEXT,
   size INTEGER NOT NULL DEFAULT 0,
   version_label TEXT,
+  role TEXT NOT NULL DEFAULT 'module',
+  module TEXT NOT NULL DEFAULT '',
   is_current INTEGER NOT NULL DEFAULT 0,
   first_seen INTEGER NOT NULL,
   last_seen INTEGER NOT NULL,
   PRIMARY KEY (game_id, target_hash)
 );
 CREATE INDEX IF NOT EXISTS game_targets_hash ON game_targets(target_hash);
+CREATE TABLE IF NOT EXISTS game_aliases (
+  old_id TEXT PRIMARY KEY,
+  old_name TEXT NOT NULL DEFAULT '',
+  game_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS game_aliases_name ON game_aliases(old_name);
 ";
+
+/// Columns the game tables gained in schema v5 and v6. A v6 store has one current version
+/// per module and architecture; v5 had one per role, so sibling DLLs replaced each other.
+const GAME_COLUMN_STEPS: &[&str] = &[
+    "ALTER TABLE games ADD COLUMN install_root TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE game_targets ADD COLUMN role TEXT NOT NULL DEFAULT 'module'",
+    "ALTER TABLE game_targets ADD COLUMN module TEXT NOT NULL DEFAULT ''",
+];
 
 /// Columns added after the first version, applied to a store that already exists.
 const MIGRATIONS: &[&str] = &[
@@ -483,7 +500,7 @@ impl SqliteStore {
             migrate_to_v3(&mut conn, has_records)?;
         }
         if version < SCHEMA_VERSION {
-            migrate_to_v4(&mut conn, version, has_records)?;
+            migrate_games(&mut conn, version, has_records)?;
         }
         crate::re_evidence::migrate_re_knowledge(&mut conn)?;
         Ok(Self {
@@ -1113,9 +1130,9 @@ fn migrate_to_v3(conn: &mut Connection, existed: bool) -> Result<(), MemoryError
     tx.commit().map_err(backend)
 }
 
-/// Applies the v4 steps in one transaction, then backfills games and target links from
-/// the RE targets already in the store.
-fn migrate_to_v4(
+/// Applies the game schema steps and settles game identity in one transaction, so a store
+/// is either fully canonical or as it was. Later opens leave the rows alone.
+fn migrate_games(
     conn: &mut Connection,
     from_version: i64,
     existed: bool,
@@ -1123,18 +1140,32 @@ fn migrate_to_v4(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(backend)?;
-    for step in V4_STEPS {
+    // Another process may have migrated the store while this one waited for the lock.
+    let version: i64 = tx
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(backend)?;
+    if version >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    for step in V4_STEPS.iter().chain(GAME_COLUMN_STEPS) {
         if let Err(e) = tx.execute_batch(step)
             && !e.to_string().contains("duplicate column")
         {
             return Err(backend(e));
         }
     }
-    crate::game::backfill_games(&tx)?;
+    tx.execute_batch("DROP INDEX IF EXISTS game_targets_one_current")
+        .map_err(backend)?;
+    crate::canonical::canonicalize_games(&tx, SystemClock.now_ms())?;
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX game_targets_one_current
+         ON game_targets(game_id, module, arch) WHERE is_current = 1",
+    )
+    .map_err(backend)?;
     if existed && from_version >= 3 {
         tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('migrated_from', '3')",
-            [],
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('migrated_from', ?1)",
+            params![from_version.to_string()],
         )
         .map_err(backend)?;
     }

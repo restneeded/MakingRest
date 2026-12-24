@@ -23,6 +23,7 @@
 mod attempts;
 mod briefing;
 mod candidates;
+mod canonical;
 mod capture;
 mod card;
 mod ckey;
@@ -32,6 +33,7 @@ mod export;
 mod feedback;
 mod fingerprint;
 mod game;
+mod identity;
 mod improve;
 mod manage;
 mod patterns;
