@@ -29,6 +29,7 @@ mod card;
 mod ckey;
 mod clock;
 mod curate;
+mod current;
 mod export;
 mod feedback;
 mod fingerprint;
@@ -73,6 +74,7 @@ pub use curate::{
     PromotionReport, Proposed, RELATED_JACCARD, SCAN_CONFIDENCE, WIN_FAILURE_OVERLAP, is_negated,
     similarity,
 };
+pub use current::{CurrentFacts, FactsToConfirm, REVIEW_FACTS};
 pub use export::{EXPORT_TITLE, ImportReport, export_markdown};
 pub use feedback::{Feedback, FeedbackMap, advice_matches, apply as apply_feedback};
 pub use fingerprint::{

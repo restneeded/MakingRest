@@ -965,8 +965,8 @@ export function memoryView(app: App): HTMLElement {
     const r = review;
     if (!r) { clear(body, h("div.empty", "Loading\u2026")); return; }
     const gamesById = new Map(games.map((g) => [g.id, g]));
-    const group = (title: string, help: string, items: HTMLElement[]) => items.length
-      ? [h("div.review-group", h("div.card-head", h("h3", title), h("span.label", String(items.length))),
+    const group = (title: string, help: string, items: HTMLElement[], total = items.length) => items.length
+      ? [h("div.review-group", h("div.card-head", h("h3", title), h("span.label", total > items.length ? `${items.length} of ${total}` : String(items.length))),
           h("div.hint", { style: "padding:calc(8px * var(--space)) 18px" }, help), h("div", items))] : [];
 
     const staleRows = r.stale_games.map((g) => h("div.note.review-row",
@@ -1027,8 +1027,8 @@ export function memoryView(app: App): HTMLElement {
         crashRows),
       ...group("Unlinked targets", "Targets in memory.db or binary.db that no game owns yet. Assign one to a game profile.",
         unlinkedRows),
-      ...group("Facts to confirm", "Observed or inferred offsets, signatures, and symbols on current targets.",
-        factRows.map((row) => h("div.review-fact", row))),
+      ...group("Facts to confirm", ["Observed or inferred offsets, signatures, and symbols on current targets.", r.facts_to_confirm_cutoff].filter(Boolean).join(" "),
+        factRows.map((row) => h("div.review-fact", row)), r.facts_to_confirm_total),
       ...group("Proposed for every project", "These held up in more than one place. Apply makes them global, with project names taken out.",
         r.proposals.map((p) => h("div.note.review-row",
           h("div", p.text),
