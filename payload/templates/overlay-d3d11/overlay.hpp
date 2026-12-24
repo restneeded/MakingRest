@@ -11,8 +11,23 @@
 // open menu, so MakingRest's guard treats it as non-stealing.
 #include <windows.h>
 
+namespace makingrest_overlay {
+
+// GetAsyncKeyState for game hotkeys, on the frame loop's thread: 0 while an unrelated program
+// is in front, and for a key pressed there until it is released. A menu keybind being changed
+// also gets keys while its menu is in use. Every key counts when Options::target_pid is 0.
+SHORT key_state(int key);
+
+} // namespace makingrest_overlay
+
 #ifdef MAKINGREST_MENU
+// The generated keybinds read keys through key_state. That needs this file to be included
+// before generated-menu.hpp, as the scaffolds do.
+#pragma push_macro("GetAsyncKeyState")
+#undef GetAsyncKeyState
+#define GetAsyncKeyState makingrest_overlay::key_state
 #include "generated-menu.hpp"
+#pragma pop_macro("GetAsyncKeyState")
 #endif
 
 // The extended style of the overlay while input passes through to the game.

@@ -45,7 +45,7 @@ and `State` is the template's widget values. Without a menu, `State` is empty an
   after their id, as in `state.w_fire`.
 - A keybind has `is_active()`, which follows its mode: `hold`, `toggle`, or `always`. Call it
   every frame. Clicking the field in the menu and pressing a key changes it; Escape keeps the
-  old key. Binds are read whichever program is in front.
+  old key.
 - A button has `consume_<name>()`, true once for each click: `if (state.consume_refresh())`.
 - Buttons with a `close`, `reset`, `save`, or `load` action need no code. The same is available as
   `makingrest_menu::close()`, `reset()`, `save(path)`, and `load(path)`. The path defaults to
@@ -53,6 +53,9 @@ and `State` is the template's widget values. Without a menu, `State` is empty an
   to start with the saved settings.
 - Insert shows or hides the menu and End stops the overlay. Change them with
   `Options::menu_key` and `Options::exit_key`; they work only while the target is in front.
+- Menu keybinds also work only while the target is in front, or while the menu is being used.
+  Include `overlay.hpp`, not `generated-menu.hpp`, and read other hotkeys with
+  `makingrest_overlay::key_state(VK_F1)` to get the same. With no `target_pid` they always work.
 - `makingrest_overlay_menu_visible()` and `makingrest_overlay_menu_scale()` can be set from
   `on_frame`. The menu window resizes with the scale and is moved back inside the overlay when
   it no longer fits where it was.
