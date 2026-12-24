@@ -81,7 +81,7 @@ A per user installer for Windows that does not need admin rights, with the deskt
 
 MakingRest has a Windows app as well as the CLI. Start a run from a goal, watch its steps, checks, screenshots, and memory notes as they happen, stop it, resume it, and browse what the runtime remembers. Long prompts stay collapsed in the run header so current activity remains visible. It reads the same files the CLI writes, and it starts runs through the CLI, so the two always agree. The per user installer needs no admin rights and puts `makingrest` on your PATH. See [the desktop app in usage.md](docs/usage.md#the-desktop-app).
 
-![A finished run in the app: steps on the left, the check that passed and the notes the run wrote on the right](docs/assets/app-run.png)
+![A finished run in the app: the planner's completed plan and steps on the left, including two background executors, and the Checks tab with its one passed check on the right](docs/assets/app-run.png)
 
 | New run | Runs | Memory |
 | --- | --- | --- |
