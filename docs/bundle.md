@@ -7,7 +7,7 @@ Status: research and plan only. No file outside `docs/` was changed.
 ## 1. Rules
 
 - Everything ships in the installer payload. **All listed tools are `bundle`; there are zero `fetch` rows at v1.** Licenses are treated as non-blocking per the user's direction. The fetch-and-cache path still exists for a future tool that cannot be bundled, and for repairing a missing payload file.
-- No runtime PATH lookup and no presence check. A tool path is resolved from the install root through `payload/manifest.json`. The callers that do use PATH today are listed in `docs/plan.md` Â§3 and get a payload seam.
+- No runtime PATH lookup and no presence check. A tool path is resolved from the install root through `payload/manifest.json`. PATH is still used for host programs that are not in the payload, such as `pwsh` and `git`, and as a development fallback when the app looks for the `makingrest` CLI, which `MAKINGREST_PAYLOAD_ONLY=1` turns off.
 - Payload content is versioned and hash-manifested. Verification is **lazy per tool**: the manifest may be read cheaply, but a tool tree is hashed only on its first use in a process. Startup, the app overview, and `makingrest --version` never hash a tool tree.
 - Detection at run time is about the target only: process, architecture, anti-cheat class, admin state, capture device, card, and agent. It never asks "is Ghidra installed?", "is Node on PATH?", or "is another debugger installed?".
 - The initial install root is the NSIS `currentUser` directory (`$INSTDIR`), which is also the default state dir on Windows (`%LOCALAPPDATA%\MakingRest`). `VERIFIED` (`crates/makingrest-core/src/paths.rs:14-44`, `crates/makingrest-app/tauri.conf.json:60-69`; the NSIS default `$INSTDIR` is `INFERRED` from Tauri's `currentUser` mode and the existing `bin\` layout).
@@ -236,7 +236,7 @@ The installer currently uses NSIS compression and the app itself was not size-me
 
 ## 8. Stealth Cheat Engine Payload
 
-Cheat Engine is mandatory, and the harness drives it through `makingrest-wb ce` (phase 2 in `docs/plan.md`). A stock Cheat Engine install is not acceptable as the payload because its process, window, pipe, and driver names are widely recognized. The payload therefore contains a pinned fork, not an unmodified release.
+Cheat Engine is mandatory, and the harness drives it through `makingrest-wb ce`. A stock Cheat Engine install is not acceptable as the payload because its process, window, pipe, and driver names are widely recognized. The payload therefore contains a pinned fork, not an unmodified release.
 
 **Upstream patch surface** (`VERIFIED` upstream paths exist in `cheat-engine/cheat-engine` at tag `7.5`: `Cheat Engine/cheatengine.lpr`, `Cheat Engine/cheatengine.lpi`, `Cheat Engine/MainUnit.pas`, `Cheat Engine/MainUnit.lfm`, `Cheat Engine/luaclient/luaclient.lpr`, `DBKKernel/DBK64.inf`, `DBKKernel/DBKDrvr.h`, `DBKKernel/DBKDrvr.c`, `DBKKernel/DBKFunc.c`):
 
