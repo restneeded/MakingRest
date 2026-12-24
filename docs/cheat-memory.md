@@ -63,7 +63,7 @@ The Memory tab is rebuilt around four views:
 - **Runs**: goal, game/mode/target, phase budget including Game, the injected game brief and a current preview, target facts and crashes saved, records shown with outcomes, candidates with fates, and records written. Rows open the game, fact, crash, record, or run.
 - **Needs a look**: stale game versions, open crashes, unlinked targets (one-click assign to an existing or new game), observed/inferred facts to confirm, flagged/contradicted/misled records, global proposals, and changed imports.
 
-Header summary counts come from `memory_overview`. A **What a run sees** button previews any game's exact brief. Empty and error states explain what to do next, and the Games/Playbook layouts stack at narrow widths.
+Header summary counts come from `memory_overview`. Current targets, target facts, and confirmed facts cover the current build of every module, by the same rules as the game brief and the facts to confirm: refuted, stale, and outranked facts do not count, and a fact whose sources conflict counts once. A **What a run sees** button previews any game's exact brief. Empty and error states explain what to do next, and the Games/Playbook layouts stack at narrow widths.
 
 ## CLI
 

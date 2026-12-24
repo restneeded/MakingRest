@@ -75,31 +75,7 @@ pub fn memory_overview(state_dir: &Path) -> Result<OverviewOut, String> {
     let bin = binary_db_path(state_dir);
     let binary_db_present = bin.is_file();
     let games = memory_games(state_dir)?;
-    let (target_facts, confirmed_facts, stale_facts) =
-        with_targets(state_dir, |_store, memory| {
-            let mut total = 0usize;
-            let mut confirmed = 0usize;
-            let mut stale = 0usize;
-            for game in memory.games().map_err(err)? {
-                if let Some(current) = &game.current_hash {
-                    for fact in memory.facts_for_target(current).map_err(err)? {
-                        if fact.outranked || fact.status == "refuted" {
-                            continue;
-                        }
-                        total += 1;
-                        if fact.status == "confirmed" {
-                            confirmed += 1;
-                        }
-                        if fact.stale {
-                            stale += 1;
-                        }
-                    }
-                }
-                stale += game.stale_facts;
-            }
-            Ok((total, confirmed, stale))
-        })?
-        .unwrap_or((0, 0, 0));
+    let current = with_targets(state_dir, CurrentFacts::read)?.unwrap_or_default();
     let live_lessons = open_memory(state_dir)?
         .and_then(|store| store.health(None).ok())
         .map(|h| (h.active + h.flagged) as usize)
@@ -107,10 +83,10 @@ pub fn memory_overview(state_dir: &Path) -> Result<OverviewOut, String> {
     let review = memory_review(state_dir)?;
     Ok(OverviewOut {
         games: games.len(),
-        current_targets: games.iter().filter(|g| g.current_hash.is_some()).count(),
-        target_facts,
-        confirmed_facts,
-        stale_facts,
+        current_targets: current.targets,
+        target_facts: current.facts.len(),
+        confirmed_facts: current.confirmed(),
+        stale_facts: games.iter().map(|g| g.stale_facts).sum(),
         open_crashes: games.iter().map(|g| g.open_crashes).sum(),
         recipes: games.iter().map(|g| g.recipes).sum(),
         live_lessons,
@@ -677,7 +653,7 @@ pub struct ReviewOut {
     pub open_crashes: Vec<TargetCrash>,
     /// Targets in either DB that no game owns yet.
     pub unlinked_targets: Vec<UnlinkedTarget>,
-    /// Observed or inferred structured facts on current targets.
+    /// Observed or inferred structured facts on the current build of every module.
     pub facts_to_confirm: Vec<TargetFact>,
 }
 
@@ -691,6 +667,71 @@ pub(crate) fn review_total(r: &ReviewOut) -> usize {
         + r.open_crashes.len()
         + r.unlinked_targets.len()
         + r.facts_to_confirm.len()
+}
+
+/// Most facts to confirm shown under Needs a look.
+const REVIEW_FACTS: usize = 40;
+
+/// What holds now, over the current build of every module of every game. The overview counts
+/// these facts and Needs a look lists from them, so the two agree.
+#[derive(Default)]
+struct CurrentFacts {
+    /// Current builds. One that several games share counts once.
+    targets: usize,
+    /// Their facts by the rules of the game brief: none that is refuted, stale, or outranked.
+    /// Of facts that conflict, the one the brief shows is here.
+    facts: Vec<TargetFact>,
+}
+
+impl CurrentFacts {
+    fn read(store: &SqliteStore, memory: &TargetMemory<'_>) -> Result<Self, String> {
+        let mut current = Self::default();
+        for hash in store.all_game_target_hashes().map_err(err)? {
+            let held = store.game_targets_for_hash(&hash).map_err(err)?;
+            if !held.is_some_and(|(_, is_current)| is_current) {
+                continue;
+            }
+            current.targets += 1;
+            let facts = memory.facts_for_target(&hash).map_err(err)?;
+            current.facts.extend(
+                facts
+                    .into_iter()
+                    .filter(|f| !f.outranked && !f.stale && f.status != "refuted"),
+            );
+        }
+        Ok(current)
+    }
+
+    fn confirmed(&self) -> usize {
+        self.facts
+            .iter()
+            .filter(|f| f.status == "confirmed")
+            .count()
+    }
+
+    /// The structured facts nobody confirmed yet.
+    fn to_confirm(&self) -> Vec<TargetFact> {
+        let mut facts: Vec<TargetFact> = self
+            .facts
+            .iter()
+            .filter(|f| f.status != "confirmed")
+            .filter(|f| {
+                matches!(
+                    f.kind.as_str(),
+                    "offset" | "field" | "binding" | "signature" | "struct" | "symbol"
+                )
+            })
+            .cloned()
+            .collect();
+        facts.sort_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| a.source_id.cmp(&b.source_id))
+        });
+        facts.truncate(REVIEW_FACTS);
+        facts
+    }
 }
 
 pub fn memory_review(state_dir: &Path) -> Result<ReviewOut, String> {
@@ -725,7 +766,6 @@ pub fn memory_review(state_dir: &Path) -> Result<ReviewOut, String> {
         .filter(|g| g.stale)
         .collect();
     let mut open_crashes = Vec::new();
-    let mut facts_to_confirm = Vec::new();
     for game in memory.games().map_err(err)? {
         for crash in memory.crashes_for_game(&game.id).map_err(err)? {
             if matches!(crash.fix_status.as_str(), "open" | "diagnosed") {
@@ -733,36 +773,6 @@ pub fn memory_review(state_dir: &Path) -> Result<ReviewOut, String> {
             }
         }
     }
-    for hash in store.all_game_target_hashes().map_err(err)? {
-        let Some((_, is_current)) = store.game_targets_for_hash(&hash).map_err(err)? else {
-            continue;
-        };
-        if !is_current {
-            continue;
-        }
-        for fact in memory.facts_for_target(&hash).map_err(err)? {
-            if fact.outranked
-                || fact.stale
-                || fact.status == "refuted"
-                || fact.status == "confirmed"
-            {
-                continue;
-            }
-            if matches!(
-                fact.kind.as_str(),
-                "offset" | "field" | "binding" | "signature" | "struct" | "symbol"
-            ) {
-                facts_to_confirm.push(fact);
-            }
-        }
-    }
-    facts_to_confirm.sort_by(|a, b| {
-        a.kind
-            .cmp(&b.kind)
-            .then_with(|| a.key.cmp(&b.key))
-            .then_with(|| a.source_id.cmp(&b.source_id))
-    });
-    facts_to_confirm.truncate(40);
     Ok(ReviewOut {
         flagged: pick(&|r| r.status == RecordStatus::Flagged),
         proposals,
@@ -777,7 +787,7 @@ pub fn memory_review(state_dir: &Path) -> Result<ReviewOut, String> {
         stale_games,
         open_crashes,
         unlinked_targets: memory.unlinked_targets().map_err(err)?,
-        facts_to_confirm,
+        facts_to_confirm: CurrentFacts::read(&store, &memory)?.to_confirm(),
     })
 }
 
@@ -1900,13 +1910,43 @@ mod tests {
     const ASSEMBLY: &str = "a1";
     const OTHER_CLIENT: &str = "b1";
 
+    /// Records an inferred offset in `binary.db`, as the workbench does.
+    fn note_in_binary_db(dir: &Path, byte: &str, path: &str, key: &str, value: &str) {
+        use makingrest_bindb::facts::{BinaryRow, FactWrite};
+        use makingrest_wbcore::source::{Provenance, Source as WbSource};
+        use makingrest_wbcore::{Confidence as WbConfidence, FactStatus};
+        let mut db = BinaryDb::open(&dir.join("binary.db")).unwrap();
+        db.upsert_binary(&BinaryRow {
+            binary_id: byte.repeat(32),
+            path: path.into(),
+            size: 10,
+            arch: Some("x86_64".into()),
+            image_base: None,
+            pe_timestamp: None,
+            engine: None,
+            anti_cheat: None,
+            first_seen: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+        db.record_fact(&FactWrite {
+            binary_id: byte.repeat(32),
+            kind: "offset".into(),
+            key: key.into(),
+            value: json!(value),
+            status: FactStatus::Inferred,
+            confidence: WbConfidence::Low,
+            source: WbSource::new("makingrest-wb", "1.0.0", Provenance::RuntimeRead),
+            evidence: None,
+            carried_from: None,
+        })
+        .unwrap();
+    }
+
     /// A game with a launcher, a patched `client.dll`, and a `GameAssembly.dll`, next to
     /// another game with a `client.dll` of its own. Returns the first one's id.
     fn seed_modules(dir: &Path) -> String {
-        use makingrest_bindb::facts::{BinaryRow, FactWrite};
         use makingrest_memory::{ManualClock, NewFact, ReFactKind, ReStatus};
-        use makingrest_wbcore::source::{Provenance, Source as WbSource};
-        use makingrest_wbcore::{Confidence as WbConfidence, FactStatus};
         let clock = std::sync::Arc::new(ManualClock::new(1_000));
         let store = SqliteStore::open(dir.join(MEMORY_DB))
             .unwrap()
@@ -1957,33 +1997,9 @@ mod tests {
         );
 
         // The workbench read another value for one fact and one it alone knows.
-        let mut db = BinaryDb::open(&dir.join("binary.db")).unwrap();
-        db.upsert_binary(&BinaryRow {
-            binary_id: ASSEMBLY.repeat(32),
-            path: "C:\\Games\\Demo\\GameAssembly.dll".into(),
-            size: 10,
-            arch: Some("x86_64".into()),
-            image_base: None,
-            pe_timestamp: None,
-            engine: None,
-            anti_cheat: None,
-            first_seen: 1,
-            updated_at: 1,
-        })
-        .unwrap();
         for (key, value) in [("Health.max", "+0xa1fa09"), ("Health.shield", "+0xa1fa0a")] {
-            db.record_fact(&FactWrite {
-                binary_id: ASSEMBLY.repeat(32),
-                kind: "offset".into(),
-                key: key.into(),
-                value: json!(value),
-                status: FactStatus::Inferred,
-                confidence: WbConfidence::Low,
-                source: WbSource::new("makingrest-wb", "1.0.0", Provenance::RuntimeRead),
-                evidence: None,
-                carried_from: None,
-            })
-            .unwrap();
+            let path = "C:\\Games\\Demo\\GameAssembly.dll";
+            note_in_binary_db(dir, ASSEMBLY, path, key, value);
         }
         game
     }
@@ -2211,5 +2227,102 @@ mod tests {
         let resumed = memory_run(dir, run).unwrap();
         assert_eq!(resumed.game_id, None);
         assert!(resumed.brief_preview.is_none());
+    }
+
+    #[test]
+    fn counts_and_review_cover_what_a_run_sees_of_every_current_module() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        let game = seed_modules(dir);
+        // Another value for a fact that is not confirmed: a conflict, listed once.
+        let client = "C:\\Games\\Demo\\client.dll";
+        note_in_binary_db(dir, CLIENT, client, "Player.health", "+0xc1fa0b");
+
+        let overview = memory_overview(dir).unwrap();
+        let review = memory_review(dir).unwrap();
+        let listed: Vec<(&str, &str, bool)> = review
+            .facts_to_confirm
+            .iter()
+            .map(|f| (f.value.as_str(), &f.target_hash[..2], f.conflict))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("+0xa1fa0a", ASSEMBLY, false),
+                ("+0xa1fa06", ASSEMBLY, false),
+                ("+0xc1fa03", CLIENT, true),
+            ]
+        );
+        assert!(
+            review
+                .facts_to_confirm
+                .iter()
+                .all(|f| f.game_id.as_deref() == Some(game.as_str()))
+        );
+
+        // Two confirmed in this game, on the launcher and GameAssembly.dll, and one in the
+        // other. The refuted, stale, and replaced ones are in no count.
+        assert_eq!(overview.current_targets, 4);
+        assert_eq!(overview.confirmed_facts, 3);
+        assert_eq!(overview.target_facts, 6);
+        assert_eq!(overview.stale_facts, 2);
+        assert_eq!(
+            overview.target_facts,
+            overview.confirmed_facts + review.facts_to_confirm.len()
+        );
+        assert_eq!(overview.review_count, review_total(&review));
+
+        // The brief of each game shows as many, and the listed ones among them.
+        let games = memory_games(dir).unwrap();
+        let mut in_briefs = 0;
+        for summary in &games {
+            let brief = memory_game_brief(dir, &summary.id, None, None, None).unwrap();
+            assert_eq!(brief.facts_omitted, 0, "{}", brief.text);
+            assert_eq!(brief.facts_included - brief.stale_included, summary.facts);
+            in_briefs += summary.facts;
+            for fact in &review.facts_to_confirm {
+                let here = fact.game_id.as_deref() == Some(summary.id.as_str());
+                assert_eq!(brief.text.contains(&fact.value), here, "{}", brief.text);
+            }
+        }
+        assert_eq!(in_briefs, overview.target_facts);
+    }
+
+    #[test]
+    fn counts_follow_a_patch_and_count_a_shared_build_once() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        let game = seed_modules(dir);
+        let count = || {
+            let o = memory_overview(dir).unwrap();
+            let listed = memory_review(dir).unwrap().facts_to_confirm.len();
+            (o.current_targets, o.target_facts, o.confirmed_facts, listed)
+        };
+        assert_eq!(count(), (4, 6, 3, 3));
+
+        // The other game ships the same launcher.
+        let games = memory_games(dir).unwrap();
+        let other = games.iter().find(|g| g.id != game).unwrap();
+        memory_assign_target(dir, &LAUNCHER.repeat(32), &other.id).unwrap();
+        let games = memory_games(dir).unwrap();
+        assert_eq!(games.iter().map(|g| g.facts).sum::<usize>(), 7);
+        assert_eq!(count(), (4, 6, 3, 3));
+
+        // A stale confirmed fact is no longer one of the confirmed.
+        let store = SqliteStore::open(dir.join(MEMORY_DB)).unwrap();
+        let launcher = store
+            .re_facts(&LAUNCHER.repeat(32), None, None, 10)
+            .unwrap();
+        memory_fact_update(dir, "re", launcher[0].id, "stale").unwrap();
+        assert_eq!(count(), (4, 5, 2, 3));
+
+        // A patch to one module takes its facts out and leaves the other modules alone.
+        store
+            .re_upsert_target_linked(
+                &game_target(&"c2".repeat(32), "C:\\Games\\Demo\\client.dll"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(count(), (4, 4, 2, 2));
     }
 }
