@@ -14,7 +14,7 @@ pub use roots::{
     read_string, read_value_at, resolve_address, write_at,
 };
 pub use snapshot::{
-    Change, DiffFilter, DiffResult, NoChange, Snapshot, SnapshotRegion, diff, snapshot,
+    Change, DiffFilter, DiffResult, LaunchMatch, NoChange, Snapshot, SnapshotRegion, diff, snapshot,
 };
 pub use trace::{TraceOutcome, WriteSite, trace_writer_with_ce};
 pub use value::{DecodedValue, decode, encode, parse_path_offsets};

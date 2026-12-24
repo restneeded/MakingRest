@@ -6,6 +6,7 @@ use clap::{Args, Subcommand};
 use makingrest_access::roots::{MemoryAccess, module_at};
 use makingrest_access::{DiffFilter, Snapshot, decode, parse_path_offsets};
 use makingrest_static::signature::find_all;
+use makingrest_target::PinnedProcess;
 use makingrest_wbcore::address::AddressRef;
 use makingrest_wbcore::ids::{ValueType, parse_u64_any};
 use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
@@ -722,10 +723,17 @@ fn scan(args: MemScanArgs) -> Result<ExitCode, TypedFailure> {
 
 fn snap(args: MemSnapArgs) -> Result<ExitCode, TypedFailure> {
     let path = common::snapshot_path(&args.tag)?;
-    let (pid, root) = args.target.open()?;
+    let pid = common::resolve_pid(args.target.pid, args.target.session)?;
+    // Held from before the root opens until the capture ends, so the start time is that
+    // of the process being read. A DMA pid is on the other machine, where this one cannot
+    // look it up.
+    let process = (common::root_kind(&args.target.root)? != "dma")
+        .then(|| PinnedProcess::open(pid).ok())
+        .flatten();
+    let root = common::open_root(&args.target.root, pid, args.target.dma_root.as_deref())?;
     let session = common::load_session().ok().flatten();
     let binary_id = session.and_then(|s| s.binary.map(|b| b.sha256));
-    let snapshot = makingrest_access::snapshot(
+    let mut snapshot = makingrest_access::snapshot(
         root.as_ref(),
         &args.tag,
         binary_id,
@@ -733,11 +741,13 @@ fn snap(args: MemSnapArgs) -> Result<ExitCode, TypedFailure> {
         args.max_region_bytes,
         args.max_total_bytes,
     )?;
+    snapshot.process_start_time = process.as_ref().and_then(PinnedProcess::start_time);
     snapshot.save(&path)?;
     common::print_json(&json!({
         "ok": true,
         "tag": args.tag,
         "pid": pid,
+        "process_start_time": snapshot.process_start_time,
         "path": path,
         "regions": snapshot.regions.len(),
         "bytes": snapshot.bytes,
@@ -762,6 +772,7 @@ fn diff(args: MemDiffArgs) -> Result<ExitCode, TypedFailure> {
         "empty": result.changes.is_empty(),
         "before": args.before,
         "after": args.after,
+        "warning": result.launch.warning(),
         "result": result,
     }))?;
     Ok(ExitCode::SUCCESS)

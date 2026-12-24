@@ -1,6 +1,6 @@
 use makingrest_access::driver::{DriverConfig, DriverIo, DriverRoot};
 use makingrest_access::roots::{MemoryAccess, ModuleInfo, Region, RootInfo};
-use makingrest_access::snapshot::{DiffFilter, Snapshot, diff, snapshot};
+use makingrest_access::snapshot::{DiffFilter, LaunchMatch, Snapshot, diff, snapshot};
 use makingrest_access::value::{decode, encode};
 use makingrest_wbcore::ids::ValueType;
 use std::collections::HashMap;
@@ -206,6 +206,50 @@ fn snapshot_diff_rejects_cross_target_schema_and_module_identity() {
     other_module.modules[0].base += 0x1000;
     let err = diff(&before, &other_module, &DiffFilter::default()).unwrap_err();
     assert_eq!(err.code, "SnapshotModuleMismatch");
+}
+
+#[test]
+fn snapshot_diff_tells_launches_apart_and_never_assumes_an_unknown_one_matches() {
+    let root = FakeRoot {
+        base: 0x3000,
+        data: Arc::new(Mutex::new(vec![0u8; 32])),
+        modules: vec![],
+    };
+    let taken = |start_time: Option<u64>| {
+        let mut snap = snapshot(&root, "s", Some("abc".into()), None, 1024, 4096).unwrap();
+        snap.process_start_time = start_time;
+        snap
+    };
+    let compare = |before: &Snapshot, after: &Snapshot| diff(before, after, &DiffFilter::default());
+
+    let same = compare(&taken(Some(100)), &taken(Some(100))).unwrap();
+    assert_eq!(same.launch, LaunchMatch::Verified);
+    assert!(same.launch.warning().is_none());
+
+    // Same pid and binary, but the process started at another time.
+    let err = compare(&taken(Some(100)), &taken(Some(200))).unwrap_err();
+    assert_eq!(err.code, "SnapshotLaunchMismatch");
+
+    // A file written before start times were recorded still loads and compares.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.json");
+    taken(None).save(&path).unwrap();
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("process_start_time")
+    );
+    let old = Snapshot::load(&path).unwrap();
+    assert_eq!(old.process_start_time, None);
+    let new = taken(Some(100));
+    for (before, after) in [(&old, &new), (&new, &old), (&old, &old)] {
+        let result = compare(before, after).unwrap();
+        assert_eq!(result.launch, LaunchMatch::Unverified);
+        assert!(result.launch.warning().is_some());
+    }
+
+    new.save(&path).unwrap();
+    assert_eq!(Snapshot::load(&path).unwrap(), new);
 }
 
 struct MockDriverIo {

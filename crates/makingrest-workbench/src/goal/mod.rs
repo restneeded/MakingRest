@@ -74,6 +74,7 @@ pub fn run(args: GoalArgs) -> Result<ExitCode, TypedFailure> {
             let mut deltas: HashMap<AddressRef, i64> = HashMap::new();
             let mut changes = Vec::new();
             let mut diff_summary = Value::Null;
+            let mut unverified = "";
             if let (Some(before_tag), Some(after_tag)) = (before.as_deref(), after.as_deref()) {
                 let before_snapshot = Snapshot::load(&common::snapshot_path(before_tag)?)?;
                 let after_snapshot = Snapshot::load(&common::snapshot_path(after_tag)?)?;
@@ -91,9 +92,14 @@ pub fn run(args: GoalArgs) -> Result<ExitCode, TypedFailure> {
                         deltas.insert(reference, change.delta);
                     }
                 }
+                if result.launch.warning().is_some() {
+                    unverified = " (launch unverified)";
+                }
                 diff_summary = json!({
                     "before": before_tag,
                     "after": after_tag,
+                    "launch": result.launch,
+                    "warning": result.launch.warning(),
                     "changes": changes.len(),
                     "regions_scanned": result.regions_scanned,
                     "bytes_compared": result.bytes_compared,
@@ -126,7 +132,7 @@ pub fn run(args: GoalArgs) -> Result<ExitCode, TypedFailure> {
                     bound: false,
                     address: vec![reference],
                     evidence: vec![format!(
-                        "snapshot-diff:{}->{} delta={}",
+                        "snapshot-diff:{}->{} delta={}{unverified}",
                         before.as_deref().unwrap_or_default(),
                         after.as_deref().unwrap_or_default(),
                         change.delta
