@@ -383,8 +383,9 @@ struct ResumeArgs {
     api_key_env: Option<String>,
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Step limit for this resumed session. It starts counting again from the resume,
-    /// and the new limit is saved with the run. Without it the run keeps its stored limit.
+    /// New step limit for the whole run, counting the steps already used. It is saved with
+    /// the run. Needed when the run has used up its stored limit; without it the run keeps
+    /// that limit.
     #[arg(long)]
     max_steps: Option<u32>,
     /// New time budget for the whole run, counting the time already spent.
@@ -442,7 +443,8 @@ struct SayArgs {
     /// Model to continue with when the run has to be continued.
     #[arg(long)]
     model: Option<String>,
-    /// Step limit for the continued session.
+    /// New step limit for the whole run when the message continues it, counting the steps
+    /// already used. Needed when the run has used up its limit.
     #[arg(long)]
     max_steps: Option<u32>,
     #[arg(long)]

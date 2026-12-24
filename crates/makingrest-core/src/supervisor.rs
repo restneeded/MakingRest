@@ -1696,9 +1696,6 @@ struct Supervisor<'a> {
     /// Set when the last check verdict was reused instead of run. See checkmemo.
     check_reused: std::cell::Cell<bool>,
     steps: u32,
-    /// The step count when this session began. The step budget counts only the steps
-    /// taken since then, so a resumed run gets a fresh budget.
-    session_step_base: u32,
     tool_calls: u32,
     session_start: Instant,
     prior_elapsed: Duration,
@@ -1946,10 +1943,9 @@ pub fn start_run(
 /// Continues a run from its event log and the task store. Tool calls that never got a
 /// result are answered as interrupted, every check is run again (including ones that had
 /// passed, since the kill may have landed mid change), and the model picks up where the
-/// conversation left off. `max_steps` and `max_wall_secs` replace the stored budget when
-/// given, and the new step limit is saved with the run. The step budget counts only the
-/// steps of this resumed session, so a run that stopped at its step limit can continue.
-/// The time budget counts the whole run.
+/// conversation left off. `max_steps` and `max_wall_secs` replace the stored budgets when
+/// given, and either new limit is saved with the run. Both budgets count the whole run,
+/// so a run that exhausted one needs a larger limit to do more work after a resume.
 pub fn resume_run(
     services: Services<'_>,
     run_id: &str,
@@ -2013,9 +2009,8 @@ pub fn resume_run(
     let replayed = replay(events, &sup.system);
     sup.messages = replayed.messages;
     sup.steps = replayed.steps;
-    sup.session_step_base = replayed.steps;
-    if max_steps.is_some() || derived {
-        // Keep the new limit for later resumes too.
+    if max_steps.is_some() || max_wall_secs.is_some() || derived {
+        // Keep new limits for later resumes too.
         let stored = serde_json::to_value(&sup.contract)
             .map_err(|e| SupervisorError::Setup(e.to_string()))?;
         sup.tasks.save_contract(run_id, &stored)?;
@@ -2310,7 +2305,6 @@ impl<'a> Supervisor<'a> {
             step_learned: false,
             check_reused: std::cell::Cell::new(false),
             steps: 0,
-            session_step_base: 0,
             tool_calls: 0,
             session_start: Instant::now(),
             prior_elapsed: Duration::ZERO,
@@ -2377,12 +2371,6 @@ impl<'a> Supervisor<'a> {
 
     fn elapsed(&self) -> Duration {
         self.prior_elapsed + self.session_start.elapsed()
-    }
-
-    /// Time spent since this session began. The time limit counts only this, like the
-    /// step budget, so a resumed run gets its full time again instead of ending at once.
-    fn session_elapsed(&self) -> Duration {
-        self.session_start.elapsed()
     }
 
     fn max_wall(&self) -> Duration {
@@ -3498,12 +3486,10 @@ impl<'a> Supervisor<'a> {
             if self.stop_requested() {
                 return Ok(Self::stopped());
             }
-            if self.steps.saturating_sub(self.session_step_base) >= self.contract.max_steps
-                && !self.check_in()?
-            {
+            if self.steps >= self.contract.max_steps && !self.check_in()? {
                 return Ok(Outcome::StepBudgetExhausted);
             }
-            if self.session_elapsed() >= self.max_wall() {
+            if self.elapsed() >= self.max_wall() {
                 return Ok(Outcome::WallClockExhausted);
             }
             // Compact first, so a message taken now goes into the new conversation rather
@@ -4172,7 +4158,7 @@ impl<'a> Supervisor<'a> {
         }
         self.refused_handoff = None;
         self.state.vague_streak = 0;
-        let remaining = self.max_wall().saturating_sub(self.session_elapsed());
+        let remaining = self.max_wall().saturating_sub(self.elapsed());
         if remaining.is_zero() {
             self.answer(
                 step,
@@ -4574,7 +4560,7 @@ impl<'a> Supervisor<'a> {
             self.answer(step, call, false, &problem, json!({}))?;
             return Ok(None);
         }
-        let remaining = self.max_wall().saturating_sub(self.session_elapsed());
+        let remaining = self.max_wall().saturating_sub(self.elapsed());
         if remaining.is_zero() {
             self.answer(
                 step,
@@ -4819,7 +4805,7 @@ impl<'a> Supervisor<'a> {
             }
             // Each executor has the time left as its own limit. A minute past the
             // planner's budget, one that is still going is stuck, and is asked to stop.
-            let overdue = self.session_elapsed() > self.max_wall() + Duration::from_secs(60);
+            let overdue = self.elapsed() > self.max_wall() + Duration::from_secs(60);
             if !stopped && (overdue || self.stop_requested()) {
                 stopped = true;
                 for child in children.iter_mut() {
@@ -8170,11 +8156,9 @@ impl<'a> Supervisor<'a> {
             .clamp(1, delegate::MAX_HANDOFF_STEPS)
     }
 
-    /// Steps left in this session's budget.
+    /// Steps left in the whole run's budget.
     fn steps_left(&self) -> u32 {
-        self.contract
-            .max_steps
-            .saturating_sub(self.steps.saturating_sub(self.session_step_base))
+        self.contract.max_steps.saturating_sub(self.steps)
     }
 
     /// Tells the model when three quarters of the step budget is used and when three
@@ -8231,7 +8215,7 @@ impl<'a> Supervisor<'a> {
             self.state.first_budget = self.contract.max_steps;
         }
         let fallback = (self.state.first_budget / 2).max(delegate::MIN_CHECK_IN_STEPS);
-        let used = self.steps.saturating_sub(self.session_step_base);
+        let used = self.steps;
         let why = format!(
             "The executor has used the {used} steps you gave it for this task{}. Check in on it: decide whether it can keep going on its own. Start your reply with CONTINUE and the number of steps it gets next, such as CONTINUE 20, or with STOP. With CONTINUE, say in a sentence or two what it should finish next; it gets at least {}, and without a number {fallback}. With STOP, say why: its run ends, and you get its report to hand out the rest as narrower work.",
             match self.state.check_ins {
@@ -11430,6 +11414,15 @@ mod tests {
 
     impl Harness {
         fn resume(&mut self, model: &mut FakeModel, max_steps: Option<u32>) -> SupervisedReport {
+            self.resume_with_limits(model, max_steps, None)
+        }
+
+        fn resume_with_limits(
+            &mut self,
+            model: &mut FakeModel,
+            max_steps: Option<u32>,
+            max_wall_secs: Option<u64>,
+        ) -> SupervisedReport {
             let events = self.log.events().to_vec();
             let services = Services {
                 model,
@@ -11446,12 +11439,20 @@ mod tests {
                 planner: None,
                 launcher: None,
             };
-            resume_run(services, "run-1", &events, settings(), max_steps, None).unwrap()
+            resume_run(
+                services,
+                "run-1",
+                &events,
+                settings(),
+                max_steps,
+                max_wall_secs,
+            )
+            .unwrap()
         }
     }
 
     #[test]
-    fn a_resumed_run_gets_a_fresh_step_budget() {
+    fn repeated_resumes_keep_the_whole_run_step_budget() {
         let mut h = Harness::new();
         let mut contract = GoalContract::new("keep going", 2, 600);
         contract.add_command(file_exists_check(), 0);
@@ -11460,27 +11461,30 @@ mod tests {
         assert_eq!(first.outcome, Outcome::StepBudgetExhausted);
         assert_eq!(first.steps, 2);
 
-        // Resuming without a new limit continues for two more steps, not zero.
+        // Resuming at the exhausted limit does no more work.
         let mut model = script(writes(10));
         let second = h.resume(&mut model, None);
         assert_eq!(second.outcome, Outcome::StepBudgetExhausted);
-        assert_eq!(second.steps, 4);
+        assert_eq!(second.steps, 2);
 
-        // A new limit applies to the resumed session and is saved with the run.
+        // A larger whole-run limit allows only the one remaining step and is saved.
         let mut model = script(writes(10));
-        let third = h.resume(&mut model, Some(3));
+        let third = h.resume_with_limits(&mut model, Some(3), Some(700));
         assert_eq!(third.outcome, Outcome::StepBudgetExhausted);
-        assert_eq!(third.steps, 7);
-        assert_eq!(h.tasks.run("run-1").unwrap().unwrap().contract.max_steps, 3);
+        assert_eq!(third.steps, 3);
+        let stored = h.tasks.run("run-1").unwrap().unwrap().contract;
+        assert_eq!(stored.max_steps, 3);
+        assert_eq!(stored.max_wall_secs, 700);
 
-        // The saved limit is used by the next resume.
+        // Another resume uses the saved, now exhausted limit again.
         let mut model = script(writes(10));
         let fourth = h.resume(&mut model, None);
-        assert_eq!(fourth.steps, 10);
+        assert_eq!(fourth.outcome, Outcome::StepBudgetExhausted);
+        assert_eq!(fourth.steps, 3);
     }
 
     #[test]
-    fn a_resumed_run_gets_its_time_limit_again() {
+    fn a_resumed_run_keeps_its_whole_run_time_limit() {
         let mut h = Harness::new();
         let mut contract = GoalContract::new("keep going", 2, 600);
         contract.add_command(file_exists_check(), 0);
@@ -11510,10 +11514,10 @@ mod tests {
             planner: None,
             launcher: None,
         };
-        let second = resume_run(services, "run-1", &events, settings(), None, None).unwrap();
-        // It works on for its two steps instead of ending at once on the time limit.
-        assert_eq!(second.outcome, Outcome::StepBudgetExhausted);
-        assert_eq!(second.steps, 4);
+        let second = resume_run(services, "run-1", &events, settings(), Some(3), None).unwrap();
+        // Time already spent still counts, so the exhausted time limit ends it at once.
+        assert_eq!(second.outcome, Outcome::WallClockExhausted);
+        assert_eq!(second.steps, 2);
     }
 
     impl Harness {
@@ -12393,7 +12397,7 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("also write notes.txt"))
         );
-        // The step budget is fresh for the follow up.
+        // The whole-run step count includes the earlier session.
         assert_eq!(second.steps, 3);
     }
 
@@ -12474,7 +12478,7 @@ mod tests {
     #[test]
     fn tokens_are_counted_and_survive_a_resume() {
         let mut h = Harness::new();
-        let mut contract = GoalContract::new("count", 2, 600);
+        let mut contract = GoalContract::new("count", 4, 600);
         contract.add_command(file_exists_check(), 0);
         let mut model = script(json!([
             {"usage": {"prompt_tokens": 1000, "completion_tokens": 50, "cached_tokens": 300},
@@ -12485,7 +12489,7 @@ mod tests {
         let mut s = settings();
         s.context_window = Some(400_000);
         let first = h.start(&mut model, contract, s.clone());
-        assert_eq!(first.outcome, Outcome::StepBudgetExhausted);
+        assert!(matches!(first.outcome, Outcome::ModelFailed { .. }));
 
         let stats = crate::usage::stats_from_events(h.log.events());
         assert_eq!(stats.totals.input, 2200);
@@ -12505,9 +12509,9 @@ mod tests {
             {"usage": {"prompt_tokens": 500, "completion_tokens": 10},
              "tool_calls": [{"name": "write_file", "arguments": {"path": "c.txt", "content": "x"}}]},
         ]));
-        // The script runs out after one more reply, which ends the session.
+        // One more reply is counted before the remaining whole-run step is used up.
         let second = h.try_resume(&mut model, s).unwrap();
-        assert!(matches!(second.outcome, Outcome::ModelFailed { .. }));
+        assert_eq!(second.outcome, Outcome::StepBudgetExhausted);
         let after = crate::usage::stats_from_events(h.log.events());
         assert_eq!(after.totals.input, 2700);
         let last = h

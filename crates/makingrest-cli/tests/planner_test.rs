@@ -145,7 +145,7 @@ fn a_planner_hands_off_two_steps_across_a_resume() {
 
     let run_id = only_run_id(state.path());
     let resumed = makingrest(
-        &["resume", "--run", &run_id, "--max-steps", "5"],
+        &["resume", "--run", &run_id, "--max-steps", "6"],
         state.path(),
     );
     assert!(resumed.status.success(), "{}", shown(&resumed));
@@ -294,7 +294,7 @@ fn a_stopped_run_resumes_with_the_executor_it_was_changed_to() {
     fs::remove_file(run_dir.join("executor_model.request")).unwrap();
 
     let resumed = makingrest(
-        &["resume", "--run", &run_id, "--max-steps", "5"],
+        &["resume", "--run", &run_id, "--max-steps", "6"],
         state.path(),
     );
     assert!(resumed.status.success(), "{}", shown(&resumed));
