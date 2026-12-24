@@ -1,14 +1,33 @@
 # Memory v2 results
 
-This file records what memory v2 measured at the end of the memory v2 work, against the [starting baseline](memory-v2-baseline.md). Every number comes from a test that runs in `cargo test --workspace` with the fake model, on Windows 11 with PowerShell 5.1. On Linux and macOS the shell commands in the scenarios are shorter, so token counts are a little lower.
+What [memory v2](memory-v2.md) measured, against the code before it. Every number comes from a test in `cargo test --workspace` with a fake model, on Windows 11 with PowerShell 5.1. Shell commands are shorter on Linux and macOS, so token counts there are a little lower.
 
 ## How it was measured
 
-1. The A/B report is `memory_on_versus_off_on_the_learn_then_avoid_scenarios` in `crates/makingrest-core/tests/memory_eval.rs`. Run it with `cargo test -p makingrest-core --test memory_eval -- --nocapture` to print the table.
-2. Each scenario runs twice on the same project, each run in a fresh folder. Memory off is what `[memory] enabled = false` gives a run: an empty store of its own, and no capture, scan, or curation. Memory on runs once with `curate = "rules"` and once with the default `curate = "balanced"`.
-3. The scenarios are driven by `ReactiveModel`, which reacts to what is in its request. Scenario 1 is the build trap from the baseline: the build fails until `ready.flag` exists, and the build says so. Scenario 2 is the config key: the model sets the wrong key, the check fails without naming the right one, and the model admits "I was wrong, the config key is `max_steps`". So the lesson can only come from the self admission.
-4. Tokens are estimated at one per four characters. The fake model counts only the message text as input. A provider also bills the tool definitions sent with every request, so the table shows both, and the memory share both ways.
-5. `repeat_rate` with memory on comes from the store, as `makingrest memory stats` computes it. With memory off the store knows nothing, so a repeat is counted when a failure in run 2 has the same fingerprint as one in run 1.
+1. The A/B report is `memory_on_versus_off_on_the_learn_then_avoid_scenarios`. Print the table with `cargo test -p makingrest-core --test memory_eval -- --nocapture`.
+2. Each scenario runs twice on the same project, each run in a fresh folder. Memory off is what `[memory] enabled = false` gives a run. Memory on runs with `curate = "rules"` and with the default `curate = "balanced"`.
+3. In the build trap, the build fails until `ready.flag` exists and says so. In the config key scenario, the model sets the wrong key, the check fails without naming the right one, and only the model's own admission does.
+4. Tokens are estimated at one per four characters. A provider also bills the tool definitions sent with every request, so the table shows both.
+5. With memory off, a repeat is a failure in run 2 with the same fingerprint as one in run 1.
+
+## Baseline
+
+The build trap on the code before memory v2, which `learn_then_avoid_baseline` still compares against:
+
+| | Run 1 | Run 2 |
+| :--- | ---: | ---: |
+| Steps | 5 | 4 |
+| Hit the trap | yes | no |
+| Memory tokens, start | 91 | 497 |
+| Memory tokens, step | 153 | 538 |
+| Memory tokens, total | 244 | 1,035 |
+| Injections | 2 | 3 |
+| Input tokens (estimated) | 2,926 | 5,490 |
+| Memory share of input tokens | 8.3% | 18.9% |
+
+It already avoided the trap, but showed all five records in the store where one line would have done, and showed some twice.
+
+Two counting rules date from then. Failures at step 0 are left out of `repeat_rate`, because the checks that run before the first step fail only because the goal is not met yet. A stuck consult that finds nothing counts its one line in the event's tokens, but has no row in `injections`.
 
 ## Memory on versus off
 
@@ -29,23 +48,19 @@ This file records what memory v2 measured at the end of the memory v2 work, agai
 
 What the table shows:
 
-1. With memory off, the second run walks into the same trap and takes the same steps. `repeat_rate` is 1.
-2. With memory on, the second run of both scenarios avoids the trap. `repeat_rate` is 0. The build trap saves one step, and the config key run finishes in 2 steps instead of 5.
-3. Memory pays for itself. Counting what a provider bills, run 2 of the build trap reads 6,123 tokens with memory against 6,789 without it, and run 2 of the config key reads 3,094 against 6,866. The test asserts that run 2 with memory reads fewer tokens than without it.
-4. The memory share target of 5 percent is met on the build trap when tool definitions are counted (4.0%), and missed on the config key (7.5%). Counting messages only, as the baseline did, it is missed on both (8.7% and 16.2%). The config key run is only 2 steps long. About 230 tokens are what one lesson costs to carry, and that is a large share of a tiny total. The test prints the share and asserts a ceiling of 300 memory tokens per second run instead. See open question 1 below.
-5. Balanced curation sends one reflection call at run end in three of the four runs, for 626 to 839 tokens, and in these scenarios the reply changes nothing. Rules only spend nothing and reach the same result. See open question 2 below.
-
-Against the baseline, run 2 of the build trap now injects 246 memory tokens, down from 1,035 at the start and 406 after the retrieval work. Its share of message tokens fell from 18.9% to 8.7%. Run 1 injected 244 tokens at the start and now injects none, because nothing memory could show it was new to the model.
+1. With memory off, run 2 walks into the same trap. With memory on it avoids it: the build trap saves one step, and the config key run takes 2 steps instead of 5.
+2. Memory pays for itself. Counting what a provider bills, run 2 of the build trap reads 6,123 tokens with memory against 6,789 without, and run 2 of the config key 3,094 against 6,866.
+3. The 5 percent share target is met only on the build trap, with tool definitions counted (4.0%). One lesson costs about 230 tokens, a large share of a run of 2 to 5 steps, so the test asserts a ceiling of 300 memory tokens for run 2 instead.
+4. Balanced curation spent 626 to 839 tokens in three of the four runs and changed nothing here. The fake model's reply is a fixed no op, so this says nothing about a real model's reflection. The default stays `balanced`.
+5. Against the baseline, run 2 of the build trap injects 246 memory tokens, down from 1,035.
 
 ## Tuning
 
-The design's thresholds were starting values. The evaluation fitted them to two kinds of logged data: the injection events and records of the scenario runs, and a sweep over the golden corpus.
-
 ### What the scenario logs showed, and what changed
 
-1. **Echoed advice.** A step briefing is retrieved with the words of the action about to run, so it found records whose advice was that same action. Before writing `ready.flag`, run 2 was shown three records that all said "write `ready.flag`", 160 tokens. Before the build it was then shown two more saying the same thing, which the model had done one step earlier. Worse, the cross check counted the action as following that advice, so those records earned "helped" credit for nothing. Pre action briefings now leave out advice whose action names the action about to run, or one that already worked in the run's recent steps. Warnings, forbid lines, exact matches, and facts stay. This is `without_echoes` in `crates/makingrest-core/src/memory_glue.rs`.
-2. **The diversity rule compared hashes.** The rule that skips a record too much like one already chosen compared canonical keys, but a canonical key is a SHA 256 hash. Two different records always looked about 0 percent alike, so the rule only ever cut exact canonical duplicates. The earlier retrieval test passed because its two records differed only by stop words. The rule now compares trigger and action text. In the scenario logs, a lesson and a win that both said "when the build fails, write `ready.flag`" are 0.79 alike and are now cut at 0.7.
-3. **Forbid lines repeated every step.** Forbid lines were exempt from the rule that skips a record shown in the last 10 steps, so in the config key scenario one forbid line was shown three steps running, 290 tokens. The runtime already refuses the forbidden action with the record named, so the line now follows the repeat rule like any other. It still skips the card and learned checks.
+1. **Echoed advice.** Step briefings found records whose advice was the action about to run, and credited them as helpful for nothing. They now leave out advice that names that action, or one that already worked in the run's recent steps. This is `without_echoes` in `crates/makingrest-core/src/memory_glue.rs`.
+2. **The diversity rule compared hashes.** Canonical keys are SHA-256 hashes, so two different records always looked unlike. The rule now compares trigger and action text.
+3. **Forbid lines repeated every step.** They now follow the rule that skips a record shown in the last 10 steps. The runtime refuses the forbidden action either way.
 
 ### The golden corpus sweep
 
@@ -62,11 +77,11 @@ The design's thresholds were starting values. The evaluation fitted them to two 
 
 The floor stays at 0.15 and the diversity cut stays at 0.7. A higher floor lifts precision on this corpus. But path relevance is 0.2 times confidence, so above 0.15 a record found only by its path globs would need a confidence of 1.0 to be shown, and the first touch of a path would bring nothing. At 0.30 a fresh record at confidence 0.5 or below that matches in full is hidden too. The test fails if any setting that keeps recall and both probes beats the default's precision.
 
-The noise column does not move with the floor. An off topic query that shares one word with one record still gets that record about 1.5 times per query. That is the BM25 normalization question carried from the retrieval work: scores are normalized against the best match of each query, so a single shared word scores as if it were a full match. See note 3 below.
+The noise column does not move with the floor. See open question 2.
 
 ### Thresholds not changed
 
-Too little logged data exists to move the curation thresholds: 0.8 and 0.6 for Jaccard, the 6.0 weight trigger, and the caps. These scenarios merge nothing near those lines. The sweep harness (`RetrievalTuning` and `SqliteStore::with_tuning`) is there to fit retrieval again once real runs have logged injections and feedback.
+Too little logged data exists to move the curation thresholds: 0.8 and 0.6 for Jaccard, the 6.0 weight trigger, and the caps. `RetrievalTuning` and `SqliteStore::with_tuning` are there to fit retrieval again once real runs have logged enough.
 
 ## Targets
 
@@ -84,11 +99,10 @@ Too little logged data exists to move the curation thresholds: 0.8 and 0.6 for J
 
 ## The embedding term
 
-`Embedder` is a trait in `crates/makingrest-memory/src/retrieve.rs`, and nothing implements it. When a host attaches one, it adds `0.2 * cosine` to the relevance of records the other sources found, and nothing else changes. It never finds records on its own, so no vector store is needed. The config accepts only `embeddings = "off"`. The tests are in `crates/makingrest-memory/tests/adapters.rs`.
+`Embedder` is a trait in `crates/makingrest-memory/src/retrieve.rs`, and nothing implements it. A host that attaches one adds `0.2 * cosine` to the relevance of records the other sources found. It never finds records on its own. The config accepts only `embeddings = "off"`.
 
-## Notes on the numbers
+## Open questions
 
-1. The 5 percent memory share target is hard to meet on runs of two to five steps, where carrying one lesson costs a share of a tiny total. Should the target apply only past a minimum run length, or count billed input including tool definitions?
-2. Balanced curation spent 626 to 839 tokens per run on a reflection that changed nothing here. The design left the choice between `balanced` and `rules` to these numbers. On these scenarios `rules` reaches the same result for nothing. The fake model's reply is a fixed no op, so this says nothing about what a real model's reflection is worth. The default stays `balanced`, as the brief decided.
-3. BM25 normalization: keep scores relative to each query's best match, or blend in how much of the query a record covers? The sweep shows 1.5 noise records per off topic query at every floor. A coverage term would also lower the score of long goal queries, so it needs its own corpus first.
-4. Some redundancy is left, and it comes from capture, not retrieval. The v1 paths (the lesson written when a failure is fixed, and the debrief lesson for a check that passed) still write records directly, so they do not go through tier 1 and do not merge with the v2 win for the same fix. In the build trap, three records say "write `ready.flag` and `done.txt` to pass the check". Routing those writes through the candidate pipeline would remove most of what run 2 still injects.
+1. Should the memory share target apply only past a minimum run length, or count billed input?
+2. Scores are relative to each query's best match, so an off topic query that shares one word still gets about 1.5 records at every floor. A term for how much of the query a record covers would help, but would also lower long goal queries, so it needs its own corpus first.
+3. The lesson written when a failure is fixed, and the debrief lesson for a passed check, are written directly and do not merge with the win for the same fix. In the build trap three records say the same thing. Sending those writes through the candidates would remove most of what run 2 still injects.

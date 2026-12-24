@@ -17,4 +17,5 @@ MakingRest registry state, disables unrelated autorun scripts, and loads
 documented in `payload/data/cheat-engine/bridge-readme.txt` on the
 `makingrest-ce-bridge` pipe. `bin/lua/json.lua` retains its embedded MIT notice.
 
-The upstream patch surface and detection vectors are listed in `docs/bundle.md` §8.
+What the patch changes and what can still be detected are listed in `docs/bundle.md`,
+"Cheat Engine fork".
