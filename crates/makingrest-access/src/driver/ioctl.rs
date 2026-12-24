@@ -43,6 +43,7 @@ pub struct DeviceIo {
     handle: windows::Win32::Foundation::HANDLE,
     device: String,
     service: String,
+    pid: u32,
 }
 
 #[cfg(windows)]
@@ -50,7 +51,7 @@ unsafe impl Send for DeviceIo {}
 
 #[cfg(windows)]
 impl DeviceIo {
-    pub fn open(device: &str, service: String) -> WbResult<Self> {
+    pub fn open(device: &str, service: String, pid: u32) -> WbResult<Self> {
         use windows::Win32::Foundation::GENERIC_READ;
         use windows::Win32::Storage::FileSystem::{
             CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -72,6 +73,7 @@ impl DeviceIo {
                 handle,
                 device: device.to_string(),
                 service,
+                pid,
             }),
             Err(e) => {
                 let code = (e.code().0 as u32) & 0xFFFF;
@@ -95,6 +97,16 @@ impl DeviceIo {
                 }
             }
         }
+    }
+
+    fn request(&self, address: u64, len: usize) -> Result<DriverRequest, String> {
+        let length = u32::try_from(len)
+            .map_err(|_| format!("{len} bytes is too large for one driver request"))?;
+        Ok(DriverRequest {
+            address,
+            length,
+            pid: self.pid,
+        })
     }
 
     fn ioctl(&self, code: u32, input: &[u8], output: Option<&mut [u8]>) -> WbResult<u32> {
@@ -143,11 +155,7 @@ impl Drop for DeviceIo {
 #[cfg(windows)]
 impl DriverIo for DeviceIo {
     fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>, String> {
-        let req = DriverRequest {
-            address: addr,
-            length: len as u32,
-            pid: 0,
-        };
+        let req = self.request(addr, len)?;
         let mut out = vec![0u8; len];
         let got = self
             .ioctl(IOCTL_MAKINGREST_READ, &req.to_bytes(), Some(&mut out))
@@ -160,11 +168,7 @@ impl DriverIo for DeviceIo {
     }
 
     fn write(&self, addr: u64, bytes: &[u8]) -> Result<(), String> {
-        let req = DriverRequest {
-            address: addr,
-            length: bytes.len() as u32,
-            pid: 0,
-        };
+        let req = self.request(addr, bytes.len())?;
         let mut input = req.to_bytes().to_vec();
         input.extend_from_slice(bytes);
         self.ioctl(IOCTL_MAKINGREST_WRITE, &input, None)
@@ -205,6 +209,25 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
             0x1234
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn device_requests_use_the_selected_pid() {
+        let io = DeviceIo {
+            handle: windows::Win32::Foundation::HANDLE::default(),
+            device: r"\\.\test".into(),
+            service: "test".into(),
+            pid: 0x1234_5678,
+        };
+        #[cfg(target_pointer_width = "64")]
+        assert!(io.request(0x140001000, u32::MAX as usize + 1).is_err());
+        let request = io.request(0x140001000, 4).unwrap();
+        assert_eq!(request.pid, 0x1234_5678);
+        assert_eq!(
+            u32::from_le_bytes(request.to_bytes()[12..16].try_into().unwrap()),
+            0x1234_5678
         );
     }
 }
