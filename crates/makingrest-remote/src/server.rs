@@ -241,6 +241,20 @@ impl Staging {
             Some(dir) => self.safe_rel(dir)?,
             None => self.root.clone(),
         };
+        // A staged file arrives without the execute bit that Unix needs.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).map_err(
+                |e| {
+                    TypedFailure::new(
+                        "LaunchFailed",
+                        format!("could not make `{rel}` executable: {e}"),
+                        "check the staging folder is writable",
+                    )
+                },
+            )?;
+        }
         let child = std::process::Command::new(&exe)
             .args(args)
             .current_dir(&cwd)

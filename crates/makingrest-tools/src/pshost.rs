@@ -571,9 +571,12 @@ mod tests {
             dir.path(),
         );
         let out = shell("\"[$env:MR_LEFT] $((Get-Location).Path)\"", dir.path());
+        let (left, at) = out.stdout.trim().split_once(' ').unwrap();
+        assert_eq!(left, "[]", "{out:?}");
+        // The temp folder can be spelled short, as `RUNNER~1`, on one side only.
         assert_eq!(
-            out.stdout.trim(),
-            format!("[] {}", dir.path().display()),
+            std::fs::canonicalize(at).unwrap(),
+            std::fs::canonicalize(dir.path()).unwrap(),
             "{out:?}"
         );
         // A variable the host had at the start keeps its value.
