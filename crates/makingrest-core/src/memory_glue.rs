@@ -1056,7 +1056,13 @@ pub(crate) fn memory_note(
         "failure" => RecordKind::Failure,
         "preference" => RecordKind::Preference,
         "decision" => RecordKind::Decision,
-        _ => return Ok(refused(step, "kind", usage)),
+        _ => {
+            return Ok(refused(
+                step,
+                "kind",
+                &format!("{usage}. Received kind `{kind_text}`"),
+            ));
+        }
     };
     #[derive(Clone, Copy, PartialEq)]
     enum NoteScope {
@@ -1089,7 +1095,13 @@ pub(crate) fn memory_note(
         None => None,
         Some(t) => match Topic::parse(t) {
             Some(t) => Some(t),
-            None => return Ok(refused(step, "topic", usage)),
+            None => {
+                return Ok(refused(
+                    step,
+                    "topic",
+                    &format!("{usage}. Received topic `{t}`"),
+                ));
+            }
         },
     };
     if let Some(tool) = state.copies_a_source(text) {
@@ -1796,6 +1808,47 @@ mod tests {
                     carried.tokens()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_refused_note_lists_the_valid_values_and_echoes_the_bad_one() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let mut state = CaptureState::default();
+        let mut ctx = Ctx {
+            store: &mut store,
+            run_id: "r1",
+            project_id: Some("p1"),
+            game_id: None,
+            target_hash: None,
+            step: 1,
+            seq: 1,
+            switches: MemoryCapture::default(),
+        };
+        for (args, reason, received) in [
+            (
+                json!({"kind": "rumor", "text": "x"}),
+                "kind",
+                "Received kind `rumor`",
+            ),
+            (
+                json!({"kind": "fact", "topic": "offsets", "text": "x"}),
+                "topic",
+                "Received topic `offsets`",
+            ),
+        ] {
+            let (ok, reply, data) = memory_note(&mut state, &mut ctx, &args).unwrap();
+            assert!(!ok);
+            assert_eq!(data["reason"], reason);
+            assert!(reply.ends_with(received), "{reply}");
+            assert!(
+                reply.contains("lesson, fact, failure, preference, decision, or scratch"),
+                "{reply}"
+            );
+            assert!(
+                reply.contains("command, layout, convention, gotcha, decision, preference, process, target, engine, anti_cheat, recipe, menu, tooling"),
+                "{reply}"
+            );
         }
     }
 

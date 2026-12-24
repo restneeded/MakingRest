@@ -121,6 +121,7 @@ pub fn describe(profile: &ToolProfile) -> String {
     );
     let notes = profile.notes.join(" ");
     text.push_str(&clip_chars(&notes, 900));
+    text.push_str(" To read code in a local binary, drop the `static` workbench call and call the analysis tool directly: for `static disasm` use `re_decompile` with view `assembly`; for `static xrefs` use `re_decompile` with view `callers`; to check a byte signature use `re_search` with kind `bytes`. Keep `static sig make` only to store a signature in the binary database.");
     text.push_str(" Example: `mem scan --type u32 --value 100 --root process`. Use `shell` for files, scripts, and raw helper fallback.");
     text
 }
@@ -375,6 +376,21 @@ mod tests {
             dotnet.contains("dnSpyEx") || dotnet.contains("C#"),
             "{dotnet}"
         );
+    }
+
+    #[test]
+    fn the_description_names_the_analysis_tool_for_each_static_command() {
+        for mode in [Mode::External, Mode::Internal, Mode::Dma] {
+            let text = describe(&profile(mode));
+            for expected in [
+                "drop the `static` workbench call",
+                "for `static disasm` use `re_decompile` with view `assembly`",
+                "for `static xrefs` use `re_decompile` with view `callers`",
+                "to check a byte signature use `re_search` with kind `bytes`",
+            ] {
+                assert!(text.contains(expected), "missing {expected}: {text}");
+            }
+        }
     }
 
     #[test]

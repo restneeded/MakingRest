@@ -171,6 +171,48 @@ fn resolve_target_rva(pe: &Pe, text: &str, index: Option<&GhidraIndex>) -> Resul
     ))
 }
 
+fn decompile_error(pe: &Pe, rva: u64, e: TypedFailure) -> String {
+    if e.code == "NoFunctionAtRva" {
+        decompile_miss(pe, rva)
+    } else {
+        fail(e)
+    }
+}
+
+/// Why `re_decompile` found nothing at `rva`, with the call to make next.
+fn decompile_miss(pe: &Pe, rva: u64) -> String {
+    let extent = pe
+        .sections
+        .iter()
+        .map(|s| s.rva as u64 + s.virtual_size.max(s.raw_size) as u64)
+        .max()
+        .unwrap_or(0);
+    // `normalize_rva` leaves a VA as it is when no section holds it.
+    let rva = match rva.checked_sub(pe.image_base) {
+        Some(offset) if rva >= extent && offset < extent => offset,
+        _ => rva,
+    };
+    if rva >= extent {
+        return format!(
+            "{rva:#x} is unmapped: it is outside this module, which has image base {:#x} and size {extent:#x}. Next call re_probe to confirm this is the right binary; for an address from a running process, subtract the module's loaded base and pass the RVA",
+            pe.image_base
+        );
+    }
+    match pe.section_of(rva) {
+        None => format!(
+            "rva {rva:#x} is unmapped but in the module: it falls in the headers or a gap between sections, so no code is there. Next call re_inspect with view=sections and pick an address inside an executable section"
+        ),
+        Some(section) if section_executable(section) => format!(
+            "rva {rva:#x} is outside the analysed range: it is mapped in section {}, but Ghidra has no function there. Next call re_decompile with address={rva:#x} and view=assembly to read the instructions",
+            section.name
+        ),
+        Some(section) => format!(
+            "rva {rva:#x} is outside the analysed range: it is mapped in section {}, which holds data, not code. Next call re_decompile with address={rva:#x} and view=callers to find the code that uses it",
+            section.name
+        ),
+    }
+}
+
 /// Ghidra-backed native analysis.
 #[derive(Debug, Clone)]
 pub struct GhidraAnalysis {
@@ -522,7 +564,7 @@ impl LocalAnalysis {
             ));
         }
         let Some(section) = pe.section_of(start_rva) else {
-            return Err(format!("rva {start_rva:#x} is not inside a section"));
+            return Err(decompile_miss(pe, start_rva));
         };
         let start_off = start_rva - section.rva as u64;
         if start_off >= section.raw_size as u64 {
@@ -845,7 +887,10 @@ impl DirectAnalysis {
         match req.view.as_str() {
             "pseudocode" => {
                 let ghidra = self.ghidra_required()?;
-                let func = ghidra.decompile(&req.path, rva)?;
+                let func = ghidra
+                    .session
+                    .decompile(&req.path, rva)
+                    .map_err(|e| decompile_error(pe, rva, e))?;
                 Ok(json!({
                     "function": func.name,
                     "address": hex_num(va),
@@ -934,7 +979,11 @@ impl DirectAnalysis {
                 if let Some(ghidra) = &self.ghidra
                     && !cancel()
                 {
-                    match ghidra.decompile(&req.path, rva) {
+                    match ghidra
+                        .session
+                        .decompile(&req.path, rva)
+                        .map_err(|e| decompile_error(pe, rva, e))
+                    {
                         Ok(func) => {
                             used_ghidra = true;
                             for (i, target) in func.callees.iter().enumerate() {
@@ -1646,5 +1695,113 @@ mod tests {
         };
         let err = engine.trace(&no_trace, &never).unwrap_err();
         assert!(err.contains("Ghidra"), "{err}");
+    }
+
+    fn miss_request(path: &Path, address: u64, view: &str) -> DecompileRequest {
+        DecompileRequest {
+            path: path.to_path_buf(),
+            address: Some(address),
+            function: None,
+            view: view.into(),
+            limit: None,
+        }
+    }
+
+    #[test]
+    fn decompile_misses_say_where_the_address_is_and_what_to_call_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("game.exe");
+        std::fs::write(&exe, tiny_pe(false)).unwrap();
+        let engine = local_only();
+        let miss = |address| {
+            engine
+                .decompile(&miss_request(&exe, address, "assembly"), &never)
+                .unwrap_err()
+        };
+
+        let unmapped = miss(0x7ff6_1234_1000);
+        assert!(unmapped.contains("outside this module"), "{unmapped}");
+        assert!(unmapped.contains("Next call re_probe"), "{unmapped}");
+        for address in [0x500, 0x1_4000_0500] {
+            let gap = miss(address);
+            assert!(
+                gap.contains("rva 0x500 is unmapped but in the module"),
+                "{gap}"
+            );
+            assert!(
+                gap.contains("Next call re_inspect with view=sections"),
+                "{gap}"
+            );
+        }
+
+        let mut pe = Pe::open(&exe).unwrap();
+        let code = decompile_miss(&pe, 0x1020);
+        assert!(code.contains("outside the analysed range"), "{code}");
+        assert!(
+            code.contains("Next call re_decompile with address=0x1020 and view=assembly"),
+            "{code}"
+        );
+        pe.sections[0].characteristics = 0x4000_0040;
+        let data = decompile_miss(&pe, 0x1020);
+        assert!(data.contains("outside the analysed range"), "{data}");
+        assert!(data.contains("view=callers"), "{data}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_ghidra_export_without_the_function_reports_the_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("game.exe");
+        std::fs::write(&exe, tiny_pe(false)).unwrap();
+        let headless = dir.path().join("headless.bat");
+        // The export path is the tenth argument, one past what a batch file can name.
+        std::fs::write(
+            &headless,
+            "@echo off\r\nshift\r\n>%9 echo {\"functions\":[]}\r\n",
+        )
+        .unwrap();
+        let sha = makingrest_wbcore::BinaryId::of_file(&exe).unwrap().0;
+        let work = dir.path().join("cache").join("ghidra-v2").join(&sha);
+        std::fs::create_dir_all(work.join("project")).unwrap();
+        let version = makingrest_static::ghidra::GHIDRA_CACHE_VERSION;
+        std::fs::write(
+            work.join("functions.json"),
+            json!({"cache_version": version, "functions": []}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            work.join("meta.json"),
+            json!({"cache_version": version, "program": "game.exe", "sha256": sha, "binary_len": 0, "imported_at": 0})
+                .to_string(),
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(30);
+        let session = GhidraSession::new(
+            makingrest_static::GhidraTool {
+                headless,
+                java_home: None,
+                script_dir: dir.path().to_path_buf(),
+            },
+            dir.path().join("cache"),
+            timeout,
+            timeout,
+            timeout,
+        );
+        let engine = DirectAnalysis::with_parts(
+            AnalysisTools::default(),
+            Some(GhidraAnalysis::new(Arc::new(session))),
+            DotnetAnalysis::new(None, std::env::temp_dir(), Duration::from_secs(1)),
+        );
+        for (address, expected) in [
+            (0x7ff6_1234_1000, "outside this module"),
+            (0x500, "unmapped but in the module"),
+            (0x1020, "outside the analysed range"),
+        ] {
+            let err = engine
+                .decompile(&miss_request(&exe, address, "pseudocode"), &never)
+                .unwrap_err();
+            assert!(err.contains(expected), "{err}");
+            assert!(err.contains("Next call re_"), "{err}");
+        }
     }
 }

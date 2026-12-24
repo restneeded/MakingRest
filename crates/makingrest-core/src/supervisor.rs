@@ -804,7 +804,7 @@ const PLANNER_KEEPS: &[&str] = &[
 ];
 
 /// The shell tool as the planner is offered it.
-const PLANNER_SHELL: &str = "Run a command that only reads, to look at the project and check executors' work: ls, cat, rg, git status, git diff, git log, and the like. A command that writes, builds, installs, or runs the project is refused: hand that work to an executor.";
+const PLANNER_SHELL: &str = "Run a command that only reads, to look at the project and check executors' work: Get-Content, Select-String, git status, git diff, git log, and the like. A command that writes, builds, installs, or runs the project is refused: hand that work to an executor.";
 
 /// Refused hands-on calls since the planner's last handoff before it is reminded, in
 /// full, of what it is for.
@@ -822,7 +822,7 @@ const STUCK_CHECK_INS: u32 = 2;
 fn runtime_specs(with_checks: bool) -> Vec<ToolSpec> {
     let mut specs = vec![ToolSpec {
         name: NOTE_TOOL.into(),
-        description: "Save a note to long term memory, such as a fix that worked, a fact about this project or machine, a cheat fact about the active game (offset, signature, engine, anti-cheat), a build/launch/verify recipe step, or something that does not work. Notes start as claims and gain or lose confidence as later steps agree or disagree with them.".into(),
+        description: "Save a note to long term memory, such as a fix that worked, a fact about this project or machine, a cheat fact about the active game (offset, signature, engine, anti-cheat), a build/launch/verify recipe step, or something that does not work. Notes start as claims and gain or lose confidence as later steps agree or disagree with them. Valid `kind` values: lesson, fact, failure, preference, decision. Valid `topic` values: command, layout, convention, gotcha, decision, preference, process, target, engine, anti_cheat, recipe, menu, tooling.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -5784,7 +5784,7 @@ impl<'a> Supervisor<'a> {
                 format!("`{}` is not one of your tools", call.name)
             };
             let content = format!(
-                "refused: {what}. You are the planner and never do hands-on work; every such call is refused. Hand it to an executor: {}. Your own tools only plan, read, and check: update_plan, read_file, the shell for commands that only read (ls, cat, rg, git status, git diff, git log), verify, memory, web research, and finish.",
+                "refused: {what}. You are the planner and never do hands-on work; every such call is refused. Hand it to an executor: {}. Your own tools only plan, read, and check: update_plan, read_file, the shell for commands that only read (Get-Content, Select-String, git status, git diff, git log), verify, memory, web research, and finish.",
                 self.handoff_tools()
             );
             if self.state.hands_on_refused >= HANDS_ON_REMINDER {
@@ -8849,6 +8849,11 @@ mod tests {
                 "{said}"
             );
             assert!(said.contains("Hand it to an executor: delegate"), "{said}");
+            assert!(
+                said.contains("only read (Get-Content, Select-String, git status"),
+                "{said}"
+            );
+            assert!(!said.contains("rg,"), "{said}");
         }
         assert!(
             results[3]["content"]
@@ -8876,6 +8881,10 @@ mod tests {
             .description;
         assert!(
             shell.starts_with("Run a command that only reads"),
+            "{shell}"
+        );
+        assert!(
+            shell.contains("Get-Content, Select-String,") && !shell.contains("rg,"),
             "{shell}"
         );
         let names = tool_names(&planner, 0);
@@ -9658,6 +9667,22 @@ mod tests {
             }
         );
         assert!(h.events(EventKind::Verification).is_empty());
+    }
+
+    #[test]
+    fn the_memory_note_description_lists_every_valid_kind_and_topic() {
+        let specs = runtime_specs(false);
+        let note = specs.iter().find(|s| s.name == NOTE_TOOL).unwrap();
+        for field in ["kind", "topic"] {
+            let values: Vec<&str> = note.parameters["properties"][field]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let listed = format!("Valid `{field}` values: {}.", values.join(", "));
+            assert!(note.description.contains(&listed), "{}", note.description);
+        }
     }
 
     #[test]

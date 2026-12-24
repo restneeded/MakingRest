@@ -104,6 +104,19 @@ pub enum SigCmd {
     },
 }
 
+const DISASM_REPLACEMENT: &str = "`re_decompile` with view `assembly`";
+const XREFS_REPLACEMENT: &str = "`re_decompile` with view `callers`";
+const SIGNATURE_REPLACEMENT: &str = "`re_search` with kind `bytes`";
+
+fn drop_for(replacement: &str) -> String {
+    format!("or drop this workbench call and use {replacement}")
+}
+
+fn name_replacement(mut failure: TypedFailure, replacement: &str) -> TypedFailure {
+    failure.fix = format!("{}; {}", failure.fix, drop_for(replacement));
+    failure
+}
+
 pub fn run(cmd: StaticCmd) -> Result<ExitCode, TypedFailure> {
     match cmd {
         StaticCmd::Inspect { binary, die } => inspect_cmd(&binary, die),
@@ -112,13 +125,15 @@ pub fn run(cmd: StaticCmd) -> Result<ExitCode, TypedFailure> {
             module,
             rva,
             len,
-        } => disasm_cmd(&binary, module.as_deref(), &rva, len),
+        } => disasm_cmd(&binary, module.as_deref(), &rva, len)
+            .map_err(|e| name_replacement(e, DISASM_REPLACEMENT)),
         StaticCmd::Xrefs {
             binary,
             module,
             to,
             ghidra_export,
-        } => xrefs_cmd(&binary, module.as_deref(), &to, ghidra_export.as_deref()),
+        } => xrefs_cmd(&binary, module.as_deref(), &to, ghidra_export.as_deref())
+            .map_err(|e| name_replacement(e, XREFS_REPLACEMENT)),
         StaticCmd::Decompile {
             binary,
             module,
@@ -132,7 +147,9 @@ pub fn run(cmd: StaticCmd) -> Result<ExitCode, TypedFailure> {
             ghidra_export.as_deref(),
             timeout.as_deref(),
         ),
-        StaticCmd::Sig { action } => sig_cmd(action),
+        StaticCmd::Sig { action } => {
+            sig_cmd(action).map_err(|e| name_replacement(e, SIGNATURE_REPLACEMENT))
+        }
     }
 }
 
@@ -276,7 +293,7 @@ fn xrefs_cmd(
         "from": module.map(|m| format!("{m}+0x{target_rva:x}")).unwrap_or_else(|| format!("0x{target_rva:x}")),
         "count": xrefs.len(),
         "xrefs": xrefs,
-        "hint": if xrefs.is_empty() { Some("no direct references found; the value may be written via a computed pointer (use trace-writer) or the binary is stripped") } else { None },
+        "hint": xrefs.is_empty().then(|| format!("no direct references found; the value may be written via a computed pointer (use trace-writer) or the binary is stripped; {}", drop_for(XREFS_REPLACEMENT))),
     }))?;
     Ok(ExitCode::SUCCESS)
 }
@@ -480,6 +497,54 @@ fn sig_cmd(action: SigCmd) -> Result<ExitCode, TypedFailure> {
                 "matches": 1,
             }))?;
             Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failure(cmd: StaticCmd) -> TypedFailure {
+        run(cmd).unwrap_err()
+    }
+
+    #[test]
+    fn failures_name_the_analysis_tool_that_replaces_the_command() {
+        let missing = PathBuf::from("no-such-binary.exe");
+        let disasm = failure(StaticCmd::Disasm {
+            binary: missing.clone(),
+            module: None,
+            rva: "0x1000".into(),
+            len: 16,
+        });
+        let xrefs = failure(StaticCmd::Xrefs {
+            binary: missing.clone(),
+            module: None,
+            to: "0x1000".into(),
+            ghidra_export: None,
+        });
+        let signature = failure(StaticCmd::Sig {
+            action: SigCmd::Make {
+                binary: missing,
+                module: None,
+                at: "0x1000".into(),
+                len: 16,
+                no_wildcard: false,
+                name: None,
+            },
+        });
+        for (failure, replacement) in [
+            (disasm, "`re_decompile` with view `assembly`"),
+            (xrefs, "`re_decompile` with view `callers`"),
+            (signature, "`re_search` with kind `bytes`"),
+        ] {
+            assert!(
+                failure
+                    .fix
+                    .ends_with(&format!("drop this workbench call and use {replacement}")),
+                "{failure:?}"
+            );
         }
     }
 }
