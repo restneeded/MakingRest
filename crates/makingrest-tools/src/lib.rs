@@ -5,13 +5,17 @@
 //! `github` (see the `git` and `github` modules), the reverse engineering tools (see the
 //! `re` module), and the profile-aware workbench helper tool (see `workbench`).
 //!
-//! The file tools only accept paths inside the run's working directory. In a linked git
-//! worktree, an absolute path into the main working tree means the same file in the
+//! File writes and edits only accept paths inside the run's working directory. In a linked
+//! git worktree, an absolute path into the main working tree means the same file in the
 //! worktree (see `paths`). That check is lexical: it resolves `.` and `..` but does not
-//! follow symbolic links. The shell tool is not sandboxed. It runs with the user's own
-//! permissions, starting in the working directory, so point runs at a directory you are
-//! willing to let it change. No tool changes MakingRest's own state folder: writes there
-//! are refused, and so are commands that name it and do more than read (see `state`).
+//! follow symbolic links. Reads also accept absolute paths into the selected game's folder,
+//! the current run's folder, and MakingRest's payload, and its key-free config file. There
+//! links are followed, so one that leads out of those folders is refused.
+//!
+//! The shell tool is not sandboxed. It runs with the user's own permissions, starting in
+//! the working directory, so point runs at a directory you are willing to let it change.
+//! No tool changes MakingRest's own state folder: writes there are refused, and so are
+//! commands that name it and do more than read (see `state`).
 
 mod failure;
 mod files;
@@ -86,7 +90,11 @@ pub struct ToolContext {
     pub only_in: Vec<String>,
     /// Helper context for the `workbench` tool when the run has workbench enabled.
     pub workbench: Option<WorkbenchToolContext>,
-    /// The current run's data folder, whose event log says which step the run is in.
+    /// The selected game's install folder. The file tools read it and never change it, even
+    /// when it is kept inside `workdir`. The one exception is a project kept inside the
+    /// game's folder, whose own files stay writable.
+    pub game_dir: Option<PathBuf>,
+    /// The current run's data folder, including its pinned workbench menu template.
     pub run_dir: Option<PathBuf>,
     /// MakingRest's state folder, which holds goals.db and every run's data. Tools may read
     /// it and never change it. Without it, the folder is told from `run_dir`.
@@ -109,6 +117,7 @@ impl ToolContext {
             keep_out: Vec::new(),
             only_in: Vec::new(),
             workbench: None,
+            game_dir: None,
             run_dir: None,
             state_dir: None,
             steps: StepHistory::default(),
@@ -377,6 +386,72 @@ pub fn resolve_in_workdir(workdir: &Path, requested: &str) -> Result<PathBuf, St
         .ok_or_else(|| format!("path `{requested}` is outside the working directory"))
 }
 
+/// Resolves a path for the tools that read. Besides the working directory they reach the
+/// selected game's folder, the current run's folder, MakingRest's bundled payload, and its
+/// key-free config file, each by an absolute path. Writes and edits keep to
+/// `resolve_in_workdir`.
+///
+/// The game's and the run's folders may themselves be inside the main working tree. They
+/// are shared, not copied into a worktree, so files in them are read where they are.
+/// Outside the working directory links are followed: what counts is where a path leads.
+pub fn resolve_read_path(
+    workdir: &Path,
+    game_dir: Option<&Path>,
+    run_dir: Option<&Path>,
+    requested: &str,
+) -> Result<PathBuf, String> {
+    let located = resolve_in_workdir(workdir, requested);
+    // A relative path starts at the working directory, and is refused when it climbs out.
+    if !Path::new(requested).has_root() {
+        return located;
+    }
+    let path = paths::as_given(workdir, requested);
+    // The worktree's copy is the one to read, unless only the original exists.
+    let original = match &located {
+        Ok(used) if paths::key(used) == paths::key(&path) => return located,
+        Ok(copy) => !copy.exists() && path.exists(),
+        Err(_) => true,
+    };
+    // A shared folder kept inside the project, and not the project folder itself.
+    let in_project = |dir: &Path| {
+        dir.to_str()
+            .and_then(|dir| paths::locate(workdir, dir))
+            .is_some_and(|dir| !paths::is_inside(&dir, workdir))
+    };
+    let shared = [game_dir, run_dir]
+        .into_iter()
+        .flatten()
+        .any(|dir| state::leads_into(dir, &path) && (original || in_project(dir)));
+    if shared || (original && is_installed(&path)) {
+        return Ok(path);
+    }
+    located
+}
+
+/// Whether `path` is in MakingRest's bundled payload, or is a config file it reads.
+fn is_installed(path: &Path) -> bool {
+    let root = makingrest_payload::root::env_root()
+        .or_else(makingrest_payload::root::exe_root)
+        .unwrap_or_else(makingrest_payload::root::default_install_root);
+    if state::leads_into(&root.join("payload"), path) {
+        return true;
+    }
+    let from_env = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let home = from_env("MAKINGREST_HOME").map(|home| home.join("config.toml"));
+    [
+        Some(root.join("config.toml")),
+        from_env(makingrest_models::config::CONFIG_ENV),
+        home,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|config| paths::key(&state::absolute(&config)) == paths::key(path))
+}
+
 pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     normalize(path)
 }
@@ -445,6 +520,54 @@ mod tests {
         assert!(!blank.names().contains(&"github"));
         let with = Toolbox::standard().with_git(true, Some("t".into()), false);
         assert!(with.names().contains(&"github"));
+    }
+
+    #[test]
+    fn reads_allow_only_the_payload_and_config_outside_the_workdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        unsafe { std::env::set_var("MAKINGREST_ROOT", dir.path()) };
+        let template = dir.path().join("payload/templates/external/main.cpp");
+        let config = dir.path().join("config.toml");
+        assert_eq!(
+            resolve_read_path(&work, None, None, template.to_str().unwrap()).unwrap(),
+            template
+        );
+        assert_eq!(
+            resolve_read_path(&work, None, None, config.to_str().unwrap()).unwrap(),
+            config
+        );
+        let outside = dir.path().join("other.txt");
+        assert!(resolve_read_path(&work, None, None, outside.to_str().unwrap()).is_err());
+        let game = dir.path().join("game");
+        let client = game.join("bin/client.dll");
+        assert_eq!(
+            resolve_read_path(&work, Some(&game), None, client.to_str().unwrap()).unwrap(),
+            client
+        );
+        assert!(resolve_read_path(&work, Some(&game), None, outside.to_str().unwrap()).is_err());
+        let run = dir.path().join("run");
+        let menu = run.join("workbench/menu.json");
+        assert_eq!(
+            resolve_read_path(&work, None, Some(&run), menu.to_str().unwrap()).unwrap(),
+            menu
+        );
+        assert!(resolve_read_path(&work, None, Some(&run), outside.to_str().unwrap()).is_err());
+        assert!(resolve_in_workdir(&work, template.to_str().unwrap()).is_err());
+        if cfg!(windows) {
+            let shouted = template.to_str().unwrap().to_uppercase();
+            assert!(resolve_read_path(&work, None, None, &shouted).is_ok());
+        }
+        // Only the working directory is reached by a relative path, and `..` is resolved.
+        for path in ["../game/a.txt", "../../game/a.txt", "../run/a.txt"] {
+            assert!(resolve_read_path(&work, Some(&game), Some(&run), path).is_err());
+        }
+        let climbs = game.join("../other.txt");
+        assert!(resolve_read_path(&work, Some(&game), None, climbs.to_str().unwrap()).is_err());
+        // An unset folder reaches nothing.
+        let unset = Some(Path::new(""));
+        assert!(resolve_read_path(&work, unset, unset, outside.to_str().unwrap()).is_err());
+        unsafe { std::env::remove_var("MAKINGREST_ROOT") };
     }
 
     #[test]

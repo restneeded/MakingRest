@@ -260,17 +260,18 @@ fn a_file_in_use_is_a_retryable_envelope() {
 fn step_errors_are_envelopes() {
     let (dir, mut ctx) = folder();
     let run = dir.path().join("run");
+    let game = dir.path().join("game");
     ctx.workdir = dir.path().join("work");
-    let built = ctx.workdir.join("target");
-    for path in [&run, &built] {
+    for path in [&run, &game, &ctx.workdir] {
         fs::create_dir_all(path).unwrap();
     }
-    let unread = built.join("settings.ini");
+    let unread = game.join("settings.ini");
     fs::write(&unread, "fov=90\n").unwrap();
     fs::write(ctx.workdir.join("gone.txt"), "x\n").unwrap();
     let log = json!({"seq": 0, "at_ms": 0, "kind": "model_message", "data": {"step": 2}});
     fs::write(run.join("events.jsonl"), format!("{log}\n")).unwrap();
     ctx.run_dir = Some(run);
+    ctx.game_dir = Some(game);
     let tools = Toolbox::standard();
     assert!(tools.call(&ctx, "read_file", r#"{"path": "gone.txt"}"#).ok);
     fs::remove_file(ctx.workdir.join("gone.txt")).unwrap();

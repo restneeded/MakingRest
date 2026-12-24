@@ -2,9 +2,9 @@
 //! owns it, and what an input or output error means for the next call.
 
 use crate::failure::ToolFailure;
-use crate::paths::as_given;
+use crate::paths::{as_given, locate};
 use crate::state::{self, StateGuard};
-use crate::{ToolContext, resolve_in_workdir, string_arg};
+use crate::{ToolContext, resolve_in_workdir, resolve_read_path, string_arg};
 use serde_json::Value;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -28,8 +28,9 @@ pub(crate) fn in_workdir(ctx: &ToolContext, requested: &str) -> Result<PathBuf, 
 }
 
 /// A path a tool may change: one in the working directory, and not in MakingRest's own
-/// state folder. The path is judged as it was given too, so one that names the state
-/// folder is refused rather than rewritten to a copy of it in the run's worktree.
+/// state folder or the selected game's. The path is judged as it was given too, so one that
+/// names the state folder is refused rather than rewritten to a copy of it in the run's
+/// worktree.
 pub(crate) fn writable(ctx: &ToolContext, requested: &str) -> Result<PathBuf, ToolFailure> {
     let path = in_workdir(ctx, requested);
     if !requested.trim().is_empty()
@@ -39,7 +40,31 @@ pub(crate) fn writable(ctx: &ToolContext, requested: &str) -> Result<PathBuf, To
     {
         return Err(state_failure(&guard, &format!("`{requested}` is inside")));
     }
-    path
+    let path = path?;
+    if in_game(ctx, &path) {
+        return Err(ToolFailure::new(
+            "GameReadOnly",
+            format!("`{requested}` is in the selected game's folder, which is only read"),
+            "write to another folder of the working directory; copy a game file there to change it",
+        ));
+    }
+    Ok(path)
+}
+
+/// Whether `path` is in the selected game's folder, or in a worktree's copy of it, which
+/// would be merged back into it. A project kept inside the game's folder is not part of it.
+fn in_game(ctx: &ToolContext, path: &Path) -> bool {
+    let Some(game) = ctx.game_dir.as_deref() else {
+        return false;
+    };
+    let copy = game.to_str().and_then(|dir| locate(&ctx.workdir, dir));
+    let holds = |path: &Path| {
+        state::leads_into(game, path)
+            || copy
+                .as_deref()
+                .is_some_and(|dir| state::leads_into(dir, path))
+    };
+    holds(path) && !holds(&ctx.workdir)
 }
 
 /// Refuses a shell command that could change MakingRest's state folder.
@@ -52,9 +77,21 @@ pub(crate) fn state_failure(guard: &StateGuard, what: &str) -> ToolFailure {
     ToolFailure::new("StateProtected", guard.refusal(what), state::FIX)
 }
 
-/// A path a tool may read.
+/// A path a tool may read. See `resolve_read_path`.
 pub(crate) fn readable(ctx: &ToolContext, requested: &str) -> Result<PathBuf, ToolFailure> {
-    in_workdir(ctx, requested)
+    resolve_read_path(
+        &ctx.workdir,
+        ctx.game_dir.as_deref(),
+        ctx.run_dir.as_deref(),
+        requested,
+    )
+    .map_err(|message| {
+        misplaced(
+            requested,
+            message,
+            "use a path relative to the working directory, or an absolute path into it, the selected game's folder, this run's folder, or MakingRest's payload; links that lead out of those are not followed",
+        )
+    })
 }
 
 fn misplaced(requested: &str, message: String, fix: &str) -> ToolFailure {

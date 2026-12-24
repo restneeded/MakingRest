@@ -149,6 +149,8 @@ pub struct ExecutorLaunch {
     /// same mode, game, pinned menu template, and tool profile.
     pub workbench_mode: Option<makingrest_wbcore::Mode>,
     pub game_id: Option<String>,
+    /// The selected game's install folder, shared read-only across worktrees.
+    pub game_dir: Option<PathBuf>,
     pub menu_template: Option<String>,
     pub profile: Option<makingrest_wbcore::ToolProfile>,
     /// The planner's compaction limit in tokens, so a limit set for this run alone

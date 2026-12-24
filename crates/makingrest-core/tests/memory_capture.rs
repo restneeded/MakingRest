@@ -41,6 +41,7 @@ fn settings(project: &str, memory: MemoryCapture) -> SupervisorSettings {
         run_dir: None,
         workbench: None,
         game_id: None,
+        game_dir: None,
         binary_db: None,
     }
 }

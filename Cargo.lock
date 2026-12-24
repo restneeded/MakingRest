@@ -2447,6 +2447,7 @@ name = "makingrest-tools"
 version = "1.6.1"
 dependencies = [
  "makingrest-models",
+ "makingrest-payload",
  "makingrest-re",
  "makingrest-wbcore",
  "regex",

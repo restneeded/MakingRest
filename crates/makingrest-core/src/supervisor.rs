@@ -235,6 +235,9 @@ pub struct SupervisorSettings {
     /// auto-detect from the first probed target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_id: Option<String>,
+    /// The selected game's install folder, readable by every planner and executor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_dir: Option<PathBuf>,
     /// Path to binary.db for the target memory read model. Not stored; the caller sets
     /// it from the state folder on every start and resume.
     #[serde(skip)]
@@ -2226,6 +2229,12 @@ impl<'a> Supervisor<'a> {
         }
         specs.extend(runtime_specs(!contract.criteria.is_empty()));
         let mut prompt = system_prompt(&services.ctx.workdir, planner);
+        if let Some(dir) = &settings.game_dir {
+            prompt.push_str(&format!(
+                "\nGame files directory: {}. Every planner and executor may read this folder and its files, but never write there. Use this exact path for game binaries and related files; do not search other drives or folders for the game.\n",
+                dir.display()
+            ));
+        }
         let parallel = specs.iter().any(|s| s.name == parallel::PARALLEL_TOOL);
         if planner {
             // The planner hands desktop work to the executor, so it gets no desktop tools.
@@ -5165,6 +5174,7 @@ impl<'a> Supervisor<'a> {
                             .clone()
                             .or_else(|| self.settings.game_id.clone())
                     },
+                    game_dir: self.settings.game_dir.clone(),
                     menu_template: self
                         .settings
                         .workbench
@@ -10719,6 +10729,41 @@ mod tests {
     }
 
     #[test]
+    fn planners_and_executors_share_read_only_game_files() {
+        let game = tempfile::tempdir().unwrap();
+        let client = game.path().join("bin/client.dll");
+        std::fs::create_dir_all(client.parent().unwrap()).unwrap();
+        std::fs::write(&client, "game bytes").unwrap();
+        let mut h = Harness::new();
+        h.ctx.game_dir = Some(game.path().to_path_buf());
+        let mut s = settings();
+        s.game_dir = Some(game.path().to_path_buf());
+        let mut planner = script(json!([
+            call("read_file", json!({"path": client.to_string_lossy()})),
+            call("finish", json!({"summary": "read the game"})),
+        ]));
+        h.start(
+            &mut planner,
+            GoalContract::new("inspect the selected game", 5, 60),
+            s,
+        );
+        let results = h.events(EventKind::ToolResult);
+        assert!(
+            results[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("game bytes")
+        );
+        let system = planner.requests()[0].messages[0].text();
+        assert!(system.contains("Game files directory:"), "{system}");
+        assert!(
+            system.contains(&game.path().display().to_string()),
+            "{system}"
+        );
+        assert!(system.contains("do not search other drives"), "{system}");
+    }
+
+    #[test]
     fn a_handoff_that_repeats_a_failed_one_is_refused_once() {
         let mut h = Harness::new();
         let contract = GoalContract::new("create done.txt", 30, 600);
@@ -11274,6 +11319,7 @@ mod tests {
             run_dir: None,
             workbench: None,
             game_id: None,
+            game_dir: None,
             binary_db: None,
         }
     }
