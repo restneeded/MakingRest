@@ -538,10 +538,10 @@ export function runView(app: App, id: string): HTMLElement {
     const running = !!s && (s.live || s.status === "running");
     // A run that died mid reply can leave its draft behind.
     steps.showDraft(running ? draft : null);
-    // The planner's Now line is about the planner. While executors work, it says it waits
-    // on them; what each one is doing is on its own chat's Now line.
+    // The planner's Now line is about the planner. While it waits on executors, it says so;
+    // what each one is doing, those in the background too, is on its own chat's Now line.
     const pending = running ? steps.running() : null;
-    const working = steps.working();
+    const working = steps.waitedFor();
     const handingOff = chats.childElementCount > 0 && pending?.executor !== undefined && working.length > 0;
     clear(nowBox, !s ? null : handingOff
       ? h("div.now", h("span.now-dot"), h("span.now-what",

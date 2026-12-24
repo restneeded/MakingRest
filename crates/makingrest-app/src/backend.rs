@@ -896,8 +896,9 @@ fn log_facts(path: &Path) -> LogFacts {
 }
 
 /// The events from before `before` that the part of a run from `before` on needs to be
-/// shown by itself: the newest plan, and for each executor still working at `before`, its
-/// start and newest plan. In order.
+/// shown by itself: the newest plan, for each executor still working at `before`, its
+/// start and newest plan, and the start of each background job that had not ended, which
+/// says whose executors go on when the planner does. In order.
 pub fn run_context(state_dir: &Path, id: &str, before: u64) -> Vec<EventOut> {
     let path = paths::events_path(state_dir, id);
     let _ = log_facts(&path);
@@ -919,6 +920,11 @@ pub fn run_context(state_dir: &Path, id: &str, before: u64) -> Vec<EventOut> {
         events.push(start.clone());
         if let Some(plan) = facts.plan.as_ref().filter(|p| p.seq < before) {
             events.push(plan.clone());
+        }
+    }
+    for job in reader.jobs.values() {
+        if job.start.seq < before && job.ended_seq.is_none_or(|end| end >= before) {
+            events.push(job.start.clone());
         }
     }
     events.sort_by_key(|e| e.seq);
@@ -944,6 +950,8 @@ struct FactsReader {
     /// newest part of a long run needs to be shown without the rest (`run_context`).
     plan: Option<Event>,
     executors: std::collections::BTreeMap<u32, ExecutorFacts>,
+    /// The work handed out in the background, by job id.
+    jobs: std::collections::BTreeMap<String, JobFacts>,
     stamp: Option<(u64, u128)>,
     started: Option<Event>,
     ended: Option<Event>,
@@ -963,12 +971,60 @@ struct ExecutorFacts {
     ended_seq: Option<u64>,
 }
 
+/// A background job. The planner goes on while its executors work.
+struct JobFacts {
+    /// The entry that says it started, without the briefings in it.
+    start: Event,
+    executors: Vec<u32>,
+    ended_seq: Option<u64>,
+}
+
+/// Reads a background job's start or end from a memory event, and takes the executors of
+/// one that ended as ended, logged or not.
+fn note_job(
+    jobs: &mut std::collections::BTreeMap<String, JobFacts>,
+    executors: &mut std::collections::BTreeMap<u32, ExecutorFacts>,
+    event: &Event,
+) {
+    let job = &event.data["job"];
+    match event.data["action"].as_str() {
+        Some("delegate_started") => {
+            let Some(id) = job["id"].as_str() else { return };
+            let numbers = job["executors"].as_array().into_iter().flatten();
+            let numbers = numbers.filter_map(|e| e["number"].as_u64().map(|n| n as u32));
+            let numbers: Vec<u32> = numbers.collect();
+            let mut start = event.clone();
+            if let Some(data) = start.data.as_object_mut() {
+                data.remove("delegations");
+            }
+            jobs.entry(id.to_string()).or_insert(JobFacts {
+                start,
+                executors: numbers,
+                ended_seq: None,
+            });
+        }
+        Some("delegate_ended") => {
+            let Some(facts) = job.as_str().and_then(|id| jobs.get_mut(id)) else {
+                return;
+            };
+            facts.ended_seq.get_or_insert(event.seq);
+            for number in &facts.executors {
+                if let Some(executor) = executors.get_mut(number) {
+                    executor.ended_seq.get_or_insert(event.seq);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 impl FactsReader {
     fn new(path: &Path) -> Self {
         Self {
             tail: makingrest_core::parallel::LogTail::new(path.to_path_buf()),
             plan: None,
             executors: Default::default(),
+            jobs: Default::default(),
             stamp: None,
             started: None,
             ended: None,
@@ -990,7 +1046,7 @@ impl FactsReader {
         let (mut started, mut ended) = (self.started.take(), self.ended.take());
         let (mut steps, mut last_ms) = (self.steps, self.last_ms);
         let usage = &mut self.usage;
-        let (plan, executors) = (&mut self.plan, &mut self.executors);
+        let (plan, executors, jobs) = (&mut self.plan, &mut self.executors, &mut self.jobs);
         self.tail.read_new_each(
             |outer, inner| {
                 if outer == "tool_call" {
@@ -1036,19 +1092,29 @@ impl FactsReader {
                         _ => {}
                     }
                 }
-                // The planner waits while a handoff is out: its next step, a resume, or
-                // the run's end means every executor has stopped, logged or not.
-                if matches!(
-                    event.kind,
-                    EventKind::ModelMessage | EventKind::RunResumed | EventKind::RunEnded
-                ) {
-                    for facts in executors.values_mut() {
-                        if facts.start.is_some() && facts.ended_seq.is_none() {
+                // The planner waits while a handoff is out: its next step or a resume means
+                // every such executor has stopped, logged or not. Those in the background
+                // work on through both, and the run's end ends them too.
+                let run_ended = event.kind == EventKind::RunEnded;
+                if run_ended
+                    || matches!(event.kind, EventKind::ModelMessage | EventKind::RunResumed)
+                {
+                    for (number, facts) in executors.iter_mut() {
+                        if facts.start.is_some()
+                            && facts.ended_seq.is_none()
+                            && (run_ended || !jobs.values().any(|j| j.executors.contains(number)))
+                        {
                             facts.ended_seq = Some(event.seq);
                         }
                     }
                 }
+                if run_ended {
+                    for job in jobs.values_mut() {
+                        job.ended_seq.get_or_insert(event.seq);
+                    }
+                }
                 match event.kind {
+                    EventKind::Memory => note_job(jobs, executors, &event),
                     EventKind::RunStarted if started.is_none() => started = Some(event),
                     EventKind::RunEnded => ended = Some(event),
                     // Resumed since, so how it ended before is no longer how it stands.
@@ -2575,6 +2641,33 @@ mod tests {
         assert_eq!(later, [6]);
         // Nothing comes before the very start.
         assert!(run_context(state, id, 0).is_empty());
+    }
+
+    #[test]
+    fn a_run_opened_partway_brings_along_its_background_executors() {
+        // The run the step view's own tests replay, which also open it with this context.
+        let fixture: Value =
+            serde_json::from_str(include_str!("../ui/src/fixtures/background-run.json")).unwrap();
+        let events = fixture["events"].as_array().unwrap();
+        for opened in fixture["opened"].as_array().unwrap() {
+            let dir = tempfile::tempdir().unwrap();
+            let id = "20261224T103115Z-76e0";
+            let path = paths::events_path(dir.path(), id);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let (before, logged) = (
+                opened["before"].as_u64().unwrap(),
+                opened["logged"].as_u64().unwrap() as usize,
+            );
+            // Read once while the log is shorter, then on from there, as a live run is.
+            let lines: Vec<String> = events.iter().map(|e| format!("{e}\n")).collect();
+            fs::write(&path, lines[..logged / 2].concat()).unwrap();
+            run_context(dir.path(), id, before);
+            fs::write(&path, lines[..logged].concat()).unwrap();
+            let context = run_context(dir.path(), id, before);
+            let seqs: Vec<u64> = context.iter().map(|e| e.seq).collect();
+            assert_eq!(json!(seqs), opened["context"], "{}", opened["why"]);
+            assert!(context.iter().all(|e| e.data["delegations"].is_null()));
+        }
     }
 
     #[test]
