@@ -130,7 +130,7 @@ static const Step kSteps[] = {
      [](const Probe&) { return makingrest_overlay_menu_visible(); }},
 
     {"the pointer over the menu is not enough",
-     [](Probe& p) { g_front = p.unrelated; point_at(p, 40, 75); press(VK_F1); },
+     [](Probe& p) { g_front = p.unrelated; point_at(p, 180, 75); press(VK_F1); },
      [](const Probe& p) {
          return !p.aim && !(GetWindowLongPtrW(p.overlay, GWL_EXSTYLE) & WS_EX_TRANSPARENT);
      }},

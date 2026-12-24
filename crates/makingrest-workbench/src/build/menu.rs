@@ -5,14 +5,21 @@
 //! logical pixels; `draw()` takes an origin and a scale so the overlay can place the menu
 //! over a game at any resolution.
 //!
+//! [`layout`] decides where every part of a widget goes, as the menu builder does. The header
+//! draws the parts itself and gives ImGui only an item with a hidden `##id` label to react to
+//! the pointer, because ImGui's own widgets put their label outside the widget's box.
+//!
 //! A widget with a `bind` name gets a member of that name; the others are named after their
 //! id. Keybinds are `Keybind` members with `is_active()`, buttons get a `consume_<member>()`,
 //! and `reset()`, `save()`, `load()`, and `close()` do what the built-in button actions do.
 
+mod layout;
+
+use layout::{Rect, Rgba, layout_widget, rgba, slider_default, slider_range};
 use makingrest_wbcore::WbResult;
 use makingrest_wbcore::menu::{
-    MENU_KEYS, MenuAction, MenuAlign, MenuKeyMode, MenuTemplate, MenuWidget, MenuWidgetKind,
-    parse_hex_color,
+    MENU_KEYS, MenuAction, MenuAlign, MenuKeyMode, MenuStyle, MenuTemplate, MenuWidget,
+    MenuWidgetKind,
 };
 
 pub const GENERATED_MENU_FILE: &str = "generated-menu.hpp";
@@ -22,6 +29,7 @@ const INCLUDES: &str = r#"#pragma once
 #include <windows.h>
 
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -38,7 +46,146 @@ inline bool& makingrest_overlay_menu_visible(); // in overlay.hpp, included at t
 "#;
 
 /// The part of the header that is the same for every template, after the key table.
-const RUNTIME: &str = r#"inline const char* key_name(int code) {
+const RUNTIME: &str = r#"template <size_t N>
+const char* option_text(const char* const (&options)[N], int index) {
+    return options[index >= 0 && index < static_cast<int>(N) ? index : 0];
+}
+
+// A rectangle on the screen.
+struct Area {
+    ImVec2 p0;
+    ImVec2 p1;
+    float width() const { return p1.x - p0.x; }
+    float height() const { return p1.y - p0.y; }
+};
+
+// Puts the template's logical pixels on the screen.
+struct Canvas {
+    ImVec2 origin;
+    float scale;
+    Area at(float x, float y, float w, float h) const {
+        const ImVec2 p0(origin.x + x * scale, origin.y + y * scale);
+        return {p0, ImVec2(p0.x + w * scale, p0.y + h * scale)};
+    }
+};
+
+inline void draw_fill(const Area& area, ImU32 color, float rounding) {
+    ImGui::GetWindowDrawList()->AddRectFilled(area.p0, area.p1, color, rounding);
+}
+
+// One line of text, cut at the edges of its area. `align` is 0 for left, 0.5 for center, and
+// 1 for right; a text too wide for its area starts at the left.
+inline void draw_text(const Area& area, float align, ImU32 color, const char* text) {
+    const float spare = area.width() - ImGui::CalcTextSize(text).x;
+    const ImVec2 pos(area.p0.x + (spare > 0.0f ? spare * align : 0.0f),
+                     area.p0.y + (area.height() - ImGui::GetTextLineHeight()) * 0.5f);
+    const ImVec4 clip(area.p0.x, area.p0.y, area.p1.x, area.p1.y);
+    ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize(), pos, color, text,
+                                        nullptr, 0.0f, &clip);
+}
+
+// Fills `control` and reacts to the pointer in `hit`. True when it was clicked.
+inline bool draw_button(const char* id, const Area& hit, const Area& control, ImU32 fill, float scale) {
+    draw_fill(control, fill, 3.0f * scale);
+    ImGui::SetCursorScreenPos(hit.p0);
+    const bool clicked = ImGui::InvisibleButton(id, ImVec2(hit.width(), hit.height()),
+                                                ImGuiButtonFlags_EnableNav);
+    if (ImGui::IsItemActive()) {
+        draw_fill(hit, kPressed, 3.0f * scale);
+    } else if (ImGui::IsItemHovered()) {
+        draw_fill(hit, kHovered, 3.0f * scale);
+    }
+    return clicked;
+}
+
+inline void draw_checkbox(const char* id, const Area& hit, const Area& control, bool& value,
+                          ImU32 fill, ImU32 mark, float scale) {
+    if (draw_button(id, hit, control, fill, scale)) value = !value;
+    if (!value) return;
+    draw_fill(control, mark, 3.0f * scale);
+    const auto point = [&](float x, float y) {
+        return ImVec2(control.p0.x + control.width() * x, control.p0.y + control.height() * y);
+    };
+    ImDrawList* draw_list = ImGui::GetWindowDrawList();
+    const float thickness = control.height() * 0.11f;
+    draw_list->AddLine(point(0.27f, 0.52f), point(0.44f, 0.69f), kCheck, thickness);
+    draw_list->AddLine(point(0.44f, 0.69f), point(0.74f, 0.32f), kCheck, thickness);
+}
+
+struct SliderRange {
+    double low;
+    double high;
+    double step;
+    int places; // decimals shown
+};
+
+// The nearest value the slider can stop at. Steps count from `low`, and `high` can always be
+// reached even when it is not on a step.
+inline double snap_slider(double raw, const SliderRange& range) {
+    if (!(range.high > range.low)) return range.low;
+    const double wanted = raw < range.low ? range.low : (raw > range.high ? range.high : raw);
+    if (!(range.step > 0.0)) return wanted;
+    const double on = range.low + std::floor((wanted - range.low) / range.step + 0.5) * range.step;
+    if (on > range.high || range.high - wanted < std::fabs(wanted - on)) return range.high;
+    const double unit = std::pow(10.0, range.places);
+    return std::round(on * unit) / unit + 0.0; // never -0
+}
+
+inline void draw_slider(const char* id, const Area& control, const Area& number, float& value,
+                        const SliderRange& range, ImU32 fill, ImU32 mark, float scale) {
+    draw_button(id, control, control, fill, scale);
+    const float pad = 2.0f * scale;
+    const float room = control.width() > pad * 2.0f ? control.width() - pad * 2.0f : 0.0f;
+    const float grab = room < 12.0f * scale ? room : 12.0f * scale;
+    const float travel = room - grab;
+    if (ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        // The middle of the grab goes to the pointer.
+        const float moved = ImGui::GetMousePos().x - control.p0.x - pad - grab * 0.5f;
+        const double part = !(travel > 0.0f) || moved < 0.0f ? 0.0 : (moved > travel ? 1.0 : moved / travel);
+        value = static_cast<float>(snap_slider(range.low + part * (range.high - range.low), range));
+    }
+    const double part = range.high > range.low ? (value - range.low) / (range.high - range.low) : 0.0;
+    const float x = control.p0.x + pad + travel * static_cast<float>(!(part > 0.0) ? 0.0 : (part > 1.0 ? 1.0 : part));
+    if (control.height() > pad * 2.0f) {
+        draw_fill({ImVec2(x, control.p0.y + pad), ImVec2(x + grab, control.p1.y - pad)}, mark, 2.0f * scale);
+    }
+    char text[64];
+    std::snprintf(text, sizeof(text), "%.*f", range.places, value);
+    draw_text(number, 1.0f, kText, text);
+}
+
+template <size_t N>
+void draw_combo(const char* id, const Area& control, const Area& choice, const Area& arrow,
+                const char* const (&options)[N], int& index, ImU32 fill, ImU32 mark, float scale) {
+    draw_fill(control, fill, 3.0f * scale);
+    draw_text(choice, 0.0f, kText, option_text(options, index));
+    const ImVec2 mid((arrow.p0.x + arrow.p1.x) * 0.5f, (arrow.p0.y + arrow.p1.y) * 0.5f);
+    const float wide = arrow.width() < 14.0f * scale ? arrow.width() * 0.25f : 3.5f * scale;
+    ImGui::GetWindowDrawList()->AddTriangleFilled(ImVec2(mid.x - wide, mid.y - wide * 0.5f),
+                                                  ImVec2(mid.x + wide, mid.y - wide * 0.5f),
+                                                  ImVec2(mid.x, mid.y + wide * 0.5f), mark);
+    // ImGui opens and places the list. The padding makes its box as high as the control.
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, kHovered);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                        ImVec2(8.0f * scale, (control.height() - ImGui::GetFontSize()) * 0.5f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * scale, 5.0f * scale));
+    ImGui::SetCursorScreenPos(control.p0);
+    ImGui::SetNextItemWidth(control.width());
+    const bool open = ImGui::BeginCombo(id, "", ImGuiComboFlags_NoArrowButton);
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+    if (!open) return;
+    for (int i = 0; i < static_cast<int>(N); ++i) {
+        ImGui::PushID(i);
+        if (ImGui::Selectable(options[i], i == index)) index = i;
+        if (i == index) ImGui::SetItemDefaultFocus();
+        ImGui::PopID();
+    }
+    ImGui::EndCombo();
+}
+
+inline const char* key_name(int code) {
     for (const Key& key : kKeys) {
         if (key.code == code) return key.name;
     }
@@ -121,9 +268,10 @@ private:
 };
 
 // Click the field, then press the new key. Escape, or another click on it, keeps the old one.
-inline void draw_keybind(const char* id, const char* label, Keybind& bind, ImVec2 size, float scale) {
+inline void draw_keybind(const char* id, const Area& control, const Area& name, Keybind& bind,
+                         ImU32 fill, float scale) {
     KeyCapture& capture = key_capture();
-    const bool clicked = ImGui::Button(id, size) && bind.mode() != KeyMode::Always;
+    const bool clicked = draw_button(id, control, control, fill, scale) && bind.mode() != KeyMode::Always;
     if (clicked && !is_capturing(bind)) {
         capture.target = &bind;
         capture.frame = ImGui::GetFrameCount();
@@ -147,13 +295,7 @@ inline void draw_keybind(const char* id, const char* label, Keybind& bind, ImVec
     const char* value = is_capturing(bind)                 ? "press a key"
                         : bind.mode() == KeyMode::Always ? "always"
                                                            : key_name(bind.key());
-    const ImVec2 p0 = ImGui::GetItemRectMin();
-    const ImVec2 p1 = ImGui::GetItemRectMax();
-    const float pad = 8.0f * scale;
-    const float y = p0.y + (p1.y - p0.y - ImGui::GetTextLineHeight()) * 0.5f;
-    ImDrawList* draw_list = ImGui::GetWindowDrawList();
-    draw_list->AddText(ImVec2(p0.x + pad, y), kText, label);
-    draw_list->AddText(ImVec2(p1.x - pad - ImGui::CalcTextSize(value).x, y), kAccent, value);
+    draw_text(name, 0.5f, kText, value);
 }
 
 // Whether the menu is shown. The overlay host shares this with its menu key.
@@ -178,11 +320,6 @@ inline void add_setting(std::string& text, const char* id, std::string_view valu
 inline std::string number_text(float value) {
     char text[32];
     return std::string(text, std::to_chars(text, text + sizeof(text), value).ptr);
-}
-
-template <size_t N>
-const char* option_text(const char* const (&options)[N], int index) {
-    return options[index >= 0 && index < static_cast<int>(N) ? index : 0];
 }
 
 inline bool next_line(std::istream& file, std::string& line) {
@@ -260,14 +397,12 @@ pub fn generate(template: &MenuTemplate) -> WbResult<String> {
     out.push_str(INCLUDES);
     out.push_str("namespace makingrest_menu {\n\n");
 
-    let bg = css_rgba(&template.style.background, template.style.opacity);
-    let panel = css_rgba(&template.style.panel, template.style.opacity);
-    let text = css_rgba(&template.style.text, 1.0);
-    let accent = css_rgba(&template.style.accent, 1.0);
-    let button = css_rgba(&template.style.accent, 0.22);
-    let button_hover = css_rgba(&template.style.accent, 0.34);
-    let frame = css_rgba(&template.style.panel, 0.92);
-    let muted = css_rgba(&template.style.text, 0.18);
+    let style = &template.style;
+    let bg = rgba(&style.background, style.opacity);
+    let panel = rgba(&style.panel, style.opacity);
+    let text = rgba(&style.text, 1.0);
+    let accent = rgba(&style.accent, 1.0);
+    let muted = rgba(&style.text, 0.18);
 
     out.push_str("inline constexpr ImU32 kWindowBg = ");
     out.push_str(&im_u32(bg));
@@ -283,7 +418,10 @@ pub fn generate(template: &MenuTemplate) -> WbResult<String> {
     out.push_str(";\n");
     out.push_str("inline constexpr ImU32 kSeparator = ");
     out.push_str(&im_u32(muted));
-    out.push_str(";\n\n");
+    out.push_str(";\n");
+    out.push_str("inline constexpr ImU32 kHovered = IM_COL32(255, 255, 255, 13);\n");
+    out.push_str("inline constexpr ImU32 kPressed = IM_COL32(255, 255, 255, 36);\n");
+    out.push_str("inline constexpr ImU32 kCheck = IM_COL32(11, 11, 12, 255);\n\n");
 
     out.push_str("struct Key {\n    const char* name;\n    int code; // Windows virtual key\n};\n");
     out.push_str("inline constexpr Key kKeys[] = {\n");
@@ -390,20 +528,16 @@ pub fn generate(template: &MenuTemplate) -> WbResult<String> {
         float_lit(template.canvas.width),
         float_lit(template.canvas.height)
     ));
-    // Style pushes, in the same order for every template.
+    // Style pushes, in the same order for every template. The widgets bring their own colours;
+    // these are for the window and the list of a combo.
     let style_colors = [
         ("WindowBg", bg),
         ("Text", text),
-        ("FrameBg", frame),
-        ("FrameBgHovered", button_hover),
-        ("Button", button),
-        ("ButtonHovered", button_hover),
-        ("CheckMark", accent),
-        ("SliderGrab", accent),
-        ("SliderGrabActive", text),
-        ("Header", button),
-        ("HeaderHovered", button_hover),
-        ("Separator", muted),
+        ("PopupBg", rgba(&style.panel, 1.0)),
+        ("Border", rgba(&style.accent, 0.45)),
+        ("Header", rgba(&style.accent, 0.22)),
+        ("HeaderHovered", rgba(&style.accent, 0.34)),
+        ("HeaderActive", rgba(&style.accent, 0.45)),
     ];
     for (name, color) in style_colors {
         out.push_str(&format!(
@@ -417,30 +551,27 @@ pub fn generate(template: &MenuTemplate) -> WbResult<String> {
     ));
     out.push_str("    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));\n");
     out.push_str("    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3.0f * scale);\n");
+    out.push_str("    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 3.0f * scale);\n");
     out.push_str("    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);\n");
+    // Text follows the scale in the menu and in the lists it opens.
+    out.push_str("    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * scale);\n");
     out.push_str(&format!(
         "    if (ImGui::Begin({}, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings)) {{\n",
         cpp_string(&format!("{}##makingrest_menu", template.name.trim()))
     ));
-    out.push_str("        ImGui::SetWindowFontScale(scale);\n");
-    out.push_str("        ImDrawList* draw_list = ImGui::GetWindowDrawList();\n");
-    out.push_str("        const ImVec2 window_pos = ImGui::GetWindowPos();\n");
+    out.push_str("        const Canvas canvas{ImGui::GetWindowPos(), scale};\n");
 
     let mut ordered: Vec<&MenuWidget> = template.widgets.iter().collect();
-    ordered.sort_by(|a, b| {
-        z_order(a)
-            .cmp(&z_order(b))
-            .then_with(|| a.y.total_cmp(&b.y))
-            .then_with(|| a.x.total_cmp(&b.x))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    // Widgets on the same level overlap in template order, as on the builder's canvas.
+    ordered.sort_by_key(|widget| z_order(widget));
     for widget in ordered {
-        emit_widget(&mut out, widget, template);
+        emit_widget(&mut out, widget, style);
     }
 
     out.push_str("    }\n");
     out.push_str("    ImGui::End();\n");
-    out.push_str("    ImGui::PopStyleVar(4);\n");
+    out.push_str("    ImGui::PopFont();\n");
+    out.push_str("    ImGui::PopStyleVar(5);\n");
     out.push_str(&format!(
         "    ImGui::PopStyleColor({});\n",
         style_colors.len()
@@ -464,7 +595,8 @@ fn emit_settings(out: &mut String, template: &MenuTemplate) {
                 format!("read_bool(value, s.{name})"),
             ),
             MenuWidgetKind::Slider => {
-                let (min, max) = slider_range(widget);
+                let range = slider_range(widget);
+                let (min, max) = (float_lit(range.min), float_lit(range.max));
                 (
                     format!("number_text(s.{name})"),
                     format!("read_number(value, s.{name}, {min}, {max})"),
@@ -500,134 +632,73 @@ fn emit_settings(out: &mut String, template: &MenuTemplate) {
     ));
 }
 
-fn emit_widget(out: &mut String, widget: &MenuWidget, template: &MenuTemplate) {
+fn emit_widget(out: &mut String, widget: &MenuWidget, style: &MenuStyle) {
     let name = member(widget);
-    let x = float_lit(widget.x);
-    let y = float_lit(widget.y);
-    let w = float_lit(widget.w);
-    let h = float_lit(widget.h);
-    let label = cpp_string(widget.label.trim());
-    let color = widget
-        .color
-        .as_deref()
-        .map(|hex| css_rgba(hex, 1.0))
-        .unwrap_or_else(|| css_rgba(&template.style.panel, template.style.opacity));
-    let text_color = css_rgba(&template.style.text, 1.0);
-    let accent = css_rgba(&template.style.accent, 1.0);
+    let id = cpp_string(&format!("##{}", widget.id));
+    let parts = layout_widget(widget, style);
+    let control = parts.control.map(area).unwrap_or_default();
+    let value = parts.value.map(area).unwrap_or_default();
+    let fill = parts.fill.map(im_u32).unwrap_or_default();
+    let mark = parts.mark.map(im_u32).unwrap_or_default();
     match widget.kind {
         MenuWidgetKind::Panel | MenuWidgetKind::Group => {
-            let radius = float_lit(template.style.radius.max(2.0));
+            let radius = float_lit(style.radius.max(2.0));
             out.push_str("        {\n");
+            out.push_str(&format!("            const Area area = {control};\n"));
             out.push_str(&format!(
-                "            const ImVec2 p0(window_pos.x + {x} * scale, window_pos.y + {y} * scale);\n"
+                "            draw_fill(area, {fill}, {radius} * scale);\n"
             ));
-            out.push_str(&format!(
-                "            const ImVec2 p1(p0.x + {w} * scale, p0.y + {h} * scale);\n"
-            ));
-            out.push_str(&format!(
-                "            draw_list->AddRectFilled(p0, p1, {}, {radius} * scale);\n",
-                im_u32(color)
-            ));
-            out.push_str(&format!(
-                "            draw_list->AddRect(p0, p1, {}, {radius} * scale, 0, 1.0f);\n",
-                im_u32(css_rgba(&template.style.accent, 0.22))
-            ));
-            if !widget.label.trim().is_empty() && widget.kind == MenuWidgetKind::Group {
+            if let Some(border) = parts.border {
                 out.push_str(&format!(
-                    "            draw_list->AddText(ImVec2(p0.x + 12.0f * scale, p0.y + 8.0f * scale), {}, {label});\n",
-                    im_u32(accent)
+                    "            ImGui::GetWindowDrawList()->AddRect(area.p0, area.p1, {}, {radius} * scale);\n",
+                    im_u32(border)
                 ));
             }
             out.push_str("        }\n");
         }
         MenuWidgetKind::Separator => {
             out.push_str("        {\n");
-            out.push_str(&format!(
-                "            const float y_mid = window_pos.y + ({y} + {h} * 0.5f) * scale;\n"
-            ));
-            out.push_str(&format!(
-                "            draw_list->AddLine(ImVec2(window_pos.x + {x} * scale, y_mid), ImVec2(window_pos.x + ({x} + {w}) * scale, y_mid), {}, 1.0f);\n",
-                im_u32(css_rgba(&template.style.text, 0.18))
-            ));
+            out.push_str(&format!("            Area area = {control};\n"));
+            out.push_str(
+                "            if (area.height() < 1.0f) area.p1.y = area.p0.y + 1.0f; // still seen when scaled down\n",
+            );
+            out.push_str(&format!("            draw_fill(area, {fill}, 0.0f);\n"));
             out.push_str("        }\n");
         }
-        MenuWidgetKind::Label => {
-            let align = widget.align.unwrap_or(MenuAlign::Left);
-            out.push_str("        {\n");
-            out.push_str(&format!(
-                "            const ImVec2 text_size = ImGui::CalcTextSize({label});\n"
-            ));
-            out.push_str(&format!("            float text_x = {x} * scale;\n"));
-            match align {
-                MenuAlign::Left => {}
-                MenuAlign::Center => {
-                    out.push_str(&format!(
-                        "            text_x += ({w} * scale - text_size.x) * 0.5f;\n"
-                    ));
-                }
-                MenuAlign::Right => {
-                    out.push_str(&format!(
-                        "            text_x += {w} * scale - text_size.x;\n"
-                    ));
-                }
-            }
-            out.push_str(&format!(
-                "            const float text_y = {y} * scale + ({h} * scale - text_size.y) * 0.5f;\n"
-            ));
-            out.push_str(&format!(
-                "            draw_list->AddText(ImVec2(window_pos.x + text_x, window_pos.y + text_y), {}, {label});\n",
-                im_u32(text_color)
-            ));
-            out.push_str("        }\n");
-        }
+        MenuWidgetKind::Label => {}
         MenuWidgetKind::Checkbox => {
+            // A click on the label counts as well.
+            let hit = area(Rect {
+                x: widget.x,
+                y: widget.y,
+                w: widget.w,
+                h: widget.h,
+            });
             out.push_str(&format!(
-                "        ImGui::SetCursorPos(ImVec2({x} * scale, {y} * scale));\n"
-            ));
-            out.push_str(&format!(
-                "        ImGui::Checkbox({}, &state().{name});\n",
-                cpp_string(&format!("{}##{}", widget.label, widget.id))
+                "        draw_checkbox({id}, {hit}, {control}, state().{name}, {fill}, {mark}, scale);\n"
             ));
         }
         MenuWidgetKind::Slider => {
-            let (min, max) = slider_range(widget);
+            let range = slider_range(widget);
             out.push_str(&format!(
-                "        ImGui::SetCursorPos(ImVec2({x} * scale, {y} * scale));\n"
-            ));
-            out.push_str(&format!("        ImGui::SetNextItemWidth({w} * scale);\n"));
-            out.push_str(&format!(
-                "        ImGui::SliderFloat({}, &state().{name}, {min}, {max}, \"%.2f\");\n",
-                cpp_string(&format!("{}##{}", widget.label, widget.id)),
+                "        draw_slider({id}, {control}, {value}, state().{name}, {{{:?}, {:?}, {:?}, {}}}, {fill}, {mark}, scale);\n",
+                range.min, range.max, range.step, range.places
             ));
         }
         MenuWidgetKind::Keybind => {
             out.push_str(&format!(
-                "        ImGui::SetCursorPos(ImVec2({x} * scale, {y} * scale));\n"
-            ));
-            out.push_str(&format!(
-                "        draw_keybind({}, {label}, state().{name}, ImVec2({w} * scale, {h} * scale), scale);\n",
-                cpp_string(&format!("##{}", widget.id))
+                "        draw_keybind({id}, {control}, {value}, state().{name}, {fill}, scale);\n"
             ));
         }
         MenuWidgetKind::Combo => {
-            let options = widget.options.as_deref().unwrap_or(&[]);
+            let arrow = parts.arrow.map(area).unwrap_or_default();
             out.push_str(&format!(
-                "        ImGui::SetCursorPos(ImVec2({x} * scale, {y} * scale));\n"
-            ));
-            out.push_str(&format!("        ImGui::SetNextItemWidth({w} * scale);\n"));
-            out.push_str(&format!(
-                "        ImGui::Combo({}, &state().{name}, kOptions_{name}, {});\n",
-                cpp_string(&format!("{}##{}", widget.label, widget.id)),
-                options.len()
+                "        draw_combo({id}, {control}, {value}, {arrow}, kOptions_{name}, state().{name}, {fill}, {mark}, scale);\n"
             ));
         }
         MenuWidgetKind::Button => {
             out.push_str(&format!(
-                "        ImGui::SetCursorPos(ImVec2({x} * scale, {y} * scale));\n"
-            ));
-            out.push_str(&format!(
-                "        if (ImGui::Button({}, ImVec2({w} * scale, {h} * scale))) {{\n",
-                cpp_string(&format!("{}##{}", widget.label, widget.id))
+                "        if (draw_button({id}, {control}, {control}, {fill}, scale)) {{\n"
             ));
             let action = match widget.action {
                 None => "",
@@ -646,6 +717,25 @@ fn emit_widget(out: &mut String, widget: &MenuWidget, template: &MenuTemplate) {
             ));
         }
     }
+    if let (Some(label), Some(color)) = (parts.label, parts.text) {
+        let align = match parts.align {
+            MenuAlign::Left => "0.0f",
+            MenuAlign::Center => "0.5f",
+            MenuAlign::Right => "1.0f",
+        };
+        out.push_str(&format!(
+            "        draw_text({}, {align}, {}, {});\n",
+            area(label),
+            im_u32(color),
+            cpp_string(&one_line(&widget.label))
+        ));
+    }
+}
+
+/// A rectangle of the layout as C++, inside `draw()`.
+fn area(rect: Rect) -> String {
+    let [x, y, w, h] = [rect.x, rect.y, rect.w, rect.h].map(float_lit);
+    format!("canvas.at({x}, {y}, {w}, {h})")
 }
 
 fn z_order(widget: &MenuWidget) -> i32 {
@@ -655,22 +745,6 @@ fn z_order(widget: &MenuWidget) -> i32 {
         MenuWidgetKind::Separator => 2,
         _ => 3,
     })
-}
-
-fn slider_range(widget: &MenuWidget) -> (String, String) {
-    (
-        float_lit(widget.min.unwrap_or(0.0)),
-        float_lit(widget.max.unwrap_or(100.0)),
-    )
-}
-
-fn slider_default(widget: &MenuWidget) -> f64 {
-    widget
-        .default
-        .as_ref()
-        .and_then(|v| v.as_f64())
-        .or(widget.min)
-        .unwrap_or(0.0)
 }
 
 fn combo_default_index(widget: &MenuWidget) -> usize {
@@ -708,20 +782,19 @@ fn comment_text(text: &str) -> String {
         .collect()
 }
 
+/// A label as the builder's canvas shows it: on one line, with runs of spaces as one.
+fn one_line(text: &str) -> String {
+    let words = text.split([' ', '\t', '\n', '\r']);
+    let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+    comment_text(&words.join(" "))
+}
+
 fn bool_lit(value: bool) -> &'static str {
     if value { "true" } else { "false" }
 }
 
 fn float_lit(value: f64) -> String {
-    let mut text = format!("{value:.4}");
-    while text.contains('.') && text.ends_with('0') {
-        text.pop();
-    }
-    if text.ends_with('.') {
-        text.push('0');
-    }
-    text.push('f');
-    text
+    format!("{value:?}f")
 }
 
 /// A C++ string literal with every non-ASCII character escaped for a UTF-8 source file.
@@ -750,17 +823,11 @@ fn cpp_string(text: &str) -> String {
     out
 }
 
-fn css_rgba(text: &str, alpha: f64) -> [u8; 4] {
-    let [r, g, b, a] = parse_hex_color(text).unwrap_or([255, 255, 255, 255]);
-    let alpha = (a as f64 / 255.0 * alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-    [r, g, b, alpha]
-}
-
-fn im_u32(c: [u8; 4]) -> String {
+fn im_u32(c: Rgba) -> String {
     format!("IM_COL32({}, {}, {}, {})", c[0], c[1], c[2], c[3])
 }
 
-fn im_vec4(c: [u8; 4]) -> String {
+fn im_vec4(c: Rgba) -> String {
     format!(
         "ImVec4({:.4}f, {:.4}f, {:.4}f, {:.4}f)",
         f32::from(c[0]) / 255.0,
@@ -773,7 +840,7 @@ fn im_vec4(c: [u8; 4]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use makingrest_wbcore::menu::{MenuCanvas, MenuStyle, MenuWidget};
+    use makingrest_wbcore::menu::MenuCanvas;
 
     fn sample() -> MenuTemplate {
         MenuTemplate {
@@ -862,7 +929,7 @@ mod tests {
         assert!(first.contains("namespace makingrest_menu"));
         assert!(first.contains("bool w_toggle = true;"));
         assert!(first.contains("int w_style = 2;"));
-        assert!(first.contains("ImGui::Checkbox(\"On##toggle\", &state().w_toggle);"));
+        assert!(first.contains("draw_checkbox(\"##toggle\", "));
         assert!(first.contains("Sample \\\"menu\\\"##makingrest_menu"));
         assert!(!first.contains("Sample \"menu\"##"));
     }
@@ -1011,18 +1078,96 @@ mod tests {
             ],
         };
         let text = generate(&template).unwrap();
-        assert!(text.contains("ImGui::SliderFloat("));
         assert!(text.contains("Keybind w_key{0x2D, KeyMode::Hold}; // INSERT"));
-        assert!(text.contains("draw_keybind(\"##key\", \"Key\", state().w_key, "));
-        assert!(!text.contains("ImGui::InputText("));
-        assert!(text.contains("ImGui::Button("));
-        assert!(text.contains("AddRectFilled("));
-        assert!(text.contains("AddLine("));
-        assert!(text.contains("draw_list->AddText("));
-        // The panel sorts before the controls, whatever the template order.
-        let panel = text.find("AddRectFilled(").unwrap();
-        let slider = text.find("ImGui::SliderFloat(").unwrap();
-        assert!(panel < slider);
+        // Neither exists once ImGui is built without its obsolete functions.
+        assert!(!text.contains("SetWindowFontScale"));
+        assert!(!text.contains(", 0, 1.0f)"));
+        let draw = draw_body(&text);
+        for call in [
+            "draw_slider(\"##slider\", ",
+            "draw_keybind(\"##key\", ",
+            "if (draw_button(\"##btn\", ",
+            "AddRect(area.p0, area.p1, ",
+            "Area area = canvas.at(20.0f, 170.5f, 300.0f, 1.0f);",
+            "\"Heading\");",
+        ] {
+            assert!(draw.contains(call), "{call}");
+        }
+    }
+
+    /// The generated `draw()`, without the helpers that are the same for every template.
+    fn draw_body(text: &str) -> &str {
+        &text[text.find("inline void draw(float origin_x").unwrap()..]
+    }
+
+    #[test]
+    fn visible_labels_stay_inside_the_widget_and_out_of_the_imgui_id() {
+        let text = generate(&from_widgets(serde_json::json!([
+            {"id": "on", "kind": "checkbox", "label": "Enable", "x": 0, "y": 0, "w": 200, "h": 28},
+            {"id": "speed", "kind": "slider", "label": "Speed", "x": 0, "y": 40, "w": 200, "h": 34},
+            {"id": "key", "kind": "keybind", "label": "Key", "x": 0, "y": 80, "w": 200, "h": 30, "key": "F1"},
+            {"id": "mode", "kind": "combo", "label": "Mode", "x": 0, "y": 120, "w": 200, "h": 30, "options": ["A"]},
+            {"id": "go", "kind": "button", "label": " Two\n  lines ##x ", "x": 0, "y": 160, "w": 200, "h": 30},
+            {"id": "bare", "kind": "button", "label": "  ", "x": 0, "y": 200, "w": 200, "h": 30}
+        ])))
+        .unwrap();
+        let draw = draw_body(&text);
+        for line in [
+            "draw_checkbox(\"##on\", canvas.at(0.0f, 0.0f, 200.0f, 28.0f), canvas.at(0.0f, 5.0f, 18.0f, 18.0f), ",
+            "draw_text(canvas.at(26.0f, 0.0f, 174.0f, 28.0f), 0.0f, IM_COL32(242, 242, 240, 255), \"Enable\");",
+            "draw_slider(\"##speed\", canvas.at(0.0f, 56.0f, 200.0f, 18.0f), canvas.at(136.0f, 40.0f, 64.0f, 16.0f), ",
+            "draw_text(canvas.at(0.0f, 40.0f, 128.0f, 16.0f), 0.0f, IM_COL32(242, 242, 240, 255), \"Speed\");",
+            "draw_keybind(\"##key\", canvas.at(94.0f, 80.0f, 106.0f, 30.0f), ",
+            "draw_text(canvas.at(0.0f, 80.0f, 86.0f, 30.0f), 0.0f, IM_COL32(242, 242, 240, 255), \"Key\");",
+            "draw_combo(\"##mode\", canvas.at(94.0f, 120.0f, 106.0f, 30.0f), ",
+            "draw_text(canvas.at(0.0f, 120.0f, 86.0f, 30.0f), 0.0f, IM_COL32(242, 242, 240, 255), \"Mode\");",
+            "draw_button(\"##go\", ",
+            "\"Two lines ##x\");",
+        ] {
+            assert!(draw.contains(line), "{line}");
+        }
+        assert_eq!(draw.matches("draw_text(").count(), 5);
+    }
+
+    #[test]
+    fn step_colour_alignment_and_height_reach_the_drawing() {
+        let text = generate(&from_widgets(serde_json::json!([
+            {"id": "fine", "kind": "slider", "label": "Fine", "x": 0, "y": 0, "w": 200, "h": 60, "min": -1, "max": 1, "step": 0.05, "default": 0.125, "color": "#FF000080"},
+            {"id": "plain", "kind": "slider", "x": 0, "y": 80, "w": 200, "h": 34},
+            {"id": "tall", "kind": "combo", "label": "Tall", "x": 0, "y": 120, "w": 200, "h": 50, "options": ["A"], "color": "#00FF00"},
+            {"id": "left", "kind": "button", "label": "Left", "x": 0, "y": 180, "w": 100, "h": 48, "align": "left", "color": "#0000FF"},
+            {"id": "right", "kind": "button", "label": "Right", "x": 0, "y": 240, "w": 100, "h": 20, "align": "right"},
+            {"id": "middle", "kind": "button", "label": "Middle", "x": 0, "y": 280, "w": 100, "h": 20},
+            {"id": "rule", "kind": "separator", "x": 0, "y": 320, "w": 100, "h": 9, "color": "#123456"}
+        ])))
+        .unwrap();
+        for line in [
+            "state().w_fine, {-1.0, 1.0, 0.05, 3}, ",
+            "draw_slider(\"##fine\", canvas.at(0.0f, 16.0f, 200.0f, 44.0f), ",
+            "0.0f, IM_COL32(255, 0, 0, 128), \"Fine\");",
+            "state().w_plain, {0.0, 100.0, 1.0, 0}, ",
+            "draw_combo(\"##tall\", canvas.at(94.0f, 120.0f, 106.0f, 50.0f), ",
+            "0.0f, IM_COL32(0, 255, 0, 255), \"Tall\");",
+            "draw_text(canvas.at(8.0f, 180.0f, 84.0f, 48.0f), 0.0f, IM_COL32(0, 0, 255, 255), \"Left\");",
+            "draw_text(canvas.at(8.0f, 240.0f, 84.0f, 20.0f), 1.0f, IM_COL32(242, 242, 240, 255), \"Right\");",
+            "draw_text(canvas.at(8.0f, 280.0f, 84.0f, 20.0f), 0.5f, IM_COL32(242, 242, 240, 255), \"Middle\");",
+            "draw_fill(area, IM_COL32(18, 52, 86, 255), 0.0f);",
+        ] {
+            assert!(draw_body(&text).contains(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn widgets_are_drawn_by_level_then_in_template_order() {
+        let text = generate(&from_widgets(serde_json::json!([
+            {"id": "low", "kind": "button", "x": 0, "y": 90, "w": 90, "h": 30},
+            {"id": "high", "kind": "button", "x": 0, "y": 0, "w": 90, "h": 30},
+            {"id": "back", "kind": "panel", "x": 0, "y": 200, "w": 90, "h": 30}
+        ])))
+        .unwrap();
+        let at = |part: &str| draw_body(&text).find(part).unwrap();
+        assert!(at("AddRect(") < at("\"##low\""));
+        assert!(at("\"##low\"") < at("\"##high\""));
     }
 
     fn from_widgets(widgets: serde_json::Value) -> MenuTemplate {
@@ -1047,7 +1192,7 @@ mod tests {
             "Keybind w_esp_2d_key{0x71, KeyMode::Toggle}; // F2",
             "Keybind radar{0x72, KeyMode::Always}; // F3",
             "int esp_style = 0;",
-            "ImGui::Combo(\"##style\", &state().esp_style, kOptions_esp_style, 2);",
+            "kOptions_esp_style, state().esp_style, ",
         ] {
             assert!(text.contains(member), "{member}");
         }
@@ -1072,7 +1217,7 @@ mod tests {
             "    bool consume_fire() {\n        const bool pressed = fire_pressed;\n        fire_pressed = false;\n        return pressed;\n    }\n"
         ));
         assert!(text.contains(
-            "ImVec2(90.0f * scale, 30.0f * scale))) {\n            state().fire_pressed = true;\n"
+            "IM_COL32(215, 199, 163, 56), scale)) {\n            state().fire_pressed = true;\n"
         ));
         for (name, call) in [
             ("hide", "            close();\n"),
@@ -1083,7 +1228,7 @@ mod tests {
             let end = text
                 .find(&format!("            state().{name}_pressed = true;"))
                 .unwrap();
-            let start = text[..end].rfind("if (ImGui::Button(").unwrap();
+            let start = text[..end].rfind("if (draw_button(").unwrap();
             assert!(text[start..end].contains(call), "{name}");
         }
     }

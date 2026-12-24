@@ -168,8 +168,8 @@ fn build_embeds_menu_template_and_manifest_hashes() {
     assert_eq!(header_a, header_b, "generated menu must be deterministic");
     assert!(header_a.contains("namespace makingrest_menu"));
     assert!(header_a.contains("Health helper"));
-    assert!(header_a.contains("ImGui::Checkbox("));
-    assert!(header_a.contains("ImGui::SliderFloat("));
+    assert!(header_a.contains("draw_checkbox(\"##enabled\", "));
+    assert!(header_a.contains("draw_slider(\"##speed\", "));
 
     let manifest_path = PathBuf::from(built_a["manifest"].as_str().unwrap());
     let manifest: Value =
@@ -565,12 +565,26 @@ mod live {
 
     /// Builds a scaffold from this checkout, with the fixture menu, into `<name>/build`.
     fn build_scaffold(env: &Env, name: &str, main: Option<&Path>) -> PathBuf {
-        build_with_menu(env, name, main, &fixture_template())
+        build_with_menu(env, name, main, &fixture_template(), "")
     }
 
-    fn build_with_menu(env: &Env, name: &str, main: Option<&Path>, menu: &Path) -> PathBuf {
+    /// `define` is an extra macro for every source, ImGui's included.
+    fn build_with_menu(
+        env: &Env,
+        name: &str,
+        main: Option<&Path>,
+        menu: &Path,
+        define: &str,
+    ) -> PathBuf {
         let dir = env.dir.path().join(name);
         copy_files(&repo().join("payload/templates").join(name), &dir);
+        if !define.is_empty() {
+            let spec = dir.join("cheat.toml");
+            let text = std::fs::read_to_string(&spec).unwrap();
+            let defined = text.replace("defines = [", &format!("defines = [\"{define}\", "));
+            assert_ne!(text, defined);
+            std::fs::write(spec, defined).unwrap();
+        }
         if let Some(main) = main {
             std::fs::copy(main, dir.join("main.cpp")).unwrap();
         }
@@ -696,7 +710,7 @@ mod live {
         let probe =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/menu_state_probe.cpp");
         let menu = menu_fixture("keybinds.json");
-        let out = build_with_menu(&env, "external", Some(&probe), &menu);
+        let out = build_with_menu(&env, "external", Some(&probe), &menu, "");
         let output = Command::new(out.join("cheat.exe")).output().unwrap();
         assert!(
             output.status.success(),
@@ -705,5 +719,124 @@ mod live {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    const NO_OBSOLETE: &str = "IMGUI_DISABLE_OBSOLETE_FUNCTIONS";
+
+    /// The shared layout cases as C++ tables for `menu_layout_probe.cpp`.
+    fn layout_cases() -> String {
+        let text = std::fs::read_to_string(menu_fixture("layout.json")).unwrap();
+        let fixture: Value = serde_json::from_str(&text).unwrap();
+        let numbers = |value: &Value| -> Vec<f64> {
+            let list = value.as_array().unwrap().iter();
+            list.map(|number| number.as_f64().unwrap()).collect()
+        };
+        let boxed = |id: &str, part: &str, rect: &Value, color: &Value| {
+            let (r, c) = (numbers(rect), numbers(color));
+            format!(
+                "{{\"{id} {part}\", {:?}f, {:?}f, {:?}f, {:?}f, IM_COL32({}, {}, {}, {})}}",
+                r[0], r[1], r[2], r[3], c[0], c[1], c[2], c[3]
+            )
+        };
+        let align = |value: &Value| match value.as_str().unwrap() {
+            "left" => "0.0f",
+            "center" => "0.5f",
+            _ => "1.0f",
+        };
+        // Values are in the style's text colour, #F2F2F0.
+        let ink = serde_json::json!([242, 242, 240, 255]);
+        let (mut fills, mut arrows, mut words) = (Vec::new(), Vec::new(), Vec::new());
+        let widgets = fixture["template"]["widgets"].as_array().unwrap();
+        for (widget, case) in widgets.iter().zip(fixture["widgets"].as_array().unwrap()) {
+            let id = case["id"].as_str().unwrap();
+            if !case["control"].is_null() {
+                fills.push(boxed(id, "control", &case["control"], &case["fill"]));
+            }
+            if !case["grab"].is_null() {
+                fills.push(boxed(id, "grab", &case["grab"], &case["mark"]));
+            }
+            if widget["kind"] == "checkbox" && widget["default"] == true {
+                fills.push(boxed(id, "mark", &case["control"], &case["mark"]));
+            }
+            if !case["arrow"].is_null() {
+                arrows.push(boxed(id, "arrow", &case["arrow"], &case["mark"]));
+            }
+            if !case["label"].is_null() {
+                let word = boxed(id, "label", &case["label"], &case["text"]);
+                words.push(format!("{{{word}, {}}}", align(&case["align"])));
+            }
+            if !case["value"].is_null() {
+                let word = boxed(id, "value", &case["value"], &ink);
+                words.push(format!("{{{word}, {}}}", align(&case["value_align"])));
+            }
+        }
+        let steps = fixture["steps"].as_array().unwrap().iter().map(|case| {
+            let number = |field: &str| case[field].as_f64().unwrap();
+            let text = case["text"].as_str().unwrap();
+            let places = text
+                .split_once('.')
+                .map_or(0, |(_, decimals)| decimals.len());
+            format!(
+                "{{{:?}, {:?}, {:?}, {:?}, {:?}, {places}, \"{text}\"}}",
+                number("min"),
+                number("max"),
+                case["step"].as_f64().unwrap_or(1.0),
+                number("raw"),
+                number("value")
+            )
+        });
+        let table = |kind: &str, name: &str, rows: Vec<String>| {
+            format!(
+                "static const {kind} {name}[] = {{\n    {},\n}};\n",
+                rows.join(",\n    ")
+            )
+        };
+        [
+            table("Box", "kFills", fills),
+            table("Box", "kArrows", arrows),
+            table("Word", "kWords", words),
+            table("Step", "kSteps", steps.collect()),
+        ]
+        .concat()
+    }
+
+    /// Holds what the compiled menu draws, and where its controls react, against the layout
+    /// cases the builder is tested with. It opens no window.
+    #[test]
+    #[ignore = "needs the staged clang, sysroot, and ImGui"]
+    fn compiled_menu_matches_the_shared_layout_without_obsolete_imgui() {
+        let env = Env::new();
+        let probe =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/menu_layout_probe.cpp");
+        let dir = env.dir.path().join("external");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("layout-cases.hpp"), layout_cases()).unwrap();
+        let menu = menu_fixture("layout.json");
+        let template: Value = serde_json::from_slice(&std::fs::read(menu).unwrap()).unwrap();
+        let menu = template_file(&env, "layout-menu.json", &template["template"]);
+        let out = build_with_menu(
+            &env,
+            "external",
+            Some(&probe),
+            Path::new(&menu),
+            NO_OBSOLETE,
+        );
+        let output = Command::new(out.join("cheat.exe")).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}\n{}{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "needs the staged clang, sysroot, and ImGui"]
+    fn overlay_renders_a_menu_without_obsolete_imgui() {
+        let env = Env::new();
+        let out = build_with_menu(&env, "external", None, &fixture_template(), NO_OBSOLETE);
+        let status = run_overlay(&out.join("cheat.exe"), "5");
+        assert_eq!(status.code(), Some(0));
     }
 }
