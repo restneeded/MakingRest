@@ -28,6 +28,7 @@ pub mod killtree;
 mod paths;
 #[cfg(windows)]
 mod pshost;
+#[cfg(feature = "re")]
 pub mod re;
 pub mod research;
 mod search;

@@ -14,9 +14,13 @@ makingrest-payload.workspace = true
 regex.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
-# The direct binary analysis toolpack is always built in; the run's profile decides
-# which analysis tools the model is offered.
-makingrest-re.workspace = true
+# Binary analysis is default-on for agents, but lightweight tool clients such as the
+# desktop's key and GitHub checks do not need to link the analysis stack.
+makingrest-re = { workspace = true, optional = true }
+
+[features]
+default = ["re"]
+re = ["dep:makingrest-re"]
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.101"
