@@ -96,7 +96,7 @@ test("the key table agrees with the backend", () => {
 
 test("keys, modes, binds and actions are checked as the backend does", () => {
   for (const { name, template, expect } of shared("keybind-diagnostics.json")) {
-    const whole = { ...blankTemplate("case", "Case"), ...template };
+    const whole = { ...blankTemplate("case", "Case"), ...template, schema: 2 };
     assert.deepEqual(validateTemplate(whole), expect, name);
   }
 });
@@ -166,4 +166,104 @@ test("a keybind that is always on takes no key", () => {
   preview.click("keybind-1");
   assert.equal(preview.listening, null);
   assert.equal(preview.states()[2].text, "Always on");
+});
+
+// ----- schema 2 -----
+
+const widgets = () => {
+  const template = { ...blankTemplate("case", "Case"), ...shared("widgets.json") };
+  assert.deepEqual(validateTemplate(template), []);
+  return template;
+};
+const shownIn = (preview: MenuPreview, ids: string[]) => ids.filter((id) => preview.shown(id));
+
+test("the preview shows one page at a time, and pages inside pages", () => {
+  const preview = new MenuPreview(widgets());
+  const some = ["save", "aim-group", "aim-on", "style", "game", "inner", "deep"];
+  assert.deepEqual(shownIn(preview, some), ["save", "aim-group", "aim-on"]);
+  preview.choose("pages", "Visuals");
+  assert.deepEqual(shownIn(preview, some), ["save", "style"]);
+  preview.press("pages", press("ArrowRight"));
+  assert.deepEqual(shownIn(preview, some), ["save", "game", "inner", "deep"]);
+  preview.choose("inner", "One");
+  assert.ok(!preview.shown("deep"));
+  preview.reset();
+  assert.equal(preview.value("pages"), "Aim");
+});
+
+test("conditions follow controls and whether a game is attached, and hidden controls keep their value", () => {
+  const preview = new MenuPreview(widgets());
+  assert.deepEqual([preview.shown("bones"), preview.enabled("smoothing")], [false, false]);
+  preview.slide("smoothing", 9);
+  assert.equal(preview.value("smoothing"), 4.5, "a disabled one does not move");
+  assert.match(preview.states().find((s) => s.id === "smoothing")!.text, /, disabled$/);
+  preview.click("aim-on");
+  preview.slide("bones", 8.4);
+  assert.deepEqual([preview.shown("bones"), preview.enabled("smoothing"), preview.value("bones")], [true, true, 9]);
+  preview.click("aim-on");
+  assert.deepEqual([preview.shown("bones"), preview.value("bones")], [false, 9]);
+  assert.match(preview.states().find((s) => s.id === "bones")!.text, /, hidden$/);
+
+  preview.choose("pages", "Visuals");
+  assert.ok(!preview.shown("box-color"));
+  preview.choose("style", "Boxes");
+  assert.ok(preview.shown("box-color") && preview.shown("ammo-range") && preview.enabled("loot-color"));
+  preview.click("loot");
+  preview.choose("loot", "Ammo");
+  assert.deepEqual([preview.shown("ammo-range"), preview.enabled("loot-color"), preview.open], [false, false, "loot"]);
+
+  preview.choose("pages", "Info");
+  assert.deepEqual([shownIn(preview, ["players", "wait"]), preview.enabled("refresh")], [["wait"], false]);
+  preview.setAttached(true);
+  assert.deepEqual([shownIn(preview, ["players", "wait"]), preview.enabled("refresh")], [["players"], true]);
+});
+
+test("a multi-select switches options with its list open, by pointer and by key", () => {
+  const preview = new MenuPreview(widgets());
+  preview.choose("pages", "Visuals");
+  preview.click("loot");
+  preview.choose("loot", "Weapons");
+  assert.deepEqual([preview.value("loot"), preview.open], [["Weapons", "Ammo"], "loot"], "in the order of the options");
+  for (const key of ["ArrowDown", "Enter", "ArrowDown", "ArrowDown", " "]) preview.press("loot", press(key));
+  assert.deepEqual([preview.value("loot"), preview.open], [["Weapons", 'Armor = "Heavy"'], "loot"]);
+  assert.equal(preview.states().find((s) => s.id === "loot")!.text, "2 of 3");
+  preview.press("loot", press("Escape"));
+  assert.equal(preview.open, null);
+  preview.click("box-color");
+  assert.equal(preview.open, null, "a hidden picker does not open");
+  preview.choose("style", "Boxes");
+  preview.click("box-color");
+  preview.pick("box-color", "#00FF00FF");
+  assert.deepEqual([preview.value("box-color"), preview.open], ["#00FF00FF", "box-color"]);
+});
+
+test("what is open closes when its brick goes away", () => {
+  const template = widgets();
+  const keyed = template.widgets.find((w: { id: string }) => w.id === "style")!;
+  Object.assign(keyed, { page: undefined, visible_when: { control: "aim-key" }, enabled_when: { attached: true } });
+  const preview = new MenuPreview(template);
+  assert.deepEqual(preview.switches(), [{ id: "aim-key", label: "Key", on: false }]);
+  assert.ok(!preview.shown("style"));
+  preview.setAttached(true);
+  preview.setActive("aim-key", true);
+  preview.click("style");
+  assert.equal(preview.open, "style");
+  preview.setActive("aim-key", false);
+  assert.equal(preview.open, null);
+  preview.setActive("aim-key", true);
+  preview.click("style");
+  preview.setAttached(false);
+  assert.equal(preview.open, null);
+  template.widgets.find((w: { id: string }) => w.id === "aim-key")!.mode = "always";
+  const always = new MenuPreview(template);
+  assert.deepEqual([always.shown("style"), always.switches()], [true, []]);
+});
+
+test("a menu whose pages go round in a circle can still be previewed", () => {
+  const template = blankTemplate("menu", "Menu");
+  for (const id of ["a", "b"]) Object.assign(addWidget(template, "tabs", { x: 0, y: 0, w: 200, h: 30 }), { id });
+  template.widgets[0].page = { tabs: "b", name: "Page 1" };
+  template.widgets[1].page = { tabs: "a", name: "Page 1" };
+  template.widgets[1].visible_when = { control: "gone" };
+  assert.equal(new MenuPreview(template).shown("a"), true);
 });

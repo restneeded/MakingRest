@@ -205,22 +205,30 @@ export interface StartRequest {
   game_id?: string;
 }
 
-export type MenuWidgetKind = "label" | "checkbox" | "slider" | "keybind" | "combo" | "button" | "separator" | "group" | "panel";
+export type MenuWidgetKind = "label" | "checkbox" | "slider" | "keybind" | "combo" | "button" | "separator" | "group" | "panel"
+  | "tabs" | "int_slider" | "multi_select" | "color_picker" | "status";
 export type MenuAlign = "left" | "center" | "right";
 /** How a keybind uses its key; without one it is held. */
 export type MenuKeyMode = "hold" | "toggle" | "always";
 /** What a button does by itself, besides reporting its click. */
 export type MenuAction = "close" | "reset" | "save" | "load";
+/** The page of a tabs brick that a brick is on: the id of the tabs, and one of their options. */
+export interface MenuPage { tabs: string; name: string; }
+/** What has to hold for a brick to be shown or enabled: either what `control` is set to, or
+ *  whether a game is attached. `is` is true or false for a checkbox or keybind (true without
+ *  it), and an option of a combo, tabs, or multi-select (any without it, for the last). */
+export interface MenuCondition { control?: string; is?: boolean | string; attached?: boolean; }
 export interface MenuWidget {
   id: string; kind: MenuWidgetKind; label: string;
   x: number; y: number; w: number; h: number;
   group?: string; z?: number;
-  default?: boolean | number | string;
+  default?: boolean | number | string | string[];
   min?: number; max?: number; step?: number;
   options?: string[]; key?: string; mode?: MenuKeyMode; action?: MenuAction;
   /** The name of the brick's member in the generated `State`. */
   bind?: string;
   color?: string; align?: MenuAlign;
+  page?: MenuPage; visible_when?: MenuCondition; enabled_when?: MenuCondition;
 }
 export interface MenuCanvas { width: number; height: number; }
 export interface MenuStyle {

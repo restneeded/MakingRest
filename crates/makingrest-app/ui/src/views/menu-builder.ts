@@ -1,4 +1,6 @@
-import { api, BrokenMenuTemplate, MenuAction, MenuAlign, MenuKeyMode, MenuTemplate, MenuWidget, MenuWidgetKind } from "../api";
+import {
+  api, BrokenMenuTemplate, MenuAction, MenuAlign, MenuCondition, MenuKeyMode, MenuPage, MenuTemplate, MenuWidget, MenuWidgetKind,
+} from "../api";
 import { clear, errorText, h, toast } from "../dom";
 import {
   applyResize,
@@ -11,8 +13,10 @@ import {
 } from "../menu-geometry";
 import { canonicalKey, captureKey } from "../menu-keys";
 import {
-  comboArrow, labelAlign, layoutWidget, type Rgba, rgba, sliderAt, sliderGrab, sliderRange, sliderText,
+  choiceText, comboArrow, isSlider, labelAlign, layoutWidget, type Rgba, rgba, sliderAt, sliderGrab, sliderRange, sliderText,
+  statusText as liveText, swatchRect, tabRects,
 } from "../menu-layout";
+import { CONDITION_KINDS, isControl, isOpen, openPage, type Pages, reveal, same } from "../menu-links";
 import {
   addWidget as addTo,
   type AlignEdge,
@@ -29,6 +33,8 @@ import {
   type EditTag,
   errorsIn,
   isHexColor,
+  linkChoices,
+  linkOf,
   marker,
   MenuDocument,
   moveWidgets,
@@ -36,10 +42,13 @@ import {
   pasteWidgets,
   problemsAt,
   removeWidgets,
+  renameWidget,
   resizeCanvas,
   resizeWidget,
+  setCondition,
   setKey,
   setOptions,
+  setPage,
   setSliderValue,
   type SliderField,
   sliderValue,
@@ -75,6 +84,11 @@ const BRICKS: BrickDef[] = [
   { kind: "combo", label: "Combo", glyph: "\u25be", hint: "Dropdown list", w: 200, h: 36 },
   { kind: "button", label: "Button", glyph: "\u2b1a", hint: "Clickable button", w: 124, h: 32 },
   { kind: "separator", label: "Separator", glyph: "\u2014", hint: "Horizontal rule", w: 240, h: 8 },
+  { kind: "tabs", label: "Tabs", glyph: "\u2261", hint: "Pages to put bricks on", w: 320, h: 32 },
+  { kind: "int_slider", label: "Whole number", glyph: "12", hint: "Slider over whole numbers", w: 230, h: 36 },
+  { kind: "multi_select", label: "Multi-select", glyph: "\u2630", hint: "List with any number of options on", w: 200, h: 32 },
+  { kind: "color_picker", label: "Colour", glyph: "\u25d1", hint: "Colour picker", w: 200, h: 32 },
+  { kind: "status", label: "Status", glyph: "i", hint: "Text the cheat changes while it runs", w: 220, h: 24 },
 ];
 
 const HANDLES: Handle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
@@ -91,12 +105,12 @@ function color6(hex: string): string {
 
 /** Bricks copied in the builder. Kept here, they can be pasted into any template, also after
  *  the builder was left and opened again. */
-let clipboard: MenuWidget[] = [];
+let clipboard: { from: string; widgets: MenuWidget[] } = { from: "", widgets: [] };
 
 const plural = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 
 function kindTitle(kind: MenuWidgetKind): string {
-  return kind.charAt(0).toUpperCase() + kind.slice(1);
+  return BRICKS.find((def) => def.kind === kind)?.label ?? kind;
 }
 
 export function menuBuilderView(app: App): HTMLElement {
@@ -107,6 +121,8 @@ export function menuBuilderView(app: App): HTMLElement {
   let selection: string[] = [];
   /** The ids of the bricks that go along with the selected ones, as drawn last. */
   let along: string[] = [];
+  /** The pages open on the canvas while editing. Bricks on other pages are not drawn. */
+  let pages: Pages = {};
   /** The menu being tried out, with what its controls hold, or null while editing. */
   let preview: MenuPreview | null = null;
   /** The key that was just bound, whose repeats while it is held must not edit the menu. */
@@ -156,6 +172,7 @@ export function menuBuilderView(app: App): HTMLElement {
     const name = generated.name.trim() || "AI menu";
     doc.applyGenerated(generated, isSaved(doc.template.id) ? undefined : { name, id: uniqueTemplateId(name, takenIds()) });
     selection = [];
+    pages = {};
     preview = null;
     clearStatus();
     renderAll();
@@ -345,6 +362,7 @@ export function menuBuilderView(app: App): HTMLElement {
     cancelDrag?.();
     doc.open(next, isDirty);
     selection = [];
+    pages = {};
     preview = null;
     clearStatus();
   }
@@ -522,6 +540,7 @@ export function menuBuilderView(app: App): HTMLElement {
   function step(moved: boolean) {
     if (!moved) return;
     selection = selection.filter((id) => widgetById(id));
+    if (doc.template) reveal(doc.template, selection, pages);
     clearStatus();
     preview = null;
     renderAll();
@@ -538,15 +557,22 @@ export function menuBuilderView(app: App): HTMLElement {
 
   function select(ids: string[]) {
     selection = ids;
+    if (doc.template) reveal(doc.template, ids, pages);
     renderCanvas();
     renderInspector();
+  }
+
+  /** Shows another page on the canvas. That is not an edit. */
+  function turnTo(tabs: MenuWidget, name: string) {
+    pages[tabs.id] = name;
+    selection = selection.filter((id) => isOpen(doc.template!, widgetById(id)!, pages));
   }
 
   function addWidget(def: BrickDef, x: number, y: number) {
     if (!doc.template || preview) return;
     const before = clone(doc.template);
     const rect = dropRectAt(x, y, Math.min(def.w, doc.template.canvas.width), Math.min(def.h, doc.template.canvas.height), doc.template.canvas, snap);
-    selection = [addTo(doc.template, def.kind, rect).id];
+    selection = [addTo(doc.template, def.kind, rect, pages).id];
     pushUndo(before);
     preview = null;
     renderCanvas();
@@ -659,8 +685,8 @@ export function menuBuilderView(app: App): HTMLElement {
       // Every step starts over from the first, so bricks passed on the way are left alone.
       doc.template.widgets = clone(before.widgets);
       away = handle
-        ? resizeWidget(doc.template, widget.id, applyResize(start, handle, dx, dy, doc.template.canvas, { snap, keepAspect: e.shiftKey && handle.length === 2 }))
-        : moveWidgets(doc.template, ids, dx, dy, snap ? widget.id : undefined);
+        ? resizeWidget(doc.template, widget.id, applyResize(start, handle, dx, dy, doc.template.canvas, { snap, keepAspect: e.shiftKey && handle.length === 2 }), pages)
+        : moveWidgets(doc.template, ids, dx, dy, snap ? widget.id : undefined, pages);
       if (!away && !changed) return;
       changed = true;
       for (const el of [...canvasEl?.children ?? []] as HTMLElement[]) {
@@ -674,7 +700,13 @@ export function menuBuilderView(app: App): HTMLElement {
       cleanup();
       if (away) pushUndo(before);
       else if (changed) doc.revert(before, wasDirty);
-      else if (!handle && selection.length > 1) selection = [widget.id];
+      else if (!handle) {
+        selection = [widget.id];
+        // A click on the name of a page opens it.
+        const names = widget.kind === "tabs" ? widget.options ?? [] : [];
+        const name = names[Math.floor(((startPoint.x - start.x) / start.w) * names.length)];
+        if (name !== undefined) turnTo(widget, name);
+      }
       renderEdit();
     };
     const onCancel = () => {
@@ -722,7 +754,7 @@ export function menuBuilderView(app: App): HTMLElement {
     };
     const onUp = () => {
       cleanup();
-      if (box && doc.template) select([...new Set([...kept, ...bricksIn(doc.template, box)])]);
+      if (box && doc.template) select([...new Set([...kept, ...bricksIn(doc.template, box, pages)])]);
       else if (pressed !== null) select(kept.includes(pressed) ? kept.filter((id) => id !== pressed) : [...kept, pressed]);
     };
     const onCancel = () => {
@@ -752,7 +784,7 @@ export function menuBuilderView(app: App): HTMLElement {
   }
 
   const duplicateSelected = () => edit((template) => {
-    const added = duplicateWidgets(template, selection);
+    const added = duplicateWidgets(template, selection, pages);
     if (added.length) selection = added.map((w) => w.id);
     return added.length > 0;
   });
@@ -763,22 +795,25 @@ export function menuBuilderView(app: App): HTMLElement {
     return true;
   });
 
-  const nudgeSelected = (dx: number, dy: number) => edit((template) => moveWidgets(template, selection, dx, dy));
+  const nudgeSelected = (dx: number, dy: number) => edit((template) => moveWidgets(template, selection, dx, dy, undefined, pages));
 
   function copySelected() {
     if (!doc.template || !selection.length) return;
-    clipboard = copyWidgets(doc.template, selection);
+    clipboard = { from: doc.template.id, widgets: copyWidgets(doc.template, selection) };
     renderToolbar();
-    toast(`Copied ${plural(clipboard.length, "brick")}`);
+    toast(`Copied ${plural(clipboard.widgets.length, "brick")}`);
   }
 
   const paste = () => edit((template) => {
-    const { added, renamed } = pasteWidgets(template, clipboard);
+    const { added, renamed, unlinked } = pasteWidgets(template, clipboard.widgets, clipboard.from, pages);
     if (!added.length) return false;
     selection = added.map((w) => w.id);
-    if (renamed.length) {
-      toast(`Bind names already used here were changed: ${renamed.map(({ from, to }) => `${from} to ${to}`).join(", ")}`);
-    }
+    reveal(template, selection, pages);
+    const notes = [
+      renamed.length && `Bind names already used here were changed: ${renamed.map(({ from, to }) => `${from} to ${to}`).join(", ")}`,
+      unlinked && `${plural(unlinked, "brick")} lost a page or condition that is not in this menu`,
+    ].filter(Boolean);
+    if (notes.length) toast(notes.join(". "));
     return true;
   });
 
@@ -816,7 +851,10 @@ export function menuBuilderView(app: App): HTMLElement {
     canvasEl.classList.toggle("snapping", snap);
 
     along = preview ? [] : withContents(doc.template, selection).map((w) => w.id).filter((id) => !selection.includes(id));
-    const children: (HTMLElement | null)[] = doc.template.widgets.map((widget) => renderWidget(widget));
+    const { template } = doc;
+    const children: (HTMLElement | null)[] = template.widgets
+      .filter((widget) => (preview ? preview.shown(widget.id) : isOpen(template, widget, pages)))
+      .map((widget) => renderWidget(widget));
     if (!doc.template.widgets.length) {
       children.push(h("div.mb-empty-hint", "Drag a brick from the left or click one to start."));
     }
@@ -849,25 +887,42 @@ export function menuBuilderView(app: App): HTMLElement {
     const ink = rgba(style.text);
     if (widget.kind === "checkbox" && own === true) {
       parts.push(h("div.mb-part.a-center.mb-check", { style: `${at(control!)}background:${css(layout.mark)}` }, h("span", "\u2713")));
-    } else if (widget.kind === "slider") {
+    } else if (isSlider(widget.kind)) {
       const value = Number(own);
       parts.push(
         words(layout.value, sliderText(widget, value), layout.valueAlign, ink),
         h("div.mb-part.mb-grab", { style: `${at(sliderGrab(control!, sliderRange(widget), value))}background:${css(layout.mark)}` }));
     } else if (widget.kind === "keybind") {
       parts.push(words(layout.value, preview?.listening === widget.id ? "press a key" : widget.mode === "always" ? "always" : String(own) || "None", layout.valueAlign, ink));
-    } else if (widget.kind === "combo") {
+    } else if (widget.kind === "combo" || widget.kind === "multi_select") {
       parts.push(
-        words(layout.value, String(own) || "None", layout.valueAlign, ink),
+        words(layout.value, Array.isArray(own) ? choiceText(widget.options ?? [], own) : String(own) || "None", layout.valueAlign, ink),
         words(comboArrow(control!), "\u25be", "center", layout.mark));
+    } else if (widget.kind === "tabs") {
+      const names = widget.options ?? [];
+      const open = preview ? own : openPage(widget, pages);
+      names.forEach((name, n) => {
+        const { tab, line } = tabRects(control!, names.length, n);
+        parts.push(
+          name === open ? h("div.mb-part.mb-tab-line", { style: `${at(line)}background:${css(layout.mark)}` }) : null,
+          words(tab, name, "center", layout.text));
+      });
+    } else if (widget.kind === "color_picker") {
+      const swatch = swatchRect(control!);
+      parts.push(swatch && h("div.mb-part.mb-colour", { style: `${at(swatch)}background:${css(rgba(String(own)))}` }));
+    } else if (widget.kind === "status") {
+      parts.push(words(layout.value, liveText(String(own), !!preview?.attached), layout.valueAlign, layout.mark));
     }
-    if (preview && startValue(widget) !== null) {
-      parts.push(previewControl(widget, at(widget.kind === "checkbox" ? widget : control!), control!));
-      if (preview.open === widget.id) parts.push(previewList(widget, control!));
+    const off = !!preview && !preview.enabled(widget.id);
+    if (preview && isControl(widget.kind) && !off) {
+      parts.push(...(widget.kind === "tabs"
+        ? previewTabs(widget, at, control!)
+        : [previewControl(widget, at(widget.kind === "checkbox" ? widget : control!), control!)]));
+      if (preview.open === widget.id) parts.push(widget.kind === "color_picker" ? previewPicker(widget, control!) : previewList(widget, control!));
     }
 
     const z = widget.z ?? defaultZ(widget.kind);
-    return h(`div.mb-widget.kind-${widget.kind}${selected ? ".selected" : along.includes(widget.id) ? ".along" : ""}${preview?.open === widget.id ? ".open" : ""}`, {
+    return h(`div.mb-widget.kind-${widget.kind}${selected ? ".selected" : along.includes(widget.id) ? ".along" : ""}${preview?.open === widget.id ? ".open" : ""}${off ? ".off" : ""}`, {
       style: `left:${widget.x}px;top:${widget.y}px;width:${widget.w}px;height:${widget.h}px;z-index:${z};`,
       "data-id": widget.id,
       "data-name": `${kindTitle(widget.kind)} \u00b7 ${widget.id}`,
@@ -888,37 +943,90 @@ export function menuBuilderView(app: App): HTMLElement {
     renderCanvas();
     renderInspector();
     const widget = [...canvasEl?.children ?? []].find((el) => (el as HTMLElement).dataset.id === id);
-    widget?.querySelector<HTMLElement>(".mb-control")?.focus({ preventScroll: true });
+    (widget?.querySelector<HTMLElement>(".mb-control.current") ?? widget?.querySelector<HTMLElement>(".mb-control"))?.focus({ preventScroll: true });
   }
+
+  function pressPreview(id: string, e: KeyboardEvent) {
+    if (!preview || (e.repeat && e.code === boundKey)) return;
+    const waiting = preview.listening === id;
+    if (!waiting && (e.ctrlKey || e.metaKey || e.altKey)) return;
+    if (!preview.press(id, e)) return;
+    if (waiting && preview.listening !== id) boundKey = e.code;
+    e.preventDefault();
+    e.stopPropagation();
+    paintPreview(id);
+  }
+
+  /** The names of the pages, each to be clicked. The arrow keys go from the open one. */
+  function previewTabs(widget: MenuWidget, at: (rect: Rect) => string, control: Rect): HTMLElement[] {
+    const names = widget.options ?? [];
+    return names.map((name, n) => {
+      const open = preview!.value(widget.id) === name;
+      return h(`div.mb-control${open ? ".current" : ""}`, {
+        style: at(tabRects(control, names.length, n).tab), role: "tab", tabindex: open ? "0" : "-1",
+        "aria-selected": String(open), "aria-label": name,
+        onclick: () => {
+          preview?.choose(widget.id, name);
+          paintPreview(widget.id);
+        },
+        onkeydown: (e: KeyboardEvent) => pressPreview(widget.id, e),
+      });
+    });
+  }
+
+  /** The open colour picker. Taking a colour only repaints what shows it, because drawing the
+   *  picker again would end the drag in it. */
+  function previewPicker(widget: MenuWidget, control: Rect): HTMLElement {
+    const { id } = widget;
+    const color = String(preview!.value(id));
+    const swatch = h("input", { type: "color", value: color6(color), "aria-label": "Colour" }) as HTMLInputElement;
+    const alpha = h("input", {
+      type: "range", min: "0", max: "255", value: String(rgba(color)?.[3] ?? 255), "aria-label": "Opacity",
+    }) as HTMLInputElement;
+    const take = () => {
+      preview?.pick(id, `${swatch.value}${Number(alpha.value).toString(16).padStart(2, "0")}`.toUpperCase());
+      const shown = pop.parentElement?.querySelector<HTMLElement>(".mb-colour");
+      if (shown) shown.style.background = css(rgba(String(preview?.value(id))));
+      renderInspector();
+    };
+    swatch.addEventListener("input", take);
+    alpha.addEventListener("input", take);
+    const pop = h("div.mb-combo-list.mb-picker", {
+      style: listStyle(widget, control),
+      onkeydown: (e: KeyboardEvent) => {
+        if (e.key !== "Escape") return;
+        e.stopPropagation();
+        preview?.dismiss();
+        paintPreview(id);
+      },
+    }, swatch, alpha);
+    return pop;
+  }
+
+  const listStyle = (widget: MenuWidget, control: Rect) =>
+    `left:${control.x - widget.x}px;top:${control.y - widget.y + control.h}px;min-width:${control.w}px;color:${css(rgba(doc.template!.style.text))};background:${css(rgba(doc.template!.style.panel))};border-color:${css(rgba(doc.template!.style.accent, 0.45))}`;
 
   /** The part of a control that reacts, laid over what is drawn of it. */
   function previewControl(widget: MenuWidget, place: string, control: Rect): HTMLElement {
     const { id, kind } = widget;
     const value = preview!.value(id);
     const range = sliderRange(widget);
-    const role = {
+    const slides = isSlider(kind);
+    const list = { role: "combobox", "aria-expanded": String(preview!.open === id), "aria-valuetext": Array.isArray(value) ? choiceText(widget.options ?? [], value) : value };
+    const role = slides ? { role: "slider", "aria-valuemin": range.min, "aria-valuemax": range.max, "aria-valuenow": value } : {
       checkbox: { role: "checkbox", "aria-checked": String(value) },
-      slider: { role: "slider", "aria-valuemin": range.min, "aria-valuemax": range.max, "aria-valuenow": value },
-      combo: { role: "combobox", "aria-expanded": String(preview!.open === id), "aria-valuetext": value },
+      combo: list,
+      multi_select: list,
     }[kind as string] ?? { role: "button" };
     return h("div.mb-control", {
       style: place, tabindex: "0", "aria-label": widget.label.trim() || id, ...role,
-      onpointerdown: (e: PointerEvent) => { if (kind === "slider") startSlide(e, widget, control); },
+      onpointerdown: (e: PointerEvent) => { if (slides) startSlide(e, widget, control); },
       onclick: () => {
-        if (!preview || kind === "slider") return;
+        if (!preview || slides) return;
         preview.click(id);
         paintPreview(id);
       },
-      onkeydown: (e: KeyboardEvent) => {
-        if (!preview || (e.repeat && e.code === boundKey)) return;
-        const waiting = preview.listening === id;
-        if (!waiting && (e.ctrlKey || e.metaKey || e.altKey)) return;
-        if (!preview.press(id, e)) return;
-        if (waiting && preview.listening !== id) boundKey = e.code;
-        e.preventDefault();
-        e.stopPropagation();
-        paintPreview(id);
-      },
+      onkeydown: (e: KeyboardEvent) => pressPreview(id, e),
       onblur: () => {
         if (painting || preview?.listening !== id) return;
         preview.dismiss();
@@ -932,16 +1040,17 @@ export function menuBuilderView(app: App): HTMLElement {
 
   function previewList(widget: MenuWidget, control: Rect): HTMLElement {
     const chosen = preview!.value(widget.id);
+    const several = Array.isArray(chosen);
+    const isOn = (option: string) => (several ? chosen.includes(option) : option === chosen);
     return h("div.mb-combo-list", {
-      role: "listbox",
-      style: `left:${control.x - widget.x}px;top:${control.y - widget.y + control.h}px;min-width:${control.w}px;color:${css(rgba(doc.template!.style.text))};background:${css(rgba(doc.template!.style.panel))};border-color:${css(rgba(doc.template!.style.accent, 0.45))}`,
-    }, (widget.options ?? []).map((option) => h(`div.mb-combo-option${option === chosen ? ".on" : ""}`, {
-      role: "option", "aria-selected": String(option === chosen),
+      role: "listbox", "aria-multiselectable": several ? "true" : undefined, style: listStyle(widget, control),
+    }, (widget.options ?? []).map((option, n) => h(`div.mb-combo-option${isOn(option) ? ".on" : ""}${several && preview!.cursor === n ? ".at" : ""}`, {
+      role: "option", "aria-selected": String(isOn(option)),
       onclick: () => {
         preview?.choose(widget.id, option);
         paintPreview(widget.id);
       },
-    }, option)));
+    }, several ? h("span.mb-tick", isOn(option) ? "\u2713" : "") : null, option)));
   }
 
   function startSlide(ev: PointerEvent, widget: MenuWidget, control: Rect) {
@@ -1079,7 +1188,7 @@ export function menuBuilderView(app: App): HTMLElement {
           h("button.btn.btn-quiet.btn-small.mb-zoom", { type: "button", disabled: !doc.template, title: "Reset zoom to 100%", onclick: () => { zoom = 1; renderCanvas(); renderToolbar(); } }, `${Math.round(zoom * 100)}%`),
           h("button.btn.btn-quiet.btn-small", { type: "button", disabled: !doc.template, title: "Zoom in", onclick: zoomIn }, "+")),
         h("div.mb-tool-group",
-          button("Paste", paste, !clipboard.length || !!preview, "btn-quiet", "Paste the copied bricks (Ctrl+V)")),
+          button("Paste", paste, !clipboard.widgets.length || !!preview, "btn-quiet", "Paste the copied bricks (Ctrl+V)")),
         h("div.mb-tool-group.mb-tool-grow",
           button(preview ? "Exit preview" : "Preview", () => {
             cancelDrag?.();
@@ -1341,6 +1450,128 @@ export function menuBuilderView(app: App): HTMLElement {
     }, "Such as aim_enabled"), widget.id, "bind");
   }
 
+  /** The brick's name in the file, which pages, conditions, and saved settings go by. */
+  function idField(widget: MenuWidget): HTMLElement {
+    const { id } = widget;
+    const input = h("input.mono", { type: "text", value: id, spellcheck: "false", onchange: () => {
+      let wrong: string | null = null;
+      edit((template) => {
+        const next = input.value.trim();
+        wrong = renameWidget(template, id, next);
+        if (wrong || next === id) return false;
+        selection = [next];
+        if (pages[id] !== undefined) pages[next] = pages[id];
+        return true;
+      });
+      if (wrong) toast(wrong, true);
+      renderInspector();
+    } }) as HTMLInputElement;
+    return marked(h("label.mb-prop.mb-prop-wide", h("span.mb-prop-name", "Id"), input), id, "id");
+  }
+
+  /** A drop-down for a link. `current` may be something none of the choices stands for. */
+  function choice(name: string, choices: [string, string][], current: string, other: string, onPick: (key: string) => void): HTMLElement {
+    const known = choices.some(([key]) => key === current);
+    const select = h("select", {
+      "aria-label": name,
+      onchange: () => { if (known || select.value !== current) onPick(select.value); },
+    }, [...choices, ...(known ? [] : [[current, other]])].map(([key, text]) => h("option", { value: key }, text))) as HTMLSelectElement;
+    select.value = current;
+    return select;
+  }
+
+  /** The page of the selected bricks, and when they are shown and enabled. For a group this
+   *  goes for what is in it as well. */
+  function linkFields(template: MenuTemplate): HTMLElement[] {
+    const ids = selection;
+    const only = onlySelected();
+    const group = only?.kind === "group";
+    const inside = withContents(template, ids);
+    const field = (name: string, key: "page" | "visible_when" | "enabled_when", ...parts: (HTMLElement | null)[]) => {
+      const el = h("div.mb-prop.mb-prop-wide", h("span.mb-prop-name", name), parts);
+      return only ? marked(el, only.id, key) : el;
+    };
+    const out: HTMLElement[] = [];
+
+    const page = linkOf(template, ids, "page");
+    const tabs = linkChoices(template, ids, "page", ["tabs"]);
+    if (tabs.length || page) {
+      const key = (to: MenuPage) => JSON.stringify([to.tabs, to.name]);
+      const choices = tabs.flatMap((t) => (t.options ?? []).map((name): [string, string] =>
+        [key({ tabs: t.id, name }), tabs.length > 1 ? `${name} (${t.id})` : name]));
+      out.push(field("Page", "page", choice("Page", [["", "Every page"], ...choices],
+        !page ? "" : page === "mixed" ? page : key(page), page === "mixed" ? "Different pages" : `${page?.name} (missing)`,
+        (picked) => edit((t) => {
+          const [on, name] = picked ? JSON.parse(picked) as [string, string] : [];
+          if (!setPage(t, ids, on === undefined ? undefined : { tabs: on, name: name! })) return false;
+          reveal(t, ids, pages);
+          return true;
+        }))));
+    }
+
+    const when = (name: string, key: "visible_when" | "enabled_when", note: string) => {
+      const current = linkOf(template, ids, key);
+      const controls = linkChoices(template, ids, key, CONDITION_KINDS);
+      const set = (to: MenuCondition | undefined) => edit((t) => setCondition(t, ids, key, to));
+      const asked = current && current !== "mixed" && current.attached == null ? controls.find((w) => w.id === current.control) : undefined;
+      const from = !current ? "" : current === "mixed" ? "mixed" : asked ? `control:${asked.id}`
+        : current.control == null && current.attached != null && current.is == null ? `attached:${current.attached}` : "broken";
+      const source = choice(name, [
+        ["", "Always"], ["attached:true", "Game is attached"], ["attached:false", "Game is not attached"],
+        ...controls.map((w): [string, string] => [`control:${w.id}`, w.label.trim() ? `${w.label.trim()} (${w.id})` : w.id]),
+      ], from, from === "mixed" ? "Different conditions" : "Broken condition", (picked) => {
+        const control = controls.find((w) => `control:${w.id}` === picked);
+        if (!control) set(picked ? { attached: picked === "attached:true" } : undefined);
+        else if (control.kind === "combo" || control.kind === "tabs") set({ control: control.id, is: control.options?.[0] });
+        else set({ control: control.id });
+      });
+      let value: HTMLElement | null = null;
+      if (asked && current && current !== "mixed") {
+        const listed = !["checkbox", "keybind"].includes(asked.kind);
+        const options = (asked.options ?? []).map((option): [string, string] => [`is:${option}`, asked.kind === "multi_select" ? `has ${option} on` : `is ${option}`]);
+        const choices: [string, string][] = !listed ? [["true", "is on"], ["false", "is off"]]
+          : asked.kind === "multi_select" ? [["", "has any option on"], ...options] : options;
+        const now = listed ? (current.is == null ? "" : `is:${current.is}`) : String(current.is ?? true);
+        value = choice(`${name}, value`, choices, now, current.is == null ? "Choose an option" : `is ${current.is} (missing)`, (picked) => {
+          const is = !listed ? picked === "true" : picked ? picked.slice(3) : undefined;
+          set(is === undefined ? { control: asked.id } : { control: asked.id, is });
+        });
+      }
+      return field(name, key, source, value, note ? h("span.hint", note) : null);
+    };
+    const own = group && only.visible_when ? inside.filter((w) => w !== only && !same(w.visible_when, only.visible_when)).length : 0;
+    out.push(when("Shown when", "visible_when", own ? `${plural(own, "brick")} in the group ${own === 1 ? "has" : "have"} another condition` : ""));
+    if (inside.some((w) => isControl(w.kind)) || only?.enabled_when != null) {
+      out.push(when(group ? "Contents enabled when" : "Enabled when", "enabled_when", ""));
+    }
+    return out;
+  }
+
+  /** The colour a picker starts with. */
+  function startColorField(widget: MenuWidget): HTMLElement {
+    const color = () => String(startValue(widget));
+    const swatch = h("input.mb-swatch", { type: "color", value: color6(color()), "aria-label": "Starting colour" }) as HTMLInputElement;
+    const text = h("input.mono", { type: "text", value: color(), spellcheck: "false", "aria-label": "Starting colour as text" }) as HTMLInputElement;
+    const take = (value: string) => {
+      if (value) widget.default = value;
+      else delete widget.default;
+      markDirty();
+      renderCanvas();
+    };
+    swatch.addEventListener("input", () => {
+      // The alpha stays; the box picks only the colour.
+      text.value = swatch.value + (isHexColor(color()) ? color().slice(7) : "");
+      take(text.value);
+    });
+    text.addEventListener("input", () => {
+      take(text.value.trim());
+      if (isHexColor(text.value.trim())) swatch.value = color6(text.value.trim());
+    });
+    liveUndo(swatch);
+    liveUndo(text);
+    return marked(h("label.mb-prop.mb-prop-wide", h("span.mb-prop-name", "Starting colour"), h("div.mb-color-row", swatch, text)), widget.id, "default");
+  }
+
   function renderWidgetInspector(widget: MenuWidget) {
     if (!doc.template) return;
     const commitRect = (patch: Partial<Rect>) => {
@@ -1348,8 +1579,8 @@ export function menuBuilderView(app: App): HTMLElement {
       const { x = widget.x, y = widget.y } = patch;
       // A place moves what a group holds along with it; a size does not.
       edit((template) => ("w" in patch || "h" in patch
-        ? resizeWidget(template, widget.id, clampRect({ x, y, w: widget.w, h: widget.h, ...patch }, template.canvas))
-        : moveWidgets(template, [widget.id], x - widget.x, y - widget.y)));
+        ? resizeWidget(template, widget.id, clampRect({ x, y, w: widget.w, h: widget.h, ...patch }, template.canvas), pages)
+        : moveWidgets(template, [widget.id], x - widget.x, y - widget.y, undefined, pages)));
       // A number that was not taken gives way to the one in use.
       renderInspector();
     };
@@ -1371,6 +1602,7 @@ export function menuBuilderView(app: App): HTMLElement {
         markDirty();
         renderCanvas();
       }, "Text shown on the brick"),
+      idField(widget),
       h("div.mb-prop-grid",
         marked(numberField("X", Math.round(widget.x), (v) => commitRect({ x: v })), widget.id, "x"),
         marked(numberField("Y", Math.round(widget.y), (v) => commitRect({ y: v })), widget.id, "y"),
@@ -1385,43 +1617,73 @@ export function menuBuilderView(app: App): HTMLElement {
       } }) as HTMLInputElement;
       parts.push(marked(h("label.switch.mb-switch", box, h("span", "Checked by default")), widget.id, "default"));
     }
-    if (widget.kind === "slider") {
+    if (isSlider(widget.kind)) {
+      const fine = widget.kind === "slider" ? 0.1 : 1;
       parts.push(h("div.mb-prop-grid",
         sliderField("Min", widget, "min", 1),
         sliderField("Max", widget, "max", 1),
-        sliderField("Step", widget, "step", 0.1),
-        sliderField("Default", widget, "default", 0.1)));
+        sliderField("Step", widget, "step", fine),
+        sliderField("Default", widget, "default", fine)));
+    }
+    if (widget.kind === "color_picker") parts.push(startColorField(widget));
+    if (widget.kind === "status") {
+      parts.push(marked(textField("Starting text", String(startValue(widget)), (value) => {
+        if (value) widget.default = value;
+        else delete widget.default;
+        markDirty();
+        renderCanvas();
+      }, "Whether a game is attached"), widget.id, "default"));
     }
     // A field the brick's kind has no use for is offered only to take away what is in it.
     if (widget.kind === "keybind") parts.push(keyField(widget, (key) => commitValue(() => setKey(widget, key))));
     if (widget.kind === "keybind" || widget.mode != null) parts.push(keyModeField(widget, commitValue));
     if (widget.kind === "button" || widget.action != null) parts.push(actionField(widget, commitValue));
     if (canBind(widget.kind) || widget.bind != null) parts.push(bindField(widget));
-    if (widget.kind === "combo") {
+    if (widget.kind === "combo" || widget.kind === "tabs" || widget.kind === "multi_select") {
+      const paged = widget.kind === "tabs";
       const options = widget.options || [];
       const optionsArea = h("textarea.mono.mb-options", {
         spellcheck: "false",
         value: options.join("\n"),
         rows: "4",
-        placeholder: "One option per line",
+        placeholder: paged ? "One page per line" : "One option per line",
       }) as HTMLTextAreaElement;
       optionsArea.addEventListener("change", () => {
         if (!doc.template) return;
         const before = clone(doc.template);
-        setOptions(widget, optionsArea.value);
+        const renamed = setOptions(doc.template, widget, optionsArea.value);
+        if (pages[widget.id] !== undefined) pages[widget.id] = renamed.get(pages[widget.id]) ?? pages[widget.id];
         pushUndo(before);
         renderCanvas();
         renderInspector();
         renderToolbar();
       });
-      const defaultSelect = h("select", {
-        onchange: (e: Event) => {
-          commitValue(() => { widget.default = (e.target as HTMLSelectElement).value; });
-        },
-      }, options.map((option) => h("option", { value: option }, option))) as HTMLSelectElement;
-      defaultSelect.value = typeof widget.default === "string" && options.includes(widget.default) ? widget.default : options[0] || "";
-      parts.push(marked(h("label.mb-prop.mb-prop-wide", h("span.mb-prop-name", "Options (one per line)"), optionsArea), widget.id, "options"));
-      parts.push(marked(h("label.mb-prop.mb-prop-wide", h("span.mb-prop-name", "Default option"), defaultSelect), widget.id, "default"));
+      parts.push(marked(h("label.mb-prop.mb-prop-wide", h("span.mb-prop-name", paged ? "Pages (one per line)" : "Options (one per line)"), optionsArea), widget.id, "options"));
+      if (widget.kind === "multi_select") {
+        const on = startValue(widget) as string[];
+        parts.push(marked(h("div.mb-prop.mb-prop-wide", h("span.mb-prop-name", "On at the start"), options.map((option) =>
+          h("label.switch.mb-switch", h("input", {
+            type: "checkbox", checked: on.includes(option),
+            onchange: () => commitValue(() => { widget.default = options.filter((name) => on.includes(name) !== (name === option)); }),
+          }), h("span", option)))), widget.id, "default"));
+      } else {
+        const defaultSelect = h("select", {
+          onchange: (e: Event) => {
+            commitValue(() => { widget.default = (e.target as HTMLSelectElement).value; });
+          },
+        }, options.map((option) => h("option", { value: option }, option))) as HTMLSelectElement;
+        defaultSelect.value = typeof widget.default === "string" && options.includes(widget.default) ? widget.default : options[0] || "";
+        parts.push(marked(h("label.mb-prop.mb-prop-wide", h("span.mb-prop-name", paged ? "Page open at the start" : "Default option"), defaultSelect), widget.id, "default"));
+      }
+      if (paged) {
+        const shown = h("select", { onchange: () => {
+          turnTo(widget, shown.value);
+          renderCanvas();
+          renderInspector();
+        } }, options.map((option) => h("option", { value: option }, option))) as HTMLSelectElement;
+        shown.value = openPage(widget, pages) ?? "";
+        parts.push(h("label.mb-prop.mb-prop-wide", h("span.mb-prop-name", "Page on the canvas"), shown));
+      }
     }
     if (widget.kind === "panel" || widget.kind === "group") {
       const input = h("input.mono", {
@@ -1437,6 +1699,7 @@ export function menuBuilderView(app: App): HTMLElement {
       liveUndo(input, renderToolbar);
       parts.push(marked(h("label.mb-prop.mb-prop-wide", h("span.mb-prop-name", "Fill colour"), input), widget.id, "color"));
     }
+    parts.push(...linkFields(doc.template));
     parts.push(h("div.mb-prop-grid",
       marked(numberField("Z order", widget.z ?? defaultZ(widget.kind), (v) => commitValue(() => { widget.z = clamp(Math.round(v), -100, 100); }), 1, -100, 100), widget.id, "z"),
       h("div.mb-prop-actions",
@@ -1459,7 +1722,7 @@ export function menuBuilderView(app: App): HTMLElement {
     const tool = (text: string, title: string, least: number, apply: (template: MenuTemplate) => boolean) =>
       h("button.btn.btn-line.btn-small", { type: "button", title, disabled: blocks < least, onclick: () => edit(apply) }, text);
     const align = (text: string, edge: AlignEdge, title: string) =>
-      tool(text, title, 2, (t) => alignWidgets(t, selection, edge));
+      tool(text, title, 2, (t) => alignWidgets(t, selection, edge, pages));
     clear(inspectorEl,
       h("div.mb-inspector-title", h("span.mb-inspector-kind", plural(selection.length, "brick"))),
       h("div.mb-inspector-subhead", "Align"),
@@ -1472,8 +1735,9 @@ export function menuBuilderView(app: App): HTMLElement {
         align("Bottom", "bottom", "Line up the bottom edges")),
       h("div.mb-inspector-subhead", "Distribute"),
       h("div.mb-prop-grid",
-        tool("Across", "Make the gaps from left to right equal", 3, (t) => distributeWidgets(t, selection, "x")),
-        tool("Down", "Make the gaps from top to bottom equal", 3, (t) => distributeWidgets(t, selection, "y"))),
+        tool("Across", "Make the gaps from left to right equal", 3, (t) => distributeWidgets(t, selection, "x", pages)),
+        tool("Down", "Make the gaps from top to bottom equal", 3, (t) => distributeWidgets(t, selection, "y", pages))),
+      linkFields(template),
       h("div.mb-inspector-actions", selectionActions()));
   }
 
@@ -1485,7 +1749,7 @@ export function menuBuilderView(app: App): HTMLElement {
     const commitCanvas = (key: "width" | "height", raw: number) => {
       if (!doc.template) return;
       const before = clone(doc.template);
-      if (!resizeCanvas(doc.template, key, raw)) { renderInspector(); return; }
+      if (!resizeCanvas(doc.template, key, raw, pages)) { renderInspector(); return; }
       pushUndo(before);
       renderAll();
     };
@@ -1513,6 +1777,16 @@ export function menuBuilderView(app: App): HTMLElement {
     paintProblems();
   }
 
+  /** Something outside the menu that its conditions ask about, to be switched by hand. */
+  function simulate(label: string, on: boolean, change: (on: boolean) => void): HTMLElement {
+    const box = h("input", { type: "checkbox", checked: on, onchange: () => {
+      change(box.checked);
+      renderCanvas();
+      renderInspector();
+    } }) as HTMLInputElement;
+    return h("label.switch.mb-switch.mb-simulate", box, h("span", label));
+  }
+
   function fillInspector() {
     inspectorHintEl.textContent = preview ? "Preview" : selection.length > 1 ? "Bricks" : selection.length ? "Brick" : "Template";
     if (!doc.template || loading || loadError) {
@@ -1526,6 +1800,8 @@ export function menuBuilderView(app: App): HTMLElement {
       clear(inspectorEl,
         h("div.mb-inspector-title", h("span.mb-inspector-kind", "Preview"), h("span.mono.mute", plural(states.length, "control"))),
         h("p.hint", "Use the controls on the canvas. Nothing here changes the template."),
+        simulate("Game attached", preview.attached, (on) => preview?.setAttached(on)),
+        preview.switches().map(({ id, label, on }) => simulate(`${label} is on`, on, (to) => preview?.setActive(id, to))),
         h("dl.mb-states", states.map(({ label, text }) => h("div", h("dt", label), h("dd.mono", text)))),
         h("button.btn.btn-line.btn-small", { type: "button", onclick: () => { preview?.reset(); renderCanvas(); renderInspector(); } }, "Reset controls"),
         h("button.btn.btn-line.btn-small", { type: "button", onclick: () => { preview = null; renderAll(); } }, "Exit preview"),

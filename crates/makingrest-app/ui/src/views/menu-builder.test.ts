@@ -551,12 +551,15 @@ test("only bricks with a value offer a bind name, but a misplaced one can be tak
 });
 
 /** A group with a checkbox and a slider in it, and a button outside, on a canvas shown at its size. */
-async function groupBuilder() {
+function groupedMenu() {
   const template = blankTemplate("default", "Default menu");
   addWidget(template, "group", { x: 40, y: 40, w: 200, h: 120 });
   addWidget(template, "checkbox", { x: 56, y: 72, w: 120, h: 28 }).bind = "aim";
   addWidget(template, "slider", { x: 56, y: 112, w: 160, h: 36 });
   addWidget(template, "button", { x: 296, y: 400, w: 100, h: 32 });
+  return template;
+}
+async function groupBuilder(template = groupedMenu()) {
   const b = await builder([], template);
   // Undo and switching templates build the canvas again.
   const canvas = () => Object.assign(b.page.all("mb-canvas")[0], {
@@ -779,4 +782,156 @@ test("copy, paste, and delete leave the menu alone during a preview", async () =
   for (const key of ["v", "d"]) b.key(key, { ctrlKey: true });
   b.key("Delete");
   assert.deepEqual([b.widgets().length, b.history()[0]], [4, false]);
+});
+
+// ----- pages and conditions -----
+
+/** The grouped menu with tabs, the group being on their first page. */
+async function pagedBuilder(more: Record<string, object> = {}) {
+  const template = blankTemplate("default", "Default menu");
+  addWidget(template, "tabs", { x: 0, y: 0, w: 200, h: 30 });
+  addWidget(template, "group", { x: 40, y: 40, w: 200, h: 120 });
+  addWidget(template, "checkbox", { x: 56, y: 72, w: 120, h: 28 });
+  addWidget(template, "slider", { x: 56, y: 112, w: 160, h: 36 });
+  addWidget(template, "button", { x: 296, y: 400, w: 100, h: 32 });
+  for (const w of template.widgets.slice(1, 4)) w.page = { tabs: "tabs-1", name: "Page 1" };
+  for (const w of template.widgets) Object.assign(w, more[w.id]);
+  const b = await groupBuilder(template);
+  const list = (name: string, n = 0) => b.field(name).querySelectorAll("select")[n];
+  return {
+    ...b, list,
+    choose: (name: string, value: string, n = 0) => { const el = list(name, n); el.value = value; el.fire("change"); },
+    saved: async () => {
+      answers.menu_template_save = ({ template }) => template;
+      b.button("Save").fire("click");
+      await settled();
+      const widgets: MenuTemplate["widgets"] = b.asked("menu_template_save").at(-1)!.args.template.widgets;
+      return (id: string) => widgets.find((w) => w.id === id)!;
+    },
+  };
+}
+const PAGE_1 = JSON.stringify(["tabs-1", "Page 1"]);
+const PAGE_2 = JSON.stringify(["tabs-1", "Page 2"]);
+
+test("a click on a page's name shows that page, which is no edit", async () => {
+  const b = await pagedBuilder();
+  b.click("tabs-1", { clientX: 150, clientY: 10 });
+  assert.deepEqual([b.widgets(), b.selected(), b.history()[0]], [["tabs-1", "button-1"], ["tabs-1"], false]);
+  assert.equal(b.page.all("mb-tab-line").length, 1);
+  b.input("Id").type("pages");
+  assert.deepEqual([b.widgets(), b.selected()], [["pages", "button-1"], ["pages"]], "the page stays open under the new id");
+  b.button("Undo").fire("click");
+  b.click("tabs-1", { clientX: 50, clientY: 10 });
+  assert.equal(b.widgets().length, 5);
+});
+
+test("a group goes to another page with its contents, and undo brings it back into view", async () => {
+  const b = await pagedBuilder();
+  b.click("group-1");
+  assert.equal(b.list("Page").value, PAGE_1);
+  b.choose("Page", PAGE_2);
+  assert.deepEqual([b.widgets().length, b.list("Page").value, b.history()[0]], [5, PAGE_2, true], "the canvas turns to it");
+  const saved = await b.saved();
+  assert.deepEqual(["group-1", "checkbox-1", "slider-1"].map((id) => saved(id).page?.name), ["Page 2", "Page 2", "Page 2"]);
+  b.click("button-1");
+  b.choose("Page", PAGE_2);
+  b.button("Undo").fire("click");
+  assert.equal(b.list("Page").value, "");
+});
+
+test("a condition is picked by control and value, each one undoable edit", async () => {
+  const b = await pagedBuilder();
+  b.click("slider-1");
+  b.choose("Shown when", "control:tabs-1");
+  assert.deepEqual([b.list("Shown when").value, b.list("Shown when", 1).value], ["control:tabs-1", "is:Page 1"]);
+  b.choose("Enabled when", "control:checkbox-1");
+  b.choose("Enabled when", "false", 1);
+  const saved = await b.saved();
+  assert.deepEqual([saved("slider-1").visible_when, saved("slider-1").enabled_when],
+    [{ control: "tabs-1", is: "Page 1" }, { control: "checkbox-1", is: false }]);
+  b.choose("Shown when", "attached:false");
+  assert.equal(b.field("Shown when").querySelectorAll("select").length, 1);
+  b.button("Undo").fire("click");
+  assert.equal(b.list("Shown when").value, "control:tabs-1");
+  assert.equal(b.page.all("mb-problem").length, 0);
+});
+
+test("a broken condition is marked and can be taken away, and a wrong id is refused", async () => {
+  const b = await pagedBuilder({ "button-1": { enabled_when: { control: "gone" } }, "group-1": { enabled_when: { attached: true } } });
+  assert.equal(b.page.all("mb-problem").length, 2);
+  b.click("button-1");
+  assert.equal(b.list("Enabled when").value, "broken");
+  assert.ok(b.field("Enabled when").classList.contains("has-error"));
+  b.choose("Enabled when", "");
+  b.click("group-1");
+  b.choose("Contents enabled when", "attached:false");
+  b.choose("Contents enabled when", "");
+  assert.equal(b.page.all("mb-problem").length, 0);
+  b.input("Id").type("button-1");
+  assert.match(b.toasts().at(-1)!, /already has the id button-1/);
+  assert.equal(b.input("Id").value, "group-1");
+});
+
+test("a page that gets another name keeps its bricks and stays open", async () => {
+  const b = await pagedBuilder();
+  b.click("tabs-1", { clientX: 150, clientY: 10 });
+  const names = b.field("Pages (one per line)").querySelector("textarea")!;
+  names.type("Aim\nVisuals");
+  assert.equal(b.field("Page on the canvas").querySelector("select")!.value, "Visuals");
+  const saved = await b.saved();
+  assert.deepEqual([saved("slider-1").page, saved("tabs-1").default], [{ tabs: "tabs-1", name: "Aim" }, "Aim"]);
+});
+
+test("the preview turns pages, follows conditions, and has a game attached on request", async () => {
+  const b = await pagedBuilder({
+    "slider-1": { enabled_when: { control: "checkbox-1" } }, "button-1": { visible_when: { attached: true } },
+  });
+  const control = (id: string) => b.page.all("mb-widget").find((w) => w.dataset.id === id)!.all("mb-control");
+  b.button("Preview").fire("click");
+  assert.deepEqual(b.widgets(), ["tabs-1", "group-1", "checkbox-1", "slider-1"]);
+  control("checkbox-1")[0].fire("click");
+  assert.deepEqual([control("slider-1").length, b.page.all("off").map((w) => w.dataset.id)], [0, ["slider-1"]]);
+  const box = b.page.all("mb-simulate")[0].querySelector("input")! as FakeElement & { checked: boolean };
+  box.checked = true;
+  box.fire("change");
+  assert.ok(b.widgets().includes("button-1"));
+  control("tabs-1")[1].fire("click");
+  assert.deepEqual(b.widgets(), ["tabs-1", "button-1"]);
+  b.button("Exit preview").fire("click");
+  assert.deepEqual([b.widgets().length, b.history()[0]], [5, false]);
+});
+
+test("bricks of the new kinds are added, set up, and previewed", async () => {
+  const b = await builder([], blankTemplate("default", "Default menu"));
+  const brick = (name: string) => b.page.all("mb-brick").find((el) => el.all("mb-brick-name")[0].textContent === name)!;
+  for (const name of ["Whole number", "Multi-select", "Colour", "Status"]) brick(name).fire("click");
+  assert.deepEqual(b.widgets(), ["int-slider-1", "multi-select-1", "color-picker-1", "status-1"]);
+  const select = (n: number) => b.page.all("mb-widget")[n].fire("pointerdown", { button: 0 });
+  select(0);
+  b.input("Step").type("1.5");
+  assert.match(b.text("mb-problem"), /step must be a whole number/);
+  b.input("Step").type("2");
+  select(1);
+  b.field("On at the start").querySelectorAll("input")[1].fire("change");
+  assert.match(b.page.all("mb-widget")[1].textContent, /2 of 3/);
+  select(2);
+  b.field("Starting colour").querySelectorAll("input")[1].type("#00FF0080");
+  select(3);
+  b.input("Starting text").type("3 players");
+  assert.match(b.page.all("mb-widget")[3].textContent, /3 players/);
+  assert.equal(b.page.all("mb-problem").length, 0);
+
+  b.button("Preview").fire("click");
+  const control = (n: number) => b.page.all("mb-widget")[n].all("mb-control")[0];
+  control(1).fire("click");
+  b.page.all("mb-combo-option")[2].fire("click");
+  assert.equal(b.page.all("mb-combo-option").length, 3, "the list stays open");
+  assert.match(b.page.all("mb-widget")[1].textContent, /All/);
+  control(2).fire("click");
+  const [swatch, alpha] = b.page.all("mb-picker")[0].querySelectorAll("input");
+  swatch.value = "#112233";
+  alpha.value = "255";
+  alpha.fire("input");
+  assert.equal(b.page.all("mb-picker")[0].children[0], swatch, "the picker is not drawn again under the pointer");
+  assert.match(b.text("mb-states"), /#112233FF/);
 });

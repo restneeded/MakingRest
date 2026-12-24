@@ -4,15 +4,25 @@ import { readFileSync } from "node:fs";
 import type { MenuTemplate, MenuWidget } from "./api";
 import {
   addWidget, alignWidgets, blankTemplate, bricksIn, clone, copyWidgets, type Diagnostic, distributeWidgets, duplicateWidgets,
-  errorsIn, marker, MenuDocument, moveWidgets, pasteWidgets, problemsAt, removeWidgets, resizeCanvas, resizeWidget,
-  setOptions, setSliderValue, sliderValue, slugify, uniqueBind, uniqueTemplateId, uniqueTemplateName, validateTemplate,
+  errorsIn, linkChoices, linkOf, marker, MenuDocument, moveWidgets, pasteWidgets, problemsAt, removeWidgets, renameWidget,
+  resizeCanvas, resizeWidget, setCondition, setOptions, setPage, setSliderValue, sliderValue, slugify, uniqueBind, uniqueTemplateId, uniqueTemplateName, validateTemplate,
   withContents,
 } from "./menu-model.ts";
+import { CONDITION_KINDS, isOpen, reveal } from "./menu-links.ts";
 import { isBind, isReservedBind, RESERVED_BINDS, RESERVED_NUMBERED_BINDS } from "./menu-binds.ts";
 
-// Also run by makingrest-wbcore, which has the last word when a template is saved.
+// Also run by makingrest-wbcore, which has the last word when a template is saved. It reads a
+// schema 1 file as schema 2, so that is what the builder is given.
 const cases: { name: string; template: MenuTemplate; expect: Diagnostic[] }[] =
-  JSON.parse(readFileSync(new URL("../../../../fixtures/menu/diagnostics.json", import.meta.url), "utf8"));
+  ["diagnostics.json", "diagnostics-2.json"].flatMap((file) =>
+    JSON.parse(readFileSync(new URL(`../../../../fixtures/menu/${file}`, import.meta.url), "utf8")));
+const asLoaded = (template: MenuTemplate): MenuTemplate => {
+  const blank = blankTemplate("case", "Case");
+  return {
+    ...blank, ...template, schema: template.schema === 1 ? 2 : template.schema ?? 2,
+    widgets: template.widgets.map((w) => ({ ...w, label: w.label ?? "" })),
+  };
+};
 
 const rect = { x: 20, y: 20, w: 200, h: 36 };
 function withSlider(): { template: MenuTemplate; slider: MenuWidget } {
@@ -22,13 +32,14 @@ function withSlider(): { template: MenuTemplate; slider: MenuWidget } {
 
 for (const { name, template, expect } of cases) {
   test(`validation agrees with the backend: ${name}`, () => {
-    assert.deepEqual(validateTemplate(template), expect);
+    assert.deepEqual(validateTemplate(asLoaded(template)), expect);
   });
 }
 
 test("every new brick is valid", () => {
   const template = blankTemplate("menu", "Menu");
-  for (const kind of ["label", "checkbox", "slider", "keybind", "combo", "button", "separator", "group", "panel"] as const) {
+  for (const kind of ["label", "checkbox", "slider", "keybind", "combo", "button", "separator", "group", "panel",
+    "tabs", "int_slider", "multi_select", "color_picker", "status"] as const) {
     addWidget(template, kind, rect);
     addWidget(template, kind, rect);
   }
@@ -64,9 +75,9 @@ test("a cleared slider value goes back to the unset one", () => {
 test("combo options keep the default on one of them", () => {
   const template = blankTemplate("menu", "Menu");
   const combo = addWidget(template, "combo", rect);
-  setOptions(combo, " Hold \r\n\r\nToggle");
+  setOptions(template, combo, " Hold \r\n\r\nToggle");
   assert.deepEqual([combo.options, combo.default], [["Hold", "Toggle"], "Hold"]);
-  setOptions(combo, "\n");
+  setOptions(template, combo, "\n");
   assert.deepEqual([combo.options, combo.default], [["Option 1"], "Option 1"]);
 });
 
@@ -440,4 +451,182 @@ test("fractions neither push bricks off the canvas nor change offsets", () => {
     assert.deepEqual([(box.x - group.x).toFixed(3), (box.y - group.y).toFixed(3)], ["16.000", "32.000"]);
     assert.deepEqual(validateTemplate(template), []);
   }
+});
+
+// ----- pages and conditions -----
+
+/** Tabs over the grouped menu, whose group and contents are on the first page. */
+function paged(): MenuTemplate {
+  const template = grouped();
+  addWidget(template, "tabs", { x: 0, y: 0, w: 300, h: 30 });
+  setPage(template, ["group-1"], { tabs: "tabs-1", name: "Page 1" });
+  return template;
+}
+const first = { tabs: "tabs-1", name: "Page 1" };
+const second = { tabs: "tabs-1", name: "Page 2" };
+const pagesOf = (template: MenuTemplate, ...ids: string[]) => ids.map((id) => by(template, id).page?.name);
+const on = { control: "checkbox-1" };
+
+test("the page of a group is written on its contents, and what is put into it takes it on", () => {
+  const template = paged();
+  assert.deepEqual(pagesOf(template, ...GROUP, "button-1"), ["Page 1", "Page 1", "Page 1", undefined]);
+  assert.equal(setPage(template, ["group-1"], first), false, "it is there already");
+  const added = addWidget(template, "label", { x: 60, y: 60, w: 50, h: 10 });
+  assert.deepEqual([added.group, added.page], ["group-1", first]);
+  moveWidgets(template, ["button-1"], -200, -340);
+  assert.deepEqual([by(template, "button-1").group, by(template, "button-1").page], ["group-1", first]);
+  moveWidgets(template, ["button-1"], 200, 340);
+  assert.deepEqual([by(template, "button-1").group, by(template, "button-1").page], [undefined, first], "it stays on the page it was seen on");
+  setPage(template, ["group-1"], undefined);
+  assert.deepEqual(pagesOf(template, ...GROUP), [undefined, undefined, undefined]);
+  assert.deepEqual(validateTemplate(template), []);
+});
+
+test("tabs inside a group keep what is on their own pages, and never go on them", () => {
+  const template = paged();
+  const inner = addWidget(template, "tabs", { x: 50, y: 50, w: 100, h: 16 });
+  setPage(template, ["slider-1"], { tabs: inner.id, name: "Page 2" });
+  assert.deepEqual([inner.group, inner.page], ["group-1", first]);
+  setPage(template, ["group-1"], second);
+  assert.deepEqual([inner.page, by(template, "slider-1").page], [second, { tabs: inner.id, name: "Page 2" }]);
+  assert.equal(setPage(template, ["tabs-1"], { tabs: inner.id, name: "Page 1" }), false, "that would be a circle");
+  assert.deepEqual(linkChoices(template, ["tabs-1"], "page", ["tabs"]), []);
+  assert.deepEqual(linkChoices(template, ["slider-1"], "page", ["tabs"]).map((w) => w.id), ["tabs-1", inner.id]);
+  assert.deepEqual(validateTemplate(template), []);
+});
+
+test("only bricks on open pages are picked, pushed into groups, or taken into them", () => {
+  const template = paged();
+  const pages = { "tabs-1": "Page 2" };
+  const all = { x: 0, y: 0, w: 460, h: 560 };
+  assert.deepEqual(bricksIn(template, all, pages), ["button-1", "tabs-1"]);
+  assert.deepEqual(bricksIn(template, all), ["group-1", "button-1", "tabs-1"]);
+  const added = addWidget(template, "label", { x: 60, y: 60, w: 50, h: 10 }, pages);
+  assert.deepEqual([added.group, added.page], [undefined, undefined], "the group there is on the closed page");
+  const group = addWidget(template, "group", { x: 0, y: 200, w: 100, h: 100 }, pages);
+  setPage(template, [group.id], second);
+  resizeWidget(template, group.id, { x: 0, y: 32, w: 460, h: 500 }, pages);
+  assert.deepEqual(inside(template, group.id), ["button-1", added.id, group.id]);
+  assert.deepEqual([added.page, inside(template, "group-1")], [second, GROUP]);
+  reveal(template, ["slider-1"], pages);
+  assert.equal(pages["tabs-1"], "Page 1");
+  assert.ok(!isOpen(template, added, pages));
+});
+
+test("opening a template changes no page or condition, and names no group on another page", () => {
+  const template = paged();
+  for (const w of template.widgets) delete w.group;
+  by(template, "slider-1").page = { ...second };
+  by(template, "group-1").visible_when = { attached: true };
+  const doc = new MenuDocument();
+  doc.open(template);
+  assert.deepEqual(inside(doc.template!, "group-1"), ["group-1", "checkbox-1"]);
+  assert.deepEqual(doc.template!.widgets.map(({ group, ...rest }) => rest), template.widgets);
+});
+
+test("the condition of a group goes to its contents, but for those with their own", () => {
+  const template = grouped();
+  const attached = { attached: true };
+  setCondition(template, ["slider-1"], "visible_when", on);
+  assert.equal(setCondition(template, ["group-1"], "visible_when", attached), true);
+  assert.deepEqual(GROUP.map((id) => by(template, id).visible_when), [attached, attached, on]);
+  moveWidgets(template, ["checkbox-1"], 200, 300);
+  assert.equal(by(template, "checkbox-1").visible_when, undefined, "it leaves the condition with the group");
+  moveWidgets(template, ["checkbox-1"], -200, -300);
+  assert.deepEqual(by(template, "checkbox-1").visible_when, attached);
+  setCondition(template, ["group-1"], "visible_when", undefined);
+  assert.deepEqual(GROUP.map((id) => by(template, id).visible_when), [undefined, undefined, on]);
+  assert.deepEqual(linkChoices(template, ["group-1"], "visible_when", CONDITION_KINDS), [], "not one that is in it");
+});
+
+test("a group is enabled through its controls, all but the one that decides", () => {
+  const template = grouped();
+  assert.deepEqual(linkChoices(template, ["group-1"], "enabled_when", CONDITION_KINDS).map((w) => w.id), ["checkbox-1"]);
+  setCondition(template, ["group-1"], "enabled_when", on);
+  assert.deepEqual(GROUP.map((id) => by(template, id).enabled_when), [undefined, undefined, on]);
+  assert.deepEqual(linkOf(template, ["group-1"], "enabled_when"), on, "the checkbox itself does not make it mixed");
+  assert.equal(linkOf(template, ["slider-1", "button-1"], "enabled_when"), "mixed");
+  assert.equal(linkOf(template, ["button-1"], "enabled_when"), undefined);
+  assert.deepEqual(validateTemplate(template), []);
+  by(template, "group-1").enabled_when = { ...on };
+  setCondition(template, ["group-1"], "enabled_when", undefined);
+  assert.ok(GROUP.every((id) => !("enabled_when" in by(template, id))), "one a group cannot have goes too");
+});
+
+test("a new id is told to everything that names the brick", () => {
+  const template = paged();
+  setCondition(template, ["slider-1"], "enabled_when", on);
+  assert.equal(renameWidget(template, "tabs-1", "pages"), null);
+  assert.equal(renameWidget(template, "group-1", "aim"), null);
+  assert.equal(renameWidget(template, "checkbox-1", "aim-on"), null);
+  assert.deepEqual(inside(template, "aim"), ["aim", "aim-on", "slider-1"]);
+  assert.deepEqual([by(template, "aim").page!.tabs, by(template, "slider-1").enabled_when], ["pages", { control: "aim-on" }]);
+  assert.match(renameWidget(template, "aim", "pages")!, /already has the id pages/);
+  assert.match(renameWidget(template, "aim", "Aim Box")!, /lowercase/);
+  assert.deepEqual(validateTemplate(template), []);
+});
+
+test("bricks that named a deleted one lose the condition, and go to the page its tabs were on", () => {
+  const template = paged();
+  const inner = addWidget(template, "tabs", { x: 50, y: 50, w: 100, h: 16 });
+  setPage(template, ["button-1"], { tabs: inner.id, name: "Page 1" });
+  setCondition(template, ["button-1"], "visible_when", on);
+  removeWidgets(template, ["checkbox-1", inner.id]);
+  assert.deepEqual([by(template, "button-1").page, by(template, "button-1").visible_when], [first, undefined]);
+  removeWidgets(template, ["tabs-1"]);
+  assert.ok(template.widgets.every((w) => !("page" in w)));
+  assert.deepEqual(validateTemplate(template), []);
+});
+
+test("pages, conditions, and the default follow an option that gets another name", () => {
+  const template = paged();
+  const tabs = by(template, "tabs-1");
+  tabs.default = "Page 2";
+  setCondition(template, ["button-1"], "visible_when", { control: "tabs-1", is: "Page 2" });
+  setOptions(template, tabs, "Aim\nVisuals\nMore");
+  assert.deepEqual(pagesOf(template, "slider-1"), ["Page 1"], "with a page more, which one is which is not known");
+  setOptions(template, tabs, "Page 1\nPage 2");
+  tabs.default = "Page 2";
+  assert.deepEqual([...setOptions(template, tabs, "Aim\nVisuals")], [["Page 1", "Aim"], ["Page 2", "Visuals"]]);
+  assert.deepEqual([pagesOf(template, "slider-1"), by(template, "button-1").visible_when!.is, tabs.default], [["Aim"], "Visuals", "Visuals"]);
+  setOptions(template, tabs, "Info\nVisuals\nAim");
+  assert.deepEqual(pagesOf(template, "slider-1"), ["Aim"], "one put elsewhere keeps its name");
+  assert.deepEqual(validateTemplate(template), []);
+  setOptions(template, tabs, "Info\nVisuals");
+  assert.deepEqual(validateTemplate(template).map((d) => [d.widget, d.field]), GROUP.map((id) => [id, "page"]), "what was on a removed page is reported");
+
+  const loot = addWidget(template, "multi_select", rect);
+  loot.default = ["Item 3", "Item 1"];
+  setOptions(template, loot, "Item 1\nItem 2\nAmmo");
+  assert.deepEqual(loot.default, ["Ammo", "Item 1"]);
+  setOptions(template, loot, "Item 2");
+  assert.deepEqual(loot.default, []);
+});
+
+test("copies depend on each other, and on others only in the template they came from", () => {
+  const template = paged();
+  setCondition(template, ["slider-1"], "enabled_when", on);
+  setCondition(template, ["button-1"], "visible_when", on);
+  duplicateWidgets(template, ["group-1"]);
+  assert.deepEqual(by(template, "slider-copy-1").enabled_when, { control: "checkbox-copy-1" });
+  assert.deepEqual(by(template, "slider-copy-1").page, first);
+  duplicateWidgets(template, ["button-1"]);
+  assert.deepEqual(by(template, "button-copy-1").visible_when, on);
+
+  const copied = copyWidgets(template, ["group-1", "button-1"]);
+  const back = pasteWidgets(template, copied, "menu", { "tabs-1": "Page 2" });
+  assert.equal(back.unlinked, 0);
+  assert.deepEqual(pagesOf(template, ...back.added.map((w) => w.id), "slider-2"), ["Page 2", undefined, "Page 2"], "on the page that is open");
+  assert.deepEqual(validateTemplate(template), []);
+
+  const target = blankTemplate("other", "Other");
+  addWidget(target, "tabs", { x: 0, y: 0, w: 300, h: 30 });
+  const away = pasteWidgets(target, copied, "menu");
+  assert.equal(away.unlinked, 3, "each brick of the group lost its page, though there are tabs of that id");
+  assert.deepEqual([by(target, "slider-1").enabled_when, by(target, "button-1").visible_when], [on, on]);
+  assert.equal(pasteWidgets(target, copyWidgets(template, ["button-1"]), "menu").unlinked, 1);
+  assert.deepEqual(validateTemplate(target), []);
+
+  const whole = pasteWidgets(blankTemplate("third", "Third"), copyWidgets(template, ["group-1", "tabs-1"]), "menu");
+  assert.deepEqual([whole.unlinked, whole.added.map((w) => w.id)], [0, ["group-1", "tabs-1"]]);
 });
