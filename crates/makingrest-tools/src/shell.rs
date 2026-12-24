@@ -3,7 +3,7 @@
 //! has a timeout, after which the process tree is killed, and each output stream is
 //! capped, keeping the start and the end of long output.
 
-use crate::{Cancel, Tool, ToolContext, ToolResult, object_schema, string_arg};
+use crate::{Cancel, Tool, ToolContext, ToolResult, object_schema, parse_cap, string_arg};
 use makingrest_models::ToolSpec;
 use serde_json::{Value, json};
 use std::io::{self, Read};
@@ -488,14 +488,13 @@ impl ShellTool {
             .and_then(Value::as_u64)
             .map(Duration::from_secs)
             .map_or(ctx.shell_timeout, |asked| asked.min(ctx.shell_timeout));
-        let out = run_shell_until(
-            command,
-            &ctx.workdir,
-            timeout,
-            ctx.output_cap,
-            ctx.cancel.as_ref(),
-        )
-        .map_err(|e| format!("could not start the shell: {e}"))?;
+        let cap = match args.get("cap") {
+            None | Some(Value::Null) => ctx.output_cap,
+            Some(Value::String(text)) => parse_cap(text)?,
+            Some(other) => parse_cap(&other.to_string())?,
+        };
+        let out = run_shell_until(command, &ctx.workdir, timeout, cap, ctx.cancel.as_ref())
+            .map_err(|e| format!("could not start the shell: {e}"))?;
         let mut text = if out.cancelled {
             "stopped: the run was asked to stop, so the command was killed".to_string()
         } else if out.timed_out {
@@ -543,7 +542,8 @@ impl Tool for ShellTool {
             parameters: object_schema(
                 json!({
                     "command": { "type": "string", "description": "The command to run." },
-                    "timeout_secs": { "type": "integer", "minimum": 1, "description": "Optional shorter timeout in seconds." }
+                    "timeout_secs": { "type": "integer", "minimum": 1, "description": "Optional shorter timeout in seconds." },
+                    "cap": { "type": "string", "description": "Optional limit on the output kept from each stream, in bytes or with a K or M suffix, such as `64K`. The default is 16K." }
                 }),
                 &["command"],
             ),
@@ -794,6 +794,41 @@ mod tests {
         assert!(out.stdout.trim_end().ends_with("line 5000"));
         assert!(out.stdout_bytes > 20_000);
         assert!(out.stdout.len() < 1200);
+    }
+
+    #[test]
+    fn the_shell_cap_defaults_to_16k_and_can_be_changed_per_call() {
+        let dir = tmp();
+        std::fs::write(dir.path().join("big.txt"), "z".repeat(20_000)).unwrap();
+        let ctx = ToolContext::new(dir.path());
+        let tools = Toolbox::standard();
+        let call = |cap: Value| {
+            let mut args = json!({ "command": "cat big.txt" });
+            if !cap.is_null() {
+                args["cap"] = cap;
+            }
+            tools.call(&ctx, "shell", &args.to_string())
+        };
+        let kept = |out: &ToolResult| out.content.matches('z').count();
+        let default = call(Value::Null);
+        assert!(default.ok, "{}", default.content);
+        assert!(default.content.contains("bytes left out"));
+        assert!((16_000..=16_384).contains(&kept(&default)));
+        for cap in [json!("1K"), json!(1024)] {
+            let small = call(cap);
+            assert!(small.content.contains("bytes left out"));
+            assert!((1_000..=1_024).contains(&kept(&small)));
+        }
+        let large = call(json!("32K"));
+        assert!(!large.content.contains("bytes left out"));
+        assert_eq!(kept(&large), 20_000);
+        let bad = call(json!("lots"));
+        assert!(!bad.ok);
+        assert!(
+            bad.content.contains("`lots` is not an output cap"),
+            "{}",
+            bad.content
+        );
     }
 
     #[test]

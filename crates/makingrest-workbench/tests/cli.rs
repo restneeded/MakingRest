@@ -189,7 +189,7 @@ fn payload_manifest_resolves_lazily_from_a_temp_install_root() {
 schema = 1
 payload_revision = 2
 [entries.makingrest-wb]
-version = "1.3.5"
+version = "WB_VERSION"
 kind = "file"
 path = "bin/makingrest-wb.exe"
 entry = "bin/makingrest-wb.exe"
@@ -201,7 +201,8 @@ path = "tools/ghidra"
 entry = "tools/ghidra/support/analyzeHeadless.bat"
 version = "12.2"
 "#
-        .replace("version = \"12.2\"\nkind = \"tree\"", "kind = \"tree\""),
+        .replace("version = \"12.2\"\nkind = \"tree\"", "kind = \"tree\"")
+        .replace("WB_VERSION", env!("CARGO_PKG_VERSION")),
     )
     .unwrap();
     let manifest = payload_dir.join("manifest.json");
@@ -216,7 +217,10 @@ version = "12.2"
         manifest.to_str().unwrap(),
     ]);
     assert_eq!(out["entries"], 2);
-    assert_eq!(out["payload_version"], "1.3.5+payload.2");
+    assert_eq!(
+        out["payload_version"],
+        concat!(env!("CARGO_PKG_VERSION"), "+payload.2")
+    );
 
     let mut cmd = env.command(&["payload", "path", "ghidra"]);
     cmd.env("MAKINGREST_ROOT", &root);
@@ -657,6 +661,72 @@ fn snapshots_diff_goal_binding_dump_and_db_commands_work() {
     assert_eq!(code, 1);
     let failure: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(failure["error"]["code"], "CeUnavailable");
+}
+
+#[test]
+#[cfg(windows)]
+fn scans_and_diffs_that_match_nothing_say_so_and_still_exit_0() {
+    let env = Env::new();
+    let mut fixture = Fixture::start();
+    let pid = fixture.pid().to_string();
+    let module = "makingrest-target-fixture.exe";
+    let assert_empty = |out: &Value, empty: bool| {
+        assert_eq!(out["ok"], !empty, "{out}");
+        assert_eq!(out["empty"], empty, "{out}");
+    };
+
+    let scan = |value: &str| {
+        env.ok_json(&[
+            "mem", "scan", "--pid", &pid, "--module", module, "--type", "u64", "--value", value,
+        ])
+    };
+    let missing = scan("0xfedcba9876543217");
+    assert_empty(&missing, true);
+    assert_eq!(missing["count"], 0);
+    assert_eq!(missing["matches"], serde_json::json!([]));
+    assert!(missing["scanned_bytes"].as_u64().unwrap() > 0);
+    assert_empty(&scan("0"), false);
+
+    let snap = |tag: &str| {
+        env.ok_json(&[
+            "mem", "snap", "--pid", &pid, "--tag", tag, "--module", module,
+        ])
+    };
+    let diff = |before: &str, after: &str| {
+        env.ok_json(&["mem", "diff", "--before", before, "--after", after])
+    };
+    snap("one");
+    snap("two");
+    fixture.command("touch");
+    snap("three");
+    let same = diff("one", "two");
+    assert_empty(&same, true);
+    assert_eq!(same["result"]["changes"], serde_json::json!([]));
+    assert_empty(&diff("two", "three"), false);
+
+    let export = env.dir.path().join("export.json");
+    std::fs::write(
+        &export,
+        r#"{"xrefs": [{"from_rva": 8192, "to_rva": 4096, "kind": "call"}]}"#,
+    )
+    .unwrap();
+    let xrefs = |to: &str| {
+        env.ok_json(&[
+            "static",
+            "xrefs",
+            "--binary",
+            "unused.exe",
+            "--ghidra-export",
+            export.to_str().unwrap(),
+            "--to",
+            to,
+        ])
+    };
+    let none = xrefs("0x9999");
+    assert_empty(&none, true);
+    assert_eq!(none["count"], 0);
+    assert!(none["hint"].is_string());
+    assert_empty(&xrefs("0x1000"), false);
 }
 
 #[cfg(windows)]

@@ -287,7 +287,8 @@ fn xrefs_cmd(
         }
     }
     common::print_json(&json!({
-        "ok": true,
+        "ok": !xrefs.is_empty(),
+        "empty": xrefs.is_empty(),
         "module": module,
         "to_rva": format!("0x{target_rva:x}"),
         "from": module.map(|m| format!("{m}+0x{target_rva:x}")).unwrap_or_else(|| format!("0x{target_rva:x}")),
