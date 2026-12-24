@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { canonicalKey, captureKey, MAX_KEY_NAME, MENU_KEYS } from "./menu-keys.ts";
-import { addWidget, blankTemplate, clone, type Diagnostic, MenuDocument, setKey, validateTemplate } from "./menu-model.ts";
+import { addWidget, blankTemplate, clone, MenuDocument, setKey, validateTemplate } from "./menu-model.ts";
 import { MenuPreview } from "./menu-preview.ts";
 
 const press = (code: string, key = code, more = {}) => ({ code, key, ...more });
@@ -94,12 +94,10 @@ test("the key table agrees with the backend", () => {
   assert.deepEqual(MENU_KEYS, shared("names.json").keys);
 });
 
-test("keys and modes are checked as the backend does", () => {
-  // The builder does not edit binds or actions; the backend checks those when it saves.
-  const ours = ({ field }: Diagnostic) => ["key", "default", "mode"].includes(field);
+test("keys, modes, binds and actions are checked as the backend does", () => {
   for (const { name, template, expect } of shared("keybind-diagnostics.json")) {
     const whole = { ...blankTemplate("case", "Case"), ...template };
-    assert.deepEqual(validateTemplate(whole).filter(ours), expect.filter(ours), name);
+    assert.deepEqual(validateTemplate(whole), expect, name);
   }
 });
 

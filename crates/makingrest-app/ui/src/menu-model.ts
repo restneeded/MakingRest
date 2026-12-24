@@ -3,6 +3,7 @@
 // makingrest-wbcore, and both are tested against fixtures/menu/diagnostics.json.
 import type { MenuStyle, MenuTemplate, MenuWidget, MenuWidgetKind } from "./api";
 import { clamp, clampRect, type Rect } from "./menu-geometry.ts";
+import { isBind, isReservedBind } from "./menu-binds.ts";
 import { canonicalKey, MAX_KEY_NAME } from "./menu-keys.ts";
 
 const SCHEMA = 1;
@@ -51,15 +52,25 @@ export function validateTemplate(template: MenuTemplate): Diagnostic[] {
   if (!within(style.opacity, 0, 1)) error("style.opacity", "style.opacity must be between 0 and 1");
 
   const seen = new Set<string>();
+  const binds = new Set<string>();
   for (const widget of template.widgets) {
     const add = (severity: Severity) => (field: string, message: string) => {
       found.push({ severity, widget: widget.id, field, message });
     };
     if (seen.has(widget.id)) add("error")("id", `duplicate widget id \`${widget.id}\``);
     seen.add(widget.id);
+    if (widget.bind != null) {
+      if (binds.has(widget.bind)) add("error")("bind", `duplicate bind name \`${widget.bind}\``);
+      binds.add(widget.bind);
+    }
     checkWidget(widget, template, add("error"), add("warning"));
   }
   return found;
+}
+
+/** Whether a brick of this kind holds a value the cheat can read. */
+export function canBind(kind: MenuWidgetKind): boolean {
+  return !["label", "separator", "group", "panel"].includes(kind);
 }
 
 type Report = (field: string, message: string) => void;
@@ -146,6 +157,12 @@ function checkWidget(widget: MenuWidget, { canvas }: MenuTemplate, error: Report
       if (value !== undefined) error("default", `${kind} \`${id}\` does not use a default value`);
   }
   if (widget.mode != null && kind !== "keybind") error("mode", `${kind} \`${id}\` does not use a key mode`);
+  if (widget.action != null && kind !== "button") error("action", `${kind} \`${id}\` does not use an action`);
+  if (widget.bind != null) {
+    if (!canBind(kind)) error("bind", `${kind} \`${id}\` has no value to bind`);
+    else if (!isBind(widget.bind)) error("bind", `bind name of \`${id}\` must be 1 to 64 lowercase letters, digits or single '_', starting with a letter`);
+    else if (isReservedBind(widget.bind)) error("bind", `bind name \`${widget.bind}\` is reserved in the generated C++`);
+  }
 }
 
 export const errorsIn = (found: Diagnostic[]) => found.filter((d) => d.severity === "error");
@@ -240,6 +257,8 @@ export function addWidget(template: MenuTemplate, kind: MenuWidgetKind, rect: Re
 export function duplicateWidget(template: MenuTemplate, source: MenuWidget): MenuWidget {
   const copy = clone(source);
   copy.id = uniqueWidgetId(template, `${source.kind}-copy`);
+  // Two bricks cannot share a member of the generated state.
+  delete copy.bind;
   copy.x = clamp(source.x + 16, 0, Math.max(0, template.canvas.width - source.w));
   copy.y = clamp(source.y + 16, 0, Math.max(0, template.canvas.height - source.h));
   template.widgets.push(copy);

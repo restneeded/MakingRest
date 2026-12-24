@@ -1,4 +1,4 @@
-import { api, BrokenMenuTemplate, MenuAlign, MenuKeyMode, MenuTemplate, MenuWidget, MenuWidgetKind } from "../api";
+import { api, BrokenMenuTemplate, MenuAction, MenuAlign, MenuKeyMode, MenuTemplate, MenuWidget, MenuWidgetKind } from "../api";
 import { clear, errorText, h, toast } from "../dom";
 import {
   applyMove,
@@ -16,6 +16,7 @@ import {
 import {
   addWidget as addTo,
   blankTemplate,
+  canBind,
   clone,
   defaultZ,
   type Diagnostic,
@@ -1239,6 +1240,31 @@ export function menuBuilderView(app: App): HTMLElement {
     return marked(h("label.mb-prop.mb-prop-wide", h("span.mb-prop-name", "Mode"), select), widget.id, "mode");
   }
 
+  function actionField(widget: MenuWidget, commit: (apply: () => void) => void): HTMLElement {
+    const select = h("select", {
+      onchange: () => commit(() => {
+        if (select.value) widget.action = select.value as MenuAction;
+        else delete widget.action;
+      }),
+    },
+      h("option", { value: "" }, "None"),
+      h("option", { value: "close" }, "Close the menu"),
+      h("option", { value: "reset" }, "Reset settings"),
+      h("option", { value: "save" }, "Save settings"),
+      h("option", { value: "load" }, "Load settings")) as HTMLSelectElement;
+    select.value = widget.action ?? "";
+    return marked(h("label.mb-prop.mb-prop-wide", h("span.mb-prop-name", "Action"), select), widget.id, "action");
+  }
+
+  /** The name the cheat's code reads this brick by. */
+  function bindField(widget: MenuWidget): HTMLElement {
+    return marked(textField("Bind name", widget.bind ?? "", (value) => {
+      if (value.trim()) widget.bind = value.trim();
+      else delete widget.bind;
+      markDirty();
+    }, "Such as aim_enabled"), widget.id, "bind");
+  }
+
   function renderWidgetInspector(widget: MenuWidget) {
     if (!doc.template) return;
     const commitRect = (patch: Partial<Rect>) => {
@@ -1290,9 +1316,11 @@ export function menuBuilderView(app: App): HTMLElement {
         sliderField("Step", widget, "step", 0.1),
         sliderField("Default", widget, "default", 0.1)));
     }
-    if (widget.kind === "keybind") {
-      parts.push(keyField(widget, (key) => commitValue(() => setKey(widget, key))), keyModeField(widget, commitValue));
-    }
+    // A field the brick's kind has no use for is offered only to take away what is in it.
+    if (widget.kind === "keybind") parts.push(keyField(widget, (key) => commitValue(() => setKey(widget, key))));
+    if (widget.kind === "keybind" || widget.mode != null) parts.push(keyModeField(widget, commitValue));
+    if (widget.kind === "button" || widget.action != null) parts.push(actionField(widget, commitValue));
+    if (canBind(widget.kind) || widget.bind != null) parts.push(bindField(widget));
     if (widget.kind === "combo") {
       const options = widget.options || [];
       const optionsArea = h("textarea.mono.mb-options", {

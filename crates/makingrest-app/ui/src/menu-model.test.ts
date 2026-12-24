@@ -6,6 +6,7 @@ import {
   addWidget, blankTemplate, clone, type Diagnostic, duplicateWidget, errorsIn, marker, MenuDocument, problemsAt,
   resizeCanvas, setOptions, setSliderValue, sliderValue, slugify, uniqueTemplateId, uniqueTemplateName, validateTemplate,
 } from "./menu-model.ts";
+import { isBind, isReservedBind, RESERVED_BINDS, RESERVED_NUMBERED_BINDS } from "./menu-binds.ts";
 
 // Also run by makingrest-wbcore, which has the last word when a template is saved.
 const cases: { name: string; template: MenuTemplate; expect: Diagnostic[] }[] =
@@ -75,6 +76,31 @@ test("a copied brick gets its own id and stays on the canvas, as all do when it 
   assert.equal(resizeCanvas(template, "width", 460), false);
   assert.equal(resizeCanvas(template, "width", 50), true);
   assert.equal(template.canvas.width, 160);
+  assert.deepEqual(validateTemplate(template), []);
+});
+
+test("reserved bind names agree with the backend", () => {
+  const names = JSON.parse(readFileSync(new URL("../../../../fixtures/menu/names.json", import.meta.url), "utf8"));
+  assert.deepEqual([RESERVED_BINDS, RESERVED_NUMBERED_BINDS], [names.reserved, names.reserved_numbered]);
+  for (const name of ["class", "xor_eq", "near", "rad1", "stc32", "w_aim", "consume_fire", "fire_pressed"]) {
+    assert.ok(isBind(name) && isReservedBind(name), name);
+  }
+  for (const name of ["aim_speed", "classes", "near_plane", "rad", "x1", "a".repeat(64)]) {
+    assert.ok(isBind(name) && !isReservedBind(name), name);
+  }
+  for (const name of ["", "Aim", "1st", "_aim", "aim_", "aim__key", "aim-key", "aim key", "a".repeat(65)]) {
+    assert.ok(!isBind(name), name);
+  }
+});
+
+test("a copy leaves the bind name to the original and keeps the rest", () => {
+  const template = blankTemplate("menu", "Menu");
+  const button = addWidget(template, "button", rect);
+  Object.assign(button, { bind: "reset_all", action: "reset" });
+  const copy = duplicateWidget(template, button);
+  assert.ok(!("bind" in copy));
+  assert.deepEqual([copy.action, button.bind], ["reset", "reset_all"]);
+  duplicateWidget(template, copy);
   assert.deepEqual(validateTemplate(template), []);
 });
 
