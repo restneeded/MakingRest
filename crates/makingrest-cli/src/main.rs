@@ -322,6 +322,9 @@ struct RunArgs {
     /// auto-detect from the first probed target.
     #[arg(long, value_name = "ID|NAME|HASH")]
     game: Option<String>,
+    /// Game install folder the planner and every executor may read, but never write.
+    #[arg(long, value_name = "DIR")]
+    game_dir: Option<PathBuf>,
     /// Turn off the workbench guidance and the helper environment for this run.
     #[arg(long)]
     no_workbench: bool,
@@ -419,6 +422,9 @@ struct ResumeArgs {
     /// Replace the game profile this run uses, by id, name, or target hash.
     #[arg(long, value_name = "ID|NAME|HASH")]
     game: Option<String>,
+    /// Replace the game install folder planners and executors may read.
+    #[arg(long, value_name = "DIR")]
+    game_dir: Option<PathBuf>,
     /// Turn the workbench guidance off for the rest of the run.
     #[arg(long, conflicts_with = "workbench")]
     no_workbench: bool,
@@ -1277,6 +1283,16 @@ fn executor_replies(events: &[Event]) -> usize {
         .count()
 }
 
+fn resolve_game_dir(path: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let Some(path) = path else { return Ok(None) };
+    let dir = std::path::absolute(path)
+        .map_err(|e| format!("bad game directory {}: {e}", path.display()))?;
+    if !dir.is_dir() {
+        return Err(format!("game directory {} does not exist", dir.display()));
+    }
+    Ok(Some(dir))
+}
+
 fn workbench_payload_root() -> Option<PathBuf> {
     makingrest_payload::Payload::discover()
         .ok()
@@ -1740,6 +1756,7 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         run_dir: Some(run_dir.clone()),
         workbench,
         game_id: game,
+        game_dir: resolve_game_dir(args.game_dir.as_deref())?,
         binary_db: Some(state_dir.join("binary.db")),
     };
     prepare_workbench_env(&run_dir, &workdir, &run_id, &state_dir, &settings)?;
@@ -1823,6 +1840,7 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         models: config.clone(),
     };
     let mut ctx = ToolContext::new(workdir);
+    ctx.game_dir = settings.game_dir.clone();
     ctx.run_dir = Some(run_dir.clone());
     ctx.state_dir = Some(state_dir.clone());
     ctx.shell_timeout = args.shell_timeout;
@@ -2093,6 +2111,7 @@ fn cmd_say(args: SayArgs) -> Result<ExitCode, String> {
         mode: None,
         menu_template: None,
         game: None,
+        game_dir: None,
         no_workbench: false,
         workbench: false,
         state_dir: args.state_dir,
@@ -2386,6 +2405,11 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
     }
     settings.run_dir = Some(run_dir.clone());
     settings.binary_db = Some(state_dir.join("binary.db"));
+    if args.game_dir.is_some() {
+        settings.game_dir = resolve_game_dir(args.game_dir.as_deref())?;
+    } else {
+        settings.game_dir = resolve_game_dir(settings.game_dir.as_deref())?;
+    }
     let profile_changed =
         args.mode.is_some() || args.menu_template.is_some() || args.game.is_some();
     if let Some(spec) = args.game.as_deref() {
@@ -2556,6 +2580,7 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
 
     let stop = run_stop(desktop.as_ref(), &run_dir)?;
     let mut ctx = ToolContext::new(record.workdir.clone());
+    ctx.game_dir = settings.game_dir.clone();
     ctx.run_dir = Some(run_dir.clone());
     ctx.state_dir = Some(state_dir.clone());
     ctx.shell_timeout = Duration::from_secs(settings.shell_timeout_secs);

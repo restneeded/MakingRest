@@ -141,8 +141,14 @@ fn real(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn absolute(path: &Path) -> PathBuf {
+pub(crate) fn absolute(path: &Path) -> PathBuf {
     normalize(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// Whether `path` is in `dir` once links and short names in both are followed. A link in
+/// `dir` that leads out of it is not in it.
+pub(crate) fn leads_into(dir: &Path, path: &Path) -> bool {
+    !dir.as_os_str().is_empty() && is_inside(&real(&absolute(dir)), &real(&absolute(path)))
 }
 
 /// The run's own worktree when it is kept inside `root`. Folders that hold run data are
@@ -1000,19 +1006,122 @@ mod tests {
         place.untouched();
     }
 
-    #[test]
-    fn links_into_state_are_followed() {
-        let place = Place::new();
-        let link = place.tree.join("link");
+    /// A folder link, which on Windows is a junction, since those need no rights.
+    #[track_caller]
+    fn link_folder(link: &Path, to: &Path) {
         #[cfg(windows)]
         let made = Command::new("cmd")
             .args(["/c", "mklink", "/J"])
-            .args([&link, &place.state])
+            .args([link, to])
             .output()
             .is_ok_and(|out| out.status.success());
         #[cfg(not(windows))]
-        let made = std::os::unix::fs::symlink(&place.state, &link).is_ok();
+        let made = std::os::unix::fs::symlink(to, link).is_ok();
         assert!(made);
+    }
+
+    #[test]
+    fn game_and_run_files_are_read_and_never_written() {
+        let place = Place::new();
+        let outer = place.main.parent().unwrap().to_path_buf();
+        let run = place.state.join("runs").join("r-x1");
+        // The game beside the project, and kept inside it.
+        for game in [outer.join("Game"), place.main.join("game")] {
+            fs::create_dir_all(game.join("cfg")).unwrap();
+            let ini = game.join("cfg").join("a.ini");
+            fs::write(&ini, "fov=90\n").unwrap();
+            for mut ctx in [place.executor(), place.in_main()] {
+                ctx.game_dir = Some(game.clone());
+                let read = call(&ctx, "read_file", json!({"path": ini}));
+                assert!(read.ok && read.content == "fov=90\n", "{read:?}");
+                let found = call(&ctx, "grep", json!({"pattern": "fov", "path": game}));
+                assert!(found.ok && found.content.contains("a.ini:1: fov=90"));
+                let listed = call(&ctx, "list_dir", json!({"path": game}));
+                assert!(listed.ok && listed.content == "cfg/", "{listed:?}");
+
+                let mut write = json!({"path": ini, "content": "x"});
+                assert!(!call(&ctx, "write_file", write.clone()).ok);
+                write["path"] = json!(game.join("new.ini"));
+                assert!(!call(&ctx, "write_file", write).ok);
+                let edit = json!({"path": ini, "old_text": "90", "new_text": "1"});
+                assert!(!call(&ctx, "edit_file", edit).ok);
+            }
+            assert_eq!(fs::read_to_string(&ini).unwrap(), "fov=90\n");
+            assert!(!game.join("new.ini").exists());
+        }
+        assert!(!place.tree.join("game").exists());
+        let mut ctx = place.executor();
+        ctx.game_dir = Some(place.main.join("game"));
+        for path in ["game/a.ini", "./src/../game/a.ini"] {
+            let wrote = call(&ctx, "write_file", json!({"path": path, "content": "x"}));
+            check::error(&wrote, "GameReadOnly", false);
+        }
+
+        // The current run's own files, and not another run's.
+        let log = run.join("events.jsonl");
+        assert_eq!(
+            call(&ctx, "read_file", json!({"path": log})).content,
+            "keep\n"
+        );
+        no_write(&ctx, log.to_str().unwrap());
+        let other = place.state.join("goals.db");
+        assert!(!call(&ctx, "read_file", json!({"path": other})).ok);
+        place.untouched();
+    }
+
+    #[test]
+    fn a_project_inside_the_game_folder_stays_writable() {
+        let place = Place::new();
+        for game in [place.main.clone(), place.main.parent().unwrap().into()] {
+            for mut ctx in [place.executor(), place.in_main()] {
+                ctx.game_dir = Some(game.clone());
+                let path = place.main.join("src/new.txt");
+                assert!(call(&ctx, "write_file", json!({"path": path, "content": "x"})).ok);
+                assert!(ctx.workdir.join("src/new.txt").exists());
+            }
+        }
+        place.untouched();
+    }
+
+    #[test]
+    fn reads_outside_the_workdir_follow_links_to_where_they_lead() {
+        let place = Place::new();
+        let outer = place.main.parent().unwrap().to_path_buf();
+        let (game, private) = (outer.join("Game"), outer.join("Private"));
+        for dir in [&game, &private] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("a.txt"), "text\n").unwrap();
+        }
+        link_folder(&game.join("out"), &private);
+        link_folder(&outer.join("Alias"), &game);
+        let mut ctx = place.executor();
+        let read = |ctx: &ToolContext, path: PathBuf| call(ctx, "read_file", json!({"path": path}));
+        for selected in [game.clone(), outer.join("Alias")] {
+            ctx.game_dir = Some(selected);
+            // Either spelling of the game's folder names the same files.
+            assert!(read(&ctx, game.join("a.txt")).ok);
+            assert!(read(&ctx, outer.join("Alias").join("a.txt")).ok);
+            for path in [game.join("out").join("a.txt"), private.join("a.txt")] {
+                check::error(&read(&ctx, path), "PathOutsideWorkdir", false);
+            }
+            // A search passes over the link too.
+            let found = call(&ctx, "grep", json!({"pattern": "text", "path": game}));
+            assert!(found.ok && !found.content.contains("out"), "{found:?}");
+            // A link in the working directory is no way to write to the game.
+            let link = place.tree.join("link");
+            if !link.exists() {
+                link_folder(&link, &game);
+            }
+            let write = json!({"path": "link/a.txt", "content": "x"});
+            check::error(&call(&ctx, "write_file", write), "GameReadOnly", false);
+        }
+        assert_eq!(fs::read_to_string(game.join("a.txt")).unwrap(), "text\n");
+    }
+
+    #[test]
+    fn links_into_state_are_followed() {
+        let place = Place::new();
+        link_folder(&place.tree.join("link"), &place.state);
         let ctx = place.executor();
         no_write(&ctx, "link/goals.db");
         assert!(ctx.check_command("rm link/goals.db").is_err());

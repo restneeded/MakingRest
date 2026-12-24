@@ -129,6 +129,10 @@ fn arguments(
         args.push("--game".into());
         args.push(game.clone().into());
     }
+    if let Some(dir) = &launch.game_dir {
+        args.push("--game-dir".into());
+        args.push(dir.clone().into_os_string());
+    }
     if let Some(template) = &launch.menu_template {
         args.push("--menu-template".into());
         args.push(template.clone().into());
@@ -238,6 +242,7 @@ mod tests {
             project: "demo".into(),
             workbench_mode: Some(makingrest_wbcore::Mode::Dma),
             game_id: Some("game-1".into()),
+            game_dir: Some(PathBuf::from("D:/Games/Demo")),
             menu_template: Some("default".into()),
             profile: Some(makingrest_wbcore::resolve(
                 &makingrest_wbcore::ProfileInputs {
@@ -273,6 +278,7 @@ mod tests {
         assert!(!args.contains(&"--config".to_string()));
         assert_eq!(after("--mode"), "dma");
         assert_eq!(after("--game"), "game-1");
+        assert_eq!(after("--game-dir"), "D:/Games/Demo");
         assert_eq!(after("--menu-template"), "default");
         assert!(args.contains(&"--workbench-profile".to_string()));
         assert!(!args.contains(&"--no-workbench".to_string()));

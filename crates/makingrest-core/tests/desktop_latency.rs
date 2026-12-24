@@ -489,6 +489,7 @@ fn run_on(game: ScriptedDesktop, name: &str, steps: Value) -> (Recorder, Scripte
             run_dir: None,
             workbench: None,
             game_id: None,
+            game_dir: None,
             binary_db: None,
         },
     );

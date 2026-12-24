@@ -1,6 +1,7 @@
-//! File tools. All paths are relative to the working directory and checked with
-//! `resolve_in_workdir`. Results name the file really used, which for an absolute path into
-//! the main working tree is the copy in the run's own worktree.
+//! File tools. Relative paths start at the working directory. Writes and edits stay in it
+//! (`guard::writable`); reads also reach a few folders outside it (`guard::readable`).
+//! Results name the file really used, which for an absolute path into the main working tree
+//! is the copy in the run's own worktree.
 
 use crate::failure::ToolFailure;
 use crate::guard::{io_failure, needed_text, owned, readable, writable};
@@ -244,6 +245,10 @@ fn path_property() -> Value {
     json!({ "type": "string", "description": "Path relative to the working directory." })
 }
 
+fn read_path_property() -> Value {
+    json!({ "type": "string", "description": "Path relative to the working directory, or an absolute path into the selected game's folder, this run's folder, or MakingRest's payload." })
+}
+
 pub struct ReadFile;
 
 impl ReadFile {
@@ -420,7 +425,7 @@ impl Tool for ReadFile {
             ),
             parameters: object_schema(
                 json!({
-                    "path": path_property(),
+                    "path": read_path_property(),
                     "offset": { "type": "integer", "description": "First line to read, counted from 1. Default 1." },
                     "limit": { "type": "integer", "description": format!("Most lines to read, at most {READ_LINES}.") },
                     "lines": { "type": "string", "description": "Exactly these lines, such as 120-180." },

@@ -232,6 +232,7 @@ fn settings(game: &str) -> SupervisorSettings {
         run_dir: None,
         workbench: None,
         game_id: Some(game.into()),
+        game_dir: None,
         binary_db: None,
     }
 }

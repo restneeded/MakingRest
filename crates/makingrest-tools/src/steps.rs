@@ -734,7 +734,7 @@ mod tests {
     use std::io::Write;
 
     struct Run {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         ctx: ToolContext,
         tools: Toolbox,
     }
@@ -749,7 +749,7 @@ mod tests {
             let mut ctx = ToolContext::new(&work);
             ctx.run_dir = Some(run);
             Self {
-                _dir: dir,
+                dir,
                 ctx,
                 tools: Toolbox::standard(),
             }
@@ -936,11 +936,12 @@ mod tests {
 
     #[test]
     fn a_file_outside_the_watched_folders_is_compared_with_its_first_read() {
-        let run = Run::new();
-        let built = run.ctx.workdir.join("target");
-        fs::create_dir_all(&built).unwrap();
-        let config = built.join("settings.ini");
+        let mut run = Run::new();
+        let game = run.dir.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        let config = game.join("settings.ini");
         fs::write(&config, "fov=90\n").unwrap();
+        run.ctx.game_dir = Some(game);
         let path = config.to_str().unwrap();
         let unread = run.at(1, "read_file", json!({"path": path, "since": 1}));
         assert!(!unread.ok && unread.content.contains("not read before"));
@@ -950,6 +951,10 @@ mod tests {
         assert!(
             since.contains("first read at step 2") && since.contains("-fov=90\n+fov=100"),
             "{since}"
+        );
+        assert_eq!(
+            run.ok(3, "diff_since", json!({"step": 1})),
+            "no files changed since step 1"
         );
     }
 

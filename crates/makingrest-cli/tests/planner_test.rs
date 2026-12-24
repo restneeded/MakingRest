@@ -69,6 +69,56 @@ fn audit_passes() -> Value {
 }
 
 #[test]
+fn a_run_reads_the_selected_game_folder_and_never_writes_there() {
+    let [work, game, scripts, state] = [(); 4].map(|()| tempfile::tempdir().unwrap());
+    let ini = game.path().join("game.ini");
+    fs::write(&ini, "selected game text").unwrap();
+    let script = scripts.path().join("model.json");
+    let replies = json!([
+        call("read_file", json!({"path": ini})),
+        call("write_file", json!({"path": ini, "content": "changed"})),
+        call("finish", json!({"summary": "read the game"})),
+    ]);
+    fs::write(&script, replies.to_string()).unwrap();
+    let model = format!("fake:{}", script.display());
+    let run = |game_dir: &Path| {
+        makingrest(
+            &[
+                "run",
+                "--goal",
+                "read the game's settings",
+                "--model",
+                &model,
+                "--workdir",
+                work.path().to_str().unwrap(),
+                "--game-dir",
+                game_dir.to_str().unwrap(),
+            ],
+            state.path(),
+        )
+    };
+    let missing = run(&game.path().join("nope"));
+    assert!(!missing.status.success());
+    assert!(shown(&missing).contains("does not exist"));
+    let _ = fs::remove_dir_all(state.path().join("runs"));
+
+    let out = run(game.path());
+    let log = state.path().join("runs").join(only_run_id(state.path()));
+    let events = fs::read_to_string(log.join("events.jsonl")).unwrap();
+    let results: Vec<Value> = events
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["kind"] == "tool_result")
+        .collect();
+    let content = |i: usize| results[i]["data"]["content"].as_str().unwrap();
+    assert!(content(0).contains("selected game text"), "{}", shown(&out));
+    assert!(content(1).contains("PathOutsideWorkdir"), "{}", content(1));
+    assert_eq!(fs::read_to_string(&ini).unwrap(), "selected game text");
+    // The folder is kept with the run's settings, which is where a resume finds it.
+    let started: Value = serde_json::from_str(events.lines().next().unwrap()).unwrap();
+    assert_eq!(started["data"]["settings"]["game_dir"], json!(game.path()));
+}
+#[test]
 fn a_planner_hands_off_two_steps_across_a_resume() {
     let work = tempfile::tempdir().unwrap();
     let scripts = tempfile::tempdir().unwrap();

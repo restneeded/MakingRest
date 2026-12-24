@@ -777,6 +777,7 @@ pub fn cmd_drive(args: DriveArgs) -> Result<ExitCode, String> {
         run_dir: None,
         workbench: None,
         game_id: None,
+        game_dir: None,
         binary_db: None,
     };
     let services = Services {

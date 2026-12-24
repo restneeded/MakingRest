@@ -148,7 +148,7 @@ pub(crate) fn rewrite_note(workdir: &Path, requested: &str, used: &Path) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ToolContext, Toolbox, resolve_in_workdir};
+    use crate::{ToolContext, Toolbox, resolve_in_workdir, resolve_read_path};
     use serde_json::json;
     use std::process::Command;
 
@@ -326,5 +326,27 @@ mod tests {
         assert!(write(main.join("src/b.txt")));
         assert!(!write(main.join("b.txt")));
         assert!(!main.join("src/b.txt").exists() && !x1.join("b.txt").exists());
+    }
+
+    #[test]
+    fn read_only_folders_inside_the_main_tree_are_read_where_they_are() {
+        let (_dir, main, x1, _x2) = trees();
+        let game = main.join("game");
+        let run = main.join(".runs").join("r-x1");
+        let read = |game: Option<&Path>, path: &Path| {
+            resolve_read_path(&x1, game, Some(&run), path.to_str().unwrap()).unwrap()
+        };
+        let dll = game.join("client.dll");
+        assert_eq!(read(Some(&game), &dll), dll);
+        let menu = run.join("menu.json");
+        assert_eq!(read(Some(&game), &menu), menu);
+        assert!(at(&x1, &dll).unwrap().starts_with(&x1));
+        // A project kept inside the game's folder still reads its worktree.
+        let a = x1.join("src").join("a.txt");
+        assert_eq!(read(main.parent(), &main.join("src/a.txt")), a);
+        // A file only the game's folder has, such as an ignored one, is read from there.
+        let pak = main.join("data.pak");
+        fs::write(&pak, "pak").unwrap();
+        assert_eq!(read(Some(&main), &pak), pak);
     }
 }
