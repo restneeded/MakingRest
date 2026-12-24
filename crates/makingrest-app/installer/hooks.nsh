@@ -73,6 +73,11 @@
   DetailPrint "Adding $INSTDIR\bin to your PATH"
   nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\installer\path.ps1" -Action Add -Dir "$INSTDIR\bin"'
   Pop $0
+  StrCmp $0 0 makingrest_path_add_ok
+  DetailPrint "Adding $INSTDIR\bin to PATH failed with exit code $0"
+  MessageBox MB_ICONSTOP|MB_OK "MakingRest could not add its bin folder to your PATH (exit code $0). See the installer log for details." /SD IDOK
+  Abort
+  makingrest_path_add_ok:
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
@@ -83,4 +88,8 @@
   DetailPrint "Removing $INSTDIR\bin from your PATH"
   nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\installer\path.ps1" -Action Remove -Dir "$INSTDIR\bin"'
   Pop $0
+  StrCmp $0 0 makingrest_path_remove_ok
+  DetailPrint "Removing $INSTDIR\bin from PATH failed with exit code $0"
+  MessageBox MB_ICONEXCLAMATION|MB_OK "MakingRest could not remove its bin folder from your PATH (exit code $0). You may need to remove it manually." /SD IDOK
+  makingrest_path_remove_ok:
 !macroend

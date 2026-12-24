@@ -32,7 +32,7 @@ failed. All three scaffolds use it.
   menu. Because it never takes focus, text fields in a menu do not receive typing.
 
 Fullscreen-exclusive games can hide external overlays; use borderless
-windowed or the capture-card fallback.
+windowed.
 
 ## Menu
 

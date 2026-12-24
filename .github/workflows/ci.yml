@@ -39,6 +39,7 @@ jobs:
         working-directory: crates/makingrest-app/ui
         run: |
           npm ci --no-audit --no-fund
+          npm test
           npm run build
       - name: Format
         run: cargo fmt --all --check
