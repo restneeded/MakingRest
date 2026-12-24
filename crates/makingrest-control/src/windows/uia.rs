@@ -153,6 +153,8 @@ fn expanded_of(state: ExpandCollapseState) -> bool {
 struct Budget {
     nodes: usize,
     deadline: Instant,
+    /// When the caller needs the tree, which the deadline never moves past.
+    needed: Option<Instant>,
     /// Whether children are still read in bulk.
     bulk: bool,
     /// Set when the walk stopped early, so the caller can say so.
@@ -160,13 +162,21 @@ struct Budget {
 }
 
 impl Budget {
-    fn new(limits: &TreeLimits, now: Instant) -> Self {
-        Self {
+    fn new(limits: &TreeLimits, now: Instant, needed: Option<Instant>) -> Self {
+        let mut budget = Self {
             nodes: limits.max_nodes.max(1),
-            deadline: now + TREE_BUDGET,
+            deadline: now,
+            needed,
             bulk: true,
             ran_out: None,
-        }
+        };
+        budget.start_time(now);
+        budget
+    }
+
+    fn start_time(&mut self, now: Instant) {
+        let full = now + TREE_BUDGET;
+        self.deadline = self.needed.map_or(full, |needed| full.min(needed));
     }
 
     /// Whether there is time for more, noting it when there is not.
@@ -184,7 +194,7 @@ impl Budget {
     fn after_bulk(&mut self, asked: Instant, now: Instant) {
         if now >= self.deadline && now - asked >= TREE_BUDGET / 2 {
             self.bulk = false;
-            self.deadline = now + TREE_BUDGET;
+            self.start_time(now);
         }
     }
 
@@ -308,9 +318,15 @@ impl Uia {
         }
     }
 
-    /// Reads the tree of a window.
-    pub(crate) fn tree(&self, hwnd: HWND, limits: TreeLimits) -> Result<UiNode, ControlError> {
-        self.limit_calls(OPEN_TIMEOUT);
+    /// Reads the tree of a window, or with `time` what can be read of it in that long.
+    pub(crate) fn tree(
+        &self,
+        hwnd: HWND,
+        limits: TreeLimits,
+        time: Option<Duration>,
+    ) -> Result<UiNode, ControlError> {
+        let needed = time.map(|time| Instant::now() + time);
+        self.limit_calls(time.map_or(OPEN_TIMEOUT, |time| time.min(OPEN_TIMEOUT)));
         let root = match self.root(hwnd) {
             Ok(root) => root,
             // The window is there but its app does not answer. The bare window lets the
@@ -334,8 +350,9 @@ impl Uia {
                 )));
             }
         };
-        self.limit_calls(TREE_BUDGET);
-        let mut budget = Budget::new(&limits, Instant::now());
+        let now = Instant::now();
+        let mut budget = Budget::new(&limits, now, needed);
+        self.limit_calls(budget.deadline - now);
         let mut tree = walk(self, &root, 0, &limits, &mut budget);
         if let Some(why) = budget.ran_out {
             note_cut(&mut tree, why);
@@ -346,7 +363,8 @@ impl Uia {
     /// Sets how long one call into an app may take from now on.
     fn limit_calls(&self, timeout: Duration) {
         if let Ok(automation) = self.automation.cast::<IUIAutomation2>() {
-            let ms = timeout.as_millis() as u32;
+            // Not 0, which might be taken for no limit at all.
+            let ms = (timeout.as_millis() as u32).max(1);
             unsafe {
                 let _ = automation.SetConnectionTimeout(ms);
                 let _ = automation.SetTransactionTimeout(ms);
@@ -624,6 +642,8 @@ mod tests {
         no_bulk: Vec<usize>,
         bulk_trip: Duration,
         step_trip: Duration,
+        /// How long the caller can wait.
+        time: Option<Duration>,
         start: Instant,
         clock: Cell<Duration>,
         bulk: Cell<usize>,
@@ -637,6 +657,7 @@ mod tests {
                 no_bulk: Vec::new(),
                 bulk_trip: Duration::ZERO,
                 step_trip: Duration::ZERO,
+                time: None,
                 start: Instant::now(),
                 clock: Cell::new(Duration::ZERO),
                 bulk: Cell::new(0),
@@ -657,7 +678,8 @@ mod tests {
                 max_nodes,
                 ..TreeLimits::default()
             };
-            let mut budget = Budget::new(&limits, self.now());
+            let needed = self.time.map(|time| self.now() + time);
+            let mut budget = Budget::new(&limits, self.now(), needed);
             let tree = walk(self, &0, 0, &limits, &mut budget);
             let read = tree.walk().into_iter();
             (read.map(|(_, n)| n.name.parse().unwrap()).collect(), budget)
@@ -788,6 +810,35 @@ mod tests {
     }
 
     #[test]
+    fn a_caller_that_cannot_wait_gets_what_was_read_in_time() {
+        for no_bulk in [vec![], (0..304).collect()] {
+            let mut tree = Scripted::panes();
+            tree.no_bulk = no_bulk;
+            tree.bulk_trip = Duration::from_millis(20);
+            tree.step_trip = Duration::from_millis(20);
+            tree.time = Some(Duration::from_millis(100));
+            let (read, budget) = tree.read_all(400);
+            assert_eq!(budget.ran_out, Some(CUT_AT_TIME));
+            assert_eq!(read, in_order()[..read.len()]);
+            assert_eq!(tree.clock.get(), Duration::from_millis(100));
+        }
+        // The time does not start over after a slow bulk read when it is needed sooner.
+        let mut tree = Scripted::panes();
+        tree.bulk_trip = Duration::from_millis(400);
+        tree.time = Some(Duration::from_millis(300));
+        let (read, budget) = tree.read_all(400);
+        assert_eq!((read, budget.ran_out), (vec![0], Some(CUT_AT_TIME)));
+        assert_eq!((tree.bulk.get(), tree.steps.get()), (1, 0));
+        // More time than a read may take changes nothing.
+        let mut tree = Scripted::panes();
+        tree.step_trip = Duration::from_millis(20);
+        tree.no_bulk = (0..304).collect();
+        tree.time = Some(Duration::from_secs(10));
+        tree.read_all(400);
+        assert_eq!(tree.clock.get(), TREE_BUDGET);
+    }
+
+    #[test]
     fn a_cut_tree_says_so_on_its_root() {
         let mut tree = UiNode::default();
         note_cut(&mut tree, CUT_AT_TIME);
@@ -854,6 +905,7 @@ mod tests {
             let unhurried = || Budget {
                 nodes: limits.max_nodes,
                 deadline: Instant::now() + Duration::from_secs(8),
+                needed: None,
                 bulk: true,
                 ran_out: None,
             };
@@ -941,7 +993,7 @@ mod tests {
             .unwrap();
         let uia = Uia::new().unwrap();
         let start = Instant::now();
-        let tree = uia.tree(super::super::hwnd(window), TreeLimits::default());
+        let tree = uia.tree(super::super::hwnd(window), TreeLimits::default(), None);
         let took = start.elapsed();
         let _ = child.kill();
         let _ = child.wait();

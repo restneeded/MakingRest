@@ -7,7 +7,7 @@
 mod frame;
 mod visual;
 
-pub use frame::{Frame, Rect};
+pub use frame::{Cells, Frame, Rect};
 pub use visual::{
     DEFAULT_THRESHOLD, DIFF_TOLERANCE, JUDGE_MAX, JudgeVerdict, RecordedJudge, RecordedVerdict,
     VisualCheck, VisualJudge, VisualOutcome, judge_prompt, parse_judge_reply, run_visual_check,

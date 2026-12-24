@@ -399,6 +399,16 @@ pub trait Desktop {
     }
     fn perform(&mut self, action: &Action) -> Result<(), ControlError>;
     fn ui_tree(&mut self, window: u64, limits: TreeLimits) -> Result<UiNode, ControlError>;
+    /// `ui_tree` for a caller that can wait only this long, which gets what was read by
+    /// then. A backend that cannot stop early reads the whole tree, however long it takes.
+    fn ui_tree_within(
+        &mut self,
+        window: u64,
+        limits: TreeLimits,
+        _time: std::time::Duration,
+    ) -> Result<UiNode, ControlError> {
+        self.ui_tree(window, limits)
+    }
     /// Reads the text in a captured frame with the system's text recognition.
     fn read_text(&mut self, _frame: &Frame) -> Result<Vec<TextLine>, ControlError> {
         Err(ControlError::Unsupported(

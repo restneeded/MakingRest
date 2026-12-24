@@ -100,6 +100,13 @@ struct State {
     capture_error_from: Option<(u32, String)>,
     /// How long each of those takes to fail.
     capture_error_takes: Duration,
+    /// How long every capture and every tree read takes, and whether a tree read stops
+    /// when the caller cannot wait longer.
+    capture_takes: Duration,
+    tree_takes: Duration,
+    trees_stop_in_time: bool,
+    /// Draws over every captured frame, given how many there have been.
+    draw_over: Option<fn(u32, &mut Frame)>,
     /// How long after the next click the window shows what it did, and when that is.
     change_after_click: Option<Duration>,
     changes_at: Option<Instant>,
@@ -177,6 +184,26 @@ impl FakeDesktop {
     pub fn fail_captures_slowly_after(&self, count: u32, why: &str, takes: Duration) {
         self.fail_captures_after(count, why);
         self.state.borrow_mut().capture_error_takes = takes;
+    }
+
+    /// Makes every capture take this long.
+    pub fn slow_captures(&self, takes: Duration) {
+        self.state.borrow_mut().capture_takes = takes;
+    }
+
+    /// Makes every tree read take this long, the way an app that is slow to answer does.
+    /// With `stops_in_time` a read for a caller that cannot wait that long gives the bare
+    /// window when its time is up. Without it the caller waits for all of it.
+    pub fn slow_trees(&self, takes: Duration, stops_in_time: bool) {
+        let mut s = self.state.borrow_mut();
+        s.tree_takes = takes;
+        s.trees_stop_in_time = stops_in_time;
+    }
+
+    /// Draws over every captured frame from now on, given its number, for a small
+    /// animation or for noise.
+    pub fn draw_over(&self, draw: fn(u32, &mut Frame)) {
+        self.state.borrow_mut().draw_over = Some(draw);
     }
 
     /// The window changes this long after the next click, the way an app that takes a
@@ -443,6 +470,7 @@ impl Desktop for FakeDesktop {
                 return Ok(kept);
             }
             s.captures += 1;
+            std::thread::sleep(s.capture_takes);
             if let Some(why) = &s.capture_error {
                 return Err(ControlError::Failed(why.clone()));
             }
@@ -475,7 +503,7 @@ impl Desktop for FakeDesktop {
         let area = area
             .intersect(&s.screen)
             .ok_or_else(|| ControlError::Failed("the area is off screen".into()))?;
-        let frame = frame
+        let mut frame = frame
             .crop(Rect::new(
                 area.x - s.screen.x,
                 area.y - s.screen.y,
@@ -483,6 +511,9 @@ impl Desktop for FakeDesktop {
                 area.height,
             ))
             .map_err(|e| ControlError::Failed(e.to_string()))?;
+        if let Some(draw) = s.draw_over {
+            draw(s.captures, &mut frame);
+        }
         let capture = Capture {
             frame,
             area,
@@ -619,6 +650,7 @@ impl Desktop for FakeDesktop {
     fn ui_tree(&mut self, window: u64, _limits: TreeLimits) -> Result<UiNode, ControlError> {
         self.state.borrow_mut().tree_reads += 1;
         let s = self.state.borrow();
+        std::thread::sleep(s.tree_takes);
         let w = s
             .windows
             .iter()
@@ -662,6 +694,36 @@ impl Desktop for FakeDesktop {
             .into_iter()
             .chain(w.more.iter().cloned())
             .collect(),
+            ..UiNode::default()
+        })
+    }
+
+    fn ui_tree_within(
+        &mut self,
+        window: u64,
+        limits: TreeLimits,
+        time: Duration,
+    ) -> Result<UiNode, ControlError> {
+        let s = self.state.borrow();
+        if !s.trees_stop_in_time || s.tree_takes <= time {
+            drop(s);
+            return self.ui_tree(window, limits);
+        }
+        drop(s);
+        let mut s = self.state.borrow_mut();
+        s.tree_reads += 1;
+        std::thread::sleep(time);
+        let w = s
+            .windows
+            .iter()
+            .find(|w| w.info.id == window)
+            .ok_or_else(|| ControlError::NotFound(format!("window {window}")))?;
+        Ok(UiNode {
+            role: "window".into(),
+            name: w.info.title.clone(),
+            bounds: Some(w.info.bounds),
+            enabled: true,
+            truncated: true,
             ..UiNode::default()
         })
     }
