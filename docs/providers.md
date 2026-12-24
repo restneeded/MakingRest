@@ -5,14 +5,128 @@ MakingRest can use a model from whichever provider you like. You pick one with `
 ```
 makingrest run --goal "..." --model openrouter:minimax/minimax-m4
 makingrest run --goal "..." --model venice:qwen-4-max
-makingrest run --goal "..." --model uncensuredai:glm-5.3-flash-abliterated
+makingrest run --goal "..." --model silkcompute:glm-5.4-uncensored
 makingrest run --goal "..." --model ollama:qwen2.5-coder:14b
-makingrest run --goal "..." --model openrouter:stealth/tinsel-alpha
 ```
 
 Everything after the first colon is the model id, exactly as the provider names it, so ids with slashes or their own colons work. `makingrest providers` lists every provider it knows, its base URL, and whether its key variable is set. It never prints a key.
 
 The model needs to support tool calls. MakingRest works only through tools.
+
+## Choosing a provider and model
+
+Prices below are US dollars per million tokens, written as input / cached input / output. All were read from the linked pages on **2026-12-24**. They change often, so check the source before a long run.
+
+### Where to start
+
+These picks are rough guidance, not test results.
+
+| You want | Try |
+|---|---|
+| Low cost with refusals removed | `venice:deepseek-v4-1-flash-1214-unrestricted` |
+| Harder reverse engineering with refusals removed | `venice:obliteratus-kimi-k3-1-pro` or `silkcompute:glm-5.4-uncensored` |
+| A strong planner with a cheap executor | Kimi K3.1 Pro or GLM-5.4 with DeepSeek V4.1 Flash |
+| Many standard models on one key | `openrouter` or `orcarouter` |
+| Nothing sent to a provider | `ollama`, `lmstudio`, `vllm`, or `llamacpp` |
+
+An agent resends its context every step, so most of a long run's input is cached. The cached price often matters more than the input price.
+
+### Models with refusals removed
+
+| Base model | Silk Compute | Venice | UncensuredAI |
+|---|---|---|---|
+| Kimi K3.1 Pro | `kimi-k3.1-pro-uncensored`<br>2.80 / 0.28 / 8.00 | `obliteratus-kimi-k3-1-pro`<br>1.00 / 0.10 / 5.00 | `kimi-k3.1-pro-abliterated`<br>3.00 / 0.25 / 5.25 |
+| GLM-5.4 | `glm-5.4-uncensored`<br>1.20 / 0.16 / 2.20 | none | none |
+| GLM-5.3 | `glm-5.3-uncensored`<br>1.50 / 0.30 / 3.00 | `abliteration-abliterated-model-large-v2`<br>1.50 / 0.15 / 2.50 | `glm-5.3-abliterated`<br>0.39 / 0.15 / 1.32 |
+| DeepSeek V4.1 Flash 1214 | `deepseek-v4.1-flash-1214-uncensored`<br>0.24 / 0.042 / 0.90 | `deepseek-v4-1-flash-1214-unrestricted`<br>0.075 / 0.00375 / 0.30 | `deepseek-v4.1-flash-abliterated`<br>0.20 / 0.03 / 0.76 |
+| GLM-5.3 Flash | `glm-5.3-flash-uncensored`<br>0.24 / 0.06 / 1.00 | `glm-5-3-flash-uncensored`<br>0.0825 / 0.0165 / 0.275 | `glm-5.3-flash-abliterated`<br>0.22 / 0.08 / 0.80 |
+| Qwen4 35B A3B | `qwen4-35b-a3b-uncensored`<br>0.10 / 0.012 / 0.30 | none | `qwen4-35b-a3b-abliterated`<br>0.05 / 0.0075 / 0.16 |
+| Hy4 | `hy4-uncensored`<br>1.60 / 0.30 / 3.20 | none | none |
+| Ergo 1.0 (security tuned) | `ergo-1.0-cyber`<br>1.20 / 0.036 / 3.60 | none | none |
+| Dolphin Mistral 24B | none | `venice-uncensored-1-2`<br>0.10 / none / 0.45 | none |
+
+- **Silk Compute** documents tool calls and a 1M context for every model. It also sells monthly plans. Sources: [pricing](https://silkcompute.com/pricing), [model list](https://silkcompute.com/llms.txt). GLM-5.3 is on the model list but not in the pricing table. No effective date is given.
+- **Venice** has the widest choice and lists tool calls for every model in this table. Models can be removed with 7 days' notice. Sources: [pricing](https://docs.venice.ai/overview/pricing), [live model API](https://api.venice.ai/api/v1/models), [retirements](https://docs.venice.ai/overview/deprecations). The model page was updated 2026-12-24.
+- **UncensuredAI** confirms tool calls only for Qwen4 35B, so test the others before a long run. Capacity is shared, and it warns of 429 errors. Sources: [pricing](https://uncensuredai.com/en/pricing) (page generated 2026-12-14), [capabilities](https://uncensuredai.com/model-capabilities.json) (updated 2026-12-22).
+- **OrcaRouter** sells standard models at the provider's price. Its security models, OrcaCyber Zero and Ultra, need [business verification](https://docs.orcarouter.ai/getting-started/cyber-models), and we found no public price for them.
+- **OpenRouter** lists few models with refusals removed, and the ones we found do not take tool calls, so MakingRest cannot use them.
+
+### Standard models
+
+These keep their normal refusals.
+
+| Model | OpenRouter, from | OrcaRouter | Direct or other |
+|---|---|---|---|
+| Kimi K3.1 Pro | 0.30 / 0.15 / 8.00 | 2.00 / 0.20 / 10.00 | Together 2.00 / 0.20 / 10.00 |
+| GLM-5.4 | 1.40 / 0.26 / 4.40 | 1.40 / 0.26 / 4.40 | Mistral 1.40 / 0.18 / 4.40 |
+| DeepSeek V4.1 Flash 1214 | 0.02 / 0.018 / 0.10 | 0.15 / 0.003 / 0.60 | DeepSeek 0.15 / 0.003 / 0.60 off-peak, double at peak |
+| GLM-5.3 Flash | 0.075 / 0.015 / 0.25 | 0.15 / 0.03 / 0.50 | Together 0.15 / 0.03 / 0.50 |
+| MiniMax M4 | 0.80 / 0.05 / 3.10 | 0.80 / 0.05 / 3.10 | Venice 1.00 / 0.0625 / 3.875 |
+| Qwen4 Max | 1.425 / 0.0713 / 4.275 | 1.50 / 0.075 / 4.50 | Venice 1.875 / 0.09375 / 5.625 |
+| Grok 4.7 | 2.00 / 0.50 / 6.00 | 2.00 / 0.50 / 6.00 | xAI 2.00 / 0.50 / 6.00, double from 200K tokens |
+| Mistral Large 4 | 0.70 / 0.07 / 2.10 | not listed | Mistral 0.70 / 0.07 / 2.10 |
+| GPT-OSS 120B | 0.09 / none / 0.36 | not listed | Groq 0.33 / none / 0.71 |
+
+OpenRouter's figure is the price its model list shows. Many hosts serve the same model at different prices: Kimi K3.1 Pro input ran from 0.30 to 5.00. Pay-as-you-go accounts also pay a [5.5% platform fee](https://openrouter.ai/pricing).
+
+Sources: [OpenRouter](https://openrouter.ai/api/v1/models), [OrcaRouter](https://api.orcarouter.ai/v1/models), [Together](https://docs.together.ai/docs/serverless/models), [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing), [Mistral](https://mistral.ai/pricing/api), [xAI](https://docs.x.ai/developers/pricing) (updated 2026-12-17), [Groq](https://console.groq.com/docs/models). Except for xAI, we found no effective date on these.
+
+**Azure OpenAI** prices depend on the region and deployment type, so use its [pricing page](https://azure.microsoft.com/en-us/pricing/details/azure-openai/). **Local servers** have no token price.
+
+### Published facts and scores
+
+The scores are from Artificial Analysis, as republished in [OpenRouter's model list](https://openrouter.ai/api/v1/models) on 2026-12-24. Higher is better. They measure the **original** models. Removing refusals can change quality, and we found no matching scores for those versions. A dash means no score was listed.
+
+| Model | Images | Context | Intelligence | Coding agent | Cyber |
+|---|---|---|---|---|---|
+| Kimi K3.1 Pro | yes | 1M | 43 | 49 | 64 |
+| MiniMax M4 | yes | 1M | 43 | – | – |
+| DeepSeek V4.1 Flash 1214 | yes | 1M | 40 | 49 | – |
+| Qwen4 Max | yes | 1M, 262K on Venice | 39 | – | – |
+| GLM-5.4 | yes | 1M | 37 | – | – |
+| Ergo 1.0 | no | 1M | 35 | – | – |
+| Grok 4.7 | yes | 500K | 34 | 42 | 56 |
+| Hy4 | yes | 1M | 32 | – | 58 |
+| GLM-5.3 Flash | yes | 1M | 26 | 37 | 50 |
+| Mistral Large 4 | yes | 1M | 24 | 41 | 51 |
+| Qwen4 35B A3B | yes | 1M | 24 | – | – |
+| GLM-5.3 | no | 1M | – | 40 | 36 |
+
+### Rough guidance by model
+
+This is our reading of the prices, scores, and provider descriptions above. MakingRest has not benchmarked these models. "Desktop" depends mostly on whether the model takes images.
+
+| Model | Coding | Reverse engineering | Desktop | Long runs | Cost |
+|---|---|---|---|---|---|
+| Kimi K3.1 Pro | Strong | Strong; Silk's first pick for it | Good | Strong, but the bill grows | High |
+| GLM-5.4 | Strong | Good; Silk's cheaper pick | Good | Good | Medium |
+| GLM-5.3 | Good | Good on decompiled text | Poor, no images | Good | Low to medium |
+| DeepSeek V4.1 Flash | Strong for its price | Good for wide searches | Good | Best value | Very low |
+| GLM-5.3 Flash | Fair | Fair; suits triage | Good | Good as an executor | Very low |
+| Qwen4 35B A3B | Simple edits | Weak on hard targets | Fair | Needs close checks | Lowest |
+| Hy4 | Fair | Good | Good | Fair; thinks at length | Medium |
+| Ergo 1.0 Cyber | Good | Good; made for security work | Poor, no images | Good | Medium |
+| MiniMax M4 | Strong | Unproven; may refuse | Good | Strong | Medium |
+| Qwen4 Max | Good | Unproven; may refuse | Good | Good | Medium |
+| Grok 4.7 | Good | Fair; may refuse | Good | Costs double from 200K tokens | High |
+| Mistral Large 4 | Good | Fair; may refuse | Good | Good | Low to medium |
+| Venice Uncensored 1.2 | Weak; made for chat | Weak | Fair | Poor, 128K context | Very low |
+| GPT-OSS 120B | Fair | Weak; may refuse | Poor, no images | Limited by 131K context | Low |
+
+Silk's picks are from its [security research guide](https://silkcompute.com/docs/security-research), updated 2026-11-04. Silk sells these models, so treat its advice as a vendor's view.
+
+### Set the model's real limits
+
+MakingRest guesses a 128K window for most hosted models, which compacts a 1M model early. It also assumes DeepSeek models cannot take images. Correct both, and add prices so runs show a cost:
+
+```toml
+[models."silkcompute:deepseek-v4.1-flash-1214-uncensored"]
+images = true
+context_window = 1048576
+input_price = 0.24
+cached_price = 0.042
+output_price = 0.90
+```
 
 ## Built in providers
 
@@ -60,7 +174,7 @@ makingrest keys remove openrouter  # removes the saved key, not the environment 
 
 `keys set` also reads one line from standard input when it is piped, which suits scripts.
 
-**Test.** The Test button makes the smallest call that proves a key works. For OpenRouter it is a one word chat with the free `stealth/tinsel-alpha` model. For the others it lists the provider's models, which costs nothing: `GET /models` for OpenAI compatible providers, and the matching list endpoint for a config-defined Anthropic or Gemini provider.
+**Test.** The Test button makes the smallest call that proves a key works. For OpenRouter it is a one word chat with `stealth/tinsel-alpha`. OpenRouter's API no longer lists that model (checked 2026-12-24), so this test can fail even when the key is good. For the others it lists the provider's models, which costs nothing: `GET /models` for OpenAI compatible providers, and the matching list endpoint for a config-defined Anthropic or Gemini provider.
 
 **Linux.** There is no key store on Linux, so `keys set` says so and keys come from environment variables only.
 
@@ -83,11 +197,11 @@ A key is sent only in the request header its provider expects: `Authorization: B
 stream = false
 ```
 
-**OpenRouter.** `--model openrouter:<vendor>/<model>`, for example `openrouter:anthropic/claude-sonnet-4.5` or `openrouter:stealth/tinsel-alpha`. OpenRouter returns reasoning as `reasoning_details`, which MakingRest sends back as described under reasoning below. Free and stealth models may log prompts on the provider side, so do not send anything private to them.
+**OpenRouter.** `--model openrouter:<vendor>/<model>`, for example `openrouter:minimax/minimax-m4` or `openrouter:z-ai/glm-5.4`. OpenRouter returns reasoning as `reasoning_details`, which MakingRest sends back as described under reasoning below. Free and stealth models may log prompts on the provider side, so do not send anything private to them.
 
 **OrcaRouter.** `--model orcarouter:<vendor>/<model>`, using the model ids OrcaRouter lists. It speaks the OpenAI chat API, so it works like any OpenAI compatible provider. Costs show only when you set a price for the model (see Costs), because MakingRest reads a reported cost only from OpenRouter's format.
 
-**Silk Compute.** `--model silkcompute:<model>`, such as `silkcompute:glm-5.3-uncensored`, using the ids Silk Compute lists. It speaks the OpenAI chat API, and its models are open weight models with refusals removed. As with OrcaRouter, set a price for a model to see its costs.
+**Silk Compute.** `--model silkcompute:<model>`, such as `silkcompute:glm-5.4-uncensored`, using the ids Silk Compute lists. It speaks the OpenAI chat API, and its models are open weight models with refusals removed. As with OrcaRouter, set a price for a model to see its costs.
 
 **Azure OpenAI.** The model id is your deployment name. Set the endpoint and API version, then run:
 
@@ -113,7 +227,7 @@ enable_web_search = "auto"
 
 Venice adds and retires models often, so read the current ids from `GET https://api.venice.ai/api/v1/models` rather than from a list. Unknown hosted models are treated as taking images with a 128,000 token window, which fits most Venice text models. Set the real window in `[models."venice:<model>"]` if you want more (see Capabilities below).
 
-**xAI, Groq, Together, DeepSeek, Mistral.** Set the key and use the provider's own model id, such as `xai:grok-4`, `groq:llama-3.3-70b-versatile`, or `deepseek:deepseek-chat`.
+**xAI, Groq, Together, DeepSeek, Mistral.** Set the key and use the provider's own model id, such as `xai:grok-4.7`, `groq:openai/gpt-oss-120b`, or `deepseek:deepseek-flash`.
 
 **Anything else that speaks OpenAI chat completions.** Use `compat` with a base URL and, if it needs one, the name of the variable holding its key:
 
