@@ -60,12 +60,14 @@ pub fn configured_capture_card() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Validates that a capture card can be opened by name. Hardware capture cards are
-/// driven through DirectShow/Media Foundation; this entry point reports the typed
-/// missing-device failure used by the CLI when no name is configured.
+/// Validates that a capture card can be opened by name. Hardware capture-card access is
+/// not implemented yet, so a configured name is not mistaken for a successful probe.
 pub fn probe_capture_card(name: Option<&str>) -> WbResult<String> {
     match name.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(name) => Ok(name.to_string()),
+        Some(name) => Err(TypedFailure::unsupported(
+            format!("capture-card hardware probing is not implemented for `{name}`"),
+            "use the paired agent, or provide a synthetic CaptureSource in tests",
+        )),
         None => Err(TypedFailure::new(
             "CaptureCardMissing",
             "no capture card is configured",

@@ -175,16 +175,19 @@ impl MemoryAccess for MemProcFsRoot {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            // `name base size path with spaces...`
-            let mut parts = line.splitn(4, char::is_whitespace);
+            // `name base size path with spaces...`; MemProcFS may align columns with
+            // repeated spaces or tabs, so whitespace between fields is not significant.
+            let mut parts = line.split_whitespace();
             let (Some(name), Some(base), Some(size)) = (parts.next(), parts.next(), parts.next())
             else {
                 continue;
             };
+            let path_start = size.as_ptr() as usize - line.as_ptr() as usize + size.len();
             let (Some(base), Some(size)) = (parse_num(base), parse_num(size)) else {
                 continue;
             };
-            let path = parts.next().unwrap_or(name).trim().to_string();
+            let path = line[path_start..].trim();
+            let path = if path.is_empty() { name } else { path }.to_string();
             out.push(ModuleInfo {
                 name: name.to_string(),
                 base,
