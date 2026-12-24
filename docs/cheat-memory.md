@@ -1,43 +1,54 @@
 # Cheat memory
 
-Memory about games and their binaries: offsets, signatures, structs, working commands, and crashes.
+What MakingRest remembers about a game, so the next run starts with it: offsets, signatures, structs, working commands, and crashes. It fills itself in and needs no upkeep.
 
-## Games and targets
+<img src="assets/app-memory.png" alt="Memory, Games tab: the Demo profile on the left, its details and the run preview on the right" width="640">
 
-A **game profile** holds a name, install folder, engine, anti-cheat, and preferred mode. Its **targets** are the binaries, each identified by SHA-256. Every module has its own current build, so `client.dll` and `GameAssembly.dll` sit side by side.
+| In the app | What it shows |
+| --- | --- |
+| **Games** | Each game's profile, facts, commands, and crashes. Mark a wrong fact Stale or Refute it |
+| **Run preview** | Exactly what the next run on this game is told, at most 500 tokens |
+| **Notes** | Every note, with search and editing |
+| **Runs** | What each run was shown and what it saved |
+| **Clean** | Deletes every note and game profile. It cannot be undone |
 
-Probing a binary links it to a game by its path, or creates a new profile. When a new build of a module appears, facts about the old one are marked stale, and runs record the new values as they find them.
+## Pick the game
 
-Choose the game with `--game <id|name|hash>` or the **Game** selector on New run. Without it, the game is detected from the first binary probed. `--game none` turns game memory off for the run.
+Use **Game** under Cheat setup on New run, or `--game <id|name|hash>`.
 
-## What a run sees
+| Choice | Result |
+| --- | --- |
+| Left alone | Detected from the first binary the run looks at |
+| A saved game | Its memory is used from the start |
+| `--game none` | Game memory is off for the run |
 
-A **game brief** of at most 500 tokens: the profile, facts about the current builds, open crashes, working commands, and lessons. It is built from stored data without a model call, and built again after a compaction or resume. `memory_search` finds the rest.
+## Read the labels
 
-Facts are used as soon as they are recorded; none waits for approval. Each one is labeled `confirmed`, `observed`, or `inferred` by its evidence, plus `[conflict]` when sources disagree and `[stale]` when it may be out of date. Confirmed facts and facts the goal names come first, and refuted ones are left out.
+| Label | Meaning |
+| --- | --- |
+| `confirmed`, `observed`, `inferred` | How strong the evidence is, strongest first |
+| `[conflict]` | Sources disagree |
+| `[stale]` | May be out of date, such as after a game update |
 
-During a run, successful workbench commands are kept as recipes, and findings, failures, and notes are linked to the active game.
+Facts are used as soon as they are recorded. Refuted ones are left out. Each binary is tracked by its hash, so an update to one module does not affect the others.
 
-## Looking after it
+## Command line
 
-Memory needs no upkeep. The app's Memory page has three tabs for looking and correcting:
+| To | Use |
+| --- | --- |
+| List games | `makingrest memory games` |
+| Show one | `makingrest memory game <id\|name\|hash>` |
+| Preview what a run is told | `makingrest memory brief --game <id\|name\|hash>` |
+| List what may be out of date | `makingrest memory stale` |
+| Search | `makingrest memory search "player health"` |
+| Add a note | `makingrest memory note "Player hp is at +0x10" --game demo --topic target` |
+| Move note 12 to a game | `makingrest memory scope 12 game:demo` |
 
-- **Games:** profiles, facts with their status, recipes, crashes, and a preview of the brief. A wrong fact can be marked stale or refuted.
-- **Notes:** every record, with search and editing.
-- **Runs:** what each run was shown and what it saved.
+Topics are `target`, `engine`, `anti_cheat`, `recipe`, `menu`, and `tooling`.
 
-```
-makingrest memory games
-makingrest memory game <id|name|hash>
-makingrest memory brief --game <id|name|hash>
-makingrest memory stale
-makingrest memory search "player health"
-makingrest memory note "Player hp is at +0x10" --game demo --topic target
-makingrest memory scope 12 game:demo
-```
+## Files
 
-Topics for cheat work are `target`, `engine`, `anti_cheat`, `recipe`, `menu`, and `tooling`.
-
-## Storage
-
-`memory.db` holds profiles, notes, analysis findings, and crashes. `binary.db` holds versioned facts from the workbench. **Clean** on the Memory page deletes only `memory.db`. An older store is backed up once before it is upgraded.
+| File | Holds | Clean deletes it |
+| --- | --- | --- |
+| `memory.db` | Profiles, notes, analysis findings, and crashes | Yes |
+| `binary.db` | Facts from the workbench, by version | No |

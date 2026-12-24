@@ -1,6 +1,19 @@
 # Menu template file
 
-The app's Menus page writes these for you. To write one by hand, save it as `<state folder>\menu-templates\<id>.json`.
+The app's Menus page writes these for you: drag bricks onto the canvas, set them up in the Inspector, then Check build and Save.
+
+<img src="assets/app-menu.png" alt="Menus: bricks on the left, the menu on the canvas, and the Inspector on the right" width="640">
+
+| On the page | In the file |
+| --- | --- |
+| A brick on the canvas | One entry in `widgets` |
+| Its type | `kind`. Whole number is `int_slider` and Colour is `color_picker` |
+| Its place and size | `x`, `y`, `w`, `h` |
+| Width and Height in the Inspector | `canvas` |
+
+## Write one by hand
+
+Save it as `%LOCALAPPDATA%\MakingRest\menu-templates\<id>.json`.
 
 ```json
 {
