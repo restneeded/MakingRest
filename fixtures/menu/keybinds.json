@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "id": "fixture-keybinds",
+  "name": "Fixture keybinds",
+  "widgets": [
+    {"id": "aim-key", "kind": "keybind", "label": "Aim", "x": 20, "y": 20, "w": 200, "h": 30, "key": "F1", "mode": "hold", "bind": "aim_key"},
+    {"id": "esp-key", "kind": "keybind", "label": "ESP", "x": 20, "y": 60, "w": 200, "h": 30, "key": "F2", "default": "F9", "mode": "toggle", "bind": "esp_key"},
+    {"id": "radar-key", "kind": "keybind", "label": "Radar", "x": 20, "y": 100, "w": 200, "h": 30, "key": "F3", "mode": "always", "bind": "radar"},
+    {"id": "aim-on", "kind": "checkbox", "label": "Aim", "x": 20, "y": 140, "w": 200, "h": 30, "default": true, "bind": "aim_enabled"},
+    {"id": "smoothing", "kind": "slider", "label": "Smoothing", "x": 20, "y": 180, "w": 200, "h": 30, "min": 1, "max": 10, "default": 4.5, "bind": "smoothing"},
+    {"id": "esp-style", "kind": "combo", "label": "Style", "x": 20, "y": 220, "w": 200, "h": 30, "options": ["Boxes", "A = \"é\"", "Both"], "bind": "esp_style"},
+    {"id": "fire", "kind": "button", "label": "Fire", "x": 20, "y": 260, "w": 100, "h": 30, "bind": "fire"},
+    {"id": "save", "kind": "button", "label": "Save", "x": 20, "y": 300, "w": 100, "h": 30, "action": "save", "bind": "save"},
+    {"id": "load", "kind": "button", "label": "Load", "x": 20, "y": 340, "w": 100, "h": 30, "action": "load", "bind": "load"},
+    {"id": "reset", "kind": "button", "label": "Reset", "x": 20, "y": 380, "w": 100, "h": 30, "action": "reset", "bind": "reset"},
+    {"id": "close-menu", "kind": "button", "label": "Close", "x": 20, "y": 420, "w": 100, "h": 30, "action": "close"}
+  ]
+}

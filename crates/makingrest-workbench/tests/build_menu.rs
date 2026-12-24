@@ -13,13 +13,17 @@ fn wb_exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_makingrest-wb"))
 }
 
-fn fixture_template() -> PathBuf {
+fn menu_fixture(file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("fixtures")
         .join("menu")
-        .join("valid.json")
+        .join(file)
+}
+
+fn fixture_template() -> PathBuf {
+    menu_fixture("valid.json")
 }
 
 struct Env {
@@ -561,17 +565,21 @@ mod live {
 
     /// Builds a scaffold from this checkout, with the fixture menu, into `<name>/build`.
     fn build_scaffold(env: &Env, name: &str, main: Option<&Path>) -> PathBuf {
+        build_with_menu(env, name, main, &fixture_template())
+    }
+
+    fn build_with_menu(env: &Env, name: &str, main: Option<&Path>, menu: &Path) -> PathBuf {
         let dir = env.dir.path().join(name);
         copy_files(&repo().join("payload/templates").join(name), &dir);
         if let Some(main) = main {
             std::fs::copy(main, dir.join("main.cpp")).unwrap();
         }
-        std::fs::copy(fixture_template(), env.workbench.join("menu.json")).unwrap();
+        std::fs::copy(menu, env.workbench.join("menu.json")).unwrap();
         let out = dir.join("build");
         let mut command = env.build_command(&dir.join("cheat.toml"), &out);
         use_staged_toolchain(env, &mut command);
         let built = json(&command.output().unwrap());
-        assert_eq!(built["menu"]["template_id"], "fixture-valid");
+        assert!(built["menu"]["template_id"].is_string());
         assert!(compiler_args(&built).contains(&"-DMAKINGREST_OVERLAY".to_string()));
         out
     }
@@ -647,5 +655,24 @@ mod live {
         let out = build_scaffold(&env, "external", Some(&probe));
         let status = run_overlay(&out.join("cheat.exe"), "600");
         assert_eq!(status.code(), Some(0));
+    }
+
+    /// The probe prints the check it stopped at. It opens no window.
+    #[test]
+    #[ignore = "needs the staged clang, sysroot, and ImGui"]
+    fn keybinds_buttons_and_saved_settings_work_when_compiled() {
+        let env = Env::new();
+        let probe =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/menu_state_probe.cpp");
+        let menu = menu_fixture("keybinds.json");
+        let out = build_with_menu(&env, "external", Some(&probe), &menu);
+        let output = Command::new(out.join("cheat.exe")).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}\n{}{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

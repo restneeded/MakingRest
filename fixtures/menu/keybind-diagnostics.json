@@ -1,0 +1,95 @@
+[
+  {
+    "name": "keys, modes, binds and actions that are fine",
+    "template": {
+      "schema": 1,
+      "id": "case",
+      "name": "Case",
+      "widgets": [
+        {"id":"aim","kind":"keybind","x":20,"y":20,"w":200,"h":32,"key":"Left Shift","mode":"hold","bind":"aim_key"},
+        {"id":"esp","kind":"keybind","x":20,"y":20,"w":200,"h":32,"key":"insert","default":"INS","mode":"toggle"},
+        {"id":"bhop","kind":"keybind","x":20,"y":20,"w":200,"h":32,"key":"-","mode":"always"},
+        {"id":"on","kind":"checkbox","x":20,"y":20,"w":200,"h":32,"bind":"aim_enabled"},
+        {"id":"save","kind":"button","x":20,"y":20,"w":200,"h":32,"action":"save","bind":"save"}
+      ]
+    },
+    "expect": []
+  },
+  {
+    "name": "unknown and overlong keys",
+    "template": {
+      "schema": 1,
+      "id": "case",
+      "name": "Case",
+      "widgets": [
+        {"id":"unknown","kind":"keybind","x":20,"y":20,"w":200,"h":32,"key":" F99 "},
+        {"id":"long","kind":"keybind","x":20,"y":20,"w":200,"h":32,"key":"KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK","default":"F1"},
+        {"id":"missing","kind":"keybind","x":20,"y":20,"w":200,"h":32,"default":"F1"}
+      ]
+    },
+    "expect": [
+      {"severity":"error","widget":"unknown","field":"key","message":"keybind `unknown` key `F99` is not a known key, such as F1, INSERT or MOUSE4"},
+      {"severity":"error","widget":"long","field":"key","message":"keybind `long` key is 40 characters long; key names have at most 32"},
+      {"severity":"error","widget":"missing","field":"key","message":"keybind `missing` needs a key, such as F1 or INSERT"}
+    ]
+  },
+  {
+    "name": "the key wins over a different default",
+    "template": {
+      "schema": 1,
+      "id": "case",
+      "name": "Case",
+      "widgets": [
+        {"id":"aim","kind":"keybind","x":20,"y":20,"w":200,"h":32,"key":"f2","default":"F1"},
+        {"id":"old","kind":"keybind","x":20,"y":20,"w":200,"h":32,"key":"F2","default":"whatever"}
+      ]
+    },
+    "expect": [
+      {"severity":"warning","widget":"aim","field":"default","message":"keybind `aim` default is ignored; its key is F2"},
+      {"severity":"warning","widget":"old","field":"default","message":"keybind `old` default is ignored; its key is F2"}
+    ]
+  },
+  {
+    "name": "bind names",
+    "template": {
+      "schema": 1,
+      "id": "case",
+      "name": "Case",
+      "widgets": [
+        {"id":"a","kind":"checkbox","x":20,"y":20,"w":200,"h":32,"bind":"aim"},
+        {"id":"b","kind":"slider","x":20,"y":20,"w":200,"h":32,"bind":"aim"},
+        {"id":"c","kind":"checkbox","x":20,"y":20,"w":200,"h":32,"bind":"Aim Key"},
+        {"id":"d","kind":"checkbox","x":20,"y":20,"w":200,"h":32,"bind":""},
+        {"id":"e","kind":"checkbox","x":20,"y":20,"w":200,"h":32,"bind":"aim__key"},
+        {"id":"f","kind":"checkbox","x":20,"y":20,"w":200,"h":32,"bind":"class"},
+        {"id":"g","kind":"checkbox","x":20,"y":20,"w":200,"h":32,"bind":"fire_pressed"},
+        {"id":"h","kind":"label","x":20,"y":20,"w":200,"h":32,"bind":"title"}
+      ]
+    },
+    "expect": [
+      {"severity":"error","widget":"b","field":"bind","message":"duplicate bind name `aim`"},
+      {"severity":"error","widget":"c","field":"bind","message":"bind name of `c` must be 1 to 64 lowercase letters, digits or single '_', starting with a letter"},
+      {"severity":"error","widget":"d","field":"bind","message":"bind name of `d` must be 1 to 64 lowercase letters, digits or single '_', starting with a letter"},
+      {"severity":"error","widget":"e","field":"bind","message":"bind name of `e` must be 1 to 64 lowercase letters, digits or single '_', starting with a letter"},
+      {"severity":"error","widget":"f","field":"bind","message":"bind name `class` is reserved in the generated C++"},
+      {"severity":"error","widget":"g","field":"bind","message":"bind name `fire_pressed` is reserved in the generated C++"},
+      {"severity":"error","widget":"h","field":"bind","message":"label `h` has no value to bind"}
+    ]
+  },
+  {
+    "name": "modes and actions on the wrong kind",
+    "template": {
+      "schema": 1,
+      "id": "case",
+      "name": "Case",
+      "widgets": [
+        {"id":"on","kind":"checkbox","x":20,"y":20,"w":200,"h":32,"mode":"hold"},
+        {"id":"key","kind":"keybind","x":20,"y":20,"w":200,"h":32,"key":"F1","action":"reset"}
+      ]
+    },
+    "expect": [
+      {"severity":"error","widget":"on","field":"mode","message":"checkbox `on` does not use a key mode"},
+      {"severity":"error","widget":"key","field":"action","message":"keybind `key` does not use an action"}
+    ]
+  }
+]
