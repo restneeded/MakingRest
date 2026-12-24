@@ -666,7 +666,7 @@ pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
          ## Your tools\n\
          - update_plan: your phases of the whole goal, and the `brief` every executor is told first.\n\
          {handoff}\
-         - read_file, and the shell for commands that only read (ls, cat, rg, git status, git diff, git log): look at the project before you plan, and look at each executor's work after it reports.\n\
+         - read_file, and the shell for commands that only read (Get-Content, Select-String, git status, git diff, git log): look at the project before you plan, and look at each executor's work after it reports.\n\
          - verify: runs the goal's checks, when the goal has any.\n\
          - memory_search and memory_note: what earlier steps and runs learned, and what you learn now.\n\
          - web_search and web_fetch: documentation and facts from outside the project.\n\
@@ -1450,6 +1450,23 @@ mod tests {
         let (all, none, _) = split_patch(patch, &[], "app");
         assert_eq!(all, patch);
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn the_planner_prompt_names_only_read_commands_that_are_installed() {
+        for side_by_side in [false, true] {
+            let prompt = planner_prompt(None, side_by_side);
+            assert!(
+                prompt.contains("only read (Get-Content, Select-String, git status"),
+                "{prompt}"
+            );
+            assert!(
+                !prompt
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|w| w == "rg"),
+                "{prompt}"
+            );
+        }
     }
 
     #[test]
