@@ -34,7 +34,8 @@ $regExe = Join-Path $env:SystemRoot 'System32\reg.exe'
 # in a reused stage folder.
 if (-not $SkipDownloads -and (Test-Path $Stage)) { Remove-Item -Recurse -Force $Stage }
 New-Item -ItemType Directory -Force $Stage, $Cache | Out-Null
-foreach ($stale in 'tools\rea', 'tools\node', 'lib\lief', 'lib\capstone', 'tools\x64dbg') {
+foreach ($stale in 'tools\rea', 'tools\node', 'lib\lief', 'lib\capstone', 'tools\x64dbg',
+    'data\engine-signatures.toml', 'ghidra_scripts\makingrest\ExportSignatures.java') {
     Remove-Item -Recurse -Force (Join-Path $Stage $stale) -ErrorAction SilentlyContinue
 }
 
