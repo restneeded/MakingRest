@@ -748,6 +748,7 @@ impl TaskStore {
                     "executor_spec": data["executor"],
                     "executor_of": data["executor_of"],
                     "game_id": data["game_id"],
+                    "game_dir": data["game_dir"],
                     "workbench": data["profile"].is_object().then(|| serde_json::json!({
                         "mode": data["profile"]["mode"],
                         "profile": {

@@ -2,8 +2,8 @@
 //!
 //! The text is short on purpose. It goes in the system message once and stays byte
 //! identical for the whole run, so it costs a few hundred tokens once and keeps the
-//! provider's prompt cache warm. Analysis is always on in 1.3.5; tools are filtered by
-//! the run's profile, while every engine still accepts all nine tools.
+//! provider's prompt cache warm. Analysis is always on; all nine tools and both
+//! native/managed schemas stay offered while profiles narrow target-specific guidance.
 
 /// Lines carried across a compaction from the evidence store.
 pub const DIGEST_LINES: usize = 24;
@@ -25,7 +25,7 @@ pub fn prompt(planner: bool, parallel: bool) -> String {
     );
     if planner {
         text.push_str(
-            "\n- As planner: executors run the re_* tools; you plan which ones. Write each task with its target path, the re_* steps in order (re_probe first; for a crash re_crash_logs, re_crash_analyze, then re_crash_correlate; otherwise re_inspect or re_search, then re_decompile or re_trace), and ask it to save findings with re_evidence. Split independent functions or subsystems into separate tasks. Use the re_* tools yourself only to unblock an executor that is stuck. Executors share one evidence store, so later tasks see earlier findings.",
+            "\n- As planner: use the re_* tools yourself for the short look that shapes the plan, and hand longer analysis to executors. Write each task with its target path, the re_* steps in order (re_probe first; for a crash re_crash_logs, re_crash_analyze, then re_crash_correlate; otherwise re_inspect or re_search, then re_decompile or re_trace), and ask it to save findings with re_evidence. Split independent functions or subsystems into separate tasks. Executors share one evidence store, so later tasks see earlier findings.",
         );
         if parallel {
             text.push_str(" Independent pieces can go out together in one delegate_parallel call.");
@@ -62,6 +62,7 @@ mod tests {
         );
         let planner = prompt(true, true);
         assert!(planner.contains("delegate_parallel"));
+        assert!(planner.contains("use the re_* tools yourself"), "{planner}");
         assert!(!prompt(true, false).contains("delegate_parallel"));
     }
 }

@@ -732,7 +732,7 @@ fn profile_event(profile: &makingrest_wbcore::ToolProfile) -> Value {
         "anti_cheat": profile.anti_cheat,
         "target_kind": profile.target_kind,
         "capabilities": profile.capabilities,
-        "re_tools": profile.re_tools,
+        "re_tools": makingrest_wbcore::ALL_RE_TOOLS,
         "helper_commands": profile.helper_commands,
     })
 }
@@ -773,6 +773,54 @@ fn initial_profile(settings: &SupervisorSettings) -> Option<makingrest_wbcore::T
                 .is_some_and(|d| d.scope.allow_control),
         },
     ))
+}
+
+/// Resolves run choices and the selected game's persisted facts into profile inputs.
+/// Session and target facts discovered later are folded in by the supervisor.
+pub fn profile_inputs(
+    memory: &SqliteStore,
+    mode: makingrest_wbcore::Mode,
+    game_id: Option<&str>,
+    menu_template: bool,
+    visual_goal: bool,
+    allow_control: bool,
+) -> makingrest_wbcore::ProfileInputs {
+    let mut inputs = makingrest_wbcore::ProfileInputs {
+        mode,
+        menu_template,
+        visual_goal,
+        allow_control,
+        ..makingrest_wbcore::ProfileInputs::default()
+    };
+    if let Some(gid) = game_id.filter(|g| !g.eq_ignore_ascii_case("none") && !g.is_empty())
+        && let Ok(Some(game)) = memory.game_profile(gid)
+    {
+        if let Some(engine) = game
+            .engine
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        {
+            inputs.engine = Some(makingrest_wbcore::EngineFamily::parse(engine));
+        }
+        if let Some(anti_cheat) = game.anti_cheat.as_deref() {
+            inputs.anti_cheat = makingrest_wbcore::AntiCheatClass::parse(anti_cheat);
+        }
+        if let Some(preferred) = game.preferred_mode.as_deref() {
+            inputs.preferred_mode = preferred.parse::<makingrest_wbcore::Mode>().ok();
+        }
+    }
+    inputs
+}
+
+/// The game selection inherited by an executor. An explicit `none` is meaningful: it
+/// disables target auto-detection in the child instead of silently re-enabling it.
+fn executor_game_id(configured: Option<&str>, detected: Option<String>) -> Option<String> {
+    if configured.is_some_and(|id| id.eq_ignore_ascii_case("none")) {
+        Some("none".into())
+    } else {
+        detected.or_else(|| configured.map(str::to_string))
+    }
 }
 
 fn system_prompt(workdir: &Path, planner: bool) -> String {
@@ -840,6 +888,54 @@ const PLANNER_KEEPS: &[&str] = &[
 
 /// The shell tool as the planner is offered it.
 const PLANNER_SHELL: &str = "Run a command that only reads, to look at the project and check executors' work: Get-Content, Select-String, git status, git diff, git log, and the like. A command that writes, builds, installs, or runs the project is refused: hand that work to an executor.";
+
+/// The workbench tool as the planner is offered it.
+const PLANNER_WORKBENCH: &str = "Read workbench targets, local binaries, memory, and saved knowledge without changing the target or the project. Read-only commands are target probe, session show, db brief/find/explain/stats/stale, static inspect/disasm/xrefs/decompile/sig find, dump show, mem read/regions/modules/ptr/struct/scan/diff, mode show, and payload path/verify/verify-all/list/pins. `--root driver` is refused, since it starts the driver service. Delegate session init, signature creation, builds, launches, memory writes, and every other change to an executor.";
+
+fn planner_tool_kept(name: &str) -> bool {
+    PLANNER_KEEPS.contains(&name) || name == "workbench" || name.starts_with("re_")
+}
+
+/// The workbench commands a planner may run itself. Everything that initializes a session,
+/// writes memory, creates a snapshot/signature, builds, or launches is delegated. The
+/// command is split as the tool splits it, so quoting cannot hide what will run.
+fn planner_workbench_read_only(args: &Value) -> bool {
+    let Ok(words) = makingrest_tools::workbench::split_command(str_arg(args, "command")) else {
+        return false;
+    };
+    // Opening the driver root starts its kernel service, even for a read.
+    let starts_driver = words.iter().enumerate().any(|(i, word)| {
+        let root = match word.as_str() {
+            "--root" => words.get(i + 1).map(String::as_str),
+            other => other.strip_prefix("--root="),
+        };
+        root.is_some_and(|root| root.trim().eq_ignore_ascii_case("driver"))
+    });
+    if starts_driver {
+        return false;
+    }
+    let command: Vec<&str> = words.iter().map(String::as_str).collect();
+    matches!(
+        command.as_slice(),
+        ["target", "probe", ..]
+            | ["session", "show", ..]
+            | ["db", "brief" | "find" | "explain" | "stats" | "stale", ..]
+            | ["static", "inspect" | "disasm" | "xrefs" | "decompile", ..]
+            | ["static", "sig", "find", ..]
+            | ["dump", "show", ..]
+            | [
+                "mem",
+                "read" | "regions" | "modules" | "ptr" | "struct" | "scan" | "diff",
+                ..
+            ]
+            | ["mode", "show", ..]
+            | [
+                "payload",
+                "path" | "verify" | "verify-all" | "list" | "pins",
+                ..
+            ]
+    )
+}
 
 /// Refused hands-on calls since the planner's last handoff before it is reminded, in
 /// full, of what it is for.
@@ -1883,6 +1979,7 @@ pub fn start_run(
             "executor_of": sup.settings.executor_of,
             "game_id": sup.state.game_id,
             "game": sup.state.game_name,
+            "game_dir": sup.settings.game_dir,
             "target_hash": sup.state.target_hash,
             "workbench_mode": sup.settings.workbench.as_ref().map(|w| w.mode.as_str()),
         }),
@@ -2124,6 +2221,7 @@ pub fn resume_run(
             "model": sup.model.name(),
             "game_id": sup.state.game_id,
             "game": sup.state.game_name,
+            "game_dir": sup.settings.game_dir,
             "target_hash": sup.state.target_hash,
         }),
     )?;
@@ -2218,12 +2316,13 @@ impl<'a> Supervisor<'a> {
             // checks the work: it keeps finish, web research, read_file, and the shell for
             // commands that only read, for as many steps as it likes. It never writes.
             specs.retain(|s| {
-                !EXECUTOR_ONLY.contains(&s.name.as_str())
-                    && PLANNER_KEEPS.contains(&s.name.as_str())
+                !EXECUTOR_ONLY.contains(&s.name.as_str()) && planner_tool_kept(&s.name)
             });
             for spec in &mut specs {
                 if spec.name == "shell" {
                     spec.description = PLANNER_SHELL.to_string();
+                } else if spec.name == "workbench" {
+                    spec.description = PLANNER_WORKBENCH.to_string();
                 }
             }
         }
@@ -2234,6 +2333,18 @@ impl<'a> Supervisor<'a> {
                 "\nGame files directory: {}. Every planner and executor may read this folder and its files, but never write there. Use this exact path for game binaries and related files; do not search other drives or folders for the game.\n",
                 dir.display()
             ));
+        }
+        // Cheat workflow comes before the longer delegation and analysis instructions so the
+        // planner sees the goal, exact helper commands, and build/launch/verify order first.
+        if let Some(workbench) = &settings.workbench {
+            let guidance = makingrest_wbcore::prompt(workbench);
+            if !guidance.is_empty() {
+                prompt.push_str("\n\n");
+                prompt.push_str(&guidance);
+                if planner {
+                    prompt.push_str("\n- As planner, use `workbench` and `re_*` for read-only inspection yourself. Delegate session init, signature creation, builds, launches, memory writes, and other changes to an executor.\n");
+                }
+            }
         }
         let parallel = specs.iter().any(|s| s.name == parallel::PARALLEL_TOOL);
         if planner {
@@ -2282,13 +2393,6 @@ impl<'a> Supervisor<'a> {
         // Binary analysis is always on; its guidance stays byte-stable for the run.
         prompt.push_str("\n\n");
         prompt.push_str(&crate::re_profile::prompt(planner, parallel));
-        if let Some(workbench) = &settings.workbench {
-            let guidance = makingrest_wbcore::prompt(workbench);
-            if !guidance.is_empty() {
-                prompt.push_str("\n\n");
-                prompt.push_str(&guidance);
-            }
-        }
         let base_prompt = prompt.clone();
         let scope = Scope::Project(
             settings
@@ -2317,9 +2421,10 @@ impl<'a> Supervisor<'a> {
         if let Some(gid) = state.game_id.clone()
             && let Ok(Some(game)) = services.memory.game_profile(&gid)
         {
+            state.game_id = Some(game.id.clone());
             state.game_name = Some(game.name);
             if state.target_hash.is_none()
-                && let Ok(Some(target)) = services.memory.game_current_target(&gid)
+                && let Ok(Some(target)) = services.memory.game_current_target(&game.id)
             {
                 state.target_hash = Some(target.target_hash);
             }
@@ -3016,64 +3121,40 @@ impl<'a> Supervisor<'a> {
         if !wb.enabled {
             return Ok(());
         }
-        let mut engine = None;
-        let mut anti_cheat = None;
-        let mut preferred_mode = None;
-        if let Some(gid) = self.state.game_id.as_deref()
-            && let Ok(Some(game)) = self.memory.game_profile(gid)
-        {
-            if let Some(e) = game
-                .engine
-                .as_deref()
-                .map(str::trim)
-                .filter(|e| !e.is_empty())
-            {
-                engine = Some(makingrest_wbcore::EngineFamily::parse(e));
-            }
-            if let Some(a) = game.anti_cheat.as_deref() {
-                anti_cheat = makingrest_wbcore::AntiCheatClass::parse(a);
-            }
-            if let Some(m) = game.preferred_mode.as_deref() {
-                preferred_mode = m.parse::<makingrest_wbcore::Mode>().ok();
-            }
-        }
-        if let Some(dir) = wb.workbench_dir.as_deref()
-            && let Ok(Some(session)) =
-                makingrest_wbcore::WorkbenchSession::load(&dir.join("session.json"))
-        {
-            if engine.is_none() && session.engine.value != makingrest_wbcore::EngineFamily::Unknown
-            {
-                engine = Some(session.engine.value.clone());
-            }
-            if anti_cheat.is_none()
-                && session.anti_cheat.value != makingrest_wbcore::AntiCheatClass::Unknown
-            {
-                anti_cheat = Some(session.anti_cheat.value);
-            }
-        }
-        let mut target_kind = None;
-        if let Ok(Some(target)) = self.memory.re_latest_target_for_run(&self.run_id) {
-            target_kind = makingrest_wbcore::TargetKindHint::parse(&target.kind);
-        }
         let visual_goal = self
             .contract
             .criteria
             .iter()
             .any(|c| matches!(c.verifier, Verifier::Visual { .. }));
-        let inputs = makingrest_wbcore::ProfileInputs {
-            mode: wb.mode,
-            engine,
-            anti_cheat,
-            preferred_mode,
-            target_kind,
-            menu_template: wb.menu_template.is_some(),
+        let mut inputs = profile_inputs(
+            self.memory,
+            wb.mode,
+            self.state.game_id.as_deref(),
+            wb.menu_template.is_some(),
             visual_goal,
-            allow_control: self
-                .settings
+            self.settings
                 .desktop
                 .as_ref()
                 .is_some_and(|d| d.scope.allow_control),
-        };
+        );
+        if let Some(dir) = wb.workbench_dir.as_deref()
+            && let Ok(Some(session)) =
+                makingrest_wbcore::WorkbenchSession::load(&dir.join("session.json"))
+        {
+            if inputs.engine.is_none()
+                && session.engine.value != makingrest_wbcore::EngineFamily::Unknown
+            {
+                inputs.engine = Some(session.engine.value.clone());
+            }
+            if inputs.anti_cheat.is_none()
+                && session.anti_cheat.value != makingrest_wbcore::AntiCheatClass::Unknown
+            {
+                inputs.anti_cheat = Some(session.anti_cheat.value);
+            }
+        }
+        if let Ok(Some(target)) = self.memory.re_latest_target_for_run(&self.run_id) {
+            inputs.target_kind = makingrest_wbcore::TargetKindHint::parse(&target.kind);
+        }
         let profile = makingrest_wbcore::resolve(&inputs);
         let key = profile_key(&profile);
         if self.state.tool_profile.as_ref() == Some(&profile)
@@ -5166,20 +5247,23 @@ impl<'a> Supervisor<'a> {
                     planner_spec: self.settings.model_spec.clone(),
                     project: self.settings.project.clone(),
                     workbench_mode: self.settings.workbench.as_ref().map(|w| w.mode),
-                    game_id: if self.settings.game_id.as_deref() == Some("none") {
-                        None
-                    } else {
-                        self.state
-                            .game_id
-                            .clone()
-                            .or_else(|| self.settings.game_id.clone())
-                    },
+                    game_id: executor_game_id(
+                        self.settings.game_id.as_deref(),
+                        self.state.game_id.clone(),
+                    ),
                     game_dir: self.settings.game_dir.clone(),
                     menu_template: self
                         .settings
                         .workbench
                         .as_ref()
                         .and_then(|w| w.menu_template.clone()),
+                    menu_template_snapshot: self
+                        .settings
+                        .workbench
+                        .as_ref()
+                        .filter(|w| w.menu_template.is_some())
+                        .and(self.settings.run_dir.as_ref())
+                        .map(|dir| dir.join("workbench").join("menu.json")),
                     profile: self.state.tool_profile.clone(),
                     compact_at: self.settings.compact_at_tokens,
                     keep_out,
@@ -7381,16 +7465,22 @@ impl<'a> Supervisor<'a> {
         // file and desktop tools it was not given, is refused.
         let writing_shell =
             call.name == "shell" && !is_read_only_command(str_arg(&args, "command"));
+        let writing_workbench = call.name == "workbench" && !planner_workbench_read_only(&args);
         let offered = self.specs.iter().any(|s| s.name == call.name);
-        if self.executor.is_some() && (!offered || writing_shell) {
+        if self.executor.is_some() && (!offered || writing_shell || writing_workbench) {
             self.state.hands_on_refused += 1;
-            let what = if writing_shell {
+            let what = if writing_shell || writing_workbench {
                 "that command changes things or runs the project".to_string()
             } else {
                 format!("`{}` is not one of your tools", call.name)
             };
+            let inspect = if self.specs.iter().any(|s| s.name == "workbench") {
+                " the read-only `workbench` commands and re_* tools,"
+            } else {
+                ""
+            };
             let content = format!(
-                "refused: {what}. You are the planner and never do hands-on work; every such call is refused. Hand it to an executor: {}. Your own tools only plan, read, and check: update_plan, read_file, the shell for commands that only read (Get-Content, Select-String, git status, git diff, git log), verify, memory, web research, and finish.",
+                "refused: {what}. You are the planner and never do hands-on work; every such call is refused. Hand it to an executor: {}. Your own tools only plan, read, and check: update_plan, read_file, the shell for commands that only read (Get-Content, Select-String, git status, git diff, git log),{inspect} verify, memory, web research, and finish.",
                 self.handoff_tools()
             );
             if self.state.hands_on_refused >= HANDS_ON_REMINDER {
@@ -10729,6 +10819,56 @@ mod tests {
     }
 
     #[test]
+    fn a_planner_can_probe_the_workbench_but_delegates_changes() {
+        let mut h = Harness::new();
+        let profile = makingrest_wbcore::resolve(&makingrest_wbcore::ProfileInputs::default());
+        h.tools = h.tools.with_workbench(&profile);
+        let mut planner = script(json!([
+            call("workbench", json!({"command": "target probe --json"})),
+            call("workbench", json!({"command": "build --mode internal"})),
+            call("finish", json!({"summary": "probed"})),
+        ]));
+        let mut executor = script(json!([]));
+        h.start_planning(
+            &mut planner,
+            &mut executor,
+            GoalContract::new("inspect the target", 5, 60),
+        );
+        let results: Vec<Value> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .cloned()
+            .collect();
+        assert!(results[0]["refused"].is_null(), "{:?}", results[0]);
+        assert!(
+            results[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("not configured"),
+            "{:?}",
+            results[0]
+        );
+        assert_eq!(results[1]["refused"], true, "{:?}", results[1]);
+        assert!(
+            results[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("read-only `workbench` commands"),
+            "{:?}",
+            results[1]
+        );
+        let workbench = &planner.requests()[0]
+            .tools
+            .iter()
+            .find(|tool| tool.name == "workbench")
+            .unwrap()
+            .description;
+        assert!(workbench.contains("Read workbench targets"), "{workbench}");
+        assert!(planner_tool_kept("re_probe"));
+        assert!(planner_tool_kept("re_evidence"));
+    }
+
+    #[test]
     fn planners_and_executors_share_read_only_game_files() {
         let game = tempfile::tempdir().unwrap();
         let client = game.path().join("bin/client.dll");
@@ -11010,6 +11150,55 @@ mod tests {
             "rg foo 1> found.txt",
         ] {
             assert!(!is_read_only_command(writes), "{writes}");
+        }
+    }
+
+    #[test]
+    fn planner_workbench_commands_are_read_only() {
+        for command in [
+            "target probe --json",
+            "session show",
+            "db brief --goal cheat",
+            "db find --query offset",
+            "static inspect --binary client.dll",
+            "static sig find --name health",
+            "mem read --pid 42 --addr 0x1234",
+            "mem scan --pid 42 --value 100",
+            "mem read --root auto --pid 42 --addr 0x1234",
+            "mem modules --pid 42 --cap 16K",
+            "static disasm --binary \"C:\\Games\\My Driver\\client.dll\" --rva 0x10 --len 16",
+            "payload verify-all",
+        ] {
+            assert!(
+                planner_workbench_read_only(&json!({"command": command})),
+                "{command}"
+            );
+        }
+        for command in [
+            "session init --name hl2.exe",
+            "db import --file facts.jsonl",
+            "static sig make --binary client.dll --at 0x1000",
+            "mem write --pid 42 --addr 0x1234 --value 1",
+            "mem snap --pid 42",
+            "dump import --file dump.json",
+            "build --mode internal",
+            "launch --pid 42",
+            "verify number 100",
+            // A read through the driver root starts the driver service first.
+            "mem read --root driver --pid 42 --addr 0x1234",
+            "mem read --root=driver --pid 42 --addr 0x1234",
+            "mem read --root \"Driver\" --pid 42 --addr 0x1234",
+            "static sig find --name health --root 'driver'",
+            // Quoting does not hide the command that runs.
+            "\"mem\" \"write\" --pid 42 --addr 0x1234 --value 1",
+            "mem \"read",
+            "mem",
+            "",
+        ] {
+            assert!(
+                !planner_workbench_read_only(&json!({"command": command})),
+                "{command}"
+            );
         }
     }
 
@@ -11382,6 +11571,16 @@ mod tests {
             assert!(system.contains(label), "{system}");
             assert!(system.contains(needle), "{system}");
             assert!(!system.contains(forbidden), "{system}");
+            let cheat = system.find("Game-cheat workbench").unwrap();
+            let analysis = system.find("Binary analysis tools").unwrap();
+            assert!(
+                cheat < analysis,
+                "cheat workflow must precede analysis guidance: {system}"
+            );
+            assert!(
+                system.contains("Do not use web_search or web_fetch"),
+                "{system}"
+            );
             let started = &h.events(EventKind::RunStarted)[0];
             assert_eq!(started["profile"]["mode"], json!(mode.as_str()));
             assert!(started["profile"]["re_tools"].is_array());
@@ -14034,6 +14233,8 @@ mod tests {
                     "task": "Inspect the workbench and compiler environment",
                     "detail": "Discover the helper schema, target architecture, and compiler path, then report them without creating files.",
                     "actions": ["Run session init and the compiler probe"],
+                    // Asking for more does not lift the cap.
+                    "max_steps": 40,
                     "probe": true
                 })
             ),
@@ -15849,6 +16050,22 @@ mod tests {
     }
 
     #[test]
+    fn executors_preserve_an_explicit_game_none() {
+        assert_eq!(
+            executor_game_id(Some("none"), Some("auto-detected".into())).as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            executor_game_id(Some("NONE"), None).as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            executor_game_id(None, Some("auto-detected".into())).as_deref(),
+            Some("auto-detected")
+        );
+    }
+
+    #[test]
     fn executors_receive_the_workbench_profile_game_and_menu() {
         let mut h = Harness::new();
         if !git_repo(&h, &[("a.txt", "one\ntwo\n"), ("b.txt", "b\n")]) {
@@ -15932,6 +16149,10 @@ mod tests {
         assert_eq!(first.workbench_mode, Some(makingrest_wbcore::Mode::Dma));
         assert_eq!(first.game_id.as_deref(), Some("game-42"));
         assert_eq!(first.menu_template.as_deref(), Some("default"));
+        assert_eq!(
+            first.menu_template_snapshot.as_deref(),
+            Some(state.path().join("run/workbench/menu.json").as_path())
+        );
         let passed = first.profile.as_ref().expect("profile passed to executor");
         assert_eq!(passed, &profile);
         assert_eq!(launched[1].profile.as_ref(), Some(&profile));
@@ -18224,6 +18445,9 @@ mod tests {
     #[test]
     fn a_session_engine_updates_the_profile_without_rewriting_the_system_prompt() {
         let mut h = Harness::new();
+        h.tools = h
+            .tools
+            .with_workbench(&makingrest_wbcore::resolve(&Default::default()));
         let wb_dir = h.dir.path().join("workbench");
         std::fs::create_dir_all(&wb_dir).unwrap();
         let hash = "ce".repeat(32);
@@ -18256,6 +18480,10 @@ mod tests {
         let sys0 = requests[0].messages[0].text();
         let sys1 = requests[1].messages[0].text();
         assert_eq!(sys0, sys1, "the system prompt stays byte identical");
+        assert!(requests[0].tools.iter().any(|t| t.name == "workbench"));
+        for later in &requests[1..] {
+            assert_eq!(requests[0].tools, later.tools, "the tool list is stable");
+        }
         assert!(
             !sys0.contains("Managed .NET target"),
             "the run started with the unknown fallback: {sys0}"
@@ -18266,7 +18494,8 @@ mod tests {
         assert!(second.contains("Tool profile update"), "{second}");
         assert!(second.contains("dotnet"), "{second}");
         assert!(second.contains("kernel"), "{second}");
-        assert!(second.contains("re_trace is not"), "{second}");
+        assert!(second.contains("C#/IL"), "{second}");
+        assert!(!second.contains("re_trace is not"), "{second}");
         let third = user_texts(&model, 2).join("\n");
         assert_eq!(
             third.matches("Tool profile update").count(),
@@ -18286,8 +18515,8 @@ mod tests {
         assert_eq!(profiles[0]["anti_cheat"], "kernel");
         assert_eq!(profiles[0]["target_kind"], "dotnet");
         let tools = profiles[0]["re_tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8, "{profiles:?}");
-        assert!(!tools.iter().any(|t| t == "re_trace"));
+        assert_eq!(tools.len(), 9, "{profiles:?}");
+        assert!(tools.iter().any(|t| t == "re_trace"));
         assert!(profiles[0]["note"].as_str().is_some());
         assert!(profiles[0]["tokens"].as_u64().unwrap() > 0);
     }

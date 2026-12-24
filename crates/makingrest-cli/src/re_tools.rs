@@ -8,7 +8,7 @@ use makingrest_core::supervisor::SupervisorSettings;
 use makingrest_memory::SqliteStore;
 use makingrest_models::config::Config;
 use makingrest_tools::{Toolbox, WorkbenchToolContext};
-use makingrest_wbcore::{AntiCheatClass, EngineFamily, Mode, ProfileInputs, ToolProfile};
+use makingrest_wbcore::{Mode, ProfileInputs, ToolProfile};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,32 +24,14 @@ pub fn profile_inputs(
     visual_goal: bool,
     allow_control: bool,
 ) -> ProfileInputs {
-    let mut inputs = ProfileInputs {
+    makingrest_core::supervisor::profile_inputs(
+        memory,
         mode,
+        game_id,
         menu_template,
         visual_goal,
         allow_control,
-        ..ProfileInputs::default()
-    };
-    if let Some(gid) = game_id.filter(|g| !g.eq_ignore_ascii_case("none") && !g.is_empty())
-        && let Ok(Some(game)) = memory.game_profile(gid)
-    {
-        if let Some(engine) = game
-            .engine
-            .as_deref()
-            .map(str::trim)
-            .filter(|e| !e.is_empty())
-        {
-            inputs.engine = Some(EngineFamily::parse(engine));
-        }
-        if let Some(anti_cheat) = game.anti_cheat.as_deref() {
-            inputs.anti_cheat = AntiCheatClass::parse(anti_cheat);
-        }
-        if let Some(preferred) = game.preferred_mode.as_deref() {
-            inputs.preferred_mode = preferred.parse::<Mode>().ok();
-        }
-    }
-    inputs
+    )
 }
 
 /// Builds the analysis tool configuration for one run. The persistent cache lives under
@@ -84,8 +66,8 @@ pub fn re_config(
     cfg
 }
 
-/// Adds the analysis tools (profile-filtered when a profile is known) and, when the
-/// workbench is enabled, the `workbench` tool.
+/// Adds the full dual-capability analysis schema and, when the workbench is enabled,
+/// the `workbench` tool. Dynamic profiles narrow guidance, never the offered RE schema.
 #[allow(clippy::too_many_arguments)]
 pub fn build_toolbox(
     toolbox: Toolbox,
@@ -100,10 +82,10 @@ pub fn build_toolbox(
     let kit = Arc::new(makingrest_tools::re::ReToolkit::new(re_config(
         config, state_dir, memory_db, run_dir, run_id,
     )));
-    let toolbox = match profile {
-        Some(profile) => toolbox.with_re_profile(kit, profile),
-        None => toolbox.with_re(kit),
-    };
+    // Analysis schemas are deliberately stable for the whole run. Target discovery may
+    // narrow guidance and profile events, but it must not invalidate tools already shown
+    // to the model (or expose a different schema after resume).
+    let toolbox = toolbox.with_re(kit);
     match (workbench_enabled, profile) {
         (true, Some(profile)) => toolbox.with_workbench(profile),
         _ => toolbox,
@@ -125,6 +107,7 @@ pub fn workbench_tool_context(
     profile: &ToolProfile,
 ) -> Option<WorkbenchToolContext> {
     let wb = settings.workbench.as_ref()?;
+
     let helper = std::env::var_os("MAKINGREST_WB")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -146,7 +129,7 @@ pub fn workbench_tool_context(
 mod tests {
     use super::*;
     use makingrest_memory::{ReTarget, SqliteStore};
-    use makingrest_wbcore::resolve;
+    use makingrest_wbcore::{AntiCheatClass, EngineFamily, resolve};
 
     #[test]
     fn profile_inputs_read_the_game_profile() {
@@ -189,6 +172,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn analysis_schemas_stay_dual_cap_across_unknown_managed_native_and_resume() {
+        let state = tempfile::tempdir().unwrap();
+        let run = state.path().join("run");
+        let engines = [
+            None,
+            Some(EngineFamily::DotNet),
+            Some(EngineFamily::UnityIl2Cpp),
+            None,
+            Some(EngineFamily::DotNet),
+        ];
+        for engine in engines {
+            let profile = resolve(&ProfileInputs {
+                engine,
+                ..ProfileInputs::default()
+            });
+            let tools = build_toolbox(
+                Toolbox::standard(),
+                &Config::default(),
+                state.path(),
+                Some(&profile),
+                false,
+                None,
+                &run,
+                "run",
+            );
+            let specs = tools.specs();
+            let re: Vec<_> = specs
+                .iter()
+                .filter(|spec| spec.name.starts_with("re_"))
+                .collect();
+            assert_eq!(re.len(), 9, "profile {profile:?}");
+            let inspect = re.iter().find(|spec| spec.name == "re_inspect").unwrap();
+            let views = inspect.parameters["properties"]["view"]["enum"]
+                .as_array()
+                .unwrap();
+            for view in ["types", "native", "exports"] {
+                assert!(views.iter().any(|v| v == view), "missing {view}");
+            }
+            let decompile = re.iter().find(|spec| spec.name == "re_decompile").unwrap();
+            assert!(decompile.description.contains("Ghidra"));
+            assert!(decompile.description.contains("dnSpyEx"));
+        }
+    }
+
+    #[test]
+    fn the_whole_tool_list_is_the_same_for_every_target() {
+        let state = tempfile::tempdir().unwrap();
+        let specs = |profile: &ToolProfile| {
+            build_toolbox(
+                Toolbox::standard(),
+                &Config::default(),
+                state.path(),
+                Some(profile),
+                true,
+                None,
+                &state.path().join("run"),
+                "run",
+            )
+            .specs()
+        };
+        let unknown = specs(&resolve(&ProfileInputs::default()));
+        assert!(unknown.iter().any(|spec| spec.name == "workbench"));
+        for (engine, anti_cheat) in [
+            (EngineFamily::DotNet, AntiCheatClass::Kernel),
+            (EngineFamily::UnityMono, AntiCheatClass::UserMode),
+            (EngineFamily::Unreal, AntiCheatClass::DmaAware),
+        ] {
+            let mut profile = resolve(&ProfileInputs {
+                engine: Some(engine),
+                anti_cheat: Some(anti_cheat),
+                menu_template: true,
+                ..ProfileInputs::default()
+            });
+            assert_eq!(specs(&profile), unknown);
+            // A run stored by an older version kept a narrower list.
+            profile.re_tools.clear();
+            assert_eq!(specs(&profile), unknown);
+        }
+    }
     #[test]
     fn re_config_puts_the_cache_under_state_and_keeps_legacy_timeouts() {
         let mut config = Config::default();

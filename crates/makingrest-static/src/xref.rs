@@ -28,7 +28,7 @@ impl Xref {
 pub fn direct_call_xrefs(pe: &PeFile, target_rva: u64) -> Vec<Xref> {
     let mut out = Vec::new();
     for section in pe.sections.iter().filter(|s| s.executable) {
-        let Some(raw) = pe.bytes_at_rva(section.rva, section.raw_size as usize) else {
+        let Some(raw) = pe.read_at_rva(section.rva, section.raw_size as usize) else {
             continue;
         };
         let base = section.rva;
@@ -68,7 +68,7 @@ pub fn call_xrefs(pe: &PeFile, target_rva: u64) -> Vec<Xref> {
 pub fn rip_relative_xrefs(pe: &PeFile, target_rva: u64) -> Vec<Xref> {
     let mut out = Vec::new();
     for section in pe.sections.iter().filter(|s| s.executable) {
-        let Some(raw) = pe.bytes_at_rva(section.rva, section.raw_size as usize) else {
+        let Some(raw) = pe.read_at_rva(section.rva, section.raw_size as usize) else {
             continue;
         };
         let base = section.rva;

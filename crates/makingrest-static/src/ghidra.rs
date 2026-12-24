@@ -2,12 +2,28 @@
 //! cached per binary SHA-256 so a second function decompile or xref query reuses the
 //! analyzed program instead of importing it again.
 
+use crate::process::{ProcessErrorKind, run_captured};
 use makingrest_wbcore::{BinaryId, TypedFailure, WbResult};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn never_cancel() -> bool {
+    false
+}
+
+fn cancelled() -> TypedFailure {
+    backend_failure(
+        "Ghidra analysis was cancelled",
+        "retry the operation when ready",
+    )
+}
+
+fn check_cancel(cancel: &dyn Fn() -> bool) -> WbResult<()> {
+    if cancel() { Err(cancelled()) } else { Ok(()) }
+}
 
 /// Bump when the cached project layout or scripts change incompatibly.
 pub const GHIDRA_CACHE_VERSION: u32 = 2;
@@ -249,7 +265,9 @@ pub fn parse_export(text: &str, rva: u64) -> WbResult<GhidraFunction> {
     let functions = export_all(text)?;
     functions
         .into_iter()
-        .find(|f| f.entry_rva == rva)
+        .find(|f| {
+            f.entry_rva == rva || (f.entry_rva < rva && f.end_rva.is_some_and(|end| rva < end))
+        })
         .ok_or_else(|| NoFunctionAtRva { rva }.failure())
 }
 
@@ -313,7 +331,7 @@ impl Drop for DirLock {
     }
 }
 
-fn acquire_lock(path: &Path, timeout: Duration) -> WbResult<DirLock> {
+fn acquire_lock(path: &Path, timeout: Duration, cancel: &dyn Fn() -> bool) -> WbResult<DirLock> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             backend_failure(
@@ -324,6 +342,7 @@ fn acquire_lock(path: &Path, timeout: Duration) -> WbResult<DirLock> {
     }
     let start = Instant::now();
     loop {
+        check_cancel(cancel)?;
         match std::fs::create_dir(path) {
             Ok(()) => {
                 return Ok(DirLock {
@@ -355,6 +374,24 @@ fn acquire_lock(path: &Path, timeout: Duration) -> WbResult<DirLock> {
     }
 }
 
+fn read_only_incompatibility(log: &str) -> bool {
+    let lower = log.to_ascii_lowercase();
+    let names_option = lower.contains("readonly") || lower.contains("read only");
+    let rejected = [
+        "unknown option",
+        "unrecognized option",
+        "invalid option",
+        "incompatible option",
+        "conflicting option",
+        "not supported",
+        "cannot be used",
+        "can't be used",
+    ]
+    .iter()
+    .any(|message| lower.contains(message));
+    names_option && rejected
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -375,6 +412,13 @@ fn read_index(path: &Path) -> Option<GhidraIndex> {
 }
 
 fn cache_work_dir(cache_dir: &Path, sha: &str) -> PathBuf {
+    let cache_dir = if cache_dir.is_absolute() {
+        cache_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(cache_dir)
+    };
     cache_dir.join("ghidra-v2").join(sha)
 }
 
@@ -433,12 +477,27 @@ impl GhidraSession {
         })
     }
 
-    fn lock_for(&self, work: &Path, timeout: Duration) -> WbResult<DirLock> {
-        acquire_lock(&work.join("lock"), timeout.max(Duration::from_secs(5)))
+    fn lock_for(
+        &self,
+        work: &Path,
+        timeout: Duration,
+        cancel: &dyn Fn() -> bool,
+    ) -> WbResult<DirLock> {
+        acquire_lock(
+            &work.join("lock"),
+            timeout.max(Duration::from_secs(5)),
+            cancel,
+        )
     }
 
     /// Ensures the persistent project exists, importing it once when needed.
-    fn ensure_project_locked(&self, binary: &Path, work: &Path, sha: &str) -> WbResult<String> {
+    fn ensure_project_locked(
+        &self,
+        binary: &Path,
+        work: &Path,
+        sha: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> WbResult<String> {
         if let Some(meta) = read_meta(work)
             && work.join("project").is_dir()
         {
@@ -484,7 +543,7 @@ impl GhidraSession {
             "ExportFunctions.java".to_string(),
             functions.to_string_lossy().into_owned(),
         ];
-        self.run_headless(work, &args, self.open_timeout)?;
+        self.run_headless(work, &args, self.open_timeout, cancel)?;
         let meta = CacheMeta {
             cache_version: GHIDRA_CACHE_VERSION,
             program: program.clone(),
@@ -516,6 +575,7 @@ impl GhidraSession {
         script: &str,
         script_args: &[String],
         timeout: Duration,
+        cancel: &dyn Fn() -> bool,
     ) -> WbResult<()> {
         let mut args = vec![
             "-process".to_string(),
@@ -526,21 +586,32 @@ impl GhidraSession {
             script.to_string(),
         ];
         args.extend(script_args.iter().cloned());
-        match self.run_headless(work, &args, timeout) {
+        let start = Instant::now();
+        match self.run_headless(work, &args, timeout, cancel) {
             Ok(()) => Ok(()),
             Err(first) => {
-                // Some Ghidra builds reject -readOnly with -process; retry once without it.
+                // Only a command-line incompatibility justifies a retry. In particular,
+                // timeouts, cancellations, and script failures must not multiply latency.
+                let log = std::fs::read_to_string(work.join("ghidra.log")).unwrap_or_default();
+                if !read_only_incompatibility(&log) {
+                    return Err(first);
+                }
+                let remaining = timeout.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return Err(first);
+                }
                 let mut retry = args;
                 retry.retain(|a| a != "-readOnly");
-                self.run_headless(work, &retry, timeout).map_err(|second| {
-                    backend_failure(
-                        format!(
-                            "{}; retry without -readOnly: {}",
-                            first.message, second.message
-                        ),
-                        "inspect the Ghidra log in the binary's cache folder",
-                    )
-                })
+                self.run_headless(work, &retry, remaining, cancel)
+                    .map_err(|second| {
+                        backend_failure(
+                            format!(
+                                "{}; retry without -readOnly: {}",
+                                first.message, second.message
+                            ),
+                            "inspect the Ghidra log in the binary's cache folder",
+                        )
+                    })
             }
         }
     }
@@ -554,10 +625,23 @@ impl GhidraSession {
 
     /// The function index, importing/analyzing the binary on first use.
     pub fn ensure_index(&self, binary: &Path) -> WbResult<GhidraIndex> {
-        self.ensure_index_path(binary).map(|(_, index)| index)
+        self.ensure_index_with_cancel(binary, &never_cancel)
     }
 
-    fn ensure_index_path(&self, binary: &Path) -> WbResult<(String, GhidraIndex)> {
+    pub fn ensure_index_with_cancel(
+        &self,
+        binary: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> WbResult<GhidraIndex> {
+        self.ensure_index_path(binary, cancel)
+            .map(|(_, index)| index)
+    }
+
+    fn ensure_index_path(
+        &self,
+        binary: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> WbResult<(String, GhidraIndex)> {
         if !self.tool.headless.is_file() {
             return Err(backend_failure(
                 format!(
@@ -569,44 +653,25 @@ impl GhidraSession {
         }
         let sha = Self::sha(binary)?;
         let work = cache_work_dir(&self.cache_dir, &sha);
-        let _lock = self.lock_for(&work, self.open_timeout)?;
+        let _lock = self.lock_for(&work, self.open_timeout, cancel)?;
         let index_path = work.join("functions.json");
         if let Some(index) = read_index(&index_path) {
             self.count(false);
             return Ok((sha, index));
         }
-        let program = self.ensure_project_locked(binary, &work, &sha)?;
+        let program = self.ensure_project_locked(binary, &work, &sha, cancel)?;
         let index = match read_index(&index_path) {
             Some(index) => index,
             None => {
                 let args = vec![index_path.to_string_lossy().into_owned()];
-                if let Err(first) = self.run_process_script(
+                self.run_process_script(
                     &work,
                     &program,
                     "ExportFunctions.java",
                     &args,
                     self.call_timeout,
-                ) {
-                    // Corrupt project or index: one fresh import.
-                    let program = {
-                        let meta = work.join("meta.json");
-                        let _ = std::fs::remove_file(meta);
-                        self.ensure_project_locked(binary, &work, &sha)?
-                    };
-                    self.run_process_script(
-                        &work,
-                        &program,
-                        "ExportFunctions.java",
-                        &args,
-                        self.call_timeout,
-                    )
-                    .map_err(|second| {
-                        backend_failure(
-                            format!("{}; after re-import: {}", first.message, second.message),
-                            "inspect the Ghidra log in the binary's cache folder",
-                        )
-                    })?;
-                }
+                    cancel,
+                )?;
                 let text = std::fs::read_to_string(&index_path).map_err(|e| {
                     backend_failure(
                         format!(
@@ -631,8 +696,17 @@ impl GhidraSession {
         Ok((sha, index))
     }
 
-    /// Decompiles the function at (or containing) `rva`, cached per RVA.
+    /// Decompiles the function at (or containing) `rva`, cached by function entry.
     pub fn decompile(&self, binary: &Path, rva: u64) -> WbResult<GhidraFunction> {
+        self.decompile_with_cancel(binary, rva, &never_cancel)
+    }
+
+    pub fn decompile_with_cancel(
+        &self,
+        binary: &Path,
+        rva: u64,
+        cancel: &dyn Fn() -> bool,
+    ) -> WbResult<GhidraFunction> {
         if !self.tool.headless.is_file() {
             return Err(backend_failure(
                 format!(
@@ -644,8 +718,13 @@ impl GhidraSession {
         }
         let sha = Self::sha(binary)?;
         let work = cache_work_dir(&self.cache_dir, &sha);
-        let _lock = self.lock_for(&work, self.open_timeout)?;
-        let cache_file = work.join("functions").join(format!("{rva:016x}.json"));
+        let _lock = self.lock_for(&work, self.open_timeout, cancel)?;
+        let cache_rva = read_index(&work.join("functions.json"))
+            .and_then(|index| index.containing(rva).map(|f| f.entry_rva))
+            .unwrap_or(rva);
+        let cache_file = work
+            .join("functions")
+            .join(format!("{cache_rva:016x}.json"));
         if cache_file.is_file()
             && let Ok(text) = std::fs::read_to_string(&cache_file)
             && let Ok(func) = parse_export(&text, rva)
@@ -653,33 +732,17 @@ impl GhidraSession {
             self.count(false);
             return Ok(func);
         }
-        let program = self.ensure_project_locked(binary, &work, &sha)?;
+        let program = self.ensure_project_locked(binary, &work, &sha, cancel)?;
         let out = work.join(format!("function-{rva:016x}.json"));
         let args = vec![format!("{rva:#x}"), out.to_string_lossy().into_owned()];
-        if let Err(first) = self.run_process_script(
+        self.run_process_script(
             &work,
             &program,
             "ExportFunction.java",
             &args,
             self.decompile_timeout,
-        ) {
-            // A corrupt cache falls back to one fresh import.
-            let _ = std::fs::remove_file(work.join("meta.json"));
-            let program = self.ensure_project_locked(binary, &work, &sha)?;
-            self.run_process_script(
-                &work,
-                &program,
-                "ExportFunction.java",
-                &args,
-                self.decompile_timeout,
-            )
-            .map_err(|second| {
-                backend_failure(
-                    format!("{}; after re-import: {}", first.message, second.message),
-                    "inspect the Ghidra log in the binary's cache folder",
-                )
-            })?;
-        }
+            cancel,
+        )?;
         let text = std::fs::read_to_string(&out).map_err(|e| {
             backend_failure(
                 format!("Ghidra did not write {}: {e}", out.display()),
@@ -687,6 +750,9 @@ impl GhidraSession {
             )
         })?;
         let func = parse_export(&text, rva)?;
+        let cache_file = work
+            .join("functions")
+            .join(format!("{:016x}.json", func.entry_rva));
         if let Some(parent) = cache_file.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -698,6 +764,15 @@ impl GhidraSession {
 
     /// Batch xrefs for target RVAs, one Ghidra run for the missing targets.
     pub fn xrefs(&self, binary: &Path, targets: &[u64]) -> WbResult<Vec<XrefRow>> {
+        self.xrefs_with_cancel(binary, targets, &never_cancel)
+    }
+
+    pub fn xrefs_with_cancel(
+        &self,
+        binary: &Path,
+        targets: &[u64],
+        cancel: &dyn Fn() -> bool,
+    ) -> WbResult<Vec<XrefRow>> {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
@@ -712,7 +787,7 @@ impl GhidraSession {
         }
         let sha = Self::sha(binary)?;
         let work = cache_work_dir(&self.cache_dir, &sha);
-        let _lock = self.lock_for(&work, self.open_timeout)?;
+        let _lock = self.lock_for(&work, self.open_timeout, cancel)?;
         let xref_dir = work.join("xrefs");
         let mut by_target: std::collections::BTreeMap<u64, Vec<XrefRow>> = Default::default();
         let mut missing = Vec::new();
@@ -732,7 +807,7 @@ impl GhidraSession {
             self.count(false);
             return Ok(merge_xrefs(by_target, targets));
         }
-        let program = self.ensure_project_locked(binary, &work, &sha)?;
+        let program = self.ensure_project_locked(binary, &work, &sha, cancel)?;
         let out = work.join("xrefs-batch.json");
         let target_arg = missing
             .iter()
@@ -740,29 +815,14 @@ impl GhidraSession {
             .collect::<Vec<_>>()
             .join(",");
         let args = vec![target_arg, out.to_string_lossy().into_owned()];
-        if let Err(first) = self.run_process_script(
+        self.run_process_script(
             &work,
             &program,
             "ExportXrefs.java",
             &args,
             self.call_timeout,
-        ) {
-            let _ = std::fs::remove_file(work.join("meta.json"));
-            let program = self.ensure_project_locked(binary, &work, &sha)?;
-            self.run_process_script(
-                &work,
-                &program,
-                "ExportXrefs.java",
-                &args,
-                self.call_timeout,
-            )
-            .map_err(|second| {
-                backend_failure(
-                    format!("{}; after re-import: {}", first.message, second.message),
-                    "inspect the Ghidra log in the binary's cache folder",
-                )
-            })?;
-        }
+            cancel,
+        )?;
         let text = std::fs::read_to_string(&out).map_err(|e| {
             backend_failure(
                 format!("Ghidra did not write {}: {e}", out.display()),
@@ -785,7 +845,24 @@ impl GhidraSession {
 
     /// Runs `analyzeHeadless` with the given arguments; logs stdout/stderr beside the
     /// project.
-    fn run_headless(&self, work: &Path, args: &[String], timeout: Duration) -> WbResult<()> {
+    fn run_headless(
+        &self,
+        work: &Path,
+        args: &[String],
+        timeout: Duration,
+        cancel: &dyn Fn() -> bool,
+    ) -> WbResult<()> {
+        let absolute = |path: &Path| {
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(path)
+            }
+        };
+        let headless = absolute(&self.tool.headless);
+        let script_dir = absolute(&self.tool.script_dir);
         let project = work.join("project");
         let mut full: Vec<String> = vec![
             project.to_string_lossy().into_owned(),
@@ -793,12 +870,10 @@ impl GhidraSession {
         ];
         full.extend(args.iter().cloned());
         full.push("-scriptPath".into());
-        full.push(self.tool.script_dir.to_string_lossy().into_owned());
+        full.push(script_dir.to_string_lossy().into_owned());
 
         let mut cmd = if cfg!(windows)
-            && self
-                .tool
-                .headless
+            && headless
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
         {
@@ -806,10 +881,10 @@ impl GhidraSession {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
             let mut c = Command::new(root.join("System32").join("cmd.exe"));
-            c.arg("/C").arg(&self.tool.headless).args(&full);
+            c.arg("/C").arg(&headless).args(&full);
             c
         } else {
-            let mut c = Command::new(&self.tool.headless);
+            let mut c = Command::new(&headless);
             c.args(&full);
             c
         };
@@ -821,43 +896,20 @@ impl GhidraSession {
             joined.push(path);
             cmd.env("PATH", joined);
         }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| {
-            backend_failure(
-                format!("could not start Ghidra headless: {e}"),
-                "verify the bundled Ghidra and JDK with `makingrest-wb payload verify ghidra`",
-            )
-        })?;
-        let start = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if start.elapsed() < timeout => {
-                    std::thread::sleep(Duration::from_millis(100))
+        cmd.current_dir(work);
+        let _ = std::fs::remove_file(work.join("ghidra.log"));
+        let output = run_captured(&mut cmd, timeout, cancel, "Ghidra headless").map_err(|e| {
+            let fix = match e.kind {
+                ProcessErrorKind::Timeout => {
+                    "raise [re] decompile_timeout_secs, or use `re_search`/`static disasm`"
                 }
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(backend_failure(
-                        format!("Ghidra headless timed out after {timeout:?}"),
-                        "raise [re] decompile_timeout_secs, or use `re_search`/`static disasm`",
-                    ));
+                ProcessErrorKind::Spawn => {
+                    "verify the bundled Ghidra and JDK with `makingrest-wb payload verify ghidra`"
                 }
-                Err(e) => {
-                    return Err(backend_failure(
-                        format!("waiting for Ghidra failed: {e}"),
-                        "check the Ghidra log",
-                    ));
-                }
-            }
-        }
-        let output = child.wait_with_output().map_err(|e| {
-            backend_failure(
-                format!("waiting for Ghidra failed: {e}"),
-                "check the Ghidra log",
-            )
+                ProcessErrorKind::Cancelled => "retry the operation when ready",
+                ProcessErrorKind::Wait => "check the Ghidra log",
+            };
+            backend_failure(e.message, fix)
         })?;
         let log_path = work.join("ghidra.log");
         let log = format!(
@@ -925,6 +977,9 @@ mod tests {
         ],"xrefs":[{"from_rva":4352,"to_rva":4096,"kind":"call"}]}"#;
         let func = parse_export(text, 4096).unwrap();
         assert_eq!(func.name, "take_damage");
+        let interior = parse_export(text, 4100).unwrap();
+        assert_eq!(interior.entry_rva, 4096);
+        assert_eq!(interior.name, "take_damage");
         assert_eq!(func.end_rva, Some(4200));
         assert!(func.pseudo_c.unwrap().contains("health -= n"));
         assert_eq!(func.callees, vec![8192]);
@@ -949,6 +1004,18 @@ mod tests {
         assert_eq!(index.by_name("B").unwrap().entry_rva, 8192);
         assert!(parse_index("{}").is_err());
         assert!(parse_index("nope").is_err());
+    }
+
+    #[test]
+    fn read_only_retries_are_limited_to_option_incompatibilities() {
+        assert!(read_only_incompatibility("ERROR: unknown option -readOnly"));
+        assert!(read_only_incompatibility(
+            "-readOnly is not supported with -process"
+        ));
+        assert!(!read_only_incompatibility("decompiler timed out"));
+        assert!(!read_only_incompatibility(
+            "script failed while opening a read only project"
+        ));
     }
 
     #[test]

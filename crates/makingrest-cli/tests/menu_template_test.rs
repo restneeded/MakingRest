@@ -186,3 +186,73 @@ fn a_missing_template_at_start_or_on_resume_is_a_typed_failure() {
     assert!(text.contains("MenuTemplateMissing"), "{text}");
     assert!(text.contains("gone"), "{text}");
 }
+
+#[test]
+fn a_menu_replaced_on_resume_stays_pinned_for_later_resumes() {
+    let work = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let model = finish_script(work.path(), 4);
+    let out = makingrest(
+        &[
+            "run",
+            "--goal",
+            "swap a menu",
+            "--model",
+            &model,
+            "--workdir",
+            work.path().to_str().unwrap(),
+            "--menu-template",
+            "default",
+            "--quiet",
+        ],
+        state.path(),
+    );
+    assert_eq!(out.status.code(), NEEDS_REVIEW, "{}", shown(&out));
+    let run_id = only_run_id(state.path());
+    let snapshot = state
+        .path()
+        .join("runs")
+        .join(&run_id)
+        .join("workbench")
+        .join("menu.json");
+
+    let templates = state.path().join("menu-templates");
+    let mut second: Value =
+        serde_json::from_str(&fs::read_to_string(templates.join("default.json")).unwrap()).unwrap();
+    second["id"] = json!("second");
+    second["name"] = json!("Second menu");
+    let saved = templates.join("second.json");
+    fs::write(&saved, serde_json::to_string_pretty(&second).unwrap()).unwrap();
+    let bytes = fs::read(&saved).unwrap();
+
+    let resumed = makingrest(
+        &[
+            "resume",
+            "--run",
+            &run_id,
+            "--menu-template",
+            "second",
+            "--quiet",
+        ],
+        state.path(),
+    );
+    assert_eq!(resumed.status.code(), NEEDS_REVIEW, "{}", shown(&resumed));
+    assert_eq!(fs::read(&snapshot).unwrap(), bytes);
+
+    // The new snapshot is the run's own now, whatever becomes of the saved template.
+    fs::remove_file(&saved).unwrap();
+    let resumed = makingrest(&["resume", "--run", &run_id, "--quiet"], state.path());
+    assert_eq!(resumed.status.code(), NEEDS_REVIEW, "{}", shown(&resumed));
+    assert_eq!(fs::read(&snapshot).unwrap(), bytes);
+
+    // A snapshot changed behind the run's back is still refused.
+    second["name"] = json!("Edited in the run folder");
+    fs::write(&snapshot, serde_json::to_string_pretty(&second).unwrap()).unwrap();
+    let failed = makingrest(&["resume", "--run", &run_id, "--quiet"], state.path());
+    assert_eq!(failed.status.code(), Some(1), "{}", shown(&failed));
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("MenuTemplateChanged"),
+        "{}",
+        shown(&failed)
+    );
+}

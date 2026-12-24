@@ -7,6 +7,8 @@
 //!
 //! `cargo test --release -p makingrest-core --test desktop_latency -- --ignored --nocapture --test-threads 1`
 
+#![cfg(feature = "agent")]
+
 use makingrest_control::{
     Action, Approval, Capture, CaptureTarget, ControlError, Desktop, Frame, Monitor, MonitorChoice,
     Rect, Scope, StopSignal, TextLine, TreeLimits, UiNode, WindowInfo,

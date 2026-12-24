@@ -13,6 +13,7 @@ fn makingrest(args: &[&str], state: &Path) -> Output {
         .arg(state)
         .env_remove("MAKINGREST_CONFIG")
         .env_remove("MAKINGREST_HOME")
+        .env_remove("MAKINGREST_WB")
         .output()
         .expect("the makingrest binary runs")
 }
@@ -68,6 +69,85 @@ fn audit_passes() -> Value {
     json!({"text": json!({"requirements": [entry], "missing": []}).to_string()})
 }
 
+#[test]
+fn the_shell_starts_after_the_run_environment_on_start_and_resume() {
+    let [work, game, scripts, state] = [(); 4].map(|()| tempfile::tempdir().unwrap());
+    let client = game.path().join("client.dll");
+    fs::write(&client, "selected game bytes").unwrap();
+    let planner = scripts.path().join("planner.json");
+    let executor = scripts.path().join("executor.json");
+    let look = |name: &str| {
+        call(
+            "shell",
+            json!({"command": format!("Get-Content env:{name}")}),
+        )
+    };
+    let session = |summary: &str| {
+        [
+            look("MAKINGREST_RUN_ID"),
+            look("MAKINGREST_GAME_DIR"),
+            look("MAKINGREST_WORKBENCH_DIR"),
+            call("read_file", json!({"path": client.to_string_lossy()})),
+            call("finish", json!({"summary": summary})),
+        ]
+    };
+    // Between the two, the finish audit has its one question for the planner's model.
+    let mut replies = session("started").to_vec();
+    replies.push(json!({"text": "nothing to add"}));
+    replies.extend(session("resumed"));
+    fs::write(&planner, serde_json::to_string(&replies).unwrap()).unwrap();
+    fs::write(&executor, "[]").unwrap();
+    let out = makingrest(
+        &[
+            "run",
+            "--goal",
+            "check the workbench helper",
+            "--model",
+            &format!("fake:{}", planner.display()),
+            "--executor",
+            &format!("fake:{}", executor.display()),
+            "--workdir",
+            work.path().to_str().unwrap(),
+            "--game-dir",
+            game.path().to_str().unwrap(),
+        ],
+        state.path(),
+    );
+    // It has no checks, so the person has the last word.
+    assert_eq!(out.status.code(), Some(8), "{}", shown(&out));
+    let run = only_run_id(state.path());
+    let resumed = makingrest(&["resume", "--run", &run], state.path());
+    assert_eq!(resumed.status.code(), Some(8), "{}", shown(&resumed));
+
+    let run_dir = state.path().join("runs").join(&run);
+    let events: Vec<Value> = fs::read_to_string(run_dir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let results = |name: &str| -> Vec<&str> {
+        events
+            .iter()
+            .filter(|e| e["kind"] == "tool_result" && e["data"]["name"] == name)
+            .map(|e| e["data"]["content"].as_str().unwrap())
+            .collect()
+    };
+    let shell = results("shell");
+    assert_eq!(shell.len(), 6, "{shell:?}");
+    let workbench = run_dir.join("workbench");
+    for seen in shell.chunks(3) {
+        assert!(seen[0].contains(&run), "{seen:?}");
+        assert!(seen[1].contains(game.path().to_str().unwrap()), "{seen:?}");
+        assert!(seen[2].contains(workbench.to_str().unwrap()), "{seen:?}");
+    }
+    let read = results("read_file");
+    assert_eq!(read.len(), 2, "{read:?}");
+    assert!(read.iter().all(|r| r.contains("selected game bytes")));
+    let tools = events[0]["data"]["tools"].as_array().unwrap();
+    assert!(tools.contains(&json!("workbench")), "{tools:?}");
+    assert!(tools.contains(&json!("re_probe")), "{tools:?}");
+    assert!(!tools.contains(&json!("write_file")), "{tools:?}");
+}
 #[test]
 fn a_run_reads_the_selected_game_folder_and_never_writes_there() {
     let [work, game, scripts, state] = [(); 4].map(|()| tempfile::tempdir().unwrap());

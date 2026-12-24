@@ -1814,8 +1814,13 @@ pub(crate) fn curate_run_end(
 /// counts them as having worked, but they are not what made a check pass, and a win that
 /// says "this worked: read_file a; read_file b" teaches nothing.
 fn only_reads(description: &str) -> bool {
+    #[cfg(feature = "agent")]
     if let Some(command) = description.strip_prefix("shell: ") {
         return crate::supervisor::is_read_only_command(command);
+    }
+    #[cfg(not(feature = "agent"))]
+    if description.starts_with("shell: ") {
+        return false;
     }
     matches!(
         description.split_whitespace().next().unwrap_or(""),
@@ -1860,6 +1865,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "agent")]
     #[test]
     fn a_win_names_what_changed_things_not_what_was_read() {
         use makingrest_memory::Verdict;

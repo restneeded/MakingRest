@@ -152,6 +152,9 @@ pub struct ExecutorLaunch {
     /// The selected game's install folder, shared read-only across worktrees.
     pub game_dir: Option<PathBuf>,
     pub menu_template: Option<String>,
+    /// The planner's immutable menu snapshot. Executors copy these exact bytes rather
+    /// than resolving the template id again after it may have changed or been deleted.
+    pub menu_template_snapshot: Option<PathBuf>,
     pub profile: Option<makingrest_wbcore::ToolProfile>,
     /// The planner's compaction limit in tokens, so a limit set for this run alone
     /// reaches the executor too. The executor lowers it to fit its own model's window.

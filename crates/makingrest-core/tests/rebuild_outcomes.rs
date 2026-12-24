@@ -1,6 +1,8 @@
 //! A task store that is lost is rebuilt from the event logs real runs write: an executor
 //! that ended keeps its outcome, and a run that was cut off can still be resumed.
 
+#![cfg(feature = "agent")]
+
 mod support;
 
 use makingrest_core::eventlog::read_events;
