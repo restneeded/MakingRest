@@ -9,7 +9,7 @@ Status: research and plan only. No file outside `docs/` was changed.
 - Everything ships in the installer payload. **All listed tools are `bundle`; there are zero `fetch` rows at v1.** Licenses are treated as non-blocking per the user's direction. The fetch-and-cache path still exists for a future tool that cannot be bundled, and for repairing a missing payload file.
 - No runtime PATH lookup and no presence check. A tool path is resolved from the install root through `payload/manifest.json`. The callers that do use PATH today are listed in `docs/plan.md` Â§3 and get a payload seam.
 - Payload content is versioned and hash-manifested. Verification is **lazy per tool**: the manifest may be read cheaply, but a tool tree is hashed only on its first use in a process. Startup, the app overview, and `makingrest --version` never hash a tool tree.
-- Detection at run time is about the target only: process, architecture, anti-cheat class, admin state, capture device, card, and agent. It never asks "is Ghidra installed?", "is Node on PATH?", or "does x64dbg exist?".
+- Detection at run time is about the target only: process, architecture, anti-cheat class, admin state, capture device, card, and agent. It never asks "is Ghidra installed?", "is Node on PATH?", or "is another debugger installed?".
 - The initial install root is the NSIS `currentUser` directory (`$INSTDIR`), which is also the default state dir on Windows (`%LOCALAPPDATA%\MakingRest`). `VERIFIED` (`crates/makingrest-core/src/paths.rs:14-44`, `crates/makingrest-app/tauri.conf.json:60-69`; the NSIS default `$INSTDIR` is `INFERRED` from Tauri's `currentUser` mode and the existing `bin\` layout).
 - `MAKINGREST_ROOT` overrides the install root for development and tests. In an installed layout the root is found from the running executable's folder: if `payload\manifest.json` is in that folder, that is the root; if the executable is in `bin\`, its parent is the root. There is no PATH fallback.
 
@@ -29,7 +29,6 @@ payload/
     win-x64/                          # headers + import libs so clang needs no system SDK
   tools/
     cheat-engine/                     # stealth fork: makingrest-ce.exe, Lua, bridge, driver files
-    x64dbg/
     ghidra/
     jdk/
     frida/
@@ -44,8 +43,6 @@ payload/
     dokany/
     cheat-engine-driver/              # renamed CE DBK service/driver payload
   lib/
-    lief/                             # headers/static lib if not linked into makingrest-wb
-    capstone/
     dmalibrary/
   templates/
     external/                         # external cheat scaffold + cheat.toml
@@ -59,7 +56,7 @@ payload/
   licenses/                           # notices for bundled tools; not a redistribution gate
 ```
 
-`cache/` is **not** in the payload tree. Fetched items, if any are added later, live at `%LOCALAPPDATA%\MakingRest\cache\payload\<payload_version>\<tool>\` and are verified with the same entry hash. `payload_version` is the workspace version plus a payload revision, for example `1.3.5+payload.1` (`VERIFIED` workspace version `1.3.5` at `Cargo.toml:5`).
+`cache/` is **not** in the payload tree. Fetched items, if any are added later, live at `%LOCALAPPDATA%\MakingRest\cache\payload\<payload_version>\<tool>\` and are verified with the same entry hash. `payload_version` is the workspace version plus a payload revision, for example `1.6.1+payload.1` (`VERIFIED` workspace version `1.6.1` at `Cargo.toml:5`).
 
 **Placement decisions**
 
@@ -75,12 +72,12 @@ payload/
 ```json
 {
   "schema": 1,
-  "payload_version": "1.3.5+payload.1",
+  "payload_version": "1.6.1+payload.1",
   "target": "x86_64-pc-windows-msvc",
   "generated_at": "2026-12-20T00:00:00Z",
   "entries": {
     "makingrest-wb": {
-      "version": "1.3.5",
+      "version": "1.6.1",
       "kind": "file",
       "path": "bin/makingrest-wb.exe",
       "bytes": 12345678,
@@ -90,7 +87,7 @@ payload/
       "runtime": []
     },
     "makingrest-agent": {
-      "version": "1.3.5",
+      "version": "1.6.1",
       "protocol": 1,
       "kind": "file",
       "path": "bin/makingrest-agent.exe",
@@ -139,17 +136,14 @@ Every requested row is below. `Verdict` is one word. Download and installed size
 | Tool | Pin | Verdict | Download | Installed | Invocation shape | Required runtimes |
 | --- | --- | --- | ---: | ---: | --- | --- |
 | Cheat Engine + Lua | CE 7.5 fork `mr.1`, embedded Lua | bundle | ~50 MB (I) | ~150 MB (I) | `tools\cheat-engine\makingrest-ce.exe --bridge`; harness sends Lua over the CE bridge named pipe; window hidden | None; static runtime. Optional renamed DBK driver (see Â§8). |
-| x64dbg | snapshot `2026.05.27` | bundle | 30.1 MB (V) | ~110 MB (I) | `x64dbg.exe` / script file for debugger and hardware-watchpoint work | None; portable. |
 | Ghidra headless | `12.2` | bundle | 569,712,708 B (V) | ~1.2 GB (I) | `tools\ghidra\support\analyzeHeadless.bat <project> <name> -import <binary> -postScript <script>` | JDK 25, bundled (`runtime: ["jdk"]`). |
 | Frida | `17.32.1` (`frida-inject`) | bundle | 27.1 MB xz (V) | ~60 MB (I) | `frida-inject.exe -p <pid> -s <script.js> --runtime=qjs` for the produced cheat or explicit inspection | None; embedded JS runtime. |
 | Il2CppDumper | `6.7.46` | bundle | 10.7 MB win zip (V) | ~25 MB (I) | `Il2CppDumper.exe <GameAssembly.dll> <global-metadata.dat> <out>` | Self-contained .NET 6 inside the win zip; no system .NET. |
-| dnSpyEx | `6.6.0` | bundle | 94.9 MB win64 zip (V) | ~230 MB (I) | `dnSpy.Console.exe` / `dnSpy.exe` for .NET/Mono assembly inspection | Self-contained .NET build in the win64 zip. |
+| dnSpyEx | `6.6.0` | bundle | 94.9 MB win64 zip (V) | ~230 MB (I) | `dnSpy.Console.exe` for .NET/Mono assembly inspection | Self-contained .NET build in the win64 zip. |
 | UE4SS | `v4.0.0` | bundle | 8.4 MB zip (V) | ~25 MB (I) | Injected by the produced cheat; Lua mods; outputs `UE4SS.log` and SDK files | Game runtime; keep VC runtime files beside it if the release is not static. |
 | Dumper-7 | `v7.1.0` | bundle | 1.5 MB DLL (V) | ~2 MB (I) | Injected by the produced cheat; writes SDK headers and log | Game runtime. |
-| Zircon | `v0.10.0` | bundle | 4.2 MB zip (V) | ~8 MB (I) | `zircon.exe fingerprint --pid <pid>`; `zircon dump --pid <pid> --script --defaults -o <json>`; external mode needs no injection | None; releases ship `zircon.exe`, `zircon-gui.exe`, `zircon.dll`, `plugins\`. |
-| LIEF | `1.0.0` | bundle | 18.5 MB Rust static zip (V) | ~25 MB (I) | Link into `makingrest-wb`/`makingrest-static`; optionally ship `lief-tools` (0.8 MB) | None when statically linked. |
-| capstone | `6.0.0-Alpha11` | bundle | 5.7 MB Windows x64 package (V) | ~10 MB (I) | Link static library into `makingrest-static`; `cstool` optional | None. |
-| Detect It Easy | `3.10` portable x64 | bundle | 20.1 MB zip (V) | ~70 MB (I) | `diec.exe <file> -j` (console); GUI optional | None for console build. |
+| Zircon | `v0.10.0` | bundle | 4.2 MB zip (V) | ~8 MB (I) | `zircon.exe fingerprint --pid <pid>`; `zircon dump --pid <pid> --script --defaults -o <json>`; external mode needs no injection | None; releases ship `zircon.exe`, `zircon.dll`, `plugins\`. |
+| Detect It Easy | `3.10` portable x64 | bundle | 20.1 MB zip (V) | ~70 MB (I) | `diec.exe <file> -j` (console); GUI-only executables removed | None for console build. |
 | clang/LLVM with lld | `21.1.0` win64 | bundle | 357.0 MB installer (V) | ~1.4 GB full / ~350 MB pruned (I) | `clang++.exe`, `lld-link.exe` invoked with absolute payload paths and manifest sysroot | Windows SDK headers/import libs; supplied by bundled `sysroot/win-x64` (see supporting rows). |
 | ImGui + D3D11 overlay base | ImGui `v1.93.1` + repo template commit | bundle | ~5 MB source (I) | ~10 MB (I) | Compiled into the produced cheat from `payload\templates\overlay-d3d11` | D3D11/DXGI from Windows; static C++ runtime. |
 | MemProcFS | `v5.19.7` | bundle | 6.5 MB zip (V) | ~20 MB (I) | `memprocfs.exe -mount M -device fpga -memmap auto` as read root, or `vmm.dll` API against the same device | Dokany 2 for a mounted drive (supporting row), or API mode; DMA card driver. |
@@ -165,17 +159,17 @@ Every requested row is below. `Verdict` is one word. Download and installed size
 | Eclipse Temurin JDK | `25.0.5.1+2` | bundle | 141,295,462 B (V) | ~350 MB (I) | `tools\jdk\bin\java.exe` for Ghidra | None. `VERIFIED` (`payload/pins.toml`). |
 | Dokany | `2.3.1.1000` | bundle | 8.8 MB x64 MSI (V) | ~20 MB (I) | Installed only when MemProcFS mount mode is chosen; requires elevation | Windows kernel driver. Without it use MemProcFS `vmm.dll` API. |
 | Windows x64 sysroot | mingw-w64/UCRT subset, pinned commit | bundle | ~100 MB (I) | ~350 MB (I) | `-isystem payload\sysroot\win-x64\include`; import libs via manifest `LIB` | None. Needed for the "no tool installed" build promise. |
-| `makingrest-wb` | `1.3.5` workspace | bundle | ~10â€“20 MB (I) | same | `payload\bin\makingrest-wb.exe <subcommand>` | None; static CRT. |
-| `makingrest-agent` | `1.3.5`, protocol `1` | bundle | ~8â€“12 MB (I) | same | `payload\bin\makingrest-agent.exe`; copied to paired machine | None; static CRT. |
+| `makingrest-wb` | `1.6.1` workspace | bundle | ~10â€“20 MB (I) | same | `payload\bin\makingrest-wb.exe <subcommand>` | None; static CRT. |
+| `makingrest-agent` | `1.6.1`, protocol `1` | bundle | ~8â€“12 MB (I) | same | `payload\bin\makingrest-agent.exe`; copied to paired machine | None; static CRT. |
 
 **Size and invocation notes**
 
-- `VERIFIED` size sources: Ghidra and JDK from `payload/pins.toml` and the 1.3.5 staged payload; x64dbg 30.1 MB, Frida `frida-inject` 27.1 MB xz, Il2CppDumper 10.7 MB, dnSpyEx 94.9 MB, UE4SS 8.4 MB, Dumper-7 1.5 MB, Zircon 4.2 MB, LIEF-rs 18.5 MB, capstone 5.7 MB, DIE 20.1 MB, LLVM 21.1.0 installer 357.0 MB, MemProcFS 6.5 MB, LeechCore 0.5 MB, DMALibrary 1.4 MB repo, Dokany 8.8 MB from GitHub release metadata fetched 2026-12-20. Version 1.3.5 removes the Node.js and REA rows; analysis runs directly on Ghidra, the JDK, dnSpyEx, capstone, Detect It Easy, and local PE/crash readers.
+- `VERIFIED` size sources: Ghidra and JDK from `payload/pins.toml` and the staged payload; Frida `frida-inject` 27.1 MB xz, Il2CppDumper 10.7 MB, dnSpyEx 94.9 MB, UE4SS 8.4 MB, Dumper-7 1.5 MB, Zircon 4.2 MB, DIE 20.1 MB, LLVM 21.1.0 installer 357.0 MB, MemProcFS 6.5 MB, LeechCore 0.5 MB, DMALibrary 1.4 MB repo, Dokany 8.8 MB from GitHub release metadata fetched 2026-12-20. Version 1.3.5 removed the Node.js and REA rows; later releases also drop the unused x64dbg, LIEF, and capstone archives, GUI-only executables, and debug symbols; analysis runs directly on Ghidra, the JDK, dnSpyEx, capstone, Detect It Easy, and local PE/crash readers.
 - LLVM's 357 MB installer is not the shipping shape. The payload stage should contain only `clang++.exe`, `lld-link.exe`, the clang resource directory, required DLLs, and `llvm-pdbutil`/`llvm-readobj` if used, not all LLVM tools and docs. Trim before measuring the ceiling.
 - `frida-inject` is the standalone release asset; `frida-tools` and Python are not bundled. `frida-inject` can attach for the produced cheat or an explicit inspection; the harness's default memory path never injects.
 - Zircon's external CLI is the default engine-dump route because it can dump Unreal, IL2CPP, and Mono from outside the process (`VERIFIED` upstream README, `zircon dump --pid` examples). `zircon.dll` and `zircon inject` are shipped for the produced cheat.
 - All rows say `bundle`. Nothing is `fetch`; the license terms are not used to exclude a tool.
-- Upstream metadata sources checked on 2026-12-20: `cheat-engine/cheat-engine` (tag `7.5`, tree and `DBKKernel` source paths), `x64dbg/x64dbg`, `NationalSecurityAgency/ghidra`, `frida/frida`, `Perfare/Il2CppDumper`, `dnSpyEx/dnSpy`, `UE4SS-RE/RE-UE4SS`, `Encryqed/Dumper-7`, `TheHolyOneZ/Zircon-Dumper`, `lief-project/LIEF`, `capstone-engine/capstone`, `horsicq/Detect-It-Easy`, `llvm/llvm-project` (tag `llvmorg-21.1.0`), `ocornut/imgui`, `ufrisk/MemProcFS`, `ufrisk/LeechCore`, `Metick/DMALibrary`, and `dokan-dev/dokany`. Zircon CLI examples and MemProcFS mount flags were read from each project's upstream README.
+- Upstream metadata sources checked on 2026-12-20: `cheat-engine/cheat-engine` (tag `7.5`, tree and `DBKKernel` source paths), `NationalSecurityAgency/ghidra`, `frida/frida`, `Perfare/Il2CppDumper`, `dnSpyEx/dnSpy`, `UE4SS-RE/RE-UE4SS`, `Encryqed/Dumper-7`, `TheHolyOneZ/Zircon-Dumper`, `horsicq/Detect-It-Easy`, `llvm/llvm-project` (tag `llvmorg-21.1.0`), `ocornut/imgui`, `ufrisk/MemProcFS`, `ufrisk/LeechCore`, `Metick/DMALibrary`, and `dokan-dev/dokany`. Zircon CLI examples and MemProcFS mount flags were read from each project's upstream README.
 
 ## 5. Installer and Build Pipeline
 
@@ -234,7 +228,7 @@ These are payload estimates after staging the release assets. `(I)` because they
 | Configuration | Installer payload (compressed) | On-disk payload | Notes |
 | --- | ---: | ---: | --- |
 | Without decompiler (no Ghidra, JDK) | ~0.65-0.80 GB | ~2.1-2.7 GB | LLVM at full upstream size is ~1.4 GB on disk and dominates. |
-| With decompiler (Ghidra + JDK) | ~1.3-1.5 GB | ~3.6-4.3 GB | Ghidra is 569.7 MB compressed; JDK 141.3 MB. Version 1.3.5 removes Node (41.2 MB compressed) and REA (~300 MB on disk). |
+| With decompiler (Ghidra + JDK) | ~1.3-1.5 GB | ~3.6-4.3 GB | Ghidra is 569.7 MB compressed; JDK 141.3 MB. Version 1.3.5 removed Node (41.2 MB compressed) and REA (~300 MB on disk). |
 | With `makingrest-agent` | +~8â€“12 MB | +~8â€“12 MB in payload, +~8â€“12 MB on the game PC | The agent is one static exe plus a few KB of config/log on the paired machine. |
 | Pruned LLVM (clang++, lld-link, resource headers, minimal LLVM tools only) | subtract ~0.15â€“0.25 GB | subtract ~0.9â€“1.1 GB | Recommended; still need the bundled x64 sysroot. |
 

@@ -1,0 +1,15 @@
+Cheat Engine fork
+=================
+
+Upstream: https://github.com/cheat-engine/cheat-engine
+Pinned source: 7.5, commit 59930b596dabbd83e37191e4a58e72f09a9beb75
+
+MakingRest applies a deterministic patch that renames the executable, application and
+DBK service, hides the UI in --bridge mode, disables unrelated autorun scripts in that
+mode, and loads the MakingRest newline-delimited JSON Lua bridge. The bridge protocol is
+in payload/data/cheat-engine/bridge-readme.txt.
+
+The upstream Cheat Engine license is reproduced in payload/forks/cheat-engine/license.txt
+and is staged with the fork. The Lua JSON decoder in bin/lua/json.lua is rxi/json.lua
+(MIT; its copyright and permission notice are embedded in that file), with Cheat Engine's
+array handling changes.

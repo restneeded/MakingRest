@@ -5,7 +5,7 @@ schema = 1
 payload_revision = 1
 
 [entries.makingrest-wb]
-version = "1.3.5"
+version = "1.6.1"
 kind = "file"
 path = "bin/makingrest-wb.exe"
 entry = "bin/makingrest-wb.exe"
@@ -13,7 +13,7 @@ source = "bundle"
 built = true
 
 [entries.makingrest-agent]
-version = "1.3.5"
+version = "1.6.1"
 protocol = 1
 kind = "file"
 path = "bin/makingrest-agent.exe"
@@ -37,17 +37,6 @@ entry = "tools/cheat-engine-driver/makingrest-dbk.inf"
 source = "bundle"
 built = true
 
-[entries.x64dbg]
-version = "2026.05.27"
-kind = "tree"
-path = "tools/x64dbg"
-entry = "tools/x64dbg/release/x64/x64dbg.exe"
-source = "bundle"
-url = "https://github.com/x64dbg/x64dbg/releases/download/2026.05.27/snapshot_2026-05-27_12-11.zip"
-archive = "snapshot_2026-05-27_12-11.zip"
-size = 31526833
-strip = 0
-
 [entries.ghidra]
 version = "12.2"
 kind = "tree"
@@ -70,6 +59,7 @@ entry = "tools/frida/frida-inject.exe"
 source = "bundle"
 url = "https://github.com/frida/frida/releases/download/17.32.1/frida-inject-17.32.1-windows-x86_64.exe.xz"
 archive = "frida-inject-17.32.1-windows-x86_64.exe.xz"
+sha256 = "1291a06aeb89fd073b03141af0736d50eb0d2053b58a1a12d2706cb069a67969"
 size = 28424720
 strip = 0
 
@@ -81,6 +71,7 @@ entry = "tools/il2cppdumper/Il2CppDumper.exe"
 source = "bundle"
 url = "https://github.com/Perfare/Il2CppDumper/releases/download/v6.7.46/Il2CppDumper-net6-win-v6.7.46.zip"
 archive = "Il2CppDumper-net6-win-v6.7.46.zip"
+sha256 = "d1117d66b9f8a130fd4933ae99f8eb9a0ecbbdb79d1fc494eb738ad910ff765a"
 size = 788161
 strip = 0
 
@@ -92,6 +83,7 @@ entry = "tools/dnspyex/dnSpy.Console.exe"
 source = "bundle"
 url = "https://github.com/dnSpyEx/dnSpy/releases/download/v6.6.0/dnSpy-net-win64.zip"
 archive = "dnSpy-net-win64.zip"
+sha256 = "8ed48f165dc355e869f3a0037ad4f9216147f995a5ae0258b296eeef1f73aab0"
 size = 99558585
 strip = 0
 
@@ -103,6 +95,7 @@ entry = "tools/ue4ss/ue4ss/UE4SS.dll"
 source = "bundle"
 url = "https://github.com/UE4SS-RE/RE-UE4SS/releases/download/v4.0.0/UE4SS_v4.0.0.zip"
 archive = "UE4SS_v4.0.0.zip"
+sha256 = "251ad0d1381a241750e036f5918cbf2b5d7ec58ebc608cb2dd09d459d0c81e45"
 size = 8758673
 strip = 0
 
@@ -113,6 +106,7 @@ path = "tools/dumper7/Dumper-7.dll"
 entry = "tools/dumper7/Dumper-7.dll"
 source = "bundle"
 url = "https://github.com/Encryqed/Dumper-7/releases/download/v7.1.0/Dumper-7.dll"
+sha256 = "5b13729169c69a8feae5eb8813977619c3f54729f50362e453fbe68476fbadb9"
 size = 1564672
 
 [entries.zircon]
@@ -123,29 +117,8 @@ entry = "tools/zircon/zircon.exe"
 source = "bundle"
 url = "https://github.com/TheHolyOneZ/Zircon-Dumper/releases/download/v0.10.0/zircon-0.10.0-win64.zip"
 archive = "zircon-0.10.0-win64.zip"
+sha256 = "0d8f4c70f7247d43ec7ddd23ca1c2473437dd02a1cf5f40b4c56321542bffe3f"
 size = 4390563
-strip = 1
-
-[entries.lief]
-version = "1.0.0"
-kind = "tree"
-path = "lib/lief"
-entry = "lib/lief"
-source = "bundle"
-url = "https://github.com/lief-project/LIEF/releases/download/1.0.0/LIEF-rs-MT-x86_64-pc-windows-msvc.zip"
-archive = "LIEF-rs-MT-x86_64-pc-windows-msvc.zip"
-size = 19392064
-strip = 1
-
-[entries.capstone]
-version = "6.0.0-Alpha11"
-kind = "tree"
-path = "lib/capstone"
-entry = "lib/capstone"
-source = "bundle"
-url = "https://github.com/capstone-engine/capstone/releases/download/6.0.0-Alpha11/capstone-6.0.0-Alpha11.tar.xz"
-archive = "capstone-6.0.0-Alpha11.tar.xz"
-size = 5914160
 strip = 1
 
 [entries.detect-it-easy]
@@ -154,8 +127,9 @@ kind = "tree"
 path = "tools/die"
 entry = "tools/die/diec.exe"
 source = "bundle"
-url = "https://github.com/horsicq/Detect-It-Easy/releases/download/Beta/die_win64_portable_3.10_x64.zip"
+url = "https://api.github.com/repos/horsicq/Detect-It-Easy/releases/assets/182204408"
 archive = "die_win64_portable_3.10_x64.zip"
+sha256 = "8eb0604244f029718f2bd6ab8a9fcf5f8eaf9f2e7ab4041fd02d2cce9bdaf7e8"
 size = 21055578
 strip = 0
 
@@ -167,6 +141,7 @@ entry = "toolchains/llvm/bin/clang++.exe"
 source = "bundle"
 url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.0/LLVM-21.1.0-win64.exe"
 archive = "LLVM-21.1.0-win64.exe"
+sha256 = "e751be8019b7500b100456c915b4b3c339d8d88b81b3aad49796d39f700e7ef3"
 size = 374313757
 strip = 0
 
@@ -176,8 +151,10 @@ kind = "tree"
 path = "lib/imgui"
 entry = "lib/imgui"
 source = "bundle"
-url = "https://github.com/ocornut/imgui/archive/refs/tags/v1.93.1.zip"
-archive = "imgui-1.93.1.zip"
+url = "https://github.com/ocornut/imgui/archive/1ddd7ee13d12cf2663ca175141e38398fab39711.zip"
+archive = "imgui-1ddd7ee13d12cf2663ca175141e38398fab39711.zip"
+sha256 = "899ad58f468c6a931220eb14f325d8fb09e4bdbf3a001afa76855523d1b0dc4e"
+size = 2434424
 strip = 1
 
 [entries.memprocfs]
@@ -186,8 +163,9 @@ kind = "tree"
 path = "tools/memprocfs"
 entry = "tools/memprocfs/MemProcFS.exe"
 source = "bundle"
-url = "https://github.com/ufrisk/MemProcFS/releases/download/v5.19/MemProcFS_files_and_binaries-win_x64-latest.zip"
-archive = "MemProcFS_files_and_binaries-win_x64-latest.zip"
+url = "https://github.com/ufrisk/MemProcFS/releases/download/v5.19/MemProcFS_files_and_binaries_v5.19.7-win_x64-20261219.zip"
+archive = "MemProcFS_files_and_binaries_v5.19.7-win_x64-20261219.zip"
+sha256 = "6009b1d5efba8546ede96c510d3910604541a9b172705015b67cb42b0d176913"
 size = 6866112
 strip = 0
 
@@ -199,6 +177,7 @@ entry = "tools/leechcore/leechcore.dll"
 source = "bundle"
 url = "https://github.com/ufrisk/LeechCore/releases/download/v2.23/LeechCore_files_and_binaries_v2.23.5-win_x64-20261102.zip"
 archive = "LeechCore_files_and_binaries_v2.23.5-win_x64-20261102.zip"
+sha256 = "5c0808671ad292689d827e1adb7a0a0afd8f5c474cf00279bb8d893fba87e402"
 size = 541899
 strip = 0
 
@@ -210,10 +189,12 @@ entry = "lib/dmalibrary"
 source = "bundle"
 url = "https://github.com/Metick/DMALibrary/archive/11443de4609909b2ac28c53dbdc0fedfd6396495.zip"
 archive = "DMALibrary-11443de4609909b2ac28c53dbdc0fedfd6396495.zip"
+sha256 = "f1e19e5912348ec7949e96d0d1e1697d0304d451e06c226a3286578ab7567f6e"
+size = 2931134
 strip = 1
 
 [entries.dma-templates]
-version = "1.3.5"
+version = "1.6.1"
 kind = "tree"
 path = "templates/dma"
 entry = "templates/dma/cheat.toml"
@@ -247,6 +228,7 @@ path = "tools/dokany/Dokan_x64.msi"
 entry = "tools/dokany/Dokan_x64.msi"
 source = "bundle"
 url = "https://github.com/dokan-dev/dokany/releases/download/v2.3.1.1000/Dokan_x64.msi"
+sha256 = "69ff8cb37bfec3a75921c85ffd1c6370b50a9ec4ecef2cf3a009d488dcbf5465"
 size = 9269248
 
 [entries.win-sysroot]

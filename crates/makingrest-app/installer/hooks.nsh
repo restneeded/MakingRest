@@ -58,6 +58,15 @@
   ; the hidden stealth Cheat Engine). Move them aside the same way.
   !insertmacro MAKINGREST_SET_ASIDE_DIR "$INSTDIR\payload\bin" "makingrest-wb"
   !insertmacro MAKINGREST_SET_ASIDE_DIR "$INSTDIR\payload\tools\cheat-engine" "makingrest-ce"
+  ; Retired payload and debug-only files from older releases.
+  RMDir /r "$INSTDIR\payload\tools\x64dbg"
+  Delete "$INSTDIR\payload\tools\cheat-engine\*.pdb"
+  Delete "$INSTDIR\payload\tools\cheat-engine\*.dbg"
+  Delete "$INSTDIR\payload\tools\cheat-engine\*.cer"
+  Delete "$INSTDIR\payload\tools\zircon\zircon-gui.exe"
+  Delete "$INSTDIR\payload\tools\die\die.exe"
+  Delete "$INSTDIR\payload\tools\die\diel.exe"
+  Delete "$INSTDIR\payload\tools\dnspyex\dnSpy.exe"
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL

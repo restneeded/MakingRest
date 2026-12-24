@@ -110,7 +110,15 @@ if ($Clang -and (Test-Path $Clang)) {
             'deque', 'queue', 'array', 'span', 'optional', 'variant', 'tuple', 'utility', 'limits',
             'type_traits', 'filesystem', 'fstream', 'sstream', 'iostream', 'iomanip', 'atomic',
             'thread', 'mutex', 'chrono', 'numeric', 'iterator', 'new', 'exception', 'stdexcept',
-            'typeinfo', 'bitset', 'regex', 'random', 'charconv', 'compare', 'source_location'
+            'typeinfo', 'bitset', 'regex', 'random', 'charconv', 'compare', 'source_location',
+            'concepts', 'coroutine', 'format', 'ranges', 'stop_token', 'semaphore', 'latch',
+            'barrier', 'syncstream', 'expected', 'mdspan', 'print', 'stacktrace', 'bit',
+            'numbers', 'ratio', 'locale', 'codecvt', 'strstream', 'streambuf', 'ios',
+            'iosfwd', 'istream', 'ostream', 'list', 'forward_list', 'unordered_set',
+            'scoped_allocator', 'shared_mutex', 'condition_variable', 'future', 'any',
+            'string_view', 'system_error', 'cstdbool', 'cinttypes', 'cuchar', 'cwctype',
+            'clocale', 'csetjmp', 'csignal', 'cfenv', 'complex', 'valarray', 'execution',
+            'memory_resource'
         )
         $probe = Join-Path ([IO.Path]::GetTempPath()) ('mr-sysroot-' + [guid]::NewGuid() + '.cpp')
         $dep = "$probe.d"
