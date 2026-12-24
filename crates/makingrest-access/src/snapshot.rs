@@ -25,6 +25,11 @@ pub struct Snapshot {
     pub schema: u32,
     pub tag: String,
     pub pid: u32,
+    /// When the process behind `pid` started, which tells one launch from another that
+    /// was given the same pid. [`snapshot`] leaves it empty for the caller that holds the
+    /// process to fill in. Older snapshot files do not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary_id: Option<String>,
     pub taken_at: u64,
@@ -159,6 +164,7 @@ pub fn snapshot(
         schema: SNAPSHOT_SCHEMA,
         tag: tag.to_string(),
         pid: root.info().pid.unwrap_or(0),
+        process_start_time: None,
         binary_id,
         taken_at: makingrest_wbcore::error::now_ms(),
         modules,
@@ -239,9 +245,33 @@ pub struct NoChange {
     pub bytes_compared: u64,
 }
 
+/// Whether two snapshots are known to come from one launch of the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchMatch {
+    /// Both recorded the same process start time.
+    Verified,
+    /// At least one has no start time, so they may be from different launches.
+    Unverified,
+}
+
+impl LaunchMatch {
+    /// What to tell the reader of a comparison that could not be checked.
+    pub fn warning(self) -> Option<&'static str> {
+        match self {
+            Self::Verified => None,
+            Self::Unverified => Some(
+                "these snapshots may come from different launches: at least one has no process \
+                 start time; recapture both with `makingrest-wb mem snap` to be sure",
+            ),
+        }
+    }
+}
+
 /// Result of comparing two snapshots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiffResult {
+    pub launch: LaunchMatch,
     pub changes: Vec<Change>,
     pub regions_scanned: usize,
     pub bytes_compared: u64,
@@ -253,7 +283,7 @@ pub struct DiffResult {
 /// Compares every region present in both snapshots at the same base. Aligned 4-byte
 /// values are filtered by integer delta, float epsilon, and pointer shape.
 pub fn diff(before: &Snapshot, after: &Snapshot, filter: &DiffFilter) -> WbResult<DiffResult> {
-    ensure_compatible(before, after)?;
+    let launch = ensure_compatible(before, after)?;
     let module_filter = filter.module.as_deref().map(|s| s.to_ascii_lowercase());
     let mut changes = Vec::new();
     let mut regions_scanned = 0usize;
@@ -337,6 +367,7 @@ pub fn diff(before: &Snapshot, after: &Snapshot, filter: &DiffFilter) -> WbResul
         None
     };
     Ok(DiffResult {
+        launch,
         changes,
         regions_scanned,
         bytes_compared,
@@ -345,7 +376,7 @@ pub fn diff(before: &Snapshot, after: &Snapshot, filter: &DiffFilter) -> WbResul
     })
 }
 
-fn ensure_compatible(before: &Snapshot, after: &Snapshot) -> WbResult<()> {
+fn ensure_compatible(before: &Snapshot, after: &Snapshot) -> WbResult<LaunchMatch> {
     if before.schema != SNAPSHOT_SCHEMA || after.schema != SNAPSHOT_SCHEMA {
         return Err(TypedFailure::new(
             "SnapshotSchemaMismatch",
@@ -366,6 +397,20 @@ fn ensure_compatible(before: &Snapshot, after: &Snapshot) -> WbResult<()> {
             "diff snapshots captured from the same process and binary",
         ));
     }
+    let launch = match (before.process_start_time, after.process_start_time) {
+        (Some(first), Some(second)) if first == second => LaunchMatch::Verified,
+        (Some(_), Some(_)) => {
+            return Err(TypedFailure::new(
+                "SnapshotLaunchMismatch",
+                format!(
+                    "snapshots `{}` and `{}` come from different launches that had the same pid",
+                    before.tag, after.tag
+                ),
+                "recapture both snapshots while the same game process is running",
+            ));
+        }
+        _ => LaunchMatch::Unverified,
+    };
     if before.modules != after.modules {
         return Err(TypedFailure::new(
             "SnapshotModuleMismatch",
@@ -376,7 +421,7 @@ fn ensure_compatible(before: &Snapshot, after: &Snapshot) -> WbResult<()> {
             "recapture both snapshots with the same module layout",
         ));
     }
-    Ok(())
+    Ok(launch)
 }
 
 fn looks_like_pointer(old: &[u8], new: &[u8], off: usize, len: usize) -> bool {

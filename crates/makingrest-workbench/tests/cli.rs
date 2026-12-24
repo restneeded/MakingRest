@@ -622,6 +622,85 @@ fn session_memory_commands_work_against_the_fixture_target() {
 
 #[test]
 #[cfg(windows)]
+fn snapshot_comparisons_say_whether_they_are_of_one_launch() {
+    let env = Env::new();
+    let fixture = Fixture::start();
+    let pid = fixture.pid().to_string();
+    let module = "makingrest-target-fixture.exe";
+    let session = env.ok_json(&["session", "init", "--pid", &pid]);
+    let started = session["process"]["start_time"].as_u64().unwrap();
+    for tag in ["before", "after"] {
+        let snap = env.ok_json(&[
+            "mem", "snap", "--pid", &pid, "--tag", tag, "--module", module,
+        ]);
+        assert_eq!(snap["process_start_time"].as_u64(), Some(started));
+    }
+    let diff = ["mem", "diff", "--before", "before", "--after", "after"];
+    let plan = [
+        "goal", "plan", "--goal", "health", "--before", "before", "--after", "after",
+    ];
+    let same = env.ok_json(&diff);
+    assert_eq!(same["result"]["launch"], "verified");
+    assert!(same["warning"].is_null());
+    assert_eq!(env.ok_json(&plan)["diff"]["launch"], "verified");
+
+    let path = env.workbench.join("snaps").join("after.json");
+    let rewrite = |start_time: Option<u64>| {
+        let mut snap: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let fields = snap.as_object_mut().unwrap();
+        match start_time {
+            Some(time) => fields.insert("process_start_time".into(), time.into()),
+            None => fields.remove("process_start_time"),
+        };
+        std::fs::write(&path, serde_json::to_vec(&snap).unwrap()).unwrap();
+    };
+
+    // A later launch that was given the same pid.
+    rewrite(Some(started + 1));
+    for args in [&diff[..], &plan[..]] {
+        let (exit, stdout, _) = env.run(args);
+        assert_eq!(exit, 1, "{stdout}");
+        let failure: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(failure["code"], "SnapshotLaunchMismatch");
+    }
+
+    // A snapshot from before start times were recorded.
+    rewrite(None);
+    let old = env.ok_json(&diff);
+    assert_eq!(old["result"]["launch"], "unverified");
+    assert!(
+        old["warning"]
+            .as_str()
+            .unwrap()
+            .contains("different launches")
+    );
+    let planned = env.ok_json(&plan);
+    assert_eq!(planned["diff"]["launch"], "unverified");
+    assert!(planned["diff"]["warning"].is_string());
+
+    // A DMA pid is on the other machine, so a local process with that number says nothing.
+    let mount = env.dir.path().join("mount");
+    let pid_dir = mount.join("pid").join(&pid);
+    std::fs::create_dir_all(&pid_dir).unwrap();
+    std::fs::write(pid_dir.join("memory.pmem"), [0u8; 64]).unwrap();
+    std::fs::write(pid_dir.join("maps.txt"), "0x0 0x40 rw private\n").unwrap();
+    let dma = env.ok_json(&[
+        "mem",
+        "snap",
+        "--pid",
+        &pid,
+        "--root",
+        "dma",
+        "--dma-root",
+        mount.to_str().unwrap(),
+        "--tag",
+        "dma",
+    ]);
+    assert!(dma["process_start_time"].is_null());
+}
+
+#[test]
+#[cfg(windows)]
 fn snapshots_diff_goal_binding_dump_and_db_commands_work() {
     let env = Env::new();
     let mut fixture = Fixture::start();
