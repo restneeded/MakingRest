@@ -1,0 +1,125 @@
+[
+  {
+    "name": "a valid menu has none",
+    "template": {
+      "schema": 1,
+      "id": "case",
+      "name": "Case",
+      "canvas": {"width":460,"height":560},
+      "style": {"background":"#0E0E10","panel":"#17171A","text":"#F2F2F0","accent":"#D7C7A3","radius":6,"opacity":0.94},
+      "widgets": [
+        {"id":"speed","kind":"slider","label":"speed","x":20,"y":20,"w":200,"h":32,"min":1,"max":10,"step":0.5,"default":3},
+        {"id":"on","kind":"checkbox","label":"on","x":20,"y":60,"w":200,"h":32,"default":true},
+        {"id":"mode","kind":"combo","label":"mode","x":20,"y":100,"w":200,"h":32,"options":["Hold","Toggle"],"default":"Hold"},
+        {"id":"key","kind":"keybind","label":"key","x":20,"y":140,"w":200,"h":32,"key":"F1"}
+      ]
+    },
+    "expect": []
+  },
+  {
+    "name": "template fields",
+    "template": {
+      "schema": 2,
+      "id": "Bad Id",
+      "name": "  ",
+      "canvas": {"width":100,"height":560},
+      "style": {"background":"red","panel":"#17171A","text":"#F2F2F0","accent":"#12","radius":90,"opacity":1.5},
+      "widgets": []
+    },
+    "expect": [
+      {"severity":"error","widget":null,"field":"schema","message":"menu template `Bad Id` uses schema 2; this build supports schema 1"},
+      {"severity":"error","widget":null,"field":"id","message":"menu template id `Bad Id` must be 1 to 64 lowercase letters, digits, '-' or '_'"},
+      {"severity":"error","widget":null,"field":"name","message":"a menu template needs a name"},
+      {"severity":"error","widget":null,"field":"canvas.width","message":"canvas width must be between 160 and 2000 logical pixels, not 100"},
+      {"severity":"error","widget":null,"field":"style.background","message":"style.background `red` is not a #RRGGBB or #RRGGBBAA colour"},
+      {"severity":"error","widget":null,"field":"style.accent","message":"style.accent `#12` is not a #RRGGBB or #RRGGBBAA colour"},
+      {"severity":"error","widget":null,"field":"style.radius","message":"style.radius must be between 0 and 64"},
+      {"severity":"error","widget":null,"field":"style.opacity","message":"style.opacity must be between 0 and 1"}
+    ]
+  },
+  {
+    "name": "slider ranges",
+    "template": {
+      "schema": 1,
+      "id": "case",
+      "name": "Case",
+      "canvas": {"width":460,"height":560},
+      "style": {"background":"#0E0E10","panel":"#17171A","text":"#F2F2F0","accent":"#D7C7A3","radius":6,"opacity":0.94},
+      "widgets": [
+        {"id":"backwards","kind":"slider","label":"backwards","x":20,"y":20,"w":200,"h":32,"min":10,"max":5,"default":7},
+        {"id":"implied-max","kind":"slider","label":"implied-max","x":20,"y":20,"w":200,"h":32,"min":100},
+        {"id":"default-out","kind":"slider","label":"default-out","x":20,"y":20,"w":200,"h":32,"min":0,"max":10,"default":50},
+        {"id":"bad-step","kind":"slider","label":"bad-step","x":20,"y":20,"w":200,"h":32,"min":0,"max":10,"step":0},
+        {"id":"wide-step","kind":"slider","label":"wide-step","x":20,"y":20,"w":200,"h":32,"min":0,"max":10,"step":11},
+        {"id":"text-default","kind":"slider","label":"text-default","x":20,"y":20,"w":200,"h":32,"default":"5"}
+      ]
+    },
+    "expect": [
+      {"severity":"error","widget":"backwards","field":"max","message":"slider `backwards` max (5) must be greater than min (10)"},
+      {"severity":"error","widget":"implied-max","field":"max","message":"slider `implied-max` max (100) must be greater than min (100)"},
+      {"severity":"error","widget":"default-out","field":"default","message":"slider `default-out` default 50 is outside 0..10"},
+      {"severity":"error","widget":"bad-step","field":"step","message":"widget `bad-step` step must be positive"},
+      {"severity":"warning","widget":"wide-step","field":"step","message":"slider `wide-step` step (11) is larger than its whole range 0..10"},
+      {"severity":"error","widget":"text-default","field":"default","message":"slider `text-default` default must be a number"}
+    ]
+  },
+  {
+    "name": "position and size",
+    "template": {
+      "schema": 1,
+      "id": "case",
+      "name": "Case",
+      "canvas": {"width":460,"height":560},
+      "style": {"background":"#0E0E10","panel":"#17171A","text":"#F2F2F0","accent":"#D7C7A3","radius":6,"opacity":0.94},
+      "widgets": [
+        {"id":"left","kind":"label","label":"left","x":-5,"y":20,"w":200,"h":32},
+        {"id":"right","kind":"label","label":"right","x":400,"y":20,"w":200,"h":32},
+        {"id":"too-tall","kind":"label","label":"too-tall","x":20,"y":20,"w":200,"h":600},
+        {"id":"flat","kind":"label","label":"flat","x":20,"y":20,"w":200,"h":0},
+        {"id":"deep","kind":"label","label":"deep","x":20,"y":20,"w":200,"h":32,"z":101}
+      ]
+    },
+    "expect": [
+      {"severity":"error","widget":"left","field":"x","message":"widget `left` starts at x -5, outside the canvas"},
+      {"severity":"error","widget":"right","field":"x","message":"widget `right` ends at x 600, outside the canvas, which ends at 460"},
+      {"severity":"error","widget":"too-tall","field":"h","message":"widget `too-tall` ends at y 620, outside the canvas, which ends at 560"},
+      {"severity":"error","widget":"flat","field":"h","message":"widget `flat` h must be greater than zero"},
+      {"severity":"error","widget":"deep","field":"z","message":"widget `deep` z-order 101 is outside -100 to 100"}
+    ]
+  },
+  {
+    "name": "kind fields and several problems in one widget",
+    "template": {
+      "schema": 1,
+      "id": "case",
+      "name": "Case",
+      "canvas": {"width":460,"height":560},
+      "style": {"background":"#0E0E10","panel":"#17171A","text":"#F2F2F0","accent":"#D7C7A3","radius":6,"opacity":0.94},
+      "widgets": [
+        {"id":"same","kind":"checkbox","label":"same","x":20,"y":20,"w":200,"h":32,"default":1},
+        {"id":"same","kind":"label","label":"same","x":20,"y":20,"w":200,"h":32,"default":"x","color":"blue"},
+        {"id":"no-options","kind":"combo","label":"no-options","x":20,"y":20,"w":200,"h":32},
+        {"id":"empty","kind":"combo","label":"empty","x":20,"y":20,"w":200,"h":32,"options":[],"default":"A"},
+        {"id":"combo","kind":"combo","label":"combo","x":20,"y":20,"w":200,"h":32,"options":["A","A"," "],"default":"B"},
+        {"id":"number","kind":"combo","label":"number","x":20,"y":20,"w":200,"h":32,"options":["A"],"default":1},
+        {"id":"key","kind":"keybind","label":"key","x":20,"y":20,"w":200,"h":32,"key":" ","default":true},
+        {"id":"Upper","kind":"label","label":"Upper","x":20,"y":20,"w":200,"h":32}
+      ]
+    },
+    "expect": [
+      {"severity":"error","widget":"same","field":"default","message":"checkbox `same` default must be true or false"},
+      {"severity":"error","widget":"same","field":"id","message":"duplicate widget id `same`"},
+      {"severity":"error","widget":"same","field":"color","message":"widget `same` colour `blue` is not a #RRGGBB or #RRGGBBAA colour"},
+      {"severity":"error","widget":"same","field":"default","message":"label `same` does not use a default value"},
+      {"severity":"error","widget":"no-options","field":"options","message":"combo `no-options` needs an options list"},
+      {"severity":"error","widget":"empty","field":"options","message":"widget `empty` needs at least one option"},
+      {"severity":"error","widget":"combo","field":"options","message":"widget `combo` has an empty combo option"},
+      {"severity":"warning","widget":"combo","field":"options","message":"combo `combo` lists `A` more than once"},
+      {"severity":"error","widget":"combo","field":"default","message":"combo `combo` default `B` is not one of its options"},
+      {"severity":"error","widget":"number","field":"default","message":"combo `number` default must be text"},
+      {"severity":"error","widget":"key","field":"key","message":"keybind `key` needs a key, such as F1 or INSERT"},
+      {"severity":"error","widget":"key","field":"default","message":"keybind `key` default must be text"},
+      {"severity":"error","widget":"Upper","field":"id","message":"widget id `Upper` must be lowercase letters, digits, '-' or '_'"}
+    ]
+  }
+]

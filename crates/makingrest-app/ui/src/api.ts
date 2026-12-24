@@ -224,6 +224,9 @@ export interface MenuTemplate {
   schema: number; id: string; name: string;
   canvas: MenuCanvas; style: MenuStyle; widgets: MenuWidget[];
 }
+/** A saved file that is not a usable template. Its id is taken: saving under it replaces the file. */
+export interface BrokenMenuTemplate { id: string; path: string; error: string; }
+export interface MenuTemplateList { templates: MenuTemplate[]; broken: BrokenMenuTemplate[]; }
 export interface MenuAiMessage { role: "user" | "assistant"; content: string; }
 export interface MenuAiRequest { messages: MenuAiMessage[]; template?: MenuTemplate | null; model?: string | null; }
 export interface MenuAiResult { reply: string; template: MenuTemplate | null; model: string; }
@@ -363,7 +366,7 @@ export const api = {
   agentPairConfirm: (endpoint: string) => invoke<{ paired: boolean; device_id: string; endpoint: string }>("agent_pair_confirm", { endpoint }),
   agentUnpair: (endpoint?: string) => invoke<{ unpaired: boolean }>("agent_unpair", { endpoint: endpoint ?? null }),
   readiness: () => invoke<ReadinessReport>("readiness"),
-  menuTemplates: () => invoke<MenuTemplate[]>("menu_templates"),
+  menuTemplates: () => invoke<MenuTemplateList>("menu_templates"),
   menuTemplateGet: (id: string) => invoke<MenuTemplate>("menu_template_get", { id }),
   menuTemplateSave: (template: MenuTemplate) => invoke<MenuTemplate>("menu_template_save", { template }),
   menuTemplateDelete: (id: string) => invoke<void>("menu_template_delete", { id }),

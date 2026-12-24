@@ -2,6 +2,7 @@ import { api, MenuAiMessage, MenuTemplate, Settings } from "../api";
 import { clear, errorText, h, toast } from "../dom";
 import { describe } from "../models";
 import type { App } from "../main";
+import type { EditTag } from "../menu-model";
 
 // The AI helper pane in the menu builder. It uses the default model from Settings and
 // keeps its conversation in memory for the current builder view.
@@ -10,8 +11,13 @@ export interface MenuAiPaneOptions {
   app: App;
   /** The template currently open on the canvas, sent as context with every message. */
   currentTemplate: () => MenuTemplate | null;
-  /** Applies a valid template returned by the model as one undoable builder change. */
-  applyTemplate: (template: MenuTemplate) => void;
+  /** Marks which template is open and how far its editing has come. */
+  tag: () => EditTag | null;
+  /** Whether that template is still open and has not been edited since. */
+  isCurrent: (tag: EditTag | null) => boolean;
+  /** Applies a valid template returned by the model as one undoable builder change. False
+   *  when there is no open template to apply it to. */
+  applyTemplate: (template: MenuTemplate) => boolean;
 }
 
 export interface MenuAiPane {
@@ -37,6 +43,8 @@ export function menuAiPane(opts: MenuAiPaneOptions): MenuAiPane {
   let busy = false;
   let lastError: string | null = null;
   let shouldFocus = false;
+  /** A reply that came back to a menu other than the one it was made from. */
+  let waiting: { template: MenuTemplate; madeFor: { id: string; name: string } } | null = null;
 
   const root = h("div.mb-ai");
 
@@ -75,30 +83,43 @@ export function menuAiPane(opts: MenuAiPaneOptions): MenuAiPane {
   }
 
   async function runChat() {
-    if (busy || !hasModel()) return;
+    const asked = opts.currentTemplate();
+    if (busy || !hasModel() || !asked) return;
+    const tag = opts.tag();
+    const madeFor = { id: asked.id, name: asked.name };
     busy = true;
     lastError = null;
+    waiting = null;
     render();
     try {
       const result = await api.menuAiChat({
         messages: messages.map((m) => ({ role: m.role, content: m.content })),
-        template: opts.currentTemplate(),
+        template: asked,
         model: null,
       });
       if (result.model) activeModel = result.model;
       messages.push({ role: "assistant", content: result.reply || "Updated the menu." });
       if (result.template) {
-        opts.applyTemplate(result.template);
-        toast("Applied the AI menu");
+        if (opts.isCurrent(tag)) {
+          apply(result.template);
+        } else {
+          waiting = { template: result.template, madeFor };
+          if (opts.currentTemplate()) toast("The menu changed while the AI helper was working, so its reply was not applied.", true);
+        }
       }
-      shouldFocus = true;
     } catch (e) {
       lastError = errorText(e);
-      shouldFocus = true;
     } finally {
       busy = false;
+      // Someone typing elsewhere in the builder by now keeps the focus.
+      const active = document.activeElement;
+      shouldFocus = !active || active === document.body || root.contains(active);
       render();
     }
+  }
+
+  function apply(template: MenuTemplate) {
+    if (opts.applyTemplate(template)) toast("Applied the AI menu");
   }
 
   async function send(text = draft) {
@@ -168,7 +189,32 @@ export function menuAiPane(opts: MenuAiPaneOptions): MenuAiPane {
         h("span.mb-ai-error-text", lastError),
         h("button.btn.btn-line.btn-small", { type: "button", disabled: busy, onclick: retry }, "Try again")));
     }
-    return h("div.mb-ai-messages", items);
+    return h("div.mb-ai-messages", items, renderWaiting());
+  }
+
+  /** Asks before a late reply replaces a menu it was not made from. */
+  function renderWaiting() {
+    const target = opts.currentTemplate();
+    if (!waiting || !target) return null;
+    const { template, madeFor } = waiting;
+    const name = target.name || "this menu";
+    return h("div.mb-ai-bubble.waiting",
+      h("span", target.id === madeFor.id
+        ? `This reply was not applied: "${name}" was edited after you asked. Applying it replaces the design with the reply, without those edits.`
+        : `This reply was not applied: it was made for "${madeFor.name}", and "${name}" is open now. Applying it replaces the design of "${name}".`),
+      h("div.mb-ai-waiting-actions",
+        h("button.btn.btn-line.btn-small", {
+          type: "button",
+          onclick: () => {
+            // Only the menu this card names may be replaced.
+            if (opts.currentTemplate()?.id === target.id) {
+              waiting = null;
+              apply(template);
+            }
+            render();
+          },
+        }, `Replace "${name}"`),
+        h("button.btn.btn-quiet.btn-small", { type: "button", onclick: () => { waiting = null; render(); } }, "Discard reply")));
   }
 
   function renderComposer() {

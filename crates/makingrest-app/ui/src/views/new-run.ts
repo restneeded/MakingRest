@@ -1,6 +1,6 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { api, Defaults, GameSummary, MenuTemplate, ProfilePreview, Provider, StartRequest, WindowInfo } from "../api";
+import { api, BrokenMenuTemplate, Defaults, GameSummary, MenuTemplate, ProfilePreview, Provider, StartRequest, WindowInfo } from "../api";
 import { h, clear, toast, errorText } from "../dom";
 import { describe, keyProblem } from "../models";
 import { modelPicker } from "../model-picker";
@@ -57,6 +57,7 @@ export function newRunView(app: App): HTMLElement {
   let defaults: Defaults | null = null;
   let starting = false;
   let menuTemplates: MenuTemplate[] = [];
+  let brokenMenus: BrokenMenuTemplate[] = [];
   let games: GameSummary[] = [];
 
   const page = h("div.page");
@@ -318,9 +319,12 @@ export function newRunView(app: App): HTMLElement {
   }, h("option", { value: "" }, "Loading menu templates\u2026")) as HTMLSelectElement;
   const templateHint = h("div.hint", "Loading saved menu templates\u2026");
   function renderTemplateHint() {
+    const broken = brokenMenus.find((b) => b.id === d.menuTemplate);
     const picked = menuTemplates.find((t) => t.id === d.menuTemplate);
     if (picked) {
       clear(templateHint, `${picked.name} \u00b7 ${picked.widgets.length} widget${picked.widgets.length === 1 ? "" : "s"} \u00b7 saved template`);
+    } else if (broken) {
+      clear(templateHint, h("span.err", `This menu's file cannot be read: ${broken.error}`));
     } else if (!d.menuTemplate) {
       clear(templateHint, "No overlay menu will be generated for this run.");
     } else {
@@ -328,7 +332,8 @@ export function newRunView(app: App): HTMLElement {
     }
   }
   function renderTemplateOptions() {
-    if (menuTemplates.length && !menuTemplates.some((t) => t.id === d.menuTemplate)) {
+    // A chosen menu whose file broke stays chosen, so it is not swapped for another unseen.
+    if (menuTemplates.length && ![...menuTemplates, ...brokenMenus].some((t) => t.id === d.menuTemplate)) {
       d.menuTemplate = menuTemplates.some((t) => t.id === "default") ? "default" : "";
       save();
     }
@@ -336,13 +341,15 @@ export function newRunView(app: App): HTMLElement {
       h("option", { value: "" }, "No menu template"),
       menuTemplates.map((t) => h("option", { value: t.id }, t.id === "default" ? "Default menu" : t.name)));
     if (d.menuTemplate && !menuTemplates.some((t) => t.id === d.menuTemplate)) {
-      templateSelect.append(h("option", { value: d.menuTemplate }, `${d.menuTemplate} (not saved)`));
+      templateSelect.append(h("option", { value: d.menuTemplate }, `${d.menuTemplate} (${brokenMenus.some((b) => b.id === d.menuTemplate) ? "cannot be read" : "not saved"})`));
     }
     templateSelect.value = d.menuTemplate;
     renderTemplateHint();
   }
   function loadMenuTemplates() {
-    api.menuTemplates().then((list) => {      menuTemplates = list;
+    api.menuTemplates().then((list) => {
+      menuTemplates = list.templates;
+      brokenMenus = list.broken;
       renderTemplateOptions();
     }).catch((e) => {
       menuTemplates = [];
