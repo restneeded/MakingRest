@@ -53,3 +53,7 @@ The site is editorial more than "product." A wide wrap (1296px), generous paddin
 ## Voice
 
 Plain, specific, and short. Say what the thing does and what it does not do. Do not lean on filler words, emoji, or claims the code cannot back up. Prefer short sentences. In prose, do not use em dashes, en dashes, or hyphens as dashes.
+
+## Product UI
+
+The app is a workspace, not an editorial page. Use short headings and labels. Do not add page ledes, feature tours, stat cards, tool inventories, navigation numerals, secondary brand text, or instructional paragraphs beneath ordinary controls. Put essential actions first. Keep advanced setup collapsed and show explanations only for errors, unfamiliar advanced options, or on demand through tooltips. Do not maintain a second provider catalog or a duplicate browser for the same records.
