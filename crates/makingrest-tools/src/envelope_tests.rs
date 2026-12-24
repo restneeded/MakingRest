@@ -649,10 +649,11 @@ fn a_failed_search_says_whether_trying_again_may_help() {
     }
 }
 
+#[cfg(feature = "re")]
 #[test]
 fn reverse_engineering_errors_are_envelopes() {
     use crate::re::{ReConfig, ReToolkit};
-    let (dir, ctx) = folder();
+    let (dir, mut ctx) = folder();
     fs::write(dir.path().join("a.txt"), "plain words\n").unwrap();
     let mut cfg = ReConfig::new(dir.path().join("scratch"));
     cfg.cache_dir = dir.path().join("cache");
@@ -736,6 +737,18 @@ fn reverse_engineering_errors_are_envelopes() {
         .filter(|name| !covered.contains(name))
         .collect();
     assert_eq!(missing, ["re_crash_logs"], "it has no errors of its own");
+
+    // The same call works until the run is stopped, so only the stop can refuse it.
+    let strings = text("view", "strings");
+    ctx.cancel = Some(Cancel::new(|| false));
+    let result = tools.call(&ctx, "re_inspect", &strings.to_string());
+    assert!(result.ok, "{}", result.content);
+    ctx.cancel = Some(Cancel::new(|| true));
+    refuse(
+        &tools,
+        &ctx,
+        vec![("re_inspect", strings, "Cancelled", false)],
+    );
 }
 
 mod workbench {
