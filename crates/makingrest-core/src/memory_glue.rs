@@ -1620,8 +1620,7 @@ pub fn rescan_project(
 /// so these always match, and showing them costs tokens to say what the model already
 /// chose or already did. Worse, the cross check would then count the action as following
 /// their advice, so they would earn credit for nothing. Warnings, forbid lines, exact
-/// fingerprint matches, and facts stay. Tuned in phase 7 from the learn then avoid logs;
-/// see docs/memory-v2-results.md.
+/// fingerprint matches, and facts stay. Tuned in phase 7 from the learn then avoid logs.
 pub(crate) fn without_echoes(briefing: Briefing, actions: &[String]) -> Briefing {
     let actions: Vec<String> = actions
         .iter()

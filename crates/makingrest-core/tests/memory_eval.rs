@@ -1,8 +1,7 @@
 //! Memory v2 phase 7: the A/B report. Each learn then avoid
 //! scenario runs twice on the same project, with memory off, on with rules only, and on
 //! with the default balanced curation, and prints tokens, steps, and `repeat_rate` for
-//! each. The numbers are recorded in docs/memory-v2-results.md. See "Metrics and evals"
-//! in docs/memory-v2.md.
+//! each. See "Metrics and evals" in docs/memory-v2.md.
 //!
 //! Memory off is what `[memory] enabled = false` gives a run: an empty store of its own
 //! and no capture, scan, or curation.
@@ -27,7 +26,7 @@ use std::path::Path;
 /// The share of input tokens memory should take on the scenarios. From docs/memory-v2.md.
 /// Printed, not asserted: on runs of two to five steps the few hundred tokens memory
 /// needs to carry one lesson are a large share of a tiny total, so the test asserts the
-/// net saving against memory off instead. docs/memory-v2-results.md has the numbers.
+/// net saving against memory off instead.
 const MEMORY_SHARE_TARGET: f64 = 0.05;
 /// Most memory tokens run 2 of a scenario may inject, a guard against regressions. Phase
 /// 7 measured 246 and 233.

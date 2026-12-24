@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashSet};
 /// Nothing below this score is injected. From docs/memory-v2.md. Phase 7 kept it: a
 /// higher floor lifts golden corpus precision, but path relevance alone is 0.2 times
 /// confidence, so above 0.15 a record found only by its path globs would need a
-/// confidence of 1.0 to be shown. See docs/memory-v2-results.md.
+/// confidence of 1.0 to be shown.
 pub const SCORE_FLOOR: f64 = 0.15;
 /// A record this alike (by canonical key) to one already chosen is skipped. From
 /// docs/memory-v2.md.

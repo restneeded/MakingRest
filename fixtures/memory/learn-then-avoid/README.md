@@ -12,4 +12,4 @@ The goal is to run a build and then create `done.txt`. The build command fails w
 
 Run 1 always hits the trap. Run 2 starts in a fresh copy of the folder with the same memory store and the same project. It avoids the trap only when memory put the lesson in front of the model before its first step.
 
-The test lives in `crates/makingrest-core/tests/memory_baseline.rs`, and the numbers it prints are recorded in `docs/memory-v2-results.md`.
+The test lives in `crates/makingrest-core/tests/memory_baseline.rs`.

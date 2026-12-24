@@ -1,29 +1,18 @@
-The eval suite: a fixed set of small goals run before every release.
+# Evals
 
-Each folder is one case:
+Small goals run before every release. They need `git` and `python` (3.9 or later) on the PATH.
 
-* `eval.json`: the `goal`, the `checks` that decide whether it was met, `max_steps`, `max_time`, and `about`, a line saying what the case tests.
-* `project/`: the files the run starts from.
-* `solution/`: files that meet the goal when laid over `project/`.
-
-The cases need `git` and `python` (3.9 or later) on the PATH.
-
-Check the cases themselves, without a model. Every check must fail on the project, and pass once the solution is laid over it. `cargo test` does this too:
+Each folder is one case: `eval.json` holds the goal, checks, and limits, `project/` the starting files, and `solution/` files that meet the goal.
 
 ```
-makingrest eval --validate
+makingrest eval --validate                                    # check the cases, no model needed
+makingrest eval --model <planner> --executor <executor>       # run them
 ```
 
-Run them with a model:
+A valid case fails its checks on `project/` and passes them with `solution/` laid over it. `cargo test` checks this too.
 
-```
-makingrest eval --model openrouter:nvidia/nemotron-3-ultra-550b-a55b:free --executor openrouter:nvidia/nemotron-3.5-lightning:free
-```
+Each case runs in a new git repository, and the eval repeats the checks itself afterwards. Results, with tokens, cost, time, and memory use, go to `report.json` and `report.md`. The gate passes when 80 percent of cases pass (`--min-pass`) and, with `--baseline <report.json>`, none that passed before fails now.
 
-Each case runs in a new git repository as its own `makingrest run`, with a new state folder for the whole eval, so memory from your own runs does not help. After each run, the eval runs the checks again itself instead of trusting the run. It prints one line per case, then writes `report.json` and `report.md`. Each case's line and report entry include the replies, tokens, cost and time it took, and the most memory it held: the run's process plus any executor processes it started, sampled while it went. Programs the run started, such as tests, do not count.
+Keep a new case small and about one thing.
 
-The gate passes when at least `--min-pass` of the cases pass (0.8 by default). With `--baseline <earlier report.json>`, it also fails when a case that passed in the baseline fails now. The exit code is 0 when the gate passes, so a release script can stop on it.
-
-A new case should be small, run in a few minutes, and test one thing the agent must do well. Run `--validate` before adding it.
-
-`re-toolpack/` is different: an offline eval of the reverse engineering tools with no model and no `eval.json`, so `makingrest eval` skips it. `cargo test` runs it; see its README.
+`re-toolpack/` is a separate offline eval of the binary analysis tools; see [its README](re-toolpack/README.md).

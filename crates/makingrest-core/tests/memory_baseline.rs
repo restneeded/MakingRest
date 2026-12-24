@@ -1,5 +1,5 @@
 //! The memory v2 baseline: the learn then avoid scenario run against the current memory
-//! code, with the baseline numbers docs/memory-v2-results.md records. See
+//! code, with the numbers measured before memory v2. See
 //! fixtures/memory/learn-then-avoid/README.md for how the scenario works.
 //!
 //! The assertions pin today's behavior. When a later phase changes what memory injects,
@@ -170,7 +170,7 @@ fn print(label: &str, n: &RunNumbers) {
     );
 }
 
-/// Memory tokens run 2 injected in phase 0, on Windows. See docs/memory-v2-results.md.
+/// Memory tokens run 2 injected in phase 0, on Windows.
 const PHASE0_RUN2_MEMORY_TOKENS: u64 = 1_035;
 
 #[test]
@@ -207,7 +207,7 @@ fn learn_then_avoid_baseline() {
         }
     );
     // Four in phase 4. Phase 7 stopped showing advice that only echoes the action about
-    // to run, which drops one step briefing (docs/memory-v2-results.md).
+    // to run, which drops one step briefing.
     assert_eq!(second.memory.injections, 3);
     assert_eq!(second.memory.stuck + second.memory.compaction, 0);
     // The exact token counts depend on the length of the shell command, which differs
