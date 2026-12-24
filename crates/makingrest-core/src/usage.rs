@@ -493,7 +493,7 @@ impl UsageFold {
             }
             EventKind::Executor => {
                 self.delegated = true;
-                let Some((number, inner)) = crate::delegate::unwrap(event) else {
+                let Some((number, inner)) = crate::eventlog::unwrap_executor(event) else {
                     return;
                 };
                 match inner.kind {

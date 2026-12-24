@@ -9,18 +9,121 @@
 //! applies is saved as a patch and reported, and the planner can hand out a task that
 //! reconciles it. Each run was checked in its own copy, so the combined tree has not been
 //! checked as a whole until the planner runs the checks.
+//!
+//! A handoff with `background: true`, of one task or several, is a [`Job`]: the call
+//! returns once its executors have started, and the planner goes on. `delegate_collect`
+//! ends it, merging the changes and giving the report the planner would have waited for.
+//! What a resume needs of a job is in the event log, and in the run state beside it.
 
-use crate::delegate::{self, DelegateArgs};
-use crate::eventlog::{Event, EventKind};
+use crate::delegate::{self, DelegateArgs, Delegation};
+use crate::eventlog::{Event, EventKind, EventLog, EventLogError};
+use crate::inbox;
 use crate::usage::TokenTotals;
 use makingrest_models::ToolSpec;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const PARALLEL_TOOL: &str = "delegate_parallel";
-/// Most executor runs at once.
+/// Shows how background jobs are doing. It never waits.
+pub const STATUS_TOOL: &str = "delegate_status";
+/// Gives a background job's report and merges its changes. It waits only when asked to.
+pub const COLLECT_TOOL: &str = "delegate_collect";
+/// Most executor runs at once, those of background jobs included.
 pub const MAX_PARALLEL: usize = 10;
+/// How long an executor asked to stop gets before its process is ended.
+pub const STOP_GRACE: Duration = Duration::from_secs(20);
+/// How often a run another process started is looked at to see whether it still goes.
+const ADOPTED_LOOK: Duration = Duration::from_secs(2);
+
+/// `action` of the `Memory` events that record a background job: it started (with the
+/// `job` and its `delegations`), it ended (with its `report` and the `delegations` as they
+/// ended), and the planner has it.
+pub const JOB_STARTED: &str = "delegate_started";
+pub const JOB_ENDED: &str = "delegate_ended";
+pub const JOB_COLLECTED: &str = "delegate_collected";
+
+/// One handoff that works in the background.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Job {
+    /// `job-` and the number of its first executor run, which no other job has.
+    pub id: String,
+    /// The planner's step that handed it out.
+    pub step: u32,
+    /// When it was handed out, before its copy of the tree was taken.
+    pub started_ms: u64,
+    /// The commit its executors' copies were made from.
+    pub base: String,
+    pub executors: Vec<JobExecutor>,
+    /// The log entry that holds its report, once its executors have ended and their
+    /// changes were merged.
+    pub ended_seq: Option<u64>,
+    /// The planner was given the report.
+    pub collected: bool,
+}
+
+/// One executor run of a background job. The rest of what is known is its `Delegation`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobExecutor {
+    pub number: u32,
+    /// Its own event log, when it started.
+    pub events: Option<PathBuf>,
+    /// Why it did not start.
+    pub error: Option<String>,
+}
+
+impl Job {
+    pub fn has(&self, number: u32) -> bool {
+        self.executors.iter().any(|e| e.number == number)
+    }
+}
+
+/// Brings `jobs` up to date with one more event of the planner's log, and `delegations`
+/// with the executor runs of those jobs. The log is written before the run state is
+/// saved, so after a kill it may know of a job, or how one ended, when the state does not.
+pub fn note_job(jobs: &mut Vec<Job>, delegations: &mut Vec<Delegation>, event: &Event) {
+    if event.kind != EventKind::Memory {
+        return;
+    }
+    let d = &event.data;
+    let mut note_runs = || {
+        let runs: Vec<Delegation> =
+            serde_json::from_value(d["delegations"].clone()).unwrap_or_default();
+        for run in runs {
+            match delegations.iter_mut().find(|k| k.number == run.number) {
+                Some(known) if known.outcome.is_none() => *known = run,
+                Some(_) => {}
+                None => delegations.push(run),
+            }
+        }
+    };
+    match d["action"].as_str() {
+        Some(JOB_STARTED) => {
+            let Ok(job) = serde_json::from_value::<Job>(d["job"].clone()) else {
+                return;
+            };
+            note_runs();
+            if !jobs.iter().any(|j| j.id == job.id) {
+                jobs.push(job);
+            }
+        }
+        Some(JOB_ENDED) => {
+            note_runs();
+            if let Some(job) = jobs.iter_mut().find(|j| d["job"] == j.id.as_str()) {
+                job.ended_seq = Some(event.seq);
+            }
+        }
+        Some(JOB_COLLECTED) => {
+            if let Some(job) = jobs.iter_mut().find(|j| d["job"] == j.id.as_str()) {
+                job.collected = true;
+            }
+        }
+        _ => {}
+    }
+}
 
 /// What an executor run started in its own process needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,86 +200,200 @@ pub trait ExecutorProcess {
     fn stop(&mut self);
 }
 
-/// Reads a JSON lines event log as it grows, a whole line at a time.
-#[derive(Debug)]
-pub struct LogTail {
-    path: PathBuf,
-    offset: u64,
-    /// The bytes of a line still being written. Kept as bytes, since a read can end in
-    /// the middle of a character.
-    partial: Vec<u8>,
+pub use crate::eventlog::LogTail;
+
+/// An executor run that an earlier process of its planner started and that outlived it.
+/// It is followed through its run folder.
+struct Adopted {
+    run_dir: PathBuf,
+    events: PathBuf,
+    looked: Instant,
+    asked_to_stop: Option<Instant>,
+    ended: bool,
 }
 
-impl LogTail {
-    pub fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            offset: 0,
-            partial: Vec::new(),
+/// Takes hold of the run whose event log is `events`, when it is still going.
+fn adopt(events: &Path) -> Option<Box<dyn ExecutorProcess>> {
+    let run_dir = events.parent().filter(|dir| inbox::is_live(dir))?;
+    Some(Box::new(Adopted {
+        run_dir: run_dir.to_path_buf(),
+        events: events.to_path_buf(),
+        looked: Instant::now(),
+        asked_to_stop: None,
+        ended: false,
+    }))
+}
+
+impl ExecutorProcess for Adopted {
+    fn events_path(&self) -> PathBuf {
+        self.events.clone()
+    }
+
+    fn finished(&mut self) -> bool {
+        // Looking asks the system for the process, which is too slow for every poll.
+        if self.ended || self.looked.elapsed() < ADOPTED_LOOK {
+            return self.ended;
+        }
+        if self
+            .asked_to_stop
+            .is_some_and(|at| at.elapsed() > STOP_GRACE)
+        {
+            inbox::end_process(&self.run_dir);
+        }
+        self.looked = Instant::now();
+        // One that cannot be ended is not waited for without end.
+        let given_up = self
+            .asked_to_stop
+            .is_some_and(|at| at.elapsed() > STOP_GRACE * 2);
+        self.ended = given_up || !inbox::is_live(&self.run_dir);
+        self.ended
+    }
+
+    fn stop(&mut self) {
+        let _ = std::fs::write(self.run_dir.join(crate::paths::STOP_FILE), "");
+        self.asked_to_stop.get_or_insert_with(Instant::now);
+    }
+}
+
+impl Drop for Adopted {
+    /// A planner that ends early, on an error, takes its executors with it.
+    fn drop(&mut self) {
+        if !self.ended {
+            inbox::end_process(&self.run_dir);
         }
     }
+}
 
-    /// The events written since the last call. A line still being written waits for the
-    /// next call. A missing file reads as nothing yet.
-    pub fn read_new(&mut self) -> Vec<Event> {
-        self.read_new_where(|_, _| true)
-    }
+/// An executor run in another process, as its planner follows it.
+pub struct Follower {
+    pub number: u32,
+    /// Its own event log, when it started.
+    pub events: Option<PathBuf>,
+    /// Why it did not start.
+    pub error: Option<String>,
+    /// What its events say so far, kept instead of the events themselves.
+    pub summary: ChildSummary,
+    /// The person stopped it on its own, with its stop file.
+    pub person_stopped: bool,
+    process: Option<Box<dyn ExecutorProcess>>,
+    tail: Option<LogTail>,
+    /// How many of its next events the planner's log has already, from before a resume.
+    copied: usize,
+    /// The planner asked it to stop.
+    stopping: bool,
+    ended: bool,
+}
 
-    /// How far into the file it has read, in bytes.
-    pub fn offset(&self) -> u64 {
-        self.offset
-    }
-
-    /// `read_new`, parsing only the lines `wanted` accepts. It is given each new line's
-    /// kind and, for an executor's event, the kind it wraps, read without parsing the
-    /// line, so a reader that needs a few kinds passes over the rest for almost nothing.
-    pub fn read_new_where(&mut self, wanted: impl FnMut(&str, &str) -> bool) -> Vec<Event> {
-        let mut events = Vec::new();
-        self.read_new_each(wanted, |event| events.push(event));
-        events
-    }
-
-    /// `read_new_where`, handing each event to `each` as it is read. The file is read a
-    /// block at a time, so a long log read for the first time is never all in memory.
-    pub fn read_new_each(
-        &mut self,
-        mut wanted: impl FnMut(&str, &str) -> bool,
-        mut each: impl FnMut(Event),
-    ) {
-        const BLOCK: u64 = 1 << 20;
-        let Ok(mut file) = std::fs::File::open(&self.path) else {
-            return;
+impl Follower {
+    /// Follows a run that was just started, or keeps why it was not.
+    pub fn new(number: u32, started: Result<Box<dyn ExecutorProcess>, String>) -> Self {
+        let (process, error) = match started {
+            Ok(process) => (Some(process), None),
+            Err(error) => (None, Some(error)),
         };
-        if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return;
+        let events = process.as_ref().map(|p| p.events_path());
+        Self {
+            number,
+            tail: events.clone().map(LogTail::new),
+            events,
+            error,
+            summary: ChildSummary::default(),
+            person_stopped: false,
+            process,
+            copied: 0,
+            stopping: false,
+            ended: false,
         }
-        loop {
-            let read = match (&mut file).take(BLOCK).read_to_end(&mut self.partial) {
-                Ok(0) | Err(_) => break,
-                Ok(read) => read,
-            };
-            self.offset += read as u64;
-            let mut start = 0;
-            while let Some(end) = self.partial[start..].iter().position(|&b| b == b'\n') {
-                let line = self.partial[start..start + end].trim_ascii();
-                let parse = match std::str::from_utf8(line) {
-                    Ok(text) => {
-                        let (outer, inner) = crate::eventlog::line_kinds(text);
-                        wanted(outer, inner)
-                    }
-                    Err(_) => true,
-                };
-                if parse && let Ok(event) = serde_json::from_slice::<Event>(line) {
-                    each(event);
-                }
-                start += end + 1;
+    }
+
+    /// Follows on a run an earlier process started, of whose events the planner's log has
+    /// the first `copied`. One that ended meanwhile is read to its end.
+    pub fn resumed(executor: &JobExecutor, copied: usize) -> Self {
+        Self {
+            number: executor.number,
+            events: executor.events.clone(),
+            error: executor.error.clone(),
+            summary: ChildSummary::default(),
+            person_stopped: false,
+            process: executor.events.as_deref().and_then(adopt),
+            tail: executor.events.clone().map(LogTail::new),
+            copied,
+            stopping: false,
+            ended: false,
+        }
+    }
+
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+
+    /// Asks it to stop.
+    pub fn stop(&mut self) {
+        if let Some(process) = self.process.as_mut()
+            && !std::mem::replace(&mut self.stopping, true)
+        {
+            process.stop();
+        }
+    }
+
+    /// Copies its new events into the planner's log and sees whether it has ended.
+    /// Returns whether there was anything new.
+    pub fn poll(&mut self, log: &mut dyn EventLog) -> Result<bool, EventLogError> {
+        if self.ended {
+            return Ok(false);
+        }
+        // Asked before its events are read, so none it wrote last is missed.
+        let finished = self.process.as_mut().is_none_or(|p| p.finished());
+        // A stop file the planner did not write is the person stopping this one.
+        let told = !self.stopping
+            && self
+                .events
+                .as_deref()
+                .and_then(Path::parent)
+                .is_some_and(|dir| dir.join(crate::paths::STOP_FILE).exists());
+        if told
+            && !finished
+            && !self.person_stopped
+            && let Some(process) = self.process.as_mut()
+        {
+            // Asking it here as well ends the process if it does not stop by itself.
+            self.person_stopped = true;
+            process.stop();
+        }
+        let mut news = false;
+        for event in self
+            .tail
+            .as_mut()
+            .map(LogTail::read_new)
+            .unwrap_or_default()
+        {
+            self.summary.add(&event);
+            if self.copied > 0 {
+                self.copied -= 1;
+                continue;
             }
-            self.partial.drain(..start);
+            news = true;
+            log.append(
+                EventKind::Executor,
+                delegate::wrap(self.number, event.kind, event.data),
+            )?;
         }
-        // Between reads it holds only a line still being written, usually nothing. A
-        // block's worth kept for every log followed, as the app does for each run it
-        // lists, came to a gigabyte with a few hundred long runs.
-        self.partial.shrink_to_fit();
+        if finished {
+            self.person_stopped |= told && self.summary.end.as_deref() == Some("stopped");
+            self.ended = true;
+            self.process = None;
+            news = true;
+        }
+        Ok(news)
+    }
+
+    /// How it ended, once it has.
+    pub fn outcome(&self) -> &str {
+        match (&self.error, &self.summary.end) {
+            (Some(_), _) => "not_run",
+            (None, Some(end)) => end,
+            (None, None) => "not_ended",
+        }
     }
 }
 
@@ -194,6 +411,10 @@ pub struct ChildSummary {
     pub tokens: TokenTotals,
     /// Questions it asked the planner that were answered.
     pub asked: u32,
+    /// Replies its model has given so far.
+    pub replies: u32,
+    /// Its latest tool call, in a line.
+    pub last_call: Option<String>,
 }
 
 impl ChildSummary {
@@ -212,7 +433,16 @@ impl ChildSummary {
         let summary = self;
         let d = &event.data;
         match event.kind {
-            EventKind::ModelMessage => summary.tokens.add_logged(&d["usage"]),
+            EventKind::ModelMessage => {
+                summary.tokens.add_logged(&d["usage"]);
+                summary.replies += 1;
+            }
+            EventKind::ToolCall => {
+                let args: Value =
+                    serde_json::from_str(d["arguments"].as_str().unwrap_or("")).unwrap_or_default();
+                let name = d["name"].as_str().unwrap_or_default();
+                summary.last_call = Some(crate::supervisor::describe_call(name, &args));
+            }
             EventKind::RunEnded => {
                 summary.end = d["end"].as_str().map(str::to_string);
                 summary.detail = d["detail"].as_str().map(str::to_string);
@@ -253,7 +483,7 @@ pub fn spec() -> ToolSpec {
     ToolSpec {
         name: PARALLEL_TOOL.into(),
         description: format!(
-            "Hand two to {MAX_PARALLEL} independent pieces of work to executors that run at the same time, each in its own copy of the repository. Split as finely as the files allow: more, smaller pieces finish sooner. Write each task as you would for delegate, with its own `owns`; no two tasks own the same file, and each executor can change only the files it owns. When all are done, the changes to each one's own files are applied to the working tree one after another, and you get one report per task saying how it went and whether its changes applied."
+            "Hand two to {MAX_PARALLEL} independent pieces of work to executors that run at the same time, each in its own copy of the repository. Split as finely as the files allow: more, smaller pieces finish sooner. Write each task as you would for delegate, with its own `kind` and `owns`; no two tasks own the same file, and each executor can change only the files it owns. An `outcome` task without `owns` changes nothing and reports. When all are done, the changes to each one's own files are applied to the working tree one after another, and you get one report per task saying how it went and whether its changes applied."
         ),
         parameters: json!({
             "type": "object",
@@ -266,25 +496,93 @@ pub fn spec() -> ToolSpec {
                         "type": "object",
                         "properties": {
                             "task": {"type": "string", "description": "What this executor does, in a line."},
-                            "owns": {"type": "array", "items": {"type": "string"}, "description": "The few files or folders, relative to the working directory, that only this executor changes. No two tasks may overlap."},
-                            "detail": {"type": "string", "description": "Its briefing, as for a new colleague: why this work exists, how it connects to the other areas (what it uses and what uses it), the conventions to follow, and what to avoid."},
-                            "actions": {"type": "array", "items": {"type": "string"}, "description": "Its plan: two to eight concrete changes in order, each naming the file and the function, type, or section, and exactly what to add or change. Shown to the person as the executor's plan."},
-                            "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that must exit 0 for this piece to count as done."},
+                            "kind": {"type": "string", "enum": ["edit", "outcome"], "description": "As for delegate. edit, the default: you know the changes, and `actions` names each one exactly. outcome: the cause or the fix is still to be found, and `actions` says what to establish."},
+                            "owns": {"type": "array", "items": {"type": "string"}, "description": "The few files or folders, relative to the working directory, that only this executor changes. No two tasks may overlap. Left out for an outcome task that only reports."},
+                            "detail": {"type": "string", "description": "For an edit, its briefing, as for a new colleague: why this work exists, how it connects to the other areas (what it uses and what uses it), the conventions to follow, and what to avoid. For an outcome, the symptom, what is known, and what is ruled out."},
+                            "actions": {"type": "array", "items": {"type": "string"}, "description": "Its plan. For an edit, two to eight concrete changes in order, each naming the file and the function, type, or section, and exactly what to add or change. For an outcome, one to eight things to find out or make true. Shown to the person as the executor's plan."},
+                            "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that must exit 0 for this piece to count as done. Left out for an outcome task that only reports."},
                             "step": {"type": "integer", "description": "The phase of your plan this is part of, counted from 1. Several tasks may share a phase."},
                             "max_steps": {"type": "integer", "description": "Only to let a large piece run longer than the configured number of steps before you check in on it. It cannot give fewer: a smaller number is raised to the configured one. Usually left out."}
                         },
                         "required": []
                     }
-                }
+                },
+                "background": background_property()
             },
             "required": ["tasks"]
         }),
     }
 }
 
+/// The argument that makes a handoff a background job.
+fn background_property() -> Value {
+    json!({"type": "boolean", "description": format!("Return at once with a job id while the work goes on, for work that takes long while you have something else to do. Get its report and its changes later with {COLLECT_TOOL}. It never has the screen.")})
+}
+
+/// Whether a handoff's arguments ask for the background: the call itself does, or one of
+/// its tasks does. They go out as one job, so one that must not be waited for takes the
+/// others along.
+pub fn in_background(args: &Value) -> bool {
+    args["background"] == true
+        || args["tasks"]
+            .as_array()
+            .is_some_and(|tasks| tasks.iter().any(|t| t["background"] == true))
+}
+
+/// The tools for background jobs. `specs` holds the planner's other tools, of which
+/// `delegate` is offered the background too.
+pub fn offer_background(specs: &mut Vec<ToolSpec>) {
+    for spec in specs.iter_mut() {
+        if spec.name == delegate::DELEGATE_TOOL
+            && let Some(properties) = spec.parameters["properties"].as_object_mut()
+        {
+            properties.insert("background".into(), background_property());
+        }
+    }
+    let job = json!({"type": "string", "description": "The job's id, such as job-3. May be left out when only one is not collected yet."});
+    specs.push(ToolSpec {
+        name: STATUS_TOOL.into(),
+        description: "See how your background jobs are doing: which executors still work, what each did last, and which jobs have ended and wait to be collected. It returns at once.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {"job": job},
+            "additionalProperties": false
+        }),
+    });
+    specs.push(ToolSpec {
+        name: COLLECT_TOOL.into(),
+        description: "Get a background job's report and put its changes in the working tree. While its executors still work it only says so, unless you ask it to wait. Collecting a job again gives the same report and changes nothing.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "job": job,
+                "wait": {"type": "boolean", "description": "Wait until the job has ended. Use it when you have nothing else to do meanwhile."},
+                "stop": {"type": "boolean", "description": "Stop the job's executors first, when their work is no longer needed or goes wrong. What they changed in their own files so far is kept."}
+            },
+            "additionalProperties": false
+        }),
+    });
+}
+
+/// What the planner is told about working in the background.
+pub fn background_prompt() -> String {
+    format!(
+        "## Work in the background\n\
+         A handoff normally makes you wait for its report. With `background: true`, {} and {PARALLEL_TOOL} return at once with a job id, and the executors work on while you review evidence, plan, and hand out the next pieces. Use it for work that takes long, such as a long test, when you have something useful to do meanwhile.\n\
+         - {STATUS_TOOL}: how your jobs are doing. It never waits, so do not call it over and over.\n\
+         - {COLLECT_TOOL}: a job's report, and its changes put in the working tree. It waits for a job that still works only with `wait: true`; use that once nothing else is left to do.\n\
+         Each {} call with `background: true` is a job of its own, and one {PARALLEL_TOOL} call is one job. A job works on a copy of the tree as it was when you handed it out, so it does not see or test what changes after that. Until you collect it, its changes are not in the working tree, no other handoff may own its files, and you cannot finish. At most {MAX_PARALLEL} executors work at once, those in the background included, and none of those has the screen.",
+        delegate::DELEGATE_TOOL,
+        delegate::DELEGATE_TOOL
+    )
+}
+
 /// What an executor working side by side is told about its area. It goes after its
 /// plan, as a lone executor's area does, so the plan comes first in what it reads.
 pub fn area_text(owns: &[String]) -> String {
+    if owns.is_empty() {
+        return "You own no files. Other executors may be changing the project at the same time, and you work in a copy of your own, of which nothing is merged: what counts is your report.".into();
+    }
     format!(
         "You own only these files and folders: {}. Other executors are working on the rest of the project at the same time, so do not change anything outside them. If the task needs a change elsewhere, say so in your report instead.",
         owns.join(", ")
@@ -312,25 +610,15 @@ pub fn parse_parallel(args: &Value, plan_len: usize) -> Result<Vec<DelegateArgs>
     let mut asks = Vec::new();
     let mut claims: Vec<(usize, String, String)> = Vec::new();
     for (i, item) in items.iter().enumerate() {
-        let mut ask = delegate::parse_delegate(item, plan_len)
+        let ask = delegate::parse_delegate(item, plan_len)
             .map_err(|message| format!("task {}: {message}", i + 1))?;
-        let owns: Vec<String> = item
-            .get("owns")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if owns.is_empty() {
+        if ask.owns.is_empty() && !ask.report_only {
             return Err(format!(
-                "task {}: give `owns`, the files or folders only this task may change, so the tasks cannot collide",
+                "task {}: give `owns`, the files or folders only this task may change, so the tasks cannot collide, or set `kind` to \"outcome\" when it should only find something out and report",
                 i + 1
             ));
         }
-        for path in &owns {
+        for path in &ask.owns {
             let key = claim_key(path).ok_or_else(|| {
                 format!(
                     "task {}: `{path}` is not a file or folder inside the working directory; name the parts this task changes",
@@ -349,7 +637,6 @@ pub fn parse_parallel(args: &Value, plan_len: usize) -> Result<Vec<DelegateArgs>
             }
             claims.push((i, path.clone(), key));
         }
-        ask.owns = owns;
         asks.push(ask);
     }
     Ok(asks)
@@ -452,6 +739,24 @@ mod tests {
             let t = json!({"tasks": [task(bad), task(json!(["b"]))]});
             assert!(parse_parallel(&t, 0).is_err());
         }
+    }
+
+    #[test]
+    fn a_task_that_only_reports_needs_no_files_of_its_own() {
+        let find = json!({"task": "Find the leak in a.cpp", "kind": "outcome"});
+        let two = json!({"tasks": [find, {"task": "Write b.txt", "owns": ["b.txt"]}]});
+        let asks = parse_parallel(&two, 0).unwrap();
+        assert!(asks[0].report_only && asks[0].owns.is_empty());
+        assert!(!asks[1].report_only);
+        // An edit without files is told both ways to put it right.
+        let edit = json!({"tasks": [{"task": "Fix it"}, find]});
+        let said = parse_parallel(&edit, 0).unwrap_err();
+        assert!(
+            said.contains("task 1: give `owns`") && said.contains("\"outcome\""),
+            "{said}"
+        );
+        let task = &spec().parameters["properties"]["tasks"]["items"]["properties"];
+        assert_eq!(task["kind"]["enum"], json!(["edit", "outcome"]));
     }
 
     #[test]
@@ -595,6 +900,74 @@ mod tests {
         assert_eq!(summary.tokens.input, 10);
         assert_eq!(summary.asked, 1);
         assert!(!ChildSummary::from_events(&events[..3]).done());
+    }
+
+    #[test]
+    fn jobs_are_read_back_from_the_log() {
+        let job = Job {
+            id: "job-2".into(),
+            step: 4,
+            started_ms: 9,
+            base: "abc".into(),
+            executors: vec![JobExecutor {
+                number: 2,
+                events: Some(PathBuf::from("x2/events.jsonl")),
+                error: None,
+            }],
+            ..Job::default()
+        };
+        let delegation = Delegation {
+            number: 2,
+            run_id: "r-x2".into(),
+            ..Delegation::default()
+        };
+        let ended = Delegation {
+            outcome: Some("finished".into()),
+            ..delegation.clone()
+        };
+        let events: Vec<Event> = [
+            json!({"action": JOB_STARTED, "job": job, "delegations": [delegation]}),
+            json!({"action": JOB_ENDED, "job": "job-2", "report": "done", "delegations": [ended]}),
+            json!({"action": JOB_COLLECTED, "job": "job-2"}),
+            json!({"action": JOB_ENDED, "job": "job-9"}),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(seq, data)| Event {
+            seq: seq as u64,
+            at_ms: 0,
+            kind: EventKind::Memory,
+            data,
+        })
+        .collect();
+        let read = |events: &[Event], mut jobs: Vec<Job>| {
+            let mut handed = Vec::new();
+            for event in events {
+                note_job(&mut jobs, &mut handed, event);
+            }
+            (jobs, handed)
+        };
+        let (jobs, handed) = read(&events[..1], Vec::new());
+        assert_eq!(jobs, vec![job.clone()]);
+        assert_eq!(handed, vec![delegation]);
+        let (jobs, handed) = read(&events, Vec::new());
+        assert_eq!(handed, vec![ended]);
+        assert_eq!((jobs[0].ended_seq, jobs[0].collected), (Some(1), true));
+        // A job the run state already knows is brought up to date, not listed twice.
+        let (jobs, _) = read(&events[..2], vec![job]);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!((jobs[0].ended_seq, jobs[0].collected), (Some(1), false));
+    }
+
+    #[test]
+    fn the_background_is_asked_for_by_the_call_or_by_one_of_its_tasks() {
+        assert!(in_background(&json!({"task": "a", "background": true})));
+        assert!(!in_background(&json!({"task": "a"})));
+        let tasks = |a: bool, b: bool| json!({"tasks": [{"background": a}, {"background": b}]});
+        assert!(in_background(&tasks(true, true)));
+        assert!(in_background(&tasks(true, false)));
+        assert!(!in_background(&tasks(false, false)));
+        assert!(!in_background(&json!({"tasks": []})));
     }
 
     #[test]

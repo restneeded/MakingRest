@@ -1,15 +1,12 @@
 //! Starts a planner's executors as `makingrest run` processes of their own, so several
 //! can work at once with `delegate_parallel`.
 
-use makingrest_core::parallel::{ExecutorLaunch, ExecutorProcess, Launcher};
+use makingrest_core::parallel::{ExecutorLaunch, ExecutorProcess, Launcher, STOP_GRACE};
 use makingrest_core::paths;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
-
-/// How long an executor asked to stop gets before its process is ended.
-const STOP_GRACE: Duration = Duration::from_secs(20);
+use std::time::Instant;
 
 pub struct ProcessLauncher {
     pub state_dir: PathBuf,

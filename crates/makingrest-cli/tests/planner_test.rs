@@ -315,3 +315,192 @@ fn a_stopped_run_resumes_with_the_executor_it_was_changed_to() {
     );
     assert!(!unknown.status.success());
 }
+
+/// The planner's run id, beside the runs of executors in processes of their own.
+fn planner_run_id(state: &Path) -> String {
+    fs::read_dir(state.join("runs"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .find(|id| !id.contains("-x"))
+        .expect("the planner has a run folder")
+}
+
+/// Writes the scripts of a planner that has a.txt made in the background, with `rest`
+/// after the handoff, and of an executor that takes `secs` seconds over it. Returns the
+/// arguments of the run.
+fn background_run(scripts: &Path, work: &Path, rest: &[Value], secs: u32) -> Vec<String> {
+    let mut steps = vec![
+        call(
+            "update_plan",
+            json!({"steps": [{"title": "Make a.txt", "owns": ["a.txt"], "checks": [exists_check("a.txt")]}]}),
+        ),
+        call("delegate", {
+            let mut args = handoff("a");
+            args["background"] = json!(true);
+            args
+        }),
+    ];
+    steps.extend_from_slice(rest);
+    let sleep = if cfg!(windows) {
+        format!("Start-Sleep -Seconds {secs}")
+    } else {
+        format!("sleep {secs}")
+    };
+    let executor = json!([
+        call("shell", json!({"command": sleep})),
+        call("write_file", json!({"path": "a.txt", "content": "a"})),
+        call("finish", json!({"summary": "made a.txt"})),
+    ]);
+    let spec = |name: &str, script: &Value| {
+        let path = scripts.join(name);
+        fs::write(&path, script.to_string()).unwrap();
+        format!("fake:{}", path.display())
+    };
+    let work = work.to_str().unwrap().to_string();
+    vec![
+        "run".into(),
+        "--goal".into(),
+        "make a.txt".into(),
+        "--model".into(),
+        spec("planner.json", &Value::Array(steps)),
+        "--executor".into(),
+        spec("executor.json", &executor),
+        "--verify".into(),
+        exists_check("a.txt"),
+        "--workdir".into(),
+        work,
+    ]
+}
+
+fn collect(args: Value) -> Value {
+    call("delegate_collect", args)
+}
+
+#[test]
+fn an_executor_works_in_the_background_while_the_planner_goes_on() {
+    let work = tempfile::tempdir().unwrap();
+    let scripts = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let finish = call("finish", json!({"summary": "a.txt is there"}));
+    let args = background_run(
+        scripts.path(),
+        work.path(),
+        &[
+            call("delegate_status", json!({})),
+            finish.clone(),
+            collect(json!({"wait": true})),
+            finish,
+            audit_passes(),
+        ],
+        3,
+    );
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = makingrest(&args, state.path());
+    assert!(out.status.success(), "{}", shown(&out));
+    assert_eq!(fs::read_to_string(work.path().join("a.txt")).unwrap(), "a");
+
+    let run = state.path().join("runs").join(planner_run_id(state.path()));
+    let events = makingrest_core::eventlog::read_events(&run.join("events.jsonl")).unwrap();
+    let result = |name: &str| {
+        let found = events
+            .iter()
+            .find(|e| e.data["name"] == name && e.data["content"].is_string());
+        let found = found.unwrap_or_else(|| panic!("no result of {name}: {}", shown(&out)));
+        (
+            found.seq,
+            found.data["content"].as_str().unwrap().to_string(),
+        )
+    };
+    let status = result("delegate_status").1;
+    assert!(status.contains("job-1: still working"), "{status}");
+    let refused = result("finish").1;
+    assert!(refused.contains("job-1 is still working"), "{refused}");
+    // The planner had gone on before the executor made the file.
+    let wrote = events
+        .iter()
+        .find(|e| e.data["data"]["name"] == "write_file")
+        .unwrap();
+    assert!(result("finish").0 < wrote.seq);
+    let report = result("delegate_collect").1;
+    assert!(
+        report.contains("Executor run 1 ended as verified"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_killed_planner_finds_its_background_executor_at_work_when_it_is_resumed() {
+    let work = tempfile::tempdir().unwrap();
+    let scripts = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let wait = collect(json!({"wait": true}));
+    let args = background_run(
+        scripts.path(),
+        work.path(),
+        &[
+            // The kill cuts this one off, and the resumed planner goes on after it.
+            wait.clone(),
+            wait,
+            call("finish", json!({"summary": "a.txt is there"})),
+            audit_passes(),
+        ],
+        8,
+    );
+    let mut planner = Command::new(env!("CARGO_BIN_EXE_makingrest"))
+        .args(&args)
+        .arg("--state-dir")
+        .arg(state.path())
+        .env_remove("MAKINGREST_CONFIG")
+        .env_remove("MAKINGREST_HOME")
+        .env_remove("MAKINGREST_WB")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // Until the planner waits and the executor is at its slow command.
+    let logged = |id: &str, what: &str| {
+        let path = state.path().join("runs").join(id).join("events.jsonl");
+        fs::read_to_string(path).is_ok_and(|text| text.contains(what))
+    };
+    let started = std::time::Instant::now();
+    let id = loop {
+        assert!(
+            started.elapsed().as_secs() < 60,
+            "the executor never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if !state.path().join("runs").is_dir() {
+            continue;
+        }
+        let Some(id) = fs::read_dir(state.path().join("runs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .find(|id| !id.contains("-x"))
+        else {
+            continue;
+        };
+        if logged(&id, "\"delegate_collect\"") && logged(&format!("{id}-x1"), "\"tool_call\"") {
+            break id;
+        }
+    };
+    planner.kill().unwrap();
+    planner.wait().unwrap();
+    let child = state.path().join("runs").join(format!("{id}-x1"));
+    assert!(
+        makingrest_core::inbox::is_live(&child),
+        "the executor outlives its planner"
+    );
+    assert!(!work.path().join("a.txt").exists());
+
+    let resumed = makingrest(&["resume", "--run", &id], state.path());
+    assert!(resumed.status.success(), "{}", shown(&resumed));
+    assert_eq!(fs::read_to_string(work.path().join("a.txt")).unwrap(), "a");
+    // The executor it had was followed to its end: its whole log is there once, and no
+    // second one was started.
+    let run = state.path().join("runs").join(&id);
+    let events = makingrest_core::eventlog::read_events(&run.join("events.jsonl")).unwrap();
+    let copied = events.iter().filter(|e| e.data["executor"] == 1).count();
+    let own = makingrest_core::eventlog::read_events(&child.join("events.jsonl")).unwrap();
+    assert_eq!(copied, own.len());
+    assert_eq!(fs::read_dir(state.path().join("runs")).unwrap().count(), 2);
+}

@@ -224,13 +224,41 @@ fn process_alive(pid: u32) -> bool {
 /// Whether a process is running this run right now. A run that was killed leaves its file
 /// behind, so the file only counts while it is fresh and its process still exists.
 pub fn is_live(run_dir: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(live_path(run_dir)) else {
-        return false;
-    };
+    live_process(run_dir).is_some()
+}
+
+/// The process that is running this run right now.
+fn live_process(run_dir: &Path) -> Option<u32> {
+    let text = fs::read_to_string(live_path(run_dir)).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
     let at = value["at_ms"].as_u64().unwrap_or(0);
     let pid = value["pid"].as_u64().unwrap_or(0) as u32;
-    now_ms().saturating_sub(at) < STALE_MS && process_alive(pid)
+    (now_ms().saturating_sub(at) < STALE_MS && process_alive(pid)).then_some(pid)
+}
+
+/// Ends the process that is running this run, and what it started. It does nothing when
+/// none is, or when the run is going in this process.
+pub fn end_process(run_dir: &Path) {
+    let Some(pid) = live_process(run_dir).filter(|pid| *pid != std::process::id()) else {
+        return;
+    };
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = std::process::Command::new("taskkill");
+        command
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = std::process::Command::new("kill");
+        command.args(["-KILL", &pid.to_string()]);
+        command
+    };
+    let _ = command.output();
 }
 
 /// Keeps `live.json` fresh while it is alive.
