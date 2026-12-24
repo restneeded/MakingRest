@@ -657,6 +657,37 @@ mod live {
         assert_eq!(status.code(), Some(0));
     }
 
+    /// The probe takes the place of the bundled overlay_host.cpp, which it includes, so that it
+    /// can say which window is in front without touching the desktop's real focus or keys.
+    #[test]
+    #[ignore = "needs the staged clang, sysroot, and ImGui"]
+    fn overlay_hotkeys_only_work_while_the_target_or_the_menu_is_in_use() {
+        let env = Env::new();
+        let dir = env.dir.path().join("focus");
+        std::fs::create_dir_all(&dir).unwrap();
+        let probe =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/overlay_focus_probe.cpp");
+        std::fs::copy(probe, dir.join("overlay_host.cpp")).unwrap();
+        std::fs::copy(menu_fixture("keybinds.json"), dir.join("menu.json")).unwrap();
+        let spec = dir.join("cheat.toml");
+        std::fs::write(
+            &spec,
+            "mode = \"external\"\nsources = [\"overlay_host.cpp\"]\noutput = \"cheat.exe\"\nmenu = \"menu.json\"\n",
+        )
+        .unwrap();
+        let out = dir.join("build");
+        let mut command = env.build_command(&spec, &out);
+        use_staged_toolchain(&env, &mut command);
+        json(&command.output().unwrap());
+        // The limit is far above what the probe needs, and stops one that hangs.
+        let status = run_overlay(&out.join("cheat.exe"), "1200");
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "the probe printed the check that failed"
+        );
+    }
+
     /// The probe prints the check it stopped at. It opens no window.
     #[test]
     #[ignore = "needs the staged clang, sysroot, and ImGui"]

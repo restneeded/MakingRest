@@ -25,6 +25,29 @@ constexpr unsigned kTargetRescanFrames = 60;
 
 std::atomic<bool> g_stop{false};
 
+// What key_state() lets through. It is open whenever no host is running.
+struct KeyScope {
+    bool open = true;
+    bool held[256] = {}; // Pressed while closed and not released since.
+};
+KeyScope g_keys;
+
+// The window that was in front when the menu was last clicked. The overlay never takes the
+// focus, so using the menu leaves that window in front.
+HWND g_menu_clicked_over = nullptr;
+
+// Called every frame. Reading a key also discards a tap made since the last frame, which
+// matters while closed and on the frame that opens again.
+void update_key_scope(bool open) {
+    const bool discard = !open || !g_keys.open;
+    for (int key = 1; key < 256; ++key) {
+        if (discard || g_keys.held[key]) {
+            g_keys.held[key] = (GetAsyncKeyState(key) & 0x8000) != 0;
+        }
+    }
+    g_keys.open = open;
+}
+
 // The module this file is linked into: the EXE, or the DLL for an internal cheat.
 HINSTANCE own_module() { return reinterpret_cast<HINSTANCE>(&__ImageBase); }
 
@@ -37,6 +60,7 @@ void release(T*& object) {
 }
 
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_LBUTTONDOWN) g_menu_clicked_over = GetForegroundWindow();
     if (ImGui_ImplWin32_WndProcHandler(window, message, wparam, lparam)) return 1;
     switch (message) {
     case WM_MOUSEACTIVATE:
@@ -166,6 +190,18 @@ public:
         DWORD pid = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &pid);
         return pid == target_pid_ || pid == GetCurrentProcessId();
+    }
+
+    // Game hotkeys count while the target is in front, and while the menu is in use: from a
+    // click on it until the pointer leaves it or a different window comes to the front.
+    bool takes_game_keys() const {
+        if (!target_pid_) return true;
+        if (click_through_) g_menu_clicked_over = nullptr;
+        const HWND front = GetForegroundWindow();
+        if (!front) return false;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(front, &pid);
+        return pid == target_pid_ || front == window_ || front == g_menu_clicked_over;
     }
 
     // Keeps the overlay over the target's client area and hides it while there is none.
@@ -399,6 +435,7 @@ int run_loop(const Options& options, FrameFn frame, void* context) {
             if (exit) break;
             makingrest_overlay_menu_visible() = !makingrest_overlay_menu_visible();
         }
+        update_key_scope(host.takes_game_keys());
         host.follow_target();
         host.begin_frame();
         frame(context);
@@ -411,9 +448,16 @@ int run_loop(const Options& options, FrameFn frame, void* context) {
 
 void request_stop() { g_stop = true; }
 
+SHORT key_state(int key) {
+    if (key <= 0 || key >= 256 || !g_keys.open || g_keys.held[key]) return 0;
+    return GetAsyncKeyState(key);
+}
+
 int run_host(const Options& options, FrameFn frame, void* context) {
     const int result = run_loop(options, frame, context);
     g_stop = false;
+    g_keys = {};
+    g_menu_clicked_over = nullptr;
     return result;
 }
 
