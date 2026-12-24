@@ -50,13 +50,25 @@ impl Snapshot {
         let text = serde_json::to_string(self).map_err(|e| {
             TypedFailure::new("SnapshotWriteFailed", e.to_string(), "report this as a bug")
         })?;
-        std::fs::write(path, text).map_err(|e| {
-            TypedFailure::new(
+        // Written beside the target then renamed, so a failed save keeps the old snapshot.
+        let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, text) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(TypedFailure::new(
                 "SnapshotWriteFailed",
-                format!("could not write {}: {e}", path.display()),
+                format!("could not write {}: {e}", tmp.display()),
                 "check the workbench folder is writable",
-            )
-        })
+            ));
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(TypedFailure::new(
+                "SnapshotWriteFailed",
+                format!("could not replace {}: {e}", path.display()),
+                "close anything holding the snapshot and try again",
+            ));
+        }
+        Ok(())
     }
 
     pub fn load(path: &Path) -> WbResult<Self> {
@@ -240,7 +252,8 @@ pub struct DiffResult {
 
 /// Compares every region present in both snapshots at the same base. Aligned 4-byte
 /// values are filtered by integer delta, float epsilon, and pointer shape.
-pub fn diff(before: &Snapshot, after: &Snapshot, filter: &DiffFilter) -> DiffResult {
+pub fn diff(before: &Snapshot, after: &Snapshot, filter: &DiffFilter) -> WbResult<DiffResult> {
+    ensure_compatible(before, after)?;
     let module_filter = filter.module.as_deref().map(|s| s.to_ascii_lowercase());
     let mut changes = Vec::new();
     let mut regions_scanned = 0usize;
@@ -323,13 +336,47 @@ pub fn diff(before: &Snapshot, after: &Snapshot, filter: &DiffFilter) -> DiffRes
     } else {
         None
     };
-    DiffResult {
+    Ok(DiffResult {
         changes,
         regions_scanned,
         bytes_compared,
         addresses_scanned,
         no_change,
+    })
+}
+
+fn ensure_compatible(before: &Snapshot, after: &Snapshot) -> WbResult<()> {
+    if before.schema != SNAPSHOT_SCHEMA || after.schema != SNAPSHOT_SCHEMA {
+        return Err(TypedFailure::new(
+            "SnapshotSchemaMismatch",
+            format!(
+                "snapshot schemas {} and {} are not supported; expected {}",
+                before.schema, after.schema, SNAPSHOT_SCHEMA
+            ),
+            "recapture both snapshots with this version of MakingRest",
+        ));
     }
+    if before.pid != after.pid || before.binary_id != after.binary_id {
+        return Err(TypedFailure::new(
+            "SnapshotTargetMismatch",
+            format!(
+                "snapshots `{}` and `{}` come from different targets",
+                before.tag, after.tag
+            ),
+            "diff snapshots captured from the same process and binary",
+        ));
+    }
+    if before.modules != after.modules {
+        return Err(TypedFailure::new(
+            "SnapshotModuleMismatch",
+            format!(
+                "snapshots `{}` and `{}` have different loaded modules",
+                before.tag, after.tag
+            ),
+            "recapture both snapshots with the same module layout",
+        ));
+    }
+    Ok(())
 }
 
 fn looks_like_pointer(old: &[u8], new: &[u8], off: usize, len: usize) -> bool {

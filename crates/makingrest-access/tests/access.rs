@@ -88,7 +88,7 @@ fn snapshot_diff_finds_a_changed_integer_with_module_rva() {
     // The game changes health 100 -> 85.
     data.lock().unwrap()[16..20].copy_from_slice(&85u32.to_le_bytes());
     let after = snapshot(&root, "after", Some("abc".into()), None, 1024, 4096).unwrap();
-    let result = diff(&before, &after, &DiffFilter::default());
+    let result = diff(&before, &after, &DiffFilter::default()).unwrap();
     let change = result
         .changes
         .iter()
@@ -103,8 +103,8 @@ fn snapshot_diff_finds_a_changed_integer_with_module_rva() {
     assert_eq!(result.regions_scanned, 1);
 
     // Identical snapshots return an explicit NoChange, not a false candidate.
-    let again = snapshot(&root, "again", None, None, 1024, 4096).unwrap();
-    let same = diff(&after, &again, &DiffFilter::default());
+    let again = snapshot(&root, "again", Some("abc".into()), None, 1024, 4096).unwrap();
+    let same = diff(&after, &again, &DiffFilter::default()).unwrap();
     assert!(same.changes.is_empty());
     let no_change = same.no_change.unwrap();
     assert_eq!(no_change.regions_scanned, 1);
@@ -136,6 +136,16 @@ fn snapshot_can_be_limited_to_one_module() {
     snap.save(&path).unwrap();
     let loaded = Snapshot::load(&path).unwrap();
     assert_eq!(loaded, snap);
+    // Saving over an existing snapshot replaces it and leaves no temporary file.
+    snap.save(&path).unwrap();
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    // A save that cannot replace its target cleans up after itself.
+    let blocked = dir.path().join("blocked.json");
+    std::fs::create_dir(&blocked).unwrap();
+    let err = snap.save(&blocked).unwrap_err();
+    assert_eq!(err.code, "SnapshotWriteFailed");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
 #[test]
@@ -153,13 +163,49 @@ fn snapshot_bytes_survive_a_diff_through_disk() {
     let path = dir.path().join("before.json");
     before.save(&path).unwrap();
     let loaded = Snapshot::load(&path).unwrap();
-    let result = diff(&loaded, &after, &DiffFilter::default());
+    let result = diff(&loaded, &after, &DiffFilter::default()).unwrap();
     assert!(
         result
             .changes
             .iter()
             .any(|c| c.address == 0x3008 && c.new == 7)
     );
+}
+
+#[test]
+fn snapshot_diff_rejects_cross_target_schema_and_module_identity() {
+    let root = FakeRoot {
+        base: 0x3000,
+        data: Arc::new(Mutex::new(vec![0u8; 32])),
+        modules: vec![ModuleInfo {
+            name: "game.exe".into(),
+            base: 0x3000,
+            size: 0x20,
+            path: "game.exe".into(),
+        }],
+    };
+    let before = snapshot(&root, "before", Some("abc".into()), None, 1024, 4096).unwrap();
+
+    let mut other_pid = before.clone();
+    other_pid.tag = "other-pid".into();
+    other_pid.pid += 1;
+    let err = diff(&before, &other_pid, &DiffFilter::default()).unwrap_err();
+    assert_eq!(err.code, "SnapshotTargetMismatch");
+
+    let mut other_binary = before.clone();
+    other_binary.binary_id = Some("def".into());
+    let err = diff(&before, &other_binary, &DiffFilter::default()).unwrap_err();
+    assert_eq!(err.code, "SnapshotTargetMismatch");
+
+    let mut other_schema = before.clone();
+    other_schema.schema += 1;
+    let err = diff(&before, &other_schema, &DiffFilter::default()).unwrap_err();
+    assert_eq!(err.code, "SnapshotSchemaMismatch");
+
+    let mut other_module = before.clone();
+    other_module.modules[0].base += 0x1000;
+    let err = diff(&before, &other_module, &DiffFilter::default()).unwrap_err();
+    assert_eq!(err.code, "SnapshotModuleMismatch");
 }
 
 struct MockDriverIo {

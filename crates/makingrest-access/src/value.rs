@@ -121,7 +121,11 @@ pub fn decode(ty: ValueType, bytes: &[u8]) -> WbResult<DecodedValue> {
 /// Encodes a text value as `ty` for `mem write`. Integers accept decimal or `0x` hex;
 /// signed types accept a leading `-`; bytes take hex; strings add the terminator.
 pub fn encode(ty: ValueType, text: &str) -> WbResult<Vec<u8>> {
-    let t = text.trim();
+    let t = if matches!(ty, ValueType::CStr | ValueType::WStr) {
+        text
+    } else {
+        text.trim()
+    };
     let invalid = |msg: String| {
         TypedFailure::invalid_argument(
             msg,
@@ -192,12 +196,11 @@ fn parse_unsigned(text: &str, max: u64) -> Option<u64> {
 fn parse_signed(text: &str, min: i64, max: i64) -> Option<i64> {
     let t = text.trim();
     let parsed = if let Some(rest) = t.strip_prefix('-') {
-        parse_u64_any(rest)
-            .ok()
-            .and_then(|v| i64::try_from(v).ok().map(|v| -v))
+        parse_u64_any(rest).ok().map(|v| -(v as i128))
     } else {
-        parse_u64_any(t).ok().and_then(|v| i64::try_from(v).ok())
+        parse_u64_any(t).ok().map(|v| v as i128)
     }?;
+    let parsed = i64::try_from(parsed).ok()?;
     (parsed >= min && parsed <= max).then_some(parsed)
 }
 
@@ -262,6 +265,30 @@ mod tests {
         let w = decode(ValueType::WStr, &wide).unwrap();
         assert_eq!(w.value, json!("hi"));
         assert_eq!(decode(ValueType::WStr, &wide).unwrap().bytes_read, 6);
+    }
+
+    #[test]
+    fn signed_boundaries_encode_and_decode() {
+        for value in [i64::MIN, i64::MAX] {
+            let encoded = encode(ValueType::I64, &value.to_string()).unwrap();
+            assert_eq!(encoded, value.to_le_bytes());
+            assert_eq!(
+                decode(ValueType::I64, &encoded).unwrap().value,
+                json!(value)
+            );
+        }
+        assert!(encode(ValueType::I64, "-9223372036854775809").is_err());
+        assert!(encode(ValueType::I64, "9223372036854775808").is_err());
+    }
+
+    #[test]
+    fn strings_preserve_intentional_surrounding_whitespace() {
+        let text = " \t padded value \r\n";
+        for ty in [ValueType::CStr, ValueType::WStr] {
+            let encoded = encode(ty, text).unwrap();
+            let decoded = decode(ty, &encoded).unwrap();
+            assert_eq!(decoded.value, json!(text));
+        }
     }
 
     #[test]

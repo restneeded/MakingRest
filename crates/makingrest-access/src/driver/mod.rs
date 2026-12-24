@@ -59,7 +59,7 @@ impl DriverRoot {
 
     /// Opens the configured device, optionally starting the service. Windows only.
     pub fn open(pid: u32, config: &DriverConfig) -> WbResult<Self> {
-        let io = acquire_device(config)?;
+        let io = acquire_device(config, pid)?;
         Ok(Self { io, pid })
     }
 
@@ -69,16 +69,16 @@ impl DriverRoot {
 }
 
 #[cfg(windows)]
-fn acquire_device(config: &DriverConfig) -> WbResult<Box<dyn DriverIo>> {
+fn acquire_device(config: &DriverConfig, pid: u32) -> WbResult<Box<dyn DriverIo>> {
     if config.start {
         service::ensure_running(&config.service)?;
     }
-    let device = ioctl::DeviceIo::open(&config.device, config.service.clone())?;
+    let device = ioctl::DeviceIo::open(&config.device, config.service.clone(), pid)?;
     Ok(Box::new(device))
 }
 
 #[cfg(not(windows))]
-fn acquire_device(_config: &DriverConfig) -> WbResult<Box<dyn DriverIo>> {
+fn acquire_device(_config: &DriverConfig, _pid: u32) -> WbResult<Box<dyn DriverIo>> {
     Err(TypedFailure::unsupported(
         "the driver root is built for Windows",
         "use --root process or --root ce on this platform",
