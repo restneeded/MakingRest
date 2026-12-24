@@ -16,8 +16,8 @@ mod router;
 pub mod spill;
 
 pub use analysis::{
-    Analysis, AnalysisTimeouts, DecompileRequest, DirectAnalysis, GhidraAnalysis, LocalAnalysis,
-    TraceRequest, dotnet_target,
+    Analysis, DecompileRequest, DirectAnalysis, GhidraAnalysis, LocalAnalysis, TraceRequest,
+    dotnet_target,
 };
 pub use backends::AnalysisTools;
 pub use dotnet::{DotnetAnalysis, DotnetIndex};
@@ -73,14 +73,6 @@ impl ReConfig {
             run_id: None,
             memory_db: None,
             log_dirs: Vec::new(),
-        }
-    }
-
-    pub fn timeouts(&self) -> AnalysisTimeouts {
-        AnalysisTimeouts {
-            open: self.open_timeout,
-            call: self.call_timeout,
-            decompile: self.decompile_timeout,
         }
     }
 }

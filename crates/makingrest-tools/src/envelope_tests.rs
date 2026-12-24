@@ -739,6 +739,35 @@ fn reverse_engineering_errors_are_envelopes() {
     assert_eq!(missing, ["re_crash_logs"], "it has no errors of its own");
 }
 
+/// The built-in engine, not a stand-in, turns down work once the run is stopped.
+#[cfg(feature = "re")]
+#[test]
+fn the_analysis_engine_reports_a_stopped_run_as_cancelled() {
+    use crate::re::{ReConfig, ReToolkit};
+    let (dir, mut ctx) = folder();
+    fs::write(dir.path().join("a.txt"), "plain words\n").unwrap();
+    let mut cfg = ReConfig::new(dir.path().join("scratch"));
+    cfg.cache_dir = dir.path().join("cache");
+    let tools = Toolbox::standard().with_re(std::sync::Arc::new(ReToolkit::new(cfg)));
+    let strings = json!({"path": "a.txt", "view": "strings"});
+    let result = tools.call(&ctx, "re_inspect", &strings.to_string());
+    assert!(result.ok, "{}", result.content);
+    ctx.cancel = Some(Cancel::new(|| true));
+    refuse(
+        &tools,
+        &ctx,
+        vec![
+            ("re_inspect", strings, "Cancelled", false),
+            (
+                "re_search",
+                json!({"path": "a.txt", "kind": "strings", "query": "words"}),
+                "Cancelled",
+                false,
+            ),
+        ],
+    );
+}
+
 /// The run's stop reaches an analysis that is already under way, and comes back as an
 /// envelope. The engine is a stand-in that asks about the stop a few times as it works.
 #[cfg(feature = "re")]

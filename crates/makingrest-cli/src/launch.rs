@@ -133,7 +133,10 @@ fn arguments(
         args.push("--game-dir".into());
         args.push(dir.clone().into_os_string());
     }
-    if let Some(template) = &launch.menu_template {
+    if let Some(template) = &launch.menu_template_snapshot {
+        args.push("--menu-template".into());
+        args.push(template.clone().into_os_string());
+    } else if let Some(template) = &launch.menu_template {
         args.push("--menu-template".into());
         args.push(template.clone().into());
     }
@@ -244,6 +247,7 @@ mod tests {
             game_id: Some("game-1".into()),
             game_dir: Some(PathBuf::from("D:/Games/Demo")),
             menu_template: Some("default".into()),
+            menu_template_snapshot: Some(PathBuf::from("runs/planner/workbench/menu.json")),
             profile: Some(makingrest_wbcore::resolve(
                 &makingrest_wbcore::ProfileInputs {
                     mode: makingrest_wbcore::Mode::Dma,
@@ -279,7 +283,7 @@ mod tests {
         assert_eq!(after("--mode"), "dma");
         assert_eq!(after("--game"), "game-1");
         assert_eq!(after("--game-dir"), "D:/Games/Demo");
-        assert_eq!(after("--menu-template"), "default");
+        assert_eq!(after("--menu-template"), "runs/planner/workbench/menu.json");
         assert!(args.contains(&"--workbench-profile".to_string()));
         assert!(!args.contains(&"--no-workbench".to_string()));
         assert!(!args.contains(&"--re".to_string()));

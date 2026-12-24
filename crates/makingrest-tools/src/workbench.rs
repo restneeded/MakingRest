@@ -262,20 +262,16 @@ pub fn split_command(line: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
-/// The tool description for one profile: allowed command families plus the mode and
-/// engine recipes.
+/// The tool description: the mode's allowed command families and how to use them. What is
+/// learned about the target (engine, kind, anti-cheat) is left to the system prompt and
+/// the profile notes, so the tool list, which comes first in the provider's prompt cache,
+/// stays the same when the target is detected, on resume, and across executors.
 pub fn describe(profile: &ToolProfile) -> String {
     let mut text = format!(
-        "Build a working cheat: inspect the target, discover offsets on local game binaries, build, launch, and verify. Do not use web research for this helper or current offsets. Run one bundled workbench helper command (makingrest-wb.exe) for this run's profile: {} mode, {} engine, {} target, anti-cheat {}, {} analysis tools. Argument quoting is shell-like (`\"two words\"` or `'two words'`). Allowed command families: {}. ",
+        "Build a working cheat: inspect the target, discover offsets on local game binaries, build, launch, and verify. Do not use web research for this helper or current offsets. Run one bundled workbench helper command (makingrest-wb.exe) for this run in {} mode. Argument quoting is shell-like (`\"two words\"` or `'two words'`). Allowed command families: {}.",
         profile.mode,
-        profile.engine,
-        profile.target_kind.as_str(),
-        profile.anti_cheat,
-        profile.re_tools.len(),
         profile.helper_commands.join(", "),
     );
-    let notes = profile.notes.join(" ");
-    text.push_str(&clip_chars(&notes, 900));
     text.push_str(" To read code in a local binary, drop the `static` workbench call and call the analysis tool directly: for `static disasm` use `re_decompile` with view `assembly`; for `static xrefs` use `re_decompile` with view `callers`; to check a byte signature use `re_search` with kind `bytes`. Keep `static sig make` only to store a signature in the binary database.");
     text.push_str(" A result over 4K is saved to a file: the reply is then JSON with its `path`, the first 10 `entries`, and the total `count`. Add `--cap 16K` to a command to raise that limit.");
     text.push_str(" Example: `mem scan --type u32 --value 100 --root process`. Use `shell` for files, scripts, and raw helper fallback.");
@@ -627,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn the_description_follows_the_profile() {
+    fn the_description_follows_the_mode_and_not_the_target() {
         let dma = describe(&profile(Mode::Dma));
         assert!(dma.contains("dma mode"), "{dma}");
         assert!(dma.contains("agent"), "{dma}");
@@ -639,16 +635,18 @@ mod tests {
         assert!(external.contains("Do not use web research"), "{external}");
         assert!(external.contains("ce"), "{external}");
         assert!(!external.contains("agent"), "{external}");
-        let dotnet = describe(&resolve(&ProfileInputs {
+        let mut known = resolve(&ProfileInputs {
             mode: Mode::External,
             engine: Some(makingrest_wbcore::EngineFamily::DotNet),
+            anti_cheat: Some(makingrest_wbcore::AntiCheatClass::Kernel),
+            menu_template: true,
+            visual_goal: true,
             ..ProfileInputs::default()
-        }));
-        assert!(dotnet.contains("dotnet"), "{dotnet}");
-        assert!(
-            dotnet.contains("dnSpyEx") || dotnet.contains("C#"),
-            "{dotnet}"
-        );
+        });
+        assert_eq!(describe(&known), external);
+        // A profile stored by an older version names fewer analysis tools.
+        known.re_tools.clear();
+        assert_eq!(describe(&known), external);
     }
 
     #[test]

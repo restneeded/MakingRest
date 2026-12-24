@@ -258,11 +258,10 @@ pub fn resolve(inputs: &ProfileInputs) -> ToolProfile {
         capabilities.insert(Capability::DesktopControl);
     }
 
+    // The model-facing analysis schema is stable across target discovery and resume.
+    // Capabilities still describe the preferred target-specific guidance.
     let re_tools = ALL_RE_TOOLS
         .iter()
-        .filter(|name| {
-            **name != "re_trace" || capabilities.contains(&Capability::AnalysisCallGraph)
-        })
         .map(|name| (*name).to_string())
         .collect();
 
@@ -573,7 +572,7 @@ pub fn update_note(profile: &ToolProfile) -> String {
             "Use re_inspect PE views, re_search, re_decompile (Ghidra C + capstone assembly), and re_trace call graph/path/feature."
         }
         TargetKindHint::DotNet => {
-            "Use re_inspect view=types|native and re_decompile C#/IL by Type.Method; re_trace is not part of this managed target's tool set."
+            "For this managed target, prefer re_inspect view=types|native and re_decompile C#/IL by Type.Method; native analysis remains available for accompanying binaries."
         }
         TargetKindHint::UnityMono => {
             "Inspect Assembly-CSharp.dll through dnSpyEx (view=types|native, re_decompile C#/IL by Type.Method); use dump import --engine unity_mono when a dump is made."
@@ -614,9 +613,11 @@ pub fn update_note(profile: &ToolProfile) -> String {
 /// System-prompt block for this profile: stable, compact, and free of vendor names.
 pub fn prompt_block(profile: &ToolProfile) -> String {
     let mut text = String::from(
-        "Game-cheat workbench. The harness reads targets, analyses binaries, dumps engine classes, compiles, launches the result, and shows the screen; the harness never injects, hooks, or runs inside the game.\n",
+        "Game-cheat workbench. The goal is a working cheat, not research: inspect the target, find offsets/layouts on local game binaries, build, launch, and verify. The harness never injects, hooks, or runs inside the game.\n",
     );
-    text.push_str("- Use the helper through the `workbench` tool or `$env:MAKINGREST_WB` (never look for tools on PATH). Start with `target probe --json`, then `session init` and `db brief`.\n");
+    text.push_str("- Follow this sequence: `target probe --json`, `session init`, `db brief` -> discover offsets with `re_search` kind `bytes`, `static` signatures, or `mem` on local game files -> `build` -> `launch` -> `verify number`. Do not stop at planning or research.\n");
+    text.push_str("- Use the helper through the `workbench` tool or `$env:MAKINGREST_WB` (never look for tools on PATH). Its commands are listed here and in its schema; no `makingrest-wb --help` detour is needed.\n");
+    text.push_str("- Do not use web_search or web_fetch for MakingRest itself, its CLI, or current offsets. Use the local game binaries and saved knowledge first; external offset databases are only a fallback when local discovery fails.\n");
     text.push_str("- Helper commands for this profile: ");
     text.push_str(&profile.helper_commands.join(", "));
     text.push_str(".\n- ");
@@ -630,11 +631,9 @@ pub fn prompt_block(profile: &ToolProfile) -> String {
     text.push_str("- Save every address, signature, struct, and field with its source through the helper; a fact without a source is not knowledge.\n");
     text.push_str("- Read by module+RVA where possible so ASLR and relaunches resolve the same place. Use `mem ptr` for pointer chains and `mem struct` for a layout instead of guessing offsets.\n");
     text.push_str("- Verify numeric results with `makingrest-wb verify number` (it polls the screen), and revert through the configured action if the check fails.\n");
-    text.push_str(&format!(
-        "- Analysis tools for this run ({}): {}.\n",
-        profile.re_tools.len(),
-        profile.re_tools.join(", ")
-    ));
+    text.push_str(
+        "- Native and managed analysis tools remain available throughout the run; target detection narrows guidance, not the offered schema.\n",
+    );
     text
 }
 
@@ -701,8 +700,8 @@ mod tests {
             (None, 9, true, true),
             (Some(EngineFamily::Unknown), 9, true, true),
             (Some(EngineFamily::Custom("native".into())), 9, true, true),
-            (Some(EngineFamily::DotNet), 8, false, false),
-            (Some(EngineFamily::UnityMono), 8, true, false),
+            (Some(EngineFamily::DotNet), 9, false, false),
+            (Some(EngineFamily::UnityMono), 9, true, false),
             (Some(EngineFamily::UnityIl2Cpp), 9, true, true),
             (Some(EngineFamily::Unreal), 9, true, true),
             (Some(EngineFamily::Source), 9, true, true),
@@ -728,10 +727,9 @@ mod tests {
                 "callgraph for {:?}",
                 engine
             );
-            assert_eq!(
+            assert!(
                 p.re_tools.contains(&"re_trace".to_string()),
-                callgraph,
-                "re_trace for {:?}",
+                "stable schema for {:?}",
                 engine
             );
             for base in [
@@ -763,7 +761,7 @@ mod tests {
         i.target_kind = Some(TargetKindHint::DotNet);
         let p = resolve(&i);
         assert_eq!(p.target_kind, TargetKindHint::DotNet);
-        assert_eq!(p.re_tools.len(), 8);
+        assert_eq!(p.re_tools.len(), 9);
 
         // A named engine wins over the target kind.
         let mut i = inputs(Mode::External, Some(EngineFamily::UnityIl2Cpp));
@@ -852,8 +850,8 @@ mod tests {
         assert!(pd.contains("DMA mode"));
         assert!(pe.contains("Unity IL2CPP"));
         assert!(pd.contains("Managed .NET"));
-        assert!(pe.contains("re_trace"));
-        assert!(!pd.contains("re_trace"));
+        assert!(pe.contains("Native and managed analysis tools remain available"));
+        assert!(pd.contains("Native and managed analysis tools remain available"));
         for text in [&pe, &pd] {
             assert!(!text.contains("REA"), "{text}");
             assert!(text.contains("workbench"));

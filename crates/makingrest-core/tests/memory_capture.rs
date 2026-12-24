@@ -6,6 +6,8 @@
 //! to plant an instruction in memory, and a run end reflection that goes through the
 //! validator.
 
+#![cfg(feature = "agent")]
+
 mod support;
 
 use makingrest_core::stuck::StuckConfig;

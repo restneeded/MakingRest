@@ -8,19 +8,33 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-makingrest-goal.workspace = true
+makingrest-goal = { workspace = true, optional = true }
 makingrest-memory.workspace = true
 makingrest-models.workspace = true
-makingrest-tools.workspace = true
-makingrest-control.workspace = true
-makingrest-perception.workspace = true
-makingrest-wbcore.workspace = true
-base64.workspace = true
+makingrest-tools = { workspace = true, optional = true }
+makingrest-control = { workspace = true, optional = true }
+makingrest-perception = { workspace = true, optional = true }
+makingrest-wbcore = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
+sha2 = { workspace = true, optional = true }
 # The Desktop known folder, so a redirected Desktop is found.
 dirs = "7"
+
+[features]
+# Run/event readers and the memory store API stay available on their own. The full agent
+# and supervisor are default-on, preserving the existing core users and their reexports.
+default = ["agent"]
+agent = [
+    "dep:base64",
+    "dep:makingrest-control",
+    "dep:makingrest-goal",
+    "dep:makingrest-perception",
+    "dep:makingrest-tools",
+    "dep:makingrest-wbcore",
+    "dep:sha2",
+]
 
 [dev-dependencies]
 tempfile.workspace = true

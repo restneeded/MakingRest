@@ -4,6 +4,8 @@
 //! both, from the carry block, and a second run on the same project sees the lesson at
 //! its start.
 
+#![cfg(feature = "agent")]
+
 mod support;
 
 use makingrest_core::stuck::StuckConfig;

@@ -6,10 +6,11 @@
 //! eval supply a deterministic fake engine, while runs use `DirectAnalysis`.
 
 use crate::backends::AnalysisTools;
-use crate::dotnet::{DotnetAnalysis, DotnetIndex};
-use crate::probe::{self, Pe};
+use crate::dotnet::DotnetAnalysis;
+use crate::probe::{self};
 use crate::{AnalysisCounters, ReConfig};
 use makingrest_static::ghidra::{GhidraCounters, GhidraIndex, GhidraSession, XrefRow};
+use makingrest_static::pe::{LIST_CAP, PeSection};
 use makingrest_static::{
     self, PeFile, direct_call_xrefs, disasm, find_all, parse_pattern, rip_relative_xrefs, run_die,
 };
@@ -19,14 +20,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Duration;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AnalysisTimeouts {
-    pub open: Duration,
-    pub call: Duration,
-    pub decompile: Duration,
-}
 
 /// A decompile request after the router has parsed its arguments.
 #[derive(Debug, Clone)]
@@ -83,6 +76,14 @@ fn fail(e: TypedFailure) -> String {
     format!("{} ({})", e.message, e.fix)
 }
 
+fn check_cancel(cancel: &dyn Fn() -> bool) -> Result<(), String> {
+    if cancel() {
+        Err("analysis was cancelled".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn hex_num(v: u64) -> String {
     format!("{v:#x}")
 }
@@ -90,7 +91,7 @@ fn hex_num(v: u64) -> String {
 /// The managed assembly for a target: the file itself when it is a .NET PE, or Unity
 /// Mono's `Assembly-CSharp.dll` beside the game executable.
 pub fn dotnet_target(path: &Path) -> Option<PathBuf> {
-    if let Ok(pe) = Pe::open(path)
+    if let Ok(pe) = PeFile::open(path)
         && pe.is_dotnet()
     {
         return Some(path.to_path_buf());
@@ -121,7 +122,7 @@ fn parse_hex_text(text: &str) -> Option<u64> {
     u64::from_str_radix(digits, 16).ok()
 }
 
-fn normalize_rva(pe: &Pe, address: u64) -> u64 {
+fn normalize_rva(pe: &PeFile, address: u64) -> u64 {
     if address >= pe.image_base {
         let rva = address - pe.image_base;
         if rva == pe.entry_rva as u64 || pe.sections.iter().any(|s| s.contains_rva(rva)) {
@@ -131,7 +132,7 @@ fn normalize_rva(pe: &Pe, address: u64) -> u64 {
     address
 }
 
-fn resolve_target_rva(pe: &Pe, text: &str, index: Option<&GhidraIndex>) -> Result<u64, String> {
+fn resolve_target_rva(pe: &PeFile, text: &str, index: Option<&GhidraIndex>) -> Result<u64, String> {
     if let Some((_, rva_part)) = text.rsplit_once('+')
         && let Some(rva) = parse_hex_text(rva_part)
     {
@@ -171,7 +172,7 @@ fn resolve_target_rva(pe: &Pe, text: &str, index: Option<&GhidraIndex>) -> Resul
     ))
 }
 
-fn decompile_error(pe: &Pe, rva: u64, e: TypedFailure) -> String {
+fn decompile_error(pe: &PeFile, rva: u64, e: TypedFailure) -> String {
     if e.code == "NoFunctionAtRva" {
         decompile_miss(pe, rva)
     } else {
@@ -180,13 +181,12 @@ fn decompile_error(pe: &Pe, rva: u64, e: TypedFailure) -> String {
 }
 
 /// Why `re_decompile` found nothing at `rva`, with the call to make next.
-fn decompile_miss(pe: &Pe, rva: u64) -> String {
+fn decompile_miss(pe: &PeFile, rva: u64) -> String {
     let extent = pe
         .sections
         .iter()
-        .map(|s| s.rva as u64 + s.virtual_size.max(s.raw_size) as u64)
-        .max()
-        .unwrap_or(0);
+        .map(|s| s.rva + s.virtual_size.max(s.raw_size))
+        .fold(pe.size_of_image, u64::max);
     // `normalize_rva` leaves a VA as it is when no section holds it.
     let rva = match rva.checked_sub(pe.image_base) {
         Some(offset) if rva >= extent && offset < extent => offset,
@@ -232,6 +232,16 @@ impl GhidraAnalysis {
         self.session.ensure_index(binary).map_err(fail)
     }
 
+    pub fn index_with_cancel(
+        &self,
+        binary: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<GhidraIndex, String> {
+        self.session
+            .ensure_index_with_cancel(binary, cancel)
+            .map_err(fail)
+    }
+
     pub fn decompile(
         &self,
         binary: &Path,
@@ -240,8 +250,30 @@ impl GhidraAnalysis {
         self.session.decompile(binary, rva).map_err(fail)
     }
 
+    pub fn decompile_with_cancel(
+        &self,
+        binary: &Path,
+        rva: u64,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<makingrest_static::GhidraFunction, String> {
+        self.session
+            .decompile_with_cancel(binary, rva, cancel)
+            .map_err(fail)
+    }
+
     pub fn xrefs(&self, binary: &Path, targets: &[u64]) -> Result<Vec<XrefRow>, String> {
         self.session.xrefs(binary, targets).map_err(fail)
+    }
+
+    pub fn xrefs_with_cancel(
+        &self,
+        binary: &Path,
+        targets: &[u64],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<XrefRow>, String> {
+        self.session
+            .xrefs_with_cancel(binary, targets, cancel)
+            .map_err(fail)
     }
 
     pub fn counters(&self) -> GhidraCounters {
@@ -260,11 +292,11 @@ fn filter_match(filter: Option<&str>, text: &str) -> bool {
     filter.is_none_or(|f| text.to_ascii_lowercase().contains(&f.to_ascii_lowercase()))
 }
 
-fn section_executable(section: &probe::Section) -> bool {
+fn section_executable(section: &PeSection) -> bool {
     section.characteristics & 0x2000_0000 != 0
 }
 
-fn section_rows(pe: &Pe, filter: Option<&str>, limit: Option<usize>) -> Value {
+fn section_rows(pe: &PeFile, filter: Option<&str>, limit: Option<usize>) -> Value {
     let rows: Vec<Value> = pe
         .sections
         .iter()
@@ -273,9 +305,9 @@ fn section_rows(pe: &Pe, filter: Option<&str>, limit: Option<usize>) -> Value {
         .map(|s| {
             json!({
                 "name": s.name,
-                "rva": hex_num(s.rva as u64),
-                "virtual_size": hex_num(s.virtual_size as u64),
-                "raw_offset": hex_num(s.raw_offset as u64),
+                "rva": hex_num(s.rva),
+                "virtual_size": hex_num(s.virtual_size),
+                "raw_offset": hex_num(s.raw_offset),
                 "raw_size": s.raw_size,
                 "flags": s.flags(),
                 "characteristics": format!("{:#x}", s.characteristics),
@@ -285,8 +317,8 @@ fn section_rows(pe: &Pe, filter: Option<&str>, limit: Option<usize>) -> Value {
     json!({"sections": rows})
 }
 
-fn imports_rows(pe: &Pe, filter: Option<&str>, limit: Option<usize>) -> Value {
-    let cap = limit.unwrap_or(probe::LIST_CAP);
+fn imports_rows(pe: &PeFile, filter: Option<&str>, limit: Option<usize>) -> Value {
+    let cap = limit.unwrap_or(LIST_CAP);
     let mut rows = Vec::new();
     let mut total = 0usize;
     for (delay, list) in [(false, pe.imports()), (true, pe.delayed_imports())] {
@@ -308,8 +340,8 @@ fn imports_rows(pe: &Pe, filter: Option<&str>, limit: Option<usize>) -> Value {
     json!({"imports": rows, "function_count": total})
 }
 
-fn exports_rows(pe: &Pe, filter: Option<&str>, limit: Option<usize>) -> Value {
-    let cap = limit.unwrap_or(probe::LIST_CAP);
+fn exports_rows(pe: &PeFile, filter: Option<&str>, limit: Option<usize>) -> Value {
+    let cap = limit.unwrap_or(LIST_CAP);
     let rows: Vec<Value> = pe
         .export_details()
         .into_iter()
@@ -350,10 +382,6 @@ impl LocalAnalysis {
         }
     }
 
-    pub fn project_paths(path: &Path) -> PathBuf {
-        path.to_path_buf()
-    }
-
     pub fn strings_view(
         &self,
         path: &Path,
@@ -362,7 +390,7 @@ impl LocalAnalysis {
     ) -> Result<Value, String> {
         let limit = limit.clamp(1, 20_000);
         let (found, more) = probe::strings(path, 6, filter, limit)?;
-        let pe = Pe::open(path).ok();
+        let pe = PeFile::open(path).ok();
         let text: String = found
             .iter()
             .map(|(at, s)| {
@@ -393,7 +421,7 @@ impl LocalAnalysis {
             "strings" => self.strings_view(path, filter, limit.unwrap_or(400)),
             "summary" | "sections" | "imports" | "exports" | "load_config" | "resources"
             | "entropy" => {
-                let pe = match Pe::open(path) {
+                let pe = match PeFile::open(path) {
                     Ok(pe) => pe,
                     Err(e) => {
                         if view == "summary" {
@@ -462,13 +490,12 @@ impl LocalAnalysis {
     /// IDA-style byte pattern search over executable sections.
     pub fn search_bytes(&self, path: &Path, pattern: &str, limit: usize) -> Result<Value, String> {
         let sig = parse_pattern(pattern).map_err(fail)?;
-        let pe = Pe::open(path).map_err(image_error)?;
+        let pe = PeFile::open(path).map_err(image_error)?;
         let limit = limit.clamp(1, 5000);
         let mut matches = Vec::new();
         let mut truncated = false;
         for section in pe.sections.iter().filter(|s| section_executable(s)) {
-            let Some(bytes) =
-                pe.read_at_offset(section.raw_offset as u64, section.raw_size as usize)
+            let Some(bytes) = pe.read_at_offset(section.raw_offset, section.raw_size as usize)
             else {
                 continue;
             };
@@ -477,7 +504,7 @@ impl LocalAnalysis {
                     truncated = true;
                     break;
                 }
-                let rva = section.rva as u64 + at as u64;
+                let rva = section.rva + at as u64;
                 matches.push(json!({
                     "rva": hex_num(rva),
                     "va": hex_num(pe.image_base + rva),
@@ -502,7 +529,7 @@ impl LocalAnalysis {
         query: &str,
         limit: usize,
     ) -> Result<Value, String> {
-        let pe = Pe::open(path).map_err(image_error)?;
+        let pe = PeFile::open(path).map_err(image_error)?;
         let arch = pe.machine_name();
         if arch != "x86_64" && arch != "x86" {
             return Err(format!(
@@ -520,10 +547,10 @@ impl LocalAnalysis {
                 break;
             }
             let raw_len = (section.raw_size as usize).min(16 * 1024 * 1024);
-            let Some(bytes) = pe.read_at_offset(section.raw_offset as u64, raw_len) else {
+            let Some(bytes) = pe.read_at_offset(section.raw_offset, raw_len) else {
                 continue;
             };
-            let Ok(report) = disasm(&bytes, pe.image_base + section.rva as u64, x64) else {
+            let Ok(report) = disasm(&bytes, pe.image_base + section.rva, x64) else {
                 continue;
             };
             for insn in report.instructions {
@@ -552,7 +579,7 @@ impl LocalAnalysis {
     /// Disassembles `[start_rva, end_rva)` within one section.
     pub fn disasm_range(
         &self,
-        pe: &Pe,
+        pe: &PeFile,
         start_rva: u64,
         end_rva: u64,
         limit: usize,
@@ -566,14 +593,14 @@ impl LocalAnalysis {
         let Some(section) = pe.section_of(start_rva) else {
             return Err(decompile_miss(pe, start_rva));
         };
-        let start_off = start_rva - section.rva as u64;
-        if start_off >= section.raw_size as u64 {
+        let start_off = start_rva - section.rva;
+        if start_off >= section.raw_size {
             return Ok(Vec::new());
         }
-        let max_end = section.rva as u64 + section.raw_size as u64;
+        let max_end = section.rva + section.raw_size;
         let end_rva = end_rva.max(start_rva + 1).min(max_end);
         let len = (end_rva - start_rva) as usize;
-        let Some(bytes) = pe.read_at_offset(section.raw_offset as u64 + start_off, len) else {
+        let Some(bytes) = pe.read_at_offset(section.raw_offset + start_off, len) else {
             return Ok(Vec::new());
         };
         let report = disasm(&bytes, pe.image_base + start_rva, arch == "x86_64").map_err(fail)?;
@@ -596,9 +623,7 @@ fn image_error(e: String) -> String {
 }
 
 fn local_pe_xrefs(path: &Path, target_rva: u64) -> Result<Vec<XrefRow>, String> {
-    let bytes =
-        std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    let pe = PeFile::parse(bytes).map_err(fail)?;
+    let pe = PeFile::open(path).map_err(image_error)?;
     let mut rows: Vec<XrefRow> = direct_call_xrefs(&pe, target_rva)
         .into_iter()
         .map(|x| XrefRow {
@@ -670,8 +695,12 @@ impl DirectAnalysis {
                 cfg.decompile_timeout,
             )))
         });
-        let dotnet =
-            DotnetAnalysis::new(tools.dnspy.clone(), cfg.cache_dir.clone(), cfg.open_timeout);
+        let dotnet = DotnetAnalysis::with_timeouts(
+            tools.dnspy.clone(),
+            cfg.cache_dir.clone(),
+            cfg.open_timeout,
+            cfg.call_timeout,
+        );
         Self {
             tools,
             local,
@@ -739,24 +768,35 @@ impl DirectAnalysis {
         view: &str,
         filter: Option<&str>,
         limit: Option<usize>,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
         match view {
-            "types" => {
-                self.dotnet
-                    .inspect_types(assembly, filter, limit.unwrap_or(200).clamp(1, 1000))
-            }
-            "native" => {
-                self.dotnet
-                    .inspect_native(assembly, filter, limit.unwrap_or(200).clamp(1, 1000))
-            }
+            "types" => self.dotnet.inspect_types_with_cancel(
+                assembly,
+                filter,
+                limit.unwrap_or(200).clamp(1, 1000),
+                cancel,
+            ),
+            "native" => self.dotnet.inspect_native_with_cancel(
+                assembly,
+                filter,
+                limit.unwrap_or(200).clamp(1, 1000),
+                cancel,
+            ),
             other => Err(format!("unknown managed view `{other}`")),
         }
     }
 
-    fn symbols_search(&self, path: &Path, query: &str, limit: usize) -> Result<Value, String> {
+    fn symbols_search(
+        &self,
+        path: &Path,
+        query: &str,
+        limit: usize,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
         let q = query.to_ascii_lowercase();
         let mut hits: Vec<String> = Vec::new();
-        if let Ok(pe) = Pe::open(path) {
+        if let Ok(pe) = PeFile::open(path) {
             for e in pe.export_details() {
                 if e.name.to_ascii_lowercase().contains(&q) {
                     hits.push(format!("export {:#010x} {}", e.rva, e.name));
@@ -771,7 +811,9 @@ impl DirectAnalysis {
             }
         }
         if let Some(assembly) = self.dotnet_assembly(path)
-            && let Ok(symbols) = self.dotnet.search_symbols(&assembly, query, limit)
+            && let Ok(symbols) = self
+                .dotnet
+                .search_symbols_with_cancel(&assembly, query, limit, cancel)
         {
             hits.extend(symbols);
         }
@@ -787,25 +829,35 @@ impl DirectAnalysis {
                 }
             }
         }
+        check_cancel(cancel)?;
         hits.dedup();
         hits.truncate(limit);
         Ok(json!({"symbols": hits, "count": hits.len()}))
     }
 
-    fn procedures_search(&self, path: &Path, query: &str, limit: usize) -> Result<Value, String> {
+    fn procedures_search(
+        &self,
+        path: &Path,
+        query: &str,
+        limit: usize,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
         let mut rows: Vec<Value> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
         if let Some(assembly) = self.dotnet_assembly(path) {
-            match self.dotnet.search_procedures(&assembly, query, limit) {
+            match self
+                .dotnet
+                .search_procedures_with_cancel(&assembly, query, limit, cancel)
+            {
                 Ok(found) => rows.extend(found),
                 Err(e) => notes.push(format!("dnSpyEx: {e}")),
             }
         }
-        if let Ok(pe) = Pe::open(path) {
+        if let Ok(pe) = PeFile::open(path) {
             if pe.is_dotnet() {
                 // Managed target handled above.
             } else if let Some(ghidra) = &self.ghidra {
-                match ghidra.index(path) {
+                match ghidra.index_with_cancel(path, cancel) {
                     Ok(index) => rows.extend(index_suggestions(
                         &index,
                         query,
@@ -817,11 +869,12 @@ impl DirectAnalysis {
                 notes.push("Ghidra headless is not available; only local views work".into());
             }
         } else if let Some(ghidra) = &self.ghidra {
-            match ghidra.index(path) {
+            match ghidra.index_with_cancel(path, cancel) {
                 Ok(index) => rows.extend(index_suggestions(&index, query, limit)),
                 Err(e) => notes.push(format!("Ghidra: {e}")),
             }
         }
+        check_cancel(cancel)?;
         rows.truncate(limit);
         let mut out = json!({"procedures": rows, "count": rows.len()});
         if !notes.is_empty() {
@@ -842,33 +895,40 @@ impl DirectAnalysis {
     fn decompile_native(
         &self,
         req: &DecompileRequest,
-        pe: &Pe,
+        pe: &PeFile,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
-        let index: Option<GhidraIndex> =
+        let mut index: Option<GhidraIndex> =
             self.ghidra.as_ref().and_then(|g| g.cached_index(&req.path));
         let rva: u64 = if let Some(address) = req.address {
             normalize_rva(pe, address)
         } else if let Some(function) = &req.function {
-            resolve_target_rva(pe, function, index.as_ref())?
+            match resolve_target_rva(pe, function, index.as_ref()) {
+                Ok(rva) => rva,
+                Err(_) => {
+                    if index.is_none()
+                        && let Some(ghidra) = &self.ghidra
+                    {
+                        index = Some(ghidra.index_with_cancel(&req.path, cancel)?);
+                    }
+                    resolve_target_rva(pe, function, index.as_ref())?
+                }
+            }
         } else {
             return Err("re_decompile needs `address` or `function`".into());
         };
-        let known_index: Option<GhidraIndex> = if req.view == "pseudocode"
-            || req.view == "callers"
-            || req.view == "callees"
-            || req.view == "assembly"
-        {
-            match &self.ghidra {
-                Some(g) => g
-                    .cached_index(&req.path)
-                    .or_else(|| g.index(&req.path).ok())
-                    .or(index),
-                None => index,
-            }
-        } else {
-            index
-        };
+        let known_index: Option<GhidraIndex> =
+            if req.view == "pseudocode" || req.view == "callers" || req.view == "callees" {
+                match &self.ghidra {
+                    Some(g) => match index {
+                        Some(index) => Some(index),
+                        None => g.index_with_cancel(&req.path, cancel).ok(),
+                    },
+                    None => index,
+                }
+            } else {
+                index
+            };
         let name = known_index
             .as_ref()
             .and_then(|i| i.containing(rva))
@@ -889,7 +949,7 @@ impl DirectAnalysis {
                 let ghidra = self.ghidra_required()?;
                 let func = ghidra
                     .session
-                    .decompile(&req.path, rva)
+                    .decompile_with_cancel(&req.path, rva, cancel)
                     .map_err(|e| decompile_error(pe, rva, e))?;
                 Ok(json!({
                     "function": func.name,
@@ -920,7 +980,7 @@ impl DirectAnalysis {
                 if let Some(ghidra) = &self.ghidra
                     && !cancel()
                 {
-                    match ghidra.xrefs(&req.path, &[rva]) {
+                    match ghidra.xrefs_with_cancel(&req.path, &[rva], cancel) {
                         Ok(refs) => {
                             used_ghidra = true;
                             for r in refs.into_iter().filter(|r| r.to_rva == rva) {
@@ -938,6 +998,7 @@ impl DirectAnalysis {
                     }
                 }
                 if !used_ghidra {
+                    check_cancel(cancel)?;
                     match local_pe_xrefs(&req.path, rva) {
                         Ok(refs) => {
                             for r in refs {
@@ -981,7 +1042,7 @@ impl DirectAnalysis {
                 {
                     match ghidra
                         .session
-                        .decompile(&req.path, rva)
+                        .decompile_with_cancel(&req.path, rva, cancel)
                         .map_err(|e| decompile_error(pe, rva, e))
                     {
                         Ok(func) => {
@@ -1013,6 +1074,7 @@ impl DirectAnalysis {
                     }
                 }
                 if !used_ghidra {
+                    check_cancel(cancel)?;
                     // Capstone call-target fallback.
                     let (start, end) = match known_index.as_ref().and_then(|i| i.containing(rva)) {
                         Some(f) => (f.entry_rva, f.end_rva.unwrap_or(f.entry_rva + 256)),
@@ -1076,13 +1138,15 @@ impl DirectAnalysis {
         assembly: &Path,
         function: &str,
         view: &str,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
-        self.dotnet.decompile(assembly, function, view)
+        self.dotnet
+            .decompile_with_cancel(assembly, function, view, cancel)
     }
 
     fn resolve_trace_starts(
         &self,
-        pe: &Pe,
+        pe: &PeFile,
         index: &GhidraIndex,
         text: &str,
     ) -> Result<(u64, String), String> {
@@ -1127,10 +1191,12 @@ impl DirectAnalysis {
 
     fn trace_call_graph(
         &self,
-        pe: &Pe,
+        pe: &PeFile,
         index: &GhidraIndex,
         req: &TraceRequest,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
+        check_cancel(cancel)?;
         let start_text = req
             .start
             .as_deref()
@@ -1154,6 +1220,7 @@ impl DirectAnalysis {
         queue.push_back((start_rva, 0));
         let mut truncated = false;
         while let Some((rva, d)) = queue.pop_front() {
+            check_cancel(cancel)?;
             let resolved = names.contains_key(&rva);
             let name = names
                 .get(&rva)
@@ -1204,10 +1271,12 @@ impl DirectAnalysis {
 
     fn trace_path(
         &self,
-        pe: &Pe,
+        pe: &PeFile,
         index: &GhidraIndex,
         req: &TraceRequest,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
+        check_cancel(cancel)?;
         let start_text = req
             .start
             .as_deref()
@@ -1236,6 +1305,7 @@ impl DirectAnalysis {
         queue.push_back((start_rva, 0));
         let mut visited = 0usize;
         while let Some((rva, d)) = queue.pop_front() {
+            check_cancel(cancel)?;
             visited += 1;
             if visited > limit {
                 break;
@@ -1309,10 +1379,12 @@ impl DirectAnalysis {
 
     fn trace_feature(
         &self,
-        pe: &Pe,
+        pe: &PeFile,
         index: &GhidraIndex,
         req: &TraceRequest,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
+        check_cancel(cancel)?;
         let query = req
             .query
             .as_deref()
@@ -1336,11 +1408,13 @@ impl DirectAnalysis {
             }));
         };
         for f in &index.functions {
+            check_cancel(cancel)?;
             if f.name.to_ascii_lowercase().contains(&q) {
                 add_match("function", f.entry_rva, f.name.clone());
             }
         }
         for e in pe.export_details() {
+            check_cancel(cancel)?;
             if e.name.to_ascii_lowercase().contains(&q) {
                 add_match("export", e.rva as u64, e.name);
             }
@@ -1361,7 +1435,7 @@ impl DirectAnalysis {
             let targets: Vec<u64> = matched_rvas.iter().copied().take(64).collect();
             let mut used_ghidra = false;
             if let Some(ghidra) = &self.ghidra {
-                match ghidra.xrefs(&req.path, &targets) {
+                match ghidra.xrefs_with_cancel(&req.path, &targets, cancel) {
                     Ok(rows) => {
                         used_ghidra = true;
                         let mut refs: Vec<Value> = rows
@@ -1396,6 +1470,7 @@ impl DirectAnalysis {
                 );
             }
             if !used_ghidra {
+                check_cancel(cancel)?;
                 for target in &targets {
                     if let Ok(rows) = local_pe_xrefs(&req.path, *target) {
                         for r in rows {
@@ -1452,8 +1527,9 @@ impl Analysis for DirectAnalysis {
         view: &str,
         filter: Option<&str>,
         limit: Option<usize>,
-        _cancel: &dyn Fn() -> bool,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
+        check_cancel(cancel)?;
         match view {
             "types" | "native" => {
                 let assembly = self.dotnet_assembly(path).ok_or_else(|| {
@@ -1462,7 +1538,7 @@ impl Analysis for DirectAnalysis {
                         path.display()
                     )
                 })?;
-                self.inspect_dotnet(&assembly, view, filter, limit)
+                self.inspect_dotnet(&assembly, view, filter, limit, cancel)
             }
             other => self.local.inspect(path, other, filter, limit),
         }
@@ -1476,13 +1552,13 @@ impl Analysis for DirectAnalysis {
         limit: Option<usize>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
-        let _ = cancel;
+        check_cancel(cancel)?;
         match kind {
             "strings" => self
                 .local
                 .strings_view(path, Some(query), limit.unwrap_or(200)),
-            "symbols" => self.symbols_search(path, query, limit.unwrap_or(500)),
-            "procedures" => self.procedures_search(path, query, limit.unwrap_or(100)),
+            "symbols" => self.symbols_search(path, query, limit.unwrap_or(500), cancel),
+            "procedures" => self.procedures_search(path, query, limit.unwrap_or(100), cancel),
             "instructions" => self
                 .local
                 .search_instructions(path, query, limit.unwrap_or(100)),
@@ -1498,12 +1574,13 @@ impl Analysis for DirectAnalysis {
         req: &DecompileRequest,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
+        check_cancel(cancel)?;
         let view = if req.view.is_empty() {
             "pseudocode"
         } else {
             req.view.as_str()
         };
-        let pe = Pe::open(&req.path).ok();
+        let pe = PeFile::open(&req.path).ok();
         let assembly = self.dotnet_assembly(&req.path);
         if let Some(assembly) = &assembly
             && req.address.is_none()
@@ -1515,12 +1592,13 @@ impl Analysis for DirectAnalysis {
                     .extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("dll"));
-            match self.dotnet_decompile(assembly, function, view) {
+            match self.dotnet_decompile(assembly, function, view, cancel) {
                 Ok(value) => return Ok(value),
                 Err(e) if is_direct_assembly => return Err(e),
                 Err(_) => { /* Unity Mono game exe: fall through to native analysis */ }
             }
         }
+        check_cancel(cancel)?;
         let pe = pe.ok_or_else(|| {
             format!(
                 "re_decompile reads PE/.NET files; {} is not a readable PE image",
@@ -1531,19 +1609,19 @@ impl Analysis for DirectAnalysis {
     }
 
     fn trace(&self, req: &TraceRequest, cancel: &dyn Fn() -> bool) -> Result<Value, String> {
-        let _ = cancel;
+        check_cancel(cancel)?;
         let ghidra = self.ghidra_required()?;
-        let pe = Pe::open(&req.path).map_err(|e| {
+        let pe = PeFile::open(&req.path).map_err(|e| {
             format!(
                 "re_trace reads PE files from the cached Ghidra function index; {}: {e}",
                 req.path.display()
             )
         })?;
-        let index = ghidra.index(&req.path)?;
+        let index = ghidra.index_with_cancel(&req.path, cancel)?;
         match req.mode.as_str() {
-            "call_graph" => self.trace_call_graph(&pe, &index, req),
-            "path" => self.trace_path(&pe, &index, req),
-            "feature" => self.trace_feature(&pe, &index, req),
+            "call_graph" => self.trace_call_graph(&pe, &index, req, cancel),
+            "path" => self.trace_path(&pe, &index, req, cancel),
+            "feature" => self.trace_feature(&pe, &index, req, cancel),
             other => Err(format!(
                 "unknown trace mode `{other}`; use call_graph, path, or feature"
             )),
@@ -1553,12 +1631,6 @@ impl Analysis for DirectAnalysis {
     fn counters(&self) -> AnalysisCounters {
         self.counters_now()
     }
-}
-
-/// A managed utility used by tests and docs: full type list from an already-cached
-/// directory.
-pub fn cached_dotnet_index(cache_dir: &Path) -> Result<DotnetIndex, String> {
-    DotnetIndex::load(cache_dir)
 }
 
 #[cfg(test)]
@@ -1734,7 +1806,7 @@ mod tests {
             );
         }
 
-        let mut pe = Pe::open(&exe).unwrap();
+        let mut pe = PeFile::open(&exe).unwrap();
         let code = decompile_miss(&pe, 0x1020);
         assert!(code.contains("outside the analysed range"), "{code}");
         assert!(
@@ -1802,6 +1874,84 @@ mod tests {
                 .unwrap_err();
             assert!(err.contains(expected), "{err}");
             assert!(err.contains("Next call re_"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_run_starts_no_analysis() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("game.exe");
+        std::fs::write(&exe, tiny_pe(false)).unwrap();
+        let engine = local_only();
+        let stopped = || true;
+        let trace = TraceRequest {
+            path: exe.clone(),
+            mode: "call_graph".into(),
+            start: Some("0x1000".into()),
+            goal: None,
+            direction: None,
+            depth: None,
+            limit: None,
+            query: None,
+        };
+        for result in [
+            engine.inspect(&exe, "summary", None, None, &stopped),
+            engine.search(&exe, "strings", "hello", None, &stopped),
+            engine.decompile(&miss_request(&exe, 0x1000, "assembly"), &stopped),
+            engine.trace(&trace, &stopped),
+        ] {
+            let err = result.unwrap_err();
+            assert!(err.contains("cancelled"), "{err}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stopping_the_run_ends_a_ghidra_process_under_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("game.exe");
+        std::fs::write(&exe, tiny_pe(false)).unwrap();
+        // A launcher whose own child does the waiting, as analyzeHeadless.bat has Java do.
+        let headless = dir.path().join("headless.bat");
+        let started = dir.path().join("started.txt");
+        std::fs::write(
+            &headless,
+            format!(
+                "@echo off\r\necho x > \"{}\"\r\nping -n 60 127.0.0.1 >nul\r\n",
+                started.display()
+            ),
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(50);
+        let session = GhidraSession::new(
+            makingrest_static::GhidraTool {
+                headless,
+                java_home: None,
+                script_dir: dir.path().to_path_buf(),
+            },
+            dir.path().join("cache"),
+            timeout,
+            timeout,
+            timeout,
+        );
+        let engine = DirectAnalysis::with_parts(
+            AnalysisTools::default(),
+            Some(GhidraAnalysis::new(Arc::new(session))),
+            DotnetAnalysis::new(None, std::env::temp_dir(), Duration::from_secs(1)),
+        );
+        // The stop comes only once the process runs. The second call would wait for the
+        // project lock if the first had left it held.
+        for _ in 0..2 {
+            let _ = std::fs::remove_file(&started);
+            let began = std::time::Instant::now();
+            let err = engine
+                .decompile(&miss_request(&exe, 0x1000, "pseudocode"), &|| {
+                    started.is_file()
+                })
+                .unwrap_err();
+            assert!(err.contains("cancelled"), "{err}");
+            assert!(started.is_file(), "the process had started");
+            assert!(began.elapsed() < Duration::from_secs(30), "{err}");
         }
     }
 }

@@ -3,12 +3,13 @@
 use crate::analysis::{Analysis, DecompileRequest, DirectAnalysis, TraceRequest};
 use crate::crash::{self, CrashAnalysis, Site};
 use crate::crashlogs::{self, LogQuery};
-use crate::probe::{self, Pe, Probe, TargetKind};
+use crate::probe::{self, Probe, TargetKind};
 use crate::spill::{self, Spill};
 use crate::{ReConfig, clip};
 use makingrest_memory::{
     FactOutcome, FixStatus, NewCrash, NewFact, ReFactKind, ReStatus, ReTarget, SqliteStore,
 };
+use makingrest_static::PeFile;
 use makingrest_wbcore::{Capability, ToolProfile};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -115,7 +116,7 @@ pub fn specs() -> Vec<ReSpec> {
     vec![
         ReSpec {
             name: "re_probe",
-            description: "Identify a target without running anything: format (PE, .NET, ELF, Mach-O, minidump), architecture, SHA-256, PE sections and imported DLLs, which analysis tools are ready (Ghidra, JDK, dnSpyEx, x64dbg, Detect It Easy), and what is already known about it from earlier runs. Call this first; it is free.",
+            description: "Identify a target without running anything: format (PE, .NET, ELF, Mach-O, minidump), architecture, SHA-256, PE sections and imported DLLs, which analysis tools are ready (Ghidra, JDK, dnSpyEx, Detect It Easy), and what is already known about it from earlier runs. Call this first; it is free.",
             parameters: object(json!({"path": path}), &["path"]),
         },
         ReSpec {
@@ -252,7 +253,12 @@ pub fn specs() -> Vec<ReSpec> {
 
 /// The profile-filtered tool specification shown to one run.
 pub fn specs_for(profile: &ToolProfile) -> Vec<ReSpec> {
-    let has = |name: &str| profile.re_tools.iter().any(|t| t == name);
+    let has = |name: &str| {
+        name != "re_trace"
+            || profile
+                .capabilities
+                .contains(&Capability::AnalysisCallGraph)
+    };
     let has_native = profile.capabilities.contains(&Capability::AnalysisNative);
     let has_dotnet = profile.capabilities.contains(&Capability::AnalysisDotnet);
     let views: Vec<&str> = if has_dotnet {
@@ -347,11 +353,6 @@ impl ReToolkit {
         }
     }
 
-    /// The profile-filtered specs for this toolkit's runs.
-    pub fn specs_for(&self, profile: &ToolProfile) -> Vec<ReSpec> {
-        specs_for(profile)
-    }
-
     pub fn config(&self) -> &ReConfig {
         &self.cfg
     }
@@ -370,10 +371,6 @@ impl ReToolkit {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
-
-    /// Stops any engine work associated with the toolkit. Ghidra/dnSpy calls are
-    /// short-lived processes, so this is a compatibility no-op.
-    pub fn shutdown(&self) {}
 
     /// Runs a tool. `workdir` resolves relative paths; `cancel` cuts a slow call short
     /// when the run is stopped.
@@ -449,7 +446,7 @@ impl ReToolkit {
         }
         let binary = probe.main_binary.clone().unwrap_or(path.clone());
         if matches!(probe.kind, TargetKind::Pe | TargetKind::DotnetAssembly)
-            && let Ok(pe) = Pe::open(&binary)
+            && let Ok(pe) = PeFile::open(&binary)
         {
             let imports = pe.imports();
             out["pe"] = json!({
@@ -884,7 +881,7 @@ impl ReToolkit {
             .map(|b| resolve(workdir, b))
             .or_else(|| locate_binary(&blamed, workdir, dump_dir.as_deref()));
         let mut unknowns: Vec<String> = Vec::new();
-        let pe = binary.as_ref().and_then(|b| Pe::open(b).ok());
+        let pe = binary.as_ref().and_then(|b| PeFile::open(b).ok());
         match (&binary, &pe) {
             (Some(b), Some(pe)) => {
                 out["binary"] = json!(b.display().to_string());
@@ -1957,6 +1954,22 @@ mod tests {
         });
         let dma_specs = specs_for(&dma_il2cpp);
         assert_eq!(dma_specs.len(), 9);
+
+        // The persisted string list is display/serialization compatibility, not a second
+        // source of truth: call-graph capability alone controls the sole variable tool.
+        let mut stale_native = native.clone();
+        stale_native.re_tools.clear();
+        assert_eq!(specs_for(&stale_native).len(), 9);
+        let mut stale_dotnet = dotnet.clone();
+        stale_dotnet.re_tools = makingrest_wbcore::ALL_RE_TOOLS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        assert!(
+            !specs_for(&stale_dotnet)
+                .iter()
+                .any(|s| s.name == "re_trace")
+        );
 
         let full = specs();
         assert_eq!(

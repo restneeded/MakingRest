@@ -7,6 +7,8 @@
 //! Memory off is what `[memory] enabled = false` gives a run: an empty store of its own
 //! and no capture, scan, or curation.
 
+#![cfg(feature = "agent")]
+
 mod support;
 
 use makingrest_core::stuck::StuckConfig;

@@ -1,6 +1,8 @@
 //! Listing a window's elements with a screenshot asks where the window is for each one.
 //! That must not list every window on the desktop each time.
 
+#![cfg(feature = "agent")]
+
 use makingrest_control::{
     Approval, FakeDesktop, FakeWindow, MonitorChoice, Rect, Scope, StopSignal, UiNode,
 };

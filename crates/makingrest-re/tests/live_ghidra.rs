@@ -93,7 +93,7 @@ fn ghidra_cache_index_xrefs_and_decompile_reuse_one_project() {
     assert_eq!(session.counters().cache_hits, 1, "second index reads disk");
 
     // Prefer a real export so decompilation has a named target.
-    let pe = makingrest_re::probe::Pe::open(&binary).unwrap();
+    let pe = makingrest_static::PeFile::open(&binary).unwrap();
     let export = pe
         .export_details()
         .into_iter()
@@ -114,11 +114,29 @@ fn ghidra_cache_index_xrefs_and_decompile_reuse_one_project() {
         "pseudocode bytes: {}",
         func.pseudo_c.as_ref().unwrap().len()
     );
+    let mut expected_cache_hits = 1;
+    if func.end_rva.is_some_and(|end| end > export.rva as u64 + 1) {
+        let interior = session
+            .decompile(&binary, export.rva as u64 + 1)
+            .expect("interior address uses containing function cache");
+        assert_eq!(interior.entry_rva, func.entry_rva);
+        expected_cache_hits += 1;
+        assert_eq!(
+            session.counters().cache_hits,
+            expected_cache_hits,
+            "interior address shares the entry cache"
+        );
+    }
     let func2 = session
         .decompile(&binary, export.rva as u64)
         .expect("cached decompile");
     assert_eq!(func2.name, func.name);
-    assert_eq!(session.counters().cache_hits, 2, "per-function cache");
+    expected_cache_hits += 1;
+    assert_eq!(
+        session.counters().cache_hits,
+        expected_cache_hits,
+        "per-function cache"
+    );
 
     let xrefs = session.xrefs(&binary, &[export.rva as u64]).expect("xrefs");
     eprintln!("xrefs rows: {}", xrefs.len());

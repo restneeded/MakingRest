@@ -1378,6 +1378,9 @@ fn prepare_workbench_env(
         std::env::set_var("MAKINGREST_WORKBENCH_DIR", &wb_dir);
         std::env::set_var("MAKINGREST_WORKDIR", workdir);
         std::env::set_var("MAKINGREST_RUN_ID", run_id);
+        if let Some(dir) = &settings.game_dir {
+            std::env::set_var("MAKINGREST_GAME_DIR", dir);
+        }
         if let Some(wb) = &settings.workbench {
             std::env::set_var("MAKINGREST_MODE", wb.mode.as_str());
             if let Some(root) = &wb.root {
@@ -1573,8 +1576,6 @@ fn spent_budget_refusal(
 }
 
 fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
-    // A shell starts while the run sets up, so the first command and check do not wait.
-    makingrest_tools::warm_shell();
     let state_dir = state_dir_or_default(args.state_dir.clone())?;
     let (config, config_file) = load_config(args.config.clone(), &state_dir)?;
     apply_run_defaults(&mut args, &config.run)?;
@@ -1760,6 +1761,8 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         binary_db: Some(state_dir.join("binary.db")),
     };
     prepare_workbench_env(&run_dir, &workdir, &run_id, &state_dir, &settings)?;
+    // The persistent shell must inherit the prepared helper and run environment.
+    makingrest_tools::warm_shell();
     let run_profile = settings.workbench.as_ref().and_then(|w| w.profile.as_ref());
     let toolbox = re_tools::build_toolbox(
         toolbox(
@@ -2357,7 +2360,6 @@ fn cmd_set_planner(
 }
 
 fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
-    makingrest_tools::warm_shell();
     if !valid_run_id(&args.run) {
         return Err(format!("`{}` is not a run id", args.run));
     }
@@ -2432,6 +2434,7 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
     }
     let typed =
         |e: makingrest_wbcore::TypedFailure| format!("{}: {} (fix: {})", e.code, e.message, e.fix);
+    let mut menu_repinned = false;
     if let (Some(spec), Some(wb)) = (
         args.menu_template
             .as_deref()
@@ -2444,6 +2447,7 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
             makingrest_wbcore::menu::snapshot_template(&state_dir, spec, &dest).map_err(typed)?;
         wb.menu_template = Some(template.id);
         wb.menu_template_hash = Some(hash);
+        menu_repinned = true;
     } else if let Some(wb) = &settings.workbench
         && wb.menu_template.is_some()
     {
@@ -2473,7 +2477,19 @@ fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
             }
         }
     }
+    if menu_repinned {
+        // The run's `menu.json` is already the new template, so the stored name and hash
+        // have to follow it, or the next resume would refuse the snapshot as changed.
+        let mut stored = record.settings.clone();
+        stored["workbench"] =
+            serde_json::to_value(&settings.workbench).map_err(|e| e.to_string())?;
+        tasks
+            .save_settings(&args.run, &stored)
+            .map_err(|e| e.to_string())?;
+    }
     prepare_workbench_env(&run_dir, &record.workdir, &args.run, &state_dir, &settings)?;
+    // Resume also prepares the environment before the persistent shell starts.
+    makingrest_tools::warm_shell();
     note_run_dir(&run_dir);
     let spec = args
         .model

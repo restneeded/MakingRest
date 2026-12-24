@@ -71,6 +71,16 @@ mod tests {
             assert!(text.contains("never injects"));
             assert!(text.contains("MAKINGREST_WB"));
             assert!(text.contains("db brief"));
+            assert!(text.contains("working cheat, not research"), "{text}");
+            assert!(
+                text.contains("Do not use web_search or web_fetch"),
+                "{text}"
+            );
+            assert!(text.contains("local game binaries"), "{text}");
+            assert!(
+                text.contains("build` -> `launch` -> `verify number"),
+                "{text}"
+            );
             assert!(!text.contains("REA"), "{text}");
             assert!(text.len() < 3_200, "prompt too long: {}", text.len());
         }
@@ -114,7 +124,10 @@ mod tests {
         let text = prompt(&s);
         assert!(text.contains("DMA mode"), "{text}");
         assert!(text.contains("Unity IL2CPP"), "{text}");
-        assert!(text.contains("re_trace"), "{text}");
+        assert!(
+            text.contains("Native and managed analysis tools remain available"),
+            "{text}"
+        );
         assert!(text.contains("agent"), "{text}");
         assert!(!text.contains("CE bridge"), "{text}");
     }

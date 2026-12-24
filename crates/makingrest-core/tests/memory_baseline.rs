@@ -6,6 +6,8 @@
 //! these numbers are expected to move and the test is updated on purpose, together with
 //! the baseline and results documents.
 
+#![cfg(feature = "agent")]
+
 mod support;
 
 use makingrest_core::stuck::StuckConfig;

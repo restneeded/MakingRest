@@ -11,6 +11,8 @@
 //! `a_value_refuted_while_the_run_was_down_is_gone_after_the_resume` asserts replay: the
 //! conversation that comes back from the log does not bring the old value with it.
 
+#![cfg(feature = "agent")]
+
 mod support;
 
 use makingrest_core::stuck::StuckConfig;

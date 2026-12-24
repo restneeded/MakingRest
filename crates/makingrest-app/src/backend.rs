@@ -3098,7 +3098,7 @@ mod tests {
         let view = summary.profile.expect("profile view from run_started");
         assert_eq!(view.mode, Mode::Internal);
         assert_eq!(view.engine, EngineFamily::DotNet);
-        assert_eq!(view.tool_count, 8);
+        assert_eq!(view.tool_count, 9);
         assert!(view.groups.iter().any(|g| g.id == "analysis"));
         assert!(view.groups.iter().any(|g| g.id == "memory"));
     }
@@ -3294,7 +3294,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(out.view.tool_count, 8);
+        assert_eq!(out.view.tool_count, 9);
         assert!(out.suggested_mode.is_none());
         assert!(!out.view.hints.iter().any(|h| h.contains("prefers")));
         let err = profile_preview(

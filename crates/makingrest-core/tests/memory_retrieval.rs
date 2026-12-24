@@ -2,6 +2,8 @@
 //! across the steps of a run, `memory_search` answers from memory, the first touch of a
 //! path and the start of a new criterion bring their records, and the run cap holds.
 
+#![cfg(feature = "agent")]
+
 mod support;
 
 use makingrest_core::finish_audit::AUDIT_MARK;

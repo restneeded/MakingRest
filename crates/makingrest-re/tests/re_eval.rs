@@ -4,11 +4,11 @@
 //! `Analysis` engine. Run with `-- --nocapture` to see the numbers.
 
 use makingrest_re::crash;
-use makingrest_re::probe::Pe;
 use makingrest_re::{
     Analysis, AnalysisCounters, AnalysisTools, DecompileRequest, DirectAnalysis, ReConfig,
     ReToolkit, TraceRequest, specs, specs_for,
 };
+use makingrest_static::PeFile as Pe;
 use makingrest_wbcore::{ProfileInputs, resolve as resolve_profile};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};

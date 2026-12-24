@@ -5,6 +5,7 @@ pub mod die;
 pub mod disasm;
 pub mod ghidra;
 pub mod pe;
+pub mod process;
 pub mod signature;
 pub mod trace;
 pub mod x64dbg;

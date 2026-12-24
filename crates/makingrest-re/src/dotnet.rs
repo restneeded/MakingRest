@@ -7,14 +7,26 @@
 //! demand with `-t <type> -l IL` and cached too.
 
 use crate::AnalysisCounters;
-use makingrest_static::GhidraIndex;
+use makingrest_static::process::{ProcessErrorKind, run_captured};
 use makingrest_wbcore::BinaryId;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+fn never_cancel() -> bool {
+    false
+}
+
+fn check_cancel(cancel: &dyn Fn() -> bool) -> Result<(), String> {
+    if cancel() {
+        Err("dnSpyEx analysis was cancelled".into())
+    } else {
+        Ok(())
+    }
+}
 
 /// Version of the dnSpy cache layout.
 pub const DOTNET_CACHE_VERSION: u32 = 1;
@@ -1047,16 +1059,27 @@ impl DotnetIndex {
 pub struct DotnetAnalysis {
     dnspy: Option<PathBuf>,
     cache_dir: PathBuf,
-    timeout: Duration,
+    open_timeout: Duration,
+    call_timeout: Duration,
     counters: Mutex<AnalysisCounters>,
 }
 
 impl DotnetAnalysis {
     pub fn new(dnspy: Option<PathBuf>, cache_dir: impl Into<PathBuf>, timeout: Duration) -> Self {
+        Self::with_timeouts(dnspy, cache_dir, timeout, timeout)
+    }
+
+    pub fn with_timeouts(
+        dnspy: Option<PathBuf>,
+        cache_dir: impl Into<PathBuf>,
+        open_timeout: Duration,
+        call_timeout: Duration,
+    ) -> Self {
         Self {
             dnspy,
             cache_dir: cache_dir.into(),
-            timeout,
+            open_timeout,
+            call_timeout,
             counters: Mutex::new(AnalysisCounters::default()),
         }
     }
@@ -1078,11 +1101,27 @@ impl DotnetAnalysis {
         let sha = BinaryId::of_file(binary)
             .map(|id| id.0)
             .map_err(|e| format!("could not hash {}: {e}", binary.display()))?;
-        Ok(self.cache_dir.join("dotnet-v1").join(sha))
+        let cache_dir = if self.cache_dir.is_absolute() {
+            self.cache_dir.clone()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(&self.cache_dir)
+        };
+        Ok(cache_dir.join("dotnet-v1").join(sha))
     }
 
     /// Ensures the dnSpy project cache exists; returns its work folder.
     pub fn ensure_cache(&self, binary: &Path) -> Result<PathBuf, String> {
+        self.ensure_cache_with_cancel(binary, &never_cancel)
+    }
+
+    pub fn ensure_cache_with_cancel(
+        &self,
+        binary: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<PathBuf, String> {
+        check_cancel(cancel)?;
         let work = self.work_dir(binary)?;
         let cs = work.join("cs");
         if work.join("ready").is_file() && cs.is_dir() {
@@ -1105,10 +1144,11 @@ impl DotnetAnalysis {
         }
         let start = Instant::now();
         loop {
+            check_cancel(cancel)?;
             match std::fs::create_dir(&lock) {
                 Ok(()) => break,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if start.elapsed() > self.timeout {
+                    if start.elapsed() > self.open_timeout {
                         return Err(format!(
                             "timed out waiting for the dnSpy cache lock at {}",
                             lock.display()
@@ -1122,7 +1162,13 @@ impl DotnetAnalysis {
         let _ = std::fs::remove_dir_all(&cs);
         let _ = std::fs::remove_file(work.join("ready"));
         let args = project_args(binary, &cs);
-        let result = self.run_dnspy(dnspy, &args, &work.join("dnspy.log"));
+        let result = self.run_dnspy(
+            dnspy,
+            &args,
+            &work.join("dnspy.log"),
+            self.open_timeout,
+            cancel,
+        );
         let _ = std::fs::remove_dir(&lock);
         result?;
         if !cs.is_dir() {
@@ -1141,7 +1187,16 @@ impl DotnetAnalysis {
     }
 
     pub fn index(&self, binary: &Path) -> Result<DotnetIndex, String> {
-        let work = self.ensure_cache(binary)?;
+        self.index_with_cancel(binary, &never_cancel)
+    }
+
+    pub fn index_with_cancel(
+        &self,
+        binary: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<DotnetIndex, String> {
+        let work = self.ensure_cache_with_cancel(binary, cancel)?;
+        check_cancel(cancel)?;
         DotnetIndex::load(&work.join("cs"))
     }
 
@@ -1152,7 +1207,17 @@ impl DotnetAnalysis {
         type_name: &str,
         lang: &str,
     ) -> Result<String, String> {
-        let work = self.ensure_cache(binary)?;
+        self.type_output_with_cancel(binary, type_name, lang, &never_cancel)
+    }
+
+    pub fn type_output_with_cancel(
+        &self,
+        binary: &Path,
+        type_name: &str,
+        lang: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<String, String> {
+        let work = self.ensure_cache_with_cancel(binary, cancel)?;
         let slug: String = type_name
             .chars()
             .map(|c| if is_ident_char(c) { c } else { '_' })
@@ -1171,7 +1236,13 @@ impl DotnetAnalysis {
             "dnSpyEx console was not found in the payload; reinstall MakingRest".to_string()
         })?;
         let args = type_args(binary, type_name, Some(lang));
-        let out = self.run_dnspy_capture(dnspy, &args, &work.join("dnspy.log"))?;
+        let out = self.run_dnspy_capture(
+            dnspy,
+            &args,
+            &work.join("dnspy.log"),
+            self.call_timeout,
+            cancel,
+        )?;
         if let Some(parent) = file.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -1180,8 +1251,16 @@ impl DotnetAnalysis {
         Ok(out)
     }
 
-    fn run_dnspy(&self, dnspy: &Path, args: &[String], log_path: &Path) -> Result<(), String> {
-        self.run_dnspy_capture(dnspy, args, log_path).map(|_| ())
+    fn run_dnspy(
+        &self,
+        dnspy: &Path,
+        args: &[String],
+        log_path: &Path,
+        timeout: Duration,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        self.run_dnspy_capture(dnspy, args, log_path, timeout, cancel)
+            .map(|_| ())
     }
 
     fn run_dnspy_capture(
@@ -1189,33 +1268,18 @@ impl DotnetAnalysis {
         dnspy: &Path,
         args: &[String],
         log_path: &Path,
+        timeout: Duration,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<String, String> {
         let mut cmd = Command::new(dnspy);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("could not start {}: {e}", dnspy.display()))?;
-        let start = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if start.elapsed() < self.timeout => {
-                    std::thread::sleep(Duration::from_millis(100))
-                }
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("dnSpyEx timed out after {:?}", self.timeout));
-                }
-                Err(e) => return Err(format!("waiting for dnSpyEx failed: {e}")),
+        cmd.args(args);
+        let output = run_captured(&mut cmd, timeout, cancel, "dnSpyEx").map_err(|e| {
+            if e.kind == ProcessErrorKind::Spawn {
+                format!("{} ({})", e.message, dnspy.display())
+            } else {
+                e.message
             }
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("waiting for dnSpyEx failed: {e}"))?;
+        })?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         let log = format!(
@@ -1242,7 +1306,17 @@ impl DotnetAnalysis {
         filter: Option<&str>,
         limit: usize,
     ) -> Result<Value, String> {
-        let index = self.index(binary)?;
+        self.inspect_types_with_cancel(binary, filter, limit, &never_cancel)
+    }
+
+    pub fn inspect_types_with_cancel(
+        &self,
+        binary: &Path,
+        filter: Option<&str>,
+        limit: usize,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        let index = self.index_with_cancel(binary, cancel)?;
         Ok(index.types_json(filter, limit))
     }
 
@@ -1252,7 +1326,17 @@ impl DotnetAnalysis {
         filter: Option<&str>,
         limit: usize,
     ) -> Result<Value, String> {
-        let index = self.index(binary)?;
+        self.inspect_native_with_cancel(binary, filter, limit, &never_cancel)
+    }
+
+    pub fn inspect_native_with_cancel(
+        &self,
+        binary: &Path,
+        filter: Option<&str>,
+        limit: usize,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        let index = self.index_with_cancel(binary, cancel)?;
         Ok(index.native_json(filter, limit))
     }
 
@@ -1262,7 +1346,19 @@ impl DotnetAnalysis {
         query: &str,
         limit: usize,
     ) -> Result<Vec<String>, String> {
-        Ok(self.index(binary)?.symbols(query, limit))
+        self.search_symbols_with_cancel(binary, query, limit, &never_cancel)
+    }
+
+    pub fn search_symbols_with_cancel(
+        &self,
+        binary: &Path,
+        query: &str,
+        limit: usize,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<String>, String> {
+        Ok(self
+            .index_with_cancel(binary, cancel)?
+            .symbols(query, limit))
     }
 
     pub fn search_procedures(
@@ -1271,11 +1367,34 @@ impl DotnetAnalysis {
         query: &str,
         limit: usize,
     ) -> Result<Vec<Value>, String> {
-        Ok(self.index(binary)?.procedures(query, limit))
+        self.search_procedures_with_cancel(binary, query, limit, &never_cancel)
+    }
+
+    pub fn search_procedures_with_cancel(
+        &self,
+        binary: &Path,
+        query: &str,
+        limit: usize,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<Value>, String> {
+        Ok(self
+            .index_with_cancel(binary, cancel)?
+            .procedures(query, limit))
     }
 
     pub fn decompile(&self, binary: &Path, function: &str, view: &str) -> Result<Value, String> {
-        let work = self.ensure_cache(binary)?;
+        self.decompile_with_cancel(binary, function, view, &never_cancel)
+    }
+
+    pub fn decompile_with_cancel(
+        &self,
+        binary: &Path,
+        function: &str,
+        view: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        let work = self.ensure_cache_with_cancel(binary, cancel)?;
+        check_cancel(cancel)?;
         let index = DotnetIndex::load(&work.join("cs"))?;
         let (ty, member) = index.find_method(function)?;
         let full = format!("{}.{}", ty.name, member.name);
@@ -1295,7 +1414,7 @@ impl DotnetAnalysis {
                 }))
             }
             "assembly" => {
-                let il = self.type_output(binary, &ty.name, "IL")?;
+                let il = self.type_output_with_cancel(binary, &ty.name, "IL", cancel)?;
                 let block = extract_il_method(&il, &member.name).unwrap_or(il);
                 Ok(json!({
                     "function": full,
@@ -1369,11 +1488,6 @@ pub fn extract_il_method(text: &str, method: &str) -> Option<String> {
         i += 1;
     }
     None
-}
-
-/// A function name resolved through a Ghidra index when a managed cache is unavailable.
-pub fn resolve_index_function(index: &GhidraIndex, name: &str) -> Option<u64> {
-    index.by_name(name).map(|f| f.entry_rva)
 }
 
 #[cfg(test)]

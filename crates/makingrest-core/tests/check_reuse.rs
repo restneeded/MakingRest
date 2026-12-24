@@ -2,6 +2,8 @@
 //! between two checks does not run it again. The kept results share a counter with every
 //! run in the process, so this has a test binary of its own.
 
+#![cfg(feature = "agent")]
+
 use makingrest_core::stuck::StuckConfig;
 use makingrest_core::{
     EventKind, InMemoryEventLog, MemoryCapture, Services, SupervisorSettings, start_run,

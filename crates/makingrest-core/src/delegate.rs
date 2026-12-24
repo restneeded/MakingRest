@@ -749,7 +749,7 @@ pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
          - diff_since: what changed since a step of your run, to review an executor's work without reading its files again.\n\
          - verify: runs the goal's checks, when the goal has any.\n\
          - memory_search and memory_note: what earlier steps and runs learned, and what you learn now.\n\
-         - web_search and web_fetch: documentation and facts from outside the project.\n\
+         - web_search and web_fetch: documentation and facts from outside the project, not for MakingRest's own CLI or current offsets, which are discovered on local game binaries first.\n\
          - finish: when the goal is met.\n\
          Executors also reach you on their own: one may ask you a question, and one that has used the steps you gave it is checked in on. Each time you answer in a single message from what you are shown.\n\
          \n\
