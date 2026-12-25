@@ -681,7 +681,22 @@ fn function_name_at(index: Option<&GhidraIndex>, rva: u64) -> Option<String> {
         .map(|f| f.name.clone())
 }
 
-fn index_suggestions(index: &GhidraIndex, query: &str, limit: usize) -> Vec<Value> {
+/// Orders rows by the addresses in their hex `keys`; as text, 0x10000 is before 0x2000.
+fn sort_by_rva(rows: &mut [Value], keys: &[&str]) {
+    rows.sort_by_cached_key(|row| {
+        keys.iter()
+            .map(|key| row[*key].as_str().and_then(parse_hex_text))
+            .collect::<Vec<_>>()
+    });
+}
+
+/// Index functions matching `query`. `va` is given only when the image base is known.
+fn index_suggestions(
+    index: &GhidraIndex,
+    image_base: Option<u64>,
+    query: &str,
+    limit: usize,
+) -> Vec<Value> {
     let q = query.to_ascii_lowercase();
     index
         .functions
@@ -689,12 +704,15 @@ fn index_suggestions(index: &GhidraIndex, query: &str, limit: usize) -> Vec<Valu
         .filter(|f| f.name.to_ascii_lowercase().contains(&q))
         .take(limit)
         .map(|f| {
-            json!({
+            let mut row = json!({
                 "name": f.name,
                 "rva": hex_num(f.entry_rva),
-                "va": format!("{:#x}", f.entry_rva),
                 "source": "ghidra",
-            })
+            });
+            if let Some(base) = image_base {
+                row["va"] = json!(hex_num(base + f.entry_rva));
+            }
+            row
         })
         .collect()
 }
@@ -889,6 +907,7 @@ impl DirectAnalysis {
                 match ghidra.index_with_cancel(path, cancel) {
                     Ok(index) => rows.extend(index_suggestions(
                         &index,
+                        Some(pe.image_base),
                         query,
                         limit.saturating_sub(rows.len()),
                     )),
@@ -899,7 +918,7 @@ impl DirectAnalysis {
             }
         } else if let Some(ghidra) = &self.ghidra {
             match ghidra.index_with_cancel(path, cancel) {
-                Ok(index) => rows.extend(index_suggestions(&index, query, limit)),
+                Ok(index) => rows.extend(index_suggestions(&index, None, query, limit)),
                 Err(e) => notes.push(format!("Ghidra: {e}")),
             }
         }
@@ -1048,7 +1067,7 @@ impl DirectAnalysis {
                         }
                     }
                 }
-                rows.sort_by_key(|v| v["from_rva"].as_str().map(str::to_string));
+                sort_by_rva(&mut rows, &["from_rva"]);
                 rows.truncate(cap);
                 let mut out = json!({
                     "function": name,
@@ -1486,10 +1505,7 @@ impl DirectAnalysis {
                                 })
                             })
                             .collect();
-                        refs.sort_by_key(|v| {
-                            (v["to_rva"].as_str().unwrap_or("").to_string(),
-                             v["from_rva"].as_str().unwrap_or("").to_string())
-                        });
+                        sort_by_rva(&mut refs, &["to_rva", "from_rva"]);
                         references.extend(refs);
                     }
                     Err(e) => unknowns.push(format!(
@@ -1518,12 +1534,7 @@ impl DirectAnalysis {
                         }
                     }
                 }
-                references.sort_by_key(|v| {
-                    (
-                        v["to_rva"].as_str().unwrap_or("").to_string(),
-                        v["from_rva"].as_str().unwrap_or("").to_string(),
-                    )
-                });
+                sort_by_rva(&mut references, &["to_rva", "from_rva"]);
                 references.dedup_by_key(|v| {
                     (
                         v["to_rva"].as_str().unwrap_or("").to_string(),
@@ -1851,26 +1862,20 @@ mod tests {
         assert!(data.contains("view=callers"), "{data}");
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn a_ghidra_export_without_the_function_reports_the_miss() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("game.exe");
-        std::fs::write(&exe, tiny_pe(false)).unwrap();
-        let headless = dir.path().join("headless.bat");
-        // The export path is the tenth argument, one past what a batch file can name.
-        std::fs::write(
-            &headless,
-            "@echo off\r\nshift\r\n>%9 echo {\"functions\":[]}\r\n",
-        )
-        .unwrap();
-        let sha = makingrest_wbcore::BinaryId::of_file(&exe).unwrap().0;
-        let work = dir.path().join("cache").join("ghidra-v2").join(&sha);
+    /// An engine whose Ghidra cache in `dir` already holds `functions` for `exe`.
+    fn with_cached_index(
+        dir: &Path,
+        exe: &Path,
+        headless: PathBuf,
+        functions: Value,
+    ) -> DirectAnalysis {
+        let sha = makingrest_wbcore::BinaryId::of_file(exe).unwrap().0;
+        let work = dir.join("cache").join("ghidra-v2").join(&sha);
         std::fs::create_dir_all(work.join("project")).unwrap();
         let version = makingrest_static::ghidra::GHIDRA_CACHE_VERSION;
         std::fs::write(
             work.join("functions.json"),
-            json!({"cache_version": version, "functions": []}).to_string(),
+            json!({"cache_version": version, "functions": functions}).to_string(),
         )
         .unwrap();
         std::fs::write(
@@ -1884,18 +1889,123 @@ mod tests {
             makingrest_static::GhidraTool {
                 headless,
                 java_home: None,
-                script_dir: dir.path().to_path_buf(),
+                script_dir: dir.to_path_buf(),
             },
-            dir.path().join("cache"),
+            dir.join("cache"),
             timeout,
             timeout,
             timeout,
         );
-        let engine = DirectAnalysis::with_parts(
+        DirectAnalysis::with_parts(
             AnalysisTools::default(),
             Some(GhidraAnalysis::new(Arc::new(session))),
             DotnetAnalysis::new(None, std::env::temp_dir(), Duration::from_secs(1)),
+        )
+    }
+
+    #[test]
+    fn procedure_hits_give_the_va_from_the_image_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let functions = json!([
+            {"name": "player_update", "entry_rva": 0x1020, "end_rva": 0x1030, "callees": []},
+        ]);
+        let search = |name: &str, bytes: Vec<u8>| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, bytes).unwrap();
+            // It must exist, but the cached index means it is never run.
+            let headless = dir.path().join("unused.bat");
+            std::fs::write(&headless, "").unwrap();
+            with_cached_index(dir.path(), &file, headless, functions.clone())
+                .search(&file, "procedures", "player", None, &never)
+                .unwrap()
+        };
+        let pe = search("game.exe", tiny_pe(false));
+        assert_eq!(pe["procedures"][0]["rva"], "0x1020", "{pe}");
+        assert_eq!(pe["procedures"][0]["va"], "0x140001020", "{pe}");
+        // The image base of a file that is not a PE is not known here.
+        let other = search("game.bin", b"not a PE image".to_vec());
+        assert_eq!(other["procedures"][0]["rva"], "0x1020", "{other}");
+        assert!(other["procedures"][0].get("va").is_none(), "{other}");
+    }
+
+    #[test]
+    fn callers_and_references_are_in_address_order_before_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("game.exe");
+        let mut bytes = tiny_pe(false);
+        // Map .text (file offset 0x200) at 0xff00, so its call sites span 0x10000.
+        let header = bytes.windows(5).position(|w| w == b".text").unwrap();
+        bytes[header + 12..header + 16].copy_from_slice(&0xff00u32.to_le_bytes());
+        let target = 0xff80u32;
+        let sites = [0xff20u32, 0xff30, 0xff40, 0xff50, 0x10020];
+        for site in sites {
+            let at = (site - 0xff00 + 0x200) as usize;
+            bytes[at] = 0xe8;
+            bytes[at + 1..at + 5].copy_from_slice(&target.wrapping_sub(site + 5).to_le_bytes());
+        }
+        std::fs::write(&exe, bytes).unwrap();
+        let engine = local_only();
+        let froms = |rows: &Value| -> Vec<String> {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["from_rva"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        let mut req = miss_request(&exe, target as u64, "callers");
+        let all = engine.decompile(&req, &never).unwrap();
+        assert_eq!(
+            froms(&all["callers"]),
+            ["0xff20", "0xff30", "0xff40", "0xff50", "0x10020"]
         );
+        req.limit = Some(1);
+        let first = engine.decompile(&req, &never).unwrap();
+        assert_eq!(froms(&first["callers"]), ["0xff20"]);
+
+        let index: GhidraIndex = serde_json::from_value(json!({
+            "cache_version": makingrest_static::ghidra::GHIDRA_CACHE_VERSION,
+            "functions": [
+                {"name": "damage_player", "entry_rva": target, "end_rva": target + 16, "callees": []},
+            ],
+        }))
+        .unwrap();
+        let trace = TraceRequest {
+            path: exe.clone(),
+            query: Some("damage_player".into()),
+            // A feature trace keeps four references for each match allowed.
+            limit: Some(1),
+            ..TraceRequest::default()
+        };
+        let pe = PeFile::open(&exe).unwrap();
+        let out = engine.trace_feature(&pe, &index, &trace, &never).unwrap();
+        assert_eq!(
+            froms(&out["references"]),
+            ["0xff20", "0xff30", "0xff40", "0xff50"]
+        );
+
+        // Ghidra's rows go through the same ordering, by target and then by site.
+        let mut rows: Vec<Value> = [(0x10000, 0x10), (0x2000, 0x10000), (0x2000, 0x3000)]
+            .map(|(to, from)| json!({"to_rva": hex_num(to), "from_rva": hex_num(from)}))
+            .to_vec();
+        sort_by_rva(&mut rows, &["to_rva", "from_rva"]);
+        assert_eq!(froms(&json!(rows)), ["0x3000", "0x10000", "0x10"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_ghidra_export_without_the_function_reports_the_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("game.exe");
+        std::fs::write(&exe, tiny_pe(false)).unwrap();
+        let headless = dir.path().join("headless.bat");
+        // The export path is the tenth argument, one past what a batch file can name.
+        std::fs::write(
+            &headless,
+            "@echo off\r\nshift\r\n>%9 echo {\"functions\":[]}\r\n",
+        )
+        .unwrap();
+        let engine = with_cached_index(dir.path(), &exe, headless, json!([]));
         for (address, expected) in [
             (0x7ff6_1234_1000, "outside this module"),
             (0x500, "unmapped but in the module"),
