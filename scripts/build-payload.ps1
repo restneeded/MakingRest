@@ -283,9 +283,27 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
 }
 
 # Ghidra's function ID databases name the Visual C++ runtime inside a program. They end with
-# 2019, so one for the Visual Studio of the sysroot is made of its static libraries. That takes
-# minutes and is cached. Then only the release libraries in them are kept. Both take the
-# extracted Ghidra and JDK to do.
+# 2019, so one for the Visual Studio of the sysroot is made of its static libraries. There is
+# none for MinGW, so those are made of the libraries that Rust distributes for its GNU target:
+# those of mingw-builds, for both architectures, in small archives that stay available. Each
+# is for the GCC that Rust used at the time, as another one compiles most functions to other
+# code. Only hashes and names of the functions end up in the payload. Making the databases
+# takes minutes and is cached. Then only the release libraries are kept. Both take the
+# extracted Ghidra and JDK.
+$minGwLibraries = @(
+    @{ name = 'mingw6'; arch = 'x64'; archive = 'rust-mingw-1.45.0-x86_64-pc-windows-gnu.tar.xz'; size = 4401628
+       sha256 = 'b88f64ee659df98434c024d7d47659a4649fcdd41956f71077c9652f7829ba14' }
+    @{ name = 'mingw6'; arch = 'x86'; archive = 'rust-mingw-1.45.0-i686-pc-windows-gnu.tar.xz'; size = 4175660
+       sha256 = '05dfa3e4ba44d448d446acd55f7d81bafcf3b786f5d7359c94eceb60b0484e59' }
+    @{ name = 'mingw12'; arch = 'x64'; archive = 'rust-mingw-1.76.0-x86_64-pc-windows-gnu.tar.xz'; size = 4889740
+       sha256 = 'a0d577150deefe8989a4f6f0ef47f4900ad8ea664507e2bab0d89301b39d60d8' }
+    @{ name = 'mingw12'; arch = 'x86'; archive = 'rust-mingw-1.76.0-i686-pc-windows-gnu.tar.xz'; size = 4840252
+       sha256 = '2abcb775a285a8c0bed0c7e425b435b27e8f98024909a0435b38e38f02b1f8d6' }
+    @{ name = 'mingw14'; arch = 'x64'; archive = 'rust-mingw-1.92.0-x86_64-pc-windows-gnu.tar.xz'; size = 5471412
+       sha256 = '2487737162915cf6f5addec5e3c472ed89e801bf163c6f6733d87806af44294e' }
+    @{ name = 'mingw14'; arch = 'x86'; archive = 'rust-mingw-1.92.0-i686-pc-windows-gnu.tar.xz'; size = 5479208
+       sha256 = '28b310203eeb6b9783edca5068167598bcbf6f0206a9015d19de539dfea359de' }
+)
 $functionIds = Join-Path $Stage 'tools\ghidra\Ghidra\Features\FunctionID\data'
 function Invoke-FunctionIdScript([string]$Script, [string[]]$Arguments, [string]$Done) {
     $project = Join-Path ([IO.Path]::GetTempPath()) ('mr-fid-' + [guid]::NewGuid())
@@ -309,37 +327,60 @@ function Invoke-FunctionIdScript([string]$Script, [string[]]$Arguments, [string]
         throw "$Script failed:`n$($log | Select-Object -Last 30 | Out-String)"
     }
 }
+# Adds a database, made of the libraries `$List` returns unless one of the same `$Inputs` is cached.
+function Add-FunctionIds([string]$Name, [string]$Arch, [string[]]$Inputs, [scriptblock]$List) {
+    Step "Making the $Name function ID database for $Arch"
+    $script = Get-FileHash -Algorithm SHA256 (Join-Path $PSScriptRoot 'ghidra\BuildFunctionIds.java')
+    $hashes = @($pins.entries.ghidra.sha256, $script.Hash) + $Inputs
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $key = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($hashes -join ','))).Replace('-', '').Substring(0, 16)
+    $cached = Join-Path $Cache "${Name}_$Arch-$key.fidbf"
+    if (-not (Test-Path $cached)) {
+        # Paths with parentheses do not survive analyzeHeadless.bat, so they go in a file.
+        $file = Join-Path $Cache "${Name}_$Arch-libraries.txt"
+        [IO.File]::WriteAllLines($file, [string[]](& $List))
+        Invoke-FunctionIdScript 'BuildFunctionIds.java' @($functionIds, $Name, $Arch, $file) 'BUILT ALL'
+        Move-Item -Force (Join-Path $Cache "${Name}_$Arch.fidbf") $cached
+    }
+    Copy-Item -Force $cached (Join-Path $functionIds "${Name}_$Arch.fidbf")
+}
 if (Test-Path $functionIds) {
     if (-not $SkipDownloads) {
         . (Join-Path $PSScriptRoot 'find-msvc.ps1')
         $msvc = Find-Msvc
         foreach ($arch in 'x64', 'x86') {
-            Step "Making the Visual Studio 2022 function ID database for $arch"
             $msvcLib = Join-Path $msvc.MsvcRoot "lib\$arch"
             $libraries = @('libcmt', 'libvcruntime', 'libcpmt', 'libconcrt' | ForEach-Object { Join-Path $msvcLib "$_.lib" })
             $libraries += Join-Path $msvc.KitsRoot "Lib\$($msvc.KitsVersion.Name)\ucrt\$arch\libucrt.lib"
             foreach ($library in $libraries) {
                 if (-not (Test-Path $library)) { throw "$library was not found; install the Visual Studio 2022 C++ build tools" }
             }
-            $inputs = @(Join-Path $PSScriptRoot 'ghidra\BuildFunctionIds.java') + $libraries
-            $hashes = @($pins.entries.ghidra.sha256) + @($inputs | ForEach-Object { (Get-FileHash -Algorithm SHA256 $_).Hash })
-            $sha = [Security.Cryptography.SHA256]::Create()
-            $key = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($hashes -join ','))).Replace('-', '').Substring(0, 16)
-            $database = Join-Path $functionIds "vs2022_$arch.fidbf"
-            $cached = Join-Path $Cache "vs2022_$arch-$key.fidbf"
-            if (-not (Test-Path $cached)) {
-                # Paths with parentheses do not survive analyzeHeadless.bat, so they go in a file.
-                $list = Join-Path $Cache "vs2022_$arch-libraries.txt"
-                [IO.File]::WriteAllLines($list, [string[]]$libraries)
-                Invoke-FunctionIdScript 'BuildFunctionIds.java' @($functionIds, 'vs2022', $arch, $list) 'BUILT ALL'
-                Move-Item -Force (Join-Path $Cache "vs2022_$arch.fidbf") $cached
+            $hashes = @($libraries | ForEach-Object { (Get-FileHash -Algorithm SHA256 $_).Hash })
+            Add-FunctionIds 'vs2022' $arch $hashes { $libraries }
+        }
+        foreach ($pin in $minGwLibraries) {
+            Add-FunctionIds $pin.name $pin.arch @($pin.sha256) {
+                $archive = Join-Path $Cache $pin.archive
+                if (-not (Test-DownloadCache $pin.name $pin $archive)) {
+                    Invoke-WebRequest -Uri "https://static.rust-lang.org/dist/$($pin.archive)" -OutFile $archive -UseBasicParsing
+                    if (-not (Test-DownloadCache $pin.name $pin $archive)) { throw "$($pin.archive) size or SHA-256 mismatch" }
+                }
+                $folder = Join-Path $Cache "$($pin.name)_$($pin.arch)-libraries"
+                Remove-Item -Recurse -Force $folder -ErrorAction SilentlyContinue
+                New-Item -ItemType Directory -Force $folder | Out-Null
+                & $sevenZip -xf $archive -C $folder
+                if ($LASTEXITCODE -ne 0) { throw "tar failed to extract $archive" }
+                foreach ($name in 'gcc', 'gcc_eh', 'mingw32', 'mingwex', 'msvcrt', 'pthread', 'stdc++') {
+                    $library = @(Get-ChildItem $folder -Recurse -File | Where-Object { $_.Name -eq "lib$name.a" })
+                    if ($library.Count -ne 1) { throw "$($pin.archive) has no lib$name.a" }
+                    $library[0].FullName
+                }
             }
-            Copy-Item -Force $cached $database
         }
         Step 'Trimming the function ID databases'
         Invoke-FunctionIdScript 'TrimFunctionIds.java' @($functionIds) 'TRIMMED ALL'
     }
-    foreach ($name in 'vs2019_x64', 'vs2019_x86', 'vs2022_x64', 'vs2022_x86') {
+    foreach ($name in @('vs2019_x64', 'vs2019_x86', 'vs2022_x64', 'vs2022_x86') + @($minGwLibraries | ForEach-Object { "$($_.name)_$($_.arch)" })) {
         if (-not (Test-Path (Join-Path $functionIds "$name.fidbf"))) {
             throw "$functionIds has no $name.fidbf; stage the payload without -SkipDownloads"
         }

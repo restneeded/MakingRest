@@ -1,6 +1,6 @@
 // Names the functions a program took from the C and C++ runtime, by Ghidra's function ID
-// databases: hashes of the code in the Visual C++ libraries. `ExportFunctions.java` runs it
-// before the other steps, which then know what the runtime is and leave it alone.
+// databases: hashes of the code in the libraries of Visual C++ and MinGW. `ExportFunctions.java`
+// runs it before the other steps, which then know what the runtime is and leave it alone.
 //
 // Ghidra applies the databases itself while it analyzes a program. This does it once more, as
 // a function can look more like it does in the library when the analysis is complete. That also
@@ -8,18 +8,24 @@
 // back the names they do not prove.
 // Whatever had a name from the program itself is never touched.
 import ghidra.app.cmd.function.DecompilerParameterIdCmd;
+import ghidra.app.cmd.label.DemanglerCmd;
 import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
 import ghidra.app.script.GhidraScript;
 import ghidra.app.services.Analyzer;
+import ghidra.app.util.demangler.Demangled;
+import ghidra.app.util.demangler.DemangledObject;
+import ghidra.app.util.demangler.DemanglerOptions;
 import ghidra.feature.fid.cmd.ApplyFidEntriesCommand;
 import ghidra.feature.fid.db.FidFile;
 import ghidra.feature.fid.db.FidFileManager;
 import ghidra.feature.fid.db.FidProgramID;
 import ghidra.feature.fid.db.FidQueryService;
+import ghidra.feature.fid.db.LibraryRecord;
 import ghidra.feature.fid.plugin.HashLookupListMode;
 import ghidra.feature.fid.service.FidMatch;
 import ghidra.feature.fid.service.FidSearchResult;
 import ghidra.feature.fid.service.FidService;
+import ghidra.feature.fid.service.NameVersions;
 import ghidra.framework.options.Options;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
@@ -33,8 +39,11 @@ import ghidra.program.model.listing.Function.FunctionUpdateType;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.mem.Memory;
 import ghidra.program.model.mem.MemoryBlock;
+import ghidra.program.model.symbol.Namespace;
 import ghidra.program.model.symbol.SourceType;
 import ghidra.program.model.symbol.Symbol;
+import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -51,6 +60,8 @@ class RuntimeFunctions {
     /** Where the project says which databases its names are from. */
     private static final String OPTIONS = "MakingRest";
     private static final String APPLIED = "Runtime signatures";
+    /** What the names of the MinGW databases start with. */
+    private static final String MINGW = "mingw";
 
     private final GhidraScript script;
     private final Program program;
@@ -62,7 +73,48 @@ class RuntimeFunctions {
         bookmarks = program.getBookmarkManager();
     }
 
-    void recover() throws Exception {
+    /**
+     * Whether a program has the runtime of MinGW, by a message in the startup code of each.
+     * Its headers do not always tell, as those of Clang and of a stripped program are others.
+     */
+    private static boolean isMinGw(GhidraScript script) throws Exception {
+        Memory memory = script.getCurrentProgram().getMemory();
+        for (String message : new String[] {"Mingw-w64 runtime failure:", "Mingw runtime failure:"}) {
+            byte[] bytes = message.getBytes(StandardCharsets.US_ASCII);
+            for (MemoryBlock block : memory.getBlocks()) {
+                if (!block.isInitialized() || block.isExecute() || block.isOverlay()) continue;
+                if (memory.findBytes(block.getStart(), block.getEnd(), bytes, null, true, script.getMonitor()) != null) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Turns off the signatures of the runtime a program does not have. Short functions look
+     * alike in both, so they would only contest each other's names. `SelectSignatures.java`
+     * does this before Ghidra analyzes a new program. Returns whether it is a MinGW program.
+     */
+    static boolean select(GhidraScript script) throws Exception {
+        boolean minGw = isMinGw(script);
+        for (FidFile file : FidFileManager.getInstance().getFidFiles()) {
+            if (!file.getName().startsWith(minGw ? "vs" : MINGW)) continue;
+            // Set directly, as Ghidra would remember a database that its own method turns off.
+            Field active = FidFile.class.getDeclaredField("isActive");
+            active.setAccessible(true);
+            active.setBoolean(file, false);
+        }
+        // Ghidra tells by this how C++ names are written.
+        Program program = script.getCurrentProgram();
+        String compiler = program.getCompiler();
+        if (minGw && (compiler == null || !compiler.contains("gcc"))) program.setCompiler("gcc:unknown");
+        return minGw;
+    }
+
+    /** With `again` it looks at the whole program once more, for the functions it has gained. */
+    void recover(boolean again) throws Exception {
+        boolean minGw = select(script);
         FidService service = new FidService();
         FidProgramID id = new FidProgramID(program, false);
         if (!service.canProcess(id)) {
@@ -70,10 +122,11 @@ class RuntimeFunctions {
             return;
         }
         Set<Function> reset = new HashSet<>();
+        Set<Function> unproven = new HashSet<>();
         Options options = program.getOptions(OPTIONS);
         String databases = databases(id);
         String applied = options.getString(APPLIED, null);
-        if (!databases.equals(applied)) {
+        if (again || !databases.equals(applied)) {
             // What was the only match may be one of two now, so the names are found anew.
             List<Earlier> earlier = new ArrayList<>();
             for (Function f : matched()) {
@@ -85,13 +138,23 @@ class RuntimeFunctions {
                 f.setComment(null);
                 reset.add(f);
             }
+            // Such a name only says which slot of a class it is, and `CppClasses.java` gives it again.
+            for (Function f : minGw ? program.getFunctionManager().getFunctions(true) : List.<Function>of()) {
+                if (f.isThunk() || !f.getName().startsWith("vfunc_")) continue;
+                forget(f);
+                reset.add(f);
+            }
             bookmarks.removeBookmarks(BookmarkType.ANALYSIS, MATCHED, script.getMonitor());
             bookmarks.removeBookmarks(BookmarkType.ANALYSIS, CONFLICT, script.getMonitor());
             analyze("Function ID", program.getMemory());
+            if (minGw) unproven.addAll(joinTwins(service, id));
             describe(matched());
             Set<String> added = new HashSet<>(List.of(databases.split(" ")));
+            boolean isNew = !program.getDomainFile().exists();
+            // Before there were databases for it, a MinGW program got names of Visual C++.
+            if (minGw && !isNew && (applied == null || !applied.startsWith(MINGW))) earlier.clear();
             // A program that is not in the project yet was analyzed just now, with all of them.
-            if (!program.getDomainFile().exists()) added.clear();
+            if (isNew) added.clear();
             else if (applied != null) added.removeAll(List.of(applied.split(" ")));
             // It was not written down before there were databases for 2022.
             else added.removeIf(name -> !name.startsWith("vs2022"));
@@ -99,7 +162,6 @@ class RuntimeFunctions {
         }
         options.setString(APPLIED, databases);
         List<Function> functions = matched();
-        Set<Function> unproven = new HashSet<>();
         for (Function f : functions) {
             if (isConflict(f) || isStrayHandler(f)) unproven.add(f);
         }
@@ -148,10 +210,106 @@ class RuntimeFunctions {
         AddressSet mangled = new AddressSet();
         for (Function f : functions) {
             all.add(f.getEntryPoint());
-            if (linkerName(f).startsWith("?")) mangled.add(f.getEntryPoint());
+            String name = linkerName(f);
+            // It has several names, and with one of them it would no longer look like that.
+            if (isConflict(f)) continue;
+            if (name.startsWith("?")) mangled.add(f.getEntryPoint());
+            else if (isGnu(name)) demangle(f, name);
         }
         analyze("Demangler Microsoft", mangled);
         analyze("Apply Data Archives", all);
+    }
+
+    /** A C++ name as GCC writes it. 32-bit programs have one more `_`. */
+    private static boolean isGnu(String name) {
+        return name.startsWith("_Z") || name.startsWith("__Z");
+    }
+
+    /**
+     * Such a name does not say what a function returns, or whether a method is static, so the
+     * parameters in it may be off by one. Those are left to be told from the code.
+     */
+    private void demangle(Function f, String name) {
+        DemanglerOptions options = new DemanglerOptions();
+        options.setApplySignature(false);
+        options.setApplyCallingConvention(false);
+        options.setDoDisassembly(false);
+        new DemanglerCmd(f.getEntryPoint(), withoutPrefix(name), options).applyTo(program, script.getMonitor());
+    }
+
+    /** Ghidra does not make sense of a C++ name with the `_` of 32-bit programs before it. */
+    private static String withoutPrefix(String name) {
+        return name.startsWith("__Z") ? name.substring(1) : name;
+    }
+
+    /**
+     * GCC makes a constructor and a destructor twice, for an object by itself and for one
+     * inside another. To Ghidra these are two functions with the same code. In C++ they are
+     * one, so when all that a function can be has the same C++ name, that is what it is.
+     * When it is the same method of a template for other types, it gets the name without them.
+     *
+     * Returns those that can be one of several methods. Ghidra still names such a function when
+     * the other names are taken, but another function with the same code may have the wrong one.
+     */
+    private Set<Function> joinTwins(FidService service, FidProgramID id) throws Exception {
+        Set<Function> ambiguous = new HashSet<>();
+        try (FidQueryService query = service.openFidQueryService(id, false)) {
+            for (FidSearchResult result : service.processProgram(program, query,
+                    service.getDefaultScoreThreshold(), script.getMonitor())) {
+                Function f = result.function;
+                Address at = f.getEntryPoint();
+                TreeMap<String, String> names = new TreeMap<>();
+                Set<List<String>> plain = new HashSet<>();
+                for (FidMatch match : result.matches) {
+                    String name = match.getFunctionRecord().getName();
+                    DemangledObject cpp = isGnu(name) ? NameVersions.demangle(program, withoutPrefix(name)) : null;
+                    names.merge(cpp == null ? name : cpp.getOriginalDemangled(), name, (a, b) -> a.compareTo(b) < 0 ? a : b);
+                    // A `_ZT` name is not of the method, but of what adjusts `this` for a call to it.
+                    boolean isMethod = cpp != null && !withoutPrefix(name).startsWith("_ZT");
+                    plain.add(isMethod ? withoutTypes(cpp) : List.of(cpp == null ? name : cpp.getOriginalDemangled()));
+                }
+                if (result.matches.size() < 2 || f.getSymbol().getSource() != SourceType.ANALYSIS
+                    || bookmarks.getBookmark(at, BookmarkType.ANALYSIS, MATCHED) == null) continue;
+                if (plain.size() > 1) {
+                    // The same method of several classes is called by its own name alone.
+                    if (plain.stream().map(path -> path.get(path.size() - 1)).distinct().count() > 1) ambiguous.add(f);
+                    continue;
+                }
+                for (Symbol s : program.getSymbolTable().getSymbols(at)) {
+                    if (!s.equals(f.getSymbol()) && s.getSource() == SourceType.ANALYSIS) s.delete();
+                }
+                if (names.size() == 1) {
+                    f.setName(names.firstEntry().getValue(), SourceType.ANALYSIS);
+                } else {
+                    List<String> path = new ArrayList<>(plain.iterator().next());
+                    f.setName(path.remove(path.size() - 1), SourceType.ANALYSIS);
+                    Namespace scope = program.getGlobalNamespace();
+                    for (String part : path) {
+                        scope = program.getSymbolTable().getOrCreateNameSpace(scope, part, SourceType.ANALYSIS);
+                    }
+                    f.setParentNamespace(scope);
+                }
+                Bookmark conflict = bookmarks.getBookmark(at, BookmarkType.ANALYSIS, CONFLICT);
+                if (conflict != null) bookmarks.removeBookmark(conflict);
+            }
+        }
+        return ambiguous;
+    }
+
+    /** The parts of a C++ name, with `basic_string` for `basic_string<char>` and for `wstring`. */
+    private static List<String> withoutTypes(DemangledObject cpp) {
+        List<String> parts = new ArrayList<>();
+        parts.add(cpp.getName());
+        for (Demangled scope = cpp.getNamespace(); scope != null; scope = scope.getNamespace()) {
+            String name = scope.getName();
+            int types = name.indexOf('<');
+            parts.add(0, types > 0 ? name.substring(0, types) : name);
+        }
+        for (int i = 0; i < parts.size(); i++) {
+            parts.set(i, parts.get(i).replaceFirst(
+                "^(~?)w?(string|streambuf|filebuf|stringbuf|(io|[io]?f|[io]?string|[io])stream)$", "$1basic_$2"));
+        }
+        return parts;
     }
 
     /** What was found about a function when there were fewer databases. */
@@ -173,7 +331,9 @@ class RuntimeFunctions {
         try (FidQueryService query = service.openFidQueryService(id, false)) {
             for (FidSearchResult result : service.processProgram(program, query, 0, script.getMonitor())) {
                 for (FidMatch match : result.matches) {
-                    String version = "vs" + match.getLibraryRecord().getLibraryVersion() + "_";
+                    LibraryRecord library = match.getLibraryRecord();
+                    String family = library.getLibraryFamilyName().startsWith("MinGW") ? MINGW : "vs";
+                    String version = family + library.getLibraryVersion() + "_";
                     boolean isNew = added.stream().anyMatch(name -> name.startsWith(version));
                     (isNew ? contesting : known).computeIfAbsent(result.function.getEntryPoint(), k -> new HashSet<>())
                         .add(match.getFunctionRecord().getName());
@@ -247,7 +407,7 @@ class RuntimeFunctions {
     /** The name as the linker sees it, which tells overloads apart. */
     private static String linkerName(Function f) {
         for (Symbol s : f.getProgram().getSymbolTable().getSymbols(f.getEntryPoint())) {
-            if (s.getName().startsWith("?")) return s.getName();
+            if (s.getName().startsWith("?") || isGnu(s.getName())) return s.getName();
         }
         return f.getName(true);
     }

@@ -1,9 +1,10 @@
-// Makes a function ID database for the payload out of static libraries of Visual C++.
+// Makes a function ID database for the payload out of static libraries of Visual C++ or MinGW.
 // Args: <function ID data folder of Ghidra> <name> <x64 or x86> <list>
 // The list is a file with the path of a library on each line. The database goes next to it, as
 // Ghidra does not write to one in its own folder.
 // `build-payload.ps1` runs it for the Visual Studio that the sysroot is from, which is newer
-// than any database of Ghidra. `TrimFunctionIds.java` then treats the result like those.
+// than any database of Ghidra, and for MinGW, of which Ghidra has none. A name that starts
+// with `mingw` tells which it is. `TrimFunctionIds.java` then treats the result like Ghidra's.
 //
 // It does what Ghidra's own scripts and dialogs for this do, with two differences. Objects are
 // analyzed in memory rather than saved to a project first. And the corrections that were made
@@ -15,10 +16,14 @@ import ghidra.app.script.GhidraScript;
 import ghidra.app.util.bin.ByteArrayProvider;
 import ghidra.app.util.bin.ByteProvider;
 import ghidra.app.util.bin.FileByteProvider;
+import ghidra.app.util.bin.format.coff.CoffConstants;
+import ghidra.app.util.bin.format.coff.CoffFileHeader;
+import ghidra.app.util.bin.format.coff.CoffSymbolStorageClass;
 import ghidra.app.util.bin.format.coff.archive.CoffArchiveHeader;
 import ghidra.app.util.bin.format.coff.archive.CoffArchiveMemberHeader;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.app.util.importer.ProgramLoader;
+import ghidra.app.util.opinion.CoffLoader;
 import ghidra.app.util.opinion.LoadResults;
 import ghidra.app.util.opinion.LoadSpec;
 import ghidra.app.util.opinion.MSCoffLoader;
@@ -48,9 +53,12 @@ import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.AccessMode;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -61,14 +69,45 @@ public class BuildFunctionIds extends GhidraScript {
      * of. The rest is needed for a function to end where it does in a whole program.
      */
     private static final String[] SKIPPED = {"Function ID", "Library Identification", "Demangler Microsoft",
-        "Demangler GNU", "Demangler Rust", "Demangler Swift", "Apply Data Archives", "ASCII Strings",
+        "Demangler GNU", "Demangler Rust", "DWARF", "Demangler Swift", "Apply Data Archives", "ASCII Strings",
         "Decompiler Parameter ID", "Call Convention ID", "Embedded Media", "Variadic Function Signature Override"};
+
+    /**
+     * Called from so much of a MinGW library that a call to one says nothing about the caller.
+     * Ghidra has such a list for Visual C++. 32-bit names have one more `_`.
+     */
+    private static final String[] COMMON = {"malloc", "free", "calloc", "realloc", "abort", "memcpy", "memmove",
+        "memset", "memcmp", "memchr", "strlen", "strcmp", "___chkstk_ms", "_Znwy", "_Znwj", "_Znay", "_Znaj",
+        "_ZdlPv", "_ZdlPvy", "_ZdlPvj", "_ZdaPv", "_Unwind_Resume", "__cxa_begin_catch", "__cxa_end_catch",
+        "__cxa_rethrow", "__cxa_throw", "__cxa_allocate_exception", "__cxa_free_exception", "__cxa_guard_acquire",
+        "__cxa_guard_release", "__cxa_guard_abort", "_ZSt9terminatev", "__gxx_personality_seh0",
+        "__gxx_personality_v0", "_ZNSt6localeD1Ev", "_ZNSt6localeC1Ev", "_ZNSt6localeC1ERKS_", "_ZNSt8ios_baseD2Ev",
+        "_ZNSt8ios_baseC2Ev"};
 
     private final FidService service = new FidService();
     private FidQueryService shipped;
     private String language;
+    private boolean gnu;
     private int objects;
     private int skipped;
+
+    /**
+     * Objects of GCC refer to constants, switch tables, and the unlikely part of a function by
+     * the section they are in. Ghidra's loader has no symbol for a section and leaves such a
+     * reference out, so the function would end elsewhere than in a program. As a label it has.
+     */
+    private static void labelSections(byte[] object) {
+        ByteBuffer coff = ByteBuffer.wrap(object).order(ByteOrder.LITTLE_ENDIAN);
+        int symbols = coff.getInt(8);
+        int count = coff.getInt(12);
+        for (int i = 0; i < count; i++) {
+            int at = symbols + i * CoffConstants.SYMBOL_SIZEOF;
+            boolean isSection = coff.getInt(at + 8) == 0 && coff.getShort(at + 12) > 0 && coff.getShort(at + 14) == 0
+                && object[at + 16] == CoffSymbolStorageClass.C_STAT && object[at + 17] > 0;
+            if (isSection) object[at + 16] = CoffSymbolStorageClass.C_LABEL;
+            i += object[at + 17];
+        }
+    }
 
     /** An object file of a library, which is only imported when the program in it is asked for. */
     private DomainFile object(String library, CoffArchiveMemberHeader member, byte[] bytes) {
@@ -84,8 +123,14 @@ public class BuildFunctionIds extends GhidraScript {
     }
 
     private Program analyzed(DomainFile file, byte[] bytes, Object consumer) throws Exception {
+        CoffLoader loader;
+        try (ByteProvider content = new ByteArrayProvider(bytes)) {
+            loader = loader(content);
+        }
+        // What the loader takes the compiler for, which has to be the one Ghidra has for a program.
+        String compiler = loader.isMicrosoftFormat() ? "windows" : "gcc";
         try (LoadResults<Program> loaded = ProgramLoader.builder().source(bytes).name("object").language(language)
-                .compiler("windows").loaders(MSCoffLoader.class).log(new MessageLog()).monitor(monitor).load()) {
+                .compiler(compiler).loaders(loader.getClass()).log(new MessageLog()).monitor(monitor).load()) {
             Program p = loaded.getPrimaryDomainObject(consumer);
             // What was left out is told by file, and a program that is not saved has none.
             Method setFile = DomainObjectAdapter.class.getDeclaredMethod("setDomainFile", DomainFile.class);
@@ -93,6 +138,8 @@ public class BuildFunctionIds extends GhidraScript {
             setFile.invoke(p, file);
             int transaction = p.startTransaction("analysis");
             try {
+                // It takes a whole MinGW program for one of Visual C++.
+                if (gnu) p.setLanguage(p.getLanguage(), new CompilerSpecID("windows"), false, monitor);
                 AutoAnalysisManager manager = AutoAnalysisManager.getAnalysisManager(p);
                 Options options = p.getOptions(Program.ANALYSIS_PROPERTIES);
                 for (String name : SKIPPED) {
@@ -111,24 +158,44 @@ public class BuildFunctionIds extends GhidraScript {
         }
     }
 
-    /** Not an import, not managed code, and from Visual C++, as all but a few objects are. */
-    private boolean isNative(ByteProvider object) throws IOException {
-        for (LoadSpec spec : new MSCoffLoader().findSupportedLoadSpecs(object)) {
-            if (spec.getLanguageCompilerSpec() != null
-                && spec.getLanguageCompilerSpec().languageID.getIdAsString().equals(language)) return true;
+    /**
+     * What reads the object, or null for an import, managed code, and, in a library of Visual
+     * C++, the few objects that are not from it. Some of MinGW have options for the linker,
+     * which Ghidra takes for a sign of Visual C++. That makes no difference to the code.
+     */
+    private CoffLoader loader(ByteProvider object) throws Exception {
+        if (gnu) {
+            CoffFileHeader header = new CoffFileHeader(object);
+            header.parseSectionHeaders();
+            if (header.getSections().stream().anyMatch(s -> s.getName().startsWith(".idata"))) return null;
         }
-        return false;
+        for (CoffLoader loader : gnu ? List.of(new CoffLoader(), new MSCoffLoader()) : List.of(new MSCoffLoader())) {
+            for (LoadSpec spec : loader.findSupportedLoadSpecs(object)) {
+                if (spec.getLanguageCompilerSpec() != null
+                    && spec.getLanguageCompilerSpec().languageID.getIdAsString().equals(language)) return loader;
+            }
+        }
+        return null;
     }
 
     /**
      * `__chkstk` is also `_alloca_probe`. Of several names a function keeps the one it has in
-     * the older databases, as two for the same code would make it look ambiguous.
+     * the older databases, as two for the same code would make it look ambiguous. For MinGW it
+     * is the plainest: `strtof` and not `__strtof`, and the first of two that make an object.
      */
     private void keepNames(Program p) throws Exception {
         FidHasher hasher = null;
         for (Function f : p.getFunctionManager().getFunctions(true)) {
             Symbol[] names = p.getSymbolTable().getSymbols(f.getEntryPoint());
             if (names.length < 2 || f.isThunk()) continue;
+            if (gnu) {
+                Symbol plainest = List.of(names).stream().filter(BuildFunctionIds::isNamed)
+                    .min(Comparator.comparingInt((Symbol s) -> s.getName().length()).thenComparing(s -> s.getName())).orElse(null);
+                if (plainest != null && !plainest.isPrimary()) {
+                    new SetLabelPrimaryCmd(f.getEntryPoint(), plainest.getName(), plainest.getParentNamespace()).applyTo(p);
+                }
+                continue;
+            }
             if (hasher == null) hasher = service.getHasher(p);
             FidHashQuad hash = hasher.hash(f);
             if (hash == null) continue;
@@ -153,11 +220,12 @@ public class BuildFunctionIds extends GhidraScript {
                 if (!member.isCOFF() || !seen.add(member.getPayloadOffset())) continue;
                 byte[] bytes = provider.readBytes(member.getPayloadOffset(), member.getSize());
                 try (ByteProvider content = new ByteArrayProvider(bytes)) {
-                    if (!isNative(content)) {
+                    if (loader(content) == null) {
                         skipped++;
                         continue;
                     }
                 }
+                if (gnu) labelSections(bytes);
                 found.add(object(library.getName(), member, bytes));
             }
         }
@@ -166,8 +234,12 @@ public class BuildFunctionIds extends GhidraScript {
     }
 
     /** Whether the library itself gives the function its name, and not Ghidra. */
+    private static boolean isNamed(Symbol s) {
+        return s.getSource() == SourceType.IMPORTED && !s.getName().startsWith("$L") && !s.getName().startsWith(".");
+    }
+
     private static boolean isNamed(Pair<Function, FidHashQuad> f) {
-        return f.first.getSymbol().getSource() == SourceType.IMPORTED && !f.first.getName().startsWith("$L");
+        return isNamed(f.first.getSymbol());
     }
 
     private void takeOverCorrections(FidDB made) throws Exception {
@@ -201,6 +273,7 @@ public class BuildFunctionIds extends GhidraScript {
         File list = new File(args[3]).getAbsoluteFile();
         File folder = list.getParentFile();
         boolean x64 = args[2].equals("x64");
+        gnu = args[1].startsWith("mingw");
         language = x64 ? "x86:LE:64:default" : "x86:LE:32:default";
         File out = new File(folder, args[1] + "_" + args[2] + ".fidbf");
         List<DomainFile> files = new ArrayList<>();
@@ -208,8 +281,13 @@ public class BuildFunctionIds extends GhidraScript {
             if (!library.isBlank()) files.addAll(objects(new File(library.strip())));
         }
         println("importing " + files.size() + " objects, not " + skipped + " others");
-        List<String> common = Files.readAllLines(new File(args[0], "common_symbols_win" + (x64 ? "64" : "32") + ".txt").toPath());
-        common.removeIf(String::isBlank);
+        List<String> common = new ArrayList<>();
+        if (gnu) {
+            for (String name : COMMON) common.add(x64 ? name : "_" + name);
+        } else {
+            common = Files.readAllLines(new File(args[0], "common_symbols_win" + (x64 ? "64" : "32") + ".txt").toPath());
+            common.removeIf(String::isBlank);
+        }
 
         // Opened before there is a new one, so these are those of Ghidra.
         shipped = service.openFidQueryService(
@@ -225,7 +303,7 @@ public class BuildFunctionIds extends GhidraScript {
             if (new File(file.getPath()).equals(packed)) entry = file;
         }
         try (FidDB made = entry.getFidDB(true)) {
-            FidPopulateResult result = service.createNewLibraryFromPrograms(made, "Visual Studio",
+            FidPopulateResult result = service.createNewLibraryFromPrograms(made, gnu ? "MinGW GCC" : "Visual Studio",
                 args[1].replaceAll("\\D", ""), "Release", files, BuildFunctionIds::isNamed,
                 new FidFilter(language, "windows", null), null, common, monitor);
             if (result == null) throw new IOException("no functions in " + files.size() + " objects");

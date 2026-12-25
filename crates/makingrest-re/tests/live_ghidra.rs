@@ -1136,6 +1136,354 @@ fn check_upgraded_names(
     assert!(only_fresh.len() <= 8, "{only_fresh:?}");
 }
 
+/// A build of `fixtures/runtime_mingw.cpp` without symbols, and those of the same build with
+/// them: every name of each function, by RVA. 32-bit ones have a `_` before them.
+struct MinGwBuild {
+    binary: PathBuf,
+    names: std::collections::HashMap<u64, Vec<String>>,
+}
+
+/// Links the fixture to the newest MinGW libraries that `build-payload.ps1` makes signatures
+/// of, by the linker they come with. They are not in the payload, only in its download cache.
+fn build_mingw_fixture(payload: &Path, dir: &Path, arch: &str) -> MinGwBuild {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = std::fs::read_to_string(root.join("scripts/build-payload.ps1")).unwrap();
+    let name = script
+        .split('\'')
+        .rfind(|part| part.starts_with("rust-mingw-") && part.contains(arch))
+        .expect("a MinGW archive for the architecture");
+    let cache = std::env::var_os("MAKINGREST_PAYLOAD_CACHE")
+        .map_or_else(|| root.join("target/payload-cache"), PathBuf::from);
+    let archive = cache.join(name);
+    assert!(
+        archive.is_file(),
+        "{} is missing; build the payload, or set MAKINGREST_PAYLOAD_CACHE to its cache",
+        archive.display()
+    );
+    let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let unpacked = dir.join("mingw");
+    std::fs::create_dir_all(&unpacked).unwrap();
+    run_tool(
+        std::process::Command::new(windows.join("System32/tar.exe"))
+            .arg("-xf")
+            .arg(&archive)
+            .args(["--strip-components=5", "-C"])
+            .arg(&unpacked),
+    );
+
+    let object = dir.join("runtime.o");
+    run_tool(
+        std::process::Command::new(payload.join("toolchains/llvm/bin/clang++.exe"))
+            .arg(format!("--target={arch}-w64-windows-gnu"))
+            .args(["-O2", "-std=c++17", "-nostdinc", "-c", "-o"])
+            .arg(&object)
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/runtime_mingw.cpp")),
+    );
+    let (emulation, entry) = match arch {
+        "i686" => ("i386pe", "_mainCRTStartup"),
+        _ => ("i386pep", "mainCRTStartup"),
+    };
+    let link = |out: &str, flags: &[&str]| {
+        let out = dir.join(out);
+        run_tool(
+            std::process::Command::new(unpacked.join("bin/self-contained/ld.exe"))
+                .args(["-m", emulation, "-e", entry, "-o"])
+                .arg(&out)
+                .args(flags)
+                .arg(&object)
+                .arg("-L")
+                .arg(unpacked.join("lib/self-contained"))
+                .args([
+                    "--start-group",
+                    "-lstdc++",
+                    "-lgcc",
+                    "-lgcc_eh",
+                    "-lmingw32",
+                ])
+                .args([
+                    "-lmingwex",
+                    "-lmsvcrt",
+                    "-lpthread",
+                    "-lkernel32",
+                    "-luser32",
+                ])
+                .args(["-ladvapi32", "--end-group"]),
+        );
+        out
+    };
+    let names = coff_functions(&std::fs::read(link("named.exe", &[])).unwrap());
+    assert!(names.len() > 1000, "{} functions", names.len());
+    let binary = link("runtime.exe", &["-s"]);
+    assert!(coff_functions(&std::fs::read(&binary).unwrap()).is_empty());
+    MinGwBuild { binary, names }
+}
+
+/// The names in the symbol table that a linker other than Microsoft's leaves in a program,
+/// for what is in its first section, the code.
+fn coff_functions(exe: &[u8]) -> std::collections::HashMap<u64, Vec<String>> {
+    let u16_at = |at: usize| u16::from_le_bytes(exe[at..at + 2].try_into().unwrap());
+    let u32_at = |at: usize| u32::from_le_bytes(exe[at..at + 4].try_into().unwrap()) as usize;
+    let text = |at: usize, most: usize| {
+        let bytes = &exe[at..exe.len().min(at + most)];
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[..end]).into_owned()
+    };
+    let coff = u32_at(0x3c) + 4;
+    let (symbols, count) = (u32_at(coff + 8), u32_at(coff + 12));
+    let first_section = coff + 20 + usize::from(u16_at(coff + 16));
+    assert_eq!(text(first_section, 8), ".text");
+    let code = u32_at(first_section + 12);
+    let mut functions = std::collections::HashMap::<u64, Vec<String>>::new();
+    let mut i = 0;
+    while i < count {
+        let at = symbols + i * 18;
+        i += 1 + usize::from(exe[at + 17]);
+        let is_static_or_global = matches!(exe[at + 16], 2 | 3);
+        if u16_at(at + 12) != 1 || !is_static_or_global {
+            continue;
+        }
+        let name = match u32_at(at) {
+            0 => text(symbols + count * 18 + u32_at(at + 4), 4096),
+            _ => text(at, 8),
+        };
+        if !name.starts_with('.') {
+            let rva = (code + u32_at(at + 8)) as u64;
+            functions.entry(rva).or_default().push(name);
+        }
+    }
+    functions
+}
+
+/// Whether a constructor is that of `std::wstring`, which is `std::basic_string<wchar_t>` to the
+/// linker, or of another such short name. Some of those have a code of two letters.
+fn is_stream_typedef(name: &str, mangled: &str) -> bool {
+    let is_lifecycle = ["C1", "C2", "D0", "D1", "D2"]
+        .iter()
+        .any(|kind| mangled.contains(kind));
+    let class = name.trim_start_matches("basic_").trim_start_matches('w');
+    let codes: &[&str] = match class {
+        "string" => &["Ss", "Sb"],
+        "istream" => &["Si"],
+        "ostream" => &["So"],
+        "iostream" => &["Sd"],
+        _ => &[],
+    };
+    is_lifecycle
+        && (mangled.contains(&format!("basic_{class}"))
+            || codes.iter().any(|code| mangled.contains(code)))
+}
+
+/// The names of runtime functions are those the linker had for them, and what is not of the
+/// runtime has none.
+fn check_mingw_names(
+    index: &makingrest_static::ghidra::GhidraIndex,
+    build: &MinGwBuild,
+    at_least: usize,
+) {
+    let (mut right, mut wrong) = (0, Vec::new());
+    for f in &index.functions {
+        let Some(truth) = build.names.get(&f.entry_rva) else {
+            continue;
+        };
+        let own = truth.iter().any(|t| {
+            t.contains("N4game") || matches!(t.trim_start_matches('_'), "atexit" | "mainCRTStartup")
+        });
+        if own {
+            assert!(
+                f.name.starts_with("FUN_") || f.name == "entry",
+                "{truth:?} is the program's own, and was named {}",
+                f.name
+            );
+            continue;
+        }
+        assert!(!f.name.contains("FID_conflict"), "{truth:?}: {}", f.name);
+        // Not from a signature: a slot of a class, a part of a function, and a jump, which is
+        // called what it goes to.
+        let is_jump =
+            f.end_rva.is_some_and(|end| end - f.entry_rva <= 8) || f.name.contains("thunk_");
+        if is_jump
+            || f.name.contains("FUN_")
+            || f.name.contains("vfunc_")
+            || f.name.starts_with("Unwind@")
+            || f.name.starts_with("tls_callback")
+        {
+            continue;
+        }
+        let method = method_name(&f.name).replace("[abi:cxx11]", "");
+        // One of several with the same name has its address after it.
+        let method = match method.rsplit_once('_') {
+            Some((name, at)) if at.len() >= 8 && u64::from_str_radix(at, 16).is_ok() => name,
+            _ => &method,
+        };
+        let method = method.trim_start_matches(['~', '_']);
+        let is_true = |t: &String| {
+            let t = t.trim_start_matches('_');
+            // `operator` is a code of two letters in a mangled name.
+            let is_mangled = t.starts_with('Z');
+            t == method
+                || is_mangled
+                    && (t.contains(method)
+                        || method.starts_with("operator")
+                        || is_stream_typedef(method, t))
+        };
+        if truth.iter().any(is_true) {
+            right += 1;
+        } else {
+            wrong.push(format!("{truth:?} was named {}", f.name));
+        }
+    }
+    eprintln!("{right} right, {} wrong: {wrong:#?}", wrong.len());
+    assert!(
+        right >= at_least,
+        "only {right} runtime functions were named"
+    );
+    // Two functions with the same code, of which the signatures have only one.
+    assert!(wrong.len() <= 1, "{wrong:#?}");
+}
+
+/// Reads the pseudocode of a function of the fixture that only calls the runtime.
+fn check_mingw_calls(session: &GhidraSession, build: &MinGwBuild) {
+    let label = build
+        .names
+        .iter()
+        .find(|(_, names)| names[0].contains("MakeLabel"));
+    let code = session.decompile(&build.binary, *label.unwrap().0);
+    let code = code.unwrap().pseudo_c.unwrap();
+    eprintln!("{code}");
+    assert!(code.contains("__mingw_snprintf("), "{code}");
+}
+
+/// The scripts from before there were MinGW signatures: every program has those of Visual C++.
+fn write_scripts_without_mingw(current: &Path, out: &Path) {
+    write_version_2_scripts(current, out);
+    std::fs::copy(
+        current.join("ExportFunctions.java"),
+        out.join("ExportFunctions.java"),
+    )
+    .unwrap();
+    let path = out.join("RuntimeFunctions.java");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let choice = "boolean minGw = isMinGw(script);";
+    assert_eq!(text.matches(choice).count(), 1);
+    std::fs::write(&path, text.replace(choice, "boolean minGw = false;")).unwrap();
+}
+
+fn mingw_signatures(payload: &Path, arch: &str) -> bool {
+    let data = payload.join("tools/ghidra/Ghidra/Features/FunctionID/data");
+    data.join(format!("mingw14_{arch}.fidbf")).is_file()
+}
+
+#[test]
+#[ignore = "needs the bundled Ghidra, JDK, and clang in the installed payload"]
+fn mingw_runtime_functions_are_named_and_older_projects_gain_them() {
+    let Some((mut tools, payload)) = payload_tools() else {
+        eprintln!("no bundled Ghidra found; skipping");
+        return;
+    };
+    assert!(
+        mingw_signatures(&payload, "x64"),
+        "the payload is from before it had MinGW databases; stage it again"
+    );
+    let dir = tempfile::Builder::new()
+        .prefix("makingrest-mingw64-")
+        .tempdir()
+        .unwrap();
+    let build = build_mingw_fixture(&payload, dir.path(), "x86_64");
+    let timeout = Duration::from_secs(300);
+    let current = tools.script_dir.clone().expect("scripts");
+    let session =
+        |tool| GhidraSession::new(tool, dir.path().join("cache"), timeout, timeout, timeout);
+
+    let older_scripts = dir.path().join("older-scripts");
+    write_scripts_without_mingw(&current, &older_scripts);
+    tools.script_dir = Some(older_scripts);
+    let older = session(tools.ghidra_tool().expect("ghidra tool"));
+    let before = older.ensure_index(&build.binary).expect("older index");
+    assert!(before.by_name("__mingw_snprintf").is_none());
+    let sha = makingrest_wbcore::BinaryId::of_file(&build.binary)
+        .unwrap()
+        .0;
+    let work = dir.path().join("cache/ghidra-v2").join(sha);
+    for name in ["meta.json", "functions.json"] {
+        let path = work.join(name);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["cache_version"] = json!(makingrest_static::ghidra::GHIDRA_CACHE_VERSION - 1);
+        std::fs::write(path, value.to_string()).unwrap();
+    }
+
+    // Opened again it gains the names, without a new import.
+    tools.script_dir = Some(current);
+    let upgraded = session(tools.ghidra_tool().expect("ghidra tool"));
+    let index = upgraded
+        .ensure_index(&build.binary)
+        .expect("upgraded index");
+    let log = std::fs::read_to_string(work.join("ghidra.log")).unwrap();
+    assert!(
+        log.contains("-process") && !log.contains("-import"),
+        "{log}"
+    );
+    check_mingw_names(&index, &build, 1500);
+    check_mingw_calls(&upgraded, &build);
+
+    std::fs::remove_dir_all(dir.path().join("cache")).unwrap();
+    let fresh = session(tools.ghidra_tool().expect("ghidra tool"));
+    let fresh_index = fresh.ensure_index(&build.binary).expect("index");
+    check_mingw_names(&fresh_index, &build, 1500);
+    check_upgraded_names(&index, &fresh_index);
+    // The runtime of C, of GCC, of threads, and of C++.
+    for name in [
+        "__mingw_snprintf",
+        "__strtod",
+        "__gdtoa",
+        "_pei386_runtime_relocator",
+        "pthread_mutex_lock",
+        "_Unwind_RaiseException",
+        "__cxa_demangle",
+        "std::ios_base::Init::Init",
+    ] {
+        assert!(fresh_index.by_name(name).is_some(), "no {name}");
+    }
+}
+
+#[test]
+#[ignore = "needs the bundled Ghidra, JDK, and clang in the installed payload"]
+fn mingw_runtime_functions_are_named_in_a_32_bit_program() {
+    let Some((tools, payload)) = payload_tools() else {
+        eprintln!("no bundled Ghidra found; skipping");
+        return;
+    };
+    assert!(
+        mingw_signatures(&payload, "x86"),
+        "the payload is from before it had MinGW databases; stage it again"
+    );
+    let dir = tempfile::Builder::new()
+        .prefix("makingrest-mingw32-")
+        .tempdir()
+        .unwrap();
+    let build = build_mingw_fixture(&payload, dir.path(), "i686");
+    let timeout = Duration::from_secs(300);
+    let session = GhidraSession::new(
+        tools.ghidra_tool().expect("ghidra tool"),
+        dir.path().join("cache"),
+        timeout,
+        timeout,
+        timeout,
+    );
+    let index = session.ensure_index(&build.binary).expect("index");
+    check_mingw_names(&index, &build, 700);
+    check_mingw_calls(&session, &build);
+    for name in [
+        "___mingw_snprintf",
+        "___strtod",
+        "___gdtoa",
+        "_pthread_mutex_lock",
+        "___cxa_demangle",
+        "std::string::append",
+    ] {
+        assert!(index.by_name(name).is_some(), "no {name}");
+    }
+}
 /// The index of a build of `fixtures/names.cpp`, and a way to read its pseudocode.
 struct Named {
     index: makingrest_static::ghidra::GhidraIndex,
