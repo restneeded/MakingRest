@@ -99,10 +99,14 @@ NOINLINE int Play(int argc) {
 }
 }
 
-// The libraries have no startup code either. The runtime's part of it is called as usual.
+#ifdef HAS_STARTUP
+int main(int argc, char **) { return game::Play(argc); }
+#else
+// Some of the libraries have no startup code. The runtime's part of it is called as usual.
 extern "C" int atexit(void (*handler)()) { return _onexit(handler) ? 0 : -1; }
 extern "C" __attribute__((force_align_arg_pointer)) void mainCRTStartup() {
     _pei386_runtime_relocator();
     __main();
     exit(game::Play(1));
 }
+#endif

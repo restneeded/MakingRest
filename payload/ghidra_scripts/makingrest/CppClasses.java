@@ -5,7 +5,6 @@
 // Everything here is written into the project, where a wrong claim is worse than none. So a
 // class, owner, field, or target that the binary leaves open keeps Ghidra's own name.
 import ghidra.app.cmd.disassemble.DisassembleCommand;
-import ghidra.app.cmd.function.DecompilerParameterIdCmd;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileOptions;
 import ghidra.app.decompiler.DecompileResults;
@@ -1051,8 +1050,7 @@ class CppClasses {
             if (f.getSignatureSource() == SourceType.DEFAULT) entries.add(f.getEntryPoint());
         }
         if (entries.isEmpty() || isLate()) return;
-        new DecompilerParameterIdCmd("Methods", entries, SourceType.ANALYSIS, true, false, 30)
-            .applyTo(program, monitor);
+        OneWorker.commitParameters("Methods", entries, program, monitor);
     }
 
     void setReturn(Function f, DataType type) throws Exception {
