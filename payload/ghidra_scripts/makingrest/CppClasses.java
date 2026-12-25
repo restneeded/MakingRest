@@ -35,7 +35,7 @@ class CppClasses {
     /** Bodies this small are the ones linkers fold together (`return 0`, plain getters). */
     private static final int FOLDABLE_BYTES = 16;
     /** Larger offsets into an object are taken for a misread pointer. */
-    private static final int MAX_OBJECT = 0x100000;
+    static final int MAX_OBJECT = 0x100000;
     private static final int MAX_SLOTS = 4096;
     private static final int CHUNK = 400;
     /** Decompiling every method of a huge program would not end; what is done by then stays. */
@@ -49,7 +49,7 @@ class CppClasses {
     };
 
     /** One class, identified by its type descriptor (MSVC) or typeinfo (Itanium). */
-    private static class Model {
+    static class Model {
         Namespace scope;
         boolean itanium;
         /** Another class has the same name, so nothing can be said about either. */
@@ -64,7 +64,7 @@ class CppClasses {
     }
 
     /** A base class; the offset is only fixed when the base is not virtual. */
-    private static class Base {
+    static class Base {
         final Model model;
         final int offset;
         final boolean virtual;
@@ -76,7 +76,7 @@ class CppClasses {
     }
 
     /** The vtable an object of exactly class `owner` has at `offset`. */
-    private static class Table {
+    static class Table {
         final Model owner;
         final int offset;
         final List<Address> targets;
@@ -88,7 +88,7 @@ class CppClasses {
     }
 
     /** One place a function appears: slot `index` of the table at `offset` in `owner`. */
-    private static class Slot {
+    static class Slot {
         final Model owner;
         final int offset;
         final int index;
@@ -127,63 +127,52 @@ class CppClasses {
     private static class Place {
         final Varnode root;
         final long offset;
-        /** Calls it came back from, so it only holds if each returns its first argument. */
-        final List<Function> through;
-        Place(Varnode root, long offset, List<Function> through) {
+        Place(Varnode root, long offset) {
             this.root = root;
             this.offset = offset;
-            this.through = through;
         }
     }
 
-    /** What one function does with vtable pointers. */
-    private static class Writes {
-        Function function;
-        /** Tables stored through the first parameter, by offset: a constructor or destructor. */
-        final Map<Integer, Set<Table>> throughParameter = new TreeMap<>();
-        final Map<Long, Set<Table>> global = new TreeMap<>();
-        /** Calls that hand on the first parameter plus an offset, or a global address. */
-        final List<Object[]> passed = new ArrayList<>();
-        /** Each table stored, with where. */
-        final List<Object[]> stored = new ArrayList<>();
-        /** Constructors return the object on ARM and in the Microsoft ABI. */
-        boolean returnsFirst;
-    }
-
-    private interface Words {
+    interface Words {
         void at(long address, long value) throws Exception;
     }
 
-    private interface Reader<R> {
+    interface Reader<R> {
         R read(Function function, HighFunction high) throws Exception;
     }
 
     private final GhidraScript script;
-    private final Program program;
+    final Program program;
     private final Memory memory;
     private final SymbolTable symbols;
-    private final DataTypeManager types;
+    final DataTypeManager types;
     private final TaskMonitor monitor;
     private final AddressSpace space;
-    private final int pointerSize;
+    final int pointerSize;
     private final long deadline = System.nanoTime() + BUDGET_NANOS;
     /** Whether methods follow the `__thiscall` of Windows compilers. */
     private final boolean thiscall;
     /** Where a method receives `this`. */
-    private final VariableStorage thisStorage;
-    private final boolean x86_32;
+    final VariableStorage thisStorage;
+    final boolean x86_32;
 
     private final Map<Long, Model> models = new TreeMap<>();
-    private final Map<Long, Table> tables = new TreeMap<>();
+    final Map<Long, Table> tables = new TreeMap<>();
     private final Map<Model, Set<Model>> lineages = new HashMap<>();
     /** Objects at fixed addresses whose class is certain, as the table each one points to. */
     private final Map<Long, Table> objects = new TreeMap<>();
-    private final Map<Function, Slot> methods = new LinkedHashMap<>();
+    final Map<Function, Slot> methods = new LinkedHashMap<>();
     private final Set<Function> typed = new LinkedHashSet<>();
     /** Slots shown to take `this` as the ABI says, by the class that declared them. */
     private final Set<Slot> called = new HashSet<>();
-    private final Map<Function, Writes> writes = new LinkedHashMap<>();
-    private final Map<Table, Long> starts = new HashMap<>();
+    /** Constructors and destructors, with their class as a slot of no table. */
+    private final Map<Function, Slot> lives = new LinkedHashMap<>();
+    /** Where `this` arrives in methods that get the address for their result before it. */
+    private final Map<Function, Address> behindResult = new HashMap<>();
+    /** Parameters that only ever get objects of one class. */
+    private final Map<Function, Map<Address, Slot>> receivers = new LinkedHashMap<>();
+    /** The register integers and pointers are returned in. */
+    private final Address integerResult;
     private final Map<Slot, Function> implementations = new HashMap<>();
     private final Map<Slot, DataType> returns = new HashMap<>();
 
@@ -200,6 +189,9 @@ class CppClasses {
         String format = program.getExecutableFormat();
         thiscall = convention != null && format != null && format.contains("PE");
         if (!thiscall) convention = program.getCompilerSpec().getDefaultCallingConvention();
+        VariableStorage result = program.getCompilerSpec().getDefaultCallingConvention()
+            .getReturnLocation(new PointerDataType(types), program);
+        integerResult = result == null ? null : result.getMinAddress();
         thisStorage = convention.getArgLocation(0, null, new PointerDataType(types), program);
         x86_32 = pointerSize == 4
             && program.getLanguage().getProcessor().toString().equals("x86");
@@ -223,27 +215,50 @@ class CppClasses {
         int count = nameMethods();
         script.println("named " + count + " virtual methods from RTTI");
         typeMethods();
+        CppObjects found = new CppObjects(this, objects);
+        found.follow(methods.keySet());
+        // Everything is asked before the answers change what the questions are about.
+        List<CppObjects.VirtualCall> calls = found.virtualCalls(methods);
+        List<CppObjects.Lifecycle> lifecycles = found.lifecycles(methods);
+        Map<Model, Set<Function>> builders = found.builders();
+        Map<Function, Table> returned = found.returnedObjects();
+        Map<Function, Map<Integer, Set<Table>>> given = found.givenObjects();
+        script.println("named " + nameLifecycles(lifecycles, builders)
+            + " constructors and destructors");
+        int objectTypes = typeResults(returned) + typeArguments(given);
+        script.println("typed " + objectTypes + " results and arguments as objects");
         collectFields();
+        CppPrototypes prototypes = new CppPrototypes(this);
+        prototypes.settle(calls);
         int fields = createTypes();
-        script.println("typed this in " + typed.size() + " methods, with " + fields + " class fields");
-        findBuiltObjects();
-        script.println("resolved " + resolveCalls() + " virtual calls");
+        script.println("typed this in " + (typed.size() + behindResult.size()) + " methods, with "
+            + fields + " class fields");
+        script.println("resolved " + resolveCalls(calls) + " virtual calls");
+        script.println("added " + prototypes.addForwarded(found.functions()) + " forwarded parameters");
+    }
+
+    void print(String message) {
+        script.println(message);
+    }
+
+    boolean isLate() {
+        return System.nanoTime() > deadline;
     }
 
     private static String hex(long value) {
         return "0x" + Long.toHexString(value);
     }
 
-    private Address address(long offset) {
+    Address address(long offset) {
         return space.getAddress(offset);
     }
 
     /** The address as pointers in memory spell it. */
-    private static long value(Address a) {
+    static long value(Address a) {
         return a.getUnsignedOffset();
     }
 
-    private Long pointer(long at) {
+    Long pointer(long at) {
         try {
             return pointerSize == 8 ? memory.getLong(address(at))
                 : memory.getInt(address(at)) & 0xffffffffL;
@@ -264,7 +279,7 @@ class CppClasses {
         }
     }
 
-    private boolean isCode(long at) {
+    boolean isCode(long at) {
         try {
             MemoryBlock block = memory.getBlock(address(at));
             return block != null && block.isExecute() && block.isInitialized();
@@ -273,8 +288,21 @@ class CppClasses {
         }
     }
 
+    MemoryBlock blockAt(long at) {
+        try {
+            return memory.getBlock(address(at));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    boolean isInTable(long at) {
+        Map.Entry<Long, Table> table = ((TreeMap<Long, Table>) tables).floorEntry(at);
+        return table != null && at < table.getKey() + (long) table.getValue().targets.size() * pointerSize;
+    }
+
     /** Every aligned pointer-sized word of the data in the image. */
-    private void eachWord(Words visit) throws Exception {
+    void eachWord(Words visit) throws Exception {
         byte[] buffer = new byte[1 << 20];
         for (MemoryBlock block : memory.getBlocks()) {
             if (!block.isInitialized() || block.isExecute() || block.isOverlay() || !block.isLoaded()
@@ -596,6 +624,38 @@ class CppClasses {
         return false;
     }
 
+    /** Whether `base` sits at `offset` in `model`, with no class in between that holds it. */
+    boolean isDirectBase(Model model, Model base, int offset) {
+        boolean there = false;
+        for (Base one : model.bases) there |= one.model == base && one.offset == offset && !one.virtual;
+        for (Model between : lineage(model)) {
+            there &= between == model || between == base || !lineage(between).contains(base);
+        }
+        return there;
+    }
+
+    /** Whether an object of the class starts with one of the other class. */
+    private static boolean startsWith(Model model, Model start) {
+        if (model == start) return true;
+        for (Base base : model.bases) {
+            if (!base.virtual && base.offset == 0 && startsWith(base.model, start)) return true;
+        }
+        return false;
+    }
+
+    /** A constructor stores the tables of the bases first, so the most derived one stays. */
+    Table mostDerived(Set<Table> all) {
+        Table found = null;
+        for (Table candidate : all) {
+            boolean derived = true;
+            for (Table other : all) derived &= lineage(candidate.owner).contains(other.owner);
+            if (!derived) continue;
+            if (found != null) return null;
+            found = candidate;
+        }
+        return found;
+    }
+
     // ---- Names ----
 
     /** ELF and MinGW code that only a vtable refers to has not been disassembled yet. */
@@ -698,6 +758,57 @@ class CppClasses {
         return count;
     }
 
+    /**
+     * Names constructors and destructors like their class. The name of a method in a vtable
+     * says more than its slot when it is the destructor.
+     */
+    private int nameLifecycles(List<CppObjects.Lifecycle> all, Map<Model, Set<Function>> builders)
+            throws Exception {
+        Set<Function> unsigned = new LinkedHashSet<>();
+        Map<Model, Integer> destructors = new HashMap<>();
+        for (CppObjects.Lifecycle one : all) {
+            unsigned.add(one.function);
+            if (one.deleting != null) unsigned.add(one.deleting);
+            if (one.constructs) continue;
+            destructors.merge(one.owner, 1, Integer::sum);
+            builders.getOrDefault(one.owner, new HashSet<>()).remove(one.function);
+        }
+        commitPrototypes(unsigned);
+        int count = 0;
+        for (CppObjects.Lifecycle one : all) {
+            Function f = one.function;
+            SourceType source = f.getSymbol().getSource();
+            boolean ours = source == SourceType.ANALYSIS && methods.containsKey(f)
+                && f.getName().startsWith("vfunc_");
+            // A name has to mean one function, though overloads share theirs in C++. Other
+            // functions that seem to build the class count too: they may be constructors.
+            int same = one.constructs ? builders.getOrDefault(one.owner, Set.of()).size()
+                : destructors.get(one.owner);
+            String name = (one.constructs ? "" : "~") + one.owner.scope.getName()
+                + (same > 1 ? "_" + f.getEntryPoint() : "");
+            if (source == SourceType.DEFAULT || ours) {
+                f.getSymbol().setNameAndNamespace(name, one.owner.scope, SourceType.ANALYSIS);
+                count++;
+            } else if (!f.getParentNamespace().getName(true).equals(one.owner.scope.getName(true))
+                    && !demangleInto(f, one.owner)) {
+                continue;
+            }
+            Slot whole = new Slot(one.owner, 0, -1);
+            lives.put(f, whole);
+            if (one.deleting != null && !typed.contains(one.deleting) && isGuess(one.deleting)) {
+                typeThis(one.deleting, methods.get(one.deleting));
+            }
+            if (!isGuess(f)) continue;
+            if (!typed.contains(f)) typeThis(f, whole);
+            boolean returns = !one.owner.itanium
+                || program.getLanguage().getProcessor().toString().equals("ARM");
+            if ((one.constructs || one.owner.itanium) && one.returnsFirst && returns && typed.contains(f)) {
+                setReturn(f, new PointerDataType(struct(one.owner), types));
+            }
+        }
+        return count;
+    }
+
     /** Ghidra leaves GCC names in Windows programs mangled. The table proves the class. */
     private boolean demangleInto(Function f, Model owner) throws Exception {
         String mangled = f.getName();
@@ -712,7 +823,7 @@ class CppClasses {
 
     // ---- `this` ----
 
-    private <R> List<R> decompile(Collection<Function> functions, Reader<R> reader) throws Exception {
+    <R> List<R> decompile(Collection<Function> functions, Reader<R> reader) throws Exception {
         List<R> out = new ArrayList<>();
         List<Function> all = new ArrayList<>(functions);
         DecompilerCallback<R> callback = new DecompilerCallback<R>(program, this::configure) {
@@ -768,7 +879,7 @@ class CppClasses {
         return inputs(high, thisStorage.getMinAddress(), pointerSize);
     }
 
-    private static boolean isCopy(PcodeOp op) {
+    static boolean isCopy(PcodeOp op) {
         return op.getOpcode() == PcodeOp.COPY || op.getOpcode() == PcodeOp.CAST;
     }
 
@@ -784,7 +895,7 @@ class CppClasses {
             // own for returned objects; elsewhere only reading the object shows it is one.
             return !program.getLanguage().getProcessor().toString().equals("AARCH64") && !readsThis(high);
         }
-        return returnsFirst(f, high, false);
+        return returnsFirst(f, high, false, Set.of());
     }
 
     private VariableStorage resultStorage(Function f) {
@@ -796,10 +907,10 @@ class CppClasses {
     /**
      * Whether one, or every, return gives back what the function got where `this` belongs. The
      * decompiler often drops that value, so this also follows the register through the
-     * instructions, in address order.
+     * instructions, in address order. `returning` are functions known to do the same.
      */
-    private boolean returnsFirst(Function f, HighFunction high, boolean always) {
-        Iterator<PcodeOpAST> ops = high.getPcodeOps();
+    boolean returnsFirst(Function f, HighFunction high, boolean always, Set<Function> returning) {
+        Iterator<PcodeOpAST> ops = high == null ? Collections.emptyIterator() : high.getPcodeOps();
         int returns = 0;
         int same = 0;
         while (ops.hasNext()) {
@@ -813,14 +924,17 @@ class CppClasses {
         VariableStorage result = resultStorage(f);
         if (!thisStorage.isRegisterStorage() || result == null || !result.isRegisterStorage()) return false;
         int kept = 0;
-        int lost = 0;        Set<Object> holders = new HashSet<>();
+        int lost = 0;
+        Set<Object> holders = new HashSet<>();
         holders.add(thisStorage.getMinAddress());
         for (Instruction i : program.getListing().getInstructions(f.getBody(), true)) {
+            boolean returned = i.getFlowType().isCall() && holders.contains(thisStorage.getMinAddress())
+                && callsOneOf(i, returning);
             if (i.getFlowType().isTerminal()) {
-                if (holders.contains(result.getMinAddress())) kept++;
+                if (returned || holders.contains(result.getMinAddress())) kept++;
                 else lost++;
             }
-            if (i.getFlowType().isCall()) holders.remove(result.getMinAddress());
+            if (i.getFlowType().isCall() && !returned) holders.remove(result.getMinAddress());
             Set<Object> written = new HashSet<>();
             Set<Object> copied = new HashSet<>();
             Map<Address, Boolean> moved = new HashMap<>();
@@ -844,8 +958,16 @@ class CppClasses {
             }
             holders.removeAll(written);
             holders.addAll(copied);
+            if (returned) holders.add(result.getMinAddress());
         }
         return kept > 0 && (!always || lost == 0);
+    }
+
+    private static boolean callsOneOf(Instruction call, Set<Function> functions) {
+        for (Address to : call.getFlows()) {
+            if (functions.contains(call.getProgram().getFunctionManager().getFunctionAt(to))) return true;
+        }
+        return false;
     }
 
     private boolean readsThis(HighFunction high) {
@@ -859,7 +981,7 @@ class CppClasses {
     }
 
     /** Whether a function overwrites the start of its first argument with anything but a table. */
-    private boolean overwritesTable(HighFunction high, int offset) {
+    private boolean overwritesTable(HighFunction high) {
         Iterator<PcodeOpAST> ops = high.getPcodeOps();
         while (ops.hasNext()) {
             PcodeOp op = ops.next();
@@ -877,24 +999,13 @@ class CppClasses {
             && v.getAddress().equals(thisStorage.getMinAddress());
     }
 
-    private Place trace(Varnode v) {
-        Place place = traceThroughCalls(v);
-        return place == null || place.through.isEmpty() ? place : null;
-    }
-
     /** Follows copies and constant steps back to where a value comes from. */
-    private Place traceThroughCalls(Varnode v) {
+    private Place trace(Varnode v) {
         long offset = 0;
-        List<Function> through = new ArrayList<>();
         for (int i = 0; i < 64; i++) {
-            if (v.isConstant()) return new Place(null, mask(v.getOffset() + offset), through);
+            if (v.isConstant()) return new Place(null, mask(v.getOffset() + offset));
             PcodeOp def = v.getDef();
-            if (def == null) return v.isInput() ? new Place(v, signed(offset), through) : null;
-            if (def.getOpcode() == PcodeOp.CALL && def.getNumInputs() > 1) {
-                through.add(program.getFunctionManager().getFunctionAt(def.getInput(0).getAddress()));
-                v = def.getInput(1);
-                continue;
-            }
+            if (def == null) return v.isInput() ? new Place(v, signed(offset)) : null;
             if (!isCopy(def)) {
                 Long step = step(def);
                 if (step == null) return null;
@@ -905,12 +1016,12 @@ class CppClasses {
         return null;
     }
 
-    private long mask(long value) {
+    long mask(long value) {
         return pointerSize == 8 ? value : value & 0xffffffffL;
     }
 
     /** The first class to declare the slot. Every override of it is called the same way. */
-    private Slot root(Slot slot) {
+    Slot root(Slot slot) {
         for (Base base : slot.owner.bases) {
             Table table = base.virtual ? null : base.model.tables.get(slot.offset - base.offset);
             if (table != null && slot.index < table.targets.size()) {
@@ -920,15 +1031,45 @@ class CppClasses {
         return slot;
     }
 
+    /** Whether the prototype is only a guess by Ghidra, so evidence may improve it. */
+    static boolean isGuess(Function f) {
+        SourceType source = f.getSignatureSource();
+        return source == SourceType.DEFAULT || source == SourceType.ANALYSIS;
+    }
+
+    /**
+     * What Ghidra does by itself only for small Windows programs. It goes from callees to
+     * callers, so a function that passes its arguments on is known to take them.
+     */
+    void commitPrototypes(Collection<Function> functions) {
+        ghidra.program.model.address.AddressSet entries = new ghidra.program.model.address.AddressSet();
+        for (Function f : functions) {
+            if (f.getSignatureSource() == SourceType.DEFAULT) entries.add(f.getEntryPoint());
+        }
+        if (entries.isEmpty() || isLate()) return;
+        new DecompilerParameterIdCmd("Methods", entries, SourceType.ANALYSIS, true, false, 30)
+            .applyTo(program, monitor);
+    }
+
+    void setReturn(Function f, DataType type) throws Exception {
+        if (!f.hasCustomVariableStorage()) {
+            f.setReturnType(type, SourceType.ANALYSIS);
+            return;
+        }
+        PrototypeModel model = f.getCallingConvention();
+        if (model == null) model = program.getCompilerSpec().getDefaultCallingConvention();
+        f.setReturn(type, model.getReturnLocation(type, program), SourceType.ANALYSIS);
+    }
+
     private void typeMethods() throws Exception {
         List<Function> undecided = new ArrayList<>();
-        ghidra.program.model.address.AddressSet unsigned = new ghidra.program.model.address.AddressSet();
+        List<Function> unsigned = new ArrayList<>();
         for (Function f : new ArrayList<>(methods.keySet())) {
             Slot slot = methods.get(f);
             SourceType source = f.getSignatureSource();
             if (source != SourceType.DEFAULT && source != SourceType.ANALYSIS) continue;
             if (!isFixed(slot.owner, slot.offset)) continue;
-            if (source == SourceType.DEFAULT) unsigned.add(f.getEntryPoint());
+            if (source == SourceType.DEFAULT) unsigned.add(f);
             // On 64-bit Windows the ABI alone places `this`.
             if (thiscall && !x86_32 && !slot.owner.itanium && source == SourceType.ANALYSIS) {
                 typeThis(f, slot);
@@ -936,12 +1077,7 @@ class CppClasses {
                 undecided.add(f);
             }
         }
-        // What Ghidra does by itself only for small Windows programs. It goes from callees to
-        // callers, so a method that passes its arguments on is known to take them.
-        if (!unsigned.isEmpty()) {
-            new DecompilerParameterIdCmd("Methods", unsigned, SourceType.ANALYSIS, true, false, 30)
-                .applyTo(program, monitor);
-        }
+        commitPrototypes(unsigned);
         List<Object[]> all = decompile(undecided, this::callingFacts);
         for (Object[] facts : all) {
             if (facts[1] == Boolean.TRUE) called.add(root(methods.get((Function) facts[0])));
@@ -951,15 +1087,15 @@ class CppClasses {
             Slot slot = methods.get(f);
             // Overriding a method does not change how it is called, so one proof does for all.
             boolean proven = facts[1] == Boolean.TRUE || (facts[1] == null && called.contains(root(slot)));
-            if (!proven) {
-                forgetThis(f, slot);
-                continue;
-            }
+            boolean hidden = facts[3] == Boolean.TRUE;
+            if (!proven) forgetThis(f, slot);
+            if (!proven && !hidden) continue;
             if (f.getSignatureSource() == SourceType.DEFAULT) {
                 HighFunctionDBUtil.commitParamsToDatabase((HighFunction) facts[2], true,
                     HighFunctionDBUtil.ReturnCommitOption.COMMIT_NO_VOID, SourceType.ANALYSIS);
             }
-            typeThis(f, slot);
+            if (hidden) typeThisBehindResult(f, slot);
+            else typeThis(f, slot);
         }
     }
 
@@ -979,11 +1115,17 @@ class CppClasses {
         }
         // The Itanium ABI passes the address of a returned object before `this`, and such a
         // function returns that address. So can a method that returns `*this`.
-        if (slot.owner.itanium && returnsObject(f, high)) proven = false;
-        // An object starts with the pointer to its table, which only (de)construction sets.
-        if (overwritesTable(high, slot.offset)) proven = false;
-        return new Object[] { f, proven, high };
+        boolean hidden = false;
+        if (slot.owner.itanium && returnsObject(f, high)) {
+            proven = false;
+            // An object starts with the pointer to its table, which only (de)construction
+            // sets. So what is overwritten and handed back is the result, not `this`.
+            hidden = overwritesTable(high);
+        }
+        if (overwritesTable(high)) proven = false;
+        return new Object[] { f, proven, high, hidden };
     }
+
     /** Analysis can guess __thiscall, and in a class that alone would type `this` as the class. */
     private void forgetThis(Function f, Slot slot) throws Exception {
         if (f.getParameterCount() == 0 || !f.getParameter(0).isAutoParameter()) return;
@@ -1040,6 +1182,100 @@ class CppClasses {
         typed.add(f);
     }
 
+    /** Types `this` in second place, after the address the method returns its result at. */
+    private void typeThisBehindResult(Function f, Slot slot) throws Exception {
+        Structure struct = struct(slot.owner);
+        Parameter[] all = f.getParameters();
+        if (struct == null || slot.offset != 0 || all.length < 2) return;
+        List<Variable> params = new ArrayList<>();
+        for (int i = 0; i < all.length; i++) {
+            VariableStorage at = all[i].getVariableStorage();
+            if (at.getVarnodeCount() != 1 || (i < 2 && at.size() != pointerSize)) return;
+            DataType type = i == 1 ? new PointerDataType(struct, types) : all[i].getDataType();
+            if (i == 0 && !(type instanceof Pointer)) type = new PointerDataType(VoidDataType.dataType, types);
+            params.add(new ParameterImpl(i == 0 ? "result" : i == 1 ? "this" : null, type,
+                new VariableStorage(program, at.getVarnodes()), program));
+        }
+        if (!all[0].getVariableStorage().intersects(thisStorage)) return;
+        Address place = all[1].getVariableStorage().getMinAddress();
+        f.updateFunction(f.getCallingConventionName(), f.getReturn(), params,
+            Function.FunctionUpdateType.CUSTOM_STORAGE, true, SourceType.ANALYSIS);
+        behindResult.put(f, place);
+    }
+
+    /** Where a method gets `this`. */
+    Address thisAddress(Function f) {
+        return behindResult.getOrDefault(f, thisStorage.getMinAddress());
+    }
+
+    boolean isBehindResult(Function f) {
+        return behindResult.containsKey(f);
+    }
+
+    boolean isLifecycle(Function f) {
+        return lives.containsKey(f);
+    }
+
+    /** Functions whose every result is an object of one class return a pointer to it. */
+    private int typeResults(Map<Function, Table> returned) throws Exception {
+        int count = 0;
+        List<Function> open = new ArrayList<>(returned.keySet());
+        open.removeIf(f -> returned.get(f).offset != 0 || methods.containsKey(f));
+        commitPrototypes(open);
+        for (Map.Entry<Function, Table> one : returned.entrySet()) {
+            Function f = one.getKey();
+            Table table = one.getValue();
+            // Overrides return the same type as the method they override, so those stay alike.
+            if (table.offset != 0 || !isGuess(f) || methods.containsKey(f)) continue;
+            Structure struct = struct(table.owner);
+            if (struct == null) continue;
+            if (f.getSignatureSource() == SourceType.DEFAULT) continue;
+            setReturn(f, new PointerDataType(struct, types));
+            count++;
+        }
+        return count;
+    }
+
+    /** Types parameters that all callers give objects with a class in common. */
+    private int typeArguments(Map<Function, Map<Integer, Set<Table>>> given) throws Exception {
+        int count = 0;
+        for (Map.Entry<Function, Map<Integer, Set<Table>>> one : given.entrySet()) {
+            Function f = one.getKey();
+            if (!isGuess(f) || typed.contains(f) || behindResult.containsKey(f)) continue;
+            for (Map.Entry<Integer, Set<Table>> argument : one.getValue().entrySet()) {
+                Model owner = commonStart(argument.getValue());
+                Parameter p = f.getParameter(argument.getKey());
+                Structure struct = owner == null ? null : struct(owner);
+                if (struct == null || p == null || p.isAutoParameter() || p.getLength() != pointerSize) continue;
+                Address at = p.getVariableStorage().getMinAddress();
+                p.setDataType(new PointerDataType(struct, types), SourceType.ANALYSIS);
+                count++;
+                // With several classes it may use fields that only one of them has.
+                if (argument.getValue().size() > 1) continue;
+                receivers.computeIfAbsent(f, k -> new HashMap<>()).put(at, new Slot(owner, 0, -1));
+            }
+        }
+        return count;
+    }
+
+    /** The most derived class that the objects with these tables all start with, or null. */
+    private Model commonStart(Set<Table> all) {
+        Set<Model> common = null;
+        for (Table table : all) {
+            if (table.offset != 0) return null;
+            Set<Model> here = new HashSet<>();
+            for (Model base : lineage(table.owner)) {
+                if (startsWith(table.owner, base)) here.add(base);
+            }
+            if (common == null) common = here;
+            else common.retainAll(here);
+        }
+        for (Model one : common == null ? Set.<Model>of() : common) {
+            if (lineage(one).containsAll(common)) return one;
+        }
+        return null;
+    }
+
     /** Sets the first parameter explicitly, leaving every other one where it is. */
     private void update(Function f, DataType first, String name, List<Parameter> rest) throws Exception {
         List<Variable> params = new ArrayList<>();
@@ -1070,24 +1306,37 @@ class CppClasses {
     }
 
     private void collectFields() throws Exception {
-        for (Object[] found : decompile(typed, this::accesses)) {
-            Slot slot = methods.get((Function) found[0]);
-            @SuppressWarnings("unchecked")
-            Map<Integer, List<DataType>> uses = (Map<Integer, List<DataType>>) found[1];
-            for (Map.Entry<Integer, List<DataType>> use : uses.entrySet()) {
-                int offset = use.getKey() + slot.offset;
-                if (offset < 0 || offset > MAX_OBJECT) continue;
-                slot.owner.uses.computeIfAbsent(offset, k -> new ArrayList<>()).addAll(use.getValue());
+        Map<Function, Map<Address, Slot>> subjects = new LinkedHashMap<>();
+        for (Function f : typed) {
+            subjects.computeIfAbsent(f, k -> new HashMap<>())
+                .put(thisAddress(f), lives.getOrDefault(f, methods.get(f)));
+        }
+        for (Function f : behindResult.keySet()) {
+            subjects.computeIfAbsent(f, k -> new HashMap<>()).put(thisAddress(f), methods.get(f));
+        }
+        receivers.forEach((f, all) -> subjects.computeIfAbsent(f, k -> new HashMap<>()).putAll(all));
+        for (Map<Slot, Map<Integer, List<DataType>>> found : decompile(subjects.keySet(), (f, high) -> {
+            Map<Slot, Map<Integer, List<DataType>>> out = new HashMap<>();
+            subjects.get(f).forEach((at, slot) -> out.put(slot, accesses(high, at)));
+            return out;
+        })) {
+            for (Map.Entry<Slot, Map<Integer, List<DataType>>> one : found.entrySet()) {
+                Slot slot = one.getKey();
+                for (Map.Entry<Integer, List<DataType>> use : one.getValue().entrySet()) {
+                    int offset = use.getKey() + slot.offset;
+                    if (offset < 0 || offset > MAX_OBJECT) continue;
+                    slot.owner.uses.computeIfAbsent(offset, k -> new ArrayList<>()).addAll(use.getValue());
+                }
             }
         }
     }
 
-    /** Loads and stores at constant offsets from `this`. */
-    private Object[] accesses(Function f, HighFunction high) {
+    /** Loads and stores at constant offsets from the object given at an address. */
+    private Map<Integer, List<DataType>> accesses(HighFunction high, Address given) {
         Map<Integer, List<DataType>> out = new TreeMap<>();
         Map<Varnode, Long> offsets = new HashMap<>();
         Deque<Varnode> todo = new ArrayDeque<>();
-        for (Varnode v : thisInputs(high)) {
+        for (Varnode v : inputs(high, given, pointerSize)) {
             if (v.getSize() != pointerSize) continue;
             offsets.put(v, 0L);
             todo.add(v);
@@ -1130,11 +1379,11 @@ class CppClasses {
                 }
             }
         }
-        return new Object[] { f, out };
+        return out;
     }
 
     /** What an operation adds to its first input, if that is a constant. */
-    private static Long step(PcodeOp op) {
+    static Long step(PcodeOp op) {
         switch (op.getOpcode()) {
             case PcodeOp.INT_ADD:
             case PcodeOp.PTRSUB:
@@ -1293,6 +1542,7 @@ class CppClasses {
     /** For each slot, a method that shows its arguments and what the overrides return. */
     private void collectImplementations() {
         for (Function f : typed) {
+            if (!methods.containsKey(f)) continue;
             Slot root = root(methods.get(f));
             implementations.putIfAbsent(root, f);
             DataType type = f.getReturnType();
@@ -1302,6 +1552,7 @@ class CppClasses {
             if (other != null && !other.isEquivalent(type)) returns.put(root, Undefined4DataType.dataType);
         }
     }
+
     private int createTypes() throws Exception {
         collectImplementations();
         int count = 0;
@@ -1328,265 +1579,51 @@ class CppClasses {
 
     // ---- Virtual calls ----
 
-    /** Functions with an instruction that refers to the address. */
-    private void addUsers(Address to, Set<Function> out) {
-        for (Reference r : program.getReferenceManager().getReferencesTo(to)) {
-            Function f = program.getFunctionManager().getFunctionContaining(r.getFromAddress());
-            if (f != null && !f.isThunk()) out.add(f);
-        }
+    /** Whether a varnode is where integers and pointers are returned. */
+    boolean isIntegerResult(Varnode v) {
+        return v.getAddress().equals(integerResult);
     }
 
-    /**
-     * Objects that start-up code builds hold no pointer in the image. Their constructors store
-     * one, directly or in a call that passes the address of the object.
-     */
-    private void findBuiltObjects() throws Exception {
-        Set<Function> next = new LinkedHashSet<>();
-        for (long table : tables.keySet()) addUsers(address(table), next);
-        for (int round = 0; round < 3 && !next.isEmpty(); round++) {
-            for (Writes w : decompile(next, this::writes)) writes.put(w.function, w);
-            boolean changed = true;
-            while (changed) {
-                changed = false;
-                for (Writes w : writes.values()) changed |= follow(w);
+    /** Whether code uses a value itself, rather than just handing it on. */
+    static boolean isRead(Varnode v, Set<Varnode> seen) {
+        if (!seen.add(v)) return false;
+        for (Iterator<PcodeOp> uses = v.getDescendants(); uses.hasNext();) {
+            PcodeOp op = uses.next();
+            switch (op.getOpcode()) {
+                case PcodeOp.CALL:
+                case PcodeOp.CALLIND:
+                case PcodeOp.RETURN:
+                    break;
+                case PcodeOp.COPY:
+                case PcodeOp.CAST:
+                case PcodeOp.MULTIEQUAL:
+                case PcodeOp.INDIRECT:
+                case PcodeOp.INT_ZEXT:
+                case PcodeOp.INT_SEXT:
+                case PcodeOp.SUBPIECE:
+                case PcodeOp.PIECE:
+                    if (op.getOutput().isAddress() || isRead(op.getOutput(), seen)) return true;
+                    break;
+                default:
+                    return true;
             }
-            next = new LinkedHashSet<>();
-            for (Writes w : writes.values()) {
-                if (!w.throughParameter.isEmpty()) addUsers(w.function.getEntryPoint(), next);
-            }
-            next.removeAll(writes.keySet());
-        }
-        objects.keySet().removeIf(this::hasOtherWriter);
-        Map<Long, Set<Table>> built = new TreeMap<>();
-        for (Writes w : writes.values()) {
-            w.global.forEach((at, set) -> built.computeIfAbsent(at, k -> new LinkedHashSet<>()).addAll(set));
-        }
-        Set<Long> unclear = unclearObjects();
-        for (Map.Entry<Long, Set<Table>> entry : built.entrySet()) {
-            Set<Table> all = entry.getValue();
-            Table initial = objects.remove(entry.getKey());
-            if (initial != null) all.add(initial);
-            Table last = mostDerived(all);
-            if (last != null && !unclear.contains(entry.getKey()) && !hasOtherWriter(entry.getKey())) {
-                objects.put(entry.getKey(), last);
-            }
-        }
-    }
-
-    private Writes writes(Function f, HighFunction high) {
-        Writes out = new Writes();
-        out.function = f;
-        out.returnsFirst = returnsFirst(f, high, true);
-        Iterator<PcodeOpAST> ops = high.getPcodeOps();
-        while (ops.hasNext()) {
-            PcodeOp op = ops.next();
-            Varnode to = op.getOutput();
-            if (op.getOpcode() == PcodeOp.STORE) {
-                Table table = tableAt(op.getInput(2));
-                if (table != null) out.stored.add(new Object[] { table, traceThroughCalls(op.getInput(1)) });
-            } else if (op.getOpcode() == PcodeOp.COPY && to.isAddress()) {
-                Table table = tableAt(op.getInput(0));
-                if (table != null) add(out.global, value(to.getAddress()), table);
-            } else if (op.getOpcode() == PcodeOp.CALL && op.getNumInputs() > 1) {
-                Function callee = program.getFunctionManager().getFunctionAt(op.getInput(0).getAddress());
-                Place place = callee == null ? null : traceThroughCalls(op.getInput(1));
-                if (place != null) out.passed.add(new Object[] { callee, place });
-            }
-        }
-        return out;
-    }
-
-    private Table tableAt(Varnode v) {
-        Place value = trace(v);
-        return value == null || value.root != null ? null : tables.get(value.offset);
-    }
-
-    private static <K> boolean add(Map<K, Set<Table>> to, K at, Table table) {
-        return to.computeIfAbsent(at, k -> new LinkedHashSet<>()).add(table);
-    }
-
-    /** Whether every call a place came through is known to return its first argument. */
-    private boolean holds(Place place) {
-        for (Function f : place.through) {
-            Writes callee = writes.get(f);
-            if (callee == null || !callee.returnsFirst) return false;
-        }
-        return true;
-    }
-
-    private boolean store(Writes w, Place place, long offset, Table table) {
-        if (place == null || !holds(place)) return false;
-        long at = place.offset + offset;
-        if (place.root == null) return add(w.global, mask(at), table);
-        return isFirstArgument(place.root) && Math.abs(at) <= MAX_OBJECT
-            && add(w.throughParameter, (int) at, table);
-    }
-
-    /** Adds the tables a function stores, and those the constructors it calls store for it. */
-    private boolean follow(Writes w) {
-        boolean changed = false;
-        for (Object[] store : w.stored) changed |= store(w, (Place) store[1], 0, (Table) store[0]);
-        for (Object[] call : w.passed) {
-            Writes callee = writes.get((Function) call[0]);
-            if (callee == null || callee == w) continue;
-            for (Map.Entry<Integer, Set<Table>> entry : callee.throughParameter.entrySet()) {
-                for (Table table : entry.getValue()) {
-                    changed |= store(w, (Place) call[1], entry.getKey(), table);
-                }
-            }
-        }
-        return changed;
-    }
-
-    /** Whether the function, or one it hands an object to, stores a table who knows where. */
-    private boolean isUnclear(Writes w, Set<Writes> path) {
-        if (w == null || !path.add(w)) return false;
-        for (Object[] store : w.stored) {
-            Place place = (Place) store[1];
-            if (place == null || !holds(place)) return true;
-        }
-        for (Object[] call : w.passed) {
-            Place place = (Place) call[1];
-            if (isFirstArgument(place.root) && isUnclear(writes.get((Function) call[0]), path)) return true;
         }
         return false;
     }
 
-    /** The fixed objects that a function with an unplaced store may have changed. */
-    private Set<Long> unclearObjects() {
-        Set<Long> out = new HashSet<>();
-        for (Writes w : writes.values()) {
-            if (isUnclear(w, new HashSet<>())) out.addAll(w.global.keySet());
-            for (Object[] call : w.passed) {
-                Place place = (Place) call[1];
-                Writes callee = writes.get((Function) call[0]);
-                if (place.root != null || callee == null || !isUnclear(callee, new HashSet<>())) continue;
-                for (int offset : callee.throughParameter.keySet()) out.add(mask(place.offset + offset));
-            }
-        }
-        return out;
-    }
-    /** A constructor stores the tables of the bases first, so the most derived one stays. */
-    private Table mostDerived(Set<Table> all) {
-        Table found = null;
-        for (Table candidate : all) {
-            boolean derived = true;
-            for (Table other : all) derived &= lineage(candidate.owner).contains(other.owner);
-            if (!derived) continue;
-            if (found != null) return null;
-            found = candidate;
-        }
-        return found;
-    }
-
-    private boolean hasOtherWriter(long object) {
-        for (Reference r : program.getReferenceManager().getReferencesTo(address(object))) {
-            if (!r.getReferenceType().isWrite()) continue;
-            Function f = program.getFunctionManager().getFunctionContaining(r.getFromAddress());
-            Writes known = f == null ? null : writes.get(f);
-            if (known == null || !known.global.containsKey(object)) return true;
-        }
-        return false;
-    }
-
-    /** Points each virtual call at its method where the object can only have one class. */
-    private int resolveCalls() throws Exception {
-        for (Map.Entry<Long, Table> entry : tables.entrySet()) {
-            starts.putIfAbsent(entry.getValue(), entry.getKey());
-        }
-        Set<Function> users = new LinkedHashSet<>();
-        for (long object : objects.keySet()) addUsers(address(object), users);
+    /** Points each virtual call at its method where only one can be meant. */
+    private int resolveCalls(List<CppObjects.VirtualCall> calls) throws Exception {
         int count = 0;
-        for (Map<Address, Function> calls : decompile(users, this::provenCalls)) {
-            for (Map.Entry<Address, Function> call : calls.entrySet()) {
-                Instruction from = program.getListing().getInstructionAt(call.getKey());
-                if (from == null) continue;
-                if (from.getFlowType().isJump()) from.setFlowOverride(FlowOverride.CALL_RETURN);
-                ReferenceManager references = program.getReferenceManager();
-                Reference r = references.addMemoryReference(call.getKey(), call.getValue().getEntryPoint(),
-                    RefType.CALL_OVERRIDE_UNCONDITIONAL, SourceType.ANALYSIS, Reference.MNEMONIC);
-                references.setPrimary(r, true);
-                count++;
-            }
+        for (CppObjects.VirtualCall call : calls) {
+            Instruction from = program.getListing().getInstructionAt(call.address);
+            if (from == null || call.target == null) continue;
+            if (from.getFlowType().isJump()) from.setFlowOverride(FlowOverride.CALL_RETURN);
+            ReferenceManager references = program.getReferenceManager();
+            Reference r = references.addMemoryReference(call.address, call.target.getEntryPoint(),
+                RefType.CALL_OVERRIDE_UNCONDITIONAL, SourceType.ANALYSIS, Reference.MNEMONIC);
+            references.setPrimary(r, true);
+            count++;
         }
         return count;
-    }
-
-    private Map<Address, Function> provenCalls(Function f, HighFunction high) {
-        Map<Address, Function> out = new TreeMap<>();
-        // While a function builds an object, the object changes class.
-        Writes own = writes.get(f);
-        Set<Long> changing = own == null ? Set.of() : own.global.keySet();
-        Iterator<PcodeOpAST> ops = high.getPcodeOps();
-        while (ops.hasNext()) {
-            PcodeOp op = ops.next();
-            if (op.getOpcode() != PcodeOp.CALLIND) continue;
-            Set<Long> targets = values(op.getInput(0), changing, new HashSet<>());
-            if (targets == null || targets.size() != 1) continue;
-            long target = targets.iterator().next();
-            Function method = isCode(target) ? program.getFunctionManager().getFunctionAt(address(target)) : null;
-            if (method != null) out.put(op.getSeqnum().getTarget(), method);
-        }
-        return out;
-    }
-
-    /** Every value a varnode can have, or null when that is not known. */
-    private Set<Long> values(Varnode v, Set<Long> changing, Set<Varnode> path) {
-        if (v.isConstant()) return Set.of(mask(v.getOffset()));
-        PcodeOp def = v.getDef();
-        boolean copied = def != null && isCopy(def);
-        if (v.isAddress() && !copied) return contents(Set.of(value(v.getAddress())), changing);
-        if (def == null) return null;
-        // Around a loop a value adds nothing to itself.
-        if (!path.add(v)) return Set.of();
-        try {
-            if (copied) return values(def.getInput(0), changing, path);
-            if (def.getOpcode() == PcodeOp.LOAD) {
-                return contents(values(def.getInput(1), changing, path), changing);
-            }
-            Set<Long> out = new HashSet<>();
-            if (def.getOpcode() == PcodeOp.MULTIEQUAL) {
-                for (Varnode in : def.getInputs()) {
-                    Set<Long> some = values(in, changing, path);
-                    if (some == null) return null;
-                    out.addAll(some);
-                }
-                return out.size() > 64 ? null : out;
-            }
-            Long step = step(def);
-            Set<Long> from = step == null ? null : values(def.getInput(0), changing, path);
-            if (from == null) return null;
-            for (long value : from) out.add(mask(value + step));
-            return out;
-        } finally {
-            path.remove(v);
-        }
-    }
-
-    /** What a pointer-sized load from any of these addresses gives. */
-    private Set<Long> contents(Set<Long> addresses, Set<Long> changing) {
-        if (addresses == null) return null;
-        Set<Long> out = new HashSet<>();
-        for (long at : addresses) {
-            Table object = changing.contains(at) ? null : objects.get(at);
-            if (object != null) {
-                out.add(starts.get(object));
-                continue;
-            }
-            MemoryBlock block = null;
-            try {
-                block = memory.getBlock(address(at));
-            } catch (Exception e) {
-                // Not an address.
-            }
-            // Relocated tables are only written while the program is loaded.
-            Map.Entry<Long, Table> table = ((TreeMap<Long, Table>) tables).floorEntry(at);
-            boolean inTable = table != null
-                && at < table.getKey() + (long) table.getValue().targets.size() * pointerSize;
-            Long value = block != null && (inTable || !block.isWrite()) ? pointer(at) : null;
-            if (value == null) return null;
-            out.add(value);
-        }
-        return out;
     }
 }

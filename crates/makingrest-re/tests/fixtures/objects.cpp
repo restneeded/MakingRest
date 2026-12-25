@@ -10,9 +10,19 @@
 typedef decltype(sizeof(0)) size_type;
 
 #ifndef SECOND_UNIT
-void operator delete(void *) noexcept {}
-void operator delete(void *, size_type) noexcept {}
+static volatile size_type g_freed;
+NOINLINE void operator delete(void *place) noexcept { g_freed = g_freed + (size_type)place; }
+NOINLINE void operator delete(void *place, size_type size) noexcept {
+    g_freed = g_freed + (size_type)place + size;
+}
 inline void *operator new(size_type, void *place) noexcept { return place; }
+alignas(16) static char g_heap[4096];
+static volatile size_type g_used;
+NOINLINE void *operator new(size_type size) {
+    void *place = g_heap + g_used;
+    g_used = g_used + ((size + 15) & ~size_type(15));
+    return place;
+}
 
 #ifdef _WIN32
 extern "C" int __stdcall _DllMainCRTStartup(void *, unsigned long, void *) { return 1; }
@@ -204,6 +214,86 @@ NOINLINE int Monster::TakeDamage(int amount) {
     return rage;
 }
 
+// Only gets objects that are being destroyed, each with the table of the class whose turn it
+// is. All of them share `Reload`.
+class Weapon;
+NOINLINE static void Report(Weapon *weapon);
+
+// Three levels, so that the constructor of the middle one is called where only it can be.
+class Weapon {
+public:
+    int ammo;
+    Weapon(int start);
+    virtual ~Weapon();
+    virtual int Fire(int count);
+    virtual int Reload(int count);
+};
+
+class Laser : public Weapon {
+public:
+    int heat;
+    Laser(int start);
+    ~Laser() override;
+    int Fire(int count) override;
+};
+
+class Cannon : public Laser {
+public:
+    int shells;
+    Cannon(int start);
+    ~Cannon() override;
+    int Fire(int count) override;
+};
+
+NOINLINE static void Report(Weapon *weapon) { g_score = g_score + weapon->Reload(3); }
+
+NOINLINE Weapon::Weapon(int start) : ammo(start) { g_score = g_score + 1; }
+// Hands itself on, or a compiler would leave out storing the table.
+NOINLINE Weapon::~Weapon() { Report(this); }
+NOINLINE int Weapon::Fire(int count) {
+    ammo -= count;
+    g_score = g_score - count;
+    return ammo;
+}
+NOINLINE int Weapon::Reload(int count) {
+    ammo += count * 2;
+    g_score = g_score + 1;
+    return ammo;
+}
+
+NOINLINE Laser::Laser(int start) : Weapon(start * 2), heat(start) {}
+NOINLINE Laser::~Laser() { Report(this); }
+NOINLINE int Laser::Fire(int count) {
+    heat += count * 3;
+    return heat - ammo;
+}
+
+NOINLINE Cannon::Cannon(int start) : Laser(start + 5), shells(start) {}
+NOINLINE Cannon::~Cannon() { Report(this); }
+NOINLINE int Cannon::Fire(int count) {
+    shells -= count;
+    return shells * heat;
+}
+
+// Not a class with a table, though its constructor stores one once it is inlined: nothing
+// tells it from a constructor of `Turret`, so it must not get that name.
+class Turret {
+public:
+    int angle;
+    inline Turret(int start) : angle(start) {}
+    virtual int Turn(int by);
+};
+NOINLINE int Turret::Turn(int by) {
+    angle += by;
+    return angle;
+}
+struct Mount {
+    Turret turret;
+    int height;
+    Mount(int start);
+};
+NOINLINE Mount::Mount(int start) : turret(start), height(start * 7) {}
+
 } // namespace Game
 
 // Statically built: the image holds the pointer to the table.
@@ -237,6 +327,54 @@ EXPORT void RunMonster(int which, int amount) {
 
 // Any class may arrive here, so no target can be named.
 EXPORT int RunAny(Game::Entity *target, int amount) { return target->TakeDamage(amount); }
+
+// The class is known from the constructor, on the heap and until it is deleted.
+EXPORT int FireHeap(int start) {
+    Game::Weapon *weapon = new Game::Cannon(start);
+    int left = weapon->Fire(start);
+    left += weapon->Reload(left);
+    delete weapon;
+    return left;
+}
+
+// The caller only sees the pointer this returns.
+NOINLINE static Game::Weapon *MakeLaser(int start) {
+    Game::Weapon *made = new Game::Laser(start);
+    made->ammo = start * 5;
+    return made;
+}
+EXPORT int FireMade(int start) { return MakeLaser(start)->Fire(start) + 1; }
+
+// Every caller gives it a `Laser`: one from the heap, one from a function, one static.
+NOINLINE static int Shoot(Game::Weapon *weapon, int count) {
+    int left = weapon->Fire(count);
+    return left * weapon->ammo;
+}
+EXPORT int ShootNew(int count) { return Shoot(new Game::Laser(count), count) + 2; }
+EXPORT int ShootMade(int count) { return Shoot(MakeLaser(count), count + 1) + 3; }
+
+// Callers give it two classes, which share `Reload` but not `Fire`.
+NOINLINE static int Service(Game::Weapon *weapon, int count) {
+    int left = weapon->Reload(count);
+    return left + weapon->Fire(count);
+}
+EXPORT int ServiceLaser(int count) { return Service(new Game::Laser(count), count) + 4; }
+EXPORT int ServiceCannon(int count) { return Service(new Game::Cannon(count), count) + 5; }
+
+// Looks as if it only gets a `Laser`, but its address is known outside.
+NOINLINE static int Hooked(Game::Weapon *weapon, int count) {
+    int left = weapon->Fire(count);
+    return left - weapon->ammo;
+}
+EXPORT int (*g_hook)(Game::Weapon *, int);
+int (*g_hook)(Game::Weapon *, int) = Hooked;
+EXPORT int CallHooked(int count) { return Hooked(new Game::Laser(count), count) + 6; }
+
+EXPORT int TurnMount(int by) {
+    Game::Mount *mount = new Game::Mount(by);
+    Game::Turret *turret = &mount->turret;
+    return turret->Turn(by) + mount->height;
+}
 #endif // SECOND_UNIT
 
 // This file is linked in twice, so there are two unrelated classes of this name, and
