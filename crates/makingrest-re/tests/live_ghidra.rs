@@ -318,11 +318,285 @@ fn rtti_gives_virtual_methods_their_class_in_index_and_pseudocode() {
     );
     // `this` would be wrong here: the pointer is to the `Listener` inside a `Player`.
     let event = pseudocode("Player::vfunc_0_at_0x18");
-    assert!(!event.contains("this"), "{event}");
+    assert!(!event.contains("Player *this"), "{event}");
+    assert!(event.contains("ADJ(base_0x18)->field_0x"), "{event}");
     let frame = pseudocode("RunFrame");
     assert!(frame.contains("PTR_Player_vftable_"), "{frame}");
     assert!(frame.contains("PTR_Listener_vftable_"), "{frame}");
 }
+
+/// One build of `fixtures/objects.cpp` and what its ABI makes of the classes in it.
+struct ObjectBuild {
+    target: &'static str,
+    compile: &'static [&'static str],
+    /// The linker is started directly, since the payload has no library for these targets.
+    link: &'static [&'static str],
+    file: &'static str,
+    /// Where `Player` keeps its `Listener`.
+    listener: &'static str,
+    /// Fields of `Entity`: health and armor.
+    health: &'static str,
+    armor: &'static str,
+    /// The field `Player` adds.
+    score: &'static str,
+}
+
+const ELF: &[&str] = &["-fPIC", "-fvisibility=hidden"];
+
+const OBJECT_BUILDS: [ObjectBuild; 6] = [
+    ObjectBuild {
+        target: "i686-pc-windows-msvc",
+        compile: &[],
+        link: &[
+            "-flavor",
+            "link",
+            "/dll",
+            "/entry:_DllMainCRTStartup@12",
+            "/opt:noicf",
+            "/safeseh:no",
+        ],
+        file: "msvc32.dll",
+        listener: "0x28",
+        health: "0x10",
+        armor: "0x14",
+        score: "0x30",
+    },
+    ObjectBuild {
+        target: "x86_64-pc-windows-msvc",
+        compile: &[],
+        link: &[
+            "-flavor",
+            "link",
+            "/dll",
+            "/entry:_DllMainCRTStartup",
+            "/opt:noicf",
+        ],
+        file: "msvc64.dll",
+        listener: "0x28",
+        health: "0x10",
+        armor: "0x14",
+        score: "0x38",
+    },
+    ObjectBuild {
+        target: "x86_64-unknown-linux-gnu",
+        compile: ELF,
+        link: &["-flavor", "gnu", "-m", "elf_x86_64", "-shared", "-s"],
+        file: "elf64.so",
+        listener: "0x28",
+        health: "0x10",
+        armor: "0x14",
+        score: "0x34",
+    },
+    // The C++ runtime is another library, so only relocations name its vtables.
+    ObjectBuild {
+        target: "x86_64-unknown-linux-gnu",
+        compile: &["-fPIC", "-fvisibility=hidden", "-DDYNAMIC_RUNTIME"],
+        link: &["-flavor", "gnu", "-m", "elf_x86_64", "-shared", "-s"],
+        file: "elf64-dynamic.so",
+        listener: "0x28",
+        health: "0x10",
+        armor: "0x14",
+        score: "0x34",
+    },
+    // Passes `this` on the stack.
+    ObjectBuild {
+        target: "i686-unknown-linux-gnu",
+        compile: ELF,
+        link: &["-flavor", "gnu", "-m", "elf_i386", "-shared", "-s"],
+        file: "elf32.so",
+        listener: "0x20",
+        health: "0xc",
+        armor: "0x10",
+        score: "0x28",
+    },
+    ObjectBuild {
+        target: "i686-w64-mingw32",
+        compile: &[],
+        link: &[
+            "-flavor",
+            "gnu",
+            "-m",
+            "i386pe",
+            "-shared",
+            "-s",
+            "-e",
+            "__DllMainCRTStartup@12",
+        ],
+        // GCC's rules put `Listener` in the padding at the end of `Entity`.
+        file: "mingw32.dll",
+        listener: "0x24",
+        health: "0x10",
+        armor: "0x14",
+        score: "0x2c",
+    },
+];
+
+fn run_tool(command: &mut std::process::Command) {
+    let output = command
+        .output()
+        .unwrap_or_else(|e| panic!("{command:?}: {e}"));
+    assert!(
+        output.status.success(),
+        "{command:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+impl ObjectBuild {
+    fn build(&self, payload: &Path, dir: &Path) -> PathBuf {
+        let bin = payload.join("toolchains/llvm/bin");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/objects.cpp");
+        let out = dir.join(self.file);
+        let mut link = std::process::Command::new(bin.join("lld-link.exe"));
+        link.args(self.link);
+        if self.link[1] == "link" {
+            link.arg(format!("/out:{}", out.display()));
+        } else {
+            link.arg("-o").arg(&out);
+        }
+        // Linked in twice, for two unrelated classes with one name.
+        for (unit, define) in [("first.o", None), ("second.o", Some("-DSECOND_UNIT"))] {
+            let object = dir.join(unit);
+            run_tool(
+                std::process::Command::new(bin.join("clang++.exe"))
+                    .arg(format!("--target={}", self.target))
+                    .args(["-c", "-O2", "-frtti", "-fno-exceptions", "-std=c++17"])
+                    .args(self.compile)
+                    .args(define)
+                    .arg("-o")
+                    .arg(&object)
+                    .arg(&source),
+            );
+            link.arg(object);
+        }
+        run_tool(&mut link);
+        out
+    }
+
+    fn check(&self, tools: &AnalysisTools, payload: &Path) {
+        eprintln!("--- {} ---", self.file);
+        let dir = tempfile::Builder::new()
+            .prefix("makingrest-objects-")
+            .tempdir()
+            .unwrap();
+        let binary = self.build(payload, dir.path());
+        let timeout = Duration::from_secs(300);
+        let session = GhidraSession::new(
+            tools.ghidra_tool().expect("ghidra tool"),
+            dir.path().join("cache"),
+            timeout,
+            timeout,
+            timeout,
+        );
+        let index = session.ensure_index(&binary).expect("index");
+        let names: Vec<&str> = index.functions.iter().map(|f| f.name.as_str()).collect();
+        let event = format!("Game::Player::vfunc_0_at_{}", self.listener);
+        for method in [
+            "Game::Entity::vfunc_0",
+            "Game::Entity::vfunc_1",
+            "Game::Entity::vfunc_2",
+            "Game::Listener::vfunc_0",
+            "Game::Player::vfunc_0",
+            "Game::Player::vfunc_2",
+            "Game::Monster::vfunc_0",
+            &event,
+        ] {
+            assert!(names.contains(&method), "{method} in {names:?}");
+        }
+        // Two classes have this name, so neither gets anything.
+        assert!(!names.iter().any(|n| n.contains("Widget::")), "{names:?}");
+
+        let code = |name: &str| {
+            let rva = index.by_name(name).expect(name).entry_rva;
+            let code = session.decompile(&binary, rva).unwrap().pseudo_c.unwrap();
+            eprintln!("{code}");
+            code
+        };
+        let field = |offset: &str| format!("this->field_{offset}");
+
+        let damage = code("Game::Entity::vfunc_0");
+        assert!(damage.contains("(Entity *this,int param_"), "{damage}");
+        assert!(damage.contains(&field(self.health)), "{damage}");
+        assert!(damage.contains(&field(self.armor)), "{damage}");
+        assert!(!damage.contains("*(int *)("), "{damage}");
+
+        // A float argument, which 32-bit Windows analysis used to lose `this` over.
+        let moved = code("Game::Entity::vfunc_2");
+        assert!(moved.contains("(Entity *this,float param_"), "{moved}");
+
+        let player = code("Game::Player::vfunc_0");
+        assert!(player.contains("(Player *this,"), "{player}");
+        assert!(player.contains(&field(self.score)), "{player}");
+        assert!(
+            player.contains("Entity::vfunc_0((Entity *)this,"),
+            "{player}"
+        );
+        // A class derived from `Player` may override this one.
+        assert!(player.contains("this->vftable->vfunc_1)(this,"), "{player}");
+
+        // The pointer is to the `Listener` inside a `Player`, and fields count from its start.
+        let event = code(&event);
+        assert!(!event.contains("Player *this"), "{event}");
+        assert!(
+            event.contains(&format!("ADJ(base_{})", self.listener)),
+            "{event}"
+        );
+
+        // Returned through a hidden pointer. The Itanium ABI passes that one first.
+        let bounds = code("Game::Entity::vfunc_3");
+        let first_is_this = self.target.ends_with("msvc");
+        assert_eq!(bounds.contains("(Entity *this,"), first_is_this, "{bounds}");
+
+        // Whichever object is picked, `Think` is the one of `Entity`, but `TakeDamage` is not.
+        // One of the objects only gets its table from its constructor, at run time.
+        for caller in ["RunFrame", "RunMonster"] {
+            let calls = code(caller);
+            assert!(calls.contains("Entity::vfunc_1("), "{calls}");
+            assert!(calls.contains("->vftable->vfunc_0)("), "{calls}");
+            assert!(!calls.contains("Entity::vfunc_0("), "{calls}");
+            assert!(!calls.contains("Player::vfunc_0("), "{calls}");
+            assert!(!calls.contains("Monster::vfunc_0("), "{calls}");
+        }
+        let any = code("RunAny");
+        assert!(!any.contains("vfunc_"), "{any}");
+        let widget = code("DrawWidget");
+        assert!(!widget.contains("Widget::"), "{widget}");
+
+        // A resolved call is a caller like any other.
+        let think = index.by_name("Game::Entity::vfunc_1").unwrap().entry_rva;
+        let from = session.xrefs(&binary, &[think]).unwrap();
+        for caller in ["RunFrame", "RunMonster"] {
+            let f = index.by_name(caller).unwrap();
+            assert!(
+                from.iter().any(|x| {
+                    x.kind == "call" && (f.entry_rva..f.end_rva.unwrap()).contains(&x.from_rva)
+                }),
+                "{caller} in {from:?}"
+            );
+            assert!(f.callees.contains(&think), "{caller}: {:?}", f.callees);
+        }
+
+        if self.file == "msvc32.dll" {
+            // COM style: `this` is an ordinary argument, so __thiscall would be wrong.
+            let com = code("Game::Component::vfunc_0");
+            assert!(!com.contains("__thiscall"), "{com}");
+        }
+    }
+}
+
+/// Class layout and virtual calls, for the Microsoft and the Itanium ABI in 32 and 64 bit.
+#[test]
+#[ignore = "needs the bundled Ghidra, JDK, and clang in the installed payload"]
+fn classes_get_typed_this_fields_and_resolved_virtual_calls() {
+    let Some((tools, payload)) = payload_tools() else {
+        eprintln!("no bundled Ghidra found; skipping");
+        return;
+    };
+    for build in &OBJECT_BUILDS {
+        build.check(&tools, &payload);
+    }
+}
+
 /// The index script as version 2 of the cache had it: no names from RTTI.
 fn write_version_2_scripts(current: &Path, out: &Path) {
     std::fs::create_dir_all(out).unwrap();
@@ -337,6 +611,7 @@ fn write_version_2_scripts(current: &Path, out: &Path) {
         .replace(&version, r#"\"cache_version\":2,"#)
         .replace(naming, "false");
     std::fs::write(out.join("ExportFunctions.java"), old).unwrap();
+    std::fs::copy(current.join("CppClasses.java"), out.join("CppClasses.java")).unwrap();
 }
 
 #[test]
@@ -387,6 +662,7 @@ fn an_old_project_gains_class_names_without_a_new_analysis() {
     let code = function.pseudo_c.unwrap();
     assert!(code.contains("Player::vfunc_0(Player *this,"), "{code}");
     assert!(code.contains("Entity::vfunc_0("), "{code}");
+    assert!(code.contains("this->field_0x"), "{code}");
     assert_eq!(upgraded.counters().analysis_runs, 2, "upgrade, decompile");
 }
 
