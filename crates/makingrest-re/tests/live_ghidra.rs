@@ -544,8 +544,14 @@ impl ObjectBuild {
 
         // Returned through a hidden pointer. The Itanium ABI passes that one first.
         let bounds = code("Game::Entity::vfunc_3");
-        let first_is_this = self.target.ends_with("msvc");
-        assert_eq!(bounds.contains("(Entity *this,"), first_is_this, "{bounds}");
+        if self.target.ends_with("msvc") {
+            assert!(bounds.contains("(Entity *this,"), "{bounds}");
+        } else if self.file == "elf32.so" {
+            assert!(!bounds.contains("Entity *this"), "{bounds}");
+        } else {
+            assert!(bounds.contains(" *result,Entity *this,"), "{bounds}");
+        }
+        self.check_objects(&index);
 
         // Whichever object is picked, `Think` is the one of `Entity`, but `TakeDamage` is not.
         // One of the objects only gets its table from its constructor, at run time.
@@ -581,6 +587,112 @@ impl ObjectBuild {
             let com = code("Game::Component::vfunc_0");
             assert!(!com.contains("__thiscall"), "{com}");
         }
+        if ["msvc64.dll", "elf64.so"].contains(&self.file) {
+            // From the constructor, over two calls, to the destructor.
+            let heap = code("FireHeap");
+            assert!(heap.contains("Cannon *this;"), "{heap}");
+            assert!(!heap.contains("(**(code **)"), "{heap}");
+            let made = code("FireMade");
+            assert!(made.contains("Laser *this;"), "{made}");
+        }
+    }
+
+    /// What is known about objects that are not `this`, all of which the index shows.
+    fn check_objects(&self, index: &makingrest_static::ghidra::GhidraIndex) {
+        let microsoft = self.target.ends_with("msvc");
+        // Itanium tables start with two destructors where the Microsoft ones have one.
+        let [delete, fire, reload] = if microsoft { [0, 1, 2] } else { [1, 2, 3] };
+        let rva = |class: &str, slot: i32| {
+            let name = format!("Game::{class}::vfunc_{slot}");
+            index.by_name(&name).expect(&name).entry_rva
+        };
+        let calls = |caller: &str| index.by_name(caller).expect(caller).callees.clone();
+        // Everything the functions that `caller` calls call themselves.
+        let inner = |caller: &str| -> Vec<u64> {
+            let callees = calls(caller);
+            let called = index
+                .functions
+                .iter()
+                .filter(|f| callees.contains(&f.entry_rva));
+            called.flat_map(|f| f.callees.clone()).collect()
+        };
+        let fires = ["Weapon", "Laser", "Cannon"].map(|class| rva(class, fire));
+
+        // The constructor shows the class of an object on the heap, as does a function that
+        // returns one.
+        let heap = calls("FireHeap");
+        assert!(heap.contains(&rva("Cannon", fire)), "{heap:?}");
+        assert!(heap.contains(&rva("Cannon", delete)), "{heap:?}");
+        for class in ["Weapon", "Laser"] {
+            assert!(!heap.contains(&rva(class, fire)), "{class}: {heap:?}");
+            assert!(!heap.contains(&rva(class, delete)), "{class}: {heap:?}");
+        }
+        let made = calls("FireMade");
+        assert!(made.contains(&rva("Laser", fire)), "{made:?}");
+
+        // This compiler passes arguments of static functions to its own rules there, which
+        // Ghidra does not show.
+        if self.file != "elf32.so" {
+            assert!(heap.contains(&rva("Weapon", reload)), "{heap:?}");
+            for caller in ["ShootNew", "ShootMade"] {
+                let shoot = inner(caller);
+                assert!(shoot.contains(&rva("Laser", fire)), "{caller}: {shoot:?}");
+            }
+            for caller in ["ServiceLaser", "ServiceCannon"] {
+                let service = inner(caller);
+                assert!(
+                    service.contains(&rva("Weapon", reload)),
+                    "{caller}: {service:?}"
+                );
+            }
+            let turn = calls("TurnMount");
+            assert!(turn.contains(&rva("Turret", 0)), "{turn:?}");
+        }
+        // Two classes, and a function whose address is known outside: neither is certain.
+        for caller in ["ServiceLaser", "ServiceCannon", "CallHooked"] {
+            let unsure = inner(caller);
+            assert!(
+                !fires.iter().any(|f| unsure.contains(f)),
+                "{caller}: {unsure:?}"
+            );
+        }
+
+        let signature = |name: &str| {
+            let f = index.by_name(name).expect(name);
+            f.signature.clone().unwrap()
+        };
+        for class in ["Weapon", "Laser"] {
+            let made = signature(&format!("Game::{class}::{class}"));
+            assert!(made.contains(&format!("({class} * this, ")), "{made}");
+            if microsoft {
+                assert!(made.starts_with(&format!("{class} * ")), "{made}");
+            }
+        }
+        for class in ["Laser", "Cannon"] {
+            let gone = signature(&format!("Game::{class}::~{class}"));
+            assert!(gone.ends_with(&format!("({class} * this)")), "{gone}");
+        }
+        // A struct that starts with a `Turret` stores its table just like a constructor.
+        // The Microsoft ABI has constructors return the object, which is all that
+        // `NameFunctions.java` asks for.
+        if !microsoft {
+            let turret = index.by_name("Game::Turret::Turret");
+            assert!(turret.is_none(), "{turret:?}");
+        }
+
+        // What one override returns, all of them do.
+        for class in ["Entity", "Player", "Monster"] {
+            let damage = signature(&format!("Game::{class}::vfunc_0"));
+            let known = ["int ", "undefined4 "];
+            assert!(known.iter().any(|t| damage.starts_with(t)), "{damage}");
+        }
+        for class in ["Entity", "Player"] {
+            let speed = signature(&format!("Game::{class}::vfunc_2"));
+            assert!(speed.starts_with("float "), "{speed}");
+        }
+        // A register it only passes on by accident is no argument.
+        let think = signature("Game::Entity::vfunc_1");
+        assert_eq!(think.matches(", ").count(), 1, "{think}");
     }
 }
 
