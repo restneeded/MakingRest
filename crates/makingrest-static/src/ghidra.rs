@@ -27,11 +27,13 @@ fn check_cancel(cancel: &dyn Fn() -> bool) -> WbResult<()> {
 
 /// Bump when the cached project layout or scripts change incompatibly, together with the
 /// version `ExportFunctions.java` writes.
-pub const GHIDRA_CACHE_VERSION: u32 = 3;
-/// The oldest cache whose Ghidra project is still good: only the names in it are missing,
-/// so running the export script again brings it up to date without a new analysis.
+pub const GHIDRA_CACHE_VERSION: u32 = 4;
+/// The oldest cache whose Ghidra project is still good: only what RTTI says about classes
+/// is missing, so running the export script again brings it up to date without a new
+/// analysis.
 const OLDEST_REUSABLE_PROJECT: u32 = 2;
-/// Tells `ExportFunctions.java` to name virtual methods, in runs that save the project.
+/// Tells `ExportFunctions.java` to add what RTTI proves about classes: names, fields, and
+/// targets of virtual calls. Only runs that save the project pass it.
 const NAME_METHODS: &str = "name-methods";
 /// Most functions kept in one index.
 pub const FUNCTION_INDEX_CAP: usize = 50_000;
@@ -535,11 +537,12 @@ impl GhidraSession {
         mut meta: CacheMeta,
         cancel: &dyn Fn() -> bool,
     ) -> WbResult<bool> {
-        // Both hold the old names. Xrefs are only addresses, so they stay. The metadata
-        // keeps its old version until the end, so a stopped upgrade starts over.
+        // The first two hold the old names, and resolved virtual calls add xrefs. The
+        // metadata keeps its old version until the end, so a stopped upgrade starts over.
         let index_path = work.join("functions.json");
         let _ = std::fs::remove_file(&index_path);
         let _ = std::fs::remove_dir_all(work.join("functions"));
+        let _ = std::fs::remove_dir_all(work.join("xrefs"));
         remove_stray_exports(work);
         let args = [
             "-process",
@@ -1241,12 +1244,13 @@ mod tests {
             (meta.program.as_str(), meta.imported_at),
             ("original.exe", 5)
         );
-        assert_eq!(session.xrefs(&binary, &[0x1000]).unwrap()[0].from_rva, 7);
 
         // Once only.
         session.ensure_index(&binary).unwrap();
         assert_eq!(session.counters().analysis_runs, 1);
         assert_eq!(launcher_args(dir.path()), args);
+        // The saved xref, from 7, lacks the virtual calls resolved since.
+        assert_eq!(session.xrefs(&binary, &[0x1000]).unwrap()[0].from_rva, 1);
     }
 
     #[cfg(windows)]
