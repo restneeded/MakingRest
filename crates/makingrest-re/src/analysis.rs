@@ -132,26 +132,55 @@ fn normalize_rva(pe: &PeFile, address: u64) -> u64 {
     address
 }
 
-fn resolve_target_rva(pe: &PeFile, text: &str, index: Option<&GhidraIndex>) -> Result<u64, String> {
-    if let Some((_, rva_part)) = text.rsplit_once('+')
-        && let Some(rva) = parse_hex_text(rva_part)
+fn symbol_rva(pe: &PeFile, name: &str, index: Option<&GhidraIndex>) -> Option<u64> {
+    pe.export_details()
+        .into_iter()
+        .find(|e| e.name == name || e.name.eq_ignore_ascii_case(name))
+        .map(|e| e.rva as u64)
+        .or_else(|| index.and_then(|i| i.by_name(name)).map(|f| f.entry_rva))
+}
+
+/// Whether the left side of `name+0x10` names a module, so the number is an RVA.
+fn is_module_name(path: &Path, name: &str) -> bool {
+    let is = |part: Option<&std::ffi::OsStr>| part.is_some_and(|p| p.eq_ignore_ascii_case(name));
+    name.is_empty()
+        || is(path.file_name())
+        || is(path.file_stem())
+        || name.rsplit_once('.').is_some_and(|(_, ext)| {
+            ["exe", "dll", "sys", "ocx", "asi"]
+                .iter()
+                .any(|e| ext.eq_ignore_ascii_case(e))
+        })
+}
+
+/// Resolves a symbol, a hex RVA/VA, `symbol+offset`, or `module+rva` in `path`.
+fn resolve_target_rva(
+    pe: &PeFile,
+    path: &Path,
+    text: &str,
+    index: Option<&GhidraIndex>,
+) -> Result<u64, String> {
+    let mut text = text.trim();
+    if let Some((base, number)) = text.rsplit_once('+')
+        && let Some(number) = parse_hex_text(number)
     {
-        return Ok(normalize_rva(pe, rva));
+        let base = base.trim();
+        if let Some(start) = symbol_rva(pe, base, index).or_else(|| parse_hex_text(base)) {
+            return start
+                .checked_add(number)
+                .map(|address| normalize_rva(pe, address))
+                .ok_or_else(|| format!("`{text}` is past the end of the address space"));
+        }
+        if is_module_name(path, base) {
+            return Ok(normalize_rva(pe, number));
+        }
+        text = base;
     }
     if let Some(address) = parse_hex_text(text) {
         return Ok(normalize_rva(pe, address));
     }
-    if let Some(export) = pe
-        .export_details()
-        .into_iter()
-        .find(|e| e.name == text || e.name.eq_ignore_ascii_case(text))
-    {
-        return Ok(export.rva as u64);
-    }
-    if let Some(index) = index
-        && let Some(func) = index.by_name(text)
-    {
-        return Ok(func.entry_rva);
+    if let Some(rva) = symbol_rva(pe, text, index) {
+        return Ok(rva);
     }
     let mut suggestions: Vec<String> = Vec::new();
     if let Some(index) = index {
@@ -903,7 +932,7 @@ impl DirectAnalysis {
         let rva: u64 = if let Some(address) = req.address {
             normalize_rva(pe, address)
         } else if let Some(function) = &req.function {
-            match resolve_target_rva(pe, function, index.as_ref()) {
+            match resolve_target_rva(pe, &req.path, function, index.as_ref()) {
                 Ok(rva) => rva,
                 Err(_) => {
                     if index.is_none()
@@ -911,7 +940,7 @@ impl DirectAnalysis {
                     {
                         index = Some(ghidra.index_with_cancel(&req.path, cancel)?);
                     }
-                    resolve_target_rva(pe, function, index.as_ref())?
+                    resolve_target_rva(pe, &req.path, function, index.as_ref())?
                 }
             }
         } else {
@@ -1144,18 +1173,19 @@ impl DirectAnalysis {
             .decompile_with_cancel(assembly, function, view, cancel)
     }
 
+    /// The entry and name of the function `text` falls in: call edges are keyed by entry.
     fn resolve_trace_starts(
         &self,
         pe: &PeFile,
+        path: &Path,
         index: &GhidraIndex,
         text: &str,
     ) -> Result<(u64, String), String> {
-        let rva = resolve_target_rva(pe, text, Some(index))?;
-        let name = index
+        let rva = resolve_target_rva(pe, path, text, Some(index))?;
+        Ok(index
             .containing(rva)
-            .map(|f| f.name.clone())
-            .unwrap_or_else(|| format!("sub_{rva:x}"));
-        Ok((rva, name))
+            .map(|f| (f.entry_rva, f.name.clone()))
+            .unwrap_or_else(|| (rva, format!("sub_{rva:x}"))))
     }
 
     fn adjacency(
@@ -1202,7 +1232,8 @@ impl DirectAnalysis {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .ok_or("re_trace call_graph needs `start` (a symbol name or hex address)")?;
-        let (start_rva, start_name) = self.resolve_trace_starts(pe, index, start_text)?;
+        let (start_rva, start_name) =
+            self.resolve_trace_starts(pe, &req.path, index, start_text)?;
         let direction = req.direction.as_deref().unwrap_or("callers");
         if direction != "callers" && direction != "callees" {
             return Err(format!(
@@ -1287,8 +1318,9 @@ impl DirectAnalysis {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .ok_or("re_trace path needs `goal`")?;
-        let (start_rva, start_name) = self.resolve_trace_starts(pe, index, start_text)?;
-        let (goal_rva, goal_name) = self.resolve_trace_starts(pe, index, goal_text)?;
+        let (start_rva, start_name) =
+            self.resolve_trace_starts(pe, &req.path, index, start_text)?;
+        let (goal_rva, goal_name) = self.resolve_trace_starts(pe, &req.path, index, goal_text)?;
         let direction = req.direction.as_deref().unwrap_or("callees");
         if direction != "callers" && direction != "callees" {
             return Err(format!(
@@ -1874,6 +1906,78 @@ mod tests {
                 .unwrap_err();
             assert!(err.contains(expected), "{err}");
             assert!(err.contains("Next call re_"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_symbol_offset_is_counted_from_the_symbol() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("game.exe");
+        std::fs::write(&exe, tiny_pe(false)).unwrap();
+        let engine = local_only();
+        let at = |function: &str| {
+            let req = DecompileRequest {
+                path: exe.clone(),
+                address: None,
+                function: Some(function.into()),
+                view: "callers".into(),
+                limit: None,
+            };
+            engine.decompile(&req, &never)
+        };
+        for (text, rva) in [
+            ("UpdateTick+0x10", "0x1020"),
+            ("0x140001010+0x10", "0x1020"),
+            // After a module name the number is already the RVA.
+            ("game.exe+0x1010", "0x1010"),
+            ("GAME+0x1010", "0x1010"),
+            ("renamed.dll+0x1010", "0x1010"),
+            ("+0x1010", "0x1010"),
+        ] {
+            let out = at(text).unwrap();
+            assert_eq!(out["rva"], rva, "{text}: {out}");
+        }
+        let err = at("Missing+0x1010").unwrap_err();
+        assert!(
+            err.contains("no function or export named `Missing`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_trace_from_inside_a_function_uses_that_functions_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("game.exe");
+        std::fs::write(&exe, tiny_pe(false)).unwrap();
+        let index: GhidraIndex = serde_json::from_value(json!({
+            "cache_version": makingrest_static::ghidra::GHIDRA_CACHE_VERSION,
+            "functions": [
+                {"name": "caller", "entry_rva": 0x1000, "end_rva": 0x1010, "callees": [0x1020]},
+                {"name": "callee", "entry_rva": 0x1020, "end_rva": 0x1030, "callees": []},
+            ],
+        }))
+        .unwrap();
+        let pe = PeFile::open(&exe).unwrap();
+        let engine = local_only();
+        let req = |start: &str, goal: Option<&str>| TraceRequest {
+            path: exe.clone(),
+            start: Some(start.into()),
+            goal: goal.map(str::to_string),
+            direction: Some("callees".into()),
+            ..TraceRequest::default()
+        };
+        for start in ["0x1000", "0x1008", "caller+0x8"] {
+            let graph = engine
+                .trace_call_graph(&pe, &index, &req(start, None), &never)
+                .unwrap();
+            assert_eq!(graph["start"]["name"], "caller", "{graph}");
+            assert_eq!(graph["start"]["rva"], "0x1000", "{graph}");
+            assert_eq!(graph["edges"][0]["to_rva"], "0x1020", "{graph}");
+            let path = engine
+                .trace_path(&pe, &index, &req(start, Some("0x1024")), &never)
+                .unwrap();
+            assert_eq!(path["found"], true, "{path}");
+            assert_eq!(path["length"], 1, "{path}");
         }
     }
 
