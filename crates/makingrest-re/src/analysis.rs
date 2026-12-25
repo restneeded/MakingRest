@@ -179,40 +179,178 @@ fn raw_global(word: &str) -> Option<String> {
     Some(format!("DAT_{address:08x}"))
 }
 
+/// The length of the literal, comment, word, or run of anything else `code` starts with.
+fn c_token(code: &str) -> usize {
+    let rest = code.as_bytes();
+    let until = |end: &[u8]| {
+        rest.windows(end.len())
+            .skip(2)
+            .position(|w| w == end)
+            .map_or(rest.len(), |p| p + 2 + end.len())
+    };
+    let is_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    match rest[0] {
+        quote @ (b'"' | b'\'') => {
+            let mut end = 1;
+            while end < rest.len() && rest[end] != quote {
+                end += if rest[end] == b'\\' { 2 } else { 1 };
+            }
+            (end + 1).min(rest.len())
+        }
+        b'/' if rest.starts_with(b"/*") => until(b"*/"),
+        b'/' if rest.starts_with(b"//") => until(b"\n"),
+        b if is_word(&b) => rest.iter().take_while(|b| is_word(b)).count(),
+        // Up to the next byte handled above, which is ASCII and so a char boundary.
+        _ => {
+            1 + rest[1..]
+                .iter()
+                .take_while(|b| !is_word(b) && !matches!(b, b'"' | b'\'' | b'/'))
+                .count()
+        }
+    }
+}
+
+/// The bytes of C at the top level of `code`, outside literals and nested brackets, with
+/// their positions. `None` when the brackets do not match.
+fn top_level(code: &str) -> Option<Vec<(usize, u8)>> {
+    let mut out = Vec::new();
+    let (mut at, mut depth) = (0, 0usize);
+    while at < code.len() {
+        let len = c_token(&code[at..]);
+        if !matches!(code.as_bytes()[at], b'"' | b'\'') {
+            for (i, b) in code.bytes().enumerate().skip(at).take(len) {
+                match b {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
+                    _ if depth == 0 => out.push((i, b)),
+                    _ => {}
+                }
+            }
+        }
+        at += len;
+    }
+    (depth == 0).then_some(out)
+}
+
+/// The two arguments in `(high,low)...`, and the length up to and with the bracket.
+fn two_arguments(code: &str) -> Option<(&str, &str, usize)> {
+    let (mut at, mut depth) = (0, 0usize);
+    let end = loop {
+        let token = code.get(at..).filter(|rest| !rest.is_empty())?;
+        let len = c_token(token);
+        if !token.starts_with(['"', '\'']) {
+            for (i, b) in token.bytes().enumerate().take(len) {
+                match b {
+                    b'(' => depth += 1,
+                    b')' if depth <= 1 => {
+                        depth = 0;
+                        at += i;
+                        break;
+                    }
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if depth == 0 {
+                break at;
+            }
+        }
+        at += len;
+    };
+    let inside = code.strip_prefix('(')?.get(..end - 1)?;
+    let mut commas = top_level(inside)?.into_iter().filter(|(_, b)| *b == b',');
+    let (comma, _) = commas.next()?;
+    commas.next().is_none().then_some(())?;
+    Some((inside[..comma].trim(), inside[comma + 1..].trim(), end + 1))
+}
+
+/// `CONCAT71((int7)(x >> 8),y)`, a value whose lowest byte was replaced, in plain C:
+/// `(x & 0xffffffffffffff00 | (byte)y)`. `None` for any other use of `CONCAT`: joining two
+/// unrelated values, or a low part that may be a float, has no equivalent this simple.
+fn low_byte_replaced(word: &str, after: &str) -> Option<(String, usize)> {
+    let (high_type, mask) = match word {
+        "CONCAT71" => ("7)", "0xffffffffffffff00"),
+        "CONCAT31" => ("3)", "0xffffff00"),
+        "CONCAT11" => ("char)", "0xff00"),
+        _ => return None,
+    };
+    let (high, low, len) = two_arguments(after)?;
+    let (cast, shifted) = high.strip_prefix('(')?.split_at(high.find(')')?);
+    let known = ["int", "uint", "undefined", ""]
+        .iter()
+        .any(|sign| cast.strip_prefix(sign) == Some(high_type));
+    let shifted = shifted.strip_prefix('(')?.strip_suffix(')')?;
+    let older = shifted.strip_suffix(">> 8")?.trim_end();
+    // Anything that binds less tightly than the shift would make `older` only a part of it.
+    let whole = top_level(older)?.iter().all(|(_, b)| {
+        !matches!(
+            b,
+            b'&' | b'|' | b'^' | b'?' | b':' | b'<' | b'=' | b'!' | b','
+        )
+    });
+    if !known || !whole || older.is_empty() {
+        return None;
+    }
+    let is_byte = low.parse::<u8>().is_ok()
+        || low
+            .strip_prefix("0x")
+            .is_some_and(|hex| u8::from_str_radix(hex, 16).is_ok());
+    let is_name = low.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let older = readable_c(older);
+    let low = readable_c(low);
+    Some((
+        if is_byte {
+            format!("({older} & {mask} | {low})")
+        } else if is_name {
+            format!("({older} & {mask} | (byte){low})")
+        } else {
+            format!("({older} & {mask} | (byte)({low}))")
+        },
+        len,
+    ))
+}
+
+/// `CONCAT22(x._2_2_,(ushort)x)`, both halves of `x` in order, as just `x`. Only for an `x`
+/// that `code` declares with that size and no sign, so its value is the same everywhere.
+fn halves_joined(code: &str, word: &str, after: &str) -> Option<(String, usize)> {
+    let sizes = word.strip_prefix("CONCAT")?.as_bytes();
+    let (&[high_size, low_size], (high, low, len)) = (sizes, two_arguments(after)?) else {
+        return None;
+    };
+    let (high_size, low_size) = (high_size.checked_sub(b'0')?, low_size.checked_sub(b'0')?);
+    let name = high.strip_suffix(&format!("._{low_size}_{high_size}_"))?;
+    let types = match (high_size + low_size, low_size) {
+        (2, 1) => ["undefined2", "ushort"],
+        (4, 1..=3) => ["undefined4", "uint"],
+        (8, 1..=7) => ["undefined8", "ulonglong"],
+        _ => return None,
+    };
+    let is_low = low == format!("{name}._0_{low_size}_")
+        || low.strip_suffix(name).is_some_and(|cast| {
+            let unsigned = match low_size {
+                1 => "(byte)",
+                2 => "(ushort)",
+                4 => "(uint)",
+                _ => "",
+            };
+            cast == unsigned || cast == format!("(undefined{low_size})")
+        });
+    let is_name = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let declared = |line: &str| {
+        types
+            .iter()
+            .any(|ty| line.trim() == format!("{ty} {name};"))
+    };
+    (is_name && is_low && code.lines().any(declared)).then(|| (name.to_string(), len))
+}
+
 /// Rewrites Ghidra's private notation in decompiled C without changing what it says.
 /// Literals and comments are copied as they are.
 fn readable_c(code: &str) -> String {
-    let bytes = code.as_bytes();
     let mut out = String::with_capacity(code.len());
     let mut at = 0;
-    while at < bytes.len() {
-        let rest = &bytes[at..];
-        let until = |end: &[u8]| {
-            rest.windows(end.len())
-                .skip(2)
-                .position(|w| w == end)
-                .map_or(rest.len(), |p| p + 2 + end.len())
-        };
-        let is_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
-        let len = match rest[0] {
-            quote @ (b'"' | b'\'') => {
-                let mut end = 1;
-                while end < rest.len() && rest[end] != quote {
-                    end += if rest[end] == b'\\' { 2 } else { 1 };
-                }
-                (end + 1).min(rest.len())
-            }
-            b'/' if rest.starts_with(b"/*") => until(b"*/"),
-            b'/' if rest.starts_with(b"//") => until(b"\n"),
-            b if is_word(&b) => rest.iter().take_while(|b| is_word(b)).count(),
-            // Up to the next byte handled above, which is ASCII and so a char boundary.
-            _ => {
-                1 + rest[1..]
-                    .iter()
-                    .take_while(|b| !is_word(b) && !matches!(b, b'"' | b'\'' | b'/'))
-                    .count()
-            }
-        };
+    while at < code.len() {
+        let len = c_token(&code[at..]);
         let token = &code[at..at + len];
         at += len;
         if let Some(name) = sized_type(token) {
@@ -222,6 +360,11 @@ fn readable_c(code: &str) -> String {
             out.push_str("_BYTE");
         } else if let Some(name) = raw_global(token) {
             out.push_str(&name);
+        } else if let Some((plain, len)) = low_byte_replaced(token, &code[at..])
+            .or_else(|| halves_joined(code, token, &code[at..]))
+        {
+            out.push_str(&plain);
+            at += len;
         } else {
             out.push_str(token);
         }
@@ -2084,6 +2227,69 @@ mod tests {
             ("é/*é*/undefined4 'é'", "é/*é*/_DWORD 'é'"),
         ] {
             assert_eq!(readable_c(from), to);
+        }
+    }
+
+    #[test]
+    fn readable_c_replaces_concat_only_where_plain_c_says_the_same() {
+        for (from, to) in [
+            (
+                "return CONCAT71((int7)((ulonglong)uVar2 >> 8),1);",
+                "return ((ulonglong)uVar2 & 0xffffffffffffff00 | 1);",
+            ),
+            (
+                "x = CONCAT71((int7)(uVar3 >> 8),cVar1);",
+                "x = (uVar3 & 0xffffffffffffff00 | (byte)cVar1);",
+            ),
+            (
+                "f(CONCAT31((int3)((uint)iVar2 >> 8),a == b),0);",
+                "f(((uint)iVar2 & 0xffffff00 | (byte)(a == b)),0);",
+            ),
+            // `+` and an earlier shift bind at least as tightly as the shift that goes.
+            (
+                "CONCAT71((int7)(a + (b & 3) >> 4 >> 8),0x2d)",
+                "(a + (b & 3) >> 4 & 0xffffffffffffff00 | 0x2d)",
+            ),
+            // Text and brackets in a literal are not C, and what is inside is rewritten too.
+            (
+                "CONCAT71((int7)((ulonglong)f(\")\",',') >> 8),*(undefined1 *)p)",
+                "((ulonglong)f(\")\",',') & 0xffffffffffffff00 | (byte)(*(_BYTE *)p))",
+            ),
+            (
+                "  undefined4 uStack_82;\n  y = CONCAT22(uStack_82._2_2_,(ushort)uStack_82);",
+                "  _DWORD uStack_82;\n  y = uStack_82;",
+            ),
+            (
+                "  uint u;\n  y = CONCAT13(u._1_3_,(undefined1)u) + CONCAT13(u._3_1_,(int3)u);",
+                "  uint u;\n  y = CONCAT13(u._1_3_,(_BYTE)u) + CONCAT13(u._3_1_,(int3)u);",
+            ),
+        ] {
+            assert_eq!(readable_c(from), to);
+        }
+        for same in [
+            // Two values with nothing in common, or a high part nobody can name.
+            "CONCAT71(extraout_var,bVar1) != 0",
+            "CONCAT44(uVar4,uVar1)",
+            // A cast to a number would change a float.
+            "CONCAT44((int)((ulonglong)dVar3 >> 0x20),(float)dVar6)",
+            // The shift takes only part of these, or moves by something else.
+            "CONCAT71((int7)(a & b >> 8),1)",
+            "CONCAT71((int7)((ulonglong)a >> 0x10),1)",
+            "CONCAT71((int3)((ulonglong)a >> 8),1)",
+            // Halves in the wrong order, of two values, of a signed one, or of unknown size.
+            "  uint u;\n  y = CONCAT22((ushort)u,u._2_2_);",
+            "  uint u;\n  uint v;\n  y = CONCAT22(u._2_2_,(ushort)v);",
+            "  int i;\n  y = CONCAT22(i._2_2_,(ushort)i);",
+            "y = CONCAT22(u._2_2_,(ushort)u);",
+            "  ulonglong u;\n  y = CONCAT22(u._2_2_,(ushort)u);",
+            // Not calls, or cut short.
+            "CONCAT71",
+            "CONCAT71(",
+            "CONCAT71((int7)(a >> 8)",
+            "CONCAT71((int7)(a >> 8),\"",
+            "/* CONCAT71((int7)(a >> 8),1) */",
+        ] {
+            assert_eq!(readable_c(same), same);
         }
     }
 
