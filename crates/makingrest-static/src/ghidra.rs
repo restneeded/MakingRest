@@ -25,8 +25,14 @@ fn check_cancel(cancel: &dyn Fn() -> bool) -> WbResult<()> {
     if cancel() { Err(cancelled()) } else { Ok(()) }
 }
 
-/// Bump when the cached project layout or scripts change incompatibly.
-pub const GHIDRA_CACHE_VERSION: u32 = 2;
+/// Bump when the cached project layout or scripts change incompatibly, together with the
+/// version `ExportFunctions.java` writes.
+pub const GHIDRA_CACHE_VERSION: u32 = 3;
+/// The oldest cache whose Ghidra project is still good: only the names in it are missing,
+/// so running the export script again brings it up to date without a new analysis.
+const OLDEST_REUSABLE_PROJECT: u32 = 2;
+/// Tells `ExportFunctions.java` to name virtual methods, in runs that save the project.
+const NAME_METHODS: &str = "name-methods";
 /// Most functions kept in one index.
 pub const FUNCTION_INDEX_CAP: usize = 50_000;
 
@@ -399,10 +405,41 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// The metadata of a cache of any version.
 fn read_meta(work: &Path) -> Option<CacheMeta> {
     let text = std::fs::read_to_string(work.join("meta.json")).ok()?;
     let meta: CacheMeta = serde_json::from_str(&text).ok()?;
-    (meta.cache_version == GHIDRA_CACHE_VERSION && !meta.program.is_empty()).then_some(meta)
+    (!meta.program.is_empty()).then_some(meta)
+}
+
+fn write_meta(work: &Path, meta: &CacheMeta) -> WbResult<()> {
+    let meta_json = serde_json::to_string_pretty(meta).map_err(|e| {
+        backend_failure(
+            format!("could not encode cache metadata: {e}"),
+            "report this as a bug",
+        )
+    })?;
+    std::fs::write(work.join("meta.json"), meta_json + "\n").map_err(|e| {
+        backend_failure(
+            format!("could not write cache metadata: {e}"),
+            "check that the cache folder is writable",
+        )
+    })
+}
+
+/// Removes files named like an address. Before version 3 the Windows launcher split the
+/// xref target list, and the export went to a file named after the second target.
+fn remove_stray_exports(work: &Path) {
+    for entry in std::fs::read_dir(work).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let stray = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("0x"))
+            .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        if stray && entry.path().is_file() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn read_index(path: &Path) -> Option<GhidraIndex> {
@@ -490,7 +527,58 @@ impl GhidraSession {
         )
     }
 
-    /// Ensures the persistent project exists, importing it once when needed.
+    /// Brings a cache from an older version up to date in place. `Ok(false)` means its
+    /// project cannot be used and the binary has to be imported again.
+    fn upgrade_project_locked(
+        &self,
+        work: &Path,
+        mut meta: CacheMeta,
+        cancel: &dyn Fn() -> bool,
+    ) -> WbResult<bool> {
+        // Both hold the old names. Xrefs are only addresses, so they stay. The metadata
+        // keeps its old version until the end, so a stopped upgrade starts over.
+        let index_path = work.join("functions.json");
+        let _ = std::fs::remove_file(&index_path);
+        let _ = std::fs::remove_dir_all(work.join("functions"));
+        remove_stray_exports(work);
+        let args = [
+            "-process",
+            &meta.program,
+            "-noanalysis",
+            "-postScript",
+            "ExportFunctions.java",
+            &index_path.to_string_lossy(),
+            NAME_METHODS,
+        ]
+        .map(str::to_string);
+        let start = Instant::now();
+        if let Err(e) = self.run_headless(work, &args, self.open_timeout, cancel) {
+            // An import takes longer than this did, so it cannot help after a timeout.
+            return if cancel() || start.elapsed() >= self.open_timeout {
+                Err(e)
+            } else {
+                Ok(false)
+            };
+        }
+        if !index_path.is_file() {
+            return Ok(false);
+        }
+        if read_index(&index_path).is_none() {
+            return Err(backend_failure(
+                format!(
+                    "ExportFunctions.java did not write a version {GHIDRA_CACHE_VERSION} function index"
+                ),
+                "the Ghidra scripts are from another MakingRest version; reinstall MakingRest",
+            ));
+        }
+        meta.cache_version = GHIDRA_CACHE_VERSION;
+        write_meta(work, &meta)?;
+        self.count(true);
+        Ok(true)
+    }
+
+    /// Ensures the persistent project exists and is current, importing or upgrading it
+    /// once when needed.
     fn ensure_project_locked(
         &self,
         binary: &Path,
@@ -501,7 +589,15 @@ impl GhidraSession {
         if let Some(meta) = read_meta(work)
             && work.join("project").is_dir()
         {
-            return Ok(meta.program);
+            let program = meta.program.clone();
+            if meta.cache_version == GHIDRA_CACHE_VERSION {
+                return Ok(program);
+            }
+            if (OLDEST_REUSABLE_PROJECT..GHIDRA_CACHE_VERSION).contains(&meta.cache_version)
+                && self.upgrade_project_locked(work, meta, cancel)?
+            {
+                return Ok(program);
+            }
         }
         let program = binary
             .file_name()
@@ -542,6 +638,7 @@ impl GhidraSession {
             "-postScript".to_string(),
             "ExportFunctions.java".to_string(),
             functions.to_string_lossy().into_owned(),
+            NAME_METHODS.to_string(),
         ];
         self.run_headless(work, &args, self.open_timeout, cancel)?;
         let meta = CacheMeta {
@@ -551,18 +648,7 @@ impl GhidraSession {
             binary_len: std::fs::metadata(binary).map(|m| m.len()).unwrap_or(0),
             imported_at: now_secs(),
         };
-        let meta_json = serde_json::to_string_pretty(&meta).map_err(|e| {
-            backend_failure(
-                format!("could not encode cache metadata: {e}"),
-                "report this as a bug",
-            )
-        })?;
-        std::fs::write(work.join("meta.json"), meta_json + "\n").map_err(|e| {
-            backend_failure(
-                format!("could not write cache metadata: {e}"),
-                "check that the cache folder is writable",
-            )
-        })?;
+        write_meta(work, &meta)?;
         self.count(true);
         Ok(program)
     }
@@ -725,7 +811,10 @@ impl GhidraSession {
         let cache_file = work
             .join("functions")
             .join(format!("{cache_rva:016x}.json"));
-        if cache_file.is_file()
+        // Functions decompiled by an older version have the names of that version.
+        let current = read_meta(&work).is_some_and(|m| m.cache_version == GHIDRA_CACHE_VERSION);
+        if current
+            && cache_file.is_file()
             && let Ok(text) = std::fs::read_to_string(&cache_file)
             && let Ok(func) = parse_export(&text, rva)
         {
@@ -813,7 +902,8 @@ impl GhidraSession {
             .iter()
             .map(|rva| format!("{rva:#x}"))
             .collect::<Vec<_>>()
-            .join(",");
+            // Not a comma, semicolon, or equals sign: batch files split arguments at them.
+            .join(":");
         let args = vec![target_arg, out.to_string_lossy().into_owned()];
         self.run_process_script(
             &work,
@@ -1016,6 +1106,175 @@ mod tests {
         assert!(!read_only_incompatibility(
             "script failed while opening a read only project"
         ));
+    }
+
+    #[test]
+    fn the_index_script_writes_the_version_the_cache_expects() {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../payload/ghidra_scripts/makingrest/ExportFunctions.java");
+        let text = std::fs::read_to_string(script).unwrap();
+        let written = format!(r#"\"cache_version\":{GHIDRA_CACHE_VERSION},"#);
+        assert!(text.contains(&written), "{written}");
+        assert!(text.contains(&format!("\"{NAME_METHODS}\"")));
+    }
+
+    /// A session whose launcher takes its arguments one by one, as `analyzeHeadless.bat`
+    /// does, so `cmd` splits them the same way. It logs them to `args.txt` and answers
+    /// the index and xref scripts at the output path each is given.
+    #[cfg(windows)]
+    fn fake_session(dir: &Path) -> (GhidraSession, PathBuf, PathBuf) {
+        let binary = dir.join("game.exe");
+        std::fs::write(&binary, "a binary").unwrap();
+        let headless = dir.join("headless.bat");
+        let script = [
+            "@echo off",
+            // `shift` moves %0 as well.
+            r#"set "DIR=%~dp0""#,
+            ":loop",
+            r#"if "%~1"=="" goto done"#,
+            r#">>"%DIR%args.txt" echo %~1"#,
+            r#"if "%~1"=="ExportXrefs.java" set "XREFS=%~3""#,
+            r#"if "%~1"=="ExportFunctions.java" set "INDEX=%~2""#,
+            "shift",
+            "goto loop",
+            ":done",
+            r#"if exist "%DIR%fail-process" findstr /x /c:"-import" "%DIR%args.txt" >nul || exit /b 1"#,
+            r#"if defined XREFS >"%XREFS%" echo {"xrefs":[{"from_rva":1,"to_rva":4096,"kind":"call"},{"from_rva":2,"to_rva":8192,"kind":"call"}]}"#,
+            &format!(
+                r#"if defined INDEX >"%INDEX%" echo {{"cache_version":{GHIDRA_CACHE_VERSION},"functions":[{{"name":"Player::vfunc_0","entry_rva":4096,"end_rva":4112}}]}}"#
+            ),
+            "exit /b 0",
+        ]
+        .join("\r\n");
+        std::fs::write(&headless, script + "\r\n").unwrap();
+        let tool = GhidraTool {
+            headless,
+            java_home: None,
+            script_dir: dir.to_path_buf(),
+        };
+        let timeout = Duration::from_secs(30);
+        let session = GhidraSession::new(tool, dir.join("cache"), timeout, timeout, timeout);
+        let work = cache_work_dir(&dir.join("cache"), &GhidraSession::sha(&binary).unwrap());
+        (session, binary, work)
+    }
+
+    /// Fills `work` with a cache as version 2 left it, stray xref export included.
+    #[cfg(windows)]
+    fn write_version_2_cache(work: &Path) {
+        for dir in ["project", "functions", "xrefs"] {
+            std::fs::create_dir_all(work.join(dir)).unwrap();
+        }
+        let function = r#"{"name":"FUN_140001000","entry_rva":4096,"end_rva":4112,"pseudo_c":"void FUN_140001000(void)"}"#;
+        for (file, text) in [
+            ("project/analysis", "hours of work".to_string()),
+            (
+                "functions.json",
+                format!(r#"{{"cache_version":2,"functions":[{function}]}}"#),
+            ),
+            (
+                "functions/0000000000001000.json",
+                format!(r#"{{"functions":[{function}]}}"#),
+            ),
+            (
+                "xrefs/0000000000001000.json",
+                r#"{"xrefs":[{"from_rva":7,"to_rva":4096,"kind":"call"}]}"#.to_string(),
+            ),
+            ("0x2000", r#"{"xrefs":[]}"#.to_string()),
+            (
+                "meta.json",
+                r#"{"cache_version":2,"program":"original.exe","sha256":"","binary_len":8,"imported_at":5}"#
+                    .to_string(),
+            ),
+        ] {
+            std::fs::write(work.join(file), text).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    fn launcher_args(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("args.txt"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_batch_launcher_gets_several_xref_targets_as_one_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, binary, work) = fake_session(dir.path());
+        session.ensure_index(&binary).unwrap();
+        let rows = session.xrefs(&binary, &[0x1000, 0x2000]).unwrap();
+        let pairs: Vec<_> = rows.iter().map(|r| (r.to_rva, r.from_rva)).collect();
+        assert_eq!(pairs, [(0x1000, 1), (0x2000, 2)]);
+        let args = launcher_args(dir.path());
+        assert!(args.contains(&"0x1000:0x2000".to_string()), "{args:?}");
+        // The second target used to become the output file.
+        assert!(!work.join("0x2000").exists());
+        assert_eq!(session.xrefs(&binary, &[0x2000]).unwrap().len(), 1);
+        assert_eq!(session.counters().cache_hits, 1, "each target is cached");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_version_2_cache_gains_names_and_keeps_its_analysis() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, binary, work) = fake_session(dir.path());
+        write_version_2_cache(&work);
+        assert!(session.cached_index(&binary).is_none());
+        let index = session.ensure_index(&binary).unwrap();
+        assert_eq!(index.functions[0].name, "Player::vfunc_0");
+
+        let args = launcher_args(dir.path());
+        let has = |arg: &str| args.iter().any(|a| a == arg);
+        assert!(has("-process") && has("original.exe"), "{args:?}");
+        assert!(has("-noanalysis") && has(NAME_METHODS), "{args:?}");
+        // Read-only would drop the names from the project.
+        assert!(!has("-import") && !has("-readOnly"), "{args:?}");
+        assert!(work.join("project/analysis").is_file());
+        assert!(!work.join("functions").exists(), "old pseudocode is gone");
+        assert!(!work.join("0x2000").exists(), "stray export is gone");
+        let meta = read_meta(&work).unwrap();
+        assert_eq!(meta.cache_version, GHIDRA_CACHE_VERSION);
+        assert_eq!(
+            (meta.program.as_str(), meta.imported_at),
+            ("original.exe", 5)
+        );
+        assert_eq!(session.xrefs(&binary, &[0x1000]).unwrap()[0].from_rva, 7);
+
+        // Once only.
+        session.ensure_index(&binary).unwrap();
+        assert_eq!(session.counters().analysis_runs, 1);
+        assert_eq!(launcher_args(dir.path()), args);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn old_pseudocode_is_not_served_before_the_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, binary, work) = fake_session(dir.path());
+        write_version_2_cache(&work);
+        // The launcher has no answer for one function, so only the cache could give one.
+        assert!(session.decompile(&binary, 0x1000).is_err());
+        assert_eq!(
+            read_meta(&work).unwrap().cache_version,
+            GHIDRA_CACHE_VERSION
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_version_2_project_ghidra_cannot_open_is_imported_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, binary, work) = fake_session(dir.path());
+        write_version_2_cache(&work);
+        std::fs::write(dir.path().join("fail-process"), "").unwrap();
+        let index = session.ensure_index(&binary).unwrap();
+        assert_eq!(index.functions[0].name, "Player::vfunc_0");
+        assert!(launcher_args(dir.path()).contains(&"-import".to_string()));
+        assert!(!work.join("project/analysis").exists());
+        assert_eq!(read_meta(&work).unwrap().program, "game.exe");
     }
 
     #[test]

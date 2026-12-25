@@ -1,9 +1,9 @@
 // Builds the function index for one analyzed program: every function with its entry/end
-// RVA, signature, and called function RVAs. Args: <out.json>
+// RVA, signature, and called function RVAs. Args: <out.json> [name-methods]
 //
-// During the import it also names what MSVC RTTI proves about virtual methods, so the
-// names are saved in the project and the index and later decompilations agree on them.
-import ghidra.app.util.headless.HeadlessScript;
+// With `name-methods` it first names what MSVC RTTI proves about virtual methods. Only a
+// run that saves the project passes it, so the index and later decompilations agree.
+import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.data.AbstractFloatDataType;
 import ghidra.program.model.listing.Data;
@@ -29,7 +29,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 
-public class ExportFunctions extends HeadlessScript {
+public class ExportFunctions extends GhidraScript {
     private static final int CAP = 50000;
     /** Bodies this small are the ones linkers fold together (`return 0`, plain getters). */
     private static final int FOLDABLE_BYTES = 16;
@@ -223,9 +223,7 @@ public class ExportFunctions extends HeadlessScript {
     @Override
     public void run() throws Exception {
         String[] args = getScriptArgs();
-        // Outside the import the project is read-only: names given here would be in the
-        // index and nowhere else.
-        if (isImporting()) nameVirtualMethods();
+        if (args.length > 1 && args[1].equals("name-methods")) nameVirtualMethods();
         Address base = currentProgram.getImageBase();
         FunctionIterator it = currentProgram.getFunctionManager().getFunctions(true);
         List<Function> functions = new ArrayList<>();
@@ -238,7 +236,7 @@ public class ExportFunctions extends HeadlessScript {
                 return a.getEntryPoint().compareTo(b.getEntryPoint());
             }
         });
-        StringBuilder sb = new StringBuilder("{\"cache_version\":2,\"functions\":[");
+        StringBuilder sb = new StringBuilder("{\"cache_version\":3,\"functions\":[");
         boolean firstFn = true;
         for (Function f : functions) {
             long entry = rva(base, f.getEntryPoint());
