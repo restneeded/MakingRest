@@ -673,7 +673,10 @@ class CppClasses {
             }
         }
         // Settles their signatures before this script builds on them.
-        if (created > 0) script.analyzeChanges(program);
+        if (created > 0) {
+            script.analyzeChanges(program);
+            new RuntimeFunctions(script).recover(true);
+        }
     }
 
     /** Statically built objects start with a pointer to their table. */
@@ -965,7 +968,8 @@ class CppClasses {
 
     private static boolean callsOneOf(Instruction call, Set<Function> functions) {
         for (Address to : call.getFlows()) {
-            if (functions.contains(call.getProgram().getFunctionManager().getFunctionAt(to))) return true;
+            Function called = call.getProgram().getFunctionManager().getFunctionAt(to);
+            if (called != null && functions.contains(called)) return true;
         }
         return false;
     }
