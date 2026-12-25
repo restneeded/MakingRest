@@ -783,6 +783,21 @@ fn linker_map(path: &Path) -> std::collections::HashMap<u64, (Vec<String>, bool)
     functions
 }
 
+/// The last part of a C++ name, without template arguments: `run` of `A<B::C>::run<int>`.
+fn method_name(name: &str) -> String {
+    let mut depth = 0;
+    let mut plain = String::new();
+    for c in name.chars() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            _ if depth == 0 => plain.push(c),
+            _ => {}
+        }
+    }
+    plain.rsplit("::").next().unwrap().to_string()
+}
+
 /// The C runtime is code inside the program here, and only its bytes say what it is. The
 /// linker's map says whether that was read right.
 fn check_runtime_names(
@@ -806,9 +821,13 @@ fn check_runtime_names(
             .name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'));
-        let by_address = f.name.contains("FUN_") || f.name.contains("_14000");
+        let by_address = f.name.contains("FUN_") || f.name.contains("_1400");
         // The entry point, and functions the load configuration points to.
         let by_ghidra = f.name == "entry" || f.name.starts_with("_guard_");
+        // Not from a signature: a slot of a class, a part of a function, a jump to another.
+        let by_structure = f.name.contains("::vfunc_")
+            || f.name.starts_with("Unwind@")
+            || f.name.starts_with("thunk_");
         let is_wrong = if f.name.contains("FID_conflict") {
             true
         } else if !library {
@@ -817,6 +836,14 @@ fn check_runtime_names(
             let ok = truth.iter().any(is_true);
             right += usize::from(ok);
             !ok
+        } else if !plain && !by_address && !by_structure {
+            // The mangled name has the last part as it is, and `operator()` as `?R`.
+            let method = method_name(&f.name);
+            let method = match method.trim_start_matches('~') {
+                "operator()" => "?R",
+                other => other,
+            };
+            !truth.iter().any(|t| t.contains(method))
         } else {
             false
         };
@@ -829,6 +856,14 @@ fn check_runtime_names(
     assert!(right >= 60, "only {right} runtime functions were named");
     for name in ["atexit", "_onexit", "__scrt_common_main_seh"] {
         assert!(index.by_name(name).is_some(), "no {name}");
+    }
+    // With the types of the library's own headers.
+    for (name, prototype) in [
+        ("_onexit", "_onexit_t __cdecl _onexit(_onexit_t _Func)"),
+        ("fflush", "int __cdecl fflush(FILE * _File)"),
+    ] {
+        let function = index.by_name(name).unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!(function.signature.as_deref(), Some(prototype));
     }
 }
 
@@ -933,24 +968,172 @@ fn runtime_functions_linked_into_a_program_are_named_by_signature() {
     let fresh = session(tools.ghidra_tool().expect("ghidra tool"));
     let fresh_index = fresh.ensure_index(&binary).expect("index");
     check_runtime_names(&fresh_index, &map);
-    let differ: Vec<_> = fresh_index
-        .functions
-        .iter()
-        .filter_map(|f| {
-            let old = index
-                .functions
-                .iter()
-                .find(|o| o.entry_rva == f.entry_rva)?;
-            (old.name != f.name).then_some((&old.name, &f.name))
-        })
-        .collect();
-    assert!(differ.is_empty(), "upgraded, new: {differ:?}");
+    check_upgraded_names(&index, &fresh_index);
 
     // With the prototype of the library's own header.
     let rva = fresh_index.by_name("atexit").unwrap().entry_rva;
     let code = fresh.decompile(&binary, rva).unwrap().pseudo_c.unwrap();
     eprintln!("{code}");
     assert!(code.contains("int __cdecl atexit("), "{code}");
+}
+
+/// The scripts as they work in a Ghidra that has no signatures newer than Visual Studio 2019,
+/// which is what it ships with.
+fn write_scripts_with_older_signatures(current: &Path, out: &Path) {
+    write_version_2_scripts(current, out);
+    // As they are now, for this once.
+    std::fs::copy(
+        current.join("ExportFunctions.java"),
+        out.join("ExportFunctions.java"),
+    )
+    .unwrap();
+    // Set directly, as Ghidra would remember a database that its own method turns off.
+    std::fs::write(
+        out.join("OlderSignatures.java"),
+        r#"public class OlderSignatures extends ghidra.app.script.GhidraScript {
+    public void run() throws Exception {
+        for (var file : ghidra.feature.fid.db.FidFileManager.getInstance().getFidFiles()) {
+            if (!file.getName().startsWith("vs2022")) continue;
+            var active = file.getClass().getDeclaredField("isActive");
+            active.setAccessible(true);
+            active.setBoolean(file, false);
+            println("without " + file.getName());
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "needs the bundled Ghidra, JDK, and clang in the installed payload"]
+fn functions_new_in_visual_studio_2022_are_named_and_older_projects_gain_them() {
+    let Some((mut tools, payload)) = payload_tools() else {
+        eprintln!("no bundled Ghidra found; skipping");
+        return;
+    };
+    assert!(
+        payload
+            .join("tools/ghidra/Ghidra/Features/FunctionID/data/vs2022_x64.fidbf")
+            .is_file(),
+        "the payload is from before it had the Visual Studio 2022 database; stage it again"
+    );
+    let dir = tempfile::Builder::new()
+        .prefix("makingrest-runtime-2022-")
+        .tempdir()
+        .unwrap();
+    let binary = dir.path().join("runtime.exe");
+    let map = dir.path().join("runtime.map");
+    let map_flag = format!("-Wl,/map:{}", map.display());
+    build_windows_fixture(&payload, "runtime.cpp", &binary, &[&map_flag]);
+    let map = linker_map(&map);
+    let timeout = Duration::from_secs(300);
+    let current = tools.script_dir.clone().expect("scripts");
+    let session =
+        |tool| GhidraSession::new(tool, dir.path().join("cache"), timeout, timeout, timeout);
+
+    // A project whose names are from the older signatures.
+    let older_scripts = dir.path().join("older-scripts");
+    write_scripts_with_older_signatures(&current, &older_scripts);
+    tools.script_dir = Some(older_scripts);
+    let mut older = tools.ghidra_tool().expect("ghidra tool");
+    // The script has to run before the analysis does.
+    let launcher = dir.path().join("older.bat");
+    std::fs::write(
+        &launcher,
+        format!(
+            "@call \"{}\" %* -preScript OlderSignatures.java\r\n",
+            older.headless.display()
+        ),
+    )
+    .unwrap();
+    older.headless = launcher;
+    let before = session(older).ensure_index(&binary).expect("older index");
+    check_runtime_names(&before, &map);
+    let sha = makingrest_wbcore::BinaryId::of_file(&binary).unwrap().0;
+    let work = dir.path().join("cache/ghidra-v2").join(sha);
+    let previous = makingrest_static::ghidra::GHIDRA_CACHE_VERSION - 1;
+    for name in ["meta.json", "functions.json"] {
+        let path = work.join(name);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["cache_version"] = json!(previous);
+        std::fs::write(path, value.to_string()).unwrap();
+    }
+
+    let log = std::fs::read_to_string(work.join("ghidra.log")).unwrap();
+    assert!(log.contains("without vs2022_x64"), "{log}");
+
+    // Opened again it gains the new ones, without a new import, and loses none.
+    tools.script_dir = Some(current);
+    let upgraded = session(tools.ghidra_tool().expect("ghidra tool"));
+    let index = upgraded.ensure_index(&binary).expect("upgraded index");
+    let log = std::fs::read_to_string(work.join("ghidra.log")).unwrap();
+    assert!(
+        log.contains("-process") && !log.contains("-import"),
+        "{log}"
+    );
+    check_runtime_names(&index, &map);
+    let name_in = |index: &makingrest_static::ghidra::GhidraIndex, rva: u64| {
+        let found = index.functions.iter().find(|f| f.entry_rva == rva);
+        found.map(|f| f.name.clone()).unwrap_or_default()
+    };
+    let (mut gained, mut lost) = (Vec::new(), Vec::new());
+    for f in &before.functions {
+        let now = name_in(&index, f.entry_rva);
+        if f.name.starts_with("FUN_") && !now.starts_with("FUN_") {
+            gained.push(now);
+        } else if now.contains("FUN_") && !f.name.contains("FUN_") {
+            lost.push(f.name.clone());
+        }
+    }
+    eprintln!(
+        "{} of {} gained a name",
+        gained.len(),
+        index.functions.len()
+    );
+    assert!(lost.is_empty(), "{lost:?}");
+    assert!(gained.len() >= 200, "only {}: {gained:?}", gained.len());
+    // What `printf`, `free`, and the start of a program do, all of it changed since 2019.
+    for name in [
+        "__stdio_common_vsprintf",
+        "_free_base",
+        "_initterm",
+        "__C_specific_handler",
+        "__scrt_initialize_crt",
+    ] {
+        assert!(gained.iter().any(|n| n == name), "no {name}: {gained:?}");
+    }
+
+    std::fs::remove_dir_all(dir.path().join("cache")).unwrap();
+    let fresh = session(tools.ghidra_tool().expect("ghidra tool"));
+    let fresh_index = fresh.ensure_index(&binary).expect("index");
+    check_runtime_names(&fresh_index, &map);
+    check_upgraded_names(&index, &fresh_index);
+}
+
+/// An old project ends up with the names of a new one. A few functions can be told only while
+/// Ghidra first analyzes a program, before it leaves out code that turns out to be unreachable.
+fn check_upgraded_names(
+    upgraded: &makingrest_static::ghidra::GhidraIndex,
+    fresh: &makingrest_static::ghidra::GhidraIndex,
+) {
+    let mut only_fresh = Vec::new();
+    for f in &fresh.functions {
+        let same = upgraded
+            .functions
+            .iter()
+            .find(|o| o.entry_rva == f.entry_rva);
+        let Some(old) = same.filter(|o| o.name != f.name) else {
+            continue;
+        };
+        let by_address = old.name.contains("FUN_") || old.name.contains("_1400");
+        assert!(by_address, "upgraded {}, new {}", old.name, f.name);
+        only_fresh.push(&f.name);
+    }
+    eprintln!("only in a new project: {only_fresh:?}");
+    assert!(only_fresh.len() <= 8, "{only_fresh:?}");
 }
 
 /// The index of a build of `fixtures/names.cpp`, and a way to read its pseudocode.

@@ -282,33 +282,67 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
     }
 }
 
-# Ghidra's function ID databases name the Visual C++ runtime inside a program. Only their
-# release libraries are kept, which takes the extracted Ghidra and JDK to do.
+# Ghidra's function ID databases name the Visual C++ runtime inside a program. They end with
+# 2019, so one for the Visual Studio of the sysroot is made of its static libraries. That takes
+# minutes and is cached. Then only the release libraries in them are kept. Both take the
+# extracted Ghidra and JDK to do.
 $functionIds = Join-Path $Stage 'tools\ghidra\Ghidra\Features\FunctionID\data'
+function Invoke-FunctionIdScript([string]$Script, [string[]]$Arguments, [string]$Done) {
+    $project = Join-Path ([IO.Path]::GetTempPath()) ('mr-fid-' + [guid]::NewGuid())
+    New-Item -ItemType Directory -Force $project | Out-Null
+    $previousJava = $env:JAVA_HOME
+    $env:JAVA_HOME = Join-Path $Stage 'tools\jdk'
+    try {
+        $log = & {
+            $ErrorActionPreference = 'Continue'
+            & (Join-Path $Stage 'tools\ghidra\support\analyzeHeadless.bat') $project ids -preScript $Script @Arguments -scriptPath (Join-Path $PSScriptRoot 'ghidra') 2>&1 | ForEach-Object { "$_" }
+        }
+    } finally {
+        $env:JAVA_HOME = $previousJava
+        Remove-Item -Recurse -Force $project -ErrorAction SilentlyContinue
+    }
+    $log | Select-String -CaseSensitive '> (TRIMMED|BUILT) (.*?)( \(GhidraScript\))?\s*$' | ForEach-Object {
+        Write-Host "  $($_.Matches[0].Groups[1].Value.ToLowerInvariant()) $($_.Matches[0].Groups[2].Value)"
+    }
+    # Ghidra exits with 0 even when a script fails.
+    if (-not ($log | Select-String -Quiet -CaseSensitive "> $Done")) {
+        throw "$Script failed:`n$($log | Select-Object -Last 30 | Out-String)"
+    }
+}
 if (Test-Path $functionIds) {
     if (-not $SkipDownloads) {
-        Step 'Trimming the function ID databases'
-        $project = Join-Path ([IO.Path]::GetTempPath()) ('mr-fid-' + [guid]::NewGuid())
-        New-Item -ItemType Directory -Force $project | Out-Null
-        $previousJava = $env:JAVA_HOME
-        $env:JAVA_HOME = Join-Path $Stage 'tools\jdk'
-        try {
-            $trimLog = & {
-                $ErrorActionPreference = 'Continue'
-                & (Join-Path $Stage 'tools\ghidra\support\analyzeHeadless.bat') $project trim -preScript TrimFunctionIds.java $functionIds -scriptPath (Join-Path $PSScriptRoot 'ghidra') 2>&1 | ForEach-Object { "$_" }
+        . (Join-Path $PSScriptRoot 'find-msvc.ps1')
+        $msvc = Find-Msvc
+        foreach ($arch in 'x64', 'x86') {
+            Step "Making the Visual Studio 2022 function ID database for $arch"
+            $msvcLib = Join-Path $msvc.MsvcRoot "lib\$arch"
+            $libraries = @('libcmt', 'libvcruntime', 'libcpmt', 'libconcrt' | ForEach-Object { Join-Path $msvcLib "$_.lib" })
+            $libraries += Join-Path $msvc.KitsRoot "Lib\$($msvc.KitsVersion.Name)\ucrt\$arch\libucrt.lib"
+            foreach ($library in $libraries) {
+                if (-not (Test-Path $library)) { throw "$library was not found; install the Visual Studio 2022 C++ build tools" }
             }
-        } finally {
-            $env:JAVA_HOME = $previousJava
-            Remove-Item -Recurse -Force $project -ErrorAction SilentlyContinue
+            $inputs = @(Join-Path $PSScriptRoot 'ghidra\BuildFunctionIds.java') + $libraries
+            $hashes = @($pins.entries.ghidra.sha256) + @($inputs | ForEach-Object { (Get-FileHash -Algorithm SHA256 $_).Hash })
+            $sha = [Security.Cryptography.SHA256]::Create()
+            $key = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($hashes -join ','))).Replace('-', '').Substring(0, 16)
+            $database = Join-Path $functionIds "vs2022_$arch.fidbf"
+            $cached = Join-Path $Cache "vs2022_$arch-$key.fidbf"
+            if (-not (Test-Path $cached)) {
+                # Paths with parentheses do not survive analyzeHeadless.bat, so they go in a file.
+                $list = Join-Path $Cache "vs2022_$arch-libraries.txt"
+                [IO.File]::WriteAllLines($list, [string[]]$libraries)
+                Invoke-FunctionIdScript 'BuildFunctionIds.java' @($functionIds, 'vs2022', $arch, $list) 'BUILT ALL'
+                Move-Item -Force (Join-Path $Cache "vs2022_$arch.fidbf") $cached
+            }
+            Copy-Item -Force $cached $database
         }
-        $trimLog | Select-String 'TRIMMED' | ForEach-Object { Write-Host "  $($_.Line -replace '^.*TRIMMED', 'trimmed')" }
-        # Ghidra exits with 0 even when a script fails.
-        if (-not ($trimLog | Select-String -Quiet 'TRIMMED ALL')) {
-            throw "trimming the function ID databases failed:`n$($trimLog | Select-Object -Last 30 | Out-String)"
-        }
+        Step 'Trimming the function ID databases'
+        Invoke-FunctionIdScript 'TrimFunctionIds.java' @($functionIds) 'TRIMMED ALL'
     }
-    if (@(Get-ChildItem $functionIds -Filter '*.fidbf').Count -eq 0) {
-        throw "$functionIds has no databases; stage the payload without -SkipDownloads"
+    foreach ($name in 'vs2019_x64', 'vs2019_x86', 'vs2022_x64', 'vs2022_x86') {
+        if (-not (Test-Path (Join-Path $functionIds "$name.fidbf"))) {
+            throw "$functionIds has no $name.fidbf; stage the payload without -SkipDownloads"
+        }
     }
 }
 
