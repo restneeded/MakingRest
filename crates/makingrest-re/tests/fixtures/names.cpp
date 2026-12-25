@@ -125,6 +125,77 @@ EXPORT int Shoot(int rounds) {
     }
     return left;
 }
+
+// --- Classes inside others ---
+
+class Turret {
+public:
+    int angle;
+    explicit Turret(int start) : angle(start) {}
+    NOINLINE Turret(int from, int to);
+    virtual int Turn(int by);
+    virtual ~Turret();
+};
+Turret::Turret(int from, int to) : angle(from * to) { g_ticks = g_ticks + to; }
+int Turret::Turn(int by) { return angle += by; }
+NOINLINE Turret::~Turret() { g_ticks = g_ticks - angle; }
+
+// These have no table of their own, so constructing them stores just that of `Turret`. The
+// first sets what lies behind it; that the second is larger only shows where it is made.
+struct Mount {
+    Turret turret;
+    int height;
+    NOINLINE explicit Mount(int start) : turret(start), height(start * 7) {}
+};
+struct Bracket {
+    Turret turret;
+    int spare;
+    NOINLINE explicit Bracket(int start) : turret(start * 3) {}
+};
+
+// Has a table of its own, before that of its first member.
+class Vehicle {
+public:
+    Turret turret;
+    int wheels;
+    NOINLINE explicit Vehicle(int count);
+    virtual int Drive(int by);
+    virtual ~Vehicle();
+};
+Vehicle::Vehicle(int count) : turret(count * 5), wheels(count) {}
+int Vehicle::Drive(int by) { return wheels * by; }
+NOINLINE Vehicle::~Vehicle() { g_ticks = g_ticks + wheels; }
+
+// Nothing says how large this is, so nor whether `Buoy` is more than one.
+class Beacon {
+public:
+    int light;
+    explicit Beacon(int start) : light(start) {}
+    virtual int Blink(int times);
+};
+int Beacon::Blink(int times) { return light ^= times; }
+struct Buoy {
+    Beacon beacon;
+    int depth;
+    NOINLINE explicit Buoy(int start) : beacon(start), depth(start * 9) {}
+};
+
+EXPORT int Park(int count) {
+    Turret *turret = new Turret(count, 2);
+    Mount *mount = new Mount(count);
+    Bracket *bracket = new Bracket(count);
+    Vehicle *vehicle = new Vehicle(count);
+    Buoy *buoy = new Buoy(count);
+    Beacon *beacon = &buoy->beacon;
+    int left = turret->Turn(count) + mount->turret.Turn(mount->height);
+    left += bracket->turret.Turn(3) + vehicle->Drive(4) + beacon->Blink(buoy->depth);
+    delete turret;
+    delete mount;
+    delete bracket;
+    delete vehicle;
+    delete buoy;
+    return left;
+}
 #endif
 
 int main(int argc, char **argv) {

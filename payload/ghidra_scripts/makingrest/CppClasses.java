@@ -1212,6 +1212,11 @@ class CppClasses {
         return behindResult.containsKey(f);
     }
 
+    /** The constructors and destructors found, or null if there was no time to find them all. */
+    Set<Function> lifecycles() {
+        return isLate() ? null : lives.keySet();
+    }
+
     boolean isLifecycle(Function f) {
         return lives.containsKey(f);
     }

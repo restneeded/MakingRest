@@ -673,12 +673,8 @@ impl ObjectBuild {
             assert!(gone.ends_with(&format!("({class} * this)")), "{gone}");
         }
         // A struct that starts with a `Turret` stores its table just like a constructor.
-        // The Microsoft ABI has constructors return the object, which is all that
-        // `NameFunctions.java` asks for.
-        if !microsoft {
-            let turret = index.by_name("Game::Turret::Turret");
-            assert!(turret.is_none(), "{turret:?}");
-        }
+        let turret = index.by_name("Game::Turret::Turret");
+        assert!(turret.is_none(), "{turret:?}");
 
         // What one override returns, all of them do.
         for class in ["Entity", "Player", "Monster"] {
@@ -1155,6 +1151,53 @@ fn constructors_get_their_class_and_virtual_methods_keep_theirs() {
     let (signature, code) = built.pseudocode(rifles[0]);
     assert!(signature.contains("(Rifle *this,"), "{signature}");
     assert!(code.contains("Weapon::Weapon((Weapon *)this,"), "{code}");
+}
+
+/// A struct whose first member is a class stores the table of that class when it is made, but
+/// is not one.
+#[test]
+#[ignore = "needs the bundled Ghidra, JDK, and clang in the installed payload"]
+fn constructors_are_named_from_their_owning_class_not_its_first_member() {
+    let maps = tempfile::tempdir().unwrap();
+    let map = maps.path().join("names.map");
+    let map_flag = format!("-Wl,/map:{}", map.display());
+    let Some(built) = Named::build(&["-frtti", "-DCLASSES", &map_flag]) else {
+        eprintln!("no bundled Ghidra found; skipping");
+        return;
+    };
+    // The linker knows whose constructor is where.
+    let map = linker_map(&map);
+    let named = |mangled: &str| -> Vec<&str> {
+        let found: Vec<&str> = built
+            .index
+            .functions
+            .iter()
+            .filter(|f| {
+                map.get(&f.entry_rva)
+                    .is_some_and(|(names, _)| names.iter().any(|n| n.starts_with(mangled)))
+            })
+            .map(|f| f.name.as_str())
+            .collect();
+        eprintln!("{mangled}: {found:?}");
+        found
+    };
+    assert_eq!(named("??0Vehicle@@"), ["Vehicle::Vehicle"]);
+    assert_eq!(named("??0Turret@@"), ["Turret::Turret"]);
+    for container in ["Mount", "Bracket", "Buoy"] {
+        let names = named(&format!("??0{container}@@"));
+        assert_eq!(names.len(), 1, "{container}: {names:?}");
+        assert!(names[0].starts_with("FUN_"), "{container}: {names:?}");
+    }
+    for name in ["Turret::Turret_", "Vehicle::Turret", "Beacon::Beacon"] {
+        let wrong = built
+            .index
+            .functions
+            .iter()
+            .find(|f| f.name.starts_with(name));
+        assert!(wrong.is_none(), "{wrong:?}");
+    }
+    let (signature, _) = built.pseudocode("Vehicle::Vehicle");
+    assert!(signature.contains("(Vehicle *this,"), "{signature}");
 }
 
 /// The index script as version 2 of the cache had it: no names from RTTI.
