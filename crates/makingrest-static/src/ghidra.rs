@@ -27,7 +27,7 @@ fn check_cancel(cancel: &dyn Fn() -> bool) -> WbResult<()> {
 
 /// Bump when the cached project layout or scripts change incompatibly, together with the
 /// version `ExportFunctions.java` writes.
-pub const GHIDRA_CACHE_VERSION: u32 = 5;
+pub const GHIDRA_CACHE_VERSION: u32 = 6;
 /// The oldest cache whose Ghidra project is still good: only what the export script adds
 /// about classes and names is missing, so running it again brings it up to date without a
 /// new analysis.

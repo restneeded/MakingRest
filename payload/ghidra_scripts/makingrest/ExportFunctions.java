@@ -1,8 +1,9 @@
 // Builds the function index for one analyzed program: every function with its entry/end
 // RVA, signature, and called function RVAs. Args: <out.json> [name-methods]
 //
-// With `name-methods` it first adds what RTTI proves about C++ classes, which is the work
-// of `CppClasses.java`, and then names other functions by what they provably are, which is
+// With `name-methods` it first names the runtime library, which is the work of
+// `RuntimeFunctions.java`, then adds what RTTI proves about C++ classes, which is that of
+// `CppClasses.java`, and then names other functions by what they provably are, which is
 // that of `NameFunctions.java`. Only a run that saves the project passes it, so the index
 // and later decompilations agree.
 import ghidra.app.script.GhidraScript;
@@ -63,6 +64,13 @@ public class ExportFunctions extends GhidraScript {
         String[] args = getScriptArgs();
         if (args.length > 1 && args[1].equals("name-methods")) {
             try {
+                new RuntimeFunctions(this).recover();
+            } catch (CancelledException e) {
+                throw e;
+            } catch (Exception e) {
+                println("runtime naming stopped early: " + e);
+            }
+            try {
                 new CppClasses(this).recover();
             } catch (CancelledException e) {
                 throw e;
@@ -90,7 +98,7 @@ public class ExportFunctions extends GhidraScript {
                 return a.getEntryPoint().compareTo(b.getEntryPoint());
             }
         });
-        StringBuilder sb = new StringBuilder("{\"cache_version\":5,\"functions\":[");
+        StringBuilder sb = new StringBuilder("{\"cache_version\":6,\"functions\":[");
         boolean firstFn = true;
         for (Function f : functions) {
             long entry = rva(base, f.getEntryPoint());
