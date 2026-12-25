@@ -5,9 +5,11 @@
 use crate::process::{ProcessErrorKind, run_captured};
 use makingrest_wbcore::{BinaryId, TypedFailure, WbResult};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn never_cancel() -> bool {
@@ -460,6 +462,71 @@ fn cache_work_dir(cache_dir: &Path, sha: &str) -> PathBuf {
             .join(cache_dir)
     };
     cache_dir.join("ghidra-v2").join(sha)
+}
+
+/// The Ghidra scripts in a folder and what is in them, by name.
+fn read_scripts(dir: &Path) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+    let mut scripts = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "java")
+            && let Some(name) = path.file_name()
+        {
+            let name = name.to_string_lossy().into_owned();
+            scripts.push((name, std::fs::read(&path)?));
+        }
+    }
+    scripts.sort();
+    Ok(scripts)
+}
+
+/// The folder Ghidra runs the scripts in `source` from: a copy named by what is in them.
+///
+/// Ghidra keeps the classes it compiles by the path of the script folder, and compiles a
+/// script again only when its file is newer than its class. An installer keeps the dates of
+/// the files, so after an upgrade the scripts of the version before could go on running.
+/// Other scripts get another folder here, and the same ones the same, with their classes.
+fn current_scripts(source: &Path, cache_dir: &Path) -> std::io::Result<PathBuf> {
+    let scripts = read_scripts(source)?;
+    let mut hash = Sha256::new();
+    for (name, text) in &scripts {
+        for part in [name.as_bytes(), text] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part);
+        }
+    }
+    let id: String = hash.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let root = cache_dir.join("ghidra-scripts");
+    let dir = root.join(&id);
+    let is_current = || read_scripts(&dir).is_ok_and(|copy| copy == scripts);
+    if is_current() {
+        return Ok(dir);
+    }
+    // Another process may be here too, so the folder appears with everything in it.
+    static COPIES: AtomicU32 = AtomicU32::new(0);
+    let copy = COPIES.fetch_add(1, Ordering::Relaxed);
+    let staged = root.join(format!("{id}-{}-{copy}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staged);
+    std::fs::create_dir_all(&staged)?;
+    for (name, text) in &scripts {
+        // Not a file copy, which would keep the date.
+        std::fs::write(staged.join(name), text)?;
+    }
+    let mut moved = std::fs::rename(&staged, &dir);
+    if moved.is_err() && !is_current() {
+        let _ = std::fs::remove_dir_all(&dir);
+        moved = std::fs::rename(&staged, &dir);
+    }
+    if moved.is_err() {
+        let _ = std::fs::remove_dir_all(&staged);
+        if !is_current() {
+            moved?;
+        }
+    }
+    Ok(dir)
 }
 
 /// A persistent Ghidra session for one cache folder.
@@ -958,7 +1025,16 @@ impl GhidraSession {
             }
         };
         let headless = absolute(&self.tool.headless);
-        let script_dir = absolute(&self.tool.script_dir);
+        let scripts = &self.tool.script_dir;
+        let script_dir = current_scripts(scripts, &absolute(&self.cache_dir)).map_err(|e| {
+            backend_failure(
+                format!(
+                    "could not copy the Ghidra scripts from {}: {e}",
+                    scripts.display()
+                ),
+                "check that the cache folder is writable, or reinstall MakingRest",
+            )
+        })?;
         let project = work.join("project");
         let mut full: Vec<String> = vec![
             project.to_string_lossy().into_owned(),
@@ -1122,6 +1198,48 @@ mod tests {
         let written = format!(r#"\"cache_version\":{GHIDRA_CACHE_VERSION},"#);
         assert!(text.contains(&written), "{written}");
         assert!(text.contains(&format!("\"{NAME_METHODS}\"")));
+    }
+
+    #[test]
+    fn edited_scripts_run_from_another_folder_whatever_their_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, cache) = (dir.path().join("scripts"), dir.path().join("cache"));
+        std::fs::create_dir_all(&source).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(90 * 24 * 60 * 60);
+        let write = |name: &str, text: &str, date: SystemTime| {
+            std::fs::write(source.join(name), text).unwrap();
+            let file = std::fs::File::options()
+                .write(true)
+                .open(source.join(name))
+                .unwrap();
+            file.set_modified(date).unwrap();
+        };
+        let date = |path: PathBuf| std::fs::metadata(path).unwrap().modified().unwrap();
+        write("A.java", "one", old);
+        write("B.java", "helper", old);
+        let first = current_scripts(&source, &cache).unwrap();
+        let written = date(first.join("A.java"));
+        assert!(written > old + Duration::from_secs(60), "a date of its own");
+
+        // Nothing is compiled again when only the date is another.
+        write("A.java", "one", SystemTime::now() + Duration::from_secs(60));
+        assert_eq!(current_scripts(&source, &cache).unwrap(), first);
+        assert_eq!(date(first.join("A.java")), written);
+
+        write("A.java", "two", old - Duration::from_secs(60));
+        let second = current_scripts(&source, &cache).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(std::fs::read(second.join("A.java")).unwrap(), b"two");
+        write("B.java", "another", old);
+        let third = current_scripts(&source, &cache).unwrap();
+        assert!(third != second && third != first, "helpers count too");
+
+        // A damaged copy is made again, and nothing is left half done.
+        std::fs::write(third.join("A.java"), "tw").unwrap();
+        assert_eq!(current_scripts(&source, &cache).unwrap(), third);
+        assert_eq!(std::fs::read(third.join("A.java")).unwrap(), b"two");
+        let folders = std::fs::read_dir(cache.join("ghidra-scripts")).unwrap();
+        assert_eq!(folders.count(), 3);
     }
 
     /// A session whose launcher takes its arguments one by one, as `analyzeHeadless.bat`
