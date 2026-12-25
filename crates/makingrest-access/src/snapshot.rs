@@ -276,36 +276,47 @@ pub struct DiffResult {
     pub regions_scanned: usize,
     pub bytes_compared: u64,
     pub addresses_scanned: u64,
+    /// Modules only the second snapshot has. One that moved is in both lists. Memory either
+    /// list covers is left out of the comparison, since it held different things.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modules_loaded: Vec<ModuleInfo>,
+    /// Modules only the first snapshot has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modules_unloaded: Vec<ModuleInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_change: Option<NoChange>,
 }
 
-/// Compares every region present in both snapshots at the same base. Aligned 4-byte
-/// values are filtered by integer delta, float epsilon, and pointer shape.
+/// Compares the memory both snapshots hold, wherever their regions start and end: a heap
+/// that grew or a page whose protection changed moves the edges but not the data. Aligned
+/// 4-byte values are filtered by integer delta, float epsilon, and pointer shape.
 pub fn diff(before: &Snapshot, after: &Snapshot, filter: &DiffFilter) -> WbResult<DiffResult> {
     let launch = ensure_compatible(before, after)?;
+    let modules_loaded = missing_from(&after.modules, &before.modules);
+    let modules_unloaded = missing_from(&before.modules, &after.modules);
     let module_filter = filter.module.as_deref().map(|s| s.to_ascii_lowercase());
+    if let Some(want) = &module_filter
+        && let Some(changed) = modules_loaded
+            .iter()
+            .chain(&modules_unloaded)
+            .find(|m| m.name.to_ascii_lowercase() == *want)
+    {
+        return Err(module_mismatch(
+            before,
+            after,
+            &[changed],
+            "recapture both snapshots while the module stays loaded",
+        ));
+    }
     let mut changes = Vec::new();
     let mut regions_scanned = 0usize;
     let mut bytes_compared = 0u64;
     let mut addresses_scanned = 0u64;
-    let mut by_base: std::collections::HashMap<u64, &SnapshotRegion> =
-        std::collections::HashMap::new();
-    for r in &after.regions {
-        by_base.insert(r.base, r);
-    }
-    for old_region in &before.regions {
-        let Some(new_region) = by_base.get(&old_region.base) else {
-            continue;
-        };
-        let len = old_region.bytes.len().min(new_region.bytes.len());
-        if len < 4 {
-            continue;
-        }
+    let shared = shared_ranges(before, after, &modules_loaded, &modules_unloaded);
+    for (base, old, new) in shared {
+        let len = old.len();
         regions_scanned += 1;
         bytes_compared += len as u64;
-        let old = &old_region.bytes;
-        let new = &new_region.bytes;
         for off in (0..=len - 4).step_by(4) {
             addresses_scanned += 1;
             let ob = &old[off..off + 4];
@@ -317,7 +328,7 @@ pub fn diff(before: &Snapshot, after: &Snapshot, filter: &DiffFilter) -> WbResul
             let new_u = u32::from_le_bytes(nb.try_into().unwrap());
             let old_f = f32::from_le_bytes(ob.try_into().unwrap());
             let new_f = f32::from_le_bytes(nb.try_into().unwrap());
-            let addr = old_region.base + off as u64;
+            let addr = base + off as u64;
             if let Some(want) = &module_filter {
                 let name = module_at(&before.modules, addr)
                     .map(|m| m.name.to_ascii_lowercase())
@@ -372,8 +383,70 @@ pub fn diff(before: &Snapshot, after: &Snapshot, filter: &DiffFilter) -> WbResul
         regions_scanned,
         bytes_compared,
         addresses_scanned,
+        modules_loaded,
+        modules_unloaded,
         no_change,
     })
+}
+
+/// The modules of `list` that `other` does not have at the same place.
+fn missing_from(list: &[ModuleInfo], other: &[ModuleInfo]) -> Vec<ModuleInfo> {
+    list.iter()
+        .filter(|m| !other.contains(m))
+        .cloned()
+        .collect()
+}
+
+/// The address ranges both snapshots captured, with the bytes each one has there. Ranges
+/// start on a 4-byte boundary, hold at least one value, and leave out changed modules.
+fn shared_ranges<'a>(
+    before: &'a Snapshot,
+    after: &'a Snapshot,
+    loaded: &[ModuleInfo],
+    unloaded: &[ModuleInfo],
+) -> Vec<(u64, &'a [u8], &'a [u8])> {
+    let end = |r: &SnapshotRegion| r.base.saturating_add(r.bytes.len() as u64);
+    let mut changed: Vec<(u64, u64)> = loaded
+        .iter()
+        .chain(unloaded)
+        .map(|m| (m.base, m.base.saturating_add(m.size)))
+        .collect();
+    changed.sort_unstable();
+    let mut new_regions: Vec<&SnapshotRegion> = after.regions.iter().collect();
+    new_regions.sort_by_key(|r| r.base);
+    let mut out = Vec::new();
+    for old in &before.regions {
+        let first = new_regions.partition_point(|new| end(new) <= old.base);
+        for new in new_regions[first..]
+            .iter()
+            .take_while(|new| new.base < end(old))
+        {
+            // An image where private memory was is a new mapping, not a changed value.
+            if old.kind != new.kind {
+                continue;
+            }
+            let stop = end(old).min(end(new));
+            let mut push = |from: u64, to: u64| {
+                let from = from.next_multiple_of(4);
+                if to >= from.saturating_add(4) {
+                    let part = |r: &'a SnapshotRegion| {
+                        &r.bytes[(from - r.base) as usize..(to - r.base) as usize]
+                    };
+                    out.push((from, part(old), part(new)));
+                }
+            };
+            let mut from = old.base.max(new.base);
+            for (lo, hi) in &changed {
+                if *hi <= from || *lo >= stop {
+                    continue;
+                }
+                push(from, *lo);
+                from = *hi;
+            }
+            push(from, stop);
+        }
+    }
+    out
 }
 
 fn ensure_compatible(before: &Snapshot, after: &Snapshot) -> WbResult<LaunchMatch> {
@@ -411,17 +484,49 @@ fn ensure_compatible(before: &Snapshot, after: &Snapshot) -> WbResult<LaunchMatc
         }
         _ => LaunchMatch::Unverified,
     };
-    if before.modules != after.modules {
-        return Err(TypedFailure::new(
-            "SnapshotModuleMismatch",
-            format!(
-                "snapshots `{}` and `{}` have different loaded modules",
-                before.tag, after.tag
-            ),
-            "recapture both snapshots with the same module layout",
+    // A running game loads and unloads modules, which `diff` allows for. Without proof of one
+    // launch the difference may be another launch, and an empty list is one that could not
+    // be read.
+    let unlisted = before.modules.is_empty() != after.modules.is_empty();
+    if before.modules != after.modules && (launch != LaunchMatch::Verified || unlisted) {
+        let loaded = missing_from(&after.modules, &before.modules);
+        let unloaded = missing_from(&before.modules, &after.modules);
+        return Err(module_mismatch(
+            before,
+            after,
+            &loaded.iter().chain(&unloaded).collect::<Vec<_>>(),
+            "recapture both snapshots with `makingrest-wb mem snap` while the game runs",
         ));
     }
     Ok(launch)
+}
+
+fn module_mismatch(
+    before: &Snapshot,
+    after: &Snapshot,
+    changed: &[&ModuleInfo],
+    fix: &str,
+) -> TypedFailure {
+    let mut names: Vec<&str> = changed.iter().map(|m| m.name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let more = names.len().saturating_sub(5);
+    names.truncate(5);
+    let mut list = names.join(", ");
+    if more > 0 {
+        list.push_str(&format!(" and {more} more"));
+    }
+    if list.is_empty() {
+        list = "the order they are listed in".into();
+    }
+    TypedFailure::new(
+        "SnapshotModuleMismatch",
+        format!(
+            "snapshots `{}` and `{}` have different loaded modules: {list}",
+            before.tag, after.tag
+        ),
+        fix,
+    )
 }
 
 fn looks_like_pointer(old: &[u8], new: &[u8], off: usize, len: usize) -> bool {

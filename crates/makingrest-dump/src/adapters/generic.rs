@@ -167,6 +167,14 @@ fn class_from_value(value: &Value, map_name: Option<&str>) -> Option<Class> {
                     .get("static_address")
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                is_static: ["static", "is_static", "IsStatic"]
+                    .iter()
+                    .find_map(|key| f.get(*key)?.as_bool())
+                    .unwrap_or(false),
+                bit: f
+                    .get("bit")
+                    .and_then(as_u64)
+                    .and_then(|bit| u8::try_from(bit).ok()),
                 confidence: match f
                     .get("confidence")
                     .and_then(Value::as_str)
@@ -203,13 +211,76 @@ fn as_u64(v: &Value) -> Option<u64> {
 }
 
 pub fn type_size(ty: &str) -> u64 {
-    match ty.trim().trim_start_matches("class ").trim_end_matches('*') {
+    let ty = ty.trim();
+    if ty.ends_with(['*', '&']) {
+        return 8;
+    }
+    match ty.trim_start_matches("class ") {
         "bool" | "u8" | "i8" | "char" | "uint8_t" | "int8_t" => 1,
         "u16" | "i16" | "short" | "uint16_t" | "int16_t" => 2,
         "u32" | "i32" | "int" | "float" | "f32" | "uint32_t" | "int32_t" => 4,
         "u64" | "i64" | "long" | "double" | "f64" | "ptr" | "uint64_t" | "int64_t" => 8,
         _ => 0,
     }
+}
+
+/// The size of a C# type in a 64-bit process, or 0 when its name does not say. C# and C++
+/// disagree about `char`, and a C# `string` or array field holds a reference.
+pub fn csharp_size(ty: &str) -> u64 {
+    let ty = ty.trim();
+    if ty.ends_with(']') {
+        return 8;
+    }
+    match ty {
+        "bool" | "byte" | "sbyte" => 1,
+        "char" | "short" | "ushort" => 2,
+        "int" | "uint" | "float" | "Color32" => 4,
+        "long" | "ulong" | "double" | "string" | "object" | "IntPtr" | "UIntPtr" | "nint"
+        | "nuint" | "Vector2" | "Vector2Int" => 8,
+        "Vector3" | "Vector3Int" => 12,
+        "decimal" | "Vector4" | "Quaternion" | "Color" => 16,
+        "Matrix4x4" => 64,
+        _ => type_size(ty),
+    }
+}
+
+/// Splits a source line into its code, with string and character literals emptied, and the
+/// text of its `//` comment.
+pub(crate) fn split_comment(line: &str) -> (String, &str) {
+    let mut code = String::with_capacity(line.len());
+    let mut chars = line.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '/' if chars.peek().is_some_and(|(_, next)| *next == '/') => {
+                return (code, line[at + 2..].trim());
+            }
+            '"' | '\'' => {
+                while let Some((_, inner)) = chars.next() {
+                    if inner == c {
+                        break;
+                    }
+                    if inner == '\\' {
+                        chars.next();
+                    }
+                }
+                code.push(' ');
+            }
+            _ => code.push(c),
+        }
+    }
+    (code, "")
+}
+
+/// Reads a leading `0x` number and returns it with the text after it.
+pub(crate) fn hex_prefix(text: &str) -> Option<(u64, &str)> {
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))?;
+    let end = digits
+        .find(|c: char| !c.is_ascii_hexdigit())
+        .unwrap_or(digits.len());
+    let value = u64::from_str_radix(&digits[..end], 16).ok()?;
+    Some((value, &digits[end..]))
 }
 
 /// Parses simple text layouts such as `Player.health = 0x10 f32` or class/field blocks.
@@ -277,6 +348,8 @@ pub fn parse_text(text: &str) -> WbResult<EngineModel> {
                 size,
                 access: None,
                 static_address: None,
+                is_static: false,
+                bit: None,
                 confidence: Confidence::Medium,
             });
         }

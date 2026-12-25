@@ -15,6 +15,10 @@ pub fn detect(
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    if name.ends_with(".hpp") || name.ends_with(".h") {
+        // Dumper-7 and UE4SS name headers after packages, such as `Engine_classes.hpp`.
+        return unreal::parse(text).or_else(|sdk| generic::parse_text(text).map_err(|_| sdk));
+    }
     if name.contains("zircon") {
         return zircon::parse(text);
     }
@@ -26,8 +30,20 @@ pub fn detect(
             mono::parse(text)
         };
     }
+    let json = text.trim_start().starts_with(['{', '[']);
     if name.contains("dump.cs") || text.contains("// Namespace:") {
         return il2cpp::parse(text);
+    }
+    if !json && text.lines().any(unreal::is_sdk_field) {
+        return unreal::parse(text);
+    }
+    // Il2CppDumper is not one of the Unreal dumpers.
+    if name.contains("il2cpp") {
+        return if json {
+            generic::parse_json(text)
+        } else {
+            il2cpp::parse(text)
+        };
     }
     if name.contains("unreal") || name.contains("dumper") || name.contains("sdk") {
         return unreal::parse(text);
@@ -41,8 +57,7 @@ pub fn detect(
             mono::parse(text)
         };
     }
-    let trimmed = text.trim_start();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+    if json {
         return generic::parse_json(text);
     }
     generic::parse_text(text)

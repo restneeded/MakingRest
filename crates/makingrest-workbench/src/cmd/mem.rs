@@ -505,6 +505,58 @@ fn parse_layout(text: &str) -> WbResult<Vec<(String, u64, ValueType)>> {
     Ok(out)
 }
 
+/// A field to read from a struct.
+struct StructField {
+    name: String,
+    offset: u64,
+    ty: ValueType,
+    /// How much to read when the type has no size of its own.
+    len: usize,
+    /// The bit that holds a bitfield member.
+    bit: Option<u64>,
+    /// What to store once a read confirms the offset. An offset the importer only guessed
+    /// has nothing here, since reading some bytes there does not make it right.
+    confirms: Option<Value>,
+}
+
+/// The instance fields stored for a class, and the names of its static ones, which are not
+/// at an offset from any instance.
+fn stored_fields(
+    facts: Vec<makingrest_bindb::FactRecord>,
+    class: &str,
+) -> (Vec<StructField>, Vec<String>) {
+    let prefix = format!("{class}::");
+    let mut fields = Vec::new();
+    let mut statics = Vec::new();
+    for fact in facts {
+        let Some(name) = fact.key.strip_prefix(&prefix).map(str::to_string) else {
+            continue;
+        };
+        if fact.value["static"] == true {
+            statics.push(name);
+            continue;
+        }
+        let Some(offset) = fact.value["offset"].as_u64() else {
+            continue;
+        };
+        let size = fact.value["size"].as_u64().unwrap_or(0);
+        let ty = makingrest_dump::value_type(fact.value["ty"].as_str().unwrap_or("u32"), size);
+        fields.push(StructField {
+            name,
+            offset,
+            ty,
+            len: match (ty, size) {
+                (ValueType::Bytes, 1..=256) => size as usize,
+                _ => 256,
+            },
+            bit: fact.value["bit"].as_u64(),
+            confirms: (fact.status != makingrest_wbcore::FactStatus::Inferred)
+                .then_some(fact.value),
+        });
+    }
+    (fields, statics)
+}
+
 fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
     let (_pid, root) = args.target.open()?;
     let base_ref = if let Some(ptr) = &args.ptr {
@@ -526,8 +578,19 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
         .as_ref()
         .and_then(|s| s.binary.as_ref().map(|b| b.sha256.clone()));
 
-    let fields: Vec<(String, u64, ValueType)> = if let Some(layout) = &args.layout {
+    let mut statics = Vec::new();
+    let fields: Vec<StructField> = if let Some(layout) = &args.layout {
         parse_layout(layout)?
+            .into_iter()
+            .map(|(name, offset, ty)| StructField {
+                name,
+                offset,
+                ty,
+                len: 256,
+                bit: None,
+                confirms: Some(json!({"offset": offset, "ty": ty.to_string()})),
+            })
+            .collect()
     } else if let Some(class) = &args.struct_name {
         let id = binary_id.as_deref().ok_or_else(|| {
             TypedFailure::new(
@@ -537,29 +600,16 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
             )
         })?;
         let db = common::open_db()?;
-        let prefix = format!("{class}::");
-        let facts = db.facts_of_kind(id, "field")?;
-        let mut out = Vec::new();
-        for fact in facts.into_iter().filter(|f| f.key.starts_with(&prefix)) {
-            let name = fact.key[prefix.len()..].to_string();
-            let offset = fact
-                .value
-                .get("offset")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let ty: ValueType = fact
-                .value
-                .get("ty")
-                .and_then(Value::as_str)
-                .unwrap_or("u32")
-                .parse()
-                .unwrap_or(ValueType::Bytes);
-            out.push((name, offset, ty));
-        }
+        let out;
+        (out, statics) = stored_fields(db.facts_of_kind(id, "field")?, class);
         if out.is_empty() {
             return Err(TypedFailure::new(
                 "StructNotFound",
-                format!("no fields are stored for struct {class}"),
+                if statics.is_empty() {
+                    format!("no fields are stored for struct {class}")
+                } else {
+                    format!("struct {class} has only static fields, which no instance holds")
+                },
                 "import an engine dump (`makingrest-wb dump import`) or pass --layout",
             ));
         }
@@ -578,33 +628,41 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
     } else {
         None
     };
-    for (name, offset, ty) in &fields {
+    for field in &fields {
+        let StructField {
+            name, offset, ty, ..
+        } = field;
         let va = base_va.checked_add(*offset).ok_or_else(|| {
             TypedFailure::invalid_argument(
                 format!("field `{name}` offset 0x{offset:x} overflows base 0x{base_va:x}"),
                 "check the struct base and field offsets",
             )
         })?;
-        let entry = match makingrest_access::read_value_at(root.as_ref(), va, *ty, 256) {
+        let entry = match makingrest_access::read_value_at(root.as_ref(), va, *ty, field.len) {
             Ok((decoded, raw, _region, _module)) => {
-                if let (Some(db), Some(id), Some(class)) = (
+                if let (Some(db), Some(id), Some(class), Some(value)) = (
                     db.as_mut(),
                     binary_id.as_deref(),
                     args.struct_name.as_deref(),
+                    &field.confirms,
                 ) {
+                    let mut value = value.clone();
+                    if ty.fixed_size().is_some() || value.get("size").is_none() {
+                        value["size"] = raw.len().into();
+                    }
                     let _ = common::record_fact(
                         db,
                         id,
                         "field",
                         &format!("{class}::{name}"),
-                        json!({"offset": offset, "ty": ty.to_string(), "size": raw.len()}),
+                        value,
                         makingrest_wbcore::FactStatus::Confirmed,
                         makingrest_wbcore::Confidence::High,
                         Some(format!("mem struct read at 0x{va:x}")),
                     );
                     confirmed += 1;
                 }
-                json!({
+                let mut entry = json!({
                     "name": name,
                     "offset": format!("0x{offset:x}"),
                     "type": ty.to_string(),
@@ -613,7 +671,16 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
                     "value": decoded.value,
                     "display": decoded.display,
                     "raw_hex": makingrest_wbcore::ids::hex(&raw),
-                })
+                });
+                if let Some(bit) = field.bit {
+                    let byte = raw.get((bit / 8) as usize).copied().unwrap_or(0);
+                    entry["bit"] = bit.into();
+                    entry["bit_set"] = (byte >> (bit % 8) & 1 == 1).into();
+                }
+                if field.confirms.is_none() {
+                    entry["inferred"] = true.into();
+                }
+                entry
             }
             Err(e) => ErrorEnvelope::from(e).with_result(json!({
                 "name": name,
@@ -631,6 +698,7 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
         "struct": args.struct_name,
         "confirmed": confirmed,
         "fields": results,
+        "skipped_static": statics,
     }))?;
     Ok(ExitCode::SUCCESS)
 }

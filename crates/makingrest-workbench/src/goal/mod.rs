@@ -103,6 +103,8 @@ pub fn run(args: GoalArgs) -> Result<ExitCode, TypedFailure> {
                     "changes": changes.len(),
                     "regions_scanned": result.regions_scanned,
                     "bytes_compared": result.bytes_compared,
+                    "modules_loaded": result.modules_loaded,
+                    "modules_unloaded": result.modules_unloaded,
                     "no_change": result.no_change,
                 });
             }

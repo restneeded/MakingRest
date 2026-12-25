@@ -1,6 +1,7 @@
 use makingrest_bindb::{BinaryDb, FactWrite};
 use makingrest_dump::adapters::{il2cpp, mono, zircon};
-use makingrest_dump::{apply_to_db, import_file, import_json};
+use makingrest_dump::{EngineModel, Field, apply_to_db, import_file, import_json, value_type};
+use makingrest_wbcore::ids::ValueType;
 use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{Confidence, EngineFamily, FactStatus, Source};
 use serde_json::json;
@@ -297,4 +298,260 @@ fn object_map_classes_inherit_their_key_and_keep_fields() {
     let health = model.find_field("Player", "health").unwrap();
     assert_eq!(health.offset, 0x10);
     assert_eq!(health.ty, "float");
+}
+
+fn fixture(name: &str) -> EngineModel {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/dumps")
+        .join(name);
+    import_file(&path).unwrap()
+}
+
+fn field<'a>(model: &'a EngineModel, class: &str, name: &str) -> &'a Field {
+    model
+        .find_field(class, name)
+        .unwrap_or_else(|| panic!("no {class}::{name}"))
+}
+
+fn class_names(model: &EngineModel) -> Vec<&str> {
+    model.classes.iter().map(|c| c.name.as_str()).collect()
+}
+
+#[test]
+fn a_dumper7_header_keeps_every_field_with_its_offset_size_and_bit() {
+    let model = fixture("Engine_classes.hpp");
+    assert_eq!(model.engine, EngineFamily::Unreal);
+    // Forward declarations, fields, and functions that start with `class` are not classes.
+    assert_eq!(class_names(&model), ["AActor", "APawn"]);
+    let actor = model.find_class("AActor").unwrap();
+    assert_eq!(actor.parent.as_deref(), Some("UObject"));
+    assert_eq!(actor.size, Some(0x290));
+    let layout: Vec<(&str, u64, u64)> = actor
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.offset, f.size))
+        .collect();
+    assert_eq!(
+        layout,
+        [
+            ("PrimaryActorTick", 0x28, 0x30),
+            ("bNetTemporary", 0x58, 1),
+            ("bHidden", 0x58, 1),
+            ("Pad_59", 0x59, 7),
+            ("Owner", 0x60, 8),
+            ("Children", 0x68, 0x10),
+            ("Sockets", 0x78, 0x50),
+            ("OnDestroyed", 0xC8, 0x10),
+            ("AmmoSlots", 0xD8, 0x10),
+        ]
+    );
+    // Bitfields share an offset, so only the bit tells them apart.
+    assert_eq!(field(&model, "AActor", "bNetTemporary").bit, Some(0));
+    assert_eq!(field(&model, "AActor", "bHidden").bit, Some(6));
+    assert_eq!(field(&model, "AActor", "bHidden").ty, "uint8 : 1");
+    assert_eq!(field(&model, "AActor", "Owner").ty, "class AActor*");
+    assert_eq!(
+        field(&model, "AActor", "Sockets").ty,
+        "TMap<class FName, struct FVector>"
+    );
+    assert_eq!(field(&model, "AActor", "AmmoSlots").ty, "int32[0x4]");
+
+    let pawn = model.find_class("APawn").unwrap();
+    assert_eq!(pawn.parent.as_deref(), Some("AActor"));
+    assert_eq!(pawn.size, Some(0x2F0));
+    assert_eq!(field(&model, "APawn", "Health").offset, 0x290);
+
+    // What was read survives a trip through the exported JSON.
+    let again = import_json(&model.to_value().to_string()).unwrap();
+    assert_eq!(again.classes, model.classes);
+}
+
+#[test]
+fn a_ue4ss_header_keeps_fields_sizes_and_enums() {
+    let model = fixture("ue4ss-Engine.hpp");
+    assert_eq!(class_names(&model), ["FHitResult", "APlayerState"]);
+    assert_eq!(model.find_class("FHitResult").unwrap().size, Some(0x88));
+    let actor = field(&model, "FHitResult", "Actor");
+    assert_eq!((actor.offset, actor.size), (0x68, 8));
+    assert_eq!(actor.ty, "TWeakObjectPtr<class AActor>");
+    let state = model.find_class("APlayerState").unwrap();
+    assert_eq!(state.size, Some(0x320));
+    assert_eq!(state.fields.len(), 3);
+    assert_eq!(field(&model, "APlayerState", "PawnPrivate").offset, 0x280);
+    assert_eq!(model.enums.len(), 1);
+    assert_eq!(model.enums[0].name, "ENetRole");
+    assert_eq!(model.enums[0].values[2], ("ROLE_MAX".to_string(), 5));
+}
+
+#[test]
+fn an_unreal_header_is_recognised_by_its_comments_under_any_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("classes.txt");
+    std::fs::write(
+        &path,
+        "class UWorld : public UObject\n{\n\tstruct FVector Origin; // 0x0030(0x0018)(Edit)\n\
+         \tunion\n\t{\n\t\tint32 Raw; // 0x0048(0x0004)()\n\t};\n\
+         \tfloat Scale; // 0x004C(0x0004)()\n};\n",
+    )
+    .unwrap();
+    let model = import_file(&path).unwrap();
+    assert_eq!(model.engine, EngineFamily::Unreal);
+    assert_eq!(class_names(&model), ["UWorld"]);
+    assert_eq!(field(&model, "UWorld", "Origin").offset, 0x30);
+    assert_eq!(field(&model, "UWorld", "Raw").offset, 0x48);
+    assert_eq!(field(&model, "UWorld", "Scale").offset, 0x4C);
+}
+
+#[test]
+fn an_il2cpp_dump_keeps_structs_generics_and_nested_types() {
+    let model = fixture("il2cpp-dump.cs");
+    assert_eq!(model.engine, EngineFamily::UnityIl2Cpp);
+    assert_eq!(
+        class_names(&model),
+        [
+            "Player",
+            "Player.HitInfo",
+            "Player.<Respawn>d__12",
+            "Pool<TKey, TValue>",
+            // Two namespaces have a `Slot`, and each keeps its own fields.
+            "UI.Slot",
+            "Audio.Slot",
+        ]
+    );
+    assert_eq!(field(&model, "Player.HitInfo", "damage").offset, 0xC);
+    assert_eq!(
+        field(&model, "Player.<Respawn>d__12", "<>4__this").offset,
+        0x20
+    );
+    assert_eq!(field(&model, "UI.Slot", "index").offset, 0);
+    assert_eq!(field(&model, "Audio.Slot", "volume").offset, 0x10);
+    // The TypeDefIndex comment is not a parent.
+    assert_eq!(model.find_class("Audio.Slot").unwrap().parent, None);
+    let stats = field(&model, "Player", "stats");
+    assert_eq!(stats.ty, "Dictionary<string, List<int>>");
+    assert_eq!(stats.offset, 0x20);
+
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let binary = "e".repeat(64);
+    let written = apply_to_db(&mut db, &binary, &model, None).unwrap();
+    assert_eq!(
+        db.facts_of_kind(&binary, "field").unwrap().len(),
+        written,
+        "no two fields share a key"
+    );
+}
+
+#[test]
+fn il2cpp_statics_and_unknown_offsets_do_not_pass_for_instance_fields() {
+    let model = fixture("il2cpp-dump.cs");
+    let instance = field(&model, "Player", "instance");
+    assert!(instance.is_static);
+    assert_eq!(instance.offset, 0);
+    assert!(!field(&model, "Player", "health").is_static);
+    // A constant and a thread static have no offset.
+    for name in ["MaxHealth", "Format", "scratch"] {
+        assert!(model.find_field("Player", name).is_none(), "{name}");
+    }
+    // Il2CppDumper prints 0x0 for every field of an open generic class.
+    let count = field(&model, "Pool<TKey, TValue>", "count");
+    assert_eq!(count.confidence, Confidence::Low);
+    // Offset 0 is real in a struct.
+    let point = field(&model, "Player.HitInfo", "point");
+    assert_eq!(point.confidence, Confidence::Medium);
+
+    let sizes = ["nickname", "grade", "raw"].map(|name| field(&model, "Player", name).size);
+    assert_eq!(sizes, [8, 2, 8]);
+
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let binary = "f".repeat(64);
+    apply_to_db(&mut db, &binary, &model, None).unwrap();
+    let fact = db.find_fact(&binary, "field", "Player::instance").unwrap();
+    assert_eq!(fact.unwrap().value["static"], true);
+}
+
+#[test]
+fn an_il2cpp_file_is_not_taken_for_an_unreal_dump() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Il2CppDumper.json");
+    std::fs::write(
+        &path,
+        r#"{"engine": "unity_il2cpp", "classes": [{"name": "Player", "fields": []}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        import_file(&path).unwrap().engine,
+        EngineFamily::UnityIl2Cpp
+    );
+}
+
+#[test]
+fn mono_guesses_leave_out_statics_and_constants_and_keep_nested_names_apart() {
+    let model = mono::parse(
+        r#"
+public class Player
+{
+    public const int Max = 100;
+    private static Player instance;
+    public bool alive;
+    public int health;
+    public string name;
+    public char grade;
+    public int[] slots;
+    public Vector3 pos;
+    public float speed;
+    public struct Stats { public int kills; }
+}
+public class Enemy
+{
+    public struct Stats { public float rage; }
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        class_names(&model),
+        ["Player", "Player.Stats", "Enemy", "Enemy.Stats"]
+    );
+    assert!(model.find_class("Stats").is_none(), "the name is ambiguous");
+    let player = model.find_class("Player").unwrap();
+    let layout: Vec<(&str, u64)> = player
+        .fields
+        .iter()
+        .filter(|f| !f.is_static)
+        .map(|f| (f.name.as_str(), f.offset))
+        .collect();
+    assert_eq!(
+        layout,
+        [
+            ("alive", 0),
+            ("health", 4),
+            ("name", 8),
+            ("grade", 16),
+            ("slots", 24),
+            ("pos", 32),
+            ("speed", 44),
+        ]
+    );
+    assert!(field(&model, "Player", "instance").is_static);
+    assert!(model.find_field("Player", "Max").is_none());
+}
+
+#[test]
+fn declared_types_are_read_as_what_the_field_holds() {
+    for (ty, size, expected) in [
+        ("class AActor*", 8, ValueType::Ptr),
+        ("int*", 8, ValueType::Ptr),
+        ("int[]", 8, ValueType::Ptr),
+        // A C# string field is a reference, not the text.
+        ("string", 8, ValueType::Ptr),
+        ("string", 0, ValueType::CStr),
+        ("char", 2, ValueType::U16),
+        ("uint8 : 1", 1, ValueType::U8),
+        ("int32", 4, ValueType::I32),
+        ("int32[0x4]", 16, ValueType::Bytes),
+        ("struct FVector", 24, ValueType::Bytes),
+        ("f32", 4, ValueType::F32),
+    ] {
+        assert_eq!(value_type(ty, size), expected, "{ty}");
+    }
 }

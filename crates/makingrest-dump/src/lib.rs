@@ -5,5 +5,5 @@ pub mod adapters;
 pub mod import;
 pub mod model;
 
-pub use import::{apply_to_db, import_file, import_json, import_text};
+pub use import::{apply_to_db, import_file, import_json, import_text, value_type};
 pub use model::{Class, EngineModel, EnumDef, Field, Method};

@@ -1138,3 +1138,82 @@ loader_output = "loader.exe"
         "{launched}"
     );
 }
+
+#[test]
+#[cfg(windows)]
+fn a_dumped_struct_is_read_by_its_instance_fields_and_guesses_stay_unconfirmed() {
+    let env = Env::new();
+    let fixture = Fixture::start();
+    let pid = fixture.pid().to_string();
+    let module = "makingrest-target-fixture.exe";
+    let data_rva = fixture.rva("DATA_RVA");
+    env.ok_json(&["session", "init", "--pid", &pid]);
+    let import = |name: &str, text: &str| {
+        let path = env.dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        env.ok_json(&["dump", "import", "--file", path.to_str().unwrap()])
+    };
+    let read = |class: &str| {
+        env.ok_json(&[
+            "mem", "struct", "--pid", &pid, "--module", module, "--rva", &data_rva, "--struct",
+            class,
+        ])
+    };
+    let status = |key: &str| {
+        let found = env.ok_json(&["db", "find", "--kind", "field", "--query", key]);
+        let facts = found["facts"].as_array().unwrap();
+        let fact = facts.iter().find(|f| f["key"] == key).unwrap();
+        (fact["status"].clone(), fact["value"].clone())
+    };
+
+    let imported = import(
+        "Game_classes.hpp",
+        "// 0x0040 (0x0040 - 0x0000)\nclass UData : public UObject\n{\npublic:\n\
+         \tuint32 Magic; // 0x0000(0x0004)(Edit)\n\
+         \tuint8 bLow : 1; // 0x0000(0x0001)(BitIndex: 0x00, PropSize: 0x0001 (Edit))\n\
+         \tuint8 bHigh : 1; // 0x0000(0x0001)(BitIndex: 0x03, PropSize: 0x0001 (Edit))\n\
+         \tint32 Health; // 0x0004(0x0004)(Edit, Net)\n\
+         \tstruct FName Name; // 0x0018(0x0010)(Edit)\n};\n",
+    );
+    assert_eq!(imported["engine"], "unreal");
+    assert_eq!(imported["field_count"], 5);
+    let data = read("UData");
+    assert_eq!(data["confirmed"], 5);
+    let field = |name: &str| {
+        let fields = data["fields"].as_array().unwrap();
+        fields.iter().find(|f| f["name"] == name).unwrap().clone()
+    };
+    assert_eq!(field("Magic")["value"], 0x1234_5678);
+    assert_eq!(field("Health")["value"], 100);
+    // The low byte is 0x78, so bit 0 is clear and bit 3 is set.
+    assert_eq!(field("bLow")["bit_set"], false);
+    assert_eq!(field("bHigh")["bit_set"], true);
+    // Only the 16 bytes the struct has are read, not whatever follows.
+    assert_eq!(field("Name")["raw_hex"].as_str().unwrap().len(), 32);
+    // Confirming an offset keeps what the dump said about the field.
+    let (confirmed, value) = status("UData::bHigh");
+    assert_eq!(confirmed, "confirmed");
+    assert_eq!(value["bit"], 3);
+    assert_eq!(value["ty"], "uint8 : 1");
+
+    import(
+        "dump.cs",
+        "// Namespace: \npublic class Data // TypeDefIndex: 1\n{\n\t// Fields\n\
+         \tprivate static Data instance; // 0x0\n\tpublic float speed; // 0x8\n}\n",
+    );
+    let data = read("Data");
+    assert_eq!(data["fields"].as_array().unwrap().len(), 1);
+    assert_eq!(data["fields"][0]["value"], 12.5);
+    assert_eq!(data["skipped_static"], serde_json::json!(["instance"]));
+    assert_eq!(status("Data::instance").0, "observed");
+
+    // dnSpy text has no offsets. Reading at a guess does not make it a fact.
+    import(
+        "Inventory.cs",
+        "public class Inventory\n{\n\tpublic int first;\n\tpublic int second;\n}\n",
+    );
+    let guessed = read("Inventory");
+    assert_eq!(guessed["confirmed"], 0);
+    assert_eq!(guessed["fields"][0]["inferred"], true);
+    assert_eq!(status("Inventory::second").0, "inferred");
+}
