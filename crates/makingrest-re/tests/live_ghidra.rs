@@ -597,9 +597,249 @@ fn classes_get_typed_this_fields_and_resolved_virtual_calls() {
     }
 }
 
+/// Builds `fixtures/names.cpp` against the runtime DLLs with the bundled clang and sysroot.
+fn build_names_fixture(payload: &Path, out: &Path, flags: &[&str]) {
+    let llvm = payload.join("toolchains/llvm");
+    let sysroot = payload.join("sysroot/win-x64");
+    let builtin = std::fs::read_dir(llvm.join("lib/clang"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("include");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/names.cpp");
+    let built = std::process::Command::new(llvm.join("bin/clang++.exe"))
+        .args(["--target=x86_64-pc-windows-msvc", "-O2", "-fno-exceptions"])
+        .args(["-fuse-ld=lld", "-nostdlib", "-nostdinc", "-D_MT", "-D_DLL"])
+        .arg("-isystem")
+        .arg(sysroot.join("include"))
+        .arg("-isystem")
+        .arg(builtin)
+        .arg("-L")
+        .arg(sysroot.join("lib"))
+        .args(["-lmsvcrt", "-lvcruntime", "-lucrt", "-lkernel32"])
+        .args(flags)
+        .arg("-o")
+        .arg(out)
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+}
+
+/// The index of a build of `fixtures/names.cpp`, and a way to read its pseudocode.
+struct Named {
+    index: makingrest_static::ghidra::GhidraIndex,
+    engine: DirectAnalysis,
+    binary: PathBuf,
+    dir: tempfile::TempDir,
+}
+
+impl Named {
+    fn build(flags: &[&str]) -> Option<Self> {
+        let (tools, payload) = payload_tools()?;
+        let dir = tempfile::Builder::new()
+            .prefix("makingrest-names-")
+            .tempdir()
+            .unwrap();
+        let binary = dir.path().join("names.exe");
+        build_names_fixture(&payload, &binary, flags);
+        let timeout = Duration::from_secs(300);
+        let tool = tools.ghidra_tool().expect("ghidra tool");
+        let session = GhidraSession::new(tool, dir.path().join("cache"), timeout, timeout, timeout);
+        let index = session.ensure_index(&binary).expect("index");
+        let engine = DirectAnalysis::with_parts(
+            tools,
+            Some(makingrest_re::GhidraAnalysis::new(Arc::new(session))),
+            DotnetAnalysis::new(None, dir.path(), Duration::from_secs(1)),
+        );
+        Some(Self {
+            index,
+            engine,
+            binary,
+            dir,
+        })
+    }
+
+    fn log(&self) -> String {
+        let sha = makingrest_wbcore::BinaryId::of_file(&self.binary)
+            .unwrap()
+            .0;
+        let log = self.dir.path().join("cache/ghidra-v2").join(sha);
+        std::fs::read_to_string(log.join("ghidra.log")).unwrap()
+    }
+
+    /// The one function whose name is `prefix` and an address, or `prefix` alone.
+    fn only(&self, prefix: &str) -> &str {
+        let mut found = self.index.functions.iter().filter(|f| {
+            f.name.strip_prefix(prefix).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.strip_prefix('_').is_some_and(|address| {
+                        address.len() > 4 && address.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+            })
+        });
+        let name = &found.next().unwrap_or_else(|| panic!("no {prefix}")).name;
+        assert!(found.next().is_none(), "more than one {prefix}");
+        name
+    }
+
+    fn pseudocode(&self, function: &str) -> (String, String) {
+        let out = self
+            .engine
+            .decompile(
+                &DecompileRequest {
+                    path: self.binary.clone(),
+                    address: None,
+                    function: Some(function.into()),
+                    view: "pseudocode".into(),
+                    limit: None,
+                },
+                &never,
+            )
+            .unwrap_or_else(|e| panic!("{function}: {e}"));
+        let code = out["pseudocode"].as_str().unwrap().to_string();
+        eprintln!("{code}");
+        (out["signature"].as_str().unwrap().to_string(), code)
+    }
+}
+
+#[test]
+#[ignore = "needs the bundled Ghidra, JDK, and clang in the installed payload"]
+fn functions_are_named_and_typed_by_proof_without_rtti() {
+    let Some(built) = Named::build(&["-fno-rtti"]) else {
+        eprintln!("no bundled Ghidra found; skipping");
+        return;
+    };
+    let names: Vec<&str> = built
+        .index
+        .functions
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    eprintln!("{names:?}");
+    assert!(
+        built.log().contains("named 0 virtual methods from RTTI"),
+        "there is RTTI"
+    );
+    for name in ["main", "Score", "Score_0", "__security_init_cookie"] {
+        built.only(name);
+    }
+    // Only the API it is given to shows that this is a function at all.
+    let worker = built.only("StartAddress").to_string();
+    // The program's handler and that of the runtime both are one, so each has an address.
+    let handlers = names
+        .iter()
+        .filter(|n| n.starts_with("TopLevelExceptionFilter_"));
+    assert_eq!(handlers.count(), 2, "{names:?}");
+    // Two exports share a body, and a thread function is also called directly. Neither has
+    // one proven name.
+    for wrong in ["FirstName_0", "SecondName_0"] {
+        assert!(!names.contains(&wrong), "{names:?}");
+    }
+
+    let (signature, code) = built.pseudocode("main");
+    assert_eq!(signature, "int main(int argc,char **argv)");
+    assert!(code.contains(&format!(",{worker},")), "{code}");
+    let shared = code
+        .lines()
+        .filter(|l| l.contains("CreateThread("))
+        .find(|l| l.contains("FUN_"));
+    assert!(shared.is_some(), "{code}");
+    let (signature, _) = built.pseudocode(&worker);
+    assert!(
+        signature.contains(&format!("DWORD {worker}(LPVOID lpThreadParameter)")),
+        "{signature}"
+    );
+
+    // Its callers read a whole register, so the truth value it returns is an `int`.
+    let (_, code) = built.pseudocode("CountTicks");
+    assert!(
+        !code.contains("CONCAT") && !code.contains("extraout"),
+        "{code}"
+    );
+    // It sets one byte, and the rest of the register is junk.
+    let (signature, code) = built.pseudocode("IsPaused");
+    assert_eq!(signature, "bool IsPaused(void)");
+    assert!(
+        !code.contains("CONCAT") && !code.contains("in_RAX"),
+        "{code}"
+    );
+    for function in ["SetPair", "SumPair"] {
+        let (_, code) = built.pseudocode(function);
+        assert!(!code.contains("overlap"), "{code}");
+        assert!(!code.contains("_DAT_"), "{code}");
+    }
+}
+
+/// Games are this large, and Ghidra's own analysis then leaves every prototype out.
+#[test]
+#[ignore = "needs the bundled Ghidra, JDK, and clang in the installed payload"]
+fn callees_in_a_large_program_get_their_own_prototypes() {
+    let Some(built) = Named::build(&["-fno-rtti", "-DLARGE"]) else {
+        eprintln!("no bundled Ghidra found; skipping");
+        return;
+    };
+    // It only passes its arguments on, so their types and the result's are the callee's.
+    let (signature, code) = built.pseudocode("Middle");
+    assert_eq!(signature, "float Middle(float param_1,float param_2)");
+    assert!(!code.contains("(float)FUN_"), "{code}");
+    let (_, code) = built.pseudocode("CountTicks");
+    assert!(
+        !code.contains("CONCAT") && !code.contains("extraout"),
+        "{code}"
+    );
+}
+
+#[test]
+#[ignore = "needs the bundled Ghidra, JDK, and clang in the installed payload"]
+fn constructors_get_their_class_and_virtual_methods_keep_theirs() {
+    let Some(built) = Named::build(&["-frtti", "-DCLASSES"]) else {
+        eprintln!("no bundled Ghidra found; skipping");
+        return;
+    };
+    let names: Vec<&str> = built
+        .index
+        .functions
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    eprintln!("{names:?}");
+    for name in [
+        "Weapon::Weapon",
+        "operator_new",
+        "Weapon::vfunc_0",
+        "Rifle::vfunc_0",
+    ] {
+        built.only(name);
+    }
+    // Overloads would share a name, so each has its address.
+    let rifles: Vec<&&str> = names
+        .iter()
+        .filter(|n| n.starts_with("Rifle::Rifle_"))
+        .collect();
+    assert_eq!(rifles.len(), 2, "{names:?}");
+    // The destructor stores the table of `Weapon` too, and must not pass for a constructor.
+    let weapons = names.iter().filter(|n| n.starts_with("Weapon::Weapon"));
+    assert_eq!(weapons.count(), 1, "{names:?}");
+    let (signature, code) = built.pseudocode(rifles[0]);
+    assert!(signature.contains("(Rifle *this,"), "{signature}");
+    assert!(code.contains("Weapon::Weapon((Weapon *)this,"), "{code}");
+}
+
 /// The index script as version 2 of the cache had it: no names from RTTI.
 fn write_version_2_scripts(current: &Path, out: &Path) {
     std::fs::create_dir_all(out).unwrap();
+    // The script does not compile without the classes it uses.
+    for file in std::fs::read_dir(current).unwrap() {
+        let file = file.unwrap().path();
+        std::fs::copy(&file, out.join(file.file_name().unwrap())).unwrap();
+    }
     let text = std::fs::read_to_string(current.join("ExportFunctions.java")).unwrap();
     let version = format!(
         r#"\"cache_version\":{},"#,
@@ -611,7 +851,6 @@ fn write_version_2_scripts(current: &Path, out: &Path) {
         .replace(&version, r#"\"cache_version\":2,"#)
         .replace(naming, "false");
     std::fs::write(out.join("ExportFunctions.java"), old).unwrap();
-    std::fs::copy(current.join("CppClasses.java"), out.join("CppClasses.java")).unwrap();
 }
 
 #[test]

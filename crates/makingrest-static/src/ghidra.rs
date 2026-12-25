@@ -27,13 +27,14 @@ fn check_cancel(cancel: &dyn Fn() -> bool) -> WbResult<()> {
 
 /// Bump when the cached project layout or scripts change incompatibly, together with the
 /// version `ExportFunctions.java` writes.
-pub const GHIDRA_CACHE_VERSION: u32 = 4;
-/// The oldest cache whose Ghidra project is still good: only what RTTI says about classes
-/// is missing, so running the export script again brings it up to date without a new
-/// analysis.
+pub const GHIDRA_CACHE_VERSION: u32 = 5;
+/// The oldest cache whose Ghidra project is still good: only what the export script adds
+/// about classes and names is missing, so running it again brings it up to date without a
+/// new analysis.
 const OLDEST_REUSABLE_PROJECT: u32 = 2;
 /// Tells `ExportFunctions.java` to add what RTTI proves about classes: names, fields, and
-/// targets of virtual calls. Only runs that save the project pass it.
+/// targets of virtual calls, and to name other functions by what they provably are. Only
+/// runs that save the project pass it.
 const NAME_METHODS: &str = "name-methods";
 /// Most functions kept in one index.
 pub const FUNCTION_INDEX_CAP: usize = 50_000;

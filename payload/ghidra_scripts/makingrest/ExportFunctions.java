@@ -2,8 +2,9 @@
 // RVA, signature, and called function RVAs. Args: <out.json> [name-methods]
 //
 // With `name-methods` it first adds what RTTI proves about C++ classes, which is the work
-// of `CppClasses.java`. Only a run that saves the project passes it, so the index and later
-// decompilations agree.
+// of `CppClasses.java`, and then names other functions by what they provably are, which is
+// that of `NameFunctions.java`. Only a run that saves the project passes it, so the index
+// and later decompilations agree.
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;
@@ -69,6 +70,13 @@ public class ExportFunctions extends GhidraScript {
                 // Each step leaves a valid program, and the index is worth having regardless.
                 println("class recovery stopped early: " + e);
             }
+            try {
+                new NameFunctions(this).recover();
+            } catch (CancelledException e) {
+                throw e;
+            } catch (Exception e) {
+                println("function naming stopped early: " + e);
+            }
         }
         Address base = currentProgram.getImageBase();
         FunctionIterator it = currentProgram.getFunctionManager().getFunctions(true);
@@ -82,7 +90,7 @@ public class ExportFunctions extends GhidraScript {
                 return a.getEntryPoint().compareTo(b.getEntryPoint());
             }
         });
-        StringBuilder sb = new StringBuilder("{\"cache_version\":4,\"functions\":[");
+        StringBuilder sb = new StringBuilder("{\"cache_version\":5,\"functions\":[");
         boolean firstFn = true;
         for (Function f : functions) {
             long entry = rva(base, f.getEntryPoint());
