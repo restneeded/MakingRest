@@ -1,6 +1,8 @@
 use makingrest_access::driver::{DriverConfig, DriverIo, DriverRoot};
 use makingrest_access::roots::{MemoryAccess, ModuleInfo, Region, RootInfo};
-use makingrest_access::snapshot::{DiffFilter, LaunchMatch, Snapshot, diff, snapshot};
+use makingrest_access::snapshot::{
+    DiffFilter, LaunchMatch, Snapshot, SnapshotRegion, diff, snapshot,
+};
 use makingrest_access::value::{decode, encode};
 use makingrest_wbcore::ids::ValueType;
 use std::collections::HashMap;
@@ -250,6 +252,151 @@ fn snapshot_diff_tells_launches_apart_and_never_assumes_an_unknown_one_matches()
 
     new.save(&path).unwrap();
     assert_eq!(Snapshot::load(&path).unwrap(), new);
+}
+
+fn image(name: &str, base: u64, size: u64) -> ModuleInfo {
+    ModuleInfo {
+        name: name.into(),
+        base,
+        size,
+        path: format!("C:\\game\\{name}"),
+    }
+}
+
+/// A snapshot of one launch with these modules and `(base, kind, bytes)` regions.
+fn capture(tag: &str, modules: &[ModuleInfo], regions: &[(u64, &str, Vec<u8>)]) -> Snapshot {
+    Snapshot {
+        schema: makingrest_access::snapshot::SNAPSHOT_SCHEMA,
+        tag: tag.into(),
+        pid: 42,
+        process_start_time: Some(100),
+        binary_id: Some("abc".into()),
+        taken_at: 0,
+        modules: modules.to_vec(),
+        regions: regions
+            .iter()
+            .map(|(base, kind, bytes)| SnapshotRegion {
+                base: *base,
+                size: bytes.len() as u64,
+                protection: "rw".into(),
+                kind: kind.to_string(),
+                bytes: bytes.clone(),
+            })
+            .collect(),
+        bytes: 0,
+        truncated: false,
+    }
+}
+
+/// `len` bytes of `fill` with a `u32` at each of the offsets.
+fn memory(len: usize, fill: u8, values: &[(usize, u32)]) -> Vec<u8> {
+    let mut bytes = vec![fill; len];
+    for (at, value) in values {
+        bytes[*at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+fn addresses(result: &makingrest_access::DiffResult) -> Vec<u64> {
+    result.changes.iter().map(|c| c.address).collect()
+}
+
+#[test]
+fn a_module_loaded_between_snapshots_does_not_hide_or_fake_changes() {
+    let game = image("game.exe", 0x10000, 0x100);
+    let old_dll = image("lobby.dll", 0x20000, 0x40);
+    let new_dll = image("match.dll", 0x20000, 0x80);
+    let before = capture(
+        "before",
+        &[game.clone(), old_dll.clone()],
+        &[
+            (0x10000, "image", memory(0x100, 0, &[(0x10, 100)])),
+            (0x20000, "image", memory(0x100, 1, &[])),
+        ],
+    );
+    // One DLL left and another took its address. Past both of them a value changed.
+    let after = capture(
+        "after",
+        &[game, new_dll.clone()],
+        &[
+            (0x10000, "image", memory(0x100, 0, &[(0x10, 85)])),
+            (
+                0x20000,
+                "image",
+                [memory(0x80, 9, &[]), memory(0x80, 1, &[(0x20, 7)])].concat(),
+            ),
+        ],
+    );
+    let result = diff(&before, &after, &DiffFilter::default()).unwrap();
+    assert_eq!(addresses(&result), [0x10010, 0x200A0]);
+    assert_eq!(result.changes[0].module.as_deref(), Some("game.exe"));
+    assert_eq!(result.changes[0].rva, Some(0x10));
+    assert_eq!(result.changes[1].module, None);
+    assert_eq!(result.modules_loaded, [new_dll]);
+    assert_eq!(result.modules_unloaded, [old_dll]);
+    assert_eq!(result.bytes_compared, 0x180);
+
+    // Asking about a module that changed has no answer, and says which one it was.
+    let filter = |name: &str| DiffFilter {
+        module: Some(name.into()),
+        ..DiffFilter::default()
+    };
+    let err = diff(&before, &after, &filter("MATCH.dll")).unwrap_err();
+    assert_eq!(err.code, "SnapshotModuleMismatch");
+    assert!(err.message.contains("match.dll"), "{}", err.message);
+    let kept = diff(&before, &after, &filter("game.exe")).unwrap();
+    assert_eq!(addresses(&kept), [0x10010]);
+}
+
+#[test]
+fn a_module_change_is_only_allowed_within_one_known_launch() {
+    let game = image("game.exe", 0x10000, 0x40);
+    let regions = [(0x10000, "image", memory(0x40, 0, &[]))];
+    let before = capture("before", std::slice::from_ref(&game), &regions);
+    let mut after = capture("after", &[game, image("late.dll", 0x20000, 0x40)], &regions);
+    assert!(diff(&before, &after, &DiffFilter::default()).is_ok());
+    after.process_start_time = None;
+    let err = diff(&before, &after, &DiffFilter::default()).unwrap_err();
+    assert_eq!(err.code, "SnapshotModuleMismatch");
+    assert!(err.message.contains("late.dll"), "{}", err.message);
+
+    // A module list that could not be read says nothing about what was unloaded.
+    after.process_start_time = before.process_start_time;
+    after.modules.clear();
+    let err = diff(&before, &after, &DiffFilter::default()).unwrap_err();
+    assert_eq!(err.code, "SnapshotModuleMismatch");
+}
+
+#[test]
+fn changes_are_found_when_a_region_grows_or_splits() {
+    // The heap grew downwards, and a protection change split it in two.
+    let before = capture(
+        "before",
+        &[],
+        &[(
+            0x5000,
+            "private",
+            memory(0x100, 0, &[(0x20, 100), (0x90, 5)]),
+        )],
+    );
+    let after = capture(
+        "after",
+        &[],
+        &[
+            (0x4F00, "private", memory(0x180, 0, &[(0x120, 85)])),
+            (0x5080, "private", memory(0x80, 0, &[(0x10, 6)])),
+        ],
+    );
+    let result = diff(&before, &after, &DiffFilter::default()).unwrap();
+    assert_eq!(addresses(&result), [0x5020, 0x5090]);
+    assert_eq!(result.changes[0].delta, -15);
+    assert_eq!(result.bytes_compared, 0x100);
+
+    // Memory that was freed and mapped as something else did not change value.
+    let remapped = capture("after", &[], &[(0x5000, "image", memory(0x100, 3, &[]))]);
+    let result = diff(&before, &remapped, &DiffFilter::default()).unwrap();
+    assert!(result.changes.is_empty());
+    assert_eq!(result.no_change.unwrap().bytes_compared, 0);
 }
 
 struct MockDriverIo {

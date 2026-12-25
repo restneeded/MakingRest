@@ -1,130 +1,73 @@
 //! Il2CppDumper's `dump.cs` text adapter. Field lines look like
 //! `public int health; // 0x10` and classes start with `public class Player`.
 
-use crate::adapters::generic::type_size;
+use crate::adapters::generic::{csharp_size, hex_prefix, split_comment};
+use crate::adapters::mono::{class_header, nested_name};
 use crate::model::{Class, EngineModel, Field};
 use makingrest_wbcore::taxonomy::EngineFamily;
 use makingrest_wbcore::{Confidence, TypedFailure, WbResult};
+use std::collections::HashMap;
+
+/// What Il2CppDumper prints for a `[ThreadStatic]` field, which has no fixed offset.
+const THREAD_STATIC: u64 = 0xFFFF_FFFF;
 
 pub fn parse(text: &str) -> WbResult<EngineModel> {
     let mut model = EngineModel::new(EngineFamily::UnityIl2Cpp, "il2cppdumper@6.7.46");
-    let mut current: Option<Class> = None;
+    // The namespace of each class, and whether it is a reference type.
+    let mut declared: Vec<(String, bool)> = Vec::new();
+    let mut namespace = String::new();
+    // Open braces. `None` is anything that is not a class body.
+    let mut scopes: Vec<Option<usize>> = Vec::new();
+    // A class whose opening brace has not been read yet.
+    let mut pending: Option<usize> = None;
+    let mut block_comment = false;
     for line in text.lines() {
         let t = line.trim();
-        let is_class =
-            (t.contains("class ") || t.starts_with("public struct ") || t.starts_with("struct "))
-                && !t.ends_with(';')
-                && !t.contains('(');
-        if is_class {
-            if let Some(class) = current.take() {
-                model.classes.push(class);
-            }
-            let name = t
-                .split_whitespace()
-                .find(|w| {
-                    !matches!(
-                        *w,
-                        "public"
-                            | "private"
-                            | "internal"
-                            | "protected"
-                            | "sealed"
-                            | "abstract"
-                            | "static"
-                    )
-                })
-                .and_then(|_| {
-                    let idx = t.find("class ").or_else(|| t.find("struct "))?;
-                    let rest = &t[idx..];
-                    let after = rest.split_once(' ')?.1;
-                    let name = after
-                        .split(|c: char| c.is_whitespace() || c == ':' || c == '{')
-                        .next()?;
-                    Some(name.trim().to_string())
-                })
-                .unwrap_or_default();
-            if name.is_empty() {
-                continue;
-            }
-            current = Some(Class {
-                name,
-                parent: t
-                    .split_once(':')
-                    .map(|(_, p)| {
-                        p.split("//")
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .trim_end_matches('{')
-                            .trim()
-                            .to_string()
-                    })
-                    .filter(|p| !p.is_empty()),
+        if block_comment || t.starts_with("/*") {
+            // The generic instance lists after a method.
+            block_comment = !t.contains("*/");
+            continue;
+        }
+        let (code, comment) = split_comment(t);
+        if let Some(name) = comment.strip_prefix("Namespace:") {
+            // Starts every top-level type, so nothing before it is still open.
+            namespace = name.trim().to_string();
+            scopes.clear();
+            pending = None;
+            continue;
+        }
+        let head = code.split('{').next().unwrap_or("").trim();
+        if !head.contains(';')
+            && let Some((name, parent)) = class_header(head)
+        {
+            let outer = scopes.iter().rev().find_map(|scope| *scope);
+            model.classes.push(Class {
+                name: nested_name(&model, outer, name),
+                parent,
                 size: None,
                 fields: Vec::new(),
                 methods: Vec::new(),
             });
-            continue;
+            let by_reference = head
+                .split_whitespace()
+                .find(|word| matches!(*word, "class" | "struct"))
+                == Some("class");
+            declared.push((namespace.clone(), by_reference));
+            pending = Some(model.classes.len() - 1);
+        } else if let Some(Some(index)) = scopes.last()
+            && let Some(field) = field_from_line(&code, comment, declared[*index].1)
+        {
+            model.classes[*index].fields.push(field);
         }
-        if t.starts_with('}') {
-            if let Some(class) = current.take() {
-                model.classes.push(class);
-            }
-            continue;
-        }
-        // Field with an offset comment: `public int health; // 0x10`
-        if let Some((code, comment)) = t.split_once("//") {
-            let comment = comment.trim();
-            let offset = if let Some(hex) = comment.strip_prefix("0x") {
-                u64::from_str_radix(hex.trim(), 16).ok()
-            } else {
-                comment.parse::<u64>().ok()
-            };
-            let Some(offset) = offset else { continue };
-            let code = code.trim();
-            if code.ends_with(';')
-                && !code.contains('(')
-                && let Some(class) = current.as_mut()
-            {
-                // Last token before `;` is the field name; the tokens before it are the type.
-                let decl = code.trim_end_matches(';').trim();
-                let decl = decl.split('=').next().unwrap_or(decl).trim();
-                let mut parts: Vec<&str> = decl.split_whitespace().collect();
-                if let Some(name) = parts.pop() {
-                    let access = parts
-                        .iter()
-                        .find(|p| matches!(**p, "public" | "private" | "protected" | "internal"))
-                        .map(|s| s.to_string());
-                    parts.retain(|p| {
-                        !matches!(
-                            *p,
-                            "public"
-                                | "private"
-                                | "protected"
-                                | "internal"
-                                | "static"
-                                | "readonly"
-                                | "const"
-                        )
-                    });
-                    let ty = parts.join(" ");
-                    let ty = if ty.is_empty() { "bytes".into() } else { ty };
-                    let size = type_size(&ty);
-                    class.fields.push(Field {
-                        name: name.trim_start_matches('*').to_string(),
-                        offset,
-                        ty,
-                        size,
-                        access,
-                        static_address: comment.contains("Static").then(|| comment.to_string()),
-                        confidence: Confidence::Medium,
-                    });
+        for c in code.chars() {
+            match c {
+                '{' => scopes.push(pending.take()),
+                '}' => {
+                    scopes.pop();
                 }
+                _ => {}
             }
         }
-    }
-    if let Some(class) = current.take() {
-        model.classes.push(class);
     }
     if model.classes.is_empty() {
         return Err(TypedFailure::new(
@@ -133,5 +76,70 @@ pub fn parse(text: &str) -> WbResult<EngineModel> {
             "pass the generated dump.cs or a JSON dump",
         ));
     }
+    qualify_duplicates(&mut model, &declared);
     Ok(model)
+}
+
+/// Adds the namespace to class names that more than one namespace uses. Their fields would
+/// otherwise share database keys and overwrite each other.
+fn qualify_duplicates(model: &mut EngineModel, declared: &[(String, bool)]) {
+    let mut uses: HashMap<String, usize> = HashMap::new();
+    for class in &model.classes {
+        *uses.entry(class.name.clone()).or_default() += 1;
+    }
+    for (class, (namespace, _)) in model.classes.iter_mut().zip(declared) {
+        if uses[&class.name] > 1 && !namespace.is_empty() {
+            class.name = format!("{namespace}.{}", class.name);
+        }
+    }
+}
+
+/// Reads `public int health; // 0x10`.
+fn field_from_line(code: &str, comment: &str, by_reference: bool) -> Option<Field> {
+    let (offset, _) = hex_prefix(comment).or_else(|| Some((comment.parse().ok()?, "")))?;
+    let decl = code.trim().strip_suffix(';')?;
+    let decl = decl.split('=').next()?;
+    if decl.contains('(') {
+        return None;
+    }
+    // Last token before `;` is the field name; the tokens before it are the type.
+    let mut parts: Vec<&str> = decl.split_whitespace().collect();
+    let name = parts.pop()?.trim_start_matches('*');
+    let access = parts
+        .iter()
+        .find(|p| matches!(**p, "public" | "private" | "protected" | "internal"))
+        .map(|s| s.to_string());
+    let is_static = parts.contains(&"static");
+    if is_static && offset == THREAD_STATIC {
+        return None;
+    }
+    parts.retain(|p| {
+        !matches!(
+            *p,
+            "public" | "private" | "protected" | "internal" | "static" | "readonly" | "const"
+        )
+    });
+    let ty = if parts.is_empty() {
+        "bytes".to_string()
+    } else {
+        parts.join(" ")
+    };
+    // An object starts with its header, so a field at 0 is one Il2CppDumper had no offset
+    // for. That is every field of an open generic class.
+    let unknown = by_reference && !is_static && offset == 0;
+    Some(Field {
+        name: name.to_string(),
+        offset,
+        size: csharp_size(&ty),
+        ty,
+        access,
+        static_address: None,
+        is_static,
+        bit: None,
+        confidence: if unknown {
+            Confidence::Low
+        } else {
+            Confidence::Medium
+        },
+    })
 }

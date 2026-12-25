@@ -42,6 +42,12 @@ pub struct Field {
     pub access: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub static_address: Option<String>,
+    /// The offset is into the class's static storage, not into an instance.
+    #[serde(default, rename = "static", skip_serializing_if = "std::ops::Not::not")]
+    pub is_static: bool,
+    /// The bit of the byte at `offset` that holds a bitfield member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit: Option<u8>,
     #[serde(default)]
     pub confidence: Confidence,
 }
@@ -73,10 +79,19 @@ impl EngineModel {
         }
     }
 
+    /// The class with this name. The last part of a nested or namespaced name also finds it
+    /// when no other class ends the same way.
     pub fn find_class(&self, name: &str) -> Option<&Class> {
-        self.classes
-            .iter()
-            .find(|c| c.name == name || c.name.eq_ignore_ascii_case(name))
+        let exact = self.classes.iter().find(|c| c.name == name);
+        if let Some(class) = exact.or_else(|| {
+            self.classes
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(name))
+        }) {
+            return Some(class);
+        }
+        let mut matches = self.classes.iter().filter(|c| simple_name(&c.name) == name);
+        matches.next().filter(|_| matches.next().is_none())
     }
 
     pub fn find_field(&self, class: &str, field: &str) -> Option<&Field> {
@@ -98,4 +113,20 @@ impl EngineModel {
     pub fn field_count(&self) -> usize {
         self.classes.iter().map(|c| c.fields.len()).sum()
     }
+}
+
+/// A class name without its namespace and enclosing classes. Dots inside `<...>` belong to
+/// type arguments.
+fn simple_name(name: &str) -> &str {
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (at, c) in name.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            '.' if depth == 0 => start = at + 1,
+            _ => {}
+        }
+    }
+    &name[start..]
 }

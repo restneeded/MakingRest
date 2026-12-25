@@ -1,7 +1,7 @@
 //! Mono/.NET adapter for dnSpyEx or a metadata text export. Offsets are inferred until
 //! confirmed at runtime.
 
-use crate::adapters::generic::type_size;
+use crate::adapters::generic::csharp_size;
 use crate::model::{Class, EngineModel, Field};
 use makingrest_wbcore::taxonomy::EngineFamily;
 use makingrest_wbcore::{Confidence, TypedFailure, WbResult};
@@ -30,8 +30,12 @@ pub fn parse(text: &str) -> WbResult<EngineModel> {
                 blocks.push(if block == Block::Other {
                     Block::Other
                 } else if let Some((name, parent)) = class_header(&decl) {
+                    let outer = match block {
+                        Block::Class(index) => Some(index),
+                        _ => None,
+                    };
                     model.classes.push(Class {
-                        name,
+                        name: nested_name(&model, outer, name),
                         parent,
                         size: None,
                         fields: Vec::new(),
@@ -58,7 +62,8 @@ pub fn parse(text: &str) -> WbResult<EngineModel> {
             ';' => {
                 if let Block::Class(index) = block {
                     let fields = &mut model.classes[index].fields;
-                    if let Some(field) = field_from_decl(&decl, fields.last()) {
+                    let previous = fields.iter().rfind(|f| !f.is_static);
+                    if let Some(field) = field_from_decl(&decl, previous) {
                         fields.push(field);
                     }
                 }
@@ -75,6 +80,15 @@ pub fn parse(text: &str) -> WbResult<EngineModel> {
         ));
     }
     Ok(model)
+}
+
+/// The name of a class inside the class at `outer`: `Player.Stats`, as Il2CppDumper writes
+/// it. The bare name would share database keys with every other class's `Stats`.
+pub(crate) fn nested_name(model: &EngineModel, outer: Option<usize>, name: String) -> String {
+    match outer {
+        Some(outer) => format!("{}.{name}", model.classes[outer].name),
+        None => name,
+    }
 }
 
 /// The name and parent of a C# class or struct declaration, without its opening brace.
@@ -139,6 +153,11 @@ fn field_from_decl(decl: &str, previous: Option<&Field>) -> Option<Field> {
         return None;
     }
     let mut parts: Vec<&str> = decl.split_whitespace().collect();
+    // A constant is compiled into its uses and takes no space.
+    if parts.contains(&"const") {
+        return None;
+    }
+    let is_static = parts.contains(&"static");
     let name = parts.pop()?.trim_start_matches('*');
     let access = parts
         .iter()
@@ -147,24 +166,44 @@ fn field_from_decl(decl: &str, previous: Option<&Field>) -> Option<Field> {
     parts.retain(|p| {
         !matches!(
             *p,
-            "public" | "private" | "protected" | "internal" | "static" | "readonly" | "const"
+            "public" | "private" | "protected" | "internal" | "static" | "readonly" | "volatile"
         )
     });
     if name.is_empty() || parts.is_empty() {
         return None;
     }
     let ty = parts.join(" ");
-    let size = type_size(&ty);
+    let size = csharp_size(&ty);
+    // Offset is inferred sequentially until confirmed at runtime. Static fields are stored
+    // apart from the instance, at an address the text does not give.
+    let offset = match previous {
+        Some(previous) if !is_static => {
+            (previous.offset + stored(previous.size).0).next_multiple_of(stored(size).1)
+        }
+        _ => 0,
+    };
     Some(Field {
         name: name.to_string(),
-        // Offset is inferred sequentially until confirmed at runtime.
-        offset: previous.map_or(0, |f| f.offset + f.size.max(1)),
+        offset,
         ty,
         size,
         access,
         static_address: None,
+        is_static,
+        bit: None,
         confidence: Confidence::Low,
     })
+}
+
+/// The space and alignment of a field of this size. A type of unknown size is taken to be a
+/// reference, which most of them are.
+fn stored(size: u64) -> (u64, u64) {
+    match size {
+        0 => (8, 8),
+        1 | 2 | 4 | 8 => (size, size),
+        // The Unity math types are made of floats.
+        _ => (size, 4),
+    }
 }
 
 /// Drops leading `[Attribute(...)]` groups.

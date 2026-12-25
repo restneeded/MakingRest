@@ -3,6 +3,7 @@
 use crate::adapters;
 use crate::model::EngineModel;
 use makingrest_bindb::{BinaryDb, FactWrite};
+use makingrest_wbcore::ids::ValueType;
 use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{Confidence, FactStatus, Source, TypedFailure, WbResult};
 use serde_json::json;
@@ -57,6 +58,8 @@ pub fn apply_to_db(
                     "size": field.size,
                     "access": field.access,
                     "static_address": field.static_address,
+                    "static": field.is_static,
+                    "bit": field.bit,
                     "class": class.name,
                     "field": field.name,
                 }),
@@ -79,6 +82,32 @@ pub fn apply_to_db(
         }
     }
     Ok(count)
+}
+
+/// How to read a field of this declared type and size. Anything that is not a plain value,
+/// such as a struct or an inline array, is bytes.
+pub fn value_type(ty: &str, size: u64) -> ValueType {
+    // `uint8 : 1` is a bit of a uint8.
+    let ty = ty.split(" : ").next().unwrap_or(ty).trim();
+    if ty.ends_with(['*', '&']) || ty.ends_with("[]") {
+        return ValueType::Ptr;
+    }
+    match ty {
+        // A C# string or object field holds a reference; a dump that means text at the
+        // offset itself gives no size.
+        "string" | "object" if size == 8 => ValueType::Ptr,
+        "IntPtr" | "UIntPtr" | "nint" | "nuint" => ValueType::Ptr,
+        "char" if size == 2 => ValueType::U16,
+        "char" | "int8" | "int8_t" => ValueType::I8,
+        "uint8" | "uint8_t" | "unsigned char" => ValueType::U8,
+        "uint16" | "uint16_t" | "ushort" => ValueType::U16,
+        "int16" | "int16_t" | "short" => ValueType::I16,
+        "uint32" | "uint32_t" => ValueType::U32,
+        "int32" | "int32_t" => ValueType::I32,
+        "uint64" | "uint64_t" | "ulong" => ValueType::U64,
+        "int64" | "int64_t" => ValueType::I64,
+        _ => ty.parse().unwrap_or(ValueType::Bytes),
+    }
 }
 
 fn split_source(source: &str) -> (String, String) {
