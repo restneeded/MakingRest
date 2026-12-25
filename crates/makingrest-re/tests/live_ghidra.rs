@@ -141,6 +141,23 @@ fn ghidra_cache_index_xrefs_and_decompile_reuse_one_project() {
     let xrefs = session.xrefs(&binary, &[export.rva as u64]).expect("xrefs");
     eprintln!("xrefs rows: {}", xrefs.len());
 
+    // Several targets in one run, through the real batch launcher.
+    let targets: Vec<u64> = pe
+        .export_details()
+        .into_iter()
+        .filter(|e| e.forwarder.is_none() && e.rva != 0 && e.rva != export.rva)
+        .map(|e| e.rva as u64)
+        .take(2)
+        .collect();
+    assert_eq!(targets.len(), 2);
+    let batch = session.xrefs(&binary, &targets).expect("batch xrefs");
+    for target in &targets {
+        assert!(batch.iter().any(|r| r.to_rva == *target), "{batch:?}");
+    }
+    let sha = makingrest_wbcore::BinaryId::of_file(&binary).unwrap().0;
+    let work = cache.join("ghidra-v2").join(sha);
+    assert!(!work.join(format!("{:#x}", targets[1])).exists());
+
     // Trace and router paths through DirectAnalysis.
     let ghidra = makingrest_re::GhidraAnalysis::new(session.clone());
     let dotnet = DotnetAnalysis::new(tools.dnspy.clone(), &cache, Duration::from_secs(60));
@@ -306,6 +323,73 @@ fn rtti_gives_virtual_methods_their_class_in_index_and_pseudocode() {
     assert!(frame.contains("PTR_Player_vftable_"), "{frame}");
     assert!(frame.contains("PTR_Listener_vftable_"), "{frame}");
 }
+/// The index script as version 2 of the cache had it: no names from RTTI.
+fn write_version_2_scripts(current: &Path, out: &Path) {
+    std::fs::create_dir_all(out).unwrap();
+    let text = std::fs::read_to_string(current.join("ExportFunctions.java")).unwrap();
+    let version = format!(
+        r#"\"cache_version\":{},"#,
+        makingrest_static::ghidra::GHIDRA_CACHE_VERSION
+    );
+    let naming = r#"args[1].equals("name-methods")"#;
+    assert!(text.contains(&version) && text.contains(naming));
+    let old = text
+        .replace(&version, r#"\"cache_version\":2,"#)
+        .replace(naming, "false");
+    std::fs::write(out.join("ExportFunctions.java"), old).unwrap();
+}
+
+#[test]
+#[ignore = "needs the bundled Ghidra, JDK, and clang in the installed payload"]
+fn an_old_project_gains_class_names_without_a_new_analysis() {
+    let Some((tools, payload)) = payload_tools() else {
+        eprintln!("no bundled Ghidra found; skipping");
+        return;
+    };
+    let dir = tempfile::Builder::new()
+        .prefix("makingrest-upgrade-")
+        .tempdir()
+        .unwrap();
+    let binary = dir.path().join("rtti.dll");
+    build_rtti_fixture(&payload, &binary);
+    let current = tools.ghidra_tool().expect("ghidra tool");
+    let mut old = current.clone();
+    old.script_dir = dir.path().join("scripts");
+    write_version_2_scripts(&current.script_dir, &old.script_dir);
+    let cache = dir.path().join("cache");
+    let session = |tool| {
+        let timeout = Duration::from_secs(300);
+        GhidraSession::new(tool, &cache, timeout, timeout, timeout)
+    };
+    // The import works; only its index is refused, for being version 2.
+    session(old).ensure_index(&binary).unwrap_err();
+    let sha = makingrest_wbcore::BinaryId::of_file(&binary).unwrap().0;
+    let work = cache.join("ghidra-v2").join(sha);
+    let index = std::fs::read_to_string(work.join("functions.json")).unwrap();
+    assert!(index.contains("FUN_1800011b0"), "{index}");
+    assert!(!index.contains("vfunc_"), "{index}");
+    let mut meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(work.join("meta.json")).unwrap()).unwrap();
+    meta["cache_version"] = json!(2);
+    std::fs::write(work.join("meta.json"), meta.to_string()).unwrap();
+
+    let upgraded = session(current);
+    let index = upgraded.ensure_index(&binary).expect("upgrade");
+    let method = index.by_name("Player::vfunc_0").expect("a class name");
+    let log = std::fs::read_to_string(work.join("ghidra.log")).unwrap();
+    assert!(
+        log.contains("-process") && !log.contains("-import"),
+        "{log}"
+    );
+    assert!(!log.contains("ANALYZING all memory"), "{log}");
+    // A separate, read-only run sees the names, so they were saved in the project.
+    let function = upgraded.decompile(&binary, method.entry_rva).unwrap();
+    let code = function.pseudo_c.unwrap();
+    assert!(code.contains("Player::vfunc_0(Player *this,"), "{code}");
+    assert!(code.contains("Entity::vfunc_0("), "{code}");
+    assert_eq!(upgraded.counters().analysis_runs, 2, "upgrade, decompile");
+}
+
 #[test]
 #[ignore = "needs the bundled dnSpyEx and a .NET assembly"]
 fn dnspy_cache_builds_and_serves_types_and_csharp() {
