@@ -1922,6 +1922,60 @@ fn constructors_are_named_from_their_owning_class_not_its_first_member() {
     assert!(signature.contains("(Vehicle *this,"), "{signature}");
 }
 
+/// An upgrade of MakingRest puts other scripts in the same folder, with files that may be
+/// older than the classes Ghidra compiled from the ones before.
+#[test]
+#[ignore = "needs the bundled Ghidra, JDK, and clang in the installed payload"]
+fn an_edited_script_runs_even_when_its_file_is_older() {
+    let Some((mut tools, payload)) = payload_tools() else {
+        eprintln!("no bundled Ghidra found; skipping");
+        return;
+    };
+    let dir = tempfile::Builder::new()
+        .prefix("makingrest-edited-")
+        .tempdir()
+        .unwrap();
+    let binary = dir.path().join("rtti.dll");
+    build_rtti_fixture(&payload, &binary);
+    let scripts = dir.path().join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    for file in std::fs::read_dir(tools.script_dir.as_ref().unwrap()).unwrap() {
+        let file = file.unwrap().path();
+        std::fs::copy(&file, scripts.join(file.file_name().unwrap())).unwrap();
+    }
+    let script = scripts.join("ExportXrefs.java");
+    let original = std::fs::read_to_string(&script).unwrap();
+    let start = "String[] args = getScriptArgs();";
+    assert_eq!(original.matches(start).count(), 1);
+    let release = |version: &str| {
+        let text = original.replace(start, &format!("println(\"EDITION {version}\"); {start}"));
+        std::fs::write(&script, text).unwrap();
+        let file = std::fs::File::options().write(true).open(&script).unwrap();
+        let last_year = std::time::SystemTime::now() - Duration::from_secs(365 * 24 * 60 * 60);
+        file.set_modified(last_year).unwrap();
+    };
+    tools.script_dir = Some(scripts.clone());
+    let cache = dir.path().join("cache");
+    let timeout = Duration::from_secs(300);
+    let tool = tools.ghidra_tool().expect("ghidra tool");
+    let session = GhidraSession::new(tool, &cache, timeout, timeout, timeout);
+    release("one");
+    let index = session.ensure_index(&binary).expect("index");
+    let sha = makingrest_wbcore::BinaryId::of_file(&binary).unwrap().0;
+    let log = cache.join("ghidra-v2").join(sha).join("ghidra.log");
+    // Each asks about another function, as the answers are kept.
+    let ran = |function: usize| {
+        let rva = index.functions[function].entry_rva;
+        session.xrefs(&binary, &[rva]).expect("xrefs");
+        let log = std::fs::read_to_string(&log).unwrap();
+        let edition = log.split("> EDITION ").nth(1).expect("the script ran");
+        edition.split_whitespace().next().unwrap().to_string()
+    };
+    assert_eq!(ran(0), "one");
+    release("two");
+    assert_eq!(ran(1), "two");
+}
+
 /// Ghidra 12.2 can wait for itself forever when several threads change functions, which
 /// `OneWorker.java` explains. That is too rare to wait for in a test, so this one counts them.
 #[test]
