@@ -270,7 +270,6 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
         foreach ($rel in 'docs', 'Ghidra\Debug\Debugger-agent-dbgeng', 'Ghidra\Features\Base\data\typeinfo\golang') {
             Remove-Item -Recurse -Force (Join-Path $target $rel) -ErrorAction SilentlyContinue
         }
-        Get-ChildItem (Join-Path $target 'Ghidra\Features\FunctionID\data') -Filter '*.fidbf' -ErrorAction SilentlyContinue | Remove-Item -Force
         Get-ChildItem (Join-Path $target 'Extensions\Ghidra') -Filter '*.zip' -ErrorAction SilentlyContinue | Remove-Item -Force
     }
     if ($id -eq 'jdk') {
@@ -280,6 +279,36 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
         $langs = 'cs', 'de', 'es', 'es-ES', 'fa', 'fr', 'hu', 'it', 'pt-BR', 'pt-PT', 'ru', 'tr', 'uk', 'vi', 'zh-CN'
         foreach ($lang in $langs) { Remove-Item -Recurse -Force (Join-Path $target "bin\$lang") -ErrorAction SilentlyContinue }
         Remove-Item -Force (Join-Path $target 'dnSpy.exe') -ErrorAction SilentlyContinue
+    }
+}
+
+# Ghidra's function ID databases name the Visual C++ runtime inside a program. Only their
+# release libraries are kept, which takes the extracted Ghidra and JDK to do.
+$functionIds = Join-Path $Stage 'tools\ghidra\Ghidra\Features\FunctionID\data'
+if (Test-Path $functionIds) {
+    if (-not $SkipDownloads) {
+        Step 'Trimming the function ID databases'
+        $project = Join-Path ([IO.Path]::GetTempPath()) ('mr-fid-' + [guid]::NewGuid())
+        New-Item -ItemType Directory -Force $project | Out-Null
+        $previousJava = $env:JAVA_HOME
+        $env:JAVA_HOME = Join-Path $Stage 'tools\jdk'
+        try {
+            $trimLog = & {
+                $ErrorActionPreference = 'Continue'
+                & (Join-Path $Stage 'tools\ghidra\support\analyzeHeadless.bat') $project trim -preScript TrimFunctionIds.java $functionIds -scriptPath (Join-Path $PSScriptRoot 'ghidra') 2>&1 | ForEach-Object { "$_" }
+            }
+        } finally {
+            $env:JAVA_HOME = $previousJava
+            Remove-Item -Recurse -Force $project -ErrorAction SilentlyContinue
+        }
+        $trimLog | Select-String 'TRIMMED' | ForEach-Object { Write-Host "  $($_.Line -replace '^.*TRIMMED', 'trimmed')" }
+        # Ghidra exits with 0 even when a script fails.
+        if (-not ($trimLog | Select-String -Quiet 'TRIMMED ALL')) {
+            throw "trimming the function ID databases failed:`n$($trimLog | Select-Object -Last 30 | Out-String)"
+        }
+    }
+    if (@(Get-ChildItem $functionIds -Filter '*.fidbf').Count -eq 0) {
+        throw "$functionIds has no databases; stage the payload without -SkipDownloads"
     }
 }
 

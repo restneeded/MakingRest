@@ -599,6 +599,21 @@ fn classes_get_typed_this_fields_and_resolved_virtual_calls() {
 
 /// Builds `fixtures/names.cpp` against the runtime DLLs with the bundled clang and sysroot.
 fn build_names_fixture(payload: &Path, out: &Path, flags: &[&str]) {
+    let mut all = vec![
+        "-fno-exceptions",
+        "-nostdlib",
+        "-D_MT",
+        "-D_DLL",
+        "-lmsvcrt",
+        "-lvcruntime",
+        "-lucrt",
+        "-lkernel32",
+    ];
+    all.extend(flags);
+    build_windows_fixture(payload, "names.cpp", out, &all);
+}
+
+fn build_windows_fixture(payload: &Path, source: &str, out: &Path, flags: &[&str]) {
     let llvm = payload.join("toolchains/llvm");
     let sysroot = payload.join("sysroot/win-x64");
     let builtin = std::fs::read_dir(llvm.join("lib/clang"))
@@ -608,17 +623,18 @@ fn build_names_fixture(payload: &Path, out: &Path, flags: &[&str]) {
         .unwrap()
         .path()
         .join("include");
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/names.cpp");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(source);
     let built = std::process::Command::new(llvm.join("bin/clang++.exe"))
-        .args(["--target=x86_64-pc-windows-msvc", "-O2", "-fno-exceptions"])
-        .args(["-fuse-ld=lld", "-nostdlib", "-nostdinc", "-D_MT", "-D_DLL"])
+        .args(["--target=x86_64-pc-windows-msvc", "-O2"])
+        .args(["-fuse-ld=lld", "-nostdinc"])
         .arg("-isystem")
         .arg(sysroot.join("include"))
         .arg("-isystem")
         .arg(builtin)
         .arg("-L")
         .arg(sysroot.join("lib"))
-        .args(["-lmsvcrt", "-lvcruntime", "-lucrt", "-lkernel32"])
         .args(flags)
         .arg("-o")
         .arg(out)
@@ -630,6 +646,203 @@ fn build_names_fixture(payload: &Path, out: &Path, flags: &[&str]) {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
+}
+
+/// The functions in a linker map, by RVA: every name each has, and whether it is from a
+/// library rather than from the program itself.
+fn linker_map(path: &Path) -> std::collections::HashMap<u64, (Vec<String>, bool)> {
+    let text = std::fs::read_to_string(path).unwrap();
+    let base = text
+        .split("Preferred load address is ")
+        .nth(1)
+        .and_then(|rest| u64::from_str_radix(rest.split_whitespace().next()?, 16).ok())
+        .expect("load address");
+    let mut functions = std::collections::HashMap::new();
+    for line in text.lines() {
+        // `0001:000005dc  atexit  00000001400015dc  libcmt:utility.obj`
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.len() < 4 || words[2].len() != 16 || !words[0].contains(':') {
+            continue;
+        }
+        if let Ok(address) = u64::from_str_radix(words[2], 16) {
+            let entry = functions
+                .entry(address.wrapping_sub(base))
+                .or_insert((Vec::new(), false));
+            entry.0.push(words[1].to_string());
+            entry.1 |= words[words.len() - 1].contains(':');
+        }
+    }
+    functions
+}
+
+/// The C runtime is code inside the program here, and only its bytes say what it is. The
+/// linker's map says whether that was read right.
+fn check_runtime_names(
+    index: &makingrest_static::ghidra::GhidraIndex,
+    map: &std::collections::HashMap<u64, (Vec<String>, bool)>,
+) {
+    let mut right = 0;
+    let mut wrong = Vec::new();
+    for f in &index.functions {
+        let (truth, library) = map
+            .get(&f.entry_rva)
+            .unwrap_or_else(|| panic!("{} is not in the map", f.name));
+        // Names of plain C functions are the same in the map, and C++ ones with such a name
+        // have it inside the mangled one. A wrapper of an import has the name of that.
+        let is_true = |t: &String| {
+            *t == f.name
+                || t.starts_with(&format!("?{}@", f.name))
+                || *t == format!("__acrt_{}", f.name)
+        };
+        let plain = f
+            .name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'));
+        let by_address = f.name.contains("FUN_") || f.name.contains("_14000");
+        // The entry point, and functions the load configuration points to.
+        let by_ghidra = f.name == "entry" || f.name.starts_with("_guard_");
+        let is_wrong = if f.name.contains("FID_conflict") {
+            true
+        } else if !library {
+            !f.name.starts_with("FUN_") && f.name != "main"
+        } else if plain && !by_address && !by_ghidra && !f.name.starts_with("thunk_") {
+            let ok = truth.iter().any(is_true);
+            right += usize::from(ok);
+            !ok
+        } else {
+            false
+        };
+        if is_wrong {
+            wrong.push(format!("{truth:?} was named {}", f.name));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    eprintln!("{right} runtime functions have the name in the linker map");
+    assert!(right >= 60, "only {right} runtime functions were named");
+    for name in ["atexit", "_onexit", "__scrt_common_main_seh"] {
+        assert!(index.by_name(name).is_some(), "no {name}");
+    }
+}
+
+/// `ExportFunctions.java` from before the signatures were shipped, and the program as its
+/// analysis without them would have left it: with no names but its own.
+fn write_scripts_without_signatures(current: &Path, out: &Path) {
+    write_version_2_scripts(current, out);
+    let path = out.join("ExportFunctions.java");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let start = "        Address base = currentProgram.getImageBase();\n";
+    let text = text.replace("\r\n", "\n");
+    assert!(text.contains(start));
+    let undo = r#"        for (Function f : currentProgram.getFunctionManager().getFunctions(true)) {
+            for (ghidra.program.model.symbol.Symbol s : currentProgram.getSymbolTable().getSymbols(f.getEntryPoint())) {
+                if (!s.equals(f.getSymbol()) && s.getSource() == SourceType.ANALYSIS) s.delete();
+            }
+            // Exception data names these, not signatures.
+            if (f.getName().startsWith("Unwind@")) continue;
+            if (f.isThunk() || f.getSymbol().getSource() != SourceType.ANALYSIS) continue;
+            f.setName(null, SourceType.DEFAULT);
+            f.setParentNamespace(currentProgram.getGlobalNamespace());
+            f.setSignatureSource(SourceType.DEFAULT);
+            f.setComment(null);
+        }
+        currentProgram.getBookmarkManager().removeBookmarks("Analysis");
+"#;
+    std::fs::write(&path, text.replacen(start, &format!("{undo}{start}"), 1)).unwrap();
+}
+
+#[test]
+#[ignore = "needs the bundled Ghidra, JDK, and clang in the installed payload"]
+fn runtime_functions_linked_into_a_program_are_named_by_signature() {
+    let Some((mut tools, payload)) = payload_tools() else {
+        eprintln!("no bundled Ghidra found; skipping");
+        return;
+    };
+    let signatures = payload.join("tools/ghidra/Ghidra/Features/FunctionID/data");
+    assert!(
+        signatures.join("vs2019_x64.fidbf").is_file(),
+        "the payload is from before it had function ID databases; stage it again"
+    );
+    let dir = tempfile::Builder::new()
+        .prefix("makingrest-runtime-")
+        .tempdir()
+        .unwrap();
+    let binary = dir.path().join("runtime.exe");
+    let map = dir.path().join("runtime.map");
+    let map_flag = format!("-Wl,/map:{}", map.display());
+    build_windows_fixture(&payload, "runtime.cpp", &binary, &[&map_flag]);
+    let map = linker_map(&map);
+    let timeout = Duration::from_secs(300);
+    let current = tools.script_dir.clone().expect("scripts");
+    let session =
+        |tool| GhidraSession::new(tool, dir.path().join("cache"), timeout, timeout, timeout);
+
+    // A project from before, in which the runtime is as unknown as the program.
+    let old_scripts = dir.path().join("old-scripts");
+    write_scripts_without_signatures(&current, &old_scripts);
+    tools.script_dir = Some(old_scripts);
+    let old = session(tools.ghidra_tool().expect("ghidra tool"));
+    // It writes version 2, which this version refuses to read.
+    assert!(old.ensure_index(&binary).is_err());
+    let work = std::fs::read_dir(dir.path().join("cache/ghidra-v2"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let before = std::fs::read_to_string(work.join("functions.json")).unwrap();
+    assert!(!before.contains("\"_onexit\""), "{before}");
+    let unknown_before = before.matches("\"name\":\"FUN_").count();
+    let meta = work.join("meta.json");
+    let text = std::fs::read_to_string(&meta).unwrap();
+    let version = format!(
+        "\"cache_version\":{}",
+        makingrest_static::ghidra::GHIDRA_CACHE_VERSION
+    );
+    let compact: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let compact = compact.to_string();
+    assert!(compact.contains(&version), "{compact}");
+    std::fs::write(&meta, compact.replace(&version, "\"cache_version\":2")).unwrap();
+
+    // Opened again it gains the names, without a new import.
+    tools.script_dir = Some(current);
+    let upgraded = session(tools.ghidra_tool().expect("ghidra tool"));
+    let index = upgraded.ensure_index(&binary).expect("upgraded index");
+    let log = std::fs::read_to_string(work.join("ghidra.log")).unwrap();
+    assert!(!log.contains("IMPORTING"), "{log}");
+    check_runtime_names(&index, &map);
+    let unknown = index
+        .functions
+        .iter()
+        .filter(|f| f.name.starts_with("FUN_"))
+        .count();
+    eprintln!(
+        "FUN_ {unknown_before} -> {unknown} of {}",
+        index.functions.len()
+    );
+
+    // A new import gives the same names.
+    std::fs::remove_dir_all(dir.path().join("cache")).unwrap();
+    let fresh = session(tools.ghidra_tool().expect("ghidra tool"));
+    let fresh_index = fresh.ensure_index(&binary).expect("index");
+    check_runtime_names(&fresh_index, &map);
+    let differ: Vec<_> = fresh_index
+        .functions
+        .iter()
+        .filter_map(|f| {
+            let old = index
+                .functions
+                .iter()
+                .find(|o| o.entry_rva == f.entry_rva)?;
+            (old.name != f.name).then_some((&old.name, &f.name))
+        })
+        .collect();
+    assert!(differ.is_empty(), "upgraded, new: {differ:?}");
+
+    // With the prototype of the library's own header.
+    let rva = fresh_index.by_name("atexit").unwrap().entry_rva;
+    let code = fresh.decompile(&binary, rva).unwrap().pseudo_c.unwrap();
+    eprintln!("{code}");
+    assert!(code.contains("int __cdecl atexit("), "{code}");
 }
 
 /// The index of a build of `fixtures/names.cpp`, and a way to read its pseudocode.
