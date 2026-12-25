@@ -5,13 +5,16 @@
 // The names are written into the project, where a wrong one is worse than none. So anything
 // with less evidence, or with evidence for two answers, keeps its `FUN_` name.
 import ghidra.app.cmd.function.ApplyFunctionSignatureCmd;
+import ghidra.app.cmd.function.DecompilerParameterIdCmd;
 import ghidra.app.cmd.function.FunctionRenameOption;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileResults;
 import ghidra.app.decompiler.parallel.DecompilerCallback;
 import ghidra.app.decompiler.parallel.ParallelDecompiler;
 import ghidra.app.script.GhidraScript;
+import ghidra.feature.fid.cmd.ApplyFidEntriesCommand;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.address.AddressSpace;
 import ghidra.program.model.data.*;
 import ghidra.program.model.lang.PrototypeModel;
@@ -89,10 +92,13 @@ class NameFunctions {
         final Namespace owner;
         /** Whether it is seen to return the object, or not seen to return anything. */
         final boolean returnsObject;
-        Construction(Address entry, Namespace owner, boolean returnsObject) {
+        /** How many bytes of the object it is seen to use. */
+        final long extent;
+        Construction(Address entry, Namespace owner, boolean returnsObject, long extent) {
             this.entry = entry;
             this.owner = owner;
             this.returnsObject = returnsObject;
+            this.extent = extent;
         }
     }
 
@@ -112,9 +118,12 @@ class NameFunctions {
     private final Map<String, Function> imports = new TreeMap<>();
     /** The table at the start of the objects of each class, by address. */
     private final Map<Address, Namespace> tables = new TreeMap<>();
+    /** What `CppClasses.java` proved to be constructors and destructors, or null if unknown. */
+    private final Set<Function> proven;
 
-    NameFunctions(GhidraScript script) {
+    NameFunctions(GhidraScript script, Set<Function> proven) {
         this.script = script;
+        this.proven = proven;
         program = script.getCurrentProgram();
         symbols = program.getSymbolTable();
         functions = program.getFunctionManager();
@@ -231,6 +240,22 @@ class NameFunctions {
         return true;
     }
 
+    /** How far behind the address in `register` the pointer `v` leads, or null if unknown. */
+    private static Long offsetFrom(Varnode v, Register register) {
+        long offset = 0;
+        for (v = origin(v); !isInput(v, register); v = origin(v.getDef().getInput(0))) {
+            PcodeOp def = v.getDef();
+            int op = def == null ? PcodeOp.UNIMPLEMENTED : def.getOpcode();
+            boolean scaled = op == PcodeOp.PTRADD && def.getInput(2).isConstant();
+            if (!scaled && op != PcodeOp.PTRSUB && op != PcodeOp.INT_ADD) return null;
+            if (!def.getInput(1).isConstant()) return null;
+            int unused = 64 - 8 * Math.min(def.getInput(1).getSize(), 8);
+            long step = def.getInput(1).getOffset() << unused >> unused;
+            offset += scaled ? step * def.getInput(2).getOffset() : step;
+        }
+        return offset;
+    }
+
     // ---- Constructors ----
 
     private Address pointerAt(Address at) {
@@ -272,14 +297,29 @@ class NameFunctions {
      * The class a function constructs: it stores that class's table at the start of the object
      * it was given and returns the object, as the ABI has constructors do. A destructor stores
      * the table too, but returns nothing.
+     *
+     * A struct without a table whose first member has one looks the same once the constructor
+     * of the member is inlined, so this alone names nothing. A class with a table of its own
+     * has that at the start, and those of its members behind it.
      */
     private Construction constructed(HighFunction high, Register self) {
         Set<Namespace> stored = new HashSet<>();
         int returns = 0;
         int empty = 0;
+        long extent = 0;
         Iterator<PcodeOpAST> ops = high.getPcodeOps();
         while (ops.hasNext()) {
             PcodeOp op = ops.next();
+            if (op.getOpcode() == PcodeOp.STORE) {
+                Long at = offsetFrom(op.getInput(1), self);
+                if (at != null) extent = Math.max(extent, at + op.getInput(2).getSize());
+            } else if (isCall(op)) {
+                // Another constructor or a function that fills part of the object.
+                for (int i = 1; i < op.getNumInputs(); i++) {
+                    Long at = offsetFrom(op.getInput(i), self);
+                    if (at != null) extent = Math.max(extent, at + 1);
+                }
+            }
             if (op.getOpcode() == PcodeOp.RETURN) {
                 returns++;
                 if (op.getNumInputs() < 2) empty++;
@@ -296,16 +336,190 @@ class NameFunctions {
         // Inlined constructors of the bases store their tables as well.
         for (Namespace owner : stored) {
             if (lineage(owner).containsAll(stored)) {
-                return new Construction(high.getFunction().getEntryPoint(), owner, empty == 0);
+                return new Construction(high.getFunction().getEntryPoint(), owner, empty == 0, extent);
             }
         }
         return null;
     }
 
-    private void findConstructors(Collection<Function> in, Register self, Map<Address, Namespace> found,
+    /** Whether a call is only made under some condition, going by its block. */
+    private static boolean isConditional(PcodeOp op) {
+        PcodeBlockBasic block = op.getParent();
+        return block != null && block.getInSize() == 1 && block.getIn(0).getOutSize() == 2;
+    }
+
+    /**
+     * The constant a call passes in second place, or null. The callee may ignore it, and then
+     * only the instructions still show it.
+     */
+    private Long secondArgument(Address call, Register second) {
+        Instruction i = program.getListing().getInstructionAt(call);
+        int pushes = 0;
+        for (int steps = 0; i != null && steps < 8; steps++) {
+            // What jumps here may have set something else.
+            for (Reference r : references.getReferencesTo(i.getAddress())) {
+                if (r.getReferenceType().isFlow()) return null;
+            }
+            Address before = i.getFallFrom();
+            i = before == null ? null : program.getListing().getInstructionAt(before);
+            if (i == null || !i.getFlowType().isFallthrough()) return null;
+            if (second == null) {
+                if (!i.getMnemonicString().equals("PUSH")) continue;
+                if (++pushes < 2) continue;
+                Scalar pushed = i.getScalar(0);
+                return pushed == null ? null : Long.valueOf(pushed.getUnsignedValue());
+            }
+            boolean sets = false;
+            for (Object result : i.getResultObjects()) {
+                sets |= result instanceof Register
+                    && ((Register) result).getBaseRegister().equals(second.getBaseRegister());
+            }
+            if (!sets) continue;
+            PcodeOp first = i.getPcode().length == 0 ? null : i.getPcode()[0];
+            return first != null && first.getOpcode() == PcodeOp.COPY && first.getInput(0).isConstant()
+                ? Long.valueOf(first.getInput(0).getOffset()) : null;
+        }
+        return null;
+    }
+
+    /**
+     * The size of a class, from the function in its table that destroys an object and then
+     * frees it if asked to: that passes the size on, and returns the object. Returns null for
+     * any other function.
+     */
+    private Long freedSize(HighFunction high, Register self, Register second) {
+        Long size = null;
+        Iterator<PcodeOpAST> ops = high.getPcodeOps();
+        while (ops.hasNext()) {
+            PcodeOp op = ops.next();
+            if (op.getOpcode() == PcodeOp.RETURN) {
+                if (op.getNumInputs() > 1 && !isAlwaysInput(op.getInput(1), self, new HashSet<>())) return null;
+            } else if (op.getOpcode() == PcodeOp.CALL && op.getNumInputs() > 1 && isConditional(op)
+                    && isInput(op.getInput(1), self)) {
+                Long passed = secondArgument(op.getSeqnum().getTarget(), second);
+                if (passed == null || (size != null && !size.equals(passed))) return null;
+                size = passed;
+            }
+        }
+        return size != null && size >= pointerSize ? size : null;
+    }
+
+    /** The size of the objects of each class, where its destructor proves it. */
+    private Map<Namespace, Long> findSizes(Set<Namespace> owners, Register self) throws Exception {
+        Map<Address, Set<Namespace>> users = new TreeMap<>();
+        Map<Address, Function> methods = new TreeMap<>();
+        for (Map.Entry<Address, Namespace> table : tables.entrySet()) {
+            if (!owners.contains(table.getValue())) continue;
+            Data data = program.getListing().getDataAt(table.getKey());
+            int slots = data == null ? 0 : Math.max(1, data.getNumComponents());
+            for (int i = 0; i < slots; i++) {
+                Object target = (data.isPointer() ? data : data.getComponent(i)).getValue();
+                Function f = target instanceof Address ? functions.getFunctionAt((Address) target) : null;
+                if (f != null && f.isThunk()) f = f.getThunkedFunction(true);
+                if (f == null || f.isExternal()) continue;
+                methods.put(f.getEntryPoint(), f);
+                users.computeIfAbsent(f.getEntryPoint(), k -> new HashSet<>()).add(table.getValue());
+            }
+        }
+        PrototypeModel model = program.getCompilerSpec().getDefaultCallingConvention();
+        VariableStorage storage = pointerSize == 4 ? null
+            : model.getArgLocation(1, new Parameter[0], PointerDataType.dataType, program);
+        Register second = storage == null ? null : storage.getRegister();
+        Map<Namespace, Long> sizes = new HashMap<>();
+        Set<Namespace> unclear = new HashSet<>();
+        if (pointerSize != 4 && second == null) return sizes;
+        for (Object[] one : gather(methods.values(), high -> {
+            Long size = freedSize(high, self, second);
+            return size == null ? null : new Object[] { high.getFunction().getEntryPoint(), size };
+        })) {
+            for (Namespace owner : users.get((Address) one[0])) {
+                Long other = sizes.putIfAbsent(owner, (Long) one[1]);
+                if (other != null && !other.equals(one[1])) unclear.add(owner);
+            }
+        }
+        sizes.keySet().removeAll(unclear);
+        return sizes;
+    }
+
+    /** The sizes callers allocate for the object they then give one of these functions. */
+    private Map<Address, Set<Long>> findAllocations(Set<Address> constructors) throws Exception {
+        Map<Address, Function> callers = new TreeMap<>();
+        for (Address entry : constructors) {
+            for (Reference r : references.getReferencesTo(entry)) {
+                Function f = r.getReferenceType().isCall() ? functions.getFunctionContaining(r.getFromAddress()) : null;
+                if (f != null && !f.isThunk()) callers.put(f.getEntryPoint(), f);
+            }
+        }
+        Map<Address, Set<Long>> found = new TreeMap<>();
+        for (List<Object[]> some : gather(callers.values(), high -> {
+            List<Object[]> out = new ArrayList<>();
+            Iterator<PcodeOpAST> ops = high.getPcodeOps();
+            while (ops.hasNext()) {
+                PcodeOp op = ops.next();
+                if (op.getOpcode() != PcodeOp.CALL || op.getNumInputs() < 2
+                        || !constructors.contains(op.getInput(0).getAddress())) continue;
+                PcodeOp made = origin(op.getInput(1)).getDef();
+                if (made == null || !isCall(made) || made.getNumInputs() < 2
+                        || !made.getInput(1).isConstant()) continue;
+                out.add(new Object[] { op.getInput(0).getAddress(), made.getInput(1).getOffset() });
+            }
+            return out;
+        })) {
+            for (Object[] one : some) {
+                found.computeIfAbsent((Address) one[0], k -> new HashSet<>()).add((Long) one[1]);
+            }
+        }
+        return found;
+    }
+
+    /**
+     * Drops the functions that may construct a struct whose first member has the class: those
+     * that use more than an object of the class has, or only ever get more, and those of a
+     * class whose size nobody knows.
+     */
+    private void dropContainers(Map<Address, Construction> found, Register self) throws Exception {
+        Set<Namespace> owners = new HashSet<>();
+        for (Construction one : found.values()) owners.add(one.owner);
+        Map<Namespace, Long> sizes = findSizes(owners, self);
+        found.values().removeIf(one -> !sizes.containsKey(one.owner) || one.extent > sizes.get(one.owner));
+        Map<Address, Set<Long>> allocations = findAllocations(new HashSet<>(found.keySet()));
+        found.values().removeIf(one -> allocations.containsKey(one.entry)
+            && !allocations.get(one.entry).contains(sizes.get(one.owner)));
+    }
+
+    /** Whether an earlier run of this script named a function as a constructor of its class. */
+    private boolean isNamedHere(Function f) {
+        if (proven == null || proven.contains(f) || f.getSymbol().getSource() != SourceType.ANALYSIS
+                || !(f.getParentNamespace() instanceof GhidraClass)) return false;
+        String name = f.getParentNamespace().getName();
+        if (!f.getName().equals(name) && !f.getName().equals(name + "_" + f.getEntryPoint())) return false;
+        // Names from the program or a signature database leave a second one, or a bookmark.
+        return symbols.getSymbols(f.getEntryPoint()).length == 1
+            && program.getBookmarkManager().getBookmark(f.getEntryPoint(), BookmarkType.ANALYSIS,
+                ApplyFidEntriesCommand.FID_BOOKMARK_CATEGORY) == null;
+    }
+
+    /** Takes back names an earlier run gave with less proof than is asked for now. */
+    private void forget(List<Function> wrong) throws Exception {
+        AddressSet entries = new AddressSet();
+        for (Function f : wrong) {
+            f.setName(null, SourceType.DEFAULT);
+            f.setParentNamespace(global);
+            // On x86 the convention was seen in the code, and outside a class `this` has no type.
+            if (!isGuess(f) || pointerSize == 4) continue;
+            f.setCallingConvention(Function.UNKNOWN_CALLING_CONVENTION_STRING);
+            f.setSignatureSource(SourceType.DEFAULT);
+            entries.add(f.getEntryPoint());
+        }
+        if (entries.isEmpty()) return;
+        new DecompilerParameterIdCmd("Constructors", entries, SourceType.ANALYSIS,
+            true, false, 30).applyTo(program, script.getMonitor());
+    }
+
+    private void findConstructors(Collection<Function> in, Register self, Map<Address, Construction> found,
             List<Function> unsure) throws Exception {
         for (Construction one : gather(in, high -> constructed(high, self))) {
-            if (one.returnsObject) found.put(one.entry, one.owner);
+            if (one.returnsObject) found.put(one.entry, one);
             else unsure.add(functions.getFunctionAt(one.entry));
         }
     }
@@ -314,7 +528,7 @@ class NameFunctions {
      * The decompiler takes a first argument left in the return register for a leftover. Told
      * that these functions return a pointer, it shows which one, and only the object counts.
      */
-    private void findQuietConstructors(List<Function> unsure, Register self, Map<Address, Namespace> found)
+    private void findQuietConstructors(List<Function> unsure, Register self, Map<Address, Construction> found)
             throws Exception {
         Map<Function, DataType> before = new LinkedHashMap<>();
         for (Function f : unsure) {
@@ -341,25 +555,32 @@ class NameFunctions {
         for (Address table : tables.keySet()) {
             for (Reference r : references.getReferencesTo(table)) {
                 Function f = functions.getFunctionContaining(r.getFromAddress());
-                if (f == null || f.isThunk() || f.getSymbol().getSource() != SourceType.DEFAULT) continue;
+                if (f == null || f.isThunk()) continue;
+                if (f.getSymbol().getSource() != SourceType.DEFAULT && !isNamedHere(f)) continue;
                 // Tables hold deleting destructors, which return the object like constructors.
                 if (!isPointedTo(f)) candidates.put(f.getEntryPoint(), f);
             }
         }
-        Map<Address, Namespace> found = new TreeMap<>();
+        Map<Address, Construction> found = new TreeMap<>();
         List<Function> unsure = new ArrayList<>();
         findConstructors(candidates.values(), self, found, unsure);
         findQuietConstructors(unsure, self, found);
+        dropContainers(found, self);
+        List<Function> wrong = new ArrayList<>(candidates.values());
+        wrong.removeIf(f -> found.containsKey(f.getEntryPoint()) || !isNamedHere(f));
+        // Out of time, a function may be missing for that reason alone.
+        if (System.nanoTime() < deadline) forget(wrong);
         Map<Namespace, Integer> perClass = new HashMap<>();
-        for (Namespace owner : found.values()) perClass.merge(owner, 1, Integer::sum);
+        for (Construction one : found.values()) perClass.merge(one.owner, 1, Integer::sum);
         int count = 0;
-        for (Map.Entry<Address, Namespace> one : found.entrySet()) {
-            Function f = functions.getFunctionAt(one.getKey());
-            Namespace owner = one.getValue();
+        for (Construction one : found.values()) {
+            Function f = functions.getFunctionAt(one.entry);
+            Namespace owner = one.owner;
             // Overloads share a name in C++, but here a name has to mean one function.
             String name = perClass.get(owner) == 1 ? owner.getName()
                 : owner.getName() + "_" + f.getEntryPoint();
-            if (!name(f, name, owner)) continue;
+            if (isNamedHere(f)) f.getSymbol().setNameAndNamespace(name, owner, SourceType.ANALYSIS);
+            else if (!name(f, name, owner)) continue;
             typeConstructor(f, self);
             count++;
         }

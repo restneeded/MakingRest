@@ -70,8 +70,11 @@ public class ExportFunctions extends GhidraScript {
             } catch (Exception e) {
                 println("runtime naming stopped early: " + e);
             }
+            java.util.Set<Function> proven = null;
             try {
-                new CppClasses(this).recover();
+                CppClasses classes = new CppClasses(this);
+                classes.recover();
+                proven = classes.lifecycles();
             } catch (CancelledException e) {
                 throw e;
             } catch (Exception e) {
@@ -79,7 +82,7 @@ public class ExportFunctions extends GhidraScript {
                 println("class recovery stopped early: " + e);
             }
             try {
-                new NameFunctions(this).recover();
+                new NameFunctions(this, proven).recover();
             } catch (CancelledException e) {
                 throw e;
             } catch (Exception e) {
@@ -98,7 +101,7 @@ public class ExportFunctions extends GhidraScript {
                 return a.getEntryPoint().compareTo(b.getEntryPoint());
             }
         });
-        StringBuilder sb = new StringBuilder("{\"cache_version\":7,\"functions\":[");
+        StringBuilder sb = new StringBuilder("{\"cache_version\":8,\"functions\":[");
         boolean firstFn = true;
         for (Function f : functions) {
             long entry = rva(base, f.getEntryPoint());
