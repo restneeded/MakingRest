@@ -209,6 +209,103 @@ fn ghidra_cache_index_xrefs_and_decompile_reuse_one_project() {
     let _ = json!({});
 }
 
+/// Builds `fixtures/rtti.cpp`, a stripped C++ module, with the bundled clang.
+fn build_rtti_fixture(payload: &Path, out: &Path) {
+    let clang = payload.join("toolchains/llvm/bin/clang++.exe");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rtti.cpp");
+    let built = std::process::Command::new(&clang)
+        .args(["--target=x86_64-pc-windows-msvc", "-O2", "-frtti"])
+        .args(["-fno-exceptions", "-nostdlib", "-shared", "-fuse-ld=lld"])
+        .args(["-Xlinker", "/entry:_DllMainCRTStartup"])
+        .args(["-Xlinker", "/opt:noicf", "-o"])
+        .arg(out)
+        .arg(&source)
+        .output()
+        .unwrap_or_else(|e| panic!("{}: {e}", clang.display()));
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+}
+
+#[test]
+#[ignore = "needs the bundled Ghidra, JDK, and clang in the installed payload"]
+fn rtti_gives_virtual_methods_their_class_in_index_and_pseudocode() {
+    let Some((tools, payload)) = payload_tools() else {
+        eprintln!("no bundled Ghidra found; skipping");
+        return;
+    };
+    // Ghidra refuses a project under a folder whose name starts with a dot.
+    let dir = tempfile::Builder::new()
+        .prefix("makingrest-rtti-")
+        .tempdir()
+        .unwrap();
+    let binary = dir.path().join("rtti.dll");
+    build_rtti_fixture(&payload, &binary);
+    let session = Arc::new(GhidraSession::new(
+        tools.ghidra_tool().expect("ghidra tool"),
+        dir.path().join("cache"),
+        Duration::from_secs(300),
+        Duration::from_secs(120),
+        Duration::from_secs(180),
+    ));
+    let index = session.ensure_index(&binary).expect("index");
+    let names: Vec<&str> = index.functions.iter().map(|f| f.name.as_str()).collect();
+    // Without the RTTI pass every one of these is `FUN_<address>`. `Player` inherits
+    // slot 1, so it stays with `Entity`, and its `Listener` table is 0x18 bytes in.
+    for method in [
+        "Entity::vfunc_0",
+        "Entity::vfunc_1",
+        "Entity::vfunc_2",
+        "Listener::vfunc_0",
+        "Player::vfunc_0",
+        "Player::vfunc_2",
+        "Player::vfunc_0_at_0x18",
+    ] {
+        assert!(names.contains(&method), "{method} in {names:?}");
+    }
+    assert!(!names.contains(&"Player::vfunc_1"), "{names:?}");
+    assert!(!names.iter().any(|n| n.starts_with("FUN_")), "{names:?}");
+
+    let engine = DirectAnalysis::with_parts(
+        tools.clone(),
+        Some(makingrest_re::GhidraAnalysis::new(session.clone())),
+        DotnetAnalysis::new(None, dir.path(), Duration::from_secs(1)),
+    );
+    let pseudocode = |function: &str| {
+        let out = engine
+            .decompile(
+                &DecompileRequest {
+                    path: binary.clone(),
+                    address: None,
+                    function: Some(function.into()),
+                    view: "pseudocode".into(),
+                    limit: None,
+                },
+                &never,
+            )
+            .unwrap_or_else(|e| panic!("{function}: {e}"));
+        assert_eq!(out["function"], function, "{out}");
+        let code = out["pseudocode"].as_str().unwrap().to_string();
+        eprintln!("{code}");
+        assert!(!code.contains("FUN_"), "{code}");
+        assert!(!code.contains("undefined"), "{code}");
+        code
+    };
+    let damage = pseudocode("Player::vfunc_0");
+    assert!(damage.contains("Player::vfunc_0(Player *this,"), "{damage}");
+    assert!(
+        damage.contains("Entity::vfunc_0((Entity *)this,"),
+        "{damage}"
+    );
+    // `this` would be wrong here: the pointer is to the `Listener` inside a `Player`.
+    let event = pseudocode("Player::vfunc_0_at_0x18");
+    assert!(!event.contains("this"), "{event}");
+    let frame = pseudocode("RunFrame");
+    assert!(frame.contains("PTR_Player_vftable_"), "{frame}");
+    assert!(frame.contains("PTR_Listener_vftable_"), "{frame}");
+}
 #[test]
 #[ignore = "needs the bundled dnSpyEx and a .NET assembly"]
 fn dnspy_cache_builds_and_serves_types_and_csharp() {

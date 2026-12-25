@@ -138,6 +138,95 @@ fn symbol_rva(pe: &PeFile, name: &str, index: Option<&GhidraIndex>) -> Option<u6
         .find(|e| e.name == name || e.name.eq_ignore_ascii_case(name))
         .map(|e| e.rva as u64)
         .or_else(|| index.and_then(|i| i.by_name(name)).map(|f| f.entry_rva))
+        .or_else(|| index.and_then(|i| unqualified_rva(i, name)))
+}
+
+/// The one method called `name` in any class: the index holds `Class::method`.
+fn unqualified_rva(index: &GhidraIndex, name: &str) -> Option<u64> {
+    let mut hits = index.functions.iter().filter(|f| {
+        f.name
+            .strip_suffix(name)
+            .is_some_and(|scope| scope.ends_with("::"))
+    });
+    let hit = hits.next()?;
+    hits.next().is_none().then_some(hit.entry_rva)
+}
+
+/// Ghidra's placeholder for a value of known size and unknown type, in the spelling
+/// IDA and the Windows headers share. Sizes C has no word for keep Ghidra's name.
+fn sized_type(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "undefined1" => "_BYTE",
+        "undefined2" => "_WORD",
+        "undefined4" => "_DWORD",
+        "undefined8" => "_QWORD",
+        "undefined16" => "_OWORD",
+        _ => return None,
+    })
+}
+
+/// `uRam000000018002ad88`, an address no symbol covers, as the `DAT_18002ad88` its
+/// neighbours use, so one address has one name.
+fn raw_global(word: &str) -> Option<String> {
+    let (prefix, digits) = word.split_once("Ram")?;
+    let is_raw = !prefix.is_empty()
+        && prefix.bytes().all(|b| b.is_ascii_lowercase())
+        && matches!(digits.len(), 8 | 16)
+        && digits
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let address = is_raw.then(|| u64::from_str_radix(digits, 16).ok())??;
+    Some(format!("DAT_{address:08x}"))
+}
+
+/// Rewrites Ghidra's private notation in decompiled C without changing what it says.
+/// Literals and comments are copied as they are.
+fn readable_c(code: &str) -> String {
+    let bytes = code.as_bytes();
+    let mut out = String::with_capacity(code.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let rest = &bytes[at..];
+        let until = |end: &[u8]| {
+            rest.windows(end.len())
+                .skip(2)
+                .position(|w| w == end)
+                .map_or(rest.len(), |p| p + 2 + end.len())
+        };
+        let is_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+        let len = match rest[0] {
+            quote @ (b'"' | b'\'') => {
+                let mut end = 1;
+                while end < rest.len() && rest[end] != quote {
+                    end += if rest[end] == b'\\' { 2 } else { 1 };
+                }
+                (end + 1).min(rest.len())
+            }
+            b'/' if rest.starts_with(b"/*") => until(b"*/"),
+            b'/' if rest.starts_with(b"//") => until(b"\n"),
+            b if is_word(&b) => rest.iter().take_while(|b| is_word(b)).count(),
+            // Up to the next byte handled above, which is ASCII and so a char boundary.
+            _ => {
+                1 + rest[1..]
+                    .iter()
+                    .take_while(|b| !is_word(b) && !matches!(b, b'"' | b'\'' | b'/'))
+                    .count()
+            }
+        };
+        let token = &code[at..at + len];
+        at += len;
+        if let Some(name) = sized_type(token) {
+            out.push_str(name);
+        } else if token == "undefined" && code[at..].trim_start().starts_with('*') {
+            // On its own it can also mean "nothing known", such as a return type.
+            out.push_str("_BYTE");
+        } else if let Some(name) = raw_global(token) {
+            out.push_str(&name);
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
 }
 
 /// Whether the left side of `name+0x10` names a module, so the number is an RVA.
@@ -1003,8 +1092,8 @@ impl DirectAnalysis {
                     "function": func.name,
                     "address": hex_num(va),
                     "rva": hex_num(rva),
-                    "signature": func.signature,
-                    "pseudocode": func.pseudo_c.unwrap_or_default(),
+                    "signature": func.signature.as_deref().map(readable_c),
+                    "pseudocode": readable_c(func.pseudo_c.as_deref().unwrap_or_default()),
                 }))
             }
             "assembly" => {
@@ -1928,6 +2017,100 @@ mod tests {
         assert!(other["procedures"][0].get("va").is_none(), "{other}");
     }
 
+    /// Counts Ghidra-only notation: what a reader has to know Ghidra to understand.
+    fn noise(code: &str) -> usize {
+        code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|w| w.starts_with("undefined") || w.contains("Ram0"))
+            .count()
+    }
+
+    #[test]
+    fn pseudocode_drops_ghidra_only_notation() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("game.exe");
+        std::fs::write(&exe, tiny_pe(false)).unwrap();
+        let headless = dir.path().join("unused.bat");
+        std::fs::write(&headless, "").unwrap();
+        // As Ghidra 12.2 prints a 16-byte copy into a global split in two.
+        let before = "undefined8 FUN_140001020(undefined4 *param_1)\n\n{\n  undefined1 local_18 [16];\n  \n  _DAT_140002d80 = *(undefined8 *)param_1;\n  uRam0000000140002d88 = *(undefined8 *)(param_1 + 2);\n  PTR_vftable_140002000 = (undefined *)Entity::vftable;\n  return 0;\n}\n";
+        let after = "_QWORD FUN_140001020(_DWORD *param_1)\n\n{\n  _BYTE local_18 [16];\n  \n  _DAT_140002d80 = *(_QWORD *)param_1;\n  DAT_140002d88 = *(_QWORD *)(param_1 + 2);\n  PTR_vftable_140002000 = (_BYTE *)Entity::vftable;\n  return 0;\n}\n";
+        let function = json!({
+            "name": "FUN_140001020", "entry_rva": 0x1020, "end_rva": 0x1030,
+            "signature": "undefined8 FUN_140001020(undefined4 *param_1)",
+            "pseudo_c": before,
+        });
+        let engine = with_cached_index(dir.path(), &exe, headless, json!([function]));
+        let sha = makingrest_wbcore::BinaryId::of_file(&exe).unwrap().0;
+        let cached = dir.path().join("cache/ghidra-v2").join(sha);
+        std::fs::create_dir_all(cached.join("functions")).unwrap();
+        std::fs::write(
+            cached.join("functions/0000000000001020.json"),
+            json!({"functions": [function]}).to_string(),
+        )
+        .unwrap();
+        let out = engine
+            .decompile(&miss_request(&exe, 0x1020, "pseudocode"), &never)
+            .unwrap();
+        assert_eq!(out["pseudocode"], after);
+        assert_eq!(out["signature"], "_QWORD FUN_140001020(_DWORD *param_1)");
+        assert_eq!((noise(before), noise(after)), (7, 0));
+    }
+
+    #[test]
+    fn readable_c_only_touches_whole_type_and_address_words() {
+        for same in [
+            // Text the program holds, and Ghidra's comments.
+            r#"puts("undefined8 \" undefined4 é uRam00401000");"#,
+            "c = '\"'; /* undefined4 */ d = '\\''; // undefined4",
+            // Sizes without a C word, other identifiers, and a return type nobody knows.
+            "undefined7 extraout_var; undefined5 a; my_undefined4 b; undefined8_t c;",
+            "undefined FUN_00401000(void)",
+            "DiskRam00401000 = uRam0040; Ram00401000 = uRam0040100g0040100g;",
+            "/* unterminated",
+            "\"unterminated \\",
+        ] {
+            assert_eq!(readable_c(same), same);
+        }
+        for (from, to) in [
+            ("undefined **p;undefined16 v;", "_BYTE **p;_OWORD v;"),
+            (
+                "(undefined1 (*) [16])\"undefined1\"",
+                "(_BYTE (*) [16])\"undefined1\"",
+            ),
+            (
+                "pcRam00401000 = a / undefined2;",
+                "DAT_00401000 = a / _WORD;",
+            ),
+            ("é/*é*/undefined4 'é'", "é/*é*/_DWORD 'é'"),
+        ] {
+            assert_eq!(readable_c(from), to);
+        }
+    }
+
+    #[test]
+    fn a_method_resolves_without_its_class_only_when_one_class_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("game.exe");
+        std::fs::write(&exe, tiny_pe(false)).unwrap();
+        let pe = PeFile::open(&exe).unwrap();
+        let index: GhidraIndex = serde_json::from_value(json!({
+            "cache_version": makingrest_static::ghidra::GHIDRA_CACHE_VERSION,
+            "functions": [
+                {"name": "Entity::vfunc_0", "entry_rva": 0x1000, "callees": []},
+                {"name": "Player::vfunc_0", "entry_rva": 0x1010, "callees": []},
+                {"name": "game::Player::Respawn", "entry_rva": 0x1020, "callees": []},
+            ],
+        }))
+        .unwrap();
+        let resolve = |name| resolve_target_rva(&pe, &exe, name, Some(&index));
+        assert_eq!(resolve("Player::vfunc_0"), Ok(0x1010));
+        assert_eq!(resolve("Respawn"), Ok(0x1020));
+        assert_eq!(resolve("Player::Respawn"), Ok(0x1020));
+        assert!(resolve("spawn").is_err());
+        let err = resolve("vfunc_0").unwrap_err();
+        assert!(err.contains("Entity::vfunc_0"), "{err}");
+        assert!(err.contains("Player::vfunc_0"), "{err}");
+    }
     #[test]
     fn callers_and_references_are_in_address_order_before_the_limit() {
         let dir = tempfile::tempdir().unwrap();

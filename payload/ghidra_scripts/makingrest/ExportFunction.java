@@ -1,14 +1,18 @@
 // Export one function (at or containing the target RVA) as JSON for `re_decompile`.
 // Args: <rva> <out.json>
 import ghidra.app.decompiler.DecompInterface;
+import ghidra.app.decompiler.DecompileOptions;
 import ghidra.app.decompiler.DecompileResults;
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.listing.FunctionManager;
+import ghidra.program.model.listing.Library;
+import ghidra.program.model.symbol.Namespace;
 import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.ReferenceIterator;
+import ghidra.program.model.symbol.SourceType;
 import java.io.FileWriter;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -34,6 +38,22 @@ public class ExportFunction extends GhidraScript {
         return b.toString();
     }
 
+    /** The name as pseudocode prints it: with its classes, without the DLL of an import. */
+    private static String qualified(Function f) {
+        StringBuilder name = new StringBuilder(f.getName());
+        // A jump to a method takes the method's name, which must keep meaning the method.
+        // Imports have no body here, so their jumps stand for them.
+        if (f.isThunk() && f.getSymbol().getSource() == SourceType.DEFAULT
+                && !f.getThunkedFunction(true).isExternal() && name.indexOf("thunk_") != 0) {
+            name.insert(0, "thunk_");
+        }
+        Namespace scope = f.getParentNamespace();
+        while (scope != null && !scope.isGlobal() && !(scope instanceof Library)) {
+            name.insert(0, scope.getName() + "::");
+            scope = scope.getParentNamespace();
+        }
+        return name.toString();
+    }
     private static class Named {
         long rva;
         String name;
@@ -78,12 +98,24 @@ public class ExportFunction extends GhidraScript {
                 end = entry + 1;
             }
             DecompInterface ifc = new DecompInterface();
+            // Without this a call to a sibling method prints a bare name that names nothing.
+            DecompileOptions options = new DecompileOptions();
+            options.grabFromProgram(currentProgram);
+            options.setNamespaceStrategy(DecompileOptions.NamespaceStrategy.All);
+            ifc.setOptions(options);
             ifc.openProgram(currentProgram);
             String body = "";
+            // The listing says `undefined` for whatever analysis did not settle, even when the
+            // decompiler works it out, so its own prototype is preferred.
+            String signature = f.getSignature().toString();
             try {
                 DecompileResults res = ifc.decompileFunction(f, 60, monitor);
                 if (res != null && res.decompileCompleted() && res.getDecompiledFunction() != null) {
                     body = res.getDecompiledFunction().getC();
+                    String prototype = res.getDecompiledFunction().getSignature();
+                    if (prototype != null && !prototype.trim().isEmpty()) {
+                        signature = prototype.trim().replaceAll(";$", "");
+                    }
                 }
             } finally {
                 ifc.dispose();
@@ -94,7 +126,7 @@ public class ExportFunction extends GhidraScript {
                 if (callees.size() >= REF_CAP) break;
                 Address entryPoint = c.getEntryPoint();
                 if (!entryPoint.getAddressSpace().equals(base.getAddressSpace())) continue;
-                callees.add(new Named(entryPoint.subtract(base), c.getName()));
+                callees.add(new Named(entryPoint.subtract(base), qualified(c)));
             }
             Collections.sort(callees, new Comparator<Named>() {
                 @Override
@@ -111,7 +143,7 @@ public class ExportFunction extends GhidraScript {
                 if (!callers.contains(from)) {
                     callers.add(from);
                     Function caller = fm.getFunctionContaining(fromAddress);
-                    callerNames.add(new Named(from, caller == null ? "" : caller.getName()));
+                    callerNames.add(new Named(from, caller == null ? "" : qualified(caller)));
                 }
             }
             Collections.sort(callerNames, new Comparator<Named>() {
@@ -121,10 +153,10 @@ public class ExportFunction extends GhidraScript {
             callers.clear();
             for (Named n : callerNames) callers.add(n.rva);
 
-            sb.append("{\"name\":\"").append(esc(f.getName())).append("\"");
+            sb.append("{\"name\":\"").append(esc(qualified(f))).append("\"");
             sb.append(",\"entry_rva\":").append(entry);
             sb.append(",\"end_rva\":").append(end);
-            sb.append(",\"signature\":\"").append(esc(f.getSignature().toString())).append("\"");
+            sb.append(",\"signature\":\"").append(esc(signature)).append("\"");
             sb.append(",\"pseudo_c\":\"").append(esc(body)).append("\"");
             appendNamed(sb, "callees", callees);
             appendNamed(sb, "callers", callerNames);
