@@ -7,7 +7,6 @@
 // makes up for it in a project from when there were fewer databases, or none. Then it takes
 // back the names they do not prove.
 // Whatever had a name from the program itself is never touched.
-import ghidra.app.cmd.function.DecompilerParameterIdCmd;
 import ghidra.app.cmd.label.DemanglerCmd;
 import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
 import ghidra.app.script.GhidraScript;
@@ -20,6 +19,7 @@ import ghidra.feature.fid.db.FidFile;
 import ghidra.feature.fid.db.FidFileManager;
 import ghidra.feature.fid.db.FidProgramID;
 import ghidra.feature.fid.db.FidQueryService;
+import ghidra.feature.fid.db.FunctionRecord;
 import ghidra.feature.fid.db.LibraryRecord;
 import ghidra.feature.fid.plugin.HashLookupListMode;
 import ghidra.feature.fid.service.FidMatch;
@@ -271,8 +271,18 @@ class RuntimeFunctions {
                 if (result.matches.size() < 2 || f.getSymbol().getSource() != SourceType.ANALYSIS
                     || bookmarks.getBookmark(at, BookmarkType.ANALYSIS, MATCHED) == null) continue;
                 if (plain.size() > 1) {
-                    // The same method of several classes is called by its own name alone.
-                    if (plain.stream().map(path -> path.get(path.size() - 1)).distinct().count() > 1) ambiguous.add(f);
+                    // The same method of several classes is called by its own name alone. Ghidra
+                    // prefers those whose callees it knows, but for another method that is the
+                    // same to the last constant, these can be unknown for any reason.
+                    Set<String> methods = new HashSet<>();
+                    for (List<String> path : plain) methods.add(path.get(path.size() - 1));
+                    for (FunctionRecord other : query.findFunctionsByFullHash(result.hashQuad.getFullHash())) {
+                        if (other.getSpecificHash() != result.hashQuad.getSpecificHash()) continue;
+                        String name = other.getName();
+                        DemangledObject cpp = isGnu(name) ? NameVersions.demangle(program, withoutPrefix(name)) : null;
+                        methods.add(cpp == null ? name : withoutTypes(cpp).getLast());
+                    }
+                    if (methods.size() > 1) ambiguous.add(f);
                     continue;
                 }
                 for (Symbol s : program.getSymbolTable().getSymbols(at)) {
@@ -470,7 +480,6 @@ class RuntimeFunctions {
             if (f.getSignatureSource() == SourceType.DEFAULT) entries.add(f.getEntryPoint());
         }
         if (entries.isEmpty()) return;
-        new DecompilerParameterIdCmd("Runtime", entries, SourceType.ANALYSIS, true, false, 30)
-            .applyTo(program, script.getMonitor());
+        OneWorker.commitParameters("Runtime", entries, program, script.getMonitor());
     }
 }

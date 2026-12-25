@@ -63,6 +63,8 @@ public class ExportFunctions extends GhidraScript {
     public void run() throws Exception {
         String[] args = getScriptArgs();
         if (args.length > 1 && args[1].equals("name-methods")) {
+            // What these change is analyzed again, also in a project from an earlier run.
+            OneWorker.limitAnalysis(this);
             try {
                 new RuntimeFunctions(this).recover(false);
             } catch (CancelledException e) {
@@ -101,7 +103,7 @@ public class ExportFunctions extends GhidraScript {
                 return a.getEntryPoint().compareTo(b.getEntryPoint());
             }
         });
-        StringBuilder sb = new StringBuilder("{\"cache_version\":10,\"functions\":[");
+        StringBuilder sb = new StringBuilder("{\"cache_version\":11,\"functions\":[");
         boolean firstFn = true;
         for (Function f : functions) {
             long entry = rva(base, f.getEntryPoint());

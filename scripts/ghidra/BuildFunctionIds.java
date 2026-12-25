@@ -1,6 +1,7 @@
 // Makes a function ID database for the payload out of static libraries of Visual C++ or MinGW.
 // Args: <function ID data folder of Ghidra> <name> <x64 or x86> <list>
-// The list is a file with the path of a library on each line. The database goes next to it, as
+// The list is a file with the path of a library on each line, or of a single object. Libraries
+// of several versions share what is the same in them. The database goes next to the list, as
 // Ghidra does not write to one in its own folder.
 // `build-payload.ps1` runs it for the Visual Studio that the sysroot is from, which is newer
 // than any database of Ghidra, and for MinGW, of which Ghidra has none. A name that starts
@@ -85,6 +86,7 @@ public class BuildFunctionIds extends GhidraScript {
         "_ZNSt8ios_baseC2Ev"};
 
     private final FidService service = new FidService();
+    private final Set<ByteBuffer> known = new HashSet<>();
     private FidQueryService shipped;
     private String language;
     private boolean gnu;
@@ -110,8 +112,7 @@ public class BuildFunctionIds extends GhidraScript {
     }
 
     /** An object file of a library, which is only imported when the program in it is asked for. */
-    private DomainFile object(String library, CoffArchiveMemberHeader member, byte[] bytes) {
-        String path = "/" + library + "/" + member.getName().replace('\\', '/') + "@" + member.getPayloadOffset();
+    private DomainFile object(String path, byte[] bytes) {
         return (DomainFile) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {DomainFile.class},
             (self, method, args) -> switch (method.getName()) {
                 case "getDomainObject" -> analyzed((DomainFile) self, bytes, args[0]);
@@ -213,24 +214,36 @@ public class BuildFunctionIds extends GhidraScript {
 
     private List<DomainFile> objects(File library) throws Exception {
         List<DomainFile> found = new ArrayList<>();
+        boolean usable = false;
         try (ByteProvider provider = new FileByteProvider(library, null, AccessMode.READ)) {
-            if (!CoffArchiveHeader.isMatch(provider)) throw new IOException(library + " is not a library");
+            if (!CoffArchiveHeader.isMatch(provider)) {
+                add(found, "/" + library.getName(), Files.readAllBytes(library.toPath()));
+                if (found.isEmpty()) throw new IOException(library + " is not a library or an object");
+                return found;
+            }
             Set<Long> seen = new HashSet<>();
             for (CoffArchiveMemberHeader member : CoffArchiveHeader.read(provider, monitor).getArchiveMemberHeaders()) {
                 if (!member.isCOFF() || !seen.add(member.getPayloadOffset())) continue;
-                byte[] bytes = provider.readBytes(member.getPayloadOffset(), member.getSize());
-                try (ByteProvider content = new ByteArrayProvider(bytes)) {
-                    if (loader(content) == null) {
-                        skipped++;
-                        continue;
-                    }
-                }
-                if (gnu) labelSections(bytes);
-                found.add(object(library.getName(), member, bytes));
+                String name = member.getName().replace('\\', '/') + "@" + member.getPayloadOffset();
+                usable |= add(found, "/" + library.getName() + "/" + name,
+                    provider.readBytes(member.getPayloadOffset(), member.getSize()));
             }
         }
-        if (found.isEmpty()) throw new IOException(library + " has no objects");
+        if (!usable) throw new IOException(library + " has no objects");
         return found;
+    }
+
+    /** Whether it is an object to go by. One that is in another library as well is not added. */
+    private boolean add(List<DomainFile> found, String path, byte[] bytes) throws Exception {
+        try (ByteProvider content = new ByteArrayProvider(bytes)) {
+            if (loader(content) == null) {
+                skipped++;
+                return false;
+            }
+        }
+        if (gnu) labelSections(bytes);
+        if (known.add(ByteBuffer.wrap(bytes))) found.add(object(path, bytes));
+        return true;
     }
 
     /** Whether the library itself gives the function its name, and not Ghidra. */

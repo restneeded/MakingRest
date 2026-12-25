@@ -5,7 +5,6 @@
 // The names are written into the project, where a wrong one is worse than none. So anything
 // with less evidence, or with evidence for two answers, keeps its `FUN_` name.
 import ghidra.app.cmd.function.ApplyFunctionSignatureCmd;
-import ghidra.app.cmd.function.DecompilerParameterIdCmd;
 import ghidra.app.cmd.function.FunctionRenameOption;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileResults;
@@ -512,8 +511,7 @@ class NameFunctions {
             entries.add(f.getEntryPoint());
         }
         if (entries.isEmpty()) return;
-        new DecompilerParameterIdCmd("Constructors", entries, SourceType.ANALYSIS,
-            true, false, 30).applyTo(program, script.getMonitor());
+        OneWorker.commitParameters("Constructors", entries, program, script.getMonitor());
     }
 
     private void findConstructors(Collection<Function> in, Register self, Map<Address, Construction> found,

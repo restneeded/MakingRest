@@ -284,12 +284,15 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
 
 # Ghidra's function ID databases name the Visual C++ runtime inside a program. They end with
 # 2019, so one for the Visual Studio of the sysroot is made of its static libraries. There is
-# none for MinGW, so those are made of the libraries that Rust distributes for its GNU target:
-# those of mingw-builds, for both architectures, in small archives that stay available. Each
-# is for the GCC that Rust used at the time, as another one compiles most functions to other
-# code. Only hashes and names of the functions end up in the payload. Making the databases
-# takes minutes and is cached. Then only the release libraries are kept. Both take the
-# extracted Ghidra and JDK.
+# none for MinGW, so those are made of its libraries. Another GCC compiles most functions to
+# other code, and so does the same one with other options, so there are several:
+# - Up to 14 those of mingw-builds, which Rust distributes for its GNU target in small archives.
+# - For 15 and 16 those of MSYS2, which deletes old packages, but the SDK of Git for Windows is
+#   a repository with the files in them. And those of mingw-builds itself.
+# All of these stay available. Databases with the same name are one, which has a function that is
+# the same in several libraries once. Only hashes and names of the functions end up in the
+# payload. Making the databases takes minutes and is cached. Then only the release libraries are
+# kept. Both take the extracted Ghidra and JDK.
 $minGwLibraries = @(
     @{ name = 'mingw6'; arch = 'x64'; archive = 'rust-mingw-1.45.0-x86_64-pc-windows-gnu.tar.xz'; size = 4401628
        sha256 = 'b88f64ee659df98434c024d7d47659a4649fcdd41956f71077c9652f7829ba14' }
@@ -303,7 +306,70 @@ $minGwLibraries = @(
        sha256 = '2487737162915cf6f5addec5e3c472ed89e801bf163c6f6733d87806af44294e' }
     @{ name = 'mingw14'; arch = 'x86'; archive = 'rust-mingw-1.92.0-i686-pc-windows-gnu.tar.xz'; size = 5479208
        sha256 = '28b310203eeb6b9783edca5068167598bcbf6f0206a9015d19de539dfea359de' }
+    @{ name = 'mingw16'; arch = 'x64'; url = 'https://raw.githubusercontent.com/git-for-windows/git-sdk-64/a180b0a9429550f1b8154e57304536779b78f152/mingw64/lib'
+       gcc = 'gcc/x86_64-w64-mingw32/15.2.0'; sha256 = '71fd8599b4b30fa6ad464f5d3dc4278fec2d2e480098cd279c6ce3a5d470a2a3' }
+    @{ name = 'mingw16'; arch = 'x86'; url = 'https://raw.githubusercontent.com/git-for-windows/git-sdk-32/822858ae4ad19bee9b7d28be4dc2ae2f8c68ad97/mingw32/lib'
+       gcc = 'gcc/i686-w64-mingw32/15.2.0'; sha256 = 'c354d7cd061535b2131ee3381a03c89e0225b8cc74de7c7c964ca9824029a5e9' }
+    @{ name = 'mingw16'; arch = 'x64'; url = 'https://raw.githubusercontent.com/git-for-windows/git-sdk-64/66f282cf2a60c1719162b8bfd89c54592dc673a9/ucrt64/lib'
+       gcc = 'gcc/x86_64-w64-mingw32/16.2.0'; sha256 = '6d3008148fb1da0daa2b7ed5b09b5167b3ecf7e886f3618258f1c4d12065c84a' }
+    @{ name = 'mingw16'; arch = 'x86'; url = 'https://raw.githubusercontent.com/git-for-windows/git-sdk-32/1ea5a6da6ab85611dd6bdaa0c01eea68a936978f/mingw32/lib'
+       gcc = 'gcc/i686-w64-mingw32/16.2.0'; sha256 = '46e976cdca56e342cb976f9c73a09475c49720347dec37600957a521dd10f883' }
+    @{ name = 'mingw16'; arch = 'x64'; archive = 'x86_64-15.2.0-release-posix-seh-msvcrt-rt_v13-rev1.7z'; size = 103355261
+       url = 'https://github.com/niXman/mingw-builds-binaries/releases/download/15.2.0-rt_v13-rev1'
+       sha256 = 'cd21f5b1fd07ca87aa02c6c48537eb8791a441393ca03f1b88ebce53987512c1' }
+    @{ name = 'mingw16'; arch = 'x86'; archive = 'i686-15.2.0-release-posix-dwarf-msvcrt-rt_v13-rev1.7z'; size = 103657914
+       url = 'https://github.com/niXman/mingw-builds-binaries/releases/download/15.2.0-rt_v13-rev1'
+       sha256 = '5ca81788dfede89c76d0ce0b55d73aa305c1583a974c4036c238d94d00bffb37' }
+    @{ name = 'mingw16'; arch = 'x64'; archive = 'x86_64-16.2.0-release-posix-seh-ucrt-rt_v14-rev1.7z'; size = 107890935
+       url = 'https://github.com/niXman/mingw-builds-binaries/releases/download/16.2.0-rt_v14-rev1'
+       sha256 = '26788998d615856a915e1eeacb0854fce87bc608fa9a0c16f96bcbfdcf3415c0' }
+    @{ name = 'mingw16'; arch = 'x86'; archive = 'i686-16.2.0-release-posix-dwarf-ucrt-rt_v14-rev1.7z'; size = 109438620
+       url = 'https://github.com/niXman/mingw-builds-binaries/releases/download/16.2.0-rt_v14-rev1'
+       sha256 = 'f060413ae25d008797a50670b3a5c44055ab3e99af9bbe595135e29c71f9ac6a' }
 )
+$minGwFiles = 'libgcc.a', 'libgcc_eh.a', 'libstdc++.a', 'libmingw32.a', 'libmingwex.a', 'libmsvcrt.a', 'libpthread.a'
+# The archives for Rust have no startup code, and only one C runtime.
+$minGwMoreFiles = 'libucrt.a', 'crt2.o', 'dllcrt2.o'
+# The files of a commit of Git for Windows. They are pinned together, by the hash of their hashes.
+function Get-SdkLibraries($Pin) {
+    $repository, $commit = $Pin.url.Split('/')[4, 5]
+    $folder = Join-Path $Cache "$repository-$($commit.Substring(0, 12))"
+    $files = @($minGwFiles + $minGwMoreFiles | ForEach-Object { Join-Path $folder $_ })
+    foreach ($attempt in 'cached', 'downloaded') {
+        if ($attempt -eq 'downloaded') {
+            New-Item -ItemType Directory -Force $folder | Out-Null
+            foreach ($file in $files) {
+                $leaf = Split-Path -Leaf $file
+                $path = if ($leaf.StartsWith('libgcc')) { "$($Pin.gcc)/$leaf" } else { $leaf.Replace('+', '%2B') }
+                Invoke-WebRequest -Uri "$($Pin.url)/$path" -OutFile $file -UseBasicParsing
+            }
+        }
+        $hashes = @($files | ForEach-Object { Get-Sha256 $_ }) -join ','
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($hashes))).Replace('-', '')
+        if ($hash -eq $Pin.sha256) { return $files }
+    }
+    throw "the libraries of $($Pin.url) do not have the pinned hash"
+}
+function Get-ArchiveLibraries($Pin) {
+    $archive = Join-Path $Cache $Pin.archive
+    $url = if ($Pin.url) { $Pin.url } else { 'https://static.rust-lang.org/dist' }
+    if (-not (Test-DownloadCache $Pin.name $Pin $archive)) {
+        Invoke-WebRequest -Uri "$url/$($Pin.archive)" -OutFile $archive -UseBasicParsing
+        if (-not (Test-DownloadCache $Pin.name $Pin $archive)) { throw "$($Pin.archive) size or SHA-256 mismatch" }
+    }
+    $names = if ($Pin.url) { $minGwFiles + $minGwMoreFiles } else { $minGwFiles }
+    $folder = Join-Path $Cache "libraries-$($Pin.sha256.Substring(0, 12))"
+    Remove-Item -Recurse -Force $folder -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $folder | Out-Null
+    & $sevenZip -xf $archive -C $folder @($names | ForEach-Object { '--include'; "*/$_" })
+    if ($LASTEXITCODE -ne 0) { throw "tar failed to extract $archive" }
+    foreach ($name in $names) {
+        $library = @(Get-ChildItem $folder -Recurse -File | Where-Object { $_.Name -eq $name })
+        if ($library.Count -ne 1) { throw "$($Pin.archive) has no $name" }
+        $library[0].FullName
+    }
+}
 $functionIds = Join-Path $Stage 'tools\ghidra\Ghidra\Features\FunctionID\data'
 function Invoke-FunctionIdScript([string]$Script, [string[]]$Arguments, [string]$Done) {
     $project = Join-Path ([IO.Path]::GetTempPath()) ('mr-fid-' + [guid]::NewGuid())
@@ -358,22 +424,10 @@ if (Test-Path $functionIds) {
             $hashes = @($libraries | ForEach-Object { (Get-FileHash -Algorithm SHA256 $_).Hash })
             Add-FunctionIds 'vs2022' $arch $hashes { $libraries }
         }
-        foreach ($pin in $minGwLibraries) {
-            Add-FunctionIds $pin.name $pin.arch @($pin.sha256) {
-                $archive = Join-Path $Cache $pin.archive
-                if (-not (Test-DownloadCache $pin.name $pin $archive)) {
-                    Invoke-WebRequest -Uri "https://static.rust-lang.org/dist/$($pin.archive)" -OutFile $archive -UseBasicParsing
-                    if (-not (Test-DownloadCache $pin.name $pin $archive)) { throw "$($pin.archive) size or SHA-256 mismatch" }
-                }
-                $folder = Join-Path $Cache "$($pin.name)_$($pin.arch)-libraries"
-                Remove-Item -Recurse -Force $folder -ErrorAction SilentlyContinue
-                New-Item -ItemType Directory -Force $folder | Out-Null
-                & $sevenZip -xf $archive -C $folder
-                if ($LASTEXITCODE -ne 0) { throw "tar failed to extract $archive" }
-                foreach ($name in 'gcc', 'gcc_eh', 'mingw32', 'mingwex', 'msvcrt', 'pthread', 'stdc++') {
-                    $library = @(Get-ChildItem $folder -Recurse -File | Where-Object { $_.Name -eq "lib$name.a" })
-                    if ($library.Count -ne 1) { throw "$($pin.archive) has no lib$name.a" }
-                    $library[0].FullName
+        foreach ($group in $minGwLibraries | Group-Object { "$($_.name) $($_.arch)" }) {
+            Add-FunctionIds $group.Group[0].name $group.Group[0].arch @($group.Group | ForEach-Object { $_.sha256 }) {
+                foreach ($pin in $group.Group) {
+                    if ($pin.archive) { Get-ArchiveLibraries $pin } else { Get-SdkLibraries $pin }
                 }
             }
         }
