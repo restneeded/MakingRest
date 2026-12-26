@@ -1003,6 +1003,33 @@ test "code that is only close to log keeps its number" {
     assert !std.text.contains(f.pseudo_c, "log(")
 }
 
+/// `log2` of Visual C++ 14.44 as far as it is compared, without the addresses.
+priv const LOG2: str = "4883ec7848b9000000000000f07f0f297c24500f28f80f57c0f20f10c766480f7ec2488bc24823c1483bc10f858200000048b9ffffffffffff0f004885d17411488bca0f287c24504883c478e9000000004885d27950c744244001000000488d0d00000000ba1a000000"
+
+test "base 10 and base 2 logarithm, power of two and scaling that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44, as `LOG2` is. `exp2` has the function it goes to without FMA3 right after it.
+    let cases: [(str, str, str, str); 4] = [
+        ("log10", "4883ec58660f7f742420833d00000000000f85e9020000660f28d8660f28e0660f73d33466480f7ec0660ffb1d00000000660f28e8660f542d00000000660f2f2d000000000f8485020000660f28d0f30fe6f3660f57ed660f2fc50f862f020000660fdb1500000000f20f5c2500000000660f2f35000000000f84d8010000", "double log10(double _X);", "log10(param_1)"),
+        ("log2", LOG2, "double log2(double _X);", "log2(param_1)"),
+        ("exp2", "8b050000000083e0033c030f8400000000e900000000f20f114424080f28d8488b4c240841ba0000008048c1e93449bb000000000000f0ff81e1ff0700008d8137fcffff83f83f0f828c000000413bc20f833601000081f9090400007259f20f114424084c395c240875040f57c0c381f9ff0700000f8311010000f20f115c240848b800000000000000804885442408750733c9e900000000f20f115c240848b80000000000cc90c0", "double exp2(double _X);", "exp2(param_1)"),
+        ("ldexp", "48895c2410574883ec700f2974246066480f7ec04863fa0f28f048ba000000000000f07f440f294424404823c2483bc20f85a900000048b8000000000000100066480f7ec14803c148baffffffffffffff7f4885c20f847202000048b8000000000000f87fbac0ff00004823c8483bc8b9801f00007438e800000000660f6edf0f28c6f20f580500000000ba19000000", "double ldexp(double _X, int _Y);", "ldexp(param_1, param_2)"),
+    ]
+    for (name, code, prototype, call) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to log2 keeps its number" {
+    // It reports another operation: mov edx, 0x1b, not mov edx, 0x1a
+    let f = calling("", std.text.replace(LOG2, "ba1a000000", "ba1b000000"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "log2")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
