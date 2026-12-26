@@ -16,7 +16,7 @@ pub struct Prototype {
 }
 
 /// What follows `name` and a space on its line of `table`, whose lines are in order.
-priv fn entry(table: str, name: str) -> Option<str> {
+pub fn entry(table: str, name: str) -> Option<str> {
     let bytes: [u8] = std.bytes.of_str(table)
     let want: [u8] = std.bytes.of_str(name)
     let low: u64 = 0

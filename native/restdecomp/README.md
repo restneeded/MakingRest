@@ -142,6 +142,13 @@ templates stay mangled. An object on the stack is one
 variable as far as a callee that gets its address uses it at fixed offsets. Where no callee shows that, as with
 unknown imports and calls through a pointer, it can still appear as several. After `ucomiss`, `==` and `!=` do not show what happens for NaN.
 
+## Source interfaces
+
+`interfaces` names a method, as in `IDataCache::SetSize`, if all branches of the engine that the module can
+belong to have that name in its slot. A branch is out if it lacks an interface whose name is in the module. If that
+leaves none, all of them count. Modules of Source 2 get no names, as its headers are not public. The slots
+are in `source_methods.blood`, which `python tools\source_methods.py` makes from the table of the Ghidra scripts.
+
 ## Benchmark
 
 With Ghidra 12.2 on a Core Ultra 7 270K Plus. `python bench\xrefs.py RESTDECOMP BINARY` asks both

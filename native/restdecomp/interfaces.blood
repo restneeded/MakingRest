@@ -5,6 +5,8 @@
 ///
 /// A create function that only returns the address of a static object also gives the methods, if the
 /// file has the vtable of that object. Anything else a create function does leaves them unknown.
+///
+/// Their names are not in the file. They come from `source_methods.blood`, for Source 1 only.
 namespace restdecomp
 
 /// `lea r64, [rip + x]` three times, then `call` or `jmp` to the constructor.
@@ -20,6 +22,13 @@ priv const SLOT_CAP: u64 = 4096
 priv const SECTION_WRITE: u32 = 0x8000_0000
 
 @derive(Eq, Show, std.Json)
+pub struct InterfaceMethod {
+    pub rva: u64
+    /// Such as `IDataCache::SetSize`, if every branch of Source the module can belong to agrees on it.
+    pub name: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
 pub struct Interface {
     /// With its version, such as `VEngineCvar007`.
     pub name: str
@@ -27,7 +36,7 @@ pub struct Interface {
     /// The vtable at the start of the object that the create function returns, when it is known.
     pub vtable_rva: Option<u64>
     /// The methods in that vtable, in its order. A slot that leads to a direct jump has its target.
-    pub methods: Vec<u64>
+    pub methods: Vec<InterfaceMethod>
 }
 
 /// The address the four-byte value at `at` reaches, in an instruction that ends after it.
@@ -161,13 +170,105 @@ priv fn registered(bytes: [u8], pe: view binfmt.PeFile, code: [u8], base: u64, a
     let text: str = versioned_name(bytes, pe, name?)?
     if !is_constructor(bytes, pe, relative(code, base, at + REGISTER_LEN - 4)?) { return .None }
     let vtable_rva: Option<u64> = returned_vtable(bytes, pe, create_rva)
-    let methods: Vec<u64> = []
+    let methods: Vec<InterfaceMethod> = []
     if vtable_rva is .Some(table) {
         for n in 0..(vtable_end(bytes, pe, table) - table) / 8 {
-            methods.push(past_jumps(bytes, pe, code_pointer(bytes, pe, table + n * 8)?))
+            methods.push(InterfaceMethod { rva: past_jumps(bytes, pe, code_pointer(bytes, pe, table + n * 8)?), name: .None })
         }
     }
     .Some(Interface { name: text, create_rva, vtable_rva, methods })
+}
+
+/// Whether `text` is an interface that only Source 2 has. Others have a name from before, as
+/// `InputSystemVersion001`, but other methods.
+priv fn is_source_2(text: str) -> bool {
+    if !text.starts_with("SchemaSystem_") && !text.starts_with("Source2") { return false }
+    let bytes: [u8] = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        let digit: bool = c >= '0' && c <= '9'
+        let letter: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if !digit && (!letter || i + 3 >= bytes.len()) { return false }
+    }
+    true
+}
+
+/// The words of a line of `SOURCE_METHODS`.
+priv fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in line.split(" ") { out.push(word.clone()) }
+    out
+}
+
+/// The number that `text` is in base `base`, up to the first other character.
+priv fn number(text: str, base: u64) -> u64 {
+    let out: u64 = 0
+    for c in std.bytes.of_str(text) {
+        let .Some(d) = std.enc.hex_nibble(c) else { break }
+        if d.to_u64() >= base { break }
+        out = out * base + d.to_u64()
+    }
+    out
+}
+
+/// The branches of Source the module can belong to, one bit each. It gets all names of interfaces from
+/// the headers of one engine, so a branch that lacks one of them is out.
+priv fn branches_of(bytes: [u8], pe: view binfmt.PeFile) -> u64 {
+    let out: u64 = SOURCE_BRANCHES
+    for found in strings(bytes, pe, 4, "", 0xFFFF_FFFF) {
+        if found.utf16 || found.text.len() >= INTERFACE_NAME_CAP { continue }
+        if is_source_2(found.text) { return 0 }
+        if found.text.contains(" ") { continue }
+        let .Some(line) = entry(SOURCE_METHODS, found.text) else { continue }
+        let have: u64 = 0
+        let all: Vec<str> = words(line)
+        for i in 1..all.len() { if all[i - 1] == "|" { have |= number(all[i], 16) } }
+        out &= have
+    }
+    // A branch that is not in the table, so it could be like any of them.
+    if out == 0 { SOURCE_BRANCHES } else { out }
+}
+
+/// Names the methods of `of` that all of `branches` agree on.
+priv fn name_methods(mut of: Interface, branches: u64) {
+    let .Some(line) = entry(SOURCE_METHODS, of.name) else { return }
+    let all: Vec<str> = words(line)
+    let first: Vec<str> = []
+    let agreed: Vec<str> = []
+    let seen: bool = false
+    let at: u64 = 1
+    while at + 1 < all.len() {
+        // `|`, the branches, and the slots up to the next `|`.
+        let among: u64 = number(all[at + 1], 16)
+        at += 2
+        let slots: Vec<str> = []
+        while at < all.len() && all[at] != "|" {
+            if all[at].starts_with("*") {
+                let plus: u64 = std.text.find(all[at], "+") ?? return
+                let from: u64 = number(all[at][1..plus], 10)
+                for n in from..from + number(all[at][plus + 1..], 10) { slots.push(first[n].clone()) }
+            } else {
+                slots.push(all[at].clone())
+            }
+            at += 1
+        }
+        if first.len() == 0 { for s in slots { first.push(s.clone()) } }
+        if (among & branches) == 0 { continue }
+        if !seen {
+            seen = true
+            agreed = slots
+            continue
+        }
+        // Beyond the end of the shorter one they disagree too.
+        agreed.truncate(slots.len())
+        for n in 0..agreed.len() { if agreed[n] != slots[n] { agreed[n] = "-" } }
+    }
+    for n in 0..std.num.min(agreed.len(), of.methods.len()) {
+        if agreed[n] == "-" { continue }
+        let class: str = all[0].clone()
+        let name: str = if agreed[n] == "destructor" { "~$class" } else { agreed[n].clone() }
+        of.methods[n].name = .Some("$class::$name")
+    }
 }
 
 /// Every interface the module registers, in the order of the code that does.
@@ -187,6 +288,12 @@ pub fn interfaces(bytes: [u8], pe: view binfmt.PeFile) -> Vec<Interface> {
                 at = start + REGISTER_LEN
             }
         }
+    }
+    let known: bool = false
+    for i in out { if i.methods.len() > 0 { known = true } }
+    if known {
+        let branches: u64 = branches_of(bytes, pe)
+        for n in 0..out.len() { name_methods(mut out[n], branches) }
     }
     out
 }

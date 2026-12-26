@@ -2372,8 +2372,28 @@ test "a Source interface has the methods of the object its create function retur
     let image = with_interface_object()
     let pe = open_image(image)?
     assert interfaces(image, pe) == [Interface {
-        name: "VDataCache003", create_rva: 0x11C0, vtable_rva: .Some(0x2720), methods: [0x1000, 0x1040]
+        name: "VDataCache003", create_rva: 0x11C0, vtable_rva: .Some(0x2720), methods: [
+            InterfaceMethod { rva: 0x1000, name: .Some("IDataCache::Connect") }
+            InterfaceMethod { rva: 0x1040, name: .Some("IDataCache::Disconnect") }
+        ]
     }]
+}
+
+test "a method of a Source interface has no name if branches of the engine disagree on its slot" {
+    let image = with_interface_object()
+    put(mut image, 0x2700, "EngineTraceClient003")
+    let pe = open_image(image)?
+    // The second is `GetPointContents_Collideable`, but `GetPointContents_WorldOnly` in Left 4 Dead.
+    assert interfaces(image, pe)[0].methods == [
+        InterfaceMethod { rva: 0x1000, name: .Some("IEngineTrace::GetPointContents") }
+        InterfaceMethod { rva: 0x1040, name: .None }
+    ]
+    // Left 4 Dead has no such interface, so this module is not from there.
+    put(mut image, 0x2740, "VEngineVGui002")
+    assert interfaces(image, pe)[0].methods[1].name == .Some("IEngineTrace::GetPointContents_Collideable")
+    // Source 2 kept some names, but not the methods.
+    put(mut image, 0x2740, "SchemaSystem_001")
+    assert interfaces(image, pe)[0].methods[0].name == .None
 }
 
 test "a Source interface whose create function reads a pointer has no known methods" {
