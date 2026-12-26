@@ -396,6 +396,39 @@ test "code that is only close to a heap routine keeps its number" {
     assert !std.text.contains(f.pseudo_c, "alloc")
 }
 
+/// `wcslen` of Visual C++ 2010 and 2013.
+priv const WCSLEN: str = "488bc10fb7104883c0026685d275f4482bc148d1f848ffc8c3"
+
+test "wide string routines that are linked in have their names and prototypes" {
+    // Of Visual C++ 2010, and of 14.44 without the addresses. Only `wcscpy` is different in 2013.
+    // mov r8d, 0x20
+    let cases: [(str, str, str, str); 9] = [
+        ("wcslen(param_1)", "", WCSLEN, "size_t wcslen(const wchar_t* _String);"),
+        ("wcslen(param_1)", "", "8b05000000004c8bc183f8050f8c8b000000488bd141f6c00174110f1f44000066833a00746d4883c202ebf44533c983e11fb820000000482bc14885c94c0f45c849d1e94b8d04484c3bc074120f1f0066833a0074094883c202483bd075f149", "size_t wcslen(const wchar_t* _String);"),
+        ("wcscmp(param_1, param_2)", "", "440fb7020fb701412bc0751a482bca664585c074114883c202440fb7020fb70411412bc074e985c0790483c8ffc3b90100000085c00f4fc1c3", "int wcscmp(const wchar_t* _String1, const wchar_t* _String2);"),
+        ("wcscmp(param_1, param_2)", "", "4c8bc10fb70a410fb7002bc175194c2bc26685c974110fb74a024883c202410fb704102bc174ea8bc8c1e81ff7d9c1e91f2bc88bc1c3", "int wcscmp(const wchar_t* _String1, const wchar_t* _String2);"),
+        ("wcsncmp(param_1, param_2, 0x20)", "41b820000000", "4d85c0751833c0c30fb7016685c07412663b02750d4883c1024883c20249ffc875e60fb7010fb70a2bc1c3", "int wcsncmp(const wchar_t* _String1, const wchar_t* _String2, size_t _MaxCount);"),
+        ("wcsncmp(param_1, param_2, 0x20)", "41b820000000", "4d85c0750333c0c34983e801741d66900fb7016685c07413663b02750e4883c1024883c2024983e80175e50fb7010fb70a2bc1c3", "int wcsncmp(const wchar_t* _String1, const wchar_t* _String2, size_t _MaxCount);"),
+        ("wcscpy(param_1, param_2)", "", "4c8bc14c2bc20fb70266418904104883c2026685c075ef488bc1c3", "wchar_t* wcscpy(wchar_t* _Destination, const wchar_t* _Source);"),
+        ("wcscpy(param_1, param_2)", "", "4c8bc14c2bc20fb7026641890410488d52026685c075ef488bc1c3", "wchar_t* wcscpy(wchar_t* _Destination, const wchar_t* _Source);"),
+        ("wcscpy(param_1, param_2)", "", "48895c2408574883ec20488bf9488bda488bcae800000000488bd3488bcf4c8d044502000000e800000000488b5c2430488bc74883c4205fc3", "wchar_t* wcscpy(wchar_t* _Destination, const wchar_t* _Source);"),
+    ]
+    for (call, before, code, prototype) in cases {
+        let f = calling(before, code)?
+        assert f.callees == [0x1200] && f.calls.len() == 1 && !f.calls[0].is_import
+        assert call.starts_with("${f.calls[0].name}(")
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to a wide string routine keeps its number" {
+    // wcslen without dec rax, so it also counts the zero at the end
+    let f = calling("", std.text.replace(WCSLEN, "48ffc8", ""))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "wcs")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"

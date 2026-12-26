@@ -42,7 +42,8 @@ vcruntime_string.h eh.h rtcapi.h crtdbg.h
 # These do not go with the others.
 APART = "windows.h winternl.h".split()
 
-# What Visual C++ calls by itself. No header has all of these. `strcpy` is only declared through a macro.
+# What Visual C++ calls by itself. No header has all of these. `strcpy` and `wcscpy` are only
+# declared through a macro.
 EXTRA = """
 void _CxxThrowException(void* pExceptionObject, void* pThrowInfo);
 int __CxxFrameHandler3(void* record, void* frame, void* context, void* dispatch);
@@ -69,6 +70,7 @@ void __ExceptionPtrCurrentException(void* ptr);
 void __ExceptionPtrRethrow(const void* ptr);
 void _purecall(void);
 char* strcpy(char* _Destination, const char* _Source);
+wchar_t* wcscpy(wchar_t* _Destination, const wchar_t* _Source);
 """
 
 START = """
