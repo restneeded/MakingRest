@@ -1,7 +1,7 @@
 /// Pseudocode for the simplest 32-bit x86 functions: code that works on numbers in registers and in its
 /// own stack slots, and on cdecl integer parameters, and returns. What it computes is known here, so the
 /// C is its result, after the direct calls it makes to cdecl functions on integers, `double` and `float`, and to stdcall ones
-/// of Windows on integers, pointers, `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
+/// of Windows on integers, pointers, `double` and `float`, or of the file on `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
 /// from it, and an argument of 8 bytes is made from the two numbers on the stack. A `double` of an import
 /// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
@@ -244,6 +244,8 @@ priv struct Machine {
     loops: u64
     /// The type it returns, or nothing when it returns none, once a return was read.
     returns: Option<str>
+    /// How many bytes of parameters every return so far removes, as stdcall ones do, and the last of these returns.
+    removes: Option<(i64, u64)>
     /// The prototypes of the imports that are called.
     declared: Vec<str>
     /// The instruction being read.
@@ -1865,7 +1867,25 @@ priv fn Machine.signature(m: Machine) -> Option<Callee> {
         if m.doubles.contains(k) { continue }
         casts.push(if m.doubles.contains(k + 1) { "double" } else if m.floats.contains(k + 1) { "float" } else { "" })
     }
-    .Some(Callee { casts, returns: true, pointer: false, real: kind == "double", single: kind == "float", cleans: false, declared: "" })
+    .Some(Callee { casts, returns: true, pointer: false, real: kind == "double", single: kind == "float", cleans: m.removed() != 0, declared: "" })
+}
+
+/// How many bytes of parameters the function removes when it returns.
+priv fn Machine.removed(m: Machine) -> i64 {
+    if m.removes is .Some((size, _)) { size } else { 0 }
+}
+
+/// Whether the function is a stdcall one that is read here: it removes exactly the parameters that it reads, each a `double` or
+/// a `float`, and returns one of these in `ST(0)`.
+priv fn Machine.is_stdcall(m: Machine) -> bool {
+    let kind: str = m.returns.clone() ?? ""
+    if !(kind is "double" | "float") || m.removed() != m.params.len().to_i64() * 4 { return false }
+    for k in 0..m.params.len() {
+        // The second half of a `double`.
+        if m.doubles.contains(k) { continue }
+        if !m.doubles.contains(k + 1) && !m.floats.contains(k + 1) { return false }
+    }
+    true
 }
 
 /// How the known function at `starts[index]` is called, if it can be read and has a signature for that.
@@ -2292,7 +2312,10 @@ priv fn Machine.whole(m: Machine) -> Option<Half> fails { BadImage } {
 
 /// A return, whose value every path has or none.
 priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
-    if last.a is .Imm { value, .. } { if value != 0 { fail m.refuse("a return that removes parameters") } }
+    let size: i64 = if last.a is .Imm { value, .. } { value } else { 0 }
+    if m.removes is .Some((before, _)) { if before != size { fail m.refuse("a return that removes parameters") } }
+    // Whether these are all its parameters is only known at the end.
+    m.removes = .Some((size, m.rva))
     if m.regs[ESP] != .Stack(0) { fail m.refuse("a return with an unbalanced stack") }
     // ebx, ebp, esi and edi belong to the caller.
     for r in [3u64, 5, 6, 7] { if m.regs[r] != .Entry(r) { fail m.refuse("a return with a changed ${reg_name(r.to_u8(), 4, false)}") } }
@@ -2748,10 +2771,17 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
             fail m.refuse("a parameter that is a pointer and also a number")
         }
     }
+    if m.removes is .Some((size, rva)) {
+        if size != 0 && !m.is_stdcall() {
+            m.rva = rva
+            fail m.refuse("a return that removes parameters")
+        }
+    }
+    let convention: str = if m.removed() != 0 { "__stdcall " } else { "" }
     let names: str = ""
     for k in 1..used.len() { if used[k] { names.push("    ${m.vars[k - 1]} var_$k;\n") } }
     if names.len() > 0 { names.push("\n") }
-    "$before${if kind == "" { "void" } else { kind }} $name(${m.parameters()}) {\n$names${m.placed(std.text.replace(body, "#param_", "param_"))}}\n"
+    "$before${if kind == "" { "void" } else { kind }} $convention$name(${m.parameters()}) {\n$names${m.placed(std.text.replace(body, "#param_", "param_"))}}\n"
 }
 
 priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns: [Insn], span: Span) -> Cfg {
@@ -2763,7 +2793,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
         regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, calls: [], dropped: [], said: [], list: [], vars: [], nest: depth, loops: 0
-        returns: .None, declared: [], rva
+        returns: .None, removes: .None, declared: [], rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
     m

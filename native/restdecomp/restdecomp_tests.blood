@@ -2776,14 +2776,65 @@ test "a direct call in a 32-bit x86 file of a function with another floating sig
     let refused: [(str, str, str); 5] = [
         // mov eax, [esp + 4]; fld qword ptr [eax]; ret, which takes a pointer
         (code.clone(), "8b442404 dd00 c3", unknown.clone()),
-        // fld qword ptr [esp + 4]; ret 8, which is stdcall
-        (code.clone(), "dd442404 c20800", unknown.clone()),
+        // fld qword ptr [esp + 4]; ret 8, which is stdcall, so the caller removes its arguments again
+        (code.clone(), "dd442404 c20800", "a return with an unbalanced stack at rva 0x1010"),
         // fld tbyte ptr [esp + 4]; ret, which takes a `long double`
         (code, "db6c2404 c3", unknown),
         // fld qword ptr [esp + 4]; ret, with add esp, 4 after the call
         ("ff742408 ff742408 e833000000 83c404 c3", "dd442404 c3", "a return with an unbalanced stack at rva 0x1010"),
         // The same function after push 1; push 1
         ("6a01 6a01 e837000000 83c408 c3", "dd442404 c3", "a `double` argument that is not a parameter at rva 0x1004"),
+    ]
+    for r in refused {
+        assert ran(pair_x86(r.0, r.1), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"
+    }
+}
+
+test "a direct stdcall call in a 32-bit x86 file of a function with a double parameter and result has their types" {
+    // push [esp + 8]; push [esp + 8]; call 0x1040; fadd qword ptr [esp + 4]; ret 8
+    // 0x1040: fld qword ptr [esp + 4]; fmul qword ptr [esp + 4]; ret 8
+    let image = pair_x86("ff742408 ff742408 e833000000 dc442404 c20800", "dd442404 dc4c2404 c20800")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    assert f.pseudo_c == "double __stdcall Max(double param_1) {\n    double call_1 = sub_1040(param_1);\n    return call_1 + param_1;\n}\n"
+    assert f.callees == [0x1040] && f.callee_names == ["sub_1040"]
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "double __stdcall sub_1040(double param_1) {\n    return param_1 * param_1;\n}\n"
+}
+
+test "a direct stdcall call in a 32-bit x86 file of a function with float parameters and a float result has their types" {
+    // push [esp + 8]; push [esp + 8]; call 0x1040; ret 8
+    // 0x1040: fld dword ptr [esp + 4]; fsub dword ptr [esp + 8]; ret 8
+    let image = pair_x86("ff742408 ff742408 e833000000 c20800", "d9442404 d8642408 c20800")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    assert analyze_x86(whole, 0x1000, 0)?.pseudo_c == "float __stdcall Max(float param_1, float param_2) {\n    float call_1 = sub_1040(param_1, param_2);\n    return call_1;\n}\n"
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "float __stdcall sub_1040(float param_1, float param_2) {\n    return param_1 - param_2;\n}\n"
+}
+
+test "a direct stdcall call in a 32-bit x86 file with a wrong caller or a wrong cleanup is refused" {
+    // push [esp + 8]; push [esp + 8]; call 0x1040; ret
+    let code = "ff742408 ff742408 e833000000 c3"
+    let unknown = "a call of a function without a known cdecl integer prototype at rva 0x1008"
+    let refused: [(str, str, str); 9] = [
+        // fld qword ptr [esp + 4]; ret 8, with add esp, 8 after the call
+        ("ff742408 ff742408 e833000000 83c408 c3", "dd442404 c20800", "a return with an unbalanced stack at rva 0x1010"),
+        // The same function after only push [esp + 4]
+        ("ff742404 e837000000 c3", "dd442404 c20800", "a call without all its arguments at rva 0x1004"),
+        // The same function after push 1; push 1
+        ("6a01 6a01 e837000000 c3", "dd442404 c20800", "a `double` argument that is not a parameter at rva 0x1004"),
+        // The same function without its cleanup: ret
+        (code.clone(), "dd442404 c3", "a return with an unbalanced stack at rva 0x100d"),
+        // It removes half of its `double`: ret 4
+        (code.clone(), "dd442404 c20400", unknown.clone()),
+        // It removes more than it reads: ret 12
+        (code.clone(), "dd442404 c20c00", unknown.clone()),
+        // fld dword ptr [esp + 8]; ret 8, whose first parameter is not known
+        (code.clone(), "d9442408 c20800", unknown.clone()),
+        // fld dword ptr [esp + 4]; fldz; fcomip st(1); ja to ret 4; ret 8
+        (code, "d9442404 d9ee dff1 7703 c20800 c20400", unknown),
+        // The caller removes half of its own `double`: ret 4
+        ("ff742408 ff742408 e833000000 c20400", "dd442404 c20800", "a return that removes parameters at rva 0x100d"),
     ]
     for r in refused {
         assert ran(pair_x86(r.0, r.1), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"
