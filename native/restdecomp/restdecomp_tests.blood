@@ -895,6 +895,33 @@ test "code that is only close to floor keeps its number" {
     assert !std.text.contains(f.pseudo_c, "floor")
 }
 
+/// `sqrt` of Visual C++ 14.44 without the addresses.
+priv const SQRT: str = "4883ec580f28d048b9000000000000f07f0f57c0f20f10c266480f7ec2488bc24823c1483bc1756b48b8ffffffffffff0f004885d0740c488bca4883c458e9000000004885d2794bc744244001000000488d0d00000000ba050000000f57c0f20f1144243849b8000000000000f8fff20f11542430c744242821000000448d4afcc744242008000000e8000000004883c458c348b8ffffffffffffff7f4885d00f95c1480fbae23f0f92c084c87599f20f51c04883c458c3"
+
+test "square root, power, remainder and hypotenuse that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44 without the addresses. `pow` has the function it goes to without FMA3 right after it.
+    let cases: [(str, str, str, str); 4] = [
+        ("sqrt", SQRT, "double sqrt(double _X);", "sqrt(param_1)"),
+        ("pow", "8b050000000083e0033c030f8400000000e90000000048895c24185556574881ecb0000000f20f118424d00000004533db488b9c24d00000000f28d048c1eb34458bd3f20f118c24d000000048bd0000000000000080488bbc24d000000066480f7eca48c1ef348d43ff440f29642440f20f118424d8", "double pow(double _X, double _Y);", "pow(param_1, param_2)"),
+        ("fmod", "4881ecb8000000660f7f742450660f7f7c246066490f7ec066490f7ec94c8b1d000000004d23c34d23cb4c8b15000000004d3bca0f8f560200004d3bc20f8f5d0200000f84e70100004983f9000f842d0200004d3bc10f84b401000066490f7ec066490f7ec9", "double fmod(double _X, double _Y);", "fmod(param_1, param_2)"),
+        ("hypot", "4883ec5848b8ffffffffffffff7f0f28e10f57c90f57dbf20f10ccf20f10d866480f7eca66490f7ed84823d04c23c0488bca4d8bc848c1e93448b8ffffffffffff0f0049c1e9344981f9ff0700000f84810100004881f9ff0700000f8482010000418bc14533d22bc166490f6ed066480f6eda", "double hypot(double _X, double _Y);", "hypot(param_1, param_2)"),
+    ]
+    for (name, code, prototype, call) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to sqrt keeps its number" {
+    // addsd xmm0, xmm0 where sqrt has sqrtsd xmm0, xmm0
+    let f = calling("", std.text.replace(SQRT, "f20f51c0", "f20f58c0"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "sqrt")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
