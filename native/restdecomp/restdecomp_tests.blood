@@ -4534,6 +4534,99 @@ test "a movss at an index from a pointer parameter in a 32-bit x86 file is refus
         == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x1008 is not supported"
 }
 
+test "nested scalar SSE arithmetic in a 32-bit x86 file reads float and double operands through pointer parameters" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; movss xmm1, [ecx]; addss xmm1, [ecx + 4]; sqrtss xmm2, [ecx + 8]; mulss xmm1, xmm2;
+    // minss xmm1, [ecx + 12]; movss [ecx], xmm1; movsd xmm1, [edx]; subsd xmm1, [edx + 8]; divsd xmm1, [edx + 16];
+    // maxsd xmm1, [edx + 24]; sqrtsd xmm2, [edx + 32]; addsd xmm1, xmm2; movsd [edx], xmm1; ret
+    let floats = "f30f1009 f30f584904 f30f515108 f30f59ca f30f5d490c f30f1109"
+    let doubles = "f20f100a f20f5c4a08 f20f5e4a10 f20f5f4a18 f20f515220 f20f58ca f20f110a"
+    let c: str = """
+        void Max(float* param_1, double* param_2) {
+            float var_1;
+            float var_2;
+            float var_3;
+            float var_4;
+            double var_5;
+            double var_6;
+            double var_7;
+            double var_8;
+            double var_9;
+
+            var_1 = *param_1;
+            var_2 = *(float*)((char*)param_1 + 4);
+            var_3 = *(float*)((char*)param_1 + 8);
+            var_4 = *(float*)((char*)param_1 + 12);
+            *param_1 = (var_1 + var_2) * sqrtf(var_3) < var_4 ? (var_1 + var_2) * sqrtf(var_3) : var_4;
+            var_5 = *param_2;
+            var_6 = *(double*)((char*)param_2 + 8);
+            var_7 = *(double*)((char*)param_2 + 16);
+            var_8 = *(double*)((char*)param_2 + 24);
+            var_9 = *(double*)((char*)param_2 + 32);
+            *param_2 = ((var_5 - var_6) / var_7 > var_8 ? (var_5 - var_6) / var_7 : var_8) + sqrt(var_9);
+        }
+        """
+    assert c_x86("8b4c2404 8b542408 $floats $doubles c3")?.trim() == c.trim()
+}
+
+test "scalar SSE comparisons and conversions in a 32-bit x86 file read float and double operands through pointer parameters" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; cvtss2sd xmm1, [ecx]; comisd xmm1, [edx]; jbe to the cvtsd2si; cvttss2si eax, [ecx + 4]; ret;
+    // cvtsd2si eax, [edx + 8]; ret
+    let widened: str = """
+        int Max(float* param_1, double* param_2) {
+            float var_1;
+            double var_2;
+            float var_3;
+            double var_4;
+
+            var_1 = *param_1;
+            var_2 = *param_2;
+            if ((double)var_1 > var_2) {
+                var_3 = *(float*)((char*)param_1 + 4);
+                return (int)var_3;
+            }
+            var_4 = *(double*)((char*)param_2 + 8);
+            return (int)nearbyint(var_4);
+        }
+        """
+    assert c_x86("8b4c2404 8b542408 f30f5a09 660f2f0a 7606 f30f2c4104 c3 f20f2d4208 c3")?.trim() == widened.trim()
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; movss xmm1, [ecx]; ucomiss xmm1, [ecx + 4]; jbe to the cvtss2si; cvtsd2ss xmm2, [edx];
+    // movss [ecx], xmm2; cvttsd2si eax, [edx + 8]; ret; cvtss2si eax, [ecx + 8]; ret
+    let narrowed: str = """
+        int Max(float* param_1, double* param_2) {
+            float var_1;
+            float var_2;
+            double var_3;
+            double var_4;
+            float var_5;
+
+            var_1 = *param_1;
+            var_2 = *(float*)((char*)param_1 + 4);
+            if (var_1 > var_2) {
+                var_3 = *param_2;
+                *param_1 = (float)var_3;
+                var_4 = *(double*)((char*)param_2 + 8);
+                return (int)var_4;
+            }
+            var_5 = *(float*)((char*)param_1 + 8);
+            return (int)nearbyintf(var_5);
+        }
+        """
+    assert c_x86("8b4c2404 8b542408 f30f1009 0f2e4904 760e f20f5a12 f30f1111 f20f2c4208 c3 f30f2d4108 c3")?.trim() == narrowed.trim()
+}
+
+test "scalar SSE arithmetic, comparisons and conversions at an index from a pointer parameter in a 32-bit x86 file are refused" {
+    // addss, subss, mulss, divss, minss, maxss, sqrtss, their sd forms, ucomiss, comiss, ucomisd, comisd, cvtss2sd and cvtsd2ss with xmm1, and
+    // cvttss2si, cvtss2si, cvttsd2si and cvtsd2si with ecx
+    for operation in [
+        "f30f58", "f30f5c", "f30f59", "f30f5e", "f30f5d", "f30f5f", "f30f51", "f20f58", "f20f5c", "f20f59", "f20f5e", "f20f5d", "f20f5f", "f20f51",
+        "0f2e", "0f2f", "660f2e", "660f2f", "f30f5a", "f20f5a", "f30f2c", "f30f2d", "f20f2c", "f20f2d",
+    ] {
+        // mov eax, [esp + 4]; mov ecx, [esp + 8]; xorps xmm1, xmm1; the operation with [eax + ecx*8 + 8]; ret
+        assert ran(coded_x86("8b442404 8b4c2408 0f57c9 ${operation}4cc808 c3"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x100b is not supported"
+    }
+}
+
 test "a branch on ucomiss or comiss in a 32-bit x86 file is an if with an else, and holds for a NaN as the code does" {
     let conditions: [(str, str); 8] = [
         ("76", "param_1 > param_2"), ("72", "param_1 >= param_2"), ("74", "param_1 < param_2 || param_1 > param_2"),
