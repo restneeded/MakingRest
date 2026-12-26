@@ -104,13 +104,13 @@ HANDLE CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
 hostent* WS2_32_52(const char* name); // gethostbyname
 ```
 
-They come from `prototypes.blood`, which has 11,743 functions. `python tools\prototypes.py` makes it
+They come from `prototypes.blood`, which has 11,744 functions. `python tools\prototypes.py` makes it
 again from the headers and import libraries of the installed Windows SDK and Visual C++. A function
 only has a prototype if its DLL belongs to Windows or the C runtime.
 
-`memcpy`, `memmove`, `memset` and `memcmp` also have their names and prototypes if they are linked into
-the file. They are known by their first bytes in Visual C++ 2010, 2013 and 14.44. These have one routine for
-`memcpy` and `memmove`, and a call of either is `memmove` here. `memcpy` is only a copy made with `__movsb`.
+`memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`, `strncmp` and `strcpy` also have
+their names and prototypes if they are linked into the file. They are known by their first bytes in
+Visual C++ 2010, 2013 and 14.44. These have one routine for `memcpy` and `memmove`, and a call of either is `memmove` here. `memcpy` is only a copy made with `__movsb`.
 No other function of the runtime is known this way.
 
 A parameter that the function itself reads or writes through is a pointer: `i32*` if all it uses is an

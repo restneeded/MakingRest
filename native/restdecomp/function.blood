@@ -123,7 +123,7 @@ pub fn scan_bounds(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<Span
 }
 
 /// What a call or jump to `target` reaches. A stub that only jumps through an import slot gets
-/// that import's name, and a memory routine of the C runtime its own.
+/// that import's name, and a routine of the C runtime in `ROUTINES` its own.
 pub fn target_name(bytes: [u8], pe: view binfmt.PeFile, names: view Names, target: u64) -> str {
     if names.exports.get_cloned(target) is .Some(name) { return name }
     if code_at(bytes, pe, target, 16) is .Some(code) {

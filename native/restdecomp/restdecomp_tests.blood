@@ -336,6 +336,37 @@ test "code that is only close to a memory routine keeps its number" {
     }
 }
 
+/// `strlen` of Visual C++ 14.44 as far as it is compared.
+priv const STRLEN: str = "488bc148f7d948a907000000740f66908a1048ffc084d2745fa80775f349b8fffefefefefefe7e49bb0001010101010181488b104d8bc84883c0084c03ca48f7d24933d14923d374e8488b50f884d2745184f6744748c1ea1084d2743984f6742f48"
+
+test "string routines that are linked in have their names and prototypes" {
+    // From the library of Visual C++ 14.44.
+    let compare: str = "482bd1f6c10774140fb6013a040a754f48ffc184c07445f6c10775ec49bb808080808080808049bafffefefefefefefe678d040a25ff0f00003df80f000077c8488b01483b040a75bf4e8d0c1048f7d04883c1084923c14985c374d433c0c3481bc0"
+    let compare_n: str = "482bd14d85c0746af7c107000000741d0fb6013a040a755d48ffc149ffc8745284c0744e48f7c10700000075e349bb808080808080808049bafffefefefefefefe8d040a25ff0f00003df80f000077c0488b01483b040a75b74883c1084983e80876"
+    let copy: str = "4c8bd9482bcaf6c207741f8a0288040a84c0740a48ffc2f6c20775efeb0c498bc3c34889040a4883c208488b0249b9fffefefefefefe7e4c03c84c8bd04983f2ff4d33d149b900010101010101814d85d174cf84c088040a745948ffc284e488240a"
+    // mov r8d, 0x20
+    let cases: [(str, str, str, str); 4] = [
+        ("strlen(param_1)", "", STRLEN, "size_t strlen(const char* _Str);"),
+        ("strcmp(param_1, param_2)", "", compare, "int strcmp(const char* _Str1, const char* _Str2);"),
+        ("strncmp(param_1, param_2, 0x20)", "41b820000000", compare_n, "int strncmp(const char* _Str1, const char* _Str2, size_t _MaxCount);"),
+        ("strcpy(param_1, param_2)", "", copy, "char* strcpy(char* _Destination, const char* _Source);"),
+    ]
+    for (call, before, code, prototype) in cases {
+        let f = calling(before, code)?
+        assert f.callees == [0x1200] && f.calls.len() == 1 && !f.calls[0].is_import
+        assert call.starts_with("${f.calls[0].name}(")
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to a string routine keeps its number" {
+    // strlen with dec rax instead of inc rax in its first loop
+    let f = calling("", std.text.replace(STRLEN, "48ffc0", "48ffc8"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "str")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
