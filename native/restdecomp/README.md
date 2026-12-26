@@ -196,7 +196,10 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   its own stack slots, and on cdecl integer parameters, which it can add, subtract, negate and multiply.
   `movsx` and `movzx` give a parameter its size and sign. Other ones are `int`, as nothing there tells
   `unsigned` apart, and one that is never read is only known when a later one is. The C has the result,
-  not the steps. A pointer, a call, a branch, other memory or any other instruction makes it fail with
-  the reason and the address. `re_decompile` does not use
+  not the steps. A direct call is a statement before it, when its arguments are such numbers and it returns
+  an `int`: either of a known function that can be read the same way, or, through a jump to its slot, of a C
+  runtime import whose prototype is known. Windows imports are `stdcall`, so they are refused. A pointer, an
+  indirect call (also one through an import's slot), a branch, other memory or any other instruction makes it
+  fail with the reason and the address. `re_decompile` does not use
   it yet, and leaves pseudocode of 32-bit code to Ghidra.
 - Encrypted code, such as a Steam-wrapped `.text` section, decodes as nonsense without a warning.

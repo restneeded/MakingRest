@@ -2639,14 +2639,60 @@ test "cdecl integer parameters of a 32-bit x86 file have types and are in the re
     assert c_x86("0fbf442404 03442408 c3")? == "int Max(short param_1, int param_2) {\n    return param_1 + param_2;\n}\n"
 }
 
+/// `coded_x86` with a function that multiplies two numbers at 0x1040, and jumps to imports of the C
+/// runtime at 0x1060, `abs`, and at 0x1070, one with only a number.
+priv fn runtime_x86(code: str) -> Vec<u8> {
+    let image: Vec<u8> = coded_x86(code)
+    // mov eax, [esp + 4]; imul eax, [esp + 8]; ret
+    put(mut image, 0x1040, bytes_of("8b442404 0faf442408 c3"))
+    // jmp [0x10002210]; jmp [0x10002214]
+    put(mut image, 0x1060, bytes_of("ff2510220010"))
+    put(mut image, 0x1070, bytes_of("ff2514220010"))
+    put(mut image, 0x2240, "msvcrt.dll")
+    put(mut image, 0x224A, [0, 0])
+    put(mut image, 0x2252, "abs")
+    put(mut image, 0x2255, [0, 0, 0, 0, 0])
+    image
+}
+
+test "direct cdecl calls on integers in a 32-bit x86 file are in the pseudocode" {
+    // push ebp; mov ebp, esp; push 3; push [ebp + 8]; call 0x1040; add esp, 8; push eax; call 0x1060;
+    // add esp, 4; add eax, [ebp + 12]; pop ebp; ret
+    let image = runtime_x86("55 8bec 6a03 ff7508 e833000000 83c408 50 e84a000000 83c404 03450c 5d c3")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    assert f.pseudo_c == "int abs(int _Number);\n\nint Max(int param_1, int param_2) {\n    int call_1 = sub_1040(param_1, 3);\n    int call_2 = abs(call_1);\n    return call_2 + param_2;\n}\n"
+    assert f.callees == [0x1040, 0x1060] && f.callee_names == ["abs", "sub_1040"] && f.calls.len() == 2
+}
+
+test "a call in a 32-bit x86 file without a known prototype or with a wrong cleanup is refused" {
+    let refused: [(str, str); 3] = [
+        // push 1; call 0x1070; add esp, 4; ret
+        ("6a01 e869000000 83c404 c3", "a call of a function without a known cdecl integer prototype at rva 0x1002"),
+        // push 1; push 2; call 0x1040; add esp, 4; ret
+        ("6a01 6a02 e837000000 83c404 c3", "a return with an unbalanced stack at rva 0x100c"),
+        // push 1; push 2; call 0x1040; add esp, 8; mov eax, ecx; ret
+        ("6a01 6a02 e837000000 83c408 8bc1 c3", "a return of an unknown value at rva 0x100e"),
+    ]
+    for r in refused {
+        assert ran(runtime_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+    // push 1; push 2; call 0x1060; add esp, 8; ret, where the import is `Beep` of Windows: stdcall.
+    let image = runtime_x86("6a01 6a02 e857000000 83c408 c3")
+    put(mut image, 0x2240, "KERNEL32.dll")
+    put(mut image, 0x2252, "Beep")
+    assert ran(image, ["function", "Max"]).contains("without a known cdecl integer prototype at rva 0x1004")
+}
+
 test "a 32-bit x86 function that is not simple is refused with the reason" {
     let refused: [(str, str); 7] = [
         // call 0x1040; ret
-        ("e83b000000 c3", "a call at rva 0x1000"),
+        ("e83b000000 c3", "a call of a function without a known cdecl integer prototype at rva 0x1000"),
         // xor eax, eax; je 0x1005; inc eax; ret
         ("33c0 7401 40 c3", "a branch at rva 0x1002"),
         // mov eax, [esp + 4]; mov eax, [eax]; ret
-        ("8b442404 8b00 c3", "a parameter used as a pointer at rva 0x1004"),
+        ("8b442404 8b00 c3", "a value used as a pointer at rva 0x1004"),
         // mov eax, [0x10002100]; ret
         ("a100210010 c3", "memory outside the stack at rva 0x1000"),
         // mov eax, ecx; ret

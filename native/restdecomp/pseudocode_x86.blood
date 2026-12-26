@@ -1,7 +1,7 @@
 /// Pseudocode for the simplest 32-bit x86 functions: straight code that works on numbers in registers
 /// and in its own stack slots, and on cdecl integer parameters, and returns. What it computes is known
-/// here, so the C is its result. Anything else, such as a pointer, a call or a branch, is refused by
-/// name and never guessed.
+/// here, so the C is its result, after the direct calls it makes to cdecl functions on integers.
+/// Anything else, such as a pointer, an indirect call or a branch, is refused by name and never guessed.
 namespace restdecomp
 
 priv const LOW_32: u64 = 0xFFFF_FFFF
@@ -19,6 +19,12 @@ priv const LONGEST: u64 = 1000
 /// The highest stack slot that is read as a parameter.
 priv const LAST_PARAMETER: i64 = 128
 
+/// How many calls deep functions are read for what they take and return.
+priv const CALL_LEVELS: u64 = 32
+
+/// The largest stack frame that can make a call.
+priv const LARGEST_FRAME: i64 = 65_536
+
 /// What a register or a stack slot holds.
 @derive(Copy, Eq)
 priv enum Held {
@@ -27,8 +33,10 @@ priv enum Held {
     Entry(u64)
     /// The address of the stack at this distance from the return address.
     Stack(i64)
-    /// A number made from parameters, as its index in `exprs`.
+    /// A number made from parameters and results of calls, as its index in `exprs`.
     Value(u64)
+    /// Whatever a call left there.
+    Lost
 }
 
 priv struct Expr {
@@ -44,8 +52,23 @@ priv struct Machine {
     exprs: Vec<Expr>
     /// The type of each parameter, or nothing for one that is not read.
     params: Vec<str>
+    /// The calls so far, and each as a statement in C.
+    calls: Vec<Call>
+    body: str
+    /// The prototypes of the imports that are called.
+    declared: Vec<str>
     /// The instruction being read.
     rva: u64
+}
+
+/// What reading a function gives.
+priv struct Reading {
+    pseudo_c: str
+    /// How many parameters it has, as far as it reads them.
+    takes: u64
+    /// It returns an int, not nothing.
+    returns: bool
+    calls: Vec<Call>
 }
 
 priv fn Machine.refuse(m: Machine, what: str) -> BadImage {
@@ -120,7 +143,7 @@ priv fn Machine.multiply(mut m: Machine, x: Held, y: Held) -> Held fails { BadIm
 /// The slot a memory operand names: one the function made itself, or from 4 on a parameter.
 priv fn Machine.slot(mut m: Machine, at: Mem) -> i64 fails { BadImage } {
     let held: Held = m.address(at)?
-    if held is .Value(_) { fail m.refuse("a parameter used as a pointer") }
+    if held is .Value(_) { fail m.refuse("a value used as a pointer") }
     let .Stack(slot) = held else { fail m.refuse("memory outside the stack") }
     if slot < 4 && at.size != 4 { fail m.refuse("a memory access that is not 4 bytes") }
     let .Stack(top) = m.regs[ESP] else { fail m.refuse("an unknown stack pointer") }
@@ -173,7 +196,7 @@ priv fn Machine.read(mut m: Machine, o: Operand) -> Held fails { BadImage } {
 
 priv fn Machine.number(mut m: Machine, o: Operand) -> u64 fails { BadImage } {
     let held: Held = m.read(o)?
-    if held is .Value(_) { fail m.refuse("this arithmetic on a parameter") }
+    if held is .Value(_) { fail m.refuse("this arithmetic on a value that is not constant") }
     let .Number(n) = held else { fail m.refuse("arithmetic on an unknown value") }
     n
 }
@@ -218,7 +241,7 @@ priv fn Machine.step(mut m: Machine, i: Insn) fails { BadImage } {
     if !i.known { fail m.refuse("an instruction that is not named") }
     match i.flow {
         .Next => {},
-        .Call { .. } | .CallIndirect => fail m.refuse("a call"),
+        .Call { .. } | .CallIndirect => fail m.refuse("an indirect call"),
         .Branch { .. } => fail m.refuse("a branch"),
         .Jump { .. } | .JumpIndirect => fail m.refuse("a jump"),
         _ => fail m.refuse("`${i.name}`"),
@@ -288,6 +311,87 @@ priv fn Machine.step(mut m: Machine, i: Insn) fails { BadImage } {
     }
 }
 
+/// `dll!function` when `target` only jumps through its import slot.
+priv fn import_behind_x86(image: view Image, target: u64) -> Option<str> {
+    let code = code_at(image.bytes, image.pe, target, 16)?
+    let i = decode_x86(image.bytes[..code.end], code.start, target)
+    if !(i.flow is .JumpIndirect) { return .None }
+    let .Mem(at) = i.a else { return .None }
+    if at.base != NO_REG || at.index != NO_REG || at.segment != 0 { return .None }
+    image.names.slots.get_cloned(less(truncated(at.disp, 4), image.pe.header.image_base))
+}
+
+/// How many arguments the import `known` takes, if it is cdecl, they are integers and it returns one.
+/// The table is of x64, where nothing tells the calling convention. In 32-bit code the functions of the
+/// C runtime are cdecl, and those of Windows are not. Pointers have 8 bytes in the table.
+priv fn cdecl_arguments(full: str, known: view Prototype) -> Option<u64> {
+    let dll: str = lowered(full)
+    let runtime: bool = false
+    for start in ["api-ms-win-crt-", "ucrtbase", "msvcr", "vcruntime"] { if dll.starts_with(start) { runtime = true } }
+    if !runtime || known.more || known.result != 'w' { return .None }
+    for kind in known.args { if kind != 'b' && kind != 'h' && kind != 'w' { return .None } }
+    .Some(known.args.len())
+}
+
+/// How many arguments the known function at `starts[index]` takes, if it can be read and returns an int.
+/// `seen` has the answers so far, and none for a function that is still being read.
+priv fn arguments_of(image: view Image, starts: [FunctionStart], index: u64, mut seen: Map<u64, Option<u64>>, depth: u64) -> Option<u64> {
+    let rva: u64 = starts[index].rva
+    if seen.get_cloned(rva) is .Some(answer) { return answer }
+    if depth >= CALL_LEVELS { return .None }
+    seen.insert(rva, .None)
+    let (_, span) = holder_x86(image, starts, rva)?
+    let reading: Option<Reading> = try read_x86(image, starts, index, span, mut seen, depth + 1)
+    let answer: Option<u64> = .None
+    if reading is .Some(r) { if r.returns { answer = .Some(r.takes) } }
+    seen.insert(rva, answer)
+    answer
+}
+
+/// A direct call. Its arguments are on top of the stack, and stay there for the caller to remove.
+priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart], target: u64, mut seen: Map<u64, Option<u64>>, depth: u64) fails { BadImage } {
+    let name: str = ""
+    let takes: Option<u64> = .None
+    if import_behind_x86(image, target) is .Some(full) {
+        name = short_name(full)
+        if prototype_of(full) is .Some(known) {
+            takes = cdecl_arguments(full, known)
+            if takes is .Some(_) && !m.declared.contains(known.text) { m.declared.push(known.text.clone()) }
+        }
+    } else {
+        let n: u64 = starts_to(starts, target)
+        if n > 0 && starts[n - 1].rva == target {
+            name = starts[n - 1].name.clone()
+            takes = arguments_of(image, starts, n - 1, mut seen, depth)
+        }
+    }
+    let .Some(count) = takes else { fail m.refuse("a call of a function without a known cdecl integer prototype") }
+    let .Stack(top) = m.regs[ESP] else { fail m.refuse("an unknown stack pointer") }
+    if top > 0 || top < -LARGEST_FRAME || top % 4 != 0 { fail m.refuse("a call with this stack") }
+    let given: str = ""
+    for k in 0..count {
+        let .Some(held) = m.slots.get_cloned(top + k.to_i64() * 4) else { fail m.refuse("a call without all its arguments") }
+        if !(held is .Number(_)) && !(held is .Value(_)) { fail m.refuse("an argument that is not a known number") }
+        if k > 0 { given.push(", ") }
+        given.push(m.c(held, SUM)?)
+    }
+    // The callee owns its arguments and what is below them, and can have written there.
+    let kept: Map<i64, Held> = Map.new()
+    let at: i64 = top + count.to_i64() * 4
+    while at < 0 {
+        if m.slots.get_cloned(at) is .Some(held) { kept.insert(at, held) }
+        at += 4
+    }
+    m.slots = move kept
+    m.calls.push(Call { from_rva: m.rva, to_rva: target, name: name.clone(), is_import: false })
+    let result: str = "call_${m.calls.len()}"
+    m.body.push("    int $result = $name($given);\n")
+    m.regs[1] = .Lost
+    m.regs[2] = .Lost
+    let held: Held = m.value(result, ATOM)?
+    m.regs[EAX] = held
+}
+
 /// The parameters of the function in C. One that is not read, but is before one that is, is an int.
 priv fn Machine.parameters(m: Machine) -> str {
     if m.params.len() == 0 { return "void" }
@@ -306,14 +410,41 @@ priv fn Machine.result(m: Machine, name: str, last: Insn) -> str fails { BadImag
     if m.regs[ESP] != .Stack(0) { fail m.refuse("a return with an unbalanced stack") }
     // ebx, ebp, esi and edi belong to the caller.
     for r in [3u64, 5, 6, 7] { if m.regs[r] != .Entry(r) { fail m.refuse("a return with a changed ${reg_name(r.to_u8(), 4, false)}") } }
+    let before: str = ""
+    for line in m.declared { before.push("$line\n") }
+    if before.len() > 0 { before.push("\n") }
     let takes: str = m.parameters()
     match m.regs[EAX] {
-        .Number(n) => "int $name($takes) {\n    return ${fit(n.to_i64(), 4)};\n}\n",
-        .Value(k) => "int $name($takes) {\n    return ${m.exprs[k].text};\n}\n",
-        .Entry(r) if r == EAX => "void $name($takes) {\n}\n",
-        .Entry(_) => fail m.refuse("a return of an unknown value"),
+        .Number(n) => "${before}int $name($takes) {\n${m.body}    return ${fit(n.to_i64(), 4)};\n}\n",
+        .Value(k) => "${before}int $name($takes) {\n${m.body}    return ${m.exprs[k].text};\n}\n",
+        .Entry(r) if r == EAX => "${before}void $name($takes) {\n${m.body}}\n",
+        .Entry(_) | .Lost => fail m.refuse("a return of an unknown value"),
         .Stack(_) => fail m.refuse("a return of a stack address"),
     }
+}
+
+/// Reads the function at `starts[index]`, whose range is `span`.
+priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: Span, mut seen: Map<u64, Option<u64>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
+    let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { fail NoFunction { rva: span.start } }
+    let m: Machine = Machine { regs: [], slots: Map.new(), exprs: [], params: [], calls: [], body: "", declared: [], rva: span.start }
+    for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
+    let text: Option<str> = .None
+    let at: u64 = code.start
+    while at < code.end && text is .None {
+        let i = decode_x86(image.bytes[..code.end], at, span.start + (at - code.start))
+        m.rva = i.rva
+        at += i.len
+        if i.known && i.flow is .Return {
+            text = .Some(m.result(starts[index].name, i)?)
+        } else if i.known && i.flow is .Call { target } {
+            m.call(image, starts, target, mut seen, depth)?
+        } else {
+            m.step(i)?
+        }
+    }
+    let .Some(pseudo_c) = move text else { fail m.refuse("code that does not return") }
+    let returns: bool = !(m.regs[EAX] is .Entry(_))
+    Reading { pseudo_c, takes: m.params.len(), returns, calls: m.calls.clone() }
 }
 
 /// The known function of a 32-bit x86 image that holds `rva`, when it is simple enough for pseudocode.
@@ -323,19 +454,18 @@ pub fn analyze_x86(image: view Image, rva: u64, base: u64) -> Function fails { B
     let .Some((index, span)) = holder_x86(image, starts, rva) else {
         fail BadImage { reason: "no known function at rva 0x${std.text.fmt_hex_u64(rva, 1)}" }
     }
-    let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { fail NoFunction { rva } }
     let name: str = starts[index].name.clone()
-    let m: Machine = Machine { regs: [], slots: Map.new(), exprs: [], params: [], rva: span.start }
-    for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
-    let text: Option<str> = .None
-    let at: u64 = code.start
-    while at < code.end && text is .None {
-        let i = decode_x86(image.bytes[..code.end], at, span.start + (at - code.start))
-        m.rva = i.rva
-        at += i.len
-        if i.known && i.flow is .Return { text = .Some(m.result(name, i)?) } else { m.step(i)? }
-    }
-    let .Some(pseudo_c) = move text else { fail m.refuse("code that does not return") }
+    let seen: Map<u64, Option<u64>> = Map.new()
+    // A function that calls itself in straight code never returns.
+    seen.insert(span.start, .None)
+    let Reading { pseudo_c, calls, .. } = read_x86(image, starts, index, span, mut seen, 0)?
+    let callees: Vec<u64> = []
+    let callee_names: Vec<str> = []
+    for c in calls { callees.push(c.to_rva); callee_names.push(c.name.clone()) }
+    callees.sort()
+    callees.dedup()
+    callee_names.sort()
+    callee_names.dedup()
     let lines: Vec<Line> = listing(image.bytes, image.pe, span.start, span.end - span.start, base)?
     Function {
         name
@@ -346,9 +476,9 @@ pub fn analyze_x86(image: view Image, rva: u64, base: u64) -> Function fails { B
         unknown_count: 0
         switch_targets: []
         unresolved_switch: false
-        callees: []
-        callee_names: []
-        calls: []
+        callees
+        callee_names
+        calls
         strings: []
         pseudo_c
         disassembly: lines
