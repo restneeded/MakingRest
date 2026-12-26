@@ -3081,6 +3081,48 @@ test "a call of cosf in a 32-bit x86 file with a wrong cleanup or another use of
     }
 }
 
+test "a stdcall import in a 32-bit x86 file removes its double argument and returns a double in ST(0), by a jump or through its slot" {
+    // push [esp + 12], three times; call 0x1060 or call [0x10002210]; fadd qword ptr [esp + 8]; ret
+    // The last read is only the parameter when the import removed all 12 bytes.
+    for call in ["e84f000000", "ff1510220010"] {
+        assert import_c_x86("ff74240c ff74240c ff74240c $call dc442408 c3", "PROPSYS.dll", "PropVariantToDoubleWithDefault")?
+            == "DOUBLE __stdcall PropVariantToDoubleWithDefault(const PROPVARIANT* propvarIn, DOUBLE dblDefault);\n\ndouble Max(int param_1, double param_2) {\n    double call_1 = PropVariantToDoubleWithDefault((const PROPVARIANT*)param_1, param_2);\n    return call_1 + param_2;\n}\n"
+    }
+}
+
+test "a stdcall import in a 32-bit x86 file removes its float argument, by a jump or through its slot" {
+    // push [esp + 8]; push [esp + 8]; call 0x1060 or call [0x10002210]; ret
+    for call in ["e853000000", "ff1510220010"] {
+        let code = "ff742408 ff742408 $call c3"
+        assert import_c_x86(code, "OLEAUT32.dll", "VarR8FromR4")?
+            == "HRESULT __stdcall VarR8FromR4(FLOAT fltIn, DOUBLE* pdblOut);\n\nint Max(float param_1, int param_2) {\n    int call_1 = VarR8FromR4(param_1, (DOUBLE*)param_2);\n    return call_1;\n}\n"
+        assert import_c_x86(code, "OPENGL32.dll", "glVertex2f")?
+            == "void __stdcall glVertex2f(GLfloat x, GLfloat y);\n\nvoid Max(float param_1, float param_2) {\n    glVertex2f(param_1, param_2);\n}\n"
+    }
+}
+
+test "a stdcall call with a double or float in a 32-bit x86 file and a wrong cleanup or use of its result is refused" {
+    // push [esp + 12], three times; call [0x10002210]
+    let double = ("ff74240c ff74240c ff74240c ff1510220010", "PROPSYS.dll", "PropVariantToDoubleWithDefault")
+    // push [esp + 8]; push [esp + 8]; call [0x10002210]
+    let float = ("ff742408 ff742408 ff1510220010", "OLEAUT32.dll", "VarR8FromR4")
+    let refused: [((str, str, str), str, str); 5] = [
+        // add esp, 12; ret. The import removed them.
+        (double.clone(), "83c40c c3", "a return with an unbalanced stack at rva 0x1015"),
+        // add eax, 1; ret. The result is not in eax.
+        (double.clone(), "83c001 c3", "arithmetic on an unknown value at rva 0x1012"),
+        // xor eax, eax; ret
+        (double, "33c0 c3", "a return with a result on the x87 stack and something else in eax at rva 0x1014"),
+        // add esp, 8; ret
+        (float.clone(), "83c408 c3", "a return with an unbalanced stack at rva 0x1011"),
+        // fstp st(0); ret. The result is in eax.
+        (float, "ddd8 c3", "`fstp` with nothing on the x87 stack at rva 0x100e"),
+    ]
+    for r in refused {
+        assert ran(import_x86("${r.0.0} ${r.1}", r.0.1, r.0.2), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"
+    }
+}
+
 test "x87 arithmetic on float parameters and locals in a 32-bit x86 file is an expression, returned or passed to cosf" {
     let cases: [(str, str); 3] = [
         // fld dword ptr [esp + 4]; fadd dword ptr [esp + 8]; fmul dword ptr [esp + 4]; ret

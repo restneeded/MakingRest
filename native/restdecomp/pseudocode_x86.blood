@@ -1,10 +1,10 @@
 /// Pseudocode for the simplest 32-bit x86 functions: code that works on numbers in registers and in its
 /// own stack slots, and on cdecl integer parameters, and returns. What it computes is known here, so the
 /// C is its result, after the direct calls it makes to cdecl functions on integers, and to stdcall ones
-/// of Windows on integers and pointers. The result of an import can have 1 or 2 bytes, and is such a number
+/// of Windows on integers, pointers, `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
-/// from it, and an argument of 8 bytes is made from the two numbers on the stack. A `double` of an import of the
-/// C runtime is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
+/// from it, and an argument of 8 bytes is made from the two numbers on the stack. A `double` of an import
+/// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and
 /// another one in memory, or in another x87 register that `fld` loaded before in the same block, and `fiadd` and so on with a signed integer of 2 or 4 bytes in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
 /// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, also through a pointer, or computed with as a `double` is, with
@@ -1630,6 +1630,10 @@ priv const UNSIGNED_TYPES: str = r" BYTE UCHAR BOOLEAN unsigned_char GLubyte GLb
 priv const SIGNED_WIDE: str = " long_long LONGLONG LONG64 INT64 intmax_t __time64_t "
 priv const UNSIGNED_WIDE: str = " unsigned_long_long ULONGLONG ULONG64 UINT64 DWORD64 DWORDLONG QWORD uintmax_t "
 
+/// The names that `double` and `float` have in prototypes. No `long double` is here.
+priv const DOUBLE_TYPES: str = " double DOUBLE DATE GLdouble GLclampd "
+priv const FLOAT_TYPES: str = " float FLOAT GLfloat GLclampf "
+
 /// Whether the C type `name` is an integer of 8 bytes, also in 32-bit code.
 priv fn is_long(name: str) -> bool {
     name != "" && std.text.contains("$SIGNED_WIDE$UNSIGNED_WIDE", " ${std.text.replace(name, " ", "_")} ")
@@ -1663,14 +1667,14 @@ priv fn stack_type(kind: u8, text: str) -> Option<str> {
         return if std.text.contains(SMALL_STRUCTS, " $name ") { .None } else { .Some("") }
     }
     // The table has a `long double` as the same kind.
-    if kind == 'd' && name == "double" { return .Some(name) }
-    if kind == 'f' && name == "float" { return .Some(name) }
+    if kind == 'd' && std.text.contains(DOUBLE_TYPES, " $name ") { return .Some("double") }
+    if kind == 'f' && std.text.contains(FLOAT_TYPES, " $name ") { return .Some("float") }
     if kind != 'q' || !(name.ends_with("*") || is_long(name) || std.text.contains(POINTER_TYPES, " $name ")) { return .None }
     .Some(name)
 }
 
 /// How the import `full` is called, when its prototype is known, its arguments are integers of up to 8
-/// bytes and pointers, and it returns one of these or nothing. Of the C runtime they can be a `double` or a `float`. The table is of x64, where nothing tells the calling
+/// bytes, pointers, `double` or `float`, and it returns one of these or nothing. The table is of x64, where nothing tells the calling
 /// convention. In 32-bit code the functions of the C runtime are cdecl, and those of Windows are stdcall.
 priv fn import_callee(full: str) -> Option<Callee> {
     let known: Prototype = prototype_of(full)?
@@ -1690,7 +1694,6 @@ priv fn import_callee(full: str) -> Option<Callee> {
     let wide: bool = is_long(result)
     let real: bool = result == "double"
     let single: bool = result == "float"
-    if cleans && (real || single) { return .None }
     if !cleans && known.result == 'q' && !wide { return .None }
     let narrow: u8 = match known.result { 'b' => 1, 'h' => 2, _ => 0 }
     let rest: str = known.text[open + name.len() + 2..].clone()
@@ -1699,7 +1702,6 @@ priv fn import_callee(full: str) -> Option<Callee> {
         let end: u64 = std.text.find(rest, if k + 1 < known.args.len() { ", " } else { ");" }) ?? return .None
         let kind: str = stack_type(known.args[k], rest[..end].clone())?
         if !cleans && known.args[k] == 'q' && !is_long(kind) { return .None }
-        if cleans && (kind == "double" || kind == "float") { return .None }
         casts.push(kind)
         rest = rest[end + 2..].clone()
     }
