@@ -1540,6 +1540,36 @@ test "code that is only close to printf keeps its number" {
     assert !std.text.contains(f.pseudo_c, "printf")
 }
 
+/// The functions `scanf` and `fscanf` of Visual C++ 14.44 go through, each calling the next, without the addresses.
+priv const SCANF_CALLS: str = "4055488bec4883ec60488b4530488945c04c894d104c8945284889551848894d204885d27515e800000000c70016000000e80000000083c8ffeb4a4d85c074e6488d4510488955c8488945d84c8d4dc8488d4518488955d0488945e04c8d45d8488d4520488945e8488d55d0488d4528488945f0488d4d30488d45c0488945f8e8060000004883c4605dc348895c24084c894c2420574883ec20498bd9498bf8488b0ae80000000090488bcfe80000000048895c240855488d6c24a94881ecf0000000488b05000000004833c448894547488b11488b"
+
+/// `sscanf` of Visual C++ 2013 and the start of the function it calls, without the addresses. It passes on what follows them.
+priv const SSCANF: str = "4c8bdc498953104d8943184d894b204883ec384c8bc2498d4318488bd1488d0d480000004533c9498943e8e8050000004883c438c3 488bc4488958084889681048897018574883ec50488360c800488bda33d2498bf8488be9448d4228488d48d0498bf1e8000000004885db"
+
+test "routines that read text and are linked in have their names and prototypes" {
+    // Those of Visual C++ 14.44 as /O2 compiles them, and `sscanf` of 2013, without the addresses.
+    let cases: [(str, str, str, str); 4] = [
+        ("scanf", "48894c240848895424104c894424184c894c24205356574883ec30488bf9488d74245833c9e800000000488bd8e8000000004533c948897424204c8bc7488bd3488b08e8080000004883c4305f5e5bc3 $SCANF_CALLS", "int scanf(const char* _Format, ...);", "scanf(param_1"),
+        ("fscanf", "48895424104c894424184c894c24205356574883ec30488bfa488d742460488bd9e8000000004533c948897424204c8bc7488bd3488b08e8080000004883c4305f5e5bc3 $SCANF_CALLS", "int fscanf(FILE* _Stream, const char* _Format, ...);", "fscanf(param_1, param_2"),
+        ("sscanf", "$SSCANF 48895c24185556574154415541564157488dac2490feffff4881ec70020000488b05000000004833c4488985600100004c8d7d004c894da8498bd8", "int sscanf(const char* _Buffer, const char* _Format, ...);", "sscanf(param_1, param_2"),
+        ("fgets", "48895c24104c8944241856574154415641574883ec30498bd8448bfa4c8be133ff4885c9750685d28bc77505b80100000085c07524e800000000c70016000000e80000000033c0488b5c24684883c430415f415e415c5f5ec34585ff78d74885db74d24585ff74dd488bcbe80000000090488bcbe80000000084c07449498bf44c8964242841be010000004489742420453bf7742b488bcbe8000000008944246083f8ff7507493bf4741beb13880648ffc648897424283c0a740541ffc6ebcb40883e498bfc488bcbe800000000488bc7e971ffffff", "char* fgets(char* _Buffer, int _MaxCount, FILE* _Stream);", "fgets(param_1, param_2, param_3)"),
+    ]
+    for (name, code, prototype, call) in cases {
+        let f = calling_long(code, 0)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x4000]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to sscanf keeps its number" {
+    // This is sscanf_s, which is only different in the function it passes on.
+    let f = calling_long("$SSCANF 48895c24185556574154415541564157488dac2480feffff4881ec80020000488b05000000004833c4488985700100004533ed4c8d7d104c894dc0", 0)?
+    assert f.callee_names == ["sub_4000"]
+    assert !std.text.contains(f.pseudo_c, "scanf")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
