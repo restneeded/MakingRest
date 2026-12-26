@@ -2,6 +2,9 @@
 /// `InterfaceReg { create, name, next }` that is empty in the file: code that runs at load passes
 /// the record, the create function and the name to a constructor, which links it into a list.
 /// So the records are read from those calls, and the constructor has to fill in all three fields.
+///
+/// A create function that only returns the address of a static object also gives the methods, if the
+/// file has the vtable of that object. Anything else a create function does leaves them unknown.
 namespace restdecomp
 
 /// `lea r64, [rip + x]` three times, then `call` or `jmp` to the constructor.
@@ -10,6 +13,9 @@ priv const REGISTER_LEN: u64 = 26
 /// Longest name, and most instructions read of a constructor.
 priv const INTERFACE_NAME_CAP: u64 = 128
 priv const CONSTRUCTOR_CAP: u64 = 16
+/// Most jumps followed from one address, and most methods read of a vtable.
+priv const JUMP_CAP: u64 = 8
+priv const SLOT_CAP: u64 = 4096
 /// `IMAGE_SCN_MEM_WRITE`.
 priv const SECTION_WRITE: u32 = 0x8000_0000
 
@@ -18,6 +24,10 @@ pub struct Interface {
     /// With its version, such as `VEngineCvar007`.
     pub name: str
     pub create_rva: u64
+    /// The vtable at the start of the object that the create function returns, when it is known.
+    pub vtable_rva: Option<u64>
+    /// The methods in that vtable, in its order. A slot that leads to a direct jump has its target.
+    pub methods: Vec<u64>
 }
 
 /// The address the four-byte value at `at` reaches, in an instruction that ends after it.
@@ -65,6 +75,73 @@ priv fn is_constructor(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> bool {
     create && name && next
 }
 
+/// Where the code at `rva` is, past direct jumps such as those of an incremental linker.
+priv fn past_jumps(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> u64 {
+    let at: u64 = rva
+    for _ in 0..JUMP_CAP {
+        let .Some(offset) = offset_of(pe, at) else { break }
+        let i = decode(bytes, offset, at)
+        let .Jump { target } = i.flow else { break }
+        if !is_code(pe, target) { break }
+        at = target
+    }
+    at
+}
+
+/// The code that the pointer at `rva` leads to.
+priv fn code_pointer(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<u64> {
+    let to: u64 = u64_at(bytes, pe, rva)?
+    let base: u64 = pe.header.image_base
+    if to <= base || !is_code(pe, to - base) { return .None }
+    .Some(to - base)
+}
+
+/// The vtable of the object that the function at `create` returns: `lea rax, [rip + object]; ret`,
+/// with the vtable already in the object in the file.
+priv fn returned_vtable(bytes: [u8], pe: view binfmt.PeFile, create: u64) -> Option<u64> {
+    let at: u64 = past_jumps(bytes, pe, create)
+    let load = decode(bytes, offset_of(pe, at)?, at)
+    if load.name != "lea" { return .None }
+    let .Reg { num, size, .. } = load.a else { return .None }
+    let .Mem(from) = load.b else { return .None }
+    if num != 0 || size != 8 { return .None }
+    let end = decode(bytes, offset_of(pe, load.next())?, load.next())
+    if !(end.flow is .Return) { return .None }
+    let table: u64 = u64_at(bytes, pe, load.address(from)?)?
+    let base: u64 = pe.header.image_base
+    if table <= base || table % 8 != 0 || is_code(pe, table - base) { return .None }
+    let _ = code_pointer(bytes, pe, table - base)?
+    .Some(table - base)
+}
+
+/// The end of the vtable at `table`. Without RTTI the next one can follow at once, so a slot whose
+/// address is taken in code, or is in the data, starts another.
+priv fn vtable_end(bytes: [u8], pe: view binfmt.PeFile, table: u64) -> u64 {
+    let end: u64 = table
+    while end < table + SLOT_CAP * 8 && code_pointer(bytes, pe, end) is .Some(_) { end += 8 }
+    for s in pe.sections {
+        let .Some(data) = binfmt.span(bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        let step: u64 = if s.executable() { 1 } else { 8 }
+        let at: u64 = 0
+        while at + 8 <= data.len() {
+            let start: u64 = at
+            at += step
+            let to: u64 = 0
+            if s.executable() {
+                // `lea r64, [rip + x]`.
+                if (data[start] & 0xFB) != 0x48 || data[start + 1] != 0x8D || (data[start + 2] & 0xC7) != 5 { continue }
+                to = relative(data, s.virtual_address.to_u64(), start + 3) ?? continue
+            } else {
+                let value: u64 = binfmt.u64_le(data, start) ?? break
+                if value <= pe.header.image_base { continue }
+                to = value - pe.header.image_base
+            }
+            if to > table && to < end && to % 8 == 0 { end = to }
+        }
+    }
+    end
+}
+
 /// The interface that the code at `at` registers, if that is what it does.
 priv fn registered(bytes: [u8], pe: view binfmt.PeFile, code: [u8], base: u64, at: u64) -> Option<Interface> {
     let record: Option<u64> = .None
@@ -83,7 +160,14 @@ priv fn registered(bytes: [u8], pe: view binfmt.PeFile, code: [u8], base: u64, a
     if place.executable() || (place.characteristics & SECTION_WRITE) == 0 || !is_code(pe, create_rva) { return .None }
     let text: str = versioned_name(bytes, pe, name?)?
     if !is_constructor(bytes, pe, relative(code, base, at + REGISTER_LEN - 4)?) { return .None }
-    .Some(Interface { name: text, create_rva })
+    let vtable_rva: Option<u64> = returned_vtable(bytes, pe, create_rva)
+    let methods: Vec<u64> = []
+    if vtable_rva is .Some(table) {
+        for n in 0..(vtable_end(bytes, pe, table) - table) / 8 {
+            methods.push(past_jumps(bytes, pe, code_pointer(bytes, pe, table + n * 8)?))
+        }
+    }
+    .Some(Interface { name: text, create_rva, vtable_rva, methods })
 }
 
 /// Every interface the module registers, in the order of the code that does.

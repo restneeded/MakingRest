@@ -13,7 +13,7 @@ restdecomp modules DIR                 .exe and .dll files under DIR
 restdecomp info FILE                   headers and sections
 restdecomp exports FILE                exported functions
 restdecomp imports FILE                imported functions and their slots, with delay-loaded ones
-restdecomp interfaces FILE             Source engine interfaces and their create functions
+restdecomp interfaces FILE             Source engine interfaces, their create functions and methods
 restdecomp strings FILE [TEXT]         strings in the data sections, or those with TEXT
 restdecomp function FILE AT            one function: listing, calls and pseudocode
 restdecomp disasm FILE AT LENGTH       instructions, without regard to functions

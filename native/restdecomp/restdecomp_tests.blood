@@ -2351,7 +2351,37 @@ priv fn with_interface(create: u32) -> Vec<u8> {
 test "a Source interface has its version and its create function" {
     let image = with_interface(0x1040)
     let pe = open_image(image)?
-    assert interfaces(image, pe) == [Interface { name: "VDataCache003", create_rva: 0x1040 }]
+    assert interfaces(image, pe) == [Interface { name: "VDataCache003", create_rva: 0x1040, vtable_rva: .None, methods: [] }]
+}
+
+/// `with_interface` with a static object at 0x3100. Its vtable at 0x2720 has two methods, the second
+/// behind a jump, and the vtable of an object at 0x3108 follows at once.
+priv fn with_interface_object() -> Vec<u8> {
+    let image: Vec<u8> = with_interface(0x11C0)
+    put(mut image, 0x11C0, [0x48, 0x8D, 0x05, 0x39, 0x1F, 0, 0, 0xC3])  // lea rax, [rip + 0x1f39] (0x3100); ret
+    put(mut image, 0x11D0, [0xE9, 0x6B, 0xFE, 0xFF, 0xFF])              // jmp 0x1040
+    image.put_u64_le(raw(0x3100), 0x1_8000_2720)
+    image.put_u64_le(raw(0x3108), 0x1_8000_2730)
+    image.put_u64_le(raw(0x2720), 0x1_8000_1000)
+    image.put_u64_le(raw(0x2728), 0x1_8000_11D0)
+    image.put_u64_le(raw(0x2730), 0x1_8000_1060)
+    image
+}
+
+test "a Source interface has the methods of the object its create function returns" {
+    let image = with_interface_object()
+    let pe = open_image(image)?
+    assert interfaces(image, pe) == [Interface {
+        name: "VDataCache003", create_rva: 0x11C0, vtable_rva: .Some(0x2720), methods: [0x1000, 0x1040]
+    }]
+}
+
+test "a Source interface whose create function reads a pointer has no known methods" {
+    let image = with_interface_object()
+    // mov rax, [rip + 0x1f39]: the object is only known when the module runs.
+    put(mut image, 0x11C1, [0x8B])
+    let pe = open_image(image)?
+    assert interfaces(image, pe) == [Interface { name: "VDataCache003", create_rva: 0x11C0, vtable_rva: .None, methods: [] }]
 }
 
 test "an interface record whose create function is data is left out" {
