@@ -182,7 +182,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
 
 ## Known limits
 
-- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld`, `fstp`, `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv`, `fdivr`, `fcom` and `fcomp` of a `double` or a `float` in memory, the arithmetic ones of these, also as `faddp` and so on, and `fcom`, `fcomp` and `fcompp` between two x87 registers, and as `fiadd` and so on of an integer of 16 or 32 bits in memory, `ficom` and `ficomp` of one, `fild`, `fistp` and `fisttp`, `fnstcw`, `fldcw`, and `fnstsw ax`, in 32-bit code. MakingRest fills those in from
+- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld`, `fstp`, `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv`, `fdivr`, `fcom` and `fcomp` of a `double` or a `float` in memory, the arithmetic ones of these, also as `faddp` and so on, and `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` and `fucompp` between two x87 registers, and as `fiadd` and so on of an integer of 16 or 32 bits in memory, `ficom` and `ficomp` of one, `fild`, `fistp` and `fisttp`, `fnstcw`, `fldcw`, and `fnstsw ax`, in 32-bit code. MakingRest fills those in from
   Capstone. They were 18 of 288,000 instructions in the five binaries checked.
 - Only `exports`, `imports`, `strings`, `functions`, `function`, `find`, `xrefs`, `locate`, `disasm` and `graph` with
   `callees` read 32-bit x86 binaries. Every other command refuses them. A graph there has only direct
@@ -246,7 +246,8 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   `param_2 > param_1`. A NaN takes `jb`, `jbe` and `je` too, so these are `!(x >= y)`, `!(x > y)` and `!(x < y || x > y)`, and `jne` is `x < y || x > y`. `ficom` and `ficomp` with an `int` or a `short` in memory are the same with both sides
   as a `double`, as in `param_1 > (double)param_2`. `fcom` and `ficom` leave `ST(0)` there.
   `fcom`, `fcomp` and `fcompp` of `ST(0)` with another x87 register are the same for two values that are there, and pop none, one or both of them. At most one can be left at the branch.
-  `fucom`, `fucomi`, `fcomi` and the like have no name here. `jp` and `jnp`,
+  So are `fucom`, `fucomp` and `fucompp`, which only differ in that a quiet NaN is no invalid operation. The C does not show that.
+  `fucomi`, `fcomi` and the like have no name here. `jp` and `jnp`,
   which only ask for a NaN, are refused, and so is a `test` of `ah` instead of `sahf`. A `float` on the stack that differs between two paths or changes in a loop is a `float var_1`. A `double` there is not, and its later use is refused.
   A direct call of a function in the file that takes or returns a `double` or a `float` is refused too. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
   it: code that uses it is refused, and a function that returns right then returns nothing either. An address of a
