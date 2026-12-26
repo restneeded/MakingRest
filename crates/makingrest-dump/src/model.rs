@@ -3,6 +3,7 @@
 use makingrest_wbcore::{Confidence, EngineFamily};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineModel {
@@ -94,11 +95,18 @@ impl EngineModel {
         matches.next().filter(|_| matches.next().is_none())
     }
 
+    /// The field with this name in the class, or in the closest class it derives from.
     pub fn find_field(&self, class: &str, field: &str) -> Option<&Field> {
-        self.find_class(class)?
-            .fields
-            .iter()
-            .find(|f| f.name == field || f.name.eq_ignore_ascii_case(field))
+        let class = self.find_class(class)?;
+        let own = |class: &'_ Class| {
+            let mut fields = class.fields.iter();
+            fields.position(|f| f.name == field || f.name.eq_ignore_ascii_case(field))
+        };
+        if let Some(at) = own(class) {
+            return Some(&class.fields[at]);
+        }
+        let mut lineage = Parents::new(self).lineage(class).into_iter();
+        lineage.find_map(|class| Some(&class.fields[own(class)?]))
     }
 
     /// JSON shape used for bindb diffs and `dump show`.
@@ -115,9 +123,78 @@ impl EngineModel {
     }
 }
 
+/// Finds the classes that others derive from.
+pub struct Parents<'a> {
+    /// None for a name that several classes have.
+    by_name: HashMap<&'a str, Option<&'a Class>>,
+    by_simple_name: HashMap<&'a str, Option<&'a Class>>,
+}
+
+impl<'a> Parents<'a> {
+    pub fn new(model: &'a EngineModel) -> Self {
+        let mut out = Self {
+            by_name: HashMap::new(),
+            by_simple_name: HashMap::new(),
+        };
+        for class in &model.classes {
+            for (names, name) in [
+                (&mut out.by_name, class.name.as_str()),
+                (&mut out.by_simple_name, simple_name(&class.name)),
+            ] {
+                names
+                    .entry(name)
+                    .and_modify(|known| *known = None)
+                    .or_insert(Some(class));
+            }
+        }
+        out
+    }
+
+    /// The class that `class` derives from, if the dump has it and only one can be meant.
+    pub fn parent(&self, class: &Class) -> Option<&'a Class> {
+        let parent = class.parent.as_deref()?;
+        // As C++ looks for it: from the innermost namespace outward.
+        let mut scope = &class.name[..class.name.len() - simple_name(&class.name).len()];
+        loop {
+            let name = format!("{scope}{parent}");
+            if let Some(found) = self.by_name.get(name.as_str()) {
+                return *found;
+            }
+            if scope.is_empty() {
+                break;
+            }
+            scope = scope[..scope.len() - 1]
+                .rfind('.')
+                .map_or("", |at| &scope[..at + 1]);
+        }
+        *self.by_simple_name.get(simple_name(parent))?
+    }
+
+    /// Whether several classes have exactly this name.
+    pub fn is_ambiguous(&self, name: &str) -> bool {
+        matches!(self.by_name.get(name), Some(None))
+    }
+
+    /// All classes that `class` derives from, closest first.
+    pub fn lineage(&self, class: &Class) -> Vec<&'a Class> {
+        let mut out: Vec<&Class> = Vec::new();
+        let mut seen = HashSet::from([class.name.as_str()]);
+        let mut next = self.parent(class);
+        while let Some(parent) = next {
+            // A broken dump can have a circle.
+            if !seen.insert(&parent.name) {
+                break;
+            }
+            out.push(parent);
+            next = self.parent(parent);
+        }
+        out
+    }
+}
+
 /// A class name without its namespace and enclosing classes. Dots inside `<...>` belong to
 /// type arguments.
-fn simple_name(name: &str) -> &str {
+pub fn simple_name(name: &str) -> &str {
     let mut depth = 0i32;
     let mut start = 0;
     for (at, c) in name.char_indices() {

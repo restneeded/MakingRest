@@ -1,12 +1,13 @@
 //! Import a dump file and write its fields into the binary DB.
 
 use crate::adapters;
-use crate::model::EngineModel;
+use crate::adapters::unreal::plain_path;
+use crate::model::{EngineModel, Parents};
 use makingrest_bindb::{BinaryDb, FactWrite};
-use makingrest_wbcore::ids::ValueType;
+use makingrest_wbcore::ids::{ValueType, parse_u64_any};
 use makingrest_wbcore::source::Provenance;
-use makingrest_wbcore::{Confidence, FactStatus, Source, TypedFailure, WbResult};
-use serde_json::json;
+use makingrest_wbcore::{Confidence, EngineFamily, FactStatus, Source, TypedFailure, WbResult};
+use serde_json::{Value, json};
 use std::path::Path;
 
 /// Imports a dump file, choosing an adapter from the name and content.
@@ -81,7 +82,69 @@ pub fn apply_to_db(
             count += 1;
         }
     }
+    if model.engine == EngineFamily::Unreal {
+        let mut source = Source::new(tool, version, Provenance::Reflection);
+        if let Some(run) = run_id {
+            source = source.with_run(run);
+        }
+        for (kind, key, value) in unreal_types(model) {
+            db.record_fact(&FactWrite {
+                binary_id: binary_id.to_string(),
+                kind: kind.into(),
+                key,
+                value,
+                status: FactStatus::Observed,
+                confidence: Confidence::Medium,
+                source: source.clone(),
+                evidence: Some("dump:unreal".into()),
+                carried_from: None,
+            })?;
+        }
+    }
     Ok(count)
+}
+
+/// What to store about classes and enums besides fields: what a class derives from and can
+/// do, and the names of values.
+fn unreal_types(model: &EngineModel) -> Vec<(&'static str, String, Value)> {
+    let parents = Parents::new(model);
+    let mut out = Vec::new();
+    for class in &model.classes {
+        // The name in the model, so that a reader finds the fields of that class.
+        let parent = parents.parent(class).map(|parent| &parent.name);
+        let value = json!({
+            "parent": parent.or(class.parent.as_ref()),
+            // Then the stored fields under that name are of several classes.
+            "parent_ambiguous": parent.is_none()
+                && class.parent.as_ref().is_some_and(|name| parents.is_ambiguous(name)),
+            "size": class.size,
+            "methods": class.methods,
+        });
+        out.push(("class", class.name.clone(), value));
+    }
+    for one in &model.enums {
+        let value = json!({ "values": one.values });
+        out.push(("enum", one.name.clone(), value));
+    }
+    out
+}
+
+/// A type without `class`, `struct` or `enum` before it, and the lengths of the array it is:
+/// `struct SDK::FVector[0x2]` is `FVector` and `[2]`.
+pub fn split_type(ty: &str) -> (String, Vec<u64>) {
+    let mut ty = ty.split(" : ").next().unwrap_or(ty).trim();
+    let mut lengths = Vec::new();
+    while let Some(inner) = ty.strip_suffix(']')
+        && let Some(at) = inner.rfind('[')
+        && let Ok(length) = parse_u64_any(inner[at + 1..].trim())
+    {
+        lengths.insert(0, length);
+        ty = ty[..at].trim_end();
+    }
+    for word in ["enum ", "class ", "struct ", "union "] {
+        ty = ty.strip_prefix(word).unwrap_or(ty).trim_start();
+    }
+    (plain_path(ty), lengths)
 }
 
 /// How to read a field of this declared type and size. Anything that is not a plain value,
@@ -91,6 +154,12 @@ pub fn value_type(ty: &str, size: u64) -> ValueType {
     let ty = ty.split(" : ").next().unwrap_or(ty).trim();
     if ty.ends_with(['*', '&']) || ty.ends_with("[]") {
         return ValueType::Ptr;
+    }
+    if size == 8 && (ty.starts_with("TObjectPtr<") || ty.starts_with("TSubclassOf<")) {
+        return ValueType::Ptr;
+    }
+    if (ty.starts_with("TEnumAsByte<") || ty.starts_with("enum ")) && !ty.ends_with(']') {
+        return number_type(size).unwrap_or(ValueType::U8);
     }
     match ty {
         // A C# string or object field holds a reference; a dump that means text at the
@@ -107,6 +176,17 @@ pub fn value_type(ty: &str, size: u64) -> ValueType {
         "uint64" | "uint64_t" | "ulong" => ValueType::U64,
         "int64" | "int64_t" => ValueType::I64,
         _ => ty.parse().unwrap_or(ValueType::Bytes),
+    }
+}
+
+/// The unsigned number with this many bytes, which is what an enum is stored as.
+pub fn number_type(size: u64) -> Option<ValueType> {
+    match size {
+        1 => Some(ValueType::U8),
+        2 => Some(ValueType::U16),
+        4 => Some(ValueType::U32),
+        8 => Some(ValueType::U64),
+        _ => None,
     }
 }
 

@@ -1,6 +1,8 @@
 use makingrest_bindb::{BinaryDb, FactWrite};
 use makingrest_dump::adapters::{il2cpp, mono, zircon};
-use makingrest_dump::{EngineModel, Field, apply_to_db, import_file, import_json, value_type};
+use makingrest_dump::{
+    EngineModel, Field, apply_to_db, import_file, import_json, split_type, value_type,
+};
 use makingrest_wbcore::ids::ValueType;
 use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{Confidence, EngineFamily, FactStatus, Source};
@@ -361,6 +363,26 @@ fn a_dumper7_header_keeps_every_field_with_its_offset_size_and_bit() {
     assert_eq!(pawn.size, Some(0x2F0));
     assert_eq!(field(&model, "APawn", "Health").offset, 0x290);
 
+    // Functions are kept as declared, without those Dumper-7 adds to every class.
+    let methods: Vec<(&str, Option<&str>)> = actor
+        .methods
+        .iter()
+        .map(|m| (m.name.as_str(), m.signature.as_deref()))
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            ("K2_DestroyActor", Some("void K2_DestroyActor()")),
+            (
+                "K2_GetActorLocation",
+                Some("struct FVector K2_GetActorLocation() const")
+            ),
+        ]
+    );
+    // A field of the base is found through the class that inherits it.
+    assert_eq!(field(&model, "APawn", "Owner").offset, 0x60);
+    assert!(model.find_field("APawn", "Missing").is_none());
+
     // What was read survives a trip through the exported JSON.
     let again = import_json(&model.to_value().to_string()).unwrap();
     assert_eq!(again.classes, model.classes);
@@ -381,6 +403,141 @@ fn a_ue4ss_header_keeps_fields_sizes_and_enums() {
     assert_eq!(model.enums.len(), 1);
     assert_eq!(model.enums[0].name, "ENetRole");
     assert_eq!(model.enums[0].values[2], ("ROLE_MAX".to_string(), 5));
+}
+
+fn unreal(text: &str) -> EngineModel {
+    makingrest_dump::adapters::unreal::parse(text).unwrap()
+}
+
+#[test]
+fn unreal_arrays_unions_and_nested_types_keep_their_place() {
+    let model = unreal(
+        "class UWorld;\nenum class ETeam : uint8;\n\
+         class [[nodiscard]] UWorld : public SDK::UObject\n{\npublic:\n\
+         \tint32 Grid[0x2][0x3]; // 0x0028(0x0018)(Edit)\n\
+         \tunion\n\t{\n\t\tint32 Raw; // 0x0000(0x0004)()\n\t\tfloat Scale; // 0x0000(0x0004)()\n\
+         \t} Value; // 0x0040(0x0004)()\n\
+         \tstruct\n\t{\n\t\tint32 Low; // 0x0044(0x0004)()\n\t\tint32 High; // 0x0048(0x0004)()\n\
+         \t} Pair; // 0x0044(0x0008)()\n\
+         \tstruct FEntry\n\t{\n\t\tfloat Weight; // 0x0004(0x0004)()\n\t} Entry; // 0x0050(0x0008)()\n\
+         \tunion\n\t{\n\t\tint32 A; // 0x0000(0x0004)()\n\t} Many[0x2]; // 0x0058(0x0008)()\n\
+         \tint32 After; // 0x0060(0x0004)()\n};\n",
+    );
+    assert_eq!(class_names(&model), ["UWorld", "UWorld.FEntry"]);
+    assert_eq!(model.classes[0].parent.as_deref(), Some("UObject"));
+    let layout: Vec<(&str, &str, u64)> = model.classes[0]
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.ty.as_str(), f.offset))
+        .collect();
+    assert_eq!(
+        layout,
+        [
+            ("Grid", "int32[0x2][0x3]", 0x28),
+            ("Value.Raw", "int32", 0x40),
+            ("Value.Scale", "float", 0x40),
+            // These offsets were into the class already.
+            ("Pair.Low", "int32", 0x44),
+            ("Pair.High", "int32", 0x48),
+            ("Entry", "FEntry", 0x50),
+            ("Many", "struct[0x2]", 0x58),
+            ("After", "int32", 0x60),
+        ]
+    );
+    assert_eq!(field(&model, "UWorld.FEntry", "Weight").offset, 4);
+    assert_eq!(
+        split_type("struct SDK::FVector[0x2][3]"),
+        ("FVector".to_string(), vec![2, 3])
+    );
+    assert_eq!(split_type("uint8 : 1"), ("uint8".to_string(), vec![]));
+}
+
+#[test]
+fn unreal_enums_keep_their_values_in_every_spelling() {
+    let model = unreal(
+        "enum class ETeam : uint8 { None, Red = 4, Blue, Same = Red, Next };\n\
+         enum class EBig : uint64\n{\n\tTop = 0xFFFFFFFFFFFFFFFF,\n\tWrapped,\n\
+         \tDecimal = 18446744073709551615,\n\tNegative = -2,\n\
+         \tUnknown = SOMETHING_ELSE,\n\tAfterUnknown,\n\tLast = 7,\n};\n\
+         namespace EMood\n{\n\tenum Type\n\t{\n\t\tMOOD_Calm = 0,\n\t\tMOOD_MAX = 1\n\t};\n}\n",
+    );
+    let values = |name: &str| -> Vec<(&str, i64)> {
+        let one = model.enums.iter().find(|e| e.name == name).unwrap();
+        one.values.iter().map(|(n, v)| (n.as_str(), *v)).collect()
+    };
+    assert_eq!(
+        values("ETeam"),
+        [
+            ("None", 0),
+            ("Red", 4),
+            ("Blue", 5),
+            ("Same", 4),
+            ("Next", 5)
+        ]
+    );
+    // One value that cannot be read leaves out those that count on from it.
+    assert_eq!(
+        values("EBig"),
+        [
+            ("Top", -1),
+            ("Wrapped", 0),
+            ("Decimal", -1),
+            ("Negative", -2),
+            ("Last", 7)
+        ]
+    );
+    assert_eq!(values("EMood.Type"), [("MOOD_Calm", 0), ("MOOD_MAX", 1)]);
+    // A header with nothing but enums is also a dump when it comes as JSON.
+    let again = import_json(&model.to_value().to_string()).unwrap();
+    assert_eq!(again.enums, model.enums);
+}
+
+#[test]
+fn unreal_parents_are_found_and_ambiguous_ones_left_alone() {
+    let model = unreal(
+        "namespace SDK\n{\n\
+         class UObject\n{\n\tint32 Index; // 0x000C(0x0004)()\n};\n\
+         class AActor : public UObject\n{\n\tfloat Health; // 0x0030(0x0004)()\n};\n\
+         namespace Shop\n{\nclass AActor : public UObject\n{\n\tfloat Price; // 0x0030(0x0004)()\n};\n\
+         class AItem : public AActor\n{\n\tint32 Id; // 0x0040(0x0004)()\n};\n}\n\
+         class APawn : public SDK::AActor\n{\n\tfloat Speed; // 0x0040(0x0004)()\n};\n\
+         class ALoop : public ALoop2\n{\n\tint32 A; // 0x0040(0x0004)()\n};\n\
+         class ALoop2 : public ALoop\n{\n\tint32 B; // 0x0044(0x0004)()\n};\n}\n",
+    );
+    // The namespace of a class comes first, as in C++.
+    assert_eq!(field(&model, "Shop.AItem", "Price").offset, 0x30);
+    assert!(model.find_field("Shop.AItem", "Health").is_none());
+    assert_eq!(field(&model, "APawn", "Health").offset, 0x30);
+    assert!(model.find_field("APawn", "Price").is_none());
+    assert_eq!(field(&model, "APawn", "Index").offset, 0xC);
+    // Two classes that derive from each other end somewhere.
+    assert_eq!(field(&model, "ALoop", "B").offset, 0x44);
+    assert!(model.find_field("ALoop", "C").is_none());
+
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let binary = "e".repeat(64);
+    apply_to_db(&mut db, &binary, &model, Some("run-2")).unwrap();
+    let class = |name: &str| db.find_fact(&binary, "class", name).unwrap().unwrap();
+    assert_eq!(class("Shop.AItem").value["parent"], "Shop.AActor");
+    assert_eq!(class("APawn").value["parent"], "AActor");
+    assert_eq!(class("APawn").sources[0].run_id.as_deref(), Some("run-2"));
+
+    // Two classes with one name share their stored fields, so nothing inherits those.
+    let twice = r#"{"engine": "unreal", "classes": [
+        {"name": "Slot", "fields": [{"name": "a", "offset": 0, "type": "u32"}]},
+        {"name": "Slot", "fields": [{"name": "b", "offset": 0, "type": "f32"}]},
+        {"name": "Item", "parent": "Slot", "fields": [{"name": "c", "offset": 8, "type": "u32"}],
+         "methods": [{"name": "Use", "rva": "0x1000", "signature": "void Use()"}]}
+    ], "enums": [{"name": "ESlot", "values": [["Empty", 0]]}]}"#;
+    let twice = import_json(twice).unwrap();
+    assert!(twice.find_field("Item", "a").is_none());
+    let binary = "f".repeat(64);
+    apply_to_db(&mut db, &binary, &twice, None).unwrap();
+    let item = db.find_fact(&binary, "class", "Item").unwrap().unwrap();
+    assert_eq!(item.value["parent_ambiguous"], true);
+    assert_eq!(item.value["methods"][0]["rva"], 0x1000);
+    let slot = db.find_fact(&binary, "enum", "ESlot").unwrap().unwrap();
+    assert_eq!(slot.value["values"], json!([["Empty", 0]]));
 }
 
 #[test]
@@ -550,6 +707,12 @@ fn declared_types_are_read_as_what_the_field_holds() {
         ("int32", 4, ValueType::I32),
         ("int32[0x4]", 16, ValueType::Bytes),
         ("struct FVector", 24, ValueType::Bytes),
+        ("TObjectPtr<class AActor>", 8, ValueType::Ptr),
+        ("TSubclassOf<class AActor>", 8, ValueType::Ptr),
+        // This holds an index and a serial number, not an address.
+        ("TWeakObjectPtr<class AActor>", 8, ValueType::Bytes),
+        ("TEnumAsByte<ENetRole>", 1, ValueType::U8),
+        ("enum class ETeam", 2, ValueType::U16),
         ("f32", 4, ValueType::F32),
     ] {
         assert_eq!(value_type(ty, size), expected, "{ty}");

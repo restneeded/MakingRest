@@ -1,6 +1,6 @@
 //! Generic JSON and text dump adapters.
 
-use crate::model::{Class, EngineModel, EnumDef, Field};
+use crate::model::{Class, EngineModel, EnumDef, Field, Method};
 use makingrest_wbcore::taxonomy::EngineFamily;
 use makingrest_wbcore::{Confidence, TypedFailure, WbResult};
 use serde_json::Value;
@@ -97,7 +97,7 @@ pub fn parse_json(text: &str) -> WbResult<EngineModel> {
         }
         model.enums.push(EnumDef { name, values });
     }
-    if model.classes.is_empty() {
+    if model.classes.is_empty() && model.enums.is_empty() {
         return Err(TypedFailure::new(
             "DumpUnsupportedLayout",
             "the dump JSON had no recognizable classes array",
@@ -194,7 +194,26 @@ fn class_from_value(value: &Value, map_name: Option<&str>) -> Option<Class> {
         parent,
         size,
         fields,
-        methods: Vec::new(),
+        methods: value
+            .get("methods")
+            .or_else(|| value.get("Methods"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(method_from_value)
+            .collect(),
+    })
+}
+
+fn method_from_value(value: &Value) -> Option<Method> {
+    let text = |keys: [&str; 2]| keys.iter().find_map(|key| value.get(*key)?.as_str());
+    Some(Method {
+        name: text(["name", "Name"])?.to_string(),
+        rva: value
+            .get("rva")
+            .or_else(|| value.get("RVA"))
+            .and_then(as_u64),
+        signature: text(["signature", "Signature"]).map(str::to_string),
     })
 }
 

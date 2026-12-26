@@ -29,7 +29,7 @@ fn check_cancel(cancel: &dyn Fn() -> bool) -> WbResult<()> {
 
 /// Bump when the cached project layout or scripts change incompatibly, together with the
 /// version `ExportFunctions.java` writes.
-pub const GHIDRA_CACHE_VERSION: u32 = 12;
+pub const GHIDRA_CACHE_VERSION: u32 = 13;
 /// The oldest cache whose Ghidra project is still good: only what the export script adds
 /// about classes and names is missing, so running it again brings it up to date without a
 /// new analysis.
@@ -1067,6 +1067,11 @@ impl GhidraSession {
             joined.push(if cfg!(windows) { ";" } else { ":" });
             joined.push(path);
             cmd.env("PATH", joined);
+        }
+        // Its own limit of 2 GB is not enough for a program of 20 MB on Unreal Engine.
+        let limits = ["GHIDRA_HEADLESS_MAXMEM", "GHIDRA_MAXMEM"];
+        if limits.iter().all(|name| std::env::var_os(name).is_none()) {
+            cmd.env(limits[0], "8G");
         }
         cmd.current_dir(work);
         let _ = std::fs::remove_file(work.join("ghidra.log"));

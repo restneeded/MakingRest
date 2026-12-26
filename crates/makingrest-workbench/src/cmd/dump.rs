@@ -109,7 +109,7 @@ fn import(
     let classes: Vec<Value> = model
         .classes
         .iter()
-        .map(|c| json!({"name": c.name, "parent": c.parent, "size": c.size, "fields": c.fields.len()}))
+        .map(|c| json!({"name": c.name, "parent": c.parent, "size": c.size, "fields": c.fields.len(), "methods": c.methods.len()}))
         .collect();
     common::print_json(&json!({
         "ok": true,
@@ -119,6 +119,7 @@ fn import(
         "classes": classes,
         "class_count": model.class_count(),
         "field_count": model.field_count(),
+        "enum_count": model.enums.len(),
         "facts_written": facts,
     }))?;
     Ok(ExitCode::SUCCESS)
@@ -140,6 +141,8 @@ fn show(binary: Option<&str>, file: Option<&std::path::Path>) -> Result<ExitCode
     })?;
     let db = common::open_db()?;
     let fields = db.facts_of_kind(&binary_id, "field")?;
+    let classes = db.facts_of_kind(&binary_id, "class")?;
+    let enums = db.facts_of_kind(&binary_id, "enum")?;
     let engine = db
         .find_fact(&binary_id, "engine", "family")?
         .map(|f| f.value)
@@ -150,6 +153,8 @@ fn show(binary: Option<&str>, file: Option<&std::path::Path>) -> Result<ExitCode
         "engine": engine,
         "fields": fields,
         "count": fields.len(),
+        "classes": classes,
+        "enums": enums,
     }))?;
     Ok(ExitCode::SUCCESS)
 }
