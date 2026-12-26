@@ -4389,6 +4389,52 @@ test "packed SSE arithmetic in a 32-bit x86 file, and a value in an xmm register
     }
 }
 
+test "cvtsi2sd and cvtsi2ss in a 32-bit x86 file cast an int argument of a call" {
+    // cvtsi2sd xmm0, dword ptr [esp + 4]; sub esp, 8; movsd [esp], xmm0; call [0x10002210]; add esp, 8; ret
+    assert import_c_x86("f20f2a442404 83ec08 f20f110424 ff1510220010 83c408 c3", "msvcrt.dll", "cos")?
+        == "double cos(double _X);\n\ndouble Max(int param_1) {\n    double call_1 = cos((double)param_1);\n    return call_1;\n}\n"
+    // mov ecx, [esp + 4]; add ecx, [esp + 8]; cvtsi2ss xmm0, ecx; push ecx; movss [esp], xmm0; call [0x10002210]; add esp, 4; ret
+    assert import_c_x86("8b4c2404 034c2408 f30f2ac1 51 f30f110424 ff1510220010 83c404 c3", "msvcrt.dll", "cosf")?
+        == "float cosf(float _X);\n\nfloat Max(int param_1, int param_2) {\n    float call_1 = cosf((float)(param_1 + param_2));\n    return call_1;\n}\n"
+}
+
+test "cvttss2si and cvttsd2si in a 32-bit x86 file cast a float or double to an int that is returned, and keep the flags" {
+    // cvttss2si eax, dword ptr [esp + 4]; ret
+    assert c_x86("f30f2c442404 c3")? == "int Max(float param_1) {\n    return (int)param_1;\n}\n"
+    // movsd xmm0, [esp + 4]; addsd xmm0, [esp + 12]; cvttsd2si eax, xmm0; ret
+    assert c_x86("f20f10442404 f20f5844240c f20f2cc0 c3")? == "int Max(double param_1, double param_2) {\n    return (int)(param_1 + param_2);\n}\n"
+    // mov ecx, [esp + 12]; cmp ecx, 5; cvttsd2si eax, qword ptr [esp + 4]; jne to the second ret; mov eax, 1; ret; ret
+    assert std.text.contains(c_x86("8b4c240c 83f905 f20f2c442404 7506 b801000000 c3 c3")?, "return (int)param_1;")
+}
+
+test "cvtss2sd and cvtsd2ss in a 32-bit x86 file cast between float and double inside arithmetic" {
+    // sub esp, 8; cvtss2sd xmm0, dword ptr [esp + 12]; addsd xmm0, [esp + 16]; movsd [esp], xmm0; fld qword ptr [esp]; add esp, 8; ret
+    assert c_x86("83ec08 f30f5a44240c f20f58442410 f20f110424 dd0424 83c408 c3")?
+        == "double Max(float param_1, double param_2) {\n    return (double)param_1 + param_2;\n}\n"
+    // push ecx; movsd xmm1, [esp + 8]; addsd xmm1, [esp + 16]; cvtsd2ss xmm0, xmm1; mulss xmm0, [esp + 24]; movss [esp], xmm0;
+    // fld dword ptr [esp]; add esp, 4; ret
+    assert c_x86("51 f20f104c2408 f20f584c2410 f20f5ac1 f30f59442418 f30f110424 d90424 83c404 c3")?
+        == "float Max(double param_1, double param_2, float param_3) {\n    return (float)(param_1 + param_2) * param_3;\n}\n"
+}
+
+test "SSE conversions in a 32-bit x86 file that round to an integer, are packed or read an xmm register that is not known are refused" {
+    let rows: [(str, str); 6] = [
+        // cvtss2si eax, dword ptr [esp + 4]; ret, and the same with cvtsd2si
+        ("f30f2d442404 c3", "`cvtss2si` at rva 0x1000"),
+        ("f20f2d442404 c3", "`cvtsd2si` at rva 0x1000"),
+        // movss xmm0, [esp + 4]; cvtps2pd xmm0, xmm0; ret, and the same with cvtdq2ps
+        ("f30f10442404 0f5ac0 c3", "`cvtps2pd` at rva 0x1006"),
+        ("f30f10442404 0f5bc0 c3", "`cvtdq2ps` at rva 0x1006"),
+        // cvtss2sd xmm0, xmm0; ret
+        ("f30f5ac0 c3", "`cvtss2sd` of an unknown `xmm` register at rva 0x1000"),
+        // movss xmm0, [esp + 4]; cvttsd2si eax, xmm0; ret
+        ("f30f10442404 f20f2cc0 c3", "`cvttsd2si` of an `xmm` register with another type at rva 0x1006"),
+    ]
+    for r in rows {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "a branch on ucomiss or comiss in a 32-bit x86 file is an if with an else, and holds for a NaN as the code does" {
     let conditions: [(str, str); 8] = [
         ("76", "param_1 > param_2"), ("72", "param_1 >= param_2"), ("74", "param_1 < param_2 || param_1 > param_2"),
