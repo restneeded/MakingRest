@@ -842,6 +842,32 @@ test "code that is only close to towlower keeps its number" {
     assert !std.text.contains(f.pseudo_c, "towlower") && !std.text.contains(f.pseudo_c, "towupper")
 }
 
+/// `fabs` of Visual C++ 14.44, with its mask 9 bytes past its end.
+priv const FABS: str = "0f540509000000c30000000000000000ffffffffffffff7fffffffffffffff7f"
+
+test "absolute value routines that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44: abs, which is also the code of labs, llabs and fabs
+    let cases: [(str, str, str); 3] = [
+        ("abs", "8bc1f7d80f48c1c3", "int abs(int _Number);"),
+        ("llabs", "488bc148f7d8480f48c1c3", "long long llabs(long long _Number);"),
+        ("fabs", FABS, "double fabs(double _X);"),
+    ]
+    for (name, code, prototype) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, "$name(param_1)")
+    }
+}
+
+test "code that is only close to fabs keeps its number" {
+    // The mask is that of four floats, 0x7fffffff each
+    let f = calling("", std.text.replace(FABS, "ffffffffffffff7f", "ffffff7fffffff7f"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "fabs")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
