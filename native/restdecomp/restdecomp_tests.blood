@@ -3160,6 +3160,19 @@ test "x87 arithmetic on read-only floats in a 32-bit x86 file has float literals
     for c in cases { assert image_c_x86(single_x86(c.0))? == c.1 }
 }
 
+test "floats read and written through pointer parameters in a 32-bit x86 file, at fixed offsets or none, have their type, also of a constant" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; fld dword ptr [ecx]; fstp dword ptr [edx]; fld dword ptr [ecx + 4];
+    // fstp dword ptr [edx + 4]; fld dword ptr [ecx + 8]; fstp dword ptr [edx + 8]; fld dword ptr [0x10002360]; fstp dword ptr [ecx]; ret
+    assert image_c_x86(single_x86("8b4c2404 8b542408 d901 d91a d94104 d95a04 d94108 d95a08 d90560230010 d919 c3"))?
+        == "void Max(float* param_1, float* param_2) {\n    float var_1;\n    float var_2;\n    float var_3;\n\n    var_1 = *param_1;\n    *param_2 = var_1;\n    var_2 = *(float*)((char*)param_1 + 4);\n    *(float*)((char*)param_2 + 4) = var_2;\n    var_3 = *(float*)((char*)param_1 + 8);\n    *(float*)((char*)param_2 + 8) = var_3;\n    *param_1 = 2.0f;\n}\n"
+}
+
+test "a read of a float at an index from a pointer parameter in a 32-bit x86 file is refused" {
+    // mov eax, [esp + 4]; mov ecx, [esp + 8]; fld dword ptr [eax + ecx*4 + 4]; ret
+    assert ran(coded_x86("8b442404 8b4c2408 d9448804 c3"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x1008 is not supported"
+}
+
 test "a float in a 32-bit x86 file that is writable or no known constant is refused" {
     // sub esp, 8; fld dword ptr [0x10002360]; fstp dword ptr [esp + 4]
     let load = "83ec08 d90560230010 d95c2404"

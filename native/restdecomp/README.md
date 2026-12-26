@@ -226,7 +226,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   A C runtime import can take and return a `float` too, as `cosf` does. An argument of that type takes one stack slot, and has to be a parameter that
   is passed on as it is, which is then a `float param_1`, an earlier result, a constant, or computed from these. A constant is read from read-only data under the same rules as a `double`, as in `powf(param_1, 2.0f)`. `fld` and `fstp` move a `float` between `ST(0)` and the function's own stack, and `fld` reads
   a `float` parameter. `fadd`, `fsub`, `fmul` and `fdiv` of `ST(0)` by a `float` that `fld` could read are the C for that, as in `(param_1 + param_2) * param_1`, with the
-  same limits and the same difference in the last bits as for a `double`. One read or written through a pointer, and a conversion to or from a `double` are refused.
+  same limits and the same difference in the last bits as for a `double`. `fld` and `fstp` through a pointer parameter are as for a `double`, with a `float var_1` and `*param_1 = 2.0f`. Arithmetic right through a pointer, and a conversion to or from a `double` are refused.
   So is a call while a value is in `ST(0)`, a branch or loop that leaves it on one path only, and a number in `eax` at the return that is not a pointer the code reads or writes through.
   A direct call of a function in the file that takes or returns a `double` or a `float` is refused too. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
   it: code that uses it is refused, and a function that returns right then returns nothing either. An address of a
@@ -244,7 +244,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   that is read or written through, right at its address, is a pointer such as `int*` or `short*`, and each read
   is a `var_1`. A pointer that is only written has a signed type. One that is also used as a number, returned
   (as when it is just left in `eax`) or passed on is refused, and so is a call of a function that takes one.
-  A read or write at a fixed positive offset is `*(int*)((char*)param_1 + 4)`, or `*(double*)((char*)param_1 + 8)` for `fld` and `fstp`, and a pointer that is only used
+  A read or write at a fixed positive offset is `*(int*)((char*)param_1 + 4)`, or `*(double*)((char*)param_1 + 8)` or the same with `float*` for `fld` and `fstp`, and a pointer that is only used
   with offsets is a `void*`. Accesses that overlap with another size or sign are refused. A negative offset, an
   array or any other index, a pointer read through a pointer, an
   indirect call other than one right through an import's slot, a switch, other memory or any other instruction makes it

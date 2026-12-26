@@ -7,7 +7,7 @@
 /// C runtime is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fmul` and `fdiv` compute with it and
 /// another one in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
-/// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, or computed with as a `double` is, but only with
+/// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, also through a pointer, or computed with as a `double` is, but only with
 /// another `float` that is a parameter, on the stack or in read-only data. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. What its two sides leave different is a variable after it.
@@ -414,7 +414,7 @@ priv fn Machine.variable(mut m: Machine, kind: str) -> u64 {
 /// What parameter `n` points to at `offset` now, in a variable: a later write or call can change it.
 priv fn Machine.load(mut m: Machine, n: u64, offset: i64, size: u8, kind: str) -> Held fails { BadImage } {
     let text: str = m.points(n, offset, size, kind)?
-    let set: u64 = m.variable(if kind == "double" { "double" } else { "int" })
+    let set: u64 = m.variable(if kind == "double" || kind == "float" { kind } else { "int" })
     m.say(Said { text, set })
     m.value("var_$set", ATOM)?
 }
@@ -636,20 +636,28 @@ priv fn Machine.single_at(mut m: Machine, image: view Image, at: Mem) -> u64 fai
     m.single(held, "a load of a `float` that was not stored as one")?
 }
 
-/// `fld` of the `float` at `at`.
+/// `fld` of the `float` at `at`, also through a pointer parameter, at a fixed offset or none.
 priv fn Machine.push_single(mut m: Machine, image: view Image, at: Mem) fails { BadImage } {
     if m.top != NONE { fail m.refuse("more than one value on the x87 stack") }
+    let (n, offset): (u64, i64) = m.pointer(at)?
+    if n != NONE {
+        if m.load(n, offset, 4, "float")? is .Value(value) { m.exprs[value].single = true; m.top = value }
+        return
+    }
     m.top = m.single_at(image, at)?
 }
 
-/// `fstp` to the `float` at `at`, a slot of the function itself. A `double` would be rounded there.
+/// `fstp` to the `float` at `at`: a slot of the function itself, or what a parameter points to. A `double` would be rounded there.
 priv fn Machine.pop_single(mut m: Machine, at: Mem) fails { BadImage } {
     let value: u64 = m.top
     if value == NONE { fail m.refuse("`fstp` with nothing on the x87 stack") }
     if !m.exprs[value].single { fail m.refuse("a `double` stored as a `float`") }
-    let (n, _): (u64, i64) = m.pointer(at)?
-    if n != NONE { fail m.refuse("a `float` written through a pointer") }
     m.top = NONE
+    let (n, offset): (u64, i64) = m.pointer(at)?
+    if n != NONE {
+        let place: str = m.points(n, offset, 4, "float")?
+        return m.say(Said { text: "$place = ${m.exprs[value].text};" })
+    }
     m.write(.Mem(at), .Single(value))?
 }
 
