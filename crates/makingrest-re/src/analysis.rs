@@ -193,7 +193,7 @@ fn raw_global(word: &str) -> Option<String> {
 }
 
 /// The length of the literal, comment, word, or run of anything else `code` starts with.
-fn c_token(code: &str) -> usize {
+pub(crate) fn c_token(code: &str) -> usize {
     let rest = code.as_bytes();
     let until = |end: &[u8]| {
         rest.windows(end.len())
@@ -1059,7 +1059,8 @@ impl DirectAnalysis {
         cancel: &'a dyn Fn() -> bool,
     ) -> Option<Native<'a>> {
         let tool = self.restdecomp.as_ref()?;
-        native::is_readable(pe).then(|| Native::new(tool, path, pe, index, cancel))
+        let session = self.ghidra.as_ref().map(|g| &*g.session);
+        native::is_readable(pe).then(|| Native::new(tool, path, pe, index, session, cancel))
     }
 
     fn ghidra_required(&self) -> Result<&GhidraAnalysis, String> {

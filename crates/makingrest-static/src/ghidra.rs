@@ -41,6 +41,11 @@ const NAME_METHODS: &str = "name-methods";
 /// Most functions kept in one index.
 pub const FUNCTION_INDEX_CAP: usize = 50_000;
 
+/// Where the metadata of an IL2CPP game is kept for the native module with this hash.
+pub fn il2cpp_metadata_path(cache_dir: &Path, sha: &str) -> PathBuf {
+    cache_dir.join("il2cpp").join(format!("{sha}.tsv"))
+}
+
 /// Typed marker for an RVA with no function in the Ghidra export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoFunctionAtRva {
@@ -582,6 +587,29 @@ impl GhidraSession {
                 "check file permissions",
             )
         })
+    }
+
+    /// The names of functions in the imported IL2CPP metadata of a binary, by address, such as
+    /// `Game::Player::Hit`. A function that several methods share has none. This needs no
+    /// Ghidra project and does not start one.
+    pub fn il2cpp_names(&self, binary: &Path) -> std::collections::HashMap<u64, String> {
+        let text = Self::sha(binary)
+            .ok()
+            .and_then(|sha| {
+                std::fs::read_to_string(il2cpp_metadata_path(&self.cache_dir, &sha)).ok()
+            })
+            .unwrap_or_default();
+        let named = |line: &str| {
+            let mut parts = line.split('\t');
+            if !matches!(parts.next()?, "M" | "N") {
+                return None;
+            }
+            let rva = u64::from_str_radix(parts.next()?, 16).ok()?;
+            let scope = parts.next()?.replace('\u{1f}', "::");
+            let name = parts.next()?;
+            Some((rva, format!("{scope}::{name}")))
+        };
+        text.lines().filter_map(named).collect()
     }
 
     fn lock_for(

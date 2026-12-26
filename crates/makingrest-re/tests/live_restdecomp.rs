@@ -11,7 +11,7 @@ use makingrest_re::analysis::{Analysis, DecompileRequest, DirectAnalysis, TraceR
 use makingrest_re::backends::AnalysisTools;
 use makingrest_re::dotnet::DotnetAnalysis;
 use makingrest_re::{AnalysisCounters, GhidraAnalysis};
-use makingrest_static::ghidra::{GhidraSession, GhidraTool};
+use makingrest_static::ghidra::{GhidraSession, GhidraTool, il2cpp_metadata_path};
 use makingrest_static::{PeFile, direct_call_xrefs};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -312,6 +312,103 @@ fn pseudocode_is_structured_c_and_does_not_start_ghidra() {
     for part in ["if (", "while (", "return "] {
         assert!(code.contains(part), "no `{part}` in {code}");
     }
+    assert_eq!(engine.counters(), AnalysisCounters::default());
+}
+
+#[test]
+#[ignore = "needs a built RestDecomp"]
+fn il2cpp_metadata_names_functions_and_calls_in_pseudocode() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("GameAssembly.dll");
+    std::fs::copy(system("ucrtbase.dll"), &path).unwrap();
+
+    // A function without a name that calls at least two others without one.
+    let unnamed = |function: &str| -> Vec<u64> {
+        let callees = view(&path, function, "callees", None);
+        rows(&callees, "callees")
+            .iter()
+            .filter(|r| r["name"].as_str().unwrap().starts_with("sub_"))
+            .map(|r| number(&r["rva"]))
+            .collect()
+    };
+    let plain = |rva: u64| -> String {
+        let code = view(&path, &format!("{rva:#x}"), "pseudocode", None);
+        code["pseudocode"].as_str().unwrap().to_string()
+    };
+    let call = |rva: u64| format!("sub_{rva:x}(");
+    let (caller, called, shared, before) = ["fopen", "setlocale", "printf", "strtod", "system"]
+        .iter()
+        .flat_map(|name| unnamed(name))
+        .find_map(|caller| {
+            let before = plain(caller);
+            let mut calls = unnamed(&format!("{caller:#x}"));
+            calls.retain(|rva| *rva != caller && before.contains(&call(*rva)));
+            (before.contains(&call(caller)) && calls.len() > 1)
+                .then(|| (caller, calls[0], calls[1], before))
+        })
+        .expect("a function that calls two others");
+
+    let cache = dir.path().join("cache");
+    let sha = makingrest_wbcore::BinaryId::of_file(&path).unwrap().0;
+    let metadata = il2cpp_metadata_path(&cache, &sha);
+    std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+    let text = format!(
+        "MakingRest-il2cpp 1 0\n\
+         M\t{caller:x}\tGame\u{1f}Player\tTakeDamage\tv\tp\tthis\tf4\tamount\tp\tmethod\n\
+         N\t{called:x}\tGame\u{1f}Pool<T>\tReturn\n\
+         D\t{shared:x}\tGame.Player.OnDisable()\n\
+         D\t{shared:x}\tGame.Entity.OnEnable()\n\
+         X\t{shared:x}\t2\n"
+    );
+    std::fs::write(metadata, text).unwrap();
+
+    let limit = Duration::from_secs(5);
+    let tool = GhidraTool {
+        headless: dir.path().join("none.bat"),
+        java_home: None,
+        script_dir: dir.path().to_path_buf(),
+    };
+    let session = GhidraSession::new(tool, &cache, limit, limit, limit);
+    let engine = DirectAnalysis::with_parts(
+        engine().tools().clone(),
+        Some(GhidraAnalysis::new(Arc::new(session))),
+        DotnetAnalysis::new(None, dir.path().to_path_buf(), limit),
+    );
+    let ask = |view: &str| {
+        let req = DecompileRequest {
+            path: path.clone(),
+            address: Some(caller),
+            function: None,
+            view: view.into(),
+            limit: None,
+        };
+        engine.decompile(&req, &never).unwrap()
+    };
+    let out = ask("pseudocode");
+    let code = out["pseudocode"].as_str().unwrap();
+    println!("{code}");
+    assert_eq!(out["source"], "restdecomp");
+    assert_eq!(out["function"], "Game::Player::TakeDamage");
+    let signature = out["signature"].as_str().unwrap();
+    assert!(
+        signature.contains(" Game::Player::TakeDamage("),
+        "{signature}"
+    );
+    // Only the names differ. Nothing says which method the shared function is.
+    let expected = before
+        .replace(&call(caller), "Game::Player::TakeDamage(")
+        .replace(&call(called), "Game::Pool<T>::Return(");
+    assert_eq!(code, expected);
+    assert!(code.contains(&call(shared)), "{code}");
+
+    let callees = ask("callees");
+    let name = |rva: u64| {
+        let found = rows(&callees, "callees");
+        let row = found.iter().find(|r| number(&r["rva"]) == rva).unwrap();
+        row["name"].as_str().unwrap().to_string()
+    };
+    assert_eq!(name(called), "Game::Pool<T>::Return");
+    assert_eq!(name(shared), format!("sub_{shared:x}"));
     assert_eq!(engine.counters(), AnalysisCounters::default());
 }
 

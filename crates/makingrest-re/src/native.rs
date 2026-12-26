@@ -2,10 +2,12 @@
 //! It needs no index and no Ghidra. When Ghidra has already indexed the file, its names for
 //! functions are used, but a call here never starts an analysis.
 
-use crate::analysis::TraceRequest;
+use crate::analysis::{TraceRequest, c_token};
+use makingrest_static::ghidra::GhidraSession;
 use makingrest_static::restdecomp::{GraphQuery, NativeRef, RestDecompResult};
 use makingrest_static::{GhidraIndex, PeFile, RestDecomp, disasm};
 use serde_json::{Value, json};
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
@@ -25,6 +27,10 @@ pub(crate) struct Native<'a> {
     pe: &'a PeFile,
     /// The names Ghidra found, by entry. Its placeholders are left out.
     names: HashMap<u64, &'a str>,
+    /// Has the imported IL2CPP metadata.
+    session: Option<&'a GhidraSession>,
+    /// The C# methods of an IL2CPP game, by entry. Read when a name is first needed.
+    managed: OnceCell<HashMap<u64, String>>,
     cancel: &'a dyn Fn() -> bool,
 }
 
@@ -43,6 +49,7 @@ impl<'a> Native<'a> {
         path: &'a Path,
         pe: &'a PeFile,
         index: Option<&'a GhidraIndex>,
+        session: Option<&'a GhidraSession>,
         cancel: &'a dyn Fn() -> bool,
     ) -> Self {
         let names = index
@@ -56,6 +63,8 @@ impl<'a> Native<'a> {
             path,
             pe,
             names,
+            session,
+            managed: OnceCell::new(),
             cancel,
         }
     }
@@ -64,9 +73,38 @@ impl<'a> Native<'a> {
         hex(self.pe.image_base + rva)
     }
 
-    /// The name of the function at `entry`: Ghidra's if it has one, else RestDecomp's `own`.
+    /// The C# method at `entry`, if the imported IL2CPP metadata names one.
+    fn managed(&self, entry: u64) -> Option<&str> {
+        let read = || self.session.map(|s| s.il2cpp_names(self.path));
+        let names = self.managed.get_or_init(|| read().unwrap_or_default());
+        names.get(&entry).map(String::as_str)
+    }
+
+    /// The name of the function at `entry`: that of its C# method, else Ghidra's, else
+    /// RestDecomp's `own`.
     fn name(&self, entry: u64, own: &str) -> String {
-        self.names.get(&entry).copied().unwrap_or(own).to_string()
+        self.managed(entry)
+            .or_else(|| self.names.get(&entry).copied())
+            .unwrap_or(own)
+            .to_string()
+    }
+
+    /// `code` with the names of C# methods in place of `sub_1234`. Literals and comments are
+    /// copied as they are.
+    fn with_managed_names(&self, code: &str) -> String {
+        let mut out = String::with_capacity(code.len());
+        let mut at = 0;
+        while at < code.len() {
+            let len = c_token(&code[at..]);
+            let token = &code[at..at + len];
+            at += len;
+            let method = token
+                .strip_prefix("sub_")
+                .and_then(|rva| u64::from_str_radix(rva, 16).ok())
+                .and_then(|rva| self.managed(rva));
+            out.push_str(method.unwrap_or(token));
+        }
+        out
     }
 
     /// The address of an export or import called `name`, such as `Sleep` or `KERNEL32.dll!Sleep`.
@@ -257,17 +295,15 @@ impl<'a> Native<'a> {
     /// The C of the function around `rva`. `note` says how to read it.
     pub fn pseudocode(&self, rva: u64, note: &str) -> RestDecompResult<Value> {
         let function = self.tool.function(self.path, rva, self.cancel)?;
+        let code = self.with_managed_names(&function.pseudo_c);
         // Prototypes of the imports it calls stand before the definition, and end in `;`.
-        let signature = function
-            .pseudo_c
-            .lines()
-            .find_map(|line| line.strip_suffix(" {"));
+        let signature = code.lines().find_map(|line| line.strip_suffix(" {"));
         Ok(json!({
             "function": self.name(function.entry_rva, &function.name),
             "address": self.va(rva),
             "rva": hex(rva),
             "signature": signature,
-            "pseudocode": function.pseudo_c,
+            "pseudocode": code,
             "source": "restdecomp",
             "note": note,
         }))
