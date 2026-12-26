@@ -3967,12 +3967,42 @@ test "ffree with fincstp, and ffreep, in a 32-bit x86 file drop values as fstp s
         == "double cos(double _X);\n\nvoid Max(double param_1) {\n    cos(param_1);\n}\n"
 }
 
+test "fst to an x87 register that ffree emptied in a 32-bit x86 file fills it for later arithmetic" {
+    // fld [esp + 4]; fld [esp + 12]; fld [esp + 20]
+    let load = "dd442404 dd44240c dd442414"
+    let cases: [(str, str); 3] = [
+        // ffree st(2); fst st(2); fsubp st(1); fdivp st(1); ret
+        ("ddc2 ddd2 dee9 def9 c3", "param_3 / (param_2 - param_3)"),
+        // ffree st(1); fst st(1); fmulp st(1); fsubp st(1); ret, where st(2) stays st(2)
+        ("ddc1 ddd1 dec9 dee9 c3", "param_1 - param_3 * param_3"),
+        // ffree st(1); ffree st(2); fst st(2); fmul st(2); ffree st(2); ret, where st(1) stays empty
+        ("ddc1 ddc2 ddd2 d8ca ddc2 c3", "param_3 * param_3"),
+    ]
+    for c in cases {
+        assert c_x86("$load ${c.0}")? == "double Max(double param_1, double param_2, double param_3) {\n    return ${c.1};\n}\n"
+    }
+}
+
+test "fstp to an x87 register that ffree emptied in a 32-bit x86 file fills it and then pops" {
+    // fld [esp + 4]; fld [esp + 12]; fld [esp + 20]
+    let load = "dd442404 dd44240c dd442414"
+    let cases: [(str, str); 2] = [
+        // ffree st(1); fstp st(1); fsubp st(1); ret
+        ("ddc1 ddd9 dee9 c3", "param_1 - param_3"),
+        // ffree st(2); fstp st(2); fsubp st(1); ret
+        ("ddc2 ddda dee9 c3", "param_3 - param_2"),
+    ]
+    for c in cases {
+        assert c_x86("$load ${c.0}")? == "double Max(double param_1, double param_2, double param_3) {\n    return ${c.1};\n}\n"
+    }
+}
+
 test "ffree and ffreep of an empty x87 register, and a use of an emptied one, in a 32-bit x86 file are refused" {
     // fld [esp + 4]; fld [esp + 12]
     let two = "dd442404 dd44240c"
     // fld [esp + 4] 8 times
     let full = "dd442404 dd442404 dd442404 dd442404 dd442404 dd442404 dd442404 dd442404"
-    let refused: [(str, str); 23] = [
+    let refused: [(str, str); 25] = [
         ("ddc0 c3", "`ffree` with an empty x87 register at rva 0x1000"),
         ("dfc0 c3", "`ffreep` with an empty x87 register at rva 0x1000"),
         ("dd442404 ddc1 c3", "`ffree` with an empty x87 register at rva 0x1004"),
@@ -3983,15 +4013,19 @@ test "ffree and ffreep of an empty x87 register, and a use of an emptied one, in
         ("$two ddc0 dfc1 c3", "`ffreep` with an empty x87 register at rva 0x100a"),
         // ffree st(0); fadd [esp + 4]
         ("dd442404 ddc0 dc442404 c3", "`fadd` with nothing on the x87 stack at rva 0x1006"),
-        // ffree st(1), then faddp, fcom, fxch, fld and fstp of st(1), and fpatan, fscale and fprem, which read it
+        // ffree st(1), then faddp, fcom, fxch and fld of st(1), and fpatan, fscale and fprem, which read it
         ("$two ddc1 dec1 c3", "`faddp` with an empty x87 register at rva 0x100a"),
         ("$two ddc1 d8d1 c3", "`fcom` with an empty x87 register at rva 0x100a"),
         ("$two ddc1 d9c9 c3", "`fxch` with an empty x87 register at rva 0x100a"),
         ("$two ddc1 d9c1 c3", "`fld` with an empty x87 register at rva 0x100a"),
-        ("$two ddc1 ddd9 c3", "`fstp` with an empty x87 register at rva 0x100a"),
         ("$two ddc1 d9f3 c3", "`fpatan` with an empty x87 register at rva 0x100a"),
         ("$two ddc1 d9fd c3", "`fscale` with an empty x87 register at rva 0x100a"),
         ("$two ddc1 d9f8 c3", "`fprem` with an empty x87 register at rva 0x100a"),
+        // ffree st(1), then fstp st(2), which ffree did not empty, or fstp st(1); faddp st(1), where the pop left nothing under ST(0)
+        ("$two ddc1 ddda c3", "`fstp` with an empty x87 register at rva 0x100a"),
+        ("$two ddc1 ddd9 dec1 c3", "`faddp` with an empty x87 register at rva 0x100c"),
+        // fstp st(0); fst st(7), which a pop emptied and not ffree
+        ("$two ddd8 ddd7 c3", "`fst` with an empty x87 register at rva 0x100a"),
         // ffree st(0), then ret, or fild dword ptr [esp + 20], with a value in st(1)
         ("$two ddc0 c3", "a branch or return with a value under an empty `ST(0)` at rva 0x100a"),
         ("$two ddc0 db442414 c3", "more than one value on the x87 stack at rva 0x100a"),

@@ -778,11 +778,21 @@ priv fn Machine.push_copy(mut m: Machine, num: u8) fails { BadImage } {
     m.push_top(value)?
 }
 
-/// `fst` or `fstp` of `ST(0)` to the x87 register `num`, by its distance before the pop. An empty one is refused, although the code could fill it.
+/// `fst` or `fstp` of `ST(0)` to the x87 register `num`, by its distance before the pop. It can fill one that `ffree` emptied. Any other empty one is
+/// refused, although the code could fill it.
 priv fn Machine.copy_top(mut m: Machine, name: str, num: u8) fails { BadImage } {
     let far: u64 = num.to_u64()
     if m.top == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
-    if m.deep(far) == NONE { fail m.refuse("`$name` with an empty x87 register") }
+    if far > m.below.len() + m.freed { fail m.refuse("`$name` with an empty x87 register") }
+    if far > m.below.len() {
+        // One of those under all others, so the emptied ones before it are now between two with a value.
+        let more: u64 = far - m.below.len()
+        let below: Vec<u64> = []
+        while below.len() < more { below.push(NONE) }
+        for value in m.below { below.push(value) }
+        m.below = below
+        m.freed -= more
+    }
     let lost: u64 = m.top
     if far != 0 {
         let at: u64 = m.below.len() - far
@@ -790,7 +800,7 @@ priv fn Machine.copy_top(mut m: Machine, name: str, num: u8) fails { BadImage } 
         m.below[at] = m.top
     }
     if name == "fstp" { m.pop_top()? }
-    m.lose(lost)
+    if lost != NONE { m.lose(lost) }
 }
 
 /// Says that an x87 register no longer has the value with the index `lost` in `exprs`. When that drops the result of the last call and
