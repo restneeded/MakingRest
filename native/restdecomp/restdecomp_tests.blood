@@ -1477,10 +1477,37 @@ test "routines that round to a long and are linked in have their names and proto
 }
 
 test "code that is only close to llround keeps its number" {
-    // It is llrint of Visual C++ 14.44, which only differs in that it calls rint
-    let f = calling("", "$LLROUND 4883ec48833d00000000020f297c24200f28f8")?
+    // It calls neither round nor rint, which is all that tells llround from llrint
+    let f = calling("", "$LLROUND 4883ec48833d00000000030f297c24200f28f8")?
     assert f.callee_names == ["sub_1200"]
-    assert !std.text.contains(f.pseudo_c, "llround")
+    assert !std.text.contains(f.pseudo_c, "llround") && !std.text.contains(f.pseudo_c, "llrint")
+}
+
+/// `scalbn` of Visual C++ 14.44, without the addresses.
+priv const SCALBN: str = "85d2745af20f11442408534883ec208bdae8000000006685c079388bd3488d4c2430e8000000000fbfc885c9741b83f9017520b908000000e800000000f20f104424304883c4205bc3b910000000e800000000f20f104424304883c4205bc3"
+
+test "routines that round to a long long or scale and are linked in have their names and prototypes" {
+    // Those of Visual C++ 14.44 without the addresses. The start of rint or rintf follows llrint and llrintf.
+    let cases: [(str, str, str, str); 4] = [
+        ("llrint", "$LLROUND 4883ec48833d00000000020f297c24200f28f8", "long long llrint(double _X);", "llrint(param_1)"),
+        ("llrintf", "4883ec380f297424200f28f0e8000000000fbfc885c9744183e901743283f901742d0f28c6e83b0000000f2f0500000000721cf30f100d000000000f2fc8720ff3480f2cc00f287424204883c438c3b901000000e8000000000f2874242033c04883c438c3 4883ec48833d00000000020f297c24200f28f8", "long long llrintf(float _X);", "llrintf(param_1)"),
+        ("scalbn", SCALBN, "double scalbn(double _X, int _Y);", "scalbn(param_1, param_2)"),
+        ("scalbnf", "85d2745af30f11442408534883ec208bdae8000000006685c079388bd3488d4c2430e8000000000fbfc885c9741b83f9017520b908000000e800000000f30f104424304883c4205bc3b910000000e800000000f30f104424304883c4205bc3", "float scalbnf(float _X, int _Y);", "scalbnf(param_1, param_2)"),
+    ]
+    for (name, code, prototype, call) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to scalbn keeps its number" {
+    // cmp ecx, 2 after the second call, where scalbn has cmp ecx, 1
+    let f = calling("", "85d2745af20f11442408534883ec208bdae8000000006685c079388bd3488d4c2430e8000000000fbfc885c9741b83f9027520b908000000e800000000f20f104424304883c4205bc3b910000000e800000000f20f104424304883c4205bc3")?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "scalbn")
 }
 
 test "an integer parameter has the size that is read" {
