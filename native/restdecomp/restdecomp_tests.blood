@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 176] = [
+    let cases: [(str, str); 179] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -388,7 +388,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("dde1", "fucom st(1)"), ("ddea", "fucomp st(2)"), ("dae9", "fucompp"),
         ("dbf1", "fcomi st(1)"), ("dff2", "fcompi st(2)"), ("dbe8", "fucomi st(0)"), ("dfe9", "fucompi st(1)"),
         ("d9c9", "fxch st(1)"), ("d9ca", "fxch st(2)"), ("ddd8", "fstp st(0)"), ("ddd9", "fstp st(1)"), ("ddd1", "fst st(1)"), ("ddd7", "fst st(7)"), ("d9c0", "fld st(0)"), ("d9c2", "fld st(2)"),
-        ("d9e0", "fchs"), ("d9e1", "fabs"), ("d9fa", "fsqrt"), ("d9fb", "fsincos"), ("d9fe", "fsin"), ("d9ff", "fcos"), ("d9f2", "fptan"), ("d9f3", "fpatan"), ("d9f0", "f2xm1"), ("d9f1", "fyl2x"), ("d9f9", "fyl2xp1"), ("d9fc", "frndint"), ("d9fd", "fscale"), ("d9f8", "fprem"), ("d9f5", "fprem1"), ("d9f4", "fxtract"), ("d9e4", "ftst"), ("d9e5", "fxam"),
+        ("d9e0", "fchs"), ("d9e1", "fabs"), ("d9fa", "fsqrt"), ("d9fb", "fsincos"), ("d9fe", "fsin"), ("d9ff", "fcos"), ("d9f2", "fptan"), ("d9f3", "fpatan"), ("d9f0", "f2xm1"), ("d9f1", "fyl2x"), ("d9f9", "fyl2xp1"), ("d9fc", "frndint"), ("d9fd", "fscale"), ("d9f8", "fprem"), ("d9f5", "fprem1"), ("d9f4", "fxtract"), ("d9e4", "ftst"), ("d9e5", "fxam"), ("d9d0", "fnop"), ("d9f6", "fdecstp"), ("d9f7", "fincstp"),
         ("d9e8", "fld1"), ("d9e9", "fldl2t"), ("d9ea", "fldl2e"), ("d9eb", "fldpi"), ("d9ec", "fldlg2"), ("d9ed", "fldln2"), ("d9ee", "fldz"),
         ("dfe0", "fnstsw ax"),
         ("d8c1", "fadd st(1)"), ("d8ca", "fmul st(2)"), ("d8e1", "fsub st(1)"), ("d8f1", "fdiv st(1)"),
@@ -422,7 +422,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d95508", "d96508", "66ddd1", "66ddd8", "66ddd9", "66d9c9", "66d9e0", "66d9e1", "66d9fa", "66d9fb", "66d9fe", "66d9ff", "66d9e4", "66d9e5", "66d9e8", "66d9ee", "d9ef", "66d9f2", "66d9f3", "66d9f0", "66d9f1", "66d9f9", "66d9fc", "66d9fd", "66d9f8", "66d9f5", "66d9f4", "d9d0", "66d9c0", "66d85508", "66da4508", "66da5d08", "dcd1", "dcd9", "ded1", "66ded9", "66dde1", "66dae9", "dae8", "dd6508", "66dbe9", "66dbf1", "66dfe9", "66dff1", "dbe0", "dff8", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d95508", "d96508", "66ddd1", "66ddd8", "66ddd9", "66d9c9", "66d9e0", "66d9e1", "66d9fa", "66d9fb", "66d9fe", "66d9ff", "66d9e4", "66d9e5", "66d9e8", "66d9ee", "d9ef", "66d9f2", "66d9f3", "66d9f0", "66d9f1", "66d9f9", "66d9fc", "66d9fd", "66d9f8", "66d9f5", "66d9f4", "66d9d0", "66d9f6", "66d9f7", "ddc0", "66d9c0", "66d85508", "66da4508", "66da5d08", "dcd1", "dcd9", "ded1", "66ded9", "66dde1", "66dae9", "dae8", "dd6508", "66dbe9", "66dbf1", "66dfe9", "66dff1", "dbe0", "dff8", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -3834,6 +3834,35 @@ test "fxch in a 32-bit x86 file swaps the operands of later arithmetic and compa
     }
 }
 
+test "fnop, fincstp and fdecstp in a 32-bit x86 file keep every value and the flags between arithmetic and a comparison" {
+    // fld [esp + 4]; fld [esp + 12]; fnop; fincstp; fmul [esp + 20]; fdecstp; fcompi st(1); fnop; fincstp; fdecstp; jbe 0x1021;
+    // fadd [esp + 12]; ret; 0x1021: ret, where fincstp makes fmul change the first value and not the second
+    assert c_x86("dd442404 dd44240c d9d0 d9f7 dc4c2414 d9f6 dff1 d9d0 d9f7 d9f6 7605 dc44240c c3 c3")?
+        == "double Max(double param_1, double param_2, double param_3) {\n    if (param_2 > param_1 * param_3) {\n        return param_1 * param_3 + param_2;\n    }\n    return param_1 * param_3;\n}\n"
+}
+
+test "fincstp and fdecstp in a 32-bit x86 file that leave an x87 register out of order are refused" {
+    let refused: [(str, str); 8] = [
+        ("d9f7 c3", "`fincstp` with an empty x87 register at rva 0x1000"),
+        // fld [esp + 4]; fdecstp; ret
+        ("dd442404 d9f6 c3", "`fdecstp` that is not after `fincstp` at rva 0x1004"),
+        // fld [esp + 4]; fincstp; fld [esp + 4]; ret, where the second fld finds a value in its register
+        ("dd442404 d9f7 dd442404 c3", "a push between `fincstp` and `fdecstp` at rva 0x1006"),
+        // fld [esp + 4]; fincstp; fild dword ptr [esp + 12]; ret
+        ("dd442404 d9f7 db44240c c3", "more than one value on the x87 stack at rva 0x1006"),
+        // fld [esp + 4]; fld [esp + 12]; fincstp; fstp st(0); fdecstp; ret
+        ("dd442404 dd44240c d9f7 ddd8 d9f6 c3", "a pop between `fincstp` and `fdecstp` at rva 0x100a"),
+        // fld [esp + 4]; fld [esp + 12]; fincstp; ret
+        ("dd442404 dd44240c d9f7 c3", "a branch or return between `fincstp` and `fdecstp` at rva 0x100a"),
+        // fld [esp + 4]; fld [esp + 12]; fcom st(1); fnop, or fincstp and fdecstp; fnstsw ax; ret, where the status word is undefined
+        ("dd442404 dd44240c d8d1 d9d0 dfe0 c3", "`fnstsw` that is not after `fcomp` at rva 0x100c"),
+        ("dd442404 dd44240c d8d1 d9f7 d9f6 dfe0 c3", "`fnstsw` that is not after `fcomp` at rva 0x100e"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "fld of an x87 register in a 32-bit x86 file duplicates its value in arithmetic, and keeps the order of the operands" {
     let cases: [(str, str); 5] = [
         // fld [esp + 4]; fld st(0); fmul [esp + 12]; fsubp st(1); ret
@@ -4128,8 +4157,8 @@ test "a read of a double at an index from a pointer parameter in a 32-bit x86 fi
 }
 
 test "an x87 operation on a double in a 32-bit x86 file that is not supported is refused" {
-    // fld [esp + 4]; fincstp; ret
-    assert ran(coded_x86("dd442404 d9f7 c3"), ["function", "Max"])
+    // fld [esp + 4]; ffree st(0); ret
+    assert ran(coded_x86("dd442404 ddc0 c3"), ["function", "Max"])
         == "no pseudocode for this 32-bit x86 function: an instruction that is not named at rva 0x1004 is not supported"
 }
 
@@ -4458,8 +4487,8 @@ test "a 32-bit x86 function that is not simple is refused with the reason" {
         ("8bc1 c3", "a return of an unknown value at rva 0x1002"),
         // push ecx; mov [esp], 1; lea eax, [esp]; pop ecx; ret
         ("51 c7042401000000 8d0424 59 c3", "a return of a stack address at rva 0x100c"),
-        // fincstp; ret
-        ("d9f7 c3", "an instruction that is not named at rva 0x1000"),
+        // ffree st(0); ret
+        ("ddc0 c3", "an instruction that is not named at rva 0x1000"),
     ]
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"

@@ -12,7 +12,7 @@
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
 /// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
-/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `jp` and `jnp` after any of these are `isunordered` and `!isunordered`. `ftst` is `fcom` with 0, and `je` and `jne` after `fxam` are `==` and `!=` with 0. `fxch` swaps two x87 registers, `fld` of one pushes a copy of it, `fst` and `fstp` to one overwrite it, and `fstp st(0)` drops the top one, all without any C. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fxtract` is `logb` or `logbf`, with the mantissa on top, which is made with `scalbn` and `ilogb`, or `scalbnf` and `ilogbf`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. What its two sides leave different is a variable after it.
+/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `jp` and `jnp` after any of these are `isunordered` and `!isunordered`. `ftst` is `fcom` with 0, and `je` and `jne` after `fxam` are `==` and `!=` with 0. `fxch` swaps two x87 registers, `fld` of one pushes a copy of it, `fst` and `fstp` to one overwrite it, and `fstp st(0)` drops the top one, all without any C. So do `fnop`, and `fincstp` and the `fdecstp` that takes it back, which only move what `ST(0)` is. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fxtract` is `logb` or `logbf`, with the mantissa on top, which is made with `scalbn` and `ilogb`, or `scalbnf` and `ilogbf`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. Anything
@@ -212,6 +212,9 @@ priv struct Machine {
     top: u64
     /// Those in the x87 registers below it, with `ST(1)` last. No block ends and no call is made with any.
     below: Vec<u64>
+    /// Those that `fincstp` moved above `ST(0)`, with `ST(7)` last, until `fdecstp` takes them back. No block ends, no call is made and
+    /// nothing is pushed or popped with any.
+    above: Vec<u64>
     /// What `fcom`, `fcomp`, `fcompp`, their `fucom` forms, `ficom`, `ficomp` or `ftst` compared, as indexes in `exprs`, or what `fxam` read and `NONE`, as long as the x87 status word is known to have it.
     status: Option<(u64, u64)>
     /// The x87 control words that this block stored on the stack, by distance from the return address. Any other write there loses them.
@@ -650,6 +653,7 @@ priv fn Machine.real_at(mut m: Machine, image: view Image, at: Mem) -> u64 fails
 
 /// Puts a value, as its index in `exprs`, on the x87 stack, which has 8 registers.
 priv fn Machine.push_top(mut m: Machine, value: u64) fails { BadImage } {
+    if m.above.len() != 0 { fail m.refuse("a push between `fincstp` and `fdecstp`") }
     if m.below.len() >= 7 { fail m.refuse("more than 8 values on the x87 stack") }
     if m.top != NONE { m.below.push(m.top) }
     m.top = value
@@ -678,13 +682,32 @@ priv fn Machine.lowered(mut m: Machine, value: u64) -> u64 {
     m.exprs.len() - 1
 }
 
-/// Removes `ST(0)` from the x87 stack.
-priv fn Machine.pop_top(mut m: Machine) { m.top = (try m.below.pop()).ok() ?? NONE }
+/// Removes `ST(0)` from the x87 stack. After `fincstp` that would leave an empty register between those with a value.
+priv fn Machine.pop_top(mut m: Machine) fails { BadImage } {
+    if m.above.len() != 0 { fail m.refuse("a pop between `fincstp` and `fdecstp`") }
+    m.top = (try m.below.pop()).ok() ?? NONE
+}
+
+/// `fincstp`, after which `ST(1)` is `ST(0)`. Unlike a pop, it keeps the old `ST(0)`, which is then `ST(7)`.
+priv fn Machine.rotate_up(mut m: Machine) fails { BadImage } {
+    if m.top == NONE { fail m.refuse("`fincstp` with an empty x87 register") }
+    m.above.push(m.top)
+    m.top = (try m.below.pop()).ok() ?? NONE
+}
+
+/// `fdecstp`, only where it takes back a `fincstp`. Otherwise `ST(0)` is an empty register after it, or `ST(7)` of a full stack.
+priv fn Machine.rotate_down(mut m: Machine) fails { BadImage } {
+    let back: u64 = (try m.above.pop()).ok() ?? NONE
+    if back == NONE { fail m.refuse("`fdecstp` that is not after `fincstp`") }
+    if m.top != NONE { m.below.push(m.top) }
+    m.top = back
+}
 
 /// Whether an x87 register has the value with the index `value` in `exprs`.
 priv fn Machine.stacked(m: Machine, value: u64) -> bool {
     if m.top == value { return true }
     for other in m.below { if other == value { return true } }
+    for other in m.above { if other == value { return true } }
     false
 }
 
@@ -708,7 +731,7 @@ priv fn Machine.copy_top(mut m: Machine, name: str, num: u8) fails { BadImage } 
         lost = m.below[at]
         m.below[at] = m.top
     }
-    if name == "fstp" { m.pop_top() }
+    if name == "fstp" { m.pop_top()? }
     if m.stacked(lost) { return }
     let call: u64 = m.calls.len()
     if m.exprs[lost].text == "call_$call" {
@@ -848,7 +871,7 @@ priv fn Machine.between(mut m: Machine, i: Insn, num: u8) fails { BadImage } {
     let other: u64 = m.below[at]
     if !pops && i.b is .None { m.top = m.combined(name, m.top, other)?; return }
     m.below[at] = m.combined(name, other, m.top)?
-    if pops { m.pop_top() }
+    if pops { m.pop_top()? }
 }
 
 /// The x87 instruction `name` on two values, as indexes in `exprs`, as they are on the x87 stack. `fsubr` and
@@ -902,7 +925,7 @@ priv fn Machine.tangent(mut m: Machine) fails { BadImage } {
 priv fn Machine.pair(mut m: Machine, name: str) fails { BadImage } {
     if m.top == NONE || m.below.len() == 0 { fail m.refuse("`$name` with an empty x87 register") }
     let x: u64 = m.top
-    m.pop_top()
+    m.pop_top()?
     m.top = m.combined(name, m.top, x)?
 }
 
@@ -1010,7 +1033,7 @@ priv fn Machine.compare(mut m: Machine, image: view Image, name: str, at: Mem) f
     if x == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
     let y: u64 = if at.size == 4 { m.single_at(image, at)? } else { m.real_at(image, at)? }
     m.order(x, y)?
-    if name == "fcomp" { m.pop_top() }
+    if name == "fcomp" { m.pop_top()? }
 }
 
 /// `fcom`, `fcomp` or `fcompp` of `ST(0)` with the x87 register `num`. They pop nothing, `ST(0)`, or both.
@@ -1022,8 +1045,8 @@ priv fn Machine.compare_registers(mut m: Machine, name: str, num: u8) fails { Ba
     let x: u64 = m.top
     let y: u64 = if far == 0 { x } else { m.below[m.below.len() - far] }
     m.order(x, y)?
-    if !(name is "fcom" | "fucom" | "fcomi" | "fucomi") { m.pop_top() }
-    if name is "fcompp" | "fucompp" { m.pop_top() }
+    if !(name is "fcom" | "fucom" | "fcomi" | "fucomi") { m.pop_top()? }
+    if name is "fcompp" | "fucompp" { m.pop_top()? }
 }
 
 /// `ftst`, which is `fcom` of `ST(0)` with 0, or `fxam`, which puts the class of `ST(0)` in the status word. Neither pops.
@@ -1054,7 +1077,7 @@ priv fn Machine.compare_whole(mut m: Machine, name: str, at: Mem) fails { BadIma
     if m.top == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
     let x: u64 = m.widened(m.top)?
     let y: u64 = m.whole_at(at)?
-    if name == "ficomp" { m.pop_top() }
+    if name == "ficomp" { m.pop_top()? }
     m.status = .Some((x, y))
 }
 
@@ -1062,7 +1085,7 @@ priv fn Machine.compare_whole(mut m: Machine, name: str, at: Mem) fails { BadIma
 priv fn Machine.pop_real(mut m: Machine, at: Mem) fails { BadImage } {
     if m.top == NONE { fail m.refuse("`fstp` with nothing on the x87 stack") }
     let value: u64 = m.widened(m.top)?
-    m.pop_top()
+    m.pop_top()?
     // A copy that is still in an x87 register stays as it was.
     if m.stacked(value) {
         m.exprs.push(Expr { text: m.exprs[value].text.clone(), level: m.exprs[value].level })
@@ -1109,7 +1132,7 @@ priv fn Machine.push_single(mut m: Machine, image: view Image, at: Mem) fails { 
 priv fn Machine.pop_single(mut m: Machine, at: Mem) fails { BadImage } {
     if m.top == NONE { fail m.refuse("`fstp` with nothing on the x87 stack") }
     let value: u64 = m.rounded(m.top)?
-    m.pop_top()
+    m.pop_top()?
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE {
         let place: str = m.points(n, offset, 4, "float")?
@@ -1160,7 +1183,7 @@ priv fn Machine.whole_at(mut m: Machine, at: Mem) -> u64 fails { BadImage } {
 
 /// `fild` of the signed integer of 2, 4 or 8 bytes at `at`.
 priv fn Machine.push_whole(mut m: Machine, at: Mem) fails { BadImage } {
-    if m.top != NONE { fail m.refuse("more than one value on the x87 stack") }
+    if m.top != NONE || m.above.len() != 0 { fail m.refuse("more than one value on the x87 stack") }
     m.top = m.whole_at(at)?
 }
 
@@ -1169,7 +1192,7 @@ priv fn Machine.pop_whole(mut m: Machine, name: str, at: Mem) fails { BadImage }
     if m.top == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
     if name == "fistp" && !m.cuts { fail m.refuse("`fistp` that is not known to truncate") }
     let value: u64 = if m.exprs[m.top].made is .None { m.top } else { m.widened(m.top)? }
-    m.pop_top()
+    m.pop_top()?
     let kind: str = match at.size { 2 => "short", 8 => "long long", _ => "int" }
     let from: Held = .Value(value)
     // A `double` does not have every integer of 8 bytes that `fild` loaded.
@@ -1279,7 +1302,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
     }
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
-    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fst" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch" | "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1" | "frndint" | "fscale" | "fprem" | "fprem1" | "fxtract" | "ftst" | "fxam" | "fld1" | "fldz" | "fldpi" | "fldl2e" | "fldl2t" | "fldlg2" | "fldln2"
+    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fst" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch" | "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1" | "frndint" | "fscale" | "fprem" | "fprem1" | "fxtract" | "ftst" | "fxam" | "fnop" | "fincstp" | "fdecstp" | "fld1" | "fldz" | "fldpi" | "fldl2e" | "fldl2t" | "fldlg2" | "fldln2"
     if !keeps { m.flags = .Other }
     if clears { return m.write(i.a, .Number(0))? }
     if m.control(i)? { return }
@@ -1321,6 +1344,11 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             let .Reg { num, .. } = i.a else { fail m.refuse("`fxch`") }
             m.status = .None
             m.exchange(num)?
+        },
+        // They leave the condition codes of the status word undefined, but not the flags.
+        "fnop" | "fincstp" | "fdecstp" => {
+            m.status = .None
+            if i.name == "fincstp" { m.rotate_up()? } else if i.name == "fdecstp" { m.rotate_down()? }
         },
         "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "f2xm1" => {
             m.status = .None
@@ -1732,7 +1760,7 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
     let name: str = if made.is_import { short_name(made.name) } else { made.name.clone() }
     let .Some(callee) = found else { fail m.refuse("a call of a function without a known cdecl integer prototype") }
     // The x87 stack is empty when a function starts.
-    if m.top != NONE { fail m.refuse("a call with an earlier result on the x87 stack") }
+    if m.top != NONE || m.above.len() != 0 { fail m.refuse("a call with an earlier result on the x87 stack") }
     if m.cuts { fail m.refuse("a call while x87 truncates") }
     m.words = Map.new()
     if callee.declared != "" && !m.declared.contains(callee.declared) { m.declared.push(callee.declared.clone()) }
@@ -2262,6 +2290,7 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
         }
     }
     if m.cuts { fail m.refuse("a branch or return while x87 truncates") }
+    if m.above.len() != 0 { fail m.refuse("a branch or return between `fincstp` and `fdecstp`") }
     if m.below.len() != 0 { fail m.refuse("a branch or return with more than one value on the x87 stack") }
     if !returned && b.tail != NONE { fail m.refuse("a branch out of the function") }
     returned
@@ -2449,7 +2478,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 /// The state in which the function at `rva` starts.
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
-        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), floats: Map.new(), top: NONE, below: [], status: .None, words: Map.new(), cuts: false, flags: .Other, calls: [], dropped: [], said: [], list: [], vars: [], nest: depth, loops: 0
+        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), floats: Map.new(), top: NONE, below: [], above: [], status: .None, words: Map.new(), cuts: false, flags: .Other, calls: [], dropped: [], said: [], list: [], vars: [], nest: depth, loops: 0
         returns: .None, declared: [], rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
