@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 78] = [
+    let cases: [(str, str); 82] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -381,13 +381,17 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("d8642410", "fsub dword ptr [esp + 0x10]"),
         ("d80d00210010", "fmul dword ptr [0x10002100]"),
         ("d875f8", "fdiv dword ptr [ebp - 8]"),
+        ("dc5d08", "fcomp qword ptr [ebp + 8]"),
+        ("d81c24", "fcomp dword ptr [esp]"),
+        ("dfe0", "fnstsw ax"),
+        ("9e", "sahf"),
     ]
     for c in cases { assert one_x86(c.0) == c.1 }
 }
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "d85508", "d86d08", "d87d08", "dc6d08", "dc7d08", "dc5508", "dcc1", "dec9", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "d85508", "d86d08", "d87d08", "dc6d08", "dc7d08", "dc5508", "dcc1", "dec9", "d8d9", "dfe1", "dd7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -3069,6 +3073,38 @@ test "reads and writes of a double through a pointer parameter in a 32-bit x86 f
         ("dd0560230010 c3", "double Max(void) {\n    return 2.0;\n}\n"),
     ]
     for c in cases { assert image_c_x86(constant_x86(c.0))? == c.1 }
+}
+
+test "a branch on an x87 comparison of doubles in a 32-bit x86 file is an if with an else, and holds for a NaN as the code does" {
+    let cases: [(str, str); 6] = [
+        ("76", "param_2 > param_1"), ("72", "param_2 >= param_1"), ("74", "param_2 < param_1 || param_2 > param_1"),
+        ("77", "!(param_2 > param_1)"), ("73", "!(param_2 >= param_1)"), ("75", "!(param_2 < param_1 || param_2 > param_1)"),
+    ]
+    for c in cases {
+        // mov ecx, [esp + 20]; fld [esp + 12]; fcomp [esp + 4]; fnstsw ax; sahf; jbe 0x1017, or another branch;
+        // fld [esp + 4]; fstp [ecx]; jmp 0x101d; 0x1017: fld [esp + 12]; fstp [ecx]; 0x101d: ret
+        assert c_x86("8b4c2414 dd44240c dc5c2404 dfe0 9e ${c.0}08 dd442404 dd19 eb06 dd44240c dd19 c3")?
+            == "void Max(double param_1, double param_2, double* param_3) {\n    if (${c.1}) {\n        *param_3 = param_1;\n    } else {\n        *param_3 = param_2;\n    }\n}\n"
+    }
+}
+
+test "a loop on an x87 comparison of floats in a 32-bit x86 file is a while or a do with a float variable" {
+    // push ecx; fld dword ptr [esp + 8]; fstp dword ptr [esp]; 0x1008: fld dword ptr [esp + 12]; fcomp dword ptr [esp];
+    // fnstsw ax; sahf; jbe 0x1020; fld dword ptr [esp]; fadd dword ptr [esp + 16]; fstp dword ptr [esp]; jmp 0x1008;
+    // 0x1020: fld dword ptr [esp]; add esp, 4; ret
+    assert c_x86("51 d9442408 d91c24 d944240c d81c24 dfe0 9e 760c d90424 d8442410 d91c24 ebe8 d90424 83c404 c3")?
+        == "float Max(float param_1, float param_2, float param_3) {\n    float var_1;\n\n    var_1 = param_1;\n    while (param_2 > var_1) {\n        var_1 = var_1 + param_3;\n    }\n    return var_1;\n}\n"
+    // The same with the comparison after the sum, and ja 0x1008.
+    assert c_x86("51 d9442408 d91c24 d90424 d8442410 d91c24 d944240c d81c24 dfe0 9e 77ea d90424 83c404 c3")?
+        == "float Max(float param_1, float param_2, float param_3) {\n    float var_1;\n\n    var_1 = param_1;\n    do {\n        var_1 = var_1 + param_3;\n    } while (param_2 > var_1);\n    return var_1;\n}\n"
+}
+
+test "a branch on whether an x87 comparison in a 32-bit x86 file is unordered is refused" {
+    // fld [esp + 4]; fcomp [esp + 12]; fnstsw ax; sahf; jp 0x1012, or jnp; fld [esp + 4]; ret; 0x1012: fld [esp + 12]; ret
+    for c in [("7a", "jp"), ("7b", "jnp")] {
+        assert ran(coded_x86("dd442404 dc5c240c dfe0 9e ${c.0}05 dd442404 c3 dd44240c c3"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: `${c.1}` on a comparison of a `double` or `float` at rva 0x100b is not supported"
+    }
 }
 
 test "a double read and written at fixed offsets from a pointer parameter in a 32-bit x86 file has its type and byte offsets" {

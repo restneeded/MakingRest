@@ -182,7 +182,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
 
 ## Known limits
 
-- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld`, `fstp`, `fadd`, `fsub`, `fmul` and `fdiv` of a `double` or a `float` in memory in 32-bit code. MakingRest fills those in from
+- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld`, `fstp`, `fadd`, `fsub`, `fmul`, `fdiv` and `fcomp` of a `double` or a `float` in memory, and `fnstsw ax`, in 32-bit code. MakingRest fills those in from
   Capstone. They were 18 of 288,000 instructions in the five binaries checked.
 - Only `exports`, `imports`, `strings`, `functions`, `function`, `find`, `xrefs`, `locate`, `disasm` and `graph` with
   `callees` read 32-bit x86 binaries. Every other command refuses them. A graph there has only direct
@@ -222,12 +222,15 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   in the order of the code and never simplified. x87 registers can be more precise than a `double`, so the last bits of the
   C can differ where the code stores no value in between. The forms between two registers, and `fsubr` and `fdivr`, which swap the operands, are refused. A `double` on the stack can also be copied as its two halves, but any other use of a half is refused. So is
   a `double` that is read by arithmetic right through a pointer, is stored in a parameter, or differs between two paths, and more than one
-  value on the x87 stack. The other x87 instructions have no name here, so code that computes in any other way with a `double`, compares one or drops a result is refused.
+  value on the x87 stack. The other x87 instructions have no name here, so code that computes or compares in any other way with a `double`, or drops a result, is refused.
   A C runtime import can take and return a `float` too, as `cosf` does. An argument of that type takes one stack slot, and has to be a parameter that
   is passed on as it is, which is then a `float param_1`, an earlier result, a constant, or computed from these. A constant is read from read-only data under the same rules as a `double`, as in `powf(param_1, 2.0f)`. `fld` and `fstp` move a `float` between `ST(0)` and the function's own stack, and `fld` reads
   a `float` parameter. `fadd`, `fsub`, `fmul` and `fdiv` of `ST(0)` by a `float` that `fld` could read are the C for that, as in `(param_1 + param_2) * param_1`, with the
   same limits and the same difference in the last bits as for a `double`. `fld` and `fstp` through a pointer parameter are as for a `double`, with a `float var_1` and `*param_1 = 2.0f`. Arithmetic right through a pointer, and a conversion to or from a `double` are refused.
   So is a call while a value is in `ST(0)`, a branch or loop that leaves it on one path only, and a number in `eax` at the return that is not a pointer the code reads or writes through.
+  `fcomp` of `ST(0)` with a `double` or `float` of the same type that `fld` could read, then `fnstsw ax`, `sahf` and a branch, is the condition of an `if` or a loop, as in
+  `param_2 > param_1`. A NaN takes `jb`, `jbe` and `je` too, so these are `!(x >= y)`, `!(x > y)` and `!(x < y || x > y)`, and `jne` is `x < y || x > y`. `jp` and `jnp`,
+  which only ask for a NaN, are refused, and so is a `test` of `ah` instead of `sahf`. A `float` on the stack that differs between two paths or changes in a loop is a `float var_1`. A `double` there is not, and its later use is refused.
   A direct call of a function in the file that takes or returns a `double` or a `float` is refused too. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
   it: code that uses it is refused, and a function that returns right then returns nothing either. An address of a
   string is a number there, as anywhere else. The few `cdecl` functions of these DLLs, as those of

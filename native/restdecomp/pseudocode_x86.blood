@@ -10,7 +10,7 @@
 /// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, also through a pointer, or computed with as a `double` is, but only with
 /// another `float` that is a parameter, on the stack or in read-only data. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
-/// zero or negative, is an `if`. What its two sides leave different is a variable after it.
+/// zero or negative, is an `if`. So is one after `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. Anything
@@ -72,8 +72,11 @@ priv enum Held {
     /// What two paths left different, when one of them left the high half of a 64-bit result there and the
     /// other also a number. A variable for it would hide that the function can return 64 bits.
     Mixed
-    /// What is in `eax` after a call that returns nothing. It is no result, also not of this function.
+    /// What is in `eax` after a call that returns nothing, or after `sahf` used the x87 status word there. It is no
+    /// result, also not of this function.
     Nothing
+    /// The x87 status word that `fnstsw ax` stored after `fcomp` compared these two, as indexes in `exprs`.
+    Status { x: u64, y: u64 }
 }
 
 priv struct Expr {
@@ -102,6 +105,8 @@ priv enum Flags {
     /// What arithmetic, a bitwise operation or a shift gave, or a `test` of two numbers. Only the zero and sign flags are known from it: the carry and
     /// overflow flags also depend on what it was made from.
     Result { x: Held }
+    /// An x87 comparison of two `double` or two `float`, as indexes in `exprs`, once `sahf` moved it to the flags.
+    Real { x: u64, y: u64 }
     /// Anything else.
     Other
 }
@@ -187,6 +192,8 @@ priv struct Machine {
     floats: Map<u64, u64>
     /// The `double` or `float` in `ST(0)`, the only x87 register in use, as its index in `exprs`, or `NONE`.
     top: u64
+    /// What `fcomp` compared, as indexes in `exprs`, as long as the x87 status word is known to have it.
+    status: Option<(u64, u64)>
     flags: Flags
     calls: Vec<Call>
     /// All statements, and as indexes in it those of the path being read.
@@ -608,6 +615,17 @@ priv fn Machine.compute(mut m: Machine, image: view Image, name: str, at: Mem) f
     if held is .Value(value) { m.exprs[value].single = single; m.top = value }
 }
 
+/// `fcomp` of `ST(0)` with the `double` or `float` at `at`, which has to be the same type.
+priv fn Machine.compare(mut m: Machine, image: view Image, at: Mem) fails { BadImage } {
+    let x: u64 = m.top
+    if x == NONE { fail m.refuse("`fcomp` with nothing on the x87 stack") }
+    let single: bool = m.exprs[x].single
+    if single != (at.size == 4) { fail m.refuse("a comparison of a `float` and a `double`") }
+    let y: u64 = if single { m.single_at(image, at)? } else { m.real_at(image, at)? }
+    m.top = NONE
+    m.status = .Some((x, y))
+}
+
 /// `fstp` to the `double` at `at`: a slot of the function itself, or what a parameter points to.
 priv fn Machine.pop_real(mut m: Machine, at: Mem) fails { BadImage } {
     let value: u64 = m.top
@@ -684,7 +702,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
     }
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
-    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv"
+    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "fcomp" | "fnstsw"
     if !keeps { m.flags = .Other }
     if clears { return m.write(i.a, .Number(0))? }
     match i.name {
@@ -720,12 +738,27 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
         "pop" => m.pop(i.a)?,
         "fld" | "fstp" => {
             let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
+            m.status = .None
             if at.size == 4 { if i.name == "fld" { m.push_single(image, at)? } else { m.pop_single(at)? } }
             else if i.name == "fld" { m.push_real(image, at)? } else { m.pop_real(at)? }
         },
         "fadd" | "fsub" | "fmul" | "fdiv" => {
             let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
+            m.status = .None
             m.compute(image, i.name, at)?
+        },
+        "fcomp" => {
+            let .Mem(at) = i.a else { fail m.refuse("`fcomp`") }
+            m.compare(image, at)?
+        },
+        "fnstsw" => {
+            let .Some((x, y)) = m.status else { fail m.refuse("`fnstsw` that is not after `fcomp`") }
+            m.regs[EAX] = .Status { x, y }
+        },
+        "sahf" => {
+            let .Status { x, y } = m.regs[EAX] else { fail m.refuse("`sahf` that is not after `fnstsw ax`") }
+            m.flags = .Real { x, y }
+            m.regs[EAX] = .Nothing
         },
         "leave" => {
             m.regs[ESP] = m.regs[5]
@@ -1066,6 +1099,7 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
     if callee.cleans { let _ = m.shift(size)? }
     m.calls.push(made.clone())
     m.flags = .Other
+    m.status = .None
     m.regs[1] = .Lost
     m.regs[EDX] = .Lost
     if !callee.returns {
@@ -1163,6 +1197,16 @@ priv fn Machine.condition(m: Machine, name: str, not: bool) -> str fails { BadIm
     if not {
         for k in 0..16u64 { if CONDITIONS[k] == name[1..] { cc = CONDITIONS[k ^ 1].clone() } }
     }
+    if m.flags is .Real { x, y } {
+        let (a, b): (str, str) = (m.exprs[x].text.clone(), m.exprs[y].text.clone())
+        // A NaN sets the carry, zero and parity flags, as if it were both less and equal. In C it is neither, so
+        // the conditions that also hold for one are the opposite of those that do not.
+        return match cc {
+            "a" => "$a > $b", "ae" => "$a >= $b", "ne" => "$a < $b || $a > $b",
+            "be" => "!($a > $b)", "b" => "!($a >= $b)", "e" => "!($a < $b || $a > $b)",
+            _ => fail m.refuse("`$name` on a comparison of a `double` or `float`"),
+        }
+    }
     if m.flags is .Result { .. } {
         // The others read the carry, overflow or parity flag.
         if !(cc is "e" | "ne" | "s" | "ns") { fail m.refuse("`$name` on the result of arithmetic") }
@@ -1170,7 +1214,7 @@ priv fn Machine.condition(m: Machine, name: str, not: bool) -> str fails { BadIm
     let (x, y, compared): (Held, Held, bool) = match m.flags {
         .Compare { x, y } => (x, y, true),
         .Test { x } | .Result { x } => (x, .Number(0), false),
-        .Other => fail m.refuse("a branch that is not on a `cmp` or `test` of numbers"),
+        .Real { .. } | .Other => fail m.refuse("a branch that is not on a `cmp` or `test` of numbers"),
     }
     let signed: str = match cc {
         "e" => "==", "ne" => "!=", "l" => "<", "ge" => ">=", "le" => "<=", "g" => ">",
@@ -1183,6 +1227,21 @@ priv fn Machine.condition(m: Machine, name: str, not: bool) -> str fails { BadIm
     let unsigned: str = match cc { "b" => "<", "ae" => ">=", "be" => "<=", "a" => ">", _ => "" }
     if unsigned == "" || !compared { fail m.refuse("`$name` here") }
     "${m.unsigned(x)?} $unsigned ${m.unsigned(y)?}"
+}
+
+/// The C that sets a variable to `held`, which can also be a `float`.
+priv fn Machine.whole_text(m: Machine, held: Held) -> str fails { BadImage } {
+    if held is .Single(value) { return m.exprs[value].text.clone() }
+    m.c(held, BITS)?
+}
+
+/// A new variable for a number, or for a `float` when `like` is one, and what a place with it holds.
+priv fn Machine.fresh(mut m: Machine, like: Held) -> (u64, Held) fails { BadImage } {
+    let single: bool = like is .Single(_)
+    let set: u64 = m.variable(if single { "float" } else { "int" })
+    let held: Held = m.value("var_$set", ATOM)?
+    if single { if held is .Value(value) { m.exprs[value].single = true; held = .Single(value) } }
+    (set, held)
 }
 
 priv fn Machine.unsigned(m: Machine, held: Held) -> str fails { BadImage } {
@@ -1198,6 +1257,7 @@ priv fn Machine.apart(m: Machine, x: Held, y: Held) -> Option<Held> {
         if held is .Mixed { return .Some(.Mixed) }
         if m.half(held) is .Some(half) { if half.high { return .Some(.Mixed) } }
     }
+    if x is .Single(_) && y is .Single(_) { return .None }
     if x is .Real { .. } | .Single(_) || y is .Real { .. } | .Single(_) { return .Some(.Lost) }
     .None
 }
@@ -1207,16 +1267,15 @@ priv fn Machine.apart(m: Machine, x: Held, y: Held) -> Option<Held> {
 priv fn Machine.join(mut m: Machine, x: Held, y: Held, mut joined: Vec<(Held, Held, Held)>, mut one: Vec<u64>, mut two: Vec<u64>) -> Held fails { BadImage } {
     if m.same(x, y) { return x }
     if m.apart(x, y) is .Some(held) { return held }
-    let first: str = m.c(x, BITS)?
-    let second: str = m.c(y, BITS)?
+    let first: str = m.whole_text(x)?
+    let second: str = m.whole_text(y)?
     if first == second { return x }
     for (a, b, held) in joined { if a == x && b == y { return held } }
-    let set: u64 = m.variable("int")
+    let (set, held): (u64, Held) = m.fresh(x)?
     m.said.push(Said { text: first, set })
     one.push(m.said.len() - 1)
     m.said.push(Said { text: second, set })
     two.push(m.said.len() - 1)
-    let held: Held = m.value("var_$set", ATOM)?
     joined.push((x, y, held))
     held
 }
@@ -1290,7 +1349,7 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
         .Narrow { value, size, signed } => { kind = narrow_type(size, signed); "return ${m.exprs[value].text};" },
         .Entry(r) if r == EAX => "return;",
         .Nothing => "return;",
-        .Entry(_) | .Lost | .Mixed | .Real { .. } | .Single(_) => fail m.refuse("a return of an unknown value"),
+        .Entry(_) | .Lost | .Mixed | .Real { .. } | .Single(_) | .Status { .. } => fail m.refuse("a return of an unknown value"),
         .Stack(_) => fail m.refuse("a return of a stack address"),
     }
     if text == "return;" { kind = "" }
@@ -1311,6 +1370,7 @@ priv fn Machine.gives(mut m: Machine, kind: str, text: str) fails { BadImage } {
 /// Says that two places hold the same number, or the same of anything else.
 priv fn Machine.same(m: Machine, x: Held, y: Held) -> bool {
     if x is .Value(a) { if y is .Value(b) { return m.exprs[a].text == m.exprs[b].text } }
+    if x is .Single(a) { if y is .Single(b) { return m.exprs[a].text == m.exprs[b].text } }
     x == y
 }
 
@@ -1325,7 +1385,7 @@ priv fn Machine.update(mut m: Machine, mut todo: Vec<(u64, str)>) {
         }
         if pick == NONE {
             // They read each other, so the first new number waits in a variable of its own.
-            let set: u64 = m.variable("int")
+            let set: u64 = m.variable(m.vars[todo[0].0 - 1].clone())
             m.say(Said { text: todo[0].1.clone(), set })
             todo[0] = (todo[0].0, "var_$set")
             continue
@@ -1335,8 +1395,17 @@ priv fn Machine.update(mut m: Machine, mut todo: Vec<(u64, str)>) {
     }
 }
 
-/// `held` as it is read after the variables in `todo` are set, outside the block of the calls after `calls`.
-priv fn Machine.settled(mut m: Machine, held: Held, todo: Vec<(u64, str)>, calls: u64) -> Held fails { BadImage } {
+/// `settled` for the `double` or `float` with the index `value` in `exprs`.
+priv fn Machine.settled_real(mut m: Machine, value: u64, todo: Vec<(u64, str)>, calls: u64) -> u64 fails { BadImage } {
+    let single: bool = m.exprs[value].single
+    let .Value(now) = m.settled(.Value(value), todo, calls, if single { "float" } else { "double" })? else { return value }
+    m.exprs[now].single = single
+    now
+}
+
+/// `held`, of the C type `kind`, as it is read after the variables in `todo` are set, outside the block of the calls
+/// after `calls`.
+priv fn Machine.settled(mut m: Machine, held: Held, todo: Vec<(u64, str)>, calls: u64, kind: str) -> Held fails { BadImage } {
     if !(held is .Value(_)) { return held }
     let text: str = m.c(held, BITS)?
     let stale: bool = false
@@ -1346,7 +1415,7 @@ priv fn Machine.settled(mut m: Machine, held: Held, todo: Vec<(u64, str)>, calls
     }
     for k in calls..m.calls.len() { if reads(text, "call_", k + 1) { stale = true } }
     if !stale { return held }
-    let set: u64 = m.variable("int")
+    let set: u64 = m.variable(kind)
     m.say(Said { text, set })
     m.value("var_$set", ATOM)?
 }
@@ -1385,8 +1454,9 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
             if changes[k] == .Unknown { held = .Lost }
             if changes[k] == .Mixed { held = .Mixed }
             if changes[k] == .Varies {
-                name = m.variable("int")
-                held = m.value("var_$name", ATOM)?
+                let (set, now): (u64, Held) = m.fresh(held)?
+                name = set
+                held = now
             }
             round.push(held)
             names.push(name)
@@ -1422,7 +1492,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
             if changes[k] is .Kept | .Varies && !m.same(round[k], held) {
                 let next: Change = match m.apart(before[k], held) { .None => .Varies, .Some(.Mixed) => .Mixed, .Some(_) => .Unknown }
                 if next != changes[k] { changes[k] = next; again = true }
-                else { todo.push((names[k], m.c(held, BITS)?)) }
+                else { todo.push((names[k], m.whole_text(held)?)) }
             }
         }
         if again { continue }
@@ -1431,12 +1501,17 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
             // The comparison was before the variables are set, and C has it after that.
             m.flags = match m.flags {
                 .Compare { x, y } => {
-                    let a: Held = m.settled(x, todo, calls)?
-                    let b: Held = m.settled(y, todo, calls)?
+                    let a: Held = m.settled(x, todo, calls, "int")?
+                    let b: Held = m.settled(y, todo, calls, "int")?
                     .Compare { x: a, y: b }
                 },
-                .Test { x } => { let a: Held = m.settled(x, todo, calls)?; .Test { x: a } },
-                .Result { x } => { let a: Held = m.settled(x, todo, calls)?; .Result { x: a } },
+                .Test { x } => { let a: Held = m.settled(x, todo, calls, "int")?; .Test { x: a } },
+                .Result { x } => { let a: Held = m.settled(x, todo, calls, "int")?; .Result { x: a } },
+                .Real { x, y } => {
+                    let a: u64 = m.settled_real(x, todo, calls)?
+                    let b: u64 = m.settled_real(y, todo, calls)?
+                    .Real { x: a, y: b }
+                },
                 .Other => .Other,
             }
             text = m.condition(jump, leaves)?
@@ -1445,7 +1520,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
         let body: Vec<u64> = std.mem.take(mut m.list)
         m.list = above.clone()
         for k in 0..before.len() {
-            if names[k] != NONE { let first: str = m.c(before[k], BITS)?; m.say(Said { text: first, set: names[k] }) }
+            if names[k] != NONE { let first: str = m.whole_text(before[k])?; m.say(Said { text: first, set: names[k] }) }
         }
         m.say(Said { text, body, loops: if first_test { "while" } else { "do" } })
         if first_test {
@@ -1467,6 +1542,8 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
 priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, mut seen: Map<u64, Option<u64>>, depth: u64) -> bool fails { BadImage } {
     let b = p.g.blocks[at]
     let returned: bool = false
+    // Another path can have compared something else.
+    m.status = .None
     for k in b.first..b.last {
         let i: view Insn = p.insns[k]
         m.rva = i.rva
@@ -1667,7 +1744,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: Span, mut seen: Map<u64, Option<u64>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
     let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { fail NoFunction { rva: span.start } }
     let m: Machine = Machine {
-        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), floats: Map.new(), top: NONE, flags: .Other, calls: [], said: [], list: [], vars: [], nest: depth, loops: 0
+        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), floats: Map.new(), top: NONE, status: .None, flags: .Other, calls: [], said: [], list: [], vars: [], nest: depth, loops: 0
         returns: .None, declared: [], rva: span.start
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
