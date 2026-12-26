@@ -483,6 +483,8 @@ priv fn Lift.call(mut l: Lift, target: Option<u64>, through: u64, jump: bool) {
         if import_behind(l.src.bytes, l.src.pe, l.src.names, rva) is .Some(full) {
             made.text = l.import_text(full)
             l.ir.texts[made.text] = target_name(l.src.bytes, l.src.pe, l.src.names, rva)
+        } else if runtime_behind(l.src.bytes, l.src.pe, l.src.names, rva) is .Some(full) {
+            made.text = l.import_text(full)
         } else { made.text = l.ir.text(target_name(l.src.bytes, l.src.pe, l.src.names, rva)) }
         // An import's stub reads nothing itself.
         if code_at(l.src.bytes, l.src.pe, rva, 16) is .Some(code) {

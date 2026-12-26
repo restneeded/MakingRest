@@ -1,0 +1,56 @@
+/// Memory routines of the C runtime that are linked into a file, known by their first bytes.
+namespace restdecomp
+
+/// A name and how its code starts, from the x64 libraries of Visual C++ 2010, 2013 and 14.44. `..`
+/// is a byte the linker fills in. Every one of these libraries has one routine for `memcpy` and
+/// `memmove`. It allows overlap, so it is `memmove` here, which is right for the calls of both.
+///
+/// The `memcpy` entries are all of a function around `__movsb`, as programs without a C runtime have
+/// it, from /O2 and /O1. It only copies forward. The library's own `rep movsb` and `rep stosb` helpers
+/// do not set a result, so they are not listed.
+priv const ROUTINES: str = """
+    memcmp 482bd14983f8087222f6c107741466908a013a0411752c48ffc149ffc8f6c10775ee4d8bc849c1e903751f4d85c0740f8a013a0411750c48ffc149ffc875f14833c0c31bc083d8ffc39049c1e9027437488b01483b0411755b488b4108483b44
+    memcmp 482bd14983f8087222f6c107741466908a013a040a752c48ffc149ffc8f6c10775ee4d8bc849c1e903751f4d85c0740f8a013a040a750c48ffc149ffc875f14833c0c31bc083d8ffc39049c1e9027437488b01483b040a755b488b4108483b44
+    memcpy 488974240848897c2410488bc1488bf9498bc8488bf2f3a4488b742408488b7c2410c3
+    memcpy 4c8bdc4989730849897b10488bc1488bf9498bc8488bf2f3a4498b7308498b7b10c3
+    memmove 488bc14c8d15........4983f80f0f870c010000666666660f1f840000000000478b8c82........4d03ca41ffe1c3904c8b028b4a08440fb74a0c440fb6520e4c8900894808664489480c4488500ec34c8b020fb74a08440fb64a0a4c890066
+    memmove 4c8bd9482bd10f829e0100004983f8087261f6c1077436f6c101740b8a040a49ffc8880148ffc1f6c102740f668b040a4983e8026689014883c102f6c104740d8b040a4983e80489014883c1044d8bc849c1e90575514d8bc849c1e903741448
+    memmove 4c8bd94c8bd24983f8100f86b9000000482bd1730f498bc24903c0483bc80f8c960300000fba25........0173135756488bf9498bf2498bc8f3a45e5f498bc3c30fba25........020f8256020000f6c1077436f6c101740b8a040a49ffc888
+    memset 488bc14c8bc94c8d15........0fb6d249bb01010101010101014c0fafda66490f6ec34983f80f0f87830000000f1f004903c8478b8c82........4d03ca41ffe14c8959f1448959f966448959fd448859ffc34c8959f2448959fa66448959fe
+    memset 488bc14983f80872530fb6d249b90101010101010101490fafd14983f840721e48f7d983e10774064c2bc14889104803c84d8bc84983e03f49c1e90675394d8bc84983e00749c1e903741166666690904889114883c10849ffc975f44d85c074
+    memset 4c8bd90fb6d24983f8100f825c0100000fba25........01730e57488bf98bc2498bc8f3aa5feb6d49b90101010101010101490fafd10fba25........020f829c0000004983f840721e48f7d983e10774064c2bc14989134903cb4d8bc84983
+    """
+
+/// `memcpy`, `memmove`, `memset` or `memcmp` if the code of one starts at `rva`.
+pub fn runtime_name(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str> {
+    let code = code_at(bytes, pe, rva, 128)?
+    let table: [u8] = std.bytes.of_str(ROUTINES)
+    let at: u64 = 0
+    while at < table.len() {
+        let space: u64 = at
+        while space < table.len() && table[space] > ' ' { space += 1 }
+        if space == at { at += 1; continue }
+        let digit: u64 = space + 1
+        let from: u64 = code.start
+        while digit + 1 < table.len() && table[digit] > ' ' && from < code.end {
+            if table[digit] != '.' && value_of(table[digit]) * 16 + value_of(table[digit + 1]) != bytes[from] { break }
+            digit += 2
+            from += 1
+        }
+        if digit >= table.len() || table[digit] <= ' ' { return .Some(ROUTINES[at..space].clone()) }
+        while digit < table.len() && table[digit] > ' ' { digit += 1 }
+        at = digit
+    }
+    .None
+}
+
+/// The routine at `target` as `prototype_of` takes it, unless an export already names it.
+pub fn runtime_behind(bytes: [u8], pe: view binfmt.PeFile, names: view Names, target: u64) -> Option<str> {
+    if names.exports.contains(target) { return .None }
+    let name: str = runtime_name(bytes, pe, target)?
+    .Some("vcruntime!$name")
+}
+
+priv fn value_of(digit: u8) -> u8 {
+    if digit >= 'a' { digit - 'a' + 10 } else { digit - '0' }
+}

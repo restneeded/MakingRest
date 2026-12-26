@@ -276,6 +276,66 @@ test "a function without a table entry is followed to its last return" {
     assert f.pseudo_c.trim() == want.trim()
 }
 
+/// A function at 0x1160 that sets up its call with `before`, and calls the code in `hex` at 0x1200.
+priv fn calling(before: str, hex: str) -> Function fails { BadImage, NoFunction } {
+    let image: Vec<u8> = sample()
+    let code: Vec<u8> = bytes_of("4883ec28 $before e8")
+    let to: u64 = 0x1200 - (0x1160 + code.len() + 4)
+    code.push(to.to_u8())
+    let rest: Vec<u8> = bytes_of("000000 4883c428 c3")
+    for b in rest { code.push(b) }
+    put(mut image, 0x1160, code)
+    let routine: Vec<u8> = bytes_of(hex)
+    put(mut image, 0x1200, routine)
+    analyzed(image, 0x1160)?
+}
+
+/// `memset` of Visual C++ 14.44 as far as it is compared, with addresses filled in.
+priv const MEMSET: str = "488bc14c8bc94c8d15e7edffff0fb6d249bb01010101010101014c0fafda66490f6ec34983f80f0f87830000000f1f004903c8478b8c82007000004d03ca41ffe14c8959f1448959f966448959fd448859ffc34c8959f2448959fa66448959fe"
+
+test "memory routines that are linked in have their names and prototypes" {
+    // memcpy is from cl /O2. The others are from the library of Visual C++ 14.44.
+    let copy: str = "4889742408 48897c2410 488bc1 488bf9 498bc8 488bf2 f3a4 488b742408 488b7c2410 c3"
+    let move_: str = "488bc14c8d15f6edffff4983f80f0f870c010000666666660f1f840000000000478b8c82007000004d03ca41ffe1c3904c8b028b4a08440fb74a0c440fb6520e4c8900894808664489480c4488500ec34c8b020fb74a08440fb64a0a4c890066"
+    let compare: str = "482bd14983f8087222f6c107741466908a013a0411752c48ffc149ffc8f6c10775ee4d8bc849c1e903751f4d85c0740f8a013a0411750c48ffc149ffc875f14833c0c31bc083d8ffc39049c1e9027437488b01483b0411755b488b4108483b44"
+    // mov r8d, 0x20, and for memset also xor edx, edx
+    let cases: [(str, str, str, str); 4] = [
+        ("memcpy", "41b820000000", copy.clone(), "void* memcpy(void* _Dst, const void* _Src, size_t _Size);"),
+        ("memmove", "41b820000000", move_, "void* memmove(void* _Dst, const void* _Src, size_t _Size);"),
+        ("memset", "41b820000000 33d2", MEMSET, "void* memset(void* _Dst, int _Val, size_t _Size);"),
+        ("memcmp", "41b820000000", compare, "int memcmp(const void* _Buf1, const void* _Buf2, size_t _Size);"),
+    ]
+    for (name, before, code, prototype) in cases {
+        let f = calling(before, code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && f.calls[0].name == name && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        let passed: str = if name == "memset" { "memset(param_1, 0, 0x20)" } else { "$name(param_1, param_2, 0x20)" }
+        assert std.text.contains(f.pseudo_c, passed)
+    }
+    // The routine itself has the name too.
+    let image: Vec<u8> = sample()
+    let own: Vec<u8> = bytes_of(copy)
+    put(mut image, 0x1200, own)
+    assert analyzed(image, 0x1200)?.name == "memcpy"
+}
+
+test "code that is only close to a memory routine keeps its number" {
+    let near: [str; 3] = [
+        // memset with 0x0201 repeated instead of 0x0101
+        std.text.replace(MEMSET, "49bb0101", "49bb0102"),
+        // memset without its last byte
+        MEMSET[..MEMSET.len() - 2].clone(),
+        // The library's `memcpy_repmovs`, which has no result: push rdi; push rsi; ...; rep movsb; ...
+        "57 56 488bf9 488bf2 498bc8 f3a4 5e 5f c3",
+    ]
+    for code in near {
+        let f = calling("41b820000000 33d2", code)?
+        assert f.callee_names == ["sub_1200"]
+        assert !std.text.contains(f.pseudo_c, "mem")
+    }
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
