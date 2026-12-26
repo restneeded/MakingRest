@@ -949,6 +949,33 @@ test "code that is only close to sin keeps its number" {
     assert !std.text.contains(f.pseudo_c, "sin(")
 }
 
+/// `asin` of Visual C++ 14.44 without the addresses, with the function it goes to without FMA3 right after it.
+priv const ASIN: str = "8b050000000083e0033c030f8400000000e9000000004883ec6849b8ffffffffffffff7f0f297424500f57c90f28f0f20f10c80f57e466480f7ec9488bd1488bc148c1ea344923c081e2ff07000049b8000000000000f07f493bc0760e0f287424504883c468e90000000081fae3030000"
+
+test "arcsine, arccosine, arctangent and hyperbolic sine that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44, as `ASIN` is.
+    let cases: [(str, str); 4] = [
+        ("asin", ASIN),
+        ("acos", "8b050000000083e0033c030f8400000000e9000000004883ec7849b8ffffffffffffff7f0f297424600f57d20f28e8f20f10d00f57f666480f7ed1488bd1488bc148c1ea344923c081e2ff07000049b8000000000000f07f493bc0760e0f287424604883c478e90000000081fac7030000"),
+        ("atan", "8b050000000083e0033c030f8400000000e9000000004883ec3848baffffffffffffff7f0f57d2f20f10d00f28d866480f7ed1488bc14823c233d2483bc80f95c24885d274070f571d0000000049b800000000008003400f29742420493bc00f8680000000"),
+        ("sinh", "8b050000000083e0033c030f8400000000e9000000004881ec8800000048baffffffffffffff7f0f297424700f57d20f28f0f20f10d066480f7ed1488bc14823c248ba000000000000303e483bc273234885c00f84be030000"),
+    ]
+    for (name, code) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with("double $name(double _X);")
+        assert std.text.contains(f.pseudo_c, "$name(param_1)")
+    }
+}
+
+test "code that is only close to asin keeps its number" {
+    // cmp edx, 0x3c7, which is the bound of acos, where asin has cmp edx, 0x3e3
+    let f = calling("", std.text.replace(ASIN, "81fae3030000", "81fac7030000"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "asin") && !std.text.contains(f.pseudo_c, "acos")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
