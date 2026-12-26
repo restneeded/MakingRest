@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 171] = [
+    let cases: [(str, str); 176] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -387,7 +387,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("d8d1", "fcom st(1)"), ("d8da", "fcomp st(2)"), ("ded9", "fcompp"),
         ("dde1", "fucom st(1)"), ("ddea", "fucomp st(2)"), ("dae9", "fucompp"),
         ("dbf1", "fcomi st(1)"), ("dff2", "fcompi st(2)"), ("dbe8", "fucomi st(0)"), ("dfe9", "fucompi st(1)"),
-        ("d9c9", "fxch st(1)"), ("d9ca", "fxch st(2)"), ("ddd8", "fstp st(0)"),
+        ("d9c9", "fxch st(1)"), ("d9ca", "fxch st(2)"), ("ddd8", "fstp st(0)"), ("ddd9", "fstp st(1)"), ("ddd1", "fst st(1)"), ("ddd7", "fst st(7)"), ("d9c0", "fld st(0)"), ("d9c2", "fld st(2)"),
         ("d9e0", "fchs"), ("d9e1", "fabs"), ("d9fa", "fsqrt"), ("d9fb", "fsincos"), ("d9fe", "fsin"), ("d9ff", "fcos"), ("d9f2", "fptan"), ("d9f3", "fpatan"), ("d9f0", "f2xm1"), ("d9f1", "fyl2x"), ("d9f9", "fyl2xp1"), ("d9fc", "frndint"), ("d9fd", "fscale"), ("d9f8", "fprem"), ("d9f5", "fprem1"), ("d9f4", "fxtract"), ("d9e4", "ftst"), ("d9e5", "fxam"),
         ("d9e8", "fld1"), ("d9e9", "fldl2t"), ("d9ea", "fldl2e"), ("d9eb", "fldpi"), ("d9ec", "fldlg2"), ("d9ed", "fldln2"), ("d9ee", "fldz"),
         ("dfe0", "fnstsw ax"),
@@ -422,7 +422,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d95508", "d96508", "ddd9", "66ddd8", "66d9c9", "66d9e0", "66d9e1", "66d9fa", "66d9fb", "66d9fe", "66d9ff", "66d9e4", "66d9e5", "66d9e8", "66d9ee", "d9ef", "66d9f2", "66d9f3", "66d9f0", "66d9f1", "66d9f9", "66d9fc", "66d9fd", "66d9f8", "66d9f5", "66d9f4", "d9d0", "d9c0", "66d85508", "66da4508", "66da5d08", "dcd1", "dcd9", "ded1", "66ded9", "66dde1", "66dae9", "dae8", "dd6508", "66dbe9", "66dbf1", "66dfe9", "66dff1", "dbe0", "dff8", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d95508", "d96508", "66ddd1", "66ddd8", "66ddd9", "66d9c9", "66d9e0", "66d9e1", "66d9fa", "66d9fb", "66d9fe", "66d9ff", "66d9e4", "66d9e5", "66d9e8", "66d9ee", "d9ef", "66d9f2", "66d9f3", "66d9f0", "66d9f1", "66d9f9", "66d9fc", "66d9fd", "66d9f8", "66d9f5", "66d9f4", "d9d0", "66d9c0", "66d85508", "66da4508", "66da5d08", "dcd1", "dcd9", "ded1", "66ded9", "66dde1", "66dae9", "dae8", "dd6508", "66dbe9", "66dbf1", "66dfe9", "66dff1", "dbe0", "dff8", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -3828,6 +3828,72 @@ test "fxch in a 32-bit x86 file swaps the operands of later arithmetic and compa
         ("dd442404 d9c9 c3", "`fxch` with an empty x87 register at rva 0x1004"),
         // fld [esp + 4]; fld [esp + 12]; fcom st(1); fxch st(1); fnstsw ax; ret, where fxch leaves the status word undefined
         ("dd442404 dd44240c d8d1 d9c9 dfe0 c3", "`fnstsw` that is not after `fcomp` at rva 0x100c"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
+test "fld of an x87 register in a 32-bit x86 file duplicates its value in arithmetic, and keeps the order of the operands" {
+    let cases: [(str, str); 5] = [
+        // fld [esp + 4]; fld st(0); fmul [esp + 12]; fsubp st(1); ret
+        ("dd442404 d9c0 dc4c240c dee9 c3", "double Max(double param_1, double param_2) {\n    return param_1 - param_1 * param_2;\n}\n"),
+        // fld [esp + 4]; fld [esp + 12]; fld st(1); fdivp st(1); fsubp st(1); ret
+        ("dd442404 dd44240c d9c1 def9 dee9 c3", "double Max(double param_1, double param_2) {\n    return param_1 - param_2 / param_1;\n}\n"),
+        // fld dword ptr [esp + 4]; fld st(0); fsub dword ptr [esp + 8]; fdivp st(1); ret
+        ("d9442404 d9c0 d8642408 def9 c3", "float Max(float param_1, float param_2) {\n    return param_1 / (param_1 - param_2);\n}\n"),
+        // fld [esp + 4]; fld st(0); fxch st(1); fstp st(0); ret, which leaves the copy
+        ("dd442404 d9c0 d9c9 ddd8 c3", "double Max(double param_1) {\n    return param_1;\n}\n"),
+        // sub esp, 8; fld1; fld st(0); fstp qword ptr [esp]; fadd dword ptr [esp + 12]; add esp, 8; ret, where the store of one 1 as
+        // a double leaves the other as it was
+        ("83ec08 d9e8 d9c0 dd1c24 d844240c 83c408 c3", "float Max(float param_1) {\n    return 1.0f + param_1;\n}\n"),
+    ]
+    for c in cases { assert c_x86(c.0)? == c.1 }
+}
+
+test "fst and fstp to an x87 register in a 32-bit x86 file overwrite its value, and only fstp pops" {
+    // fld [esp + 4]; fld [esp + 12]; fld [esp + 20]
+    let load = "dd442404 dd44240c dd442414"
+    let cases: [(str, str); 4] = [
+        // fst st(2); fsubp st(1); fdivp st(1); ret
+        ("ddd2 dee9 def9 c3", "param_3 / (param_2 - param_3)"),
+        // fstp st(2); fsubp st(1); ret
+        ("ddda dee9 c3", "param_3 - param_2"),
+        // fstp st(1); fsubp st(1); ret
+        ("ddd9 dee9 c3", "param_1 - param_3"),
+        // fst st(0); fsubp st(1); fdivp st(1); ret, where fst changes nothing
+        ("ddd0 dee9 def9 c3", "param_1 / (param_2 - param_3)"),
+    ]
+    for c in cases {
+        assert c_x86("$load ${c.0}")? == "double Max(double param_1, double param_2, double param_3) {\n    return ${c.1};\n}\n"
+    }
+    // push [esp + 8]; push [esp + 8]; call [0x10002210]; add esp, 8
+    let call = "ff742408 ff742408 ff1510220010 83c408"
+    // fld [esp + 4]; fstp st(1); ret, which overwrites the result of the call
+    assert import_c_x86("$call dd442404 ddd9 c3", "msvcrt.dll", "cos")?
+        == "double cos(double _X);\n\ndouble Max(double param_1) {\n    cos(param_1);\n    return param_1;\n}\n"
+    // fld st(0); fstp st(0); ret, which drops one of two copies
+    assert import_c_x86("$call d9c0 ddd8 c3", "msvcrt.dll", "cos")?
+        == "double cos(double _X);\n\ndouble Max(double param_1) {\n    double call_1 = cos(param_1);\n    return call_1;\n}\n"
+}
+
+test "fld, fst and fstp of an empty x87 register, or fld with all 8 full, in a 32-bit x86 file are refused" {
+    // fld [esp + 4] 8 times
+    let full = "dd442404 dd442404 dd442404 dd442404 dd442404 dd442404 dd442404 dd442404"
+    let refused: [(str, str); 10] = [
+        ("d9c0 c3", "`fld` with an empty x87 register at rva 0x1000"),
+        ("ddd0 c3", "`fst` with nothing on the x87 stack at rva 0x1000"),
+        ("ddd9 c3", "`fstp` with nothing on the x87 stack at rva 0x1000"),
+        // fld [esp + 4], then the same with st(1)
+        ("dd442404 d9c1 c3", "`fld` with an empty x87 register at rva 0x1004"),
+        ("dd442404 ddd1 c3", "`fst` with an empty x87 register at rva 0x1004"),
+        ("dd442404 ddd9 c3", "`fstp` with an empty x87 register at rva 0x1004"),
+        ("$full d9c0 c3", "more than 8 values on the x87 stack at rva 0x1020"),
+        ("$full d9c7 c3", "more than 8 values on the x87 stack at rva 0x1020"),
+        // fst st(7) needs no room, so only the return is refused
+        ("$full ddd7 c3", "a branch or return with more than one value on the x87 stack at rva 0x1022"),
+        // fld [esp + 4]; fld [esp + 12]; fcom st(1); fld st(0); fnstsw ax; ret, where fld leaves the status word undefined
+        ("dd442404 dd44240c d8d1 d9c0 dfe0 c3", "`fnstsw` that is not after `fcomp` at rva 0x100c"),
     ]
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
