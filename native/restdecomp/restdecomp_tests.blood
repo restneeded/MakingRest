@@ -3598,18 +3598,35 @@ test "an x87 status word that is stale after a comparison that does not pop in a
         == "no pseudocode for this 32-bit x86 function: `fnstsw` that is not after `fcomp` at rva 0x100c is not supported"
 }
 
-test "a branch on whether an x87 comparison in a 32-bit x86 file is unordered is refused" {
-    // fld [esp + 4]; fcomp [esp + 12]; fnstsw ax; sahf; jp 0x1012, or jnp; fld [esp + 4]; ret; 0x1012: fld [esp + 12]; ret
+test "jp after an x87 comparison in a 32-bit x86 file is an if with an else on whether it is unordered" {
+    // mov ecx, [esp + 20]; fld [esp + 12]; fcomp [esp + 4]; fnstsw ax; sahf; jp 0x1017;
+    // fld [esp + 4]; fstp [ecx]; jmp 0x101d; 0x1017: fld [esp + 12]; fstp [ecx]; 0x101d: ret
+    assert c_x86("8b4c2414 dd44240c dc5c2404 dfe0 9e 7a08 dd442404 dd19 eb06 dd44240c dd19 c3")?
+        == "void Max(double param_1, double param_2, double* param_3) {\n    if (!isunordered(param_2, param_1)) {\n        *param_3 = param_1;\n    } else {\n        *param_3 = param_2;\n    }\n}\n"
+}
+
+test "a loop on jnp after an x87 comparison in a 32-bit x86 file is a do until it is unordered" {
+    // push ecx; fld dword ptr [esp + 8]; fstp dword ptr [esp]; 0x1008: fld dword ptr [esp]; fadd dword ptr [esp + 16]; fstp dword ptr [esp];
+    // fld dword ptr [esp + 12]; fcomp dword ptr [esp]; fnstsw ax; sahf; jnp 0x1008; fld dword ptr [esp]; add esp, 4; ret
+    assert c_x86("51 d9442408 d91c24 d90424 d8442410 d91c24 d944240c d81c24 dfe0 9e 7bea d90424 83c404 c3")?
+        == "float Max(float param_1, float param_2, float param_3) {\n    float var_1;\n\n    var_1 = param_1;\n    do {\n        var_1 = var_1 + param_3;\n    } while (!isunordered(param_2, var_1));\n    return var_1;\n}\n"
+}
+
+test "jp and jnp on a comparison of integers in a 32-bit x86 file are refused" {
+    // mov eax, [esp + 4]; cmp eax, 1, or test eax, eax; jp, or jnp; xor eax, eax; ret; inc eax; ret
     for c in [("7a", "jp"), ("7b", "jnp")] {
-        assert ran(coded_x86("dd442404 dc5c240c dfe0 9e ${c.0}05 dd442404 c3 dd44240c c3"), ["function", "Max"])
-            == "no pseudocode for this 32-bit x86 function: `${c.1}` on a comparison of a `double` or `float` at rva 0x100b is not supported"
+        assert ran(coded_x86("8b442404 83f801 ${c.0}03 33c0 c3 40 c3"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: `${c.1}` here at rva 0x1007 is not supported"
+        assert ran(coded_x86("8b442404 85c0 ${c.0}03 33c0 c3 40 c3"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: `${c.1}` here at rva 0x1006 is not supported"
     }
 }
 
 test "a branch on ftst or fxam in a 32-bit x86 file is an if with an else on a comparison with 0, and keeps ST(0) for both sides" {
-    let cases: [(str, str, str); 8] = [
+    let cases: [(str, str, str); 10] = [
         ("d9e4", "76", "param_1 > 0.0"), ("d9e4", "72", "param_1 >= 0.0"), ("d9e4", "74", "param_1 < 0.0 || param_1 > 0.0"),
         ("d9e4", "77", "!(param_1 > 0.0)"), ("d9e4", "73", "!(param_1 >= 0.0)"), ("d9e4", "75", "!(param_1 < 0.0 || param_1 > 0.0)"),
+        ("d9e4", "7a", "!isunordered(param_1, 0.0)"), ("d9e4", "7b", "isunordered(param_1, 0.0)"),
         ("d9e5", "74", "param_1 != 0.0"), ("d9e5", "75", "param_1 == 0.0"),
     ]
     for c in cases {
@@ -3636,17 +3653,16 @@ test "a loop on ftst or fxam in a 32-bit x86 file is a while or a do on a compar
         == "float Max(float param_1, float param_2) {\n    float var_1;\n\n    var_1 = param_1;\n    do {\n        var_1 = var_1 - param_2;\n    } while (var_1 != 0.0f);\n    return var_1;\n}\n"
 }
 
-test "a branch on another class of fxam, or on whether ftst is unordered, in a 32-bit x86 file is refused" {
-    let cases: [(str, str, str); 8] = [
-        ("d9e5", "72", "`jb` on the class that `fxam` gives"), ("d9e5", "73", "`jae` on the class that `fxam` gives"),
-        ("d9e5", "76", "`jbe` on the class that `fxam` gives"), ("d9e5", "77", "`ja` on the class that `fxam` gives"),
-        ("d9e5", "7a", "`jp` on the class that `fxam` gives"), ("d9e5", "7b", "`jnp` on the class that `fxam` gives"),
-        ("d9e4", "7a", "`jp` on a comparison of a `double` or `float`"), ("d9e4", "7b", "`jnp` on a comparison of a `double` or `float`"),
+test "a branch on another class of fxam in a 32-bit x86 file is refused" {
+    let cases: [(str, str); 6] = [
+        ("72", "`jb` on the class that `fxam` gives"), ("73", "`jae` on the class that `fxam` gives"),
+        ("76", "`jbe` on the class that `fxam` gives"), ("77", "`ja` on the class that `fxam` gives"),
+        ("7a", "`jp` on the class that `fxam` gives"), ("7b", "`jnp` on the class that `fxam` gives"),
     ]
     for c in cases {
-        // fld [esp + 4]; fxam, or ftst; fnstsw ax; fstp st(0); sahf; jb 0x1012, or another branch; fld [esp + 4]; ret; 0x1012: fld [esp + 12]; ret
-        assert ran(coded_x86("dd442404 ${c.0} dfe0 ddd8 9e ${c.1}05 dd442404 c3 dd44240c c3"), ["function", "Max"])
-            == "no pseudocode for this 32-bit x86 function: ${c.2} at rva 0x100b is not supported"
+        // fld [esp + 4]; fxam; fnstsw ax; fstp st(0); sahf; jb 0x1012, or another branch; fld [esp + 4]; ret; 0x1012: fld [esp + 12]; ret
+        assert ran(coded_x86("dd442404 d9e5 dfe0 ddd8 9e ${c.0}05 dd442404 c3 dd44240c c3"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: ${c.1} at rva 0x100b is not supported"
     }
     let others: [(str, str); 4] = [
         // ftst, or fxam; ret
@@ -3662,9 +3678,10 @@ test "a branch on another class of fxam, or on whether ftst is unordered, in a 3
 }
 
 test "a branch on an x87 comparison of two registers in a 32-bit x86 file is an if with an else, and holds for a NaN as the code does" {
-    let cases: [(str, str); 6] = [
+    let cases: [(str, str); 8] = [
         ("76", "param_2 > param_1"), ("72", "param_2 >= param_1"), ("74", "param_2 < param_1 || param_2 > param_1"),
         ("77", "!(param_2 > param_1)"), ("73", "!(param_2 >= param_1)"), ("75", "!(param_2 < param_1 || param_2 > param_1)"),
+        ("7a", "!isunordered(param_2, param_1)"), ("7b", "isunordered(param_2, param_1)"),
     ]
     for c in cases {
         // mov ecx, [esp + 20]; fld [esp + 4]; fld [esp + 12]; fcompp; fnstsw ax; sahf; jbe 0x101b, or another branch;
@@ -3698,10 +3715,7 @@ test "a loop on an x87 comparison of two registers in a 32-bit x86 file is a whi
 }
 
 test "an x87 comparison of two registers in a 32-bit x86 file that is not supported is refused" {
-    let cases: [(str, str); 6] = [
-        // fld [esp + 4]; fld [esp + 12]; fcompp; fnstsw ax; sahf; jp 0x1014, or jnp; fld [esp + 4]; ret; 0x1014: fld [esp + 12]; ret
-        ("dd442404 dd44240c ded9 dfe0 9e 7a05 dd442404 c3 dd44240c c3", "`jp` on a comparison of a `double` or `float` at rva 0x100d"),
-        ("dd442404 dd44240c ded9 dfe0 9e 7b05 dd442404 c3 dd44240c c3", "`jnp` on a comparison of a `double` or `float` at rva 0x100d"),
+    let cases: [(str, str); 4] = [
         // fld [esp + 4]; fcompp, or fcomp st(1); ret
         ("dd442404 ded9 c3", "`fcompp` with an empty x87 register at rva 0x1004"),
         ("dd442404 d8d9 c3", "`fcomp` with an empty x87 register at rva 0x1004"),
@@ -3716,9 +3730,10 @@ test "an x87 comparison of two registers in a 32-bit x86 file that is not suppor
 }
 
 test "a branch on an unordered x87 comparison of two registers in a 32-bit x86 file is an if with an else, and holds for a NaN as the code does" {
-    let cases: [(str, str); 6] = [
+    let cases: [(str, str); 8] = [
         ("76", "param_2 > param_1"), ("72", "param_2 >= param_1"), ("74", "param_2 < param_1 || param_2 > param_1"),
         ("77", "!(param_2 > param_1)"), ("73", "!(param_2 >= param_1)"), ("75", "!(param_2 < param_1 || param_2 > param_1)"),
+        ("7a", "!isunordered(param_2, param_1)"), ("7b", "isunordered(param_2, param_1)"),
     ]
     for c in cases {
         // mov ecx, [esp + 20]; fld [esp + 4]; fld [esp + 12]; fucompp; fnstsw ax; sahf; jbe 0x101b, or another branch;
@@ -3743,15 +3758,13 @@ test "a loop on an unordered x87 comparison of two registers in a 32-bit x86 fil
 }
 
 test "an unordered x87 comparison in a 32-bit x86 file with an empty register or a stale status word is refused" {
-    let cases: [(str, str); 5] = [
+    let cases: [(str, str); 4] = [
         // fld [esp + 4]; fucom st(1), fucomp st(1) or fucompp; ret
         ("dd442404 dde1 c3", "`fucom` with an empty x87 register at rva 0x1004"),
         ("dd442404 dde9 c3", "`fucomp` with an empty x87 register at rva 0x1004"),
         ("dd442404 dae9 c3", "`fucompp` with an empty x87 register at rva 0x1004"),
         // fld [esp + 4]; fld [esp + 12]; fucomp st(1); fld [esp + 4]; fnstsw ax; ret
         ("dd442404 dd44240c dde9 dd442404 dfe0 c3", "`fnstsw` that is not after `fcomp` at rva 0x100e"),
-        // fld [esp + 4]; fld [esp + 12]; fucompp; fnstsw ax; sahf; jp 0x1014; fld [esp + 4]; ret; 0x1014: fld [esp + 12]; ret
-        ("dd442404 dd44240c dae9 dfe0 9e 7a05 dd442404 c3 dd44240c c3", "`jp` on a comparison of a `double` or `float` at rva 0x100d"),
     ]
     for c in cases {
         assert ran(coded_x86(c.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${c.1} is not supported"
@@ -3759,9 +3772,10 @@ test "an unordered x87 comparison in a 32-bit x86 file with an empty register or
 }
 
 test "a branch right after fcomi and the like in a 32-bit x86 file is an if with an else, pops as they do, and holds for a NaN as the code does" {
-    let conditions: [(str, str); 6] = [
+    let conditions: [(str, str); 8] = [
         ("76", "param_2 > param_1"), ("72", "param_2 >= param_1"), ("74", "param_2 < param_1 || param_2 > param_1"),
         ("77", "!(param_2 > param_1)"), ("73", "!(param_2 >= param_1)"), ("75", "!(param_2 < param_1 || param_2 > param_1)"),
+        ("7a", "!isunordered(param_2, param_1)"), ("7b", "isunordered(param_2, param_1)"),
     ]
     for c in conditions {
         // mov ecx, [esp + 20]; fld [esp + 4]; fld [esp + 12]; fcompi st(1) or fucompi st(1), which leave param_1 for both sides;
@@ -3832,7 +3846,7 @@ test "a loop on fcompi or fucompi in a 32-bit x86 file is a while with a float v
 }
 
 test "fcomi and the like in a 32-bit x86 file that are not supported are refused" {
-    let cases: [(str, str); 8] = [
+    let cases: [(str, str); 6] = [
         // fld [esp + 4]; fcomi st(1), fcompi st(1), fucomi st(1) or fucompi st(1); ret
         ("dd442404 dbf1 c3", "`fcomi` with an empty x87 register at rva 0x1004"),
         ("dd442404 dff1 c3", "`fcompi` with an empty x87 register at rva 0x1004"),
@@ -3842,9 +3856,6 @@ test "fcomi and the like in a 32-bit x86 file that are not supported are refused
         ("dd442404 dd44240c dbe9 c3", "a branch or return with more than one value on the x87 stack at rva 0x100a"),
         // fld [esp + 4]; fld [esp + 12]; fucompi st(1); fnstsw ax; ret, where the status word has no order
         ("dd442404 dd44240c dfe9 dfe0 c3", "`fnstsw` that is not after `fcomp` at rva 0x100a"),
-        // fld [esp + 4]; fld [esp + 12]; fucompi st(1); jp 0x1011, or jnp; fmul [esp + 12]; ret; 0x1011: ret
-        ("dd442404 dd44240c dfe9 7a05 dc4c240c c3 c3", "`jp` on a comparison of a `double` or `float` at rva 0x100a"),
-        ("dd442404 dd44240c dfe9 7b05 dc4c240c c3 c3", "`jnp` on a comparison of a `double` or `float` at rva 0x100a"),
     ]
     for c in cases {
         assert ran(coded_x86(c.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${c.1} is not supported"
@@ -3852,9 +3863,10 @@ test "fcomi and the like in a 32-bit x86 file that are not supported are refused
 }
 
 test "a branch on an x87 comparison of a float with a double in a 32-bit x86 file casts the float, and holds for a NaN as the code does" {
-    let cases: [(str, str); 6] = [
+    let cases: [(str, str); 8] = [
         ("76", "(double)param_1 > param_2"), ("72", "(double)param_1 >= param_2"), ("74", "(double)param_1 < param_2 || (double)param_1 > param_2"),
         ("77", "!((double)param_1 > param_2)"), ("73", "!((double)param_1 >= param_2)"), ("75", "!((double)param_1 < param_2 || (double)param_1 > param_2)"),
+        ("7a", "!isunordered((double)param_1, param_2)"), ("7b", "isunordered((double)param_1, param_2)"),
     ]
     for c in cases {
         // mov ecx, [esp + 16]; fld dword ptr [esp + 4]; fcomp qword ptr [esp + 8]; fnstsw ax; sahf; jbe 0x1017, or another branch;
@@ -3870,15 +3882,6 @@ test "a loop on an x87 comparison of a double with a float in a 32-bit x86 file 
     // 0x1020: fld dword ptr [esp]; add esp, 4; ret
     assert c_x86("51 d9442408 d91c24 dd44240c d81c24 dfe0 9e 760c d90424 d8442414 d91c24 ebe8 d90424 83c404 c3")?
         == "float Max(float param_1, double param_2, float param_3) {\n    float var_1;\n\n    var_1 = param_1;\n    while (param_2 > (double)var_1) {\n        var_1 = var_1 + param_3;\n    }\n    return var_1;\n}\n"
-}
-
-test "a branch on whether an x87 comparison of a float with a double in a 32-bit x86 file is unordered is refused" {
-    // fld dword ptr [esp + 4]; fcomp qword ptr [esp + 8]; fnstsw ax; sahf; jp 0x1012, or jnp; fld dword ptr [esp + 4]; ret;
-    // 0x1012: fld qword ptr [esp + 8]; ret
-    for c in [("7a", "jp"), ("7b", "jnp")] {
-        assert ran(coded_x86("d9442404 dc5c2408 dfe0 9e ${c.0}05 d9442404 c3 dd442408 c3"), ["function", "Max"])
-            == "no pseudocode for this 32-bit x86 function: `${c.1}` on a comparison of a `double` or `float` at rva 0x100b is not supported"
-    }
 }
 
 test "a float passed, returned or computed with as a double in a 32-bit x86 file is cast" {
@@ -3936,9 +3939,10 @@ test "nested x87 arithmetic with integers in memory in a 32-bit x86 file casts t
 
 test "a branch on an x87 comparison with an integer in memory in a 32-bit x86 file casts it, and holds for a NaN as the code does" {
     let y = "(double)param_2"
-    let cases: [(str, str); 6] = [
+    let cases: [(str, str); 8] = [
         ("76", "param_1 > $y"), ("72", "param_1 >= $y"), ("74", "param_1 < $y || param_1 > $y"),
         ("77", "!(param_1 > $y)"), ("73", "!(param_1 >= $y)"), ("75", "!(param_1 < $y || param_1 > $y)"),
+        ("7a", "!isunordered(param_1, $y)"), ("7b", "isunordered(param_1, $y)"),
     ]
     for kind in [("da", "db", "int"), ("de", "df", "short")] {
         for c in cases {
@@ -3955,15 +3959,6 @@ test "a loop on an x87 comparison with an integer in memory in a 32-bit x86 file
     // fnstsw ax; sahf; jae 0x101d; fadd dword ptr [esp + 16]; fstp dword ptr [esp]; jmp 0x1008; 0x101d: add esp, 4; ret
     assert c_x86("51 d9442408 d91c24 d90424 de54240c dfe0 9e 7309 d8442410 d91c24 ebeb 83c404 c3")?
         == "float Max(float param_1, short param_2, float param_3) {\n    float var_1;\n\n    var_1 = param_1;\n    while (!((double)var_1 >= (double)param_2)) {\n        var_1 = var_1 + param_3;\n    }\n    return var_1;\n}\n"
-}
-
-test "a branch on whether an x87 comparison with an integer in memory in a 32-bit x86 file is unordered is refused" {
-    // fld qword ptr [esp + 4]; ficomp dword ptr [esp + 12]; fnstsw ax; sahf; jp 0x1012, or jnp; fld qword ptr [esp + 4]; ret;
-    // 0x1012: fild dword ptr [esp + 12]; ret
-    for c in [("7a", "jp"), ("7b", "jnp")] {
-        assert ran(coded_x86("dd442404 da5c240c dfe0 9e ${c.0}05 dd442404 c3 db44240c c3"), ["function", "Max"])
-            == "no pseudocode for this 32-bit x86 function: `${c.1}` on a comparison of a `double` or `float` at rva 0x100b is not supported"
-    }
 }
 
 /// sub esp, 8; fnstcw [esp + 6]; movzx eax, word ptr [esp + 6]; or ah, 12; mov [esp + 4], ax; fld qword ptr [esp + 12]; fldcw [esp + 4]
