@@ -1273,6 +1273,33 @@ test "code that is only close to fmaxf keeps its number" {
     assert !std.text.contains(f.pseudo_c, "fmax")
 }
 
+/// `floorf` of Visual C++ 14.44 without the addresses, with the function it goes to for SSE4.1 right after it.
+priv const FLOORF: str = "833d00000000020f8d05000000e900000000660f3a0ac009c3"
+
+test "float rounding routines that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44 without the addresses. `ceilf` and `truncf` also have their SSE4.1 function right after them.
+    let cases: [(str, str); 4] = [
+        ("floorf", FLOORF),
+        ("ceilf", "833d00000000020f8d05000000e900000000660f3a0ac00ac3"),
+        ("roundf", "660f7ec28bc225ffffff7f3d0000004b73183d0000803f7216c1e817b9960000002bc8d3ea83d200d3e2660f6ec2c381e2000000803d0000003f72ee81ca0000803febe6"),
+        ("truncf", "f30f114424084883ec28833d00000000027c0ae81c0000004883c428c333d2488d4c2430e800000000f30f104424304883c428c3660f3a0ac00bc3"),
+    ]
+    for (name, code) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with("float $name(float _X);")
+        assert std.text.contains(f.pseudo_c, "$name(param_1)")
+    }
+}
+
+test "code that is only close to floorf keeps its number" {
+    // It rounds as the processor is set to, like nearbyintf: roundss xmm0, xmm0, 12, not 9
+    let f = calling("", std.text.replace(FLOORF, "0ac009", "0ac00c"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "floor")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
