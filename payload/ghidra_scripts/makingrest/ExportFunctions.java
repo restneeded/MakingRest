@@ -3,7 +3,8 @@
 //
 // With `name-methods` it first names the runtime library, which is the work of
 // `RuntimeFunctions.java`, then adds what RTTI proves about C++ classes, which is that of
-// `CppClasses.java`, and then names other functions by what they provably are, which is
+// `CppClasses.java`, names the interfaces of the Source engine, which is that of
+// `SourceEngine.java`, and then names other functions by what they provably are, which is
 // that of `NameFunctions.java`. Only a run that saves the project passes it, so the index
 // and later decompilations agree.
 import ghidra.app.script.GhidraScript;
@@ -73,8 +74,9 @@ public class ExportFunctions extends GhidraScript {
                 println("runtime naming stopped early: " + e);
             }
             java.util.Set<Function> proven = null;
+            CppClasses classes = null;
             try {
-                CppClasses classes = new CppClasses(this);
+                classes = new CppClasses(this);
                 classes.recover();
                 proven = classes.lifecycles();
             } catch (CancelledException e) {
@@ -82,6 +84,15 @@ public class ExportFunctions extends GhidraScript {
             } catch (Exception e) {
                 // Each step leaves a valid program, and the index is worth having regardless.
                 println("class recovery stopped early: " + e);
+            }
+            try {
+                if (classes != null) {
+                    println("named " + new SourceEngine(classes).nameInterfaces() + " interface globals");
+                }
+            } catch (CancelledException e) {
+                throw e;
+            } catch (Exception e) {
+                println("interface naming stopped early: " + e);
             }
             try {
                 new NameFunctions(this, proven).recover();
@@ -103,7 +114,7 @@ public class ExportFunctions extends GhidraScript {
                 return a.getEntryPoint().compareTo(b.getEntryPoint());
             }
         });
-        StringBuilder sb = new StringBuilder("{\"cache_version\":11,\"functions\":[");
+        StringBuilder sb = new StringBuilder("{\"cache_version\":12,\"functions\":[");
         boolean firstFn = true;
         for (Function f : functions) {
             long entry = rva(base, f.getEntryPoint());

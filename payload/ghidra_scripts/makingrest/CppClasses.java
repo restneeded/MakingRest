@@ -27,6 +27,7 @@ import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.pcode.*;
 import ghidra.program.model.reloc.Relocation;
 import ghidra.program.model.symbol.*;
+import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
 import java.util.*;
 
@@ -58,6 +59,8 @@ class CppClasses {
         final Map<Integer, Table> tables = new TreeMap<>();
         /** Accesses its own methods make, by offset. */
         final Map<Integer, List<DataType>> uses = new TreeMap<>();
+        /** Members the program itself describes, by offset. */
+        final Map<Integer, SourceEngine.Member> members = new TreeMap<>();
         TreeMap<Integer, Field> layout;
         Structure struct;
     }
@@ -123,7 +126,7 @@ class CppClasses {
     }
 
     /** A value as `root + offset`; without a root it is an absolute address. */
-    private static class Place {
+    static class Place {
         final Varnode root;
         final long offset;
         Place(Varnode root, long offset) {
@@ -134,6 +137,10 @@ class CppClasses {
 
     interface Words {
         void at(long address, long value) throws Exception;
+    }
+
+    interface Step<R> {
+        R run() throws Exception;
     }
 
     interface Reader<R> {
@@ -148,7 +155,7 @@ class CppClasses {
     private final TaskMonitor monitor;
     private final AddressSpace space;
     final int pointerSize;
-    private final long deadline = System.nanoTime() + BUDGET_NANOS;
+    private long deadline = System.nanoTime() + BUDGET_NANOS;
     /** Whether methods follow the `__thiscall` of Windows compilers. */
     private final boolean thiscall;
     /** Where a method receives `this`. */
@@ -213,6 +220,15 @@ class CppClasses {
         labelObjects();
         int count = nameMethods();
         script.println("named " + count + " virtual methods from RTTI");
+        try {
+            script.println("read " + new SourceEngine(this).findMembers()
+                + " class members from Source engine tables");
+        } catch (CancelledException e) {
+            throw e;
+        } catch (Exception e) {
+            // The classes are worth having without these names.
+            script.println("reading Source engine tables stopped early: " + e);
+        }
         typeMethods();
         CppObjects found = new CppObjects(this, objects);
         found.follow(methods.keySet());
@@ -244,6 +260,30 @@ class CppClasses {
         return System.nanoTime() > deadline;
     }
 
+    /** Runs a step with time of its own, which takes none from the others. */
+    <R> R apart(long budget, Step<R> step) throws Exception {
+        long before = deadline;
+        long start = System.nanoTime();
+        deadline = start + budget;
+        try {
+            return step.run();
+        } finally {
+            deadline = before + (System.nanoTime() - start);
+        }
+    }
+
+    TaskMonitor monitor() {
+        return monitor;
+    }
+
+    boolean isWindows() {
+        return thiscall;
+    }
+
+    void label(Address at, String name) throws Exception {
+        script.createLabel(at, name, true, SourceType.ANALYSIS);
+    }
+
     private static String hex(long value) {
         return "0x" + Long.toHexString(value);
     }
@@ -270,7 +310,7 @@ class CppClasses {
         return pointerSize == 8 ? value : (int) value;
     }
 
-    private Integer integer(long at) {
+    Integer integer(long at) {
         try {
             return memory.getInt(address(at));
         } catch (Exception e) {
@@ -285,6 +325,16 @@ class CppClasses {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    /** The function at an address the program hands out as one, made now if need be. */
+    Function functionAt(long at) throws Exception {
+        Address entry = address(at);
+        Function f = program.getFunctionManager().getFunctionAt(entry);
+        // Inside another function the address is a jump target or a misread constant.
+        if (f != null || !isCode(at) || program.getFunctionManager().getFunctionContaining(entry) != null) return f;
+        if (program.getListing().getInstructionAt(entry) == null && !script.disassemble(entry)) return null;
+        return script.createFunction(entry, null);
     }
 
     MemoryBlock blockAt(long at) {
@@ -723,7 +773,8 @@ class CppClasses {
         return false;
     }
 
-    private int nameMethods() throws Exception {
+    /** Every place each function has in a vtable. */
+    private Map<Address, Set<Slot>> slotUses() {
         Map<Address, Set<Slot>> uses = new TreeMap<>();
         for (Table table : tables.values()) {
             for (int i = 0; i < table.targets.size(); i++) {
@@ -732,6 +783,38 @@ class CppClasses {
                     .add(new Slot(table.owner, table.offset, i));
             }
         }
+        return uses;
+    }
+
+    /** Globals whose address is all that a virtual method returns, with the class it is from. */
+    Map<Long, Model> returnedGlobals() {
+        Map<Long, Model> out = new TreeMap<>();
+        Set<Long> shared = new HashSet<>();
+        for (Map.Entry<Address, Set<Slot>> use : slotUses().entrySet()) {
+            Long global = returnedGlobal(program.getListing().getInstructionAt(use.getKey()));
+            Slot slot = global == null ? null : owningSlot(use.getValue());
+            if (slot == null) continue;
+            Model other = out.putIfAbsent(global, slot.owner);
+            if (other != null && other != slot.owner) shared.add(global);
+        }
+        out.keySet().removeAll(shared);
+        return out;
+    }
+
+    private Long returnedGlobal(Instruction first) {
+        Instruction last = first == null ? null : first.getNext();
+        if (last == null || !first.getFlowType().isFallthrough() || !last.getFlowType().isTerminal()
+                || last.getFlowType().isCall()) return null;
+        PcodeOp[] ops = first.getPcode();
+        if (ops.length != 1 || ops[0].getOpcode() != PcodeOp.COPY || !ops[0].getInput(0).isConstant()
+                || !isIntegerResult(ops[0].getOutput())) return null;
+        long at = mask(ops[0].getInput(0).getOffset());
+        MemoryBlock block = blockAt(at);
+        return block != null && block.isWrite() && !block.isExecute() ? at : null;
+    }
+
+    private int nameMethods() throws Exception {
+        Map<Address, Set<Slot>> uses = slotUses();
         Map<Function, Slot> owned = new LinkedHashMap<>();
         Map<Slot, Integer> claims = new HashMap<>();
         for (Map.Entry<Address, Set<Slot>> use : uses.entrySet()) {
@@ -965,6 +1048,15 @@ class CppClasses {
         return kept > 0 && (!always || lost == 0);
     }
 
+    /** The function a direct call goes to, or null. */
+    Function calledBy(Instruction call) {
+        for (Address to : call.getFlows()) {
+            Function called = program.getFunctionManager().getFunctionAt(to);
+            if (called != null) return called.isThunk() ? called.getThunkedFunction(true) : called;
+        }
+        return null;
+    }
+
     private static boolean callsOneOf(Instruction call, Set<Function> functions) {
         for (Address to : call.getFlows()) {
             Function called = call.getProgram().getFunctionManager().getFunctionAt(to);
@@ -1003,7 +1095,7 @@ class CppClasses {
     }
 
     /** Follows copies and constant steps back to where a value comes from. */
-    private Place trace(Varnode v) {
+    Place trace(Varnode v) {
         long offset = 0;
         for (int i = 0; i < 64; i++) {
             if (v.isConstant()) return new Place(null, mask(v.getOffset() + offset));
@@ -1175,8 +1267,11 @@ class CppClasses {
                     }
                     stack += (p.getLength() + 3) / 4 * 4;
                 }
+                // A type known by name only has no size, which leaves no place for what follows.
+                DataType type = p.getDataType();
+                if (type.isNotYetDefined()) type = Undefined.getUndefinedDataType(pointerSize);
                 // Default names count positions, and `this` does not take one.
-                formal.add(new ParameterImpl(null, p.getDataType(), program));
+                formal.add(new ParameterImpl(null, type, program));
             }
             f.updateFunction("__thiscall", f.getReturn(), formal,
                 Function.FunctionUpdateType.DYNAMIC_STORAGE_FORMAL_PARAMS, true, f.getSignatureSource());
@@ -1459,6 +1554,21 @@ class CppClasses {
         return out;
     }
 
+    /** The members described for a class and its non-virtual bases, by offset. */
+    private void allMembers(Model model, int at, Set<Model> path, Map<Integer, SourceEngine.Member> out) {
+        if (!path.add(model)) return;
+        model.members.forEach((offset, member) -> out.putIfAbsent(at + offset, member));
+        for (Base base : model.bases) {
+            if (!base.virtual && base.offset >= 0) allMembers(base.model, at + base.offset, path, out);
+        }
+        path.remove(model);
+    }
+
+    private static boolean isFree(TreeMap<Integer, Field> layout, int offset, int size) {
+        Map.Entry<Integer, Field> before = layout.lowerEntry(offset + size);
+        return before == null || before.getValue().end(before.getKey()) <= offset;
+    }
+
     private TreeMap<Integer, Field> layout(Model model) throws Exception {
         TreeMap<Integer, Field> out = new TreeMap<>();
         for (Table table : model.tables.values()) {
@@ -1466,8 +1576,61 @@ class CppClasses {
             String name = "vftable" + (table.offset == 0 ? "" : "_" + hex(table.offset));
             out.put(table.offset, new Field(new PointerDataType(tableType(table), types), name));
         }
-        TreeMap<Integer, Integer> sizes = new TreeMap<>();
         Map<Integer, List<DataType>> uses = allUses(model, new HashSet<>());
+        Map<Integer, SourceEngine.Member> members = new TreeMap<>();
+        allMembers(model, 0, new HashSet<>(), members);
+        addMembers(out, members, uses, model, model.scope.getName());
+        addFields(out, uses);
+        return out;
+    }
+
+    /** Gives the members the program describes their names. */
+    private void addMembers(TreeMap<Integer, Field> out, Map<Integer, SourceEngine.Member> members,
+            Map<Integer, List<DataType>> uses, Model model, String owner) throws Exception {
+        Set<String> names = new HashSet<>();
+        for (Map.Entry<Integer, SourceEngine.Member> one : members.entrySet()) {
+            int offset = one.getKey();
+            SourceEngine.Member member = one.getValue();
+            if (!isFree(out, offset, member.size)) continue;
+            out.put(offset, new Field(memberType(offset, member, uses, model, owner),
+                names.add(member.name) ? member.name : member.name + "_" + hex(offset)));
+        }
+    }
+
+    private DataType memberType(int start, SourceEngine.Member member, Map<Integer, List<DataType>> uses,
+            Model model, String owner) throws Exception {
+        if (!member.inner.isEmpty()) {
+            Map<Integer, List<DataType>> inside = new TreeMap<>();
+            uses.forEach((offset, list) -> {
+                for (DataType t : list) {
+                    if (offset < start || offset + t.getLength() > start + member.size) continue;
+                    inside.computeIfAbsent(offset - start, k -> new ArrayList<>()).add(t);
+                }
+            });
+            String name = owner + "_" + member.name;
+            TreeMap<Integer, Field> layout = new TreeMap<>();
+            addMembers(layout, member.inner, inside, model, name);
+            addFields(layout, inside);
+            StructureDataType out = new StructureDataType(category(model), name, 0, types);
+            fill(out, layout, member.size);
+            return types.addDataType(out, DataTypeConflictHandler.REPLACE_HANDLER);
+        }
+        int size = member.size / member.count;
+        DataType one = member.type;
+        if (one == null && size <= 8) {
+            // Only the size is known, but the code still shows what it is used as.
+            List<DataType> all = new ArrayList<>();
+            for (int i = 0; i < member.count; i++) all.addAll(uses.getOrDefault(start + i * size, List.of()));
+            one = merge(all, size);
+        } else if (one == null) {
+            return new ArrayDataType(Undefined1DataType.dataType, member.size, 1);
+        }
+        return member.count == 1 ? one : new ArrayDataType(one, member.count, size);
+    }
+
+    /** Adds what the code uses beyond that. */
+    private void addFields(TreeMap<Integer, Field> out, Map<Integer, List<DataType>> uses) {
+        TreeMap<Integer, Integer> sizes = new TreeMap<>();
         uses.forEach((offset, list) -> {
             for (DataType t : list) sizes.merge(offset, t.getLength(), Math::max);
         });
@@ -1492,7 +1655,16 @@ class CppClasses {
             if (after != null && offset + size > after) continue;
             out.put(offset, new Field(merge(uses.get(offset), size), "field_" + hex(offset)));
         }
-        return out;
+    }
+
+    private void fill(Structure struct, TreeMap<Integer, Field> layout, int size) throws Exception {
+        struct.setPackingEnabled(false);
+        struct.growStructure(size);
+        struct.setDescription(OURS);
+        for (Map.Entry<Integer, Field> field : layout.entrySet()) {
+            struct.replaceAtOffset(field.getKey(), field.getValue().type,
+                field.getValue().type.getLength(), field.getValue().name, null);
+        }
     }
 
     private CategoryPath category(Model model) {
@@ -1551,7 +1723,8 @@ class CppClasses {
         for (Function f : typed) {
             if (!methods.containsKey(f)) continue;
             Slot root = root(methods.get(f));
-            implementations.putIfAbsent(root, f);
+            // One with a parameter in an unknown place cannot show how to call the others.
+            if (known(f) != null) implementations.putIfAbsent(root, f);
             DataType type = f.getReturnType();
             // Unsettled returns stay EAX: reading it is harmless, and `void` would hide a result.
             if (type instanceof VoidDataType || type instanceof Undefined || type == DataType.DEFAULT) continue;
@@ -1572,13 +1745,9 @@ class CppClasses {
             if (layout.isEmpty()) continue;
             int size = layout.lastEntry().getValue().end(layout.lastKey());
             struct.deleteAll();
-            struct.setPackingEnabled(false);
-            struct.growStructure(size);
-            struct.setDescription(OURS);
-            for (Map.Entry<Integer, Field> field : layout.entrySet()) {
-                struct.replaceAtOffset(field.getKey(), field.getValue().type,
-                    field.getValue().type.getLength(), field.getValue().name, null);
-                if (field.getValue().name.startsWith("field_")) count++;
+            fill(struct, layout, size);
+            for (Field field : layout.values()) {
+                if (!field.name.startsWith("vftable")) count++;
             }
         }
         return count;

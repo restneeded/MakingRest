@@ -444,8 +444,22 @@ fn run_tool(command: &mut std::process::Command) {
 
 impl ObjectBuild {
     fn build(&self, payload: &Path, dir: &Path) -> PathBuf {
+        // Linked in twice, for two unrelated classes with one name.
+        let units = [("first.o", None), ("second.o", Some("-DSECOND_UNIT"))];
+        self.build_from(payload, dir, "objects.cpp", &units)
+    }
+
+    fn build_from(
+        &self,
+        payload: &Path,
+        dir: &Path,
+        source: &str,
+        units: &[(&str, Option<&str>)],
+    ) -> PathBuf {
         let bin = payload.join("toolchains/llvm/bin");
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/objects.cpp");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(source);
         let out = dir.join(self.file);
         let mut link = std::process::Command::new(bin.join("lld-link.exe"));
         link.args(self.link);
@@ -454,8 +468,7 @@ impl ObjectBuild {
         } else {
             link.arg("-o").arg(&out);
         }
-        // Linked in twice, for two unrelated classes with one name.
-        for (unit, define) in [("first.o", None), ("second.o", Some("-DSECOND_UNIT"))] {
+        for (unit, define) in units {
             let object = dir.join(unit);
             run_tool(
                 std::process::Command::new(bin.join("clang++.exe"))
@@ -702,6 +715,101 @@ fn classes_get_typed_this_fields_and_resolved_virtual_calls() {
     };
     for build in &OBJECT_BUILDS {
         build.check(&tools, &payload);
+    }
+}
+
+/// Games on the Source engine describe the members of their classes and ask for interfaces by
+/// name. What that proves about `client.dll` of Garry's Mod has to show in the pseudocode.
+#[test]
+#[ignore = "needs the bundled Ghidra, JDK, and clang in the installed payload"]
+fn source_engine_members_and_interfaces_get_their_names() {
+    let Some((tools, payload)) = payload_tools() else {
+        eprintln!("no bundled Ghidra found; skipping");
+        return;
+    };
+    for build in OBJECT_BUILDS.iter().filter(|b| b.file.starts_with("msvc")) {
+        eprintln!("--- {} ---", build.file);
+        let dir = tempfile::Builder::new()
+            .prefix("makingrest-source-")
+            .tempdir()
+            .unwrap();
+        // Makes clang push arguments one by one, as MSVC does.
+        let units = [("source.o", Some("-Os"))];
+        let binary = build.build_from(&payload, dir.path(), "source_engine.cpp", &units);
+        let timeout = Duration::from_secs(300);
+        let session = GhidraSession::new(
+            tools.ghidra_tool().expect("ghidra tool"),
+            dir.path().join("cache"),
+            timeout,
+            timeout,
+            timeout,
+        );
+        let index = session.ensure_index(&binary).expect("index");
+        let code = |name: &str| {
+            let rva = index.by_name(name).expect(name).entry_rva;
+            let code = session.decompile(&binary, rva).unwrap().pseudo_c.unwrap();
+            eprintln!("{code}");
+            // Members of members come as `(this->m_vecOrigin).z`.
+            code.replace(['(', ')'], "")
+        };
+        let shows = |code: &str, names: &[&str]| {
+            for name in names {
+                assert!(code.contains(name), "{name} in {code}");
+            }
+        };
+
+        // A networked member, and one only the description for prediction has.
+        let damage = code("C_Entity::vfunc_2");
+        shows(&damage, &["this->m_iHealth", "this->m_bAlive"]);
+        // The program does not name this one.
+        shows(&damage, &["this->field_0x"]);
+        let think = code("C_Entity::vfunc_3");
+        shows(&think, &["this->m_flSpeed", "this->m_vecOrigin.z"]);
+
+        // An argument of a type without a size must not hide those after it, nor keep the
+        // classes from getting their types.
+        let trade = code("C_Entity::vfunc_4");
+        shows(&trade, &["this->m_iHealth - param_1", "*param_"]);
+        assert!(!trade.contains("in_stack_"), "{trade}");
+
+        // Members of the base, of groups, of arrays, and of objects inside the object.
+        let damage = code("C_Player::vfunc_2");
+        shows(
+            &damage,
+            &[
+                "this->m_iHealth",
+                "this->m_iAmmo[3]",
+                "this->m_Local.m_iHideHUD",
+                "this->m_Shared.m_nMode",
+                "this->m_hWeapon",
+            ],
+        );
+        assert!(!damage.contains("field_0x"), "{damage}");
+        let think = code("C_Player::vfunc_3");
+        shows(
+            &think,
+            &[
+                "this->m_Local.m_flFallVelocity",
+                "this->m_Shared.m_flCharge",
+            ],
+        );
+
+        // The first table is about another object, the second about another class.
+        for (method, wrong) in [
+            ("C_RulesProxy::vfunc_2", "m_iRound"),
+            ("C_Monster::vfunc_2", "m_rage"),
+        ] {
+            let code = code(method);
+            assert!(!code.contains(wrong), "{code}");
+            shows(&code, &["this->field_0x"]);
+        }
+
+        let engine = code("AskEngine");
+        shows(&engine, &["g_VEngineClient015", "g_EngineTraceClient003"]);
+        assert!(!engine.contains("DAT_"), "{engine}");
+        // One of these can hold something else, and nobody knows what the other was given.
+        let others = code("AskOthers");
+        assert!(!others.contains("g_V"), "{others}");
     }
 }
 
