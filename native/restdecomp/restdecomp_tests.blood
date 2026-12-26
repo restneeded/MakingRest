@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 149] = [
+    let cases: [(str, str); 152] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -388,7 +388,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("dde1", "fucom st(1)"), ("ddea", "fucomp st(2)"), ("dae9", "fucompp"),
         ("dbf1", "fcomi st(1)"), ("dff2", "fcompi st(2)"), ("dbe8", "fucomi st(0)"), ("dfe9", "fucompi st(1)"),
         ("d9c9", "fxch st(1)"), ("d9ca", "fxch st(2)"), ("ddd8", "fstp st(0)"),
-        ("d9e0", "fchs"), ("d9e1", "fabs"), ("d9fa", "fsqrt"),
+        ("d9e0", "fchs"), ("d9e1", "fabs"), ("d9fa", "fsqrt"), ("d9fb", "fsincos"), ("d9fe", "fsin"), ("d9ff", "fcos"),
         ("dfe0", "fnstsw ax"),
         ("d8c1", "fadd st(1)"), ("d8ca", "fmul st(2)"), ("d8e1", "fsub st(1)"), ("d8f1", "fdiv st(1)"),
         ("dcc1", "fadd st(1), st(0)"), ("dcca", "fmul st(2), st(0)"), ("dce9", "fsub st(1), st(0)"), ("dcf9", "fdiv st(1), st(0)"),
@@ -421,7 +421,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d95508", "d96508", "ddd9", "66ddd8", "66d9c9", "66d9e0", "66d9e1", "66d9fa", "d9e4", "d9e5", "d9e8", "d9fb", "d9fe", "d9d0", "d9c0", "66d85508", "66da4508", "66da5d08", "dcd1", "dcd9", "ded1", "66ded9", "66dde1", "66dae9", "dae8", "dd6508", "66dbe9", "66dbf1", "66dfe9", "66dff1", "dbe0", "dff8", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d95508", "d96508", "ddd9", "66ddd8", "66d9c9", "66d9e0", "66d9e1", "66d9fa", "66d9fb", "66d9fe", "66d9ff", "d9e4", "d9e5", "d9e8", "d9f2", "d9f3", "d9d0", "d9c0", "66d85508", "66da4508", "66da5d08", "dcd1", "dcd9", "ded1", "66ded9", "66dde1", "66dae9", "dae8", "dd6508", "66dbe9", "66dbf1", "66dfe9", "66dff1", "dbe0", "dff8", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -3150,6 +3150,46 @@ test "fabs, fchs and fsqrt in a 32-bit x86 file without a value, and fsqrt while
     }
 }
 
+test "nested fsin and fcos in a 32-bit x86 file are an expression of their type" {
+    let cases: [(str, str); 3] = [
+        // fld [esp + 4]; fcos; fadd [esp + 12]; fsin; ret
+        ("dd442404 d9ff dc44240c d9fe c3", "double Max(double param_1, double param_2) {\n    return sin(cos(param_1) + param_2);\n}\n"),
+        // fld dword ptr [esp + 4]; fsin; fcos; ret
+        ("d9442404 d9fe d9ff c3", "float Max(float param_1) {\n    return cosf(sinf(param_1));\n}\n"),
+        // fld dword ptr [esp + 4]; fsin; fcos; fadd [esp + 8]; ret. The x87 stack does not round the sine to a float.
+        ("d9442404 d9fe d9ff dc442408 c3", "double Max(float param_1, double param_2) {\n    return cos(sin((double)param_1)) + param_2;\n}\n"),
+    ]
+    for c in cases { assert c_x86(c.0)? == c.1 }
+}
+
+test "both results of fsincos in a 32-bit x86 file are used, with the cosine on top" {
+    let cases: [(str, str); 3] = [
+        // fld [esp + 4]; fsincos; fdivp st(1); ret
+        ("dd442404 d9fb def9 c3", "double Max(double param_1) {\n    return sin(param_1) / cos(param_1);\n}\n"),
+        // fld [esp + 12]; fld [esp + 4]; fsincos; fmul st(2); fsubp st(1); fmulp st(1); ret, which has a value below the angle
+        ("dd44240c dd442404 d9fb d8ca dee9 dec9 c3", "double Max(double param_1, double param_2) {\n    return param_2 * (sin(param_1) - cos(param_1) * param_2);\n}\n"),
+        // fld dword ptr [esp + 4]; fsincos; fdivp st(1); ret
+        ("d9442404 d9fb def9 c3", "float Max(float param_1) {\n    return sinf(param_1) / cosf(param_1);\n}\n"),
+    ]
+    for c in cases { assert c_x86(c.0)? == c.1 }
+}
+
+test "fsin, fcos and fsincos in a 32-bit x86 file without a value or room for one, and while x87 truncates, are refused" {
+    let refused: [(str, str); 7] = [
+        ("d9fe c3", "`fsin` with nothing on the x87 stack at rva 0x1000"),
+        ("d9ff c3", "`fcos` with nothing on the x87 stack at rva 0x1000"),
+        ("d9fb c3", "`fsincos` with nothing on the x87 stack at rva 0x1000"),
+        ("$TRUNCATES d9fe", "`fsin` while x87 truncates at rva 0x101c"),
+        ("$TRUNCATES d9ff", "`fcos` while x87 truncates at rva 0x101c"),
+        ("$TRUNCATES d9fb", "`fsincos` while x87 truncates at rva 0x101c"),
+        // fld [esp + 4] 8 times; fsincos; ret
+        ("dd442404 dd442404 dd442404 dd442404 dd442404 dd442404 dd442404 dd442404 d9fb c3", "more than 8 values on the x87 stack at rva 0x1020"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "arithmetic of an x87 register with itself before a call of cos in a 32-bit x86 file is an expression" {
     // fld [esp + 4]; fadd st(0), st(0); sub esp, 8; fstp [esp]; call [0x10002210]; add esp, 8; ret
     assert import_c_x86("dd442404 d8c0 83ec08 dd1c24 ff1510220010 83c408 c3", "msvcrt.dll", "cos")?
@@ -3733,8 +3773,8 @@ test "a read of a double at an index from a pointer parameter in a 32-bit x86 fi
 }
 
 test "an x87 operation on a double in a 32-bit x86 file that is not supported is refused" {
-    // fld [esp + 4]; fsin; ret
-    assert ran(coded_x86("dd442404 d9fe c3"), ["function", "Max"])
+    // fld [esp + 4]; fptan; ret
+    assert ran(coded_x86("dd442404 d9f2 c3"), ["function", "Max"])
         == "no pseudocode for this 32-bit x86 function: an instruction that is not named at rva 0x1004 is not supported"
 }
 
