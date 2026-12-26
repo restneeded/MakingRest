@@ -279,7 +279,7 @@ priv struct Callee {
 /// What reading a function gives.
 priv struct Reading {
     pseudo_c: str
-    /// How it is called, or none when it returns an integer that has not 4 bytes.
+    /// How it is called, or none when it returns an integer of 1 or 2 bytes.
     callee: Option<Callee>
     calls: Vec<Call>
 }
@@ -1856,10 +1856,11 @@ priv fn import_callee(full: str) -> Option<Callee> {
 }
 
 /// How the function that was read into `m` is called: with integers, pointers, `double` and `float`, as far as it reads its
-/// parameters, for nothing, an `int`, also an unsigned one, a `double` or a `float`. Any other signature is none.
+/// parameters, for nothing, an `int` or a `long long`, also an unsigned one, a `double` or a `float`. Any other signature is none.
 priv fn Machine.signature(m: Machine) -> Option<Callee> {
     let kind: str = m.returns.clone() ?? ""
-    if !(kind is "" | "int" | "unsigned int" | "double" | "float") { return .None }
+    let wide: bool = is_long(kind)
+    if !wide && !(kind is "" | "int" | "unsigned int" | "double" | "float") { return .None }
     let casts: Vec<str> = []
     for k in 0..m.params.len() {
         if m.pointees[k].parts.len() != 0 {
@@ -1870,7 +1871,7 @@ priv fn Machine.signature(m: Machine) -> Option<Callee> {
         if m.doubles.contains(k) { continue }
         casts.push(if m.doubles.contains(k + 1) { "double" } else if m.floats.contains(k + 1) { "float" } else { "" })
     }
-    .Some(Callee { casts, returns: kind != "", pointer: false, real: kind == "double", single: kind == "float", cleans: m.removed() != 0, declared: "" })
+    .Some(Callee { casts, returns: kind != "", pointer: false, signed: kind == wide_type(true), wide, real: kind == "double", single: kind == "float", cleans: m.removed() != 0, declared: "" })
 }
 
 /// How many bytes of parameters the function removes when it returns.
@@ -1879,10 +1880,10 @@ priv fn Machine.removed(m: Machine) -> i64 {
 }
 
 /// Whether the function is a stdcall one that is read here: it removes exactly the parameters that it reads, without
-/// one between them that it does not, and returns nothing, an integer of 4 bytes, or a `double` or `float` in `ST(0)`.
+/// one between them that it does not, and returns nothing, an integer of 4 or 8 bytes, or a `double` or `float` in `ST(0)`.
 priv fn Machine.is_stdcall(m: Machine) -> bool {
     let kind: str = m.returns.clone() ?? ""
-    if !(kind is "" | "int" | "unsigned int" | "double" | "float") || m.removed() != m.params.len().to_i64() * 4 { return false }
+    if !(is_long(kind) || kind is "" | "int" | "unsigned int" | "double" | "float") || m.removed() != m.params.len().to_i64() * 4 { return false }
     // Both halves of a `double` have a type here.
     for kind in m.params { if kind == "" { return false } }
     true

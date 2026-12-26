@@ -2942,6 +2942,61 @@ test "a direct stdcall call in a 32-bit x86 file of a function on integers with 
     }
 }
 
+test "a direct cdecl call in a 32-bit x86 file of a function with a 64-bit result returns both halves with its sign" {
+    // push [esp + 8]; push [esp + 8]; call 0x1040; add esp, 8; ret
+    // 0x1040: sub esp, 8; fld qword ptr [esp + 12]; fisttp qword ptr [esp]; pop eax; pop edx; ret
+    let image = pair_x86("ff742408 ff742408 e833000000 83c408 c3", "83ec08 dd44240c dd0c24 58 5a c3")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    assert f.pseudo_c == "long long Max(double param_1) {\n    long long call_1 = sub_1040(param_1);\n    return call_1;\n}\n"
+    assert f.callees == [0x1040] && f.callee_names == ["sub_1040"]
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "long long sub_1040(double param_1) {\n    return (long long)param_1;\n}\n"
+    // call 0x1040; ret
+    // 0x1040: call [0x10002210]; ret
+    let ticks: Vec<u8> = import_x86("e83b000000 c3", "KERNEL32.dll", "GetTickCount64")
+    put(mut ticks, 0x1040, bytes_of("ff1510220010 c3 cccccccc"))
+    assert image_c_x86(ticks)? == "unsigned long long Max(void) {\n    unsigned long long call_1 = sub_1040();\n    return call_1;\n}\n"
+}
+
+test "a direct stdcall call in a 32-bit x86 file of a function with a 64-bit result can be used in arithmetic" {
+    // sub esp, 8; fld qword ptr [esp + 12]; fisttp qword ptr [esp]; pop eax; pop edx; ret 8
+    let callee = "83ec08 dd44240c dd0c24 58 5a c20800"
+    // push [esp + 8]; push [esp + 8]; call 0x1040; add eax, [esp + 12]; ret 12, which only uses the low half
+    let image = pair_x86("ff742408 ff742408 e833000000 0344240c c20c00", callee.clone())
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    assert analyze_x86(whole, 0x1000, 0)?.pseudo_c == "int __stdcall Max(double param_1, int param_2) {\n    long long call_1 = sub_1040(param_1);\n    return (int)call_1 + param_2;\n}\n"
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "long long __stdcall sub_1040(double param_1) {\n    return (long long)param_1;\n}\n"
+    // The same call; mov eax, edx; sub eax, [esp + 12]; ret 12, which only uses the high half
+    assert image_c_x86(pair_x86("ff742408 ff742408 e833000000 8bc2 2b44240c c20c00", callee))?
+        == "int __stdcall Max(double param_1, int param_2) {\n    long long call_1 = sub_1040(param_1);\n    return (int)(call_1 >> 32) - param_2;\n}\n"
+}
+
+test "a direct call in a 32-bit x86 file of a function with a 64-bit result and a wrong high half or cleanup is refused" {
+    // push [esp + 8]; push [esp + 8]; call 0x1040
+    let start = "ff742408 ff742408 e833000000"
+    // sub esp, 8; fld qword ptr [esp + 12]; fisttp qword ptr [esp]; pop eax; pop edx
+    let cut = "83ec08 dd44240c dd0c24 58 5a"
+    let refused: [(str, str, str); 6] = [
+        // add esp, 8; xor edx, edx; ret
+        ("$start 83c408 33d2 c3", "$cut c3", "a return of half of a 64-bit result with something else in edx at rva 0x1012"),
+        // add esp, 8; or eax, 1; ret
+        ("$start 83c408 83c801 c3", "$cut c3", "a return with a part of a 64-bit result in edx at rva 0x1013"),
+        // xor edx, edx; ret 8
+        ("$start 33d2 c20800", "$cut c20800", "a return of half of a 64-bit result with something else in edx at rva 0x100f"),
+        // add esp, 8; ret, where the callee has xor edx, edx before its own ret
+        ("$start 83c408 c3", "$cut 33d2 c3", "a call of a function without a known cdecl integer prototype at rva 0x1008"),
+        // ret, without a cleanup of a cdecl call
+        ("$start c3", "$cut c3", "a return with an unbalanced stack at rva 0x100d"),
+        // add esp, 8; ret, after a stdcall one
+        ("$start 83c408 c3", "$cut c20800", "a return with an unbalanced stack at rva 0x1010"),
+    ]
+    for r in refused {
+        assert ran(pair_x86(r.0, r.1), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"
+    }
+}
+
 /// `runtime_x86` where the function at 0x1060 jumps to the import `name` of KERNEL32.
 priv fn windows_x86(code: str, name: str) -> Vec<u8> { import_x86(code, "KERNEL32.dll", name) }
 
