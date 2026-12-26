@@ -1,7 +1,8 @@
 /// Pseudocode for the simplest 32-bit x86 functions: code that works on numbers in registers and in its
 /// own stack slots, and on cdecl integer parameters, and returns. What it computes is known here, so the
 /// C is its result, after the direct calls it makes to cdecl functions on integers, and to stdcall ones
-/// of Windows on integers and pointers. A call through the slot of such an import counts as direct. A branch on a
+/// of Windows on integers and pointers. The result of an import can have 1 or 2 bytes, and is such a number
+/// once `movsx` or `movzx` extends it. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
@@ -54,6 +55,9 @@ priv enum Held {
     Value(u64)
     /// Whatever a call left there.
     Lost
+    /// The result of a call in the low `size` bytes, 1 or 2, as its index in `exprs`. What the call left in
+    /// the bytes above it is not known, so only `movsx`, `movzx` or a return makes something of it.
+    Narrow { value: u64, size: u8, signed: bool }
     /// What is in `eax` after a call that returns nothing. It is no result, also not of this function.
     Nothing
 }
@@ -159,8 +163,8 @@ priv struct Machine {
     nest: u64
     /// How many loops this is in.
     loops: u64
-    /// Whether it returns an int, once a return was read.
-    returns: Option<bool>
+    /// The type it returns, or nothing when it returns none, once a return was read.
+    returns: Option<str>
     /// The prototypes of the imports that are called.
     declared: Vec<str>
     /// The instruction being read.
@@ -169,12 +173,15 @@ priv struct Machine {
 
 /// How a function is called from C.
 priv struct Callee {
-    /// For each argument, the type it is cast to, or nothing when it is an integer.
+    /// For each argument, the type it is cast to, or nothing when it is an integer of 4 bytes.
     casts: Vec<str>
     /// It returns something. If not, the call is a statement of its own.
     returns: bool
     /// Its result is a pointer or has the size of one, and is cast to `int`.
     pointer: bool
+    /// How many bytes its result has when it is an integer of 1 or 2, or 0. `signed` is then its sign.
+    narrow: u8 = 0
+    signed: bool = false
     /// It removes its arguments from the stack, as stdcall functions do.
     cleans: bool
     /// Its prototype, when it is an import.
@@ -188,7 +195,7 @@ priv struct Reading {
     takes: u64
     /// Whether one of them is a pointer.
     pointers: bool
-    /// It returns an int, not nothing.
+    /// It returns an int, not nothing or a smaller integer.
     returns: bool
     calls: Vec<Call>
 }
@@ -228,6 +235,7 @@ priv fn Machine.c(m: Machine, held: Held, level: u64) -> str fails { BadImage } 
             if v == -0x8000_0000 { "(-2147483647 - 1)" } else { "$v" }
         },
         .Value(k) => if m.exprs[k].level < level { "(${m.exprs[k].text})" } else { m.exprs[k].text.clone() },
+        .Narrow { .. } => fail m.refuse("a use of the 8-bit or 16-bit result of a call without `movsx` or `movzx`"),
         _ => fail m.refuse("arithmetic on an unknown value"),
     }
 }
@@ -371,18 +379,28 @@ priv fn Machine.low(mut m: Machine, o: Operand) -> Held fails { BadImage } {
     m.read(o)?
 }
 
-/// What `movsx` and `movzx` read, which is only known of a parameter or what it points to: the type has the
-/// size and sign.
+/// The C type of an integer of `size` bytes, 1 or 2.
+priv fn narrow_type(size: u8, signed: bool) -> str {
+    if size == 1 { if signed { "signed char" } else { "unsigned char" } } else if signed { "short" } else { "unsigned short" }
+}
+
+/// What `movsx` and `movzx` read, which is only known of a parameter, what it points to, or the result of a
+/// call: the type has the size and sign.
 priv fn Machine.extended(mut m: Machine, o: Operand, signed: bool) -> Held fails { BadImage } {
+    if o is .Reg { num, size, high } {
+        if !high {
+            if m.regs[num.to_u64()] is .Narrow { value, size: whole, signed: was } {
+                if size == whole && signed == was { return .Value(value) }
+                if size <= whole { return m.value("(${narrow_type(size, signed)})${m.exprs[value].text}", PRODUCT)? }
+            }
+        }
+    }
     let .Mem(at) = o else { fail m.refuse("a register that is not 32 bits") }
     let (n, offset): (u64, i64) = m.pointer(at)?
     let slot: i64 = if n == NONE { m.slot(at)? } else { 4 }
     if slot < 4 { fail m.refuse("this stack slot") }
-    let kind: str = match at.size {
-        1 => if signed { "signed char" } else { "unsigned char" },
-        2 => if signed { "short" } else { "unsigned short" },
-        _ => fail m.refuse("this instruction"),
-    }
+    if at.size != 1 && at.size != 2 { fail m.refuse("this instruction") }
+    let kind: str = narrow_type(at.size, signed)
     if n != NONE { return m.load(n, offset, at.size, kind)? }
     m.parameter(slot, kind)?
 }
@@ -580,15 +598,6 @@ priv fn is_runtime(dll: str) -> bool {
     false
 }
 
-/// How many arguments the import `known` takes, if it is cdecl, they are integers and it returns one.
-/// The table is of x64, where nothing tells the calling convention. In 32-bit code the functions of the
-/// C runtime are cdecl, and those of Windows are not. Pointers have 8 bytes in the table.
-priv fn cdecl_arguments(full: str, known: view Prototype) -> Option<u64> {
-    if !is_runtime(lowered(full)) || known.more || known.result != 'w' { return .None }
-    for kind in known.args { if kind != 'b' && kind != 'h' && kind != 'w' { return .None } }
-    .Some(known.args.len())
-}
-
 /// The functions of Windows that are cdecl although no more arguments can follow. All are of msvfw32:
 /// `vfw.h` gives them the convention of variadic ones, and nothing in the table tells them apart.
 priv const CDECL_NAMES: str = " ICCompress ICDecompress ICDraw ICDrawBegin MCIWndCreateA MCIWndCreateW MCIWndRegisterClass "
@@ -613,6 +622,11 @@ priv const POINTER_TYPES: str = r" SIZE_T SSIZE_T INT_PTR UINT_PTR LONG_PTR ULON
 /// Structs of 4 bytes, which the table has as integers. C cannot make one from an `int`.
 priv const SMALL_STRUCTS: str = " COORD BLENDFUNCTION in_addr "
 
+/// The types of 1 and 2 bytes, by their sign. One that is in neither, such as `__crt_bool`, is refused: a cast
+/// to a `bool` does not keep the low bits.
+priv const SIGNED_TYPES: str = " CHAR char GLbyte SHORT short GLshort VARIANT_BOOL "
+priv const UNSIGNED_TYPES: str = r" BYTE UCHAR BOOLEAN unsigned_char GLubyte GLboolean WORD USHORT u_short unsigned_short UINT16 GLushort WCHAR wchar_t char16_t wint_t wctype_t wctrans_t ATOM LANGID VARTYPE CLIPFORMAT USAGE ADDRESS_FAMILY INTERNET_PORT SECURITY_DESCRIPTOR_CONTROL "
+
 /// The type in `text`, a parameter or a result in C, without the name after it.
 priv fn type_in(text: str) -> str {
     let last: u64 = NONE
@@ -620,35 +634,48 @@ priv fn type_in(text: str) -> str {
     for k in 0..bytes.len() { if bytes[k] == '*' { last = k } }
     if last != NONE { return text[..last + 1].clone() }
     let word: str = if text.starts_with("const ") { text[6..].clone() } else { text.clone() }
-    let space: u64 = std.text.find(word, " ") ?? word.len()
-    word[..space].clone()
+    // Such as `unsigned char`.
+    let skip: u64 = if word.starts_with("unsigned ") { 9 } else { 0 }
+    let space: u64 = std.text.find(word[skip..], " ") ?? word.len() - skip
+    word[..skip + space].clone()
 }
 
-/// What `kind` in the table and `text` in C are in 32-bit code: nothing for an integer of up to 4 bytes,
-/// the type of a pointer or a number of its size, and none for anything else.
+/// What `kind` in the table and `text` in C are in 32-bit code: nothing for an integer of 4 bytes,
+/// the type of a smaller one, a pointer or a number of its size, and none for anything else.
 priv fn stack_type(kind: u8, text: str) -> Option<str> {
     // A pointer to a function or an array has its name inside its type.
     if std.text.contains(text, "(") || std.text.contains(text, "[") { return .None }
     let name: str = type_in(text)
-    if kind == 'b' || kind == 'h' || kind == 'w' {
+    if kind == 'b' || kind == 'h' {
+        let listed: str = std.text.replace(name, " ", "_")
+        return if std.text.contains("$SIGNED_TYPES$UNSIGNED_TYPES", " $listed ") { .Some(name) } else { .None }
+    }
+    if kind == 'w' {
         return if std.text.contains(SMALL_STRUCTS, " $name ") { .None } else { .Some("") }
     }
     if kind != 'q' || !(name.ends_with("*") || std.text.contains(POINTER_TYPES, " $name ")) { return .None }
     .Some(name)
 }
 
-/// How the import `full` is called, if it is stdcall, its arguments are integers and pointers, and it
-/// returns one of these with 4 bytes or nothing.
-priv fn stdcall_import(full: str, known: view Prototype) -> Option<Callee> {
-    let dll: str = lowered(full[..std.text.find(full, ".") ?? return .None])
-    // The numbers in the table are those of the x64 DLLs.
-    if std.text.contains(full, "!#") || known.more { return .None }
-    let returns: bool = known.result != 'v'
-    if returns && known.result != 'w' && known.result != 'q' { return .None }
+/// How the import `full` is called, when its prototype is known, its arguments are integers and pointers of up
+/// to 4 bytes, and it returns one of these or nothing. The table is of x64, where nothing tells the calling
+/// convention. In 32-bit code the functions of the C runtime are cdecl, and those of Windows are stdcall.
+priv fn import_callee(full: str) -> Option<Callee> {
+    let known: Prototype = prototype_of(full)?
+    if known.more { return .None }
     let name: str = short_name(full)
-    if is_cdecl(dll, name) { return .None }
+    let cleans: bool = !is_runtime(lowered(full))
+    if cleans {
+        // The numbers in the table are those of the x64 DLLs.
+        if std.text.contains(full, "!#") || is_cdecl(lowered(full[..std.text.find(full, ".") ?? return .None]), name) { return .None }
+    } else {
+        // Of the C runtime, only functions on integers that return one are read.
+        if known.result == 'v' || known.result == 'q' || known.args.contains('q') { return .None }
+    }
     let open: u64 = std.text.find(known.text, " $name(") ?? return .None
+    let returns: bool = known.result != 'v'
     let result: str = if returns { stack_type(known.result, known.text[..open].clone())? } else { "" }
+    let narrow: u8 = match known.result { 'b' => 1, 'h' => 2, _ => 0 }
     let rest: str = known.text[open + name.len() + 2..].clone()
     let casts: Vec<str> = []
     for k in 0..known.args.len() {
@@ -656,17 +683,8 @@ priv fn stdcall_import(full: str, known: view Prototype) -> Option<Callee> {
         casts.push(stack_type(known.args[k], rest[..end].clone())?)
         rest = rest[end + 2..].clone()
     }
-    let declared: str = "${known.text[..open]} __stdcall${known.text[open..]}"
-    .Some(Callee { casts, returns, pointer: result != "", cleans: true, declared })
-}
-
-/// How the import `full` is called, when its prototype is known and can be read here.
-priv fn import_callee(full: str) -> Option<Callee> {
-    let known: Prototype = prototype_of(full)?
-    if cdecl_arguments(full, known) is .Some(count) {
-        return .Some(Callee { casts: Vec.filled(count, ""), returns: true, pointer: false, cleans: false, declared: known.text.clone() })
-    }
-    stdcall_import(full, known)
+    let declared: str = if cleans { "${known.text[..open]} __stdcall${known.text[open..]}" } else { known.text.clone() }
+    .Some(Callee { casts, returns, pointer: result != "" && narrow == 0, narrow, signed: std.text.contains(SIGNED_TYPES, " $result "), cleans, declared })
 }
 
 /// How many arguments the known function at `starts[index]` takes, if it can be read and returns an int.
@@ -747,9 +765,11 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
         return m.say(Said { text: "$name($given);" })
     }
     let result: str = "call_${m.calls.len()}"
-    m.say(Said { text: "int $result = ${if callee.pointer { "(int)" } else { "" }}$name($given);" })
+    let kind: str = if callee.narrow == 0 { "int" } else { narrow_type(callee.narrow, callee.signed) }
+    m.say(Said { text: "$kind $result = ${if callee.pointer { "(int)" } else { "" }}$name($given);" })
     let held: Held = m.value(result, ATOM)?
     m.regs[EAX] = held
+    if callee.narrow != 0 { if held is .Value(value) { m.regs[EAX] = .Narrow { value, size: callee.narrow, signed: callee.signed } } }
 }
 
 /// The parameters of the function in C. One that is not read, but is before one that is, is an int.
@@ -858,17 +878,20 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
     if m.regs[ESP] != .Stack(0) { fail m.refuse("a return with an unbalanced stack") }
     // ebx, ebp, esi and edi belong to the caller.
     for r in [3u64, 5, 6, 7] { if m.regs[r] != .Entry(r) { fail m.refuse("a return with a changed ${reg_name(r.to_u8(), 4, false)}") } }
+    let kind: str = "int"
     let text: str = match m.regs[EAX] {
         .Number(n) => "return ${fit(n.to_i64(), 4)};",
         .Value(k) => "return ${m.exprs[k].text};",
+        // The caller also only gets these bytes.
+        .Narrow { value, size, signed } => { kind = narrow_type(size, signed); "return ${m.exprs[value].text};" },
         .Entry(r) if r == EAX => "return;",
         .Nothing => "return;",
         .Entry(_) | .Lost => fail m.refuse("a return of an unknown value"),
         .Stack(_) => fail m.refuse("a return of a stack address"),
     }
-    let gives: bool = text != "return;"
-    if m.returns is .Some(before) { if before != gives { fail m.refuse("a return of an unknown value") } }
-    m.returns = .Some(gives)
+    if text == "return;" { kind = "" }
+    if m.returns is .Some(before) { if before != kind { fail m.refuse("a return of an unknown value") } }
+    m.returns = .Some(kind)
     m.say(Said { text })
 }
 
@@ -1188,9 +1211,9 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     let before: str = ""
     for line in m.declared { before.push("$line\n") }
     if before.len() > 0 { before.push("\n") }
-    let gives: bool = m.returns == .Some(true)
+    let kind: str = m.returns.clone() ?? ""
     // A `return` without a value says nothing at the end.
-    if !gives { let _ = m.list.try_pop() }
+    if kind == "" { let _ = m.list.try_pop() }
     let used: Vec<bool> = Vec.filled(m.vars + 1, false)
     let body: str = m.text(m.list, 1, mut used)
     // A pointer is only read and written through here, so it is nowhere in the C without its `*` or cast.
@@ -1205,7 +1228,7 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     let names: str = ""
     for k in 1..used.len() { if used[k] { names.push("    int var_$k;\n") } }
     if names.len() > 0 { names.push("\n") }
-    "$before${if gives { "int" } else { "void" }} $name(${m.parameters()}) {\n$names$body}\n"
+    "$before${if kind == "" { "void" } else { kind }} $name(${m.parameters()}) {\n$names$body}\n"
 }
 
 priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns: [Insn], span: Span) -> Cfg {
@@ -1271,7 +1294,7 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
     let pseudo_c: str = m.result(starts[index].name)?
     let pointers: bool = false
     for k in 0..m.pointees.len() { if m.pointees[k].parts.len() != 0 { pointers = true } }
-    Reading { pseudo_c, takes: m.params.len(), pointers, returns: m.returns == .Some(true), calls: m.calls.clone() }
+    Reading { pseudo_c, takes: m.params.len(), pointers, returns: m.returns == .Some("int"), calls: m.calls.clone() }
 }
 /// The known function of a 32-bit x86 image that holds `rva`, when it is simple enough for pseudocode.
 /// `base` is added to the branch targets in its listing.

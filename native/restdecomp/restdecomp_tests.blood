@@ -2772,6 +2772,48 @@ test "calls of closesocket of ws2_32 in a 32-bit x86 file are stdcall, by a jump
     }
 }
 
+test "calls of htons in a 32-bit x86 file have a 16-bit argument and result, by a jump or through its slot" {
+    // push ebp; mov ebp, esp; push [ebp + 8]; call 0x1060 or call [0x10002210]; then movzx eax, ax;
+    // add eax, [ebp + 12]; or nothing; pop ebp; ret
+    let uses: [(str, str, str); 2] = [
+        ("0fb7c0 03450c", "int Max(int param_1, int param_2)", "call_1 + param_2"),
+        ("", "unsigned short Max(int param_1)", "call_1"),
+    ]
+    for call in ["e855000000", "ff1510220010"] {
+        for u in uses {
+            let image = import_x86("55 8bec ff7508 $call ${u.0} 5d c3", "WS2_32.dll", "htons")
+            let pe = open_code(image)?
+            let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+            let f = analyze_x86(whole, 0x1000, 0)?
+            assert f.pseudo_c == "u_short __stdcall htons(u_short hostshort);\n\n${u.1} {\n    unsigned short call_1 = htons((u_short)param_1);\n    return ${u.2};\n}\n"
+            assert f.calls.len() == 1 && f.callee_names == ["htons"]
+        }
+    }
+}
+
+test "the signed 8-bit result of an import in a 32-bit x86 file is extended as the code does it" {
+    // push ebp; mov ebp, esp; push [ebp + 8]; call 0x1060; movsx eax, al or movzx eax, al; pop ebp; ret
+    for i in [("0fbec0", "call_1"), ("0fb6c0", "(unsigned char)call_1")] {
+        let image = import_x86("55 8bec ff7508 e855000000 ${i.0} 5d c3", "SHLWAPI.dll", "SHStripMneumonicA")
+        let pe = open_code(image)?
+        let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+        assert analyze_x86(whole, 0x1000, 0)?.pseudo_c
+            == "CHAR __stdcall SHStripMneumonicA(LPSTR pszMenu);\n\nint Max(int param_1) {\n    signed char call_1 = SHStripMneumonicA((LPSTR)param_1);\n    return ${i.1};\n}\n"
+    }
+}
+
+test "an 8-bit or 16-bit import in a 32-bit x86 file with an incompatible type or use is refused" {
+    let refused: [(str, str, str, str); 2] = [
+        // push 1, five times; call 0x1060; ret. One argument is a CHAR, and another is a COORD.
+        ("6a01 6a01 6a01 6a01 6a01 e851000000 c3", "KERNEL32.dll", "FillConsoleOutputCharacterA", "a call of a function without a known cdecl integer prototype at rva 0x100a"),
+        // push 1; call 0x1060; add eax, 1; ret. The upper half of eax is not part of the result.
+        ("6a01 e859000000 83c001 c3", "WS2_32.dll", "htons", "a use of the 8-bit or 16-bit result of a call without `movsx` or `movzx` at rva 0x1007"),
+    ]
+    for r in refused {
+        assert ran(import_x86(r.0, r.1, r.2), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.3} is not supported"
+    }
+}
+
 test "a call in a 32-bit x86 file of an import of an unknown DLL or without a prototype is refused" {
     // push 1; call 0x1060; ret
     for i in [("other.dll", "closesocket"), ("WS2_32.dll", "NoSuchImport")] {
