@@ -42,8 +42,9 @@ pub struct Place {
     pub function_end_rva: Option<u64>
     /// How the function's range was found, as in `Function`.
     pub bounds: Option<str>
-    /// What is at a data address: an import's name, or text.
+    /// What is at a data address: an import's name, a class's vtable, or text.
     pub import: Option<str>
+    pub vtable: Option<str>
     pub text: Option<str>
 }
 
@@ -75,7 +76,7 @@ pub struct Graph {
 
 @derive(Eq, Show, std.Json)
 pub struct Match {
-    /// `export`, `import` or `string`.
+    /// `export`, `import`, `vtable` or `string`.
     pub kind: str
     pub rva: u64
     pub text: str
@@ -352,7 +353,7 @@ pub fn references(image: view Image, wanted: [u64], limit: u64) -> RefList {
 pub fn locate(image: view Image, rva: u64) -> Place {
     let out: Place = Place {
         rva, section: .None, function: .None, function_rva: .None, function_end_rva: .None, bounds: .None
-        import: image.names.slots.get_cloned(rva), text: .None
+        import: image.names.slots.get_cloned(rva), vtable: .None, text: .None
     }
     if rva > 0xFFFF_FFFF { return out }
     if binfmt.section_for_rva(image.pe, rva.to_u32()) is .Some(s) { out.section = .Some(s.name()) }
@@ -361,7 +362,10 @@ pub fn locate(image: view Image, rva: u64) -> Place {
         out.function_rva = .Some(span.start)
         out.function_end_rva = .Some(span.end)
         out.bounds = .Some(bounds)
-    } else { out.text = string_at(image.bytes, image.pe, rva) }
+    } else {
+        out.vtable = vtable_name(image.bytes, image.pe, rva)
+        if out.vtable is .None { out.text = string_at(image.bytes, image.pe, rva) }
+    }
     out
 }
 
@@ -439,7 +443,7 @@ priv fn node_of(image: view Image, rva: u64, depth: u64, parent: Option<u64>) ->
     Node { rva, name: target_name(image.bytes, image.pe, image.names, rva), depth, parent, is_import: false }
 }
 
-/// Exports, imports and strings that contain `query`, ignoring ASCII case. The tables' own copies
+/// Exports, imports, vtables and strings that contain `query`, ignoring ASCII case. The tables' own copies
 /// of the names are left out: no code refers to them.
 pub fn matches(image: view Image, exported: [Export], imported: [ImportDll], query: str, limit: u64) -> Vec<Match> {
     let out: Vec<Match> = []
@@ -461,6 +465,9 @@ pub fn matches(image: view Image, exported: [Export], imported: [ImportDll], que
                 out.push(Match { kind: "import", rva: f.slot_rva, text: "${d.dll}!${f.name}" })
             }
         }
+    }
+    for (rva, name) in vtables(image.bytes, image.pe, query, limit - out.len()) {
+        out.push(Match { kind: "vtable", rva, text: name.clone() })
     }
     for s in strings(image.bytes, image.pe, 4, query, limit) {
         if out.len() >= limit { break }

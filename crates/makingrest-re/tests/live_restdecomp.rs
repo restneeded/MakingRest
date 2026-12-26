@@ -340,3 +340,65 @@ fn a_path_with_other_letters_and_a_wrong_address_are_handled() {
     assert!(miss(0x7ff6_1234_1000).contains("outside this module"));
     assert!(miss(0x500).contains("unmapped but in the module"));
 }
+
+/// Builds the RTTI fixture with the payload's clang, and a function that constructs a `Player`.
+fn build_rtti_fixture(dir: &Path) -> PathBuf {
+    let payload = makingrest_payload::Payload::discover().expect("an installed or staged payload");
+    let clang = payload
+        .payload_dir()
+        .join("toolchains/llvm/bin/clang++.exe");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rtti.cpp");
+    let source = dir.join("construct.cpp");
+    let code = r#"
+inline void *operator new(unsigned long long, void *at) noexcept { return at; }
+extern "C" __declspec(dllexport) void Construct(void *at) { new (at) Player; }
+"#;
+    std::fs::write(&source, format!("#include {fixture:?}\n{code}")).unwrap();
+    let out = dir.join("rtti.dll");
+    let built = std::process::Command::new(&clang)
+        .args(["--target=x86_64-pc-windows-msvc", "-O2", "-frtti"])
+        .args(["-fno-exceptions", "-nostdlib", "-shared", "-fuse-ld=lld"])
+        .args(["-Xlinker", "/entry:_DllMainCRTStartup", "-o"])
+        .arg(&out)
+        .arg(&source)
+        .output()
+        .unwrap_or_else(|e| panic!("{}: {e}", clang.display()));
+    let errors = String::from_utf8_lossy(&built.stderr);
+    assert!(built.status.success(), "{errors}");
+    out
+}
+
+#[test]
+#[ignore = "needs a built RestDecomp, and clang in the payload"]
+fn rtti_names_vtables_in_search_callers_and_pseudocode() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = build_rtti_fixture(dir.path());
+    let trace = TraceRequest {
+        path: path.clone(),
+        mode: "feature".into(),
+        query: Some("Player::vftable".into()),
+        ..TraceRequest::default()
+    };
+    let found = engine().trace(&trace, &never).unwrap();
+    let tables = rows(&found, "matches");
+    let names: Vec<&str> = tables.iter().filter_map(|m| m["text"].as_str()).collect();
+    assert_eq!(names, ["Player::vftable", "Player::vftable_18"], "{found}");
+    assert!(tables.iter().all(|m| m["kind"] == "vtable"), "{found}");
+
+    let at = tables[0]["rva"].as_str().unwrap();
+    let callers = view(&path, at, "callers", None);
+    assert_eq!(callers["function"], "Player::vftable");
+    assert!(
+        rows(&callers, "callers")
+            .iter()
+            .any(|r| r["function"] == "Construct"),
+        "{callers}"
+    );
+
+    let code = view(&path, "Construct", "pseudocode", None);
+    let code = code["pseudocode"].as_str().unwrap();
+    println!("{code}");
+    for name in ["&Player::vftable;", "&Player::vftable_18;"] {
+        assert!(code.contains(name), "no `{name}` in {code}");
+    }
+}

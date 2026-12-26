@@ -189,8 +189,9 @@ impl<'a> Native<'a> {
             (Some(name), _) => self.name(entry, name),
             (None, Some(import)) => import.clone(),
             (None, None) => place
-                .text
+                .vtable
                 .clone()
+                .or_else(|| place.text.clone())
                 .unwrap_or_else(|| format!("data_{rva:x}")),
         };
         let rows: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();

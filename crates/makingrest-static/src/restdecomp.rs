@@ -126,6 +126,8 @@ pub struct NativePlace {
     pub function_end_rva: Option<u64>,
     /// `dll!name`, when the address is an import's slot.
     pub import: Option<String>,
+    /// `Class::vftable`, when RTTI names the vtable that starts at the address.
+    pub vtable: Option<String>,
     pub text: Option<String>,
 }
 
@@ -155,7 +157,7 @@ pub struct NativeGraph {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct NativeMatch {
-    /// `export`, `import` or `string`.
+    /// `export`, `import`, `vtable` or `string`.
     pub kind: String,
     pub rva: u64,
     pub text: String,

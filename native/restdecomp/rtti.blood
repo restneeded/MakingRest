@@ -1,0 +1,57 @@
+/// Class names of vtables, from the RTTI Visual C++ and clang write. The pointer before a vtable
+/// leads to its complete object locator, which leads to the class's type descriptor. An x64 locator
+/// also holds its own RVA, so other data is not mistaken for one. Checking one address needs no
+/// scan; only a search by name reads all data.
+namespace restdecomp
+
+/// `COL_SIG_REV1`, which every x64 locator starts with.
+priv const LOCATOR_SIGNATURE: u64 = 1
+
+/// `N::C::vftable` if a vtable of the class `N::C` starts at `rva`. A table for a base at an offset
+/// in the object has that offset after it, in hexadecimal: `N::C::vftable_18`. Templates and
+/// unnamed namespaces give nothing.
+pub fn vtable_name(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str> {
+    if rva < 8 || rva % 8 != 0 { return .None }
+    let base: u64 = pe.header.image_base
+    let locator: u64 = u64_at(bytes, pe, rva - 8)?
+    if locator <= base { return .None }
+    locator -= base
+    if u32_at(bytes, pe, locator)? != LOCATOR_SIGNATURE || u32_at(bytes, pe, locator + 20)? != locator { return .None }
+    let first: u64 = u64_at(bytes, pe, rva)?
+    if first <= base || !is_code(pe, first - base) { return .None }
+    let offset: u64 = u32_at(bytes, pe, locator + 4)?
+    let class: str = class_name(name_at(bytes, pe, u32_at(bytes, pe, locator + 12)? + 16)?)?
+    if offset == 0 { return .Some("$class::vftable") }
+    .Some("$class::vftable_${std.text.fmt_hex_u64(offset, 1)}")
+}
+
+/// The name in a type descriptor: `.?AVC@N@@` is the class `N::C`, and `.?AU` starts a struct.
+priv fn class_name(name: str) -> Option<str> {
+    if !(name.starts_with(".?AV") || name.starts_with(".?AU")) || !name.ends_with("@@") { return .None }
+    // As a variable's name, which has its type after the scopes.
+    decoded_name("?${name[4..]}3")
+}
+
+/// Every vtable whose name contains `query`, ignoring ASCII case, in address order. Stops after
+/// `limit` of them.
+pub fn vtables(bytes: [u8], pe: view binfmt.PeFile, query: str, limit: u64) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let want: str = std.text.ascii_lower_str(query)
+    let base: u64 = pe.header.image_base
+    let end: u64 = base + pe.header.size_of_image.to_u64()
+    for s in pe.sections {
+        if s.executable() { continue }
+        let .Some(data) = binfmt.span(bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        for k in 0..data.len() / 8 {
+            let value: u64 = binfmt.u64_le(data, k * 8) ?? break
+            if value <= base || value >= end { continue }
+            let rva: u64 = s.virtual_address.to_u64() + k * 8 + 8
+            let .Some(name) = vtable_name(bytes, pe, rva) else { continue }
+            if !std.text.ascii_lower_str(name).contains(want) { continue }
+            if out.len() >= limit { return out }
+            out.push((rva, name))
+        }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}

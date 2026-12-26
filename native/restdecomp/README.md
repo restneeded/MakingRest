@@ -89,6 +89,7 @@ where C has no statement for it.
 | `param_1`, `v1` | parameters and variables |
 | `local_48`, `home_10` | stack variables, by distance from the return address |
 | `data_1234`, `sub_1234` | what is at that RVA |
+| `C::vftable`, `C::vftable_18` | the vtable of class `C`, and the one for its base at offset 0x18 |
 | `u8` to `u64`, `i8` to `i64`, `f32`, `f64`, `v128` | sizes, and signedness where an instruction shows it |
 | `undefined` | an argument the caller never set |
 | `input_3` | a register read before anything set it |
@@ -109,6 +110,9 @@ only has a prototype if its DLL belongs to Windows or the C runtime.
 A parameter that the function itself reads or writes through is a pointer: `i32*` if all it uses is an
 `i32` right there, and `u8*` if it uses offsets, which are in bytes, or several types. As a number
 it is cast, as in `(u64)param_1 >> 4`. If the address is a sum of two values, both stay `u64`.
+
+Names of vtables come from the RTTI of Visual C++ and clang, and `find` and `locate` know them too. Classes
+that are templates or in an unnamed namespace have none yet.
 
 Only parameters have pointer types. There are no fields or classes, and variables do not get the types of prototypes. The
 arguments of other calls come from what the callee reads; for unknown imports and calls through a

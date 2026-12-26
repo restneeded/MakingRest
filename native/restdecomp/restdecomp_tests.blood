@@ -885,6 +885,36 @@ test "a search finds names and strings" {
     assert matches(whole, exported, imported, "sent", 10).len() == 0
 }
 
+test "RTTI names the vtables of a class in a listing, in C and in a search" {
+    let image = sample()
+    // Two locators, for the object itself and for a base at 0x18, and their type descriptor.
+    put_words(mut image, 0x2600, [1, 0, 0, 0x2640, 0, 0x2600])
+    put_words(mut image, 0x2620, [1, 0x18, 0, 0x2640, 0, 0x2620])
+    put(mut image, 0x2650, ".?AVPlayer@game@@")
+    // Each vtable has one method, and the pointer to its locator before it.
+    put_words(mut image, 0x2670, [0x8000_2620, 1, 0x8000_1040, 1, 0x8000_2600, 1, 0x8000_1040, 1])
+    put(mut image, 0x1160, [
+        0x48, 0x8D, 0x05, 0x21, 0x15, 0, 0,  // lea rax, [rip + 0x1521] (0x2688)
+        0x48, 0x89, 0x01,                    // mov [rcx], rax
+        0x48, 0x8D, 0x05, 0x07, 0x15, 0, 0,  // lea rax, [rip + 0x1507] (0x2678)
+        0x48, 0x89, 0x41, 0x18, 0xC3,        // mov [rcx + 0x18], rax; ret
+    ])
+    let f = analyzed(image, 0x1160)?
+    assert f.disassembly[0].note == .Some("game::Player::vftable")
+    assert f.disassembly[2].note == .Some("game::Player::vftable_18")
+    assert f.pseudo_c.contains("= &game::Player::vftable;") && f.pseudo_c.contains("= &game::Player::vftable_18;")
+    let pe = open_image(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of([], []) }
+    let found = matches(whole, [], [], "player::", 10)
+    assert found.len() == 2
+    assert found[0] == Match { kind: "vtable", rva: 0x2678, text: "game::Player::vftable_18" }
+    assert found[1] == Match { kind: "vtable", rva: 0x2688, text: "game::Player::vftable" }
+    assert locate(whole, 0x2688).vtable == .Some("game::Player::vftable")
+    // A locator that does not hold its own address is other data.
+    put_words(mut image, 0x2614, [0x2604])
+    assert analyzed(image, 0x1160)?.pseudo_c.contains("= data_2688;")
+}
+
 test "AVX, BMI and later SSE instructions decode" {
     assert one([0xC5, 0xFA, 0x10, 0x41, 0x04]) == "vmovss xmm0, dword ptr [rcx + 4]"
     assert one([0xC5, 0xF4, 0x58, 0xC2]) == "vaddps ymm0, ymm1, ymm2"

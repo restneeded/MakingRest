@@ -135,6 +135,7 @@ priv fn within(p: Piece, prec: u8) -> str { if p.prec < prec { "(${p.text})" } e
 priv fn Speech.address_piece(w: Speech, rva: u64, bare: bool) -> Piece {
     let src = w.p.l.src
     if rva == 0 { return Piece { text: "image_base" } }
+    if vtable_name(src.bytes, src.pe, rva) is .Some(name) { return Piece { text: "&$name", prec: UNARY } }
     if !bare {
         if string_at(src.bytes, src.pe, rva) is .Some(text) {
             return Piece { text: "${if is_wide(src.bytes, src.pe, rva) { "L" } else { "" }}${std.text.fmt_quoted(text)}" }

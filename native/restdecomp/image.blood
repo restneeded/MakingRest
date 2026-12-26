@@ -94,7 +94,7 @@ pub fn u64_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<u64> {
     binfmt.u64_le(bytes, offset_of(pe, rva)?)
 }
 
-priv fn name_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str> {
+pub fn name_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str> {
     binfmt.cstr(bytes, offset_of(pe, rva)?, NAME_CAP)
 }
 

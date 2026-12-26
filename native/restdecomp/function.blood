@@ -285,7 +285,9 @@ pub fn analyze(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64,
                     if names.slots.get_cloned(to) is .Some(name) {
                         note = .Some(name)
                     } else if i.name == "lea" {
-                        if string_at(bytes, pe, to) is .Some(text) {
+                        if vtable_name(bytes, pe, to) is .Some(name) {
+                            note = .Some(name)
+                        } else if string_at(bytes, pe, to) is .Some(text) {
                             note = .Some(std.text.fmt_quoted(text))
                             texts.push(Text { rva: to, text: text.clone(), utf16: is_wide(bytes, pe, to) })
                         } else if names.exports.get_cloned(to) is .Some(name) {
