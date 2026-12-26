@@ -219,6 +219,8 @@ def translate(image, c, rva, code):
         body = re.sub(rf"&?(?<![\w:~?]){re.escape(text)}(?![\w:@(])", lambda m: value, body)
     result, params = re.match(r"(\w+) .*?(?<!operator)\((.*)\) $", head).groups()
     params = [p.split(" ") for p in params.split(", ")] if params else []
+    # The harness passes addresses as numbers.
+    params = [["u64" if t.endswith("*") else t, n] for t, n in params]
     if len(params) > 16 or any(p[0] == "v256" for p in params):
         raise ValueError("parameters")
 

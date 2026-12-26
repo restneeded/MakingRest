@@ -266,7 +266,7 @@ test "a function without a table entry is followed to its last return" {
     assert f.name == "#6" && f.bounds == "scan"
     assert f.entry_rva == 0x1040 && f.end_rva == 0x104F
     let want: str = """
-        i32 ordinal_6(u64 param_1, u64 param_2) {
+        i32 ordinal_6(i32* param_1, i32* param_2) {
             if (*(i32*)param_1 < *(i32*)param_2) {
                 return 1;
             }
@@ -274,6 +274,29 @@ test "a function without a table entry is followed to its last return" {
         }
         """
     assert f.pseudo_c.trim() == want.trim()
+}
+
+test "an integer parameter has the size that is read" {
+    // movzx eax, cx; ret
+    assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
+}
+
+test "a signed parameter has the sign its extension shows" {
+    // movsx eax, cl; ret
+    assert coded("0fbec1 c3")?.starts_with("i32 sub_1160(i8 param_1) {")
+}
+
+test "a dereferenced parameter is a pointer" {
+    // mov eax, [rcx]; ret
+    assert coded("8b01 c3")? == "i32 sub_1160(i32* param_1) {\n    return *(i32*)param_1;\n}"
+    // mov eax, [rcx + 8]; add eax, [rcx + 0x10]; ret. Offsets are in bytes.
+    assert coded("8b4108 034110 c3")? == "i32 sub_1160(u8* param_1) {\n    return *(i32*)(param_1 + 8) + *(i32*)(param_1 + 0x10);\n}"
+    // mov eax, [rcx + rdx]; ret. Either can be the index.
+    assert coded("8b0411 c3")?.starts_with("i32 sub_1160(u64 param_1, u64 param_2) {")
+    // mov rax, rcx; add [rcx], edx; shr rax, 4; ret. As a number it is cast.
+    let both: str = coded("488bc1 0111 48c1e804 c3")?
+    assert both.starts_with("u64 sub_1160(i32* param_1, i32 param_2) {")
+    assert std.text.contains(both, "return (u64)param_1 >> 4;")
 }
 
 test "a comparison is kept when its register is overwritten before the branch" {
@@ -300,7 +323,7 @@ test "a loop with continue and break has no goto" {
     // for (i = 0; i < n; i++) { if (p[i] < 0) continue; if (p[i] == 7) break; s += p[i]; }
     let c: str = coded("33c04533c085d27e188339007c07833907740e030141ffc04883c104443bc27ce8c3")?
     let want: str = """
-        i32 sub_1160(u64 param_1, i32 param_2) {
+        i32 sub_1160(u8* param_1, i32 param_2) {
             i32 v1, v2;
 
             if (param_2 <= 0) {
@@ -371,14 +394,14 @@ test "values that change places keep their order" {
     // while (n--) { t = *a; *a++ = *b; *b++ = t; }
     let c: str = coded("4c8bca4d85c0741b482bca498b014a8b14094a8904094989114d8d49084983e80175e8c3")?
     let want: str = """
-        void sub_1160(u64 param_1, u64 param_2, u64 param_3) {
+        void sub_1160(u64 param_1, u8* param_2, u64 param_3) {
             u64 v1, v2;
 
             if (param_3 != 0) {
-                v1 = param_1 - param_2;
+                v1 = param_1 - (u64)param_2;
                 while (true) {
-                    v2 = *(u64*)(v1 + param_2);
-                    *(u64*)(v1 + param_2) = *(u64*)param_2;
+                    v2 = *(u64*)(v1 + (u64)param_2);
+                    *(u64*)(v1 + (u64)param_2) = *(u64*)param_2;
                     *(u64*)param_2 = v2;
                     if (param_3 == 1) {
                         break;
@@ -610,7 +633,7 @@ test "a virtual call passes its object" {
     // By hand: mov rax, [rcx]; jmp [rax + 0x18]
     let c: str = coded("488b01 48ff6018")?
     let want: str = """
-        u64 sub_1160(u64 param_1) {
+        u64 sub_1160(u64* param_1) {
             u64 v1;
 
             v1 = *(u64*)(*(u64*)param_1 + 0x18);

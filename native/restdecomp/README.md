@@ -106,7 +106,11 @@ They come from `prototypes.blood`, which has 11,743 functions. `python tools\pro
 again from the headers and import libraries of the installed Windows SDK and Visual C++. A function
 only has a prototype if its DLL belongs to Windows or the C runtime.
 
-There are no pointer types, fields or classes, and variables do not get the types of prototypes. The
+A parameter that the function itself reads or writes through is a pointer: `i32*` if all it uses is an
+`i32` right there, and `u8*` if it uses offsets, which are in bytes, or several types. As a number
+it is cast, as in `(u64)param_1 >> 4`. If the address is a sum of two values, both stay `u64`.
+
+Only parameters have pointer types. There are no fields or classes, and variables do not get the types of prototypes. The
 arguments of other calls come from what the callee reads; for unknown imports and calls through a
 pointer they are the argument registers set since the last call, which can be too many. Names of C++ functions lose their parameter types, and
 templates stay mangled. An object on the stack is one

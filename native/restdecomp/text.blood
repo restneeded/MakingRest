@@ -39,6 +39,8 @@ pub struct Speech {
     pub moved: Vec<(u64, str)>
     pub temps: Vec<(str, u64)>
     priv inputs: u64
+    /// By variable: the pointer type of a parameter that this function reads or writes through.
+    priv pointers: Vec<str>
 }
 
 priv const UNARY: u8 = 14
@@ -166,7 +168,7 @@ priv fn Speech.frame_piece(w: Speech, at: i64, wide: bool) -> Piece {
 /// Memory at `at` with a type.
 priv fn Speech.memory(mut w: Speech, at: u64, type_text: str) -> str {
     let v = w.p.l.ir.vals[at]
-    let p: Piece = if v.op is .Address { w.address_piece(v.imm.to_u64(), true) } else { w.piece(at, false) }
+    let p: Piece = if v.op is .Address { w.address_piece(v.imm.to_u64(), true) } else { w.address_of(at) }
     "*($type_text*)${within(p, UNARY)}"
 }
 
@@ -191,12 +193,16 @@ priv fn Speech.signed_piece(mut w: Speech, id: u64, signed: bool) -> Piece {
     Piece { text: "(${type_name(v.size, false, signed)})${within(p, UNARY)}", prec: UNARY, sign: want }
 }
 
+/// Whether the first argument of `name` is an address.
+priv fn is_atomic(name: str) -> bool { name.starts_with("_Interlocked") || name.starts_with("atomic_") }
+
 priv fn Speech.arguments(mut w: Speech, v: Val) -> str {
     let out: str = ""
+    let atomic: bool = v.op is .Effect && is_atomic(w.p.l.ir.texts[v.text])
     for n in 0..v.count {
         if n > 0 { out.push(", ") }
         let id: u64 = w.p.l.ir.find(w.p.l.ir.pool[v.list + n])
-        let p = w.piece(id, false)
+        let p = if v.op is .Call || (atomic && n == 0) { w.address_of(id) } else { w.piece(id, false) }
         out.push(p.text)
     }
     out
@@ -206,10 +212,10 @@ priv fn Speech.call_text(mut w: Speech, v: Val) -> str {
     let args: str = w.arguments(v)
     if v.op is .Effect && v.count > 0 {
         let name: str = w.p.l.ir.texts[v.text].clone()
-        if name.starts_with("_Interlocked") || name.starts_with("atomic_") {
+        if is_atomic(name) {
             // The type of the pointer says how much memory this is about.
             let first: u64 = w.p.l.ir.find(w.p.l.ir.pool[v.list])
-            let p = w.piece(first, false)
+            let p = w.address_of(first)
             return "$name((${type_name(v.size, false, true)}*)${within(p, UNARY)}${args[p.text.len()..]})"
         }
     }
@@ -304,6 +310,7 @@ priv fn side_prec(op: Op, prec: u8) -> u8 {
 /// `top` means that what holds the result cuts it to size anyway.
 pub fn Speech.piece(mut w: Speech, id: u64, top: bool) -> Piece {
     let v = w.p.l.ir.vals[id]
+    if w.is_pointer(id) { let text: str = "(u64)${w.name_of(id)}"; return Piece { text, prec: UNARY, sign: .Unsigned } }
     if w.p.how[id] is .Var || v.op is .Entry | .Phi { let text: str = w.name_of(id); return Piece { text, sign: w.sign(id) } }
     match v.op {
         .Undef => Piece { text: "undefined" },
@@ -469,8 +476,8 @@ pub fn Speech.condition(mut w: Speech, id: u64, not: bool) -> Piece {
         .Slt | .Sle | .Sgt | .Sge => { x = w.signed_piece(a, true); y = w.signed_piece(b, true) },
         .Ult | .Ule | .Ugt | .Uge => { x = w.signed_piece(a, false); y = w.signed_piece(b, false) },
         .Eq | .Ne => {
-            x = w.piece(a, false)
             let k = w.p.l.ir.vals[b]
+            x = if k.op is .Const && k.imm == 0 { w.address_of(a) } else { w.piece(a, false) }
             // `u8 == -1` is never true in C.
             y = if k.op is .Const { w.signed_piece(b, x.sign is .Signed || (k.size >= 4 && k.imm < 0)) } else { w.piece(b, false) }
             if k.size < 4 && !(k.op is .Const) && x.sign != y.sign { x = w.signed_piece(a, false); y = w.signed_piece(b, false) }
@@ -506,6 +513,7 @@ pub fn Speech.assignment(mut w: Speech, variable: u64, id: u64) -> str {
         }
     }
     let p = w.value_piece(id)
+    if w.pointers[own].len() > 0 { return "$to = (${w.pointers[own]})${within(p, UNARY)}" }
     "$to = ${p.text}"
 }
 
@@ -638,7 +646,7 @@ priv fn Speech.find_locals(mut w: Speech) {
 
 pub fn speech_of(move p: Placed) -> Speech {
     let n: u64 = p.l.ir.vals.len()
-    let w: Speech = Speech { p, names: Vec.filled(n, ""), votes: [], locals: [], declared: [], moved: [], temps: [], inputs: 0 }
+    let w: Speech = Speech { p, names: Vec.filled(n, ""), votes: [], locals: [], declared: [], moved: [], temps: [], inputs: 0, pointers: Vec.filled(n, "") }
     w.vote()
     w.find_locals()
     for id in 0..n {
@@ -647,7 +655,81 @@ pub fn speech_of(move p: Placed) -> Speech {
         let own: u64 = w.p.var_of(id)
         if w.parameter(v.imm.to_u64()) is .Some(k) { w.names[own] = "param_$k" } else { w.inputs += 1; w.names[own] = "input_${w.inputs}" }
     }
+    w.find_pointers()
     w
+}
+
+/// Whether `id` is the variable `own`, or that and a constant.
+priv fn Speech.steps_from(w: Speech, id: u64, own: u64) -> bool {
+    if w.p.var_of(id) == own { return true }
+    let v = w.p.l.ir.vals[id]
+    v.op is .Add && w.p.var_of(w.p.l.ir.find(v.a)) == own && w.p.l.ir.at(v.b).op is .Const
+}
+
+/// Finds the parameters that are addresses of memory this function uses. One type at the address
+/// itself gives a pointer to that type, and anything else a pointer to bytes. An index and a base
+/// look the same, so a sum of two values shows nothing.
+priv fn Speech.find_pointers(mut w: Speech) {
+    let n: u64 = w.p.l.ir.vals.len()
+    for entry in 0..n {
+        let e = w.p.l.ir.vals[entry]
+        if !(e.op is .Entry) || !(w.p.how[entry] is .Var) || e.size != 8 || e.float { continue }
+        if w.parameter(e.imm.to_u64()) is .None { continue }
+        let own: u64 = w.p.var_of(entry)
+        let kind: str = ""
+        let good: bool = true
+        let moves: bool = false
+        for id in 0..n {
+            if w.p.how[id] is .Gone { continue }
+            let v = w.p.l.ir.vals[id]
+            if id != entry && w.p.var_of(id) == own {
+                // What else the variable holds has to be the same pointer, moved by a constant.
+                if v.op is .Phi {
+                    for k in 0..v.count { if !w.steps_from(w.p.l.ir.find(w.p.l.ir.pool[v.list + k]), own) { good = false } }
+                } else if !(v.op is .Add) || w.p.var_of(w.p.l.ir.find(v.a)) != own || !(w.p.l.ir.at(v.b).op is .Const) { good = false }
+                moves = true
+            }
+            if !(v.op is .Load | .Store) { continue }
+            let at: u64 = w.p.l.ir.find(v.a)
+            if !w.steps_from(at, own) { continue }
+            let found: str = "u8*"
+            if w.p.var_of(at) == own {
+                let of: u64 = if v.op is .Store { w.p.l.ir.find(v.b) } else { id }
+                found = "${w.type_of(of)}*"
+            } else {
+                // A large constant can be the address of a table, and the parameter its index.
+                let k: i64 = w.p.l.ir.at(w.p.l.ir.vals[at].b).imm
+                if k <= -0x1_0000 || k >= 0x1_0000 { continue }
+            }
+            kind = if kind == "" || kind == found { found } else { "u8*" }
+        }
+        if good && kind != "" { w.pointers[own] = if moves { "u8*" } else { kind } }
+    }
+}
+
+priv fn Speech.is_pointer(w: Speech, id: u64) -> bool {
+    (w.p.how[id] is .Var || w.p.l.ir.vals[id].op is .Entry | .Phi) && w.pointers[w.p.var_of(id)].len() > 0
+}
+
+/// The type of a variable.
+priv fn Speech.kind_of(w: Speech, id: u64) -> str {
+    if w.is_pointer(id) { w.pointers[w.p.var_of(id)].clone() } else { w.type_of(id) }
+}
+
+/// `id` where C takes a pointer. Elsewhere `piece` makes a number of it.
+priv fn Speech.address_of(mut w: Speech, id: u64) -> Piece {
+    if w.is_pointer(id) { let text: str = w.name_of(id); return Piece { text, sign: .Unsigned } }
+    let v = w.p.l.ir.vals[id]
+    if v.op is .Add && !(w.p.how[id] is .Var) {
+        let a: u64 = w.p.l.ir.find(v.a)
+        let k = w.p.l.ir.at(v.b)
+        if k.op is .Const && k.imm > -0x7FFF_FFFF_FFFF_FFFF && w.is_pointer(a) && w.pointers[w.p.var_of(a)] == "u8*" {
+            let name: str = w.name_of(a)
+            let text: str = if k.imm < 0 { "$name - ${hex(0i64.wrapping_sub(k.imm).to_u64())}" } else { "$name + ${hex(k.imm.to_u64())}" }
+            return Piece { text, prec: PLUS, sign: .Unsigned }
+        }
+    }
+    w.piece(id, false)
 }
 
 /// The prototypes of the imports that are called and known, each on a line of its own.
@@ -674,7 +756,7 @@ pub fn Speech.header(w: Speech, name: str) -> str {
         let .Some(k) = w.parameter(v.imm.to_u64()) else { continue }
         if k > 64 { continue }
         while kinds.len() < k { kinds.push("") }
-        if kinds[k - 1].len() == 0 { kinds[k - 1] = w.type_of(id) }
+        if kinds[k - 1].len() == 0 { kinds[k - 1] = w.kind_of(id) }
     }
     // The caller only makes room there for arguments.
     for l in w.locals {
@@ -743,7 +825,7 @@ pub fn Speech.declarations(w: Speech) -> str {
         if w.names[id].starts_with("input_") { all.push((w.type_of(id), w.names[id].clone())) }
     }
     for v in w.declared { all.push((w.type_of(v), w.names[v].clone())) }
-    for t in w.temps { all.push((w.type_of(t.1), t.0.clone())) }
+    for t in w.temps { all.push((w.kind_of(t.1), t.0.clone())) }
     for (kind, name) in all {
         let at: u64 = NONE
         for n in 0..kinds.len() { if kinds[n] == kind { at = n } }
