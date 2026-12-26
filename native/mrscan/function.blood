@@ -1,0 +1,257 @@
+/// One function, read on demand: its bounds, a listing with names on what it touches, and
+/// pseudocode. Nothing outside the function is analyzed.
+namespace mrscan
+
+/// The longest function that is listed.
+pub const FUNCTION_CAP: u64 = 262_144
+
+@derive(Copy)
+pub struct NoFunction { pub rva: u64 }
+
+/// Names known without analysis: exports by address, and imports by the slot they load into.
+pub struct Names {
+    pub exports: Map<u64, str>
+    /// `dll!function`, by slot.
+    pub slots: Map<u64, str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Line {
+    pub rva: u64
+    pub bytes: str
+    pub text: str
+    /// What the instruction refers to: a function, an import, or quoted text.
+    pub note: Option<str>
+}
+
+/// The fields MakingRest reads from a Ghidra export have the same names here.
+@derive(Eq, Show, std.Json)
+pub struct Function {
+    pub name: str
+    pub entry_rva: u64
+    pub end_rva: u64
+    /// `pdata` when the exception table gave the bounds, `scan` when they were followed from
+    /// the code.
+    pub bounds: str
+    pub instruction_count: u64
+    /// Instructions the decoder does not name.
+    pub unknown_count: u64
+    /// Where the function's switches can go.
+    pub switch_targets: Vec<u64>
+    /// A switch was found, but not its table.
+    pub unresolved_switch: bool
+    pub callees: Vec<u64>
+    pub callee_names: Vec<str>
+    pub strings: Vec<Text>
+    pub pseudo_c: str
+    pub disassembly: Vec<Line>
+}
+
+pub fn names_of(exported: [Export], imported: [ImportDll]) -> Names {
+    let exports: Map<u64, str> = Map.new()
+    for e in exported {
+        if e.forwarder is .None && !exports.contains(e.rva) { exports.insert(e.rva, e.name.clone()) }
+    }
+    let slots: Map<u64, str> = Map.new()
+    for d in imported {
+        for f in d.functions { slots.insert(f.slot_rva, "${d.dll}!${f.name}") }
+    }
+    Names { exports, slots }
+}
+
+/// The part of `dll!function` after the DLL.
+priv fn short_name(full: str) -> str {
+    let at: u64 = std.text.find(full, "!") ?? return full.clone()
+    full[at + 1..].clone()
+}
+
+/// The code from `rva` to the end of its section, or `cap` bytes of it.
+priv fn code_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64, cap: u64) -> Option<Span> {
+    if !is_code(pe, rva) { return .None }
+    let s = binfmt.section_for_rva(pe, rva.to_u32())?
+    let start: u64 = offset_of(pe, rva)?
+    let end: u64 = std.num.min(s.pointer_to_raw_data.to_u64() + s.size_of_raw_data.to_u64(), bytes.len())
+    if end <= start { return .None }
+    .Some(Span { start, end: std.num.min(end, start + cap) })
+}
+
+/// Follows a function without a table entry to its end: past every forward branch, up to a
+/// return, a jump away, or the next function in the table.
+priv fn scan_bounds(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<Span> {
+    let code = code_at(bytes, pe, rva, FUNCTION_CAP)?
+    let limit: u64 = rva + (code.end - code.start)
+    if next_function(bytes, pe, rva) is .Some(next) { limit = std.num.min(limit, next) }
+    let at: u64 = rva
+    let furthest: u64 = rva
+    while at < limit {
+        let i = decode(bytes[..code.end], code.start + (at - rva), at)
+        at = i.next()
+        let ends: bool = match i.flow {
+            .Branch { target } => { if target < limit { furthest = std.num.max(furthest, target) }; false },
+            .Jump { target } => { if target > at && target < limit { furthest = std.num.max(furthest, target) }; true },
+            .JumpIndirect | .Return | .Trap => true,
+            _ => false,
+        }
+        if ends && furthest < at { break }
+    }
+    .Some(Span { start: rva, end: std.num.min(at, limit) })
+}
+
+/// What a call or jump to `target` reaches. A stub that only jumps through an import slot gets
+/// that import's name.
+pub fn target_name(bytes: [u8], pe: view binfmt.PeFile, names: view Names, target: u64) -> str {
+    if names.exports.get_cloned(target) is .Some(name) { return name }
+    if code_at(bytes, pe, target, 16) is .Some(code) {
+        let i = decode(bytes[..code.end], code.start, target)
+        if i.flow is .JumpIndirect {
+            if slot_name(names, i, i.a) is .Some(name) { return short_name(name) }
+        }
+    }
+    "sub_${std.text.fmt_hex_u64(target, 1)}"
+}
+
+/// `dll!function` when an operand reads an import slot.
+priv fn slot_name(names: view Names, i: Insn, o: Operand) -> Option<str> {
+    let .Mem(m) = o else { return .None }
+    names.slots.get_cloned(i.address(m)?)
+}
+
+/// Whether `i` is a jump through a register that is not a tail call. Windows x64 code marks a
+/// tail call with a REX.W prefix, so that the unwinder can tell it from a switch.
+priv fn is_switch(bytes: [u8], at: u64, i: Insn) -> bool {
+    i.flow is .JumpIndirect && i.a is .Reg { .. } && (bytes[at] & 0xF8) != 0x48
+}
+
+/// Visual C++ keeps a switch's table of case RVAs after the code, and reads it as
+/// `[image base + index*4 + table RVA]`, so the displacement gives it away. A sparse switch first
+/// maps its value through a table of bytes. Returns where each table starts, in order.
+priv fn switch_tables(pe: view binfmt.PeFile, insns: [Insn]) -> Vec<(u64, u8)> {
+    let out: Vec<(u64, u8)> = []
+    for i in insns {
+        let .Mem(m) = i.b else { continue }
+        if m.base == NO_REG || m.index == NO_REG || m.disp <= i.rva.to_i64() { continue }
+        let table: (u64, u8) = (m.disp.to_u64(), m.scale)
+        if is_code(pe, table.0) && !out.contains(table) { out.push(table) }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// The cases in the tables: entries that point into the function, up to the next table.
+priv fn switch_cases(bytes: [u8], pe: view binfmt.PeFile, tables: [(u64, u8)], span: Span) -> Vec<u64> {
+    let found: Set<u64> = Set.new()
+    for k in 0..tables.len() {
+        let (at, scale) = tables[k]
+        if scale != 4 { continue }
+        let stop: u64 = if k + 1 < tables.len() { tables[k + 1].0 } else { at + 4096 }
+        while at + 4 <= stop {
+            let to: u64 = u32_at(bytes, pe, at) ?? 0
+            if to < span.start || to >= span.end { break }
+            let _ = found.insert(to)
+            at += 4
+        }
+    }
+    let out: Vec<u64> = found.items()
+    out.sort()
+    out
+}
+
+/// The function that holds `rva`.
+pub fn analyze(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64) -> Function fails { NoFunction } {
+    let bounds: str = "pdata"
+    let span: Span = match function_at(bytes, pe, rva) {
+        .Some(found) => found,
+        .None => {
+            bounds = "scan"
+            let .Some(found) = scan_bounds(bytes, pe, rva) else { fail NoFunction { rva } }
+            found
+        },
+    }
+    let .Some(code) = code_at(bytes, pe, span.start, std.num.min(span.end - span.start, FUNCTION_CAP)) else { fail NoFunction { rva } }
+    let insns: Vec<Insn> = []
+    let at: u64 = code.start
+    while at < code.end {
+        let i = decode(bytes[..code.end], at, span.start + (at - code.start))
+        at += i.len
+        insns.push(i)
+    }
+    // A table inside the function's range is data, and ends the code.
+    let tables = switch_tables(pe, insns)
+    if tables.len() > 0 {
+        let first: u64 = tables[0].0
+        insns.retain { i => i.rva < first }
+    }
+    let cases: Vec<u64> = switch_cases(bytes, pe, tables, span)
+
+    let callees: Set<u64> = Set.new()
+    let callee_names: Set<str> = Set.new()
+    let texts: Vec<Text> = []
+    let lines: Vec<Line> = []
+    let unknown: u64 = 0
+    let indirect: bool = false
+    for i in insns {
+        if !i.known { unknown += 1 }
+        let note: Option<str> = .None
+        match i.flow {
+            .Call { target } => {
+                let name: str = target_name(bytes, pe, names, target)
+                let _ = callees.insert(target)
+                let _ = callee_names.insert(name.clone())
+                note = .Some(name)
+            },
+            .Jump { target } => if target < span.start || target >= span.end {
+                let name: str = target_name(bytes, pe, names, target)
+                let _ = callees.insert(target)
+                let _ = callee_names.insert(name.clone())
+                note = .Some(name)
+            },
+            .CallIndirect | .JumpIndirect => {
+                if slot_name(names, i, i.a) is .Some(name) {
+                    let _ = callee_names.insert(short_name(name))
+                    note = .Some(name)
+                } else if is_switch(bytes, code.start + (i.rva - span.start), i) {
+                    indirect = true
+                }
+            },
+            _ => {
+                let address: Option<u64> = .None
+                if i.a is .Mem(m) { address = i.address(m) }
+                if i.b is .Mem(m) { address = i.address(m) }
+                if address is .Some(to) {
+                    if names.slots.get_cloned(to) is .Some(name) {
+                        note = .Some(name)
+                    } else if i.name == "lea" {
+                        if string_at(bytes, pe, to) is .Some(text) {
+                            note = .Some(std.text.fmt_quoted(text))
+                            texts.push(Text { rva: to, text: text.clone(), utf16: false })
+                        } else if names.exports.get_cloned(to) is .Some(name) {
+                            note = .Some(name)
+                        }
+                    }
+                }
+            },
+        }
+        let from: u64 = code.start + (i.rva - span.start)
+        lines.push(Line { rva: i.rva, bytes: std.enc.hex_str(bytes[from..from + i.len]), text: i.text(), note })
+    }
+
+    let called: Vec<u64> = callees.items()
+    called.sort()
+    let called_names: Vec<str> = callee_names.items()
+    called_names.sort()
+    Function {
+        name: if names.exports.get_cloned(span.start) is .Some(name) { name } else { "sub_${std.text.fmt_hex_u64(span.start, 1)}" }
+        entry_rva: span.start
+        end_rva: span.end
+        bounds
+        instruction_count: insns.len()
+        unknown_count: unknown
+        unresolved_switch: indirect && cases.len() == 0
+        callees: called
+        callee_names: called_names
+        strings: texts
+        pseudo_c: pseudocode(bytes, pe, names, insns, lines, cases, span)
+        disassembly: lines
+        switch_targets: cases
+    }
+}

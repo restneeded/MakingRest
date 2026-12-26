@@ -1,0 +1,324 @@
+/// Tests on an image built here, so they need no game. `live_mrscan.rs` in `makingrest-static`
+/// compares real binaries with Capstone.
+namespace mrscan
+
+priv const TEXT: u64 = 0x1000
+priv const DATA: u64 = 0x2000
+priv const TABLE: u64 = 0x3000
+
+/// `rva` as an offset in the image that `sample` builds.
+priv fn raw(rva: u64) -> u64 {
+    if rva >= TABLE { rva - TABLE + 0x1000 } else if rva >= DATA { rva - DATA + 0x800 } else { rva - TEXT + 0x400 }
+}
+
+priv fn put(mut image: Vec<u8>, rva: u64, bytes: [u8]) {
+    let at: u64 = raw(rva)
+    for i in 0..bytes.len() { image[at + i] = bytes[i] }
+}
+
+priv fn put_words(mut image: Vec<u8>, rva: u64, words: [u32]) {
+    for i in 0..words.len() { image.put_u32_le(raw(rva) + i * 4, words[i]) }
+}
+
+priv fn section(mut image: Vec<u8>, index: u64, name: [u8], rva: u32, file_at: u32, size: u32, flags: u32) {
+    let at: u64 = 0x188 + index * 40
+    for i in 0..name.len() { image[at + i] = name[i] }
+    image.put_u32_le(at + 8, size)
+    image.put_u32_le(at + 12, rva)
+    image.put_u32_le(at + 16, size)
+    image.put_u32_le(at + 20, file_at)
+    image.put_u32_le(at + 36, flags)
+}
+
+/// A small x64 DLL with exports, imports, a function table and five functions.
+priv fn sample() -> Vec<u8> {
+    let image: Vec<u8> = Vec.filled(0x1200, 0u8)
+    image.put_u16_le(0, 0x5A4D)
+    image.put_u32_le(0x3C, 0x80)
+    image.put_u32_le(0x80, 0x4550)
+    image.put_u16_le(0x84, 0x8664)
+    image.put_u16_le(0x86, 3)
+    image.put_u16_le(0x94, 240)
+    image.put_u16_le(0x96, 0x2022)
+    let opt: u64 = 0x98
+    image.put_u16_le(opt, 0x20B)
+    image.put_u32_le(opt + 16, 0x1000)
+    image.put_u64_le(opt + 24, 0x1_8000_0000)
+    image.put_u32_le(opt + 32, 0x1000)
+    image.put_u32_le(opt + 36, 0x200)
+    image.put_u32_le(opt + 56, 0x4000)
+    image.put_u32_le(opt + 60, 0x400)
+    image.put_u32_le(opt + 108, 16)
+    let dirs: u64 = opt + 112
+    let directories: [(u64, u32, u32); 4] = [(0, 0x2300, 0x100), (1, 0x2400, 40), (3, 0x3000, 36), (13, 0x2500, 64)]
+    for d in directories {
+        image.put_u32_le(dirs + d.0 * 8, d.1)
+        image.put_u32_le(dirs + d.0 * 8 + 4, d.2)
+    }
+    section(mut image, 0, ".text", 0x1000, 0x400, 0x400, 0x6000_0020)
+    section(mut image, 1, ".rdata", 0x2000, 0x800, 0x800, 0x4000_0040)
+    section(mut image, 2, ".pdata", 0x3000, 0x1000, 0x200, 0x4000_0040)
+
+    // Calls Sleep with a string and tests the result. Its last part has a chained table entry.
+    put(mut image, 0x1000, [
+        0x48, 0x83, 0xEC, 0x28,                    // sub rsp, 0x28
+        0x48, 0x8D, 0x0D, 0xF5, 0x10, 0, 0,        // lea rcx, [rip + 0x10f5] (0x2100)
+        0xFF, 0x15, 0x4F, 0x14, 0, 0,              // call [rip + 0x144f] (0x2460)
+        0x85, 0xC0, 0x74, 0x07,                    // test eax, eax; je 0x101c
+        0xB8, 1, 0, 0, 0, 0xEB, 0x02,              // mov eax, 1; jmp 0x101e
+        0x33, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3,  // xor eax, eax; add rsp, 0x28; ret
+    ])
+    // A leaf function, which has no table entry: `*rcx < *rdx`.
+    put(mut image, 0x1040, [
+        0x8B, 0x01, 0x3B, 0x02, 0x7C, 0x03,        // mov eax, [rcx]; cmp eax, [rdx]; jl 0x1049
+        0x33, 0xC0, 0xC3,                          // xor eax, eax; ret
+        0xB8, 1, 0, 0, 0, 0xC3,                    // mov eax, 1; ret
+    ])
+    // Overwrites a compared register before the branch.
+    put(mut image, 0x1060, [
+        0x3B, 0xCA, 0xB9, 5, 0, 0, 0, 0x74, 0x01,  // cmp ecx, edx; mov ecx, 5; je 0x106a
+        0xC3, 0xC3,
+    ])
+    // A switch with its table inside the function.
+    put(mut image, 0x1080, [
+        0x48, 0x8D, 0x15, 0x79, 0xEF, 0xFF, 0xFF,  // lea rdx, [rip - 0x1087] (the image base)
+        0x8B, 0x8C, 0x82, 0xA0, 0x10, 0, 0,        // mov ecx, [rdx + rax*4 + 0x10a0]
+        0x48, 0x03, 0xCA, 0xFF, 0xE1,              // add rcx, rdx; jmp rcx
+        0xC3, 0xCC, 0xC3,
+    ])
+    put_words(mut image, 0x10A0, [0x1093, 0x1095])
+
+    put(mut image, 0x2100, "hello engine")
+    put(mut image, 0x2120, [0x77, 0, 0x69, 0, 0x64, 0, 0x65, 0, 0x21, 0])
+    put(mut image, 0x2140, "\t%d - %d\n")
+    put(mut image, 0x2200, [1])
+    put(mut image, 0x2210, [0x21])
+    put_words(mut image, 0x2214, [0x1000, 0x101C, 0x2200])
+
+    // Ordinals start at 5. The second export has no name and the third is forwarded.
+    put_words(mut image, 0x2310, [5, 3, 2, 0x2340, 0x2350, 0x2360])
+    put_words(mut image, 0x2340, [0x1000, 0x1040, 0x2380])
+    put_words(mut image, 0x2350, [0x2370, 0x2378])
+    put(mut image, 0x2360, [0, 0, 2, 0])
+    put(mut image, 0x2370, "Open")
+    put(mut image, 0x2378, "Sent")
+    put(mut image, 0x2380, "OTHER.Func")
+
+    put_words(mut image, 0x2400, [0x2440, 0, 0, 0x2480, 0x2460])
+    put_words(mut image, 0x2440, [0x2490, 0, 17, 0x8000_0000])
+    put_words(mut image, 0x2460, [0x2490, 0, 17, 0x8000_0000])
+    put(mut image, 0x2480, "KERNEL32.dll")
+    put(mut image, 0x2492, "Sleep")
+    put_words(mut image, 0x2500, [1, 0x2540, 0, 0x2560, 0x2580])
+    put(mut image, 0x2540, "late.dll")
+    put_words(mut image, 0x2580, [0x25A0, 0, 0x25B0])
+    put(mut image, 0x25A2, "LateInit")
+    put(mut image, 0x25B2, "LateStop")
+
+    put_words(mut image, 0x3000, [
+        0x1000, 0x101C, 0x2200,
+        0x101C, 0x1023, 0x2210,
+        0x1080, 0x10A8, 0x2200,
+    ])
+    image
+}
+
+priv fn analyzed(image: [u8], rva: u64) -> Function fails { BadImage, NoFunction } {
+    let pe = open_image(image)?
+    analyze(image, pe, names_of(exports(image, pe), imports(image, pe)), rva)?
+}
+
+priv fn one(bytes: [u8]) -> str {
+    let i = decode(bytes, 0, 0x1000)
+    if i.len != bytes.len() { return "length ${i.len}" }
+    i.text()
+}
+
+test "headers and sections are read" {
+    let image = sample()
+    let pe = open_image(image)?
+    assert is_dll(pe)
+    assert pe.header.image_base == 0x1_8000_0000
+    let found = sections(pe)
+    assert found.len() == 3
+    assert found[0].name == ".text" && found[0].executable && found[0].rva == 0x1000
+    assert found[1].name == ".rdata" && !found[1].executable
+}
+
+test "exports have their real ordinals, and forwarders have no code" {
+    let image = sample()
+    let pe = open_image(image)?
+    let found = exports(image, pe)
+    assert found.len() == 3
+    assert found[0] == Export { name: "Open", ordinal: 5, rva: 0x1000, forwarder: .None }
+    assert found[1] == Export { name: "#6", ordinal: 6, rva: 0x1040, forwarder: .None }
+    assert found[2] == Export { name: "Sent", ordinal: 7, rva: 0x2380, forwarder: .Some("OTHER.Func") }
+}
+
+test "imports have the slot each address is loaded into" {
+    let image = sample()
+    let pe = open_image(image)?
+    let found = imports(image, pe)
+    assert found.len() == 2
+    assert found[0].dll == "KERNEL32.dll" && !found[0].delayed
+    assert found[0].functions == [ImportSlot { name: "Sleep", slot_rva: 0x2460 }, ImportSlot { name: "#17", slot_rva: 0x2468 }]
+    assert found[1].dll == "late.dll" && found[1].delayed
+    assert found[1].functions == [ImportSlot { name: "LateInit", slot_rva: 0x2560 }, ImportSlot { name: "LateStop", slot_rva: 0x2568 }]
+}
+
+test "the import names agree with binfmt" {
+    let image = sample()
+    let pe = open_image(image)?
+    let theirs = binfmt.parse_imports(image, pe)
+    assert theirs.len() == 1
+    assert theirs[0].dll == "KERNEL32.dll" && theirs[0].functions == ["Sleep"] && theirs[0].ordinals == [17]
+}
+
+test "strings are found in both encodings and filtered" {
+    let image = sample()
+    let pe = open_image(image)?
+    let all = strings(image, pe, 5, "")
+    assert all.contains(Text { rva: 0x2100, text: "hello engine", utf16: false })
+    assert all.contains(Text { rva: 0x2120, text: "wide!", utf16: true })
+    // Tabs and line breaks are part of the text, so it starts where code points.
+    assert all.contains(Text { rva: 0x2140, text: "\t%d - %d\n", utf16: false })
+    assert string_at(image, pe, 0x2140) == .Some("\t%d - %d\n")
+    assert string_at(image, pe, 0x2120) == .Some("wide!")
+    let some = strings(image, pe, 5, "ENGINE")
+    assert some == [Text { rva: 0x2100, text: "hello engine", utf16: false }]
+}
+
+test "a chained table entry belongs to its parent function" {
+    let image = sample()
+    let pe = open_image(image)?
+    let whole: Option<Span> = .Some(Span { start: 0x1000, end: 0x1023 })
+    assert function_at(image, pe, 0x1000) == whole
+    assert function_at(image, pe, 0x101E) == whole
+    assert function_at(image, pe, 0x1023) is .None
+    assert function_at(image, pe, 0x0FFF) is .None
+}
+
+test "a function shows the import, string and branch it uses" {
+    let f = analyzed(sample(), 0x1010)?
+    assert f.name == "Open" && f.bounds == "pdata"
+    assert f.instruction_count == 10 && f.unknown_count == 0
+    assert f.callee_names == ["Sleep"]
+    assert f.strings.len() == 1 && f.strings[0].text == "hello engine"
+    let want: str = """
+        Open() {
+            rsp -= 0x28;
+            rcx = "hello engine";
+            rax = Sleep(rcx);
+            if (eax == 0) goto L_101c;
+            eax = 1;
+            goto L_101e;
+        L_101c:
+            eax = 0;
+        L_101e:
+            rsp += 0x28;
+            return rax;
+        }
+        """
+    assert f.pseudo_c.trim() == want.trim()
+}
+
+test "a function without a table entry is followed to its last return" {
+    let f = analyzed(sample(), 0x1040)?
+    assert f.name == "#6" && f.bounds == "scan"
+    assert f.entry_rva == 0x1040 && f.end_rva == 0x104F
+    assert f.pseudo_c.contains("if ((i32)eax < (i32)*(u32*)rdx) goto L_1049;")
+}
+
+test "a comparison is kept when its register is overwritten before the branch" {
+    let f = analyzed(sample(), 0x1060)?
+    assert f.pseudo_c.contains("    flags = compare(ecx, edx);\n    ecx = 5;\n    if (flags.e) goto L_106a;\n")
+}
+
+test "a switch goes to the cases in its table, and the table is not code" {
+    let f = analyzed(sample(), 0x1080)?
+    assert f.switch_targets == [0x1093, 0x1095] && !f.unresolved_switch
+    assert f.pseudo_c.contains("goto *rcx;  // to L_1093 L_1095\n")
+    for line in f.disassembly { assert line.rva < 0x10A0 }
+}
+
+test "an address without code is refused" {
+    let image = sample()
+    let pe = open_image(image)?
+    let names = names_of([], [])
+    for rva in [0u64, 0x2100, 0x9000, 0x1_0000_1000] {
+        assert (try analyze(image, pe, names, rva)).is_err()
+    }
+}
+
+test "other files are refused" {
+    assert (try open_image([])).is_err()
+    assert (try open_image("MZ")).is_err()
+    let x86 = sample()
+    x86.put_u16_le(0x84, 0x14C)
+    assert (try open_image(x86)).is_err()
+}
+
+/// Reads everything an image offers. A trap fails the test.
+priv fn read_all(image: [u8]) -> u64 {
+    let pe = open_image(image) catch { BadImage { .. } => return 0 }
+    let exported = exports(image, pe)
+    let imported = imports(image, pe)
+    let names = names_of(exported, imported)
+    let total: u64 = exported.len() + imported.len() + strings(image, pe, 5, "").len()
+    for rva in [0x1000u64, 0x101E, 0x1040, 0x1060, 0x1080] {
+        if (try analyze(image, pe, names, rva)).ok() is .Some(f) { total += f.instruction_count }
+    }
+    total
+}
+
+test "a file cut off anywhere is read without a trap" {
+    let image = sample()
+    let whole: u64 = read_all(image)
+    assert whole > 20
+    let cut: u64 = 0
+    while cut < image.len() {
+        assert read_all(image.view_of()[..cut]) <= whole
+        cut += 13
+    }
+}
+
+test "a damaged file is read without a trap" (seed: u64) {
+    let state: u64 = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(0x2545_F491_4F6C_DD1D)
+    let clean = sample()
+    for _ in 0..150u64 {
+        let image = clean.clone()
+        for _ in 0..12u64 {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+            image[(state >> 33) % image.len()] = (state >> 24).to_u8()
+        }
+        assert read_all(image) < 10_000_000
+    }
+}
+
+test "integer instructions decode" {
+    assert one([0x48, 0x89, 0x5C, 0x24, 0x08]) == "mov qword ptr [rsp + 8], rbx"
+    assert one([0x4C, 0x8B, 0xDC]) == "mov r11, rsp"
+    assert one([0x41, 0x80, 0x7C, 0x05, 0xF0, 0x7F]) == "cmp byte ptr [r13 + rax - 0x10], 0x7f"
+    assert one([0x88, 0x25, 0, 0, 0, 0]) == "mov byte ptr [rip], ah"
+    assert one([0x40, 0x88, 0xE1]) == "mov cl, spl"
+    assert one([0x66, 0x41, 0xFF, 0xC0]) == "inc r8w"
+    assert one([0x48, 0xB8, 1, 0, 0, 0, 0, 0, 0, 0x80]) == "movabs rax, 0x8000000000000001"
+    assert one([0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0]) == "mov rax, qword ptr gs:[0x58]"
+    assert one([0xF0, 0x0F, 0xC1, 0x41, 0x08]) == "lock xadd dword ptr [rcx + 8], eax"
+    assert one([0xE8, 0xFB, 0xFF, 0xFF, 0xFF]) == "call 0x1000"
+}
+
+test "SSE instructions decode" {
+    assert one([0xF3, 0x0F, 0x10, 0x41, 0x04]) == "movss xmm0, dword ptr [rcx + 4]"
+    assert one([0xF2, 0x44, 0x0F, 0x59, 0xC1]) == "mulsd xmm8, xmm1"
+    assert one([0x66, 0x0F, 0xEF, 0xC0]) == "pxor xmm0, xmm0"
+    assert one([0xF3, 0x48, 0x0F, 0x2A, 0xC1]) == "cvtsi2ss xmm0, rcx"
+}
+
+test "what is not decoded keeps its length and says so" {
+    let vex: [u8; 5] = [0xC5, 0xF8, 0x28, 0xC1, 0xC3]
+    let i = decode(vex, 0, 0)
+    assert !i.known && i.len == 4 && i.text() == "(unknown)"
+    let short = decode([0x48, 0x8D, 0x0D, 0xF5], 0, 0)
+    assert !short.known && short.len == 1
+}

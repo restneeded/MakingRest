@@ -1,0 +1,378 @@
+/// The parts of a PE32+ image a targeted query needs. `binfmt` reads the headers, the section
+/// table and RVAs. This file adds what it lacks: exports, the import slot behind each name, and
+/// the `.pdata` function table. Every table is bounded, so a damaged file ends a walk early.
+namespace mrscan
+
+/// Most exports, or import slots in all, that are read.
+pub const TABLE_CAP: u64 = 65_536
+priv const NAME_CAP: u64 = 4096
+priv const DLL_CAP: u64 = 4096
+/// `IMAGE_FILE_DLL`.
+priv const FILE_DLL: u16 = 0x2000
+priv const DIR_EXCEPTION: u64 = 3
+priv const DIR_DELAY_IMPORT: u64 = 13
+/// `UNW_FLAG_CHAININFO`, in the high five bits of the first unwind byte.
+priv const UNWIND_CHAINED: u8 = 4
+
+pub struct BadImage { pub reason: str }
+
+/// One exported address. `ordinal` includes the directory's base, as `GetProcAddress` takes it.
+@derive(Eq, Show, std.Json)
+pub struct Export {
+    pub name: str
+    pub ordinal: u64
+    pub rva: u64
+    pub forwarder: Option<str>
+}
+
+/// One imported function and the slot the loader writes its address to.
+@derive(Eq, Show, std.Json)
+pub struct ImportSlot {
+    pub name: str
+    pub slot_rva: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ImportDll {
+    pub dll: str
+    pub delayed: bool
+    pub functions: Vec<ImportSlot>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Section {
+    pub name: str
+    pub rva: u64
+    pub virtual_size: u64
+    pub raw_offset: u64
+    pub raw_size: u64
+    pub executable: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Text {
+    pub rva: u64
+    pub text: str
+    pub utf16: bool
+}
+
+/// A half-open range of code.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// Parses a PE32+ x64 image. Other machines are refused: the decoder reads x64 only.
+pub fn open_image(bytes: [u8]) -> binfmt.PeFile fails { BadImage } {
+    let .Some(pe) = binfmt.parse_pe(bytes) else { fail BadImage { reason: "not a readable PE image" } }
+    if pe.header.machine != binfmt.PE_MACHINE_AMD64 || !pe.header.pe32_plus {
+        fail BadImage { reason: "not an x64 image" }
+    }
+    pe
+}
+
+pub fn is_dll(pe: view binfmt.PeFile) -> bool { (pe.header.characteristics & FILE_DLL) != 0 }
+
+/// The file offset of `rva`, for an RVA held as `u64`.
+pub fn offset_of(pe: view binfmt.PeFile, rva: u64) -> Option<u64> {
+    if rva > 0xFFFF_FFFF { return .None }
+    binfmt.rva_to_offset(pe, rva.to_u32())
+}
+
+pub fn u32_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<u64> {
+    let v = binfmt.u32_le(bytes, offset_of(pe, rva)?)?
+    .Some(v.to_u64())
+}
+
+priv fn u16_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<u64> {
+    let v = binfmt.u16_le(bytes, offset_of(pe, rva)?)?
+    .Some(v.to_u64())
+}
+
+priv fn u64_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<u64> {
+    binfmt.u64_le(bytes, offset_of(pe, rva)?)
+}
+
+priv fn name_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str> {
+    binfmt.cstr(bytes, offset_of(pe, rva)?, NAME_CAP)
+}
+
+/// A data directory's RVA and size, or `None` when the image has none.
+pub fn directory(bytes: [u8], pe: view binfmt.PeFile, index: u64) -> Option<Span> {
+    if index >= pe.header.number_of_rva_and_sizes.to_u64() { return .None }
+    let at: u64 = pe.header.dirs_offset + index * 8
+    let rva: u64 = (binfmt.u32_le(bytes, at)?).to_u64()
+    let size: u64 = (binfmt.u32_le(bytes, at + 4)?).to_u64()
+    if rva == 0 || size == 0 { return .None }
+    .Some(Span { start: rva, end: rva + size })
+}
+
+pub fn sections(pe: view binfmt.PeFile) -> Vec<Section> {
+    let out: Vec<Section> = []
+    for s in pe.sections {
+        out.push(Section {
+            name: s.name()
+            rva: s.virtual_address.to_u64()
+            virtual_size: s.virtual_size.to_u64()
+            raw_offset: s.pointer_to_raw_data.to_u64()
+            raw_size: s.size_of_raw_data.to_u64()
+            executable: s.executable()
+        })
+    }
+    out
+}
+
+pub fn is_code(pe: view binfmt.PeFile, rva: u64) -> bool {
+    if rva > 0xFFFF_FFFF { return false }
+    if binfmt.section_for_rva(pe, rva.to_u32()) is .Some(s) { return s.executable() }
+    false
+}
+
+/// Every export, in ordinal order. An entry without a name is called `#ordinal`.
+pub fn exports(bytes: [u8], pe: view binfmt.PeFile) -> Vec<Export> {
+    let out: Vec<Export> = []
+    let .Some(dir) = directory(bytes, pe, binfmt.PE_DIR_EXPORT) else { return out }
+    let base: u64 = u32_at(bytes, pe, dir.start + 16) ?? 0
+    let functions: u64 = std.num.min(u32_at(bytes, pe, dir.start + 20) ?? 0, TABLE_CAP)
+    let names: u64 = std.num.min(u32_at(bytes, pe, dir.start + 24) ?? 0, TABLE_CAP)
+    let functions_rva: u64 = u32_at(bytes, pe, dir.start + 28) ?? 0
+    let names_rva: u64 = u32_at(bytes, pe, dir.start + 32) ?? 0
+    let ordinals_rva: u64 = u32_at(bytes, pe, dir.start + 36) ?? 0
+    // The first name of each entry, as an index into the name table plus one.
+    let named: Vec<u64> = Vec.filled(functions, 0)
+    for i in 0..names {
+        let .Some(entry) = u16_at(bytes, pe, ordinals_rva + i * 2) else { break }
+        if entry < functions && named[entry] == 0 { named[entry] = i + 1 }
+    }
+    for entry in 0..functions {
+        let .Some(rva) = u32_at(bytes, pe, functions_rva + entry * 4) else { break }
+        if rva == 0 { continue }
+        let ordinal: u64 = base + entry
+        let name: str = "#$ordinal"
+        if named[entry] != 0 {
+            let name_rva: u64 = u32_at(bytes, pe, names_rva + (named[entry] - 1) * 4) ?? 0
+            if name_at(bytes, pe, name_rva) is .Some(text) { name = text.clone() }
+        }
+        // An address inside the directory itself is the text of a forwarder.
+        let forwarder: Option<str> = if rva >= dir.start && rva < dir.end { name_at(bytes, pe, rva) } else { .None }
+        out.push(Export { name, ordinal, rva, forwarder })
+    }
+    out
+}
+
+/// The names in one thunk table, paired with the slots of the address table beside it.
+priv fn thunks(bytes: [u8], pe: view binfmt.PeFile, lookup: u64, slots: u64, mut budget: u64) -> Vec<ImportSlot> {
+    let out: Vec<ImportSlot> = []
+    let i: u64 = 0
+    while budget > 0 {
+        let entry: u64 = u64_at(bytes, pe, lookup + i * 8) ?? 0
+        if entry == 0 { break }
+        let name: str = if (entry >> 63) != 0 {
+            "#${entry & 0xFFFF}"
+        } else {
+            name_at(bytes, pe, (entry & 0x7FFF_FFFF) + 2) ?? "?"
+        }
+        out.push(ImportSlot { name, slot_rva: slots + i * 8 })
+        budget -= 1
+        i += 1
+    }
+    out
+}
+
+/// Imported DLLs with their functions, then the delay-loaded ones.
+pub fn imports(bytes: [u8], pe: view binfmt.PeFile) -> Vec<ImportDll> {
+    let out: Vec<ImportDll> = []
+    let budget: u64 = TABLE_CAP
+    if directory(bytes, pe, binfmt.PE_DIR_IMPORT) is .Some(dir) {
+        for i in 0..DLL_CAP {
+            let at: u64 = dir.start + i * 20
+            let name_rva: u64 = u32_at(bytes, pe, at + 12) ?? 0
+            let slots: u64 = u32_at(bytes, pe, at + 16) ?? 0
+            if name_rva == 0 || slots == 0 { break }
+            let lookup: u64 = u32_at(bytes, pe, at) ?? 0
+            out.push(ImportDll {
+                dll: name_at(bytes, pe, name_rva) ?? "?"
+                delayed: false
+                functions: thunks(bytes, pe, if lookup != 0 { lookup } else { slots }, slots, mut budget)
+            })
+        }
+    }
+    if directory(bytes, pe, DIR_DELAY_IMPORT) is .Some(dir) {
+        for i in 0..DLL_CAP {
+            let at: u64 = dir.start + i * 32
+            let name_rva: u64 = u32_at(bytes, pe, at + 4) ?? 0
+            let slots: u64 = u32_at(bytes, pe, at + 12) ?? 0
+            let lookup: u64 = u32_at(bytes, pe, at + 16) ?? 0
+            if name_rva == 0 || slots == 0 || lookup == 0 { break }
+            // Before Visual C++ 7 these fields were addresses, not RVAs. No x64 linker writes that.
+            if ((u32_at(bytes, pe, at) ?? 0) & 1) == 0 { break }
+            out.push(ImportDll {
+                dll: name_at(bytes, pe, name_rva) ?? "?"
+                delayed: true
+                functions: thunks(bytes, pe, lookup, slots, mut budget)
+            })
+        }
+    }
+    out
+}
+
+/// Whether text can hold `b`. `binfmt.find_strings` ends text at a tab or line break, which
+/// splits format strings and gives them an address that no code uses.
+priv fn is_text(b: u8) -> bool { binfmt.is_printable(b) || b == '\t' || b == '\n' || b == '\r' }
+
+/// The end of the ASCII text at `at`, or of the UTF-16 text there.
+priv fn ascii_end(data: [u8], at: u64) -> u64 {
+    let end: u64 = at
+    while end < data.len() && is_text(data[end]) { end += 1 }
+    end
+}
+
+priv fn wide_end(data: [u8], at: u64) -> u64 {
+    let end: u64 = at
+    while end + 1 < data.len() && is_text(data[end]) && data[end + 1] == 0 { end += 2 }
+    end
+}
+
+/// UTF-16 text whose characters are all ASCII.
+priv fn narrow(data: [u8]) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < data.len() {
+        out.push_byte(data[i] & 127)
+        i += 2
+    }
+    out
+}
+
+/// ASCII and UTF-16 text of at least `min_len` characters in the data sections, in
+/// address order. `needle` keeps only text that contains it, ignoring ASCII case.
+pub fn strings(bytes: [u8], pe: view binfmt.PeFile, min_len: u64, needle: str) -> Vec<Text> {
+    let out: Vec<Text> = []
+    let want: str = std.text.ascii_lower_str(needle)
+    for s in pe.sections {
+        if s.executable() { continue }
+        let raw: u64 = s.pointer_to_raw_data.to_u64()
+        let len: u64 = s.size_of_raw_data.to_u64()
+        if s.virtual_size != 0 { len = std.num.min(len, s.virtual_size.to_u64()) }
+        let .Some(data) = binfmt.span(bytes, raw, len) else { continue }
+        let at: u64 = 0
+        while at < data.len() {
+            let start: u64 = at
+            let end: u64 = ascii_end(data, at)
+            at = end + 1
+            if end == start { continue }
+            let utf16: bool = end - start < min_len
+            if utf16 {
+                // The zero that ended this run can be the upper half of its last character.
+                start = end - 1
+                end = wide_end(data, start)
+                if (end - start) / 2 < min_len { continue }
+                at = end
+            }
+            let text: str = if utf16 { narrow(data[start..end]) } else { std.text.from_utf8_lossy(data[start..end]) }
+            if want.len() > 0 && !std.text.ascii_lower_str(text).contains(want) { continue }
+            out.push(Text { rva: s.virtual_address.to_u64() + start, text, utf16 })
+        }
+    }
+    out.sort_by { a, b => a.rva.cmp(b.rva) }
+    out
+}
+
+/// The text a pointer to `rva` would show, if it is a whole string in a data section.
+pub fn string_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str> {
+    if is_code(pe, rva) { return .None }
+    let at: u64 = offset_of(pe, rva)?
+    let data: [u8] = bytes[at..std.num.min(bytes.len(), at + 512)]
+    let end: u64 = ascii_end(data, 0)
+    if end >= 4 && end < data.len() && data[end] == 0 { return .Some(std.text.from_utf8_lossy(data[..end])) }
+    end = wide_end(data, 0)
+    if end >= 8 && end + 1 < data.len() && data[end] == 0 && data[end + 1] == 0 { return .Some(narrow(data[..end])) }
+    .None
+}
+
+/// The `.pdata` table: one 12-byte entry per piece of a function, sorted by address.
+@derive(Copy)
+pub struct FunctionTable {
+    pub rva: u64
+    pub count: u64
+}
+
+pub fn function_table(bytes: [u8], pe: view binfmt.PeFile) -> FunctionTable {
+    let .Some(dir) = directory(bytes, pe, DIR_EXCEPTION) else { return FunctionTable { rva: 0, count: 0 } }
+    FunctionTable { rva: dir.start, count: (dir.end - dir.start) / 12 }
+}
+
+/// Entry `i` of the table, or `None` for the zeroed entries some linkers leave at the end.
+priv fn table_entry(bytes: [u8], pe: view binfmt.PeFile, table: FunctionTable, i: u64) -> Option<(Span, u64)> {
+    if i >= table.count { return .None }
+    let at: u64 = table.rva + i * 12
+    let start: u64 = u32_at(bytes, pe, at)?
+    let end: u64 = u32_at(bytes, pe, at + 4)?
+    if start == 0 || end <= start { return .None }
+    .Some((Span { start, end }, u32_at(bytes, pe, at + 8)?))
+}
+
+/// The start of the function a piece belongs to. A piece whose unwind data is chained names its
+/// parent there; any other piece is a function's first.
+priv fn chain_root(bytes: [u8], pe: view binfmt.PeFile, piece: Span, unwind: u64) -> u64 {
+    let start: u64 = piece.start
+    let at: u64 = unwind
+    for _ in 0..32u64 {
+        // The low bit marks an entry that points at another entry instead of unwind data.
+        if (at & 1) != 0 { break }
+        let .Some(head) = offset_of(pe, at) else { break }
+        if head + 4 > bytes.len() { break }
+        if ((bytes[head] >> 3) & UNWIND_CHAINED) == 0 { break }
+        let codes: u64 = bytes[head + 2].to_u64()
+        let parent: u64 = at + 4 + (codes + (codes & 1)) * 2
+        let .Some(parent_start) = u32_at(bytes, pe, parent) else { break }
+        let .Some(parent_unwind) = u32_at(bytes, pe, parent + 8) else { break }
+        start = parent_start
+        at = parent_unwind
+    }
+    start
+}
+
+/// The index of the last entry that starts at or before `rva`.
+priv fn entry_before(bytes: [u8], pe: view binfmt.PeFile, table: FunctionTable, rva: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = table.count
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let start: u64 = u32_at(bytes, pe, table.rva + mid * 12) ?? 0
+        // Zeroed padding sorts last.
+        if start != 0 && start <= rva { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    .Some(lo - 1)
+}
+
+/// The function that holds `rva`, from the exception table: its first piece and the chained
+/// pieces that follow it without a gap. Pieces the linker moved elsewhere are not included.
+pub fn function_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<Span> {
+    let table = function_table(bytes, pe)
+    let index: u64 = entry_before(bytes, pe, table, rva)?
+    let (piece, unwind) = table_entry(bytes, pe, table, index)?
+    if rva >= piece.end { return .None }
+    let root: u64 = chain_root(bytes, pe, piece, unwind)
+    let first: u64 = entry_before(bytes, pe, table, root)?
+    let (whole, _) = table_entry(bytes, pe, table, first)?
+    if whole.start != root { return .Some(piece) }
+    let next: u64 = first + 1
+    while table_entry(bytes, pe, table, next) is .Some((more, more_unwind)) {
+        if more.start != whole.end || chain_root(bytes, pe, more, more_unwind) != root { break }
+        whole.end = more.end
+        next += 1
+    }
+    // A moved piece is outside its function's range. Show the piece that was asked for.
+    if rva >= whole.start && rva < whole.end { .Some(whole) } else { .Some(piece) }
+}
+
+/// Where the next function in the table starts after `rva`, to bound a function without an entry.
+pub fn next_function(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<u64> {
+    let table = function_table(bytes, pe)
+    let next: u64 = if entry_before(bytes, pe, table, rva) is .Some(i) { i + 1 } else { 0 }
+    let (piece, _) = table_entry(bytes, pe, table, next)?
+    .Some(piece.start)
+}

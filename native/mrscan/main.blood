@@ -1,0 +1,206 @@
+/// The command line. Every command prints one JSON document.
+namespace mrscan
+
+priv const USAGE: str = "mrscan: read a Windows x64 binary\n\n  mrscan modules DIR              .exe and .dll files under DIR\n  mrscan info FILE                headers and sections\n  mrscan exports FILE             exported functions\n  mrscan imports FILE             imported functions and their slots\n  mrscan strings FILE [TEXT]      strings in the data sections, or those with TEXT\n  mrscan function FILE RVA|NAME   one function: listing and pseudocode\n  mrscan report FILE RVA|NAME     all of the above for one file\n\nAn RVA is decimal, or hexadecimal after 0x. Output is JSON.\n"
+
+/// Shortest string that is listed.
+priv const MIN_STRING: u64 = 5
+/// How deep `modules` looks below its folder, and how many files it reads.
+priv const MODULE_DEPTH: u64 = 8
+priv const MODULE_CAP: u64 = 4096
+
+@derive(Copy)
+priv struct Usage {}
+priv struct NoName { name: str }
+
+@derive(std.Json)
+priv struct Info {
+    dll: bool
+    image_base: u64
+    entry_rva: u64
+    size_of_image: u64
+    timestamp: u64
+    file_size: u64
+    /// Entries in the exception table: close to the number of functions.
+    function_entries: u64
+    sections: Vec<Section>
+}
+
+@derive(std.Json)
+priv struct Module {
+    path: str
+    dll: bool
+    file_size: u64
+    exports: u64
+    imported_dlls: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Skipped { path: str, reason: str }
+
+@derive(std.Json)
+priv struct ModuleList { modules: Vec<Module>, skipped: Vec<Skipped> }
+
+@derive(std.Json)
+priv struct ExportList { exports: Vec<Export> }
+
+@derive(std.Json)
+priv struct ImportList { imports: Vec<ImportDll> }
+
+@derive(std.Json)
+priv struct StringList { strings: Vec<Text> }
+
+/// `functions` holds one entry, in the shape MakingRest reads from Ghidra.
+@derive(std.Json)
+priv struct FunctionList { functions: Vec<Function> }
+
+@derive(std.Json)
+priv struct Report {
+    info: Info
+    exports: Vec<Export>
+    imports: Vec<ImportDll>
+    strings: Vec<Text>
+    functions: Vec<Function>
+}
+
+priv fn info_of(bytes: [u8], pe: view binfmt.PeFile) -> Info {
+    let h = pe.header
+    let table = function_table(bytes, pe)
+    Info {
+        dll: is_dll(pe)
+        image_base: h.image_base
+        entry_rva: h.address_of_entry_point.to_u64()
+        size_of_image: h.size_of_image.to_u64()
+        timestamp: h.time_date_stamp.to_u64()
+        file_size: bytes.len()
+        function_entries: table.count
+        sections: sections(pe)
+    }
+}
+
+/// `0x1234`, `4660`, or the name of an export.
+priv fn resolve(text: str, exported: [Export]) -> u64 fails { NoName } {
+    if text.starts_with("0x") || text.starts_with("0X") {
+        let v: u64 = 0
+        let digits: [u8] = text[2..]
+        if digits.len() == 0 || digits.len() > 8 { fail NoName { name: text.clone() } }
+        for c in digits {
+            let .Some(d) = std.enc.hex_nibble(c) else { fail NoName { name: text.clone() } }
+            v = (v << 4) | d.to_u64()
+        }
+        return v
+    }
+    if (try std.num.parse_u64(text)).ok() is .Some(v) { return v }
+    for e in exported { if e.name == text { return e.rva } }
+    fail NoName { name: text.clone() }
+}
+
+/// Runs a command that reads one file.
+priv fn read_file(command: str, bytes: [u8], rest: [str]) -> str fails { BadImage, NoFunction, NoName, Usage } {
+    let pe = open_image(bytes)?
+    match command {
+        "info" => std.json.encode(info_of(bytes, pe)),
+        "exports" => std.json.encode(ExportList { exports: exports(bytes, pe) }),
+        "imports" => std.json.encode(ImportList { imports: imports(bytes, pe) }),
+        "strings" => {
+            let needle: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+            std.json.encode(StringList { strings: strings(bytes, pe, MIN_STRING, needle) })
+        },
+        "function" | "report" => {
+            if rest.len() == 0 { fail Usage {} }
+            let exported = exports(bytes, pe)
+            let imported = imports(bytes, pe)
+            let rva: u64 = resolve(rest[0], exported)?
+            let found = analyze(bytes, pe, names_of(exported, imported), rva)?
+            let functions: Vec<Function> = []
+            functions.push(found)
+            if command == "function" { return std.json.encode(FunctionList { functions }) }
+            std.json.encode(Report {
+                info: info_of(bytes, pe)
+                exports: exported
+                imports: imported
+                strings: strings(bytes, pe, MIN_STRING, "")
+                functions
+            })
+        },
+        _ => fail Usage {},
+    }
+}
+
+/// The x64 modules under `root`. Files that are not x64 images are listed with the reason.
+priv fn modules(root: str) -> ModuleList needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: ModuleList = ModuleList { modules: [], skipped: [] }
+    let folders: Vec<(str, u64)> = []
+    folders.push((root.clone(), 0))
+    while (try folders.pop()).ok() is .Some((dir, depth)) {
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { .. } => {
+                if depth == 0 { fail std.sys.IoError { kind: .NotFound, path: dir.clone() } }
+                found.skipped.push(Skipped { path: dir.clone(), reason: "could not list this folder" })
+                continue
+            },
+        }
+        for entry in entries {
+            let path: str = std.path.join(dir, entry.name)
+            if entry.kind is .Dir {
+                if depth < MODULE_DEPTH { folders.push((path, depth + 1)) }
+                continue
+            }
+            let lower: str = std.text.ascii_lower_str(entry.name)
+            if !(entry.kind is .File) || !(lower.ends_with(".dll") || lower.ends_with(".exe")) { continue }
+            if found.modules.len() + found.skipped.len() >= MODULE_CAP { return found }
+            let map: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+                std.sys.IoError { .. } => {
+                    found.skipped.push(Skipped { path: path.clone(), reason: "could not open this file" })
+                    continue
+                },
+            }
+            {
+                let bytes: [u8] = map.view_of()
+                match try open_image(bytes) {
+                    .Ok(pe) => found.modules.push(Module {
+                        path: path.clone()
+                        dll: is_dll(pe)
+                        file_size: bytes.len()
+                        exports: exports(bytes, pe).len()
+                        imported_dlls: binfmt.imported_dlls(bytes, pe)
+                    }),
+                    .Err(e) => found.skipped.push(Skipped { path: path.clone(), reason: e.reason.clone() }),
+                }
+            }
+            close(move map)
+        }
+    }
+    found
+}
+
+/// Everything was read by now, so a failure to unmap changes no answer.
+priv fn close(move map: std.ReadMap) { let _ = try map.close() }
+
+priv fn run(args: [str]) -> str needs { std.sys.Fs } fails { BadImage, NoFunction, NoName, Usage, std.sys.IoError } {
+    if args.len() < 2 { fail Usage {} }
+    if args[0] == "modules" { return std.json.encode(modules(args[1])?) }
+    let map: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[1]))?
+    defer close(move map)
+    read_file(args[0], map.view_of(), args[2..])?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let problem: str = try {
+            let out: str = run(args)?
+            out.push("\n")
+            std.sys.Stdio.write_out(out)?
+            return 0
+        } catch {
+            Usage { .. } => USAGE,
+            BadImage { reason } => "mrscan: $reason",
+            NoFunction { rva } => "mrscan: no code at rva 0x${std.text.fmt_hex_u64(rva, 1)}",
+            NoName { name } => "mrscan: $name is not an RVA or an exported name",
+            std.sys.IoError { path, .. } => "mrscan: could not read or write $path",
+        }
+        std.sys.Stdio.eprintln(problem)
+        2
+    }
+}

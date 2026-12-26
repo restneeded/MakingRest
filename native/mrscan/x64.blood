@@ -1,0 +1,717 @@
+/// An x64 instruction decoder for what compilers put in game code: the integer set and SSE/SSE2.
+/// AVX, x87 and the rarer SSE extensions are not named. Those come back with `known: false` and a
+/// length from `binfmt`, so a listing stays in step and never guesses at what a byte means.
+/// `text` follows Capstone's Intel syntax, which is what MakingRest shows elsewhere.
+namespace mrscan
+
+/// No base or index register.
+pub const NO_REG: u8 = 255
+/// The operand size that stands for an XMM register.
+pub const XMM: u8 = 16
+
+@derive(Copy, Eq, Show)
+pub struct Mem {
+    pub base: u8 = NO_REG
+    pub index: u8 = NO_REG
+    pub scale: u8 = 1
+    pub disp: i64 = 0
+    /// `disp` counts from the end of the instruction.
+    pub rip: bool = false
+    /// `f` or `g` for a segment override, else 0.
+    pub segment: u8 = 0
+    /// Bytes accessed, or 0 when the instruction only takes the address.
+    pub size: u8 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Operand {
+    None
+    /// A register by number. `high` marks `ah`, `ch`, `dh` and `bh`.
+    Reg { num: u8, size: u8, high: bool }
+    Mem(Mem)
+    Imm { value: i64, size: u8 }
+}
+
+/// Where control goes after an instruction.
+@derive(Copy, Eq, Show)
+pub enum Flow {
+    Next
+    Jump { target: u64 }
+    Branch { target: u64 }
+    Call { target: u64 }
+    JumpIndirect
+    CallIndirect
+    Return
+    Trap
+}
+
+@derive(Eq, Show)
+pub struct Insn {
+    pub rva: u64
+    pub len: u64
+    pub name: str
+    pub a: Operand
+    pub b: Operand
+    pub c: Operand
+    pub flow: Flow
+    pub known: bool
+}
+
+pub fn Insn.next(i: Insn) -> u64 { i.rva + i.len }
+
+/// The address a memory operand names when no register is involved.
+pub fn Insn.address(i: Insn, m: Mem) -> Option<u64> {
+    if !m.rip { return .None }
+    .Some((i.next().to_i64().wrapping_add(m.disp)).to_u64())
+}
+
+/// Decoding state: the read position and the prefixes seen.
+@derive(Copy)
+priv struct State {
+    pos: u64
+    rva: u64
+    start: u64
+    rex: u8 = 0
+    has_rex: bool = false
+    op16: bool = false
+    /// 0, or the last of `F2` and `F3`.
+    rep: u8 = 0
+    segment: u8 = 0
+    lock: bool = false
+    /// The bytes ran out.
+    short: bool = false
+}
+
+priv struct Body {
+    name: str
+    a: Operand = .None
+    b: Operand = .None
+    c: Operand = .None
+    flow: Flow = .Next
+}
+
+/// A decoded ModRM byte: the register field, and the register or memory it selects.
+@derive(Copy)
+priv struct ModRm {
+    reg: u8
+    rm: u8
+    is_reg: bool
+    mem: Mem
+}
+
+priv fn u8_next(code: [u8], mut s: State) -> u8 {
+    if s.pos >= code.len() { s.short = true; return 0 }
+    let v: u8 = code[s.pos]
+    s.pos += 1
+    v
+}
+
+/// A little-endian immediate of `size` bytes, sign-extended.
+priv fn imm_next(code: [u8], mut s: State, size: u8) -> i64 {
+    let n: u64 = size.to_u64()
+    if s.pos + n > code.len() { s.short = true; return 0 }
+    let v: u64 = 0
+    for i in 0..n { v |= code[s.pos + i].to_u64() << (i * 8) }
+    s.pos += n
+    match size {
+        1 => sign_extend(v, 8),
+        2 => sign_extend(v, 16),
+        4 => sign_extend(v, 32),
+        _ => v.to_i64(),
+    }
+}
+
+priv fn sign_extend(v: u64, bits: u64) -> i64 {
+    let sign: u64 = 1u64 << (bits - 1)
+    if (v & sign) != 0 { (v | (std.u64.MAX << bits)).to_i64() } else { v.to_i64() }
+}
+
+priv fn State.w(s: State) -> bool { (s.rex & 8) != 0 }
+
+/// The size of a `v` operand: 8 with REX.W, 2 with a 66 prefix, else 4.
+priv fn State.v(s: State) -> u8 { if s.w() { 8 } else if s.op16 { 2 } else { 4 } }
+
+/// An immediate that is never eight bytes long.
+priv fn State.z(s: State) -> u8 { if s.w() { 4 } else if s.op16 { 2 } else { 4 } }
+
+/// Like `v`, for `push`, `pop` and near branches, which are 64-bit without REX.W.
+priv fn State.stack(s: State) -> u8 { if s.op16 { 2 } else { 8 } }
+
+priv fn State.reg(s: State, num: u8, size: u8) -> Operand {
+    if size == 1 && !s.has_rex && num >= 4 && num < 8 {
+        return .Reg { num: num - 4, size: 1, high: true }
+    }
+    .Reg { num, size, high: false }
+}
+
+priv fn State.g(s: State, m: ModRm, size: u8) -> Operand { s.reg(m.reg, size) }
+
+priv fn State.e(s: State, m: ModRm, size: u8) -> Operand {
+    if m.is_reg { return s.reg(m.rm, size) }
+    .Mem(Mem { size, ..m.mem })
+}
+
+/// An XMM register, or memory of `size` bytes.
+priv fn State.x(s: State, m: ModRm, size: u8) -> Operand {
+    let _ = s
+    if m.is_reg { return xmm(m.rm) }
+    .Mem(Mem { size, ..m.mem })
+}
+
+priv fn xmm(num: u8) -> Operand { .Reg { num, size: XMM, high: false } }
+
+priv fn modrm_next(code: [u8], mut s: State) -> ModRm {
+    let byte: u8 = u8_next(code, mut s)
+    let mode: u8 = byte >> 6
+    let reg: u8 = ((byte >> 3) & 7) | ((s.rex & 4) << 1)
+    let low: u8 = byte & 7
+    let mem: Mem = Mem { segment: s.segment }
+    if mode == 3 { return ModRm { reg, rm: low | ((s.rex & 1) << 3), is_reg: true, mem } }
+    if low == 4 {
+        let sib: u8 = u8_next(code, mut s)
+        let index: u8 = ((sib >> 3) & 7) | ((s.rex & 2) << 2)
+        if index != 4 { mem.index = index; mem.scale = 1u8 << (sib >> 6) }
+        if (sib & 7) == 5 && mode == 0 {
+            mem.disp = imm_next(code, mut s, 4)
+        } else {
+            mem.base = (sib & 7) | ((s.rex & 1) << 3)
+        }
+    } else if low == 5 && mode == 0 {
+        mem.rip = true
+        mem.disp = imm_next(code, mut s, 4)
+    } else {
+        mem.base = low | ((s.rex & 1) << 3)
+    }
+    if mode == 1 { mem.disp = imm_next(code, mut s, 1) }
+    if mode == 2 { mem.disp = imm_next(code, mut s, 4) }
+    ModRm { reg, rm: 0, is_reg: false, mem }
+}
+
+priv fn branch_target(code: [u8], mut s: State, size: u8) -> u64 {
+    let rel: i64 = imm_next(code, mut s, size)
+    (s.rva + (s.pos - s.start)).to_i64().wrapping_add(rel).to_u64()
+}
+
+priv const CONDITIONS: [str; 16] = ["o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"]
+priv const ARITH: [str; 8] = ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"]
+priv const SHIFTS: [str; 8] = ["rol", "ror", "rcl", "rcr", "shl", "shr", "shl", "sar"]
+
+priv fn condition(op: u8) -> str { CONDITIONS[(op & 15).to_u64()].clone() }
+
+/// Decodes the instruction at `code[at]`, whose address is `rva`.
+pub fn decode(code: [u8], at: u64, rva: u64) -> Insn {
+    let s: State = State { pos: at, rva, start: at }
+    let body: Option<Body> = decode_body(code, mut s)
+    let len: u64 = s.pos - at
+    if !s.short && len <= 15 {
+        if move body is .Some(found) {
+            let Body { name, a, b, c, flow } = move found
+            return Insn { rva, len, name: move name, a, b, c, flow, known: true }
+        }
+    }
+    // Not decoded here. Its length still keeps the ones after it aligned.
+    let measured: u64 = (binfmt.decode_instruction(code, at)).len
+    Insn {
+        rva
+        len: if measured == 0 { 1 } else { measured }
+        name: "(unknown)"
+        a: .None
+        b: .None
+        c: .None
+        flow: .Next
+        known: false
+    }
+}
+
+priv fn decode_body(code: [u8], mut s: State) -> Option<Body> {
+    let op: u8 = 0
+    loop {
+        op = u8_next(code, mut s)
+        if s.short || s.pos - s.start > 14 { return .None }
+        if op >= 0x40 && op <= 0x4F { s.rex = op; s.has_rex = true; continue }
+        let prefix: bool = true
+        match op {
+            0x66 => s.op16 = true,
+            0xF2 => s.rep = 0xF2,
+            0xF3 => s.rep = 0xF3,
+            0xF0 => s.lock = true,
+            0x64 => s.segment = 'f',
+            0x65 => s.segment = 'g',
+            0x2E | 0x36 | 0x3E | 0x26 => {},
+            _ => prefix = false,
+        }
+        if !prefix { break }
+        // A REX byte counts only right before the opcode.
+        s.rex = 0
+        s.has_rex = false
+    }
+    let body: Option<Body> = if op == 0x0F { two_byte(code, mut s) } else { one_byte(code, mut s, op) }
+    if !s.lock { return move body }
+    let .Some(plain) = move body else { return .None }
+    let Body { name, a, b, c, flow } = move plain
+    .Some(Body { name: "lock $name", a, b, c, flow })
+}
+
+priv fn one_byte(code: [u8], mut s: State, op: u8) -> Option<Body> {
+    let v: u8 = s.v()
+    if op < 0x40 && (op & 7) < 6 {
+        let name: str = ARITH[(op >> 3).to_u64()].clone()
+        let size: u8 = if (op & 1) == 0 { 1 } else { v }
+        if (op & 7) >= 4 {
+            let imm: u8 = if size == 1 { 1 } else { s.z() }
+            return .Some(Body { name, a: s.reg(0, size), b: .Imm { value: imm_next(code, mut s, imm), size } })
+        }
+        let m = modrm_next(code, mut s)
+        if (op & 2) == 0 { return .Some(Body { name, a: s.e(m, size), b: s.g(m, size) }) }
+        return .Some(Body { name, a: s.g(m, size), b: s.e(m, size) })
+    }
+    if op >= 0x50 && op <= 0x5F {
+        let num: u8 = (op & 7) | ((s.rex & 1) << 3)
+        return .Some(Body { name: if op < 0x58 { "push" } else { "pop" }, a: s.reg(num, s.stack()) })
+    }
+    if op >= 0x70 && op <= 0x7F {
+        let target: u64 = branch_target(code, mut s, 1)
+        return .Some(Body { name: "j${condition(op)}", flow: .Branch { target } })
+    }
+    if op >= 0xB0 && op <= 0xBF {
+        let num: u8 = (op & 7) | ((s.rex & 1) << 3)
+        let size: u8 = if op < 0xB8 { 1 } else { v }
+        let value: i64 = imm_next(code, mut s, size)
+        return .Some(Body { name: if size == 8 { "movabs" } else { "mov" }, a: s.reg(num, size), b: .Imm { value, size } })
+    }
+    if op >= 0x91 && op <= 0x97 {
+        return .Some(Body { name: "xchg", a: s.reg((op & 7) | ((s.rex & 1) << 3), v), b: s.reg(0, v) })
+    }
+    match op {
+        0x63 => {
+            let m = modrm_next(code, mut s)
+            .Some(Body { name: "movsxd", a: s.g(m, v), b: s.e(m, 4) })
+        },
+        0x68 => .Some(Body { name: "push", a: .Imm { value: imm_next(code, mut s, s.z()), size: 8 } }),
+        0x6A => .Some(Body { name: "push", a: .Imm { value: imm_next(code, mut s, 1), size: 8 } }),
+        0x69 | 0x6B => {
+            let m = modrm_next(code, mut s)
+            let size: u8 = if op == 0x6B { 1 } else { s.z() }
+            .Some(Body { name: "imul", a: s.g(m, v), b: s.e(m, v), c: .Imm { value: imm_next(code, mut s, size), size: v } })
+        },
+        0x80 | 0x81 | 0x83 => {
+            let m = modrm_next(code, mut s)
+            let size: u8 = if op == 0x80 { 1 } else { v }
+            let imm: u8 = if op == 0x81 { s.z() } else { 1 }
+            .Some(Body {
+                name: ARITH[(m.reg & 7).to_u64()].clone()
+                a: s.e(m, size)
+                b: .Imm { value: imm_next(code, mut s, imm), size }
+            })
+        },
+        0x84 | 0x85 | 0x86 | 0x87 | 0x88 | 0x89 => {
+            let m = modrm_next(code, mut s)
+            let size: u8 = if (op & 1) == 0 { 1 } else { v }
+            let name: str = if op < 0x86 { "test" } else if op < 0x88 { "xchg" } else { "mov" }
+            .Some(Body { name, a: s.e(m, size), b: s.g(m, size) })
+        },
+        0x8A | 0x8B => {
+            let m = modrm_next(code, mut s)
+            let size: u8 = if op == 0x8A { 1 } else { v }
+            .Some(Body { name: "mov", a: s.g(m, size), b: s.e(m, size) })
+        },
+        0x8D => {
+            let m = modrm_next(code, mut s)
+            if m.is_reg { return .None }
+            .Some(Body { name: "lea", a: s.g(m, v), b: s.e(m, 0) })
+        },
+        0x8F => {
+            let m = modrm_next(code, mut s)
+            if (m.reg & 7) != 0 { return .None }
+            .Some(Body { name: "pop", a: s.e(m, s.stack()) })
+        },
+        0x90 => if s.rep == 0xF3 { .Some(Body { name: "pause" }) } else if (s.rex & 1) != 0 {
+            .Some(Body { name: "xchg", a: s.reg(8, v), b: s.reg(0, v) })
+        } else { .Some(Body { name: "nop" }) },
+        0x98 => .Some(Body { name: if v == 8 { "cdqe" } else if v == 2 { "cbw" } else { "cwde" } }),
+        0x99 => .Some(Body { name: if v == 8 { "cqo" } else if v == 2 { "cwd" } else { "cdq" } }),
+        0xA4 | 0xA5 | 0xA6 | 0xA7 | 0xAA | 0xAB | 0xAC | 0xAD | 0xAE | 0xAF => {
+            let base: str = match op & 0xFE { 0xA4 => "movs", 0xA6 => "cmps", 0xAA => "stos", 0xAC => "lods", _ => "scas" }
+            let compares: bool = (op & 0xFE) == 0xA6 || (op & 0xFE) == 0xAE
+            let size: u8 = if (op & 1) == 0 { 1 } else { v }
+            let unit: str = match size { 1 => "b", 2 => "w", 4 => "d", _ => "q" }
+            let rep: str = if s.rep == 0 { "" } else if s.rep == 0xF2 { "repne " } else if compares { "repe " } else { "rep " }
+            .Some(Body { name: "$rep$base$unit" })
+        },
+        0xA8 => .Some(Body { name: "test", a: s.reg(0, 1), b: .Imm { value: imm_next(code, mut s, 1), size: 1 } }),
+        0xA9 => .Some(Body { name: "test", a: s.reg(0, v), b: .Imm { value: imm_next(code, mut s, s.z()), size: v } }),
+        0xC0 | 0xC1 | 0xD0 | 0xD1 | 0xD2 | 0xD3 => {
+            let m = modrm_next(code, mut s)
+            let size: u8 = if (op & 1) == 0 { 1 } else { v }
+            let by: Operand = if op < 0xC2 {
+                .Imm { value: imm_next(code, mut s, 1) & 0xFF, size: 1 }
+            } else if op < 0xD2 {
+                .Imm { value: 1, size: 1 }
+            } else { .Reg { num: 1, size: 1, high: false } }
+            .Some(Body { name: SHIFTS[(m.reg & 7).to_u64()].clone(), a: s.e(m, size), b: by })
+        },
+        0xC2 => .Some(Body { name: "ret", a: .Imm { value: imm_next(code, mut s, 2) & 0xFFFF, size: 2 }, flow: .Return }),
+        0xC3 => .Some(Body { name: "ret", flow: .Return }),
+        0xC6 | 0xC7 => {
+            let m = modrm_next(code, mut s)
+            if (m.reg & 7) != 0 { return .None }
+            let size: u8 = if op == 0xC6 { 1 } else { v }
+            let imm: u8 = if op == 0xC6 { 1 } else { s.z() }
+            .Some(Body { name: "mov", a: s.e(m, size), b: .Imm { value: imm_next(code, mut s, imm), size } })
+        },
+        0xC9 => .Some(Body { name: "leave" }),
+        0xCC => .Some(Body { name: "int3", flow: .Trap }),
+        0xCD => {
+            let number: i64 = imm_next(code, mut s, 1) & 0xFF
+            // `int 0x29` is `__fastfail`, which does not return.
+            .Some(Body { name: "int", a: .Imm { value: number, size: 1 }, flow: if number == 0x29 { .Trap } else { .Next } })
+        },
+        0xE8 => .Some(Body { name: "call", flow: .Call { target: branch_target(code, mut s, 4) } }),
+        0xE9 => .Some(Body { name: "jmp", flow: .Jump { target: branch_target(code, mut s, 4) } }),
+        0xEB => .Some(Body { name: "jmp", flow: .Jump { target: branch_target(code, mut s, 1) } }),
+        0xF4 => .Some(Body { name: "hlt", flow: .Trap }),
+        0xF6 | 0xF7 => {
+            let m = modrm_next(code, mut s)
+            let size: u8 = if op == 0xF6 { 1 } else { v }
+            let a: Operand = s.e(m, size)
+            match m.reg & 7 {
+                0 | 1 => .Some(Body { name: "test", a, b: .Imm { value: imm_next(code, mut s, if size == 1 { 1 } else { s.z() }), size } }),
+                2 => .Some(Body { name: "not", a }),
+                3 => .Some(Body { name: "neg", a }),
+                4 => .Some(Body { name: "mul", a }),
+                5 => .Some(Body { name: "imul", a }),
+                6 => .Some(Body { name: "div", a }),
+                _ => .Some(Body { name: "idiv", a }),
+            }
+        },
+        0xFE | 0xFF => {
+            let m = modrm_next(code, mut s)
+            let size: u8 = if op == 0xFE { 1 } else { v }
+            match m.reg & 7 {
+                0 => .Some(Body { name: "inc", a: s.e(m, size) }),
+                1 => .Some(Body { name: "dec", a: s.e(m, size) }),
+                2 => if op == 0xFE { .None } else { .Some(Body { name: "call", a: s.e(m, 8), flow: .CallIndirect }) },
+                4 => if op == 0xFE { .None } else { .Some(Body { name: "jmp", a: s.e(m, 8), flow: .JumpIndirect }) },
+                6 => if op == 0xFE { .None } else { .Some(Body { name: "push", a: s.e(m, s.stack()) }) },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Which mandatory prefix an SSE opcode has: 0 for none, 1 for `66`, 2 for `F3`, 3 for `F2`.
+priv fn State.sse(s: State) -> u64 {
+    if s.rep == 0xF3 { 2 } else if s.rep == 0xF2 { 3 } else if s.op16 { 1 } else { 0 }
+}
+
+/// The name of a floating-point operation in its four forms, and the bytes it reads.
+priv fn float_form(stem: str, p: u64) -> (str, u8) {
+    match p {
+        0 => ("${stem}ps", 16),
+        1 => ("${stem}pd", 16),
+        2 => ("${stem}ss", 4),
+        _ => ("${stem}sd", 8),
+    }
+}
+
+/// SSE2 integer operations that all read `xmm, xmm/m128` behind a `66` prefix.
+priv fn packed_integer(op: u8) -> str {
+    match op {
+        0x60 => "punpcklbw", 0x61 => "punpcklwd", 0x62 => "punpckldq", 0x63 => "packsswb",
+        0x64 => "pcmpgtb", 0x65 => "pcmpgtw", 0x66 => "pcmpgtd", 0x67 => "packuswb",
+        0x68 => "punpckhbw", 0x69 => "punpckhwd", 0x6A => "punpckhdq", 0x6B => "packssdw",
+        0x6C => "punpcklqdq", 0x6D => "punpckhqdq",
+        0x74 => "pcmpeqb", 0x75 => "pcmpeqw", 0x76 => "pcmpeqd",
+        0xD1 => "psrlw", 0xD2 => "psrld", 0xD3 => "psrlq", 0xD4 => "paddq", 0xD5 => "pmullw",
+        0xDA => "pminub", 0xDB => "pand", 0xDE => "pmaxub", 0xDF => "pandn",
+        0xE1 => "psraw", 0xE2 => "psrad", 0xE4 => "pmulhuw", 0xE5 => "pmulhw",
+        0xEA => "pminsw", 0xEB => "por", 0xEE => "pmaxsw", 0xEF => "pxor",
+        0xF1 => "psllw", 0xF2 => "pslld", 0xF3 => "psllq", 0xF4 => "pmuludq", 0xF5 => "pmaddwd", 0xF6 => "psadbw",
+        0xF8 => "psubb", 0xF9 => "psubw", 0xFA => "psubd", 0xFB => "psubq",
+        0xFC => "paddb", 0xFD => "paddw", 0xFE => "paddd",
+        _ => "",
+    }
+}
+
+priv fn two_byte(code: [u8], mut s: State) -> Option<Body> {
+    let op: u8 = u8_next(code, mut s)
+    let v: u8 = s.v()
+    let p: u64 = s.sse()
+    if op >= 0x80 && op <= 0x8F {
+        let target: u64 = branch_target(code, mut s, 4)
+        return .Some(Body { name: "j${condition(op)}", flow: .Branch { target } })
+    }
+    if op >= 0xC8 && op <= 0xCF {
+        return .Some(Body { name: "bswap", a: s.reg((op & 7) | ((s.rex & 1) << 3), v) })
+    }
+    match op {
+        0x05 => return .Some(Body { name: "syscall" }),
+        0x0B => return .Some(Body { name: "ud2", flow: .Trap }),
+        0x31 => return .Some(Body { name: "rdtsc" }),
+        0xA2 => return .Some(Body { name: "cpuid" }),
+        // These have no ModRM byte, or belong to maps that are not decoded.
+        0x38 | 0x3A | 0x0F | 0x77 | 0x06 | 0x08 | 0x09 | 0x0E => return .None,
+        _ => {},
+    }
+    if op >= 0x30 && op <= 0x37 { return .None }
+    let m = modrm_next(code, mut s)
+    if op >= 0x40 && op <= 0x4F {
+        return .Some(Body { name: "cmov${condition(op)}", a: s.g(m, v), b: s.e(m, v) })
+    }
+    if op >= 0x90 && op <= 0x9F {
+        return .Some(Body { name: "set${condition(op)}", a: s.e(m, 1) })
+    }
+    let stem: str = match op {
+        0x51 => "sqrt", 0x58 => "add", 0x59 => "mul", 0x5C => "sub", 0x5D => "min", 0x5E => "div", 0x5F => "max", _ => "",
+    }
+    if stem.len() > 0 {
+        let (name, size) = float_form(stem, p)
+        return .Some(Body { name, a: xmm(m.reg), b: s.x(m, size) })
+    }
+    if p == 1 {
+        let name: str = packed_integer(op)
+        if name.len() > 0 { return .Some(Body { name, a: xmm(m.reg), b: s.x(m, 16) }) }
+    }
+    match op {
+        0x0D => if m.is_reg { .None } else {
+            .Some(Body { name: if (m.reg & 7) == 1 { "prefetchw" } else { "prefetch" }, a: s.e(m, 1) })
+        },
+        0x18 => {
+            if m.is_reg || (m.reg & 7) > 3 { return .None }
+            let name: str = match m.reg & 7 { 0 => "prefetchnta", 1 => "prefetcht0", 2 => "prefetcht1", _ => "prefetcht2" }
+            .Some(Body { name, a: s.e(m, 1) })
+        },
+        0x1F => .Some(Body { name: "nop", a: s.e(m, v) }),
+        0x10 | 0x11 => {
+            let (name, size): (str, u8) = match p { 0 => ("movups", 16), 1 => ("movupd", 16), 2 => ("movss", 4), _ => ("movsd", 8) }
+            if op == 0x10 { .Some(Body { name, a: xmm(m.reg), b: s.x(m, size) }) }
+            else { .Some(Body { name, a: s.x(m, size), b: xmm(m.reg) }) }
+        },
+        0x12 | 0x16 => {
+            if p > 1 || (p == 1 && m.is_reg) { return .None }
+            let low: bool = op == 0x12
+            let name: str = if m.is_reg { if low { "movhlps" } else { "movlhps" } }
+                else if p == 1 { if low { "movlpd" } else { "movhpd" } }
+                else if low { "movlps" } else { "movhps" }
+            .Some(Body { name, a: xmm(m.reg), b: s.x(m, 8) })
+        },
+        0x13 | 0x17 => {
+            if p > 1 || m.is_reg { return .None }
+            let low: bool = op == 0x13
+            let name: str = if p == 1 { if low { "movlpd" } else { "movhpd" } } else if low { "movlps" } else { "movhps" }
+            .Some(Body { name, a: s.x(m, 8), b: xmm(m.reg) })
+        },
+        0x14 | 0x15 | 0x54 | 0x55 | 0x56 | 0x57 => {
+            if p > 1 { return .None }
+            let stem: str = match op { 0x14 => "unpckl", 0x15 => "unpckh", 0x54 => "and", 0x55 => "andn", 0x56 => "or", _ => "xor" }
+            let (name, size) = float_form(stem, p)
+            .Some(Body { name, a: xmm(m.reg), b: s.x(m, size) })
+        },
+        0x28 | 0x29 | 0x2B => {
+            if p > 1 { return .None }
+            let (name, _) = float_form(if op == 0x2B { "movnt" } else { "mova" }, p)
+            if op == 0x28 { .Some(Body { name, a: xmm(m.reg), b: s.x(m, 16) }) }
+            else { .Some(Body { name, a: s.x(m, 16), b: xmm(m.reg) }) }
+        },
+        0x2A => {
+            if p < 2 { return .None }
+            let size: u8 = if s.w() { 8 } else { 4 }
+            .Some(Body { name: if p == 2 { "cvtsi2ss" } else { "cvtsi2sd" }, a: xmm(m.reg), b: s.e(m, size) })
+        },
+        0x2C | 0x2D => {
+            if p < 2 { return .None }
+            let t: str = if op == 0x2C { "t" } else { "" }
+            let (from, size): (str, u8) = if p == 2 { ("ss", 4) } else { ("sd", 8) }
+            .Some(Body { name: "cvt$t${from}2si", a: s.reg(m.reg, if s.w() { 8 } else { 4 }), b: s.x(m, size) })
+        },
+        0x2E | 0x2F => {
+            if p > 1 { return .None }
+            let u: str = if op == 0x2E { "u" } else { "" }
+            let (kind, size): (str, u8) = if p == 0 { ("ss", 4) } else { ("sd", 8) }
+            .Some(Body { name: "${u}comi$kind", a: xmm(m.reg), b: s.x(m, size) })
+        },
+        0x50 => {
+            if p > 1 || !m.is_reg { return .None }
+            .Some(Body { name: if p == 0 { "movmskps" } else { "movmskpd" }, a: s.reg(m.reg, 4), b: xmm(m.rm) })
+        },
+        0x52 | 0x53 => {
+            if p != 0 && p != 2 { return .None }
+            let (name, size) = float_form(if op == 0x52 { "rsqrt" } else { "rcp" }, p)
+            .Some(Body { name, a: xmm(m.reg), b: s.x(m, size) })
+        },
+        0x5A => {
+            let (name, size): (str, u8) = match p { 0 => ("cvtps2pd", 8), 1 => ("cvtpd2ps", 16), 2 => ("cvtss2sd", 4), _ => ("cvtsd2ss", 8) }
+            .Some(Body { name, a: xmm(m.reg), b: s.x(m, size) })
+        },
+        0x5B => {
+            if p == 3 { return .None }
+            let name: str = match p { 0 => "cvtdq2ps", 1 => "cvtps2dq", _ => "cvttps2dq" }
+            .Some(Body { name, a: xmm(m.reg), b: s.x(m, 16) })
+        },
+        0x6E | 0x7E => {
+            if op == 0x7E && p == 2 { return .Some(Body { name: "movq", a: xmm(m.reg), b: s.x(m, 8) }) }
+            if p != 1 { return .None }
+            let size: u8 = if s.w() { 8 } else { 4 }
+            let name: str = if s.w() { "movq" } else { "movd" }
+            if op == 0x6E { .Some(Body { name, a: xmm(m.reg), b: s.e(m, size) }) }
+            else { .Some(Body { name, a: s.e(m, size), b: xmm(m.reg) }) }
+        },
+        0x6F | 0x7F => {
+            if p != 1 && p != 2 { return .None }
+            let name: str = if p == 1 { "movdqa" } else { "movdqu" }
+            if op == 0x6F { .Some(Body { name, a: xmm(m.reg), b: s.x(m, 16) }) }
+            else { .Some(Body { name, a: s.x(m, 16), b: xmm(m.reg) }) }
+        },
+        0x70 => {
+            if p == 0 { return .None }
+            let name: str = match p { 1 => "pshufd", 2 => "pshufhw", _ => "pshuflw" }
+            let b: Operand = s.x(m, 16)
+            .Some(Body { name, a: xmm(m.reg), b, c: .Imm { value: imm_next(code, mut s, 1) & 0xFF, size: 1 } })
+        },
+        0x71 | 0x72 | 0x73 => {
+            if p != 1 || !m.is_reg { return .None }
+            let name: str = match (op, m.reg & 7) {
+                (0x71, 2) => "psrlw", (0x71, 4) => "psraw", (0x71, 6) => "psllw",
+                (0x72, 2) => "psrld", (0x72, 4) => "psrad", (0x72, 6) => "pslld",
+                (0x73, 2) => "psrlq", (0x73, 3) => "psrldq", (0x73, 6) => "psllq", (0x73, 7) => "pslldq",
+                _ => return .None,
+            }
+            .Some(Body { name, a: xmm(m.rm), b: .Imm { value: imm_next(code, mut s, 1) & 0xFF, size: 1 } })
+        },
+        0xA3 => .Some(Body { name: "bt", a: s.e(m, v), b: s.g(m, v) }),
+        0xAB => .Some(Body { name: "bts", a: s.e(m, v), b: s.g(m, v) }),
+        0xB3 => .Some(Body { name: "btr", a: s.e(m, v), b: s.g(m, v) }),
+        0xBB => .Some(Body { name: "btc", a: s.e(m, v), b: s.g(m, v) }),
+        0xBA => {
+            let name: str = match m.reg & 7 { 4 => "bt", 5 => "bts", 6 => "btr", 7 => "btc", _ => return .None }
+            .Some(Body { name, a: s.e(m, v), b: .Imm { value: imm_next(code, mut s, 1) & 0xFF, size: 1 } })
+        },
+        0xA4 | 0xAC | 0xA5 | 0xAD => {
+            let name: str = if op < 0xA8 { "shld" } else { "shrd" }
+            let by: Operand = if (op & 1) == 0 { .Imm { value: imm_next(code, mut s, 1) & 0xFF, size: 1 } } else { .Reg { num: 1, size: 1, high: false } }
+            .Some(Body { name, a: s.e(m, v), b: s.g(m, v), c: by })
+        },
+        0xAF => .Some(Body { name: "imul", a: s.g(m, v), b: s.e(m, v) }),
+        0xB0 | 0xB1 | 0xC0 | 0xC1 => {
+            let size: u8 = if (op & 1) == 0 { 1 } else { v }
+            .Some(Body { name: if op < 0xC0 { "cmpxchg" } else { "xadd" }, a: s.e(m, size), b: s.g(m, size) })
+        },
+        0xB6 | 0xB7 | 0xBE | 0xBF => {
+            let name: str = if op < 0xB8 { "movzx" } else { "movsx" }
+            .Some(Body { name, a: s.g(m, v), b: s.e(m, if (op & 1) == 0 { 1 } else { 2 }) })
+        },
+        0xB8 => if s.rep == 0xF3 { .Some(Body { name: "popcnt", a: s.g(m, v), b: s.e(m, v) }) } else { .None },
+        0xBC | 0xBD => {
+            let low: bool = op == 0xBC
+            let name: str = if s.rep == 0xF3 { if low { "tzcnt" } else { "lzcnt" } } else if low { "bsf" } else { "bsr" }
+            .Some(Body { name, a: s.g(m, v), b: s.e(m, v) })
+        },
+        0xC6 => {
+            if p > 1 { return .None }
+            let (name, size) = float_form("shuf", p)
+            let b: Operand = s.x(m, size)
+            .Some(Body { name, a: xmm(m.reg), b, c: .Imm { value: imm_next(code, mut s, 1) & 0xFF, size: 1 } })
+        },
+        0xD6 => if p == 1 { .Some(Body { name: "movq", a: s.x(m, 8), b: xmm(m.reg) }) } else { .None },
+        0xD7 => if p == 1 && m.is_reg { .Some(Body { name: "pmovmskb", a: s.reg(m.reg, 4), b: xmm(m.rm) }) } else { .None },
+        0xE6 => {
+            if p == 0 { return .None }
+            let (name, size): (str, u8) = match p { 1 => ("cvttpd2dq", 16), 2 => ("cvtdq2pd", 8), _ => ("cvtpd2dq", 16) }
+            .Some(Body { name, a: xmm(m.reg), b: s.x(m, size) })
+        },
+        0xE7 => if p == 1 && !m.is_reg { .Some(Body { name: "movntdq", a: s.x(m, 16), b: xmm(m.reg) }) } else { .None },
+        _ => .None,
+    }
+}
+
+priv const REG64: [str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+priv const REG32: [str; 8] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"]
+priv const REG16: [str; 8] = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"]
+priv const REG8: [str; 8] = ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil"]
+priv const REG8_HIGH: [str; 4] = ["ah", "ch", "dh", "bh"]
+
+pub fn reg_name(num: u8, size: u8, high: bool) -> str {
+    let n: u64 = num.to_u64()
+    if size == XMM { return "xmm$n" }
+    if high { return REG8_HIGH[n & 3].clone() }
+    if size == 8 { return REG64[n & 15].clone() }
+    if n >= 8 { return match size { 4 => "r${n}d", 2 => "r${n}w", _ => "r${n}b" } }
+    match size { 4 => REG32[n].clone(), 2 => REG16[n].clone(), _ => REG8[n].clone() }
+}
+
+/// Appends `v` the way Capstone does: decimal up to 9, then hexadecimal.
+pub fn push_number(mut out: str, v: u64) {
+    if v < 10 { out.push_u64(v) } else { out.push("0x"); out.push_hex_u64(v, 1) }
+}
+
+pub fn push_signed(mut out: str, v: i64) {
+    if v < 0 { out.push("-"); push_number(mut out, 0u64.wrapping_sub(v.to_u64())) } else { push_number(mut out, v.to_u64()) }
+}
+
+/// The bits of `v` that fit in `size` bytes.
+pub fn truncated(v: i64, size: u8) -> u64 {
+    if size >= 8 { return v.to_u64() }
+    v.to_u64() & ((1u64 << (size.to_u64() * 8)) - 1)
+}
+
+pub fn push_mem(mut out: str, m: Mem) {
+    if m.segment != 0 { out.push(if m.segment == 'f' { "fs:" } else { "gs:" }) }
+    out.push("[")
+    let first: bool = true
+    if m.rip { out.push("rip"); first = false }
+    if m.base != NO_REG { out.push(reg_name(m.base, 8, false)); first = false }
+    if m.index != NO_REG {
+        if !first { out.push(" + ") }
+        out.push(reg_name(m.index, 8, false))
+        if m.scale != 1 { out.push("*"); out.push_u64(m.scale.to_u64()) }
+        first = false
+    }
+    if first {
+        push_number(mut out, m.disp.to_u64())
+    } else if m.disp < 0 {
+        out.push(" - ")
+        push_number(mut out, 0u64.wrapping_sub(m.disp.to_u64()))
+    } else if m.disp > 0 {
+        out.push(" + ")
+        push_number(mut out, m.disp.to_u64())
+    }
+    out.push("]")
+}
+
+priv fn push_operand(mut out: str, o: Operand, unsigned: bool) {
+    match o {
+        .None => {},
+        .Reg { num, size, high } => out.push(reg_name(num, size, high)),
+        .Imm { value, size } => if unsigned { push_number(mut out, truncated(value, size)) } else { push_signed(mut out, value) },
+        .Mem(m) => {
+            let width: str = match m.size { 1 => "byte ptr ", 2 => "word ptr ", 4 => "dword ptr ", 8 => "qword ptr ", 16 => "xmmword ptr ", _ => "" }
+            out.push(width)
+            push_mem(mut out, m)
+        },
+    }
+}
+
+/// The instruction in Intel syntax, with branch targets as RVAs.
+pub fn Insn.text(i: Insn) -> str {
+    let out: str = i.name.clone()
+    match i.flow {
+        .Jump { target } | .Branch { target } | .Call { target } => {
+            out.push(" ")
+            push_number(mut out, target)
+            return out
+        },
+        _ => {},
+    }
+    let unsigned: bool = i.name == "and" || i.name == "or" || i.name == "xor" || i.name == "test" || i.name.starts_with("mov")
+    if i.a is .None { return out }
+    out.push(" ")
+    push_operand(mut out, i.a, unsigned)
+    if i.b is .None { return out }
+    out.push(", ")
+    push_operand(mut out, i.b, unsigned)
+    if i.c is .None { return out }
+    out.push(", ")
+    push_operand(mut out, i.c, unsigned)
+    out
+}
