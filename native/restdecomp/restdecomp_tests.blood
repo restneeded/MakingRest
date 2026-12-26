@@ -4389,6 +4389,62 @@ test "packed SSE arithmetic in a 32-bit x86 file, and a value in an xmm register
     }
 }
 
+test "a branch on ucomiss or comiss in a 32-bit x86 file is an if with an else, and holds for a NaN as the code does" {
+    let conditions: [(str, str); 8] = [
+        ("76", "param_1 > param_2"), ("72", "param_1 >= param_2"), ("74", "param_1 < param_2 || param_1 > param_2"),
+        ("77", "!(param_1 > param_2)"), ("73", "!(param_1 >= param_2)"), ("75", "!(param_1 < param_2 || param_1 > param_2)"),
+        ("7a", "!isunordered(param_1, param_2)"), ("7b", "isunordered(param_1, param_2)"),
+    ]
+    for compare in ["0f2e", "0f2f"] {
+        for c in conditions {
+            // movss xmm1, [esp + 4]; ucomiss or comiss xmm1, [esp + 8]; mov ecx, [esp + 12], which keeps the flags; jbe 0x1017, or another branch;
+            // fld dword ptr [esp + 4]; fstp dword ptr [ecx]; jmp 0x101d; 0x1017: fld dword ptr [esp + 8]; fstp dword ptr [ecx]; 0x101d: ret
+            assert c_x86("f30f104c2404 ${compare}4c2408 8b4c240c ${c.0}08 d9442404 d919 eb06 d9442408 d919 c3")?
+                == "void Max(float param_1, float param_2, float* param_3) {\n    if (${c.1}) {\n        *param_3 = param_1;\n    } else {\n        *param_3 = param_2;\n    }\n}\n"
+        }
+        // movss xmm0, [esp + 4]; ucomiss or comiss xmm0, [esp + 8]; jp 0x101b; jbe 0x1015; mov eax, 1; ret; 0x1015: mov eax, 2; ret;
+        // 0x101b: mov eax, 3; ret, where the second branch is on the same flags
+        assert c_x86("f30f10442404 ${compare}442408 7a0e 7606 b801000000 c3 b802000000 c3 b803000000 c3")?
+            == "int Max(float param_1, float param_2) {\n    if (!isunordered(param_1, param_2)) {\n        if (param_1 > param_2) {\n            return 1;\n        }\n        return 2;\n    }\n    return 3;\n}\n"
+    }
+}
+
+test "a loop on ucomisd or comisd in a 32-bit x86 file is a while or a do, and ends for a NaN as the code does" {
+    // mov [esp + 8], eax; fild dword ptr [esp + 8]; fstp qword ptr [esp]; movsd xmm0, [esp]; ucomisd or comisd xmm0, [esp + 16]
+    let load = "89442408 db442408 dd1c24 f20f100424 66"
+    for compare in ["0f2e442410", "0f2f442410"] {
+        for c in [("73", "!((double)var_1 >= param_1)"), ("76", "(double)var_1 > param_1"), ("7a", "!isunordered((double)var_1, param_1)")] {
+            // sub esp, 12; xor eax, eax; 0x1005: the above; jae 0x1020, or another branch; inc eax; jmp 0x1005; 0x1020: add esp, 12; ret
+            assert c_x86("83ec0c 33c0 $load$compare ${c.0}03 40 ebe5 83c40c c3")?
+                == "int Max(double param_1) {\n    int var_1;\n\n    var_1 = 0;\n    while (${c.1}) {\n        var_1 = var_1 + 1;\n    }\n    return var_1;\n}\n"
+        }
+        for c in [("72", "!(var_2 >= param_1)"), ("77", "var_2 > param_1"), ("7b", "!isunordered(var_2, param_1)")] {
+            // sub esp, 12; xor eax, eax; 0x1005: inc eax; the above; jb 0x1005, or another branch; add esp, 12; ret
+            assert c_x86("83ec0c 33c0 40 $load$compare ${c.0}e7 83c40c c3")?
+                == "int Max(double param_1) {\n    int var_1;\n    double var_2;\n\n    var_1 = 0;\n    do {\n        var_2 = (double)(var_1 + 1);\n        var_1 = var_1 + 1;\n    } while (${c.1});\n    return var_1;\n}\n"
+        }
+    }
+}
+
+test "a branch on stale flags after comiss in a 32-bit x86 file, and a comparison of an xmm register that is not known, are refused" {
+    let rows: [(str, str); 6] = [
+        // mov eax, [esp + 12]; movss xmm0, [esp + 4]; comiss xmm0, [esp + 8]; imul eax, eax, or add eax, eax; ja to the ret; inc eax; ret
+        ("8b44240c f30f10442404 0f2f442408 0fafc0 7701 40 c3", "a branch that is not on a `cmp` or `test` of numbers at rva 0x1012"),
+        ("8b44240c f30f10442404 0f2f442408 03c0 7701 40 c3", "`ja` on the result of arithmetic at rva 0x1011"),
+        // movss xmm0, [esp + 4]; comiss xmm0, [esp + 8]; jl, which reads the sign and overflow flags; ret; ret
+        ("f30f10442404 0f2f442408 7c01 c3 c3", "`jl` on a comparison of a `double` or `float` at rva 0x100b"),
+        // comiss xmm0, [esp + 4]; ret
+        ("0f2f442404 c3", "`comiss` of an unknown `xmm` register at rva 0x1000"),
+        // movss xmm0, [esp + 4]; ucomisd xmm0, xmm0; ret
+        ("f30f10442404 660f2ec0 c3", "`ucomisd` of an `xmm` register with another type at rva 0x1006"),
+        // movss xmm0, [esp + 4]; comiss xmm0, [esp + 8]; ja to the ret; ucomiss xmm0, [esp + 8]; ret
+        ("f30f10442404 0f2f442408 7705 0f2e442408 c3", "`ucomiss` of an unknown `xmm` register at rva 0x100d"),
+    ]
+    for r in rows {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "a read-only double is a literal argument of pow in a 32-bit x86 file, by a jump or through its slot" {
     // push ebp; mov ebp, esp; sub esp, 8; fld [0x10002360]; fstp [esp]; sub esp, 8; fld [ebp + 8]; fstp [esp];
     // call 0x1060 or call [0x10002210]; add esp, 16; pop ebp; ret
