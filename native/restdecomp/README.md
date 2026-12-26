@@ -2,7 +2,7 @@
 
 Reads Windows x64 binaries without a project or an analysis pass: tables, strings, assembly,
 references, call graphs and pseudocode with structured control flow. MakingRest's `re_*` tools use it first for x64
-code, and for what it reads of x86. Of 32-bit x86 files it reads the tables and strings, lists instructions, and finds references, the functions that are exported or called directly, and the direct calls they make. It is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language, so the
+code, and for what it reads of x86. Of 32-bit x86 files it reads the tables and strings, lists instructions, and finds references, the functions that are exported or called directly, and the direct calls they make. It makes pseudocode of the simplest ones. It is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language, so the
 toolchain is pinned to 0.0.23.
 
 Ghidra still makes the pseudocode of other files, and finds names in C++ and game engines. [PLAN.md](PLAN.md) lists what has to land before Ghidra
@@ -184,7 +184,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
 
 - AVX-512, x87 and MMX instructions have a length but no name here. MakingRest fills those in from
   Capstone. They were 18 of 288,000 instructions in the five binaries checked.
-- Only `exports`, `imports`, `strings`, `functions`, `find`, `xrefs`, `locate`, `disasm` and `graph` with
+- Only `exports`, `imports`, `strings`, `functions`, `function`, `find`, `xrefs`, `locate`, `disasm` and `graph` with
   `callees` read 32-bit x86 binaries. Every other command refuses them. A graph there has only direct
   calls: none through a register, a vtable or an import's slot, and no tail calls. Functions there start at exports and at the
   targets of direct calls. One that is only reached through a pointer or a jump is not known, and
@@ -192,4 +192,8 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   past it, it can count as part of that one. `find` gives no vtables there. An
   x87 or MMX instruction that uses an address has the kind `address`. In a file without a relocation
   table, a number equal to an address counts as a reference to it.
+- `function` reads a 32-bit x86 function only when it is straight code on 32-bit numbers in registers and
+  its own stack slots. The C has the result, not the steps. A parameter, a call, a branch, other memory
+  or any other instruction makes it fail with the reason and the address. `re_decompile` does not use
+  it yet, and leaves pseudocode of 32-bit code to Ghidra.
 - Encrypted code, such as a Steam-wrapped `.text` section, decodes as nonsense without a warning.

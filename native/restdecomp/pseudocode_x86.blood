@@ -1,0 +1,223 @@
+/// Pseudocode for the simplest 32-bit x86 functions: straight code that works on numbers in registers
+/// and in its own stack slots, and returns. What it computes is known here, so the C is its result.
+/// Anything else, such as a parameter, a call or a branch, is refused by name and never guessed.
+namespace restdecomp
+
+priv const LOW_32: u64 = 0xFFFF_FFFF
+priv const EAX: u64 = 0
+priv const ESP: u64 = 4
+
+/// What a register or a stack slot holds.
+@derive(Copy, Eq)
+priv enum Held {
+    Number(u64)
+    /// What this register held when the function started.
+    Entry(u64)
+    /// The address of the stack at this distance from the return address.
+    Stack(i64)
+}
+
+priv struct Machine {
+    /// By register number.
+    regs: Vec<Held>
+    /// By distance from the return address, always a multiple of 4.
+    slots: Map<i64, Held>
+    /// The instruction being read.
+    rva: u64
+}
+
+priv fn Machine.refuse(m: Machine, what: str) -> BadImage {
+    BadImage { reason: "no pseudocode for this 32-bit x86 function: $what at rva 0x${std.text.fmt_hex_u64(m.rva, 1)} is not supported" }
+}
+
+/// The address a memory operand names, as a register would hold it.
+priv fn Machine.address(m: Machine, at: Mem) -> Held fails { BadImage } {
+    if at.segment != 0 || at.base_size == 2 { fail m.refuse("this kind of address") }
+    let sum: Held = .Number(truncated(at.disp, 4))
+    if at.index != NO_REG {
+        let .Number(n) = m.regs[at.index.to_u64()] else { fail m.refuse("an address from an unknown value") }
+        sum = m.add(sum, .Number((n * at.scale.to_u64()) & LOW_32))?
+    }
+    if at.base != NO_REG { sum = m.add(m.regs[at.base.to_u64()], sum)? }
+    sum
+}
+
+priv fn Machine.add(m: Machine, x: Held, y: Held) -> Held fails { BadImage } {
+    if x is .Number(a) {
+        if y is .Number(b) { return .Number((a + b) & LOW_32) }
+        if y is .Stack(at) { return .Stack(at + fit(a.to_i64(), 4)) }
+    }
+    if x is .Stack(at) { if y is .Number(b) { return .Stack(at + fit(b.to_i64(), 4)) } }
+    fail m.refuse("arithmetic on an unknown value")
+}
+
+/// The slot a memory operand names. Only those the function made itself count.
+priv fn Machine.slot(m: Machine, at: Mem) -> i64 fails { BadImage } {
+    if at.size != 4 { fail m.refuse("a memory access that is not 4 bytes") }
+    let .Stack(slot) = m.address(at)? else { fail m.refuse("memory outside the stack") }
+    if slot >= 4 { fail m.refuse("a parameter") }
+    let .Stack(top) = m.regs[ESP] else { fail m.refuse("an unknown stack pointer") }
+    if slot >= 0 || slot < top || slot % 4 != 0 { fail m.refuse("this stack slot") }
+    slot
+}
+
+priv fn Machine.read(m: Machine, o: Operand) -> Held fails { BadImage } {
+    match o {
+        .Reg { num, size, .. } => {
+            if size != 4 { fail m.refuse("a register that is not 32 bits") }
+            m.regs[num.to_u64()]
+        },
+        .Imm { value, .. } => .Number(truncated(value, 4)),
+        .Mem(at) => {
+            let .Some(held) = m.slots.get_cloned(m.slot(at)?) else { fail m.refuse("a stack slot without a value") }
+            held
+        },
+        .None => fail m.refuse("this instruction"),
+    }
+}
+
+priv fn Machine.number(m: Machine, o: Operand) -> u64 fails { BadImage } {
+    let .Number(n) = m.read(o)? else { fail m.refuse("arithmetic on an unknown value") }
+    n
+}
+
+priv fn Machine.write(mut m: Machine, o: Operand, held: Held) fails { BadImage } {
+    match o {
+        .Reg { num, size, .. } => {
+            if size != 4 { fail m.refuse("a register that is not 32 bits") }
+            m.regs[num.to_u64()] = held
+        },
+        .Mem(at) => {
+            let slot: i64 = m.slot(at)?
+            m.slots.insert(slot, held)
+        },
+        _ => fail m.refuse("this instruction"),
+    }
+}
+
+/// Moves the stack pointer by `by`, and gives where it was.
+priv fn Machine.shift(mut m: Machine, by: i64) -> i64 fails { BadImage } {
+    let .Stack(top) = m.regs[ESP] else { fail m.refuse("an unknown stack pointer") }
+    m.regs[ESP] = .Stack(top + by)
+    top
+}
+
+priv fn Machine.pop(mut m: Machine, to: Operand) fails { BadImage } {
+    if !(to is .Reg { .. }) { fail m.refuse("a pop into memory") }
+    let held: Held = m.read(.Mem(Mem { base: 4, base_size: 4, size: 4 }))?
+    let _ = m.shift(4)?
+    m.write(to, held)?
+}
+
+/// How far `shl`, `shr` and `sar` move: a number, or `cl`.
+priv fn Machine.count(m: Machine, o: Operand) -> u64 fails { BadImage } {
+    if o is .Imm { value, .. } { return truncated(value, 1) & 31 }
+    let .Number(n) = m.regs[1] else { fail m.refuse("a shift by an unknown value") }
+    n & 31
+}
+
+priv fn Machine.step(mut m: Machine, i: Insn) fails { BadImage } {
+    if !i.known { fail m.refuse("an instruction that is not named") }
+    match i.flow {
+        .Next => {},
+        .Call { .. } | .CallIndirect => fail m.refuse("a call"),
+        .Branch { .. } => fail m.refuse("a branch"),
+        .Jump { .. } | .JumpIndirect => fail m.refuse("a jump"),
+        _ => fail m.refuse("`${i.name}`"),
+    }
+    // The usual way to write 0, whatever the register held.
+    let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
+    if clears { return m.write(i.a, .Number(0))? }
+    match i.name {
+        "nop" => {},
+        "mov" => m.write(i.a, m.read(i.b)?)?,
+        "lea" => {
+            let .Mem(at) = i.b else { fail m.refuse("`lea`") }
+            m.write(i.a, m.address(at)?)?
+        },
+        "push" => {
+            let held: Held = m.read(i.a)?
+            let _ = m.shift(-4)?
+            m.write(.Mem(Mem { base: 4, base_size: 4, size: 4 }), held)?
+        },
+        "pop" => m.pop(i.a)?,
+        "leave" => {
+            m.regs[ESP] = m.regs[5]
+            m.pop(.Reg { num: 5, size: 4, high: false })?
+        },
+        "add" => m.write(i.a, m.add(m.read(i.a)?, m.read(i.b)?)?)?,
+        "sub" => {
+            let by: u64 = m.number(i.b)?
+            m.write(i.a, m.add(m.read(i.a)?, .Number(0u64.wrapping_sub(by) & LOW_32))?)?
+        },
+        "inc" => m.write(i.a, m.add(m.read(i.a)?, .Number(1))?)?,
+        "dec" => m.write(i.a, m.add(m.read(i.a)?, .Number(LOW_32))?)?,
+        "and" => m.write(i.a, .Number(m.number(i.a)? & m.number(i.b)?))?,
+        "or" => m.write(i.a, .Number(m.number(i.a)? | m.number(i.b)?))?,
+        "xor" => m.write(i.a, .Number(m.number(i.a)? ^ m.number(i.b)?))?,
+        "neg" => m.write(i.a, .Number(0u64.wrapping_sub(m.number(i.a)?) & LOW_32))?,
+        "not" => m.write(i.a, .Number(m.number(i.a)? ^ LOW_32))?,
+        // The form with one operand also writes edx.
+        "imul" if !(i.b is .None) => {
+            let by: u64 = m.number(if i.c is .None { i.a } else { i.c })?
+            m.write(i.a, .Number(m.number(i.b)?.wrapping_mul(by) & LOW_32))?
+        },
+        "shl" => m.write(i.a, .Number((m.number(i.a)? << m.count(i.b)?) & LOW_32))?,
+        "shr" => m.write(i.a, .Number(m.number(i.a)? >> m.count(i.b)?))?,
+        "sar" => m.write(i.a, .Number(truncated(fit(m.number(i.a)?.to_i64(), 4) >> m.count(i.b)?.to_i64(), 4)))?,
+        _ => fail m.refuse("`${i.name}`"),
+    }
+}
+
+/// The C of the function, once its last instruction returned.
+priv fn Machine.result(m: Machine, name: str, last: Insn) -> str fails { BadImage } {
+    if last.a is .Imm { value, .. } { if value != 0 { fail m.refuse("a return that removes parameters") } }
+    if m.regs[ESP] != .Stack(0) { fail m.refuse("a return with an unbalanced stack") }
+    // ebx, ebp, esi and edi belong to the caller.
+    for r in [3u64, 5, 6, 7] { if m.regs[r] != .Entry(r) { fail m.refuse("a return with a changed ${reg_name(r.to_u8(), 4, false)}") } }
+    match m.regs[EAX] {
+        .Number(n) => "int $name(void) {\n    return ${fit(n.to_i64(), 4)};\n}\n",
+        .Entry(r) if r == EAX => "void $name(void) {\n}\n",
+        .Entry(_) => fail m.refuse("a return of an unknown value"),
+        .Stack(_) => fail m.refuse("a return of a stack address"),
+    }
+}
+
+/// The known function of a 32-bit x86 image that holds `rva`, when it is simple enough for pseudocode.
+/// `base` is added to the branch targets in its listing.
+pub fn analyze_x86(image: view Image, rva: u64, base: u64) -> Function fails { BadImage, NoFunction } {
+    let starts: Vec<FunctionStart> = function_starts(image)
+    let .Some((index, span)) = holder_x86(image, starts, rva) else {
+        fail BadImage { reason: "no known function at rva 0x${std.text.fmt_hex_u64(rva, 1)}" }
+    }
+    let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { fail NoFunction { rva } }
+    let name: str = starts[index].name.clone()
+    let m: Machine = Machine { regs: [], slots: Map.new(), rva: span.start }
+    for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
+    let text: Option<str> = .None
+    let at: u64 = code.start
+    while at < code.end && text is .None {
+        let i = decode_x86(image.bytes[..code.end], at, span.start + (at - code.start))
+        m.rva = i.rva
+        at += i.len
+        if i.known && i.flow is .Return { text = .Some(m.result(name, i)?) } else { m.step(i)? }
+    }
+    let .Some(pseudo_c) = move text else { fail m.refuse("code that does not return") }
+    let lines: Vec<Line> = listing(image.bytes, image.pe, span.start, span.end - span.start, base)?
+    Function {
+        name
+        entry_rva: span.start
+        end_rva: span.end
+        bounds: "scan"
+        instruction_count: lines.len()
+        unknown_count: 0
+        switch_targets: []
+        unresolved_switch: false
+        callees: []
+        callee_names: []
+        calls: []
+        strings: []
+        pseudo_c
+        disassembly: lines
+    }
+}

@@ -22,9 +22,10 @@ priv const USAGE: str = """
 
     AT is an RVA, in decimal or in hexadecimal after 0x, an exported name, or an imported one.
     It can be anywhere in a function. Output is JSON.
-    Of 32-bit x86 files, only exports, imports, strings, functions, find, xrefs, locate, disasm and
+    Of 32-bit x86 files, only exports, imports, strings, functions, function, find, xrefs, locate, disasm and
     graph with callees read. There only functions that are exported or called directly are known, and
-    a graph has only direct calls.
+    a graph has only direct calls. function reads the simplest of them: numbers in registers and on
+    the stack, without parameters, calls or branches.
 
       --limit N     most results
       --depth N     levels of a graph, 1 when not given
@@ -188,7 +189,7 @@ priv fn disassemble(bytes: [u8], rest: [str], va: bool) -> str fails { BadImage,
 priv fn read_file(command: str, bytes: [u8], rest: [str], asked: Request) -> str fails { BadImage, NoFunction, NoName, Usage } {
     if command == "disasm" { return disassemble(bytes, rest, asked.va)? }
     let both: bool = command == "exports" || command == "imports" || command == "strings" || command == "find" || command == "xrefs"
-        || command == "locate" || command == "functions" || (command == "graph" && rest.len() > 1 && rest[1] == "callees")
+        || command == "locate" || command == "functions" || command == "function" || (command == "graph" && rest.len() > 1 && rest[1] == "callees")
     let pe = if both { open_code(bytes)? } else { open_image(bytes)? }
     match command {
         "info" => return std.json.encode(info_of(bytes, pe)),
@@ -247,7 +248,7 @@ priv fn read_file(command: str, bytes: [u8], rest: [str], asked: Request) -> str
         },
         "function" | "report" => {
             let functions: Vec<Function> = []
-            functions.push(analyze(bytes, image.pe, image.names, at[0], base)?)
+            functions.push(if is_x86(image.pe) { analyze_x86(image, at[0], base)? } else { analyze(bytes, image.pe, image.names, at[0], base)? })
             if command == "function" { return std.json.encode(FunctionList { functions }) }
             std.json.encode(Report {
                 info: info_of(bytes, image.pe)

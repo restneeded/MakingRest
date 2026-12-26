@@ -265,8 +265,8 @@ test "commands read a 32-bit x86 file unless they need its functions" {
     assert ran(image, ["find", "hello"]) == "{\"matches\":[{\"kind\":\"string\",\"rva\":8960,\"text\":\"hello engine\"}],\"refs\":[],\"more\":false}"
     assert ran(image, ["disasm", "Max", "1"]).contains("push ebp")
     assert ran(image, ["disasm", "Min", "1"]) == "no Min"
-    let refused: str = "a 32-bit x86 image, of which only exports, imports, strings, functions, find, xrefs, locate, graph callees and disasm can read"
-    for command in ["function", "report", "interfaces", "info"] { assert ran(image, [command.clone(), "Max"]) == refused }
+    let refused: str = "a 32-bit x86 image, of which only exports, imports, strings, functions, function, find, xrefs, locate, graph callees and disasm can read"
+    for command in ["report", "interfaces", "info"] { assert ran(image, [command.clone(), "Max"]) == refused }
     assert ran(image, ["graph", "Max", "callers"]) == refused
 }
 
@@ -2594,6 +2594,63 @@ test "a call graph of a 32-bit x86 file follows direct calls, and no indirect on
     assert ran(image, ["graph", "Max", "callees", "0x1060"]).contains("\"found\":true")
     // The function that is only called through a register is not known.
     assert ran(image, ["graph", "0x1080", "callees"]) == "no known function at rva 0x1080"
+}
+
+/// `sample_x86` with `code` as `Max`.
+priv fn coded_x86(code: str) -> Vec<u8> {
+    let image: Vec<u8> = sample_x86()
+    let filler: Vec<u8> = Vec.filled(0x200, 0xCCu8)
+    put(mut image, 0x1000, filler)
+    put(mut image, 0x1000, bytes_of(code))
+    image
+}
+
+/// The pseudocode of `Max` in `coded_x86`.
+priv fn c_x86(code: str) -> str fails { BadImage, NoFunction } {
+    let image = coded_x86(code)
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    analyze_x86(whole, 0x1000, 0)?.pseudo_c.clone()
+}
+
+test "simple functions of a 32-bit x86 file have pseudocode" {
+    // mov eax, 42; ret
+    assert c_x86("b82a000000 c3")? == "int Max(void) {\n    return 42;\n}\n"
+    // push ebp; mov ebp, esp; sub esp, 8; mov [ebp - 4], 6; mov [ebp - 8], 7; mov eax, [ebp - 4];
+    // imul eax, [ebp - 8]; add eax, 3; sub eax, 50; leave; ret
+    let sums = "55 8bec 83ec08 c745fc06000000 c745f807000000 8b45fc 0faf45f8 83c003 83e832 c9 c3"
+    assert c_x86(sums)? == "int Max(void) {\n    return -5;\n}\n"
+    // push esi; xor eax, eax; mov esi, 5; lea eax, [esi + esi*2 + 1]; shl eax, 2; dec eax; pop esi; ret
+    assert c_x86("56 33c0 be05000000 8d447601 c1e002 48 5e c3")? == "int Max(void) {\n    return 63;\n}\n"
+    // mov eax, -16; sar eax, 2; neg eax; ret
+    assert c_x86("b8f0ffffff c1f802 f7d8 c3")? == "int Max(void) {\n    return 4;\n}\n"
+    assert c_x86("c3")? == "void Max(void) {\n}\n"
+    let out: str = ran(coded_x86("b82a000000 c3"), ["function", "Max"])
+    assert out.contains("\"name\":\"Max\",\"entry_rva\":4096,\"end_rva\":4102,\"bounds\":\"scan\",\"instruction_count\":2")
+    assert out.contains("return 42;") && out.contains("\"text\":\"mov eax, 0x2a\"")
+}
+
+test "a 32-bit x86 function that is not simple is refused with the reason" {
+    let refused: [(str, str); 7] = [
+        // call 0x1040; ret
+        ("e83b000000 c3", "a call at rva 0x1000"),
+        // xor eax, eax; je 0x1005; inc eax; ret
+        ("33c0 7401 40 c3", "a branch at rva 0x1002"),
+        // mov eax, [esp + 4]; ret
+        ("8b442404 c3", "a parameter at rva 0x1000"),
+        // mov eax, [0x10002100]; ret
+        ("a100210010 c3", "memory outside the stack at rva 0x1000"),
+        // mov eax, ecx; ret
+        ("8bc1 c3", "a return of an unknown value at rva 0x1002"),
+        // push ecx; mov [esp], 1; lea eax, [esp]; pop ecx; ret
+        ("51 c7042401000000 8d0424 59 c3", "a return of a stack address at rva 0x100c"),
+        // fld1; ret
+        ("d9e8 c3", "an instruction that is not named at rva 0x1000"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+    assert ran(called_x86(), ["function", "0x1086"]) == "no known function at rva 0x1086"
 }
 
 test "an address inside a function has its branches and switches as references" {
