@@ -12,7 +12,7 @@
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
 /// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
-/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `fxch` swaps two x87 registers and `fstp st(0)` drops the top one, both without any C. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fxtract` is `logb` or `logbf`, with the mantissa on top, which is made with `scalbn` and `ilogb`, or `scalbnf` and `ilogbf`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. What its two sides leave different is a variable after it.
+/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `ftst` is `fcom` with 0, and `je` and `jne` after `fxam` are `==` and `!=` with 0. `fxch` swaps two x87 registers and `fstp st(0)` drops the top one, both without any C. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fxtract` is `logb` or `logbf`, with the mantissa on top, which is made with `scalbn` and `ilogb`, or `scalbnf` and `ilogbf`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. Anything
@@ -77,7 +77,8 @@ priv enum Held {
     /// What is in `eax` after a call that returns nothing, or after `sahf` used the x87 status word there. It is no
     /// result, also not of this function.
     Nothing
-    /// The x87 status word that `fnstsw ax` stored after `fcom`, `fcomp`, `fcompp`, their `fucom` forms, `ficom` or `ficomp` compared these two, as indexes in `exprs`.
+    /// The x87 status word that `fnstsw ax` stored after `fcom`, `fcomp`, `fcompp`, their `fucom` forms, `ficom`, `ficomp` or `ftst` compared these two, as indexes in `exprs`.
+    /// After `fxam` of `x`, `y` is `NONE`.
     Status { x: u64, y: u64 }
     /// The x87 control word in the low 2 bytes: the one the function started with, or when `cuts`, that with truncation set.
     Control { cuts: bool }
@@ -122,6 +123,7 @@ priv enum Flags {
     /// overflow flags also depend on what it was made from.
     Result { x: Held }
     /// An x87 comparison of two `double` or two `float`, as indexes in `exprs`, once `sahf` moved it to the flags, or `fcomi` and the like put it there.
+    /// When `y` is `NONE`, it is the class that `fxam` gave `x` instead.
     Real { x: u64, y: u64 }
     /// Anything else.
     Other
@@ -210,7 +212,7 @@ priv struct Machine {
     top: u64
     /// Those in the x87 registers below it, with `ST(1)` last. No block ends and no call is made with any.
     below: Vec<u64>
-    /// What `fcom`, `fcomp`, `fcompp`, their `fucom` forms, `ficom` or `ficomp` compared, as indexes in `exprs`, as long as the x87 status word is known to have it.
+    /// What `fcom`, `fcomp`, `fcompp`, their `fucom` forms, `ficom`, `ficomp` or `ftst` compared, as indexes in `exprs`, or what `fxam` read and `NONE`, as long as the x87 status word is known to have it.
     status: Option<(u64, u64)>
     /// The x87 control words that this block stored on the stack, by distance from the return address. Any other write there loses them.
     words: Map<i64, Held>
@@ -1000,6 +1002,16 @@ priv fn Machine.compare_registers(mut m: Machine, name: str, num: u8) fails { Ba
     if name is "fcompp" | "fucompp" { m.pop_top() }
 }
 
+/// `ftst`, which is `fcom` of `ST(0)` with 0, or `fxam`, which puts the class of `ST(0)` in the status word. Neither pops.
+priv fn Machine.examine(mut m: Machine, name: str) fails { BadImage } {
+    if m.top == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
+    // The x87 stack does not round a computed `float`, which could make it 0.
+    let x: u64 = if m.exprs[m.top].made is .None { m.top } else { m.widened(m.top)? }
+    if name == "fxam" { m.status = .Some((x, NONE)); return }
+    m.exprs.push(Expr { text: "0.0", level: ATOM, either: true })
+    m.order(x, m.exprs.len() - 1)?
+}
+
 /// Puts the comparison of two values, as indexes in `exprs`, in the x87 status word. When only one of them is a `float`, it is cast to a `double`.
 priv fn Machine.order(mut m: Machine, first: u64, second: u64) fails { BadImage } {
     let (x, y): (u64, u64) = (first, second)
@@ -1238,7 +1250,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
     }
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
-    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch" | "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1" | "frndint" | "fscale" | "fprem" | "fprem1" | "fxtract" | "fld1" | "fldz" | "fldpi" | "fldl2e" | "fldl2t" | "fldlg2" | "fldln2"
+    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch" | "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1" | "frndint" | "fscale" | "fprem" | "fprem1" | "fxtract" | "ftst" | "fxam" | "fld1" | "fldz" | "fldpi" | "fldl2e" | "fldl2t" | "fldlg2" | "fldln2"
     if !keeps { m.flags = .Other }
     if clears { return m.write(i.a, .Number(0))? }
     if m.control(i)? { return }
@@ -1343,6 +1355,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             m.status = .None
             if i.name == "fild" { m.push_whole(at)? } else { m.pop_whole(i.name, at)? }
         },
+        "ftst" | "fxam" => m.examine(i.name)?,
         "fcompp" | "fucompp" => m.compare_registers(i.name, 1)?,
         "fcom" | "fcomp" | "fucom" | "fucomp" => {
             if i.a is .Reg { num, .. } { return m.compare_registers(i.name, num)? }
@@ -1831,6 +1844,16 @@ priv fn Machine.condition(m: Machine, name: str, not: bool) -> str fails { BadIm
     if not {
         for k in 0..16u64 { if CONDITIONS[k] == name[1..] { cc = CONDITIONS[k ^ 1].clone() } }
     }
+    if m.flags is .Real { x, y: NONE } {
+        // The zero flag is set for 0, an empty register, and a denormal of 80 bits, which no `double` or `float` is once it is loaded.
+        // The carry flag is set for a NaN and an infinity, and the parity flag for what is neither a NaN nor 0.
+        let a: str = m.exprs[x].text.clone()
+        let zero: str = if m.exprs[x].single { "0.0f" } else { "0.0" }
+        return match cc {
+            "e" => "$a == $zero", "ne" => "$a != $zero",
+            _ => fail m.refuse("`$name` on the class that `fxam` gives"),
+        }
+    }
     if m.flags is .Real { x, y } {
         let (a, b): (str, str) = (m.exprs[x].text.clone(), m.exprs[y].text.clone())
         // A NaN sets the carry, zero and parity flags, as if it were both less and equal. In C it is neither, so
@@ -2155,7 +2178,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
                 .Result { x } => { let a: Held = m.settled(x, todo, calls, "int")?; .Result { x: a } },
                 .Real { x, y } => {
                     let a: u64 = m.settled_real(x, todo, calls)?
-                    let b: u64 = m.settled_real(y, todo, calls)?
+                    let b: u64 = if y == NONE { NONE } else { m.settled_real(y, todo, calls)? }
                     .Real { x: a, y: b }
                 },
                 .Other => .Other,
