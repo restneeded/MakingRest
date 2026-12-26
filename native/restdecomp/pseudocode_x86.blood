@@ -1,7 +1,8 @@
-/// Pseudocode for the simplest 32-bit x86 functions: straight code that works on numbers in registers
-/// and in its own stack slots, and on cdecl integer parameters, and returns. What it computes is known
-/// here, so the C is its result, after the direct calls it makes to cdecl functions on integers.
-/// Anything else, such as a pointer, an indirect call or a branch, is refused by name and never guessed.
+/// Pseudocode for the simplest 32-bit x86 functions: code that works on numbers in registers and in its
+/// own stack slots, and on cdecl integer parameters, and returns. What it computes is known here, so the
+/// C is its result, after the direct calls it makes to cdecl functions on integers. A branch on a
+/// comparison of such numbers is an `if`. What its two sides leave different is a variable after it.
+/// Anything else, such as a pointer, an indirect call or a loop, is refused by name and never guessed.
 namespace restdecomp
 
 priv const LOW_32: u64 = 0xFFFF_FFFF
@@ -25,6 +26,9 @@ priv const CALL_LEVELS: u64 = 32
 /// The largest stack frame that can make a call.
 priv const LARGEST_FRAME: i64 = 65_536
 
+/// How many branches and calls deep functions are read. Each takes some of the stack here.
+priv const NESTED: u64 = 60
+
 /// What a register or a stack slot holds.
 @derive(Copy, Eq)
 priv enum Held {
@@ -44,6 +48,42 @@ priv struct Expr {
     level: u64
 }
 
+/// What the flags are of.
+@derive(Copy, Eq)
+priv enum Flags {
+    Compare { x: Held, y: Held }
+    /// A number that was tested against itself.
+    Test { x: Held }
+    /// Anything else.
+    Other
+}
+
+/// A statement in C, or an `if` when `not` has the opposite of its condition, `text`.
+priv struct Said {
+    text: str
+    not: str = ""
+    body: Vec<u64> = []
+    other: Vec<u64> = []
+    /// The number of the variable that is set to `text`, or `NONE`.
+    set: u64 = NONE
+}
+
+/// What a path changes besides `said`.
+priv struct PathState {
+    regs: Vec<Held>
+    slots: Map<i64, Held>
+    flags: Flags
+}
+
+/// The function as a graph without loops.
+priv struct Paths {
+    insns: Vec<Insn>
+    g: Cfg
+    o: Order
+    /// By block, those after it that several paths from it lead to.
+    kids: Vec<Vec<u64>>
+}
+
 priv struct Machine {
     /// By register number.
     regs: Vec<Held>
@@ -52,9 +92,17 @@ priv struct Machine {
     exprs: Vec<Expr>
     /// The type of each parameter, or nothing for one that is not read.
     params: Vec<str>
-    /// The calls so far, and each as a statement in C.
+    flags: Flags
     calls: Vec<Call>
-    body: str
+    /// All statements, and as indexes in it those of the path being read.
+    said: Vec<Said>
+    list: Vec<u64>
+    /// How many variables there are.
+    vars: u64
+    /// How many branches and calls this is in.
+    nest: u64
+    /// Whether it returns an int, once a return was read.
+    returns: Option<bool>
     /// The prototypes of the imports that are called.
     declared: Vec<str>
     /// The instruction being read.
@@ -242,15 +290,26 @@ priv fn Machine.step(mut m: Machine, i: Insn) fails { BadImage } {
     match i.flow {
         .Next => {},
         .Call { .. } | .CallIndirect => fail m.refuse("an indirect call"),
-        .Branch { .. } => fail m.refuse("a branch"),
         .Jump { .. } | .JumpIndirect => fail m.refuse("a jump"),
         _ => fail m.refuse("`${i.name}`"),
     }
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
+    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not"
+    if !keeps { m.flags = .Other }
     if clears { return m.write(i.a, .Number(0))? }
     match i.name {
         "nop" => {},
+        "cmp" => {
+            let x: Held = m.read(i.a)?
+            let y: Held = m.read(i.b)?
+            m.flags = .Compare { x, y }
+        },
+        "test" => {
+            let x: Held = m.read(i.a)?
+            let _ = m.read(i.b)?
+            if i.a == i.b { m.flags = .Test { x } }
+        },
         "mov" => { let held: Held = m.read(i.b)?; m.write(i.a, held)? },
         "movsx" | "movzx" => { let held: Held = m.extended(i.b, i.name == "movsx")?; m.write(i.a, held)? },
         "lea" => {
@@ -385,7 +444,8 @@ priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart],
     m.slots = move kept
     m.calls.push(Call { from_rva: m.rva, to_rva: target, name: name.clone(), is_import: false })
     let result: str = "call_${m.calls.len()}"
-    m.body.push("    int $result = $name($given);\n")
+    m.say(Said { text: "int $result = $name($given);" })
+    m.flags = .Other
     m.regs[1] = .Lost
     m.regs[2] = .Lost
     let held: Held = m.value(result, ATOM)?
@@ -404,49 +464,272 @@ priv fn Machine.parameters(m: Machine) -> str {
     out
 }
 
-/// The C of the function, once its last instruction returned.
-priv fn Machine.result(m: Machine, name: str, last: Insn) -> str fails { BadImage } {
+priv fn Machine.say(mut m: Machine, move what: Said) {
+    m.said.push(move what)
+    m.list.push(m.said.len() - 1)
+}
+
+/// The condition of the branch `name` in C, or the opposite of it.
+priv fn Machine.condition(m: Machine, name: str, not: bool) -> str fails { BadImage } {
+    let cc: str = name[1..].clone()
+    if not {
+        for k in 0..16u64 { if CONDITIONS[k] == name[1..] { cc = CONDITIONS[k ^ 1].clone() } }
+    }
+    let (x, y, compared): (Held, Held, bool) = match m.flags {
+        .Compare { x, y } => (x, y, true),
+        .Test { x } => (x, .Number(0), false),
+        .Other => fail m.refuse("a branch that is not on a `cmp` or `test` of numbers"),
+    }
+    let signed: str = match cc {
+        "e" => "==", "ne" => "!=", "l" => "<", "ge" => ">=", "le" => "<=", "g" => ">",
+        // The sign of a difference is only the order of the two when nothing is taken away.
+        "s" if y == .Number(0) => "<",
+        "ns" if y == .Number(0) => ">=",
+        _ => "",
+    }
+    if signed != "" { return "${m.c(x, SUM)?} $signed ${m.c(y, SUM)?}" }
+    let unsigned: str = match cc { "b" => "<", "ae" => ">=", "be" => "<=", "a" => ">", _ => "" }
+    if unsigned == "" || !compared { fail m.refuse("`$name` here") }
+    "${m.unsigned(x)?} $unsigned ${m.unsigned(y)?}"
+}
+
+priv fn Machine.unsigned(m: Machine, held: Held) -> str fails { BadImage } {
+    if held is .Number(n) { return "${n}u" }
+    "(unsigned int)${m.c(held, ATOM)?}"
+}
+
+/// What is in one place after two paths that leave `x` and `y` there. `one` and `two` are the statements
+/// of the paths, and `joined` has what was asked before at the same place.
+priv fn Machine.join(mut m: Machine, x: Held, y: Held, mut joined: Vec<(Held, Held, Held)>, mut one: Vec<u64>, mut two: Vec<u64>) -> Held fails { BadImage } {
+    if x == y { return x }
+    if !(x is .Number(_) || x is .Value(_)) || !(y is .Number(_) || y is .Value(_)) { return .Lost }
+    let first: str = m.c(x, SUM)?
+    let second: str = m.c(y, SUM)?
+    if first == second { return x }
+    for (a, b, held) in joined { if a == x && b == y { return held } }
+    m.vars += 1
+    let set: u64 = m.vars
+    m.said.push(Said { text: first, set })
+    one.push(m.said.len() - 1)
+    m.said.push(Said { text: second, set })
+    two.push(m.said.len() - 1)
+    let held: Held = m.value("var_$set", ATOM)?
+    joined.push((x, y, held))
+    held
+}
+
+/// Goes on after two paths: the one that was just read, and the one that left `other`.
+priv fn Machine.merge(mut m: Machine, other: PathState, mut one: Vec<u64>, mut two: Vec<u64>) fails { BadImage } {
+    if m.regs[ESP] != other.regs[ESP] { fail m.refuse("a branch that changes the stack pointer") }
+    let .Stack(top) = m.regs[ESP] else { fail m.refuse("an unknown stack pointer") }
+    if top > 0 || top < -LARGEST_FRAME || top % 4 != 0 { fail m.refuse("a branch with this stack") }
+    let joined: Vec<(Held, Held, Held)> = []
+    for r in 0..8u64 {
+        let (x, y): (Held, Held) = (other.regs[r], m.regs[r])
+        m.regs[r] = m.join(x, y, mut joined, mut one, mut two)?
+    }
+    let kept: Map<i64, Held> = Map.new()
+    let at: i64 = top
+    while at < 0 {
+        if other.slots.get_cloned(at) is .Some(x) {
+            if m.slots.get_cloned(at) is .Some(y) { kept.insert(at, m.join(x, y, mut joined, mut one, mut two)?) }
+        }
+        at += 4
+    }
+    m.slots = move kept
+    if m.flags != other.flags { m.flags = .Other }
+}
+
+/// A return, whose value every path has or none.
+priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
     if last.a is .Imm { value, .. } { if value != 0 { fail m.refuse("a return that removes parameters") } }
     if m.regs[ESP] != .Stack(0) { fail m.refuse("a return with an unbalanced stack") }
     // ebx, ebp, esi and edi belong to the caller.
     for r in [3u64, 5, 6, 7] { if m.regs[r] != .Entry(r) { fail m.refuse("a return with a changed ${reg_name(r.to_u8(), 4, false)}") } }
-    let before: str = ""
-    for line in m.declared { before.push("$line\n") }
-    if before.len() > 0 { before.push("\n") }
-    let takes: str = m.parameters()
-    match m.regs[EAX] {
-        .Number(n) => "${before}int $name($takes) {\n${m.body}    return ${fit(n.to_i64(), 4)};\n}\n",
-        .Value(k) => "${before}int $name($takes) {\n${m.body}    return ${m.exprs[k].text};\n}\n",
-        .Entry(r) if r == EAX => "${before}void $name($takes) {\n${m.body}}\n",
+    let text: str = match m.regs[EAX] {
+        .Number(n) => "return ${fit(n.to_i64(), 4)};",
+        .Value(k) => "return ${m.exprs[k].text};",
+        .Entry(r) if r == EAX => "return;",
         .Entry(_) | .Lost => fail m.refuse("a return of an unknown value"),
         .Stack(_) => fail m.refuse("a return of a stack address"),
     }
+    let gives: bool = text != "return;"
+    if m.returns is .Some(before) { if before != gives { fail m.refuse("a return of an unknown value") } }
+    m.returns = .Some(gives)
+    m.say(Said { text })
+}
+
+/// Reads the block `start` and what follows, up to the block `follow`. Says whether every path returned
+/// before that.
+priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, start: u64, follow: u64, mut seen: Map<u64, Option<u64>>, depth: u64) -> bool fails { BadImage } {
+    if m.nest >= NESTED { fail m.refuse("code nested this deeply") }
+    let at: u64 = start
+    while at != follow {
+        let b = p.g.blocks[at]
+        let returned: bool = false
+        for k in b.first..b.last {
+            let i: view Insn = p.insns[k]
+            m.rva = i.rva
+            if !i.known { m.step(i)?; continue }
+            match i.flow {
+                .Return => { m.leave(i)?; returned = true },
+                .Call { target } => m.call(image, starts, target, mut seen, depth)?,
+                .Branch { .. } => {},
+                .Jump { .. } if b.tail == NONE => {},
+                _ => m.step(i)?,
+            }
+        }
+        if returned { return true }
+        if b.tail != NONE { fail m.refuse("a branch out of the function") }
+        if b.end is .Goto {
+            let to: u64 = p.g.succs[at][0]
+            if to != follow && p.o.preds[to].len() > 1 { fail m.refuse("branches that are not nested") }
+            at = to
+            continue
+        }
+        if !(b.end is .Branch) { fail m.refuse("code that does not return") }
+
+        if p.kids[at].len() > 1 { fail m.refuse("branches that are not nested") }
+        let after: u64 = if p.kids[at].len() == 1 { p.kids[at][0] } else { follow }
+        // The other blocks that several paths lead to end no `if`, and C has no statement for them.
+        // The code right after the branch goes first: the source most likely has it in that order.
+        let (taken, next): (u64, u64) = (p.g.succs[at][0], p.g.succs[at][1])
+        for to in [taken, next] { if to != after && p.o.preds[to].len() > 1 { fail m.refuse("branches that are not nested") } }
+        let jump: str = p.insns[b.last - 1].name.clone()
+        let text: str = m.condition(jump, true)?
+        let not: str = m.condition(jump, false)?
+        let before: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags }
+        let above: Vec<u64> = std.mem.take(mut m.list)
+        m.nest += 1
+        let one_ends: bool = m.walk(image, starts, p, next, after, mut seen, depth)?
+        m.nest -= 1
+        let one: Vec<u64> = std.mem.take(mut m.list)
+        let first: PathState = PathState { regs: std.mem.take(mut m.regs), slots: std.mem.take(mut m.slots), flags: m.flags }
+        m.regs = before.regs.clone()
+        m.slots = before.slots.clone()
+        m.flags = before.flags
+        if one_ends {
+            m.list = move above
+            m.say(Said { text, not, body: one })
+            at = taken
+            continue
+        }
+        m.nest += 1
+        let two_ends: bool = m.walk(image, starts, p, taken, after, mut seen, depth)?
+        m.nest -= 1
+        let two: Vec<u64> = std.mem.take(mut m.list)
+        m.list = move above
+        if two_ends {
+            m.regs = first.regs.clone()
+            m.slots = first.slots.clone()
+            m.flags = first.flags
+            m.say(Said { text: not, not: text, body: two })
+            for k in one { m.list.push(k) }
+        } else {
+            m.merge(first, mut one, mut two)?
+            m.say(Said { text, not, body: one, other: two })
+        }
+        at = after
+    }
+    false
+}
+
+/// Marks the variables in `text`.
+priv fn mark_vars(text: str, mut used: Vec<bool>) {
+    let rest: str = text.clone()
+    while rest.len() > 0 {
+        let at: u64 = std.text.find(rest, "var_") ?? return
+        rest = rest[at + 4..].clone()
+        let n: u64 = 0
+        for c in std.bytes.of_str(rest) {
+            if c < 0x30 || c > 0x39 || n >= used.len() { break }
+            n = n * 10 + (c - 0x30).to_u64()
+        }
+        if n < used.len() { used[n] = true }
+    }
+}
+
+/// The statements in C. They are read from the last to the first, so that the variables nothing reads
+/// later are known, and left out with every `if` that only sets those.
+priv fn Machine.text(m: Machine, list: [u64], depth: u64, mut used: Vec<bool>) -> str {
+    let pad: str = ""
+    for _ in 0..depth { pad.push("    ") }
+    let parts: Vec<str> = []
+    for k in 0..list.len() {
+        let s: view Said = m.said[list[list.len() - 1 - k]]
+        if s.not == "" {
+            if s.set != NONE && !used[s.set] { continue }
+            mark_vars(s.text, mut used)
+            parts.push(if s.set == NONE { "$pad${s.text}\n" } else { "${pad}var_${s.set} = ${s.text};\n" })
+            continue
+        }
+        let other: str = m.text(s.other, depth + 1, mut used)
+        let body: str = m.text(s.body, depth + 1, mut used)
+        if body == "" && other == "" { continue }
+        mark_vars(s.text, mut used)
+        if body == "" { parts.push("${pad}if (${s.not}) {\n$other$pad}\n") }
+        else if other == "" { parts.push("${pad}if (${s.text}) {\n$body$pad}\n") }
+        else { parts.push("${pad}if (${s.text}) {\n$body$pad} else {\n$other$pad}\n") }
+    }
+    let out: str = ""
+    for k in 0..parts.len() { out.push(parts[parts.len() - 1 - k]) }
+    out
+}
+
+/// The C of the function, once every path returned.
+priv fn Machine.result(mut m: Machine, name: str) -> str {
+    let before: str = ""
+    for line in m.declared { before.push("$line\n") }
+    if before.len() > 0 { before.push("\n") }
+    let gives: bool = m.returns == .Some(true)
+    // A `return` without a value says nothing at the end.
+    if !gives { let _ = m.list.try_pop() }
+    let used: Vec<bool> = Vec.filled(m.vars + 1, false)
+    let body: str = m.text(m.list, 1, mut used)
+    let names: str = ""
+    for k in 1..used.len() { if used[k] { names.push("    int var_$k;\n") } }
+    if names.len() > 0 { names.push("\n") }
+    "$before${if gives { "int" } else { "void" }} $name(${m.parameters()}) {\n$names$body}\n"
+}
+
+priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns: [Insn], span: Span) -> Cfg {
+    let src: Source = Source { bytes, pe, names }
+    graph_of(src, insns, span)
 }
 
 /// Reads the function at `starts[index]`, whose range is `span`.
 priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: Span, mut seen: Map<u64, Option<u64>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
     let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { fail NoFunction { rva: span.start } }
-    let m: Machine = Machine { regs: [], slots: Map.new(), exprs: [], params: [], calls: [], body: "", declared: [], rva: span.start }
-    for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
-    let text: Option<str> = .None
-    let at: u64 = code.start
-    while at < code.end && text is .None {
-        let i = decode_x86(image.bytes[..code.end], at, span.start + (at - code.start))
-        m.rva = i.rva
-        at += i.len
-        if i.known && i.flow is .Return {
-            text = .Some(m.result(starts[index].name, i)?)
-        } else if i.known && i.flow is .Call { target } {
-            m.call(image, starts, target, mut seen, depth)?
-        } else {
-            m.step(i)?
-        }
+    let m: Machine = Machine {
+        regs: [], slots: Map.new(), exprs: [], params: [], flags: .Other, calls: [], said: [], list: [], vars: 0, nest: depth
+        returns: .None, declared: [], rva: span.start
     }
-    let .Some(pseudo_c) = move text else { fail m.refuse("code that does not return") }
-    let returns: bool = !(m.regs[EAX] is .Entry(_))
-    Reading { pseudo_c, takes: m.params.len(), returns, calls: m.calls.clone() }
+    for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
+    let insns: Vec<Insn> = []
+    let at: u64 = code.start
+    while at < code.end {
+        let i = decode_x86(image.bytes[..code.end], at, span.start + (at - code.start))
+        at += i.len
+        insns.push(i)
+    }
+    if insns.len() == 0 { fail m.refuse("code that does not return") }
+    let g = graph_x86(image.bytes, image.pe, image.names, insns, span)
+    let o = order_of(g.succs)
+    let kids: Vec<Vec<u64>> = Vec.filled(g.blocks.len(), [])
+    for b in o.list {
+        for to in g.succs[b] {
+            // Every other way through the graph goes on in its order.
+            if o.rank[to] > o.rank[b] { continue }
+            m.rva = insns[g.blocks[b].last - 1].rva
+            fail m.refuse("a loop")
+        }
+        if o.preds[b].len() > 1 { kids[o.idom[b]].push(b) }
+    }
+    let p: Paths = Paths { insns, g, o, kids }
+    let _ = m.walk(image, starts, p, 0, NONE, mut seen, depth)?
+    let pseudo_c: str = m.result(starts[index].name)
+    Reading { pseudo_c, takes: m.params.len(), returns: m.returns == .Some(true), calls: m.calls.clone() }
 }
-
 /// The known function of a 32-bit x86 image that holds `rva`, when it is simple enough for pseudocode.
 /// `base` is added to the branch targets in its listing.
 pub fn analyze_x86(image: view Image, rva: u64, base: u64) -> Function fails { BadImage, NoFunction } {
@@ -456,7 +739,7 @@ pub fn analyze_x86(image: view Image, rva: u64, base: u64) -> Function fails { B
     }
     let name: str = starts[index].name.clone()
     let seen: Map<u64, Option<u64>> = Map.new()
-    // A function that calls itself in straight code never returns.
+    // What a function that calls itself takes is not known while it is read.
     seen.insert(span.start, .None)
     let Reading { pseudo_c, calls, .. } = read_x86(image, starts, index, span, mut seen, 0)?
     let callees: Vec<u64> = []

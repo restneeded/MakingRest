@@ -2685,12 +2685,46 @@ test "a call in a 32-bit x86 file without a known prototype or with a wrong clea
     assert ran(image, ["function", "Max"]).contains("without a known cdecl integer prototype at rva 0x1004")
 }
 
+test "branches on integer comparisons in a 32-bit x86 file are if and else" {
+    // push ebp; mov ebp, esp; mov eax, [ebp + 8]; cmp eax, [ebp + 12]; jle 0x1010; sub eax, [ebp + 12];
+    // jmp 0x1015; 0x1010: add eax, [ebp + 12]; nop; nop; 0x1015: pop ebp; ret
+    let both: str = """
+        int Max(int param_1, int param_2) {
+            int var_1;
+
+            if (param_1 > param_2) {
+                var_1 = param_1 - param_2;
+            } else {
+                var_1 = param_1 + param_2;
+            }
+            return var_1;
+        }
+        """
+    assert c_x86("55 8bec 8b4508 3b450c 7e05 2b450c eb05 03450c 9090 5d c3")?.trim() == both.trim()
+    // mov ecx, [esp + 4]; test ecx, ecx; jne 0x100e; mov eax, -1; ret; 0x100e: mov eax, ecx; imul eax, [esp + 8]; ret
+    let early: str = """
+        int Max(int param_1, int param_2) {
+            if (param_1 == 0) {
+                return -1;
+            }
+            return param_1 * param_2;
+        }
+        """
+    assert c_x86("8b4c2404 85c9 7506 b8ffffffff c3 8bc1 0faf442408 c3")?.trim() == early.trim()
+}
+
+test "a loop in a 32-bit x86 file is refused" {
+    // mov ecx, [esp + 4]; xor eax, eax; 0x1006: add eax, ecx; dec ecx; test ecx, ecx; jne 0x1006; ret
+    assert ran(coded_x86("8b4c2404 33c0 03c1 49 85c9 75f9 c3"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: a loop at rva 0x100b is not supported"
+}
+
 test "a 32-bit x86 function that is not simple is refused with the reason" {
     let refused: [(str, str); 7] = [
         // call 0x1040; ret
         ("e83b000000 c3", "a call of a function without a known cdecl integer prototype at rva 0x1000"),
         // xor eax, eax; je 0x1005; inc eax; ret
-        ("33c0 7401 40 c3", "a branch at rva 0x1002"),
+        ("33c0 7401 40 c3", "a branch that is not on a `cmp` or `test` of numbers at rva 0x1002"),
         // mov eax, [esp + 4]; mov eax, [eax]; ret
         ("8b442404 8b00 c3", "a value used as a pointer at rva 0x1004"),
         // mov eax, [0x10002100]; ret
