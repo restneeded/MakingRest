@@ -457,6 +457,35 @@ test "code that is only close to a caseless string routine keeps its number" {
     assert !std.text.contains(f.pseudo_c, "stricmp")
 }
 
+/// `strchr` of Visual C++ 14.44.
+priv const STRCHR: str = "0fb6c24c8bc1448bd04983e0f041c1e20883e10f440bd00f57db83c8ff4533c9f3410f6f10d3e066410f6ec2f20f70c800660f6fc2660f70e100660f74d3660f74c40f56c2660fd7d023d075204983c010f3410f6f00660f6fc8660f74c3660f74cc0f56c8660fd7d185d274e00fbcd24903d04438124c0f44ca498bc1c3"
+
+test "string joins and searches that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44 without the addresses, and `strchr` of 2010, which starts with a jump.
+    // mov r8d, 0x20 for strncat, and mov edx, 0x2f for strchr and strrchr
+    let cases: [(str, str, str, str); 5] = [
+        ("strcat(param_1, param_2)", "", "4c8bd9f6c10774128a0184c00f849100000048ffc1f6c10775ee488b014c8bd049b9fffefefefefefe7e4d03ca4983f2ff4d33d14883c10849b900010101010101814d85d174d34883e90884c0745448ffc184e4744d48ffc148c1e81084c07442", "char* strcat(char* _Destination, const char* _Source);"),
+        ("strncat(param_1, param_2, 0x20)", "41b820000000", "4c8bd94d0bc00f84af000000f6c107740f8a0184c0747f48ffc1f6c10775f290488b014c8bd049b9fffefefefefefe7e4d03ca4983f2ff4d33d14883c10849b900010101010101814d85d174d34883e90884c0744148ffc184e4743a48ffc148c1e810", "char* strncat(char* _Destination, const char* _Source, size_t _Count);"),
+        ("strchr(param_1, 0x2f)", "ba2f000000", STRCHR, "char* strchr(const char* _Str, int _Val);"),
+        ("strchr(param_1, 0x2f)", "ba2f000000", "eb073ac2740d48ffc18a0184c075f33ac27504488bc1c333c0c3", "char* strchr(const char* _Str, int _Val);"),
+        ("strrchr(param_1, 0x2f)", "ba2f000000", "4533c94c8bc184d2753f4183e00f488bd14883e2f0418bc84183c8ff0f57c041d3e0660f7402660fd7c04123c075134883c2100f57c0660f7402660fd7c085c074ed0fbcc04803c2c3833d00000000020f8dad0000004d8bd00fb6c24183e00f8bc8c1e1084983e2f00bc8", "char* strrchr(const char* _Str, int _Ch);"),
+    ]
+    for (call, before, code, prototype) in cases {
+        let f = calling(before, code)?
+        assert f.callees == [0x1200] && f.calls.len() == 1 && !f.calls[0].is_import
+        assert call.starts_with("${f.calls[0].name}(")
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to a string search keeps its number" {
+    // strchr that returns the end of the string, not null, if the character is not there
+    let f = calling("ba2f000000", std.text.replace(STRCHR, "4438124c0f44ca498bc1", "488bc2"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "strchr")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
