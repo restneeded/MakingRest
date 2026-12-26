@@ -253,14 +253,19 @@ impl<'a> Native<'a> {
         Ok(out)
     }
 
-    /// Pseudocode without types. `note` says why it is not Ghidra's.
+    /// The C of the function around `rva`. `note` says how to read it.
     pub fn pseudocode(&self, rva: u64, note: &str) -> RestDecompResult<Value> {
         let function = self.tool.function(self.path, rva, self.cancel)?;
+        // Prototypes of the imports it calls stand before the definition, and end in `;`.
+        let signature = function
+            .pseudo_c
+            .lines()
+            .find_map(|line| line.strip_suffix(" {"));
         Ok(json!({
             "function": self.name(function.entry_rva, &function.name),
             "address": self.va(rva),
             "rva": hex(rva),
-            "signature": Value::Null,
+            "signature": signature,
             "pseudocode": function.pseudo_c,
             "source": "restdecomp",
             "note": note,

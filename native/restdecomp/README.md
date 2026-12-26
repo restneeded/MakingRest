@@ -1,11 +1,11 @@
 # RestDecomp
 
 Reads Windows x64 binaries without a project or an analysis pass: tables, strings, assembly,
-references, call graphs and pseudocode with structured control flow but no real types. MakingRest's `re_*` tools use it first for x64
+references, call graphs and pseudocode with structured control flow. MakingRest's `re_*` tools use it first for x64
 code. It is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language, so the
 toolchain is pinned to 0.0.23.
 
-Ghidra still makes the typed pseudocode. [PLAN.md](PLAN.md) lists what has to land before Ghidra
+Ghidra still makes the pseudocode of other files, and finds names in C++ and game engines. [PLAN.md](PLAN.md) lists what has to land before Ghidra
 and its JDK can leave the installer.
 
 ```text

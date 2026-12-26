@@ -309,7 +309,7 @@ fn engine_recipe(kind: TargetKindHint) -> &'static str {
             "Target engine is not known yet. Use `re_probe` and `target probe`, then `session init`; `dump` works best once the engine is known."
         }
         TargetKindHint::NativePe | TargetKindHint::Source => {
-            "Native target. Use `re_inspect` PE views, `re_search`, `re_decompile` (Ghidra C + capstone assembly), `re_trace` call graph/path/feature, `static`, and `dump import` for engine dumps."
+            "Native target. Use `re_inspect` PE views, `re_search`, `re_decompile` (C, assembly, callers, callees), `re_trace` call graph/path/feature, `static`, and `dump import` for engine dumps."
         }
         TargetKindHint::DotNet => {
             "Managed .NET target. Use `re_inspect` views `types`/`native`, `re_decompile` C#/IL, `re_search` symbols, and optional `dump import`."
@@ -569,7 +569,7 @@ pub fn update_note(profile: &ToolProfile) -> String {
             "Probe the target and initialize the session when the engine becomes known."
         }
         TargetKindHint::NativePe | TargetKindHint::Source => {
-            "Use re_inspect PE views, re_search, re_decompile (Ghidra C + capstone assembly), and re_trace call graph/path/feature."
+            "Use re_inspect PE views, re_search, re_decompile (C, assembly, callers, callees), and re_trace call graph/path/feature."
         }
         TargetKindHint::DotNet => {
             "For this managed target, prefer re_inspect view=types|native and re_decompile C#/IL by Type.Method; native analysis remains available for accompanying binaries."

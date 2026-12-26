@@ -1,7 +1,7 @@
-//! Direct binary analysis on bundled tools: RestDecomp for x64 tables, strings, assembly,
-//! references and call graphs, Ghidra headless for typed pseudocode and for what RestDecomp
-//! does not read, local PE inspection and capstone patterns, dnSpyEx for managed types/C#/IL,
-//! and Detect It Easy for non-PE summaries.
+//! Direct binary analysis on bundled tools: RestDecomp for x64 tables, strings, pseudocode,
+//! assembly, references and call graphs, Ghidra headless for what RestDecomp does not read,
+//! local PE inspection and capstone patterns, dnSpyEx for managed types/C#/IL, and Detect It
+//! Easy for non-PE summaries.
 //!
 //! The `Analysis` trait keeps the tool routing injectable: the tests and the offline
 //! eval supply a deterministic fake engine, while runs use `DirectAnalysis`.
@@ -968,7 +968,7 @@ struct NativeProcedures {
     indexed: bool,
 }
 
-const UNTYPED_NOTE: &str = "this is RestDecomp's untyped pseudocode: variables are registers and stack slots, and there are no inferred types or signatures. view=assembly has names and strings beside each instruction";
+const PSEUDOCODE_NOTE: &str = "types come from how the code uses each value, and calls of known imports have their real prototypes. Fields and classes are not recovered, and offsets are in bytes. view=assembly has names and strings beside each instruction";
 
 /// Longest a RestDecomp call may take. The largest games need under a second.
 const RESTDECOMP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1235,7 +1235,7 @@ impl DirectAnalysis {
                 // Managed target handled above.
             } else if let Some(found) = self.native_procedures(path, &pe, query, limit, cancel)? {
                 if self.ghidra.is_some() && !found.indexed {
-                    notes.push("names Ghidra would recover are not included: this file is not indexed yet. The first re_decompile view=pseudocode indexes it".into());
+                    notes.push("names Ghidra would recover are not included: this file has no Ghidra index".into());
                 }
                 rows.extend(found.rows);
             } else if let Some(ghidra) = &self.ghidra {
@@ -1314,7 +1314,7 @@ impl DirectAnalysis {
                 "assembly" => Some(native.assembly(rva, cap)),
                 "callers" => Some(native.callers(rva, cap)),
                 "callees" => Some(native.callees(rva, cap)),
-                "pseudocode" if self.ghidra.is_none() => Some(native.pseudocode(rva, UNTYPED_NOTE)),
+                "pseudocode" => Some(native.pseudocode(rva, PSEUDOCODE_NOTE)),
                 _ => None,
             };
             match answer {
@@ -2409,6 +2409,67 @@ mod tests {
         assert_eq!(out["pseudocode"], after);
         assert_eq!(out["signature"], "_QWORD FUN_140001020(_DWORD *param_1)");
         assert_eq!((noise(before), noise(after)), (7, 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pseudocode_is_restdecomps_for_x64_and_ghidras_for_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = json!({"functions": [{
+            "name": "sub_1020", "entry_rva": 0x1020, "end_rva": 0x1030, "calls": [], "disassembly": [],
+            "pseudo_c": "void Sleep(DWORD dwMilliseconds);\n\ni32 sub_1020(i32* param_1) {\n    return *param_1;\n}\n",
+        }]});
+        std::fs::write(dir.path().join("answer.json"), answer.to_string()).unwrap();
+        let works = dir.path().join("works.bat");
+        std::fs::write(&works, "@type \"%~dp0answer.json\"\r\n").unwrap();
+        let fails = dir.path().join("fails.bat");
+        std::fs::write(&fails, "@exit /b 1\r\n").unwrap();
+        let headless = dir.path().join("unused.bat");
+        std::fs::write(&headless, "").unwrap();
+
+        // Ghidra has both functions in its cache, so it could answer for either file.
+        let function = json!({
+            "name": "FUN_140001020", "entry_rva": 0x1020, "end_rva": 0x1030,
+            "signature": "int FUN_140001020(void)", "pseudo_c": "int FUN_140001020(void) {}",
+        });
+        let decompile = |name: &str, machine: u16, restdecomp: &Path| {
+            let exe = dir.path().join(name);
+            let mut bytes = tiny_pe(false);
+            let header = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+            bytes[header + 4..header + 6].copy_from_slice(&machine.to_le_bytes());
+            std::fs::write(&exe, bytes).unwrap();
+            let mut engine =
+                with_cached_index(dir.path(), &exe, headless.clone(), json!([function]));
+            engine.restdecomp = Some(RestDecomp::new(restdecomp.into(), RESTDECOMP_TIMEOUT));
+            let sha = makingrest_wbcore::BinaryId::of_file(&exe).unwrap().0;
+            let cached = dir
+                .path()
+                .join("cache/ghidra-v2")
+                .join(sha)
+                .join("functions");
+            std::fs::create_dir_all(&cached).unwrap();
+            std::fs::write(
+                cached.join("0000000000001020.json"),
+                json!({"functions": [function]}).to_string(),
+            )
+            .unwrap();
+            engine
+                .decompile(&miss_request(&exe, 0x1020, "pseudocode"), &never)
+                .unwrap()
+        };
+
+        let x64 = decompile("x64.exe", 0x8664, &works);
+        assert_eq!(x64["source"], "restdecomp", "{x64}");
+        assert_eq!(x64["signature"], "i32 sub_1020(i32* param_1)");
+        assert!(x64["pseudocode"].as_str().unwrap().contains("*param_1;"));
+        for other in [
+            decompile("arm64.exe", 0xaa64, &works),
+            // RestDecomp cannot read this one after all.
+            decompile("odd.exe", 0x8664, &fails),
+        ] {
+            assert_eq!(other["signature"], "int FUN_140001020(void)", "{other}");
+            assert!(other.get("source").is_none(), "{other}");
+        }
     }
 
     #[test]

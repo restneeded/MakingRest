@@ -10,9 +10,12 @@
 use makingrest_re::analysis::{Analysis, DecompileRequest, DirectAnalysis, TraceRequest};
 use makingrest_re::backends::AnalysisTools;
 use makingrest_re::dotnet::DotnetAnalysis;
+use makingrest_re::{AnalysisCounters, GhidraAnalysis};
+use makingrest_static::ghidra::{GhidraSession, GhidraTool};
 use makingrest_static::{PeFile, direct_call_xrefs};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 fn never() -> bool {
@@ -266,7 +269,6 @@ fn pseudocode_and_procedures_work_without_ghidra() {
     let code = view(&path, "qsort", "pseudocode", None);
     assert_eq!(code["function"], "qsort");
     assert!(code["pseudocode"].as_str().unwrap().len() > 200);
-    assert!(code["note"].as_str().unwrap().contains("untyped"));
     let found = engine()
         .search(&path, "procedures", "COMSPEC", None, &never)
         .unwrap();
@@ -276,6 +278,41 @@ fn pseudocode_and_procedures_work_without_ghidra() {
             .any(|r| r["uses"].as_str().is_some_and(|u| u.contains("COMSPEC"))),
         "{found}"
     );
+}
+
+#[test]
+#[ignore = "needs a built RestDecomp"]
+fn pseudocode_is_structured_c_and_does_not_start_ghidra() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = Duration::from_secs(5);
+    let tool = GhidraTool {
+        headless: dir.path().join("none.bat"),
+        java_home: None,
+        script_dir: dir.path().to_path_buf(),
+    };
+    let session = GhidraSession::new(tool, dir.path().join("cache"), limit, limit, limit);
+    let engine = DirectAnalysis::with_parts(
+        engine().tools().clone(),
+        Some(GhidraAnalysis::new(Arc::new(session))),
+        DotnetAnalysis::new(None, dir.path().to_path_buf(), limit),
+    );
+    let req = DecompileRequest {
+        path: system("ucrtbase.dll"),
+        address: None,
+        function: Some("qsort".into()),
+        view: "pseudocode".into(),
+        limit: None,
+    };
+    let out = engine.decompile(&req, &never).unwrap();
+    let code = out["pseudocode"].as_str().unwrap();
+    println!("{}\n{code}", out["signature"]);
+    assert_eq!(out["source"], "restdecomp");
+    let signature = out["signature"].as_str().unwrap();
+    assert!(signature.contains(" qsort(u64 param_1, "), "{signature}");
+    for part in ["if (", "while (", "return "] {
+        assert!(code.contains(part), "no `{part}` in {code}");
+    }
+    assert_eq!(engine.counters(), AnalysisCounters::default());
 }
 
 #[test]

@@ -34,7 +34,7 @@ Ghidra and the JDK leave together: as long as one feature starts Ghidra, both sh
 |---|---|---|
 | Assembly, callers, callees, call graphs, text search with references | RestDecomp | Ghidra or the local fallback |
 | Imports, exports, strings | RestDecomp | The Rust parser |
-| `re_decompile` pseudocode, also in `re_crash_correlate` | Ghidra; RestDecomp's untyped form without it | Ghidra |
+| `re_decompile` pseudocode, also in `re_crash_correlate` | RestDecomp; Ghidra if it fails | Ghidra |
 | Names from RTTI, runtime libraries, Source, Unreal and IL2CPP | Ghidra's index | Ghidra's index |
 | `makingrest-wb` decompile command | Ghidra | Ghidra |
 
@@ -49,7 +49,7 @@ names, types and calls must be found, so they become the parity suite.
    loops and `switch`. Call arguments and results come from the x64 calling convention, not from
    recent writes. Done when every sampled function of the benchmark binaries gives C with no
    register names, within 50 ms and 50 MB for a function of 1,000 instructions.
-2. **Types.** Sizes and signedness from the instructions, pointers and fields from the addresses
+2. **Types.** Done. Sizes and signedness from the instructions, pointers and fields from the addresses
    used, and prototypes of Windows and C runtime functions from a compact table made from the
    SDK headers. Types spread through copies and calls. The prototypes
    are done: known imports are called with the right number and sizes of arguments. Done when pseudocode has a signature,
@@ -71,8 +71,8 @@ names, types and calls must be found, so they become the parity suite.
    in `pins.toml`, the function ID steps, and the `[re] ghidra` setting.
 
 Stages 1 and 2 decide whether the plan works: they are where Ghidra is far ahead. Stages 3 to 6
-are ports of logic that exists and has tests. Until stage 2 is done, Ghidra's C stays the default,
-since the untyped form would be a step back for whoever reads it.
+are ports of logic that exists and has tests. With both done, RestDecomp's C is the default for x64
+PE files. Until stages 3 to 5 are done it lacks the class, field and engine names of Ghidra's.
 
 ## Before then
 

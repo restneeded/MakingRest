@@ -20,6 +20,8 @@ fn never() -> bool {
 fn payload_tools() -> Option<(AnalysisTools, PathBuf)> {
     let payload = makingrest_payload::Payload::discover().ok()?;
     let mut tools = AnalysisTools::detect(None);
+    // It would answer for these x64 files before Ghidra.
+    tools.restdecomp = None;
     let repo_scripts =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../payload/ghidra_scripts/makingrest");
     if repo_scripts.is_dir() {
