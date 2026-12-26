@@ -1327,6 +1327,33 @@ test "code that is only close to remainderf keeps its number" {
     assert !std.text.contains(f.pseudo_c, "remainder")
 }
 
+/// The start of `erff` of Visual C++ 14.44 without the addresses, and of the function without FMA3 it jumps to.
+priv const ERFF: str = "8b050000000083e0033c030f8400000000e9000000004883ec480f297424300f28f0e8000000000fbfc885c90f847e01000083e9010f844901000083f9010f846c010000f30f1005000000000f297c24200f28fe0f543d000000000f2fc776740f287c24200f28d6f30f59d60f28c20f28caf30f590500000000f30f590d00000000f30f580500000000f30f580d00000000f30f59c2f30f59caf30f580500000000f30f580d00000000"
+
+test "cube root and error function routines that are linked in have their names and prototypes" {
+    // The starts of those of Visual C++ 14.44 without the addresses
+    let cases: [(str, str, str); 4] = [
+        ("cbrt", "double cbrt(double _X);", "f20f11442408534883ec3033db488d542440488d4c244866895c2448e8000000000fbfc885c90f845901000083e9010f845001000083f9010f8447010000440fbf442448b85655555541f7e80f297424208bc2c1e81f03d08d0452413bc0743f6641ffc0b856555555410fbfc8ffcbf7e98bc2c1e81f03d0410fbfc08d0c523bc875dd66448944244885db79128bd3488d4c2440e800000000440fb7442448488b442440f20f106c244048c1e83f4885c0740d0f572d00000000f20f116c2440f20f101d000000000f28e5f20f5925000000000f28c50f28f5f20f593500000000"),
+        ("cbrtf", "float cbrtf(float _X);", "f30f11442408534883ec2033db488d542430488d4c243866895c2438e8000000000fbfc885c90f843001000083e9010f842701000083f9010f841e010000440fbf442438b85655555541f7e88bc2c1e81f03d08d0452413bc074440f1f4400006641ffc0b856555555410fbfc8ffcbf7e98bc2c1e81f03d0410fbfc08d0c523bc875dd66448944243885db79128bd3488d4c2430e800000000440fb74424388b442430f30f102d00000000f30f105c2430c1e81f85c074090f57ddf30f115c24300f28d30f28c3f30f5915000000000f28e3f30f592500000000"),
+        ("erf", "double erf(double _X);", "8b050000000083e0033c030f8400000000e9000000004883ec58440f29442420440f28c0e8000000000fbfc885c90f843002000083e9010f84f501000083f9010f841e020000f20f100500000000410f28c80f540d00000000660f2fc10f86bb000000410f28d0f2410f59d00f28c20f28caf20f590500000000f20f590d00000000f20f580500000000f20f580d00000000f20f59c2f20f59caf20f580500000000f20f580d00000000"),
+        ("erff", "float erff(float _X);", ERFF),
+    ]
+    for (name, prototype, code) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, "$name(param_1")
+    }
+}
+
+test "code that is only close to erff keeps its number" {
+    // It uses the polynomial if the number is not small: ja, not jbe
+    let f = calling("", std.text.replace(ERFF, "0f2fc77674", "0f2fc77774"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "erf")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
