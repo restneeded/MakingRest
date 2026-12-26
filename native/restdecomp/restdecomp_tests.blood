@@ -922,6 +922,33 @@ test "code that is only close to sqrt keeps its number" {
     assert !std.text.contains(f.pseudo_c, "sqrt")
 }
 
+/// `sin` of Visual C++ 14.44 as far as it is compared, without the addresses.
+priv const SIN: str = "4883ec78833d00000000000f854f03000066480f7ec2660f57d24c8bd241b801000000490fbaf23f4c3b15000000000f824b0200004c8bda49c1eb3f66490f6ec24c3b15000000000f83d2020000660f28d0f20f591500000000"
+
+test "sine, cosine, tangent and arctangent that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44 without the addresses. `atan2` has the function it goes to without FMA3 right after it.
+    let cases: [(str, str, str, str); 4] = [
+        ("sin", SIN, "double sin(double _X);", "sin(param_1)"),
+        ("cos", "4883ec68833d00000000000f857f03000066480f7ec2660f57d24c8bd2490fbaf23f4c3b15000000000f823102000066490f6ec24c3b15000000000f831f030000660f28d0f20f591500000000", "double cos(double _X);", "cos(param_1)"),
+        ("tan", "4881ec88000000660f7f742420660f7f7c2430833d00000000000f856002000066480f7ec20f28f0488bca480fbaf13f483b0d000000000f8782000000483b0d00000000735a483b0d000000007321483b0d000000007453f20f10c8f20f590d00000000f20f580d00000000eb3d6690", "double tan(double _X);", "tan(param_1)"),
+        ("atan2", "8b050000000083e0033c030f8400000000e90000000048895c240848896c241048897424185741544155415641574883ec600f297c244049b9ffffffffffffff7f0f28f8440f294424300f57d20f57c0f20f10d7f20f10c166480f7ed366480f7ec64c8bf3488bee49c1ee344c8be64181e6ff070000", "double atan2(double _Y, double _X);", "atan2(param_1, param_2)"),
+    ]
+    for (name, code, prototype, call) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to sin keeps its number" {
+    // bts r10, 0x3f where sin has btr r10, 0x3f
+    let f = calling("", std.text.replace(SIN, "490fbaf23f", "490fbaea3f"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "sin(")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
