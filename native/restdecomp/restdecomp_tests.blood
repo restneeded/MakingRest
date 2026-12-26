@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 157] = [
+    let cases: [(str, str); 159] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -388,7 +388,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("dde1", "fucom st(1)"), ("ddea", "fucomp st(2)"), ("dae9", "fucompp"),
         ("dbf1", "fcomi st(1)"), ("dff2", "fcompi st(2)"), ("dbe8", "fucomi st(0)"), ("dfe9", "fucompi st(1)"),
         ("d9c9", "fxch st(1)"), ("d9ca", "fxch st(2)"), ("ddd8", "fstp st(0)"),
-        ("d9e0", "fchs"), ("d9e1", "fabs"), ("d9fa", "fsqrt"), ("d9fb", "fsincos"), ("d9fe", "fsin"), ("d9ff", "fcos"), ("d9f2", "fptan"), ("d9f3", "fpatan"), ("d9f0", "f2xm1"), ("d9f1", "fyl2x"), ("d9f9", "fyl2xp1"),
+        ("d9e0", "fchs"), ("d9e1", "fabs"), ("d9fa", "fsqrt"), ("d9fb", "fsincos"), ("d9fe", "fsin"), ("d9ff", "fcos"), ("d9f2", "fptan"), ("d9f3", "fpatan"), ("d9f0", "f2xm1"), ("d9f1", "fyl2x"), ("d9f9", "fyl2xp1"), ("d9fc", "frndint"), ("d9fd", "fscale"),
         ("dfe0", "fnstsw ax"),
         ("d8c1", "fadd st(1)"), ("d8ca", "fmul st(2)"), ("d8e1", "fsub st(1)"), ("d8f1", "fdiv st(1)"),
         ("dcc1", "fadd st(1), st(0)"), ("dcca", "fmul st(2), st(0)"), ("dce9", "fsub st(1), st(0)"), ("dcf9", "fdiv st(1), st(0)"),
@@ -421,7 +421,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d95508", "d96508", "ddd9", "66ddd8", "66d9c9", "66d9e0", "66d9e1", "66d9fa", "66d9fb", "66d9fe", "66d9ff", "d9e4", "d9e5", "d9e8", "66d9f2", "66d9f3", "66d9f0", "66d9f1", "66d9f9", "d9d0", "d9c0", "66d85508", "66da4508", "66da5d08", "dcd1", "dcd9", "ded1", "66ded9", "66dde1", "66dae9", "dae8", "dd6508", "66dbe9", "66dbf1", "66dfe9", "66dff1", "dbe0", "dff8", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d95508", "d96508", "ddd9", "66ddd8", "66d9c9", "66d9e0", "66d9e1", "66d9fa", "66d9fb", "66d9fe", "66d9ff", "d9e4", "d9e5", "d9e8", "66d9f2", "66d9f3", "66d9f0", "66d9f1", "66d9f9", "66d9fc", "66d9fd", "d9f8", "d9d0", "d9c0", "66d85508", "66da4508", "66da5d08", "dcd1", "dcd9", "ded1", "66ded9", "66dde1", "66dae9", "dae8", "dd6508", "66dbe9", "66dbf1", "66dfe9", "66dff1", "dbe0", "dff8", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -3279,6 +3279,61 @@ test "f2xm1, fyl2x and fyl2xp1 in a 32-bit x86 file without their values are ref
     }
 }
 
+test "frndint in a 32-bit x86 file is nearbyint, or trunc while x87 truncates" {
+    let cases: [(str, str); 8] = [
+        // fld [esp + 4]; frndint; ret
+        ("dd442404 d9fc c3", "double Max(double param_1) {\n    return nearbyint(param_1);\n}\n"),
+        // fld dword ptr [esp + 4]; frndint; ret
+        ("d9442404 d9fc c3", "float Max(float param_1) {\n    return nearbyintf(param_1);\n}\n"),
+        // fld dword ptr [esp + 4]; frndint; fadd [esp + 8]; ret
+        ("d9442404 d9fc dc442408 c3", "double Max(float param_1, double param_2) {\n    return nearbyint((double)param_1) + param_2;\n}\n"),
+        // fld dword ptr [esp + 4]; fadd dword ptr [esp + 8]; frndint; ret. The x87 stack does not round the sum to a float.
+        ("d9442404 d8442408 d9fc c3", "double Max(float param_1, float param_2) {\n    return nearbyint((double)param_1 + (double)param_2);\n}\n"),
+        // The sequence of `TRUNCATES`; frndint; fldcw [esp + 6]; add esp, 8; ret
+        ("$TRUNCATES d9fc d96c2406 83c408 c3", "double Max(double param_1) {\n    return trunc(param_1);\n}\n"),
+        // The same with fld dword ptr [esp + 12]
+        ("${std.text.replace(TRUNCATES, "dd44240c", "d944240c")} d9fc d96c2406 83c408 c3", "float Max(float param_1) {\n    return truncf(param_1);\n}\n"),
+        // The same with fmul [esp + 16] after the control word is back
+        ("${std.text.replace(TRUNCATES, "dd44240c", "d944240c")} d9fc d96c2406 dc4c2410 83c408 c3", "double Max(float param_1, double param_2) {\n    return trunc((double)param_1) * param_2;\n}\n"),
+        // The sequence of `TRUNCATES`; fldcw [esp + 6]; frndint; add esp, 8; ret, which no longer truncates
+        ("$TRUNCATES d96c2406 d9fc 83c408 c3", "double Max(double param_1) {\n    return nearbyint(param_1);\n}\n"),
+    ]
+    for c in cases { assert c_x86(c.0)? == c.1 }
+}
+
+test "fscale in a 32-bit x86 file is scalbn of ST(0) and the truncated ST(1), which stays" {
+    let cases: [(str, str); 7] = [
+        // fild dword ptr [esp + 12]; fld [esp + 4]; fscale; fxch st(1); fstp st(0); ret
+        ("db44240c dd442404 d9fd d9c9 ddd8 c3", "double Max(double param_1, int param_2) {\n    return scalbn(param_1, param_2);\n}\n"),
+        // The same with fild word ptr [esp + 12]
+        ("df44240c dd442404 d9fd d9c9 ddd8 c3", "double Max(double param_1, short param_2) {\n    return scalbn(param_1, param_2);\n}\n"),
+        // fild dword ptr [esp + 8]; fld dword ptr [esp + 4]; fscale; fxch st(1); fstp st(0); ret
+        ("db442408 d9442404 d9fd d9c9 ddd8 c3", "float Max(float param_1, int param_2) {\n    return scalbnf(param_1, param_2);\n}\n"),
+        // fld [esp + 12]; fld [esp + 4]; fscale; faddp st(1); ret, which uses ST(1) again
+        ("dd44240c dd442404 d9fd dec1 c3", "double Max(double param_1, double param_2) {\n    return param_2 + scalbn(param_1, (int)param_2);\n}\n"),
+        // fld dword ptr [esp + 8]; fld dword ptr [esp + 4]; fscale; fxch st(1); fstp st(0); fadd [esp + 12]; ret
+        ("d9442408 d9442404 d9fd d9c9 ddd8 dc44240c c3", "double Max(float param_1, float param_2, double param_3) {\n    return scalbn((double)param_1, (int)param_2) + param_3;\n}\n"),
+        // fld dword ptr [esp + 8]; fmul dword ptr [esp + 8]; fld dword ptr [esp + 4]; fscale; fxch st(1); fstp st(0); ret
+        ("d9442408 d84c2408 d9442404 d9fd d9c9 ddd8 c3", "float Max(float param_1, float param_2) {\n    return scalbnf(param_1, (int)((double)param_2 * ((double)param_2)));\n}\n"),
+        // fild qword ptr [esp + 12]; fld [esp + 4]; fscale; fxch st(1); fstp st(0); ret
+        ("df6c240c dd442404 d9fd d9c9 ddd8 c3", "double Max(double param_1, int param_2, int param_3) {\n    return scalbn(param_1, (int)((double)((long long)((unsigned long long)param_3 << 32 | (unsigned int)param_2))));\n}\n"),
+    ]
+    for c in cases { assert c_x86(c.0)? == c.1 }
+}
+
+test "frndint and fscale in a 32-bit x86 file without their values, and fscale while x87 truncates, are refused" {
+    let refused: [(str, str); 4] = [
+        ("d9fc c3", "`frndint` with nothing on the x87 stack at rva 0x1000"),
+        ("d9fd c3", "`fscale` with an empty x87 register at rva 0x1000"),
+        // fld [esp + 4]; fscale; ret
+        ("dd442404 d9fd c3", "`fscale` with an empty x87 register at rva 0x1004"),
+        ("$TRUNCATES d9fd", "`fscale` while x87 truncates at rva 0x101c"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "arithmetic of an x87 register with itself before a call of cos in a 32-bit x86 file is an expression" {
     // fld [esp + 4]; fadd st(0), st(0); sub esp, 8; fstp [esp]; call [0x10002210]; add esp, 8; ret
     assert import_c_x86("dd442404 d8c0 83ec08 dd1c24 ff1510220010 83c408 c3", "msvcrt.dll", "cos")?
@@ -3862,8 +3917,8 @@ test "a read of a double at an index from a pointer parameter in a 32-bit x86 fi
 }
 
 test "an x87 operation on a double in a 32-bit x86 file that is not supported is refused" {
-    // fld [esp + 4]; frndint; ret
-    assert ran(coded_x86("dd442404 d9fc c3"), ["function", "Max"])
+    // fld [esp + 4]; fprem; ret
+    assert ran(coded_x86("dd442404 d9f8 c3"), ["function", "Max"])
         == "no pseudocode for this 32-bit x86 function: an instruction that is not named at rva 0x1004 is not supported"
 }
 

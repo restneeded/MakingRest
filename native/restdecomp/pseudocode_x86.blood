@@ -12,7 +12,7 @@
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
 /// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
-/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `fxch` swaps two x87 registers and `fstp st(0)` drops the top one, both without any C. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. A call whose result is dropped like that is only a statement. What its two sides leave different is a variable after it.
+/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `fxch` swaps two x87 registers and `fstp st(0)` drops the top one, both without any C. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. A call whose result is dropped like that is only a statement. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. Anything
@@ -93,6 +93,8 @@ priv struct Expr {
     made: Option<(str, u64, u64)> = .None
     /// The integer that `fild` made this `double` from.
     whole: Option<Held> = .None
+    /// That integer has 2 or 4 bytes and a sign, so it is an `int` in C.
+    fits: bool = false
     /// The low and high 4 bytes on the stack that `fild` read this integer of 8 bytes from.
     halves: Option<(Held, Held)> = .None
 }
@@ -702,8 +704,8 @@ priv fn Machine.widened(mut m: Machine, value: u64) -> u64 fails { BadImage } {
     if !m.exprs[value].single { return value }
     if m.exprs[value].made.clone() is .Some((name, x, y)) {
         let a: u64 = m.widened(x)?
-        // An operation on one value has it twice.
-        let b: u64 = if y == x { a } else { m.widened(y)? }
+        // An operation on one value has it twice, and `fscale` only takes the integer part of the second one.
+        let b: u64 = if y == x { a } else if name == "fscale" { y } else { m.widened(y)? }
         return m.arithmetic(name, a, b)?
     }
     let text: str = "(double)${m.c(.Value(value), ATOM)?}"
@@ -845,22 +847,52 @@ priv fn Machine.pair(mut m: Machine, name: str) fails { BadImage } {
     m.top = m.combined(name, m.top, x)?
 }
 
+/// `frndint` of `ST(0)`, by the rounding mode of now, which can be another one when the C is made again as a `double`. So truncation
+/// has a name of its own. The x87 stack does not round a computed `float` first, so that is computed as a `double`.
+priv fn Machine.integral(mut m: Machine) fails { BadImage } {
+    if m.top == NONE { fail m.refuse("`frndint` with nothing on the x87 stack") }
+    let value: u64 = if m.exprs[m.top].made is .None { m.top } else { m.widened(m.top)? }
+    m.top = m.combined(if m.cuts { "trunc" } else { "frndint" }, value, value)?
+}
+
+/// `fscale`, which multiplies `ST(0)` by 2 to the power of `ST(1)`, truncated in every rounding mode, and pops nothing. The type of
+/// `ST(0)` stays, whatever that of `ST(1)` is.
+priv fn Machine.scale(mut m: Machine) fails { BadImage } {
+    if m.top == NONE || m.below.len() == 0 { fail m.refuse("`fscale` with an empty x87 register") }
+    let x: u64 = m.top
+    let by: u64 = m.below[m.below.len() - 1]
+    if !(m.exprs[by].made is .None) { by = m.widened(by)? }
+    let value: u64 = m.arithmetic("fscale", x, by)?
+    if m.exprs[x].single {
+        m.exprs[value].single = true
+        m.exprs[value].made = .Some(("fscale", x, by))
+    }
+    m.top = value
+}
+
 /// The C of the x87 instruction `name` on two values of the same type, all as indexes in `exprs`. `fabs`, `fchs`, `fsqrt`, `fsin`,
-/// `fcos`, `fptan` and `f2xm1` only have the first one.
+/// `fcos`, `fptan`, `f2xm1`, `frndint` and `trunc`, which is `frndint` that truncates, only have the first one. The second one of `fscale`
+/// can have another type.
 priv fn Machine.arithmetic(mut m: Machine, name: str, first: u64, second: u64) -> u64 fails { BadImage } {
     let (x, y): (Held, Held) = (.Value(first), .Value(second))
     let _ = match name {
         "fadd" => m.value("${m.c(x, SUM)?} + ${m.c(y, PRODUCT)?}", SUM)?,
         "fsub" => m.value("${m.c(x, SUM)?} - ${m.c(y, PRODUCT)?}", SUM)?,
         "fmul" => m.value("${m.c(x, PRODUCT)?} * ${m.c(y, ATOM)?}", PRODUCT)?,
-        "fabs" | "fsqrt" | "fsin" | "fcos" | "fptan" => {
-            let stem: str = match name { "fabs" => "fabs", "fsqrt" => "sqrt", "fsin" => "sin", "fcos" => "cos", _ => "tan" }
+        "fabs" | "fsqrt" | "fsin" | "fcos" | "fptan" | "frndint" | "trunc" => {
+            let stem: str = match name { "fabs" => "fabs", "fsqrt" => "sqrt", "fsin" => "sin", "fcos" => "cos", "frndint" => "nearbyint", "trunc" => "trunc", _ => "tan" }
             let suffix: str = if m.exprs[first].single { "f" } else { "" }
             m.value("$stem$suffix(${m.c(x, BITS)?})", ATOM)?
         },
         "fpatan" => {
             let stem: str = if m.exprs[first].single { "atan2f" } else { "atan2" }
             m.value("$stem(${m.c(x, BITS)?}, ${m.c(y, BITS)?})", ATOM)?
+        },
+        "fscale" => {
+            let stem: str = if m.exprs[first].single { "scalbnf" } else { "scalbn" }
+            let by: str = "(int)${m.c(y, ATOM)?}"
+            if m.exprs[second].fits { if m.exprs[second].whole is .Some(held) { by = m.c(held, BITS)? } }
+            m.value("$stem(${m.c(x, BITS)?}, $by)", ATOM)?
         },
         "f2xm1" => {
             let (stem, one): (str, str) = if m.exprs[first].single { ("exp2f", "1.0f") } else { ("exp2", "1.0") }
@@ -1012,6 +1044,7 @@ priv fn Machine.whole_at(mut m: Machine, at: Mem) -> u64 fails { BadImage } {
     let _ = m.value(text, PRODUCT)?
     let value: u64 = m.exprs.len() - 1
     m.exprs[value].whole = .Some(held)
+    m.exprs[value].fits = at.size != 8
     value
 }
 
@@ -1136,12 +1169,12 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
     }
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
-    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch" | "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1"
+    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch" | "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1" | "frndint" | "fscale"
     if !keeps { m.flags = .Other }
     if clears { return m.write(i.a, .Number(0))? }
     if m.control(i)? { return }
     // These round, and C does that to the nearest.
-    if m.cuts && i.name is "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1" { fail m.refuse("`${i.name}` while x87 truncates") }
+    if m.cuts && i.name is "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1" | "fscale" { fail m.refuse("`${i.name}` while x87 truncates") }
     match i.name {
         "nop" => {},
         "cmp" => {
@@ -1181,6 +1214,14 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
         "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "f2xm1" => {
             m.status = .None
             m.alone(i.name)?
+        },
+        "frndint" => {
+            m.status = .None
+            m.integral()?
+        },
+        "fscale" => {
+            m.status = .None
+            m.scale()?
         },
         "fsincos" => {
             m.status = .None
@@ -1848,10 +1889,10 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
     for r in [3u64, 5, 6, 7] { if m.regs[r] != .Entry(r) { fail m.refuse("a return with a changed ${reg_name(r.to_u8(), 4, false)}") } }
     if m.top != NONE {
         // A call leaves nothing known in eax, or it is as it was. What was written there can be the result instead,
-        // but not a pointer that was only there to read or write through it.
+        // but not a pointer that was only there to read or write through it, or the control word that made x87 truncate.
         let n: u64 = m.whole_parameter(m.regs[EAX])
         let pointer: bool = n != NONE && m.pointees[n - 1].parts.len() != 0
-        if !pointer && !(m.regs[EAX] is .Lost | .Nothing) && m.regs[EAX] != .Entry(EAX) { fail m.refuse("a return with a result on the x87 stack and something else in eax") }
+        if !pointer && !(m.regs[EAX] is .Lost | .Nothing | .Control { .. }) && m.regs[EAX] != .Entry(EAX) { fail m.refuse("a return with a result on the x87 stack and something else in eax") }
         return m.gives(if m.exprs[m.top].single { "float" } else { "double" }, "return ${m.exprs[m.top].text};")?
     }
     let kind: str = "int"
