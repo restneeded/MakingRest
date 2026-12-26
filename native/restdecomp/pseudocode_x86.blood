@@ -54,6 +54,8 @@ priv enum Held {
     Value(u64)
     /// Whatever a call left there.
     Lost
+    /// What is in `eax` after a call that returns nothing. It is no result, also not of this function.
+    Nothing
 }
 
 priv struct Expr {
@@ -169,6 +171,8 @@ priv struct Machine {
 priv struct Callee {
     /// For each argument, the type it is cast to, or nothing when it is an integer.
     casts: Vec<str>
+    /// It returns something. If not, the call is a statement of its own.
+    returns: bool
     /// Its result is a pointer or has the size of one, and is cast to `int`.
     pointer: bool
     /// It removes its arguments from the stack, as stdcall functions do.
@@ -613,15 +617,16 @@ priv fn stack_type(kind: u8, text: str) -> Option<str> {
 }
 
 /// How the import `full` is called, if it is stdcall, its arguments are integers and pointers, and it
-/// returns one of these with 4 bytes.
+/// returns one of these with 4 bytes or nothing.
 priv fn stdcall_import(full: str, known: view Prototype) -> Option<Callee> {
     let dll: str = lowered(full[..std.text.find(full, ".") ?? return .None])
     // The numbers in the table are those of the x64 DLLs.
     if !std.text.contains(STDCALL_DLLS, " $dll ") || std.text.contains(full, "!#") || known.more { return .None }
-    if known.result != 'w' && known.result != 'q' { return .None }
+    let returns: bool = known.result != 'v'
+    if returns && known.result != 'w' && known.result != 'q' { return .None }
     let name: str = short_name(full)
     let open: u64 = std.text.find(known.text, " $name(") ?? return .None
-    let result: str = stack_type(known.result, known.text[..open].clone())?
+    let result: str = if returns { stack_type(known.result, known.text[..open].clone())? } else { "" }
     let rest: str = known.text[open + name.len() + 2..].clone()
     let casts: Vec<str> = []
     for k in 0..known.args.len() {
@@ -630,7 +635,7 @@ priv fn stdcall_import(full: str, known: view Prototype) -> Option<Callee> {
         rest = rest[end + 2..].clone()
     }
     let declared: str = "${known.text[..open]} __stdcall${known.text[open..]}"
-    .Some(Callee { casts, pointer: result != "", cleans: true, declared })
+    .Some(Callee { casts, returns, pointer: result != "", cleans: true, declared })
 }
 
 /// How many arguments the known function at `starts[index]` takes, if it can be read and returns an int.
@@ -657,7 +662,7 @@ priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart],
         name = short_name(full)
         if prototype_of(full) is .Some(known) {
             found = if cdecl_arguments(full, known) is .Some(count) {
-                .Some(Callee { casts: Vec.filled(count, ""), pointer: false, cleans: false, declared: known.text.clone() })
+                .Some(Callee { casts: Vec.filled(count, ""), returns: true, pointer: false, cleans: false, declared: known.text.clone() })
             } else { stdcall_import(full, known) }
         }
     } else {
@@ -665,7 +670,7 @@ priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart],
         if n > 0 && starts[n - 1].rva == target {
             name = starts[n - 1].name.clone()
             if arguments_of(image, starts, n - 1, mut seen, depth) is .Some(count) {
-                found = .Some(Callee { casts: Vec.filled(count, ""), pointer: false, cleans: false, declared: "" })
+                found = .Some(Callee { casts: Vec.filled(count, ""), returns: true, pointer: false, cleans: false, declared: "" })
             }
         }
     }
@@ -691,11 +696,15 @@ priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart],
     m.slots = move kept
     if callee.cleans { let _ = m.shift(count.to_i64() * 4)? }
     m.calls.push(Call { from_rva: m.rva, to_rva: target, name: name.clone(), is_import: false })
-    let result: str = "call_${m.calls.len()}"
-    m.say(Said { text: "int $result = ${if callee.pointer { "(int)" } else { "" }}$name($given);" })
     m.flags = .Other
     m.regs[1] = .Lost
     m.regs[2] = .Lost
+    if !callee.returns {
+        m.regs[EAX] = .Nothing
+        return m.say(Said { text: "$name($given);" })
+    }
+    let result: str = "call_${m.calls.len()}"
+    m.say(Said { text: "int $result = ${if callee.pointer { "(int)" } else { "" }}$name($given);" })
     let held: Held = m.value(result, ATOM)?
     m.regs[EAX] = held
 }
@@ -810,6 +819,7 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
         .Number(n) => "return ${fit(n.to_i64(), 4)};",
         .Value(k) => "return ${m.exprs[k].text};",
         .Entry(r) if r == EAX => "return;",
+        .Nothing => "return;",
         .Entry(_) | .Lost => fail m.refuse("a return of an unknown value"),
         .Stack(_) => fail m.refuse("a return of a stack address"),
     }

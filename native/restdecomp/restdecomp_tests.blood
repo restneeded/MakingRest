@@ -2706,6 +2706,22 @@ test "direct stdcall calls of Windows imports in a 32-bit x86 file are in the ps
     }
 }
 
+test "a direct stdcall call of Sleep in a 32-bit x86 file is a statement without a result" {
+    // push ebp; mov ebp, esp; push [ebp + 8]; call 0x1060; pop ebp; ret
+    let image = windows_x86("55 8bec ff7508 e855000000 5d c3", "Sleep")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    assert f.pseudo_c == "void __stdcall Sleep(DWORD dwMilliseconds);\n\nvoid Max(int param_1) {\n    Sleep(param_1);\n}\n"
+    assert f.callees == [0x1060] && f.callee_names == ["Sleep"]
+}
+
+test "a stdcall call of Sleep in a 32-bit x86 file whose argument the caller also removes is refused" {
+    // push 1; call 0x1060; add esp, 4; ret
+    assert ran(windows_x86("6a01 e859000000 83c404 c3", "Sleep"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: a return with an unbalanced stack at rva 0x100a is not supported"
+}
+
 test "a stdcall call in a 32-bit x86 file whose arguments the caller also removes is refused" {
     // push 1; push 2; call 0x1060; add esp, 8; ret
     assert ran(windows_x86("6a01 6a02 e857000000 83c408 c3", "Beep"), ["function", "Max"])

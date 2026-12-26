@@ -202,9 +202,11 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   runtime import whose prototype is known. A call through such a jump of a function of `kernel32`, `user32`,
   `gdi32` or `advapi32` is `stdcall`: the function removes its arguments itself, and code that removes them again
   is refused. Its arguments and result are integers of up to 4 bytes, or pointers and handles, which are cast to and
-  from `int`. An address of a string is a number there, as anywhere else. Imports of other DLLs or by number, with more
-  arguments after a `...`, with an argument or result of 8 bytes, a struct, or a type that is not known to have the size
-  of a pointer, or without a result are refused. A branch right
+  from `int`. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
+  it: code that uses it is refused, and a function that returns right then returns nothing either. An address of a
+  string is a number there, as anywhere else. Imports of other DLLs or by number, with more arguments after a `...`,
+  with an argument or result of 8 bytes, a struct or a type that is not known to have the size of a pointer are
+  refused. A branch right
   on a `cmp`, or on a `test` of a register with itself, is an `if`, with a `var_1` for what its sides leave
   different. So is a `je`, `jne`, `js` or `jns` right on the result of `add`, `sub`, `inc`, `dec`,
   `and`, `or`, `xor`, a `test` of two numbers, or a shift by a constant. Other branches there also need the
