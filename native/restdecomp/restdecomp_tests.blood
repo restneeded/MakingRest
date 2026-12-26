@@ -4332,11 +4332,26 @@ test "movsd and addsd in a 32-bit x86 file add double parameters, also after the
     assert c_x86(code)? == "double Max(double param_1, double param_2) {\n    return param_1 + (param_2 + param_1);\n}\n"
 }
 
-test "scalar SSE subtraction in a 32-bit x86 file, and a value in an xmm register that is not known, are refused" {
-    let rows: [(str, str); 6] = [
-        // movss xmm0, [esp + 4]; subss xmm0, [esp + 8]; ret, and the same with movsd, subsd and [esp + 12]
-        ("f30f10442404 f30f5c442408 c3", "`subss` at rva 0x1006"),
-        ("f20f10442404 f20f5c44240c c3", "`subsd` at rva 0x1006"),
+test "subss, mulss and divss in a 32-bit x86 file are nested float arithmetic" {
+    // sub esp, 4; movss xmm0, [esp + 8]; subss xmm0, [esp + 12]; movss xmm1, [esp + 8]; mulss xmm1, [esp + 12]; movss xmm2, [esp + 12];
+    // divss xmm2, xmm0; subss xmm1, xmm2; mulss xmm0, xmm1; movss [esp], xmm0; fld dword ptr [esp]; add esp, 4; ret
+    let code = "83ec04 f30f10442408 f30f5c44240c f30f104c2408 f30f594c240c f30f1054240c f30f5ed0 f30f5cca f30f59c1 f30f110424 d90424 83c404 c3"
+    assert c_x86(code)? == "float Max(float param_1, float param_2) {\n    return (param_1 - param_2) * (param_1 * param_2 - param_2 / (param_1 - param_2));\n}\n"
+}
+
+test "subsd, mulsd and divsd in a 32-bit x86 file keep the order of their double operands" {
+    // sub esp, 8; movsd xmm0, [esp + 20]; movsd xmm1, [esp + 12]; divsd xmm0, xmm1; subsd xmm1, xmm0; movsd xmm2, [esp + 20];
+    // subsd xmm2, xmm1; mulsd xmm0, xmm2; divsd xmm1, xmm0; movsd [esp], xmm1; fld qword ptr [esp]; add esp, 8; ret
+    let code = "83ec08 f20f10442414 f20f104c240c f20f5ec1 f20f5cc8 f20f10542414 f20f5cd1 f20f59c2 f20f5ec8 f20f110c24 dd0424 83c408 c3"
+    assert c_x86(code)? == "double Max(double param_1, double param_2) {\n    return (param_1 - param_2 / param_1) / (param_2 / param_1 * (param_2 - (param_1 - param_2 / param_1)));\n}\n"
+}
+
+test "packed SSE arithmetic in a 32-bit x86 file, and a value in an xmm register that is not known, are refused" {
+    let rows: [(str, str); 7] = [
+        // movss xmm0, [esp + 4]; subps xmm0, xmm0; ret, and the same with divps, and with movsd and mulpd
+        ("f30f10442404 0f5cc0 c3", "`subps` at rva 0x1006"),
+        ("f30f10442404 0f5ec0 c3", "`divps` at rva 0x1006"),
+        ("f20f10442404 660f59c0 c3", "`mulpd` at rva 0x1006"),
         // addss xmm0, [esp + 4]; ret
         ("f30f58442404 c3", "`addss` of an unknown `xmm` register at rva 0x1000"),
         // movss xmm0, [esp + 4]; addsd xmm0, xmm0; ret
