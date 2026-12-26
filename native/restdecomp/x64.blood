@@ -2,7 +2,7 @@
 /// SSE4.2, AVX, AVX2, FMA, AES and SHA. AVX-512, x87 and MMX are not named. Those come back with
 /// `known: false` and a length from `binfmt`, so a listing stays in step and never guesses.
 /// `text` follows Capstone's Intel syntax, which is what MakingRest shows elsewhere.
-/// `decode_x86` reads 32-bit code with the same tables, for listings only.
+/// `decode_x86` reads 32-bit code with the same tables, for listings and references.
 namespace restdecomp
 
 /// No base or index register.

@@ -70,11 +70,11 @@ pub struct Span {
 /// Parses a PE32+ x64 image. Other machines are refused.
 pub fn open_image(bytes: [u8]) -> binfmt.PeFile fails { BadImage } {
     let pe = open_code(bytes)?
-    if is_x86(pe) { fail BadImage { reason: "a 32-bit x86 image, of which only exports, imports, strings, find and disasm can read" } }
+    if is_x86(pe) { fail BadImage { reason: "a 32-bit x86 image, of which only exports, imports, strings, find, xrefs and disasm can read" } }
     pe
 }
 
-/// The same, and 32-bit x86 images too. For the tables, `strings`, `matches` and `listing`, which read both.
+/// The same, and 32-bit x86 images too. For the tables, `strings`, `matches`, `references` and `listing`, which read both.
 pub fn open_code(bytes: [u8]) -> binfmt.PeFile fails { BadImage } {
     let .Some(pe) = binfmt.parse_pe(bytes) else { fail BadImage { reason: "not a readable PE image" } }
     let x64: bool = pe.header.machine == binfmt.PE_MACHINE_AMD64 && pe.header.pe32_plus

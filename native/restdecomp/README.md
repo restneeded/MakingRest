@@ -2,7 +2,7 @@
 
 Reads Windows x64 binaries without a project or an analysis pass: tables, strings, assembly,
 references, call graphs and pseudocode with structured control flow. MakingRest's `re_*` tools use it first for x64
-code. Of 32-bit x86 files it reads the tables and strings, and lists instructions. It is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language, so the
+code. Of 32-bit x86 files it reads the tables and strings, lists instructions and finds references. It is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language, so the
 toolchain is pinned to 0.0.23.
 
 Ghidra still makes the pseudocode of other files, and finds names in C++ and game engines. [PLAN.md](PLAN.md) lists what has to land before Ghidra
@@ -183,6 +183,8 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
 
 - AVX-512, x87 and MMX instructions have a length but no name here. MakingRest fills those in from
   Capstone. They were 18 of 288,000 instructions in the five binaries checked.
-- Only `exports`, `imports`, `strings`, `find` and `disasm` read 32-bit x86 binaries. Every other
-  command refuses them. `find` gives names and strings there, but no vtables, and has no `refs`.
+- Only `exports`, `imports`, `strings`, `find`, `xrefs` and `disasm` read 32-bit x86 binaries. Every
+  other command refuses them. `find` gives no vtables there, and no reference names its function. An
+  x87 or MMX instruction that uses an address has the kind `address`. In a file without a relocation
+  table, a number equal to an address counts as a reference to it.
 - Encrypted code, such as a Steam-wrapped `.text` section, decodes as nonsense without a warning.

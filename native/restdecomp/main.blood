@@ -21,8 +21,8 @@ priv const USAGE: str = """
 
     AT is an RVA, in decimal or in hexadecimal after 0x, an exported name, or an imported one.
     It can be anywhere in a function. Output is JSON.
-    Of 32-bit x86 files, only exports, imports, strings, find and disasm read. There find gives no
-    references.
+    Of 32-bit x86 files, only exports, imports, strings, find, xrefs and disasm read. There no
+    reference names its function.
 
       --limit N     most results
       --depth N     levels of a graph, 1 when not given
@@ -94,10 +94,6 @@ priv struct PlaceList { places: Vec<Place> }
 
 @derive(std.Json)
 priv struct Findings { matches: Vec<Match>, refs: Vec<Ref>, more: bool }
-
-/// What `find` gives for a 32-bit x86 image. Without `refs`, as an empty list would say there are none.
-@derive(std.Json)
-priv struct MatchList { matches: Vec<Match> }
 
 /// `functions` holds one entry, in the shape MakingRest reads from Ghidra.
 @derive(std.Json)
@@ -186,7 +182,7 @@ priv fn disassemble(bytes: [u8], rest: [str], va: bool) -> str fails { BadImage,
 /// Runs a command that reads one file.
 priv fn read_file(command: str, bytes: [u8], rest: [str], asked: Request) -> str fails { BadImage, NoFunction, NoName, Usage } {
     if command == "disasm" { return disassemble(bytes, rest, asked.va)? }
-    let both: bool = command == "exports" || command == "imports" || command == "strings" || command == "find"
+    let both: bool = command == "exports" || command == "imports" || command == "strings" || command == "find" || command == "xrefs"
     let pe = if both { open_code(bytes)? } else { open_image(bytes)? }
     match command {
         "info" => return std.json.encode(info_of(bytes, pe)),
@@ -211,7 +207,6 @@ priv fn read_file(command: str, bytes: [u8], rest: [str], asked: Request) -> str
     let limit: u64 = asked.limit ?? REF_LIMIT
     if command == "find" {
         let matches: Vec<Match> = matches(image, exported, imported, rest[0], limit)
-        if is_x86(image.pe) { return std.json.encode(MatchList { matches }) }
         let targets: Vec<u64> = []
         for m in matches { if targets.len() < FIND_TARGETS { targets.push(m.rva) } }
         let RefList { refs, more } = references(image, targets, limit * 4)

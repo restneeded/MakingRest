@@ -260,14 +260,13 @@ test "commands read a 32-bit x86 file unless they need its functions" {
     assert ran(image, ["exports"]) == "{\"exports\":[{\"name\":\"Max\",\"ordinal\":1,\"rva\":4096,\"forwarder\":null}]}"
     assert ran(image, ["imports"]).contains("\"lstrlenA\"")
     assert ran(image, ["strings", "ENGINE"]) == "{\"strings\":[{\"rva\":8960,\"text\":\"hello engine\",\"utf16\":false}],\"more\":false}"
-    // Matches only: references are not read, and not said to be none.
-    assert ran(image, ["find", "max"]) == "{\"matches\":[{\"kind\":\"export\",\"rva\":4096,\"text\":\"Max\"}]}"
-    assert ran(image, ["find", "LSTRLEN"]) == "{\"matches\":[{\"kind\":\"import\",\"rva\":8720,\"text\":\"KERNEL32.dll!lstrlenA\"}]}"
-    assert ran(image, ["find", "hello"]) == "{\"matches\":[{\"kind\":\"string\",\"rva\":8960,\"text\":\"hello engine\"}]}"
+    assert ran(image, ["find", "max"]) == "{\"matches\":[{\"kind\":\"export\",\"rva\":4096,\"text\":\"Max\"}],\"refs\":[],\"more\":false}"
+    assert ran(image, ["find", "LSTRLEN"]) == "{\"matches\":[{\"kind\":\"import\",\"rva\":8720,\"text\":\"KERNEL32.dll!lstrlenA\"}],\"refs\":[],\"more\":false}"
+    assert ran(image, ["find", "hello"]) == "{\"matches\":[{\"kind\":\"string\",\"rva\":8960,\"text\":\"hello engine\"}],\"refs\":[],\"more\":false}"
     assert ran(image, ["disasm", "Max", "1"]).contains("push ebp")
     assert ran(image, ["disasm", "Min", "1"]) == "no Min"
-    let refused: str = "a 32-bit x86 image, of which only exports, imports, strings, find and disasm can read"
-    for command in ["function", "xrefs", "locate", "report", "interfaces", "info"] { assert ran(image, [command.clone(), "Max"]) == refused }
+    let refused: str = "a 32-bit x86 image, of which only exports, imports, strings, find, xrefs and disasm can read"
+    for command in ["function", "locate", "report", "interfaces", "info"] { assert ran(image, [command.clone(), "Max"]) == refused }
     assert ran(image, ["graph", "Max", "callers"]) == refused
 }
 
@@ -2454,7 +2453,7 @@ priv fn linked() -> Vec<u8> {
 
 /// `from kind function` for each reference to `rva`.
 priv fn refs_to(image: [u8], rva: u64) -> str fails { BadImage } {
-    let pe = open_image(image)?
+    let pe = open_code(image)?
     let names = names_of(exports(image, pe), imports(image, pe))
     let out: str = ""
     for r in references(Image { bytes: image, pe, names }, [rva], 100).refs {
@@ -2471,6 +2470,47 @@ test "every kind of reference is found, and a value inside another instruction i
     assert refs_to(image, 0x2100)? == "1004 address Open\n1105 address sub_1100\n2708 pointer -\n"
     assert refs_to(image, 0x2200)? == "110c read sub_1100\n1113 write sub_1100\n1140 read sub_1140\n"
     assert refs_to(image, 0x2460)? == "100b call Open\n111d read sub_1100\n1130 jump lstrlenA\n"
+}
+
+/// `sample_x86` with a second function that refers to the first, to a global and to a string, and a
+/// relocation table.
+priv fn linked_x86() -> Vec<u8> {
+    let image: Vec<u8> = sample_x86()
+    put(mut image, 0x10FF, [0xCC])
+    put(mut image, 0x1100, [
+        0xE8, 0xFB, 0xFE, 0xFF, 0xFF,                    // call 0x1000
+        0x68, 0x00, 0x23, 0, 0x10,                       // push 0x10002300, the string
+        0xA1, 0x00, 0x21, 0, 0x10,                       // mov eax, [0x10002100]
+        0xC7, 0x05, 0x00, 0x21, 0, 0x10, 5, 0, 0, 0,     // mov dword ptr [0x10002100], 5
+        0xB8, 0xE2, 0xFE, 0xFF, 0xFF,                    // mov eax, 0xfffffee2, which as a branch would reach 0x1000
+        0xFF, 0x15, 0x10, 0x22, 0, 0x10,                 // call [0x10002210], the slot of lstrlenA
+        0xB9, 0x00, 0x23, 0, 0x10,                       // mov ecx, 0x10002300, a number: it is not relocated
+        0xD9, 0x05, 0x00, 0x21, 0, 0x10,                 // fld dword ptr [0x10002100]
+        0xEB, 0x05,                                      // jmp 0x1136
+        0xE9, 0xCA, 0xFE, 0xFF, 0xFF,                    // jmp 0x1000
+        0xC3,
+    ])
+    put_words(mut image, 0x2340, [0x1000_2300])
+    put_words(mut image, 0x2380, [0x1000, 20, 0x3106_300F, 0x3111_310B, 0x312B_3120, 0x2000, 12, 0x3340])
+    image.put_u32_le(0x98 + 96 + 5 * 8, 0x2380)
+    image.put_u32_le(0x98 + 96 + 5 * 8 + 4, 32)
+    image
+}
+
+test "references in a 32-bit x86 file are found, and numbers that look like one are not" {
+    let image = linked_x86()
+    assert refs_to(image, 0x1000)? == "1100 call -\n1131 jump -\n"
+    assert refs_to(image, 0x1136)? == "112f jump -\n"
+    assert refs_to(image, 0x2100)? == "100d read -\n110a read -\n110f write -\n1129 address -\n"
+    assert refs_to(image, 0x2210)? == "111e call -\n"
+    assert refs_to(image, 0x2300)? == "1105 address -\n2340 pointer -\n"
+    // Nothing refers to the other string.
+    assert refs_to(image, 0x2320)? == ""
+    assert ran(image, ["xrefs", "Max"]).contains("\"text\":\"call 0x1000\"")
+    assert ran(image, ["find", "hello"]).contains("\"text\":\"push 0x10002300\"")
+    // Without the table, nothing tells the number from an address.
+    image.put_u32_le(0x98 + 96 + 5 * 8, 0)
+    assert refs_to(image, 0x2300)? == "1105 address -\n1124 address -\n2340 pointer -\n"
 }
 
 test "an address inside a function has its branches and switches as references" {

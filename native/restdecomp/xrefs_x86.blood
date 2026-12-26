@@ -1,0 +1,158 @@
+/// What refers to an address in 32-bit x86 code. There is no table of functions to step through, so
+/// each value that could be a reference is confirmed by decoding the code just before it. The holder
+/// of a reference is not known, and `function` is always `None`.
+namespace restdecomp
+
+/// How far before a value decoding starts. x86 code falls into step within a few instructions.
+priv const SYNC: u64 = 512
+
+/// A four-byte value in the image that reaches `target`: an address, or a distance from its own end.
+@derive(Copy)
+priv struct RefSite {
+    rva: u64
+    target: u64
+    absolute: bool
+}
+
+/// The addresses of the targets in the image. The relocation table lists every one. An image without
+/// that table is searched: code at every byte, and data at every fourth.
+priv fn absolute_sites(image: view Image, targets: [u64]) -> Vec<RefSite> {
+    let out: Vec<RefSite> = []
+    let bytes = image.bytes
+    let base: u64 = image.pe.header.image_base
+    if directory(bytes, image.pe, DIR_RELOCATIONS) is .Some(dir) {
+        let block: u64 = dir.start
+        while block + 8 <= dir.end {
+            let page: u64 = u32_at(bytes, image.pe, block) ?? break
+            let size: u64 = u32_at(bytes, image.pe, block + 4) ?? break
+            let table: u64 = offset_of(image.pe, block + 8) ?? break
+            if size < 8 { break }
+            for k in 0..(size - 8) / 2 {
+                let .Some(entry) = binfmt.u16_le(bytes, table + k * 2) else { break }
+                // Type 3 is a 32-bit address.
+                if (entry >> 12) != 3 { continue }
+                let from: u64 = page + (entry & 0xFFF).to_u64()
+                let .Some(value) = u32_at(bytes, image.pe, from) else { continue }
+                if value < base || !holds(targets, value - base) { continue }
+                out.push(RefSite { rva: from, target: value - base, absolute: true })
+            }
+            block += size
+        }
+        return out
+    }
+    for s in image.pe.sections {
+        let .Some(data) = binfmt.span(bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        let step: u64 = if s.executable() { 1 } else { 4 }
+        let at: u64 = 0
+        while at + 4 <= data.len() {
+            let value: u64 = (binfmt.u32_le(data, at) ?? break).to_u64()
+            if value >= base && holds(targets, value - base) {
+                out.push(RefSite { rva: s.virtual_address.to_u64() + at, target: value - base, absolute: true })
+            }
+            at += step
+        }
+    }
+    out
+}
+
+/// How `i` uses the address `va`, if it does. With a register added, it reads or writes a table there.
+priv fn kind_of_address(i: Insn, va: u64) -> Option<str> {
+    let first: bool = true
+    for o in [i.a, i.b, i.c] {
+        if o is .Imm { value, .. } { if truncated(value, 4) == va { return .Some("address") } }
+        if o is .Mem(m) {
+            if m.segment != 'f' && m.segment != 'g' && truncated(m.disp, 4) == va {
+                let plain: bool = m.base == NO_REG && m.index == NO_REG
+                if i.flow is .CallIndirect { return .Some(if plain { "call" } else { "read" }) }
+                if i.flow is .JumpIndirect { return .Some(if plain { "jump" } else { "read" }) }
+                if i.name == "lea" { return .Some("address") }
+                return .Some(if first && writes_memory(i.name) { "write" } else { "read" })
+            }
+        }
+        first = false
+    }
+    .None
+}
+
+/// How `i` uses the value at `site`, if it holds it.
+priv fn kind_at(image: view Image, i: Insn, site: RefSite) -> Option<str> {
+    let end: u64 = site.rva + 4
+    if i.rva >= site.rva || i.next() < end { return .None }
+    if site.absolute { return kind_of_address(i, image.pe.header.image_base + site.target) }
+    if i.next() == end { kind_of(i, site.target) } else { .None }
+}
+
+priv fn plain_ref(from: u64, to: u64, kind: str, text: str) -> Ref {
+    Ref { from_rva: from, to_rva: to, kind: kind.clone(), function_rva: .None, function: .None, text: text.clone() }
+}
+
+/// The reference that the value at `site` makes, in `code`, which is loaded at `base`. `at` is the
+/// start of an instruction before it, and moves up to the one that holds the value.
+priv fn confirm_x86(image: view Image, code: [u8], base: u64, site: RefSite, mut at: u64) -> Option<Ref> {
+    let value: u64 = site.rva - base
+    if value > at + SYNC { at = value - SYNC }
+    let i = decode_x86(code, at, base + at)
+    while at + i.len <= value {
+        at += i.len
+        i = decode_x86(code, at, base + at)
+    }
+    if kind_at(image, i, site) is .Some(kind) { return .Some(plain_ref(i.rva, site.target, kind, i.text(0))) }
+    let holds_it: bool = i.rva < site.rva && i.next() >= site.rva + 4
+    // An x87 or MMX instruction has no operands here, but its length shows that the address is in it.
+    if site.absolute && holds_it && !i.known { return .Some(plain_ref(i.rva, site.target, "address", i.text(0))) }
+    // Some other number that only looks like a distance.
+    if !site.absolute && holds_it && i.known { return .None }
+    // Data between functions can put the steps out. Take the longest instruction that fits, as a
+    // shorter one leaves out a prefix.
+    let hit: Option<Ref> = .None
+    for back in 1..12u64 {
+        if back > value { break }
+        let guess = decode_x86(code, value - back, site.rva - back)
+        if kind_at(image, guess, site) is .Some(kind) { hit = .Some(plain_ref(guess.rva, site.target, kind, guess.text(0))) }
+    }
+    if hit is .None && site.absolute && (site.rva & 3) == 0 { return .Some(plain_ref(site.rva, site.target, "pointer", "")) }
+    hit
+}
+
+/// Two-byte jumps and branches to `target`, which are too short for the scan.
+priv fn short_refs(code: [u8], base: u64, target: u64, mut out: Vec<Ref>) {
+    if target < base || target >= base + code.len() { return }
+    let to: u64 = target - base
+    let at: u64 = if to > SYNC { to - SYNC } else { 0 }
+    let end: u64 = std.num.min(to + 127, code.len())
+    while at < end {
+        let i = decode_x86(code, at, base + at)
+        if i.len == 2 { if kind_of(i, target) is .Some(kind) { out.push(plain_ref(i.rva, target, kind, i.text(0))) } }
+        at += i.len
+    }
+}
+
+/// `references` for a 32-bit x86 image. `targets` are sorted.
+priv fn references_x86(image: view Image, targets: [u64], limit: u64) -> RefList {
+    let refs: Vec<Ref> = []
+    let addresses: Vec<RefSite> = absolute_sites(image, targets)
+    let filter: Vec<u64> = filter_of(targets)
+    for s in image.pe.sections {
+        let base: u64 = s.virtual_address.to_u64()
+        let .Some(code) = binfmt.span(image.bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        let sites: Vec<RefSite> = []
+        for a in addresses { if a.rva >= base && a.rva + 4 <= base + code.len() { sites.push(a) } }
+        if !s.executable() {
+            for a in sites { refs.push(plain_ref(a.rva, a.target, "pointer", "")) }
+            continue
+        }
+        for c in candidates(code, base, filter, targets) {
+            if c.tail == 0 { sites.push(RefSite { rva: base + c.at, target: c.target, absolute: false }) }
+        }
+        sites.sort_by { a, b => a.rva.cmp(b.rva) }
+        let at: u64 = 0
+        for site in sites {
+            if confirm_x86(image, code, base, site, mut at) is .Some(r) { refs.push(move r) }
+        }
+        for target in targets { short_refs(code, base, target, mut refs) }
+    }
+    refs.sort_by { a, b => a.from_rva.cmp(b.from_rva) }
+    let more: bool = refs.len() > limit
+    refs.truncate(limit)
+    RefList { refs, more }
+}

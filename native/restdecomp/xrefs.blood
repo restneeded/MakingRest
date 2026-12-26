@@ -3,7 +3,7 @@
 /// start of its function. Pointers in data come from the relocation table.
 ///
 /// Not found: calls through a vtable or a register, and addresses a program computes. What a function
-/// calls does include virtual calls that `virtual_calls` resolves.
+/// calls does include virtual calls that `virtual_calls` resolves. `references_x86` reads 32-bit code.
 namespace restdecomp
 
 /// Most references kept for one step of a call graph.
@@ -334,6 +334,7 @@ pub fn references(image: view Image, wanted: [u64], limit: u64) -> RefList {
     let targets: Vec<u64> = wanted.to_vec()
     targets.sort()
     targets.dedup()
+    if is_x86(image.pe) { return references_x86(image, targets, limit) }
     let refs: Vec<Ref> = []
     let more: bool = false
     let filter: Vec<u64> = filter_of(targets)
