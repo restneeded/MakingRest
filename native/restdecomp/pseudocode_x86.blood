@@ -3,7 +3,8 @@
 /// C is its result, after the direct calls it makes to cdecl functions on integers, and to stdcall ones
 /// of Windows on integers and pointers. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
-/// from it, and an argument of 8 bytes is made from the two numbers on the stack. A call through the slot of such an import counts as direct. A branch on a
+/// from it, and an argument of 8 bytes is made from the two numbers on the stack. A `double` of an import of the
+/// C runtime is a parameter of two slots that is passed on, or a result in `ST(0)` that is returned. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
@@ -129,6 +130,7 @@ priv struct PathState {
     regs: Vec<Held>
     slots: Map<i64, Held>
     flags: Flags
+    top: u64
 }
 
 /// What a loop does with one register or stack slot.
@@ -169,6 +171,10 @@ priv struct Machine {
     params: Vec<str>
     /// What each of them points to.
     pointees: Vec<Pointee>
+    /// By the first of its two parameters, the call that a `double` was last passed on to.
+    doubles: Map<u64, u64>
+    /// The call whose `double` is in `ST(0)`, the only x87 register in use, or `NONE`.
+    top: u64
     flags: Flags
     calls: Vec<Call>
     /// All statements, and as indexes in it those of the path being read.
@@ -191,7 +197,7 @@ priv struct Machine {
 /// How a function is called from C.
 priv struct Callee {
     /// For each argument, the type it is cast to, or nothing when it is an integer of 4 bytes. One of the
-    /// `is_long` types has 8 bytes on the stack, and is not cast.
+    /// `is_long` types and `double` have 8 bytes on the stack, and are not cast.
     casts: Vec<str>
     /// It returns something. If not, the call is a statement of its own.
     returns: bool
@@ -202,6 +208,8 @@ priv struct Callee {
     signed: bool = false
     /// Its result is an integer of 8 bytes.
     wide: bool = false
+    /// Its result is a `double`, in `ST(0)`.
+    real: bool = false
     /// It removes its arguments from the stack, as stdcall functions do.
     cleans: bool
     /// Its prototype, when it is an import.
@@ -213,9 +221,9 @@ priv struct Reading {
     pseudo_c: str
     /// How many parameters it has, as far as it reads them.
     takes: u64
-    /// Whether one of them is a pointer.
-    pointers: bool
-    /// It returns an int, not nothing or a smaller integer.
+    /// Whether each of them is an integer, and none a pointer or a `double`.
+    integers: bool
+    /// It returns an int, not nothing, a smaller integer or a `double`.
     returns: bool
     calls: Vec<Call>
 }
@@ -674,8 +682,8 @@ priv fn type_in(text: str) -> str {
     word[..skip + space].clone()
 }
 
-/// What `kind` in the table and `text` in C are in 32-bit code: nothing for an integer of 4 bytes,
-/// the type of a smaller one, one of 8 bytes, a pointer or a number of its size, and none for anything else.
+/// What `kind` in the table and `text` in C are in 32-bit code: nothing for an integer of 4 bytes, the type
+/// of a smaller one, one of 8 bytes, a `double`, a pointer or a number of its size, and none for anything else.
 priv fn stack_type(kind: u8, text: str) -> Option<str> {
     // A pointer to a function or an array has its name inside its type.
     if std.text.contains(text, "(") || std.text.contains(text, "[") { return .None }
@@ -687,12 +695,14 @@ priv fn stack_type(kind: u8, text: str) -> Option<str> {
     if kind == 'w' {
         return if std.text.contains(SMALL_STRUCTS, " $name ") { .None } else { .Some("") }
     }
+    // The table has a `long double` as the same kind.
+    if kind == 'd' && name == "double" { return .Some(name) }
     if kind != 'q' || !(name.ends_with("*") || is_long(name) || std.text.contains(POINTER_TYPES, " $name ")) { return .None }
     .Some(name)
 }
 
 /// How the import `full` is called, when its prototype is known, its arguments are integers of up to 8
-/// bytes and pointers, and it returns one of these or nothing. The table is of x64, where nothing tells the calling
+/// bytes and pointers, and it returns one of these or nothing. Of the C runtime they can be a `double`. The table is of x64, where nothing tells the calling
 /// convention. In 32-bit code the functions of the C runtime are cdecl, and those of Windows are stdcall.
 priv fn import_callee(full: str) -> Option<Callee> {
     let known: Prototype = prototype_of(full)?
@@ -703,13 +713,15 @@ priv fn import_callee(full: str) -> Option<Callee> {
         // The numbers in the table are those of the x64 DLLs.
         if std.text.contains(full, "!#") || is_cdecl(lowered(full[..std.text.find(full, ".") ?? return .None]), name) { return .None }
     } else {
-        // Of the C runtime, only functions on integers that return one are read.
+        // Of the C runtime, only functions that return a number are read.
         if known.result == 'v' { return .None }
     }
     let open: u64 = std.text.find(known.text, " $name(") ?? return .None
     let returns: bool = known.result != 'v'
     let result: str = if returns { stack_type(known.result, known.text[..open].clone())? } else { "" }
     let wide: bool = is_long(result)
+    let real: bool = result == "double"
+    if cleans && real { return .None }
     if !cleans && known.result == 'q' && !wide { return .None }
     let narrow: u8 = match known.result { 'b' => 1, 'h' => 2, _ => 0 }
     let rest: str = known.text[open + name.len() + 2..].clone()
@@ -718,12 +730,13 @@ priv fn import_callee(full: str) -> Option<Callee> {
         let end: u64 = std.text.find(rest, if k + 1 < known.args.len() { ", " } else { ");" }) ?? return .None
         let kind: str = stack_type(known.args[k], rest[..end].clone())?
         if !cleans && known.args[k] == 'q' && !is_long(kind) { return .None }
+        if cleans && kind == "double" { return .None }
         casts.push(kind)
         rest = rest[end + 2..].clone()
     }
     let declared: str = if cleans { "${known.text[..open]} __stdcall${known.text[open..]}" } else { known.text.clone() }
     let signed: bool = std.text.contains("$SIGNED_TYPES$SIGNED_WIDE", " ${std.text.replace(result, " ", "_")} ")
-    .Some(Callee { casts, returns, pointer: result != "" && narrow == 0 && !wide, narrow, signed, wide, cleans, declared })
+    .Some(Callee { casts, returns, pointer: result != "" && narrow == 0 && !wide && !real, narrow, signed, wide, real, cleans, declared })
 }
 
 /// How many arguments the known function at `starts[index]` takes, if it can be read and returns an int.
@@ -736,7 +749,7 @@ priv fn arguments_of(image: view Image, starts: [FunctionStart], index: u64, mut
     let (_, span) = holder_x86(image, starts, rva)?
     let reading: Option<Reading> = try read_x86(image, starts, index, span, mut seen, depth + 1)
     let answer: Option<u64> = .None
-    if reading is .Some(r) { if r.returns && !r.pointers { answer = .Some(r.takes) } }
+    if reading is .Some(r) { if r.returns && r.integers { answer = .Some(r.takes) } }
     seen.insert(rva, answer)
     answer
 }
@@ -799,11 +812,30 @@ priv fn Machine.wide(m: Machine, low: Held, high: Held) -> str fails { BadImage 
     "(unsigned long long)${m.c(high, ATOM)?} << 32 | ${m.unsigned(low)?}"
 }
 
+/// The parameter whose first 4 bytes are `held`, or `NONE`. Only one that is a number of 4 bytes counts.
+priv fn Machine.whole_parameter(m: Machine, held: Held) -> u64 {
+    if held is .Value(k) {
+        for n in 1..m.params.len() + 1 { if m.exprs[k].text == "param_$n" && m.params[n - 1] == "int" { return n } }
+    }
+    NONE
+}
+
+/// The C of a `double` argument, whose halves are `low` and `high` on the stack: two parameters in a row that are
+/// passed on as they are. The `#` tells it from the first of them as a number until the C is done.
+priv fn Machine.real(mut m: Machine, low: Held, high: Held) -> str fails { BadImage } {
+    let n: u64 = m.whole_parameter(low)
+    if n == NONE || m.whole_parameter(high) != n + 1 { fail m.refuse("a `double` argument that is not a parameter") }
+    m.doubles.insert(n, m.rva)
+    "#param_$n"
+}
+
 /// The call `made` of a function that is called as `found` says. Its arguments are on top of the stack.
 /// They stay there for the caller to remove, unless the function is stdcall.
 priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails { BadImage } {
     let name: str = if made.is_import { short_name(made.name) } else { made.name.clone() }
     let .Some(callee) = found else { fail m.refuse("a call of a function without a known cdecl integer prototype") }
+    // The x87 stack is empty when a function starts.
+    if m.top != NONE { fail m.refuse("a call with an earlier result on the x87 stack") }
     if callee.declared != "" && !m.declared.contains(callee.declared) { m.declared.push(callee.declared.clone()) }
     let .Stack(top) = m.regs[ESP] else { fail m.refuse("an unknown stack pointer") }
     if top > 0 || top < -LARGEST_FRAME || top % 4 != 0 { fail m.refuse("a call with this stack") }
@@ -818,6 +850,12 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
             let high: Held = m.argument(at)?
             at += 4
             given.push(m.wide(held, high)?)
+            continue
+        }
+        if callee.casts[k] == "double" {
+            let high: Held = m.argument(at)?
+            at += 4
+            given.push(m.real(held, high)?)
             continue
         }
         given.push(if callee.casts[k] == "" { m.c(held, BITS)? } else { "(${callee.casts[k]})${m.c(held, ATOM)?}" })
@@ -841,6 +879,11 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
     }
     let call: u64 = m.calls.len()
     let result: str = "call_$call"
+    if callee.real {
+        m.regs[EAX] = .Lost
+        m.top = call
+        return m.say(Said { text: "double $result = $name($given);" })
+    }
     let kind: str = if callee.wide { wide_type(callee.signed) } else if callee.narrow == 0 { "int" } else { narrow_type(callee.narrow, callee.signed) }
     m.say(Said { text: "$kind $result = ${if callee.pointer { "(int)" } else { "" }}$name($given);" })
     if callee.wide {
@@ -860,7 +903,10 @@ priv fn Machine.parameters(m: Machine) -> str {
     if m.params.len() == 0 { return "void" }
     let out: str = ""
     for k in 0..m.params.len() {
+        // The second half of a `double`.
+        if m.doubles.contains(k) { continue }
         if k > 0 { out.push(", ") }
+        if m.doubles.contains(k + 1) { out.push("double param_${k + 1}"); continue }
         let to: view Pointee = m.pointees[k]
         if to.parts.len() != 0 {
             // What is right at the address gives the type. Offsets alone do not tell what it points to.
@@ -949,6 +995,7 @@ priv fn Machine.merge(mut m: Machine, other: PathState, mut one: Vec<u64>, mut t
     if m.regs[ESP] != other.regs[ESP] { fail m.refuse("a branch that changes the stack pointer") }
     let .Stack(top) = m.regs[ESP] else { fail m.refuse("an unknown stack pointer") }
     if top > 0 || top < -LARGEST_FRAME || top % 4 != 0 { fail m.refuse("a branch with this stack") }
+    if m.top != other.top { fail m.refuse("a branch that changes the x87 stack") }
     let joined: Vec<(Held, Held, Held)> = []
     for r in 0..8u64 {
         let (x, y): (Held, Held) = (other.regs[r], m.regs[r])
@@ -996,6 +1043,11 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
     if m.regs[ESP] != .Stack(0) { fail m.refuse("a return with an unbalanced stack") }
     // ebx, ebp, esi and edi belong to the caller.
     for r in [3u64, 5, 6, 7] { if m.regs[r] != .Entry(r) { fail m.refuse("a return with a changed ${reg_name(r.to_u8(), 4, false)}") } }
+    if m.top != NONE {
+        // The call left nothing known in eax. What was written there since can be the result instead.
+        if m.regs[EAX] != .Lost { fail m.refuse("a return with a result on the x87 stack and something else in eax") }
+        return m.gives("double", "return call_${m.top};")?
+    }
     let kind: str = "int"
     let text: str = match m.regs[EAX] {
         .Number(n) => "return ${fit(n.to_i64(), 4)};",
@@ -1012,9 +1064,14 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
         kind = wide_type(half.signed)
         text = "return call_${half.call};"
     }
+    m.gives(kind, text)?
+}
+
+/// Returns with the statement `text`, which has the C type `kind`, or nothing.
+priv fn Machine.gives(mut m: Machine, kind: str, text: str) fails { BadImage } {
     if m.returns is .Some(before) { if before != kind { fail m.refuse("a return of an unknown value") } }
-    m.returns = .Some(kind)
-    m.say(Said { text })
+    m.returns = .Some(kind.clone())
+    m.say(Said { text: text.clone() })
 }
 
 /// Says that two places hold the same number, or the same of anything else.
@@ -1080,7 +1137,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
         at += 4
     }
     let above: Vec<u64> = std.mem.take(mut m.list)
-    let (vars, calls): (u64, u64) = (m.vars, m.calls.len())
+    let (vars, calls, real): (u64, u64, u64) = (m.vars, m.calls.len(), m.top)
     let changes: Vec<Change> = Vec.filled(before.len(), .Kept)
     for _ in 0..PASSES {
         m.vars = vars
@@ -1114,17 +1171,18 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
         // Whether the branch is taken to leave the loop.
         let leaves: bool = p.g.succs[left][0] == p.exit[head]
         let text: str = ""
-        let after: PathState = PathState { regs: [], slots: Map.new(), flags: .Other }
+        let after: PathState = PathState { regs: [], slots: Map.new(), flags: .Other, top: real }
         if first_test {
             if m.list.len() > 0 { fail m.refuse("a loop with a call or a pointer read before its comparison") }
             text = m.condition(jump, leaves)?
-            after = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags }
+            after = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top }
             let into: u64 = if leaves { p.g.succs[left][1] } else { p.g.succs[left][0] }
             let _ = m.walk(image, starts, p, into, head, false, mut seen, depth)?
         }
         m.loops -= 1
         m.nest -= 1
         if m.regs[ESP] != .Stack(top) { fail m.refuse("a loop that changes the stack pointer") }
+        if m.top != real { fail m.refuse("a loop that changes the x87 stack") }
 
         let again: bool = false
         let todo: Vec<(u64, str)> = []
@@ -1225,16 +1283,17 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
         let jump: str = p.insns[b.last - 1].name.clone()
         let text: str = m.condition(jump, true)?
         let not: str = m.condition(jump, false)?
-        let before: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags }
+        let before: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top }
         let above: Vec<u64> = std.mem.take(mut m.list)
         m.nest += 1
         let one_ends: bool = m.walk(image, starts, p, next, after, false, mut seen, depth)?
         m.nest -= 1
         let one: Vec<u64> = std.mem.take(mut m.list)
-        let first: PathState = PathState { regs: std.mem.take(mut m.regs), slots: std.mem.take(mut m.slots), flags: m.flags }
+        let first: PathState = PathState { regs: std.mem.take(mut m.regs), slots: std.mem.take(mut m.slots), flags: m.flags, top: m.top }
         m.regs = before.regs.clone()
         m.slots = before.slots.clone()
         m.flags = before.flags
+        m.top = before.top
         if one_ends {
             m.list = move above
             m.say(Said { text, not, body: one })
@@ -1250,6 +1309,7 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
             m.regs = first.regs.clone()
             m.slots = first.slots.clone()
             m.flags = first.flags
+            m.top = first.top
             m.say(Said { text: not, not: text, body: two })
             for k in one { m.list.push(k) }
         } else {
@@ -1337,7 +1397,17 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     let body: str = m.text(m.list, 1, mut used)
     // A pointer is only read and written through here, so it is nowhere in the C without its `*` or cast.
     let numbers: Vec<bool> = Vec.filled(m.params.len() + 1, false)
-    mark(std.text.replace(std.text.replace(body, "(char*)param_", ""), "*param_", ""), "param_", mut numbers)
+    mark(std.text.replace(std.text.replace(std.text.replace(body, "(char*)param_", ""), "*param_", ""), "#param_", ""), "param_", mut numbers)
+    // The second half of a `double` is nowhere in the C, so that is also not the first of another one.
+    for n in 1..m.params.len() {
+        let .Some(rva) = m.doubles.get_cloned(n) else { continue }
+        for k in [n, n + 1] {
+            if numbers[k] || m.pointees[k - 1].parts.len() != 0 || (k > n && m.doubles.contains(k)) {
+                m.rva = rva
+                fail m.refuse("a parameter that is a `double` and also something else")
+            }
+        }
+    }
     for k in 0..m.params.len() {
         if m.pointees[k].parts.len() != 0 && numbers[k + 1] {
             m.rva = m.pointees[k].rva
@@ -1347,7 +1417,7 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     let names: str = ""
     for k in 1..used.len() { if used[k] { names.push("    int var_$k;\n") } }
     if names.len() > 0 { names.push("\n") }
-    "$before${if kind == "" { "void" } else { kind }} $name(${m.parameters()}) {\n$names$body}\n"
+    "$before${if kind == "" { "void" } else { kind }} $name(${m.parameters()}) {\n$names${std.text.replace(body, "#param_", "param_")}}\n"
 }
 
 priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns: [Insn], span: Span) -> Cfg {
@@ -1359,7 +1429,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: Span, mut seen: Map<u64, Option<u64>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
     let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { fail NoFunction { rva: span.start } }
     let m: Machine = Machine {
-        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], flags: .Other, calls: [], said: [], list: [], vars: 0, nest: depth, loops: 0
+        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), top: NONE, flags: .Other, calls: [], said: [], list: [], vars: 0, nest: depth, loops: 0
         returns: .None, declared: [], rva: span.start
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
@@ -1411,9 +1481,9 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
     let p: Paths = Paths { insns, g, o, kids, entries, latch, left, exit }
     let _ = m.walk(image, starts, p, 0, NONE, false, mut seen, depth)?
     let pseudo_c: str = m.result(starts[index].name)?
-    let pointers: bool = false
-    for k in 0..m.pointees.len() { if m.pointees[k].parts.len() != 0 { pointers = true } }
-    Reading { pseudo_c, takes: m.params.len(), pointers, returns: m.returns == .Some("int"), calls: m.calls.clone() }
+    let integers: bool = m.doubles.len() == 0
+    for k in 0..m.pointees.len() { if m.pointees[k].parts.len() != 0 { integers = false } }
+    Reading { pseudo_c, takes: m.params.len(), integers, returns: m.returns == .Some("int"), calls: m.calls.clone() }
 }
 /// The known function of a 32-bit x86 image that holds `rva`, when it is simple enough for pseudocode.
 /// `base` is added to the branch targets in its listing.

@@ -2913,6 +2913,34 @@ test "an import in a 32-bit x86 file with 8 bytes in the table that are no 64-bi
     }
 }
 
+test "a double argument and result of cos in a 32-bit x86 file are two stack slots and the x87 stack, by a jump or through its slot" {
+    // push ebp; mov ebp, esp; push [ebp + 12]; push [ebp + 8]; call 0x1060 or call [0x10002210]; add esp, 8; pop ebp; ret
+    for call in ["e852000000", "ff1510220010"] {
+        assert import_c_x86("55 8bec ff750c ff7508 $call 83c408 5d c3", "msvcrt.dll", "cos")?
+            == "double cos(double _X);\n\ndouble Max(double param_1) {\n    double call_1 = cos(param_1);\n    return call_1;\n}\n"
+    }
+}
+
+test "a call of cos in a 32-bit x86 file with a wrong cleanup or another use of its double is refused" {
+    let refused: [(str, str); 6] = [
+        // push [esp + 8]; push [esp + 8]; call [0x10002210]; add esp, 4; ret. That is only right for a 4-byte argument.
+        ("ff742408 ff742408 ff1510220010 83c404 c3", "a return with an unbalanced stack at rva 0x1011"),
+        // The same with add esp, 8; add eax, 1; ret. The result is not in eax.
+        ("ff742408 ff742408 ff1510220010 83c408 83c001 c3", "arithmetic on an unknown value at rva 0x1011"),
+        // The same with xor eax, eax; ret
+        ("ff742408 ff742408 ff1510220010 83c408 33c0 c3", "a return with a result on the x87 stack and something else in eax at rva 0x1013"),
+        // The same with push [esp + 8]; push [esp + 8]; call [0x10002210]
+        ("ff742408 ff742408 ff1510220010 83c408 ff742408 ff742408 ff1510220010 83c408 c3", "a call with an earlier result on the x87 stack at rva 0x1019"),
+        // push [esp + 4]; push [esp + 12]; call [0x10002210]; add esp, 8; ret. The halves are the wrong way round.
+        ("ff742404 ff74240c ff1510220010 83c408 c3", "a `double` argument that is not a parameter at rva 0x1008"),
+        // cmp [esp + 4], 0; jne 0x1008; ret; push [esp + 8]; push [esp + 8]; call [0x10002210]; add esp, 8; ret
+        ("837c240400 7501 c3 ff742408 ff742408 ff1510220010 83c408 c3", "a return of an unknown value at rva 0x1019"),
+    ]
+    for r in refused {
+        assert ran(import_x86(r.0, "msvcrt.dll", "cos"), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "a call in a 32-bit x86 file of an import of an unknown DLL or without a prototype is refused" {
     // push 1; call 0x1060; ret
     for i in [("other.dll", "closesocket"), ("WS2_32.dll", "NoSuchImport")] {

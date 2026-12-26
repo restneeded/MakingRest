@@ -210,11 +210,18 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   two stack slots for either kind of import, and is made from both, as in `(unsigned long long)param_3 << 32 | (unsigned int)param_2`.
   A result of 8 bytes is in `edx` and `eax`, and is an `unsigned long long call_1` or the like. A function that returns with both
   still there returns that type, also when its source returned only the low half, which is the same code. Code can also use `eax` or `edx` alone, as `(int)call_1` or
-  `(int)(call_1 >> 32)`, but a return is refused when `edx` can be part of a 64-bit result that is not whole. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
+  `(int)(call_1 >> 32)`, but a return is refused when `edx` can be part of a 64-bit result that is not whole.
+  A C runtime import can also take and return a `double`, as `cos` and `pow` do. An argument of that type takes two stack slots, and has to be
+  two parameters in a row that are pushed as they are. They are then one `double param_1`, and the number of a parameter
+  is still that of its first slot, so the next one is `param_3`. A constant or anything else as such an argument is refused, and so is a
+  parameter that is also used as a number. The result is in `ST(0)`, and is a `double call_1` that the function has to return right from there. As x87
+  instructions have no name here, code that loads or stores a `double` with `fld` or `fstp`, computes with it or drops it is refused.
+  So is another call while it is there, a branch or loop that leaves it on one path only, and a number in `eax` at the return.
+  A direct call of a function in the file that takes or returns a `double` is refused too. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
   it: code that uses it is refused, and a function that returns right then returns nothing either. An address of a
   string is a number there, as anywhere else. The few `cdecl` functions of these DLLs, as those of
   the C runtime in `ntdll`, are refused. So are imports of unknown DLLs or by number, with more arguments after a `...`,
-  with a floating-point number, a struct, or a type of 8 bytes on x64 that is not known to have the size of a pointer or 8 bytes here too, such as `size_t` or `time_t`.
+  with a `float`, a `long double`, a `double` of a `stdcall` function, a struct, or a type of 8 bytes on x64 that is not known to have the size of a pointer or 8 bytes here too, such as `size_t` or `time_t`.
   A branch right
   on a `cmp`, or on a `test` of a register with itself, is an `if`, with a `var_1` for what its sides leave
   different. So is a `je`, `jne`, `js` or `jns` right on the result of `add`, `sub`, `inc`, `dec`,
