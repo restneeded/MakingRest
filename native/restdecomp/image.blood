@@ -11,7 +11,9 @@ priv const DLL_CAP: u64 = 4096
 priv const FILE_DLL: u16 = 0x2000
 priv const DIR_EXCEPTION: u64 = 3
 priv const DIR_DELAY_IMPORT: u64 = 13
-/// `UNW_FLAG_CHAININFO`, in the high five bits of the first unwind byte.
+/// `UNW_FLAG_EHANDLER`, in the high five bits of the first unwind byte.
+priv const UNWIND_HANDLER: u8 = 1
+/// `UNW_FLAG_CHAININFO`, in the same bits.
 priv const UNWIND_CHAINED: u8 = 4
 
 pub struct BadImage { pub reason: str }
@@ -340,6 +342,20 @@ priv fn chain_root(bytes: [u8], pe: view binfmt.PeFile, piece: Span, unwind: u64
         at = parent_unwind
     }
     start
+}
+
+/// Whether an exception handler may continue inside the function at `rva`, at a place no branch leads
+/// to. A piece whose unwind data is somewhere else counts as one that has a handler.
+pub fn may_resume(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> bool {
+    let table = function_table(bytes, pe)
+    let .Some(index) = entry_before(bytes, pe, table, rva) else { return false }
+    let .Some((piece, unwind)) = table_entry(bytes, pe, table, index) else { return true }
+    // A function without an entry has no handler.
+    if rva >= piece.end { return false }
+    if (unwind & 1) != 0 { return true }
+    let .Some(head) = offset_of(pe, unwind) else { return true }
+    if head >= bytes.len() { return true }
+    ((bytes[head] >> 3) & (UNWIND_HANDLER | UNWIND_CHAINED)) != 0
 }
 
 /// The index of the last entry that starts at or before `rva`.

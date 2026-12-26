@@ -966,6 +966,28 @@ test "a virtual call stays unknown without a known vtable, or when it may have c
     assert g.callees.len() == 0 && g.calls.len() == 0
 }
 
+/// `VIRTUAL_CALL` with `if (by) p->health++;` where it set `health`, so the call is in a later block.
+priv fn with_branch() -> Vec<u8> {
+    let image = with_player(VIRTUAL_CALL)
+    // test edx, edx; je 0x1175; inc dword ptr [rcx + 8]
+    put(mut image, 0x116E, [0x85, 0xD2, 0x74, 0x03, 0xFF, 0x41, 0x08])
+    image
+}
+
+test "a virtual call has a target when the vtable was stored in an earlier block" {
+    let f = analyzed(with_branch(), 0x1160)?
+    assert f.pseudo_c.contains("/* game::Player::vftable[1] */ sub_1140(param_1, param_2)")
+    assert f.calls == [Call { from_rva: 0x1178, to_rva: 0x1140, name: "sub_1140", is_import: false }]
+}
+
+test "a virtual call stays unknown when one path to it may change the vtable" {
+    let image = with_branch()
+    put(mut image, 0x1172, [0x48, 0x89, 0x02])  // mov [rdx], rax
+    let f = analyzed(image, 0x1160)?
+    assert f.pseudo_c.contains("&game::Player::vftable;") && !f.pseudo_c.contains("sub_1140")
+    assert f.callees.len() == 0 && f.calls.len() == 0
+}
+
 test "RTTI names the vtables of templates and of classes in unnamed namespaces" {
     let image = sample()
     put_words(mut image, 0x2600, [1, 0, 0, 0x2640, 0, 0x2600])

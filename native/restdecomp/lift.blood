@@ -41,7 +41,7 @@ pub struct Site {
     pub known: u64 = NONE
 }
 
-/// A virtual call whose object got its vtable in the same block.
+/// A virtual call whose object got its vtable in the same function, on every path to the call.
 pub struct Method {
     /// The call, or the jump that leaves the function.
     pub from_rva: u64
@@ -56,6 +56,8 @@ struct Tabled {
     pub base: u64
     pub offset: i64
     pub table: u64
+    /// The store that put it there.
+    pub store: u64
 }
 
 pub struct Lift {
@@ -84,6 +86,10 @@ pub struct Lift {
     pub methods: Vec<Method>
     /// The objects with a known vtable, where the lifter is in the block.
     priv objects: Vec<Tabled>
+    /// `objects` at the end of each block.
+    priv left: Vec<Vec<Tabled>>
+    /// Whether the graph has every way into a block, so that `objects` can go from one to the next.
+    priv closed: bool
     /// Loads of such a vtable from its object, and the vtable.
     priv tables: Map<u64, u64>
     /// Where in the image a constant address was read.
@@ -354,10 +360,10 @@ priv fn Lift.store_at(mut l: Lift, at: u64, v: u64) {
     let (base, offset) = l.place_of(at)
     let objects: Vec<Tabled> = l.objects.clone()
     objects.retain { o => o.base == base && (offset >= o.offset + 8 || offset + from.size.to_i64() <= o.offset) }
-    let _ = l.effect(made)
+    let store: u64 = l.effect(made)
     if from.op is .Address && from.size == 8 {
         let table: u64 = from.imm.to_u64()
-        if vtable_name(l.src.bytes, l.src.pe, table) is .Some(_) { objects.push(Tabled { base, offset, table }) }
+        if vtable_name(l.src.bytes, l.src.pe, table) is .Some(_) { objects.push(Tabled { base, offset, table, store }) }
     }
     l.objects = move objects
 }
@@ -1318,6 +1324,40 @@ priv fn Lift.step(mut l: Lift, insns: [Insn], k: u64) {
     l.other(i)
 }
 
+/// The objects that still have the vtable of one store at the end of every block that leads to `b`.
+/// That store is on every path to `b`. None are known at the start of a loop.
+priv fn Lift.objects_before(mut l: Lift, b: u64) -> Vec<Tabled> {
+    let out: Vec<Tabled> = []
+    let preds: Vec<u64> = l.preds[b].clone()
+    if !l.closed || b == 0 || preds.len() == 0 { return out }
+    for p in preds { if !l.done[p] { return out } }
+    for o in l.left[preds[0]] {
+        let all: bool = true
+        for p in preds {
+            let same: bool = false
+            for other in l.left[p] { if other.store == o.store { same = true } }
+            if !same { all = false }
+        }
+        if all { out.push(o) }
+    }
+    if preds.len() == 1 { return out }
+    // Where paths meet, a register that has the object on all of them has it still.
+    let pointed: bool = false
+    for o in out { if o.base < NONE - 1 { pointed = true } }
+    if !pointed { return out }
+    for n in 0..16u64 {
+        if n == RSP { continue }
+        let v: u64 = l.ir.find(l.read(preds[0], n))
+        let (base, _) = l.place_of(v)
+        let holds: bool = false
+        for o in out { if o.base == base { holds = true } }
+        if !holds { continue }
+        for p in preds { if l.ir.find(l.read(p, n)) != v { holds = false } }
+        if holds { l.set(b, n, v) }
+    }
+    out
+}
+
 priv fn Lift.lift_block(mut l: Lift, insns: [Insn], span: Span, b: u64) {
     let block = l.g.blocks[b]
     l.at = b
@@ -1326,7 +1366,7 @@ priv fn Lift.lift_block(mut l: Lift, insns: [Insn], span: Span, b: u64) {
     l.ir.order = block.first * 2
     l.bits = 0
     l.looked = 0
-    l.objects = []
+    l.objects = l.objects_before(b)
     if b == 0 {
         let top: u64 = l.ir.make(Val { op: .Frame, size: 8, imm: 0 })
         l.keep(RSP, top)
@@ -1391,12 +1431,28 @@ priv fn Lift.lift_block(mut l: Lift, insns: [Insn], span: Span, b: u64) {
         _ => {},
     }
     l.g.blocks[b].epoch = l.ir.epoch
+    l.left[b] = l.objects.clone()
     l.done[b] = true
     l.fresh[b] = l.bits | (l.looked << 8)
 }
 
+/// Whether nothing can enter a block but by the graph. A handler can continue in the function, a part
+/// of it that was moved away can jump back, and a switch without its table can lead anywhere.
+priv fn is_closed(src: view Source, g: view Cfg, insns: [Insn], span: Span) -> bool {
+    if may_resume(src.bytes, src.pe, span.start) { return false }
+    let start: u64 = offset_of(src.pe, span.start) ?? 0
+    for b in g.blocks {
+        if b.tail != NONE { return false }
+        if b.last == b.first || !(b.end is .Return) { continue }
+        let i = insns[b.last - 1]
+        if is_switch(src.bytes, start + (i.rva - span.start), i) { return false }
+    }
+    true
+}
+
 pub fn lift(src: view Source, insns: [Insn], span: Span) -> Lift {
     let g = graph_of(src, insns, span)
+    let closed: bool = is_closed(src, g, insns, span)
     let o = order_of(g.succs)
     let n: u64 = g.blocks.len()
     let wide: u32 = 0
@@ -1408,7 +1464,7 @@ pub fn lift(src: view Source, insns: [Insn], span: Span) -> Lift {
     let l: Lift = Lift {
         src, ir: new_ir(n), g, preds: o.preds.clone(), list: o.list.clone(), effects: [], slots: [],
         regs: Vec.filled(n * VARS, NONE), held: Map.new(), done: Vec.filled(n, false), fresh: Vec.filled(n, 0),
-        sites: [], known: [], known_by: Map.new(), last: [], kept: Map.new(), todo: [], methods: [], objects: [], tables: Map.new(), entries: Map.new(), rva: 0, wide, index: Map.new(), at: 0, bits: 0, looked: 0,
+        sites: [], known: [], known_by: Map.new(), last: [], kept: Map.new(), todo: [], methods: [], objects: [], left: Vec.filled(n, []), closed, tables: Map.new(), entries: Map.new(), rva: 0, wide, index: Map.new(), at: 0, bits: 0, looked: 0,
     }
     for b in o.list { l.lift_block(insns, span, b) }
     l.fill()
