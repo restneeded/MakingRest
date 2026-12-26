@@ -2841,6 +2841,59 @@ test "a direct stdcall call in a 32-bit x86 file with a wrong caller or a wrong 
     }
 }
 
+test "a direct stdcall call in a 32-bit x86 file of a function on integers has its parameters in order" {
+    // push [esp + 4]; push [esp + 12]; call 0x1040; add eax, [esp + 4]; ret 8, which passes them the other way around
+    // 0x1040: mov eax, [esp + 4]; sub eax, [esp + 8]; ret 8
+    let image = pair_x86("ff742404 ff74240c e833000000 03442404 c20800", "8b442404 2b442408 c20800")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    assert f.pseudo_c == "int __stdcall Max(int param_1, int param_2) {\n    int call_1 = sub_1040(param_2, param_1);\n    return call_1 + param_1;\n}\n"
+    assert f.callees == [0x1040] && f.callee_names == ["sub_1040"]
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "int __stdcall sub_1040(int param_1, int param_2) {\n    return param_1 - param_2;\n}\n"
+}
+
+test "a direct stdcall call in a 32-bit x86 file of a function with an int, a double and a pointer and no result has their types" {
+    // push [esp + 16], four times; call 0x1040; ret 16
+    // 0x1040: mov ecx, [esp + 16]; fld qword ptr [esp + 8]; fiadd dword ptr [esp + 4]; fstp qword ptr [ecx]; ret 16
+    let image = pair_x86("ff742410 ff742410 ff742410 ff742410 e82b000000 c21000", "8b4c2410 dd442408 da442404 dd19 c21000")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    assert analyze_x86(whole, 0x1000, 0)?.pseudo_c == "void __stdcall Max(int param_1, double param_2, int param_3) {\n    sub_1040(param_1, param_2, (double*)param_3);\n}\n"
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "void __stdcall sub_1040(int param_1, double param_2, double* param_3) {\n    *param_3 = param_2 + (double)param_1;\n}\n"
+}
+
+test "a direct stdcall call in a 32-bit x86 file of a function on integers with an unread parameter or a wrong cleanup is refused" {
+    // push [esp + 8]; push [esp + 8]; call 0x1040; ret 8
+    let code = "ff742408 ff742408 e833000000 c20800"
+    let unknown = "a call of a function without a known cdecl integer prototype at rva 0x1008"
+    let refused: [(str, str, str); 10] = [
+        // mov eax, [esp + 8]; ret 8, which does not read its first parameter
+        (code.clone(), "8b442408 c20800", unknown.clone()),
+        // mov eax, [esp + 4]; ret 8, which does not read its last one
+        (code.clone(), "8b442404 c20800", unknown.clone()),
+        // mov eax, [esp + 4]; sub eax, [esp + 8]; ret 4
+        (code.clone(), "8b442404 2b442408 c20400", unknown.clone()),
+        // The same function with ret 12
+        (code.clone(), "8b442404 2b442408 c20c00", unknown.clone()),
+        // mov ecx, [esp + 16]; fld qword ptr [esp + 8]; fstp qword ptr [ecx]; ret 16, which does not read its `int`
+        (code, "8b4c2410 dd442408 dd19 c21000", unknown),
+        // mov eax, [esp + 4]; sub eax, [esp + 8]; ret 8, with add esp, 8 after the call
+        ("ff742408 ff742408 e833000000 83c408 c20800", "8b442404 2b442408 c20800", "a return with an unbalanced stack at rva 0x1010"),
+        // The same function without its cleanup: ret
+        ("ff742408 ff742408 e833000000 c20800", "8b442404 2b442408 c3", "a return with an unbalanced stack at rva 0x100d"),
+        // The same function after only push [esp + 4]
+        ("ff742404 e837000000 c20400", "8b442404 2b442408 c20800", "a call without all its arguments at rva 0x1004"),
+        // The caller removes only one of its own parameters: ret 4
+        ("ff742408 ff742408 e833000000 c20400", "8b442404 2b442408 c20800", "a return that removes parameters at rva 0x100d"),
+        // mov ecx, [esp + 8]; mov edx, [esp + 4]; mov [ecx], edx; ret 8, whose missing result the caller adds to
+        ("ff742408 ff742408 e833000000 03442404 c20800", "8b4c2408 8b542404 8911 c20800", "arithmetic on an unknown value at rva 0x100d"),
+    ]
+    for r in refused {
+        assert ran(pair_x86(r.0, r.1), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"
+    }
+}
+
 /// `runtime_x86` where the function at 0x1060 jumps to the import `name` of KERNEL32.
 priv fn windows_x86(code: str, name: str) -> Vec<u8> { import_x86(code, "KERNEL32.dll", name) }
 

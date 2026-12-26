@@ -1,7 +1,7 @@
 /// Pseudocode for the simplest 32-bit x86 functions: code that works on numbers in registers and in its
 /// own stack slots, and on cdecl integer parameters, and returns. What it computes is known here, so the
 /// C is its result, after the direct calls it makes to cdecl functions on integers, `double` and `float`, and to stdcall ones
-/// of Windows on integers, pointers, `double` and `float`, or of the file on `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
+/// of Windows or of the file on integers, pointers, `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
 /// from it, and an argument of 8 bytes is made from the two numbers on the stack. A `double` of an import
 /// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
@@ -279,7 +279,7 @@ priv struct Callee {
 /// What reading a function gives.
 priv struct Reading {
     pseudo_c: str
-    /// How it is called, or none when it has a pointer parameter, or returns nothing or an integer that has not 4 bytes.
+    /// How it is called, or none when it returns an integer that has not 4 bytes, or is cdecl and has a pointer parameter or returns nothing.
     callee: Option<Callee>
     calls: Vec<Call>
 }
@@ -1856,18 +1856,24 @@ priv fn import_callee(full: str) -> Option<Callee> {
 }
 
 /// How the function that was read into `m` is called: with integers, `double` and `float`, as far as it reads its parameters,
-/// for an `int`, also an unsigned one, a `double` or a `float`. Any other signature is none.
+/// for an `int`, also an unsigned one, a `double` or a `float`. A stdcall one can also take pointers and return nothing, as its
+/// `ret` tells how many parameters it has. Any other signature is none.
 priv fn Machine.signature(m: Machine) -> Option<Callee> {
     let kind: str = m.returns.clone() ?? ""
-    if !(kind is "int" | "unsigned int" | "double" | "float") { return .None }
+    let cleans: bool = m.removed() != 0
+    if !(kind is "int" | "unsigned int" | "double" | "float") && !(cleans && kind == "") { return .None }
     let casts: Vec<str> = []
     for k in 0..m.params.len() {
-        if m.pointees[k].parts.len() != 0 { return .None }
+        if m.pointees[k].parts.len() != 0 {
+            if !cleans { return .None }
+            casts.push(m.pointer_type(k))
+            continue
+        }
         // The second half of a `double`.
         if m.doubles.contains(k) { continue }
         casts.push(if m.doubles.contains(k + 1) { "double" } else if m.floats.contains(k + 1) { "float" } else { "" })
     }
-    .Some(Callee { casts, returns: true, pointer: false, real: kind == "double", single: kind == "float", cleans: m.removed() != 0, declared: "" })
+    .Some(Callee { casts, returns: kind != "", pointer: false, real: kind == "double", single: kind == "float", cleans, declared: "" })
 }
 
 /// How many bytes of parameters the function removes when it returns.
@@ -1875,16 +1881,13 @@ priv fn Machine.removed(m: Machine) -> i64 {
     if m.removes is .Some((size, _)) { size } else { 0 }
 }
 
-/// Whether the function is a stdcall one that is read here: it removes exactly the parameters that it reads, each a `double` or
-/// a `float`, and returns one of these in `ST(0)`.
+/// Whether the function is a stdcall one that is read here: it removes exactly the parameters that it reads, without
+/// one between them that it does not, and returns nothing, an integer of 4 bytes, or a `double` or `float` in `ST(0)`.
 priv fn Machine.is_stdcall(m: Machine) -> bool {
     let kind: str = m.returns.clone() ?? ""
-    if !(kind is "double" | "float") || m.removed() != m.params.len().to_i64() * 4 { return false }
-    for k in 0..m.params.len() {
-        // The second half of a `double`.
-        if m.doubles.contains(k) { continue }
-        if !m.doubles.contains(k + 1) && !m.floats.contains(k + 1) { return false }
-    }
+    if !(kind is "" | "int" | "unsigned int" | "double" | "float") || m.removed() != m.params.len().to_i64() * 4 { return false }
+    // Both halves of a `double` have a type here.
+    for kind in m.params { if kind == "" { return false } }
     true
 }
 
@@ -2128,6 +2131,15 @@ priv fn Machine.placed(m: Machine, text: str) -> str {
 /// Whether `c` can be in a name in C.
 priv fn is_word(c: u8) -> bool { c == '_' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
 
+/// The C type of the parameter with the index `k`, which is a pointer.
+priv fn Machine.pointer_type(m: Machine, k: u64) -> str {
+    let to: view Pointee = m.pointees[k]
+    // What is right at the address gives the type. Offsets alone do not tell what it points to.
+    let kind: str = "void"
+    for j in 0..to.parts.len() { if to.parts[j].offset == 0 { kind = type_of_part(to.parts[j].size, to.parts[j].kind) } }
+    "$kind*"
+}
+
 /// The parameters of the function in C. One that is not read, but is before one that is, is an int.
 priv fn Machine.parameters(m: Machine) -> str {
     if m.params.len() == 0 { return "void" }
@@ -2138,12 +2150,8 @@ priv fn Machine.parameters(m: Machine) -> str {
         if k > 0 { out.push(", ") }
         if m.doubles.contains(k + 1) { out.push("double param_${m.place(k + 1)}"); continue }
         if m.floats.contains(k + 1) { out.push("float param_${m.place(k + 1)}"); continue }
-        let to: view Pointee = m.pointees[k]
-        if to.parts.len() != 0 {
-            // What is right at the address gives the type. Offsets alone do not tell what it points to.
-            let kind: str = "void"
-            for j in 0..to.parts.len() { if to.parts[j].offset == 0 { kind = type_of_part(to.parts[j].size, to.parts[j].kind) } }
-            out.push("$kind*")
+        if m.pointees[k].parts.len() != 0 {
+            out.push(m.pointer_type(k))
         } else {
             out.push(if m.params[k] == "" { "int" } else { m.params[k].clone() })
         }
