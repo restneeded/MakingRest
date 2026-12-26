@@ -1300,6 +1300,33 @@ test "code that is only close to floorf keeps its number" {
     assert !std.text.contains(f.pseudo_c, "floor")
 }
 
+/// The start of `remainderf` of Visual C++ 14.44 without the addresses.
+priv const REMAINDERF: str = "f30f114424084883ec680f57d20f28e948b8ffffffffffffff7f0f28c8f30f5ad166490f7ed00f57d2f30f5ad5498bc84d8bc848c1e9344c23c881e1ff07000066490f7ed3498bd34d8bd348c1ea344c23d081e2ff07000083f9010f8ca402000081f9fe0700000f8fa00200008d42ff3dfd0700000f878a0200004d3bca751b48b800000000000000804c23c066490f6ec0660f5ac04883c468c366490f6ed966490f6ee273300f28c4f20f590500000000660f2fd87604f20f5cdc"
+
+test "remainder and quotient routines that are linked in have their names and prototypes" {
+    // The starts of those of Visual C++ 14.44 without the addresses
+    let cases: [(str, str, str, str); 4] = [
+        ("remainder", "double remainder(double _X, double _Y);", "remainder(param_1, param_2", "4881eca8000000660f7f742440660f7f7c245066490f7ec066490f7ec94c8b1d000000004d23c34d23cb4c8b15000000004d3bc20f8d760200004d3bca0f8f8d0200004983f9000f84730300004d3bc10f842a02000066490f7ec066490f7ec9660f28e0660f28e966490f6edb660fdbe3660fdbeb660f2fe50f86c10200004d23c24d23ca49c1c83449c1c9344983f8000f84990100004983f9000f848f0100004d2bc14983f8340f8d820100004981f8ff0700000f8455020000660f28d4660f28ddf20f5ed3f24c0f2cc24d8bd04983e201f2490f2ad0"),
+        ("remainderf", "float remainderf(float _X, float _Y);", "remainderf(param_1, param_2", REMAINDERF),
+        ("remquo", "double remquo(double _X, double _Y, int* _Z);", "remquo(param_1, param_2, param_3", "4053415641574881ec900000000f297424704d8bf00f297c24600f28f0440f294424500f28f9440f294c2440440f28c1440f28c8e8000000000f28c70fb7d8e8000000004533ff4d85f6740345893e66443bfb0f8ea701000066443bf80f8ea90100004889ac24b00000004889bc2480000000440f29542430450f57d266440f2fd7664489bc24c800000076070f573d0000000066450f2fd0418bc74889b424880000000f97c066440f2fd676110f573500000000be01000000662bf0eb03"),
+        ("remquof", "float remquof(float _X, float _Y, int* _Z);", "remquof(param_1, param_2, param_3", "4053415641574881ec900000000f297424704d8bf00f297c24600f28f0440f294424500f28f9440f294c2440440f28c1440f28c8e8000000000f28c70fb7d8e8000000004533ff4d85f6740345893e66443bfb0f8e9f01000066443bf80f8ea10100004889ac24b00000004889bc2480000000440f29542430450f57d2440f2fd7664489bc24c800000076070f573d00000000450f2fd0418bc74889b424880000000f97c0440f2fd676110f573500000000be01000000662bf0eb03"),
+    ]
+    for (name, prototype, call, code) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to remainderf keeps its number" {
+    // It subtracts if the number is not above half of the other: ja, not jbe
+    let f = calling("", std.text.replace(REMAINDERF, "660f2fd87604", "660f2fd87704"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "remainder")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
