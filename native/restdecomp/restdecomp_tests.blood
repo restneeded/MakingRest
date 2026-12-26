@@ -429,6 +429,34 @@ test "code that is only close to a wide string routine keeps its number" {
     assert !std.text.contains(f.pseudo_c, "wcs")
 }
 
+/// `_stricmp` of Visual C++ 2010, without the addresses.
+priv const STRICMP: str = "4883ec28833d0000000000752d4885c9751ae800000000c70016000000e800000000b8ffffff7f4883c428c34885d274e14883c428e9aafeffff4533c04883c428e900000000"
+
+test "bounded and caseless string routines that are linked in have their names and prototypes" {
+    // `_stricmp` is of Visual C++ 2010, the others of 14.44 without the addresses.
+    // mov r8d, 0x20, and for strnlen mov edx, 0x20
+    let cases: [(str, str, str, str); 4] = [
+        ("strncpy(param_1, param_2, 0x20)", "41b820000000", "4c8bd94d0bc07424482bcaf6c20774288a0284c088040a0f84e300000048ffc249ffc87407f6c20775e6eb0c498bc3c34889040a4883c208488b024983e808762649b9fffefefefefefe7e4c03c84c8bd04983f2ff4d33d149b9000101010101", "char* strncpy(char* _Destination, const char* _Source, size_t _Count);"),
+        ("strnlen(param_1, 0x20)", "ba20000000", "8b05000000004c8bda4c8bc983f8050f8ca40000004533d24c8bc14183e01fb820000000492bc04d85c04c8bc14c0f45d0493bd24c0f42d2498d040a483bc8740e41803800740849ffc04c3bc075f2498bd0492bd1493bd2755b498bcb498bd0", "size_t strnlen(const char* _String, size_t _MaxCount);"),
+        ("_stricmp(param_1, param_2)", "", STRICMP, "int _stricmp(const char* _String1, const char* _String2);"),
+        ("_strnicmp(param_1, param_2, 0x20)", "41b820000000", "4053833d00000000004d8bd0488bda4c8bd975654885c9745a4885d274554981f8ffffff7f774c4d85c0750433c05bc3410fb60b4d8d5b01440fb603488d5b01413bc8741b8d41bf83f8198d5120418d40bf0f47d18bca83f81977044183c0208bc1412bc0751b85c974174983ea0175bf5bc3", "int _strnicmp(const char* _String1, const char* _String2, size_t _MaxCount);"),
+    ]
+    for (call, before, code, prototype) in cases {
+        let f = calling(before, code)?
+        assert f.callees == [0x1200] && f.calls.len() == 1 && !f.calls[0].is_import
+        assert call.starts_with("${f.calls[0].name}(")
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to a caseless string routine keeps its number" {
+    // wcscoll of Visual C++ 2010, which is the same code but jumps to wcscmp
+    let f = calling("", std.text.replace(STRICMP, "e9aafeffff", "e986adfdff"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "stricmp")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"

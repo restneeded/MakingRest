@@ -104,12 +104,12 @@ HANDLE CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
 hostent* WS2_32_52(const char* name); // gethostbyname
 ```
 
-They come from `prototypes.blood`, which has 11,745 functions. `python tools\prototypes.py` makes it
+They come from `prototypes.blood`, which has 11,746 functions. `python tools\prototypes.py` makes it
 again from the headers and import libraries of the installed Windows SDK and Visual C++. A function
 only has a prototype if its DLL belongs to Windows or the C runtime.
 
-`memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`, `strncmp`, `strcpy`, `wcslen`, `wcscmp`,
-`wcsncmp`, `wcscpy`, `malloc`, `calloc`, `realloc` and `free` also have their names and prototypes if they are linked into the file. They are known by their first bytes in
+`memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`, `strncmp`, `strcpy`, `strncpy`,
+`strnlen`, `_stricmp`, `_strnicmp`, `wcslen`, `wcscmp`, `wcsncmp`, `wcscpy`, `malloc`, `calloc`, `realloc` and `free` also have their names and prototypes if they are linked into the file. They are known by their first bytes in
 Visual C++ 2010, 2013 and 14.44. These have one routine for `memcpy` and `memmove`, and a call of either is `memmove` here. `memcpy` is only a copy made with `__movsb`.
 In 14.44 `malloc` only jumps to `_malloc_base`, and both are `malloc` here, as with the other three. Any
 function that only jumps to one of these routines has its name. No other function of the runtime is known this way.
