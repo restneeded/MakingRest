@@ -121,7 +121,11 @@ A virtual call has its target if the function itself gave the object such a vtab
 other call, and no store through another pointer, as each could change the vtable. They have to be in the
 same block if the function has an exception handler, a direct jump out of it, or a switch without a known table.
 
-Only parameters have pointer types. There are no fields or classes, and variables do not get the types of prototypes. The
+A parameter that the function gives such a vtable, right at the address it holds, is a pointer to that class:
+`N::C* param_1`. Offsets from it are still in bytes, as in `(u64)param_1 + 8`. Vtables of two classes, or only
+the one for a base at an offset, give no class.
+
+Only parameters have pointer types. There are no fields, and variables do not get the types of prototypes. The
 arguments of other calls come from what the callee reads; for unknown imports and calls through a
 pointer they are the argument registers set since the last call, which can be too many. Names of C++ functions lose their parameter types, and
 templates stay mangled. An object on the stack is one

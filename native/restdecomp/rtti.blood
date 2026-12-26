@@ -26,6 +26,14 @@ pub fn vtable_name(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str>
     .Some("$class::vftable_${std.text.fmt_hex_u64(offset, 1)}")
 }
 
+/// The class `N::C` whose objects have the vtable at `rva` at their start.
+pub fn vtable_class(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str> {
+    let end: str = "::vftable"
+    let name: str = vtable_name(bytes, pe, rva)?
+    if !name.ends_with(end) { return .None }
+    .Some("${name[..name.len() - end.len()]}")
+}
+
 /// The entry of a vtable that `slot` is, as `N::C::vftable[2]`. All before it have to be methods too.
 pub fn method_name(bytes: [u8], pe: view binfmt.PeFile, slot: u64) -> Option<str> {
     let base: u64 = pe.header.image_base

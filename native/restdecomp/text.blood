@@ -648,7 +648,8 @@ priv fn Speech.steps_from(w: Speech, id: u64, own: u64) -> bool {
 
 /// Finds the parameters that are addresses of memory this function uses. One type at the address
 /// itself gives a pointer to that type, and anything else a pointer to bytes. An index and a base
-/// look the same, so a sum of two values shows nothing.
+/// look the same, so a sum of two values shows nothing. A parameter that gets the vtable of one class
+/// right there, and no other, is a pointer to that class.
 priv fn Speech.find_pointers(mut w: Speech) {
     let n: u64 = w.p.l.ir.vals.len()
     for entry in 0..n {
@@ -657,6 +658,8 @@ priv fn Speech.find_pointers(mut w: Speech) {
         if w.parameter(e.imm.to_u64()) is .None { continue }
         let own: u64 = w.p.var_of(entry)
         let kind: str = ""
+        let class: str = ""
+        let classes: u64 = 0
         let good: bool = true
         let moves: bool = false
         for id in 0..n {
@@ -676,6 +679,12 @@ priv fn Speech.find_pointers(mut w: Speech) {
             if w.p.var_of(at) == own {
                 let of: u64 = if v.op is .Store { w.p.l.ir.find(v.b) } else { id }
                 found = "${w.type_of(of)}*"
+                let stored = w.p.l.ir.vals[of]
+                if v.op is .Store && stored.op is .Address && stored.size == 8 {
+                    if vtable_class(w.p.l.src.bytes, w.p.l.src.pe, stored.imm.to_u64()) is .Some(name) {
+                        if name != class { class = name; classes += 1 }
+                    }
+                }
             } else {
                 // A large constant can be the address of a table, and the parameter its index.
                 let k: i64 = w.p.l.ir.at(w.p.l.ir.vals[at].b).imm
@@ -683,7 +692,7 @@ priv fn Speech.find_pointers(mut w: Speech) {
             }
             kind = if kind == "" || kind == found { found } else { "u8*" }
         }
-        if good && kind != "" { w.pointers[own] = if moves { "u8*" } else { kind } }
+        if good && kind != "" { w.pointers[own] = if moves { "u8*" } else if classes == 1 { "$class*" } else { kind } }
     }
 }
 

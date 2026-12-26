@@ -988,6 +988,35 @@ test "a virtual call stays unknown when one path to it may change the vtable" {
     assert f.callees.len() == 0 && f.calls.len() == 0
 }
 
+/// Player* make(Player* p) { p->vftable = &Player::vftable; p->health = 9; return p; }
+priv const CONSTRUCTOR: [u8; 21] = [
+    0x48, 0x8D, 0x05, 0x21, 0x15, 0, 0,  // lea rax, [rip + 0x1521] (0x2688)
+    0x48, 0x89, 0x01,                    // mov [rcx], rax
+    0xC7, 0x41, 0x08, 9, 0, 0, 0,        // mov dword ptr [rcx + 8], 9
+    0x48, 0x8B, 0xC1, 0xC3,              // mov rax, rcx; ret
+]
+
+test "a parameter that gets the vtable of a class is a pointer to that class" {
+    let f = analyzed(with_player(CONSTRUCTOR), 0x1160)?
+    let want: str = """
+        u64 sub_1160(game::Player* param_1) {
+            *(u64*)param_1 = &game::Player::vftable;
+            *(i32*)((u64)param_1 + 8) = 9;
+            return (u64)param_1;
+        }
+        """
+    assert f.pseudo_c.trim() == want.trim()
+}
+
+test "a parameter that gets an unknown vtable has no class" {
+    // The locator does not hold its own address, so this is no vtable with RTTI.
+    let image = with_player(CONSTRUCTOR)
+    put_words(mut image, 0x2614, [0x2604])
+    let c: str = analyzed(image, 0x1160)?.pseudo_c.clone()
+    assert c.contains("sub_1160(u8* param_1)") && c.contains("*(u64*)param_1 = data_2688;")
+    assert !c.contains("Player")
+}
+
 test "RTTI names the vtables of templates and of classes in unnamed namespaces" {
     let image = sample()
     put_words(mut image, 0x2600, [1, 0, 0, 0x2640, 0, 0x2600])
