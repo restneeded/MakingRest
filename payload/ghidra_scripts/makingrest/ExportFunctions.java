@@ -1,10 +1,13 @@
 // Builds the function index for one analyzed program: every function with its entry/end
-// RVA, signature, and called function RVAs. Args: <out.json> [name-methods]
+// RVA, signature, and called function RVAs. Args: <out.json> [name-methods [il2cpp.tsv]]
+//
+// With the metadata of an IL2CPP game, `Il2Cpp.java` first puts in what that says, and leaves
+// a note of what came of it in `il2cpp.json` next to the index.
 //
 // With `name-methods` it first names the runtime library, which is the work of
 // `RuntimeFunctions.java`, then adds what RTTI proves about C++ classes, which is that of
-// `CppClasses.java`, names the interfaces of the Source engine, which is that of
-// `SourceEngine.java`, adds what the tables of Unreal Engine say, which is that of
+// `CppClasses.java`, names the interfaces and console variables of the Source engine, which is
+// that of `SourceEngine.java`, adds what the tables of Unreal Engine say, which is that of
 // `UnrealEngine.java`, and then names other functions by what they provably are, which is
 // that of `NameFunctions.java`. Only a run that saves the project passes it, so the index
 // and later decompilations agree.
@@ -24,6 +27,8 @@ import java.util.List;
 
 public class ExportFunctions extends GhidraScript {
     private static final int CAP = 50000;
+    /** Games built with IL2CPP have all of their libraries in one module. */
+    private static final int IL2CPP_CAP = 250000;
 
     private static String esc(String s) {
         if (s == null) return "";
@@ -67,6 +72,21 @@ public class ExportFunctions extends GhidraScript {
         if (args.length > 1 && args[1].equals("name-methods")) {
             // What these change is analyzed again, also in a project from an earlier run.
             OneWorker.limitAnalysis(this);
+            if (args.length > 2) {
+                String result;
+                try {
+                    result = new Il2Cpp(this).apply(new java.io.File(args[2]));
+                } catch (CancelledException e) {
+                    throw e;
+                } catch (Exception e) {
+                    println("IL2CPP metadata was applied only in part: " + e);
+                    result = "{\"status\":\"partial\",\"reason\":\"" + esc(e.toString()) + "\"}";
+                }
+                java.io.File note = new java.io.File(new java.io.File(args[0]).getParentFile(), "il2cpp.json");
+                try (FileWriter w = new FileWriter(note)) {
+                    w.write(result);
+                }
+            }
             try {
                 new RuntimeFunctions(this).recover(false);
             } catch (CancelledException e) {
@@ -76,6 +96,7 @@ public class ExportFunctions extends GhidraScript {
             }
             java.util.Set<Function> proven = null;
             CppClasses classes = null;
+            SourceEngine engine = null;
             try {
                 classes = new CppClasses(this);
                 classes.recover();
@@ -88,7 +109,8 @@ public class ExportFunctions extends GhidraScript {
             }
             try {
                 if (classes != null) {
-                    println("named " + new SourceEngine(classes).nameInterfaces() + " interface globals");
+                    engine = new SourceEngine(classes);
+                    println("named " + engine.nameInterfaces() + " interface globals");
                 }
             } catch (CancelledException e) {
                 throw e;
@@ -109,11 +131,20 @@ public class ExportFunctions extends GhidraScript {
             } catch (Exception e) {
                 println("function naming stopped early: " + e);
             }
+            try {
+                // Only their constructors tell what they are called.
+                if (engine != null) println("named " + engine.nameVariables() + " console variables and commands");
+            } catch (CancelledException e) {
+                throw e;
+            } catch (Exception e) {
+                println("naming of console variables stopped early: " + e);
+            }
         }
         Address base = currentProgram.getImageBase();
         FunctionIterator it = currentProgram.getFunctionManager().getFunctions(true);
         List<Function> functions = new ArrayList<>();
-        while (it.hasNext() && functions.size() < CAP) {
+        int cap = args.length > 2 ? IL2CPP_CAP : CAP;
+        while (it.hasNext() && functions.size() < cap) {
             functions.add(it.next());
         }
         Collections.sort(functions, new Comparator<Function>() {

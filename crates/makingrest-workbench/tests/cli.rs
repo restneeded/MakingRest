@@ -1218,6 +1218,115 @@ fn a_dumped_struct_is_read_by_its_instance_fields_and_guesses_stay_unconfirmed()
     assert_eq!(status("Inventory::second").0, "inferred");
 }
 
+#[test]
+#[cfg(windows)]
+fn an_il2cpp_struct_has_its_inherited_and_generic_fields() {
+    let env = Env::new();
+    let fixture = Fixture::start();
+    let pid = fixture.pid().to_string();
+    let module = "makingrest-target-fixture.exe";
+    let data_rva = fixture.rva("DATA_RVA");
+    env.ok_json(&["session", "init", "--pid", &pid]);
+    let write = |rva: &str| {
+        let path = env.dir.path().join("dump.cs");
+        let va = u64::from_str_radix(rva.trim_start_matches("0x"), 16).unwrap() + 0x1_4000_0000;
+        let text = format!(
+            "// Image 0: Assembly-CSharp.dll - 0\n\n\
+             // Namespace: Game\npublic class Body // TypeDefIndex: 0\n{{\n\t// Fields\n\
+             \tprotected Body next; // 0x10\n\tprotected Mode mode; // 0x18\n\
+             \tprivate static Body first; // 0x0\n\n\t// Methods\n\n\
+             \t// RVA: {rva} Offset: 0x400 VA: 0x{va:X}\n\tpublic void Hit() {{ }}\n}}\n\n\
+             // Namespace: Game\npublic class Hero : Body // TypeDefIndex: 1\n{{\n\t// Fields\n\
+             \tpublic uint checksum; // 0x40\n}}\n\n\
+             // Namespace: Game\npublic enum Mode // TypeDefIndex: 2\n{{\n\t// Fields\n\
+             \tpublic byte value__; // 0x0\n\tpublic const Mode Idle = 0;\n}}\n\n\
+             // Namespace: Game\npublic class Box<T> // TypeDefIndex: 3\n{{\n\t// Fields\n\
+             \tprivate T item; // 0x0\n\tprivate byte letter; // 0x0\n}}\n\n\
+             // Namespace: UI\npublic class Slot // TypeDefIndex: 4\n{{\n\t// Fields\n\
+             \tpublic uint a; // 0x40\n}}\n\n\
+             // Namespace: Audio\npublic class Slot // TypeDefIndex: 5\n{{\n\t// Fields\n\
+             \tpublic uint b; // 0x40\n}}\n"
+        );
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let writer = fixture.rva("WRITER_RVA");
+    let imported = env.ok_json(&["dump", "import", "--file", &write(&writer)]);
+    assert_eq!(imported["engine"], "unity_il2cpp");
+    // The code of the game is in a module this program does not have.
+    assert_eq!(imported["pseudocode_metadata"]["saved"], false);
+
+    let args = |class: &'static str| {
+        [
+            "mem", "struct", "--pid", &pid, "--module", module, "--rva", &data_rva, "--struct",
+            class,
+        ]
+        .map(str::to_string)
+    };
+    let read = |class: &'static str| {
+        let args = args(class);
+        env.ok_json(&args.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let status = |key: &str| {
+        let found = env.ok_json(&["db", "find", "--kind", "field", "--query", key]);
+        let facts = found["facts"].as_array().unwrap();
+        let fact = facts.iter().find(|f| f["key"] == key);
+        fact.map(|fact| fact["status"].clone())
+    };
+
+    let hero = read("Game.Hero");
+    assert_eq!(hero["confirmed"], 3, "{hero:#}");
+    assert_eq!(hero["skipped_static"], serde_json::json!([]));
+    let fields = hero["fields"].as_array().unwrap();
+    assert_eq!(fields[0]["name"], "next");
+    assert_eq!(fields[0]["type"], "ptr");
+    assert_eq!(fields[0]["declared_by"], "Body");
+    // The letter `m`, as the enum is a byte.
+    assert_eq!(fields[1]["value"], 109);
+    assert_eq!(fields[2]["value"], 0xA5A5_5A5Au32);
+    assert!(fields[2].get("declared_by").is_none());
+    // A field is confirmed where it is declared.
+    assert_eq!(status("Body::mode"), Some("confirmed".into()));
+    assert_eq!(status("Hero::mode"), None);
+
+    // The offsets of a generic class are worked out for what it is made of, and reading
+    // there does not make them facts.
+    for (class, offset) in [("Box<Body>", "0x18"), ("Game.Box<int>", "0x14")] {
+        let read = read(class);
+        assert_eq!(read["confirmed"], 0, "{read:#}");
+        assert_eq!(read["fields"][1]["offset"], offset);
+        assert_eq!(read["fields"][1]["inferred"], true);
+    }
+    assert_eq!(status("Box<T>::letter"), Some("inferred".into()));
+    let slot = args("Slot");
+    let (code, stdout, stderr) = env.run(&slot.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_ne!(code, 0);
+    let said = stdout + &stderr;
+    assert!(
+        said.contains("StructAmbiguous") && said.contains("Audio.Slot"),
+        "{said}"
+    );
+
+    // For the native module, the metadata is kept if the dump can be about it.
+    let native = env.dir.path().join("GameAssembly.dll");
+    std::fs::copy(&fixture.path, &native).unwrap();
+    let native = native.to_str().unwrap();
+    let import = |rva: &str| {
+        let out = env.ok_json(&["dump", "import", "--file", &write(rva), "--binary", native]);
+        out["pseudocode_metadata"].clone()
+    };
+    let kept = || {
+        let files = std::fs::read_dir(env.home.join("cache").join("il2cpp"));
+        files.map_or(0, Iterator::count)
+    };
+    let other = import(&data_rva);
+    assert_eq!(other["saved"], false, "{other}");
+    assert!(other["reason"].as_str().unwrap().contains("another build"));
+    assert_eq!(kept(), 0);
+    assert_eq!(import(&writer)["saved"], true);
+    assert_eq!(kept(), 1);
+}
+
 /// The fixture's data is 0x48 bytes: magic, health, speed, a pointer at 0x10, `makingrest` at
 /// 0x18, and UTF-16 `fixture` at 0x28.
 #[test]

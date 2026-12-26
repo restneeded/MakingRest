@@ -97,6 +97,9 @@ pub fn parse_json(text: &str) -> WbResult<EngineModel> {
         }
         model.enums.push(EnumDef { name, values });
     }
+    if let Some(interfaces) = value.get("interfaces") {
+        model.interfaces = serde_json::from_value(interfaces.clone()).unwrap_or_default();
+    }
     if model.classes.is_empty() && model.enums.is_empty() {
         return Err(TypedFailure::new(
             "DumpUnsupportedLayout",

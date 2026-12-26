@@ -154,7 +154,7 @@ fn sibling_hints(exe: &Path, probe: &mut Probe) {
         ));
     } else if dir.join("GameAssembly.dll").is_file() {
         probe.notes.push(
-            "Unity (IL2CPP): game code is native in GameAssembly.dll; metadata in *_Data/il2cpp_data"
+            "Unity (IL2CPP): game code is native in GameAssembly.dll; metadata in *_Data/il2cpp_data. For C# names in its pseudocode, run Il2CppDumper and `makingrest-wb dump import --file <dump.cs> --binary <GameAssembly.dll>`"
                 .into(),
         );
     }

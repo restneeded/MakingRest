@@ -2301,6 +2301,7 @@ name = "makingrest-dump"
 version = "2.0.2"
 dependencies = [
  "makingrest-bindb",
+ "makingrest-static",
  "makingrest-wbcore",
  "serde",
  "serde_json",
@@ -2379,6 +2380,7 @@ dependencies = [
 name = "makingrest-re"
 version = "2.0.2"
 dependencies = [
+ "makingrest-dump",
  "makingrest-memory",
  "makingrest-payload",
  "makingrest-static",

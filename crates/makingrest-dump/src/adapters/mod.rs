@@ -31,8 +31,12 @@ pub fn detect(
         };
     }
     let json = text.trim_start().starts_with(['{', '[']);
+    if name == "script.json" && text.contains("\"ScriptMethod\"") {
+        // It has no fields. Those are in the dump next to it.
+        return il2cpp::parse_script(path);
+    }
     if name.contains("dump.cs") || text.contains("// Namespace:") {
-        return il2cpp::parse(text);
+        return il2cpp::parse_beside(path, text);
     }
     if !json && text.lines().any(unreal::is_sdk_field) {
         return unreal::parse(text);

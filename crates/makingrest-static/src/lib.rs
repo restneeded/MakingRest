@@ -1,6 +1,7 @@
 //! Static analysis for the workbench. Nothing here attaches to a target: inspection,
 //! disassembly, signatures, and xrefs read files; `sig find` takes an already-open root.
 
+pub mod clr;
 pub mod die;
 pub mod disasm;
 pub mod ghidra;

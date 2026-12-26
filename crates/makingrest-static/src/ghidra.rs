@@ -38,12 +38,23 @@ const OLDEST_REUSABLE_PROJECT: u32 = 2;
 /// targets of virtual calls, and to name other functions by what they provably are. Only
 /// runs that save the project pass it.
 const NAME_METHODS: &str = "name-methods";
-/// Most functions kept in one index.
-pub const FUNCTION_INDEX_CAP: usize = 50_000;
+/// Most functions kept in one index. The script stops at fewer unless the program is an
+/// IL2CPP game, which has all of its libraries in one module.
+pub const FUNCTION_INDEX_CAP: usize = 250_000;
 
-/// Where the metadata of an IL2CPP game is kept for the native module with this hash.
+/// Where the metadata of an IL2CPP game is kept for the native module with this hash. When
+/// the file is there, the module's Ghidra project gets what it says.
 pub fn il2cpp_metadata_path(cache_dir: &Path, sha: &str) -> PathBuf {
     cache_dir.join("il2cpp").join(format!("{sha}.tsv"))
+}
+
+/// The first line of the metadata file, which has an id of its content.
+fn metadata_id(path: &Path) -> Option<String> {
+    use std::io::BufRead;
+    let mut line = String::new();
+    let file = std::fs::File::open(path).ok()?;
+    std::io::BufReader::new(file).read_line(&mut line).ok()?;
+    Some(line.trim().to_string()).filter(|line| !line.is_empty())
 }
 
 /// The names of functions in the IL2CPP metadata imported into `cache_dir` for a binary, by
@@ -168,6 +179,9 @@ struct CacheMeta {
     sha256: String,
     binary_len: u64,
     imported_at: u64,
+    /// The id of the IL2CPP metadata the project has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    il2cpp: Option<String>,
 }
 
 fn backend_failure(message: impl Into<String>, fix: &str) -> TypedFailure {
@@ -626,11 +640,80 @@ impl GhidraSession {
         )
     }
 
+    /// The IL2CPP metadata there is for a binary, and its id.
+    fn il2cpp_metadata(&self, sha: &str) -> Option<(PathBuf, String)> {
+        let path = il2cpp_metadata_path(&self.cache_dir, sha);
+        let path = std::path::absolute(&path).unwrap_or(path);
+        let id = metadata_id(&path)?;
+        Some((path, id))
+    }
+
+    /// Whether metadata was imported that the project does not have yet, so that what is
+    /// cached has names from before.
+    fn lacks_metadata(&self, work: &Path, sha: &str) -> bool {
+        self.il2cpp_metadata(sha)
+            .is_some_and(|(_, id)| read_meta(work).is_none_or(|meta| meta.il2cpp != Some(id)))
+    }
+
+    fn current_index(&self, work: &Path, sha: &str) -> Option<GhidraIndex> {
+        if self.lacks_metadata(work, sha) {
+            return None;
+        }
+        read_index(&work.join("functions.json"))
+    }
+
+    /// What came of the IL2CPP metadata in the project of a binary, or none when there was
+    /// none to put in.
+    pub fn il2cpp_result(&self, binary: &Path) -> Option<serde_json::Value> {
+        let work = cache_work_dir(&self.cache_dir, &Self::sha(binary).ok()?);
+        serde_json::from_str(&std::fs::read_to_string(work.join("il2cpp.json")).ok()?).ok()
+    }
+
+    /// The addresses of the methods with this name in the IL2CPP metadata of a binary, with
+    /// their declarations. It also has methods that share a function, which the index
+    /// cannot name.
+    pub fn il2cpp_methods(&self, binary: &Path, name: &str) -> Vec<(u64, String)> {
+        let Some((path, _)) = Self::sha(binary)
+            .ok()
+            .and_then(|s| self.il2cpp_metadata(&s))
+        else {
+            return Vec::new();
+        };
+        let name = name.replace("$$", ".").replace("::", ".");
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let mut found = Vec::new();
+        for line in text.lines() {
+            let Some((rva, method)) = line
+                .strip_prefix("D\t")
+                .and_then(|line| line.split_once('\t'))
+            else {
+                continue;
+            };
+            // Without its parameters, and perhaps without its namespace or class.
+            let is_meant = method
+                .strip_prefix(&name)
+                .is_some_and(|rest| rest.starts_with('('))
+                || method.match_indices(&name).any(|(at, _)| {
+                    method[..at].ends_with('.')
+                        && method[at + name.len()..].starts_with('(')
+                        && !method[..at].contains('(')
+                })
+                || method == name;
+            if is_meant && let Ok(rva) = u64::from_str_radix(rva, 16) {
+                found.push((rva, method.to_string()));
+            }
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+
     /// Brings a cache from an older version up to date in place. `Ok(false)` means its
     /// project cannot be used and the binary has to be imported again.
     fn upgrade_project_locked(
         &self,
         work: &Path,
+        sha: &str,
         mut meta: CacheMeta,
         cancel: &dyn Fn() -> bool,
     ) -> WbResult<bool> {
@@ -641,7 +724,7 @@ impl GhidraSession {
         let _ = std::fs::remove_dir_all(work.join("functions"));
         let _ = std::fs::remove_dir_all(work.join("xrefs"));
         remove_stray_exports(work);
-        let args = [
+        let mut args = [
             "-process",
             &meta.program,
             "-noanalysis",
@@ -650,11 +733,20 @@ impl GhidraSession {
             &index_path.to_string_lossy(),
             NAME_METHODS,
         ]
-        .map(str::to_string);
+        .map(str::to_string)
+        .to_vec();
+        let metadata = self.il2cpp_metadata(sha);
+        args.extend(
+            metadata
+                .iter()
+                .map(|(path, _)| path.to_string_lossy().into_owned()),
+        );
         let start = Instant::now();
         if let Err(e) = self.run_headless(work, &args, self.open_timeout, cancel) {
-            // An import takes longer than this did, so it cannot help after a timeout.
-            return if cancel() || start.elapsed() >= self.open_timeout {
+            // An import takes longer than this did, so it cannot help after a timeout. Nor
+            // can it when the project is current and only the IL2CPP metadata is new.
+            let is_current = meta.cache_version == GHIDRA_CACHE_VERSION;
+            return if cancel() || is_current || start.elapsed() >= self.open_timeout {
                 Err(e)
             } else {
                 Ok(false)
@@ -672,6 +764,7 @@ impl GhidraSession {
             ));
         }
         meta.cache_version = GHIDRA_CACHE_VERSION;
+        meta.il2cpp = metadata.map(|(_, id)| id);
         write_meta(work, &meta)?;
         self.count(true);
         Ok(true)
@@ -690,11 +783,11 @@ impl GhidraSession {
             && work.join("project").is_dir()
         {
             let program = meta.program.clone();
-            if meta.cache_version == GHIDRA_CACHE_VERSION {
+            if meta.cache_version == GHIDRA_CACHE_VERSION && !self.lacks_metadata(work, sha) {
                 return Ok(program);
             }
-            if (OLDEST_REUSABLE_PROJECT..GHIDRA_CACHE_VERSION).contains(&meta.cache_version)
-                && self.upgrade_project_locked(work, meta, cancel)?
+            if (OLDEST_REUSABLE_PROJECT..=GHIDRA_CACHE_VERSION).contains(&meta.cache_version)
+                && self.upgrade_project_locked(work, sha, meta, cancel)?
             {
                 return Ok(program);
             }
@@ -732,7 +825,8 @@ impl GhidraSession {
             )
         })?;
         let functions = work.join("functions.json");
-        let args = vec![
+        let metadata = self.il2cpp_metadata(sha);
+        let mut args = vec![
             "-import".to_string(),
             binary.to_string_lossy().into_owned(),
             "-preScript".to_string(),
@@ -742,6 +836,11 @@ impl GhidraSession {
             functions.to_string_lossy().into_owned(),
             NAME_METHODS.to_string(),
         ];
+        args.extend(
+            metadata
+                .iter()
+                .map(|(path, _)| path.to_string_lossy().into_owned()),
+        );
         self.run_headless(work, &args, self.open_timeout, cancel)?;
         let meta = CacheMeta {
             cache_version: GHIDRA_CACHE_VERSION,
@@ -749,6 +848,7 @@ impl GhidraSession {
             sha256: sha.to_string(),
             binary_len: std::fs::metadata(binary).map(|m| m.len()).unwrap_or(0),
             imported_at: now_secs(),
+            il2cpp: metadata.map(|(_, id)| id),
         };
         write_meta(work, &meta)?;
         self.count(true);
@@ -808,7 +908,7 @@ impl GhidraSession {
     pub fn cached_index(&self, binary: &Path) -> Option<GhidraIndex> {
         let sha = Self::sha(binary).ok()?;
         let work = cache_work_dir(&self.cache_dir, &sha);
-        read_index(&work.join("functions.json"))
+        self.current_index(&work, &sha)
     }
 
     /// The function index, importing/analyzing the binary on first use.
@@ -843,7 +943,7 @@ impl GhidraSession {
         let work = cache_work_dir(&self.cache_dir, &sha);
         let _lock = self.lock_for(&work, self.open_timeout, cancel)?;
         let index_path = work.join("functions.json");
-        if let Some(index) = read_index(&index_path) {
+        if let Some(index) = self.current_index(&work, &sha) {
             self.count(false);
             return Ok((sha, index));
         }
@@ -914,7 +1014,8 @@ impl GhidraSession {
             .join("functions")
             .join(format!("{cache_rva:016x}.json"));
         // Functions decompiled by an older version have the names of that version.
-        let current = read_meta(&work).is_some_and(|m| m.cache_version == GHIDRA_CACHE_VERSION);
+        let current = read_meta(&work).is_some_and(|m| m.cache_version == GHIDRA_CACHE_VERSION)
+            && !self.lacks_metadata(&work, &sha);
         if current
             && cache_file.is_file()
             && let Ok(text) = std::fs::read_to_string(&cache_file)
@@ -979,6 +1080,10 @@ impl GhidraSession {
         let sha = Self::sha(binary)?;
         let work = cache_work_dir(&self.cache_dir, &sha);
         let _lock = self.lock_for(&work, self.open_timeout, cancel)?;
+        if self.lacks_metadata(&work, &sha) {
+            // Its functions can start elsewhere, so this clears what was cached.
+            self.ensure_project_locked(binary, &work, &sha, cancel)?;
+        }
         let xref_dir = work.join("xrefs");
         let mut by_target: std::collections::BTreeMap<u64, Vec<XrefRow>> = Default::default();
         let mut missing = Vec::new();
@@ -1420,6 +1525,51 @@ mod tests {
             read_meta(&work).unwrap().cache_version,
             GHIDRA_CACHE_VERSION
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn new_il2cpp_metadata_is_put_into_the_project_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, binary, work) = fake_session(dir.path());
+        session.ensure_index(&binary).unwrap();
+        std::fs::create_dir_all(work.join("project")).unwrap();
+        std::fs::create_dir_all(work.join("functions")).unwrap();
+        let sha = GhidraSession::sha(&binary).unwrap();
+        let metadata = il2cpp_metadata_path(&dir.path().join("cache"), &sha);
+        std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        let methods = "D\t1000\tGame.Player.Hit(float amount)\n\
+             D\t2000\tGame.Player.Hit(float amount, Player by)\n\
+             D\t2000\tUI.Bar.Fill(Game.Player.Hit x)\n";
+        for id in ["one", "two"] {
+            std::fs::write(&metadata, format!("{id}\n{methods}")).unwrap();
+            assert!(session.cached_index(&binary).is_none(), "{id}");
+            let _ = std::fs::remove_file(dir.path().join("args.txt"));
+            session.ensure_index(&binary).unwrap();
+            let args = launcher_args(dir.path());
+            assert!(args.contains(&"-process".to_string()), "{args:?}");
+            let at = args.iter().position(|arg| arg == NAME_METHODS).unwrap();
+            assert!(args[at + 1].ends_with(&format!("{sha}.tsv")), "{args:?}");
+            assert_eq!(read_meta(&work).unwrap().il2cpp.as_deref(), Some(id));
+            assert!(!work.join("functions").exists(), "old pseudocode is gone");
+            assert!(session.cached_index(&binary).is_some());
+        }
+        assert_eq!(session.counters().analysis_runs, 3);
+
+        let find = |name: &str| -> Vec<u64> {
+            let found = session.il2cpp_methods(&binary, name);
+            found.into_iter().map(|(rva, _)| rva).collect()
+        };
+        for name in [
+            "Game.Player.Hit",
+            "Game::Player::Hit",
+            "Game.Player$$Hit",
+            "Player.Hit",
+        ] {
+            assert_eq!(find(name), [0x1000, 0x2000], "{name}");
+        }
+        assert_eq!(find("Game.Player.Hit(float amount)"), [0x1000]);
+        assert!(find("layer.Hit").is_empty() && find("Game.Player").is_empty());
     }
 
     #[cfg(windows)]

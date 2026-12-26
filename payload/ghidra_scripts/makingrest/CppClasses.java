@@ -56,6 +56,8 @@ class CppClasses {
         boolean ambiguous;
         /** Direct and indirect bases, or just direct ones; `lineage` closes over them. */
         final List<Base> bases = new ArrayList<>();
+        /** Where bases are that have no table of their own, as abstract ones need none. */
+        final Set<Integer> bare = new HashSet<>();
         final Map<Integer, Table> tables = new TreeMap<>();
         /** Accesses its own methods make, by offset. */
         final Map<Integer, List<DataType>> uses = new TreeMap<>();
@@ -243,6 +245,7 @@ class CppClasses {
         int objectTypes = typeResults(returned) + typeArguments(given);
         script.println("typed " + objectTypes + " results and arguments as objects");
         collectFields();
+        new SourceEngine(this).nameVariableMembers();
         CppPrototypes prototypes = new CppPrototypes(this);
         prototypes.settle(calls);
         int fields = createTypes();
@@ -425,8 +428,9 @@ class CppClasses {
                 Model model = models.get(microsoftPointer(base));
                 Integer offset = integer(base + 8);
                 Integer virtual = integer(base + 12);
-                if (model == null || offset == null || virtual == null) continue;
-                entry.getKey().bases.add(new Base(model, offset, virtual != -1));
+                if (offset == null || virtual == null) continue;
+                if (model != null) entry.getKey().bases.add(new Base(model, offset, virtual != -1));
+                else if (virtual == -1) entry.getKey().bare.add(offset);
             }
         }
     }
@@ -665,7 +669,7 @@ class CppClasses {
      * virtual base moves with the class of the whole object.
      */
     private boolean isFixed(Model model, int offset) {
-        if (offset == 0) return true;
+        if (offset == 0 || model.bare.contains(offset)) return true;
         for (Base base : model.bases) {
             if (!base.virtual && offset >= base.offset && base.model.tables.containsKey(offset - base.offset)
                     && isFixed(base.model, offset - base.offset)) return true;
@@ -707,9 +711,62 @@ class CppClasses {
 
     // ---- Names ----
 
+    /**
+     * The constructors of static objects. On 32-bit Windows only the list that the runtime goes
+     * through refers to them, so analysis can leave them out.
+     */
+    private int createInitializers() throws Exception {
+        if (!thiscall) return 0;
+        Set<Function> runners = new HashSet<>();
+        Set<Function> callers = new LinkedHashSet<>();
+        for (String name : new String[] { "_initterm", "__initterm", "_initterm_e", "__initterm_e" }) {
+            for (Symbol symbol : symbols.getSymbols(name)) {
+                Function f = program.getFunctionManager().getFunctionAt(symbol.getAddress());
+                if (f == null || !runners.add(f)) continue;
+                for (Reference r : program.getReferenceManager().getReferencesTo(symbol.getAddress())) {
+                    Function caller = r.getReferenceType().isCall()
+                        ? program.getFunctionManager().getFunctionContaining(r.getFromAddress()) : null;
+                    if (caller != null) callers.add(caller);
+                }
+            }
+        }
+        Set<Long> initializers = new TreeSet<>();
+        for (List<long[]> lists : decompile(callers, (f, high) -> {
+            List<long[]> out = new ArrayList<>();
+            for (Iterator<PcodeOpAST> ops = high.getPcodeOps(); ops.hasNext();) {
+                PcodeOp op = ops.next();
+                if (op.getOpcode() != PcodeOp.CALL || op.getNumInputs() < 3
+                        || !runners.contains(program.getFunctionManager().getFunctionAt(
+                            op.getInput(0).getAddress()))) continue;
+                Place start = trace(op.getInput(1));
+                Place end = trace(op.getInput(2));
+                if (start == null || end == null || start.root != null || end.root != null) continue;
+                out.add(new long[] { start.offset, end.offset });
+            }
+            return out;
+        })) {
+            for (long[] list : lists) {
+                MemoryBlock block = blockAt(list[0]);
+                if (block == null || list[1] <= list[0] || !block.contains(address(list[1] - 1))) continue;
+                for (long at = list[0]; at < list[1]; at += pointerSize) {
+                    Long target = pointer(at);
+                    if (target != null && target != 0) initializers.add(target);
+                }
+            }
+        }
+        int created = 0;
+        for (long at : initializers) {
+            monitor.checkCancelled();
+            if (program.getFunctionManager().getFunctionAt(address(at)) == null
+                    && functionAt(at) != null) created++;
+        }
+        script.println("made " + created + " functions of constructors for static objects");
+        return created;
+    }
+
     /** ELF and MinGW code that only a vtable refers to has not been disassembled yet. */
     private void createMissingMethods() throws Exception {
-        int created = 0;
+        int created = createInitializers();
         FunctionManager functions = program.getFunctionManager();
         for (Table table : tables.values()) {
             for (Address target : table.targets) {
@@ -1162,7 +1219,10 @@ class CppClasses {
             Slot slot = methods.get(f);
             SourceType source = f.getSignatureSource();
             if (source != SourceType.DEFAULT && source != SourceType.ANALYSIS) continue;
-            if (!isFixed(slot.owner, slot.offset)) continue;
+            if (!isFixed(slot.owner, slot.offset)) {
+                forgetThis(f, slot);
+                continue;
+            }
             if (source == SourceType.DEFAULT) unsigned.add(f);
             // On 64-bit Windows the ABI alone places `this`.
             if (thiscall && !x86_32 && !slot.owner.itanium && source == SourceType.ANALYSIS) {
@@ -1314,6 +1374,51 @@ class CppClasses {
         return isLate() ? null : lives.keySet();
     }
 
+    /** The named constructors of a class and those derived from it. */
+    Map<Function, Model> constructorsOf(String base) {
+        Map<Function, Model> out = new LinkedHashMap<>();
+        for (Model model : models.values()) {
+            if (!isKindOf(model, base)) continue;
+            String name = model.scope.getName();
+            for (Symbol symbol : symbols.getSymbols(model.scope)) {
+                // With several of them, each has its address in its name.
+                if (symbol.getObject() instanceof Function && (symbol.getName().equals(name)
+                        || symbol.getName().equals(name + "_" + symbol.getAddress()))) {
+                    out.put((Function) symbol.getObject(), model);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Whether a class is this one or has it as a base. */
+    boolean isKindOf(Model model, String base) {
+        Model wanted = model(base);
+        return wanted != null && !model.ambiguous && (model == wanted || lineage(model).contains(wanted));
+    }
+
+    /** Classes by their full name, but for those that share theirs. */
+    Map<String, Model> byName() {
+        Map<String, Model> out = new HashMap<>();
+        for (Model model : models.values()) {
+            if (!model.ambiguous) out.put(model.scope.getName(true), model);
+        }
+        return out;
+    }
+
+    /** The one class with this name, or null. */
+    Model model(String name) {
+        return byName().get(name);
+    }
+
+    /** Where a base is in an object, or null if it is not there or not in one place. */
+    Integer baseOffset(Model model, Model base) {
+        for (Base one : model.bases) {
+            if (one.model == base && base != null && !one.virtual) return one.offset;
+        }
+        return null;
+    }
+
     boolean isLifecycle(Function f) {
         return lives.containsKey(f);
     }
@@ -1394,7 +1499,7 @@ class CppClasses {
     // ---- Fields ----
 
     /** The structure Ghidra uses for `this` in a class, unless someone else described it. */
-    private Structure struct(Model model) {
+    Structure struct(Model model) {
         if (model.struct == null && !model.ambiguous) {
             Structure s = VariableUtilities.findOrCreateClassStruct((GhidraClass) model.scope, types);
             if (s != null) model.struct = (Structure) types.addDataType(s, DataTypeConflictHandler.KEEP_HANDLER);
@@ -1599,7 +1704,18 @@ class CppClasses {
 
     private DataType memberType(int start, SourceEngine.Member member, Map<Integer, List<DataType>> uses,
             Model model, String owner) throws Exception {
-        if (!member.inner.isEmpty()) {
+        int widest = 0;
+        boolean parts = !member.inner.isEmpty();
+        if (member.isOpen) {
+            for (DataType use : uses.getOrDefault(start, List.of())) {
+                if (use.getLength() <= member.size) widest = Math.max(widest, use.getLength());
+            }
+            // More than a number, of which the code uses parts.
+            for (int offset : uses.keySet()) {
+                parts |= member.size > 8 && offset > start && offset < start + member.size;
+            }
+        }
+        if (parts) {
             Map<Integer, List<DataType>> inside = new TreeMap<>();
             uses.forEach((offset, list) -> {
                 for (DataType t : list) {
@@ -1615,9 +1731,11 @@ class CppClasses {
             fill(out, layout, member.size);
             return types.addDataType(out, DataTypeConflictHandler.REPLACE_HANDLER);
         }
-        int size = member.size / member.count;
+        // It ends somewhere before the next one, and only its use shows where.
+        int size = widest > 0 ? widest : member.size / member.count;
+        boolean isNumber = size <= 8 && (!member.isOpen || Integer.bitCount(size) == 1);
         DataType one = member.type;
-        if (one == null && size <= 8) {
+        if (one == null && isNumber) {
             // Only the size is known, but the code still shows what it is used as.
             List<DataType> all = new ArrayList<>();
             for (int i = 0; i < member.count; i++) all.addAll(uses.getOrDefault(start + i * size, List.of()));

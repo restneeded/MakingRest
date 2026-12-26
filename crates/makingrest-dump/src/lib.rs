@@ -2,6 +2,7 @@
 //! No title-specific structs live in Rust; offsets always carry a source and confidence.
 
 pub mod adapters;
+pub mod il2cpp;
 pub mod import;
 pub mod model;
 

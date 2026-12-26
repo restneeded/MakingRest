@@ -1,10 +1,14 @@
-//! Mono/.NET adapter for dnSpyEx or a metadata text export. Offsets are inferred until
-//! confirmed at runtime.
+//! Mono/.NET adapter for a managed assembly, or for the C# dnSpyEx writes from one. The
+//! assembly gives real offsets. The text gives none, so those are inferred until confirmed
+//! at runtime.
 
 use crate::adapters::generic::csharp_size;
-use crate::model::{Class, EngineModel, Field};
+use crate::model::{Class, EngineModel, EnumDef, Field, Method};
+use makingrest_static::clr::{ClrAssembly, TypeKind, TypeName};
 use makingrest_wbcore::taxonomy::EngineFamily;
 use makingrest_wbcore::{Confidence, TypedFailure, WbResult};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 /// What an open brace belongs to.
 #[derive(Clone, Copy, PartialEq)]
@@ -17,10 +21,115 @@ enum Block {
     Other,
 }
 
+/// Reads a managed assembly such as `Assembly-CSharp.dll`. The assemblies beside it say how
+/// large base classes and structs are, so a copy on its own has fewer offsets.
+pub fn parse_assembly(path: &Path) -> WbResult<EngineModel> {
+    let assembly = ClrAssembly::open(path).map_err(|e| {
+        TypedFailure::new(
+            "DumpImportInvalid",
+            format!("could not read .NET metadata: {e}"),
+            "pass Assembly-CSharp.dll from the game's Managed folder",
+        )
+    })?;
+    let engine = if assembly.is_unity_mono() {
+        EngineFamily::UnityMono
+    } else {
+        EngineFamily::DotNet
+    };
+    let source = concat!("mono-metadata@", env!("CARGO_PKG_VERSION"));
+    let mut model = EngineModel::new(engine, source);
+    let types: Vec<_> = assembly
+        .types()
+        .iter()
+        // The data behind array initializers.
+        .filter(|ty| !ty.name.name.starts_with("<PrivateImplementationDetails>"))
+        .collect();
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    for ty in &types {
+        *uses.entry(&ty.name.name).or_default() += 1;
+    }
+    // Only a name that several namespaces use needs one.
+    let name = |name: &TypeName| match uses.get(name.name.as_str()) {
+        Some(2..) => name.full(),
+        _ => name.name.clone(),
+    };
+    for ty in &types {
+        if ty.kind == TypeKind::Enum {
+            let values = ty.fields.iter().filter_map(|field| {
+                let value = field.constant.as_ref()?;
+                // The largest values of a ulong enum keep their bits.
+                let value = value
+                    .parse()
+                    .or_else(|_| value.parse::<u64>().map(|v| v as i64));
+                Some((field.name.clone(), value.ok()?))
+            });
+            model.enums.push(EnumDef {
+                name: name(&ty.name),
+                values: values.collect(),
+            });
+            continue;
+        }
+        let fields = ty.fields.iter().filter(|field| !field.is_const());
+        let class = Class {
+            name: name(&ty.name),
+            parent: match ty.kind {
+                TypeKind::Class | TypeKind::Delegate => ty.base.as_ref().map(name),
+                _ => None,
+            },
+            size: ty.size.map(u64::from),
+            fields: fields
+                .map(|field| Field {
+                    name: field.name.clone(),
+                    offset: field.offset.unwrap_or(0).into(),
+                    ty: field.ty.clone(),
+                    size: field.size.unwrap_or(0).into(),
+                    access: Some(field.access.to_string()),
+                    static_address: None,
+                    is_static: field.is_static,
+                    bit: None,
+                    // No offset can be known after a field of an open type parameter.
+                    confidence: match field.offset {
+                        Some(_) => Confidence::Medium,
+                        None => Confidence::Low,
+                    },
+                })
+                .collect(),
+            // The RVA in the metadata is that of the IL. The compiled code has no fixed one.
+            methods: ty
+                .methods
+                .iter()
+                .map(|method| Method {
+                    name: method.name.clone(),
+                    rva: None,
+                    signature: Some(method.signature.clone()),
+                })
+                .collect(),
+        };
+        if !ty.interfaces.is_empty() {
+            let interfaces = ty.interfaces.iter().map(name).collect();
+            model.interfaces.insert(class.name.clone(), interfaces);
+        }
+        model.classes.push(class);
+    }
+    if model.classes.is_empty() {
+        return Err(TypedFailure::new(
+            "DumpUnsupportedLayout",
+            "the assembly defines no classes",
+            "pass Assembly-CSharp.dll from the game's Managed folder",
+        ));
+    }
+    Ok(model)
+}
+
+/// Reads C# as dnSpyEx writes it.
 pub fn parse(text: &str) -> WbResult<EngineModel> {
     let mut model = EngineModel::new(EngineFamily::UnityMono, "dnspyex@6.6.0");
     let code = strip_literals(text);
     let mut blocks: Vec<Block> = Vec::new();
+    // The namespace of each class, and those that are open.
+    let mut declared: Vec<String> = Vec::new();
+    let mut namespaces: Vec<String> = Vec::new();
+    let mut bases: Vec<Vec<String>> = Vec::new();
     // The declaration being read in the innermost namespace or class.
     let mut decl = String::new();
     for c in code.chars() {
@@ -30,6 +139,7 @@ pub fn parse(text: &str) -> WbResult<EngineModel> {
                 blocks.push(if block == Block::Other {
                     Block::Other
                 } else if let Some((name, parent)) = class_header(&decl) {
+                    let (parent, interfaces) = split_bases(&decl, parent);
                     let outer = match block {
                         Block::Class(index) => Some(index),
                         _ => None,
@@ -41,9 +151,12 @@ pub fn parse(text: &str) -> WbResult<EngineModel> {
                         fields: Vec::new(),
                         methods: Vec::new(),
                     });
+                    declared.push(namespaces.join("."));
+                    bases.push(interfaces);
                     decl.clear();
                     Block::Class(model.classes.len() - 1)
-                } else if skip_attributes(&decl).starts_with("namespace ") {
+                } else if let Some(name) = skip_attributes(&decl).strip_prefix("namespace ") {
+                    namespaces.push(name.trim().to_string());
                     decl.clear();
                     Block::Namespace
                 } else {
@@ -51,7 +164,9 @@ pub fn parse(text: &str) -> WbResult<EngineModel> {
                 });
             }
             '}' => {
-                blocks.pop();
+                if blocks.pop() == Some(Block::Namespace) {
+                    namespaces.pop();
+                }
                 // A field initializer such as `= { 1, 2 }` still runs up to its `;`.
                 let inside = blocks.last() == Some(&Block::Other);
                 if !inside && !(block == Block::Other && has_initializer(&decl)) {
@@ -66,6 +181,10 @@ pub fn parse(text: &str) -> WbResult<EngineModel> {
                     if let Some(field) = field_from_decl(&decl, previous) {
                         fields.push(field);
                     }
+                } else if let Some(name) = skip_attributes(&decl).strip_prefix("namespace ") {
+                    // `namespace Game;` holds the rest of its file. An export of several
+                    // files in one starts the next with its own.
+                    namespaces = vec![name.trim().to_string()];
                 }
                 decl.clear();
             }
@@ -79,7 +198,63 @@ pub fn parse(text: &str) -> WbResult<EngineModel> {
             "pass a dnSpyEx text export or use `dump import` with JSON",
         ));
     }
+    qualify_duplicates(&mut model, &declared);
+    for (class, interfaces) in model.classes.iter().zip(bases) {
+        if !interfaces.is_empty() {
+            model.interfaces.insert(class.name.clone(), interfaces);
+        }
+    }
     Ok(model)
+}
+
+/// Adds the namespace to class names that more than one namespace uses. Their fields would
+/// otherwise share database keys and overwrite each other.
+fn qualify_duplicates(model: &mut EngineModel, declared: &[String]) {
+    let mut seen = HashSet::new();
+    let shared: HashSet<String> = model
+        .classes
+        .iter()
+        .filter(|class| !seen.insert(class.name.clone()))
+        .map(|class| class.name.clone())
+        .collect();
+    for (class, namespace) in model.classes.iter_mut().zip(declared) {
+        if shared.contains(&class.name) && !namespace.is_empty() {
+            class.name = format!("{namespace}.{}", class.name);
+        }
+    }
+}
+
+/// Splits what follows the colon of a declaration into the base class and the interfaces.
+/// The text does not say which is which, so this goes by the `I` that names interfaces.
+fn split_bases(decl: &str, bases: Option<String>) -> (Option<String>, Vec<String>) {
+    // A comma between type arguments does not end a name.
+    let mut depth = 0i32;
+    let bases = bases.unwrap_or_default();
+    let mut names: Vec<String> = bases
+        .split(|c: char| {
+            match c {
+                '<' => depth += 1,
+                '>' => depth -= 1,
+                _ => {}
+            }
+            c == ',' && depth == 0
+        })
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let is_interface = |name: &str| {
+        let simple = name.split('<').next().unwrap_or(name);
+        let simple = simple.rsplit('.').next().unwrap_or(simple);
+        let mut chars = simple.chars();
+        chars.next() == Some('I') && chars.next().is_some_and(char::is_uppercase)
+    };
+    let is_struct = skip_attributes(decl)
+        .split_whitespace()
+        .find(|word| matches!(*word, "class" | "struct"))
+        == Some("struct");
+    let has_parent = !is_struct && names.first().is_some_and(|name| !is_interface(name));
+    let parent = has_parent.then(|| names.remove(0));
+    (parent, names)
 }
 
 /// The name of a class inside the class at `outer`: `Player.Stats`, as Il2CppDumper writes
@@ -166,7 +341,16 @@ fn field_from_decl(decl: &str, previous: Option<&Field>) -> Option<Field> {
     parts.retain(|p| {
         !matches!(
             *p,
-            "public" | "private" | "protected" | "internal" | "static" | "readonly" | "volatile"
+            "public"
+                | "private"
+                | "protected"
+                | "internal"
+                | "static"
+                | "readonly"
+                | "volatile"
+                | "unsafe"
+                | "new"
+                | "event"
         )
     });
     if name.is_empty() || parts.is_empty() {

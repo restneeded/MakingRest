@@ -1280,6 +1280,52 @@ impl DirectAnalysis {
         Ok(out)
     }
 
+    /// The address of a C# method in an IL2CPP game, by its name in the imported metadata.
+    /// None when the metadata has no such method. Overloads share a name, so it is an error
+    /// to pick one of them.
+    fn il2cpp_target(&self, path: &Path, name: &str) -> Option<Result<u64, String>> {
+        let found = self.ghidra.as_ref()?.session.il2cpp_methods(path, name);
+        let (first, _) = found.first()?;
+        if found.iter().all(|(rva, _)| rva == first) {
+            return Some(Ok(*first));
+        }
+        let shown: Vec<String> = found
+            .iter()
+            .take(12)
+            .map(|(rva, method)| format!("{method} at {rva:#x}"))
+            .collect();
+        let more = found.len() - shown.len();
+        let more = if more > 0 {
+            format!(", and {more} more")
+        } else {
+            String::new()
+        };
+        Some(Err(format!(
+            "{} methods are named `{name}`: {}{more}. Next call with the address, or with the name and its parameters as written here",
+            found.len(),
+            shown.join("; ")
+        )))
+    }
+
+    /// What to know about the IL2CPP metadata behind some pseudocode, if anything is wrong.
+    fn il2cpp_note(&self, path: &Path) -> Option<String> {
+        let name = path.file_name()?.to_str()?;
+        if !name.eq_ignore_ascii_case("GameAssembly.dll") {
+            return None;
+        }
+        match self.ghidra.as_ref()?.session.il2cpp_result(path) {
+            None => Some(
+                "no IL2CPP metadata is imported for this module, so C# names, fields and types are missing. Run Il2CppDumper on it and import its dump.cs with `makingrest-wb dump import --file <dump.cs> --binary <this file>`"
+                    .into(),
+            ),
+            Some(result) if result["status"] == "applied" => None,
+            Some(result) => Some(format!(
+                "the imported IL2CPP metadata was not fully applied: {}",
+                result["reason"].as_str().unwrap_or("see ghidra.log")
+            )),
+        }
+    }
+
     fn decompile_native(
         &self,
         req: &DecompileRequest,
@@ -1292,6 +1338,12 @@ impl DirectAnalysis {
             self.ghidra.as_ref().and_then(|g| g.cached_index(&req.path));
         let rva: u64 = if let Some(address) = req.address {
             normalize_rva(pe, address)
+        } else if let Some(found) = req
+            .function
+            .as_ref()
+            .and_then(|function| self.il2cpp_target(&req.path, function))
+        {
+            found?
         } else if let Some(function) = &req.function {
             match resolve_target_rva(pe, &req.path, function, index.as_ref()) {
                 Ok(rva) => rva,
@@ -1369,13 +1421,17 @@ impl DirectAnalysis {
                     .session
                     .decompile_with_cancel(&req.path, rva, cancel)
                     .map_err(|e| decompile_error(pe, rva, e))?;
-                Ok(json!({
+                let mut out = json!({
                     "function": func.name,
                     "address": hex_num(va),
                     "rva": hex_num(rva),
                     "signature": func.signature.as_deref().map(readable_c),
                     "pseudocode": readable_c(func.pseudo_c.as_deref().unwrap_or_default()),
-                }))
+                });
+                if let Some(note) = self.il2cpp_note(&req.path) {
+                    out["note"] = json!(note);
+                }
+                Ok(out)
             }
             "assembly" => {
                 let (start, end) = match known_index.as_ref().and_then(|i| i.containing(rva)) {
@@ -1570,7 +1626,10 @@ impl DirectAnalysis {
         index: &GhidraIndex,
         text: &str,
     ) -> Result<(u64, String), String> {
-        let rva = resolve_target_rva(pe, path, text, Some(index))?;
+        let rva = match self.il2cpp_target(path, text) {
+            Some(found) => found?,
+            None => resolve_target_rva(pe, path, text, Some(index))?,
+        };
         Ok(index
             .containing(rva)
             .map(|f| (f.entry_rva, f.name.clone()))
@@ -1586,6 +1645,9 @@ impl DirectAnalysis {
         index: Option<&GhidraIndex>,
         text: &str,
     ) -> Result<u64, String> {
+        if let Some(found) = self.il2cpp_target(path, text) {
+            return found;
+        }
         resolve_target_rva(pe, path, text, index).or_else(|e| native.symbol(text.trim()).ok_or(e))
     }
 

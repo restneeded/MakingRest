@@ -1,0 +1,21 @@
+{
+  "ScriptMethod": [
+    {"Address": 4096, "Name": "Game.Entity$$Hit", "Signature": "", "TypeSignature": "vifi"},
+    {"Address": 4352, "Name": "Game.Entity$$Dispose", "Signature": "", "TypeSignature": "vii"},
+    {"Address": 4608, "Name": "Game.Player$$Hit", "Signature": "", "TypeSignature": "vifi"},
+    {"Address": 4864, "Name": "Game.Player$$Hit", "Signature": "", "TypeSignature": "vifii"},
+    {"Address": 5120, "Name": "Game.Player$$TryFind", "Signature": "", "TypeSignature": "iiii"},
+    {"Address": 5376, "Name": "Game.Player$$Unclear", "Signature": "", "TypeSignature": "viii"}
+  ],
+  "ScriptString": [
+    {"Address": 12288, "Value": "Game over\n"}
+  ],
+  "ScriptMetadata": [
+    {"Address": 12296, "Name": "Game.Player_TypeInfo", "Signature": "Game_Player_c*"},
+    {"Address": 12304, "Name": "Game.Pool<int, object>_TypeInfo", "Signature": "Game_Pool_int__object__c*"}
+  ],
+  "ScriptMetadataMethod": [
+    {"Address": 12312, "Name": "Method$Game.Pool<int, object>.Rent()", "MethodAddress": 5632}
+  ],
+  "Addresses": [4096, 4352]
+}

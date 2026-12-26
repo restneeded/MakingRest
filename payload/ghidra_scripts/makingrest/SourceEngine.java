@@ -1,10 +1,12 @@
 // Reads what programs built on the Source engine say about themselves: the names, types and
-// offsets of class members in the tables for networking and prediction, and the names of the
-// interfaces kept in globals. `CppClasses.java` and `ExportFunctions.java` use it.
+// offsets of class members in the tables for networking and prediction, the names of the
+// interfaces kept in globals, whose methods `SourceInterfaces.java` knows, and the names of
+// console variables and commands. `CppClasses.java` and `ExportFunctions.java` use it.
 //
 // The engine finds members by these tables while it runs, so their offsets are right. What has
 // to be proven is whose they are: only a table that a virtual method of a class returns counts.
 import ghidra.program.model.address.Address;
+import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.data.*;
 import ghidra.program.model.listing.*;
 import ghidra.program.model.mem.MemoryBlock;
@@ -14,7 +16,7 @@ import java.util.*;
 import java.util.regex.Pattern;
 
 class SourceEngine {
-    /** Time for each of the two steps, apart from that of the class recovery. */
+    /** Time for each step, apart from that of the class recovery. */
     private static final long BUDGET_NANOS = 60_000_000_000L;
     private static final int MAX_ITEMS = 2048;
     private static final int MAX_DEPTH = 8;
@@ -23,6 +25,10 @@ class SourceEngine {
     private static final Pattern MEMBER = Pattern.compile("[A-Za-z_]\\w*(\\[\\d{1,4}\\])?");
     /** Interfaces carry their version: `VEngineClient015`. */
     private static final Pattern INTERFACE = Pattern.compile("[A-Za-z]\\w{3,60}\\d{3}");
+    /** What the console calls a variable or command: `cl_drawhud`, `+attack`. */
+    private static final Pattern CONSOLE_NAME = Pattern.compile("[+-]?[A-Za-z_][\\w.-]{0,79}");
+    /** A result or parameter in the kinds of `SourceInterfaces.Method`. */
+    private static final Pattern KIND = Pattern.compile("S\\d+|.");
     private static final CategoryPath CATEGORY = new CategoryPath("/SourceEngine");
 
     // Kinds of networked members, as the engine numbers them.
@@ -47,11 +53,19 @@ class SourceEngine {
         int size;
         /** What is described of an object inside the object, by offset from its start. */
         final Map<Integer, Member> inner = new TreeMap<>();
+        /** Whether the size is only that of the space there is until the next member. */
+        boolean isOpen;
         Member(String name, DataType type, int size, int count) {
             this.name = name;
             this.type = type;
             this.size = size;
             this.count = count;
+        }
+        /** A member of which only the name and the space for it are known. */
+        static Member upTo(String name, int size) {
+            Member out = new Member(name, null, size, 1);
+            out.isOpen = true;
+            return out;
         }
     }
 
@@ -108,6 +122,21 @@ class SourceEngine {
     /** Finds the members of classes, and returns how many it found. */
     int findMembers() throws Exception {
         if (!classes.isWindows()) return 0;
+        return readSchema() + findTables();
+    }
+
+    /** What Source 2 has instead of those tables. */
+    private int readSchema() throws Exception {
+        if (!SourceInterfaces.isSource2(versions())) return 0;
+        int count = 0;
+        for (Map.Entry<CppClasses.Model, Map<Integer, Member>> one : new SourceSchema(classes).read().entrySet()) {
+            one.getValue().forEach((offset, member) -> add(one.getKey().members, offset, member));
+            count += one.getKey().members.size();
+        }
+        return count;
+    }
+
+    private int findTables() throws Exception {
         Map<Long, CppClasses.Model> returned = classes.returnedGlobals();
         if (returned.isEmpty()) return 0;
         return classes.apart(BUDGET_NANOS, () -> {
@@ -622,23 +651,119 @@ class SourceEngine {
         return out;
     }
 
+    /** Gives a global a type, unless what is there is more than a guess at a single value. */
+    private boolean place(Address at, DataType type) {
+        try {
+            Address end = at.addNoWrap(type.getLength() - 1);
+            if (!program.getMemory().contains(at, end)) return false;
+            Listing listing = program.getListing();
+            Data over = listing.getDefinedDataContaining(at);
+            if (over != null && !over.getMinAddress().equals(at)) return false;
+            for (Data data : listing.getDefinedData(new AddressSet(at, end), true)) {
+                DataType old = data.getDataType();
+                boolean guess = old instanceof Undefined || old instanceof Pointer
+                    || old instanceof AbstractIntegerDataType || old instanceof AbstractFloatDataType;
+                if (!guess || data.getMaxAddress().compareTo(end) > 0) return false;
+            }
+            for (Symbol name : program.getSymbolTable().getSymbolIterator(at.next(), true)) {
+                if (name.getAddress().compareTo(end) > 0) break;
+                if (name.getSource() != SourceType.DEFAULT) return false;
+            }
+            listing.clearCodeUnits(at, end, false);
+            listing.createData(at, type);
+            return true;
+        } catch (Exception e) {
+            // The name is worth having without it.
+            return false;
+        }
+    }
+
+    private boolean isUnnamed(Address at) {
+        Symbol known = program.getSymbolTable().getPrimarySymbol(at);
+        return known == null || known.getSource() == SourceType.DEFAULT;
+    }
+
     // ---- Interfaces ----
 
     /** Names globals after the interface that is stored there, and returns how many it named. */
     int nameInterfaces() throws Exception {
         if (!classes.isWindows()) return 0;
+        Map<Long, String> names = names();
         Set<Function> askers = new LinkedHashSet<>();
-        for (Data data : program.getListing().getDefinedData(true)) {
-            if (!data.hasStringValue() || !(data.getValue() instanceof String)) continue;
-            if (!INTERFACE.matcher((String) data.getValue()).matches()) continue;
-            askers.addAll(users(CppClasses.value(data.getAddress())));
-        }
-        if (askers.isEmpty()) return 0;
-        return classes.apart(BUDGET_NANOS, () -> nameInterfaces(askers));
+        for (long at : names.keySet()) askers.addAll(users(at));
+        return classes.apart(BUDGET_NANOS, () -> {
+            Map<Long, Set<String>> listed = listed(names);
+            return askers.isEmpty() && listed.isEmpty() ? 0
+                : nameInterfaces(askers, new HashSet<>(names.values()), listed);
+        });
     }
 
-    private int nameInterfaces(Set<Function> askers) throws Exception {
-        Map<Long, Set<String>> found = new TreeMap<>();
+    /** The text in the program that could be the name of an interface, by address. */
+    private Map<Long, String> names() {
+        Map<Long, String> out = new TreeMap<>();
+        for (Data data : program.getListing().getDefinedData(true)) {
+            if (!data.hasStringValue() || !(data.getValue() instanceof String)) continue;
+            String text = (String) data.getValue();
+            if (INTERFACE.matcher(text).matches()) out.put(CppClasses.value(data.getAddress()), text);
+        }
+        return out;
+    }
+
+    private Set<String> versions() {
+        return new HashSet<>(names().values());
+    }
+
+    /**
+     * The globals in a list of names, each with the place for the interface. Source 2 has one
+     * that a loop goes through, asking for each name and storing what it gets.
+     */
+    private Map<Long, Set<String>> listed(Map<Long, String> names) throws Exception {
+        Map<Long, long[]> pairs = new TreeMap<>();
+        long[] before = new long[2];
+        classes.eachWord((at, value) -> {
+            // An interface can be new to analysis, but in a list it stands between others.
+            if (before[0] == at - pointerSize && isData(value) && at % pointerSize == 0) {
+                String name = names.containsKey(before[1]) ? names.get(before[1]) : text(before[1]);
+                if (name != null && INTERFACE.matcher(name).matches()) pairs.put(before[0], new long[] { before[1], value });
+            }
+            before[0] = at;
+            before[1] = value;
+        });
+        Map<Long, Set<String>> out = new TreeMap<>();
+        long end = 0;
+        for (long start : pairs.keySet()) {
+            // Another list can end right where this one starts, so it starts where code reads it.
+            if (start < end) continue;
+            Set<Function> readers = new LinkedHashSet<>(users(start));
+            readers.addAll(users(start + pointerSize));
+            if (readers.isEmpty() || !pairs.containsKey(start + 2L * pointerSize)
+                    || classes.decompile(readers, (f, high) -> asksForList(high) ? f : null).isEmpty()) continue;
+            for (end = start; pairs.containsKey(end); end += 2L * pointerSize) {
+                long[] pair = pairs.get(end);
+                // Only what the program goes on to use needs a name.
+                if (users(pair[1]).isEmpty()) continue;
+                out.computeIfAbsent(pair[1], k -> new TreeSet<>()).add(text(pair[0]));
+            }
+        }
+        return out;
+    }
+
+    /** Whether a function asks for a name it reads, and stores what it gets where it reads to. */
+    private boolean asksForList(HighFunction high) {
+        for (Iterator<PcodeOpAST> ops = high.getPcodeOps(); ops.hasNext();) {
+            PcodeOp op = ops.next();
+            if (op.getOpcode() != PcodeOp.STORE || loaded(op.getInput(1)) == null) continue;
+            PcodeOp call = op.getInput(2).getDef();
+            for (int i = 0; i < 16 && call != null && CppClasses.isCopy(call); i++) call = call.getInput(0).getDef();
+            if (call != null && call.getOpcode() == PcodeOp.CALLIND && call.getNumInputs() > 1
+                    && loaded(call.getInput(1)) != null) return true;
+        }
+        return false;
+    }
+
+    private int nameInterfaces(Set<Function> askers, Set<String> versions, Map<Long, Set<String>> listed)
+            throws Exception {
+        Map<Long, Set<String>> found = new TreeMap<>(listed);
         collect(classes.decompile(askers, (f, high) -> interfaces(high)), found);
         found.values().removeIf(names -> names.stream().allMatch(String::isEmpty));
         // Whoever else writes there may put something different.
@@ -657,17 +782,29 @@ class SourceEngine {
         Map<String, Integer> holders = new HashMap<>();
         found.entrySet().removeIf(one -> one.getValue().size() != 1 || one.getValue().contains("")
             || unseen.contains(one.getKey()));
-        for (Set<String> names : found.values()) holders.merge(names.iterator().next(), 1, Integer::sum);
+        SourceInterfaces known = new SourceInterfaces(pointerSize);
+        Set<String> branches = known.branchesWith(versions);
+        Map<String, Structure> types = new HashMap<>();
+        for (Set<String> names : found.values()) {
+            String name = names.iterator().next();
+            if (holders.merge(name, 1, Integer::sum) > 1) continue;
+            SourceInterfaces.Interface methods = known.find(name, branches);
+            if (methods != null) types.put(name, interfaceType(name, methods));
+        }
         int count = 0;
+        int typed = 0;
         for (Map.Entry<Long, Set<String>> one : found.entrySet()) {
             Address at = classes.address(one.getKey());
-            Symbol known = program.getSymbolTable().getPrimarySymbol(at);
-            if (known != null && known.getSource() != SourceType.DEFAULT) continue;
             String name = one.getValue().iterator().next();
+            Structure type = types.get(name);
+            if (type != null && place(at, new PointerDataType(type, classes.types))) typed++;
+            if (!isUnnamed(at)) continue;
             // Several parts of a program can each keep their own.
             classes.label(at, "g_" + name + (holders.get(name) == 1 ? "" : "_" + at));
             count++;
         }
+        classes.print("typed " + typed + " interface globals"
+            + (branches.isEmpty() ? "" : " as in " + String.join(", ", branches)));
         return count;
     }
 
@@ -683,12 +820,54 @@ class SourceEngine {
      */
     private Map<Long, Set<String>> interfaces(HighFunction high) {
         Map<Long, Set<String>> out = new HashMap<>();
+        // Globals that got the same value, which is first read from one of them.
+        Map<Long, Set<Long>> same = new HashMap<>();
         eachStore(high, (at, value) -> {
-            if (!isData(at) || (value.getSize() == pointerSize && Long.valueOf(0).equals(constant(value)))) return;
-            String name = value.getSize() == pointerSize ? asked(value) : null;
-            out.computeIfAbsent(at, k -> new TreeSet<>()).add(name == null ? "" : name);
+            if (!isData(at)) return;
+            Set<String> names = out.computeIfAbsent(at, k -> new TreeSet<>());
+            if (value.getSize() == pointerSize) {
+                sources(value, names, same.computeIfAbsent(at, k -> new TreeSet<>()), new HashSet<>());
+            } else {
+                names.add("");
+            }
         });
+        // What was read from another global is what that one holds.
+        for (boolean changed = true; changed;) {
+            changed = false;
+            for (Map.Entry<Long, Set<Long>> one : same.entrySet()) {
+                for (long other : one.getValue()) {
+                    if (other == one.getKey()) continue;
+                    changed |= out.get(one.getKey()).addAll(out.getOrDefault(other, Set.of("")));
+                }
+            }
+        }
+        out.values().removeIf(Set::isEmpty);
         return out;
+    }
+
+    /**
+     * Where a value can come from: the names of interfaces, or an empty one for anything else,
+     * and the globals it was read from. Loops ask until they have an answer.
+     */
+    private void sources(Varnode v, Set<String> names, Set<Long> globals, Set<Varnode> seen) {
+        if (!seen.add(v) || seen.size() > 64) {
+            if (seen.size() > 64) names.add("");
+            return;
+        }
+        PcodeOp op = v.getDef();
+        if (Long.valueOf(0).equals(constant(v))) return;
+        if (v.isAddress() && (op == null || op.getOpcode() == PcodeOp.INDIRECT)) {
+            globals.add(CppClasses.value(v.getAddress()));
+            return;
+        }
+        if (op != null && CppClasses.isCopy(op)) {
+            sources(op.getInput(0), names, globals, seen);
+        } else if (op != null && op.getOpcode() == PcodeOp.MULTIEQUAL) {
+            for (Varnode in : op.getInputs()) sources(in, names, globals, seen);
+        } else {
+            String name = asked(v);
+            names.add(name == null ? "" : name);
+        }
     }
 
     private boolean isData(long at) {
@@ -701,9 +880,6 @@ class SourceEngine {
      * for that. What a virtual method makes of the name is unknown.
      */
     private String asked(Varnode v) {
-        for (int i = 0; i < 16 && v.getDef() != null && CppClasses.isCopy(v.getDef()); i++) {
-            v = v.getDef().getInput(0);
-        }
         PcodeOp call = v.getDef();
         if (call == null || call.getOpcode() != PcodeOp.CALLIND || call.getNumInputs() < 2) return null;
         // On x86 the object of a virtual call is not among its arguments, but its table shows.
@@ -720,5 +896,201 @@ class SourceEngine {
             op = op.getInput(0).getDef();
         }
         return op != null && op.getOpcode() == PcodeOp.LOAD ? op : null;
+    }
+
+    /** An object with the tables of an interface, whose slots have the names of the methods. */
+    private Structure interfaceType(String version, SourceInterfaces.Interface known) throws Exception {
+        CategoryPath category = new CategoryPath(CATEGORY, version);
+        Structure out = (Structure) classes.types.addDataType(new StructureDataType(category, known.name,
+            known.tables.size() * pointerSize, classes.types), DataTypeConflictHandler.REPLACE_HANDLER);
+        for (int t = 0; t < known.tables.size(); t++) {
+            String suffix = "vftable" + (t == 0 ? "" : "_0x" + Integer.toHexString(t * pointerSize));
+            StructureDataType table =
+                new StructureDataType(category, known.name + "_" + suffix, 0, classes.types);
+            Map<String, Integer> overloads = new HashMap<>();
+            int slot = 0;
+            for (SourceInterfaces.Method method : known.tables.get(t)) {
+                String name = method == null ? "vfunc_" + slot : method.name;
+                int same = overloads.merge(name, 1, Integer::sum);
+                if (same > 1) name += "_" + same;
+                table.add(method == null ? new PointerDataType(VoidDataType.dataType, classes.types)
+                    : methodType(category, known.name + "_" + name, t == 0 ? out : null, method.kinds),
+                    pointerSize, name, null);
+                slot++;
+            }
+            out.replaceAtOffset(t * pointerSize, new PointerDataType(classes.types.addDataType(table,
+                DataTypeConflictHandler.REPLACE_HANDLER), classes.types), pointerSize, suffix, null);
+        }
+        return out;
+    }
+
+    /** A pointer to a method, with its prototype if that is known. */
+    private DataType methodType(CategoryPath category, String name, Structure self, String kinds)
+            throws Exception {
+        DataType pointer = new PointerDataType(VoidDataType.dataType, classes.types);
+        if (kinds.isEmpty() || kinds.indexOf('V') >= 0) return pointer;
+        boolean dots = kinds.endsWith(".");
+        List<ParameterDefinition> params = new ArrayList<>();
+        params.add(new ParameterDefinitionImpl("this",
+            self == null ? pointer : new PointerDataType(self, classes.types), null));
+        FunctionDefinitionDataType type = new FunctionDefinitionDataType(category, name, classes.types);
+        boolean result = true;
+        java.util.regex.Matcher all = KIND.matcher(dots ? kinds.substring(0, kinds.length() - 1) : kinds);
+        while (all.find()) {
+            String kind = all.group();
+            int size = kind.startsWith("S") ? Integer.parseInt(kind.substring(1)) : 0;
+            if (result) {
+                // A method gets the address for a structure it returns after the object.
+                if (size > 0) params.add(new ParameterDefinitionImpl("result", pointer, null));
+                type.setReturnType(size > 0 ? pointer : kindType(kind));
+                result = false;
+            } else if (size == 0) {
+                params.add(new ParameterDefinitionImpl(null, kindType(kind), null));
+            } else if (pointerSize == 4) {
+                for (int i = 0; i < size; i += 4) {
+                    params.add(new ParameterDefinitionImpl(null, Undefined4DataType.dataType, null));
+                }
+            } else {
+                boolean whole = size <= 8 && Integer.bitCount(size) == 1;
+                params.add(new ParameterDefinitionImpl(null,
+                    whole ? Undefined.getUndefinedDataType(size) : pointer, null));
+            }
+        }
+        type.setArguments(params.toArray(new ParameterDefinition[0]));
+        type.setVarArgs(dots);
+        type.setCallingConvention(dots && pointerSize == 4 ? "__cdecl" : "__thiscall");
+        return new PointerDataType(classes.types.addDataType(type, DataTypeConflictHandler.REPLACE_HANDLER),
+            classes.types);
+    }
+
+    private DataType kindType(String kind) {
+        switch (kind.charAt(0)) {
+            case 'v': return VoidDataType.dataType;
+            case 'b': return BooleanDataType.dataType;
+            case 'c': return CharDataType.dataType;
+            case 'h': return UnsignedCharDataType.dataType;
+            case 's': return ShortDataType.dataType;
+            case 't': return UnsignedShortDataType.dataType;
+            case 'i': return IntegerDataType.dataType;
+            case 'u': return UnsignedIntegerDataType.dataType;
+            case 'l': return LongLongDataType.dataType;
+            case 'm': return UnsignedLongLongDataType.dataType;
+            case 'f': return FloatDataType.dataType;
+            case 'd': return DoubleDataType.dataType;
+            case 'z': return new PointerDataType(CharDataType.dataType, classes.types);
+            case 'w': return new PointerDataType(WideCharDataType.dataType, classes.types);
+            default: return new PointerDataType(VoidDataType.dataType, classes.types);
+        }
+    }
+
+    // ---- Console variables and commands ----
+
+    /**
+     * Names the members of console variables as the SDK does. The layout is that of every branch
+     * whose variables have a second base class, and what the methods use has to fit it.
+     */
+    void nameVariableMembers() {
+        CppClasses.Model variable = classes.model("ConVar");
+        CppClasses.Model base = classes.model("ConCommandBase");
+        if (variable == null || base == null || !variable.members.isEmpty() || !base.members.isEmpty()) return;
+        int size = pointerSize;
+        if (!Integer.valueOf(0).equals(classes.baseOffset(variable, base))
+                || !variable.tables.containsKey(6 * size)) return;
+        int number = 10 * size;
+        if (!isUsedAs(variable, number + 4, AbstractFloatDataType.class)
+                || !isUsedAs(variable, number + 8, AbstractIntegerDataType.class)) return;
+        DataType text = new PointerDataType(CharDataType.dataType, classes.types);
+        DataType pointer = new PointerDataType(VoidDataType.dataType, classes.types);
+        add(base.members, size, new Member("m_pNext", new PointerDataType(classes.struct(base), classes.types),
+            size, 1));
+        add(base.members, 2 * size, new Member("m_bRegistered", BooleanDataType.dataType, 1, 1));
+        add(base.members, 3 * size, new Member("m_pszName", text, size, 1));
+        add(base.members, 4 * size, new Member("m_pszHelpString", text, size, 1));
+        add(base.members, 5 * size, new Member("m_nFlags", IntegerDataType.dataType, 4, 1));
+        Map<Integer, Member> own = variable.members;
+        // The value is kept in the variable that was registered first under a name.
+        add(own, 7 * size, new Member("m_pParent",
+            new PointerDataType(classes.struct(variable), classes.types), size, 1));
+        add(own, 8 * size, new Member("m_pszDefaultValue", text, size, 1));
+        add(own, 9 * size, new Member("m_pszString", text, size, 1));
+        add(own, number, new Member("m_StringLength", IntegerDataType.dataType, 4, 1));
+        add(own, number + 4, new Member("m_fValue", FloatDataType.dataType, 4, 1));
+        add(own, number + 8, new Member("m_nValue", IntegerDataType.dataType, 4, 1));
+        add(own, number + 12, new Member("m_bHasMin", BooleanDataType.dataType, 1, 1));
+        add(own, number + 16, new Member("m_fMinVal", FloatDataType.dataType, 4, 1));
+        add(own, number + 20, new Member("m_bHasMax", BooleanDataType.dataType, 1, 1));
+        add(own, number + 24, new Member("m_fMaxVal", FloatDataType.dataType, 4, 1));
+        add(own, number + 24 + size, new Member("m_fnChangeCallback", pointer, size, 1));
+    }
+
+    /** Whether methods use a member as this kind of number, and never as anything else. */
+    private static boolean isUsedAs(CppClasses.Model model, int offset, Class<? extends DataType> kind) {
+        boolean seen = false;
+        for (DataType use : model.uses.getOrDefault(offset, List.of())) {
+            if (use.getLength() != 4 || !(kind.isInstance(use) || use instanceof Undefined)) return false;
+            seen |= kind.isInstance(use);
+        }
+        return seen;
+    }
+
+    /**
+     * Names the objects of console variables and commands, and returns how many it named. What
+     * they are called is what their constructors get, so those need to have their names.
+     */
+    int nameVariables() throws Exception {
+        if (!classes.isWindows()) return 0;
+        Map<Function, CppClasses.Model> builders = classes.constructorsOf("ConCommandBase");
+        if (builders.isEmpty()) return 0;
+        return classes.apart(BUDGET_NANOS, () -> nameVariables(builders));
+    }
+
+    private int nameVariables(Map<Function, CppClasses.Model> builders) throws Exception {
+        Set<Function> callers = new LinkedHashSet<>();
+        for (Function f : builders.keySet()) {
+            callers.addAll(users(CppClasses.value(f.getEntryPoint())));
+            Address[] jumps = f.getFunctionThunkAddresses(true);
+            if (jumps == null) continue;
+            for (Address jump : jumps) callers.addAll(users(CppClasses.value(jump)));
+        }
+        TreeMap<Long, Set<String>> found = new TreeMap<>();
+        Map<Long, CppClasses.Model> owners = new HashMap<>();
+        for (List<Call> calls : classes.decompile(callers, (f, high) -> calls(high))) {
+            for (Call call : calls) {
+                CppClasses.Model owner = builders.get(call.callee);
+                Long at = owner == null ? null : call.arg(0);
+                if (at == null || !isData(at)) continue;
+                String name = text(call.arg(1));
+                boolean valid = name != null && CONSOLE_NAME.matcher(name).matches();
+                found.computeIfAbsent(at, k -> new TreeSet<>()).add(valid ? name : "");
+                CppClasses.Model other = owners.putIfAbsent(at, owner);
+                if (other != null && other != owner) found.get(at).add("");
+            }
+        }
+        if (classes.isLate()) return 0;
+        found.values().removeIf(names -> names.size() != 1 || names.contains(""));
+        Map<String, Integer> holders = new HashMap<>();
+        found.forEach((at, names) -> holders.merge(label(names, owners.get(at)), 1, Integer::sum));
+        int count = 0;
+        for (Map.Entry<Long, Set<String>> one : found.entrySet()) {
+            Address at = classes.address(one.getKey());
+            CppClasses.Model owner = owners.get(one.getKey());
+            Structure type = classes.struct(owner);
+            Long next = found.higherKey(one.getKey());
+            if (type != null && !type.isZeroLength()
+                    && (next == null || next - one.getKey() >= type.getLength())) place(at, type);
+            if (!isUnnamed(at)) continue;
+            String name = label(one.getValue(), owner);
+            classes.label(at, name + (holders.get(name) == 1 ? "" : "_" + at));
+            count++;
+        }
+        return count;
+    }
+
+    /** A variable has the name it has in the console. For a command that is the function's. */
+    private String label(Set<String> names, CppClasses.Model owner) {
+        String name = names.iterator().next();
+        if (classes.isKindOf(owner, "ConVar")) return name.replaceAll("\\W", "_");
+        String way = name.startsWith("+") ? "plus_" : name.startsWith("-") ? "minus_" : "";
+        return way + name.substring(way.isEmpty() ? 0 : 1).replaceAll("\\W", "_") + "_command";
     }
 }

@@ -1,19 +1,27 @@
 // A module that describes itself like client.dll of a Source engine game, for the live test of
-// member and interface names. The structures have the layout of the engine, and the shapes of
+// member, interface, and console variable names. The structures have the layout of the engine, and the shapes of
 // the code are those found in the client.dll of Garry's Mod.
 #pragma clang diagnostic ignored "-Winvalid-offsetof"
+#pragma section(".CRT$XCA", read)
+#pragma section(".CRT$XCZ", read)
 #define NOINLINE __attribute__((noinline))
 // Called as if it were in another file, with all of its arguments.
 #define HELPER __attribute__((noinline, weak))
 #define EXPORT extern "C" __declspec(dllexport)
 typedef decltype(sizeof(0)) size_type;
 inline void *operator new(size_type, void *place) noexcept { return place; }
-void operator delete(void *) noexcept {}
-void operator delete(void *, size_type) noexcept {}
+static void *volatile g_freed;
+static volatile size_type g_freed_size;
+HELPER void operator delete(void *at) noexcept { g_freed = at; }
+HELPER void operator delete(void *at, size_type size) noexcept {
+    g_freed = at;
+    g_freed_size = size;
+}
 #define offset_of(type, member) __builtin_offsetof(type, member)
 
 extern "C" int _fltused = 0;
 extern "C" int _purecall() { return 0; }
+extern "C" HELPER int atexit(void (*)()) { return 0; }
 // MSVC RTTI descriptors point at the vftable of type_info, which the C++ runtime normally
 // supplies.
 extern "C" void type_info_method() {}
@@ -356,39 +364,195 @@ C_Monster g_monster;
 
 // --- Interfaces ---
 
-typedef void *(*Factory)(const char *name, int *result);
-struct IEngine {
-    virtual int GetLocalPlayer(int which) = 0;
+// Only the name says what an interface is, so the program calls methods by their place.
+#ifdef _M_IX86
+#define METHOD __thiscall
+#else
+#define METHOD
+#endif
+struct Interface {
+    void *const *methods;
+    template <int slot, class R, class... Args> R Call(Args... args) {
+        return ((R(METHOD *)(Interface *, Args...))methods[slot])(this, args...);
+    }
 };
+typedef void *(*Factory)(const char *name, int *result);
 struct IRegistry {
     virtual void *Find(const char *name) = 0;
 };
-static IEngine *engine;
-static IEngine *trace;
-static IEngine *mixed;
-static IEngine *found;
-IEngine *volatile g_fallback;
+static Interface *engine;
+static Interface *trace;
+static Interface *surface;
+static Interface *mixed;
+static Interface *found;
+static Interface *input;
+static Interface *input_copy;
+static Interface *unknown;
+Interface *volatile g_fallback;
 IRegistry *volatile g_registry;
+struct TwoTables : Interface {
+    Interface second;
+};
+static TwoTables *files;
 
 EXPORT bool Connect(Factory factory) {
-    engine = (IEngine *)factory("VEngineClient015", 0);
+    engine = (Interface *)factory("VEngineClient015", 0);
     if (!engine) return false;
-    trace = (IEngine *)factory("EngineTraceClient003", 0);
+    trace = (Interface *)factory("EngineTraceClient003", 0);
     if (!trace) return false;
-    mixed = (IEngine *)factory("VModelInfoClient006", 0);
+    mixed = (Interface *)factory("VModelInfoClient006", 0);
+    files = (TwoTables *)factory("VFileSystem022", 0);
+    surface = (Interface *)factory("VGUI_Surface030", 0);
+    unknown = (Interface *)factory("VMadeUpByThisMod003", 0);
     // Not a factory, so what the name means there is unknown.
-    found = (IEngine *)g_registry->Find("VDebugOverlay003");
+    found = (Interface *)g_registry->Find("VDebugOverlay003");
     return mixed != 0;
+}
+// Asks each factory until one knows the interface, and keeps it in two places.
+EXPORT void ConnectFirst(Factory *factories, int count) {
+    for (int i = 0; i < count; i++) {
+        if (!input) input_copy = input = (Interface *)factories[i]("InputSystemVersion001", 0);
+    }
 }
 EXPORT void UseFallback() { mixed = g_fallback; }
 EXPORT void Disconnect() {
     engine = 0;
     trace = 0;
 }
-EXPORT int AskEngine(int which) { return engine->GetLocalPlayer(which) + trace->GetLocalPlayer(1); }
-EXPORT int AskOthers(int which) { return mixed->GetLocalPlayer(which) + found->GetLocalPlayer(2); }
+EXPORT int AskEngine(int which) {
+    int wide, tall;
+    engine->Call<5, void>(&wide, &tall);
+    if (engine->Call<11, bool>()) engine->Call<7, void>("toggleconsole");
+    trace->Call<0, int>(&g_out, &g_count);
+    return engine->Call<9, int>(which) + wide * tall;
+}
+// The first methods are those of a base, and the second table is that of another one.
+EXPORT int AskFiles(void *factory) {
+    if (!files->Call<0, bool>(factory)) return 0;
+    void *file = files->second.Call<2, void *>("scripts/list.txt", "rb", "GAME");
+    return files->second.Call<7, unsigned>(file);
+}
+EXPORT int AskInput() { return input->Call<10, int>() + input_copy->Call<16, int>(); }
+// Branches of the engine that ask for all of these disagree on the later methods.
+EXPORT int AskSurface(int color) {
+    surface->Call<5, void>();
+    surface->Call<150, void>(color);
+    return surface->Call<3, int>();
+}
+EXPORT int AskOthers(int which) {
+    return mixed->Call<4, int>(which) + found->Call<4, int>(2) + unknown->Call<4, int>(3);
+}
+
+// --- Console variables and commands ---
+
+class ConCommandBase {
+public:
+    virtual ~ConCommandBase() {}
+    virtual bool IsCommand() const;
+    virtual bool IsFlagSet(int flag) const;
+    virtual const char *GetName() const;
+    HELPER ConCommandBase(const char *name, const char *help, int flags);
+    ConCommandBase *next;
+    bool registered;
+    const char *name;
+    const char *help;
+    int flags;
+};
+class IConVar {
+public:
+    virtual void SetValue(float value) = 0;
+    virtual void SetValue(int value) = 0;
+};
+class ConVar : public ConCommandBase, public IConVar {
+public:
+    ~ConVar() override { delete text; }
+    virtual void ChangeValue(float value);
+    bool IsCommand() const override;
+    void SetValue(float value) override;
+    void SetValue(int value) override;
+    HELPER ConVar(const char *name, const char *value, int flags, const char *help);
+    ConVar *parent;
+    const char *initial;
+    char *text;
+    int length;
+    float number;
+    int whole;
+    bool has_min;
+    float min;
+    bool has_max;
+    float max;
+    void *changed;
+};
+class ConCommand : public ConCommandBase {
+public:
+    bool IsCommand() const override;
+    HELPER ConCommand(const char *name, void (*run)(), const char *help, int flags);
+    void (*run)();
+};
+bool ConCommandBase::IsCommand() const { return registered; }
+bool ConCommandBase::IsFlagSet(int flag) const { return (flags & flag) != 0; }
+const char *ConCommandBase::GetName() const { return name; }
+bool ConVar::IsCommand() const { return parent == 0; }
+bool ConCommand::IsCommand() const { return run != 0; }
+void ConVar::SetValue(float value) {
+    if (parent->has_min && value < parent->min) value = parent->min;
+    if (parent->has_max && value > parent->max) value = parent->max;
+    parent->number = value;
+    parent->whole = (int)value;
+}
+void ConVar::SetValue(int value) {
+    parent->number = (float)value;
+    parent->whole = value * g_count;
+}
+void ConVar::ChangeValue(float value) {
+    number = value * g_out;
+    whole = (int)number + g_count;
+}
+static ConCommandBase *g_registered;
+ConCommandBase::ConCommandBase(const char *called, const char *text, int bits)
+    : next(g_registered), registered(false), name(called), help(text), flags(bits) {
+    g_registered = this;
+}
+ConVar::ConVar(const char *name, const char *value, int flags, const char *help)
+    : ConCommandBase(name, help, flags), parent(this), initial(value), text(0), length(g_count),
+      number(g_out), whole(g_count), has_min(false), min(0), has_max(false), max(0), changed(0) {}
+ConCommand::ConCommand(const char *name, void (*callback)(), const char *help, int flags)
+    : ConCommandBase(name, help, flags), run(callback) {}
+
+static ConVar cl_drawhud("cl_drawhud", "1", 0, "Draw the display");
+static ConVar cl_scale("cl_scale", "1.5", 0, "Its scale");
+// Two parts of a program can each have theirs.
+static ConVar first_twin("sv_twin", "0", 0, "");
+static ConVar second_twin("sv_twin", "0", 0, "");
+static ConCommand attack("+attack", ReadInt, "Fire", 0);
+static ConCommand reload("reload", ReadInt, "Reload", 0);
+// Which name counts depends on what runs, so neither does.
+alignas(ConVar) static char g_either[sizeof(ConVar)];
+EXPORT void NameOne() { new (g_either) ConVar("cl_one", "0", 0, ""); }
+EXPORT void NameOther() { new (g_either) ConVar("cl_other", "0", 0, ""); }
+// Made at an address only known later.
+EXPORT ConVar *NameAt(void *place) { return new (place) ConVar("cl_somewhere", "0", 0, ""); }
+
+EXPORT float ReadVariables() {
+    if (!cl_drawhud.parent->whole) return 0;
+    return cl_scale.parent->number;
+}
+EXPORT int ReadTwins() { return first_twin.parent->whole + second_twin.parent->whole; }
+EXPORT int ReadEither() { return ((ConVar *)g_either)->parent->whole; }
+EXPORT bool ReadCommands() { return attack.run == reload.run && attack.registered; }
+
+// The runtime goes through the list of constructors that the linker puts between these.
+typedef void (*Initializer)();
+__declspec(allocate(".CRT$XCA")) extern const Initializer first_initializer[] = {0};
+__declspec(allocate(".CRT$XCZ")) extern const Initializer last_initializer[] = {0};
+EXPORT NOINLINE void _initterm(const Initializer *from, const Initializer *to) {
+    for (; from != to; from++) {
+        if (*from) (*from)();
+    }
+}
 
 extern "C" int __stdcall _DllMainCRTStartup(void *, unsigned long, void *) {
+    _initterm(first_initializer, last_initializer);
     Init_DT_Entity();
     Init_DT_Local();
     Init_DT_LocalPlayerExclusive();

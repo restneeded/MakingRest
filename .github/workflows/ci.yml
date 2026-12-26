@@ -162,7 +162,7 @@ jobs:
             if (-not (Test-Path $path)) { throw "required staged analysis tool missing: $path" }
           }
           $env:MAKINGREST_ROOT = (Resolve-Path target/installer-stage).Path
-          cargo test -p makingrest-re --test live_ghidra -- --ignored --nocapture
+          cargo test -p makingrest-re --test live_ghidra --test live_il2cpp --test managed -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { throw "live Ghidra/dnSpy tests failed with $LASTEXITCODE" }
       - uses: actions/upload-artifact@v4
         with:

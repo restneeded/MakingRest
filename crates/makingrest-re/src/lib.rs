@@ -11,6 +11,7 @@ pub mod backends;
 pub mod crash;
 pub mod crashlogs;
 pub mod dotnet;
+mod managed;
 mod native;
 pub mod probe;
 mod router;

@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 makingrest-wbcore.workspace = true
 makingrest-bindb.workspace = true
+makingrest-static.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

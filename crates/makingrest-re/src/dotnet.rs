@@ -1,20 +1,26 @@
-//! Managed .NET inspection over a cached dnSpyEx console project.
+//! Managed .NET inspection.
 //!
-//! One run of `dnSpy.Console.exe <assembly> -o <cache> --no-resources --no-baml
+//! Types, members, offsets, and references come from the assembly's own metadata, and dnSpyEx
+//! writes the C# and IL of one member at a time by its token. An assembly whose metadata
+//! cannot be read, such as a packed one, falls back to a cached dnSpyEx console project.
+//!
+//! For that, one run of `dnSpy.Console.exe <assembly> -o <cache> --no-resources --no-baml
 //! --no-sln --spaces 4` decompiles an assembly to C# source under
 //! `<cache_dir>/dotnet-v1/<sha>/cs`. Types, member signatures, enum values, constants,
 //! and P/Invoke boundaries are parsed from those cache files. Per-type IL is fetched on
 //! demand with `-t <type> -l IL` and cached too.
 
 use crate::AnalysisCounters;
+use crate::managed::{self, Target};
+use makingrest_static::clr::{ClrAssembly, ClrMethod};
 use makingrest_static::process::{ProcessErrorKind, run_captured};
 use makingrest_wbcore::BinaryId;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 fn never_cancel() -> bool {
     false
@@ -42,6 +48,9 @@ pub struct DotnetMember {
     pub dll: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry_point: Option<String>,
+    /// Whether the member belongs to the class and not to its instances.
+    #[serde(rename = "static", skip_serializing_if = "std::ops::Not::not")]
+    pub is_static: bool,
     #[serde(skip)]
     pub attrs: Vec<String>,
     #[serde(skip)]
@@ -132,55 +141,55 @@ pub fn type_args(binary: &Path, type_name: &str, lang: Option<&str>) -> Vec<Stri
     args
 }
 
+/// Arguments that decompile the type or member with one metadata token.
+pub fn token_args(binary: &Path, token: u32, lang: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        binary.display().to_string(),
+        "--md".into(),
+        format!("{token:#010x}"),
+        "--spaces".into(),
+        "4".into(),
+    ];
+    if let Some(lang) = lang {
+        args.push("-l".into());
+        args.push(lang.into());
+    }
+    args
+}
+
 fn strip_comments(line: &str, in_block: &mut bool) -> String {
-    let bytes = line.as_bytes();
-    let mut out = String::new();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
         if *in_block {
-            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            if c == '*' && chars.next_if_eq(&'/').is_some() {
                 *in_block = false;
-                i += 2;
-            } else {
-                i += 1;
             }
             continue;
         }
-        let b = bytes[i];
         if let Some(q) = quote {
-            out.push(b as char);
-            if b == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i + 1] as char);
-                i += 2;
-                continue;
-            }
-            if b == q {
+            out.push(c);
+            if c == '\\' {
+                out.extend(chars.next());
+            } else if c == q {
                 quote = None;
             }
-            i += 1;
             continue;
         }
-        if b == b'"' || b == b'\'' {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '/' if chars.peek() == Some(&'/') => break,
+            '/' if chars.next_if_eq(&'*').is_some() => {
+                *in_block = true;
+                continue;
+            }
+            _ => {}
         }
-        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
-            break;
-        }
-        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
-            *in_block = true;
-            i += 2;
-            continue;
-        }
-        out.push(b as char);
-        i += 1;
+        out.push(c);
     }
     out
 }
-
 fn brace_delta(line: &str) -> i32 {
     let mut delta = 0;
     let mut quote: Option<char> = None;
@@ -246,55 +255,113 @@ fn identifier_before(line: &str, mut end: usize) -> Option<String> {
     Some(bytes[end..stop].iter().collect())
 }
 
-fn find_type_decl(line: &str) -> Option<(String, String, Vec<String>)> {
-    let words = ["class", "struct", "interface", "enum", "record"];
-    let bytes = line.as_bytes();
-    let mut found: Option<(usize, &str)> = None;
-    for word in words {
-        let mut start = 0;
-        while let Some(pos) = line[start..].find(word) {
-            let at = start + pos;
-            let before_ok = at == 0 || !is_ident_char(bytes[at - 1] as char);
-            let after = at + word.len();
-            let after_ok = after >= bytes.len() || !is_ident_char(bytes[after] as char);
-            if before_ok && after_ok {
-                found = Some((at, word));
-                break;
-            }
-            start = at + word.len();
-        }
-        if found.is_some() {
-            break;
-        }
-    }
-    let (at, word) = found?;
-    if word == "record" {
-        // `record struct Foo` is a struct; plain `record Foo` is a class-like record.
-    }
-    let rest = line[at + word.len()..].trim_start();
-    let name: String = rest.chars().take_while(|c| is_ident_char(*c)).collect();
-    if name.is_empty() {
-        return None;
-    }
-    let bases = if let Some(colon) = rest.find(':') {
-        let after = &rest[colon + 1..];
-        let after = after.split('{').next().unwrap_or(after);
-        let after = after.split(" where ").next().unwrap_or(after);
-        after
-            .split(',')
-            .map(|b| b.trim().trim_end_matches("{};").trim().to_string())
-            .filter(|b| !b.is_empty())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Some((word.to_string(), name, bases))
+fn is_modifier(word: &str) -> bool {
+    matches!(
+        word,
+        "public"
+            | "private"
+            | "protected"
+            | "internal"
+            | "static"
+            | "sealed"
+            | "abstract"
+            | "partial"
+            | "readonly"
+            | "ref"
+            | "unsafe"
+            | "new"
+            | "virtual"
+            | "override"
+            | "extern"
+            | "volatile"
+            | "const"
+            | "async"
+            | "event"
+    )
 }
 
+/// The modifiers a declaration starts with.
+fn modifiers(line: &str) -> impl Iterator<Item = &str> {
+    line.split_whitespace().take_while(|word| is_modifier(word))
+}
+
+/// Splits at commas that are not between type arguments.
+fn split_types(text: &str) -> Vec<String> {
+    let mut depth = 0i32;
+    text.split(|c: char| {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        c == ',' && depth == 0
+    })
+    .map(|part| part.trim().to_string())
+    .filter(|part| !part.is_empty())
+    .collect()
+}
+
+/// The kind, name with type parameters, and bases of a type declaration. A method such as
+/// `T Get<T>() where T : class` mentions `class` without being one.
+fn find_type_decl(line: &str) -> Option<(String, String, Vec<String>)> {
+    let mut rest = line;
+    let kind = loop {
+        let (word, after) = rest.split_once(char::is_whitespace)?;
+        rest = after.trim_start();
+        match word {
+            "class" | "struct" | "interface" | "enum" | "delegate" => break word,
+            "record" => {
+                for form in ["class ", "struct "] {
+                    rest = rest.strip_prefix(form).unwrap_or(rest).trim_start();
+                }
+                break word;
+            }
+            word if is_modifier(word) => {}
+            _ => return None,
+        }
+    };
+    if kind == "delegate" {
+        // `delegate void Hit(int amount);` has its name before the parameters.
+        let before = &rest[..rest.find('(')?];
+        let name = before.split_once(char::is_whitespace)?.1.trim();
+        let name = name.rsplit_once("> ").map_or(name, |(_, name)| name);
+        return Some((kind.into(), name.to_string(), Vec::new()));
+    }
+    let rest = rest.split(['{', ';']).next().unwrap_or(rest);
+    let rest = rest.split(" where ").next().unwrap_or(rest);
+    let (head, bases) = match rest.split_once(':') {
+        Some((head, bases)) => (head, split_types(bases)),
+        None => (rest, Vec::new()),
+    };
+    // A record's parameters follow its name, and an interface's type parameters may say
+    // which way they vary.
+    let name = head.split('(').next().unwrap_or(head).trim();
+    let name = ["<", ", "].iter().fold(name.to_string(), |name, before| {
+        name.replace(&format!("{before}out "), before)
+            .replace(&format!("{before}in "), before)
+    });
+    if !name.starts_with(|c: char| is_ident_char(c) || c == '@') {
+        return None;
+    }
+    Some((kind.to_string(), name, bases))
+}
+
+/// Whether a member has an initial value, as in `List<int> all = new List<int>();`. That
+/// makes it a field, not a method. `int Lives { get; } = 3` is a property and `=>` starts a
+/// body.
+fn has_initial_value(line: &str) -> bool {
+    match line.find(['=', '(', '{']) {
+        Some(at) => {
+            let rest = &line[at..];
+            rest.starts_with('=') && !rest.starts_with("=>") && !line.contains("operator")
+        }
+        None => false,
+    }
+}
 fn method_name_before_paren(line: &str) -> Option<String> {
     let open = line.find('(')?;
     let before = &line[..open];
-    identifier_before(before, before.len())
+    identifier_before(before, before.chars().count())
 }
 
 fn control_word(name: &str) -> bool {
@@ -319,7 +386,7 @@ fn control_word(name: &str) -> bool {
 }
 
 fn last_identifier_before(line: &str, marker: char) -> Option<String> {
-    let at = line.find(marker)?;
+    let at = line.chars().position(|c| c == marker)?;
     identifier_before(line, at)
 }
 
@@ -484,10 +551,7 @@ fn parse_cs(path: &Path, text: &str) -> Vec<DotnetType> {
             continue;
         }
 
-        if at_decl_depth
-            && !in_type_body
-            && let Some((kind, name, bases)) = find_type_decl(trimmed)
-        {
+        if at_decl_depth && let Some((kind, name, bases)) = find_type_decl(trimmed) {
             let pt = PendingType {
                 name,
                 kind,
@@ -497,7 +561,8 @@ fn parse_cs(path: &Path, text: &str) -> Vec<DotnetType> {
                 attrs: std::mem::take(&mut pending_attrs),
                 start_line: line_no,
             };
-            if trimmed.contains('{') {
+            // A delegate has no body.
+            if trimmed.contains('{') || trimmed.ends_with(';') {
                 let full = if let Some(parent) = &pt.parent {
                     format!("{parent}.{}", pt.name)
                 } else if pt.namespace.is_empty() {
@@ -516,7 +581,7 @@ fn parse_cs(path: &Path, text: &str) -> Vec<DotnetType> {
                     start_line: line_no,
                     end_line: line_no,
                 };
-                if !(trimmed.contains('{') && trimmed.contains('}') && delta == 0) {
+                if delta > 0 {
                     types_stack.push(TypeFrame {
                         idx,
                         body_depth: new_depth,
@@ -555,6 +620,7 @@ fn parse_cs(path: &Path, text: &str) -> Vec<DotnetType> {
                             value,
                             dll: None,
                             entry_point: None,
+                            is_static: false,
                             attrs,
                             file: path.to_path_buf(),
                             start_line: line_no,
@@ -566,7 +632,8 @@ fn parse_cs(path: &Path, text: &str) -> Vec<DotnetType> {
                 continue;
             }
 
-            if !trimmed.starts_with('[') && trimmed.contains("const ") {
+            let is_static = modifiers(trimmed).any(|word| word == "static");
+            if modifiers(trimmed).any(|word| word == "const") {
                 let no_semi = trimmed.trim_end_matches(';').trim();
                 let (name, value) = if let Some((left, right)) = no_semi.split_once('=') {
                     (
@@ -588,6 +655,7 @@ fn parse_cs(path: &Path, text: &str) -> Vec<DotnetType> {
                         value,
                         dll: None,
                         entry_point: None,
+                        is_static: true,
                         attrs,
                         file: path.to_path_buf(),
                         start_line: line_no,
@@ -598,8 +666,7 @@ fn parse_cs(path: &Path, text: &str) -> Vec<DotnetType> {
                 continue;
             }
 
-            let has_paren = trimmed.contains('(');
-            if has_paren
+            if !has_initial_value(trimmed)
                 && let Some(name) = method_name_before_paren(trimmed)
                 && !control_word(&name)
             {
@@ -617,6 +684,7 @@ fn parse_cs(path: &Path, text: &str) -> Vec<DotnetType> {
                     value: None,
                     dll,
                     entry_point,
+                    is_static,
                     attrs,
                     file: path.to_path_buf(),
                     start_line: line_no,
@@ -641,10 +709,14 @@ fn parse_cs(path: &Path, text: &str) -> Vec<DotnetType> {
                 continue;
             }
 
-            if trimmed.contains('{') && !trimmed.contains('(') {
+            // dnSpyEx puts the brace of a property with a body on the next line.
+            let opens_later = !trimmed.contains(['{', ';', '=', '(']) && delta == 0;
+            let has_body = trimmed.contains('{') && !trimmed.contains('(');
+            if opens_later || has_body && !has_initial_value(trimmed) {
                 // Property or auto-property.
                 let name = last_identifier_before(trimmed, '{')
                     .or_else(|| last_identifier_before(trimmed, '='))
+                    .or_else(|| identifier_before(trimmed, trimmed.chars().count()))
                     .unwrap_or_default();
                 if !name.is_empty() && !control_word(&name) {
                     let attrs = std::mem::take(&mut pending_attrs);
@@ -656,6 +728,7 @@ fn parse_cs(path: &Path, text: &str) -> Vec<DotnetType> {
                         value: None,
                         dll: None,
                         entry_point: None,
+                        is_static,
                         attrs,
                         file: path.to_path_buf(),
                         start_line: line_no,
@@ -667,15 +740,18 @@ fn parse_cs(path: &Path, text: &str) -> Vec<DotnetType> {
                             mi,
                             body_depth: new_depth,
                         });
+                    } else if opens_later {
+                        pending_member = Some(PendingMember { ti, mi });
                     }
                     depth = new_depth;
                     continue;
                 }
             }
 
-            if trimmed.ends_with(';') {
+            // The values of an array may follow on the next lines.
+            if trimmed.ends_with(';') || has_initial_value(trimmed) {
                 let name = last_identifier_before(trimmed, '=')
-                    .or_else(|| identifier_before(trimmed, trimmed.len() - 1))
+                    .or_else(|| identifier_before(trimmed, trimmed.chars().count() - 1))
                     .unwrap_or_default();
                 if !name.is_empty() && !control_word(&name) {
                     let attrs = std::mem::take(&mut pending_attrs);
@@ -686,6 +762,7 @@ fn parse_cs(path: &Path, text: &str) -> Vec<DotnetType> {
                         value: None,
                         dll: None,
                         entry_point: None,
+                        is_static,
                         attrs,
                         file: path.to_path_buf(),
                         start_line: line_no,
@@ -851,6 +928,7 @@ impl DotnetIndex {
                     if let Some(val) = &m.value { v["value"] = json!(val); }
                     if let Some(dll) = &m.dll { v["dll"] = json!(dll); }
                     if let Some(ep) = &m.entry_point { v["entry_point"] = json!(ep); }
+                    if m.is_static { v["static"] = json!(true); }
                     v
                 }).collect::<Vec<_>>(),
             }));
@@ -902,17 +980,10 @@ impl DotnetIndex {
 
     /// Finds a method by `Type.Method`, `Namespace.Type::Method`, or bare method name.
     pub fn find_method(&self, function: &str) -> Result<(&DotnetType, &DotnetMember), String> {
-        let (type_hint, method_name) = if let Some((t, m)) = function.rsplit_once("::") {
-            (Some(t.trim()), m.trim())
-        } else if let Some((t, m)) = function.rsplit_once('.') {
-            (Some(t.trim()), m.trim())
-        } else {
-            (None, function.trim())
-        };
+        let (type_hint, method_name) = managed::split_member(function);
         let mut candidates: Vec<(&DotnetType, &DotnetMember)> = Vec::new();
         for ty in &self.types {
-            let type_ok = type_hint
-                .is_none_or(|hint| ty.name == hint || ty.name.ends_with(&format!(".{hint}")));
+            let type_ok = type_hint.is_none_or(|hint| managed::same_type(&ty.name, hint));
             if !type_ok {
                 continue;
             }
@@ -929,7 +1000,7 @@ impl DotnetIndex {
             if let Some(ty) = self
                 .types
                 .iter()
-                .find(|t| t.name == function || t.name.ends_with(&format!(".{function}")))
+                .find(|t| managed::same_type(&t.name, function))
                 && let Some(m) = ty.members.iter().find(|m| m.kind == "method")
             {
                 return Ok((ty, m));
@@ -1062,7 +1133,12 @@ pub struct DotnetAnalysis {
     open_timeout: Duration,
     call_timeout: Duration,
     counters: Mutex<AnalysisCounters>,
+    /// The assembly last read, since one is usually asked about many times.
+    metadata: Mutex<Option<(FileStamp, Arc<ClrAssembly>)>>,
 }
+
+/// Which version of which file was read.
+type FileStamp = (PathBuf, u64, Option<SystemTime>);
 
 impl DotnetAnalysis {
     pub fn new(dnspy: Option<PathBuf>, cache_dir: impl Into<PathBuf>, timeout: Duration) -> Self {
@@ -1081,7 +1157,27 @@ impl DotnetAnalysis {
             open_timeout,
             call_timeout,
             counters: Mutex::new(AnalysisCounters::default()),
+            metadata: Mutex::new(None),
         }
+    }
+
+    /// The assembly's metadata, or `None` when only dnSpyEx may be able to read it.
+    fn metadata(&self, binary: &Path) -> Option<Arc<ClrAssembly>> {
+        let file = std::fs::metadata(binary).ok()?;
+        let stamp = (binary.to_path_buf(), file.len(), file.modified().ok());
+        let mut last = self.metadata.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((read, assembly)) = last.as_ref()
+            && *read == stamp
+        {
+            return Some(assembly.clone());
+        }
+        let assembly = ClrAssembly::open(binary).ok()?;
+        if assembly.types().is_empty() {
+            return None;
+        }
+        let assembly = Arc::new(assembly);
+        *last = Some((stamp, assembly.clone()));
+        Some(assembly)
     }
 
     pub fn counters(&self) -> AnalysisCounters {
@@ -1255,6 +1351,62 @@ impl DotnetAnalysis {
         Ok(out)
     }
 
+    /// The C# or IL of one type or member, cached by its token.
+    fn token_output(
+        &self,
+        binary: &Path,
+        token: u32,
+        lang: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<String, String> {
+        check_cancel(cancel)?;
+        let work = self.work_dir(binary)?;
+        let name = format!("{token:08x}-{}.txt", lang.unwrap_or("cs"));
+        let file = work.join("tokens").join(name.to_ascii_lowercase());
+        if let Ok(text) = std::fs::read_to_string(&file)
+            && !text.trim().is_empty()
+        {
+            self.count(false);
+            return Ok(text);
+        }
+        let dnspy = self.dnspy.as_ref().ok_or_else(|| {
+            "dnSpyEx console was not found in the payload; reinstall MakingRest".to_string()
+        })?;
+        let folder = work.join("tokens");
+        std::fs::create_dir_all(&folder)
+            .map_err(|e| format!("could not create cache {}: {e}", folder.display()))?;
+        let text = self.run_dnspy_capture(
+            dnspy,
+            &token_args(binary, token, lang),
+            &work.join("dnspy.log"),
+            self.call_timeout,
+            cancel,
+        )?;
+        let text = text.replace("\r\n", "\n");
+        let _ = std::fs::write(&file, &text);
+        self.count(true);
+        Ok(text)
+    }
+
+    /// The C# or IL of several members, one after another.
+    fn members_output(
+        &self,
+        binary: &Path,
+        methods: &[&ClrMethod],
+        lang: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<String, String> {
+        let parts: Vec<String> = methods
+            .iter()
+            .map(|method| self.token_output(binary, method.token, lang, cancel))
+            .collect::<Result<_, _>>()?;
+        Ok(parts
+            .iter()
+            .map(|part| part.trim())
+            .collect::<Vec<_>>()
+            .join("\n\n"))
+    }
+
     fn run_dnspy(
         &self,
         dnspy: &Path,
@@ -1320,6 +1472,9 @@ impl DotnetAnalysis {
         limit: usize,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
+        if let Some(assembly) = self.metadata(binary) {
+            return Ok(managed::types_json(&assembly, filter, limit));
+        }
         let index = self.index_with_cancel(binary, cancel)?;
         Ok(index.types_json(filter, limit))
     }
@@ -1340,6 +1495,9 @@ impl DotnetAnalysis {
         limit: usize,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
+        if let Some(assembly) = self.metadata(binary) {
+            return Ok(managed::native_json(&assembly, filter, limit));
+        }
         let index = self.index_with_cancel(binary, cancel)?;
         Ok(index.native_json(filter, limit))
     }
@@ -1360,6 +1518,9 @@ impl DotnetAnalysis {
         limit: usize,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<String>, String> {
+        if let Some(assembly) = self.metadata(binary) {
+            return Ok(managed::symbols(&assembly, query, limit));
+        }
         Ok(self
             .index_with_cancel(binary, cancel)?
             .symbols(query, limit))
@@ -1381,9 +1542,82 @@ impl DotnetAnalysis {
         limit: usize,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<Value>, String> {
+        if let Some(assembly) = self.metadata(binary) {
+            return Ok(managed::procedures(&assembly, query, limit));
+        }
         Ok(self
             .index_with_cancel(binary, cancel)?
             .procedures(query, limit))
+    }
+
+    fn decompile_managed(
+        &self,
+        binary: &Path,
+        assembly: &ClrAssembly,
+        function: &str,
+        view: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        let (ty, methods) = match managed::find(assembly, function)? {
+            Target::Methods(ty, methods) => (ty, methods),
+            Target::Field(ty, field) => {
+                if view == "callers" {
+                    return Ok(managed::field_users(assembly, ty, field));
+                }
+                return Err(format!(
+                    "{}.{} is a field: `{}`; view=callers lists the methods that use it",
+                    ty.name.full(),
+                    field.name,
+                    field.signature()
+                ));
+            }
+            Target::Type(ty) => {
+                let name = ty.name.full();
+                if matches!(view, "callers" | "callees") {
+                    return Err(format!(
+                        "{name} is a type; give Type.Method or Type.field for {view}"
+                    ));
+                }
+                let (key, lang) = code_view(view)?;
+                let code = self.token_output(binary, ty.token, lang, cancel)?;
+                return Ok(json!({"type": name, "kind": ty.kind.as_str(), key: code}));
+            }
+        };
+        let full = format!("{}.{}", ty.name.full(), methods[0].name);
+        let mut out = json!({"function": full, "type": ty.name.full(), "source": "metadata"});
+        if let [method] = methods[..] {
+            out["signature"] = json!(method.signature);
+        } else {
+            let signatures: Vec<&str> = methods.iter().map(|m| m.signature.as_str()).collect();
+            out["overloads"] = json!(signatures);
+        }
+        match view {
+            "callers" => {
+                let callers = managed::callers(assembly, &methods);
+                out["count"] = json!(callers.len());
+                out["callers"] = json!(callers);
+                out["note"] = json!(
+                    "read from the IL; `through` marks a call to a base or interface method that may reach another type. Calls by Unity itself, reflection, and other assemblies are not here"
+                );
+            }
+            "callees" => {
+                let callees = managed::callees(assembly, &methods);
+                out["count"] = json!(callees.len());
+                out["callees"] = json!(callees);
+                out["fields"] = json!(managed::references(assembly, &methods).1);
+                out["note"] = json!(
+                    "read from the IL; a virtual or interface call names the declared method, not the one that runs"
+                );
+            }
+            _ => {
+                let (key, lang) = code_view(view)?;
+                out[key] = json!(self.members_output(binary, &methods, lang, cancel)?);
+                let (calls, fields) = managed::references(assembly, &methods);
+                out["calls"] = json!(calls);
+                out["fields"] = json!(fields);
+            }
+        }
+        Ok(out)
     }
 
     pub fn decompile(&self, binary: &Path, function: &str, view: &str) -> Result<Value, String> {
@@ -1397,6 +1631,10 @@ impl DotnetAnalysis {
         view: &str,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
+        check_cancel(cancel)?;
+        if let Some(assembly) = self.metadata(binary) {
+            return self.decompile_managed(binary, &assembly, function, view, cancel);
+        }
         let work = self.ensure_cache_with_cancel(binary, cancel)?;
         check_cancel(cancel)?;
         let index = DotnetIndex::load(&work.join("cs"))?;
@@ -1461,13 +1699,32 @@ impl DotnetAnalysis {
     }
 }
 
+/// The key a view's code goes under and the dnSpyEx language that writes it.
+fn code_view(view: &str) -> Result<(&'static str, Option<&'static str>), String> {
+    match view {
+        "pseudocode" => Ok(("pseudocode", None)),
+        "assembly" => Ok(("il", Some("IL"))),
+        other => Err(format!(
+            "unknown view `{other}`; use pseudocode, assembly, callers, or callees"
+        )),
+    }
+}
+
 /// Pulls one method's IL block out of dnSpy `-t <type> -l IL` output.
 pub fn extract_il_method(text: &str, method: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i].trim_start();
-        if line.contains(".method") && line.contains(method) && line.contains('(') {
+        // Newer versions of dnSpyEx put the signature on the line after `.method`.
+        let head: String = lines[i..lines.len().min(i + 3)].join(" ");
+        if line.starts_with(".method")
+            && head
+                .split('(')
+                .next()
+                .and_then(|before| identifier_before(before, before.chars().count()))
+                .is_some_and(|name| name == method)
+        {
             let mut braces = 0i32;
             let mut seen_open = false;
             let mut block = Vec::new();
@@ -1589,6 +1846,147 @@ namespace Game.Core
         assert!(update.end_line > update.start_line);
     }
 
+    /// What dnSpyEx writes for nested and generic types, trimmed.
+    const NESTED: &str = r#"
+namespace Game
+{
+    // Token: 0x0200000B RID: 11
+    public class Inventory<TKey, TValue> : Dictionary<TKey, List<TValue>>, IPool<TValue> where TKey : class, new()
+    {
+        // Token: 0x17000003 RID: 3
+        public int Größe
+        {
+            get
+            {
+                return this.used;
+            }
+        }
+
+        public T Take<T>(int at) where T : struct
+        {
+            return default(T);
+        }
+
+        public event Action<int> Changed;
+
+        private static readonly Dictionary<string, List<int>> Cache = new Dictionary<string, List<int>>();
+
+        private const string Shape = "class Fake { const int x; }";
+
+        private int[] sizes = new int[]
+        {
+            1,
+            2
+        };
+
+        private HashSet<string> names = new HashSet<string> { "a", "b" };
+
+        private int used;
+
+        // Token: 0x02000014 RID: 20
+        public class Entry<T> : IEntry
+        {
+            public T value;
+
+            public enum Kind
+            {
+                Empty,
+                Full = 4
+            }
+
+            public void Clear()
+            {
+                this.value = default(T);
+            }
+        }
+
+        public delegate void Handler(int amount);
+
+        public interface IRead<in TIn, out TOut>
+        {
+            TOut Read(TIn from);
+        }
+
+        private struct Slot
+        {
+            public static Slot Empty;
+
+            public int index;
+        }
+
+        public void Reset()
+        {
+            this.used = 0;
+        }
+    }
+}
+"#;
+
+    #[test]
+    fn the_csharp_parser_keeps_nested_and_generic_types_apart() {
+        let types = parse_cs(Path::new("Inventory.cs"), NESTED);
+        let names: Vec<(&str, &str)> = types
+            .iter()
+            .map(|ty| (ty.kind.as_str(), ty.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("class", "Game.Inventory<TKey, TValue>"),
+                ("class", "Game.Inventory<TKey, TValue>.Entry<T>"),
+                ("enum", "Game.Inventory<TKey, TValue>.Entry<T>.Kind"),
+                ("delegate", "Game.Inventory<TKey, TValue>.Handler"),
+                ("interface", "Game.Inventory<TKey, TValue>.IRead<TIn, TOut>"),
+                ("struct", "Game.Inventory<TKey, TValue>.Slot"),
+            ]
+        );
+        assert_eq!(
+            types[0].bases,
+            ["Dictionary<TKey, List<TValue>>", "IPool<TValue>"]
+        );
+        let members = |at: usize| -> Vec<(&str, &str, bool)> {
+            types[at]
+                .members
+                .iter()
+                .map(|m| (m.kind.as_str(), m.name.as_str(), m.is_static))
+                .collect()
+        };
+        // The members after a nested type still belong to the outer one.
+        assert_eq!(
+            members(0),
+            [
+                ("property", "Größe", false),
+                ("method", "Take", false),
+                ("field", "Changed", false),
+                ("field", "Cache", true),
+                ("const", "Shape", true),
+                ("field", "sizes", false),
+                ("field", "names", false),
+                ("field", "used", false),
+                ("method", "Reset", false),
+            ]
+        );
+        assert_eq!(
+            members(1),
+            [("field", "value", false), ("method", "Clear", false)]
+        );
+        assert_eq!(types[2].members[1].value.as_deref(), Some("4"));
+        assert_eq!(
+            members(5),
+            [("field", "Empty", true), ("field", "index", false)]
+        );
+
+        let index = DotnetIndex { types };
+        for name in [
+            "Inventory.Entry.Clear",
+            "Game.Inventory<TKey, TValue>.Entry<T>::Clear",
+            "Inventory`2+Entry`1.Clear",
+        ] {
+            let (ty, method) = index.find_method(name).unwrap();
+            assert_eq!(ty.name, "Game.Inventory<TKey, TValue>.Entry<T>", "{name}");
+            assert_eq!(method.name, "Clear");
+        }
+    }
     #[test]
     fn cached_index_serves_types_native_symbols_and_decompile() {
         let dir = tempfile::tempdir().unwrap();
@@ -1639,5 +2037,7 @@ namespace Game.Core
         let block = extract_il_method(il, "TakeDamage").unwrap();
         assert!(block.contains("TakeDamage"));
         assert!(!block.contains("Other"));
+        // Part of a longer name is another method.
+        assert_eq!(extract_il_method(il, "Take"), None);
     }
 }

@@ -561,6 +561,99 @@ fn stored_fields(layouts: &Layouts, lineage: &[String]) -> (Vec<StructField>, Ve
     (fields, statics)
 }
 
+/// What the types of an IL2CPP dump say about a class.
+struct StoredClass {
+    name: String,
+    fields: Vec<StructField>,
+    statics: Vec<String>,
+    /// How to get to each static field, where the dump says.
+    static_paths: Vec<Value>,
+    /// Fields that have a place nobody knows.
+    unplaced: Vec<String>,
+    missing_base: Option<String>,
+}
+
+/// Finds a class among the types of an IL2CPP dump, with the fields it inherits and, for
+/// `Pool<int>`, those of that instance. None when there is no such dump or class.
+fn stored_class(
+    db: &makingrest_bindb::BinaryDb,
+    binary_id: &str,
+    facts: &[makingrest_bindb::FactRecord],
+    class: &str,
+) -> WbResult<Option<StoredClass>> {
+    use makingrest_dump::il2cpp::Types;
+    use makingrest_wbcore::FactStatus;
+    let classes = db.facts_of_kind(binary_id, "class")?;
+    let Some(types) = Types::of_facts(
+        classes.iter().map(|fact| (fact.key.as_str(), &fact.value)),
+        facts
+            .iter()
+            .map(|fact| (&fact.value, fact.status == FactStatus::Inferred)),
+    ) else {
+        return Ok(None);
+    };
+    let (at, args) = match types.find(class) {
+        Ok(found) => found,
+        Err(several) if several.is_empty() => return Ok(None),
+        Err(several) => {
+            return Err(TypedFailure::new(
+                "StructAmbiguous",
+                format!("several types are named {class}: {}", several.join(", ")),
+                "pass --struct with one of these names",
+            ));
+        }
+    };
+    let name = types.get(at).name.clone();
+    let stored: std::collections::HashMap<&str, &makingrest_bindb::FactRecord> =
+        facts.iter().map(|fact| (fact.key.as_str(), fact)).collect();
+    let layout = types.layout(at, &args);
+    let mut out = StoredClass {
+        statics: types.statics(at).map(str::to_string).collect(),
+        static_paths: Vec::new(),
+        fields: Vec::new(),
+        unplaced: Vec::new(),
+        missing_base: layout.missing_base,
+        name,
+    };
+    for field in &out.statics {
+        let key = format!("{}::{field}", out.name);
+        if let Some(fact) = stored.get(key.as_str())
+            && let Some(path) = fact.value.get("static_path")
+        {
+            out.static_paths.push(json!({
+                "name": field,
+                "type": fact.value["ty"],
+                "base": format!("GameAssembly.dll+{}", path["base_rva"].as_str().unwrap_or("0x0")),
+                "offsets": path["offsets"],
+            }));
+        }
+    }
+    for slot in layout.fields {
+        let Some(offset) = slot.offset else {
+            out.unplaced.push(slot.name);
+            continue;
+        };
+        let ty = makingrest_dump::value_type(&types.read_as(&slot.ty), slot.size);
+        let fact = stored.get(format!("{}::{}", slot.class, slot.name).as_str());
+        out.fields.push(StructField {
+            offset,
+            ty,
+            len: match (ty, slot.size) {
+                (ValueType::Bytes, 1..=256) => slot.size as usize,
+                _ => 256,
+            },
+            about: Value::Null,
+            // What is stored is about the generic class, and not about this instance of it.
+            confirms: fact
+                .filter(|_| !slot.inferred && !slot.instantiated)
+                .map(|fact| fact.value.clone()),
+            name: slot.name,
+            class: slot.class,
+        });
+    }
+    Ok(Some(out))
+}
+
 fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
     let (_pid, root) = args.target.open()?;
     let base_ref = if let Some(ptr) = &args.ptr {
@@ -583,6 +676,7 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
         .and_then(|s| s.binary.as_ref().map(|b| b.sha256.clone()));
 
     let mut statics = Vec::new();
+    let mut known: Option<StoredClass> = None;
     let mut layouts = None;
     let mut missing = None;
     let fields: Vec<StructField> = if let Some(layout) = &args.layout {
@@ -607,11 +701,21 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
             )
         })?;
         let db = common::open_db()?;
+        let facts = db.facts_of_kind(id, "field")?;
+        known = stored_class(&db, id, &facts, class)?;
         let out;
-        let stored = layouts.insert(Layouts::load(&db, id)?);
-        let lineage;
-        (lineage, missing) = stored.lineage(class);
-        (out, statics) = stored_fields(stored, &lineage);
+        (out, statics) = match &mut known {
+            Some(known) => (
+                std::mem::take(&mut known.fields),
+                std::mem::take(&mut known.statics),
+            ),
+            None => {
+                let stored = layouts.insert(Layouts::load(&db, id)?);
+                let lineage;
+                (lineage, missing) = stored.lineage(class);
+                stored_fields(stored, &lineage)
+            }
+        };
         if out.is_empty() {
             return Err(TypedFailure::new(
                 "StructNotFound",
@@ -694,6 +798,12 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
                 if field.confirms.is_none() {
                     entry["inferred"] = true.into();
                 }
+                if known
+                    .as_ref()
+                    .is_some_and(|known| known.name != field.class)
+                {
+                    entry["declared_by"] = field.class.clone().into();
+                }
                 entry
             }
             Err(e) => ErrorEnvelope::from(e).with_result(json!({
@@ -714,6 +824,18 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
         "fields": results,
         "skipped_static": statics,
     });
+    if let Some(known) = known {
+        // Each of these can be read with `mem ptr`.
+        if !known.static_paths.is_empty() {
+            out["static_paths"] = known.static_paths.into();
+        }
+        if !known.unplaced.is_empty() {
+            out["unknown_offsets"] = known.unplaced.into();
+        }
+        if let Some(base) = known.missing_base {
+            out["missing_base"] = base.into();
+        }
+    }
     if let Some(base) = missing {
         // Its fields are left out, as no dump that has it was imported.
         out["missing_base"] = base.into();

@@ -2,6 +2,7 @@
 
 use crate::adapters;
 use crate::adapters::unreal::plain_path;
+use crate::il2cpp;
 use crate::model::{EngineModel, Parents};
 use makingrest_bindb::{BinaryDb, FactWrite};
 use makingrest_wbcore::ids::{ValueType, parse_u64_any};
@@ -10,15 +11,21 @@ use makingrest_wbcore::{Confidence, EngineFamily, FactStatus, Source, TypedFailu
 use serde_json::{Value, json};
 use std::path::Path;
 
-/// Imports a dump file, choosing an adapter from the name and content.
+/// Imports a dump file, choosing an adapter from the name and content. A managed assembly
+/// is its own dump.
 pub fn import_file(path: &Path) -> WbResult<EngineModel> {
-    let text = std::fs::read_to_string(path).map_err(|e| {
+    let unreadable = |e: &dyn std::fmt::Display| {
         TypedFailure::new(
             "DumpImportInvalid",
             format!("could not read {}: {e}", path.display()),
-            "pass a JSON or text dump produced by a bundled engine dumper",
+            "pass a managed assembly, or a JSON or text dump produced by a bundled engine dumper",
         )
-    })?;
+    };
+    let bytes = std::fs::read(path).map_err(|e| unreadable(&e))?;
+    if bytes.starts_with(b"MZ") {
+        return adapters::mono::parse_assembly(path);
+    }
+    let text = String::from_utf8(bytes).map_err(|e| unreadable(&e))?;
     adapters::detect(path, &text)
 }
 
@@ -42,28 +49,59 @@ pub fn apply_to_db(
     run_id: Option<&str>,
 ) -> WbResult<usize> {
     let (tool, version) = split_source(&model.source);
+    let source = || {
+        let source = Source::new(tool.clone(), version.clone(), Provenance::Reflection);
+        match run_id {
+            Some(run) => source.with_run(run),
+            None => source,
+        }
+    };
+    // Which type a field is inherited from, and what the types of fields are.
+    for ty in model.il2cpp.iter().flat_map(|meta| &meta.types) {
+        let meta = model.il2cpp.as_ref().expect("it has the types");
+        db.record_fact(&FactWrite {
+            binary_id: binary_id.to_string(),
+            kind: "class".into(),
+            key: ty.name.clone(),
+            value: il2cpp::class_fact(meta, ty),
+            status: if ty.parent_inferred {
+                FactStatus::Inferred
+            } else {
+                FactStatus::Observed
+            },
+            confidence: if ty.parent_inferred {
+                Confidence::Low
+            } else {
+                Confidence::Medium
+            },
+            source: source(),
+            evidence: Some(format!("dump:{}", model.engine.as_str())),
+            carried_from: None,
+        })?;
+    }
+    let mut notes = il2cpp::FieldNotes::new(model);
     let mut count = 0usize;
     for class in &model.classes {
-        for field in &class.fields {
-            let mut source = Source::new(tool.clone(), version.clone(), Provenance::Reflection);
-            if let Some(run) = run_id {
-                source = source.with_run(run);
+        for (order, field) in class.fields.iter().enumerate() {
+            let mut value = json!({
+                "offset": field.offset,
+                "ty": field.ty,
+                "size": field.size,
+                "access": field.access,
+                "static_address": field.static_address,
+                "static": field.is_static,
+                "bit": field.bit,
+                "class": class.name,
+                "field": field.name,
+            });
+            if let Some(notes) = &mut notes {
+                notes.add(&class.name, order, &mut value);
             }
             let write = FactWrite {
                 binary_id: binary_id.to_string(),
                 kind: "field".into(),
                 key: format!("{}::{}", class.name, field.name),
-                value: json!({
-                    "offset": field.offset,
-                    "ty": field.ty,
-                    "size": field.size,
-                    "access": field.access,
-                    "static_address": field.static_address,
-                    "static": field.is_static,
-                    "bit": field.bit,
-                    "class": class.name,
-                    "field": field.name,
-                }),
+                value,
                 status: if matches!(field.confidence, Confidence::Low) {
                     FactStatus::Inferred
                 } else {
@@ -74,7 +112,7 @@ pub fn apply_to_db(
                 } else {
                     Confidence::Medium
                 },
-                source,
+                source: source(),
                 evidence: Some(format!("dump:{}", model.engine.as_str())),
                 carried_from: None,
             };

@@ -6,12 +6,13 @@ use makingrest_bindb::{BinaryDb, BinaryRow};
 use makingrest_wbcore::taxonomy::{Confidence, EngineFamily, FactStatus};
 use makingrest_wbcore::{TypedFailure, now_ms};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Subcommand)]
 pub enum DumpCmd {
-    /// Import a dump file, store its fields with source, and record the engine family.
+    /// Import a dump file, store its fields with source, and record the engine family. A Unity
+    /// Mono game's Assembly-CSharp.dll is its own dump, read from its Managed folder.
     Import {
         #[arg(long)]
         file: PathBuf,
@@ -112,7 +113,7 @@ fn import(
         .iter()
         .map(|c| json!({"name": c.name, "parent": c.parent, "size": c.size, "fields": c.fields.len(), "methods": c.methods.len()}))
         .collect();
-    common::print_json(&json!({
+    let mut out = json!({
         "ok": true,
         "binary_id": binary_id,
         "engine": model.engine,
@@ -122,8 +123,92 @@ fn import(
         "field_count": model.field_count(),
         "enum_count": model.enums.len(),
         "facts_written": facts,
-    }))?;
+    });
+    if model.il2cpp.is_some() {
+        let path = binary.map(PathBuf::from).filter(|path| path.is_file());
+        let path = path.or_else(|| {
+            let known = session.as_ref()?.binary.as_ref()?;
+            (known.sha256 == binary_id).then(|| PathBuf::from(&known.path))
+        });
+        out["pseudocode_metadata"] = save_il2cpp_metadata(&model, path.as_deref())?;
+    }
+    common::print_json(&out)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// The module that has the code of an IL2CPP game, which is next to the program.
+fn il2cpp_module(binary: &Path) -> Option<PathBuf> {
+    let name = binary.file_name()?.to_str()?;
+    if ["GameAssembly.dll", "libil2cpp.so"]
+        .iter()
+        .any(|module| name.eq_ignore_ascii_case(module))
+    {
+        return Some(binary.to_path_buf());
+    }
+    let module = binary.with_file_name("GameAssembly.dll");
+    module.is_file().then_some(module)
+}
+
+/// Keeps the metadata for the native module, so that its pseudocode has the names, types and
+/// fields. Says why not when the dump cannot be about that module.
+fn save_il2cpp_metadata(
+    model: &makingrest_dump::EngineModel,
+    binary: Option<&Path>,
+) -> Result<Value, TypedFailure> {
+    let skipped = |reason: String| Ok(json!({"saved": false, "reason": reason}));
+    let Some(module) = binary.and_then(il2cpp_module) else {
+        return skipped(
+            "no GameAssembly.dll is known; import again with --binary <path of GameAssembly.dll>"
+                .into(),
+        );
+    };
+    let rvas: Vec<u64> = model
+        .classes
+        .iter()
+        .flat_map(|class| &class.methods)
+        .filter_map(|method| method.rva)
+        .collect();
+    if rvas.is_empty() {
+        return skipped("the dump has no method addresses".into());
+    }
+    if let Ok(pe) = makingrest_static::PeFile::open(&module) {
+        let base = model.il2cpp.as_ref().and_then(|meta| meta.image_base);
+        let in_code = |rva: &&u64| {
+            pe.section_of(**rva)
+                .is_some_and(|section| section.executable)
+        };
+        let fit = rvas.iter().filter(in_code).count();
+        if base.is_some_and(|base| base != pe.image_base) || fit * 100 < rvas.len() * 99 {
+            return skipped(format!(
+                "the dump is of another build: {fit} of its {} method addresses are in the code of {}",
+                rvas.len(),
+                module.display()
+            ));
+        }
+    }
+    let Some(plan) = makingrest_dump::il2cpp::plan::ghidra_plan(model) else {
+        return skipped("the dump has no IL2CPP metadata".into());
+    };
+    let sha = common::binary_arg(module.to_str(), None)?.unwrap_or_default();
+    let cache = makingrest_wbcore::state_dir().join("cache");
+    let path = makingrest_static::ghidra::il2cpp_metadata_path(&cache, &sha);
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&path, plan));
+    written.map_err(|e| {
+        TypedFailure::new(
+            "DumpWriteFailed",
+            format!("could not write {}: {e}", path.display()),
+            "check that the MakingRest cache folder is writable",
+        )
+    })?;
+    Ok(json!({
+        "saved": true,
+        "module": module,
+        "methods": rvas.len(),
+        "next": "re_decompile on this module now shows C# names, fields and types; the first call takes longer, as it applies them",
+    }))
 }
 
 /// Keeps the names of an Unreal game's native functions, which its pseudocode then has.

@@ -315,7 +315,7 @@ fn engine_recipe(kind: TargetKindHint) -> &'static str {
             "Managed .NET target. Use `re_inspect` views `types`/`native`, `re_decompile` C#/IL, `re_search` symbols, and optional `dump import`."
         }
         TargetKindHint::UnityMono => {
-            "Unity Mono target. Inspect `Assembly-CSharp.dll` through dnSpyEx (`types`/`native`/C#), use `re_probe` for the Unity note, and `dump import --engine unity_mono` when a dump is made."
+            "Unity Mono target. Inspect `Assembly-CSharp.dll` through dnSpyEx (`types`/`native`/C#), use `re_probe` for the Unity note, and `dump import --file <game>_Data/Managed/Assembly-CSharp.dll` to store its classes and field offsets."
         }
         TargetKindHint::UnityIl2Cpp => {
             "Unity IL2CPP target. `re_probe` `GameAssembly.dll`; `dump run ... --engine unity_il2cpp` (Zircon) or import Il2CppDumper output with `dump import --engine unity_il2cpp`."
@@ -575,7 +575,7 @@ pub fn update_note(profile: &ToolProfile) -> String {
             "For this managed target, prefer re_inspect view=types|native and re_decompile C#/IL by Type.Method; native analysis remains available for accompanying binaries."
         }
         TargetKindHint::UnityMono => {
-            "Inspect Assembly-CSharp.dll through dnSpyEx (view=types|native, re_decompile C#/IL by Type.Method); use dump import --engine unity_mono when a dump is made."
+            "Inspect Assembly-CSharp.dll through dnSpyEx (view=types|native, re_decompile C#/IL by Type.Method); use dump import --file <game>_Data/Managed/Assembly-CSharp.dll to store its classes and field offsets."
         }
         TargetKindHint::UnityIl2Cpp => {
             "Probe GameAssembly.dll; use re_trace for call graphs and dump run --engine unity_il2cpp (Zircon) or import Il2CppDumper output."

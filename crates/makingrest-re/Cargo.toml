@@ -22,6 +22,7 @@ minidump-processor = { version = "0.28", default-features = false }
 minidump-unwind = "0.28"
 
 [dev-dependencies]
+makingrest-dump.workspace = true
 tempfile.workspace = true
 minidump-synth = "0.28"
 test-assembler = "0.1"

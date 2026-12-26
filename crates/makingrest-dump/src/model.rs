@@ -3,7 +3,7 @@
 use makingrest_wbcore::{Confidence, EngineFamily};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineModel {
@@ -16,6 +16,12 @@ pub struct EngineModel {
     pub classes: Vec<Class>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enums: Vec<EnumDef>,
+    /// The interfaces each class implements, by class name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub interfaces: BTreeMap<String, Vec<String>>,
+    /// What only an IL2CPP dump says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub il2cpp: Option<crate::il2cpp::Metadata>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +83,8 @@ impl EngineModel {
             source: source.into(),
             classes: Vec::new(),
             enums: Vec::new(),
+            interfaces: BTreeMap::new(),
+            il2cpp: None,
         }
     }
 
