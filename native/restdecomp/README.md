@@ -210,7 +210,9 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   that is read or written through, right at its address, is a pointer such as `int*` or `short*`, and each read
   is a `var_1`. A pointer that is only written has a signed type. One that is also used as a number, returned
   (as when it is just left in `eax`) or passed on is refused, and so is a call of a function that takes one.
-  An offset from a pointer, an array, an
+  A read or write at a fixed positive offset is `*(int*)((char*)param_1 + 4)`, and a pointer that is only used
+  with offsets is a `void*`. Accesses that overlap with another size or sign are refused. A negative offset, an
+  array or any other index, a pointer read through a pointer, an
   indirect call (also one through an import's slot), a switch, other memory or any other instruction makes it
   fail with the reason and the address. `re_decompile` does not use
   it yet, and leaves pseudocode of 32-bit code to Ghidra.

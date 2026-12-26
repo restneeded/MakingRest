@@ -2841,12 +2841,23 @@ test "reads and writes through a pointer parameter in a 32-bit x86 file have its
         == "int Max(short* param_1, int param_2) {\n    int var_1;\n\n    var_1 = *param_1;\n    *param_1 = var_1 + param_2;\n    return var_1 + param_2;\n}\n"
 }
 
-test "an offset from a pointer parameter in a 32-bit x86 file, or its use as a number, is refused" {
-    let refused: [(str, str); 3] = [
-        // mov ecx, [esp + 4]; mov eax, [ecx + 4]; ret
-        ("8b4c2404 8b4104 c3", "a value used as a pointer at rva 0x1004"),
-        // mov ecx, [esp + 4]; xor eax, eax; mov [ecx + 4], eax; ret
-        ("8b4c2404 33c0 894104 c3", "a value used as a pointer at rva 0x1006"),
+test "reads and writes at fixed offsets from a pointer parameter in a 32-bit x86 file have their type" {
+    // mov ecx, [esp + 4]; mov eax, [ecx + 4]; mov edx, [esp + 8]; mov [ecx + 8], edx; ret
+    assert c_x86("8b4c2404 8b4104 8b542408 895108 c3")?
+        == "int Max(void* param_1, int param_2) {\n    int var_1;\n\n    var_1 = *(int*)((char*)param_1 + 4);\n    *(int*)((char*)param_1 + 8) = param_2;\n    return var_1;\n}\n"
+    // mov ecx, [esp + 4]; movsx eax, word ptr [ecx + 6]; mov word ptr [ecx + 2], ax; ret
+    assert c_x86("8b4c2404 0fbf4106 66894102 c3")?
+        == "int Max(void* param_1) {\n    int var_1;\n\n    var_1 = *(short*)((char*)param_1 + 6);\n    *(short*)((char*)param_1 + 2) = var_1;\n    return var_1;\n}\n"
+}
+
+test "an index from a pointer parameter in a 32-bit x86 file, or its use as a number, is refused" {
+    let refused: [(str, str); 4] = [
+        // mov ecx, [esp + 4]; mov edx, [esp + 8]; mov eax, [ecx + edx*4 + 4]; ret
+        ("8b4c2404 8b542408 8b449104 c3", "a value used as a pointer at rva 0x1008"),
+        // mov ecx, [esp + 4]; mov eax, [ecx - 4]; ret
+        ("8b4c2404 8b41fc c3", "a value used as a pointer at rva 0x1004"),
+        // mov ecx, [esp + 4]; mov eax, [ecx + 4]; movsx edx, word ptr [ecx + 6]; ret, which overlap
+        ("8b4c2404 8b4104 0fbf5106 c3", "a pointer to two types at rva 0x1007"),
         // mov eax, [esp + 4]; inc [eax]; ret, which leaves the pointer in eax
         ("8b442404 ff00 c3", "a parameter that is a pointer and also a number at rva 0x1004"),
     ]
