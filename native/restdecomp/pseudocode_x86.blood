@@ -12,7 +12,7 @@
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
 /// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
-/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `fxch` swaps two x87 registers and `fstp st(0)` drops the top one, both without any C. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. A call whose result is dropped like that is only a statement. What its two sides leave different is a variable after it.
+/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `fxch` swaps two x87 registers and `fstp st(0)` drops the top one, both without any C. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. A call whose result is dropped like that is only a statement. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. Anything
@@ -811,7 +811,7 @@ priv fn Machine.combined(mut m: Machine, name: str, first: u64, second: u64) -> 
     value
 }
 
-/// `fabs`, `fchs`, `fsqrt`, `fsin` or `fcos` of `ST(0)`, which stays a `float` if it is one.
+/// `fabs`, `fchs`, `fsqrt`, `fsin`, `fcos` or `f2xm1` of `ST(0)`, which stays a `float` if it is one.
 priv fn Machine.alone(mut m: Machine, name: str) fails { BadImage } {
     if m.top == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
     m.top = m.combined(name, m.top, m.top)?
@@ -836,16 +836,17 @@ priv fn Machine.tangent(mut m: Machine) fails { BadImage } {
     m.push_top(m.exprs.len() - 1)?
 }
 
-/// `fpatan`, which pops `ST(0)` and puts the angle of `ST(1)` over it in the place of `ST(1)`.
-priv fn Machine.arctangent(mut m: Machine) fails { BadImage } {
-    if m.top == NONE || m.below.len() == 0 { fail m.refuse("`fpatan` with an empty x87 register") }
+/// `fpatan`, `fyl2x` or `fyl2xp1`, which pops `ST(0)` and puts the angle of `ST(1)` over it, or `ST(1)` times its logarithm, in
+/// the place of `ST(1)`.
+priv fn Machine.pair(mut m: Machine, name: str) fails { BadImage } {
+    if m.top == NONE || m.below.len() == 0 { fail m.refuse("`$name` with an empty x87 register") }
     let x: u64 = m.top
     m.pop_top()
-    m.top = m.combined("fpatan", m.top, x)?
+    m.top = m.combined(name, m.top, x)?
 }
 
 /// The C of the x87 instruction `name` on two values of the same type, all as indexes in `exprs`. `fabs`, `fchs`, `fsqrt`, `fsin`,
-/// `fcos` and `fptan` only have the first one.
+/// `fcos`, `fptan` and `f2xm1` only have the first one.
 priv fn Machine.arithmetic(mut m: Machine, name: str, first: u64, second: u64) -> u64 fails { BadImage } {
     let (x, y): (Held, Held) = (.Value(first), .Value(second))
     let _ = match name {
@@ -860,6 +861,15 @@ priv fn Machine.arithmetic(mut m: Machine, name: str, first: u64, second: u64) -
         "fpatan" => {
             let stem: str = if m.exprs[first].single { "atan2f" } else { "atan2" }
             m.value("$stem(${m.c(x, BITS)?}, ${m.c(y, BITS)?})", ATOM)?
+        },
+        "f2xm1" => {
+            let (stem, one): (str, str) = if m.exprs[first].single { ("exp2f", "1.0f") } else { ("exp2", "1.0") }
+            m.value("$stem(${m.c(x, BITS)?}) - $one", SUM)?
+        },
+        "fyl2x" | "fyl2xp1" => {
+            let (stem, one): (str, str) = if m.exprs[first].single { ("log2f", "1.0f") } else { ("log2", "1.0") }
+            let of: str = if name == "fyl2x" { m.c(y, BITS)? } else { "${m.c(y, SUM)?} + $one" }
+            m.value("${m.c(x, PRODUCT)?} * $stem($of)", PRODUCT)?
         },
         "fchs" => {
             // A constant can have a sign of its own, and `--` is something else in C.
@@ -1126,12 +1136,12 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
     }
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
-    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch" | "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan"
+    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch" | "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1"
     if !keeps { m.flags = .Other }
     if clears { return m.write(i.a, .Number(0))? }
     if m.control(i)? { return }
     // These round, and C does that to the nearest.
-    if m.cuts && i.name is "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" { fail m.refuse("`${i.name}` while x87 truncates") }
+    if m.cuts && i.name is "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1" { fail m.refuse("`${i.name}` while x87 truncates") }
     match i.name {
         "nop" => {},
         "cmp" => {
@@ -1168,7 +1178,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             m.status = .None
             m.exchange(num)?
         },
-        "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" => {
+        "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "f2xm1" => {
             m.status = .None
             m.alone(i.name)?
         },
@@ -1180,9 +1190,9 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             m.status = .None
             m.tangent()?
         },
-        "fpatan" => {
+        "fpatan" | "fyl2x" | "fyl2xp1" => {
             m.status = .None
-            m.arctangent()?
+            m.pair(i.name)?
         },
         "fstp" if i.a is .Reg { .. } => {
             // The decoder only names the one of `ST(0)`, which stores it in itself and pops it.
