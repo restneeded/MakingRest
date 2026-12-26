@@ -215,15 +215,15 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   two parameters in a row that are passed on as they are, an earlier result, a constant, or computed from these. The parameters are then one `double param_1`, and the
   next one is `param_2`, although it is in the third slot. A constant is one that `fld` reads from
   read-only data of the file, as in `pow(param_1, 2.0)`. One in writable or executable data, or that the loader changes, is refused, and so is an infinity or a NaN,
-  one that is returned or stored through a pointer as it is, and one whose halves are numbers in the code. Anything else as such an argument is refused too, and so is a
+  and one whose halves are numbers in the code. Anything else as such an argument is refused too, and so is a
   parameter that is also used as a number. The result is in `ST(0)`, and is a `double call_1` that the function can return from there. `fld` and `fstp` move
-  a `double` between `ST(0)` and the function's own stack, also to pass it on, and `fld` reads a `double` parameter. `fstp` through a pointer
-  parameter is `*param_1 = call_1`. `fadd`, `fsub`, `fmul` and `fdiv` of `ST(0)` by a `double` that `fld` could read are the C for that, as in `(param_1 + 2.0) * param_2`,
+  a `double` between `ST(0)` and the function's own stack, also to pass it on, and `fld` reads a `double` parameter. A constant can also be returned as it is. `fstp` through a pointer
+  parameter is `*param_1 = call_1` or `*param_1 = 2.0`, and `fld` through one is a `double var_1` that is set to `*param_1` there, so that it stays before later writes. `fadd`, `fsub`, `fmul` and `fdiv` of `ST(0)` by a `double` on the stack or a constant that `fld` could read are the C for that, as in `(param_1 + 2.0) * param_2`,
   in the order of the code and never simplified. x87 registers can be more precise than a `double`, so the last bits of the
   C can differ where the code stores no value in between. The forms between two registers, and `fsubr` and `fdivr`, which swap the operands, are refused. A `double` on the stack can also be copied as its two halves, but any other use of a half is refused. So is
-  a `double` that is read through a pointer, is stored in a parameter, or differs between two paths, and more than one
+  a `double` that is read at an offset from a pointer, or by arithmetic right through one, is stored in a parameter, or differs between two paths, and more than one
   value on the x87 stack. The other x87 instructions have no name here, so code that computes in any other way with a `double`, compares one, uses a `float` or drops a result is refused.
-  So is a call while a value is in `ST(0)`, a branch or loop that leaves it on one path only, and a number in `eax` at the return.
+  So is a call while a value is in `ST(0)`, a branch or loop that leaves it on one path only, and a number in `eax` at the return that is not a pointer the code reads or writes through.
   A direct call of a function in the file that takes or returns a `double` is refused too. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
   it: code that uses it is refused, and a function that returns right then returns nothing either. An address of a
   string is a number there, as anywhere else. The few `cdecl` functions of these DLLs, as those of

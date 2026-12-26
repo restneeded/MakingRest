@@ -3001,6 +3001,33 @@ test "x87 arithmetic on double parameters, locals and constants in a 32-bit x86 
     }
 }
 
+test "reads and writes of a double through a pointer parameter in a 32-bit x86 file have its type, also of a constant" {
+    let cases: [(str, str); 6] = [
+        // mov eax, [esp + 4]; fld [eax]; ret, where the pointer is still in eax
+        ("8b442404 dd00 c3", "double Max(double* param_1) {\n    double var_1;\n\n    var_1 = *param_1;\n    return var_1;\n}\n"),
+        // mov ecx, [esp + 4]; mov edx, [esp + 8]; sub esp, 8; fld [ecx]; fstp [esp]; fld [edx]; fstp [ecx]; fld [esp];
+        // fstp [edx]; add esp, 8; ret, where both reads stay before the writes
+        ("8b4c2404 8b542408 83ec08 dd01 dd1c24 dd02 dd19 dd0424 dd1a 83c408 c3",
+            "void Max(double* param_1, double* param_2) {\n    double var_1;\n    double var_2;\n\n    var_1 = *param_1;\n    var_2 = *param_2;\n    *param_1 = var_2;\n    *param_2 = var_1;\n}\n"),
+        // mov ecx, [esp + 4]; mov edx, [esp + 8]; 0x1008: fld [ecx]; fadd [0x10002360]; fstp [ecx]; dec edx; jne 0x1008; ret
+        ("8b4c2404 8b542408 dd01 dc0560230010 dd19 4a 75f3 c3",
+            "void Max(double* param_1, int param_2) {\n    int var_1;\n    double var_2;\n\n    var_1 = param_2;\n    do {\n        var_2 = *param_1;\n        *param_1 = var_2 + 2.0;\n        var_1 = var_1 - 1;\n    } while (var_1 != 0);\n}\n"),
+        // fld [esp + 4]; mov ecx, [esp + 12]; fstp [ecx]; ret
+        ("dd442404 8b4c240c dd19 c3", "void Max(double param_1, double* param_2) {\n    *param_2 = param_1;\n}\n"),
+        // mov ecx, [esp + 4]; fld [0x10002360]; fstp [ecx]; ret
+        ("8b4c2404 dd0560230010 dd19 c3", "void Max(double* param_1) {\n    *param_1 = 2.0;\n}\n"),
+        // fld [0x10002360]; ret
+        ("dd0560230010 c3", "double Max(void) {\n    return 2.0;\n}\n"),
+    ]
+    for c in cases { assert image_c_x86(constant_x86(c.0))? == c.1 }
+}
+
+test "a read of a double at an offset from a pointer parameter in a 32-bit x86 file is refused" {
+    // mov eax, [esp + 4]; fld [eax + 8]; ret
+    assert ran(coded_x86("8b442404 dd4008 c3"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: a `double` read at an offset from a pointer at rva 0x1004 is not supported"
+}
+
 test "an x87 operation on a double in a 32-bit x86 file that is not supported is refused" {
     // fld [esp + 4]; fsqrt; ret
     assert ran(coded_x86("dd442404 d9fa c3"), ["function", "Max"])

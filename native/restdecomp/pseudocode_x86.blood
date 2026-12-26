@@ -4,9 +4,9 @@
 /// of Windows on integers and pointers. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
 /// from it, and an argument of 8 bytes is made from the two numbers on the stack. A `double` of an import of the
-/// C runtime is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or stored through a
+/// C runtime is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fmul` and `fdiv` compute with it and
-/// another one in memory. One that is read from read-only data is a literal, and only an argument or in such an expression. A call through the slot of such an import counts as direct. A branch on a
+/// another one in memory. One that is read from read-only data is a literal. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
@@ -76,8 +76,6 @@ priv struct Expr {
     text: str
     level: u64
     half: Option<Half> = .None
-    /// It is a `double` from read-only data.
-    constant: bool = false
 }
 
 /// Says that a number is half of the 64-bit result of a call, as the call left it in `eax` or `edx`.
@@ -186,8 +184,8 @@ priv struct Machine {
     /// All statements, and as indexes in it those of the path being read.
     said: Vec<Said>
     list: Vec<u64>
-    /// How many variables there are.
-    vars: u64
+    /// The C type of each variable, whose numbers start at 1.
+    vars: Vec<str>
     /// How many branches and calls this is in.
     nest: u64
     /// How many loops this is in.
@@ -396,11 +394,16 @@ priv fn Machine.points(mut m: Machine, n: u64, offset: i64, size: u8, kind: str)
     if offset == 0 { "*param_$n" } else { "*(${type_of_part(size, kind)}*)((char*)param_$n + $offset)" }
 }
 
+/// The number of a new variable of the C type `kind`.
+priv fn Machine.variable(mut m: Machine, kind: str) -> u64 {
+    m.vars.push(kind.clone())
+    m.vars.len()
+}
+
 /// What parameter `n` points to at `offset` now, in a variable: a later write or call can change it.
 priv fn Machine.load(mut m: Machine, n: u64, offset: i64, size: u8, kind: str) -> Held fails { BadImage } {
     let text: str = m.points(n, offset, size, kind)?
-    m.vars += 1
-    let set: u64 = m.vars
+    let set: u64 = m.variable(if kind == "double" { "double" } else { "int" })
     m.say(Said { text, set })
     m.value("var_$set", ATOM)?
 }
@@ -546,7 +549,7 @@ priv fn Machine.constant(mut m: Machine, image: view Image, rva: u64) -> u64 fai
     let text: str = float_text(bits, 8)
     // C has no literal for these.
     if text.starts_with("as_") { fail m.refuse("a constant that is an infinity or no number") }
-    m.exprs.push(Expr { text, level: ATOM, constant: true })
+    m.exprs.push(Expr { text, level: ATOM })
     m.exprs.len() - 1
 }
 
@@ -564,9 +567,15 @@ priv fn Machine.real_at(mut m: Machine, image: view Image, at: Mem) -> u64 fails
     m.real(low, high, "a load of a `double` that was not stored as one")?
 }
 
-/// `fld` of the `double` at `at`.
+/// `fld` of the `double` at `at`, also right at the address in a pointer parameter.
 priv fn Machine.push_real(mut m: Machine, image: view Image, at: Mem) fails { BadImage } {
     if m.top != NONE { fail m.refuse("more than one value on the x87 stack") }
+    let (n, offset): (u64, i64) = m.pointer(at)?
+    if n != NONE {
+        if offset != 0 { fail m.refuse("a `double` read at an offset from a pointer") }
+        if m.load(n, 0, 8, "double")? is .Value(value) { m.top = value }
+        return
+    }
     m.top = m.real_at(image, at)?
 }
 
@@ -592,7 +601,6 @@ priv fn Machine.pop_real(mut m: Machine, at: Mem) fails { BadImage } {
     m.top = NONE
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE {
-        if m.exprs[value].constant { fail m.refuse("a constant `double` that is not an argument") }
         let place: str = m.points(n, offset, 8, "double")?
         return m.say(Said { text: "$place = ${m.exprs[value].text};" })
     }
@@ -1134,8 +1142,7 @@ priv fn Machine.join(mut m: Machine, x: Held, y: Held, mut joined: Vec<(Held, He
     let second: str = m.c(y, BITS)?
     if first == second { return x }
     for (a, b, held) in joined { if a == x && b == y { return held } }
-    m.vars += 1
-    let set: u64 = m.vars
+    let set: u64 = m.variable("int")
     m.said.push(Said { text: first, set })
     one.push(m.said.len() - 1)
     m.said.push(Said { text: second, set })
@@ -1199,9 +1206,11 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
     // ebx, ebp, esi and edi belong to the caller.
     for r in [3u64, 5, 6, 7] { if m.regs[r] != .Entry(r) { fail m.refuse("a return with a changed ${reg_name(r.to_u8(), 4, false)}") } }
     if m.top != NONE {
-        // A call leaves nothing known in eax, or it is as it was. What was written there can be the result instead.
-        if !(m.regs[EAX] is .Lost | .Nothing) && m.regs[EAX] != .Entry(EAX) { fail m.refuse("a return with a result on the x87 stack and something else in eax") }
-        if m.exprs[m.top].constant { fail m.refuse("a constant `double` that is not an argument") }
+        // A call leaves nothing known in eax, or it is as it was. What was written there can be the result instead,
+        // but not a pointer that was only there to read or write through it.
+        let n: u64 = m.whole_parameter(m.regs[EAX])
+        let pointer: bool = n != NONE && m.pointees[n - 1].parts.len() != 0
+        if !pointer && !(m.regs[EAX] is .Lost | .Nothing) && m.regs[EAX] != .Entry(EAX) { fail m.refuse("a return with a result on the x87 stack and something else in eax") }
         return m.gives("double", "return ${m.exprs[m.top].text};")?
     }
     let kind: str = "int"
@@ -1247,8 +1256,7 @@ priv fn Machine.update(mut m: Machine, mut todo: Vec<(u64, str)>) {
         }
         if pick == NONE {
             // They read each other, so the first new number waits in a variable of its own.
-            m.vars += 1
-            let set: u64 = m.vars
+            let set: u64 = m.variable("int")
             m.say(Said { text: todo[0].1.clone(), set })
             todo[0] = (todo[0].0, "var_$set")
             continue
@@ -1269,8 +1277,7 @@ priv fn Machine.settled(mut m: Machine, held: Held, todo: Vec<(u64, str)>, calls
     }
     for k in calls..m.calls.len() { if reads(text, "call_", k + 1) { stale = true } }
     if !stale { return held }
-    m.vars += 1
-    let set: u64 = m.vars
+    let set: u64 = m.variable("int")
     m.say(Said { text, set })
     m.value("var_$set", ATOM)?
 }
@@ -1293,10 +1300,10 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
         at += 4
     }
     let above: Vec<u64> = std.mem.take(mut m.list)
-    let (vars, calls, real): (u64, u64, u64) = (m.vars, m.calls.len(), m.top)
+    let (vars, calls, real): (u64, u64, u64) = (m.vars.len(), m.calls.len(), m.top)
     let changes: Vec<Change> = Vec.filled(before.len(), .Kept)
     for _ in 0..PASSES {
-        m.vars = vars
+        m.vars.truncate(vars)
         m.calls.truncate(calls)
         m.flags = .Other
         m.list = []
@@ -1309,8 +1316,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
             if changes[k] == .Unknown { held = .Lost }
             if changes[k] == .Mixed { held = .Mixed }
             if changes[k] == .Varies {
-                m.vars += 1
-                name = m.vars
+                name = m.variable("int")
                 held = m.value("var_$name", ATOM)?
             }
             round.push(held)
@@ -1549,7 +1555,7 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     let kind: str = m.returns.clone() ?? ""
     // A `return` without a value says nothing at the end.
     if kind == "" { let _ = m.list.try_pop() }
-    let used: Vec<bool> = Vec.filled(m.vars + 1, false)
+    let used: Vec<bool> = Vec.filled(m.vars.len() + 1, false)
     let body: str = m.text(m.list, 1, mut used)
     // A pointer is only read and written through here, so it is nowhere in the C without its `*` or cast.
     let numbers: Vec<bool> = Vec.filled(m.params.len() + 1, false)
@@ -1571,7 +1577,7 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
         }
     }
     let names: str = ""
-    for k in 1..used.len() { if used[k] { names.push("    int var_$k;\n") } }
+    for k in 1..used.len() { if used[k] { names.push("    ${m.vars[k - 1]} var_$k;\n") } }
     if names.len() > 0 { names.push("\n") }
     "$before${if kind == "" { "void" } else { kind }} $name(${m.parameters()}) {\n$names${m.placed(std.text.replace(body, "#param_", "param_"))}}\n"
 }
@@ -1585,7 +1591,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: Span, mut seen: Map<u64, Option<u64>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
     let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { fail NoFunction { rva: span.start } }
     let m: Machine = Machine {
-        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), top: NONE, flags: .Other, calls: [], said: [], list: [], vars: 0, nest: depth, loops: 0
+        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), top: NONE, flags: .Other, calls: [], said: [], list: [], vars: [], nest: depth, loops: 0
         returns: .None, declared: [], rva: span.start
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
