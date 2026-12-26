@@ -1,10 +1,12 @@
-//! Answers from RestDecomp for x64 native code, in the shapes the `re_*` tools already use.
-//! It needs no index and no Ghidra. When Ghidra has already indexed the file, its names for
+//! Answers from RestDecomp for x64 and 32-bit x86 native code, in the shapes the `re_*`
+//! tools already use. It needs no index and no Ghidra. When Ghidra has already indexed the file, its names for
 //! functions are used, but a call here never starts an analysis.
 
 use crate::analysis::{TraceRequest, c_token};
 use makingrest_static::ghidra::il2cpp_names;
-use makingrest_static::restdecomp::{GraphQuery, NativeRef, RestDecompResult};
+use makingrest_static::restdecomp::{
+    GraphQuery, NativeLine, NativeRef, RestDecompError, RestDecompResult,
+};
 use makingrest_static::unreal::unreal_names;
 use makingrest_static::{GhidraIndex, PeFile, RestDecomp, disasm};
 use serde_json::{Value, json};
@@ -21,7 +23,9 @@ const UNNAMED: &str = "(unknown)";
 
 const GRAPH_NOTE: &str = "edges are direct calls, tail calls and calls through import slots; calls through a register or a vtable are not listed";
 
-/// One x64 file, and what is needed to ask about it.
+const X86_GRAPH_NOTE: &str = "edges are direct calls to functions in this file; tail calls, calls of imports and calls through a register or a vtable are not listed";
+
+/// One x64 or x86 file, and what is needed to ask about it.
 pub(crate) struct Native<'a> {
     tool: &'a RestDecomp,
     path: &'a Path,
@@ -40,9 +44,19 @@ fn hex(v: u64) -> String {
     format!("{v:#x}")
 }
 
-/// Whether RestDecomp reads this file: 64-bit x86 machine code.
+/// Whether this is 32-bit x86 code. RestDecomp makes no pseudocode of it and no graph of callers.
+pub(crate) fn is_x86(pe: &PeFile) -> bool {
+    !pe.is_pe64() && pe.machine_name() == "x86"
+}
+
+/// Whether RestDecomp reads this file: x64 machine code, or some of what is asked about x86.
 pub(crate) fn is_readable(pe: &PeFile) -> bool {
-    pe.is_pe64() && pe.machine_name() == "x86_64" && !pe.is_dotnet()
+    let x64 = pe.is_pe64() && pe.machine_name() == "x86_64";
+    (x64 || is_x86(pe)) && !pe.is_dotnet()
+}
+
+fn no_function(rva: u64) -> RestDecompError {
+    RestDecompError::Failed(format!("RestDecomp knows no function at rva {rva:#x}"))
 }
 
 impl<'a> Native<'a> {
@@ -78,6 +92,9 @@ impl<'a> Native<'a> {
     /// The methods of the interfaces a Source module registers, by entry. A function that is also
     /// in a slot with another name, or with none, is left out: nothing says which of them it is.
     fn source_names(&self) -> HashMap<u64, String> {
+        if is_x86(self.pe) {
+            return HashMap::new();
+        }
         let exports = self.pe.exports();
         if !exports.iter().any(|(name, _)| name == "CreateInterface") {
             return HashMap::new();
@@ -154,11 +171,27 @@ impl<'a> Native<'a> {
         Some(place.rva)
     }
 
+    /// The start, end, name and instructions of the function around `rva`.
+    fn listing(&self, rva: u64) -> RestDecompResult<(u64, u64, String, Vec<NativeLine>)> {
+        if !is_x86(self.pe) {
+            let f = self.tool.function(self.path, rva, self.cancel)?;
+            return Ok((f.entry_rva, f.end_rva, f.name, f.disassembly));
+        }
+        let place = self.tool.locate(self.path, &hex(rva), self.cancel)?;
+        let (Some(entry), Some(end)) = (place.function_rva, place.function_end_rva) else {
+            return Err(no_function(rva));
+        };
+        let lines = self
+            .tool
+            .disasm(self.path, entry, end - entry, self.cancel)?;
+        let own = place.function.unwrap_or_else(|| format!("sub_{entry:x}"));
+        Ok((entry, end, own, lines))
+    }
+
     /// The listing of the whole function around `rva`: at most `cap` instructions, and always
     /// the one at `rva`.
     pub fn assembly(&self, rva: u64, cap: usize) -> RestDecompResult<Value> {
-        let function = self.tool.function(self.path, rva, self.cancel)?;
-        let lines = &function.disassembly;
+        let (entry, end, own, lines) = self.listing(rva)?;
         let asked = lines.partition_point(|line| line.rva <= rva).max(1) - 1;
         let first = if asked < cap { 0 } else { asked - cap / 2 };
         let shown = &lines[first..lines.len().min(first + cap)];
@@ -178,11 +211,11 @@ impl<'a> Native<'a> {
             })
             .collect();
         let mut out = json!({
-            "function": self.name(function.entry_rva, &function.name),
+            "function": self.name(entry, &own),
             "address": self.va(rva),
             "rva": hex(rva),
-            "start_rva": hex(function.entry_rva),
-            "end_rva": hex(function.end_rva),
+            "start_rva": hex(entry),
+            "end_rva": hex(end),
             "instructions": rows,
             "count": rows.len(),
         });
@@ -201,7 +234,7 @@ impl<'a> Native<'a> {
         let code: Vec<u8> = (0..bytes.len() / 2)
             .filter_map(|i| u8::from_str_radix(bytes.get(i * 2..i * 2 + 2)?, 16).ok())
             .collect();
-        disasm(&code, self.pe.image_base + rva, true)
+        disasm(&code, self.pe.image_base + rva, self.pe.is_pe64())
             .ok()
             .and_then(|report| report.instructions.into_iter().next())
             .map_or_else(|| text.to_string(), |i| i.text)
@@ -231,6 +264,14 @@ impl<'a> Native<'a> {
     /// address itself. Stubs that only jump there are followed to their own callers.
     pub fn callers(&self, rva: u64, cap: usize) -> RestDecompResult<Value> {
         let place = self.tool.locate(self.path, &hex(rva), self.cancel)?;
+        // In x86 code of no known function, what refers to the function it is in would be missed.
+        if is_x86(self.pe)
+            && place.function_rva.is_none()
+            && self.pe.section_of(rva).is_some_and(|s| s.executable)
+            && place.import.is_none()
+        {
+            return Err(no_function(rva));
+        }
         let entry = place.function_rva.unwrap_or(rva);
         let mut targets = vec![entry];
         if entry != rva {
@@ -291,6 +332,9 @@ impl<'a> Native<'a> {
 
     /// Each function and import that the function around `rva` calls, in the order of the calls.
     pub fn callees(&self, rva: u64, cap: usize) -> RestDecompResult<Value> {
+        if is_x86(self.pe) {
+            return self.callees_x86(rva, cap);
+        }
         let function = self.tool.function(self.path, rva, self.cancel)?;
         let mut order: Vec<(u64, String, bool)> = Vec::new();
         let mut sites: HashMap<u64, Vec<String>> = HashMap::new();
@@ -327,6 +371,43 @@ impl<'a> Native<'a> {
             "count": rows.len(),
         });
         if total > rows.len() {
+            out["truncated"] = json!(true);
+        }
+        Ok(out)
+    }
+
+    /// The functions that the x86 function around `rva` calls directly, in address order.
+    fn callees_x86(&self, rva: u64, cap: usize) -> RestDecompResult<Value> {
+        let query = GraphQuery {
+            start: rva,
+            callers: false,
+            depth: 1,
+            // The function itself is the first node.
+            limit: cap + 1,
+            goal: None,
+        };
+        let graph = self.tool.graph(self.path, &query, self.cancel)?;
+        let (start, called) = graph.nodes.split_first().ok_or_else(|| no_function(rva))?;
+        let rows: Vec<Value> = called
+            .iter()
+            .map(|node| {
+                json!({
+                    "rva": hex(node.rva),
+                    "va": self.va(node.rva),
+                    "name": self.name(node.rva, &node.name),
+                    "source": "restdecomp",
+                })
+            })
+            .collect();
+        let mut out = json!({
+            "function": self.name(start.rva, &start.name),
+            "address": self.va(rva),
+            "rva": hex(rva),
+            "callees": rows,
+            "count": rows.len(),
+            "note": X86_GRAPH_NOTE,
+        });
+        if graph.truncated {
             out["truncated"] = json!(true);
         }
         Ok(out)
@@ -411,7 +492,7 @@ impl<'a> Native<'a> {
             "edges": edges,
             "truncated": graph.truncated || graph.edges.len() > shown,
             "source": "restdecomp",
-            "note": GRAPH_NOTE,
+            "note": if is_x86(self.pe) { X86_GRAPH_NOTE } else { GRAPH_NOTE },
         }))
     }
 
@@ -440,12 +521,17 @@ impl<'a> Native<'a> {
         if !graph.found {
             out["path"] = json!([]);
             out["unknown"] = json!(format!(
-                "no path of direct calls within {} levels{}. A call through a register or a vtable is not seen. Try the other direction, or re_trace feature",
+                "no path of direct calls within {} levels{}. {} not seen. Try the other direction, or re_trace feature",
                 query.depth,
                 if graph.truncated {
                     " in the functions visited, which reached the limit"
                 } else {
                     ""
+                },
+                if is_x86(self.pe) {
+                    "Tail calls, and calls through a register or a vtable, are"
+                } else {
+                    "A call through a register or a vtable is"
                 }
             ));
             return Ok(out);

@@ -1,5 +1,5 @@
-//! Direct binary analysis on bundled tools: RestDecomp for x64 tables, strings, pseudocode,
-//! assembly, references and call graphs, Ghidra headless for what RestDecomp does not read,
+//! Direct binary analysis on bundled tools: RestDecomp for x64 and x86 tables, strings, assembly,
+//! references and call graphs, and for x64 pseudocode, Ghidra headless for what RestDecomp does not read,
 //! local PE inspection and capstone patterns, dnSpyEx for managed types/C#/IL, and Detect It
 //! Easy for non-PE summaries.
 //!
@@ -1286,6 +1286,8 @@ impl DirectAnalysis {
         pe: &PeFile,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
+        // Ghidra makes the pseudocode of x86 code, so it also finds the function.
+        let reads_view = req.view != "pseudocode" || !native::is_x86(pe);
         let mut index: Option<GhidraIndex> =
             self.ghidra.as_ref().and_then(|g| g.cached_index(&req.path));
         let rva: u64 = if let Some(address) = req.address {
@@ -1296,6 +1298,7 @@ impl DirectAnalysis {
                 Err(_) => {
                     let import = self
                         .native(&req.path, pe, None, cancel)
+                        .filter(|_| reads_view)
                         .and_then(|native| native.symbol(function));
                     if let Some(slot) = import {
                         slot
@@ -1313,7 +1316,9 @@ impl DirectAnalysis {
             return Err("re_decompile needs `address` or `function`".into());
         };
         let cap = req.limit.unwrap_or(200).clamp(1, 2000);
-        let native = self.native(&req.path, pe, index.as_ref(), cancel);
+        let native = self
+            .native(&req.path, pe, index.as_ref(), cancel)
+            .filter(|_| reads_view);
         if let Some(native) = &native {
             let answer = match req.view.as_str() {
                 "assembly" => Some(native.assembly(rva, cap)),
@@ -1603,6 +1608,18 @@ impl DirectAnalysis {
             return Err(format!(
                 "unknown direction `{direction}`; use callers or callees"
             ));
+        }
+        // RestDecomp follows only callees in x86 code.
+        let default = if req.mode == "path" {
+            "callees"
+        } else {
+            "callers"
+        };
+        if native::is_x86(pe)
+            && req.mode != "feature"
+            && req.direction.as_deref().unwrap_or(default) == "callers"
+        {
+            return Ok(None);
         }
         let text = |value: &Option<String>, missing: &str| -> Result<String, String> {
             let text = value.as_deref().map(str::trim).filter(|t| !t.is_empty());
@@ -2475,6 +2492,220 @@ mod tests {
             assert_eq!(other["signature"], "int FUN_140001020(void)", "{other}");
             assert!(other.get("source").is_none(), "{other}");
         }
+    }
+
+    /// `tiny_pe` as a 32-bit x86 file at 0x400000.
+    #[cfg(windows)]
+    fn tiny_x86() -> Vec<u8> {
+        let mut f = tiny_pe(false);
+        f[0x84..0x86].copy_from_slice(&0x14cu16.to_le_bytes());
+        let opt = 0x98;
+        f[opt..opt + 2].copy_from_slice(&0x10bu16.to_le_bytes());
+        f[opt + 28..opt + 32].copy_from_slice(&0x40_0000u32.to_le_bytes());
+        // The directories come 16 bytes earlier than in a 64-bit file.
+        f.copy_within(opt + 108..opt + 240, opt + 92);
+        f
+    }
+
+    /// An x86 file, an engine whose RestDecomp prints the `answers` by command and fails at any
+    /// other, and a file that is there once Ghidra ran.
+    #[cfg(windows)]
+    fn x86_engine(dir: &Path, answers: &[(&str, Value)]) -> (PathBuf, DirectAnalysis, PathBuf) {
+        let exe = dir.join("game.exe");
+        std::fs::write(&exe, tiny_x86()).unwrap();
+        for (command, answer) in answers {
+            std::fs::write(dir.join(format!("{command}.json")), answer.to_string()).unwrap();
+        }
+        let restdecomp = dir.join("restdecomp.bat");
+        std::fs::write(
+            &restdecomp,
+            "@if not exist \"%~dp0%~1.json\" exit /b 2\r\n@type \"%~dp0%~1.json\"\r\n",
+        )
+        .unwrap();
+        let headless = dir.join("headless.bat");
+        std::fs::write(&headless, "@echo ran>\"%~dp0ghidra-ran\"\r\n@exit /b 1\r\n").unwrap();
+        let timeout = Duration::from_secs(30);
+        let session = GhidraSession::new(
+            makingrest_static::GhidraTool {
+                headless,
+                java_home: None,
+                script_dir: dir.to_path_buf(),
+            },
+            dir.join("cache"),
+            timeout,
+            timeout,
+            timeout,
+        );
+        let mut engine = DirectAnalysis::with_parts(
+            AnalysisTools::default(),
+            Some(GhidraAnalysis::new(Arc::new(session))),
+            DotnetAnalysis::new(None, dir.to_path_buf(), Duration::from_secs(1)),
+        );
+        engine.restdecomp = Some(RestDecomp::new(restdecomp, RESTDECOMP_TIMEOUT));
+        (exe, engine, dir.join("ghidra-ran"))
+    }
+
+    #[cfg(windows)]
+    fn x86_answers() -> Vec<(&'static str, Value)> {
+        let place = json!({"places": [{
+            "rva": 0x1012, "section": ".text", "function": "UpdateTick", "function_rva": 0x1010,
+            "function_end_rva": 0x1016, "bounds": "scan", "import": null, "vtable": null, "text": null,
+        }]});
+        let call = json!({
+            "from_rva": 0x1030, "to_rva": 0x1010, "kind": "call", "function_rva": 0x1020,
+            "function": "sub_1020", "text": "call 0x1010",
+        });
+        let node = |rva: u64, name: &str, depth: u64, parent: Value| json!({"rva": rva, "name": name, "depth": depth, "parent": parent, "is_import": false});
+        vec![
+            ("locate", place),
+            (
+                "disasm",
+                json!({"instructions": [
+                    {"rva": 0x1010, "bytes": "e80b000000", "text": "call 0x401020", "note": null},
+                    {"rva": 0x1015, "bytes": "c3", "text": "ret", "note": null},
+                ]}),
+            ),
+            ("xrefs", json!({"refs": [call], "more": false})),
+            (
+                "graph",
+                json!({
+                    "nodes": [node(0x1010, "UpdateTick", 0, Value::Null), node(0x1020, "sub_1020", 1, json!(0x1010))],
+                    "edges": [{"from_rva": 0x1010, "to_rva": 0x1020}], "found": true, "truncated": false,
+                }),
+            ),
+            (
+                "find",
+                json!({"matches": [{"kind": "export", "rva": 0x1010, "text": "UpdateTick"}], "refs": [call], "more": false}),
+            ),
+            (
+                "strings",
+                json!({"strings": [{"rva": 0x1380, "text": "from restdecomp", "utf16": false}], "more": false}),
+            ),
+            (
+                "exports",
+                json!({"exports": [{"name": "FromRestDecomp", "ordinal": 1, "rva": 0x1010, "forwarder": null}]}),
+            ),
+            (
+                "imports",
+                json!({"imports": [{"dll": "restdecomp.dll", "delayed": false, "functions": []}]}),
+            ),
+        ]
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn x86_tables_code_and_callees_come_from_restdecomp_without_ghidra() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, engine, ghidra_ran) = x86_engine(dir.path(), &x86_answers());
+        let done = |out: Value| {
+            assert!(!ghidra_ran.exists(), "Ghidra ran for {out}");
+            out
+        };
+        let inspect = |view| done(engine.inspect(&exe, view, None, None, &never).unwrap());
+        assert_eq!(inspect("exports")["exports"][0]["name"], "FromRestDecomp");
+        assert_eq!(inspect("imports")["imports"][0]["dll"], "restdecomp.dll");
+        assert!(inspect("strings").to_string().contains("from restdecomp"));
+        let search = |kind| done(engine.search(&exe, kind, "tick", None, &never).unwrap());
+        assert!(search("strings").to_string().contains("from restdecomp"));
+        assert_eq!(search("procedures")["procedures"][0]["rva"], "0x1010");
+
+        // An address inside the function is enough.
+        let read = |view| {
+            let req = miss_request(&exe, 0x40_1012, view);
+            done(engine.decompile(&req, &never).unwrap())
+        };
+        let assembly = read("assembly");
+        assert_eq!(assembly["function"], "UpdateTick", "{assembly}");
+        assert_eq!(assembly["start_rva"], "0x1010");
+        assert_eq!(assembly["end_rva"], "0x1016");
+        assert_eq!(assembly["instructions"][0]["text"], "call 0x401020");
+        let callers = read("callers");
+        assert_eq!(callers["callers"][0]["source"], "restdecomp", "{callers}");
+        assert_eq!(callers["callers"][0]["function"], "sub_1020");
+        let callees = read("callees");
+        assert_eq!(callees["count"], 1, "{callees}");
+        assert_eq!(callees["callees"][0]["source"], "restdecomp");
+        assert_eq!(callees["callees"][0]["va"], "0x401020");
+
+        let trace = |mode: &str| {
+            let req = TraceRequest {
+                path: exe.clone(),
+                mode: mode.into(),
+                start: Some("UpdateTick".into()),
+                goal: Some("sub_1020".into()),
+                query: Some("tick".into()),
+                direction: (mode == "call_graph").then(|| "callees".into()),
+                ..TraceRequest::default()
+            };
+            done(engine.trace(&req, &never).unwrap())
+        };
+        for mode in ["call_graph", "path", "feature"] {
+            let out = trace(mode);
+            assert_eq!(out["source"], "restdecomp", "{out}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn x86_pseudocode_and_what_restdecomp_cannot_answer_go_to_ghidra() {
+        let answers = x86_answers();
+        let runs_ghidra = |answers: &[(&str, Value)], ask: &dyn Fn(&DirectAnalysis, &Path)| {
+            let dir = tempfile::tempdir().unwrap();
+            let (exe, engine, ghidra_ran) = x86_engine(dir.path(), answers);
+            ask(&engine, &exe);
+            ghidra_ran.exists()
+        };
+        assert!(runs_ghidra(&answers, &|engine, exe| {
+            let req = miss_request(exe, 0x1010, "pseudocode");
+            engine.decompile(&req, &never).unwrap_err();
+        }));
+        // Callers are the default direction.
+        assert!(runs_ghidra(&answers, &|engine, exe| {
+            let req = TraceRequest {
+                path: exe.to_path_buf(),
+                mode: "call_graph".into(),
+                start: Some("UpdateTick".into()),
+                ..TraceRequest::default()
+            };
+            engine.trace(&req, &never).unwrap_err();
+        }));
+        // RestDecomp fails at each command. The local scan still answers when Ghidra fails too.
+        for view in ["callers", "callees"] {
+            assert!(runs_ghidra(&[], &|engine, exe| {
+                let req = miss_request(exe, 0x1010, view);
+                engine.decompile(&req, &never).unwrap();
+            }));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn x86_pseudocode_is_ghidras() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("game.exe");
+        std::fs::write(&exe, tiny_x86()).unwrap();
+        let headless = dir.path().join("unused.bat");
+        std::fs::write(&headless, "").unwrap();
+        let function = json!({
+            "name": "FUN_00401010", "entry_rva": 0x1010, "end_rva": 0x1016,
+            "signature": "int FUN_00401010(void)", "pseudo_c": "int FUN_00401010(void) {}",
+        });
+        let mut engine = with_cached_index(dir.path(), &exe, headless, json!([function]));
+        let missing = dir.path().join("none.exe");
+        engine.restdecomp = Some(RestDecomp::new(missing, RESTDECOMP_TIMEOUT));
+        let sha = makingrest_wbcore::BinaryId::of_file(&exe).unwrap().0;
+        let cached = dir.path().join("cache/ghidra-v2").join(sha);
+        std::fs::create_dir_all(cached.join("functions")).unwrap();
+        std::fs::write(
+            cached.join("functions/0000000000001010.json"),
+            json!({"functions": [function]}).to_string(),
+        )
+        .unwrap();
+        let out = engine
+            .decompile(&miss_request(&exe, 0x40_1010, "pseudocode"), &never)
+            .unwrap();
+        assert_eq!(out["pseudocode"], "int FUN_00401010(void) {}", "{out}");
+        assert!(out.get("source").is_none(), "{out}");
     }
 
     #[test]

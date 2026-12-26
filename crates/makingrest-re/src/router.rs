@@ -104,9 +104,9 @@ const INSPECT_DESC_NATIVE: &str = "Read a binary's structure locally. PE views: 
 const INSPECT_DESC_DOTNET: &str = "Read a binary's structure. On this managed target, view types lists types, member signatures, enums, and constants, and view native lists P/Invoke boundaries and interop structs, both from the dnSpyEx cache. PE views (summary, sections, imports, exports, strings, load_config, resources, entropy) read locally.";
 const INSPECT_DESC_BOTH: &str = "Read a binary's structure. PE views (summary, sections, imports, exports, strings, load_config, resources, entropy) read locally. On managed targets, view types lists types, member signatures, enums, and constants, and view native lists P/Invoke boundaries and interop structs from the dnSpyEx cache.";
 
-const DECOMPILE_DESC_NATIVE: &str = "Read one native function: C pseudocode, assembly, callers or callees. On x64 all come from RestDecomp in milliseconds; other files need Ghidra, whose first call is slow. Callers also works on a data or string address, and on an import by name. Give an address (VA or RVA, 0x..., anywhere in the function) or a name.";
+const DECOMPILE_DESC_NATIVE: &str = "Read one native function: C pseudocode, assembly, callers or callees. On x64 all come from RestDecomp in milliseconds, and on 32-bit x86 all but pseudocode; the rest needs Ghidra, whose first call is slow. Callers also works on a data or string address, and on an import by name. Give an address (VA or RVA, 0x..., anywhere in the function) or a name.";
 const DECOMPILE_DESC_DOTNET: &str = "Decompile one .NET method with dnSpyEx: C# pseudocode, IL assembly, callers, or callees. Give a function name such as Type.Method or Namespace.Type::Method (or a type name).";
-const DECOMPILE_DESC_BOTH: &str = "Read one function: C pseudocode for native code, or dnSpyEx C#/IL for .NET methods; views pseudocode, assembly, callers, callees. On native x64 all come from RestDecomp in milliseconds; other native files need Ghidra, whose first call is slow. Callers also works on a data or string address, and on an import by name. Give an address (VA or RVA, anywhere in the function) or a function name (Type.Method for managed code).";
+const DECOMPILE_DESC_BOTH: &str = "Read one function: C pseudocode for native code, or dnSpyEx C#/IL for .NET methods; views pseudocode, assembly, callers, callees. On native x64 all come from RestDecomp in milliseconds, and on 32-bit x86 all but pseudocode; other native code needs Ghidra, whose first call is slow. Callers also works on a data or string address, and on an import by name. Give an address (VA or RVA, anywhere in the function) or a function name (Type.Method for managed code).";
 
 /// The full nine-tool specification, independent of a run's profile.
 pub fn specs() -> Vec<ReSpec> {
@@ -161,7 +161,7 @@ pub fn specs() -> Vec<ReSpec> {
         },
         ReSpec {
             name: "re_trace",
-            description: "Follow calls and references; on x64 this takes well under a second. call_graph returns nodes and call edges from a start symbol/address (direction callers or callees, depth, limit); path finds the shortest direct call path from start to goal; feature matches a literal query over function names, exports, and strings and returns what refers to them.",
+            description: "Follow calls and references; on x64 this takes well under a second, and so it does on 32-bit x86 except for direction callers, which needs Ghidra. call_graph returns nodes and call edges from a start symbol/address (direction callers or callees, depth, limit); path finds the shortest direct call path from start to goal; feature matches a literal query over function names, exports, and strings and returns what refers to them.",
             parameters: object(
                 json!({
                     "path": path,
@@ -1507,10 +1507,10 @@ fn next_steps(probe: &Probe, tools: &Value) -> Vec<String> {
     }
     let has = |tool: &str| tools.get(tool).is_some_and(|path| !path.is_null());
     if has("restdecomp") {
-        steps.push("on x64, every re_decompile view and re_trace come from RestDecomp in milliseconds; other native files need Ghidra, whose first call indexes the whole file".into());
+        steps.push("on x64, every re_decompile view and re_trace come from RestDecomp in milliseconds, and on 32-bit x86 all but pseudocode and re_trace with direction=callers; the rest needs Ghidra, whose first call indexes the whole file".into());
         if !has("ghidra") {
             steps.push(
-                "Ghidra headless is not available: pseudocode and re_trace work on x64 only".into(),
+                "Ghidra headless is not available: pseudocode and re_trace with direction=callers work on x64 only".into(),
             );
         }
     } else if !has("ghidra") {

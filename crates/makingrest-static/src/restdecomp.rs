@@ -1,5 +1,5 @@
-//! RestDecomp, the native x64 analyzer in `native/restdecomp`. Each call starts the program for
-//! one question about one file. Nothing is indexed or cached: an answer takes milliseconds.
+//! RestDecomp, the native x64 and x86 analyzer in `native/restdecomp`. Each call starts the program
+//! for one question about one file. Nothing is indexed or cached: an answer takes milliseconds.
 
 use crate::process::{ProcessErrorKind, run_captured};
 use serde::Deserialize;
@@ -197,7 +197,8 @@ pub struct GraphQuery {
     pub goal: Option<u64>,
 }
 
-/// The analyzer. It reads x64 PE images only.
+/// The analyzer. It reads x64 PE images. Of 32-bit x86 ones, `function`, `interfaces` and a `graph`
+/// of callers fail.
 #[derive(Debug, Clone)]
 pub struct RestDecomp {
     exe: PathBuf,
@@ -316,6 +317,23 @@ impl RestDecomp {
         }
         let mut list: List = self.run("function", &["--va"], binary, &[hex(rva)], cancel)?;
         list.functions.pop().ok_or(RestDecompError::NoCode)
+    }
+
+    /// The instructions in the `len` bytes from `rva`, with addresses, not RVAs, in branches.
+    pub fn disasm(
+        &self,
+        binary: &Path,
+        rva: u64,
+        len: u64,
+        cancel: &dyn Fn() -> bool,
+    ) -> RestDecompResult<Vec<NativeLine>> {
+        #[derive(Deserialize)]
+        struct List {
+            instructions: Vec<NativeLine>,
+        }
+        let words = [hex(rva), hex(len)];
+        let list: List = self.run("disasm", &["--va"], binary, &words, cancel)?;
+        Ok(list.instructions)
     }
 
     /// What refers to any of `targets`, in address order.

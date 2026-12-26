@@ -74,7 +74,7 @@ Windows only. **Ctrl+Alt+Backspace stops the run.**
 
 ### Binary analysis
 
-Name the file in the goal. RestDecomp, Ghidra, dnSpyEx, and Detect It Easy are bundled. For x64 files, C, assembly, callers, call graphs, and searches take under a second. Other native files need Ghidra, and its first look at a large one can take many minutes.
+Name the file in the goal. RestDecomp, Ghidra, dnSpyEx, and Detect It Easy are bundled. For x64 files, C, assembly, callers, call graphs, and searches take under a second. So do they for 32-bit x86 files, except C and graphs of callers. Those and other native files need Ghidra, and its first look at a large one can take many minutes.
 
 ## Memory
 
