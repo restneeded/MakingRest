@@ -1668,6 +1668,30 @@ test "code that is only close to system keeps its number" {
     assert !std.text.contains(f.pseudo_c, "system")
 }
 
+test "time routines that are linked in have their names and prototypes" {
+    // Those of Visual C++ 14.44, without the addresses. The start of the function that mktime jumps to follows it.
+    let cases: [(str, str, str, str); 4] = [
+        ("time", "40534883ec20488364243000488bd9488d4c2430ff15000000004c8b44243048b90080c12a214e62fe4c03c148b8bd427ae5d594bfd649f7e84903d048c1fa17488bc248c1e83f4803d048b8ff2a589307000000483bd07e044883caff488bca488bc24885db74034889134883c4205bc3", "time_t time(time_t* _Time);", "time(param_1)"),
+        ("clock", "40534883ec204883cbff48391d000000007463488364243000488d4c2430ff150000000085c0744e4c8b4c24304c2b0d000000007840488b0d00000000498bc1489948f7f94869c2e8030000489948f7f94c8bc0498bc1489948f7f94869c8e80300004c03c14981f8ffffff7f440f4fc3418bc0eb028bc34883c4205bc3", "clock_t clock(void);", "clock()"),
+        ("difftime", "4883ec284885d278124885c9780d482bca0f57c0f2480f2ac1eb0ee8000000000f57c0c700160000004883c428c3", "double difftime(const time_t _Time1, const time_t _Time2);", "difftime(param_1, param_2)"),
+        ("mktime", "b201e900000000 48895c2410488974241848897c24205541564157488bec4883ec70488b05000000004833c4488945f8448afa488bd94885c97515e800000000c70016000000e800000000e92a01000048637114488975c04883fe45", "time_t mktime(tm* _Tm);", "mktime(param_1)"),
+    ]
+    for (name, code, prototype, call) in cases {
+        let f = calling_long(code, 0)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x4000]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to mktime keeps its number" {
+    // This is _mkgmtime64, which only differs in the flag it sets.
+    let f = calling_long("33d2e900000000 48895c2410488974241848897c24205541564157488bec4883ec70488b05000000004833c4488945f8448afa488bd94885c97515e800000000c70016000000e800000000e92a01000048637114488975c04883fe45", 0)?
+    assert f.callee_names == ["sub_4000"]
+    assert !std.text.contains(f.pseudo_c, "mktime")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
