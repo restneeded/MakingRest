@@ -6,6 +6,7 @@ pub mod db;
 pub mod dma;
 pub mod dump;
 pub mod launch;
+mod layout;
 pub mod mem;
 pub mod menu;
 pub mod mode;

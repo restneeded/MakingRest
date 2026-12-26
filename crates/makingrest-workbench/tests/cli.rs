@@ -1217,3 +1217,121 @@ fn a_dumped_struct_is_read_by_its_instance_fields_and_guesses_stay_unconfirmed()
     assert_eq!(guessed["fields"][0]["inferred"], true);
     assert_eq!(status("Inventory::second").0, "inferred");
 }
+
+/// The fixture's data is 0x48 bytes: magic, health, speed, a pointer at 0x10, `makingrest` at
+/// 0x18, and UTF-16 `fixture` at 0x28.
+#[test]
+#[cfg(windows)]
+fn an_unreal_struct_is_read_with_its_bases_enums_arrays_and_members() {
+    let env = Env::new();
+    let fixture = Fixture::start();
+    let pid = fixture.pid().to_string();
+    let data_rva = fixture.rva("DATA_RVA");
+    env.ok_json(&["session", "init", "--pid", &pid]);
+    let import = |name: &str, text: &str| {
+        let path = env.dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        env.ok_json(&["dump", "import", "--file", path.to_str().unwrap()])
+    };
+    let read = |class: &str| {
+        env.ok_json(&[
+            "mem",
+            "struct",
+            "--pid",
+            &pid,
+            "--module",
+            "makingrest-target-fixture.exe",
+            "--rva",
+            &data_rva,
+            "--struct",
+            class,
+        ])
+    };
+    let field = |data: &serde_json::Value, name: &str| {
+        let fields = data["fields"].as_array().unwrap();
+        let found = fields.iter().find(|f| f["name"] == name);
+        found
+            .unwrap_or_else(|| panic!("no {name} in {data}"))
+            .clone()
+    };
+
+    // The bytes of the magic number are 78 56 34 12, and health is 100.
+    let imported = import(
+        "Game_classes.hpp",
+        "enum class ETeam : uint8 { Red = 0x12, ETeam_MAX = 0x34, Blue = 0x34, Low = -1 };\n\
+         enum class EFlags : uint8\n{\n\tFast = 4,\n\tLoud = 32,\n\tTall = 64,\n};\n\
+         enum class EKind : uint8\n{\n\tNone = 0,\n\tBoss = 7,\n};\n\
+         struct FPart\n{\n\tuint16 Low; // 0x0000(0x0002)()\n\tETeam Side; // 0x0002(0x0001)()\n\
+         \tuint8 bOdd : 1; // 0x0003(0x0001)(BitIndex: 0x01, PropSize: 0x0001 ())\n};\n\
+         class APawn : public AActor\n{\npublic:\n\
+         \tfloat Speed; // 0x0008(0x0004)(Edit)\n\
+         \tclass AActor* Target; // 0x0010(0x0008)(Edit)\n\
+         \tTObjectPtr<class AActor> Other; // 0x0010(0x0008)(Edit)\n\
+         \tuint16 Text[0x2][0x2]; // 0x0028(0x0008)(Edit)\n\
+         \tstruct FPart Parts[0x2]; // 0x0000(0x0008)(Edit)\n};\n",
+    );
+    assert_eq!(imported["enum_count"], 3);
+    // Nothing is known about the base yet, and that is said.
+    let alone = read("APawn");
+    assert_eq!(alone["missing_base"], "AActor");
+    assert_eq!(alone["fields"].as_array().unwrap().len(), 5);
+
+    // The base comes from another header, as in the SDKs of the dumpers.
+    import(
+        "Engine_classes.hpp",
+        "class AActor\n{\npublic:\n\
+         \tstruct FPart Part; // 0x0000(0x0004)(Edit)\n\
+         \tenum class ETeam Team; // 0x0002(0x0001)(Edit)\n\
+         \tTEnumAsByte<EKind> Kind; // 0x0004(0x0001)(Edit)\n\
+         \tEFlags Flags; // 0x0004(0x0001)(Edit)\n\
+         \tuint8 Mode : 3; // 0x0000(0x0001)(BitIndex: 0x03, PropSize: 0x0001 (Edit))\n\
+         \tint32 Health; // 0x0004(0x0004)(Edit, Net)\n\
+         \tvoid Hit(float Amount);\n};\n",
+    );
+    let data = read("APawn");
+    assert!(data["missing_base"].is_null(), "{data}");
+    assert_eq!(data["fields"].as_array().unwrap().len(), 11);
+    assert_eq!(data["confirmed"], 11);
+
+    let health = field(&data, "Health");
+    assert_eq!(health["value"], 100);
+    assert_eq!(health["declared_by"], "AActor");
+    assert!(field(&data, "Speed")["declared_by"].is_null());
+    // A name for the end of an enum is not the name of its value.
+    assert_eq!(field(&data, "Team")["enum"], "ETeam::Blue");
+    assert_eq!(
+        field(&data, "Flags")["flags"],
+        serde_json::json!(["Fast", "Loud", "Tall"])
+    );
+    // 100 is no value of this one, so it stays a number.
+    assert_eq!(field(&data, "Kind")["value"], 100);
+    assert!(field(&data, "Kind")["enum"].is_null());
+    assert!(field(&data, "Kind")["flags"].is_null());
+    // 0x78 is 01111000, so the three bits from the third on are all set.
+    assert_eq!(field(&data, "Mode")["bits"], 7);
+    let part = serde_json::json!({"Low": 0x5678, "Side": "ETeam::Blue", "bOdd": true});
+    assert_eq!(field(&data, "Part")["members"], part);
+    let parts = field(&data, "Parts");
+    assert_eq!(parts["length"], 2);
+    assert_eq!(parts["elements"][0], part);
+    assert_eq!(parts["elements"][1]["Low"], 100);
+    assert_eq!(field(&data, "Target")["type"], "ptr");
+    assert_eq!(field(&data, "Other")["type"], "ptr");
+    let text: Vec<u16> = "fixt".encode_utf16().collect();
+    assert_eq!(field(&data, "Text")["elements"], serde_json::json!(text));
+
+    // What was read is confirmed for the class that declares it.
+    let found = env.ok_json(&["db", "find", "--kind", "field", "--query", "Health"]);
+    let facts = found["facts"].as_array().unwrap();
+    assert_eq!(facts.len(), 1, "{found}");
+    assert_eq!(facts[0]["key"], "AActor::Health");
+    assert_eq!(facts[0]["status"], "confirmed");
+    let shown = env.ok_json(&["dump", "show"]);
+    let classes = shown["classes"].as_array().unwrap();
+    let actor = classes.iter().find(|c| c["key"] == "AActor").unwrap();
+    assert_eq!(
+        actor["value"]["methods"][0]["signature"],
+        "void Hit(float Amount)"
+    );
+    assert_eq!(shown["enums"].as_array().unwrap().len(), 3);
+}

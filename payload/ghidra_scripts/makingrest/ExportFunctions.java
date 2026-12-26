@@ -4,7 +4,8 @@
 // With `name-methods` it first names the runtime library, which is the work of
 // `RuntimeFunctions.java`, then adds what RTTI proves about C++ classes, which is that of
 // `CppClasses.java`, names the interfaces of the Source engine, which is that of
-// `SourceEngine.java`, and then names other functions by what they provably are, which is
+// `SourceEngine.java`, adds what the tables of Unreal Engine say, which is that of
+// `UnrealEngine.java`, and then names other functions by what they provably are, which is
 // that of `NameFunctions.java`. Only a run that saves the project passes it, so the index
 // and later decompilations agree.
 import ghidra.app.script.GhidraScript;
@@ -95,6 +96,13 @@ public class ExportFunctions extends GhidraScript {
                 println("interface naming stopped early: " + e);
             }
             try {
+                if (classes != null) new UnrealEngine(classes).recover();
+            } catch (CancelledException e) {
+                throw e;
+            } catch (Exception e) {
+                println("reading Unreal Engine tables stopped early: " + e);
+            }
+            try {
                 new NameFunctions(this, proven).recover();
             } catch (CancelledException e) {
                 throw e;
@@ -114,7 +122,7 @@ public class ExportFunctions extends GhidraScript {
                 return a.getEntryPoint().compareTo(b.getEntryPoint());
             }
         });
-        StringBuilder sb = new StringBuilder("{\"cache_version\":12,\"functions\":[");
+        StringBuilder sb = new StringBuilder("{\"cache_version\":13,\"functions\":[");
         boolean firstFn = true;
         for (Function f : functions) {
             long entry = rva(base, f.getEntryPoint());

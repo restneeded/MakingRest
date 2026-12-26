@@ -813,6 +813,158 @@ fn source_engine_members_and_interfaces_get_their_names() {
     }
 }
 
+/// Games on Unreal Engine come without RTTI, but register their types from tables. Every layout
+/// those have had must give the same names.
+#[test]
+#[ignore = "needs the bundled Ghidra, JDK, and clang in the installed payload"]
+fn unreal_properties_functions_classes_and_enums_get_their_names() {
+    let Some((tools, payload)) = payload_tools() else {
+        eprintln!("no bundled Ghidra found; skipping");
+        return;
+    };
+    let build = ObjectBuild {
+        compile: &["-fno-rtti"],
+        file: "unreal.dll",
+        ..OBJECT_BUILDS[1]
+    };
+    for layout in ["-DUE_LAYOUT=1", "-DUE_LAYOUT=2", "-DUE_LAYOUT=3"] {
+        eprintln!("--- {layout} ---");
+        let dir = tempfile::Builder::new()
+            .prefix("makingrest-unreal-")
+            .tempdir()
+            .unwrap();
+        let units = [("unreal.o", Some(layout))];
+        let binary = build.build_from(&payload, dir.path(), "unreal_engine.cpp", &units);
+        let timeout = Duration::from_secs(300);
+        let session = GhidraSession::new(
+            tools.ghidra_tool().expect("ghidra tool"),
+            dir.path().join("cache"),
+            timeout,
+            timeout,
+            timeout,
+        );
+        let index = session.ensure_index(&binary).expect("index");
+        let sha = makingrest_wbcore::BinaryId::of_file(&binary).unwrap().0;
+        let log = dir.path().join("cache/ghidra-v2").join(sha);
+        let log = std::fs::read_to_string(log.join("ghidra.log")).unwrap();
+        for line in log.lines().filter(|l| l.contains("Unreal")) {
+            eprintln!("{line}");
+        }
+        let names: Vec<&str> = index.functions.iter().map(|f| f.name.as_str()).collect();
+        let code = |name: &str| {
+            let rva = index
+                .by_name(name)
+                .unwrap_or_else(|| panic!("{name} in {names:?}"))
+                .entry_rva;
+            let code = session.decompile(&binary, rva).unwrap().pseudo_c.unwrap();
+            eprintln!("{code}");
+            code
+        };
+        let shows = |code: &str, parts: &[&str]| {
+            // Members of members come as `(this->Location).Y`.
+            let plain = code.replace(['(', ')'], "");
+            for part in parts {
+                assert!(plain.contains(part), "{part} in {code}");
+            }
+        };
+
+        // Script functions have an object of their class, and what they return.
+        let health = code("AActor::execSetHealth");
+        assert!(
+            health.contains("(AActor *Context,FFrame *Stack,"),
+            "{health}"
+        );
+        assert!(
+            health.contains("void AActor::SetHealth(float Value)"),
+            "{health}"
+        );
+        shows(
+            &health,
+            &["Context->Health", "Context->bCanBeDamaged", "Stack->Locals"],
+        );
+        let team = code("AActor::execGetTeam");
+        assert!(team.contains("ETeam *Result"), "{team}");
+        shows(&team, &["Context->Team", "Context->bHidden", "Stack->Code"]);
+        // Any object can be given to a static one.
+        let find = code("AActor::execFindActor");
+        assert!(find.contains("(UObject *Context,"), "{find}");
+        assert!(
+            find.contains("static AActor* AActor::FindActor(FName ActorName)"),
+            "{find}"
+        );
+        // Properties of the class and of the one it derives from.
+        let speed = code("APawn::execGetSpeed");
+        shows(&speed, &["Context->MaxSpeed", "Context->Health"]);
+        // The linker made one function of two, so neither name is right.
+        for wrong in ["AActor::execReload", "APawn::execRefill"] {
+            assert!(!names.contains(&wrong), "{names:?}");
+        }
+
+        // Virtual methods, with bits, enums, arrays and structs inside the object.
+        let count = code("AActor::vfunc_1");
+        shows(
+            &count,
+            &["AActor *this", "this->Ammo[2]", "this->bCanBeDamaged"],
+        );
+        let hit = code("AActor::vfunc_2");
+        shows(
+            &hit,
+            &["this->Health", "this->Team != Blue", "this->bAlive"],
+        );
+        let hit = code("APawn::vfunc_2");
+        shows(
+            &hit,
+            &[
+                "APawn *this",
+                "this->LastDamage.Amount",
+                "this->LastDamage.Push.Z",
+                "this->Weapon->Rounds",
+                "this->Health",
+            ],
+        );
+        let speed = code("APawn::vfunc_3");
+        shows(&speed, &["this->MaxSpeed", "this->Location.Y"]);
+        shows(
+            &code("APawn::vfunc_1"),
+            &["this->LastDamage.Hits", "this->Owner->Ammo[1]"],
+        );
+        shows(
+            &code("AWeapon::vfunc_2"),
+            &["this->Rounds", "this->Mood = MOOD_Angry"],
+        );
+        shows(
+            &code("UObject::vfunc_0"),
+            &["this->ObjectFlags", "this->InternalIndex"],
+        );
+        // It has the methods of its base and none of its own.
+        assert!(!names.iter().any(|n| n.starts_with("UData::vfunc")));
+
+        // What the fields are before anything changes them.
+        shows(
+            &code("APawn::APawn"),
+            &[
+                "APawn * __thiscall APawn::APawnAPawn *this",
+                "this->MaxSpeed = ",
+                "this->Weapon = ",
+            ],
+        );
+
+        for name in [
+            "AActor::AActor",
+            "APawn::StaticClass",
+            "Z_Construct_UClass_AActor",
+            "Z_Construct_UEnum_ETeam",
+            "Z_Construct_UFunction_AActor_SetHealth",
+            "Z_Construct_UScriptStruct_FHeavyDamage",
+        ] {
+            assert!(names.contains(&name), "{name} in {names:?}");
+        }
+        // Two structs have this name.
+        assert!(!names.iter().any(|n| n.contains("FSlot")), "{names:?}");
+        assert!(!hit.contains("FSlot"), "{hit}");
+    }
+}
+
 /// Builds `fixtures/names.cpp` against the runtime DLLs with the bundled clang and sysroot.
 fn build_names_fixture(payload: &Path, out: &Path, flags: &[&str]) {
     let mut all = vec![
