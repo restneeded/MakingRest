@@ -420,8 +420,7 @@ fn run_prepared(
             cancelled = cancel.is_set();
         }
         if timed_out || cancelled {
-            kill_tree(&mut child);
-            let _ = child.wait();
+            crate::killtree::stop_tree(&mut child);
             break None;
         }
         thread::sleep(Duration::from_millis(20));

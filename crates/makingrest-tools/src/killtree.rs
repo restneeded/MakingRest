@@ -95,15 +95,42 @@ pub fn try_kill_tree(child: &mut Child) -> Vec<Survivor> {
     let left = windows_tree::kill(child.id());
     #[cfg(not(windows))]
     let left = {
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &format!("-{}", child.id())])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        signal_group(child.id(), "KILL");
         Vec::new()
     };
     let _ = child.kill();
     left
+}
+
+/// Sends `signal` to the process group that `leader` started.
+#[cfg(not(windows))]
+fn signal_group(leader: u32, signal: &str) {
+    let _ = std::process::Command::new("kill")
+        .args(["-s", signal, "--", &format!("-{leader}")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Ends `child` and everything it started, and waits for it. Where there are signals the
+/// tree is asked to end first, so a program such as git can remove its lock files, and
+/// what is left a second later is killed.
+pub(crate) fn stop_tree(child: &mut Child) {
+    #[cfg(not(windows))]
+    {
+        use std::time::{Duration, Instant};
+        signal_group(child.id(), "TERM");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    kill_tree(child);
+    let _ = child.wait();
+    // What `child` started between the look at the process table and its own end, as when
+    // Git for Windows' launcher is stopped just as it starts the real git.
+    #[cfg(windows)]
+    kill_tree(child);
 }
 
 /// The processes under `root` now, not counting `root`. Empty where this cannot be read.
@@ -169,11 +196,7 @@ impl TreeGuard {
         }
         #[cfg(not(windows))]
         {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", &format!("-{}", self.group)])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            signal_group(self.group, "KILL");
         }
     }
 }

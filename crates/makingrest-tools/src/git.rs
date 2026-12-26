@@ -30,6 +30,8 @@ const QUIET_ENV: &[(&str, &str)] = &[
     ("GIT_PAGER", "cat"),
     ("PAGER", "cat"),
     ("LC_ALL", "C"),
+    // Commands that only read take no lock, so stopping one cannot leave it behind.
+    ("GIT_OPTIONAL_LOCKS", "0"),
 ];
 
 /// Runs git in the working directory. A non zero exit is an error with git's own words.
@@ -41,6 +43,7 @@ fn git_with(ctx: &ToolContext, args: &[&str], timeout: Duration) -> Result<Strin
     let command = args.first().copied().unwrap_or("");
     let mut all = vec!["-c", "color.ui=never", "-c", "core.quotepath=false"];
     all.extend_from_slice(args);
+    let started = std::time::SystemTime::now();
     let out = run_program(
         "git",
         &all,
@@ -57,6 +60,9 @@ fn git_with(ctx: &ToolContext, args: &[&str], timeout: Duration) -> Result<Strin
             "check that the working directory exists and that git is installed and on PATH",
         )
     })?;
+    if (out.cancelled || out.timed_out) && ["add", "commit", "switch"].contains(&command) {
+        remove_stopped_lock(ctx, started);
+    }
     if out.cancelled {
         return Err(ToolFailure::new(
             "Cancelled",
@@ -108,6 +114,40 @@ fn git_with(ctx: &ToolContext, args: &[&str], timeout: Duration) -> Result<Strin
             );
             Err(ToolFailure::new(kind, message, fix).retryable(retryable))
         }
+    }
+}
+
+/// Removes the index lock of a git command that was stopped, when git did not get to do it
+/// itself: Windows ends a process without letting it clean up, and elsewhere git can be
+/// stopped just as it makes the file. A lock last written before the command `started` is
+/// another command's and stays.
+fn remove_stopped_lock(ctx: &ToolContext, started: std::time::SystemTime) {
+    let Ok(found) = run_program(
+        "git",
+        &["rev-parse", "--git-path", "index"],
+        QUIET_ENV,
+        &ctx.workdir,
+        Duration::from_secs(5),
+        4096,
+        None,
+    ) else {
+        return;
+    };
+    if found.exit_code != Some(0) {
+        return;
+    }
+    let lock = ctx.workdir.join(format!("{}.lock", found.stdout.trim()));
+    // File times come from a clock that can be a tick behind.
+    let since = started - Duration::from_millis(20);
+    // The stopped process can hold the file for a moment after it ends.
+    for _ in 0..50 {
+        let ours = std::fs::metadata(&lock)
+            .and_then(|m| m.modified())
+            .is_ok_and(|written| written >= since);
+        if !ours || std::fs::remove_file(&lock).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -765,6 +805,69 @@ mod tests {
             "{}",
             nowhere.content
         );
+    }
+
+    /// Each commit is stopped in its hook, where `commit --all` is sure to hold the lock.
+    #[test]
+    fn stopped_git_commands_leave_no_index_lock_and_no_processes() {
+        let (dir, ctx) = repo();
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        assert!(call(&GitCommit, &ctx, json!({"message": "init", "all": true})).ok);
+        std::fs::write(root.join("a.txt"), "two\n").unwrap();
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        // The hook goes on to leave a mark if it outlives the stop.
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\n: > .git/in-hook\nsleep 3\n: > .git/outlived\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let lock = root.join(".git/index.lock");
+        let in_hook = root.join(".git/in-hook");
+        for round in 0..5 {
+            let _ = std::fs::remove_file(&in_hook);
+            let mut stopping = ctx.clone();
+            let (held, reached) = (lock.clone(), in_hook.clone());
+            stopping.cancel = Some(crate::Cancel::new(move || {
+                let reached = reached.exists();
+                assert!(!reached || held.exists(), "the commit holds the lock");
+                reached
+            }));
+            let stopped = git(&stopping, &["commit", "--all", "-m", "x"]).unwrap_err();
+            assert!(
+                stopped.message().contains("the run is stopping"),
+                "{stopped:?}"
+            );
+            assert!(!lock.exists(), "round {round} left a lock");
+            // The next command that needs the index works at once.
+            git(&ctx, &["add", "--all"]).unwrap();
+        }
+        // Stopped as it starts, before or after it takes the lock.
+        let mut slow = ctx.clone();
+        slow.shell_timeout = Duration::ZERO;
+        for round in 0..20 {
+            let stopped = git(&slow, &["add", "--all"]).unwrap_err();
+            assert!(stopped.message().contains("took too long"), "{stopped:?}");
+            assert!(!lock.exists(), "round {round} left a lock");
+        }
+        std::thread::sleep(Duration::from_millis(3500));
+        assert!(!lock.exists(), "a stopped command went on");
+        assert!(!root.join(".git/outlived").exists(), "a hook went on");
+
+        // A lock that was there first is another command's, and stays.
+        let other = std::fs::File::create(&lock).unwrap();
+        other
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        drop(other);
+        git(&slow, &["add", "--all"]).unwrap_err();
+        assert!(lock.exists(), "another command's lock was removed");
     }
 
     #[test]
