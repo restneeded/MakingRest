@@ -2479,6 +2479,7 @@ dependencies = [
  "makingrest-dump",
  "makingrest-payload",
  "makingrest-perception",
+ "makingrest-re",
  "makingrest-remote",
  "makingrest-static",
  "makingrest-target",

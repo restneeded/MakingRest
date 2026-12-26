@@ -80,6 +80,7 @@ fn import(
     model.binary_id = Some(binary_id.clone());
     let mut db = common::open_db()?;
     let facts = makingrest_dump::apply_to_db(&mut db, &binary_id, &model, None)?;
+    save_unreal_names(&model, &binary_id)?;
     let engine_str =
         (model.engine != EngineFamily::Unknown).then(|| model.engine.as_str().to_string());
     db.upsert_binary(&BinaryRow {
@@ -123,6 +124,28 @@ fn import(
         "facts_written": facts,
     }))?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Keeps the names of an Unreal game's native functions, which its pseudocode then has.
+fn save_unreal_names(
+    model: &makingrest_dump::EngineModel,
+    binary_id: &str,
+) -> Result<(), TypedFailure> {
+    if model.engine != EngineFamily::Unreal {
+        return Ok(());
+    }
+    let functions = model.classes.iter().flat_map(|class| {
+        let methods = class.methods.iter();
+        methods.filter_map(|method| Some((method.rva?, class.name.as_str(), method.name.as_str())))
+    });
+    let cache = makingrest_wbcore::state_dir().join("cache");
+    makingrest_static::unreal::save_unreal_names(&cache, binary_id, functions).map_err(|e| {
+        TypedFailure::new(
+            "DumpWriteFailed",
+            format!("could not write Unreal function names: {e}"),
+            "check that the MakingRest cache folder is writable",
+        )
+    })
 }
 
 fn show(binary: Option<&str>, file: Option<&std::path::Path>) -> Result<ExitCode, TypedFailure> {
@@ -287,6 +310,7 @@ fn run_target(
     model.binary_id = Some(binary_id.clone());
     let mut db2: BinaryDb = common::open_db()?;
     let facts = makingrest_dump::apply_to_db(&mut db2, &binary_id, &model, None)?;
+    save_unreal_names(&model, &binary_id)?;
     common::print_json(&json!({
         "ok": true,
         "status": "dumped",

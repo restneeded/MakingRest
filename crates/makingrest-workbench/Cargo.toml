@@ -30,4 +30,5 @@ toml.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+makingrest-re.workspace = true
 tempfile.workspace = true

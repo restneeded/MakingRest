@@ -5,6 +5,7 @@
 use crate::analysis::{TraceRequest, c_token};
 use makingrest_static::ghidra::il2cpp_names;
 use makingrest_static::restdecomp::{GraphQuery, NativeRef, RestDecompResult};
+use makingrest_static::unreal::unreal_names;
 use makingrest_static::{GhidraIndex, PeFile, RestDecomp, disasm};
 use serde_json::{Value, json};
 use std::cell::OnceCell;
@@ -27,9 +28,10 @@ pub(crate) struct Native<'a> {
     pe: &'a PeFile,
     /// The names Ghidra found, by entry. Its placeholders are left out.
     names: HashMap<u64, &'a str>,
-    /// Where imported IL2CPP metadata is kept.
+    /// Where imported IL2CPP and Unreal metadata is kept.
     cache_dir: &'a Path,
-    /// The C# methods of an IL2CPP game, by entry. Read when a name is first needed.
+    /// The C# methods of an IL2CPP game or the script functions of an Unreal game, by entry.
+    /// Read when a name is first needed.
     managed: OnceCell<HashMap<u64, String>>,
     cancel: &'a dyn Fn() -> bool,
 }
@@ -73,14 +75,20 @@ impl<'a> Native<'a> {
         hex(self.pe.image_base + rva)
     }
 
-    /// The C# method at `entry`, if the imported IL2CPP metadata names one.
+    /// The C# method or Unreal function at `entry`, if imported metadata names one.
     fn managed(&self, entry: u64) -> Option<&str> {
-        let read = || il2cpp_names(self.cache_dir, self.path);
+        let read = || {
+            let mut names = il2cpp_names(self.cache_dir, self.path);
+            if names.is_empty() {
+                names = unreal_names(self.cache_dir, self.path);
+            }
+            names
+        };
         let names = self.managed.get_or_init(read);
         names.get(&entry).map(String::as_str)
     }
 
-    /// The name of the function at `entry`: that of its C# method, else Ghidra's, else
+    /// The name of the function at `entry`: that in imported metadata, else Ghidra's, else
     /// RestDecomp's `own`.
     fn name(&self, entry: u64, own: &str) -> String {
         self.managed(entry)
@@ -89,8 +97,8 @@ impl<'a> Native<'a> {
             .to_string()
     }
 
-    /// `code` with the names of C# methods in place of `sub_1234`. Literals and comments are
-    /// copied as they are.
+    /// `code` with the names in imported metadata in place of `sub_1234`. Literals and
+    /// comments are copied as they are.
     fn with_managed_names(&self, code: &str) -> String {
         let mut out = String::with_capacity(code.len());
         let mut at = 0;

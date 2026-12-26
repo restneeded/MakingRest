@@ -9,6 +9,7 @@ pub mod process;
 pub mod restdecomp;
 pub mod signature;
 pub mod trace;
+pub mod unreal;
 pub mod xref;
 
 pub use die::{DieReport, parse_die_json, run_die};
