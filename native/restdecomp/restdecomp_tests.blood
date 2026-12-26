@@ -4346,12 +4346,36 @@ test "subsd, mulsd and divsd in a 32-bit x86 file keep the order of their double
     assert c_x86(code)? == "double Max(double param_1, double param_2) {\n    return (param_1 - param_2 / param_1) / (param_2 / param_1 * (param_2 - (param_1 - param_2 / param_1)));\n}\n"
 }
 
+test "nested sqrtss, minss and maxss in a 32-bit x86 file keep the order of their float operands" {
+    // sub esp, 4; movss xmm0, [esp + 8]; minss xmm0, [esp + 12]; sqrtss xmm1, [esp + 12]; maxss xmm1, xmm0; sqrtss xmm0, xmm1;
+    // movss [esp], xmm0; fld dword ptr [esp]; add esp, 4; ret
+    let code = "83ec04 f30f10442408 f30f5d44240c f30f514c240c f30f5fc8 f30f51c1 f30f110424 d90424 83c404 c3"
+    let least = "(param_1 < param_2 ? param_1 : param_2)"
+    assert c_x86(code)? == "float Max(float param_1, float param_2) {\n    return sqrtf(sqrtf(param_2) > $least ? sqrtf(param_2) : $least);\n}\n"
+}
+
+test "nested sqrtsd, minsd and maxsd in a 32-bit x86 file keep the order of their double operands" {
+    // sub esp, 8; movsd xmm0, [esp + 20]; maxsd xmm0, [esp + 12]; sqrtsd xmm1, xmm0; movsd xmm2, [esp + 12]; minsd xmm2, xmm1;
+    // subsd xmm2, xmm0; movsd [esp], xmm2; fld qword ptr [esp]; add esp, 8; ret
+    let code = "83ec08 f20f10442414 f20f5f44240c f20f51c8 f20f1054240c f20f5dd1 f20f5cd0 f20f111424 dd0424 83c408 c3"
+    let most = "param_2 > param_1 ? param_2 : param_1"
+    assert c_x86(code)? == "double Max(double param_1, double param_2) {\n    return (param_1 < sqrt($most) ? param_1 : sqrt($most)) - ($most);\n}\n"
+    // sub esp, 8; movsd xmm0, [esp + 12]; minsd xmm0, [esp + 20]; movsd [esp], xmm0; fld [esp]; fcomp [esp + 12]; add esp, 8;
+    // fnstsw ax; sahf; ja to the second fld; fld [esp + 12]; ret; fld [esp + 4]; ret
+    let branch = "83ec08 f20f1044240c f20f5d442414 f20f110424 dd0424 dc5c240c 83c408 dfe0 9e 7705 dd44240c c3 dd442404 c3"
+    assert std.text.contains(c_x86(branch)?, "(param_1 < param_2 ? param_1 : param_2) > param_1")
+}
+
 test "packed SSE arithmetic in a 32-bit x86 file, and a value in an xmm register that is not known, are refused" {
-    let rows: [(str, str); 7] = [
+    let rows: [(str, str); 10] = [
         // movss xmm0, [esp + 4]; subps xmm0, xmm0; ret, and the same with divps, and with movsd and mulpd
         ("f30f10442404 0f5cc0 c3", "`subps` at rva 0x1006"),
         ("f30f10442404 0f5ec0 c3", "`divps` at rva 0x1006"),
         ("f20f10442404 660f59c0 c3", "`mulpd` at rva 0x1006"),
+        // The same with sqrtps, minps and maxpd
+        ("f30f10442404 0f51c0 c3", "`sqrtps` at rva 0x1006"),
+        ("f30f10442404 0f5dc0 c3", "`minps` at rva 0x1006"),
+        ("f20f10442404 660f5fc0 c3", "`maxpd` at rva 0x1006"),
         // addss xmm0, [esp + 4]; ret
         ("f30f58442404 c3", "`addss` of an unknown `xmm` register at rva 0x1000"),
         // movss xmm0, [esp + 4]; addsd xmm0, xmm0; ret

@@ -12,7 +12,7 @@
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
 /// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
-/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `jp` and `jnp` after any of these are `isunordered` and `!isunordered`. `ftst` is `fcom` with 0, and `je` and `jne` after `fxam` are `==` and `!=` with 0. `fxch` swaps two x87 registers, `fld` of one pushes a copy of it, `fst` and `fstp` to one overwrite it, and `fstp st(0)` drops the top one, all without any C. So do `fnop`, and `fincstp` and the `fdecstp` that takes it back, which only move what `ST(0)` is, and `ffree` and `ffreep`, which empty a register. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fxtract` is `logb` or `logbf`, with the mantissa on top, which is made with `scalbn` and `ilogb`, or `scalbnf` and `ilogbf`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. `movss` and `movsd` move a `float` or `double` between the stack, read-only data and the low part of an `xmm` register, and `addss`, `subss`, `mulss`, `divss` and their `sd` forms compute with one in that, all in one block. What its two sides leave different is a variable after it.
+/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `jp` and `jnp` after any of these are `isunordered` and `!isunordered`. `ftst` is `fcom` with 0, and `je` and `jne` after `fxam` are `==` and `!=` with 0. `fxch` swaps two x87 registers, `fld` of one pushes a copy of it, `fst` and `fstp` to one overwrite it, and `fstp st(0)` drops the top one, all without any C. So do `fnop`, and `fincstp` and the `fdecstp` that takes it back, which only move what `ST(0)` is, and `ffree` and `ffreep`, which empty a register. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fxtract` is `logb` or `logbf`, with the mantissa on top, which is made with `scalbn` and `ilogb`, or `scalbnf` and `ilogbf`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. `movss` and `movsd` move a `float` or `double` between the stack, read-only data and the low part of an `xmm` register, and `addss`, `subss`, `mulss`, `divss` and their `sd` forms compute with one in that, all in one block. So do `sqrtss`, which is `sqrtf`, and `minss` and `maxss`, which are `x < y ? x : y` and `x > y ? x : y`, and their `sd` forms. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. Anything
@@ -25,7 +25,7 @@ priv const EDX: u64 = 2
 priv const ESP: u64 = 4
 
 /// How tightly the C of an expression holds together. Looser ones get parentheses.
-/// Bitwise operations and shifts are the loosest, and always get them inside another expression.
+/// Bitwise operations, shifts and `?:` are the loosest, and always get them inside another expression.
 priv const BITS: u64 = 0
 priv const SUM: u64 = 1
 priv const PRODUCT: u64 = 2
@@ -1054,13 +1054,19 @@ priv fn Machine.extract(mut m: Machine) fails { BadImage } {
 
 /// The C of the x87 instruction `name` on two values of the same type, all as indexes in `exprs`. `fabs`, `fchs`, `fsqrt`, `fsin`,
 /// `fcos`, `fptan`, `f2xm1`, `frndint`, `trunc`, which is `frndint` that truncates, and `exponent` and `mantissa`, which `fxtract` gives, only have the first one. The second one of `fscale`
-/// can have another type.
+/// can have another type. `min` and `max` are the SSE ones, which give the second value when one is a NaN or both are 0. `fmin` and `fmax`
+/// give the one that is no NaN, and either 0, so the C is a `?:`, which is false in just those cases.
 priv fn Machine.arithmetic(mut m: Machine, name: str, first: u64, second: u64) -> u64 fails { BadImage } {
     let (x, y): (Held, Held) = (.Value(first), .Value(second))
     let _ = match name {
         "fadd" => m.value("${m.c(x, SUM)?} + ${m.c(y, PRODUCT)?}", SUM)?,
         "fsub" => m.value("${m.c(x, SUM)?} - ${m.c(y, PRODUCT)?}", SUM)?,
         "fmul" => m.value("${m.c(x, PRODUCT)?} * ${m.c(y, ATOM)?}", PRODUCT)?,
+        "min" | "max" => {
+            let (a, b): (str, str) = (m.c(x, SUM)?, m.c(y, SUM)?)
+            let sign: str = if name == "min" { "<" } else { ">" }
+            m.value("$a $sign $b ? $a : $b", BITS)?
+        },
         "fabs" | "fsqrt" | "fsin" | "fcos" | "fptan" | "frndint" | "trunc" | "exponent" => {
             let stem: str = match name { "fabs" => "fabs", "fsqrt" => "sqrt", "fsin" => "sin", "fcos" => "cos", "frndint" => "nearbyint", "trunc" => "trunc", "exponent" => "logb", _ => "tan" }
             let suffix: str = if m.exprs[first].single { "f" } else { "" }
@@ -1312,16 +1318,16 @@ priv fn Machine.scalar(mut m: Machine, image: view Image, name: str, o: Operand,
     value
 }
 
-/// `movss`, `addss`, `subss`, `mulss` or `divss`, or the `sd` form of one. The first operand is the left one. Unlike x87, the result is rounded to its type at once. Only the low part of a register is known here,
+/// `movss`, `addss`, `subss`, `mulss`, `divss`, `minss`, `maxss` or `sqrtss`, or the `sd` form of one. The first operand is the left one, but `sqrtss` only reads the second. Unlike x87, the result is rounded to its type at once. Only the low part of a register is known here,
 /// so it does not matter whether the rest is kept or cleared.
 priv fn Machine.scalar_step(mut m: Machine, image: view Image, i: Insn) fails { BadImage } {
-    let single: bool = i.name is "movss" | "addss" | "subss" | "mulss" | "divss"
+    let single: bool = i.name is "movss" | "addss" | "subss" | "mulss" | "divss" | "minss" | "maxss" | "sqrtss"
     if i.a is .Reg { num, size: 16, .. } {
         let to: u64 = num.to_u64()
         if i.name is "movss" | "movsd" { m.xmm[to] = m.scalar(image, i.name, i.b, single)?; return }
-        let x: u64 = m.scalar(image, i.name, i.a, single)?
         let y: u64 = m.scalar(image, i.name, i.b, single)?
-        let name: str = match i.name { "addss" | "addsd" => "fadd", "subss" | "subsd" => "fsub", "mulss" | "mulsd" => "fmul", _ => "fdiv" }
+        let x: u64 = if i.name is "sqrtss" | "sqrtsd" { y } else { m.scalar(image, i.name, i.a, single)? }
+        let name: str = match i.name { "addss" | "addsd" => "fadd", "subss" | "subsd" => "fsub", "mulss" | "mulsd" => "fmul", "minss" | "minsd" => "min", "maxss" | "maxsd" => "max", "sqrtss" | "sqrtsd" => "fsqrt", _ => "fdiv" }
         let value: u64 = m.arithmetic(name, x, y)?
         m.exprs[value].single = single
         m.xmm[to] = value
@@ -1421,7 +1427,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
     }
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
-    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fst" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch" | "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1" | "frndint" | "fscale" | "fprem" | "fprem1" | "fxtract" | "ftst" | "fxam" | "fnop" | "fincstp" | "fdecstp" | "ffree" | "ffreep" | "fld1" | "fldz" | "fldpi" | "fldl2e" | "fldl2t" | "fldlg2" | "fldln2" | "movss" | "movsd" | "addss" | "addsd" | "subss" | "subsd" | "mulss" | "mulsd" | "divss" | "divsd"
+    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fst" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch" | "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1" | "frndint" | "fscale" | "fprem" | "fprem1" | "fxtract" | "ftst" | "fxam" | "fnop" | "fincstp" | "fdecstp" | "ffree" | "ffreep" | "fld1" | "fldz" | "fldpi" | "fldl2e" | "fldl2t" | "fldlg2" | "fldln2" | "movss" | "movsd" | "addss" | "addsd" | "subss" | "subsd" | "mulss" | "mulsd" | "divss" | "divsd" | "minss" | "minsd" | "maxss" | "maxsd" | "sqrtss" | "sqrtsd"
     if !keeps { m.flags = .Other }
     if clears { return m.write(i.a, .Number(0))? }
     if m.control(i)? { return }
@@ -1564,7 +1570,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             m.flags = .Real { x, y }
             m.regs[EAX] = .Nothing
         },
-        "movss" | "movsd" | "addss" | "addsd" | "subss" | "subsd" | "mulss" | "mulsd" | "divss" | "divsd" => m.scalar_step(image, i)?,
+        "movss" | "movsd" | "addss" | "addsd" | "subss" | "subsd" | "mulss" | "mulsd" | "divss" | "divsd" | "minss" | "minsd" | "maxss" | "maxsd" | "sqrtss" | "sqrtsd" => m.scalar_step(image, i)?,
         "leave" => {
             m.regs[ESP] = m.regs[5]
             m.pop(.Reg { num: 5, size: 4, high: false })?
@@ -2034,7 +2040,7 @@ priv fn Machine.condition(m: Machine, name: str, not: bool) -> str fails { BadIm
     if m.flags is .Real { x, y: NONE } {
         // The zero flag is set for 0, an empty register, and a denormal of 80 bits, which no `double` or `float` is once it is loaded.
         // The carry flag is set for a NaN and an infinity, and the parity flag for what is neither a NaN nor 0.
-        let a: str = m.exprs[x].text.clone()
+        let a: str = m.c(.Value(x), SUM)?
         let zero: str = if m.exprs[x].single { "0.0f" } else { "0.0" }
         return match cc {
             "e" => "$a == $zero", "ne" => "$a != $zero",
@@ -2042,7 +2048,7 @@ priv fn Machine.condition(m: Machine, name: str, not: bool) -> str fails { BadIm
         }
     }
     if m.flags is .Real { x, y } {
-        let (a, b): (str, str) = (m.exprs[x].text.clone(), m.exprs[y].text.clone())
+        let (a, b): (str, str) = (m.c(.Value(x), SUM)?, m.c(.Value(y), SUM)?)
         // A NaN sets the carry, zero and parity flags, as if it were both less and equal. In C it is neither, so
         // the conditions that also hold for one are the opposite of those that do not.
         return match cc {
