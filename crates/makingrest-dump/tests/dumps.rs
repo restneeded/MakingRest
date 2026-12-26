@@ -40,6 +40,47 @@ fn zircon_mini_imports_into_the_normalized_model() {
 }
 
 #[test]
+fn zircon_packages_import_classes_and_native_rvas() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/dumps")
+        .join("zircon-packages.json");
+    let model = import_file(&path).unwrap();
+    assert_eq!(model.engine, EngineFamily::Unreal);
+    assert_eq!(model.source, "zircon@0.10.0");
+    assert_eq!(model.class_count(), 2);
+    let methods = |class: &str| -> Vec<(String, Option<u64>)> {
+        let class = model.find_class(class).unwrap();
+        let methods = class.methods.iter();
+        methods.map(|m| (m.name.clone(), m.rva)).collect()
+    };
+    assert_eq!(
+        methods("Actor"),
+        [
+            ("SetOwner".to_string(), Some(0x401000)),
+            ("ReceiveTick".to_string(), None),
+        ]
+    );
+    // Both functions keep the address they share.
+    assert_eq!(
+        methods("Hero"),
+        [
+            ("Jump".to_string(), Some(0x402a00)),
+            ("Crouch".to_string(), Some(0x402a00)),
+        ]
+    );
+    let hero = model.find_class("Hero").unwrap();
+    assert_eq!(hero.size, Some(720));
+    let parent = makingrest_dump::model::Parents::new(&model).parent(hero);
+    assert_eq!(parent.unwrap().name, "Actor");
+
+    // Classes of two packages with one name stay apart.
+    let text = std::fs::read_to_string(&path).unwrap();
+    let twice = zircon::parse(&text.replace("Hero", "Actor")).unwrap();
+    let names: Vec<_> = twice.classes.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["/Script/Engine.Actor", "/Script/Game.Actor"]);
+}
+
+#[test]
 fn dump_import_stores_fields_with_source_and_a_confirmed_layout_wins() {
     let mut db = BinaryDb::open_in_memory().unwrap();
     let binary = "d".repeat(64);

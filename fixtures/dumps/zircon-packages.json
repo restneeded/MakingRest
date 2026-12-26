@@ -1,0 +1,39 @@
+{
+  "schema_version": 4,
+  "header": {
+    "tool_version": "0.10.0",
+    "source": { "kind": "external", "main_module": "Game.exe", "module_base": "0x140000000" },
+    "engine": { "version": "5.6", "confidence": 0.9 }
+  },
+  "packages": [
+    {
+      "name": "/Script/Engine",
+      "classes": [
+        {
+          "name": "Actor",
+          "path": "/Script/Engine.Actor",
+          "size": 680,
+          "functions": [
+            { "name": "SetOwner", "flags": 1024, "native_rva": "0x401000" },
+            { "name": "ReceiveTick", "flags": 2048 }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "/Script/Game",
+      "classes": [
+        {
+          "name": "Hero",
+          "path": "/Script/Game.Hero",
+          "super": "/Script/Engine.Actor",
+          "size": 720,
+          "functions": [
+            { "name": "Jump", "native_rva": "0x402a00", "shared_body": true },
+            { "name": "Crouch", "native_rva": "0x402a00", "shared_body": true }
+          ]
+        }
+      ]
+    }
+  ]
+}
