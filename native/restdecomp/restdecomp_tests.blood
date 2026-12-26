@@ -527,6 +527,29 @@ test "code that is only close to a string set search keeps its number" {
     assert !std.text.contains(f.pseudo_c, "spn")
 }
 
+test "wide string set and substring searches that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44 without the addresses.
+    let cases: [(str, str, str); 4] = [
+        ("wcsstr", "48895c240848896c241048897c24180fb71a33ed488bfa4c8bc1663beb7508488bc1e9dd010000833d000000000241baff0f0000458d5af10f8dda000000660f6ec30f57dbf20f70c800660f70e100498bc04923c2493bc3772cf3410f6f00660f6fc8660f75c4660f75cb0f56c8660fd7c185c075064983c010ebd30fbcc848", "wchar_t* wcsstr(const wchar_t* _Str, const wchar_t* _SubStr);"),
+        ("wcsspn", "48895c24084889742410574883ec200fb701488bf2488bf9488bd96685c0741d0fb7d0488bcee8000000004885c0740d0fb743024883c3026685c075e3488b742438482bdf48d1fb488bc3488b5c24304883c4205fc3", "size_t wcsspn(const wchar_t* _String, const wchar_t* _Control);"),
+        ("wcscspn", "48895c24084889742410574883ec200fb701488bf2488bf9488bd96685c0741d0fb7d0488bcee8000000004885c0750d0fb743024883c3026685c075e3488b742438482bdf48d1fb488bc3488b5c24304883c4205fc3", "size_t wcscspn(const wchar_t* _String, const wchar_t* _Control);"),
+        ("wcspbrk", "48895c2408574883ec200fb701488bfa488bd96685c074250f1f8400000000000fb7d0488bcfe8000000004885c0751a0fb743024883c3026685c075e333c0488b5c24304883c4205fc3488bc3488b5c24304883c4205fc3", "wchar_t* wcspbrk(const wchar_t* _String, const wchar_t* _Control);"),
+    ]
+    for (name, code, prototype) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, "$name(param_1, param_2)")
+    }
+}
+
+test "code that is only close to a wide string set search keeps its number" {
+    // The branch that tells wcsspn from wcscspn is neither of theirs.
+    let f = calling("", "48895c24084889742410574883ec200fb701488bf2488bf9488bd96685c0741d0fb7d0488bcee8000000004885c07f0d0fb743024883c3026685c075e3488b742438482bdf48d1fb488bc3488b5c24304883c4205fc3")?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "wcs")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
