@@ -1,6 +1,6 @@
 /// An x64 instruction decoder for what compilers put in game code: the integer set, BMI, SSE to
 /// SSE4.2, AVX, AVX2, FMA, AES and SHA. AVX-512, x87 and MMX are not named, besides `fld`, `fstp`, `fadd`, `fsub`,
-/// `fsubr`, `fmul`, `fdiv`, `fdivr` and `fcomp` of a `double` or a `float` in memory, the arithmetic ones of these, also as
+/// `fsubr`, `fmul`, `fdiv`, `fdivr`, `fcom` and `fcomp` of a `double` or a `float` in memory, the arithmetic ones of these, also as
 /// `faddp` and so on, and `fcom`, `fcomp` and `fcompp` between two x87 registers, and as `fiadd` and so on of an integer of 2 or 4 bytes in memory, `ficom` and `ficomp` of one, `fild`, `fistp` and `fisttp`, `fnstcw`, `fldcw`, and
 /// `fnstsw ax`, in 32-bit code. The others come back with
 /// `known: false` and a length from `binfmt`, so a listing stays in step and never guesses.
@@ -387,7 +387,7 @@ priv fn x86_only(code: [u8], mut s: State, op: u8) -> Option<Body> {
             s.measured = true
         },
         // x87, whose length depends on the ModRM byte alone. Only those with a `double` or a `float` in memory that load,
-        // store, add, subtract, multiply, divide or compare and pop have a name, those that load or store an integer and pop or the control word, and `fnstsw ax`. So have the
+        // store, add, subtract, multiply, divide or compare have a name, those that load or store an integer and pop or the control word, and `fnstsw ax`. So have the
         // arithmetic ones between `ST(0)` and another x87 register, or an integer of 2 or 4 bytes in memory, and `ficom` and `ficomp` of one, and `fcom`, `fcomp` and `fcompp` of two registers. `fsubr` and `fdivr` swap the operands.
         0xD8 | 0xD9 | 0xDA | 0xDB | 0xDC | 0xDD | 0xDE | 0xDF => {
             let m = modrm_next(code, mut s)
@@ -395,7 +395,7 @@ priv fn x86_only(code: [u8], mut s: State, op: u8) -> Option<Body> {
                 (0xDD | 0xD9, 0) => "fld", (0xDD | 0xD9, 3) => "fstp",
                 (0xDC | 0xD8, 0) => "fadd", (0xDC | 0xD8, 1) => "fmul", (0xDC | 0xD8, 4) => "fsub", (0xDC | 0xD8, 6) => "fdiv",
                 (0xDC | 0xD8, 5) => "fsubr", (0xDC | 0xD8, 7) => "fdivr",
-                (0xDC | 0xD8, 3) => "fcomp",
+                (0xDC | 0xD8, 2) => "fcom", (0xDC | 0xD8, 3) => "fcomp",
                 (0xDA | 0xDE, 0) => "fiadd", (0xDA | 0xDE, 1) => "fimul", (0xDA | 0xDE, 4) => "fisub", (0xDA | 0xDE, 6) => "fidiv",
                 (0xDA | 0xDE, 5) => "fisubr", (0xDA | 0xDE, 7) => "fidivr", (0xDA | 0xDE, 2) => "ficom", (0xDA | 0xDE, 3) => "ficomp",
                 (0xDB | 0xDF, 0) | (0xDF, 5) => "fild", (0xDB | 0xDF | 0xDD, 1) => "fisttp", (0xDB | 0xDF, 3) | (0xDF, 7) => "fistp",

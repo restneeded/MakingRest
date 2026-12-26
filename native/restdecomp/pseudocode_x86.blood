@@ -12,7 +12,7 @@
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
 /// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
-/// zero or negative, is an `if`. So is one after `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp` or `fcompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. What its two sides leave different is a variable after it.
+/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp` or `fcompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. Anything
@@ -787,13 +787,13 @@ priv fn Machine.arithmetic(mut m: Machine, name: str, first: u64, second: u64) -
     m.exprs.len() - 1
 }
 
-/// `fcomp` of `ST(0)` with the `double` or `float` at `at`. When only one of them is a `float`, it is cast to a `double`.
-priv fn Machine.compare(mut m: Machine, image: view Image, at: Mem) fails { BadImage } {
+/// `fcom` or `fcomp` of `ST(0)` with the `double` or `float` at `at`. Only `fcomp` pops.
+priv fn Machine.compare(mut m: Machine, image: view Image, name: str, at: Mem) fails { BadImage } {
     let x: u64 = m.top
-    if x == NONE { fail m.refuse("`fcomp` with nothing on the x87 stack") }
+    if x == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
     let y: u64 = if at.size == 4 { m.single_at(image, at)? } else { m.real_at(image, at)? }
     m.order(x, y)?
-    m.pop_top()
+    if name == "fcomp" { m.pop_top() }
 }
 
 /// `fcom`, `fcomp` or `fcompp` of `ST(0)` with the x87 register `num`. They pop nothing, `ST(0)`, or both.
@@ -1103,7 +1103,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
         "fcom" | "fcomp" => {
             if i.a is .Reg { num, .. } { return m.compare_registers(i.name, num)? }
             let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
-            m.compare(image, at)?
+            m.compare(image, i.name, at)?
         },
         "ficom" | "ficomp" => {
             let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
@@ -1922,7 +1922,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
             m.regs = after.regs.clone()
             m.slots = after.slots.clone()
             m.flags = after.flags
-            // `ficom`, or `fcomp` of two registers, before the exit leaves a value in `ST(0)`.
+            // `fcom` or `ficom`, or `fcomp` of two registers, before the exit leaves a value in `ST(0)`.
             m.top = after.top
         } else {
             // The variables now have what the last round left.

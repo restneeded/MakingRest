@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 134] = [
+    let cases: [(str, str); 136] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -383,6 +383,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("d875f8", "fdiv dword ptr [ebp - 8]"),
         ("dc5d08", "fcomp qword ptr [ebp + 8]"),
         ("d81c24", "fcomp dword ptr [esp]"),
+        ("dc5508", "fcom qword ptr [ebp + 8]"), ("d81424", "fcom dword ptr [esp]"),
         ("d8d1", "fcom st(1)"), ("d8da", "fcomp st(2)"), ("ded9", "fcompp"),
         ("dfe0", "fnstsw ax"),
         ("d8c1", "fadd st(1)"), ("d8ca", "fmul st(2)"), ("d8e1", "fsub st(1)"), ("d8f1", "fdiv st(1)"),
@@ -416,7 +417,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "d85508", "66da4508", "66da5d08", "dc5508", "dcd1", "dcd9", "ded1", "66ded9", "dde1", "dde9", "dae9", "dbe9", "dbf1", "dfe9", "dff1", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "66d85508", "66da4508", "66da5d08", "dcd1", "dcd9", "ded1", "66ded9", "dde1", "dde9", "dae9", "dbe9", "dbf1", "dfe9", "dff1", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -2558,6 +2559,8 @@ test "references in a 32-bit x86 file are found, and numbers that look like one 
     assert refs_to(coded_x86("dc2d00210010 dc3d00210010 c3"), 0x2100)? == "1000 read Max\n1006 read Max\n"
     // fiadd dword ptr [0x10002100]; fidivr word ptr [0x10002100]; ret
     assert refs_to(coded_x86("da0500210010 de3d00210010 c3"), 0x2100)? == "1000 read Max\n1006 read Max\n"
+    // fcom qword ptr [0x10002100]; fcom dword ptr [0x10002100]; ret
+    assert refs_to(coded_x86("dc1500210010 d81500210010 c3"), 0x2100)? == "1000 read Max\n1006 read Max\n"
     // ficom dword ptr [0x10002100]; ficomp word ptr [0x10002100]; ret
     assert refs_to(coded_x86("da1500210010 de1d00210010 c3"), 0x2100)? == "1000 read Max\n1006 read Max\n"
     assert ran(image, ["xrefs", "Max"]).contains("\"text\":\"call 0x1000\"")
@@ -3052,8 +3055,8 @@ test "x87 arithmetic on float parameters and locals in a 32-bit x86 file is an e
 }
 
 test "an x87 operation on a float in a 32-bit x86 file that is not supported is refused" {
-    // fld dword ptr [esp + 4]; fcom dword ptr [esp + 8]; ret
-    assert ran(coded_x86("d9442404 d8542408 c3"), ["function", "Max"])
+    // fld dword ptr [esp + 4]; fst dword ptr [esp + 8]; ret
+    assert ran(coded_x86("d9442404 d9542408 c3"), ["function", "Max"])
         == "no pseudocode for this 32-bit x86 function: an instruction that is not named at rva 0x1004 is not supported"
 }
 
@@ -3204,6 +3207,26 @@ test "a loop on an x87 comparison of floats in a 32-bit x86 file is a while or a
     // The same with the comparison after the sum, and ja 0x1008.
     assert c_x86("51 d9442408 d91c24 d90424 d8442410 d91c24 d944240c d81c24 dfe0 9e 77ea d90424 83c404 c3")?
         == "float Max(float param_1, float param_2, float param_3) {\n    float var_1;\n\n    var_1 = param_1;\n    do {\n        var_1 = var_1 + param_3;\n    } while (param_2 > var_1);\n    return var_1;\n}\n"
+}
+
+test "a branch on an x87 comparison that does not pop in a 32-bit x86 file keeps ST(0) for both sides" {
+    // mov ecx, [esp + 20]; fld [esp + 4]; fcom [esp + 12]; fnstsw ax; sahf; jbe 0x1015; fstp [ecx]; jmp 0x101b;
+    // 0x1015: fmul [esp + 12]; fstp [ecx]; 0x101b: ret
+    assert c_x86("8b4c2414 dd442404 dc54240c dfe0 9e 7604 dd19 eb06 dc4c240c dd19 c3")?
+        == "void Max(double param_1, double param_2, double* param_3) {\n    if (param_1 > param_2) {\n        *param_3 = param_1;\n    } else {\n        *param_3 = param_1 * param_2;\n    }\n}\n"
+}
+
+test "a loop on an x87 comparison that does not pop in a 32-bit x86 file keeps ST(0) for its sum and the return" {
+    // push ecx; fld dword ptr [esp + 8]; fstp dword ptr [esp]; 0x1008: fld dword ptr [esp]; fcom dword ptr [esp + 12];
+    // fnstsw ax; sahf; jae 0x101d; fadd dword ptr [esp + 16]; fstp dword ptr [esp]; jmp 0x1008; 0x101d: add esp, 4; ret
+    assert c_x86("51 d9442408 d91c24 d90424 d854240c dfe0 9e 7309 d8442410 d91c24 ebeb 83c404 c3")?
+        == "float Max(float param_1, float param_2, float param_3) {\n    float var_1;\n\n    var_1 = param_1;\n    while (!(var_1 >= param_2)) {\n        var_1 = var_1 + param_3;\n    }\n    return var_1;\n}\n"
+}
+
+test "an x87 status word that is stale after a comparison that does not pop in a 32-bit x86 file is refused" {
+    // fld [esp + 4]; fcom [esp + 12]; fmul [esp + 12]; fnstsw ax; ret
+    assert ran(coded_x86("dd442404 dc54240c dc4c240c dfe0 c3"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: `fnstsw` that is not after `fcomp` at rva 0x100c is not supported"
 }
 
 test "a branch on whether an x87 comparison in a 32-bit x86 file is unordered is refused" {
