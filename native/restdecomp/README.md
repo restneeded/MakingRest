@@ -193,7 +193,10 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   x87 or MMX instruction that uses an address has the kind `address`. In a file without a relocation
   table, a number equal to an address counts as a reference to it.
 - `function` reads a 32-bit x86 function only when it is straight code on 32-bit numbers in registers and
-  its own stack slots. The C has the result, not the steps. A parameter, a call, a branch, other memory
-  or any other instruction makes it fail with the reason and the address. `re_decompile` does not use
+  its own stack slots, and on cdecl integer parameters, which it can add, subtract, negate and multiply.
+  `movsx` and `movzx` give a parameter its size and sign. Other ones are `int`, as nothing there tells
+  `unsigned` apart, and one that is never read is only known when a later one is. The C has the result,
+  not the steps. A pointer, a call, a branch, other memory or any other instruction makes it fail with
+  the reason and the address. `re_decompile` does not use
   it yet, and leaves pseudocode of 32-bit code to Ghidra.
 - Encrypted code, such as a Steam-wrapped `.text` section, decodes as nonsense without a warning.
