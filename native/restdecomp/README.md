@@ -248,7 +248,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   `fcom`, `fcomp` and `fcompp` of `ST(0)` with another x87 register are the same for two values that are there, and pop none, one or both of them. At most one can be left at the branch.
   So are `fucom`, `fucomp` and `fucompp`, which only differ in that a quiet NaN is no invalid operation. The C does not show that.
   `fcomi` and `fucomi`, and `fcompi` and `fucompi`, which pop and which Intel calls `fcomip` and `fucomip`, are the same without `fnstsw ax` and `sahf`.
-  `fxch` swaps `ST(0)` with another x87 register that has a value, and `fstp st(0)` drops `ST(0)`. Neither is in the C, and a branch after them can still be on an earlier `fcompi` or `sahf`, but `fnstsw ax` after them is refused. `jp` and `jnp`,
+  `fxch` swaps `ST(0)` with another x87 register that has a value, and `fstp st(0)` drops `ST(0)`. Neither is in the C, and a branch after them can still be on an earlier `fcompi` or `sahf`, but `fnstsw ax` after them is refused. A call whose result `fstp st(0)` drops is only a statement, as in `cos(param_1);`, unless a comparison still reads it, and `eax` has no number after it. `jp` and `jnp`,
   which only ask for a NaN, are refused, and so is a `test` of `ah` instead of `sahf`. A `float` on the stack that differs between two paths or changes in a loop is a `float var_1`. A `double` there is not, and its later use is refused.
   A direct call of a function in the file that takes or returns a `double` or a `float` is refused too. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
   it: code that uses it is refused, and a function that returns right then returns nothing either. An address of a

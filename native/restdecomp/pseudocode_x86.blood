@@ -12,7 +12,7 @@
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
 /// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
-/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `fxch` swaps two x87 registers and `fstp st(0)` drops the top one, both without any C. What its two sides leave different is a variable after it.
+/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `fxch` swaps two x87 registers and `fstp st(0)` drops the top one, both without any C. A call whose result is dropped like that is only a statement. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. Anything
@@ -214,6 +214,8 @@ priv struct Machine {
     cuts: bool
     flags: Flags
     calls: Vec<Call>
+    /// The numbers of those whose result in `ST(0)` was dropped by `fstp st(0)`.
+    dropped: Vec<u64>
     /// All statements, and as indexes in it those of the path being read.
     said: Vec<Said>
     list: Vec<u64>
@@ -649,6 +651,28 @@ priv fn Machine.push_top(mut m: Machine, value: u64) fails { BadImage } {
 
 /// Removes `ST(0)` from the x87 stack.
 priv fn Machine.pop_top(mut m: Machine) { m.top = (try m.below.pop()).ok() ?? NONE }
+
+/// `fstp st(0)`. When that drops the result of the last call, the call is as one that returns nothing: `eax` has no
+/// number after it, and the C only has its result if something else still reads that.
+priv fn Machine.drop_top(mut m: Machine) fails { BadImage } {
+    if m.top == NONE { fail m.refuse("`fstp` with nothing on the x87 stack") }
+    let call: u64 = m.calls.len()
+    if m.exprs[m.top].text == "call_$call" {
+        m.dropped.push(call)
+        if m.regs[EAX] is .Lost { m.regs[EAX] = .Nothing }
+    }
+    m.pop_top()
+}
+
+/// The statements in `body` without the results that `fstp st(0)` dropped and nothing reads.
+priv fn Machine.without_dropped(m: Machine, body: str) -> str {
+    let out: str = body.clone()
+    for call in m.dropped {
+        let bare: str = std.text.replace(std.text.replace(out, "double call_$call = ", ""), "float call_$call = ", "")
+        if !reads(bare, "call_", call) { out = bare }
+    }
+    out
+}
 
 /// `fxch` of `ST(0)` with the x87 register `num`. Only their places change, so what was compared before still has the same values.
 priv fn Machine.exchange(mut m: Machine, num: u8) fails { BadImage } {
@@ -1098,8 +1122,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
         "fstp" if i.a is .Reg { .. } => {
             // The decoder only names the one of `ST(0)`, which stores it in itself and pops it.
             m.status = .None
-            if m.top == NONE { fail m.refuse("`fstp` with nothing on the x87 stack") }
-            m.pop_top()
+            m.drop_top()?
         },
         "fld" | "fstp" => {
             let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
@@ -2133,7 +2156,7 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     // A `return` without a value says nothing at the end.
     if kind == "" { let _ = m.list.try_pop() }
     let used: Vec<bool> = Vec.filled(m.vars.len() + 1, false)
-    let body: str = m.text(m.list, 1, mut used)
+    let body: str = m.without_dropped(m.text(m.list, 1, mut used))
     // A pointer is only read and written through here, so it is nowhere in the C without its `*` or cast.
     let numbers: Vec<bool> = Vec.filled(m.params.len() + 1, false)
     mark(std.text.replace(std.text.replace(std.text.replace(body, "(char*)param_", ""), "*param_", ""), "#param_", ""), "param_", mut numbers)
@@ -2171,14 +2194,20 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
     graph_of(src, insns, span)
 }
 
+/// The state in which the function at `rva` starts.
+priv fn machine_at(rva: u64, depth: u64) -> Machine {
+    let m: Machine = Machine {
+        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), floats: Map.new(), top: NONE, below: [], status: .None, words: Map.new(), cuts: false, flags: .Other, calls: [], dropped: [], said: [], list: [], vars: [], nest: depth, loops: 0
+        returns: .None, declared: [], rva
+    }
+    for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
+    m
+}
+
 /// Reads the function at `starts[index]`, whose range is `span`.
 priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: Span, mut seen: Map<u64, Option<u64>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
     let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { fail NoFunction { rva: span.start } }
-    let m: Machine = Machine {
-        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), floats: Map.new(), top: NONE, below: [], status: .None, words: Map.new(), cuts: false, flags: .Other, calls: [], said: [], list: [], vars: [], nest: depth, loops: 0
-        returns: .None, declared: [], rva: span.start
-    }
-    for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
+    let m: Machine = machine_at(span.start, depth)
     let insns: Vec<Insn> = []
     let at: u64 = code.start
     while at < code.end {
@@ -2270,5 +2299,17 @@ pub fn analyze_x86(image: view Image, rva: u64, base: u64) -> Function fails { B
         strings: []
         pseudo_c
         disassembly: lines
+    }
+}
+
+test "a call without arguments in 32-bit x86 code whose double or float result is dropped is only a statement" {
+    // No import in the table is like that, so this starts after the prototype was found.
+    for single in [false, true] {
+        let m = machine_at(0x1000, 0)
+        let callee = Callee { casts: [], returns: true, pointer: false, real: !single, single, cleans: false, declared: "" }
+        m.apply(Call { from_rva: 0x1000, to_rva: 0x1060, name: "f", is_import: false }, .Some(callee))?
+        m.drop_top()?
+        m.gives("int", "return 7;")?
+        assert m.result("Max")? == "int Max(void) {\n    f();\n    return 7;\n}\n"
     }
 }

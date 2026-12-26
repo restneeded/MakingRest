@@ -3012,6 +3012,42 @@ test "a call of cos in a 32-bit x86 file with a wrong cleanup or another use of 
     }
 }
 
+test "a call in a 32-bit x86 file whose double or float result fstp st(0) drops is only a statement" {
+    // push [esp + 8]; push [esp + 8]; call 0x1060 or call [0x10002210]; fstp st(0); add esp, 8
+    for call in ["e853000000", "ff1510220010"] {
+        let dropped = "ff742408 ff742408 $call ddd8 83c408"
+        let start = "double cos(double _X);\n\n"
+        // mov eax, 7; ret
+        assert import_c_x86("$dropped b807000000 c3", "msvcrt.dll", "cos")?
+            == "${start}int Max(double param_1) {\n    cos(param_1);\n    return 7;\n}\n"
+        // ret
+        assert import_c_x86("$dropped c3", "msvcrt.dll", "cos")? == "${start}void Max(double param_1) {\n    cos(param_1);\n}\n"
+        // push [esp + 8]; push [esp + 8]; call [0x10002210]; add esp, 8; ret
+        assert import_c_x86("$dropped ff742408 ff742408 ff1510220010 83c408 c3", "msvcrt.dll", "cos")?
+            == "${start}double Max(double param_1) {\n    cos(param_1);\n    double call_2 = cos(param_1);\n    return call_2;\n}\n"
+    }
+    // push [esp + 4]; call [0x10002210]; add esp, 4; fstp st(0); mov eax, 7; ret
+    assert import_c_x86("ff742404 ff1510220010 83c404 ddd8 b807000000 c3", "msvcrt.dll", "cosf")?
+        == "float cosf(float _X);\n\nint Max(float param_1) {\n    cosf(param_1);\n    return 7;\n}\n"
+    // push [esp + 8]; push [esp + 8]; call [0x10002210]; add esp, 8; fld [esp + 4]; fcompi st(1); fstp st(0); jbe 0x1020;
+    // mov eax, 1; ret; 0x1020: xor eax, eax; ret. The branch still reads the result.
+    assert import_c_x86("ff742408 ff742408 ff1510220010 83c408 dd442404 dff1 ddd8 7606 b801000000 c3 33c0 c3", "msvcrt.dll", "cos")?
+        == "double cos(double _X);\n\nint Max(double param_1) {\n    double call_1 = cos(param_1);\n    if (param_1 > call_1) {\n        return 1;\n    }\n    return 0;\n}\n"
+}
+
+test "a dropped result of cos in a 32-bit x86 file that is dropped again or read from eax is refused" {
+    let refused: [(str, str); 2] = [
+        // push [esp + 8]; push [esp + 8]; call [0x10002210]; add esp, 8; fstp st(0); fstp st(0); ret
+        ("ddd8 ddd8 c3", "`fstp` with nothing on the x87 stack at rva 0x1013"),
+        // The same with add eax, 1 for the second fstp
+        ("ddd8 83c001 c3", "arithmetic on an unknown value at rva 0x1013"),
+    ]
+    for r in refused {
+        assert ran(import_x86("ff742408 ff742408 ff1510220010 83c408 ${r.0}", "msvcrt.dll", "cos"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "fld and fstp move the double argument and result of cos in a 32-bit x86 file, by a jump or through its slot" {
     // push ebp; mov ebp, esp; sub esp, 8; fld [ebp + 8]; sub esp, 8; fstp [esp]; call 0x1060 or call [0x10002210];
     // add esp, 8; fstp [ebp - 8]; fld [ebp - 8]; mov esp, ebp; pop ebp; ret
