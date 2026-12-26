@@ -815,6 +815,33 @@ test "code that is only close to iswdigit keeps its number" {
     assert !std.text.contains(f.pseudo_c, "iswdigit")
 }
 
+/// `towlower` of Visual C++ 14.44 as far as it is compared, with the start of `_towlower_l` and without the addresses.
+priv const TOWLOWER: str = "33d2e90000000048895c241066894c240855488bec4883ec50b8ffff0000663bc80f84cf000000488d4de0e8000000004c8b55e833db41bb0001000041817a0ce9fd000075290fb74d10418d4380663bc873560fb6c14c8d050000000041f644400201"
+
+test "wide case routines that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44, each with the start of the function it jumps to
+    let cases: [(str, str, str); 4] = [
+        ("towlower", "wint_t", TOWLOWER),
+        ("towupper", "wint_t", "33d2e90000000048895c241066894c240855488bec4883ec50b8ffff0000663bc80f84cd000000488d4de0e8000000004c8b55e833db41817a0ce9fd0000752a0fb74d10b880000000663bc8735a0fb6c14c8d050000000041f644400202"),
+        ("iswlower", "int", "ba02000000e900000000$ISWCTYPE"),
+        ("iswupper", "int", "ba01000000e900000000$ISWCTYPE"),
+    ]
+    for (name, result, code) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with("$result $name(wint_t _C);")
+        assert std.text.contains(f.pseudo_c, "$name(param_1)")
+    }
+}
+
+test "code that is only close to towlower keeps its number" {
+    // It tests for digits, not for capital letters: test byte ptr [r8 + rax*2 + 2], 4, not 1
+    let f = calling("", std.text.replace(TOWLOWER, "41f644400201", "41f644400204"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "towlower") && !std.text.contains(f.pseudo_c, "towupper")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
