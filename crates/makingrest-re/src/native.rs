@@ -30,8 +30,8 @@ pub(crate) struct Native<'a> {
     names: HashMap<u64, &'a str>,
     /// Where imported IL2CPP and Unreal metadata is kept.
     cache_dir: &'a Path,
-    /// The C# methods of an IL2CPP game or the script functions of an Unreal game, by entry.
-    /// Read when a name is first needed.
+    /// The C# methods of an IL2CPP game, the script functions of an Unreal game or the interface
+    /// methods of a Source module, by entry. Read when a name is first needed.
     managed: OnceCell<HashMap<u64, String>>,
     cancel: &'a dyn Fn() -> bool,
 }
@@ -75,12 +75,44 @@ impl<'a> Native<'a> {
         hex(self.pe.image_base + rva)
     }
 
-    /// The C# method or Unreal function at `entry`, if imported metadata names one.
+    /// The methods of the interfaces a Source module registers, by entry. A function that is also
+    /// in a slot with another name, or with none, is left out: nothing says which of them it is.
+    fn source_names(&self) -> HashMap<u64, String> {
+        let exports = self.pe.exports();
+        if !exports.iter().any(|(name, _)| name == "CreateInterface") {
+            return HashMap::new();
+        }
+        let interfaces = self.tool.interfaces(self.path, self.cancel);
+        let mut names: HashMap<u64, Option<String>> = HashMap::new();
+        for method in interfaces
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|i| i.methods)
+        {
+            let known = names
+                .entry(method.rva)
+                .or_insert_with(|| method.name.clone());
+            if *known != method.name {
+                *known = None;
+            }
+        }
+        // An export has a name of its own.
+        for (_, rva) in exports {
+            names.remove(&u64::from(rva));
+        }
+        let named = names.into_iter();
+        named.filter_map(|(rva, name)| Some((rva, name?))).collect()
+    }
+
+    /// The C# method, Unreal function or Source method at `entry`, if one is known.
     fn managed(&self, entry: u64) -> Option<&str> {
         let read = || {
             let mut names = il2cpp_names(self.cache_dir, self.path);
             if names.is_empty() {
                 names = unreal_names(self.cache_dir, self.path);
+            }
+            if names.is_empty() {
+                names = self.source_names();
             }
             names
         };
@@ -88,8 +120,8 @@ impl<'a> Native<'a> {
         names.get(&entry).map(String::as_str)
     }
 
-    /// The name of the function at `entry`: that in imported metadata, else Ghidra's, else
-    /// RestDecomp's `own`.
+    /// The name of the function at `entry`: that of `managed`, else Ghidra's, else RestDecomp's
+    /// `own`.
     fn name(&self, entry: u64, own: &str) -> String {
         self.managed(entry)
             .or_else(|| self.names.get(&entry).copied())
@@ -97,8 +129,8 @@ impl<'a> Native<'a> {
             .to_string()
     }
 
-    /// `code` with the names in imported metadata in place of `sub_1234`. Literals and
-    /// comments are copied as they are.
+    /// `code` with the names of `managed` in place of `sub_1234`. Literals and comments are
+    /// copied as they are.
     fn with_managed_names(&self, code: &str) -> String {
         let mut out = String::with_capacity(code.len());
         let mut at = 0;

@@ -12,7 +12,7 @@ use makingrest_re::backends::AnalysisTools;
 use makingrest_re::dotnet::DotnetAnalysis;
 use makingrest_re::{AnalysisCounters, GhidraAnalysis};
 use makingrest_static::ghidra::{GhidraSession, GhidraTool, il2cpp_metadata_path};
-use makingrest_static::{PeFile, direct_call_xrefs};
+use makingrest_static::{PeFile, RestDecomp, direct_call_xrefs};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -503,20 +503,15 @@ fn a_path_with_other_letters_and_a_wrong_address_are_handled() {
     assert!(miss(0x500).contains("unmapped but in the module"));
 }
 
-/// Builds the RTTI fixture with the payload's clang, and a function that constructs a `Player`.
-fn build_rtti_fixture(dir: &Path) -> PathBuf {
+/// Builds `code` into a DLL with the payload's clang.
+fn build_dll(dir: &Path, name: &str, code: &str) -> PathBuf {
     let payload = makingrest_payload::Payload::discover().expect("an installed or staged payload");
     let clang = payload
         .payload_dir()
         .join("toolchains/llvm/bin/clang++.exe");
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rtti.cpp");
-    let source = dir.join("construct.cpp");
-    let code = r#"
-inline void *operator new(unsigned long long, void *at) noexcept { return at; }
-extern "C" __declspec(dllexport) void Construct(void *at) { new (at) Player; }
-"#;
-    std::fs::write(&source, format!("#include {fixture:?}\n{code}")).unwrap();
-    let out = dir.join("rtti.dll");
+    let source = dir.join(format!("{name}.cpp"));
+    std::fs::write(&source, code).unwrap();
+    let out = dir.join(format!("{name}.dll"));
     let built = std::process::Command::new(&clang)
         .args(["--target=x86_64-pc-windows-msvc", "-O2", "-frtti"])
         .args(["-fno-exceptions", "-nostdlib", "-shared", "-fuse-ld=lld"])
@@ -528,6 +523,102 @@ extern "C" __declspec(dllexport) void Construct(void *at) { new (at) Player; }
     let errors = String::from_utf8_lossy(&built.stderr);
     assert!(built.status.success(), "{errors}");
     out
+}
+
+/// The RTTI fixture, and a function that constructs a `Player`.
+fn build_rtti_fixture(dir: &Path) -> PathBuf {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rtti.cpp");
+    let code = r#"
+inline void *operator new(unsigned long long, void *at) noexcept { return at; }
+extern "C" __declspec(dllexport) void Construct(void *at) { new (at) Player; }
+"#;
+    build_dll(dir, "rtti", &format!("#include {fixture:?}\n{code}"))
+}
+
+/// A module that registers an `IDataCache` as Source does. Slots 1 and 3 have the same function.
+const SOURCE_MODULE: &str = r#"
+#define EXPORT extern "C" __declspec(dllexport)
+// Called as if it were in another file.
+#define HELPER __attribute__((noinline, weak))
+struct InterfaceReg {
+    void *(*create)();
+    const char *name;
+    InterfaceReg *next;
+};
+InterfaceReg *g_first;
+// Stands for the constructor. One from clang returns the record, and stores through that copy.
+HELPER void Link(InterfaceReg *reg, void *(*create)(), const char *name) {
+    reg->create = create;
+    reg->name = name;
+    reg->next = g_first;
+    g_first = reg;
+}
+
+volatile int g_state;
+// With a call each method has unwind data, which says where it starts.
+HELPER void Touch() { g_state = 1; }
+HELPER int First(void *, int by) { Touch(); return g_state += by; }
+HELPER int Shared(void *, int by) { Touch(); return g_state ^= by; }
+HELPER int Third(void *, int by) { Touch(); return g_state -= by; }
+typedef int (*Method)(void *, int);
+extern const Method g_methods[] = {First, Shared, Third, Shared, 0};
+struct Object { const Method *methods; } g_cache = {g_methods};
+void *CreateCache() { return &g_cache; }
+
+InterfaceReg g_reg;
+EXPORT void Register() { Link(&g_reg, CreateCache, "VDataCache003"); }
+EXPORT void *CreateInterface(const char *) { return g_first->create(); }
+EXPORT int Use(void *at) { return First(at, 3) * Shared(at, 5); }
+extern "C" int __stdcall _DllMainCRTStartup(void *, unsigned long, void *) { return 1; }
+"#;
+
+#[test]
+#[ignore = "needs a built RestDecomp, and clang in the payload"]
+fn source_interfaces_name_methods_and_calls_without_ghidra() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = build_dll(dir.path(), "source", SOURCE_MODULE);
+    let engine = engine();
+    assert!(engine.ghidra().is_none());
+    let exe = engine.tools().restdecomp.clone().unwrap();
+    let tool = RestDecomp::new(exe, Duration::from_secs(5));
+    let interfaces = tool.interfaces(&path, &never).unwrap();
+    assert_eq!(interfaces.len(), 1, "{interfaces:?}");
+    let methods = &interfaces[0].methods;
+    assert_eq!(methods.len(), 4, "{interfaces:?}");
+    let (unique, shared) = (methods[0].rva, methods[1].rva);
+    assert_eq!(methods[3].rva, shared);
+    assert_eq!(methods[1].name.as_deref(), Some("IDataCache::Disconnect"));
+    assert_eq!(methods[3].name.as_deref(), Some("IDataCache::Init"));
+
+    // Only the name of the method with its own function differs from what RestDecomp prints.
+    let call = |rva: u64| format!("sub_{rva:x}(");
+    let caller = tool.locate(&path, "Use", &never).unwrap().rva;
+    let before = tool.function(&path, caller, &never).unwrap().pseudo_c;
+    let ask = |function: &str| {
+        let req = DecompileRequest {
+            path: path.clone(),
+            address: None,
+            function: Some(function.into()),
+            view: "pseudocode".into(),
+            limit: None,
+        };
+        engine.decompile(&req, &never).unwrap()
+    };
+    let out = ask("Use");
+    let after = out["pseudocode"].as_str().unwrap();
+    println!("{after}");
+    assert_eq!(out["source"], "restdecomp");
+    assert_eq!(after, before.replace(&call(unique), "IDataCache::Connect("));
+    assert!(after.contains("IDataCache::Connect("), "{after}");
+    assert!(after.contains(&call(shared)), "{after}");
+
+    let named = ask(&format!("{unique:#x}"));
+    assert_eq!(named["function"], "IDataCache::Connect");
+    let signature = named["signature"].as_str().unwrap();
+    assert!(signature.contains(" IDataCache::Connect("), "{signature}");
+    let unnamed = ask(&format!("{shared:#x}"));
+    assert_eq!(unnamed["function"], format!("sub_{shared:x}"));
+    assert_eq!(engine.counters(), AnalysisCounters::default());
 }
 
 #[test]

@@ -55,6 +55,21 @@ pub struct NativeImportDll {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct NativeMethod {
+    pub rva: u64,
+    /// Such as `IDataCache::SetSize`, when it is known.
+    pub name: Option<String>,
+}
+
+/// An interface that a Source module offers through `CreateInterface`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct NativeInterface {
+    pub name: String,
+    /// In the order of its vtable. Empty when that is not known.
+    pub methods: Vec<NativeMethod>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct NativeString {
     pub rva: u64,
     pub text: String,
@@ -257,6 +272,19 @@ impl RestDecomp {
         }
         let list: List = self.run("imports", &[], binary, &[], cancel)?;
         Ok(list.imports)
+    }
+
+    pub fn interfaces(
+        &self,
+        binary: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> RestDecompResult<Vec<NativeInterface>> {
+        #[derive(Deserialize)]
+        struct List {
+            interfaces: Vec<NativeInterface>,
+        }
+        let list: List = self.run("interfaces", &[], binary, &[], cancel)?;
+        Ok(list.interfaces)
     }
 
     /// Strings of at least `min` characters in the data sections, those that contain `text` if
