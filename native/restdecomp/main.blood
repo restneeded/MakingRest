@@ -11,7 +11,8 @@ priv const USAGE: str = """
       restdecomp interfaces FILE             Source engine interfaces, their create functions and methods
       restdecomp strings FILE [TEXT]         strings in the data sections, or those with TEXT
       restdecomp function FILE AT            one function: listing, calls and pseudocode
-      restdecomp disasm FILE AT LENGTH       instructions, without regard to functions
+      restdecomp disasm FILE AT LENGTH       instructions, without regard to functions. Also reads
+                                             32-bit x86 files, where AT cannot be an imported name
       restdecomp locate FILE AT...           the function or data each address is in
       restdecomp xrefs FILE AT...            what refers to these addresses
       restdecomp find FILE TEXT              names and strings with TEXT, and what refers to them
@@ -168,8 +169,19 @@ priv fn resolve(text: str, exported: [Export], imported: [ImportDll]) -> u64 fai
     fail NoName { name: text.clone() }
 }
 
+/// `disasm`, the one command that also reads 32-bit x86 images. Their import tables are not read.
+priv fn disassemble(bytes: [u8], rest: [str], va: bool) -> str fails { BadImage, NoFunction, NoName, Usage } {
+    let pe = open_code(bytes)?
+    if rest.len() < 2 { fail Usage {} }
+    let imported: Vec<ImportDll> = if is_x86(pe) { [] } else { imports(bytes, pe) }
+    let at: u64 = resolve(rest[0], exports(bytes, pe), imported)?
+    let len: u64 = resolve(rest[1], [], [])?
+    std.json.encode(LineList { instructions: listing(bytes, pe, at, len, if va { pe.header.image_base } else { 0 })? })
+}
+
 /// Runs a command that reads one file.
 priv fn read_file(command: str, bytes: [u8], rest: [str], asked: Request) -> str fails { BadImage, NoFunction, NoName, Usage } {
+    if command == "disasm" { return disassemble(bytes, rest, asked.va)? }
     let pe = open_image(bytes)?
     match command {
         "info" => return std.json.encode(info_of(bytes, pe)),
@@ -208,11 +220,6 @@ priv fn read_file(command: str, bytes: [u8], rest: [str], asked: Request) -> str
             let places: Vec<Place> = []
             for rva in at { places.push(locate(image, rva)) }
             std.json.encode(PlaceList { places })
-        },
-        "disasm" => {
-            if rest.len() < 2 { fail Usage {} }
-            let len: u64 = resolve(rest[1], [], [])?
-            std.json.encode(LineList { instructions: listing(bytes, image.pe, at[0], len, base)? })
         },
         "graph" => {
             if rest.len() < 2 || (rest[1] != "callers" && rest[1] != "callees") { fail Usage {} }

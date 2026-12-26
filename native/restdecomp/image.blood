@@ -7,6 +7,8 @@ namespace restdecomp
 pub const TABLE_CAP: u64 = 65_536
 priv const NAME_CAP: u64 = 4096
 priv const DLL_CAP: u64 = 4096
+/// `IMAGE_FILE_MACHINE_I386`.
+priv const MACHINE_I386: u16 = 0x14C
 /// `IMAGE_FILE_DLL`.
 priv const FILE_DLL: u16 = 0x2000
 priv const DIR_EXCEPTION: u64 = 3
@@ -65,14 +67,22 @@ pub struct Span {
     pub end: u64
 }
 
-/// Parses a PE32+ x64 image. Other machines are refused: the decoder reads x64 only.
+/// Parses a PE32+ x64 image. Other machines are refused: only a listing can be made of x86 code.
 pub fn open_image(bytes: [u8]) -> binfmt.PeFile fails { BadImage } {
-    let .Some(pe) = binfmt.parse_pe(bytes) else { fail BadImage { reason: "not a readable PE image" } }
-    if pe.header.machine != binfmt.PE_MACHINE_AMD64 || !pe.header.pe32_plus {
-        fail BadImage { reason: "not an x64 image" }
-    }
+    let pe = open_code(bytes)?
+    if is_x86(pe) { fail BadImage { reason: "a 32-bit x86 image, which only disasm can read" } }
     pe
 }
+
+/// The same, and 32-bit x86 images too. For `listing` and `exports`, which read both.
+pub fn open_code(bytes: [u8]) -> binfmt.PeFile fails { BadImage } {
+    let .Some(pe) = binfmt.parse_pe(bytes) else { fail BadImage { reason: "not a readable PE image" } }
+    let x64: bool = pe.header.machine == binfmt.PE_MACHINE_AMD64 && pe.header.pe32_plus
+    if !x64 && !is_x86(pe) { fail BadImage { reason: "not an x64 image" } }
+    pe
+}
+
+pub fn is_x86(pe: view binfmt.PeFile) -> bool { pe.header.machine == MACHINE_I386 && !pe.header.pe32_plus }
 
 pub fn is_dll(pe: view binfmt.PeFile) -> bool { (pe.header.characteristics & FILE_DLL) != 0 }
 

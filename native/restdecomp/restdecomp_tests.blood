@@ -168,6 +168,153 @@ priv fn one(bytes: [u8]) -> str {
     i.text(0)
 }
 
+priv fn one_x86(hex: str) -> str {
+    let bytes: Vec<u8> = bytes_of(hex)
+    let i = decode_x86(bytes, 0, 0x1000)
+    if i.len != bytes.len() { return "length ${i.len}" }
+    i.text(0)
+}
+
+/// A 32-bit x86 DLL with one function, exported as `Max`: the larger of two numbers, or of the first
+/// and a global when the second is 0.
+priv fn sample_x86() -> Vec<u8> {
+    let image: Vec<u8> = Vec.filled(0xA00, 0u8)
+    image.put_u16_le(0, 0x5A4D)
+    image.put_u32_le(0x3C, 0x80)
+    image.put_u32_le(0x80, 0x4550)
+    image.put_u16_le(0x84, 0x14C)
+    image.put_u16_le(0x86, 2)
+    // 240 bytes, as in `sample`, so that `section` finds its place.
+    image.put_u16_le(0x94, 240)
+    image.put_u16_le(0x96, 0x2102)
+    let opt: u64 = 0x98
+    image.put_u16_le(opt, 0x10B)
+    image.put_u32_le(opt + 28, 0x1000_0000)
+    image.put_u32_le(opt + 32, 0x1000)
+    image.put_u32_le(opt + 36, 0x200)
+    image.put_u32_le(opt + 56, 0x3000)
+    image.put_u32_le(opt + 60, 0x400)
+    image.put_u32_le(opt + 92, 16)
+    image.put_u32_le(opt + 96, 0x2000)
+    image.put_u32_le(opt + 100, 0x100)
+    section(mut image, 0, ".text", 0x1000, 0x400, 0x200, 0x6000_0020)
+    section(mut image, 1, ".rdata", 0x2000, 0x800, 0x200, 0x4000_0040)
+    put(mut image, 0x1000, bytes_of("55 8bec 8b4508 8b4d0c 85c9 7506 8b0d00210010 3bc1 7d02 8bc1 5d c3"))
+    put_words(mut image, 0x2010, [1, 1, 1, 0x2040, 0x2050, 0x2060])
+    put_words(mut image, 0x2040, [0x1000])
+    put_words(mut image, 0x2050, [0x2070])
+    put(mut image, 0x2070, "Max")
+    image
+}
+
+test "a function of a 32-bit x86 file is listed" {
+    let image = sample_x86()
+    let pe = open_code(image)?
+    assert is_x86(pe)
+    let found = exports(image, pe)
+    assert found.len() == 1 && found[0].name == "Max"
+    let lines = listing(image, pe, found[0].rva, 28, 0)?
+    let want: [(u64, str); 13] = [
+        (0x1000, "push ebp"), (0x1001, "mov ebp, esp"), (0x1003, "mov eax, dword ptr [ebp + 8]"),
+        (0x1006, "mov ecx, dword ptr [ebp + 0xc]"), (0x1009, "test ecx, ecx"), (0x100B, "jne 0x1013"),
+        (0x100D, "mov ecx, dword ptr [0x10002100]"), (0x1013, "cmp eax, ecx"), (0x1015, "jge 0x1019"),
+        (0x1017, "mov eax, ecx"), (0x1019, "pop ebp"), (0x101A, "ret"), (0x101B, "add byte ptr [eax], al"),
+    ]
+    assert lines.len() == want.len()
+    // The last one is padding, cut off by the length that was asked for.
+    for i in 0..12u64 { assert lines[i].rva == want[i].0 && lines[i].text == want[i].1 }
+    assert lines[1].bytes == "8bec"
+    let based = listing(image, pe, 0x100B, 2, pe.header.image_base)?
+    assert based[0].rva == 0x100B && based[0].text == "jne 0x10001013"
+}
+
+test "a 32-bit x86 file is refused by everything but a listing" {
+    let image = sample_x86()
+    let refused: str = match try open_image(image) { .Ok(_) => "", .Err(e) => e.reason.clone() }
+    assert refused == "a 32-bit x86 image, which only disasm can read"
+    let pe = open_code(image)?
+    for rva in [0u64, 0x2000, 0x9000, 0xFFFF_FFFF] { assert (try listing(image, pe, rva, 16, 0)).is_err() }
+    // x86 in a PE32+ header, and ARM.
+    let mixed = sample()
+    mixed.put_u16_le(0x84, 0x14C)
+    assert (try open_code(mixed)).is_err()
+    image.put_u16_le(0x84, 0x1C4)
+    assert (try open_code(image)).is_err()
+}
+
+test "32-bit x86 instructions read as Capstone writes them" {
+    let cases: [(str, str); 64] = [
+        ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
+        ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
+        ("40", "inc eax"),
+        ("4f", "dec edi"),
+        ("6648", "dec ax"),
+        ("a100504000", "mov eax, dword ptr [0x405000]"),
+        ("a200504000", "mov byte ptr [0x405000], al"),
+        ("66a300504000", "mov word ptr [0x405000], ax"),
+        ("8b0485000000f0", "mov eax, dword ptr [eax*4 - 0x10000000]"),
+        ("ff248500204000", "jmp dword ptr [eax*4 + 0x402000]"),
+        ("8b0424", "mov eax, dword ptr [esp]"),
+        ("8d4dfc", "lea ecx, [ebp - 4]"),
+        ("6aff", "push -1"),
+        ("6800504000", "push 0x405000"),
+        ("68ffffffff", "push 0xffffffff"),
+        ("ff1500604000", "call dword ptr [0x406000]"),
+        ("ffd0", "call eax"),
+        ("66ffd0", "call ax"),
+        ("ff7508", "push dword ptr [ebp + 8]"),
+        ("8f4508", "pop dword ptr [ebp + 8]"),
+        ("c21000", "ret 0x10"),
+        ("83e4f0", "and esp, 0xfffffff0"),
+        ("64a100000000", "mov eax, dword ptr fs:[0]"),
+        ("648b0d2c000000", "mov ecx, dword ptr fs:[0x2c]"),
+        ("268b01", "mov eax, dword ptr es:[ecx]"),
+        ("368b4500", "mov eax, dword ptr ss:[ebp]"),
+        ("2e8b01", "mov eax, dword ptr cs:[ecx]"),
+        ("60", "pushal"),
+        ("61", "popal"),
+        ("6660", "pushaw"),
+        ("06", "push es"),
+        ("1f", "pop ds"),
+        ("27", "daa"),
+        ("3f", "aas"),
+        ("6218", "bound ebx, qword ptr [eax]"),
+        ("63c8", "arpl ax, cx"),
+        ("6308", "arpl word ptr [eax], cx"),
+        ("820005", "add byte ptr [eax], 5"),
+        ("c401", "les eax, ptr [ecx]"),
+        ("c501", "lds eax, ptr [ecx]"),
+        ("ce", "into"),
+        ("d405", "aam 5"),
+        ("d6", "salc"),
+        ("678b00", "mov eax, dword ptr [bx + si]"),
+        ("678b4604", "mov eax, dword ptr [bp + 4]"),
+        ("678b0e3412", "mov ecx, dword ptr [0x1234]"),
+        ("678b8a00ff", "mov ecx, dword ptr [bp + si - 0x100]"),
+        ("67a13412", "mov eax, dword ptr [0x1234]"),
+        ("c5f857c0", "vxorps xmm0, xmm0, xmm0"),
+        ("c5fc5801", "vaddps ymm0, ymm0, ymmword ptr [ecx]"),
+        ("c4e279180500504000", "vbroadcastss xmm0, dword ptr [0x405000]"),
+        ("c4e2f1f7c2", "shlx eax, edx, ecx"),
+        ("c4e1f96ec0", "vmovd xmm0, eax"),
+        ("c4c17877", "vzeroupper"),
+        ("f30f1efb", "endbr32"),
+        ("88e1", "mov cl, ah"),
+        ("813dffffffff00000080", "cmp dword ptr [0xffffffff], 0x80000000"),
+        ("f00fb10a", "lock cmpxchg dword ptr [edx], ecx"),
+        ("e8f0ffffff", "call 0xff5"),
+        ("ebfe", "jmp 0x1000"),
+    ]
+    for c in cases { assert one_x86(c.0) == c.1 }
+}
+
+test "32-bit x86 instructions without a name have their length" {
+    // x87 with both address sizes, a far call, and branches with a 66 prefix.
+    for hex in ["dd4508", "d9c0", "67d94604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+        assert one_x86(hex) == "(unknown)"
+    }
+}
+
 test "headers and sections are read" {
     let image = sample()
     let pe = open_image(image)?

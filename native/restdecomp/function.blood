@@ -223,15 +223,18 @@ pub fn read_body(bytes: [u8], pe: view binfmt.PeFile, span: Span) -> Option<Code
     .Some(Code { insns, cases, code })
 }
 
-/// Instructions one after the other from `rva`, without regard to functions.
+/// Instructions one after the other from `rva`, without regard to functions. Also reads 32-bit x86.
 pub fn listing(bytes: [u8], pe: view binfmt.PeFile, rva: u64, len: u64, base: u64) -> Vec<Line> fails { NoFunction } {
     let .Some(code) = code_at(bytes, pe, rva, len) else { fail NoFunction { rva } }
     let out: Vec<Line> = []
     let at: u64 = code.start
     while at < code.end {
-        let i = decode(bytes[..code.end], at, rva + (at - code.start))
+        let here: u64 = rva + (at - code.start)
+        let x86: bool = is_x86(pe)
+        // Addresses wrap at 32 bits there, so `base` goes in before the targets are worked out.
+        let i = if x86 { decode_x86(bytes[..code.end], at, base + here) } else { decode(bytes[..code.end], at, here) }
         let next: u64 = std.num.min(at + i.len, code.end)
-        out.push(Line { rva: i.rva, bytes: std.enc.hex_str(bytes[at..next]), text: i.text(base), note: .None })
+        out.push(Line { rva: here, bytes: std.enc.hex_str(bytes[at..next]), text: i.text(if x86 { 0 } else { base }), note: .None })
         at = next
     }
     out
