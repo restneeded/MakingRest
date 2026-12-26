@@ -122,10 +122,13 @@ other call, and no store through another pointer, as each could change the vtabl
 same block if the function has an exception handler, a direct jump out of it, or a switch without a known table.
 
 A parameter that the function gives such a vtable, right at the address it holds, is a pointer to that class:
-`N::C* param_1`. Offsets from it are still in bytes, as in `(u64)param_1 + 8`. Vtables of two classes, or only
-the one for a base at an offset, give no class.
+`N::C* param_1`. Vtables of two classes, or only the one for a base at an offset, give no class.
 
-Only parameters have pointer types. There are no fields, and variables do not get the types of prototypes. The
+A number that the function reads or writes at a fixed offset from such a pointer is a field, named by its offset:
+`param_1->field_8`. A line before the function has its type: `// i32 N::C::field_8;`. The vtable, vectors, and bytes
+that are used as two different values are no fields. Offsets of those are in bytes, as in `(u64)param_1 + 8`.
+
+Only parameters have pointer types. Only those to a class have fields, and variables do not get the types of prototypes. The
 arguments of other calls come from what the callee reads; for unknown imports and calls through a
 pointer they are the argument registers set since the last call, which can be too many. Names of C++ functions lose their parameter types, and
 templates stay mangled. An object on the stack is one

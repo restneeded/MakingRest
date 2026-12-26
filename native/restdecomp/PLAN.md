@@ -56,7 +56,7 @@ names, types and calls must be found, so they become the parity suite.
    and arguments of known imports have their real types.
 3. **C++ classes.** Started: vtables have the class names of their RTTI, and a virtual call has its target
    if the object got its vtable in the same function, on every path to the call.
-   A parameter that the function gives a vtable is a pointer to its class.
+   A parameter that the function gives a vtable is a pointer to its class, and numbers at fixed offsets from it are fields.
    To do: typed `this` elsewhere, other virtual calls, and prototypes shared by overrides. Replaces `CppClasses`, `CppObjects`, `CppPrototypes` and `NameFunctions`
    (4,662 lines of Java). This needs one pass over the file, so its result is a small file in the
    cache, made on the first request that needs names. Queries that do not need it stay direct.

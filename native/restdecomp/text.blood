@@ -26,6 +26,17 @@ pub struct Local {
     pub signed: bool = false
 }
 
+/// A value at a fixed offset in the objects of a class, as this function uses it.
+pub struct Field {
+    pub class: str
+    pub at: i64
+    pub size: u8
+    pub float: bool
+    pub signed: bool
+    /// Whether all uses of these bytes agree on where the value is and what it is.
+    pub clear: bool
+}
+
 pub struct Speech {
     pub p: Placed
     /// By variable.
@@ -41,6 +52,9 @@ pub struct Speech {
     priv inputs: u64
     /// By variable: the pointer type of a parameter that this function reads or writes through.
     priv pointers: Vec<str>
+    /// By variable: whether that pointer is one to a class.
+    priv objects: Vec<bool>
+    priv fields: Vec<Field>
 }
 
 priv const UNARY: u8 = 14
@@ -318,7 +332,15 @@ pub fn Speech.piece(mut w: Speech, id: u64, top: bool) -> Piece {
             let y = w.piece(w.p.l.ir.find(v.c), false)
             Piece { text: "${within(c, 4)} ? ${within(x, 4)} : ${within(y, 4)}", prec: 3, sign: if x.sign is .Any { y.sign } else if y.sign is .Any || x.sign == y.sign { x.sign } else { .Unsigned } }
         },
-        .Load => { let kind: str = w.type_of(id); let text: str = w.memory(w.p.l.ir.find(v.a), kind); Piece { text, prec: UNARY, sign: w.sign(id) } },
+        .Load => {
+            if w.field_at(w.p.l.ir.find(v.a), id) is .Some(n) {
+                let text: str = w.field_text(w.p.l.ir.find(v.a), n)
+                return Piece { text, sign: if w.fields[n].signed { .Signed } else { .Unsigned } }
+            }
+            let kind: str = w.type_of(id)
+            let text: str = w.memory(w.p.l.ir.find(v.a), kind)
+            Piece { text, prec: UNARY, sign: w.sign(id) }
+        },
         .LoadFrame => {
             let text: str = w.frame_memory(id)
             let n: u64 = w.local_at(v.imm)
@@ -508,8 +530,9 @@ pub fn Speech.statement_text(mut w: Speech, id: u64) -> str {
     match v.op {
         .Store => {
             let of: u64 = w.p.l.ir.find(v.b)
+            let at: u64 = w.p.l.ir.find(v.a)
             let kind: str = w.type_of(of)
-            let to: str = w.memory(w.p.l.ir.find(v.a), kind)
+            let to: str = if w.field_at(at, of) is .Some(n) { w.field_text(at, n) } else { w.memory(at, kind) }
             let p = w.piece(of, true)
             return "$to = ${p.text}"
         },
@@ -626,7 +649,7 @@ priv fn Speech.find_locals(mut w: Speech) {
 
 pub fn speech_of(move p: Placed) -> Speech {
     let n: u64 = p.l.ir.vals.len()
-    let w: Speech = Speech { p, names: Vec.filled(n, ""), votes: [], locals: [], declared: [], moved: [], temps: [], inputs: 0, pointers: Vec.filled(n, "") }
+    let w: Speech = Speech { p, names: Vec.filled(n, ""), votes: [], locals: [], declared: [], moved: [], temps: [], inputs: 0, pointers: Vec.filled(n, ""), objects: Vec.filled(n, false), fields: [] }
     w.vote()
     w.find_locals()
     for id in 0..n {
@@ -636,6 +659,7 @@ pub fn speech_of(move p: Placed) -> Speech {
         if w.parameter(v.imm.to_u64()) is .Some(k) { w.names[own] = "param_$k" } else { w.inputs += 1; w.names[own] = "input_${w.inputs}" }
     }
     w.find_pointers()
+    w.find_fields()
     w
 }
 
@@ -692,8 +716,85 @@ priv fn Speech.find_pointers(mut w: Speech) {
             }
             kind = if kind == "" || kind == found { found } else { "u8*" }
         }
-        if good && kind != "" { w.pointers[own] = if moves { "u8*" } else if classes == 1 { "$class*" } else { kind } }
+        if good && kind != "" {
+            w.objects[own] = !moves && classes == 1
+            w.pointers[own] = if moves { "u8*" } else if classes == 1 { "$class*" } else { kind }
+        }
     }
+}
+
+/// The class pointer that the address `id` starts from, and the constant offset from it.
+priv fn Speech.object_offset(w: Speech, id: u64) -> Option<(u64, i64)> {
+    if w.is_pointer(id) && w.objects[w.p.var_of(id)] { return .Some((id, 0)) }
+    let v = w.p.l.ir.vals[id]
+    if !(v.op is .Add) { return .None }
+    let a: u64 = w.p.l.ir.find(v.a)
+    let k = w.p.l.ir.at(v.b)
+    if !(k.op is .Const) || k.imm <= -0x1_0000 || k.imm >= 0x1_0000 { return .None }
+    if !w.is_pointer(a) || !w.objects[w.p.var_of(a)] { return .None }
+    .Some((a, k.imm))
+}
+
+/// Finds the fields of the classes that parameters point to. Bytes that are used as two different
+/// values give no field, and neither do the vtable, vectors, and what is before the object.
+priv fn Speech.find_fields(mut w: Speech) {
+    for id in 0..w.p.l.ir.vals.len() {
+        let v = w.p.l.ir.vals[id]
+        if w.p.how[id] is .Gone || !(v.op is .Load | .Store) { continue }
+        let .Some((base, at)) = w.object_offset(w.p.l.ir.find(v.a)) else { continue }
+        let class: str = w.pointers[w.p.var_of(base)].clone()
+        let of: u64 = if v.op is .Store { w.p.l.ir.find(v.b) } else { id }
+        let value = w.p.l.ir.vals[of]
+        let signed: bool = w.is_signed(of)
+        let clear: bool = at >= 8 && value.size > 0 && value.size <= 8
+        let known: bool = false
+        for n in 0..w.fields.len() {
+            if w.fields[n].class != class { continue }
+            let start: i64 = w.fields[n].at
+            if start == at && w.fields[n].size == value.size && w.fields[n].float == value.float {
+                known = true
+                // A constant does not show a sign.
+                if !(value.op is .Const) { w.fields[n].signed = signed }
+            } else if start < at + value.size.to_i64() && at < start + w.fields[n].size.to_i64() {
+                w.fields[n].clear = false
+                clear = false
+            }
+        }
+        if !known { w.fields.push(Field { class, at, size: value.size, float: value.float, signed, clear }) }
+    }
+}
+
+/// The field that the address `at` is of, if `value` is what the field holds.
+priv fn Speech.field_at(w: Speech, at: u64, value: u64) -> Option<u64> {
+    if w.p.how[at] is .Var { return .None }
+    let (base, offset) = w.object_offset(at)?
+    let v = w.p.l.ir.vals[value]
+    for n in 0..w.fields.len() {
+        if !w.fields[n].clear || w.fields[n].at != offset || w.fields[n].size != v.size || w.fields[n].float != v.float { continue }
+        if w.fields[n].class == w.pointers[w.p.var_of(base)] { return .Some(n) }
+    }
+    .None
+}
+
+priv fn field_name(at: i64) -> str { "field_${std.text.fmt_hex_u64(at.to_u64(), 1)}" }
+
+/// The field `n` of the object that the address `at` is in.
+priv fn Speech.field_text(mut w: Speech, at: u64, n: u64) -> str {
+    let base: u64 = w.p.l.ir.find(w.p.l.ir.vals[at].a)
+    "${w.name_of(base)}->${field_name(w.fields[n].at)}"
+}
+
+/// The types of the fields that have names, each on a line of its own.
+pub fn Speech.field_types(w: Speech) -> str {
+    let order: Vec<(str, i64, u64)> = []
+    for n in 0..w.fields.len() { if w.fields[n].clear { order.push((w.fields[n].class.clone(), w.fields[n].at, n)) } }
+    order.sort()
+    let all: str = ""
+    for (class, at, n) in order {
+        let kind: str = type_name(w.fields[n].size, w.fields[n].float, w.fields[n].signed)
+        all.push("// $kind ${class[..class.len() - 1]}::${field_name(at)};\n")
+    }
+    all
 }
 
 priv fn Speech.is_pointer(w: Speech, id: u64) -> bool {

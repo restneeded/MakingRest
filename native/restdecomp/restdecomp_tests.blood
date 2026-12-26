@@ -999,9 +999,10 @@ priv const CONSTRUCTOR: [u8; 21] = [
 test "a parameter that gets the vtable of a class is a pointer to that class" {
     let f = analyzed(with_player(CONSTRUCTOR), 0x1160)?
     let want: str = """
+        // i32 game::Player::field_8;
         u64 sub_1160(game::Player* param_1) {
             *(u64*)param_1 = &game::Player::vftable;
-            *(i32*)((u64)param_1 + 8) = 9;
+            param_1->field_8 = 9;
             return (u64)param_1;
         }
         """
@@ -1015,6 +1016,37 @@ test "a parameter that gets an unknown vtable has no class" {
     let c: str = analyzed(image, 0x1160)?.pseudo_c.clone()
     assert c.contains("sub_1160(u8* param_1)") && c.contains("*(u64*)param_1 = data_2688;")
     assert !c.contains("Player")
+}
+
+test "a value at a fixed offset from a class pointer is a field" {
+    let f = analyzed(with_player([
+        0x48, 0x8D, 0x05, 0x21, 0x15, 0, 0,  // lea rax, [rip + 0x1521] (0x2688)
+        0x48, 0x89, 0x01,                    // mov [rcx], rax
+        0x48, 0x89, 0x51, 0x10,              // mov [rcx + 0x10], rdx
+        0x8B, 0x41, 0x08, 0xC3,              // mov eax, [rcx + 8]; ret
+    ]), 0x1160)?
+    let want: str = """
+        // i32 game::Player::field_8;
+        // u64 game::Player::field_10;
+        i32 sub_1160(game::Player* param_1, u64 param_2) {
+            *(u64*)param_1 = &game::Player::vftable;
+            param_1->field_10 = param_2;
+            return param_1->field_8;
+        }
+        """
+    assert f.pseudo_c.trim() == want.trim()
+}
+
+test "bytes used as two values, and an indexed address, are no fields" {
+    let f = analyzed(with_player([
+        0x48, 0x8D, 0x05, 0x21, 0x15, 0, 0,  // lea rax, [rip + 0x1521] (0x2688)
+        0x48, 0x89, 0x01,                    // mov [rcx], rax
+        0xC7, 0x41, 0x08, 9, 0, 0, 0,        // mov dword ptr [rcx + 8], 9
+        0xC6, 0x41, 0x09, 1,                 // mov byte ptr [rcx + 9], 1
+        0x8B, 0x44, 0x91, 0x10, 0xC3,        // mov eax, [rcx + rdx*4 + 0x10]; ret
+    ]), 0x1160)?
+    assert f.pseudo_c.contains("sub_1160(game::Player* param_1") && !f.pseudo_c.contains("field_")
+    assert f.pseudo_c.contains("*(i32*)((u64)param_1 + 8) = 9;") && f.pseudo_c.contains("+ 9) = 1;")
 }
 
 test "RTTI names the vtables of templates and of classes in unnamed namespaces" {
