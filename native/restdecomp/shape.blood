@@ -1,0 +1,747 @@
+/// What is left to find out once every instruction is a value: the arguments of calls, whether
+/// the function returns something, which parts of the stack are variables, and how wide each
+/// variable is.
+namespace restdecomp
+
+/// Appends what `v` is made from.
+pub fn Ir.parts(b: Ir, v: Val, mut out: Vec<u64>) {
+    if v.a != NONE { out.push(b.find(v.a)) }
+    if v.b != NONE { out.push(b.find(v.b)) }
+    if v.c != NONE { out.push(b.find(v.c)) }
+    for n in 0..v.count { out.push(b.find(b.pool[v.list + n])) }
+}
+
+/// The values that ends of blocks use.
+pub fn Lift.ends(l: Lift, block: u64, mut out: Vec<u64>) {
+    let b = l.g.blocks[block]
+    if b.value != NONE { out.push(l.ir.find(b.value)) }
+    if b.float != NONE { out.push(l.ir.find(b.float)) }
+    if b.end is .Switch { let v: u64 = l.g.tables[b.table].index; if v != NONE { out.push(l.ir.find(v)) } }
+}
+
+/// How often each value is used by something that matters.
+pub fn Lift.uses(l: Lift) -> Vec<u64> {
+    let uses: Vec<u64> = Vec.filled(l.ir.vals.len(), 0)
+    let seen: Vec<bool> = Vec.filled(l.ir.vals.len(), false)
+    let work: Vec<u64> = []
+    for id in l.effects { if !seen[id] { seen[id] = true; work.push(id) } }
+    let parts: Vec<u64> = []
+    for b in l.list { l.ends(b, mut parts) }
+    while true {
+        for p in parts {
+            uses[p] += 1
+            if !seen[p] { seen[p] = true; work.push(p) }
+        }
+        parts.clear()
+        let .Some(id) = work.try_pop() else { break }
+        l.ir.parts(l.ir.vals[id], mut parts)
+    }
+    uses
+}
+
+/// Makes conditions on flags that several blocks set into one condition for each of them.
+priv fn Lift.split_flags(mut l: Lift) {
+    let made: Map<str, u64> = Map.new()
+    // A phi of flags, the condition asked of it, and the phi that answers.
+    let todo: Vec<(u64, str, u64)> = []
+    for id in 0..l.ir.vals.len() {
+        let v = l.ir.vals[id]
+        if !(v.op is .Condition) || l.ir.same[id] != id { continue }
+        let from: u64 = l.ir.find(v.a)
+        if !(l.ir.vals[from].op is .Phi) { continue }
+        let cc: str = l.ir.texts[v.text].clone()
+        let to: u64 = l.condition_phi(mut made, mut todo, from, cc)
+        l.ir.same[id] = to
+    }
+    while todo.try_pop() is .Some(next) {
+        let (from, cc, to) = next
+        let v = l.ir.vals[from]
+        let args: Vec<u64> = []
+        for n in 0..v.count {
+            let arg: u64 = l.ir.find(l.ir.pool[v.list + n])
+            if l.ir.vals[arg].op is .Phi { args.push(l.condition_phi(mut made, mut todo, arg, cc)); continue }
+            l.at_end(l.preds[v.block][n])
+            args.push(l.ir.condition(cc, arg))
+        }
+        l.ir.vals[to].list = l.ir.pool.len()
+        l.ir.vals[to].count = args.len()
+        for a in args { l.ir.pool.push(a) }
+    }
+}
+
+priv fn Lift.condition_phi(mut l: Lift, mut made: Map<str, u64>, mut todo: Vec<(u64, str, u64)>, from: u64, cc: str) -> u64 {
+    let key: str = "$from $cc"
+    if made.get_cloned(key) is .Some(id) { return id }
+    let v = l.ir.vals[from]
+    l.ir.move_to(v)
+    let id: u64 = l.ir.make(Val { op: .Phi, size: 1, imm: v.imm })
+    l.ir.phis[v.block].push(id)
+    made.insert(key, id)
+    todo.push((from, cc.clone(), id))
+    id
+}
+
+/// Makes values where `block` ends.
+pub fn Lift.at_end(mut l: Lift, block: u64) {
+    let b = l.g.blocks[block]
+    l.ir.move_to(Val { op: .Undef, block, order: b.last * 2 + 1, epoch: b.epoch })
+}
+
+/// Picks which registers a call passes: what the callee reads, or else what was written for it.
+priv fn Lift.pass_registers(mut l: Lift) {
+    for k in 0..l.sites.len() {
+        let fresh: u32 = l.sites[k].fresh
+        let looked: u32 = l.sites[k].looked
+        let sure: u32 = 0
+        let used: u32 = fresh
+        let spilled: u32 = 0
+        // `f(.., const char*, ...)`, as Visual C++ writes it into the name.
+        let varied: bool = l.ir.texts[l.ir.at(l.sites[k].call).text].ends_with("PEBDZZ")
+        if l.sites[k].reads is .Some(r) {
+            // Registers for arguments without a name count when they were written for this call.
+            spilled = r.spilled
+            sure = r.sure & ~spilled
+            used = sure | ((r.maybe | spilled) & fresh & ~looked)
+        }
+        // A format string says how many more follow it, also those left as they came in.
+        for n in 0..3u64 {
+            let v = l.ir.at(l.sites[k].ints[n])
+            if !(v.op is .Address) || ((used >> n.to_u32()) & 1) == 0 { continue }
+            let text: str = string_at(l.src.bytes, l.src.pe, v.imm.to_u64()) ?? ""
+            let (count, known) = format_arguments(text)
+            for m in n + 1..std.num.min(4u64, n + 1 + count) {
+                if l.ir.at(l.sites[k].ints[m]).op is .Undef { break }
+                used |= 1u32 << m.to_u32()
+            }
+            // The last one with a name is the format.
+            if known && text != "" && (varied || (spilled >> n.to_u32()) & 3 == 2) { l.sites[k].most = n + 1 + count; break }
+        }
+        let args: Vec<u64> = []
+        for n in 0..std.num.min(l.sites[k].most, 4) {
+            // What the last call left in a register is no argument, so what follows was not set
+            // for this call either.
+            if (sure >> n.to_u32()) == 0 && ((used >> n.to_u32()) & 0x10) == 0 && l.ir.at(l.sites[k].ints[n]).op is .Undef { l.sites[k].cut = l.sites[k].reads is .None; break }
+            let int: u32 = 1u32 << n.to_u32()
+            let float: u32 = 0x10u32 << n.to_u32()
+            if (used >> n.to_u32()) & 0x11 == 0 && (used >> n.to_u32()) == 0 { break }
+            let as_float: bool = if (sure & (int | float)) != 0 { (sure & int) == 0 } else { (fresh & float) != 0 && ((fresh & int) == 0 || ((looked & int) != 0 && (looked & float) == 0)) }
+            let v: u64 = if as_float { l.sites[k].floats[n] } else { l.sites[k].ints[n] }
+            if as_float && v != NONE {
+                // Only the scalar that was put there counts.
+                l.ir.move_to(l.ir.vals[l.sites[k].call])
+                let size: u8 = l.float_size(v)
+                if size > 8 && l.any_size(v, 0) {
+                    if l.sites[k].reads is .Some(r) { if (sure & float) != 0 { size = r.float_width(n) } }
+                    if size > 8 && l.ir.at(v).op is .Const { size = 4 }
+                }
+                if size <= 8 { v = l.ir.low(v, size, true) }
+            }
+            if v == NONE { v = l.sites[k].ints[n] }
+            if (sure & int) != 0 && !as_float {
+                if l.sites[k].reads is .Some(r) {
+                    l.ir.move_to(l.ir.vals[l.sites[k].call])
+                    v = l.ir.low(v, std.num.min(r.width(n), l.ir.at(v).size), false)
+                }
+            }
+            // Above a byte or two that were put there, a register holds nothing that is passed.
+            let part = l.ir.at(v)
+            if part.op is .Insert && l.ir.at(part.b).size <= 2 { v = l.ir.find(part.b) }
+            args.push(v)
+        }
+        // Registers above the last used one can still have a bit for the other kind.
+        while args.len() > 0 && ((used >> (args.len() - 1).to_u32()) & 0x11) == 0 { args.truncate(args.len() - 1) }
+        while args.len() > 0 && l.ir.at(args[args.len() - 1]).op is .Undef { args.truncate(args.len() - 1) }
+        l.set_args(l.sites[k].call, args)
+    }
+}
+
+pub fn Lift.set_args(mut l: Lift, call: u64, args: [u64]) {
+    l.ir.vals[call].list = l.ir.pool.len()
+    l.ir.vals[call].count = args.len()
+    for a in args { l.ir.pool.push(a) }
+}
+
+/// Reads and writes at known places of the stack.
+priv fn Lift.name_frame(mut l: Lift) {
+    for id in 0..l.ir.vals.len() {
+        let v = l.ir.vals[id]
+        if l.ir.same[id] != id || !(v.op is .Load | .Store) { continue }
+        let at = l.ir.at(v.a)
+        if !(at.op is .Frame) { continue }
+        l.ir.vals[id].op = if v.op is .Load { .LoadFrame } else { .StoreFrame }
+        l.ir.vals[id].a = NONE
+        l.ir.vals[id].imm = at.imm
+    }
+}
+
+/// Whether a function could mean to return `v`: 0 when nothing gave it a value, 1 when it could
+/// be left over, and 2 when nothing else uses it. With `strict`, a widened copy of a value that
+/// is used counts as left over too.
+priv fn Lift.returned(l: Lift, uses: [u64], floating: [bool], v: u64, strict: bool) -> u64 {
+    let work: Vec<u64> = [l.ir.find(v)]
+    let seen: Vec<u64> = []
+    let best: u64 = 1
+    while work.try_pop() is .Some(id) {
+        if seen.contains(id) { continue }
+        seen.push(id)
+        let w = l.ir.vals[id]
+        match w.op {
+            // The address of its own stack is no use to the caller.
+            .Undef | .Frame => return 0,
+            .Entry => if w.imm == 0 || w.imm == 16 { return 0 },
+            .Phi => for n in 0..w.count { work.push(l.ir.find(l.ir.pool[w.list + n])) },
+            .Call => if floating[id] { return 0 },
+            // A call gives one result, and here that was an integer.
+            .CallFloat => { let call: u64 = l.ir.find(w.a); if uses[call] > 0 && !floating[call] { return 0 } },
+            .Insert if strict => if uses[id] == 0 && (l.ir.at(w.b).op is .Const || uses[l.ir.find(w.b)] == 0) { best = 2 },
+            .Zext => { let from = l.ir.at(w.a); if !(from.op is .CallFloat) && uses[id] == 0 && !(strict && uses[l.ir.find(w.a)] > 0) { best = 2 } },
+            // A register that was cleared to store zeros.
+            .Const if strict && w.size == 16 => {},
+            _ => if is_cookie(l.ir, w) { return 0 } else if uses[id] == 0 { best = 2 },
+        }
+        if seen.len() > 256 { return 1 }
+    }
+    best
+}
+
+/// Decides between an integer, a float and nothing, for the whole function.
+priv fn Lift.pick_return(mut l: Lift) {
+    let ends: Vec<u64> = []
+    for b in l.list { if l.g.blocks[b].end is .Return { ends.push(b) } }
+    let ints: Vec<u64> = []
+    let floats: Vec<u64> = []
+    for b in ends { ints.push(l.g.blocks[b].value); floats.push(l.g.blocks[b].float) }
+    for b in ends { l.g.blocks[b].value = NONE; l.g.blocks[b].float = NONE }
+    let uses = l.uses()
+    // Calls that return a float, so what they leave in `rax` means nothing.
+    let floating: Vec<bool> = Vec.filled(uses.len(), false)
+    for id in 0..uses.len() { if l.ir.vals[id].op is .CallFloat && uses[id] > 0 { let call: u64 = l.ir.find(l.ir.vals[id].a); floating[call] = true } }
+    let int: (u64, u64) = (2, 0)
+    let float: (u64, u64) = (2, 0)
+    let left: bool = false
+    for k in 0..ends.len() {
+        let i: u64 = l.returned(uses, floating, ints[k], false)
+        let f: u64 = l.returned(uses, floating, floats[k], true)
+        if (l.last[ends[k]] & RAX_LEFT) != 0 { left = true }
+        if (l.last[ends[k]] & XMM0_USED) == 0 { f = 3 }
+        int = (std.num.min(int.0, i), std.num.max(int.1, i))
+        float = (std.num.min(float.0, f), std.num.max(float.1, f))
+    }
+    if int.0 > 0 && int.1 == 2 && float.0 > 0 && float.1 >= 2 {
+        // What only helped to compute the float is not a result.
+        for k in 0..ends.len() { l.g.blocks[ends[k]].float = floats[k] }
+        let with: Vec<u64> = l.uses()
+        int = (2, 0)
+        for k in 0..ends.len() {
+            l.g.blocks[ends[k]].float = NONE
+            let i: u64 = l.returned(with, floating, ints[k], true)
+            int = (std.num.min(int.0, i), std.num.max(int.1, i))
+        }
+    }
+    let as_float: bool = (float.0 > 0 && float.1 >= 2 && !(int.0 > 0 && int.1 == 2)) || (float.0 > 0 && float.1 == 3 && !left)
+    if !as_float && int.0 == 0 { return }
+    let size: u8 = 0
+    if !as_float {
+        // What a call returns is passed on whole, unless some other end shows that only a byte or
+        // two of it count.
+        let calls: bool = false
+        for v in ints {
+            let m: (u8, bool) = l.meant(v)
+            size = std.num.max(size, m.0)
+            if m.1 { calls = true }
+        }
+        if calls && !(size is 1 | 2) { size = 8 }
+        if size == 0 { size = 4 }
+    }
+    // The size of a float shows in what was put there. A register that came from a call or the
+    // caller, or that was cleared, fits any.
+    let wide: u8 = 0
+    let scalar: u8 = 0
+    if as_float {
+        for f in floats {
+            let v: u64 = l.ir.find(f)
+            let one: u8 = l.float_size(v)
+            if one <= 8 { scalar = std.num.max(scalar, one) } else if !l.any_size(v, 0) { wide = std.num.max(wide, one) }
+        }
+    }
+    for k in 0..ends.len() {
+        if as_float {
+            let v: u64 = l.ir.find(floats[k])
+            l.at_end(ends[k])
+            l.g.blocks[ends[k]].value = l.ir.low(v, if wide > 0 { wide } else if scalar > 0 { scalar } else { l.float_size(v) }, true)
+        } else {
+            l.at_end(ends[k])
+            l.g.blocks[ends[k]].value = l.ir.low(ints[k], size, false)
+        }
+    }
+}
+
+/// How many bytes of a returned integer the code set on purpose, or 0 for a small constant.
+/// `mov al, 1` leaves the rest of the register as it was. Also whether it may be what a call left.
+priv fn Lift.meant(l: Lift, of: u64) -> (u8, bool) {
+    let work: Vec<u64> = [l.ir.find(of)]
+    let seen: Vec<u64> = []
+    let out: u8 = 0
+    let calls: bool = false
+    while work.try_pop() is .Some(id) {
+        if seen.contains(id) { continue }
+        seen.push(id)
+        if seen.len() > 64 { return (8, calls) }
+        let v = l.ir.vals[id]
+        let own: u8 = match v.op {
+            .Const => if v.imm >= -0x8000_0000 && v.imm <= 0xFFFF_FFFF { 0 } else { 8 },
+            .Insert => l.ir.at(v.b).size,
+            .Zext => l.ir.at(v.a).size,
+            .Call => { calls = true; 0 },
+            .Phi => { for n in 0..v.count { work.push(l.ir.find(l.ir.pool[v.list + n])) }; 0 },
+            _ => v.size,
+        }
+        out = std.num.max(out, own)
+    }
+    (out, calls)
+}
+
+/// Whether a whole vector register says nothing about how much of it is meant.
+priv fn Lift.any_size(l: Lift, of: u64, depth: u64) -> bool {
+    let v = l.ir.at(of)
+    if depth > 8 { return true }
+    match v.op {
+        .CallFloat | .Entry | .Undef => true,
+        .Const => v.imm == 0,
+        .Zext => l.any_size(v.a, depth + 1),
+        .And | .Or | .Xor => (l.ir.at(v.a).op is .Const || l.any_size(v.a, depth + 1)) && (l.ir.at(v.b).op is .Const || l.any_size(v.b, depth + 1)),
+        .Phi => {
+            for n in 0..v.count { let arg: u64 = l.ir.pool[v.list + n]; if !l.any_size(arg, depth + 2) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// How many arguments a format string asks for, and whether all of it was understood.
+priv fn format_arguments(text: str) -> (u64, bool) {
+    let out: u64 = 0
+    let known: bool = true
+    let s: Vec<u8> = std.bytes.of_str(text)
+    let k: u64 = 0
+    while k + 1 < s.len() {
+        k += 1
+        if s[k - 1] != '%' { continue }
+        if s[k] == '%' { k += 1; continue }
+        let more: u64 = 0
+        while k < s.len() && (s[k] is '-' | '+' | '#' | '.' | '*' | 'h' | 'l' | 'L' | 'j' | 'z' | 't' | 'w' | 'I' || (s[k] >= '0' && s[k] <= '9')) {
+            if s[k] == '*' { more += 1 }
+            k += 1
+        }
+        if k < s.len() && s[k] is 'd' | 'i' | 'u' | 'o' | 'x' | 'X' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'a' | 'A' | 'c' | 'C' | 's' | 'S' | 'p' | 'n' { out += more + 1 } else { known = false }
+    }
+    (out, known)
+}
+
+/// How many bytes of a vector register hold a scalar.
+priv fn Lift.float_size(l: Lift, of: u64) -> u8 {
+    let at: u64 = l.ir.find(of)
+    for _ in 0..32u64 {
+        let v = l.ir.vals[at]
+        match v.op {
+            .Zext => return l.ir.at(v.a).size,
+            .Insert => return l.ir.at(v.b).size,
+            .Phi => {
+                let next: u64 = NONE
+                for n in 0..v.count { let arg: u64 = l.ir.find(l.ir.pool[v.list + n]); if arg != at && !(l.ir.vals[arg].op is .Const) { next = arg } }
+                if next == NONE { return 4 }
+                at = next
+            },
+            _ => return if v.size > 16 { 16 } else { v.size },
+        }
+    }
+    4
+}
+
+/// Whether `v` only has to be put back: a register the caller keeps, or the stack cookie.
+priv fn is_saved(ir: view Ir, v: Val) -> bool {
+    if v.op is .Entry { return v.imm is 3 | 5 | 6 | 7 | 12 | 13 | 14 | 15 || (v.imm >= 22 && v.imm < 32) }
+    is_cookie(ir, v)
+}
+
+/// Makes variables of the parts of the stack whose address goes nowhere, and passes the ones
+/// that were written for a call.
+priv fn Lift.promote(mut l: Lift) {
+    let uses = l.uses()
+    let parts: Vec<u64> = []
+    for b in l.list { l.ends(b, mut parts) }
+    for id in l.effects { uses[id] += 1 }
+    // The stack cookie is mixed with the address, which goes nowhere by that.
+    for id in 0..l.ir.vals.len() { if uses[id] > 0 && !is_cookie(l.ir, l.ir.vals[id]) { l.ir.parts(l.ir.vals[id], mut parts) } }
+    // An address that is kept or passed on reaches everything above it, up to the return address.
+    // Past that, the places of the first four arguments and the others are apart.
+    let below: i64 = 0
+    let home: i64 = 0x7FFF_FFFF
+    let above: i64 = 0x7FFF_FFFF
+    for p in parts {
+        let v = l.ir.vals[p]
+        if !(v.op is .Frame) { continue }
+        if v.imm < 0 { below = std.num.min(below, v.imm) } else if v.imm < 0x28 { home = std.num.min(home, v.imm) } else { above = std.num.min(above, v.imm) }
+    }
+
+    let accesses: Vec<(i64, u8)> = []
+    let saved: Vec<i64> = []
+    let events: Vec<Vec<u64>> = Vec.filled(l.g.blocks.len(), [])
+    for id in 0..l.ir.vals.len() {
+        let v = l.ir.vals[id]
+        if l.ir.same[id] != id { continue }
+        if v.op is .Call { events[v.block].push(id) }
+        if !(v.op is .LoadFrame | .StoreFrame) { continue }
+        events[v.block].push(id)
+        accesses.push((v.imm, v.size))
+        if v.op is .StoreFrame { if is_saved(l.ir, l.ir.at(v.b)) { saved.push(v.imm) } }
+    }
+    accesses.sort_by { a, b => a.0.cmp(b.0) }
+    let slot_at: Map<i64, u64> = Map.new()
+    let k: u64 = 0
+    while k < accesses.len() {
+        let (at, size) = accesses[k]
+        let end: i64 = at + size.to_i64()
+        let same: bool = true
+        while k < accesses.len() && accesses[k].0 < end {
+            if accesses[k].0 != at { same = false }
+            size = std.num.max(size, accesses[k].1)
+            end = std.num.max(end, accesses[k].0 + accesses[k].1.to_i64())
+            k += 1
+        }
+        let reached: bool = if at < 0 { end > below && below < 0 } else if at < 0x28 { end > home } else { end > above }
+        if !same || (reached && !saved.contains(at)) { continue }
+        slot_at.insert(at, FIRST_SLOT + l.slots.len())
+        l.slots.push(Slot { at, size })
+    }
+
+    let site_of: Map<u64, u64> = Map.new()
+    for n in 0..l.sites.len() { site_of.insert(l.sites[n].call, n) }
+    // Slots written since the last call, at the end of each block.
+    let written: Vec<Option<Vec<i64>>> = Vec.filled(l.g.blocks.len(), .None)
+    let order: Vec<u64> = l.list.clone()
+    for b in order {
+        let fresh: Vec<i64> = []
+        let any: bool = false
+        for p in l.preds[b] {
+            let .Some(w) = written[p].clone() else { continue }
+            if any { fresh.retain { at => w.contains(at) } } else { fresh = move w }
+            any = true
+        }
+        let here: Vec<u64> = std.mem.take(mut events[b])
+        for id in here {
+            let v = l.ir.vals[id]
+            l.ir.move_to(v)
+            if v.op is .Call {
+                if site_of.get_cloned(id) is .Some(n) { l.pass_stack(slot_at, fresh, n, b) }
+                fresh.clear()
+                continue
+            }
+            let .Some(slot) = slot_at.get_cloned(v.imm) else { continue }
+            let size: u8 = l.slots[slot - FIRST_SLOT].size
+            if v.op is .LoadFrame {
+                let all: u64 = l.read(b, slot)
+                l.ir.same[id] = l.ir.low(all, v.size, v.float)
+                continue
+            }
+            let all: u64 = l.ir.find(v.b)
+            if v.size < size { let old: u64 = l.read(b, slot); all = l.ir.insert(old, all, size) }
+            l.set(b, slot, all)
+            if !fresh.contains(v.imm) { fresh.push(v.imm) }
+            l.ir.vals[id].op = .Undef
+        }
+        written[b] = .Some(fresh)
+    }
+    l.fill()
+    // Below the arguments, the stack holds nothing yet when the function starts.
+    let back: u64 = l.ir.text("_ReturnAddress()")
+    for id in 0..l.ir.vals.len() {
+        let v = l.ir.vals[id]
+        if !(v.op is .Entry) || v.imm < FIRST_SLOT.to_i64() { continue }
+        let at: i64 = l.slots[(v.imm - FIRST_SLOT.to_i64()).to_u64()].at
+        if at == 0 && v.size == 8 { l.ir.vals[id].op = .Name; l.ir.vals[id].text = back }
+        else if at < 0x28 { l.ir.vals[id].op = .Undef }
+    }
+    let kept: Vec<u64> = []
+    for id in l.effects { if !(l.ir.vals[id].op is .Undef) { kept.push(id) } }
+    l.effects = move kept
+}
+
+/// The fifth argument and those after it are on the stack.
+priv fn Lift.pass_stack(mut l: Lift, slot_at: view Map<i64, u64>, fresh: view Vec<i64>, site: u64, b: u64) {
+    let .Some(height) = l.sites[site].height else { return }
+    let call: u64 = l.sites[site].call
+    let more: Vec<u64> = []
+    let at: i64 = height + 0x20
+    while fresh.contains(at) && 4 + more.len() < l.sites[site].most {
+        let .Some(slot) = slot_at.get_cloned(at) else { break }
+        more.push(l.read(b, slot))
+        at += 8
+    }
+    if more.len() == 0 || l.sites[site].cut { return }
+    let v = l.ir.vals[call]
+    l.sites[site].in_regs = v.count
+    let args: Vec<u64> = []
+    for n in 0..4u64 { args.push(if n < v.count { l.ir.pool[v.list + n] } else { l.sites[site].ints[n] }) }
+    // Those in registers come first, so all of these were given a value.
+    for n in v.count..4u64 { if l.ir.at(args[n]).op is .Undef && l.sites[site].floats[n] == NONE { return } }
+    for m in more { args.push(m) }
+    l.set_args(call, args)
+}
+
+/// Takes back registers that were only saved where an argument could be.
+priv fn Lift.trim_stack(mut l: Lift) {
+    for k in 0..l.sites.len() {
+        let v = l.ir.vals[l.sites[k].call]
+        if v.count <= 4 { continue }
+        let count: u64 = 4
+        while count < v.count {
+            let arg = l.ir.at(l.ir.pool[v.list + count])
+            if is_saved(l.ir, arg) || arg.op is .Undef { break }
+            count += 1
+        }
+        l.ir.vals[l.sites[k].call].count = if count == 4 { l.sites[k].in_regs } else { count }
+    }
+}
+
+/// Shrinks variables to the bytes that are used. Registers are always read whole, so without this
+/// everything would be 64 bits wide.
+priv fn Lift.narrow(mut l: Lift) {
+    let uses = l.uses()
+    for id in l.effects { uses[id] += 1 }
+    let n: u64 = l.ir.vals.len()
+    let need: Vec<u8> = Vec.filled(n, 0)
+    let whole: Vec<bool> = Vec.filled(n, false)
+    let parts: Vec<u64> = []
+    for b in l.list { l.ends(b, mut parts) }
+    for p in parts { need[p] = l.ir.vals[p].size; whole[p] = true }
+    let phis: Vec<u64> = []
+    // Of the old value under an `Insert`, only what is used above the new bytes counts.
+    let inserts: Vec<u64> = []
+    for id in 0..n {
+        if uses[id] == 0 { continue }
+        let v = l.ir.vals[id]
+        if v.op is .Phi { phis.push(id); continue }
+        if v.op is .Insert { need[l.ir.find(v.b)] = l.ir.at(v.b).size; whole[l.ir.find(v.b)] = true; inserts.push(id); continue }
+        parts.clear()
+        l.ir.parts(v, mut parts)
+        if v.op is .Shl | .Shr | .Sar && l.ir.at(v.b).op is .Insert {
+            // Only the low byte says how far.
+            parts.clear()
+            parts.push(l.ir.find(v.a))
+            need[l.ir.find(v.b)] = std.num.max(need[l.ir.find(v.b)], 1)
+        }
+        for p in parts {
+            need[p] = std.num.max(need[p], if v.op is .Low { v.size } else { l.ir.vals[p].size })
+            if !(v.op is .Low && v.float) { whole[p] = true }
+        }
+    }
+    let changed: bool = true
+    while changed {
+        changed = false
+        for id in phis {
+            let v = l.ir.vals[id]
+            for k in 0..v.count {
+                let arg: u64 = l.ir.find(l.ir.pool[v.list + k])
+                if need[arg] < need[id] { need[arg] = need[id]; changed = true }
+                if whole[id] && !whole[arg] { whole[arg] = true; changed = true }
+            }
+        }
+        for id in inserts {
+            let v = l.ir.vals[id]
+            let old: u64 = l.ir.find(v.a)
+            if need[id] <= l.ir.at(v.b).size { continue }
+            if need[old] < need[id] { need[old] = need[id]; changed = true }
+            if !whole[old] { whole[old] = true; changed = true }
+        }
+    }
+    let less: Vec<u64> = []
+    for id in inserts {
+        let v = l.ir.vals[id]
+        if need[id] <= l.ir.at(v.b).size && need[id] > 0 { l.ir.move_to(v); l.ir.vals[id].a = l.ir.undef(v.size) }
+    }
+    for id in 0..n {
+        let v = l.ir.vals[id]
+        if uses[id] == 0 || need[id] == 0 || need[id] >= v.size || !(v.op is .Phi | .Entry | .Call) { continue }
+        l.ir.vals[id].size = need[id]
+        l.ir.vals[id].float = !whole[id] && need[id] is 4 | 8
+        if v.op is .Phi { less.push(id) }
+    }
+    for id in less {
+        let v = l.ir.vals[id]
+        for k in 0..v.count {
+            l.at_end(l.preds[v.block][k])
+            l.ir.pool[v.list + k] = l.ir.low(l.ir.pool[v.list + k], v.size, v.float)
+        }
+    }
+
+    // A variable that is only given 32-bit values is one too.
+    let half: Vec<bool> = Vec.filled(l.ir.vals.len(), false)
+    for id in phis { if l.ir.vals[id].size == 8 && !l.ir.vals[id].float { half[id] = true } }
+    changed = true
+    while changed {
+        changed = false
+        for id in phis {
+            if !half[id] { continue }
+            let v = l.ir.vals[id]
+            for k in 0..v.count {
+                let at: u64 = l.ir.find(l.ir.pool[v.list + k])
+                let arg = l.ir.vals[at]
+                let fits: bool = match arg.op {
+                    .Undef => true,
+                    .Const => arg.imm >= 0 && arg.imm <= 0xFFFF_FFFF,
+                    .Zext => l.ir.at(arg.a).size <= 4,
+                    .Phi => half[at],
+                    _ => false,
+                }
+                if !fits { half[id] = false; changed = true; break }
+            }
+        }
+    }
+    let made: Vec<(u64, u64)> = []
+    for id in phis {
+        if !half[id] { continue }
+        let v = l.ir.vals[id]
+        l.ir.move_to(v)
+        let small: u64 = l.ir.make(Val { size: 4, ..v })
+        l.ir.phis[v.block].push(small)
+        l.ir.same[id] = l.ir.zext(small, 8)
+        made.push((id, small))
+    }
+    for (id, small) in made {
+        let v = l.ir.vals[id]
+        let args: Vec<u64> = []
+        for k in 0..v.count {
+            l.at_end(l.preds[v.block][k])
+            args.push(l.ir.low(l.ir.pool[v.list + k], 4, false))
+        }
+        l.ir.vals[small].list = l.ir.pool.len()
+        for a in args { l.ir.pool.push(a) }
+    }
+}
+
+/// Finds how long the results of calls in `xmm0` are, from what reads them.
+priv fn Lift.size_results(mut l: Lift) {
+    let uses = l.uses()
+    let need: Vec<u8> = Vec.filled(uses.len(), 0)
+    let parts: Vec<u64> = []
+    for id in 0..uses.len() {
+        let v = l.ir.vals[id]
+        // A phi or a return only hands it on.
+        if l.ir.same[id] != id || uses[id] == 0 || v.op is .Phi { continue }
+        parts.clear()
+        l.ir.parts(v, mut parts)
+        for p in parts { if l.ir.vals[p].op is .CallFloat { need[p] = std.num.max(need[p], if v.op is .Low { v.size } else { 16 }) } }
+    }
+    for id in l.effects {
+        parts.clear()
+        l.ir.parts(l.ir.vals[id], mut parts)
+        for p in parts { if l.ir.vals[p].op is .CallFloat { need[p] = std.num.max(need[p], if l.ir.vals[id].op is .Low { l.ir.vals[id].size } else { 16 }) } }
+    }
+    // Where nothing reads a result, other calls of the same function show it.
+    for id in 0..uses.len() {
+        let v = l.ir.vals[id]
+        if !(v.op is .CallFloat) || need[id] != 0 || l.ir.same[id] != id || uses[id] == 0 { continue }
+        let to: u64 = l.ir.at(v.a).text
+        if l.ir.texts[to] == "" { continue }
+        for k in 0..uses.len() {
+            let w = l.ir.vals[k]
+            if w.op is .CallFloat && need[k] > 0 && l.ir.texts[l.ir.at(w.a).text] == l.ir.texts[to] { need[id] = std.num.max(need[id], need[k]) }
+        }
+    }
+    for id in 0..uses.len() {
+        if need[id] == 0 || need[id] > 8 { continue }
+        l.ir.vals[id].size = std.num.max(need[id], 4)
+        l.ir.vals[id].float = true
+    }
+}
+
+/// Where a register of either kind holds an argument, only one of the two is a parameter: the one
+/// that the function works with, and not the one that it only leaves in place for a call.
+priv fn Lift.pick_parameters(mut l: Lift) {
+    let uses = l.uses()
+    for id in l.effects { uses[id] += 1 }
+    let ints: [u64; 4] = [NONE, NONE, NONE, NONE]
+    let floats: [u64; 4] = [NONE, NONE, NONE, NONE]
+    for id in 0..uses.len() {
+        let v = l.ir.vals[id]
+        if l.ir.same[id] != id || uses[id] == 0 || !(v.op is .Entry) { continue }
+        match v.imm {
+            1 => ints[0] = id, 2 => ints[1] = id, 8 => ints[2] = id, 9 => ints[3] = id,
+            16 => floats[0] = id, 17 => floats[1] = id, 18 => floats[2] = id, 19 => floats[3] = id,
+            _ => {},
+        }
+    }
+    let both: bool = false
+    for n in 0..4u64 { if ints[n] != NONE && floats[n] != NONE { both = true } }
+    if !both { return }
+    let real: Vec<bool> = Vec.filled(uses.len(), false)
+    let parts: Vec<u64> = []
+    for b in l.list { l.ends(b, mut parts) }
+    for id in 0..uses.len() {
+        let v = l.ir.vals[id]
+        if l.ir.same[id] == id && uses[id] > 0 && !(v.op is .Call | .Low | .Zext | .Bits) { l.ir.parts(v, mut parts) }
+    }
+    for p in parts {
+        let at: u64 = p
+        while l.ir.vals[at].op is .Low | .Zext | .Bits { at = l.ir.find(l.ir.vals[at].a) }
+        real[at] = true
+    }
+    for n in 0..4u64 {
+        if ints[n] == NONE || floats[n] == NONE || real[ints[n]] == real[floats[n]] { continue }
+        l.ir.vals[if real[ints[n]] { floats[n] } else { ints[n] }].op = .Undef
+    }
+}
+
+/// Calls whose result is only used as a float.
+priv fn Lift.float_results(mut l: Lift) {
+    let uses = l.uses()
+    for id in 0..l.ir.vals.len() {
+        let v = l.ir.vals[id]
+        if !(v.op is .CallFloat) || uses[id] == 0 { continue }
+        let call: u64 = l.ir.find(v.a)
+        // The result itself is one use of the call.
+        if uses[call] > 1 { continue }
+        l.ir.vals[call].size = v.size
+        l.ir.vals[call].float = v.float
+        l.ir.same[id] = call
+    }
+}
+
+/// Counts stores and calls again, now that those of variables are gone.
+priv fn Lift.count_changes(mut l: Lift) {
+    let left: Vec<Vec<u64>> = []
+    for b in l.g.blocks { left.push(Vec.filled(b.epoch + 1, 0)) }
+    for id in l.effects {
+        let v = l.ir.vals[id]
+        if v.epoch + 1 < left[v.block].len() { left[v.block][v.epoch + 1] += 1 }
+    }
+    for b in 0..left.len() {
+        for n in 1..left[b].len() { left[b][n] += left[b][n - 1] }
+        l.g.blocks[b].epoch = left[b][left[b].len() - 1]
+    }
+    for id in 0..l.ir.vals.len() {
+        let v = l.ir.vals[id]
+        if v.epoch < left[v.block].len() { l.ir.vals[id].epoch = left[v.block][v.epoch] }
+    }
+}
+
+pub fn shape(mut l: Lift) {
+    l.split_flags()
+    l.ir.settle()
+    l.name_frame()
+    l.size_results()
+    l.ir.settle()
+    l.pass_registers()
+    l.pick_return()
+    l.promote()
+    l.ir.settle()
+    l.trim_stack()
+    l.name_frame()
+    l.pick_parameters()
+    l.ir.settle()
+    l.narrow()
+    l.ir.settle()
+    l.float_results()
+    l.count_changes()
+}

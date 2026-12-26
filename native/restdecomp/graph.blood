@@ -1,0 +1,547 @@
+/// The blocks of one function, and what each branch, jump and switch leads to.
+namespace restdecomp
+
+/// What the lifter reads besides the instructions.
+pub struct Source {
+    pub bytes: [u8]
+    pub pe: view binfmt.PeFile
+    pub names: view Names
+}
+
+@derive(Copy, Eq)
+pub enum End {
+    /// Goes to its only successor.
+    Goto
+    /// Goes to its first successor when `value` is true, else to its second.
+    Branch
+    Switch
+    Return
+    /// Does not go on.
+    Stop
+}
+
+@derive(Copy)
+pub struct Block {
+    /// Its instructions, by number.
+    pub first: u64 = 0
+    pub last: u64 = 0
+    /// The function a jump out of this one leaves to.
+    pub tail: u64 = NONE
+    pub end: End = .Stop
+    /// The condition of a branch, the value of a switch, or a returned integer.
+    pub value: u64 = NONE
+    /// A returned float.
+    pub float: u64 = NONE
+    /// Its switch in `Cfg.tables`.
+    pub table: u64 = NONE
+    /// Stores and calls in it.
+    pub epoch: u64 = 0
+}
+
+/// One switch. A sparse one maps its value through `map` before it picks from `to`.
+pub struct Table {
+    pub to: Vec<u64>
+    pub map: Vec<u8>
+    /// Where it is, and the byte table or `NONE`.
+    pub at: u64
+    pub map_at: u64
+    /// The value it is read with.
+    pub index: u64
+    /// Where values outside the table go, when the check for them was found.
+    pub other: u64
+}
+
+pub struct Cfg {
+    pub blocks: Vec<Block>
+    pub succs: Vec<Vec<u64>>
+    pub tables: Vec<Table>
+}
+
+/// The table behind the jump at instruction `k`: where it is, and its byte table or `NONE`.
+priv fn table_before(insns: [Insn], tables: [(u64, u8)], k: u64) -> (u64, u64) {
+    let table: u64 = NONE
+    let map: u64 = NONE
+    let at: u64 = k
+    let left: u64 = 24
+    while at > 0 && left > 0 && table == NONE || (at > 0 && left > 0 && map == NONE) {
+        at -= 1
+        left -= 1
+        let ends: bool = match insns[at].flow { .Next | .Branch { .. } => false, _ => true }
+        if ends { break }
+        let .Mem(m) = insns[at].b else { continue }
+        if m.base == NO_REG || m.index == NO_REG || m.disp <= 0 { continue }
+        let listed: bool = false
+        for t in tables { if t.0 == m.disp.to_u64() && t.1 == m.scale { listed = true } }
+        if !listed { continue }
+        if m.scale == 4 && table == NONE { table = m.disp.to_u64() }
+        if m.scale == 1 && map == NONE { map = m.disp.to_u64() }
+    }
+    (table, map)
+}
+
+pub fn graph_of(src: view Source, insns: [Insn], span: Span) -> Cfg {
+    let at_rva: Map<u64, u64> = Map.with_capacity(insns.len())
+    for k in 0..insns.len() { at_rva.insert(insns[k].rva, k) }
+    let starts: Vec<bool> = Vec.filled(insns.len() + 1, false)
+    starts[0] = true
+    // Whether something jumps back to the first instruction.
+    let again: bool = false
+    let known = switch_tables(src.bytes, src.pe, insns)
+    let start: u64 = offset_of(src.pe, span.start) ?? 0
+    // The instruction each switch jumps at, and the instructions its table names.
+    let jumps: Map<u64, u64> = Map.new()
+    let tables: Vec<Table> = []
+    for k in 0..insns.len() {
+        let i = insns[k]
+        match i.flow {
+            .Next | .Call { .. } | .CallIndirect => continue,
+            .Branch { target } | .Jump { target } => if at_rva.get_cloned(target) is .Some(to) { starts[to] = true; if to == 0 { again = true } },
+            .JumpIndirect => if is_switch(src.bytes, start + (i.rva - span.start), i) {
+                let (table, map) = table_before(insns, known, k)
+                if table != NONE {
+                    let t: Table = Table { to: [], map: [], at: table, map_at: map, index: NONE, other: NONE }
+                    let stop: u64 = table + 4096
+                    let map_stop: u64 = if map == NONE { 0 } else { map + 1024 }
+                    for other in known {
+                        if other.0 > table { stop = std.num.min(stop, other.0) }
+                        if map != NONE && other.0 > map { map_stop = std.num.min(map_stop, other.0) }
+                    }
+                    let at: u64 = table
+                    while at + 4 <= stop {
+                        let to = at_rva.get_cloned(u32_at(src.bytes, src.pe, at) ?? 0)
+                        let .Some(insn) = to else { break }
+                        starts[insn] = true
+                        if insn == 0 { again = true }
+                        t.to.push(insn)
+                        at += 4
+                    }
+                    if map != NONE {
+                        if offset_of(src.pe, map) is .Some(from) {
+                            let n: u64 = 0
+                            while map + n < map_stop && from + n < src.bytes.len() && src.bytes[from + n].to_u64() < t.to.len() {
+                                t.map.push(src.bytes[from + n])
+                                n += 1
+                            }
+                        }
+                    }
+                    if t.to.len() > 0 { jumps.insert(k, tables.len()); tables.push(move t) }
+                }
+            },
+            _ => {},
+        }
+        starts[k + 1] = true
+    }
+
+    let g: Cfg = Cfg { blocks: [], succs: [], tables: [] }
+    let block_of: Vec<u64> = Vec.filled(insns.len(), NONE)
+    // Nothing leads to block 0, so what it starts with is what the function starts with.
+    if again { g.blocks.push(Block { end: .Goto }); g.succs.push([1]) }
+    for k in 0..insns.len() {
+        if starts[k] { g.blocks.push(Block { first: k, last: k }); g.succs.push([]) }
+        block_of[k] = g.blocks.len() - 1
+        g.blocks[block_of[k]].last = k + 1
+    }
+    let count: u64 = g.blocks.len()
+    for b in 0..count {
+        if g.blocks[b].last == 0 { continue }
+        let k: u64 = g.blocks[b].last - 1
+        let i = insns[k]
+        let next: u64 = if b + 1 < count { b + 1 } else { NONE }
+        match i.flow {
+            .Next | .Call { .. } | .CallIndirect => if next != NONE { g.blocks[b].end = .Goto; g.succs[b].push(next) },
+            .Jump { target } => if at_rva.get_cloned(target) is .Some(to) {
+                g.blocks[b].end = .Goto
+                g.succs[b].push(block_of[to])
+            } else {
+                g.blocks[b].end = .Return
+                g.blocks[b].tail = target
+            },
+            .Branch { target } => {
+                g.blocks[b].end = .Branch
+                if at_rva.get_cloned(target) is .Some(to) {
+                    g.succs[b].push(block_of[to])
+                } else {
+                    // A branch out of the function is a call that does not come back here.
+                    g.succs[b].push(g.blocks.len())
+                    g.blocks.push(Block { first: k + 1, last: k + 1, end: .Return, tail: target })
+                    g.succs.push([])
+                }
+                if next == NONE {
+                    g.succs[b].push(g.blocks.len())
+                    g.blocks.push(Block { first: k + 1, last: k + 1 })
+                    g.succs.push([])
+                } else if g.succs[b][0] == next { g.blocks[b].end = .Goto } else { g.succs[b].push(next) }
+            },
+            .JumpIndirect => if jumps.get_cloned(k) is .Some(at) {
+                g.blocks[b].end = .Switch
+                g.blocks[b].table = at
+                let to: Vec<u64> = []
+                for n in 0..tables[at].to.len() {
+                    let block: u64 = block_of[tables[at].to[n]]
+                    tables[at].to[n] = block
+                    if !to.contains(block) { to.push(block) }
+                }
+                g.succs[b] = move to
+            } else { g.blocks[b].end = .Return },
+            .Return => g.blocks[b].end = .Return,
+            .Trap => {},
+        }
+    }
+    g.tables = move tables
+    g
+}
+
+/// The argument registers a function reads before it writes them: bits 0 to 3 for `rcx`, `rdx`,
+/// `r8` and `r9`, and bits 4 to 7 for `xmm0` to `xmm3`.
+@derive(Copy)
+pub struct Reads {
+    pub sure: u32 = 0
+    /// Registers that are still untouched where the reading stops, so they can be passed on.
+    pub maybe: u32 = 0xFF
+    /// Of `rcx`, `rdx`, `r8` and `r9`, those read beyond their first byte, two bytes and four.
+    pub over: [u32; 3] = [0xF, 0xF, 0xF]
+    /// Of `xmm0` to `xmm3`, those read beyond their first four bytes and eight.
+    pub above: [u32; 2] = [0xF, 0xF]
+    /// Registers up to `r9` that are only put in the caller's room for them, as a function with
+    /// any number of arguments does with those it has no names for.
+    pub spilled: u32 = 0
+    /// Registers of which more than the lowest byte is surely read.
+    pub wide: u32 = 0
+}
+
+/// The bytes that are read of integer argument `n`.
+pub fn Reads.width(r: Reads, n: u64) -> u8 {
+    let bit: u32 = 1u32 << n.to_u32()
+    if (r.over[2] & bit) != 0 { 8 } else if (r.over[1] & bit) != 0 { 4 } else if (r.over[0] & bit) != 0 { 2 } else { 1 }
+}
+
+/// The bytes that are read of vector argument `n`.
+pub fn Reads.float_width(r: Reads, n: u64) -> u8 {
+    let bit: u32 = 1u32 << n.to_u32()
+    if (r.above[1] & bit) != 0 { 16 } else if (r.above[0] & bit) != 0 { 8 } else { 4 }
+}
+
+/// How much of a vector register `i` reads.
+priv fn scalar_size(i: Insn) -> u8 {
+    let name: str = i.name.clone()
+    if name is "movd" | "vmovd" | "cvtss2sd" | "cvtss2si" | "cvttss2si" { return 4 }
+    if name is "movq" | "vmovq" | "cvtsd2ss" | "cvtsd2si" | "cvttsd2si" | "movlps" | "movlpd" { return 8 }
+    if name.starts_with("vf") || name.starts_with("pack") || name.starts_with("vpack") { return 16 }
+    if name.ends_with("ss") { 4 } else if name.ends_with("sd") { 8 } else { 16 }
+}
+
+pub fn argument_bits(num: u8, size: u8) -> u32 {
+    if size >= XMM { return if num < 4 { 0x10u32 << num.to_u32() } else { 0 } }
+    match num { 1 => 1, 2 => 2, 8 => 4, 9 => 8, _ => 0 }
+}
+
+/// Whether `i` leaves nothing of what its first operand held.
+priv fn overwrites(i: Insn) -> bool {
+    let .Reg { size, .. } = i.a else { return false }
+    let name: str = i.name.clone()
+    if size < 4 { return false }
+    if i.a == i.b && name is "xor" | "sub" | "xorps" | "xorpd" | "pxor" | "pcmpeqd" { return true }
+    if name == "movss" || name == "movsd" || name == "movlpd" || name == "movlps" || name == "movhpd" || name == "movhps" {
+        return (name is "movss" | "movsd") && i.b is .Mem(_)
+    }
+    if name.starts_with("mov") || name.starts_with("pmov") || name.starts_with("cvt") || name.starts_with("vmov") { return true }
+    if name == "imul" { return i.c is .Imm { .. } }
+    if name.starts_with("sqrt") || name.starts_with("pextr") || name.starts_with("pabs") { return true }
+    if name.starts_with("v") && !name.starts_with("vf") { return true }
+    name is "lea" | "pop" | "pshufd" | "pshuflw" | "pshufhw" | "popcnt" | "tzcnt" | "lzcnt" | "lddqu" | "rorx" | "shlx" | "shrx" | "sarx"
+        | "andn" | "bextr" | "blsr" | "blsi" | "blsmsk" | "bzhi" | "pext" | "pdep" | "mulx" | "roundps" | "roundpd" | "roundss" | "roundsd"
+        | "rcpps" | "rsqrtps" | "rcpss" | "rsqrtss" | "aesimc" | "aeskeygenassist" | "extractps"
+}
+
+/// Whether `i` gives the low bytes of a register a value and leaves the rest.
+priv fn fills_low(i: Insn) -> bool {
+    let .Reg { size, high, .. } = i.a else { return false }
+    size < 4 && !high && (i.name == "mov" || i.name.starts_with("set"))
+}
+
+/// The argument that `i` puts in the caller's room for it, where `frame` has the address of the
+/// return address.
+priv fn homed(i: Insn, frame: u8) -> u32 {
+    let .Mem(m) = i.a else { return 0 }
+    let .Reg { num, size, .. } = i.b else { return 0 }
+    if i.name != "mov" || size != 8 || m.base != frame || m.index != NO_REG { return 0 }
+    let bit: u32 = argument_bits(num, size)
+    if bit != 0 && m.disp == (match num { 1 => 8, 2 => 0x10, 8 => 0x18, _ => 0x20 }) { bit } else { 0 }
+}
+
+priv fn operand_bits(o: Operand) -> u32 {
+    match o {
+        .Reg { num, size, .. } => argument_bits(num, size),
+        .Mem(m) => {
+            let bits: u32 = 0
+            if m.base != NO_REG { bits |= argument_bits(m.base, 8) }
+            if m.index != NO_REG { bits |= argument_bits(m.index, m.index_size) }
+            bits
+        },
+        _ => 0,
+    }
+}
+
+/// `operand_bits` of the registers that are read beyond their first `size` bytes.
+priv fn wider_bits(o: Operand, size: u8) -> u32 {
+    if o is .Reg { size: whole, high, .. } { if whole <= size && !(high && size < 2) { return 0 } }
+    operand_bits(o)
+}
+
+/// The registers a function may change by the calling convention: `rax`, `rcx`, `rdx`, `r8` to
+/// `r11` in the low bits, and `xmm0` to `xmm5` from bit 16.
+const VOLATILE: u32 = 0x3F_0F07
+
+/// The registers that `i` writes, in the layout of `VOLATILE`.
+priv fn writes(i: Insn) -> u32 {
+    let name: str = if i.name.starts_with("lock ") { i.name[5..].clone() } else { i.name.clone() }
+    if name is "cmp" | "test" | "push" | "nop" | "bt" | "ptest" | "ucomiss" | "ucomisd" | "comiss" | "comisd" { return 0 }
+    let out: u32 = 0
+    let twice: bool = name is "xchg" | "xadd" | "mulx"
+    for k in 0..2u64 {
+        if k == 1 && !twice { break }
+        if (if k == 0 { i.a } else { i.b }) is .Reg { num, size, .. } {
+            if num < 16 { out |= 1u32 << (num.to_u32() + if size >= XMM { 16 } else { 0 }) }
+        }
+    }
+    if name is "mul" | "div" | "idiv" || (name == "imul" && i.b is .None) { return out | 5 }
+    if name.starts_with("cmpxchg") { return out | 5 }
+    if name is "cdq" | "cqo" | "cwd" { return out | 4 }
+    if name is "cdqe" | "cwde" | "cbw" | "lahf" { return out | 1 }
+    if i.a is .None && !(name is "vzeroupper" | "pause" | "lfence" | "mfence" | "sfence" | "endbr64" | "fnop" | "leave" | "sahf") {
+        return if name is "cpuid" | "rdtsc" | "rdtscp" | "xgetbv" || name.starts_with("rep") || name.len() == 5 { out | 7 } else { VOLATILE }
+    }
+    out
+}
+
+/// Whether `target` checks the stack cookie, which leaves everything but `rcx` alone.
+priv fn checks_cookie(src: view Source, target: u64) -> bool {
+    let .Some(code) = code_at(src.bytes, src.pe, target, 32) else { return false }
+    let first = decode(src.bytes[..code.end], code.start, target)
+    if first.name != "cmp" || !(first.a is .Reg { num: 1, .. }) || !(first.b is .Mem(_)) { return false }
+    let second = decode(src.bytes[..code.end], code.start + first.len, target + first.len)
+    if !(second.flow is .Branch { .. }) { return false }
+    let at: u64 = first.len + second.len
+    let third = decode(src.bytes[..code.end], code.start + at, target + at)
+    third.name == "rol" && third.a is .Reg { num: 1, .. }
+}
+
+/// The registers of `VOLATILE` that the function at `target` never changes. Code that was
+/// optimized as a whole goes on using them after a call.
+pub fn kept_by(src: view Source, target: u64, depth: u64) -> u32 {
+    if depth > 3 { return 0 }
+    if checks_cookie(src, target) { return VOLATILE & ~2 }
+    let .Some(code) = code_at(src.bytes, src.pe, target, 2048) else { return 0 }
+    let at: u64 = code.start
+    let furthest: u64 = target
+    let kept: u32 = VOLATILE
+    while at < code.end && kept != 0 {
+        let i = decode(src.bytes[..code.end], at, target + (at - code.start))
+        if !i.known { return 0 }
+        at += i.len
+        match i.flow {
+            .Branch { target: to } => { if to < target { return 0 }; furthest = std.num.max(furthest, to) },
+            .Jump { target: to } => {
+                // Outside of what was read so far it can only be a call at the end, or a detour.
+                if to >= target && to < target + 2048 { furthest = std.num.max(furthest, to) } else { kept &= kept_by(src, to, depth + 1) }
+                if furthest < i.next() { return kept }
+            },
+            .Return | .Trap => if furthest < i.next() { return kept },
+            // Calling itself, it changes no more than it does anyway.
+            .Call { target: to } => if to != target { kept &= kept_by(src, to, depth + 1) },
+            .CallIndirect | .JumpIndirect => return 0,
+            .Next => kept &= ~writes(i),
+        }
+    }
+    0
+}
+
+/// `kept_by` in the layout of `Reads`.
+priv fn kept_arguments(kept: u32) -> u32 {
+    ((kept >> 1) & 3) | ((kept >> 6) & 12) | ((kept >> 12) & 0xF0)
+}
+
+/// `last_writes`: on some path the code put something in `rax` last, and nothing read it since.
+pub const RAX_LEFT: u8 = 1
+/// `last_writes`: on some path that is not so for `xmm0`.
+pub const XMM0_USED: u8 = 2
+
+/// What each block leaves in the registers that a result comes back in. Code writes a register
+/// that nothing reads before the return only to return it.
+pub fn last_writes(src: view Source, g: view Cfg, preds: view Vec<Vec<u64>>, order: view Vec<u64>, insns: [Insn]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(g.blocks.len(), 0)
+    let changed: bool = true
+    while changed {
+        changed = false
+        for n in 0..order.len() {
+            let b = g.blocks[order[n]]
+            let now: u8 = if n == 0 { XMM0_USED } else { 0 }
+            for p in 0..preds[order[n]].len() { now |= out[preds[order[n]][p]] }
+            for k in b.first..b.last { now = after_write(src, insns[k], now) }
+            if b.tail != NONE { now = XMM0_USED }
+            if now != out[order[n]] { out[order[n]] = now; changed = true }
+        }
+    }
+    out
+}
+
+priv fn after_write(src: view Source, i: Insn, before: u8) -> u8 {
+    match i.flow {
+        .Call { target: to } => return if checks_cookie(src, to) { before } else { XMM0_USED },
+        .CallIndirect => return XMM0_USED,
+        .Return | .Trap | .Jump { .. } | .Branch { .. } => return before,
+        _ => {},
+    }
+    if i.name.starts_with("nop") { return before }
+    let now: u8 = before
+    for o in [i.a, i.b, i.c, i.d] {
+        match o {
+            .Reg { num: 0, size, .. } => if size >= XMM { now |= XMM0_USED } else { now &= ~RAX_LEFT },
+            .Mem(m) => if m.base == 0 || m.index == 0 { now &= ~RAX_LEFT },
+            _ => {},
+        }
+    }
+    let put: u32 = writes(i)
+    if (put & 1) != 0 { now |= RAX_LEFT }
+    if (put & 0x1_0000) != 0 { now &= ~XMM0_USED }
+    now
+}
+
+/// Looks at the start of the function at `target` for the arguments it takes.
+pub fn reads_of(src: view Source, target: u64, depth: u64) -> Reads {
+    let from: u64 = target
+    let hops: u64 = 0
+    let out: Reads = Reads {}
+    let over: [u32; 3] = [0, 0, 0]
+    let above: [u32; 2] = [0, 0]
+    let wide: u32 = 0
+    let killed: u32 = 0
+    // Those and the ones whose low bytes were overwritten. Reading only these takes no argument.
+    let low: u32 = 0
+    let spilled: u32 = 0
+    let read: u32 = 0
+    // The register that holds the stack pointer the function was entered with.
+    let frame: u8 = 4
+    let moved: bool = false
+    // What a function that is called here may read.
+    let passed: u32 = 0
+    let .Some(code) = code_at(src.bytes, src.pe, from, 2048) else { return out }
+    let at: u64 = code.start
+    // Jumps ahead, with what was overwritten before them.
+    let ahead: Vec<(u64, u32, u32)> = []
+    let furthest: u64 = 0
+    for _ in 0..256u64 {
+        if at >= code.end { break }
+        let here: u64 = from + (at - code.start)
+        for (to, had, some) in ahead { if to == here { killed &= had; low &= some } }
+        let i = decode(src.bytes[..code.end], at, here)
+        if !i.known { break }
+        at += i.len
+        match i.flow {
+            .Jump { target: to } => {
+                if here == from && hops < 3 {
+                    // An incremental linker's thunk.
+                    hops += 1
+                    let .Some(more) = code_at(src.bytes, src.pe, to, 2048) else { return out }
+                    from = to
+                    code = more
+                    at = more.start
+                    continue
+                }
+                if to > i.rva && to < from + 2048 { ahead.push((to, killed, low)); furthest = std.num.max(furthest, to) }
+                else if to < from || to >= from + 2048 { passed |= ~low }
+                killed = 0xFF
+                low = 0xFF
+                if furthest < i.next() { break }
+                continue
+            },
+            .Branch { target: to } => {
+                if to > i.rva && to < from + 2048 { ahead.push((to, killed, low)); furthest = std.num.max(furthest, to) }
+                continue
+            },
+            .Return | .Trap => {
+                killed = 0xFF
+                low = 0xFF
+                if furthest < i.next() { break }
+                continue
+            },
+            .Call { target: to } => {
+                // What is still untouched can be meant for the function called here.
+                if killed == 0xFF { continue }
+                if depth < 2 {
+                    let more = reads_of(src, to, depth + 1)
+                    // Those without a name are only there when a caller gives them.
+                    more.sure &= ~more.spilled
+                    let whole: u32 = low & ~more.wide
+                    read |= more.sure & ~killed
+                    wide |= more.wide & ~killed
+                    out.sure |= more.sure & ~killed & ~whole
+                    for k in 0..3u64 { over[k] |= more.over[k] & ~killed }
+                    for k in 0..2u64 { above[k] |= more.above[k] & ~(killed >> 4) }
+                    passed |= more.maybe & ~low
+                    killed |= ~kept_arguments(kept_by(src, to, depth + 1)) & 0xFF
+                    low |= killed
+                    continue
+                }
+                passed |= ~low
+                killed = 0xFF
+                low = 0xFF
+                continue
+            },
+            .CallIndirect | .JumpIndirect => {
+                out.sure |= operand_bits(i.a) & ~killed
+                for k in 0..3u64 { over[k] |= operand_bits(i.a) & ~killed }
+                passed |= ~low
+                killed = 0xFF
+                low = 0xFF
+                if i.flow is .JumpIndirect && furthest < i.next() { break }
+                continue
+            },
+            .Next => {},
+        }
+        if i.name.starts_with("rep") { out.sure |= 1 & ~killed; for k in 0..3u64 { over[k] |= 3 & ~killed } }
+        if i.name.starts_with("nop") || i.name.starts_with("prefetch") { continue }
+        let zero: bool = i.a == i.b && overwrites(i) && !(i.name.starts_with("mov"))
+        let used: u32 = 0
+        if !zero {
+            used = operand_bits(i.b) | operand_bits(i.c) | operand_bits(i.d)
+            if !overwrites(i) && !fills_low(i) { used |= operand_bits(i.a) }
+            // The upper half of what is divided.
+            if i.name is "div" | "idiv" { used |= 2 }
+        }
+        // `push rcx` only makes room on the stack.
+        if i.name == "push" { used = 0 }
+        let large: u32 = wider_bits(i.b, 1) | wider_bits(i.c, 1) | wider_bits(i.d, 1) | wider_bits(i.a, 1)
+        out.sure |= used & ~killed & ~(low & ~large)
+        wide |= used & ~killed & large
+        let home: u32 = if moved && frame == 4 { 0 } else { homed(i, frame) }
+        spilled |= home & ~low
+        read |= used & ~killed & ~home
+        if i.name == "mov" && i.b == (Operand.Reg { num: 4, size: 8, high: false }) && !moved { if i.a is .Reg { num, .. } { frame = num } }
+        else if i.name == "push" || (writes(i) >> frame.to_u32()) & 1 != 0 { moved = true; if frame != 4 && i.name != "push" && (writes(i) >> frame.to_u32()) & 1 != 0 { frame = 4 } }
+        if i.name == "sub" && i.a is .Reg { num: 4, .. } { moved = true }
+        for k in 0..3u64 {
+            let size: u8 = 1u8 << k.to_u8()
+            let more: u32 = wider_bits(i.b, size) | wider_bits(i.c, size) | wider_bits(i.d, size) | wider_bits(i.a, size) | if i.name is "div" | "idiv" { 2 } else { 0 }
+            over[k] |= used & more & ~killed
+        }
+        let part: u8 = scalar_size(i)
+        if part > 4 { above[0] |= (used & ~killed) >> 4 }
+        if part > 8 { above[1] |= (used & ~killed) >> 4 }
+        let put: u32 = kept_arguments(writes(i))
+        if !fills_low(i) { killed |= put }
+        low |= put
+    }
+    let end: u64 = from + (at - code.start)
+    for (to, had, some) in ahead { if to >= end { killed &= had; low &= some } }
+    out.wide = wide
+    for k in 0..3u64 { out.over[k] = (over[k] | ~low | passed) & 0xF }
+    for k in 0..2u64 { out.above[k] = (above[k] | ((~low | passed) >> 4)) & 0xF }
+    out.maybe = (~low | passed) & 0xFF & ~out.sure
+    for n in 0..4u32 {
+        let bit: u32 = 8u32 >> n
+        if (spilled & bit) == 0 || (read & bit) != 0 { break }
+        out.spilled |= bit
+    }
+    out
+}

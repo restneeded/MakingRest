@@ -1,0 +1,1294 @@
+/// Turns the instructions of one function into values. Registers and flags disappear here: each
+/// read finds the value that was last written, through a phi where paths meet.
+namespace restdecomp
+
+/// Variables 0 to 15 are the general registers and 16 to 31 the vector ones. Stack slots follow.
+pub const FLAGS: u64 = 32
+pub const FIRST_SLOT: u64 = 64
+priv const VARS: u64 = 33
+priv const RSP: u64 = 4
+priv const XMM0: u64 = 16
+
+/// A piece of the stack that is only read and written directly.
+@derive(Copy)
+pub struct Slot {
+    pub at: i64
+    pub size: u8
+}
+
+/// A call before its arguments are known.
+pub struct Site {
+    pub call: u64
+    /// What the callee reads, when it could be looked at.
+    pub reads: Option<Reads>
+    /// Argument registers written since the call before.
+    pub fresh: u32
+    /// Those that were also read since, so they may not be meant for the call.
+    pub looked: u32
+    pub ints: Vec<u64>
+    pub floats: Vec<u64>
+    /// The stack pointer, from the return address.
+    pub height: Option<i64>
+    /// How many arguments are in registers, when there are more on the stack.
+    pub in_regs: u64 = 0
+    /// A register that no argument was left in came before the last one that was written.
+    pub cut: bool = false
+    /// More than this are not passed.
+    pub most: u64 = 0xFFFF
+}
+
+pub struct Lift {
+    /// `last_writes` of each block.
+    pub last: Vec<u8>
+    pub src: view Source
+    pub ir: Ir
+    pub g: Cfg
+    /// The predecessors of each block, in the order of the arguments of its phis.
+    pub preds: Vec<Vec<u64>>
+    pub list: Vec<u64>
+    /// Stores, calls and other operations that have to stay, in no particular order.
+    pub effects: Vec<u64>
+    pub slots: Vec<Slot>
+    priv regs: Vec<u64>
+    priv held: Map<u64, u64>
+    priv done: Vec<bool>
+    priv fresh: Vec<u32>
+    pub sites: Vec<Site>
+    /// What `kept_by` said about each function called.
+    priv kept: Map<u64, u32>
+    /// Phis without arguments yet.
+    priv todo: Vec<u64>
+    /// Vector registers used at 32 bytes.
+    priv wide: u32
+    /// The value each switch table is read with.
+    priv index: Map<u64, u64>
+    priv at: u64
+    priv bits: u32
+    priv looked: u32
+}
+
+priv fn Lift.size_of(l: Lift, slot: u64) -> u8 {
+    if slot < 16 { return 8 }
+    if slot < FLAGS { return if ((l.wide >> (slot - 16).to_u32()) & 1) != 0 { YMM } else { XMM } }
+    if slot == FLAGS { return 1 }
+    l.slots[slot - FIRST_SLOT].size
+}
+
+priv fn Lift.look(l: Lift, block: u64, slot: u64) -> u64 {
+    if slot < VARS { return l.regs[block * VARS + slot] }
+    l.held.get_cloned((block << 24) | slot) ?? NONE
+}
+
+pub fn Lift.set(mut l: Lift, block: u64, slot: u64, v: u64) {
+    if slot < VARS { l.regs[block * VARS + slot] = v } else { l.held.insert((block << 24) | slot, v) }
+}
+
+/// Makes a value at the start of `block`.
+priv fn Lift.at_start(mut l: Lift, block: u64, v: Val) -> u64 {
+    let here: Val = Val { op: .Undef, block: l.ir.block, order: l.ir.order, epoch: l.ir.epoch }
+    let order: u64 = l.g.blocks[block].first * 2
+    l.ir.move_to(Val { op: .Undef, block, order })
+    let id: u64 = l.ir.make(v)
+    l.ir.move_to(here)
+    id
+}
+
+/// What variable `slot` holds at the end of `from`, or where the lifter is in it.
+pub fn Lift.read(mut l: Lift, from: u64, slot: u64) -> u64 {
+    let at: u64 = from
+    let found: u64 = l.look(at, slot)
+    while found == NONE {
+        if at != 0 && l.preds[at].len() == 1 {
+            at = l.preds[at][0]
+            found = l.look(at, slot)
+            continue
+        }
+        let size: u8 = l.size_of(slot)
+        let op: Op = if at == 0 { .Entry } else { .Phi }
+        found = l.at_start(at, Val { op, size, imm: slot.to_i64() })
+        l.set(at, slot, found)
+        if op is .Phi { l.todo.push(found); l.ir.phis[at].push(found) }
+    }
+    let back: u64 = from
+    while back != at { l.set(back, slot, found); back = l.preds[back][0] }
+    found
+}
+
+/// Gives every phi its arguments. Reading them can make more phis.
+pub fn Lift.fill(mut l: Lift) {
+    while l.todo.try_pop() is .Some(id) {
+        let v = l.ir.vals[id]
+        let args: Vec<u64> = []
+        for n in 0..l.preds[v.block].len() {
+            let from: u64 = l.preds[v.block][n]
+            args.push(l.read(from, v.imm.to_u64()))
+        }
+        l.ir.vals[id].list = l.ir.pool.len()
+        l.ir.vals[id].count = args.len()
+        for a in args { l.ir.pool.push(a) }
+    }
+}
+
+priv fn Lift.now(mut l: Lift, slot: u64) -> u64 {
+    let at: u64 = l.at
+    l.read(at, slot)
+}
+
+priv fn Lift.keep(mut l: Lift, slot: u64, v: u64) {
+    let at: u64 = l.at
+    l.set(at, slot, v)
+}
+
+priv fn Lift.get(mut l: Lift, num: u8, size: u8, high: bool) -> u64 {
+    l.looked |= argument_bits(num, size) & 0xEE
+    if size >= XMM {
+        let all: u64 = l.now(XMM0 + num.to_u64())
+        return l.ir.low(all, size, false)
+    }
+    let all: u64 = l.now(num.to_u64())
+    if high {
+        let by: u64 = l.ir.num(8, 8)
+        all = l.ir.bin(.Shr, 8, all, by)
+    }
+    l.ir.low(all, size, false)
+}
+
+priv fn Lift.put(mut l: Lift, num: u8, size: u8, high: bool, v: u64) {
+    l.bits |= argument_bits(num, size)
+    l.looked &= ~argument_bits(num, size)
+    if size >= XMM {
+        let width: u8 = l.size_of(XMM0 + num.to_u64())
+        let all: u64 = l.ir.zext(v, width)
+        l.keep(XMM0 + num.to_u64(), all)
+        return
+    }
+    let part: u64 = l.ir.low(v, size, false)
+    if size >= 4 {
+        let all: u64 = l.ir.zext(part, 8)
+        l.keep(num.to_u64(), all)
+        return
+    }
+    let old: u64 = l.now(num.to_u64())
+    if high {
+        let mask: u64 = l.ir.num(-0xFF01, 8)
+        let rest: u64 = l.ir.bin(.And, 8, old, mask)
+        let wide: u64 = l.ir.zext(part, 8)
+        let by: u64 = l.ir.num(8, 8)
+        let moved: u64 = l.ir.bin(.Shl, 8, wide, by)
+        let all: u64 = l.ir.bin(.Or, 8, rest, moved)
+        l.keep(num.to_u64(), all)
+        return
+    }
+    let all: u64 = l.ir.insert(old, part, 8)
+    l.keep(num.to_u64(), all)
+}
+
+priv fn Lift.address(mut l: Lift, i: Insn, m: Mem) -> u64 {
+    if i.address(m) is .Some(to) { return l.ir.make(Val { op: .Address, size: 8, imm: to.to_i64() }) }
+    let sum: u64 = NONE
+    if m.base != NO_REG { sum = l.get(m.base, 8, false) }
+    if m.index != NO_REG && m.index_size <= 8 {
+        let index: u64 = l.get(m.index, 8, false)
+        let scale: u64 = l.ir.num(m.scale.to_i64(), 8)
+        let part: u64 = l.ir.bin(.Mul, 8, index, scale)
+        sum = if sum == NONE { part } else { l.ir.bin(.Add, 8, sum, part) }
+    }
+    let disp: u64 = l.ir.num(m.disp, 8)
+    if sum == NONE { disp } else { l.ir.bin(.Add, 8, sum, disp) }
+}
+
+/// The `size` bytes at `rva`, when nothing in the image can change them.
+priv fn constant_at(src: view Source, rva: u64, size: u8, float: bool) -> Option<Val> {
+    if rva > 0xFFFF_FFFF { return .None }
+    let s = binfmt.section_for_rva(src.pe, rva.to_u32())?
+    if (s.characteristics & 0x8000_0000) != 0 || !s.readable() || s.executable() { return .None }
+    let at: u64 = offset_of(src.pe, rva)?
+    if at + size.to_u64() > src.bytes.len() { return .None }
+    match size {
+        1 => .Some(Val { op: .Const, size, imm: fit(src.bytes[at].to_i64(), 1) }),
+        2 => .Some(Val { op: .Const, size, imm: fit(src.bytes[at].to_i64() | (src.bytes[at + 1].to_i64() << 8), 2) }),
+        4 => .Some(Val { op: .Const, size, float, imm: fit(u32_at(src.bytes, src.pe, rva)?.to_i64(), 4) }),
+        8 | 16 => {
+            let v: u64 = u64_at(src.bytes, src.pe, rva)?
+            // Only a constant with equal halves fits.
+            if size == 16 && u64_at(src.bytes, src.pe, rva + 8)? != v { return .None }
+            let base: u64 = src.pe.header.image_base
+            let end: u64 = src.pe.header.size_of_image.to_u64()
+            if size == 8 && !float && v > base && v - base < end { return .Some(Val { op: .Address, size, imm: (v - base).to_i64() }) }
+            .Some(Val { op: .Const, size, float, imm: v.to_i64() })
+        },
+        _ => .None,
+    }
+}
+
+priv fn segment_name(m: Mem, write: bool, size: u8) -> str {
+    let kind: str = match size { 1 => "byte", 2 => "word", 4 => "dword", _ => "qword" }
+    let side: str = if m.segment == 'f' { "fs" } else { "gs" }
+    "__${if write { "write" } else { "read" }}$side$kind"
+}
+
+priv fn Lift.load(mut l: Lift, i: Insn, m: Mem, size: u8, float: bool) -> u64 {
+    if m.segment != 0 {
+        let at: u64 = l.address(i, m)
+        return l.ir.pure(segment_name(m, false, size), size, float, [at])
+    }
+    if i.address(m) is .Some(rva) {
+        if size == 8 {
+            if l.src.names.slots.get_cloned(rva) is .Some(full) {
+                let text: u64 = l.ir.text(short_name(full))
+                return l.ir.make(Val { op: .Name, size: 8, text })
+            }
+        }
+    }
+    let at: u64 = l.address(i, m)
+    l.load_at(at, size, float)
+}
+
+priv fn Lift.load_at(mut l: Lift, at: u64, size: u8, float: bool) -> u64 {
+    let v = l.ir.at(at)
+    if v.op is .Address {
+        if constant_at(l.src, v.imm.to_u64(), size, float) is .Some(c) { return l.ir.make(c) }
+    }
+    if v.op is .Frame { return l.ir.make(Val { op: .LoadFrame, size, float, imm: v.imm }) }
+    l.ir.make(Val { op: .Load, size, float, a: at })
+}
+
+priv fn Lift.effect(mut l: Lift, v: Val) -> u64 {
+    let id: u64 = l.ir.make(v)
+    l.effects.push(id)
+    l.ir.epoch += 1
+    id
+}
+
+priv fn Lift.act(mut l: Lift, name: str, size: u8, args: [u64]) -> u64 {
+    let id: u64 = l.ir.named(.Effect, name, size, false, args)
+    l.effects.push(id)
+    l.ir.epoch += 1
+    id
+}
+
+priv fn Lift.store_at(mut l: Lift, at: u64, v: u64) {
+    let to = l.ir.at(at)
+    let from = l.ir.at(v)
+    let made: Val = if to.op is .Frame { Val { op: .StoreFrame, size: from.size, float: from.float, imm: to.imm, b: v } }
+        else { Val { op: .Store, size: from.size, float: from.float, a: at, b: v } }
+    let _ = l.effect(made)
+}
+
+/// Writes `v` to a register or to memory.
+priv fn Lift.write(mut l: Lift, i: Insn, o: Operand, v: u64) {
+    match o {
+        .Reg { num, size, high } => l.put(num, size, high, v),
+        .Mem(m) => {
+            let float: bool = l.ir.at(v).float
+            let part: u64 = l.ir.low(v, m.size, float)
+            let at: u64 = l.address(i, m)
+            if m.segment != 0 { let _ = l.act(segment_name(m, true, m.size), 0, [at, part]); return }
+            l.store_at(at, part)
+        },
+        _ => {},
+    }
+}
+
+/// An operand as an integer or a whole vector. `size` is for a constant.
+priv fn Lift.value(mut l: Lift, i: Insn, o: Operand, size: u8) -> u64 {
+    match o {
+        .Reg { num, size: own, high } => l.get(num, own, high),
+        .Imm { value, .. } => l.ir.num(value, size),
+        .Mem(m) => { let own: u8 = if m.size == 0 { size } else { m.size }; l.load(i, m, own, false) },
+        .None => l.ir.undef(size),
+    }
+}
+
+/// The first float of an operand.
+priv fn Lift.scalar(mut l: Lift, i: Insn, o: Operand, size: u8) -> u64 {
+    match o {
+        .Mem(m) => l.load(i, m, size, true),
+        _ => { let all: u64 = l.value(i, o, 16); l.ir.low(all, size, true) },
+    }
+}
+
+priv fn width(o: Operand) -> u8 { match o { .Reg { size, .. } => size, .Mem(m) => m.size, .Imm { size, .. } => size, .None => 0 } }
+
+priv fn Lift.flags(mut l: Lift, v: Val) {
+    let id: u64 = l.ir.make(Val { size: 1, ..v })
+    l.keep(FLAGS, id)
+}
+
+priv fn Lift.no_flags(mut l: Lift) {
+    let none: u64 = l.ir.undef(1)
+    l.keep(FLAGS, none)
+}
+
+priv fn Lift.holds(mut l: Lift, cc: str) -> u64 {
+    let flags: u64 = l.now(FLAGS)
+    l.ir.condition(cc, flags)
+}
+
+/// The register `rax`, `rcx`, `rdx` and so on at `size` bytes.
+priv fn Lift.reg(mut l: Lift, num: u8, size: u8) -> u64 { l.get(num, size, false) }
+
+priv fn Lift.set_reg(mut l: Lift, num: u8, size: u8, v: u64) {
+    // Not something the code wrote for a call.
+    let bits: u32 = l.bits
+    l.put(num, size, false, v)
+    l.bits = bits
+}
+
+/// Whether the call at `k` is to the function that touches new stack pages. It changes nothing.
+priv fn is_probe(insns: [Insn], k: u64) -> bool {
+    if k + 1 >= insns.len() { return false }
+    let next = insns[k + 1]
+    next.name == "sub" && next.a is .Reg { num: 4, .. } && next.b is .Reg { num: 0, .. }
+}
+
+/// Whether a call to `target` only calls what `rax` holds, after Windows checked it.
+priv fn is_guard(src: view Source, target: u64) -> bool {
+    let .Some(code) = code_at(src.bytes, src.pe, target, 16) else { return false }
+    let i = decode(src.bytes[..code.end], code.start, target)
+    i.flow is .JumpIndirect && i.a is .Reg { num: 0, .. }
+}
+
+/// Whether `v` is the stack cookie: a value mixed with the address of the frame.
+pub fn is_cookie(ir: view Ir, v: Val) -> bool {
+    if !(v.op is .Xor) { return false }
+    ir.at(v.a).op is .Frame || ir.at(v.b).op is .Frame
+}
+
+/// Calls `target`, or what `through` holds.
+priv fn Lift.call(mut l: Lift, target: Option<u64>, through: u64) {
+    let first: u64 = l.now(1)
+    // `__security_check_cookie` keeps every register.
+    if is_cookie(l.ir, l.ir.at(first)) { return }
+    let made: Val = Val { op: .Call, size: 8 }
+    let reads: Option<Reads> = .None
+    let to: Option<u64> = target
+    let by: u64 = through
+    if by != NONE { let v = l.ir.at(by); if v.op is .Address { to = .Some(v.imm.to_u64()) } }
+    if to is .Some(rva) {
+        if is_guard(l.src, rva) {
+            by = l.now(0)
+            let v = l.ir.at(by)
+            to = if v.op is .Address { .Some(v.imm.to_u64()) } else { .None }
+        }
+    }
+    if to is .Some(rva) {
+        reads = .Some(reads_of(l.src, rva, 0))
+        made.text = l.ir.text(target_name(l.src.bytes, l.src.pe, l.src.names, rva))
+        // An import's stub reads nothing itself.
+        if code_at(l.src.bytes, l.src.pe, rva, 16) is .Some(code) {
+            let i = decode(l.src.bytes[..code.end], code.start, rva)
+            if i.flow is .JumpIndirect { reads = .None }
+        }
+    } else {
+        let v = l.ir.at(by)
+        if v.op is .Name { made.text = v.text } else { made.a = by }
+    }
+    let ints: Vec<u64> = []
+    let floats: Vec<u64> = []
+    let bits: u32 = l.bits
+    if reads is .Some(r) { bits |= r.sure }
+    for n in [1u64, 2, 8, 9] { ints.push(l.now(n)) }
+    for n in 0..4u64 { floats.push(if ((bits >> (n + 4).to_u32()) & 1) != 0 { l.now(XMM0 + n) } else { NONE }) }
+    let stack = l.ir.at(l.now(RSP))
+    let height: Option<i64> = if stack.op is .Frame { .Some(stack.imm) } else { .None }
+    // A virtual call passes the object that it got the function from.
+    if by != NONE && made.a != NONE {
+        let entry = l.ir.at(by)
+        if entry.op is .Load {
+            let table = l.ir.at(entry.a)
+            if table.op is .Add { table = l.ir.at(table.a) }
+            if table.op is .Load { if l.ir.find(table.a) == l.ir.find(first) { l.bits |= 1 } }
+        }
+    }
+    let call: u64 = l.effect(made)
+    l.sites.push(Site { call, reads, fresh: l.bits, looked: l.looked, ints, floats, height })
+    let kept: u32 = 0
+    if to is .Some(rva) {
+        if l.kept.get_cloned(rva) is .Some(known) { kept = known } else { kept = kept_by(l.src, rva, 0); l.kept.insert(rva, kept) }
+    }
+    let none: u64 = l.ir.undef(8)
+    for n in [1u64, 2, 8, 9, 10, 11] { if ((kept >> n.to_u32()) & 1) == 0 { l.keep(n, none) } }
+    for n in 1..6u64 { if ((kept >> (n + 16).to_u32()) & 1) == 0 { let left: u64 = l.ir.undef(l.size_of(XMM0 + n)); l.keep(XMM0 + n, left) } }
+    if (kept & 1) == 0 { l.keep(0, call) }
+    if (kept & 0x1_0000) == 0 {
+        let result: u64 = l.ir.make(Val { op: .CallFloat, size: 16, a: call })
+        let wide: u64 = l.ir.zext(result, l.size_of(XMM0))
+        l.keep(XMM0, wide)
+    }
+    l.no_flags()
+    l.bits = 0
+    l.looked = 0
+}
+
+priv fn Lift.push(mut l: Lift, v: u64) {
+    let old: u64 = l.now(RSP)
+    let minus: u64 = l.ir.num(-8, 8)
+    let top: u64 = l.ir.bin(.Add, 8, old, minus)
+    l.keep(RSP, top)
+    let wide: u64 = l.ir.zext(v, 8)
+    l.store_at(top, wide)
+}
+
+priv fn Lift.pop(mut l: Lift) -> u64 {
+    let top: u64 = l.now(RSP)
+    let v: u64 = l.load_at(top, 8, false)
+    let more: u64 = l.ir.num(8, 8)
+    let next: u64 = l.ir.bin(.Add, 8, top, more)
+    l.keep(RSP, next)
+    v
+}
+
+/// `add`, `sub`, `and`, `or`, `xor`, `inc`, `dec`, `neg`, `adc` and `sbb`.
+priv fn Lift.arithmetic(mut l: Lift, i: Insn) {
+    let size: u8 = width(i.a)
+    let same: bool = i.a == i.b && i.a is .Reg { .. }
+    if same && i.name is "xor" | "sub" {
+        let zero: u64 = l.ir.num(0, size)
+        l.write(i, i.a, zero)
+        l.flags(Val { op: .Test, a: zero })
+        return
+    }
+    if same && i.name == "sbb" {
+        let carry: u64 = l.holds("b")
+        let wide: u64 = l.ir.zext(carry, size)
+        let all: u64 = l.ir.unary(.Neg, wide)
+        l.write(i, i.a, all)
+        l.flags(Val { op: .Result, a: all, b: carry })
+        return
+    }
+    let x: u64 = l.value(i, i.a, size)
+    let y: u64 = match i.name { "inc" | "dec" | "neg" => l.ir.num(1, size), _ => l.value(i, i.b, size) }
+    let to_stack: bool = i.a is .Reg { num: 4, size: 8, .. }
+    match i.name {
+        "and" | "or" | "xor" => {
+            // An aligned stack counts as if it was aligned before.
+            if to_stack && i.name == "and" { return }
+            let op: Op = match i.name { "and" => .And, "or" => .Or, _ => .Xor }
+            let all: u64 = l.ir.bin(op, size, x, y)
+            l.flags(Val { op: .Test, a: all })
+            l.write(i, i.a, all)
+        },
+        "add" | "inc" => {
+            let all: u64 = l.ir.bin(.Add, size, x, y)
+            let more = l.ir.at(y)
+            let signed: u64 = NONE
+            if more.op is .Const {
+                // Its signed conditions are those of a comparison with the opposite.
+                let minus: u64 = l.ir.num(0i64.wrapping_sub(more.imm), size)
+                signed = l.ir.make(Val { op: .Compare, size: 1, a: x, b: minus })
+            }
+            // `inc` and `dec` leave the carry as it was.
+            let carry: u64 = if i.name == "inc" { l.holds("b") } else if !to_stack { l.ir.compare(.Ult, all, y) } else { NONE }
+            l.flags(Val { op: .Result, a: all, b: carry, c: signed })
+            l.write(i, i.a, all)
+        },
+        "sub" | "dec" => {
+            let all: u64 = l.ir.bin(.Sub, size, x, y)
+            if to_stack && !(l.ir.at(all).op is .Frame) {
+                let made: u64 = l.act("alloca", 8, [y])
+                l.keep(RSP, made)
+                l.no_flags()
+                return
+            }
+            let signed: u64 = l.ir.make(Val { op: .Compare, size: 1, a: x, b: y })
+            let carry: u64 = if i.name == "dec" { l.holds("b") } else if !to_stack { l.ir.compare(.Ult, x, y) } else { NONE }
+            l.flags(Val { op: .Result, a: all, b: carry, c: signed })
+            l.write(i, i.a, all)
+        },
+        "neg" => {
+            let all: u64 = l.ir.unary(.Neg, x)
+            let zero: u64 = l.ir.num(0, size)
+            let carry: u64 = l.ir.compare(.Ne, x, zero)
+            let signed: u64 = l.ir.make(Val { op: .Compare, size: 1, a: zero, b: x })
+            l.flags(Val { op: .Result, a: all, b: carry, c: signed })
+            l.write(i, i.a, all)
+        },
+        _ => {
+            let carry: u64 = l.holds("b")
+            let more: u64 = l.ir.zext(carry, size)
+            let op: Op = if i.name == "adc" { .Add } else { .Sub }
+            let part: u64 = l.ir.bin(op, size, x, y)
+            let all: u64 = l.ir.bin(op, size, part, more)
+            let next: u64 = l.ir.pure(if i.name == "adc" { "add_carries" } else { "sub_borrows" }, 1, false, [x, y, carry])
+            l.flags(Val { op: .Result, a: all, b: next })
+            l.write(i, i.a, all)
+        },
+    }
+}
+
+priv fn Lift.shift(mut l: Lift, i: Insn, op: Op, by_at: Operand, from: Operand) {
+    let size: u8 = width(i.a)
+    let x: u64 = l.value(i, from, size)
+    let y: u64 = if by_at is .None { l.ir.num(1, size) } else { l.value(i, by_at, size) }
+    let all: u64 = l.ir.bin(op, size, x, y)
+    let carry: u64 = NONE
+    if i.name is "shl" | "shr" | "sar" {
+        // The last bit that was shifted out.
+        let one: u64 = l.ir.num(1, size)
+        let past: u64 = l.ir.num(if op is .Shl { size.to_i64() * 8 } else { -1 }, size)
+        let count: u64 = if op is .Shl { l.ir.bin(.Sub, size, past, y) } else { l.ir.bin(.Add, size, y, past) }
+        let last: u64 = l.ir.bin(.Shr, size, x, count)
+        let bit: u64 = l.ir.bin(.And, size, last, one)
+        let zero: u64 = l.ir.num(0, size)
+        carry = l.ir.compare(.Ne, bit, zero)
+    }
+    if i.name is "shl" | "shr" | "sar" { l.flags(Val { op: .Result, a: all, b: carry }) }
+    l.write(i, i.a, all)
+}
+
+/// `mul`, `imul`, `div` and `idiv` that use `rdx` and `rax` together.
+priv fn Lift.double(mut l: Lift, i: Insn) {
+    let size: u8 = width(i.a)
+    let y: u64 = l.value(i, i.a, size)
+    let x: u64 = l.reg(0, size)
+    let signed: bool = i.name.starts_with("i")
+    let sign: str = if signed { "i" } else { "u" }
+    let wide: str = "$sign${size.to_u64() * 8}"
+    if i.name is "mul" | "imul" {
+        if size == 1 {
+            let left: u64 = if signed { l.ir.sext(x, 2) } else { l.ir.zext(x, 2) }
+            let right: u64 = if signed { l.ir.sext(y, 2) } else { l.ir.zext(y, 2) }
+            let all: u64 = l.ir.bin(.Mul, 2, left, right)
+            l.set_reg(0, 2, all)
+        } else {
+            let less: u64 = l.ir.bin(.Mul, size, x, y)
+            let more: u64 = l.ir.pure("mulhi_$wide", size, false, [x, y])
+            l.set_reg(0, size, less)
+            l.set_reg(2, size, more)
+        }
+        let over: u64 = l.ir.pure("mul_overflows_$wide", 1, false, [x, y])
+        l.flags(Val { op: .Carry, a: over, b: over })
+        return
+    }
+    l.no_flags()
+    if size == 1 {
+        let all: u64 = l.reg(0, 2)
+        let by: u64 = if signed { l.ir.sext(y, 2) } else { l.ir.zext(y, 2) }
+        let q: u64 = l.ir.make(Val { op: if signed { .Sdiv } else { .Udiv }, size: 2, a: all, b: by })
+        let r: u64 = l.ir.make(Val { op: if signed { .Smod } else { .Umod }, size: 2, a: all, b: by })
+        let low_r: u64 = l.ir.low(r, 1, false)
+        l.set_reg(0, 1, q)
+        l.put(0, 1, true, low_r)
+        return
+    }
+    let high: u64 = l.reg(2, size)
+    let h = l.ir.at(high)
+    let bits: i64 = size.to_i64() * 8 - 1
+    let extends: bool = false
+    if signed {
+        if h.op is .Sar { let by = l.ir.at(h.b); extends = by.op is .Const && by.imm == bits && l.ir.find(h.a) == l.ir.find(x) }
+        let v = l.ir.at(x)
+        if h.op is .Const && v.op is .Const { extends = h.imm == v.imm >> 63 }
+    } else { extends = h.op is .Const && h.imm == 0 }
+    let q: u64 = NONE
+    let r: u64 = NONE
+    if extends {
+        q = l.ir.make(Val { op: if signed { .Sdiv } else { .Udiv }, size, a: x, b: y })
+        r = l.ir.make(Val { op: if signed { .Smod } else { .Umod }, size, a: x, b: y })
+    } else {
+        q = l.ir.pure("div_wide_$wide", size, false, [high, x, y])
+        r = l.ir.pure("mod_wide_$wide", size, false, [high, x, y])
+    }
+    l.set_reg(0, size, q)
+    l.set_reg(2, size, r)
+}
+
+priv fn Lift.bit_test(mut l: Lift, i: Insn) {
+    let size: u8 = width(i.a)
+    let y: u64 = l.value(i, i.b, size)
+    let name: str = if i.name.starts_with("lock ") { i.name[5..].clone() } else { i.name.clone() }
+    let by = l.ir.at(y)
+    if i.a is .Mem(m) {
+        if name != i.name || !(by.op is .Const) {
+            // A register can name a bit outside the operand.
+            let at: u64 = l.address(i, m)
+            let full: str = match name { "bts" => "_interlockedbittestandset", "btr" => "_interlockedbittestandreset", "btc" => "bit_test_and_flip", _ => "bit_test" }
+            let bit: u64 = if name == "bt" { l.ir.pure(full, 1, false, [at, y]) } else { l.act(full, 1, [at, y]) }
+            l.flags(Val { op: .Carry, a: bit })
+            return
+        }
+    }
+    let x: u64 = l.value(i, i.a, size)
+    if by.op is .Const { y = l.ir.num(by.imm & (size.to_i64() * 8 - 1), size) }
+    let moved: u64 = l.ir.bin(.Shr, size, x, y)
+    let one: u64 = l.ir.num(1, size)
+    let bit: u64 = l.ir.bin(.And, size, moved, one)
+    let zero: u64 = l.ir.num(0, size)
+    let carry: u64 = l.ir.compare(.Ne, bit, zero)
+    l.flags(Val { op: .Carry, a: carry })
+    if name == "bt" { return }
+    let mask: u64 = l.ir.bin(.Shl, size, one, y)
+    let all: u64 = NONE
+    match name {
+        "bts" => all = l.ir.bin(.Or, size, x, mask),
+        "btr" => { let rest: u64 = l.ir.unary(.Not, mask); all = l.ir.bin(.And, size, x, rest) },
+        _ => all = l.ir.bin(.Xor, size, x, mask),
+    }
+    l.write(i, i.a, all)
+}
+
+/// Operations that change memory in one step, by the names Windows gives them.
+priv fn Lift.atomic(mut l: Lift, i: Insn, name: str) {
+    let size: u8 = width(i.a)
+    let .Mem(m) = i.a else {
+        // `xchg`, `xadd` and `cmpxchg` on registers.
+        let x: u64 = l.value(i, i.a, size)
+        let y: u64 = l.value(i, i.b, size)
+        if name == "cmpxchg" {
+            let old: u64 = l.reg(0, size)
+            let equal: u64 = l.ir.compare(.Eq, x, old)
+            let next: u64 = l.ir.select(equal, y, x)
+            l.flags(Val { op: .Compare, a: old, b: x })
+            l.write(i, i.a, next)
+            l.set_reg(0, size, x)
+            return
+        }
+        let next: u64 = if name == "xadd" { l.ir.bin(.Add, size, x, y) } else { y }
+        if name == "xadd" { l.flags(Val { op: .Result, a: next }) }
+        l.write(i, i.b, x)
+        l.write(i, i.a, next)
+        return
+    }
+    let at: u64 = l.address(i, m)
+    // Without a number they work on 4 bytes.
+    let bits: str = if size == 4 { "" } else { "${size.to_u64() * 8}" }
+    match name {
+        "xchg" => {
+            let y: u64 = l.value(i, i.b, size)
+            let full: str = "_InterlockedExchange$bits"
+            let old: u64 = l.act(full, size, [at, y])
+            l.write(i, i.b, old)
+        },
+        "xadd" => {
+            let y: u64 = l.value(i, i.b, size)
+            let full: str = "_InterlockedExchangeAdd$bits"
+            let old: u64 = l.act(full, size, [at, y])
+            let all: u64 = l.ir.bin(.Add, size, old, y)
+            l.flags(Val { op: .Result, a: all })
+            l.write(i, i.b, old)
+        },
+        "cmpxchg" => {
+            let y: u64 = l.value(i, i.b, size)
+            let want: u64 = l.reg(0, size)
+            let full: str = "_InterlockedCompareExchange$bits"
+            let old: u64 = l.act(full, size, [at, y, want])
+            l.flags(Val { op: .Compare, a: old, b: want })
+            l.set_reg(0, size, old)
+        },
+        "cmpxchg8b" | "cmpxchg16b" => {
+            let half: u8 = size / 2
+            let low: u64 = l.reg(3, half)
+            let high: u64 = l.reg(1, half)
+            let want_low: u64 = l.reg(0, half)
+            let want_high: u64 = l.reg(2, half)
+            let full: str = "atomic_$name"
+            let old: u64 = l.act(full, size, [at, high, low, want_high, want_low])
+            let old_low: u64 = l.ir.low(old, half, false)
+            let old_high: u64 = NONE
+            if size == 16 { old_high = l.ir.pure("high64", 8, false, [old]) }
+            else { let by: u64 = l.ir.num(32, 8); let all: u64 = l.ir.bin(.Shr, 8, old, by); old_high = l.ir.low(all, 4, false) }
+            let one: u64 = l.ir.bin(.Xor, half, old_low, want_low)
+            let two: u64 = l.ir.bin(.Xor, half, old_high, want_high)
+            let both: u64 = l.ir.bin(.Or, half, one, two)
+            l.flags(Val { op: .Test, a: both })
+            l.set_reg(0, half, old_low)
+            l.set_reg(2, half, old_high)
+        },
+        "inc" | "dec" => {
+            let full: str = "_Interlocked${if name == "inc" { "Increment" } else { "Decrement" }}$bits"
+            let new: u64 = l.act(full, size, [at])
+            let zero: u64 = l.ir.num(0, size)
+            let signed: u64 = l.ir.make(Val { op: .Compare, size: 1, a: new, b: zero })
+            l.flags(Val { op: .Result, a: new, c: signed })
+        },
+        "add" | "sub" | "and" | "or" | "xor" => {
+            let y: u64 = l.value(i, i.b, size)
+            let full: str = match name { "add" => "atomic_add", "sub" => "atomic_sub", "and" => "atomic_and", "or" => "atomic_or", _ => "atomic_xor" }
+            let new: u64 = l.act(full, size, [at, y])
+            l.flags(Val { op: if name is "add" | "sub" { .Result } else { .Test }, a: new })
+        },
+        _ => {
+            let full: str = "atomic_$name"
+            let new: u64 = l.act(full, size, [at])
+            l.flags(Val { op: .Result, a: new })
+        },
+    }
+}
+
+/// `movs`, `stos` and the like, which use `rcx`, `rsi`, `rdi` and `rax`.
+priv fn Lift.string_step(mut l: Lift, name: str) -> bool {
+    let repeats: bool = name.starts_with("rep")
+    let space: u64 = std.text.find(name, " ") ?? NONE
+    let bare: str = if space != NONE { name[space + 1..].clone() } else { name.clone() }
+    if bare.len() != 5 { return false }
+    let kind: str = bare[..4].clone()
+    if !(kind is "movs" | "stos" | "scas" | "cmps" | "lods") { return false }
+    let size: u8 = match bare.byte(4) { 'b' => 1, 'w' => 2, 'd' => 4, _ => 8 }
+    let count: u64 = if repeats { l.reg(1, 8) } else { l.ir.num(1, 8) }
+    let to: u64 = l.reg(7, 8)
+    let from: u64 = l.reg(6, 8)
+    let scale: u64 = l.ir.num(size.to_i64(), 8)
+    let bytes: u64 = l.ir.bin(.Mul, 8, count, scale)
+    match kind {
+        "movs" => { let _ = l.act("memcpy", 0, [to, from, bytes]) },
+        "stos" => {
+            let v: u64 = l.reg(0, size)
+            let zero: bool = l.ir.at(v).op is .Const && l.ir.at(v).imm == 0
+            if size == 1 || zero { let _ = l.act("memset", 0, [to, v, bytes]) }
+            else { let full: str = "fill_u${size.to_u64() * 8}"; let _ = l.act(full, 0, [to, v, count]) }
+        },
+        _ => {
+            let v: u64 = l.reg(0, size)
+            // How far these go depends on the data, so the registers come from the operation.
+            let full: str = if space == NONE { bare.clone() } else { "${name[..space]}_$bare" }
+            let end: u64 = l.act(full, 8, [to, from, v, count])
+            l.set_reg(7, 8, end)
+            let left: u64 = l.ir.pure("string_count", 8, false, [end])
+            if repeats { l.set_reg(1, 8, left) }
+            if kind == "lods" { l.set_reg(0, size, end) }
+            l.no_flags()
+            return true
+        },
+    }
+    let next: u64 = l.ir.bin(.Add, 8, to, bytes)
+    l.set_reg(7, 8, next)
+    if kind == "movs" { let past: u64 = l.ir.bin(.Add, 8, from, bytes); l.set_reg(6, 8, past) }
+    if repeats { let zero: u64 = l.ir.num(0, 8); l.set_reg(1, 8, zero) }
+    true
+}
+
+/// Integer instructions. Returns whether `i` is one.
+priv fn Lift.integer(mut l: Lift, i: Insn) -> bool {
+    let size: u8 = width(i.a)
+    if i.name.starts_with("set") {
+        let cc: str = i.name[3..].clone()
+        let v: u64 = l.holds(cc)
+        l.write(i, i.a, v)
+        return true
+    }
+    if i.name.starts_with("cmov") {
+        let cc: str = i.name[4..].clone()
+        let cond: u64 = l.holds(cc)
+        let no: u64 = l.value(i, i.a, size)
+        let yes: u64 = l.value(i, i.b, size)
+        let v: u64 = l.ir.select(cond, yes, no)
+        l.write(i, i.a, v)
+        return true
+    }
+    if i.name.starts_with("lock ") {
+        let name: str = i.name[5..].clone()
+        if name is "bts" | "btr" | "btc" { l.bit_test(i) } else { l.atomic(i, name) }
+        return true
+    }
+    match i.name {
+        "nop" | "pause" | "prefetchw" | "prefetch" | "prefetchnta" | "prefetcht0" | "prefetcht1" | "prefetcht2" | "vzeroupper" | "endbr64" | "fnop" | "emms" => {},
+        "mov" | "movabs" => {
+            // `mov rsp, rbp` and the like keep a known stack.
+            let v: u64 = l.value(i, i.b, size)
+            l.write(i, i.a, v)
+        },
+        "movzx" => { let v: u64 = l.value(i, i.b, size); let wide: u64 = l.ir.zext(v, size); l.write(i, i.a, wide) },
+        "movsx" | "movsxd" => { let v: u64 = l.value(i, i.b, size); let wide: u64 = l.ir.sext(v, size); l.write(i, i.a, wide) },
+        "lea" => {
+            let .Mem(m) = i.b else { return true }
+            let at: u64 = l.address(i, m)
+            l.write(i, i.a, at)
+        },
+        "add" | "sub" | "and" | "or" | "xor" | "inc" | "dec" | "neg" | "adc" | "sbb" => l.arithmetic(i),
+        "not" => { let x: u64 = l.value(i, i.a, size); let v: u64 = l.ir.unary(.Not, x); l.write(i, i.a, v) },
+        "cmp" => {
+            let x: u64 = l.value(i, i.a, size)
+            let y: u64 = l.value(i, i.b, size)
+            l.flags(Val { op: .Compare, a: x, b: y })
+        },
+        "test" => {
+            let x: u64 = l.value(i, i.a, size)
+            let y: u64 = l.value(i, i.b, size)
+            let both: u64 = l.ir.bin(.And, size, x, y)
+            l.flags(Val { op: .Test, a: both })
+        },
+        "shl" => l.shift(i, .Shl, i.b, i.a),
+        "shr" => l.shift(i, .Shr, i.b, i.a),
+        "sar" => l.shift(i, .Sar, i.b, i.a),
+        "shlx" => l.shift(i, .Shl, i.c, i.b),
+        "shrx" => l.shift(i, .Shr, i.c, i.b),
+        "sarx" => l.shift(i, .Sar, i.c, i.b),
+        "rol" | "ror" => {
+            let x: u64 = l.value(i, i.a, size)
+            let y: u64 = if i.b is .None { l.ir.num(1, size) } else { l.value(i, i.b, size) }
+            let v: u64 = l.ir.pure(i.name, size, false, [x, y])
+            l.no_flags()
+            l.write(i, i.a, v)
+        },
+        "rorx" => {
+            let x: u64 = l.value(i, i.b, size)
+            let y: u64 = l.value(i, i.c, size)
+            let v: u64 = l.ir.pure("ror", size, false, [x, y])
+            l.write(i, i.a, v)
+        },
+        "rcl" | "rcr" => {
+            let x: u64 = l.value(i, i.a, size)
+            let y: u64 = if i.b is .None { l.ir.num(1, size) } else { l.value(i, i.b, size) }
+            let carry: u64 = l.holds("b")
+            let v: u64 = l.ir.pure(i.name, size, false, [x, y, carry])
+            l.no_flags()
+            l.write(i, i.a, v)
+        },
+        "shld" | "shrd" => {
+            let x: u64 = l.value(i, i.a, size)
+            let y: u64 = l.value(i, i.b, size)
+            let by: u64 = l.value(i, i.c, size)
+            let v: u64 = l.ir.pure(i.name, size, false, [x, y, by])
+            l.flags(Val { op: .Result, a: v })
+            l.write(i, i.a, v)
+        },
+        "imul" => {
+            if i.b is .None { l.double(i); return true }
+            let x: u64 = if i.c is .None { l.value(i, i.a, size) } else { l.value(i, i.b, size) }
+            let y: u64 = if i.c is .None { l.value(i, i.b, size) } else { l.value(i, i.c, size) }
+            let v: u64 = l.ir.bin(.Mul, size, x, y)
+            let full: str = "mul_overflows_i${size.to_u64() * 8}"
+            let over: u64 = l.ir.pure(full, 1, false, [x, y])
+            l.flags(Val { op: .Carry, a: over, b: over })
+            l.write(i, i.a, v)
+        },
+        "mul" | "div" | "idiv" => l.double(i),
+        "mulx" => {
+            let x: u64 = l.reg(2, size)
+            let y: u64 = l.value(i, i.c, size)
+            let less: u64 = l.ir.bin(.Mul, size, x, y)
+            let full: str = "mulhi_u${size.to_u64() * 8}"
+            let more: u64 = l.ir.pure(full, size, false, [x, y])
+            l.write(i, i.b, less)
+            l.write(i, i.a, more)
+        },
+        "bt" | "bts" | "btr" | "btc" => l.bit_test(i),
+        "xchg" => {
+            if i.a is .Mem(_) || i.b is .Mem(_) {
+                // The memory operand can be on either side.
+                if i.a is .Mem(_) { l.atomic(i, "xchg") } else { l.atomic(Insn { a: i.b, b: i.a, ..i.clone() }, "xchg") }
+                return true
+            }
+            l.atomic(i, "xchg")
+        },
+        "xadd" | "cmpxchg" => l.atomic(i, i.name),
+        "bsf" | "bsr" | "tzcnt" | "lzcnt" | "popcnt" | "bswap" | "movbe" => {
+            let x: u64 = if i.b is .None { l.value(i, i.a, size) } else { l.value(i, i.b, size) }
+            let v: u64 = l.ir.pure(i.name, size, false, [x])
+            match i.name {
+                "bsf" | "bsr" | "popcnt" => l.flags(Val { op: .Test, a: x }),
+                "tzcnt" | "lzcnt" => {
+                    let zero: u64 = l.ir.num(0, size)
+                    let none: u64 = l.ir.compare(.Eq, x, zero)
+                    l.flags(Val { op: .Result, a: v, b: none })
+                },
+                _ => {},
+            }
+            l.write(i, i.a, v)
+        },
+        "andn" => {
+            let x: u64 = l.value(i, i.b, size)
+            let y: u64 = l.value(i, i.c, size)
+            let rest: u64 = l.ir.unary(.Not, x)
+            let v: u64 = l.ir.bin(.And, size, y, rest)
+            l.flags(Val { op: .Test, a: v })
+            l.write(i, i.a, v)
+        },
+        "blsr" | "blsi" | "blsmsk" => {
+            let x: u64 = l.value(i, i.b, size)
+            let minus: u64 = l.ir.num(-1, size)
+            let less: u64 = l.ir.bin(.Add, size, x, minus)
+            let opposite_x: u64 = l.ir.unary(.Neg, x)
+            let v: u64 = match i.name { "blsr" => l.ir.bin(.And, size, x, less), "blsi" => l.ir.bin(.And, size, x, opposite_x), _ => l.ir.bin(.Xor, size, x, less) }
+            l.flags(Val { op: .Test, a: v })
+            l.write(i, i.a, v)
+        },
+        "bextr" | "bzhi" | "pext" | "pdep" => {
+            let x: u64 = l.value(i, i.b, size)
+            let y: u64 = l.value(i, i.c, size)
+            let v: u64 = l.ir.pure(i.name, size, false, [x, y])
+            if i.name is "bextr" | "bzhi" { l.flags(Val { op: .Test, a: v }) }
+            l.write(i, i.a, v)
+        },
+        "cdqe" => { let x: u64 = l.reg(0, 4); let v: u64 = l.ir.sext(x, 8); l.set_reg(0, 8, v) },
+        "cwde" => { let x: u64 = l.reg(0, 2); let v: u64 = l.ir.sext(x, 4); l.set_reg(0, 4, v) },
+        "cbw" => { let x: u64 = l.reg(0, 1); let v: u64 = l.ir.sext(x, 2); l.set_reg(0, 2, v) },
+        "cdq" | "cqo" | "cwd" => {
+            let own: u8 = match i.name { "cdq" => 4, "cqo" => 8, _ => 2 }
+            let x: u64 = l.reg(0, own)
+            let by: u64 = l.ir.num(own.to_i64() * 8 - 1, own)
+            let v: u64 = l.ir.bin(.Sar, own, x, by)
+            l.set_reg(2, own, v)
+        },
+        "push" => { let v: u64 = l.value(i, i.a, 8); l.push(v) },
+        "pop" => { let v: u64 = l.pop(); l.write(i, i.a, v) },
+        "leave" => {
+            let base: u64 = l.now(5)
+            l.keep(RSP, base)
+            let v: u64 = l.pop()
+            l.keep(5, v)
+        },
+        "cpuid" => {
+            let leaf: u64 = l.reg(0, 4)
+            let part: u64 = l.reg(1, 4)
+            let all: u64 = l.act("cpuid", 4, [leaf, part])
+            l.set_reg(0, 4, all)
+            let names: [(u8, str); 3] = [(3, "cpuid_b"), (1, "cpuid_c"), (2, "cpuid_d")]
+            for n in names { let v: u64 = l.ir.pure(n.1, 4, false, [all]); l.set_reg(n.0, 4, v) }
+        },
+        "rdtsc" | "rdtscp" | "xgetbv" => {
+            let none: [u64; 0] = []
+            let full: str = "__${i.name}"
+            let all: u64 = l.act(full, 8, none)
+            let by: u64 = l.ir.num(32, 8)
+            let high: u64 = l.ir.bin(.Shr, 8, all, by)
+            l.set_reg(0, 4, all)
+            l.set_reg(2, 4, high)
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// The operation behind a scalar or packed name such as `addss`.
+priv fn float_op(stem: str) -> Option<Op> {
+    match stem { "add" => .Some(.Add), "sub" => .Some(.Sub), "mul" => .Some(.Mul), "div" => .Some(.Sdiv), _ => .None }
+}
+
+/// Vector and float instructions, with or without the `v` of AVX.
+priv fn Lift.vector(mut l: Lift, i: Insn) -> bool {
+    let avx: bool = i.name.starts_with("v")
+    let name: str = if avx { i.name[1..].clone() } else { i.name.clone() }
+    let own: u8 = width(i.a)
+    let to_reg: bool = i.a is .Reg { .. }
+    let third: bool = avx && !(i.c is .None | .Imm { .. })
+    // What the untouched part of the result comes from, and the operand that is worked on.
+    let rest: Operand = if third { i.b } else { i.a }
+    let from: Operand = if third { i.c } else { i.b }
+    let last: Operand = if third { i.d } else { i.c }
+    let single: bool = name.ends_with("ss")
+    let float: u8 = if single { 4 } else { 8 }
+    match name {
+        "movaps" | "movups" | "movapd" | "movupd" | "movdqa" | "movdqu" | "lddqu" | "movntps" | "movntpd" | "movntdq" | "movntdqa" => {
+            let v: u64 = l.value(i, i.b, own)
+            l.write(i, i.a, v)
+            return true
+        },
+        "movss" | "movsd" => {
+            if i.a is .None { return false }
+            let v: u64 = l.scalar(i, from, float)
+            if !to_reg { l.write(i, i.a, v); return true }
+            if from is .Mem(_) { let all: u64 = l.ir.zext(v, 16); l.write(i, i.a, all); return true }
+            let old: u64 = l.value(i, rest, 16)
+            let all: u64 = l.ir.insert(old, v, 16)
+            l.write(i, i.a, all)
+            return true
+        },
+        "movd" | "movq" => {
+            let size: u8 = if name == "movd" { 4 } else { 8 }
+            let v: u64 = l.value(i, i.b, size)
+            let part: u64 = l.ir.low(v, size, false)
+            let all: u64 = if own == 16 { l.ir.zext(part, 16) } else { part }
+            l.write(i, i.a, all)
+            return true
+        },
+        "movlps" | "movlpd" => {
+            if !to_reg { let v: u64 = l.scalar(i, i.b, 8); l.write(i, i.a, v); return true }
+            let old: u64 = l.value(i, rest, 16)
+            let v: u64 = l.scalar(i, from, 8)
+            let all: u64 = l.ir.insert(old, v, 16)
+            l.write(i, i.a, all)
+            return true
+        },
+        "movhps" | "movhpd" => if !to_reg {
+            let x: u64 = l.value(i, i.b, 16)
+            let v: u64 = l.ir.pure("high64", 8, false, [x])
+            l.write(i, i.a, v)
+            return true
+        },
+        "xorps" | "xorpd" | "pxor" | "andps" | "andpd" | "pand" | "orps" | "orpd" | "por" => {
+            if rest == from && name.byte(0) != 'a' && !(name is "pand" | "orps" | "orpd" | "por") {
+                let zero: u64 = l.ir.num(0, own)
+                l.write(i, i.a, zero)
+                return true
+            }
+            let x: u64 = l.value(i, rest, own)
+            let y: u64 = l.value(i, from, own)
+            let op: Op = match name { "xorps" | "xorpd" | "pxor" => .Xor, "orps" | "orpd" | "por" => .Or, _ => .And }
+            let v: u64 = l.ir.bin(op, own, x, y)
+            l.write(i, i.a, v)
+            return true
+        },
+        "andnps" | "andnpd" | "pandn" => {
+            let x: u64 = l.value(i, rest, own)
+            let y: u64 = l.value(i, from, own)
+            let not: u64 = l.ir.unary(.Not, x)
+            let v: u64 = l.ir.bin(.And, own, y, not)
+            l.write(i, i.a, v)
+            return true
+        },
+        "pcmpeqb" | "pcmpeqw" | "pcmpeqd" | "pcmpeqq" => if rest == from {
+            let ones: u64 = l.ir.num(-1, own)
+            l.write(i, i.a, ones)
+            return true
+        },
+        "ucomiss" | "comiss" | "ucomisd" | "comisd" => {
+            let x: u64 = l.scalar(i, i.a, float)
+            let y: u64 = l.scalar(i, i.b, float)
+            l.flags(Val { op: .FloatCompare, a: x, b: y })
+            return true
+        },
+        "ptest" | "testps" | "testpd" => {
+            let x: u64 = l.value(i, i.a, own)
+            let y: u64 = l.value(i, i.b, own)
+            let v: u64 = l.ir.pure(name, 1, false, [x, y])
+            let full: str = "${name}_all"
+            let all: u64 = l.ir.pure(full, 1, false, [x, y])
+            let zero: u64 = l.ir.num(0, 1)
+            let carry: u64 = l.ir.compare(.Ne, all, zero)
+            l.flags(Val { op: .Result, a: v, b: carry })
+            return true
+        },
+        "cvtsi2ss" | "cvtsi2sd" => {
+            let x: u64 = l.value(i, from, 4)
+            let v: u64 = l.ir.make(Val { op: .Convert, size: float, float: true, a: x })
+            let old: u64 = l.value(i, rest, 16)
+            let all: u64 = l.ir.insert(old, v, 16)
+            l.write(i, i.a, all)
+            return true
+        },
+        "cvtss2sd" | "cvtsd2ss" => {
+            let size: u8 = if name == "cvtss2sd" { 4 } else { 8 }
+            let x: u64 = l.scalar(i, from, size)
+            let v: u64 = l.ir.make(Val { op: .Convert, size: 12 - size, float: true, a: x })
+            let old: u64 = l.value(i, rest, 16)
+            let all: u64 = l.ir.insert(old, v, 16)
+            l.write(i, i.a, all)
+            return true
+        },
+        "cvttss2si" | "cvttsd2si" | "cvtss2si" | "cvtsd2si" => {
+            let size: u8 = if name is "cvttss2si" | "cvtss2si" { 4 } else { 8 }
+            let x: u64 = l.scalar(i, i.b, size)
+            let v: u64 = if name.starts_with("cvtt") { l.ir.make(Val { op: .Convert, size: own, a: x }) }
+                else { l.ir.pure(if size == 4 { "lrintf" } else { "lrint" }, own, false, [x]) }
+            l.write(i, i.a, v)
+            return true
+        },
+        "sqrtss" | "sqrtsd" | "rcpss" | "rsqrtss" => {
+            let x: u64 = l.scalar(i, from, float)
+            let full: str = match name { "sqrtss" => "sqrtf", "sqrtsd" => "sqrt", _ => name.clone() }
+            let v: u64 = l.ir.pure(full, float, true, [x])
+            let old: u64 = l.value(i, rest, 16)
+            let all: u64 = l.ir.insert(old, v, 16)
+            l.write(i, i.a, all)
+            return true
+        },
+        "roundss" | "roundsd" => {
+            let x: u64 = l.scalar(i, from, float)
+            let how: i64 = if last is .Imm { value, .. } { value & 7 } else { 7 }
+            let stem: str = match how { 1 => "floor", 2 => "ceil", 3 => "trunc", 0 => "roundeven", _ => "rint" }
+            let full: str = if float == 4 { "${stem}f" } else { stem }
+            let v: u64 = l.ir.pure(full, float, true, [x])
+            let old: u64 = l.value(i, rest, 16)
+            let all: u64 = l.ir.insert(old, v, 16)
+            l.write(i, i.a, all)
+            return true
+        },
+        "addss" | "subss" | "mulss" | "divss" | "minss" | "maxss" | "addsd" | "subsd" | "mulsd" | "divsd" | "minsd" | "maxsd" => {
+            let x: u64 = l.scalar(i, rest, float)
+            let y: u64 = l.scalar(i, from, float)
+            let v: u64 = match float_op(name[..3]) {
+                .Some(op) => l.ir.make(Val { op, size: float, float: true, a: x, b: y }),
+                .None => { let stem: str = name[..3].clone(); l.ir.pure(stem, float, true, [x, y]) },
+            }
+            let old: u64 = l.value(i, rest, 16)
+            let all: u64 = l.ir.insert(old, v, 16)
+            l.write(i, i.a, all)
+            return true
+        },
+        "movddup" | "broadcastss" | "broadcastsd" | "pbroadcastd" | "pbroadcastq" => {
+            let size: u8 = if name is "broadcastss" | "pbroadcastd" { 4 } else { 8 }
+            let x: u64 = l.value(i, i.b, size)
+            let part: u64 = l.ir.low(x, size, false)
+            let v: u64 = l.ir.pure("splat", own, false, [part])
+            l.write(i, i.a, v)
+            return true
+        },
+        _ => {},
+    }
+    if name.starts_with("fm") || name.starts_with("fnm") { if name.len() > 6 && third { return l.fused(i, name) } }
+    false
+}
+
+/// `a = b * a + c` and its forms. The digits tell which operands are multiplied.
+priv fn Lift.fused(mut l: Lift, i: Insn, name: str) -> bool {
+    let digits: u64 = 0
+    while digits < name.len() && !(name.byte(digits) >= '0' && name.byte(digits) <= '9') { digits += 1 }
+    if digits + 3 >= name.len() { return false }
+    let form: str = name[digits..digits + 3].clone()
+    let kind: str = name[digits + 3..].clone()
+    let own: u8 = width(i.a)
+    let size: u8 = match kind { "ss" => 4, "sd" => 8, _ => own }
+    let scalar: bool = size < 16
+    let a: u64 = if scalar { l.scalar(i, i.a, size) } else { l.value(i, i.a, own) }
+    let b: u64 = if scalar { l.scalar(i, i.b, size) } else { l.value(i, i.b, own) }
+    let c: u64 = if scalar { l.scalar(i, i.c, size) } else { l.value(i, i.c, own) }
+    let (x, y, z) = match form { "132" => (a, c, b), "213" => (b, a, c), _ => (b, c, a) }
+    let stem: str = name[..digits].clone()
+    if !scalar {
+        let full: str = "$stem$kind"
+        let v: u64 = l.ir.pure(full, own, false, [x, y, z])
+        l.write(i, i.a, v)
+        return true
+    }
+    if stem is "fnmadd" | "fnmsub" { x = l.ir.make(Val { op: .Neg, size, float: true, a: x }) }
+    if stem is "fmsub" | "fnmsub" { z = l.ir.make(Val { op: .Neg, size, float: true, a: z }) }
+    let v: u64 = l.ir.pure(if size == 4 { "fmaf" } else { "fma" }, size, true, [x, y, z])
+    let old: u64 = l.value(i, i.a, 16)
+    let all: u64 = l.ir.insert(old, v, 16)
+    l.write(i, i.a, all)
+    true
+}
+
+/// An instruction without a meaning here keeps its name, as an operation on its operands.
+priv fn Lift.other(mut l: Lift, i: Insn) {
+    let name: str = std.text.replace(i.name, " ", "_")
+    let args: Vec<u64> = []
+    let own: u8 = width(i.a)
+    // These two leave half of what was there.
+    if i.a is .Reg { .. } && (!overwrites(i) || i.name is "movhlps" | "movlhps") { args.push(l.value(i, i.a, own)) }
+    for o in [i.b, i.c, i.d] { if !(o is .None) { args.push(l.value(i, o, 4)) } }
+    if i.a is .None || own == 0 || !i.known {
+        let _ = l.act(if i.known { name } else { "asm_unknown" }, 0, args)
+        l.no_flags()
+        return
+    }
+    if name.starts_with("v") && own >= 16 { name = name[1..].clone() }
+    let v: u64 = l.ir.pure(name, own, false, args)
+    l.write(i, i.a, v)
+}
+
+priv fn Lift.step(mut l: Lift, insns: [Insn], k: u64) {
+    let i = insns[k].clone()
+    match i.flow {
+        .Call { target } => { if !is_probe(insns, k) { l.call(.Some(target), NONE) }; return },
+        .CallIndirect => { let to: u64 = l.value(i, i.a, 8); l.call(.None, to); return },
+        .Trap => {
+            let after_call: bool = k > 0 && insns[k - 1].flow is .Call { .. } | .CallIndirect
+            let none: [u64; 0] = []
+            if i.name == "int" { let code: u64 = l.reg(1, 4); let _ = l.act("__fastfail", 0, [code]) }
+            else if !after_call { let _ = l.act(if i.name == "ud2" { "__ud2" } else { "__debugbreak" }, 0, none) }
+            return
+        },
+        .Next => {},
+        _ => return,
+    }
+    if i.b is .Mem(m) && m.disp > 0 && m.index != NO_REG {
+        // The table of a switch. With a scale of 1, either register can hold the image base.
+        let which: u8 = m.index
+        if m.scale == 1 && m.base != NO_REG { if l.ir.at(l.now(m.index.to_u64())).op is .Address { which = m.base } }
+        let v: u64 = l.now(which.to_u64())
+        l.index.insert(m.disp.to_u64(), v)
+    }
+    if !i.known { l.other(i); return }
+    if i.a is .None { if l.string_step(i.name) { return } }
+    if l.integer(i) || l.vector(i) { return }
+    l.other(i)
+}
+
+priv fn Lift.lift_block(mut l: Lift, insns: [Insn], span: Span, b: u64) {
+    let block = l.g.blocks[b]
+    l.at = b
+    l.ir.block = b
+    l.ir.epoch = 0
+    l.ir.order = block.first * 2
+    l.bits = 0
+    l.looked = 0
+    if b == 0 {
+        let top: u64 = l.ir.make(Val { op: .Frame, size: 8, imm: 0 })
+        l.keep(RSP, top)
+    } else {
+        let bits: u32 = 0xFF
+        let looked: u32 = 0
+        let any: bool = false
+        for n in 0..l.preds[b].len() {
+            let from: u64 = l.preds[b][n]
+            if !l.done[from] { continue }
+            bits &= l.fresh[from] & 0xFF
+            looked |= l.fresh[from] >> 8
+            // Every path leaves the stack the same, so one of them tells where it is.
+            if !any { let top = l.ir.at(l.read(from, RSP)); if top.op is .Frame { let own: u64 = l.ir.make(top); l.keep(RSP, own) } }
+            any = true
+        }
+        if any { l.bits = bits; l.looked = looked }
+    }
+    for k in block.first..block.last {
+        l.ir.order = k * 2 + 2
+        l.step(insns, k)
+    }
+    l.ir.order = block.last * 2 + 1
+    match block.end {
+        .Branch => {
+            let i = insns[block.last - 1].clone()
+            let v: u64 = NONE
+            if i.name is "jrcxz" | "jecxz" {
+                let size: u8 = if i.name == "jrcxz" { 8 } else { 4 }
+                let count: u64 = l.reg(1, size)
+                let zero: u64 = l.ir.num(0, size)
+                v = l.ir.compare(.Eq, count, zero)
+            } else { let cc: str = i.name[1..].clone(); v = l.holds(cc) }
+            l.g.blocks[b].value = v
+        },
+        .Switch => {
+            let t: u64 = block.table
+            let key: u64 = if l.g.tables[t].map_at != NONE { l.g.tables[t].map_at } else { l.g.tables[t].at }
+            let v: u64 = l.index.get_cloned(key) ?? NONE
+            if v == NONE { v = l.ir.undef(8) }
+            l.g.tables[t].index = v
+        },
+        .Return => {
+            if block.tail != NONE { l.call(.Some(block.tail), NONE) }
+            else if block.last > block.first {
+                let i = insns[block.last - 1].clone()
+                if i.flow is .JumpIndirect {
+                    let start: u64 = offset_of(l.src.pe, span.start) ?? 0
+                    let to: u64 = l.value(i, i.a, 8)
+                    if is_switch(l.src.bytes, start + (i.rva - span.start), i) {
+                        let _ = l.act("jump", 0, [to])
+                        l.g.blocks[b].end = .Stop
+                    } else { l.call(.None, to) }
+                }
+            }
+            if l.g.blocks[b].end is .Return {
+                l.g.blocks[b].value = l.now(0)
+                l.g.blocks[b].float = l.now(XMM0)
+            }
+        },
+        _ => {},
+    }
+    l.g.blocks[b].epoch = l.ir.epoch
+    l.done[b] = true
+    l.fresh[b] = l.bits | (l.looked << 8)
+}
+
+pub fn lift(src: view Source, insns: [Insn], span: Span) -> Lift {
+    let g = graph_of(src, insns, span)
+    let o = order_of(g.succs)
+    let n: u64 = g.blocks.len()
+    let wide: u32 = 0
+    for i in insns {
+        for operand in [i.a, i.b, i.c, i.d] {
+            if operand is .Reg { num, size, .. } { if size == YMM && num < 16 { wide |= 1u32 << num.to_u32() } }
+        }
+    }
+    let l: Lift = Lift {
+        src, ir: new_ir(n), g, preds: o.preds.clone(), list: o.list.clone(), effects: [], slots: [],
+        regs: Vec.filled(n * VARS, NONE), held: Map.new(), done: Vec.filled(n, false), fresh: Vec.filled(n, 0),
+        sites: [], last: [], kept: Map.new(), todo: [], wide, index: Map.new(), at: 0, bits: 0, looked: 0,
+    }
+    for b in o.list { l.lift_block(insns, span, b) }
+    l.fill()
+    l.last = last_writes(src, l.g, l.preds, l.list, insns)
+    l
+}

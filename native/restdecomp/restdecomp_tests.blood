@@ -128,6 +128,26 @@ priv fn analyzed(image: [u8], rva: u64) -> Function fails { BadImage, NoFunction
     analyze(image, pe, names_of(exports(image, pe), imports(image, pe)), rva, 0)?
 }
 
+/// The bytes that `hex` writes out. Spaces and line breaks are left out.
+priv fn bytes_of(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let half: Option<u8> = .None
+    for c in std.bytes.of_str(hex) {
+        if c <= ' ' { continue }
+        let digit: u8 = if c >= 'a' { c - 'a' + 10 } else { c - '0' }
+        if half is .Some(high) { out.push(high * 16 + digit); half = .None } else { half = .Some(digit) }
+    }
+    out
+}
+
+/// The C of the code in `hex`, which MSVC made unless the test says otherwise, at 0x1160.
+priv fn coded(hex: str) -> str fails { BadImage, NoFunction } {
+    let image: Vec<u8> = sample()
+    let bytes: Vec<u8> = bytes_of(hex)
+    put(mut image, 0x1160, bytes)
+    analyzed(image, 0x1160)?.pseudo_c.trim().clone()
+}
+
 priv fn one(bytes: [u8]) -> str {
     let i = decode(bytes, 0, 0x1000)
     if i.len != bytes.len() { return "length ${i.len}" }
@@ -174,6 +194,16 @@ test "the import names agree with binfmt" {
     assert theirs[0].dll == "KERNEL32.dll" && theirs[0].functions == ["Sleep"] && theirs[0].ordinals == [17]
 }
 
+test "C++ names are read without their types" {
+    let names: [(str, str); 9] = [
+        ("?DevMsg@@YAXPEBDZZ", "DevMsg"), ("?f@C@N@@QEAAXXZ", "N::C::f"), ("??0Foo@N@@QEAA@XZ", "N::Foo::Foo"),
+        ("??1Foo@@UEAA@XZ", "Foo::~Foo"), ("??2@YAPEAX_K@Z", "operator new"), ("??_V@YAXPEAX@Z", "operator delete[]"),
+        ("??4Foo@@QEAAAEAV0@AEBV0@@Z", "Foo::operator="), ("?Get@Foo@1@SAPEAV12@XZ", "Foo::Foo::Get"), ("?a@b", ""),
+    ]
+    for (from, to) in names { assert (decoded_name(from) ?? "") == to }
+    for other in ["memcpy", "?", "?x", "??$$max@H@std@@YAHHH@Z", "?f@?$$C@H@@QEAAXXZ", "?x@9@@YAXXZ"] { assert decoded_name(other) == .None }
+}
+
 test "strings are found in both encodings and filtered" {
     let image = sample()
     let pe = open_image(image)?
@@ -205,18 +235,11 @@ test "a function shows the import, string and branch it uses" {
     assert f.callee_names == ["Sleep"]
     assert f.strings.len() == 1 && f.strings[0].text == "hello engine"
     let want: str = """
-        Open() {
-            rsp -= 0x28;
-            rcx = "hello engine";
-            rax = Sleep(rcx);
-            if (eax == 0) goto L_101c;
-            eax = 1;
-            goto L_101e;
-        L_101c:
-            eax = 0;
-        L_101e:
-            rsp += 0x28;
-            return rax;
+        i32 Open() {
+            if ((i32)Sleep("hello engine") == 0) {
+                return 0;
+            }
+            return 1;
         }
         """
     assert f.pseudo_c.trim() == want.trim()
@@ -226,19 +249,376 @@ test "a function without a table entry is followed to its last return" {
     let f = analyzed(sample(), 0x1040)?
     assert f.name == "#6" && f.bounds == "scan"
     assert f.entry_rva == 0x1040 && f.end_rva == 0x104F
-    assert f.pseudo_c.contains("if ((i32)eax < (i32)*(u32*)rdx) goto L_1049;")
+    let want: str = """
+        i32 ordinal_6(u64 param_1, u64 param_2) {
+            if (*(i32*)param_1 < *(i32*)param_2) {
+                return 1;
+            }
+            return 0;
+        }
+        """
+    assert f.pseudo_c.trim() == want.trim()
 }
 
 test "a comparison is kept when its register is overwritten before the branch" {
-    let f = analyzed(sample(), 0x1060)?
-    assert f.pseudo_c.contains("    flags = compare(ecx, edx);\n    ecx = 5;\n    if (flags.e) goto L_106a;\n")
+    // cmp ecx, edx; mov ecx, 5; je; mov eax, 1; ret; mov eax, ecx; ret
+    let f = coded("3bcab905000000 7406 b801000000 c3 8bc1 c3")?
+    let want: str = """
+        i32 sub_1160(i32 param_1, i32 param_2) {
+            if (param_1 == param_2) {
+                return 5;
+            }
+            return 1;
+        }
+        """
+    assert f == want.trim()
 }
 
 test "a switch goes to the cases in its table, and the table is not code" {
     let f = analyzed(sample(), 0x1080)?
     assert f.switch_targets == [0x1093, 0x1095] && !f.unresolved_switch
-    assert f.pseudo_c.contains("goto *rcx;  // to L_1093 L_1095\n")
     for line in f.disassembly { assert line.rva < 0x10A0 }
+}
+
+test "a loop with continue and break has no goto" {
+    // for (i = 0; i < n; i++) { if (p[i] < 0) continue; if (p[i] == 7) break; s += p[i]; }
+    let c: str = coded("33c04533c085d27e188339007c07833907740e030141ffc04883c104443bc27ce8c3")?
+    let want: str = """
+        i32 sub_1160(u64 param_1, i32 param_2) {
+            i32 v1, v2;
+
+            if (param_2 <= 0) {
+                return 0;
+            }
+            v1 = 0;
+            v2 = 0;
+            while (true) {
+                if (*(i32*)param_1 >= 0) {
+                    if (*(i32*)param_1 == 7) {
+                        return v1;
+                    }
+                    v1 += *(i32*)param_1;
+                }
+                v2++;
+                if (v2 >= param_2) {
+                    break;
+                }
+                param_1 += 4;
+            }
+            return v1;
+        }
+        """
+    assert c == want.trim()
+}
+
+test "a loop in a loop is left from the inside" {
+    // for (y..h) for (x..w) { t += p[y * w + x]; if (t > 1000) return y; }
+    let c: str = coded(
+        """
+        4533d24533c94c8bda4d85c0742a33d24d85db74180fb604114c03d04981fae8030000771748ffc2493bd372e849ffc1
+        4903cb4d3bc872d6498bc2c3498bc1c3
+        """,
+    )?
+    let want: str = """
+        u64 sub_1160(u64 param_1, u64 param_2, u64 param_3) {
+            u64 v1, v2, v3;
+
+            if (param_3 == 0) {
+                return 0;
+            }
+            v1 = 0;
+            v2 = 0;
+            while (true) {
+                if (param_2 != 0) {
+                    v3 = 0;
+                    do {
+                        v1 += (u64)*(u8*)(param_1 + v3);
+                        if (v1 > 0x3e8) {
+                            return v2;
+                        }
+                        v3++;
+                    } while (v3 < param_2);
+                }
+                v2++;
+                if (v2 >= param_3) {
+                    break;
+                }
+                param_1 += param_2;
+            }
+            return v1;
+        }
+        """
+    assert c == want.trim()
+}
+
+test "values that change places keep their order" {
+    // while (n--) { t = *a; *a++ = *b; *b++ = t; }
+    let c: str = coded("4c8bca4d85c0741b482bca498b014a8b14094a8904094989114d8d49084983e80175e8c3")?
+    let want: str = """
+        void sub_1160(u64 param_1, u64 param_2, u64 param_3) {
+            u64 v1, v2;
+
+            if (param_3 != 0) {
+                v1 = param_1 - param_2;
+                while (true) {
+                    v2 = *(u64*)(v1 + param_2);
+                    *(u64*)(v1 + param_2) = *(u64*)param_2;
+                    *(u64*)param_2 = v2;
+                    if (param_3 == 1) {
+                        break;
+                    }
+                    param_2 += 8;
+                    param_3--;
+                }
+            }
+        }
+        """
+    assert c == want.trim()
+}
+
+test "conditions and returns nest" {
+    // if (a > 3 && b != 0) return a * b; if (a < -2 || b == 9) return a - b; return 0;
+    let c: str = coded("83f9037e0d85d274060fafca8bc1c333c0c38bc12bc283f9fe7c0a4533c083fa09410f45c0c3")?
+    let want: str = """
+        i32 sub_1160(i32 param_1, i32 param_2) {
+            i32 v1;
+
+            if (param_1 <= 3) {
+                v1 = param_1 - param_2;
+                if (param_1 < -2) {
+                    return v1;
+                }
+                return param_2 != 9 ? 0 : v1;
+            }
+            if (param_2 == 0) {
+                return 0;
+            }
+            return param_1 * param_2;
+        }
+        """
+    assert c == want.trim()
+}
+
+test "a conditional move is a choice" {
+    // return a > b ? a : b;
+    let c: str = coded("3bca0f4fd18bc2c3")?
+    let want: str = """
+        i32 sub_1160(i32 param_1, i32 param_2) {
+            return param_1 > param_2 ? param_1 : param_2;
+        }
+        """
+    assert c == want.trim()
+}
+
+test "floats and integers are told apart by their registers" {
+    // return a * (float)b + (float)c;, with a float, a double and an int
+    let c: str = coded("0f57d2f20f5ad166410f6ec8f30f59d00f5bc9f30f58d10f28c2c3")?
+    let want: str = """
+        f32 sub_1160(f32 param_1, f64 param_2, i32 param_3) {
+            return (f32)param_2 * param_1 + (f32)param_3;
+        }
+        """
+    assert c == want.trim()
+}
+
+test "variables on the stack are passed by address" {
+    // x = a + b; y = c * d; return leaf(&x, &y) + x + e;, and `leaf` after it
+    let c: str = coded(
+        """
+        488bc4534883ec208d1c11450fafc1488d5008895810488d481044894008e80d00000003c3034424504883c4205bc3cc
+        8b1233c039110f9cc0c3
+        """,
+    )?
+    let want: str = """
+        i32 sub_1160(i32 param_1, i32 param_2, i32 param_3, i32 param_4, i32 param_5) {
+            i32 home_8, home_10, v1;
+
+            v1 = param_1 + param_2;
+            home_10 = v1;
+            home_8 = param_3 * param_4;
+            return (i32)sub_1190(&home_10, &home_8) + v1 + param_5;
+        }
+        """
+    assert c == want.trim()
+}
+
+test "a jump table is a switch with its cases" {
+    // switch (a) { case 10: .. case 16: default: }, where case 12 goes on into case 13. The table is
+    // at the end.
+    let c: str = coded(
+        """
+        83c1f683f90677384863c14c8d058eeeffff418b8c80a81100004903c8ffe18d4201c38d0452c383f2058d42f9c3c1e2
+        048bc2c383e24d8bc2c383ca098bc2c3b8ffffffffc366907f11000083110000871100008a1100008e11000094110000
+        9a110000
+        """,
+    )?
+    let want: str = """
+        i32 sub_1160(i32 param_1, i32 param_2) {
+            switch (param_1) {
+            case 0xa:
+                return param_2 + 1;
+            case 0xb:
+                return param_2 * 3;
+            case 0xc:
+                param_2 ^= 5;
+                break;
+            case 0xe:
+                return param_2 << 4;
+            case 0xf:
+                return param_2 & 0x4d;
+            case 0x10:
+                return param_2 | 9;
+            default:
+                return -1;
+            case 0xd:
+                break;
+            }
+            return param_2 - 7;
+        }
+        """
+    assert c == want.trim()
+}
+
+test "a loop with two entries needs a goto" {
+    // By hand: test ecx, ecx; je B; A: add edx, 3; B: sub ecx, 1; jne A; mov eax, edx; ret
+    let c: str = coded("85c9 7403 83c203 83e901 75f8 8bc2 c3")?
+    let want: str = """
+        i32 sub_1160(i32 param_1, i32 param_2) {
+            if (param_1 == 0) {
+                goto L_1167;
+            }
+        L_1164:;
+            param_2 += 3;
+        L_1167:;
+            if (param_1 != 1) {
+                param_1--;
+                goto L_1164;
+            }
+            return param_2;
+        }
+        """
+    assert c == want.trim()
+}
+
+test "a function with any number of arguments gets those its format asks for" {
+    // Written by hand: log(FORMAT, 7), with a 3 left in r9, and `log` after it, which puts all
+    // four registers in the room the caller has for them.
+    let code: Vec<u8> = bytes_of(
+        """
+        4883ec28488d0d9515000041b903000000ba07000000e8050000004883c428c3
+        48894c24084889542410 4c89442418 4c894c2420 488d442410 488b00 480301 c3
+        """,
+    )
+    let formats: [(str, str); 3] = [
+        ("level %d", "sub_1180(\"level %d\", 7)"),
+        ("no level", "sub_1180(\"no level\")"),
+        ("100%% of it", "sub_1180(\"100%% of it\")"),
+    ]
+    for (format, call) in formats {
+        let image: Vec<u8> = sample()
+        put(mut image, 0x1160, code)
+        put(mut image, 0x2700, std.bytes.of_str(format))
+        let c: str = analyzed(image, 0x1160)?.pseudo_c.clone()
+        assert std.text.contains(c, "$call;") || std.text.contains(c, "$call\n")
+    }
+}
+
+test "setting the low byte of a register does not read it" {
+    // Written by hand: a call of f(5), where f sets dl to 1 and adds it.
+    let c: str = coded("4883ec28b905000000e8050000004883c428c3b2010fb6c203c1c3")?
+    assert std.text.contains(c, "sub_1173(5)")
+}
+
+test "a variable on the stack that ends far off gives no more arguments than there can be" {
+    // Written by hand: (&fifth)[a] + a value two gigabytes further.
+    let c: str = coded("488d4424284863c98b1488039424f0ffff7f8bc2c3")?
+    assert c != "" && std.bytes.of_str(c).len() < 6000
+}
+
+test "a virtual call passes its object" {
+    // By hand: mov rax, [rcx]; jmp [rax + 0x18]
+    let c: str = coded("488b01 48ff6018")?
+    let want: str = """
+        u64 sub_1160(u64 param_1) {
+            u64 v1;
+
+            v1 = *(u64*)(*(u64*)param_1 + 0x18);
+            return (*v1)(param_1);
+        }
+        """
+    assert c == want.trim()
+}
+
+test "multiplications that stand for divisions are divisions" {
+    let cases: [(str, str); 11] = [
+        ("b825499224f7e12bcad1e98d040ac1e802c3", "u32 sub_1160(u32 param_1) {\n    return param_1 / 7;\n}"),
+        ("48b8cdcccccccccccccc48f7e148c1ea03488bc2c3", "u64 sub_1160(u64 param_1) {\n    return param_1 / 0xa;\n}"),
+        ("48b8932449922449922448f7e1482bca48d1e9488d040a48c1e802c3", "u64 sub_1160(u64 param_1) {\n    return param_1 / 7;\n}"),
+        ("48b8254992244992244948f7e948c1fa04488bc248c1e83f4803c2c3", "i64 sub_1160(i64 param_1) {\n    return param_1 / 0x38;\n}"),
+        ("48b8254992244992244948f7e948d1fa488bc248c1e83f4803c2c3", "i64 sub_1160(i64 param_1) {\n    return param_1 / 7;\n}"),
+        ("b8555555d5f7e9d1fa8bc2c1e81f03c2c3", "i32 sub_1160(i32 param_1) {\n    return param_1 / -0xc;\n}"),
+        ("b893244992f7e903d1c1fa028bc2c1e81f03d06bc2072bc88bc1c3", "i32 sub_1160(i32 param_1) {\n    return param_1 % 7;\n}"),
+        ("b867666666f7e9c1fa028bc2c1e81f03d08d049203c02bc88bc1c3", "i32 sub_1160(i32 param_1) {\n    return param_1 % 0xa;\n}"),
+        ("b8cdccccccf7e1c1ea038d049203c02bc88bc1c3", "u32 sub_1160(u32 param_1) {\n    return param_1 % 0xa;\n}"),
+        ("48b8e58fa212315f708948f7e148c1ea1d4869c207ca9a3b482bc8488bc1c3", "u64 sub_1160(u64 param_1) {\n    return param_1 % 0x3b9aca07;\n}"),
+        ("8bc1b9b179379e480fafc148c1e820c1e805c3", "u32 sub_1160(u32 param_1) {\n    return (u32)((u64)param_1 * 0x9e3779b1 >> 0x20) >> 5;\n}"),
+    ]
+    // The last one is a hash, whose factor is no fraction of a power of two.
+    for one in cases { assert coded(one.0)? == one.1 }
+}
+
+/// The order of the graph in which block `k` leads to `next[k]`.
+priv fn ordered(next: Vec<Vec<u64>>) -> Order { order_of(next) }
+
+test "blocks are ordered, and loops and dominators are found" {
+    // 0 leads to the loop 1 2 3, in which 2 repeats itself. 4 is behind it and 5 is not reached.
+    let o = ordered([[1], [2, 4], [2, 3], [1], [], [4]])
+    assert o.list == [0, 1, 2, 3, 4]
+    assert o.rank[5] == NONE && o.preds[4] == [1]
+    assert o.idom[1] == 0 && o.idom[3] == 2 && o.idom[4] == 1
+    assert o.dominates(1, 3) && !o.dominates(3, 4)
+    assert o.inner[2] == 2 && o.inner[3] == 1 && o.inner[4] == NONE && o.outer[2] == 1
+    assert o.in_loop(2, 1) && !o.in_loop(4, 1)
+}
+
+test "values are simplified when they are made" {
+    let b = new_ir(1)
+    let x: u64 = b.make(Val { op: .Entry, size: 8, imm: 1 })
+    let four: u64 = b.num(4, 8)
+    let minus: u64 = b.num(-4, 8)
+    let more: u64 = b.bin(.Add, 8, x, four)
+    assert b.bin(.Add, 8, more, minus) == x
+    assert b.bin(.Xor, 8, x, x) == b.vals.len() - 1 && b.vals[b.vals.len() - 1].imm == 0
+    let part: u64 = b.low(x, 4, false)
+    let wide: u64 = b.zext(part, 8)
+    assert b.low(wide, 4, false) == part
+    let less: u64 = b.compare(.Slt, part, b.num(9, 4))
+    let not_less: u64 = b.negate(less)
+    assert b.vals[not_less].op is .Sge
+    assert b.negate(not_less) == less || b.vals[b.negate(not_less)].op is .Slt
+}
+
+test "scrambled code gives some C and never a trap" {
+    let codes: [str; 3] = [
+        "33c04533c085d27e188339007c07833907740e030141ffc04883c104443bc27ce8c3",
+        "4533d24533c94c8bda4d85c0742a33d24d85db74180fb604114c03d04981fae8030000771748ffc2493bd372e849ffc1",
+        "488bc4534883ec208d1c11450fafc1488d5008895810488d481044894008e80d00000003c3034424504883c4205bc3",
+    ]
+    let seed: u64 = 1
+    for turn in 0..1500u64 {
+        let bytes: Vec<u8> = bytes_of(codes[turn % 3])
+        // Some rounds change a few bytes and some change them all.
+        let changes: u64 = if turn % 5 == 4 { bytes.len() } else { turn % 5 + 1 }
+        for k in 0..changes {
+            seed = (seed * 48271) % 2147483647
+            let at: u64 = if changes == bytes.len() { k } else { seed % bytes.len() }
+            bytes[at] = (seed / 512 % 256).to_u8()
+        }
+        let image: Vec<u8> = sample()
+        put(mut image, 0x1160, bytes)
+        let f = analyzed(image, 0x1160) catch { NoFunction { .. } => continue, _ => ? }
+        assert f.pseudo_c != ""
+    }
 }
 
 test "an address without code is refused" {

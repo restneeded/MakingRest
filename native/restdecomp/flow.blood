@@ -1,0 +1,136 @@
+/// Control flow of one function as a graph of numbered blocks: the order to read them in, which
+/// block dominates which, and the loops. Block 0 is the entry.
+namespace restdecomp
+
+/// No block, value or variable.
+pub const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+pub struct Order {
+    /// The blocks that can be reached, each after the ones that lead to it, apart from loops.
+    pub list: Vec<u64>
+    /// The place of a block in `list`, or `NONE`.
+    pub rank: Vec<u64>
+    /// The closest block that every path to this one passes, or `NONE` for the entry.
+    pub idom: Vec<u64>
+    /// Blocks that can be reached and lead here, each once.
+    pub preds: Vec<Vec<u64>>
+    /// Where a block's part of the dominator tree starts and ends.
+    pub enter: Vec<u64>
+    pub leave: Vec<u64>
+    /// The first block of the innermost loop around a block, or `NONE`.
+    pub inner: Vec<u64>
+    /// For the first block of a loop, the first block of the loop around it.
+    pub outer: Vec<u64>
+}
+
+pub fn Order.dominates(o: Order, a: u64, b: u64) -> bool { o.enter[a] <= o.enter[b] && o.enter[b] < o.leave[a] }
+
+pub fn Order.in_loop(o: Order, block: u64, head: u64) -> bool {
+    let at: u64 = o.inner[block]
+    while at != NONE {
+        if at == head { return true }
+        at = o.outer[at]
+    }
+    false
+}
+
+/// The loop that `block` and all loops around it are in at the outermost, as far as known.
+priv fn outermost(inner: [u64], outer: [u64], block: u64) -> u64 {
+    let at: u64 = inner[block]
+    if at == NONE { return block }
+    while outer[at] != NONE { at = outer[at] }
+    at
+}
+
+pub fn order_of(succs: Vec<Vec<u64>>) -> Order {
+    let n: u64 = succs.len()
+    let list: Vec<u64> = []
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let nodes: Vec<u64> = [0]
+    let left: Vec<u64> = [succs[0].len()]
+    seen[0] = true
+    while nodes.len() > 0 {
+        let top: u64 = nodes.len() - 1
+        let at: u64 = nodes[top]
+        if left[top] == 0 {
+            list.push(at)
+            nodes.truncate(top)
+            left.truncate(top)
+            continue
+        }
+        left[top] -= 1
+        let to: u64 = succs[at][left[top]]
+        if !seen[to] {
+            seen[to] = true
+            nodes.push(to)
+            left.push(succs[to].len())
+        }
+    }
+    list.reverse()
+    let rank: Vec<u64> = Vec.filled(n, NONE)
+    for k in 0..list.len() { rank[list[k]] = k }
+    let preds: Vec<Vec<u64>> = Vec.filled(n, [])
+    for at in list {
+        for to in succs[at] { if !preds[to].contains(at) { preds[to].push(at) } }
+    }
+
+    let idom: Vec<u64> = Vec.filled(n, NONE)
+    let changed: bool = true
+    while changed {
+        changed = false
+        for k in 1..list.len() {
+            let at: u64 = list[k]
+            let found: u64 = NONE
+            for p in preds[at] {
+                if p != 0 && idom[p] == NONE { continue }
+                if found == NONE { found = p; continue }
+                let q: u64 = p
+                while q != found {
+                    while rank[q] > rank[found] { q = idom[q] }
+                    while rank[found] > rank[q] { found = idom[found] }
+                }
+            }
+            if idom[at] != found { idom[at] = found; changed = true }
+        }
+    }
+
+    let size: Vec<u64> = Vec.filled(n, 1)
+    for k in 1..list.len() {
+        let at: u64 = list[list.len() - k]
+        size[idom[at]] += size[at]
+    }
+    let enter: Vec<u64> = Vec.filled(n, 0)
+    let leave: Vec<u64> = Vec.filled(n, 0)
+    let next: Vec<u64> = Vec.filled(n, 0)
+    for at in list {
+        if at != 0 {
+            let up: u64 = idom[at]
+            enter[at] = next[up]
+            next[up] += size[at]
+        }
+        leave[at] = enter[at] + size[at]
+        next[at] = enter[at] + 1
+    }
+
+    // Inner loops first, so that a loop is one step when the one around it is walked.
+    let inner: Vec<u64> = Vec.filled(n, NONE)
+    let outer: Vec<u64> = Vec.filled(n, NONE)
+    let o = Order { list, rank, idom, preds, enter, leave, inner: [], outer: [] }
+    for k in 0..o.list.len() {
+        let head: u64 = o.list[o.list.len() - 1 - k]
+        let work: Vec<u64> = []
+        let is_head: bool = false
+        for p in o.preds[head] { if o.dominates(head, p) { is_head = true; work.push(p) } }
+        if !is_head { continue }
+        while work.try_pop() is .Some(from) {
+            let at: u64 = outermost(inner, outer, from)
+            if at == head { continue }
+            if inner[at] == at { outer[at] = head } else { inner[at] = head }
+            for p in o.preds[at] { work.push(p) }
+        }
+        inner[head] = head
+    }
+    o.inner = move inner
+    o.outer = move outer
+    o
+}

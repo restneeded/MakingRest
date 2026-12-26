@@ -16,7 +16,7 @@ archive with a 64 MB dictionary, close to what the installer does:
 
 The first step is done and saves 82.3 MB of download. The rest saves another 217.1 MB. The 2.0.2
 installer is 503 MB, so expect about 420 MB now and 200 to 250 MB at the end. RestDecomp adds
-0.7 MB.
+1.2 MB.
 
 | Part | On disk | Can go when |
 |---|---|---|
@@ -44,7 +44,7 @@ Each stage is useful by itself and is done when the tests named here pass on Res
 fixtures in `crates/makingrest-re/tests/live_ghidra.rs` already state what
 names, types and calls must be found, so they become the parity suite.
 
-1. **Structured code.** Basic blocks, dominators and static single assignment for one function.
+1. **Structured code.** Done. Basic blocks, dominators and static single assignment for one function.
    Registers and stack slots become variables, flags become conditions, and `goto` becomes `if`,
    loops and `switch`. Call arguments and results come from the x64 calling convention, not from
    recent writes. Done when every sampled function of the benchmark binaries gives C with no

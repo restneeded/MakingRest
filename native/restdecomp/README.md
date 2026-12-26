@@ -1,7 +1,7 @@
 # RestDecomp
 
 Reads Windows x64 binaries without a project or an analysis pass: tables, strings, assembly,
-references, call graphs and untyped pseudocode. MakingRest's `re_*` tools use it first for x64
+references, call graphs and pseudocode with structured control flow but no real types. MakingRest's `re_*` tools use it first for x64
 code. It is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language, so the
 toolchain is pinned to 0.0.23.
 
@@ -48,6 +48,13 @@ cargo test -p makingrest-static --test live_restdecomp -- --ignored --nocapture
 cargo test -p makingrest-re --test live_restdecomp -- --ignored
 ```
 
+`python bench\roundtrip.py BINARY` checks that pseudocode means what the machine code does. It
+compiles the C of 400 functions with Visual C++ and runs each beside the original on the same
+made-up arguments and memory, with every import and unknown callee replaced by a stub. Results,
+memory and calls have to agree. `--at RVA...` picks functions, `--count` and `--seed` change the
+sample, and `--faults` lists those that only faulted, which say little. It runs code of the
+binary, so use it only on files you trust.
+
 ## References
 
 A query scans the code once for four-byte values that could reach a target, then decodes from the
@@ -62,9 +69,35 @@ It does not find:
 
 ## Pseudocode
 
-One statement per instruction, with registers and `goto`. There are no variables, types or
-loops. Call arguments are a guess from the argument registers written since the last call. The
-top of `pseudo.blood` explains the notation.
+Structured C, with one variable per value a register or stack slot holds:
+
+```c
+if (param_2 <= 0) {
+    return 0;
+}
+v1 = 0;
+while (*(i32*)(param_1 + 0x40) >= *(i32*)(param_1 + 0x38) || *(i32*)(param_1 + 0x18) > 0) {
+```
+
+`flow` orders the blocks and finds loops, `lift` turns instructions into values in static single
+assignment form, `ir` simplifies them, `shape` finds arguments, results and stack variables, `tidy`
+and `place` decide what becomes a variable, and `tree` writes `if`, loops, `switch`, and `goto`
+where C has no statement for it.
+
+| Name | Meaning |
+|---|---|
+| `param_1`, `v1` | parameters and variables |
+| `local_48`, `home_10` | stack variables, by distance from the return address |
+| `data_1234`, `sub_1234` | what is at that RVA |
+| `u8` to `u64`, `i8` to `i64`, `f32`, `f64`, `v128` | sizes, and signedness where an instruction shows it |
+| `undefined` | an argument the caller never set |
+| `input_3` | a register read before anything set it |
+
+There are no pointer types, fields, classes or prototypes. The arguments of a call come from what
+the callee reads; for imports and calls through a pointer they are the argument registers set since
+the last call, which can be too many. Names of C++ functions lose their parameter types, and
+templates stay mangled. An object on the stack can appear as
+several variables, even where a call gets the address of the whole. After `ucomiss`, `==` and `!=` do not show what happens for NaN.
 
 ## Benchmark
 

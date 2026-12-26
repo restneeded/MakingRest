@@ -1,0 +1,711 @@
+/// The C text of values. Variables get their names, types and signs here.
+namespace restdecomp
+
+/// Part of an expression: how tightly it holds together, and its sign.
+pub struct Piece {
+    pub text: str
+    pub prec: u8 = 15
+    pub sign: Sign = .Any
+}
+
+@derive(Copy, Eq)
+pub enum Sign { Any, Unsigned, Signed }
+
+/// A part of the stack that has an address: one value, or bytes.
+@derive(Copy)
+pub struct Local {
+    pub at: i64
+    pub end: i64
+    /// Its only size, or 0 for bytes.
+    pub size: u8 = 0
+    pub float: bool = false
+    pub taken: bool = false
+    pub touched: bool = false
+    pub signed: bool = false
+}
+
+pub struct Speech {
+    pub p: Placed
+    /// By variable.
+    pub names: Vec<str>
+    /// Above 0 when the uses of a value want a sign.
+    priv votes: Vec<i64>
+    pub locals: Vec<Local>
+    /// Variables in the order they were named.
+    pub declared: Vec<u64>
+    /// A variable whose value moved to another name for a moment.
+    pub moved: Vec<(u64, str)>
+    pub temps: Vec<(str, u64)>
+    priv inputs: u64
+}
+
+priv const UNARY: u8 = 14
+priv const TIMES: u8 = 13
+priv const PLUS: u8 = 12
+
+pub fn type_name(size: u8, float: bool, signed: bool) -> str {
+    if size >= 32 { return "v256" }
+    if size >= 16 { return "v128" }
+    let bits: u64 = std.num.max(size, 1).to_u64() * 8
+    if float && size >= 4 { return "f$bits" }
+    if signed { "i$bits" } else { "u$bits" }
+}
+
+priv fn hex(v: u64) -> str { if v < 10 { "$v" } else { "0x${std.text.fmt_hex_u64(v, 1)}" } }
+
+/// An integer constant. A negative one reads as such unless its sign is known not to matter.
+pub fn number_text(imm: i64, size: u8, unsigned: bool) -> str {
+    if imm >= 0 { return hex(imm.to_u64()) }
+    if !unsigned && imm >= -0xFFFF { return "-${hex(0i64.wrapping_sub(imm).to_u64())}" }
+    hex(unfit(imm, size))
+}
+
+priv fn float_text(imm: i64, size: u8) -> str {
+    let out: str = ""
+    if size == 4 {
+        let bits: u32 = unfit(imm, 4).to_u32()
+        if (bits & 0x7F80_0000) == 0x7F80_0000 { return "as_f32(${hex(bits.to_u64())})" }
+        std.text.push_f32_shortest(mut out, std.f32.from_bits(bits))
+    } else {
+        let bits: u64 = imm.to_u64()
+        if (bits & 0x7FF0_0000_0000_0000) == 0x7FF0_0000_0000_0000 { return "as_f64(${hex(bits)})" }
+        std.text.push_f64_shortest(mut out, std.f64.from_bits(bits))
+    }
+    let whole: bool = !out.contains(".") && !out.contains("e")
+    if whole { out.push(".0") }
+    if size == 4 { out.push("f") }
+    out
+}
+
+/// The number of a parameter from its register or its place on the stack, from 1.
+priv fn Speech.parameter(w: Speech, slot: u64) -> Option<u64> {
+    match slot {
+        1 | 16 => .Some(1), 2 | 17 => .Some(2), 8 | 18 => .Some(3), 9 | 19 => .Some(4),
+        _ => {
+            if slot < FIRST_SLOT { return .None }
+            let at: i64 = w.p.l.slots[slot - FIRST_SLOT].at
+            if at < 0x28 || at % 8 != 0 { return .None }
+            .Some(((at - 0x28) / 8 + 5).to_u64())
+        },
+    }
+}
+
+/// The name to read `id` from: its variable, or where that was put aside.
+pub fn Speech.name_of(mut w: Speech, id: u64) -> str {
+    let v: u64 = w.p.var_of(id)
+    for m in w.moved { if m.0 == v { return m.1.clone() } }
+    w.own_name(id)
+}
+
+/// The name of the variable that holds `id`.
+pub fn Speech.own_name(mut w: Speech, id: u64) -> str {
+    let v: u64 = w.p.var_of(id)
+    if w.names[v].len() == 0 {
+        w.declared.push(v)
+        // `v128` and `v256` are types.
+        let n: u64 = w.declared.len()
+        if n >= 128 { n += 1 }
+        if n >= 256 { n += 1 }
+        w.names[v] = "v$n"
+    }
+    w.names[v].clone()
+}
+
+pub fn Speech.is_signed(w: Speech, id: u64) -> bool {
+    let at: u64 = if w.p.how[id] is .Var { w.p.var_of(id) } else { id }
+    let v = w.p.l.ir.vals[at]
+    if v.float || v.size > 8 { return false }
+    w.votes[at] > 0 || (w.votes[at] == 0 && v.size == 4)
+}
+
+pub fn Speech.type_of(w: Speech, id: u64) -> str {
+    let v = w.p.l.ir.vals[id]
+    type_name(v.size, v.float, w.is_signed(id))
+}
+
+priv fn Speech.sign(w: Speech, id: u64) -> Sign { if w.is_signed(id) { .Signed } else { .Unsigned } }
+
+priv fn within(p: Piece, prec: u8) -> str { if p.prec < prec { "(${p.text})" } else { p.text.clone() } }
+
+/// What an address in the image is: text, a function, or data.
+priv fn Speech.address_piece(w: Speech, rva: u64, bare: bool) -> Piece {
+    let src = w.p.l.src
+    if rva == 0 { return Piece { text: "image_base" } }
+    if !bare {
+        if string_at(src.bytes, src.pe, rva) is .Some(text) {
+            return Piece { text: "${if is_wide(src.bytes, src.pe, rva) { "L" } else { "" }}${std.text.fmt_quoted(text)}" }
+        }
+    }
+    if is_code(src.pe, rva) { return Piece { text: c_name(short_name(target_name(src.bytes, src.pe, src.names, rva))) } }
+    if src.names.exports.get_cloned(rva) is .Some(name) { return Piece { text: "&${c_name(name)}", prec: UNARY } }
+    Piece { text: "data_${std.text.fmt_hex_u64(rva, 1)}" }
+}
+
+priv fn Speech.local_at(w: Speech, at: i64) -> u64 {
+    let found: u64 = NONE
+    for n in 0..w.locals.len() { if w.locals[n].at <= at && (w.locals[n].at < 0) == (at < 0) { found = n } }
+    found
+}
+
+pub fn local_name(at: i64) -> str {
+    if at < 0 { "local_${std.text.fmt_hex_u64(0i64.wrapping_sub(at).to_u64(), 1)}" } else { "home_${std.text.fmt_hex_u64(at.to_u64(), 1)}" }
+}
+
+priv fn Speech.frame_piece(w: Speech, at: i64, wide: bool) -> Piece {
+    let n: u64 = w.local_at(at)
+    if n == NONE { return Piece { text: local_name(at) } }
+    let l = w.locals[n]
+    let name: str = local_name(l.at)
+    if l.size != 0 { return Piece { text: if wide { "(u64)&$name" } else { "&$name" }, prec: UNARY } }
+    if l.at == at { return Piece { text: name } }
+    Piece { text: "$name + ${hex((at - l.at).to_u64())}", prec: PLUS }
+}
+
+/// Memory at `at` with a type.
+priv fn Speech.memory(mut w: Speech, at: u64, type_text: str) -> str {
+    let v = w.p.l.ir.vals[at]
+    let p: Piece = if v.op is .Address { w.address_piece(v.imm.to_u64(), true) } else { w.piece(at, false) }
+    "*($type_text*)${within(p, UNARY)}"
+}
+
+priv fn Speech.frame_memory(w: Speech, id: u64) -> str {
+    let v = w.p.l.ir.vals[id]
+    let n: u64 = w.local_at(v.imm)
+    if n != NONE { let l = w.locals[n]; if l.size == v.size && l.float == v.float && l.at == v.imm { return local_name(l.at) } }
+    let type_text: str = if v.op is .StoreFrame { let of: u64 = w.p.l.ir.find(v.b); w.type_of(of) } else { w.type_of(id) }
+    let p = w.frame_piece(v.imm, false)
+    "*($type_text*)${within(p, UNARY)}"
+}
+
+/// An operand that has to have a sign, for a comparison, a division and the like.
+priv fn Speech.signed_piece(mut w: Speech, id: u64, signed: bool) -> Piece {
+    let v = w.p.l.ir.vals[id]
+    if v.op is .Const && !v.float { return Piece { text: number_text(v.imm, v.size, !signed), prec: if v.imm < 0 { UNARY } else { 15 }, sign: if signed { .Signed } else { .Unsigned } } }
+    let p = w.piece(id, false)
+    let want: Sign = if signed { .Signed } else { .Unsigned }
+    if p.sign == want || v.size > 8 { return p }
+    // A 64-bit value whose sign is open is unsigned.
+    if p.sign is .Any && !signed { return p }
+    Piece { text: "(${type_name(v.size, false, signed)})${within(p, UNARY)}", prec: UNARY, sign: want }
+}
+
+priv fn Speech.arguments(mut w: Speech, v: Val) -> str {
+    let out: str = ""
+    for n in 0..v.count {
+        if n > 0 { out.push(", ") }
+        let id: u64 = w.p.l.ir.find(w.p.l.ir.pool[v.list + n])
+        let p = w.piece(id, false)
+        out.push(p.text)
+    }
+    out
+}
+
+priv fn Speech.call_text(mut w: Speech, v: Val) -> str {
+    let args: str = w.arguments(v)
+    if v.op is .Effect && v.count > 0 {
+        let name: str = w.p.l.ir.texts[v.text].clone()
+        if name.starts_with("_Interlocked") || name.starts_with("atomic_") {
+            // The type of the pointer says how much memory this is about.
+            let first: u64 = w.p.l.ir.find(w.p.l.ir.pool[v.list])
+            let p = w.piece(first, false)
+            return "$name((${type_name(v.size, false, true)}*)${within(p, UNARY)}${args[p.text.len()..]})"
+        }
+    }
+    if v.a != NONE && v.op is .Call {
+        let of: u64 = w.p.l.ir.find(v.a)
+        let p = w.piece(of, false)
+        return "(*${within(p, UNARY)})($args)"
+    }
+    let name: str = c_name(w.p.l.ir.texts[v.text])
+    "$name($args)"
+}
+
+/// A function without a name is known by its number in the export table.
+priv fn c_name(name: str) -> str {
+    if name.starts_with("#") { return "ordinal_${name[1..]}" }
+    decoded_name(name) ?? name.clone()
+}
+
+/// The name in what Visual C++ makes of a C++ name, without the types: `?f@C@N@@QEAAXXZ` is
+/// `N::C::f`. Names with a part that is encoded itself, as templates are, give nothing.
+pub fn decoded_name(name: str) -> Option<str> {
+    let s: Vec<u8> = std.bytes.of_str(name)
+    if s.len() < 5 || s[0] != '?' { return .None }
+    let at: u64 = 1
+    let last: str = ""
+    let made: bool = false
+    if s[1] == '?' {
+        at = 3
+        last = match s[2] {
+            '0' | '1' => { made = true; if s[2] == '0' { "" } else { "~" } },
+            '2' => "operator new", '3' => "operator delete", '4' => "operator=", '5' => "operator>>", '6' => "operator<<",
+            '7' => "operator!", '8' => "operator==", '9' => "operator!=", 'A' => "operator[]", 'C' => "operator->",
+            'D' => "operator*", 'E' => "operator++", 'F' => "operator--", 'G' => "operator-", 'H' => "operator+", 'I' => "operator&",
+            'K' => "operator/", 'L' => "operator%", 'M' => "operator<", 'N' => "operator<=", 'O' => "operator>", 'P' => "operator>=",
+            'R' => "operator()", 'S' => "operator~", 'T' => "operator^", 'U' => "operator|", 'X' => "operator*=", 'Y' => "operator+=",
+            'Z' => "operator-=",
+            '_' => { at = 4; match s[3] { 'U' => "operator new[]", 'V' => "operator delete[]", '0' => "operator/=", _ => return .None } },
+            _ => return .None,
+        }
+    }
+    let parts: Vec<str> = []
+    // A digit stands for a part that was there before.
+    let known: Vec<str> = []
+    while at < s.len() && s[at] != '@' {
+        if s[at] >= '0' && s[at] <= '9' {
+            let k: u64 = (s[at] - '0').to_u64()
+            if k >= known.len() { return .None }
+            parts.push(known[k].clone())
+            at += 1
+            continue
+        }
+        let end: u64 = at
+        while end < s.len() && s[end] != '@' {
+            if !(s[end] is '_' | '$' || (s[end] >= '0' && s[end] <= '9') || (s[end] >= 'a' && s[end] <= 'z') || (s[end] >= 'A' && s[end] <= 'Z')) { return .None }
+            end += 1
+        }
+        parts.push(name[at..end].clone())
+        known.push(name[at..end].clone())
+        at = end + 1
+    }
+    if at >= s.len() || (parts.len() == 0 && (made || last == "")) { return .None }
+    let out: str = ""
+    for k in 0..parts.len() {
+        if k > 0 { out.push("::") }
+        out.push(parts[parts.len() - 1 - k])
+    }
+    if made { out.push("::$last${parts[0]}") } else if last != "" { out.push(if parts.len() > 0 { "::$last" } else { last }) }
+    .Some(out)
+}
+
+/// A two sided operator: its text and how tightly it binds.
+priv fn operator(op: Op) -> (str, u8) {
+    match op {
+        .Mul => ("*", TIMES), .Udiv | .Sdiv => ("/", TIMES), .Umod | .Smod => ("%", TIMES),
+        .Add => ("+", PLUS), .Sub => ("-", PLUS), .Shl => ("<<", 11), .Shr | .Sar => (">>", 11),
+        .Ult | .Slt | .Flt => ("<", 10), .Ule | .Sle | .Fle => ("<=", 10), .Ugt | .Sgt | .Fgt => (">", 10), .Uge | .Sge | .Fge => (">=", 10),
+        .Eq | .Feq => ("==", 9), .Ne | .Fne => ("!=", 9), .And => ("&", 8), .Xor => ("^", 7), .Or => ("|", 6),
+        .Land => ("&&", 5), .Lor => ("||", 4), _ => ("?", 3),
+    }
+}
+
+/// How tightly the sides of an operator must bind, so that the text needs no table of rules.
+priv fn side_prec(op: Op, prec: u8) -> u8 {
+    match op {
+        .Shl | .Shr | .Sar | .And | .Or | .Xor => TIMES,
+        .Eq | .Ne | .Feq | .Fne => 11,
+        .Land | .Lor => 9,
+        _ => prec,
+    }
+}
+
+/// `top` means that what holds the result cuts it to size anyway.
+pub fn Speech.piece(mut w: Speech, id: u64, top: bool) -> Piece {
+    let v = w.p.l.ir.vals[id]
+    if w.p.how[id] is .Var || v.op is .Entry | .Phi { let text: str = w.name_of(id); return Piece { text, sign: w.sign(id) } }
+    match v.op {
+        .Undef => Piece { text: "undefined" },
+        .Const => {
+            if v.float && v.size == 16 { return Piece { text: "splat_u64(${number_text(v.imm, 8, false)})" } }
+            if v.float { let text: str = float_text(v.imm, v.size); return Piece { prec: if text.starts_with("-") { UNARY } else { 15 }, text } }
+            if v.size > 8 && v.imm != 0 { return Piece { text: "splat_u64(${hex(v.imm.to_u64())})" } }
+            Piece { text: number_text(v.imm, v.size, false), prec: if v.imm < 0 { UNARY } else { 15 } }
+        },
+        .Frame => w.frame_piece(v.imm, false),
+        .Address => w.address_piece(v.imm.to_u64(), false),
+        .Name => Piece { text: c_name(w.p.l.ir.texts[v.text]) },
+        .Add | .Sub | .Mul | .And | .Or | .Xor | .Shl | .Shr | .Sar | .Udiv | .Umod | .Sdiv | .Smod => w.arithmetic_piece(v, top),
+        .Eq | .Ne | .Ult | .Ule | .Ugt | .Uge | .Slt | .Sle | .Sgt | .Sge | .Feq | .Fne | .Flt | .Fle | .Fgt | .Fge | .Land | .Lor | .Unordered | .Lnot => w.condition(id, false),
+        .Neg | .Not => {
+            let p = w.piece(w.p.l.ir.find(v.a), false)
+            let text: str = "${if v.op is .Neg { "-" } else { "~" }}${within(p, if p.text.starts_with("-") { 15 } else { UNARY })}"
+            if v.size < 4 && !top { return Piece { text: "(${type_name(v.size, false, false)})$text", prec: UNARY, sign: .Unsigned } }
+            Piece { text, prec: UNARY, sign: p.sign }
+        },
+        .Low | .Zext | .Sext | .Convert | .Bits | .Insert => w.cast_piece(id, v, top),
+        .Select => {
+            let c = w.condition(w.p.l.ir.find(v.a), false)
+            let x = w.piece(w.p.l.ir.find(v.b), false)
+            let y = w.piece(w.p.l.ir.find(v.c), false)
+            Piece { text: "${within(c, 4)} ? ${within(x, 4)} : ${within(y, 4)}", prec: 3, sign: if x.sign is .Any { y.sign } else if y.sign is .Any || x.sign == y.sign { x.sign } else { .Unsigned } }
+        },
+        .Load => { let kind: str = w.type_of(id); let text: str = w.memory(w.p.l.ir.find(v.a), kind); Piece { text, prec: UNARY, sign: w.sign(id) } },
+        .LoadFrame => {
+            let text: str = w.frame_memory(id)
+            let n: u64 = w.local_at(v.imm)
+            let sign: Sign = w.sign(id)
+            if n != NONE && !text.starts_with("*") { sign = if w.locals[n].signed { .Signed } else { .Unsigned } }
+            Piece { prec: if text.starts_with("*") { UNARY } else { 15 }, text, sign }
+        },
+        .Call => {
+            let text: str = w.call_text(v)
+            // The cast says what comes back, as nothing else does.
+            if (v.size != 8 || v.float) && !top { return Piece { text: "(${w.type_of(id)})$text", prec: UNARY, sign: w.sign(id) } }
+            Piece { text, sign: .Unsigned }
+        },
+        .Pure | .Effect => { let text: str = w.call_text(v); Piece { text, sign: w.sign(id) } },
+        .CallFloat => { let p = w.piece(w.p.l.ir.find(v.a), false); Piece { text: "float_result(${p.text})" } },
+        .Condition => Piece { text: "flag_${w.p.l.ir.texts[v.text]}()" },
+        _ => Piece { text: "flags" },
+    }
+}
+
+priv fn Speech.arithmetic_piece(mut w: Speech, v: Val, top: bool) -> Piece {
+    let (mark, prec) = operator(v.op)
+    let a: u64 = w.p.l.ir.find(v.a)
+    let b: u64 = w.p.l.ir.find(v.b)
+    let k = w.p.l.ir.vals[b]
+    let first = w.p.l.ir.vals[a]
+    let side: u8 = side_prec(v.op, prec)
+    if v.float || v.size > 8 {
+        let x = w.piece(a, false)
+        let y = w.piece(b, false)
+        return Piece { text: "${within(x, side)} $mark ${within(y, std.num.max(side, prec + 1))}", prec }
+    }
+    let wants: Option<bool> = match v.op { .Udiv | .Umod | .Shr => .Some(false), .Sdiv | .Smod | .Sar => .Some(true), _ => .None }
+    let x: Piece = if wants is .Some(signed) { w.signed_piece(a, signed) } else if first.op is .Frame { w.frame_piece(first.imm, true) }
+        else if first.op is .Address { w.address_piece(first.imm.to_u64(), true) } else { w.piece(a, false) }
+    let shifts: bool = v.op is .Shl | .Shr | .Sar
+    // A constant on the left takes its width from nothing else.
+    if shifts && first.op is .Const && v.size == 8 { x = Piece { text: "(u64)${x.text}", prec: UNARY, sign: .Unsigned } }
+    let y: Piece = Piece { text: "" }
+    if k.op is .Const {
+        if v.op is .Add && k.imm < 0 && k.imm > -0x7FFF_FFFF_FFFF_FFFF { mark = "-"; y = Piece { text: hex(0i64.wrapping_sub(k.imm).to_u64()) } }
+        else if v.op is .And && k.imm < 0 && k.imm >= -0x1_0000 { y = Piece { text: "~${hex((k.imm ^ -1).to_u64())}", prec: UNARY } }
+        else if v.op is .And | .Or | .Xor { y = Piece { text: number_text(k.imm, k.size, true) } }
+        else { y = Piece { text: number_text(k.imm, k.size, wants is .Some(false)), prec: if k.imm < 0 { UNARY } else { 15 } } }
+    } else if !shifts && (wants is .Some(_)) { y = w.signed_piece(b, wants is .Some(true)) }
+    else if k.op is .Address { y = w.address_piece(k.imm.to_u64(), true) }
+    else { y = w.piece(b, false) }
+    let same: bool = first.op == v.op && !(w.p.how[a] is .Var) && v.op is .And | .Or | .Xor
+    let left: str = if same { x.text.clone() } else { within(x, side) }
+    let right: str = within(y, std.num.max(side, prec + 1))
+    let text: str = "$left $mark $right"
+    let sign: Sign = if wants is .Some(signed) { if signed { .Signed } else { .Unsigned } }
+        else if shifts { x.sign } else if x.sign is .Any { y.sign } else if y.sign is .Any || x.sign == y.sign { x.sign } else { .Unsigned }
+    // C works out anything smaller as an `int`.
+    if v.size < 4 && !top && v.op is .Add | .Sub | .Mul | .Shl { return Piece { text: "(${type_name(v.size, false, false)})($text)", prec: UNARY, sign: .Unsigned } }
+    Piece { text, prec, sign }
+}
+
+priv fn Speech.cast_piece(mut w: Speech, id: u64, v: Val, top: bool) -> Piece {
+    let a: u64 = w.p.l.ir.find(v.a)
+    let from = w.p.l.ir.vals[a]
+    let bits: u64 = v.size.to_u64() * 8
+    match v.op {
+        .Zext => {
+            // A condition is 0 or 1 at any size.
+            if is_condition(from) && v.size <= 8 && !(w.p.how[a] is .Var) { return w.piece(a, false) }
+            if v.size > 8 || from.float { let p = w.piece(a, false); return Piece { text: "zext${bits}(${p.text})", sign: .Unsigned } }
+            let p = w.signed_piece(a, false)
+            if top { return p }
+            Piece { text: "(u$bits)${within(p, UNARY)}", prec: UNARY, sign: .Unsigned }
+        },
+        .Sext => {
+            let p = w.signed_piece(a, true)
+            if top { return p }
+            Piece { text: "(i$bits)${within(p, UNARY)}", prec: UNARY, sign: .Signed }
+        },
+        .Low => {
+            let p = w.piece(a, false)
+            if from.size > 8 || from.float || v.float { return Piece { text: "low_${type_name(v.size, v.float, false)}(${p.text})", sign: .Unsigned } }
+            if top { return p }
+            Piece { text: "(${w.type_of(id)})${within(p, UNARY)}", prec: UNARY, sign: w.sign(id) }
+        },
+        .Convert => {
+            let p = if from.float { w.piece(a, false) } else { w.signed_piece(a, true) }
+            Piece { text: "(${type_name(v.size, v.float, true)})${within(p, UNARY)}", prec: UNARY, sign: .Signed }
+        },
+        .Bits => { let p = w.piece(a, false); Piece { text: "as_${type_name(v.size, v.float, false)}(${p.text})", sign: .Unsigned } },
+        _ => {
+            let b: u64 = w.p.l.ir.find(v.b)
+            let x = w.piece(a, false)
+            let y = w.piece(b, false)
+            Piece { text: "with_low${w.p.l.ir.vals[b].size.to_u64() * 8}(${x.text}, ${y.text})", sign: .Unsigned }
+        },
+    }
+}
+
+/// `id` as a condition, or as the opposite of it.
+pub fn Speech.condition(mut w: Speech, id: u64, not: bool) -> Piece {
+    let v = w.p.l.ir.vals[id]
+    let plain: bool = w.p.how[id] is .Var || !is_condition(v)
+    if plain {
+        let p = w.piece(id, false)
+        if !not { return p }
+        return Piece { text: "!${within(p, UNARY)}", prec: UNARY, sign: .Signed }
+    }
+    let a: u64 = w.p.l.ir.find(v.a)
+    if v.op is .Lnot { return w.condition(a, !not) }
+    let b: u64 = w.p.l.ir.find(v.b)
+    if v.op is .Unordered {
+        let x = w.piece(a, false)
+        let y = w.piece(b, false)
+        return Piece { text: "${if not { "!" } else { "" }}isunordered(${x.text}, ${y.text})", prec: if not { UNARY } else { 15 }, sign: .Signed }
+    }
+    if v.op is .Land | .Lor {
+        let op: Op = if not { if v.op is .Land { .Lor } else { .Land } } else { v.op }
+        let (mark, prec) = operator(op)
+        let x = w.condition(a, not)
+        let y = w.condition(b, not)
+        let left: str = if x.prec == prec { x.text.clone() } else { within(x, 9) }
+        let right: str = if y.prec == prec { y.text.clone() } else { within(y, 9) }
+        return Piece { text: "$left $mark $right", prec, sign: .Signed }
+    }
+    let op: Op = v.op
+    if not {
+        op = match op {
+            .Eq => .Ne, .Ne => .Eq, .Ult => .Uge, .Uge => .Ult, .Ule => .Ugt, .Ugt => .Ule, .Slt => .Sge, .Sge => .Slt, .Sle => .Sgt, .Sgt => .Sle,
+            .Feq => .Fne, .Fne => .Feq, _ => op,
+        }
+    }
+    let (mark, prec) = operator(op)
+    let side: u8 = side_prec(op, prec + 1)
+    let x: Piece = Piece { text: "" }
+    let y: Piece = Piece { text: "" }
+    match op {
+        .Slt | .Sle | .Sgt | .Sge => { x = w.signed_piece(a, true); y = w.signed_piece(b, true) },
+        .Ult | .Ule | .Ugt | .Uge => { x = w.signed_piece(a, false); y = w.signed_piece(b, false) },
+        .Eq | .Ne => {
+            x = w.piece(a, false)
+            let k = w.p.l.ir.vals[b]
+            // `u8 == -1` is never true in C.
+            y = if k.op is .Const { w.signed_piece(b, x.sign is .Signed || (k.size >= 4 && k.imm < 0)) } else { w.piece(b, false) }
+            if k.size < 4 && !(k.op is .Const) && x.sign != y.sign { x = w.signed_piece(a, false); y = w.signed_piece(b, false) }
+        },
+        _ => { x = w.piece(a, false); y = w.piece(b, false) },
+    }
+    let text: str = "${within(x, side)} $mark ${within(y, side)}"
+    // With a NaN the opposite of `<` is not `>=`.
+    if not && op is .Flt | .Fle | .Fgt | .Fge { return Piece { text: "!($text)", prec: UNARY, sign: .Signed } }
+    Piece { text, prec, sign: .Signed }
+}
+
+/// `name = value`, without the semicolon.
+pub fn Speech.assignment(mut w: Speech, variable: u64, id: u64) -> str {
+    let v = w.p.l.ir.vals[id]
+    let to: str = w.own_name(variable)
+    let own: u64 = w.p.var_of(variable)
+    let steps: bool = v.op is .Add | .Sub | .Mul | .And | .Or | .Xor | .Shl | .Shr | .Sar && v.size <= 8 && !(w.p.how[id] is .Var)
+    if steps && w.moved.len() == 0 {
+        let a: u64 = w.p.l.ir.find(v.a)
+        let b: u64 = w.p.l.ir.find(v.b)
+        let signs: bool = match v.op { .Shr => !w.is_signed(a), .Sar => w.is_signed(a), _ => true }
+        if w.p.how[a] is .Var && w.p.var_of(a) == own && signs && w.p.l.ir.vals[a].size == v.size {
+            let k = w.p.l.ir.vals[b]
+            let (mark, _) = operator(v.op)
+            if k.op is .Const && v.op is .Add && !v.float {
+                if k.imm == 1 { return "$to++" }
+                if k.imm == -1 { return "$to--" }
+                if k.imm < 0 && k.imm > -0x7FFF_FFFF_FFFF_FFFF { return "$to -= ${hex(0i64.wrapping_sub(k.imm).to_u64())}" }
+            }
+            let p = w.piece(b, false)
+            return "$to $mark= ${p.text}"
+        }
+    }
+    let p = w.value_piece(id)
+    "$to = ${p.text}"
+}
+
+/// What `id` works out, also when it has a variable of its own.
+priv fn Speech.value_piece(mut w: Speech, id: u64) -> Piece {
+    w.piece(id, true)
+}
+
+/// The text of the statement `id`, without the semicolon.
+pub fn Speech.statement_text(mut w: Speech, id: u64) -> str {
+    let v = w.p.l.ir.vals[id]
+    match v.op {
+        .Store => {
+            let of: u64 = w.p.l.ir.find(v.b)
+            let kind: str = w.type_of(of)
+            let to: str = w.memory(w.p.l.ir.find(v.a), kind)
+            let p = w.piece(of, true)
+            return "$to = ${p.text}"
+        },
+        .StoreFrame => {
+            let to: str = w.frame_memory(id)
+            let p = w.piece(w.p.l.ir.find(v.b), true)
+            return "$to = ${p.text}"
+        },
+        _ => {},
+    }
+    if w.p.how[id] is .Act { return w.call_text(v) }
+    // For its own statement, the value is written out.
+    w.p.how[id] = .Inline
+    let text: str = w.assignment(id, id)
+    w.p.how[id] = .Var
+    text
+}
+
+priv fn Speech.vote(mut w: Speech) {
+    let n: u64 = w.p.l.ir.vals.len()
+    w.votes = Vec.filled(n, 0)
+    for id in 0..n {
+        if w.p.how[id] is .Gone { continue }
+        let v = w.p.l.ir.vals[id]
+        let a: u64 = if v.a == NONE { NONE } else { w.p.l.ir.find(v.a) }
+        let b: u64 = if v.b == NONE { NONE } else { w.p.l.ir.find(v.b) }
+        match v.op {
+            .Slt | .Sle | .Sgt | .Sge => { w.votes[a] += 2; w.votes[b] += 2 },
+            .Ult | .Ule | .Ugt | .Uge => { w.votes[a] -= 2; w.votes[b] -= 2 },
+            .Sar => { w.votes[a] += 2; w.votes[id] += 1 },
+            .Shr => { w.votes[a] -= 2; w.votes[id] -= 1 },
+            .Sdiv | .Smod => if !v.float { w.votes[a] += 2; w.votes[b] += 2; w.votes[id] += 1 },
+            .Udiv | .Umod => { w.votes[a] -= 2; w.votes[b] -= 2; w.votes[id] -= 1 },
+            .Sext => { w.votes[a] += 2; w.votes[id] += 1 },
+            .Zext => { w.votes[a] -= 1; w.votes[id] -= 1 },
+            .Convert => { if !w.p.l.ir.vals[a].float { w.votes[a] += 2 }; w.votes[id] += 1 },
+            .Load | .Store => w.votes[a] -= 1,
+            .Eq | .Ne => { let k = w.p.l.ir.vals[b]; if k.op is .Const && k.imm < 0 { w.votes[a] += 1 } },
+            _ => {},
+        }
+    }
+    for id in 0..n {
+        if !(w.p.how[id] is .Var) { continue }
+        let own: u64 = w.p.var_of(id)
+        if own != id { let more: i64 = w.votes[id]; w.votes[own] += more }
+    }
+}
+
+/// Finds the parts of the stack that stay memory.
+priv fn Speech.find_locals(mut w: Speech) {
+    let points: Vec<(i64, u64, u64)> = []
+    for id in 0..w.p.l.ir.vals.len() {
+        let v = w.p.l.ir.vals[id]
+        if v.op is .Frame && w.p.uses[id] > 0 { points.push((v.imm, 0, id)) }
+        if v.op is .LoadFrame | .StoreFrame && !(w.p.how[id] is .Gone) { points.push((v.imm, 1, id)) }
+    }
+    points.sort()
+    for (at, kind, id) in points {
+        let n: u64 = w.locals.len()
+        let fresh: bool = true
+        if n > 0 {
+            let last = w.locals[n - 1]
+            if (last.at < 0) == (at < 0) { fresh = if kind == 0 { last.at != at } else { last.at != at && !last.taken && at >= last.end } }
+        }
+        let v = w.p.l.ir.vals[id]
+        if fresh { w.locals.push(Local { at, end: at }); n += 1 }
+        let last: u64 = n - 1
+        if kind == 0 { w.locals[last].taken = true; continue }
+        let l = w.locals[last]
+        let whole: bool = at == l.at && (!l.touched || (l.size == v.size && l.float == v.float))
+        w.locals[last].size = if whole { v.size } else { 0 }
+        w.locals[last].float = whole && v.float
+        w.locals[last].touched = true
+        w.locals[last].end = std.num.max(l.end, at + v.size.to_i64())
+        let of: u64 = if v.op is .StoreFrame { w.p.l.ir.find(v.b) } else { id }
+        if v.op is .LoadFrame || !(w.p.l.ir.vals[of].op is .Const) { w.locals[last].signed = w.is_signed(of) }
+    }
+    for n in 0..w.locals.len() {
+        let l = w.locals[n]
+        if l.size != 0 { continue }
+        let next: i64 = if n + 1 < w.locals.len() { w.locals[n + 1].at } else { l.end }
+        if l.at < 0 && next > 0 { next = 0 }
+        if next <= l.at { next = if l.at < 0 { 0 } else { l.at + 8 } }
+        w.locals[n].end = next
+    }
+}
+
+pub fn speech_of(move p: Placed) -> Speech {
+    let n: u64 = p.l.ir.vals.len()
+    let w: Speech = Speech { p, names: Vec.filled(n, ""), votes: [], locals: [], declared: [], moved: [], temps: [], inputs: 0 }
+    w.vote()
+    w.find_locals()
+    for id in 0..n {
+        let v = w.p.l.ir.vals[id]
+        if !(v.op is .Entry) || !(w.p.how[id] is .Var) { continue }
+        let own: u64 = w.p.var_of(id)
+        if w.parameter(v.imm.to_u64()) is .Some(k) { w.names[own] = "param_$k" } else { w.inputs += 1; w.names[own] = "input_${w.inputs}" }
+    }
+    w
+}
+
+/// The return type, name and parameters.
+pub fn Speech.header(w: Speech, name: str) -> str {
+    let kinds: Vec<str> = []
+    for id in 0..w.p.l.ir.vals.len() {
+        let v = w.p.l.ir.vals[id]
+        if !(v.op is .Entry) || !(w.p.how[id] is .Var) { continue }
+        let .Some(k) = w.parameter(v.imm.to_u64()) else { continue }
+        if k > 64 { continue }
+        while kinds.len() < k { kinds.push("") }
+        if kinds[k - 1].len() == 0 { kinds[k - 1] = w.type_of(id) }
+    }
+    // The caller only makes room there for arguments.
+    for l in w.locals {
+        if l.at < 0x28 || l.at > 0x200 { continue }
+        for k in (l.at / 8).to_u64()..l.last_argument() + 1 {
+            while kinds.len() < k { kinds.push("") }
+            if kinds[k - 1].len() == 0 && l.size != 0 && l.at % 8 == 0 { kinds[k - 1] = type_name(l.size, l.float, l.signed) }
+        }
+    }
+    let result: str = "void"
+    for b in w.p.l.list {
+        let end = w.p.l.g.blocks[b]
+        if end.end is .Return && end.value != NONE {
+            let id: u64 = w.p.l.ir.find(end.value)
+            let v = w.p.l.ir.vals[id]
+            if result == "void" || !(v.op is .Const | .Undef) { result = w.type_of(id) }
+        }
+    }
+    let out: str = "$result ${c_name(name)}("
+    for k in 0..kinds.len() {
+        if k > 0 { out.push(", ") }
+        let kind: str = if kinds[k].len() == 0 { "u64" } else { kinds[k].clone() }
+        out.push("$kind param_${k + 1}")
+    }
+    out.push(")")
+    out
+}
+
+/// The last stack argument a variable covers. Its end can be far off when damaged code reads far
+/// above the stack.
+priv fn Local.last_argument(l: Local) -> u64 { ((std.num.min(l.end, 0x208) - 1) / 8).to_u64() }
+
+/// Puts the arguments that came on the stack where the code looks for them.
+pub fn Speech.stack_arguments(w: Speech) -> str {
+    let out: str = ""
+    for l in w.locals {
+        if l.at < 0x28 || l.at > 0x200 { continue }
+        let read: bool = l.taken
+        for id in 0..w.p.l.ir.vals.len() {
+            let v = w.p.l.ir.vals[id]
+            if v.op is .LoadFrame && v.imm >= l.at && v.imm < l.end && !(w.p.how[id] is .Gone) { read = true }
+        }
+        if !read { continue }
+        let name: str = local_name(l.at)
+        if l.size != 0 && l.at % 8 == 0 { out.push("    $name = param_${l.at / 8};\n"); continue }
+        for k in (l.at / 8).to_u64()..l.last_argument() + 1 {
+            let at: i64 = (k * 8).to_i64() - l.at
+            if at < 0 { continue }
+            out.push(if at == 0 { "    *(u64*)$name = param_$k;\n" } else { "    *(u64*)($name + ${hex(at.to_u64())}) = param_$k;\n" })
+        }
+    }
+    out
+}
+
+/// The variables, each type on a line of its own.
+pub fn Speech.declarations(w: Speech) -> str {
+    let kinds: Vec<str> = []
+    let lists: Vec<str> = []
+    let all: Vec<(str, str)> = []
+    for l in w.locals {
+        let name: str = local_name(l.at)
+        if l.size != 0 { all.push((type_name(l.size, l.float, l.signed), name)) }
+        else { all.push(("u8", "$name[${hex((l.end - l.at).to_u64())}]")) }
+    }
+    for id in 0..w.p.l.ir.vals.len() {
+        if w.names[id].starts_with("input_") { all.push((w.type_of(id), w.names[id].clone())) }
+    }
+    for v in w.declared { all.push((w.type_of(v), w.names[v].clone())) }
+    for t in w.temps { all.push((w.type_of(t.1), t.0.clone())) }
+    for (kind, name) in all {
+        let at: u64 = NONE
+        for n in 0..kinds.len() { if kinds[n] == kind { at = n } }
+        if at == NONE { kinds.push(kind.clone()); lists.push(name.clone()) } else { lists[at].push(", $name") }
+    }
+    let out: str = ""
+    for n in 0..kinds.len() { out.push("    ${kinds[n]} ${lists[n]};\n") }
+    out
+}

@@ -1,0 +1,668 @@
+/// Turns the graph into nested statements: `if`, loops and `switch`. A block that several paths
+/// lead to goes after the statement that they part at, so a jump is left over only where C has no
+/// statement for it.
+namespace restdecomp
+
+@derive(Copy, Eq)
+priv enum Kind {
+    /// The statements of the block `at`.
+    Steps
+    /// What the phis of `to` get when it is reached from `at`.
+    Copies
+    If
+    Forever
+    While
+    DoWhile
+    Switch
+    Arm
+    Break
+    Continue
+    Goto
+    Label
+    Return
+    Stop
+}
+
+priv struct Stmt {
+    kind: Kind
+    at: u64
+    to: u64 = NONE
+    /// The condition is meant the other way round. For an arm: it is the default one.
+    not: bool = false
+    body: Vec<u64> = []
+    other: Vec<u64> = []
+    cases: Vec<u64> = []
+}
+
+/// A loop or switch around what is being written.
+@derive(Copy)
+priv struct Around {
+    /// The first block of a loop, or `NONE` for a switch.
+    head: u64
+    /// Where `break` goes.
+    past: u64
+    continues: u64
+}
+
+priv struct Arm {
+    to: u64
+    cases: Vec<u64>
+    is_default: bool
+    /// Holds the block itself, so that the arm before it can run into it.
+    whole: bool
+    /// Only sets variables, and runs into the block after it.
+    stub: bool
+}
+
+priv struct Tree {
+    w: Speech
+    insns: [Insn]
+    nodes: Vec<Stmt>
+    /// Reached on more than one path, apart from loops going round.
+    merge: Vec<bool>
+    /// The loop that a block is written after, or `NONE`.
+    after: Vec<u64>
+    /// By loop, and by the block they are written after: blocks in order.
+    exits: Vec<Vec<u64>>
+    kids: Vec<Vec<u64>>
+    around: Vec<Around>
+    done: Vec<bool>
+    /// Blocks that were nested too deeply, for the end of the function.
+    late: Vec<u64>
+    wanted: Vec<bool>
+    depth: u64
+    out: str
+}
+
+/// The deepest nesting that is written.
+priv const DEEPEST: u64 = 60
+
+/// The most statements that are written twice rather than jumped to.
+priv const SHORT: u64 = 3
+
+priv fn Tree.node(mut t: Tree, move n: Stmt) -> u64 {
+    t.nodes.push(move n)
+    t.nodes.len() - 1
+}
+
+/// Which blocks go after which.
+priv fn Tree.arrange(mut t: Tree) {
+    let order: Vec<u64> = t.w.p.o.list.clone()
+    let n: u64 = t.w.p.l.g.blocks.len()
+    // The outermost loop that each block is behind.
+    let behind: Vec<u64> = Vec.filled(n, NONE)
+    for b in order {
+        if b == 0 { continue }
+        let count: u64 = 0
+        for q in t.w.p.o.preds[b] { if !t.w.p.o.dominates(b, q) { count += 1 } }
+        t.merge[b] = count > 1
+        let up: u64 = t.w.p.o.idom[b]
+        let head: u64 = t.w.p.o.inner[up]
+        while head != NONE && !t.w.p.o.in_loop(b, head) { behind[b] = head; head = t.w.p.o.outer[head] }
+        if t.merge[b] {
+            t.after[b] = behind[b]
+            if behind[b] == NONE { t.kids[up].push(b) } else { t.exits[behind[b]].push(b) }
+        }
+    }
+    // A loop that nothing is behind yet gets its best way out.
+    let best: Vec<(u64, u64)> = Vec.filled(n, (0, NONE))
+    for b in order {
+        let head: u64 = behind[b]
+        if b == 0 || t.merge[b] || head == NONE || t.exits[head].len() > 0 { continue }
+        let up: u64 = t.w.p.o.idom[b]
+        if t.w.p.o.inner[up] != head { continue }
+        let score: u64 = 1 + t.w.p.o.leave[b] - t.w.p.o.enter[b]
+        if t.w.p.l.g.succs[up].contains(head) { score += 0x1_0000_0000 }
+        if up == head { score += 0x2_0000_0000 }
+        if t.w.p.l.g.blocks[up].end is .Switch { continue }
+        if score > best[head].0 { best[head] = (score, b) }
+    }
+    for head in order {
+        let b: u64 = best[head].1
+        if b != NONE { t.after[b] = head; t.exits[head].push(b) }
+    }
+}
+
+/// The variables of the phis in `to` that get another value when coming from `from`.
+priv fn Tree.copies(t: Tree, from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = NONE
+    for k in 0..t.w.p.l.preds[to].len() { if t.w.p.l.preds[to][k] == from { at = k } }
+    if at == NONE { return out }
+    for id in t.w.p.l.ir.phis[to] {
+        if !(t.w.p.how[id] is .Var) || t.w.p.l.ir.same[id] != id { continue }
+        let v = t.w.p.l.ir.vals[id]
+        if at >= v.count { continue }
+        let arg: u64 = t.w.p.l.ir.find(t.w.p.l.ir.pool[v.list + at])
+        if t.w.p.l.ir.vals[arg].op is .Undef { continue }
+        if t.w.p.how[arg] is .Var && t.w.p.var_of(arg) == t.w.p.var_of(id) { continue }
+        out.push((id, arg))
+    }
+    out
+}
+
+/// Whether nothing runs on past the end of these statements.
+priv fn Tree.ends(t: Tree, list: [u64]) -> bool {
+    if list.len() == 0 { return false }
+    let n: view Stmt = t.nodes[list[list.len() - 1]]
+    match n.kind {
+        .Return | .Goto | .Break | .Continue | .Stop => true,
+        .If => n.other.len() > 0 && t.ends(n.body) && t.ends(n.other),
+        .Forever => !t.breaks(n.body),
+        _ => false,
+    }
+}
+
+/// Whether a `break` in these statements leaves the loop around them.
+priv fn Tree.breaks(t: Tree, list: [u64]) -> bool {
+    for k in list {
+        let n: view Stmt = t.nodes[k]
+        if n.kind is .Break || n.kind is .If && (t.breaks(n.body) || t.breaks(n.other)) { return true }
+    }
+    false
+}
+
+/// Finds the labels that statements jump to.
+priv fn Tree.mark(mut t: Tree, list: [u64]) {
+    for k in list {
+        if t.nodes[k].kind is .Goto { let to: u64 = t.nodes[k].to; t.wanted[to] = true }
+        let (body, other) = (t.nodes[k].body.clone(), t.nodes[k].other.clone())
+        t.mark(body)
+        t.mark(other)
+    }
+}
+
+priv fn Tree.has_label(t: Tree, k: u64) -> bool {
+    let n: view Stmt = t.nodes[k]
+    if n.kind is .Label && t.wanted[n.at] { return true }
+    for x in n.body { if t.has_label(x) { return true } }
+    for x in n.other { if t.has_label(x) { return true } }
+    false
+}
+
+/// Drops the statements that nothing gets to. Says whether there were any.
+priv fn Tree.prune(mut t: Tree, mut list: Vec<u64>) -> bool {
+    let kept: Vec<u64> = []
+    let changed: bool = false
+    let over: bool = false
+    for k in list {
+        if over && !(t.has_label(k)) { if !(t.nodes[k].kind is .Label) { changed = true }; continue }
+        over = false
+        let body: Vec<u64> = std.mem.take(mut t.nodes[k].body)
+        if t.prune(mut body) { changed = true }
+        t.nodes[k].body = move body
+        let other: Vec<u64> = std.mem.take(mut t.nodes[k].other)
+        if t.prune(mut other) { changed = true }
+        t.nodes[k].other = move other
+        kept.push(k)
+        over = t.ends([k])
+    }
+    list = move kept
+    changed
+}
+
+/// Whether `to` is written where `from` goes to it.
+priv fn Tree.is_own(t: Tree, to: u64) -> bool { !t.merge[to] && t.after[to] == NONE && !t.done[to] && to != 0 }
+
+/// Goes from `from` to `to`, when `next` is what follows anyway. A block of its own is returned
+/// instead, for the caller to write.
+priv fn Tree.jump(mut t: Tree, from: u64, to: u64, next: u64, mut out: Vec<u64>) -> bool {
+    if t.copies(from, to).len() > 0 { let k: u64 = t.node(Stmt { kind: .Copies, at: from, to }); out.push(k) }
+    if to == next { return false }
+    let top: u64 = t.around.len()
+    if t.is_own(to) {
+        if t.depth < DEEPEST { return true }
+        t.done[to] = true
+        t.late.push(to)
+    } else if top > 0 {
+        let at: u64 = top
+        while at > 0 && t.around[at - 1].head == NONE { at -= 1 }
+        if at > 0 && t.around[at - 1].head == to {
+            t.around[at - 1].continues += 1
+            let k: u64 = t.node(Stmt { kind: .Continue, at: from })
+            out.push(k)
+            return false
+        }
+        if t.around[top - 1].past == to {
+            let k: u64 = t.node(Stmt { kind: .Break, at: from })
+            out.push(k)
+            return false
+        }
+    }
+    if t.repeat(to, next, mut out) { return false }
+    let k: u64 = t.node(Stmt { kind: .Goto, at: from, to })
+    out.push(k)
+    false
+}
+
+/// Writes what is at `to` once more instead of going there, when that is little and leaves.
+priv fn Tree.repeat(mut t: Tree, to: u64, next: u64, mut out: Vec<u64>) -> bool {
+    let top: u64 = t.around.len()
+    let head: u64 = NONE
+    for a in t.around { if a.head != NONE { head = a.head } }
+    let past: u64 = if top > 0 { t.around[top - 1].past } else { NONE }
+    let list: Vec<Stmt> = []
+    let at: u64 = to
+    let cost: u64 = 0
+    while true {
+        cost += t.w.p.steps[at].len()
+        if cost > SHORT || t.w.p.o.inner[at] == at || at == 0 { return false }
+        if t.w.p.steps[at].len() > 0 { list.push(Stmt { kind: .Steps, at }) }
+        match t.w.p.l.g.blocks[at].end {
+            .Return => { list.push(Stmt { kind: .Return, at }); break },
+            .Stop => { list.push(Stmt { kind: .Stop, at }); break },
+            .Goto => {
+                let on: u64 = t.w.p.l.g.succs[at][0]
+                let sets: u64 = t.copies(at, on).len()
+                cost += if sets > 0 { sets } else { 1 }
+                if sets > 0 { list.push(Stmt { kind: .Copies, at, to: on }) }
+                if on == next { break }
+                if on == head { list.push(Stmt { kind: .Continue, at }); break }
+                if on == past { list.push(Stmt { kind: .Break, at }); break }
+                if t.is_own(on) { return false }
+                at = on
+            },
+            _ => return false,
+        }
+    }
+    for x in list {
+        if x.kind is .Continue {
+            let k: u64 = top
+            while t.around[k - 1].head == NONE { k -= 1 }
+            t.around[k - 1].continues += 1
+        }
+        let k: u64 = t.node(Stmt { kind: x.kind, at: x.at, to: x.to })
+        out.push(k)
+    }
+    true
+}
+
+/// `jump`, with the block that it leads to when that is its own.
+priv fn Tree.path(mut t: Tree, from: u64, to: u64, next: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if t.jump(from, to, next, mut out) { t.write(to, next, mut out) }
+    out
+}
+
+priv fn Tree.is_only(t: Tree, list: [u64], kind: Kind) -> bool { list.len() == 1 && t.nodes[list[0]].kind == kind }
+
+/// `block` and all that belongs after it. `next` is what follows the list.
+priv fn Tree.write(mut t: Tree, block: u64, next: u64, mut out: Vec<u64>) {
+    t.depth += 1
+    // What is still to be written, the last first, each with what follows it.
+    let left: Vec<(u64, u64, bool)> = [(block, next, false)]
+    while left.try_pop() is .Some(item) {
+        let (b, follow, opened) = item
+        if !opened {
+            t.done[b] = true
+            let k: u64 = t.node(Stmt { kind: .Label, at: b })
+            out.push(k)
+        }
+        if !opened && t.w.p.o.inner[b] == b {
+            let exits: Vec<u64> = t.exits[b].clone()
+            let past: u64 = follow
+            for k in 0..exits.len() {
+                let x: u64 = exits[exits.len() - 1 - k]
+                left.push((x, past, false))
+                past = x
+            }
+            t.around.push(Around { head: b, past, continues: 0 })
+            let body: Vec<u64> = []
+            t.write_round(b, mut body)
+            let continues: u64 = t.around[t.around.len() - 1].continues
+            let _ = t.around.try_pop()
+            let k: u64 = t.close_loop(b, move body, continues)
+            out.push(k)
+            continue
+        }
+
+        let kids: Vec<u64> = t.kids[b].clone()
+        let end = t.w.p.l.g.blocks[b]
+        let after: u64 = follow
+        if !(end.end is .Switch) {
+            for k in 0..kids.len() {
+                let x: u64 = kids[kids.len() - 1 - k]
+                left.push((x, after, false))
+                after = x
+            }
+        }
+        if t.w.p.steps[b].len() > 0 { let k: u64 = t.node(Stmt { kind: .Steps, at: b }); out.push(k) }
+        let succs: Vec<u64> = t.w.p.l.g.succs[b].clone()
+        match end.end {
+            .Return => { let k: u64 = t.node(Stmt { kind: .Return, at: b }); out.push(k) },
+            .Stop => { let k: u64 = t.node(Stmt { kind: .Stop, at: b }); out.push(k) },
+            .Goto => if succs.len() > 0 && t.jump(b, succs[0], after, mut out) { left.push((succs[0], after, false)) },
+            .Branch => {
+                if succs.len() < 2 || succs[0] == succs[1] {
+                    if t.w.p.end_call[b] != NONE { let k: u64 = t.node(Stmt { kind: .If, at: b }); out.push(k) }
+                    if t.jump(b, succs[0], after, mut out) { left.push((succs[0], after, false)) }
+                    continue
+                }
+                let own: (u64, u64) = (t.weight(succs[0]), t.weight(succs[1]))
+                // The lighter side goes first, and the other one is not nested if that one leaves.
+                let not: bool = own.1 < own.0
+                if succs[0] == after && t.copies(b, after).len() == 0 { not = true }
+                if succs[1] == after && t.copies(b, after).len() == 0 { not = false }
+                let (one, two) = if not { (succs[1], succs[0]) } else { (succs[0], succs[1]) }
+                let first = t.path(b, one, after)
+                if t.ends(first) {
+                    let k: u64 = t.node(Stmt { kind: .If, at: b, not, body: first })
+                    out.push(k)
+                    if t.jump(b, two, after, mut out) { left.push((two, after, false)) }
+                    continue
+                }
+                let second = t.path(b, two, after)
+                if first.len() == 0 && second.len() == 0 {
+                    if t.w.p.end_call[b] != NONE { let k: u64 = t.node(Stmt { kind: .If, at: b }); out.push(k) }
+                } else if second.len() == 0 {
+                    let k: u64 = t.node(Stmt { kind: .If, at: b, not, body: first })
+                    out.push(k)
+                } else if first.len() == 0 {
+                    let k: u64 = t.node(Stmt { kind: .If, at: b, not: !not, body: second })
+                    out.push(k)
+                } else if t.ends(second) {
+                    let k: u64 = t.node(Stmt { kind: .If, at: b, not: !not, body: second })
+                    out.push(k)
+                    for x in first { out.push(x) }
+                } else {
+                    let k: u64 = t.node(Stmt { kind: .If, at: b, not, body: first, other: second })
+                    out.push(k)
+                }
+            },
+            .Switch => {
+                let past: u64 = follow
+                if kids.len() > 0 {
+                    past = kids[kids.len() - 1]
+                    left.push((past, follow, false))
+                }
+                let k: u64 = t.write_switch(b, kids, past)
+                out.push(k)
+            },
+        }
+    }
+    t.depth -= 1
+}
+
+/// How much is written where a branch goes to `to`.
+priv fn Tree.weight(t: Tree, to: u64) -> u64 { if t.is_own(to) { 1 + t.w.p.o.leave[to] - t.w.p.o.enter[to] } else { 0 } }
+
+/// The inside of the loop that starts at `head`.
+priv fn Tree.write_round(mut t: Tree, head: u64, mut out: Vec<u64>) {
+    // The first block is written here without starting its loop again.
+    let before: u64 = t.w.p.o.inner[head]
+    t.w.p.o.inner[head] = NONE
+    t.write(head, head, mut out)
+    t.w.p.o.inner[head] = before
+}
+
+/// Finds the condition of a loop.
+priv fn Tree.close_loop(mut t: Tree, head: u64, move body: Vec<u64>, continues: u64) -> u64 {
+    // The label belongs before the loop, where it already is.
+    if body.len() > 0 && t.nodes[body[0]].kind is .Label { let _ = body.remove(0) ?? 0 }
+    let count: u64 = body.len()
+    if count > 0 {
+        let first: u64 = body[0]
+        if t.nodes[first].kind is .If && t.nodes[first].other.len() == 0 && t.is_only(t.nodes[first].body, .Break) {
+            let (at, not) = (t.nodes[first].at, !t.nodes[first].not)
+            let _ = body.remove(0) ?? 0
+            return t.node(Stmt { kind: .While, at, not, body })
+        }
+        let last: u64 = body[count - 1]
+        if continues == 0 && t.nodes[last].kind is .If && t.nodes[last].other.len() == 0 && t.is_only(t.nodes[last].body, .Break) {
+            let (at, not) = (t.nodes[last].at, !t.nodes[last].not)
+            let _ = body.try_pop()
+            return t.node(Stmt { kind: .DoWhile, at, not, body })
+        }
+    }
+    t.node(Stmt { kind: .Forever, at: head, body })
+}
+
+priv fn Tree.write_switch(mut t: Tree, b: u64, kids: view Vec<u64>, past: u64) -> u64 {
+    let table: u64 = t.w.p.l.g.blocks[b].table
+    let other: u64 = t.w.p.l.g.tables[table].other
+    let targets: Vec<u64> = t.w.p.l.g.succs[b].clone()
+    let cases: Vec<Vec<u64>> = Vec.filled(targets.len(), [])
+    let place: Map<u64, u64> = Map.new()
+    for k in 0..targets.len() { place.insert(targets[k], k) }
+    let sparse: bool = t.w.p.l.g.tables[table].map_at != NONE
+    let count: u64 = if sparse { t.w.p.l.g.tables[table].map.len() } else { t.w.p.l.g.tables[table].to.len() }
+    for n in 0..count {
+        let at: u64 = if sparse { t.w.p.l.g.tables[table].map[n].to_u64() } else { n }
+        let to: u64 = t.w.p.l.g.tables[table].to[at]
+        if to == other { continue }
+        if place.get_cloned(to) is .Some(k) { cases[k].push(n) }
+    }
+
+    let arms: Vec<Arm> = []
+    for k in 0..targets.len() {
+        let to: u64 = targets[k]
+        let sets: bool = t.copies(b, to).len() > 0
+        let is_default: bool = to == other
+        if is_default && to == past && !sets { continue }
+        let inside: bool = to != past && kids.contains(to)
+        let own: Vec<u64> = std.mem.take(mut cases[k])
+        if inside && sets { arms.push(Arm { to, cases: own, is_default, whole: false, stub: true }); arms.push(Arm { to, cases: [], is_default: false, whole: true, stub: false }) }
+        else { arms.push(Arm { to, cases: own, is_default, whole: inside, stub: false }) }
+    }
+    for k in 0..kids.len() { let x: u64 = kids[k]; if x != past && !targets.contains(x) { arms.push(Arm { to: x, cases: [], is_default: false, whole: true, stub: false }) } }
+    let order: Vec<(u64, u64, u64)> = []
+    for k in 0..arms.len() {
+        let a: view Arm = arms[k]
+        order.push((if a.to == past { NONE } else { t.w.p.o.rank[a.to] }, if a.stub { 0 } else { 1 }, k))
+    }
+    order.sort()
+
+    t.around.push(Around { head: NONE, past, continues: 0 })
+    let body: Vec<u64> = []
+    for n in 0..order.len() {
+        let k: u64 = order[n].2
+        let to: u64 = arms[k].to
+        let next: u64 = NONE
+        if n + 1 < order.len() { let y: u64 = order[n + 1].2; if arms[y].whole { next = arms[y].to } }
+        let list: Vec<u64> = []
+        if arms[k].whole { t.write(to, next, mut list) } else { list = t.path(b, to, if arms[k].stub { to } else { NONE }) }
+        let own: Vec<u64> = arms[k].cases.clone()
+        let node: u64 = t.node(Stmt { kind: .Arm, at: b, not: arms[k].is_default, body: list, cases: own })
+        body.push(node)
+    }
+    let _ = t.around.try_pop()
+    t.node(Stmt { kind: .Switch, at: b, body })
+}
+
+priv fn Tree.line(mut t: Tree, depth: u64, text: str) {
+    for _ in 0..depth { t.out.push("    ") }
+    t.out.push(text)
+    t.out.push("\n")
+}
+
+priv fn Tree.label(t: Tree, b: u64) -> str {
+    let k = t.w.p.l.g.blocks[b]
+    if k.first < k.last { "L_${std.text.fmt_hex_u64(t.insns[k.first].rva, 1)}" } else { "L_end$b" }
+}
+
+/// Sets several variables at once. One that is still read by another is put aside first.
+priv fn Tree.say_copies(mut t: Tree, from: u64, to: u64, depth: u64) {
+    let left = t.copies(from, to)
+    while left.len() > 0 {
+        let pick: u64 = NONE
+        for k in 0..left.len() {
+            let own: u64 = t.w.p.var_of(left[k].0)
+            let free: bool = true
+            for m in t.w.moved { if m.0 == own { pick = k } }
+            if pick != NONE { break }
+            for j in 0..left.len() {
+                if j == k { continue }
+                let found: Vec<u64> = []
+                t.w.p.reads([left[j].1], mut found)
+                for x in found { if t.w.p.var_of(x) == own { free = false } }
+            }
+            if free { pick = k; break }
+        }
+        if pick == NONE {
+            let own: u64 = t.w.p.var_of(left[0].0)
+            let name: str = "old_${t.w.temps.len() + 1}"
+            let was: str = t.w.own_name(own)
+            let text: str = "$name = $was;"
+            t.line(depth, text)
+            t.w.temps.push((name.clone(), own))
+            t.w.moved.push((own, name))
+            pick = 0
+        }
+        let (id, arg) = left.remove(pick) ?? (NONE, NONE)
+        let set: str = t.w.assignment(id, arg)
+        let text: str = "$set;"
+        t.line(depth, text)
+    }
+    t.w.moved = []
+}
+
+priv fn Tree.condition_of(mut t: Tree, b: u64, not: bool) -> str {
+    let id: u64 = t.w.p.l.ir.find(t.w.p.l.g.blocks[b].value)
+    let p = t.w.condition(id, not)
+    p.text.clone()
+}
+
+/// What a switch looks at, and what to add to the numbers of its cases.
+priv fn Tree.switch_value(mut t: Tree, b: u64) -> (str, i64, u8) {
+    let table: u64 = t.w.p.l.g.blocks[b].table
+    let id: u64 = t.w.p.l.g.tables[table].index
+    if id == NONE { return ("undefined", 0, 8) }
+    id = t.w.p.l.ir.find(id)
+    let v = t.w.p.l.ir.vals[id]
+    if v.op is .Add && !(t.w.p.how[id] is .Var) {
+        let k = t.w.p.l.ir.at(v.b)
+        if k.op is .Const && k.imm > -0x1_0000_0000 && k.imm < 0x1_0000_0000 {
+            let p = t.w.piece(t.w.p.l.ir.find(v.a), false)
+            return (p.text.clone(), 0 - k.imm, v.size)
+        }
+    }
+    let p = t.w.piece(id, false)
+    (p.text.clone(), 0, v.size)
+}
+
+priv fn Tree.say_switch(mut t: Tree, k: u64, depth: u64) {
+    let b: u64 = t.nodes[k].at
+    let (value, add, size) = t.switch_value(b)
+    let head: str = "switch ($value) {"
+    t.line(depth, head)
+    let arms: Vec<u64> = t.nodes[k].body.clone()
+    for a in arms {
+        let cases: Vec<u64> = t.nodes[a].cases.clone()
+        let text: str = ""
+        for n in 0..cases.len() {
+            if n > 0 { if n % 8 == 0 { let full: str = text.clone(); t.line(depth, full); text = "" } else { text.push(" ") } }
+            text.push("case ${number_text(fit(cases[n].to_i64() + add, size), size, false)}:")
+        }
+        if t.nodes[a].not { if text.len() > 0 { text.push(" ") }; text.push("default:") }
+        if text.len() > 0 { t.line(depth, text) }
+        let body: Vec<u64> = t.nodes[a].body.clone()
+        t.say(body, depth + 1)
+    }
+    t.line(depth, "}")
+}
+
+priv fn Tree.say_if(mut t: Tree, k: u64, depth: u64) {
+    let at: u64 = k
+    let start: str = "if"
+    // A chain of `else if` stays on one level.
+    while true {
+        let cond: str = t.condition_of(t.nodes[at].at, t.nodes[at].not)
+        let head: str = "$start ($cond) {"
+        t.line(depth, head)
+        let body: Vec<u64> = t.nodes[at].body.clone()
+        t.say(body, depth + 1)
+        let other: Vec<u64> = []
+        for x in t.nodes[at].other { if !(t.nodes[x].kind is .Label) || t.wanted[t.nodes[x].at] { other.push(x) } }
+        if other.len() == 0 { t.line(depth, "}"); return }
+        if t.is_only(other, .If) { at = other[0]; start = "} else if"; continue }
+        t.line(depth, "} else {")
+        t.say(other, depth + 1)
+        t.line(depth, "}")
+        return
+    }
+}
+
+priv fn Tree.say(mut t: Tree, list: [u64], depth: u64) {
+    for k in list {
+        let at: u64 = t.nodes[k].at
+        match t.nodes[k].kind {
+            .Label => if t.wanted[at] {
+                let text: str = "${t.label(at)}:;"
+                t.line(if depth > 0 { depth - 1 } else { 0 }, text)
+            },
+            .Steps => {
+                let steps: Vec<u64> = t.w.p.steps[at].clone()
+                for id in steps {
+                    let said: str = t.w.statement_text(id)
+                    let text: str = "$said;"
+                    t.line(depth, text)
+                }
+            },
+            .Copies => t.say_copies(at, t.nodes[k].to, depth),
+            .If => t.say_if(k, depth),
+            .Forever | .While => {
+                let cond: str = if t.nodes[k].kind is .While { t.condition_of(at, t.nodes[k].not) } else { "true" }
+                let head: str = "while ($cond) {"
+                t.line(depth, head)
+                let body: Vec<u64> = t.nodes[k].body.clone()
+                t.say(body, depth + 1)
+                t.line(depth, "}")
+            },
+            .DoWhile => {
+                t.line(depth, "do {")
+                let body: Vec<u64> = t.nodes[k].body.clone()
+                t.say(body, depth + 1)
+                let cond: str = t.condition_of(at, t.nodes[k].not)
+                let tail: str = "} while ($cond);"
+                t.line(depth, tail)
+            },
+            .Switch => t.say_switch(k, depth),
+            .Arm => {},
+            .Break => t.line(depth, "break;"),
+            .Continue => t.line(depth, "continue;"),
+            .Goto => { let text: str = "goto ${t.label(t.nodes[k].to)};"; t.line(depth, text) },
+            .Return => {
+                let value: u64 = t.w.p.l.g.blocks[at].value
+                if value == NONE { t.line(depth, "return;"); continue }
+                let id: u64 = t.w.p.l.ir.find(value)
+                let p = t.w.piece(id, true)
+                let text: str = "return ${p.text};"
+                t.line(depth, text)
+            },
+            .Stop => t.line(depth, "// does not return"),
+        }
+    }
+}
+
+/// The function as C.
+pub fn pseudocode(src: view Source, insns: [Insn], span: Span, name: str) -> str {
+    if insns.len() == 0 { return "" }
+    let l = lift(src, insns, span)
+    shape(mut l)
+    let o = tidy(mut l)
+    let p = place(move l, move o)
+    let n: u64 = p.l.g.blocks.len()
+    let w = speech_of(move p)
+    let t: Tree = Tree {
+        w, insns, nodes: [], merge: Vec.filled(n, false), after: Vec.filled(n, NONE), exits: Vec.filled(n, []), kids: Vec.filled(n, []),
+        around: [], done: Vec.filled(n, false), late: [], wanted: Vec.filled(n, false), depth: 0, out: "",
+    }
+    t.arrange()
+    let body: Vec<u64> = []
+    t.write(0, NONE, mut body)
+    while t.late.try_pop() is .Some(b) { t.write(b, NONE, mut body) }
+    for _ in 0..8u64 {
+        t.wanted = Vec.filled(n, false)
+        t.mark(body)
+        if !t.prune(mut body) { break }
+    }
+    // A `return` without a value says nothing at the end.
+    let last: u64 = body.len() - 1
+    if t.nodes[body[last]].kind is .Return && t.w.p.l.g.blocks[t.nodes[body[last]].at].value == NONE { let _ = body.try_pop() }
+    t.say(body, 1)
+    let head: str = t.w.header(name)
+    let names: str = t.w.declarations()
+    let gap: str = if names.len() > 0 { "\n" } else { "" }
+    let given: str = t.w.stack_arguments()
+    "$head {\n$names$gap$given${t.out}}\n"
+}

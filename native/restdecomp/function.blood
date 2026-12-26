@@ -79,9 +79,14 @@ pub fn names_of(exported: [Export], imported: [ImportDll]) -> Names {
     Names { exports, slots }
 }
 
-/// The part of `dll!function` after the DLL.
+/// The part of `dll!function` after the DLL. An import by number is `dll_17`.
 priv fn short_name(full: str) -> str {
     let at: u64 = std.text.find(full, "!") ?? return full.clone()
+    if full[at + 1..].starts_with("#") {
+        let dll: str = full[..std.text.find(full, ".") ?? at].clone()
+        let number: str = full[at + 2..].clone()
+        return "${std.text.replace(dll, "-", "_")}_$number"
+    }
     full[at + 1..].clone()
 }
 
@@ -144,15 +149,28 @@ priv fn is_switch(bytes: [u8], at: u64, i: Insn) -> bool {
 
 /// Visual C++ keeps a switch's table of case RVAs after the code, and reads it as
 /// `[image base + index*4 + table RVA]`, so the displacement gives it away. A sparse switch first
-/// maps its value through a table of bytes. Returns where each table starts, in order.
-priv fn switch_tables(pe: view binfmt.PeFile, insns: [Insn]) -> Vec<(u64, u8)> {
+/// maps its value through a table of bytes. Newer versions can keep the tables with the data,
+/// where only a first entry that leads into the function tells one from an array. Returns where
+/// each table starts, in order.
+priv fn switch_tables(bytes: [u8], pe: view binfmt.PeFile, insns: [Insn]) -> Vec<(u64, u8)> {
     let out: Vec<(u64, u8)> = []
+    if insns.len() == 0 { return out }
+    let start: u64 = insns[0].rva
+    let end: u64 = insns[insns.len() - 1].next()
+    let maps: Vec<(u64, u8)> = []
+    let apart: bool = false
     for i in insns {
         let .Mem(m) = i.b else { continue }
         if m.base == NO_REG || m.index == NO_REG || m.disp <= i.rva.to_i64() { continue }
         let table: (u64, u8) = (m.disp.to_u64(), m.scale)
-        if is_code(pe, table.0) && !out.contains(table) { out.push(table) }
+        if out.contains(table) { continue }
+        if is_code(pe, table.0) { out.push(table); continue }
+        if table.1 == 1 { maps.push(table); continue }
+        if table.1 != 4 { continue }
+        let to: u64 = u32_at(bytes, pe, table.0) ?? 0
+        if to >= start && to < end { out.push(table); apart = true }
     }
+    if apart { for t in maps { if !out.contains(t) { out.push(t) } } }
     out.sort_by { a, b => a.0.cmp(b.0) }
     out
 }
@@ -187,7 +205,7 @@ pub fn read_body(bytes: [u8], pe: view binfmt.PeFile, span: Span) -> Option<Code
         insns.push(i)
     }
     // A table inside the function's range is data, and ends the code.
-    let tables = switch_tables(pe, insns)
+    let tables = switch_tables(bytes, pe, insns)
     if tables.len() > 0 {
         let first: u64 = tables[0].0
         insns.retain { i => i.rva < first }
@@ -261,7 +279,7 @@ pub fn analyze(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64,
                     } else if i.name == "lea" {
                         if string_at(bytes, pe, to) is .Some(text) {
                             note = .Some(std.text.fmt_quoted(text))
-                            texts.push(Text { rva: to, text: text.clone(), utf16: false })
+                            texts.push(Text { rva: to, text: text.clone(), utf16: is_wide(bytes, pe, to) })
                         } else if names.exports.get_cloned(to) is .Some(name) {
                             note = .Some(name)
                         }
@@ -277,8 +295,10 @@ pub fn analyze(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64,
     called.sort()
     let called_names: Vec<str> = callee_names.items()
     called_names.sort()
+    let own_name: str = if names.exports.get_cloned(span.start) is .Some(name) { name } else { "sub_${std.text.fmt_hex_u64(span.start, 1)}" }
+    let src: Source = Source { bytes, pe, names }
     Function {
-        name: if names.exports.get_cloned(span.start) is .Some(name) { name } else { "sub_${std.text.fmt_hex_u64(span.start, 1)}" }
+        name: own_name.clone()
         entry_rva: span.start
         end_rva: span.end
         bounds
@@ -289,7 +309,7 @@ pub fn analyze(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64,
         callee_names: called_names
         calls
         strings: texts
-        pseudo_c: pseudocode(bytes, pe, names, insns, lines, cases, span)
+        pseudo_c: pseudocode(src, insns, span, own_name)
         disassembly: lines
         switch_targets: cases
     }

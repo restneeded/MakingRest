@@ -293,6 +293,12 @@ pub fn string_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str> {
     .None
 }
 
+/// Whether the text `string_at` finds at `rva` is UTF-16.
+pub fn is_wide(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> bool {
+    let .Some(at) = offset_of(pe, rva) else { return false }
+    at + 1 < bytes.len() && bytes[at] != 0 && bytes[at + 1] == 0
+}
+
 /// The `.pdata` table: one 12-byte entry per piece of a function, sorted by address.
 @derive(Copy)
 pub struct FunctionTable {

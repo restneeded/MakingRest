@@ -1,0 +1,844 @@
+/// The values one function computes, in single assignment form: each is made once, from others.
+/// Making a value simplifies it, so `x + 4 + 4` or the low half of a widened number never appear.
+namespace restdecomp
+
+@derive(Copy, Eq)
+pub enum Op {
+    /// Unknown: what a call leaves in a register, or what was never written.
+    Undef
+    /// `imm`, extended by its sign. With `float`, its bits.
+    Const
+    /// What variable `imm` holds when the function starts.
+    Entry
+    /// One of `list`, by the block control came from. `imm` is the variable.
+    Phi
+    /// The address of the stack at `imm` from the return address, and of the image at RVA `imm`.
+    Frame
+    Address
+    /// A name or quoted text.
+    Name
+    Add
+    Sub
+    Mul
+    And
+    Or
+    Xor
+    Shl
+    Shr
+    Sar
+    Udiv
+    Umod
+    Sdiv
+    Smod
+    Neg
+    Not
+    /// The low `size` bytes of `a`, which are at the same place in memory and in a register.
+    Low
+    Zext
+    Sext
+    /// `a` with its low bytes replaced by `b`.
+    Insert
+    /// The bits of a float as an integer, or the other way.
+    Bits
+    /// A conversion between numbers, to `size` and `float`. An integer side is signed.
+    Convert
+    Eq
+    Ne
+    Ult
+    Ule
+    Ugt
+    Uge
+    Slt
+    Sle
+    Sgt
+    Sge
+    Feq
+    Fne
+    Flt
+    Fle
+    Fgt
+    Fge
+    Unordered
+    Lnot
+    Land
+    Lor
+    Select
+    /// Memory at `a`, or the stack at `imm`.
+    Load
+    LoadFrame
+    Store
+    StoreFrame
+    /// A call of `text`, or of `a`. The value is what it returns in `rax`.
+    Call
+    /// What call `a` returns in `xmm0`.
+    CallFloat
+    /// An operation by name: one that only computes, and one that also changes or orders memory.
+    Pure
+    Effect
+    /// The flags after a comparison of `a` and `b`, a logical result `a`, an arithmetic result `a`
+    /// with carry `b` and signed comparison `c`, a comparison of floats, and a carry alone, with
+    /// overflow `b`.
+    Compare
+    Test
+    Result
+    FloatCompare
+    Carry
+    /// Condition `text` on flags that several blocks set.
+    Condition
+}
+
+@derive(Copy)
+pub struct Val {
+    pub op: Op
+    /// Bytes in the value, or 0 when there is none.
+    pub size: u8 = 0
+    pub float: bool = false
+    pub a: u64 = NONE
+    pub b: u64 = NONE
+    pub c: u64 = NONE
+    pub imm: i64 = 0
+    /// Arguments in `Ir.pool`.
+    pub list: u64 = 0
+    pub count: u64 = 0
+    /// An index in `Ir.texts`.
+    pub text: u64 = 0
+    pub block: u64 = 0
+    /// The instruction it comes from, counted over the function.
+    pub order: u64 = 0
+    /// Changes to memory before it, in its block.
+    pub epoch: u64 = 0
+}
+
+pub struct Ir {
+    pub vals: Vec<Val>
+    pub pool: Vec<u64>
+    pub texts: Vec<str>
+    /// What replaced a value, or the value itself.
+    pub same: Vec<u64>
+    pub phis: Vec<Vec<u64>>
+    pub block: u64 = 0
+    pub order: u64 = 0
+    pub epoch: u64 = 0
+    /// How far into a value `low` is, so that shared parts are not made again without end.
+    priv depth: u64 = 0
+}
+
+pub fn new_ir(blocks: u64) -> Ir {
+    // Text 0 is empty.
+    Ir { vals: [], pool: [], texts: [""], same: [], phis: Vec.filled(blocks, []) }
+}
+
+pub fn Ir.find(b: Ir, v: u64) -> u64 {
+    let at: u64 = v
+    while b.same[at] != at { at = b.same[at] }
+    at
+}
+
+pub fn Ir.at(b: Ir, v: u64) -> Val { b.vals[b.find(v)] }
+
+pub fn Ir.make(mut b: Ir, v: Val) -> u64 {
+    let id: u64 = b.vals.len()
+    b.vals.push(Val { block: b.block, order: b.order, epoch: b.epoch, ..v })
+    b.same.push(id)
+    id
+}
+
+pub fn Ir.text(mut b: Ir, text: str) -> u64 {
+    b.texts.push(text.clone())
+    b.texts.len() - 1
+}
+
+/// Makes values where `v` is made.
+pub fn Ir.move_to(mut b: Ir, v: Val) {
+    b.block = v.block
+    b.order = v.order
+    b.epoch = v.epoch
+}
+
+/// `v` with the sign of its low `size` bytes.
+pub fn fit(v: i64, size: u8) -> i64 {
+    match size { 1 => v.to_i8().to_i64(), 2 => v.to_i16().to_i64(), 4 => v.to_i32().to_i64(), _ => v }
+}
+
+/// The low `size` bytes of `v` without a sign.
+pub fn unfit(v: i64, size: u8) -> u64 {
+    match size { 1 => v.to_u8().to_u64(), 2 => v.to_u16().to_u64(), 4 => v.to_u32().to_u64(), _ => v.to_u64() }
+}
+
+pub fn Ir.num(mut b: Ir, value: i64, size: u8) -> u64 { b.make(Val { op: .Const, size, imm: fit(value, size) }) }
+
+pub fn Ir.undef(mut b: Ir, size: u8) -> u64 { b.make(Val { op: .Undef, size }) }
+
+pub fn Ir.pure(mut b: Ir, name: str, size: u8, float: bool, args: [u64]) -> u64 { b.named(.Pure, name, size, float, args) }
+
+pub fn Ir.named(mut b: Ir, op: Op, name: str, size: u8, float: bool, args: [u64]) -> u64 {
+    let list: u64 = b.pool.len()
+    for a in args { b.pool.push(a) }
+    let text: u64 = b.text(name)
+    b.make(Val { op, size, float, list, count: args.len(), text })
+}
+
+priv fn commutes(op: Op) -> bool { op is .Add | .Mul | .And | .Or | .Xor }
+
+priv fn folded(op: Op, size: u8, x: i64, y: i64) -> Option<i64> {
+    let wide: u64 = size.to_u64() * 8
+    let by: u64 = y.to_u64() & (if size == 8 { 63 } else { 31 })
+    match op {
+        .Add => .Some(x.wrapping_add(y)),
+        .Sub => .Some(x.wrapping_sub(y)),
+        .Mul => .Some(x.wrapping_mul(y)),
+        .And => .Some(x & y),
+        .Or => .Some(x | y),
+        .Xor => .Some(x ^ y),
+        .Shl => if by >= wide { .Some(0) } else { .Some((x.to_u64() << by).to_i64()) },
+        .Shr => if by >= wide { .Some(0) } else { .Some((unfit(x, size) >> by).to_i64()) },
+        .Sar => .Some(x >> by.to_i64()),
+        _ => .None,
+    }
+}
+
+/// An integer operation on two values of `size` bytes.
+pub fn Ir.bin(mut b: Ir, op: Op, size: u8, left: u64, right: u64) -> u64 {
+    let x: u64 = b.find(left)
+    let y: u64 = b.find(right)
+    let vx = b.vals[x]
+    let vy = b.vals[y]
+    let cx: bool = vx.op is .Const
+    let cy: bool = vy.op is .Const
+    if cx && cy { if folded(op, size, vx.imm, vy.imm) is .Some(v) { return b.num(v, size) } }
+    if cx && commutes(op) { return b.bin(op, size, y, x) }
+    // Two parts of one value are the same too.
+    let twins: bool = x == y || (vx.op == vy.op && vx.op is .Low | .Zext | .Sext && vx.size == vy.size && vx.float == vy.float && b.find(vx.a) == b.find(vy.a))
+    let c: i64 = vy.imm
+    // The constant on the right of `x`, when `x` is the same kind of operation.
+    let inner: Option<i64> = .None
+    if vx.op == op && vx.b != NONE { let r = b.at(vx.b); if r.op is .Const { inner = .Some(r.imm) } }
+    match op {
+        .Add => {
+            if cy {
+                if c == 0 { return x }
+                if vx.op is .Frame | .Address { return b.make(Val { op: vx.op, size, imm: vx.imm.wrapping_add(c) }) }
+                if inner is .Some(more) { let sum: u64 = b.num(more.wrapping_add(c), size); return b.bin(.Add, size, vx.a, sum) }
+                if vx.op is .Add {
+                    let base = b.at(vx.a)
+                    if base.op is .Address | .Frame {
+                        let moved: u64 = b.make(Val { op: base.op, size, imm: base.imm.wrapping_add(c) })
+                        return b.make(Val { op: .Add, size, a: moved, b: vx.b })
+                    }
+                }
+            } else {
+                if vy.op is .Address | .Frame && !(vx.op is .Address | .Frame) { return b.bin(.Add, size, y, x) }
+                // Constants go last, where they read as a field's offset.
+                if inner is .Some(_) { let sum: u64 = b.bin(.Add, size, vx.a, y); return b.bin(.Add, size, sum, vx.b) }
+                if vy.op is .Add {
+                    let r = b.at(vy.b)
+                    if r.op is .Const { let sum: u64 = b.bin(.Add, size, x, vy.a); return b.bin(.Add, size, sum, vy.b) }
+                }
+                if x == y { let two: u64 = b.num(2, size); return b.bin(.Mul, size, x, two) }
+                if vx.op is .Mul && b.find(vx.a) == y {
+                    let k = b.at(vx.b)
+                    if k.op is .Const { let more: u64 = b.num(k.imm.wrapping_add(1), size); return b.bin(.Mul, size, y, more) }
+                }
+                if vy.op is .Mul && b.find(vy.a) == x {
+                    let k = b.at(vy.b)
+                    if k.op is .Const { let more: u64 = b.num(k.imm.wrapping_add(1), size); return b.bin(.Mul, size, x, more) }
+                }
+                if vy.op is .Neg { return b.bin(.Sub, size, x, vy.a) }
+                if vx.op is .Neg { return b.bin(.Sub, size, y, vx.a) }
+                if b.quotient(size, x, y) is .Some(q) { return q }
+            }
+        },
+        .Sub => {
+            if twins { return b.num(0, size) }
+            if cy { let minus: u64 = b.num(0i64.wrapping_sub(c), size); return b.bin(.Add, size, x, minus) }
+            if cx && vx.imm == 0 { return b.unary(.Neg, y) }
+            if vx.op is .Add && b.find(vx.a) == y { return b.find(vx.b) }
+            // `x * 8 - x`.
+            if vx.op is .Mul | .Shl && b.find(vx.a) == y {
+                let k = b.at(vx.b)
+                if k.op is .Const && (vx.op is .Mul || (k.imm > 0 && k.imm < size.to_i64() * 8)) {
+                    let times: i64 = if vx.op is .Mul { k.imm } else { 1i64 << k.imm }
+                    let less: u64 = b.num(times.wrapping_sub(1), size)
+                    return b.bin(.Mul, size, y, less)
+                }
+            }
+            if vy.op is .Mul { if b.remainder(size, x, y) is .Some(rest) { return rest } }
+        },
+        .Mul => if cy {
+            if c == 0 { return y }
+            if c == 1 { return x }
+            if inner is .Some(more) { let all: u64 = b.num(more.wrapping_mul(c), size); return b.bin(.Mul, size, vx.a, all) }
+        },
+        .And => {
+            if twins { return x }
+            if cy {
+                if c == 0 { return y }
+                if c == -1 { return x }
+                if inner is .Some(more) { let all: u64 = b.num(more & c, size); return b.bin(.And, size, vx.a, all) }
+                if vx.op is .Zext {
+                    let from: u8 = b.at(vx.a).size
+                    if from < 8 && unfit(-1, from) & unfit(c, size) == unfit(-1, from) { return x }
+                }
+            }
+        },
+        .Or => {
+            if twins { return x }
+            if cy { if c == 0 { return x }; if c == -1 { return y } }
+        },
+        .Xor => {
+            if twins { return b.num(0, size) }
+            if cy {
+                if c == 0 { return x }
+                if c == -1 { return b.unary(.Not, x) }
+                if c == 1 && is_condition(vx) { return b.negate(x) }
+            }
+        },
+        .Shl | .Shr | .Sar => if cy {
+            let by: i64 = c & (if size == 8 { 63 } else { 31 })
+            if by == 0 { return x }
+            if by != c { let less: u64 = b.num(by, size); return b.bin(op, size, x, less) }
+            if inner is .Some(more) { if more + by < size.to_i64() * 8 { let all: u64 = b.num(more + by, size); return b.bin(op, size, vx.a, all) } }
+            if op is .Shr { if b.divided(size, x, by) is .Some(q) { return q } }
+        },
+        _ => {},
+    }
+    b.make(Val { op, size, a: x, b: y })
+}
+
+/// The divisor behind a multiplication by `factor`, or by `factor` and one bit above its `size`
+/// bytes with `more`, that keeps the bits from `shift` on. The result has to be right for all
+/// numbers of `bits` bits, or the multiplication is no division.
+priv fn divisor(size: u8, factor: u64, more: bool, shift: u64, bits: u64) -> Option<u64> {
+    let wide: u64 = size.to_u64() * 8
+    if factor < 2 || shift > 128 || shift < bits { return .None }
+    let real: f64 = factor.to_f64()
+    let top: f64 = 1.0
+    for _ in 0..wide { top *= 2.0 }
+    if more { real += top }
+    let whole: f64 = 1.0
+    for _ in 0..shift { whole *= 2.0 }
+    let near: f64 = whole / real + 0.5
+    if near < 3.0 || near > 2_147_483_647.0 { return .None }
+    let d: u64 = near.to_u64()
+    // By how much `factor` times the divisor is over the power of two.
+    let all: u64 = factor.wrapping_mul(d)
+    if more && wide < 64 { all = all.wrapping_add(d << wide) }
+    let over: u64 = if shift < 64 { all.wrapping_sub(1u64 << shift) } else { all }
+    let room: u64 = shift - bits
+    if over == 0 || room > 62 || over > 1u64 << room { return .None }
+    .Some(d)
+}
+
+/// How many bits of an unsigned value can be set, as far as its operation tells.
+priv fn Ir.bits_of(b: Ir, of: u64) -> u64 {
+    let v = b.at(of)
+    let wide: u64 = v.size.to_u64() * 8
+    if v.op is .Zext { return std.num.min(wide, b.bits_of(v.a)) }
+    if v.op is .Shr { let by = b.at(v.b); if by.op is .Const && by.imm > 0 && by.imm.to_u64() < wide { return wide - by.imm.to_u64() } }
+    wide
+}
+
+/// What is multiplied and by which constant, when `v` is the high half of a multiplication.
+priv fn Ir.high_half(b: Ir, v: Val, name: str) -> Option<(u64, i64)> {
+    if !(v.op is .Pure) || v.count != 2 { return .None }
+    let full: str = "$name${v.size.to_u64() * 8}"
+    if b.texts[v.text] != full { return .None }
+    let one: u64 = b.find(b.pool[v.list])
+    let two: u64 = b.find(b.pool[v.list + 1])
+    if b.vals[one].op is .Const { let swap: u64 = one; one = two; two = swap }
+    if !(b.vals[two].op is .Const) { return .None }
+    .Some((one, b.vals[two].imm))
+}
+
+/// `x >> by` as a division, when `x` is the high half of a multiplication that stands for one.
+priv fn Ir.divided(mut b: Ir, size: u8, x: u64, by: i64) -> Option<u64> {
+    if size < 4 { return .None }
+    let wide: u64 = size.to_u64() * 8
+    let v = b.vals[x]
+    let of: u64 = NONE
+    let d: u64 = 0
+    if b.high_half(v, "mulhi_u") is .Some(m) {
+        of = m.0
+        d = divisor(size, unfit(m.1, size), false, wide + by.to_u64(), b.bits_of(of))?
+    } else if v.op is .Add {
+        // `((n - high) >> 1) + high`, where the factor has one bit more than fits.
+        for turn in 0..2u64 {
+            let half = b.at(if turn == 0 { v.a } else { v.b })
+            let high: u64 = b.find(if turn == 0 { v.b } else { v.a })
+            if !(half.op is .Shr) || !(b.at(half.b).op is .Const) || b.at(half.b).imm != 1 { continue }
+            let rest = b.at(half.a)
+            if !(rest.op is .Sub) || b.find(rest.b) != high { continue }
+            if b.high_half(b.vals[high], "mulhi_u") is .Some(m) {
+                if b.find(rest.a) != m.0 { continue }
+                of = m.0
+                d = divisor(size, unfit(m.1, size), true, wide + 1 + by.to_u64(), wide)?
+                break
+            }
+        }
+    }
+    if of == NONE { return .None }
+    let by_d: u64 = b.num(d.to_i64(), size)
+    .Some(b.make(Val { op: .Udiv, size, a: of, b: by_d }))
+}
+
+/// `x + y` as a signed division: a multiplication's high half, shifted, plus its own sign bit.
+priv fn Ir.quotient(mut b: Ir, size: u8, x: u64, y: u64) -> Option<u64> {
+    if size < 4 { return .None }
+    let wide: u64 = size.to_u64() * 8
+    for turn in 0..2u64 {
+        let part: u64 = if turn == 0 { x } else { y }
+        let sign = b.vals[if turn == 0 { y } else { x }]
+        if !(sign.op is .Shr) { continue }
+        let by = b.at(sign.b)
+        if !(by.op is .Const) || by.imm.to_u64() != wide - 1 { continue }
+        let high: u64 = part
+        let shift: u64 = 0
+        if b.vals[part].op is .Sar {
+            let s = b.at(b.vals[part].b)
+            if !(s.op is .Const) || s.imm < 0 { continue }
+            shift = s.imm.to_u64()
+            high = b.find(b.vals[part].a)
+        }
+        let from: u64 = b.find(sign.a)
+        if from != part && from != high { continue }
+        let v = b.vals[high]
+        let more: u64 = NONE
+        // A factor that is negative as a signed number needs the number added once more.
+        if v.op is .Add {
+            let one: u64 = b.find(v.a)
+            let two: u64 = b.find(v.b)
+            if b.high_half(b.vals[one], "mulhi_i") is .Some(m) { if m.0 == two { more = two; v = b.vals[one] } }
+            if more == NONE { if b.high_half(b.vals[two], "mulhi_i") is .Some(m) { if m.0 == one { more = one; v = b.vals[two] } } }
+        }
+        let .Some(m) = b.high_half(v, "mulhi_i") else { continue }
+        // Without that, a negative factor is one for a negative divisor.
+        if m.1 >= 0 && more != NONE { continue }
+        let minus: bool = m.1 < 0 && more == NONE
+        let factor: u64 = unfit(if minus { 0i64.wrapping_sub(m.1) } else { m.1 }, size)
+        let d: u64 = divisor(size, factor, false, wide + shift, wide - 1)?
+        let by_d: u64 = b.num(if minus { 0 - d.to_i64() } else { d.to_i64() }, size)
+        return .Some(b.make(Val { op: .Sdiv, size, a: m.0, b: by_d }))
+    }
+    .None
+}
+
+/// `x - y` as what a division leaves: `y` is the quotient of `x` times the divisor.
+priv fn Ir.remainder(mut b: Ir, size: u8, x: u64, y: u64) -> Option<u64> {
+    let v = b.vals[y]
+    let k = b.at(v.b)
+    let q = b.at(v.a)
+    if !(v.op is .Mul) || !(k.op is .Const) || !(q.op is .Udiv | .Sdiv) || q.size != size || b.find(q.a) != x { return .None }
+    let d = b.at(q.b)
+    if !(d.op is .Const) || d.imm != k.imm { return .None }
+    .Some(b.make(Val { op: if q.op is .Udiv { .Umod } else { .Smod }, size, a: x, b: q.b }))
+}
+
+/// `Neg` or `Not`.
+pub fn Ir.unary(mut b: Ir, op: Op, of: u64) -> u64 {
+    let x: u64 = b.find(of)
+    let v = b.vals[x]
+    if v.op == op { return b.find(v.a) }
+    if v.op is .Const && !v.float {
+        return b.num(if op is .Neg { 0i64.wrapping_sub(v.imm) } else { v.imm ^ -1 }, v.size)
+    }
+    b.make(Val { op, size: v.size, float: v.float, a: x })
+}
+
+/// The bits `of` as a float. Compilers clear or flip the sign with a mask.
+priv fn Ir.as_float(mut b: Ir, of: u64) -> u64 {
+    let x: u64 = b.find(of)
+    let v = b.vals[x]
+    if v.float { return x }
+    if v.op is .Const { return b.make(Val { op: .Const, size: v.size, float: true, imm: v.imm }) }
+    if v.op is .Bits { return b.find(v.a) }
+    if v.op is .And | .Xor && v.size >= 4 {
+        let mask = b.at(v.b)
+        let sign: i64 = if v.size == 4 { -0x8000_0000 } else { -0x7FFF_FFFF_FFFF_FFFF - 1 }
+        if mask.op is .Const {
+            if v.op is .Xor && mask.imm == sign {
+                let plain: u64 = b.as_float(v.a)
+                return b.make(Val { op: .Neg, size: v.size, float: true, a: plain })
+            }
+            if v.op is .And && mask.imm == sign ^ -1 {
+                let plain: u64 = b.as_float(v.a)
+                return b.pure("fabs", v.size, true, [plain])
+            }
+        }
+    }
+    b.make(Val { op: .Bits, size: v.size, float: true, a: x })
+}
+
+/// The first element of a vector operation, when it depends only on the first of each source.
+priv fn Ir.lane(mut b: Ir, v: Val, size: u8, float: bool) -> Option<u64> {
+    let name: str = b.texts[v.text].clone()
+    if v.count == 0 { return .None }
+    let one: u64 = b.pool[v.list]
+    let from: u8 = match name { "cvtps2pd" | "cvtdq2pd" | "cvtdq2ps" => 4, "cvtpd2ps" => 8, _ => 0 }
+    if from > 0 {
+        let to: u8 = if name.ends_with("pd") { 8 } else { 4 }
+        if size > to { return .None }
+        let of: u64 = b.low(one, from, name.starts_with("cvtp"))
+        let made: u64 = b.make(Val { op: .Convert, size: to, float: true, a: of })
+        return .Some(b.low(made, size, float))
+    }
+    match name {
+        "splat" => { if size <= b.at(one).size { return .Some(b.low(one, size, float)) } },
+        "unpcklps" | "punpckldq" => { if size <= 4 { return .Some(b.low(one, size, float)) } },
+        "unpcklpd" | "punpcklqdq" | "movlhps" | "movhps" | "movhpd" => { if size <= 8 { return .Some(b.low(one, size, float)) } },
+        "shufps" | "pshufd" => {
+            let how = b.at(b.pool[v.list + v.count - 1])
+            if how.op is .Const && (how.imm & 3) == 0 && size <= 4 { return .Some(b.low(one, size, float)) }
+        },
+        _ => {},
+    }
+    let op: Op = match name {
+        "addps" | "addpd" => .Add, "subps" | "subpd" => .Sub, "mulps" | "mulpd" => .Mul, "divps" | "divpd" => .Sdiv, _ => return .None,
+    }
+    let wide: u8 = if name.ends_with("pd") { 8 } else { 4 }
+    if size > wide || v.count != 2 { return .None }
+    let two: u64 = b.pool[v.list + 1]
+    let left: u64 = b.low(one, wide, true)
+    let right: u64 = b.low(two, wide, true)
+    let made: u64 = b.make(Val { op, size: wide, float: true, a: left, b: right })
+    .Some(b.low(made, size, float))
+}
+
+/// The low `size` bytes of `of`.
+pub fn Ir.low(mut b: Ir, of: u64, size: u8, float: bool) -> u64 {
+    if b.depth > 6 {
+        let x: u64 = b.find(of)
+        if b.vals[x].size == size && b.vals[x].float == float { return x }
+        return b.make(Val { op: if b.vals[x].size == size { .Bits } else if b.vals[x].size > size { .Low } else { .Zext }, size, float, a: x })
+    }
+    b.depth += 1
+    let out: u64 = b.low_part(of, size, float)
+    b.depth -= 1
+    out
+}
+
+priv fn Ir.low_part(mut b: Ir, of: u64, size: u8, float: bool) -> u64 {
+    let x: u64 = b.find(of)
+    let v = b.vals[x]
+    if v.op is .Undef { return b.undef(size) }
+    if v.size == size {
+        if v.float == float { return x }
+        if v.op is .Const { return b.make(Val { op: .Const, size, float, imm: v.imm }) }
+        if v.op is .Bits { let from = b.at(v.a); if from.float == float { return b.find(v.a) } }
+        if float { return b.as_float(x) }
+        return b.make(Val { op: .Bits, size, float, a: x })
+    }
+    if v.size < size { return b.zext(x, size) }
+    match v.op {
+        .Const => if size <= 8 { return b.make(Val { op: .Const, size, float, imm: fit(v.imm, size) }) },
+        .Zext | .Sext => {
+            let from: u8 = b.at(v.a).size
+            if size <= from { return b.low(v.a, size, float) }
+            return if v.op is .Zext { b.zext(v.a, size) } else { b.sext(v.a, size) }
+        },
+        .Low => if !v.float { return b.low(v.a, size, float) },
+        .Insert => {
+            let from: u8 = b.at(v.b).size
+            if size <= from { return b.low(v.b, size, float) }
+            let rest: u64 = b.low(v.a, size, false)
+            return b.insert(rest, v.b, size)
+        },
+        .And | .Or | .Xor => {
+            let left: u64 = b.low(v.a, size, false)
+            let right: u64 = b.low(v.b, size, false)
+            let part: u64 = b.bin(v.op, size, left, right)
+            return if float { b.as_float(part) } else { part }
+        },
+        .Pure => if v.size >= 16 { if b.lane(v, size, float) is .Some(part) { return part } },
+        .Add | .Sub | .Mul => if !float && !v.float && v.size <= 8 {
+            let left: u64 = b.low(v.a, size, false)
+            let right: u64 = b.low(v.b, size, false)
+            return b.bin(v.op, size, left, right)
+        },
+        .Neg | .Not => if !float && !v.float && v.size <= 8 { let part: u64 = b.low(v.a, size, false); return b.unary(v.op, part) },
+        .Shl => if !float && v.size <= 8 {
+            let by = b.at(v.b)
+            if by.op is .Const {
+                if by.imm >= size.to_i64() * 8 { return b.num(0, size) }
+                let part: u64 = b.low(v.a, size, false)
+                let less: u64 = b.num(by.imm, size)
+                return b.bin(.Shl, size, part, less)
+            }
+        },
+        _ => {},
+    }
+    b.make(Val { op: .Low, size, float, a: x })
+}
+
+pub fn Ir.zext(mut b: Ir, of: u64, size: u8) -> u64 {
+    let x: u64 = b.find(of)
+    let v = b.vals[x]
+    if v.size >= size { return x }
+    match v.op {
+        .Undef => return b.undef(size),
+        .Const => if size <= 8 || v.imm == 0 { return b.make(Val { op: .Const, size, imm: unfit(v.imm, v.size).to_i64() }) },
+        .Zext => return b.zext(v.a, size),
+        _ => {},
+    }
+    b.make(Val { op: .Zext, size, a: x })
+}
+
+pub fn Ir.sext(mut b: Ir, of: u64, size: u8) -> u64 {
+    let x: u64 = b.find(of)
+    let v = b.vals[x]
+    if v.size >= size { return x }
+    match v.op {
+        .Undef => return b.undef(size),
+        .Const => return b.num(v.imm, size),
+        .Sext => return b.sext(v.a, size),
+        .Zext => return b.zext(v.a, size),
+        _ => {},
+    }
+    b.make(Val { op: .Sext, size, a: x })
+}
+
+/// `old`, of `size` bytes, with its low bytes replaced by `part`.
+pub fn Ir.insert(mut b: Ir, old: u64, part: u64, size: u8) -> u64 {
+    let x: u64 = b.find(old)
+    let p: u64 = b.find(part)
+    let v = b.vals[x]
+    let new = b.vals[p]
+    if new.size >= size { return p }
+    if v.op is .Undef || (v.op is .Const && v.imm == 0) { return b.zext(p, size) }
+    if v.op is .Insert | .Zext {
+        let under: u64 = if v.op is .Insert { v.b } else { v.a }
+        if b.at(under).size <= new.size { return if v.op is .Zext { b.zext(p, size) } else { b.insert(v.a, p, size) } }
+    }
+    b.make(Val { op: .Insert, size, a: x, b: p })
+}
+
+pub fn is_condition(v: Val) -> bool {
+    v.op is .Eq | .Ne | .Ult | .Ule | .Ugt | .Uge | .Slt | .Sle | .Sgt | .Sge | .Feq | .Fne | .Flt | .Fle | .Fgt | .Fge
+        | .Unordered | .Lnot | .Land | .Lor
+}
+
+/// The comparison that is true when `op` is not, or `Lnot` when no single one is.
+priv fn opposite(op: Op) -> Op {
+    match op {
+        .Eq => .Ne, .Ne => .Eq, .Ult => .Uge, .Uge => .Ult, .Ule => .Ugt, .Ugt => .Ule,
+        .Slt => .Sge, .Sge => .Slt, .Sle => .Sgt, .Sgt => .Sle, .Feq => .Fne, .Fne => .Feq,
+        _ => .Lnot,
+    }
+}
+
+pub fn Ir.negate(mut b: Ir, of: u64) -> u64 {
+    let x: u64 = b.find(of)
+    let v = b.vals[x]
+    if v.op is .Lnot { return b.find(v.a) }
+    if v.op is .Const { return b.num(if v.imm == 0 { 1 } else { 0 }, 1) }
+    if v.op is .Land | .Lor {
+        let left: u64 = b.negate(v.a)
+        let right: u64 = b.negate(v.b)
+        return b.either(if v.op is .Land { .Lor } else { .Land }, left, right)
+    }
+    b.make(Val { op: opposite(v.op), size: 1, a: if opposite(v.op) is .Lnot { x } else { v.a }, b: if opposite(v.op) is .Lnot { NONE } else { v.b } })
+}
+
+/// `Land` or `Lor`.
+pub fn Ir.either(mut b: Ir, op: Op, x: u64, y: u64) -> u64 {
+    // Compilers test for a NaN first. C's `==` and `!=` include that.
+    let v = b.at(x)
+    let w = b.at(y)
+    if op is .Lor && v.op is .Unordered && w.op is .Fne { return b.find(y) }
+    if op is .Land && v.op is .Lnot && w.op is .Feq { if b.at(v.a).op is .Unordered { return b.find(y) } }
+    b.make(Val { op, size: 1, a: b.find(x), b: b.find(y) })
+}
+
+/// A comparison of two integers of the same size.
+pub fn Ir.compare(mut b: Ir, op: Op, left: u64, right: u64) -> u64 {
+    let x: u64 = b.find(left)
+    let y: u64 = b.find(right)
+    let v = b.vals[x]
+    let w = b.vals[y]
+    let equality: bool = op is .Eq | .Ne
+    if v.op is .Const && w.op is .Const {
+        let l: u64 = unfit(v.imm, v.size)
+        let r: u64 = unfit(w.imm, v.size)
+        let truth: bool = match op {
+            .Eq => l == r, .Ne => l != r, .Ult => l < r, .Ule => l <= r, .Ugt => l > r, .Uge => l >= r,
+            .Slt => v.imm < w.imm, .Sle => v.imm <= w.imm, .Sgt => v.imm > w.imm, _ => v.imm >= w.imm,
+        }
+        return b.num(if truth { 1 } else { 0 }, 1)
+    }
+    if v.op is .Const {
+        let swapped: Op = match op { .Ult => .Ugt, .Ugt => .Ult, .Ule => .Uge, .Uge => .Ule, .Slt => .Sgt, .Sgt => .Slt, .Sle => .Sge, .Sge => .Sle, _ => op }
+        return b.compare(swapped, y, x)
+    }
+    if w.op is .Const {
+        let signed_op: bool = op is .Slt | .Sle | .Sgt | .Sge
+        if equality && w.imm == 0 {
+            if is_condition(v) { return if op is .Ne { x } else { b.negate(x) } }
+            if v.op is .Sub { return b.compare(op, v.a, v.b) }
+        }
+        if equality && v.op is .Add {
+            let more = b.at(v.b)
+            if more.op is .Const { let rest: u64 = b.num(w.imm.wrapping_sub(more.imm), v.size); return b.compare(op, v.a, rest) }
+        }
+        if v.op is .Zext && v.size <= 8 && !signed_op {
+            let from = b.at(v.a)
+            if !from.float && unfit(w.imm, v.size) <= unfit(-1, from.size) { let less: u64 = b.num(w.imm, from.size); return b.compare(op, v.a, less) }
+        }
+        if v.op is .Sext && (equality || signed_op) {
+            let from: u8 = b.at(v.a).size
+            if fit(w.imm, from) == w.imm { let less: u64 = b.num(w.imm, from); return b.compare(op, v.a, less) }
+        }
+        // `x < 1` and `x >= 1` without a sign ask for zero.
+        if w.imm == 1 && op is .Ult | .Uge { let zero: u64 = b.num(0, v.size); return b.compare(if op is .Ult { .Eq } else { .Ne }, x, zero) }
+        if w.imm == 0 && op is .Ule | .Ugt { return b.compare(if op is .Ule { .Eq } else { .Ne }, x, y) }
+    }
+    if v.op is .Zext && w.op is .Zext && !(op is .Slt | .Sle | .Sgt | .Sge) {
+        let l = b.at(v.a)
+        let r = b.at(w.a)
+        if l.size == r.size && !l.float && !r.float { return b.compare(op, v.a, w.a) }
+    }
+    b.make(Val { op, size: 1, a: x, b: y })
+}
+
+pub fn Ir.select(mut b: Ir, cond: u64, yes: u64, no: u64) -> u64 {
+    let x: u64 = b.find(yes)
+    let y: u64 = b.find(no)
+    if x == y { return x }
+    let v = b.at(cond)
+    if v.op is .Const { return if v.imm != 0 { x } else { y } }
+    b.make(Val { op: .Select, size: b.vals[x].size, float: b.vals[x].float, a: b.find(cond), b: x, c: y })
+}
+
+/// The value of condition code `cc` over what last set the flags.
+pub fn Ir.condition(mut b: Ir, cc: str, flags: u64) -> u64 {
+    let at: u64 = b.find(flags)
+    let f = b.vals[at]
+    let not: bool = match cc { "ne" | "ae" | "a" | "ns" | "ge" | "g" | "no" | "np" => true, _ => false }
+    let base: str = match cc { "ne" => "e", "ae" => "b", "a" => "be", "ns" => "s", "ge" => "l", "g" => "le", "no" => "o", "np" => "p", _ => cc.clone() }
+    let found: u64 = NONE
+    match f.op {
+        .Compare => match base {
+            "e" => found = b.compare(.Eq, f.a, f.b),
+            "b" => found = b.compare(.Ult, f.a, f.b),
+            "be" => found = b.compare(.Ule, f.a, f.b),
+            "l" => found = b.compare(.Slt, f.a, f.b),
+            "le" => found = b.compare(.Sle, f.a, f.b),
+            "s" => {
+                let size: u8 = b.at(f.a).size
+                let less: u64 = b.bin(.Sub, size, f.a, f.b)
+                let zero: u64 = b.num(0, size)
+                found = b.compare(.Slt, less, zero)
+            },
+            "o" => found = b.pure("sub_overflows", 1, false, [f.a, f.b]),
+            _ => {},
+        },
+        .Test | .Result => {
+            let zero: u64 = b.num(0, b.at(f.a).size)
+            let logical: bool = f.op is .Test
+            match base {
+                "e" => found = b.compare(.Eq, f.a, zero),
+                "s" => found = b.compare(.Slt, f.a, zero),
+                "b" => if logical { found = b.num(0, 1) } else if f.b != NONE { found = b.find(f.b) },
+                "be" => {
+                    found = b.compare(.Eq, f.a, zero)
+                    if !logical { found = if f.b != NONE { b.either(.Lor, f.b, found) } else { NONE } }
+                },
+                "o" => if logical { found = b.num(0, 1) } else if f.c != NONE { return b.condition(cc, f.c) },
+                "p" => found = b.pure("parity_even", 1, false, [f.a]),
+                "l" => if logical { found = b.compare(.Slt, f.a, zero) } else if f.c != NONE { return b.condition(cc, f.c) },
+                "le" => if logical { found = b.compare(.Sle, f.a, zero) } else if f.c != NONE { return b.condition(cc, f.c) },
+                _ => {},
+            }
+        },
+        .FloatCompare => match base {
+            "e" => found = b.make(Val { op: .Feq, size: 1, a: f.a, b: f.b }),
+            "p" => found = b.make(Val { op: .Unordered, size: 1, a: f.a, b: f.b }),
+            // An unordered result sets the carry and zero flags, so a NaN takes the `b` side.
+            "b" => { let more: u64 = b.make(Val { op: .Fge, size: 1, a: f.a, b: f.b }); found = b.negate(more) },
+            "be" => { let more: u64 = b.make(Val { op: .Fgt, size: 1, a: f.a, b: f.b }); found = b.negate(more) },
+            _ => {},
+        },
+        .Carry => if base == "b" { found = b.find(f.a) } else if base == "o" && f.b != NONE { found = b.find(f.b) },
+        .Phi => {
+            let text: u64 = b.text(cc)
+            return b.make(Val { op: .Condition, size: 1, a: at, text })
+        },
+        _ => {},
+    }
+    if found == NONE {
+        let none: [u64; 0] = []
+        let what: str = match base { "b" => "carry", "e" => "zero", "s" => "sign", "o" => "overflow", "p" => "parity", "be" => "below_or_equal", "l" => "less", _ => "less_or_equal" }
+        let name: str = "unknown_$what"
+        found = b.pure(name, 1, false, none)
+    }
+    if not { b.negate(found) } else { found }
+}
+
+/// Makes `v` again from what its parts have become, and forwards it when that is simpler.
+priv fn Ir.remake(mut b: Ir, id: u64) -> bool {
+    let v = b.vals[id]
+    b.move_to(v)
+    let before: u64 = b.vals.len()
+    let new: u64 = match v.op {
+        .Add | .Sub | .Mul | .And | .Or | .Xor | .Shl | .Shr | .Sar => if v.float { return false } else { b.bin(v.op, v.size, v.a, v.b) },
+        .Neg | .Not => b.unary(v.op, v.a),
+        .Low | .Bits => b.low(v.a, v.size, v.float),
+        .Zext => b.zext(v.a, v.size),
+        .Sext => b.sext(v.a, v.size),
+        .Insert => b.insert(v.a, v.b, v.size),
+        .Eq | .Ne | .Ult | .Ule | .Ugt | .Uge | .Slt | .Sle | .Sgt | .Sge => b.compare(v.op, v.a, v.b),
+        .Lnot => b.negate(v.a),
+        .Select => b.select(v.a, v.b, v.c),
+        .Condition => if b.at(v.a).op is .Phi { return false } else { let cc: str = b.texts[v.text].clone(); b.condition(cc, v.a) },
+        _ => return false,
+    }
+    if new == before && b.vals.len() == before + 1 {
+        let made = b.vals[new]
+        if made.op == v.op {
+            // The same again: keep the old one.
+            b.vals[id].a = made.a
+            b.vals[id].b = made.b
+            b.vals[id].c = made.c
+            b.vals.truncate(before)
+            b.same.truncate(before)
+            return false
+        }
+    }
+    b.same[id] = new
+    true
+}
+
+/// Whether two values are the same constant or address.
+pub fn alike(v: Val, w: Val) -> bool {
+    v.op == w.op && v.op is .Const | .Frame | .Address | .Undef && v.imm == w.imm && v.size == w.size && v.float == w.float
+}
+
+/// Removes phis that hold only one value, and simplifies what depended on them, until nothing
+/// changes.
+pub fn Ir.settle(mut b: Ir) {
+    for _ in 0..6u64 {
+        let changed: bool = false
+        for block in 0..b.phis.len() {
+            let kept: Vec<u64> = []
+            for k in 0..b.phis[block].len() {
+                let id: u64 = b.phis[block][k]
+                if b.same[id] != id { continue }
+                let v = b.vals[id]
+                if !(v.op is .Phi) { continue }
+                let only: u64 = NONE
+                let many: bool = false
+                for n in 0..v.count {
+                    let arg: u64 = b.find(b.pool[v.list + n])
+                    b.pool[v.list + n] = arg
+                    if arg == id || arg == only { continue }
+                    if only != NONE && !alike(b.vals[arg], b.vals[only]) { many = true }
+                    only = arg
+                }
+                if many || only == NONE { kept.push(id) } else { b.same[id] = only; changed = true }
+            }
+            b.phis[block] = move kept
+        }
+        for id in 0..b.vals.len() {
+            if b.same[id] == id { if b.remake(id) { changed = true } }
+        }
+        if !changed { return }
+    }
+}

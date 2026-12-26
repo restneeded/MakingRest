@@ -1,0 +1,376 @@
+/// Decides how each value appears in C: inside the expression that uses it, or in a variable, and
+/// which values can share one variable.
+namespace restdecomp
+
+@derive(Copy, Eq)
+pub enum How {
+    Gone
+    Inline
+    Var
+    /// A statement without a value.
+    Act
+}
+
+@derive(Copy)
+priv struct Range {
+    block: u64
+    from: u64
+    to: u64
+}
+
+pub struct Placed {
+    pub l: Lift
+    pub o: Order
+    pub uses: Vec<u64>
+    pub how: Vec<How>
+    /// The statements of each block, in order.
+    pub steps: Vec<Vec<u64>>
+    /// What a value shares its variable with. Follow it with `var_of`.
+    priv shared: Vec<u64>
+    /// The call inside the end of each block.
+    pub end_call: Vec<u64>
+    /// Values that must not be part of another expression.
+    priv forced: Vec<bool>
+    priv in_phi: Vec<bool>
+    /// By statement: whether it reads memory, and the call inside it.
+    priv reads_memory: Vec<bool>
+    priv call_in: Vec<u64>
+    priv work: Vec<u64>
+}
+
+/// Places in a block: the end's own reads, the reads of what it passes on, and past the end.
+priv const AT_END: u64 = 0x100_0000_0000
+priv const ON_EDGE: u64 = 0x100_0000_0001
+priv const PAST_END: u64 = 0x100_0000_0002
+/// The most parts in one expression.
+priv const PARTS: u64 = 28
+
+priv fn is_act(op: Op) -> bool { op is .Store | .StoreFrame | .Call | .Effect }
+priv fn is_cast(op: Op) -> bool { op is .Zext | .Sext | .Low | .Bits }
+
+/// Whether the C text of `id` stays right wherever it is put.
+priv fn Placed.is_steady(p: Placed, id: u64) -> bool {
+    let op: Op = p.l.ir.vals[id].op
+    is_plain(op) || op is .Phi || p.how[id] is .Var || p.forced[id]
+}
+
+/// Whether `id` can be part of an expression at the place given by `block` and `epoch`.
+priv fn Placed.fits(mut p: Placed, id: u64, block: u64, epoch: u64, calls: bool) -> bool {
+    if p.forced[id] { return false }
+    let v = p.l.ir.vals[id]
+    let one: bool = p.uses[id] == 1
+    let here: bool = v.block == block
+    if is_act(v.op) { return one && calls && here && v.epoch + 1 == epoch }
+    if v.op is .Load | .LoadFrame { return one && here && v.epoch == epoch }
+    if is_cast(v.op) || v.op is .CallFloat {
+        if !one || !here || v.op is .CallFloat {
+            let of: u64 = p.l.ir.find(v.a)
+            if !is_plain(p.l.ir.vals[of].op) { p.forced[of] = true }
+        }
+        return true
+    }
+    if one && here { return true }
+    if one {
+        let parts: Vec<u64> = []
+        p.l.ir.parts(v, mut parts)
+        for x in parts { if !p.is_steady(x) { return false } }
+        return parts.len() < 3
+    }
+    if v.op is .Add && !v.float && !p.in_phi[id] {
+        return p.l.ir.at(v.b).op is .Const && p.is_steady(p.l.ir.find(v.a))
+    }
+    false
+}
+
+/// Goes through the expression made of `parts` at one place. Returns whether it reads memory, and
+/// the call in it.
+priv fn Placed.visit(mut p: Placed, parts: [u64], block: u64, epoch: u64, calls: bool) -> (bool, u64) {
+    let left: Vec<u64> = parts.to_vec()
+    let memory: bool = false
+    let call: u64 = NONE
+    let count: u64 = 0
+    while left.try_pop() is .Some(id) {
+        let v = p.l.ir.vals[id]
+        if v.op is .Entry | .Phi { p.how[id] = .Var; continue }
+        if is_plain(v.op) || p.how[id] is .Var { continue }
+        count += 1
+        if count > PARTS || !p.fits(id, block, epoch, calls) {
+            p.how[id] = .Var
+            p.work.push(id)
+            continue
+        }
+        p.how[id] = .Inline
+        if v.op is .Load | .LoadFrame { memory = true }
+        if is_act(v.op) { call = id }
+        p.l.ir.parts(v, mut left)
+    }
+    (memory, call)
+}
+
+priv fn Placed.decide(mut p: Placed) {
+    let n: u64 = p.l.ir.vals.len()
+    p.how = Vec.filled(n, .Gone)
+    p.reads_memory = Vec.filled(n, false)
+    p.call_in = Vec.filled(n, NONE)
+    p.end_call = Vec.filled(p.l.g.blocks.len(), NONE)
+    let effects: Vec<u64> = p.l.effects.clone()
+    for id in effects { if p.uses[id] == 0 { p.how[id] = .Act; p.work.push(id) } }
+    let order: Vec<u64> = p.l.list.clone()
+    let parts: Vec<u64> = []
+    for b in order {
+        parts.clear()
+        p.l.ends(b, mut parts)
+        let epoch: u64 = p.l.g.blocks[b].epoch
+        let (_, call) = p.visit(parts, b, epoch, true)
+        p.end_call[b] = call
+        let phis: Vec<u64> = p.l.ir.phis[b].clone()
+        for id in phis {
+            if p.uses[id] == 0 || p.l.ir.same[id] != id { continue }
+            let v = p.l.ir.vals[id]
+            for k in 0..v.count {
+                let from: u64 = p.l.preds[b][k]
+                let arg: u64 = p.l.ir.find(p.l.ir.pool[v.list + k])
+                let at: u64 = p.l.g.blocks[from].epoch
+                let _ = p.visit([arg], from, at, false)
+            }
+        }
+    }
+    while p.work.try_pop() is .Some(id) {
+        let v = p.l.ir.vals[id]
+        parts.clear()
+        p.l.ir.parts(v, mut parts)
+        let (memory, call) = p.visit(parts, v.block, v.epoch, true)
+        p.reads_memory[id] = memory || v.op is .Load | .LoadFrame
+        p.call_in[id] = call
+    }
+}
+
+/// Appends the variables that the C text of `from` reads.
+pub fn Placed.reads(p: Placed, from: [u64], mut out: Vec<u64>) {
+    let left: Vec<u64> = from.to_vec()
+    while left.try_pop() is .Some(id) {
+        if p.how[id] is .Var { out.push(id); continue }
+        if !is_plain(p.l.ir.vals[id].op) { p.l.ir.parts(p.l.ir.vals[id], mut left) }
+    }
+}
+
+priv fn Placed.put(mut p: Placed, id: u64, mut done: Vec<bool>) {
+    if done[id] { return }
+    done[id] = true
+    let v = p.l.ir.vals[id]
+    let parts: Vec<u64> = []
+    let before: Vec<u64> = []
+    p.l.ir.parts(v, mut parts)
+    p.reads(parts, mut before)
+    for x in before {
+        let w = p.l.ir.vals[x]
+        if w.block == v.block && !(w.op is .Phi | .Entry) && !done[x] { p.put(x, mut done) }
+    }
+    p.steps[v.block].push(id)
+}
+
+/// Puts the statements of each block in order.
+priv fn Placed.line_up(mut p: Placed) {
+    let n: u64 = p.l.ir.vals.len()
+    p.steps = Vec.filled(p.l.g.blocks.len(), [])
+    let all: Vec<(u64, u64, u64)> = []
+    for id in 0..n {
+        let v = p.l.ir.vals[id]
+        if p.how[id] is .Act || (p.how[id] is .Var && !(v.op is .Phi | .Entry)) {
+            all.push((v.epoch * 2 + (if is_act(v.op) { 1 } else { 0 }), v.order, id))
+        }
+    }
+    all.sort()
+    let done: Vec<bool> = Vec.filled(n, false)
+    for (_, _, id) in all { p.put(id, mut done) }
+}
+
+/// A call inside a statement would run after the reads of memory that stand before it. Those that
+/// do get a variable. Returns whether there was one.
+priv fn Placed.fix_calls(mut p: Placed) -> bool {
+    let found: bool = false
+    let order: Vec<u64> = p.l.list.clone()
+    for b in order {
+        let n: u64 = p.steps[b].len()
+        for k in 0..n + 1 {
+            let call: u64 = if k == n { p.end_call[b] } else { p.call_in[p.steps[b][k]] }
+            if call == NONE { continue }
+            let epoch: u64 = p.l.ir.vals[call].epoch + 1
+            let at: u64 = k
+            while at > 0 {
+                at -= 1
+                let id: u64 = p.steps[b][at]
+                if is_act(p.l.ir.vals[id].op) || p.l.ir.vals[id].epoch != epoch { break }
+                if p.reads_memory[id] { p.forced[call] = true; found = true; break }
+            }
+        }
+    }
+    found
+}
+
+pub fn Placed.var_of(p: Placed, id: u64) -> u64 {
+    let at: u64 = id
+    while p.shared[at] != at { at = p.shared[at] }
+    at
+}
+
+/// Where each variable holds a value that is still needed.
+priv fn Placed.ranges(p: Placed) -> Vec<Vec<Range>> {
+    let n: u64 = p.l.ir.vals.len()
+    let count: u64 = p.l.g.blocks.len()
+    let made: Vec<u64> = Vec.filled(n, 0)
+    let reads: Vec<Vec<(u64, u64)>> = Vec.filled(n, [])
+    let parts: Vec<u64> = []
+    let found: Vec<u64> = []
+    for b in p.l.list {
+        for k in 0..p.steps[b].len() {
+            let id: u64 = p.steps[b][k]
+            made[id] = k * 2 + 3
+            parts.clear()
+            found.clear()
+            p.l.ir.parts(p.l.ir.vals[id], mut parts)
+            p.reads(parts, mut found)
+            for x in found { reads[x].push((b, k * 2 + 2)) }
+        }
+        parts.clear()
+        found.clear()
+        p.l.ends(b, mut parts)
+        p.reads(parts, mut found)
+        for x in found { reads[x].push((b, AT_END)) }
+        for id in p.l.ir.phis[b] {
+            if !(p.how[id] is .Var) { continue }
+            let v = p.l.ir.vals[id]
+            for k in 0..v.count {
+                found.clear()
+                p.reads([p.l.ir.find(p.l.ir.pool[v.list + k])], mut found)
+                for x in found { reads[x].push((p.l.preds[b][k], ON_EDGE)) }
+            }
+        }
+    }
+
+    let out: Vec<Vec<Range>> = Vec.filled(n, [])
+    let stamp: Vec<u64> = Vec.filled(count, NONE)
+    let from: Vec<u64> = Vec.filled(count, 0)
+    let to: Vec<u64> = Vec.filled(count, 0)
+    let steps: u64 = 0
+    for x in 0..n {
+        if !(p.how[x] is .Var) { continue }
+        let home: u64 = p.l.ir.vals[x].block
+        stamp[home] = x
+        from[home] = made[x]
+        to[home] = made[x] + 1
+        let touched: Vec<u64> = [home]
+        let work: Vec<u64> = []
+        for (b, at) in reads[x] {
+            if stamp[b] == x { to[b] = std.num.max(to[b], at); continue }
+            stamp[b] = x
+            from[b] = 0
+            to[b] = at
+            touched.push(b)
+            work.push(b)
+        }
+        while work.try_pop() is .Some(b) {
+            for q in p.l.preds[b] {
+                if stamp[q] == x { to[q] = PAST_END; continue }
+                stamp[q] = x
+                from[q] = 0
+                to[q] = PAST_END
+                touched.push(q)
+                work.push(q)
+            }
+        }
+        steps += touched.len()
+        // Too large to share variables. Every value keeps its own.
+        if steps > 4_000_000 { return [] }
+        touched.sort()
+        let list: Vec<Range> = Vec.with_capacity(touched.len())
+        for b in touched { list.push(Range { block: b, from: from[b], to: to[b] }) }
+        out[x] = move list
+    }
+    out
+}
+
+/// Whether two variables hold values that are needed at the same time.
+priv fn overlap(one: [Range], two: [Range]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < one.len() && j < two.len() {
+        let a = one[i]
+        let b = two[j]
+        if a.block < b.block { i += 1; continue }
+        if b.block < a.block { j += 1; continue }
+        if a.from < b.to && b.from < a.to { return true }
+        if a.to < b.to { i += 1 } else { j += 1 }
+    }
+    false
+}
+
+priv fn joined(one: [Range], two: [Range]) -> Vec<Range> {
+    let out: Vec<Range> = Vec.with_capacity(one.len() + two.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < one.len() || j < two.len() {
+        let first: bool = j >= two.len() || (i < one.len() && (one[i].block < two[j].block || (one[i].block == two[j].block && one[i].from < two[j].from)))
+        if first { out.push(one[i]); i += 1 } else { out.push(two[j]); j += 1 }
+    }
+    out
+}
+
+/// Gives a phi and the values that reach it one variable where that changes nothing.
+priv fn Placed.share(mut p: Placed) {
+    let ranges = p.ranges()
+    if ranges.len() == 0 { return }
+    let entry: Vec<bool> = Vec.filled(p.how.len(), false)
+    for id in 0..entry.len() { if p.l.ir.vals[id].op is .Entry { entry[id] = true } }
+    let order: Vec<u64> = p.l.list.clone()
+    // What a loop passes on to its next round comes first, and parameters last.
+    for round in 0..3u64 {
+        for b in order {
+            let phis: Vec<u64> = p.l.ir.phis[b].clone()
+            for id in phis {
+                if !(p.how[id] is .Var) { continue }
+                let v = p.l.ir.vals[id]
+                for k in 0..v.count {
+                    let arg: u64 = p.l.ir.find(p.l.ir.pool[v.list + k])
+                    let w = p.l.ir.vals[arg]
+                    if !(p.how[arg] is .Var) || w.size != v.size || w.float != v.float { continue }
+                    let back: bool = p.o.dominates(b, p.l.preds[b][k])
+                    let x: u64 = p.var_of(id)
+                    let y: u64 = p.var_of(arg)
+                    if x == y || (entry[x] && entry[y]) { continue }
+                    if round < 2 && (entry[x] || entry[y]) { continue }
+                    if round == 0 && !back { continue }
+                    if overlap(ranges[x], ranges[y]) { continue }
+                    p.shared[y] = x
+                    entry[x] = entry[x] || entry[y]
+                    ranges[x] = joined(ranges[x], ranges[y])
+                }
+            }
+        }
+    }
+}
+
+pub fn place(move l: Lift, move o: Order) -> Placed {
+    let uses = l.uses()
+    let n: u64 = l.ir.vals.len()
+    let in_phi: Vec<bool> = Vec.filled(n, false)
+    for b in l.list {
+        for id in l.ir.phis[b] {
+            if uses[id] == 0 || l.ir.same[id] != id { continue }
+            let v = l.ir.vals[id]
+            for k in 0..v.count { in_phi[l.ir.find(l.ir.pool[v.list + k])] = true }
+        }
+    }
+    let shared: Vec<u64> = Vec.with_capacity(n)
+    for id in 0..n { shared.push(id) }
+    let p: Placed = Placed {
+        l, o, uses, how: [], steps: [], shared, end_call: [], forced: Vec.filled(n, false), in_phi, reads_memory: [], call_in: [], work: [],
+    }
+    for _ in 0..8u64 {
+        p.decide()
+        p.line_up()
+        if !p.fix_calls() { break }
+    }
+    p.share()
+    p
+}

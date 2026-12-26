@@ -1,0 +1,275 @@
+/// Makes the graph say what the source said: `&&` and `||` from chains of branches, the range
+/// check of a switch as its default, and a `return` where a value was only passed to a shared one.
+namespace restdecomp
+
+priv struct Tidy {
+    /// How often each value is used.
+    uses: Vec<u64>
+    /// Values used outside the block that makes them.
+    leaves: Vec<bool>
+    /// Values each block makes that are used and are more than a name or number.
+    work: Vec<u64>
+    acts: Vec<u64>
+}
+
+priv fn is_plain(op: Op) -> bool { op is .Const | .Address | .Frame | .Name | .Undef | .Entry }
+
+priv fn Lift.look_over(l: Lift) -> Tidy {
+    let n: u64 = l.g.blocks.len()
+    let uses = l.uses()
+    let t: Tidy = Tidy { uses, leaves: Vec.filled(l.ir.vals.len(), false), work: Vec.filled(n, 0), acts: Vec.filled(n, 0) }
+    for id in l.effects { t.acts[l.ir.vals[id].block] += 1 }
+    let parts: Vec<u64> = []
+    let live: Vec<bool> = Vec.filled(l.ir.vals.len(), false)
+    for id in l.effects { live[id] = true }
+    for id in 0..live.len() { if t.uses[id] > 0 { live[id] = true } }
+    for id in 0..live.len() {
+        if !live[id] { continue }
+        let v = l.ir.vals[id]
+        if !is_plain(v.op) { t.work[v.block] += 1 }
+        parts.clear()
+        l.ir.parts(v, mut parts)
+        for p in parts { if v.op is .Phi || l.ir.vals[p].block != v.block { t.leaves[p] = true } }
+    }
+    for b in l.list {
+        parts.clear()
+        l.ends(b, mut parts)
+        for p in parts { if l.ir.vals[p].block != b { t.leaves[p] = true } }
+    }
+    t
+}
+
+/// Whether `b` only works out what its end needs, in a few steps that nothing else uses.
+priv fn Lift.is_quiet(l: Lift, t: view Tidy, by_block: [Vec<u64>], b: u64) -> bool {
+    if t.acts[b] > 0 || t.work[b] > 10 { return false }
+    for id in l.ir.phis[b] { if l.ir.same[id] == id && t.uses[id] > 0 { return false } }
+    for id in by_block[b] { if id < t.uses.len() && (t.leaves[id] || t.uses[id] > 1) { return false } }
+    true
+}
+
+priv fn Lift.live_by_block(l: Lift, t: view Tidy) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = Vec.filled(l.g.blocks.len(), [])
+    for id in 0..l.ir.vals.len() {
+        let v = l.ir.vals[id]
+        if t.uses[id] > 0 && !is_plain(v.op) { out[v.block].push(id) }
+    }
+    out
+}
+
+priv fn Lift.arg_from(l: Lift, phi: u64, from: u64) -> u64 {
+    let v = l.ir.vals[phi]
+    for n in 0..v.count { if l.preds[v.block][n] == from { return l.ir.find(l.ir.pool[v.list + n]) } }
+    NONE
+}
+
+/// Whether coming from `a` or from `b` is the same to `to`.
+priv fn Lift.agree(l: Lift, t: view Tidy, to: u64, a: u64, b: u64) -> bool {
+    for id in l.ir.phis[to] {
+        if l.ir.same[id] != id || t.uses[id] == 0 { continue }
+        let x: u64 = l.arg_from(id, a)
+        let y: u64 = l.arg_from(id, b)
+        if x == y { continue }
+        if x == NONE || y == NONE || !alike(l.ir.vals[x], l.ir.vals[y]) { return false }
+    }
+    true
+}
+
+priv fn Lift.drop_pred(mut l: Lift, to: u64, from: u64) {
+    let at: u64 = NONE
+    for n in 0..l.preds[to].len() { if l.preds[to][n] == from { at = n } }
+    if at == NONE { return }
+    let ids: Vec<u64> = l.ir.phis[to].clone()
+    for id in ids {
+        let v = l.ir.vals[id]
+        if l.ir.same[id] != id || v.count == 0 { continue }
+        let args: Vec<u64> = []
+        for n in 0..v.count { if n != at { args.push(l.ir.pool[v.list + n]) } }
+        l.set_args(id, args)
+    }
+    let left: Vec<u64> = []
+    for n in 0..l.preds[to].len() { if n != at { left.push(l.preds[to][n]) } }
+    l.preds[to] = move left
+}
+
+priv fn Lift.swap_pred(mut l: Lift, to: u64, old: u64, new: u64) {
+    for n in 0..l.preds[to].len() { if l.preds[to][n] == old { l.preds[to][n] = new } }
+}
+
+priv fn Lift.swap_succ(mut l: Lift, from: u64, old: u64, new: u64) {
+    for n in 0..l.g.succs[from].len() { if l.g.succs[from][n] == old { l.g.succs[from][n] = new } }
+}
+
+/// Moves what `from` works out to the end of `to`.
+priv fn Lift.absorb(mut l: Lift, ids: [u64], from: u64, to: u64) {
+    let b = l.g.blocks[to]
+    for id in ids {
+        l.ir.vals[id].block = to
+        l.ir.vals[id].order = b.last * 2 + 1
+        l.ir.vals[id].epoch = b.epoch
+    }
+    l.g.succs[from] = []
+    l.preds[from] = []
+}
+
+/// A branch to `b`, which only branches again, with one place that both lead to.
+priv fn Lift.join_branch(mut l: Lift, t: view Tidy, mut by_block: Vec<Vec<u64>>, b: u64) -> bool {
+    if l.preds[b].len() != 1 || !(l.g.blocks[b].end is .Branch) || l.g.succs[b].len() != 2 { return false }
+    let a: u64 = l.preds[b][0]
+    if a == b || !(l.g.blocks[a].end is .Branch) || l.g.succs[a].len() != 2 { return false }
+    let shared: u64 = if l.g.succs[a][0] == b { l.g.succs[a][1] } else { l.g.succs[a][0] }
+    if shared == b || !l.g.succs[b].contains(shared) || !l.is_quiet(t, by_block, b) || !l.agree(t, shared, a, b) { return false }
+    let other: u64 = if l.g.succs[b][0] == shared { l.g.succs[b][1] } else { l.g.succs[b][0] }
+    if other == shared { return false }
+    let x: u64 = l.g.blocks[a].value
+    let y: u64 = l.g.blocks[b].value
+    l.at_end(a)
+    let first: u64 = l.ir.vals.len()
+    if l.g.succs[a][0] != shared { x = l.ir.negate(x) }
+    if l.g.succs[b][0] != shared { y = l.ir.negate(y) }
+    let both: u64 = l.ir.either(.Lor, x, y)
+    l.g.blocks[a].value = both
+    l.g.succs[a] = [shared, other]
+    l.drop_pred(shared, b)
+    l.swap_pred(other, b, a)
+    let ids: Vec<u64> = std.mem.take(mut by_block[b])
+    l.absorb(ids, b, a)
+    for id in ids { by_block[a].push(id) }
+    // What was made here moves too when `a` folds into the branch before it.
+    for id in first..l.ir.vals.len() { by_block[a].push(id) }
+    true
+}
+
+/// `v` without what only makes it wider.
+priv fn Ir.bare(ir: Ir, v: u64) -> u64 {
+    let at: u64 = ir.find(v)
+    while ir.vals[at].op is .Zext | .Sext | .Low && !ir.vals[at].float { at = ir.find(ir.vals[at].a) }
+    at
+}
+
+/// The range check before a switch.
+priv fn Lift.join_switch(mut l: Lift, t: view Tidy, by_block: [Vec<u64>], s: u64) -> bool {
+    if l.preds[s].len() != 1 || !(l.g.blocks[s].end is .Switch) { return false }
+    let a: u64 = l.preds[s][0]
+    let table: u64 = l.g.blocks[s].table
+    if a == s || !(l.g.blocks[a].end is .Branch) || l.g.succs[a].len() != 2 || t.acts[s] > 0 { return false }
+    for id in by_block[s] { if id < t.leaves.len() && t.leaves[id] { return false } }
+    let past: u64 = if l.g.succs[a][0] == s { l.g.succs[a][1] } else { l.g.succs[a][0] }
+    let cond = l.ir.at(l.g.blocks[a].value)
+    let ok: bool = if l.g.succs[a][0] == s { cond.op is .Ule | .Ult } else { cond.op is .Ugt | .Uge }
+    if !ok || past == s || cond.b == NONE { return false }
+    let limit = l.ir.at(cond.b)
+    if !(limit.op is .Const) { return false }
+    let count: u64 = unfit(limit.imm, limit.size)
+    if cond.op is .Ule | .Ugt { if count > 0xFFFF { return false }; count += 1 }
+    if count == 0 || count > 0xFFFF || l.ir.bare(cond.a) != l.ir.bare(l.g.tables[table].index) { return false }
+    if l.g.succs[s].contains(past) && !l.agree(t, past, a, s) { return false }
+
+    if l.g.tables[table].map_at != NONE { l.g.tables[table].map.truncate(count) } else { l.g.tables[table].to.truncate(count) }
+    let to: Vec<u64> = []
+    if l.g.tables[table].map_at != NONE {
+        for n in l.g.tables[table].map { let y: u64 = l.g.tables[table].to[n.to_u64()]; if !to.contains(y) { to.push(y) } }
+    } else { for y in l.g.tables[table].to { if !to.contains(y) { to.push(y) } } }
+    let before: Vec<u64> = l.g.succs[s].clone()
+    for y in before { if y == past || !to.contains(y) { l.drop_pred(y, s) } else { l.swap_pred(y, s, a) } }
+    if !to.contains(past) { to.push(past) }
+    l.g.tables[table].index = l.ir.find(cond.a)
+    l.g.tables[table].other = past
+    l.g.blocks[a].end = .Switch
+    l.g.blocks[a].table = table
+    l.g.blocks[a].value = NONE
+    l.absorb(by_block[s], s, a)
+    l.g.succs[a] = move to
+    true
+}
+
+/// A block that only goes on, on a path of its own.
+priv fn Lift.skip_empty(mut l: Lift, t: view Tidy, by_block: [Vec<u64>], b: u64) -> bool {
+    if b == 0 || !(l.g.blocks[b].end is .Goto) || l.preds[b].len() != 1 || t.acts[b] > 0 || by_block[b].len() > 0 { return false }
+    let from: u64 = l.preds[b][0]
+    let to: u64 = l.g.succs[b][0]
+    if to == b || from == b || l.g.succs[from].contains(to) || l.g.blocks[from].end is .Switch { return false }
+    l.swap_succ(from, b, to)
+    l.swap_pred(to, b, from)
+    l.g.succs[b] = []
+    l.preds[b] = []
+    true
+}
+
+/// A shared `return` of a value that each path sets becomes a `return` on each path.
+priv fn Lift.split_return(mut l: Lift, t: view Tidy, by_block: [Vec<u64>], y: u64, mut work: Vec<u64>) {
+    let b = l.g.blocks[y]
+    if y == 0 || !(b.end is .Return) || b.value == NONE || t.acts[y] > 0 { return }
+    let top: u64 = l.ir.find(b.value)
+    let v = l.ir.vals[top]
+    let phi: u64 = if v.op is .Phi { top } else if v.op is .Zext | .Low { l.ir.find(v.a) } else { NONE }
+    if phi == NONE || !(l.ir.vals[phi].op is .Phi) || l.ir.vals[phi].block != y { return }
+    for id in by_block[y] { if id != phi && id != top { return } }
+    let from: Vec<u64> = l.preds[y].clone()
+    for p in from {
+        let arg: u64 = l.arg_from(phi, p)
+        if arg == NONE { return }
+        let at: u64 = p
+        if l.g.blocks[p].end is .Goto {
+            l.g.succs[p] = []
+            l.g.blocks[p].end = .Return
+            work.push(p)
+        } else {
+            at = l.g.blocks.len()
+            l.g.blocks.push(Block { first: b.last, last: b.last, end: .Return })
+            l.g.succs.push([])
+            l.preds.push([p])
+            l.ir.phis.push([])
+            l.swap_succ(p, y, at)
+            if l.g.blocks[p].end is .Switch {
+                let k: u64 = l.g.blocks[p].table
+                for n in 0..l.g.tables[k].to.len() { if l.g.tables[k].to[n] == y { l.g.tables[k].to[n] = at } }
+                if l.g.tables[k].other == y { l.g.tables[k].other = at }
+            }
+        }
+        l.at_end(at)
+        let value: u64 = match v.op { .Phi => arg, .Zext => l.ir.zext(arg, v.size), _ => l.ir.low(arg, v.size, v.float) }
+        l.g.blocks[at].value = value
+    }
+    l.preds[y] = []
+}
+
+/// Changes the graph, and gives the new order of its blocks.
+pub fn tidy(mut l: Lift) -> Order {
+    let t = l.look_over()
+    let by_block = l.live_by_block(t)
+    let order: Vec<u64> = l.list.clone()
+    for b in order { let _ = l.skip_empty(t, by_block, b) }
+    // From the end, so that a chain folds into its first branch.
+    for k in 0..order.len() {
+        let b: u64 = order[order.len() - 1 - k]
+        let _ = l.join_branch(t, mut by_block, b)
+    }
+    for b in order { let _ = l.join_switch(t, by_block, b) }
+    l.relist()
+
+    t = l.look_over()
+    by_block = l.live_by_block(t)
+    let work: Vec<u64> = []
+    for b in l.list { if l.g.blocks[b].end is .Return { work.push(b) } }
+    while work.try_pop() is .Some(b) {
+        if b < by_block.len() && b < t.acts.len() { l.split_return(t, by_block, b, mut work) }
+    }
+    l.relist()
+    l.ir.settle()
+    l.sort_out()
+}
+
+priv fn Lift.sort_out(l: Lift) -> Order { order_of(l.g.succs) }
+
+/// Finds the blocks that are left, and drops the paths from those that are not.
+priv fn Lift.relist(mut l: Lift) {
+    let o = l.sort_out()
+    for b in o.list {
+        let from: Vec<u64> = l.preds[b].clone()
+        for p in from { if o.rank[p] == NONE { l.drop_pred(b, p) } }
+    }
+    let kept: Vec<u64> = []
+    for id in l.effects { if o.rank[l.ir.vals[id].block] != NONE { kept.push(id) } }
+    l.effects = move kept
+    l.list = o.list.clone()
+}
