@@ -12,7 +12,7 @@
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
 /// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
-/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. What its two sides leave different is a variable after it.
+/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. Anything
@@ -117,7 +117,7 @@ priv enum Flags {
     /// What arithmetic, a bitwise operation or a shift gave, or a `test` of two numbers. Only the zero and sign flags are known from it: the carry and
     /// overflow flags also depend on what it was made from.
     Result { x: Held }
-    /// An x87 comparison of two `double` or two `float`, as indexes in `exprs`, once `sahf` moved it to the flags.
+    /// An x87 comparison of two `double` or two `float`, as indexes in `exprs`, once `sahf` moved it to the flags, or `fcomi` and the like put it there.
     Real { x: u64, y: u64 }
     /// Anything else.
     Other
@@ -798,13 +798,14 @@ priv fn Machine.compare(mut m: Machine, image: view Image, name: str, at: Mem) f
 
 /// `fcom`, `fcomp` or `fcompp` of `ST(0)` with the x87 register `num`. They pop nothing, `ST(0)`, or both.
 /// `fucom`, `fucomp` and `fucompp` set the same status, and only differ in that a quiet NaN is no invalid operation.
+/// `fcomi`, `fcompi`, `fucomi` and `fucompi` are the same, but `step` moves what they compared to the flags.
 priv fn Machine.compare_registers(mut m: Machine, name: str, num: u8) fails { BadImage } {
     let far: u64 = num.to_u64()
     if m.top == NONE || far > m.below.len() { fail m.refuse("`$name` with an empty x87 register") }
     let x: u64 = m.top
     let y: u64 = if far == 0 { x } else { m.below[m.below.len() - far] }
     m.order(x, y)?
-    if !(name is "fcom" | "fucom") { m.pop_top() }
+    if !(name is "fcom" | "fucom" | "fcomi" | "fucomi") { m.pop_top() }
     if name is "fcompp" | "fucompp" { m.pop_top() }
 }
 
@@ -1105,6 +1106,13 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             if i.a is .Reg { num, .. } { return m.compare_registers(i.name, num)? }
             let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
             m.compare(image, i.name, at)?
+        },
+        "fcomi" | "fcompi" | "fucomi" | "fucompi" => {
+            let .Reg { num, .. } = i.a else { fail m.refuse("`${i.name}`") }
+            m.compare_registers(i.name, num)?
+            if m.status is .Some((x, y)) { m.flags = .Real { x, y } }
+            // They set the flags as `sahf` would, but not the x87 status word.
+            m.status = .None
         },
         "ficom" | "ficomp" => {
             let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
