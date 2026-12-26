@@ -184,7 +184,7 @@ priv fn candidates(code: [u8], base: u64, filter: [u64], targets: [u64]) -> Vec<
 /// Whether an instruction with a memory operand first changes it.
 priv fn writes_memory(name: str) -> bool {
     match name {
-        "cmp" | "test" | "bt" | "push" | "mul" | "imul" | "div" | "idiv" | "nop" | "ldmxcsr" | "vldmxcsr" | "fxrstor" | "fxrstor64" | "xrstor" | "xrstor64"
+        "cmp" | "test" | "bt" | "push" | "mul" | "imul" | "div" | "idiv" | "nop" | "fld" | "ldmxcsr" | "vldmxcsr" | "fxrstor" | "fxrstor64" | "xrstor" | "xrstor64"
             | "prefetch" | "prefetchw" | "prefetchnta" | "prefetcht0" | "prefetcht1" | "prefetcht2" | "clflush" | "clflushopt" => false,
         _ => true,
     }

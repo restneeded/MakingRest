@@ -4,7 +4,8 @@
 /// of Windows on integers and pointers. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
 /// from it, and an argument of 8 bytes is made from the two numbers on the stack. A `double` of an import of the
-/// C runtime is a parameter of two slots that is passed on, or a result in `ST(0)` that is returned. A call through the slot of such an import counts as direct. A branch on a
+/// C runtime is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or stored through a
+/// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
@@ -61,6 +62,8 @@ priv enum Held {
     /// The result of a call in the low `size` bytes, 1 or 2, as its index in `exprs`. What the call left in
     /// the bytes above it is not known, so only `movsx`, `movzx` or a return makes something of it.
     Narrow { value: u64, size: u8, signed: bool }
+    /// The low or high 4 bytes of a `double`, as its index in `exprs`. Only both together are something in C.
+    Real { value: u64, high: bool }
     /// What two paths left different, when one of them left the high half of a 64-bit result there and the
     /// other also a number. A variable for it would hide that the function can return 64 bits.
     Mixed
@@ -171,9 +174,9 @@ priv struct Machine {
     params: Vec<str>
     /// What each of them points to.
     pointees: Vec<Pointee>
-    /// By the first of its two parameters, the call that a `double` was last passed on to.
+    /// By the first of its two parameters, the call or `fld` that last used a `double`.
     doubles: Map<u64, u64>
-    /// The call whose `double` is in `ST(0)`, the only x87 register in use, or `NONE`.
+    /// The `double` in `ST(0)`, the only x87 register in use, as its index in `exprs`, or `NONE`.
     top: u64
     flags: Flags
     calls: Vec<Call>
@@ -264,6 +267,7 @@ priv fn Machine.c(m: Machine, held: Held, level: u64) -> str fails { BadImage } 
         },
         .Value(k) => if m.exprs[k].level < level { "(${m.exprs[k].text})" } else { m.exprs[k].text.clone() },
         .Narrow { .. } => fail m.refuse("a use of the 8-bit or 16-bit result of a call without `movsx` or `movzx`"),
+        .Real { .. } => fail m.refuse("a use of half of a `double`"),
         _ => fail m.refuse("arithmetic on an unknown value"),
     }
 }
@@ -373,7 +377,7 @@ priv fn type_of_part(size: u8, kind: str) -> str {
 /// Notes that parameter `n` points to `size` bytes at `offset`, of the C type `kind` if that is known, and
 /// gives the C of them.
 priv fn Machine.points(mut m: Machine, n: u64, offset: i64, size: u8, kind: str) -> str fails { BadImage } {
-    if size != 1 && size != 2 && size != 4 { fail m.refuse("a memory access of this size") }
+    if size != 1 && size != 2 && size != 4 && kind != "double" { fail m.refuse("a memory access of this size") }
     let found: bool = false
     for k in 0..m.pointees[n - 1].parts.len() {
         let from: i64 = m.pointees[n - 1].parts[k].offset
@@ -497,6 +501,38 @@ priv fn Machine.pop(mut m: Machine, to: Operand) fails { BadImage } {
     m.write(to, held)?
 }
 
+/// `fld` of the `double` at `at`: a parameter, or one that was stored on the stack.
+priv fn Machine.push_real(mut m: Machine, at: Mem) fails { BadImage } {
+    if m.top != NONE { fail m.refuse("more than one value on the x87 stack") }
+    let (n, _): (u64, i64) = m.pointer(at)?
+    if n != NONE { fail m.refuse("a `double` read through a pointer") }
+    let (first, second): (Mem, Mem) = (at, at)
+    first.size = 4
+    second.size = 4
+    second.disp += 4
+    let low: Held = m.read(.Mem(first))?
+    let high: Held = m.read(.Mem(second))?
+    m.top = m.real(low, high, "a load of a `double` that was not stored as one")?
+}
+
+/// `fstp` to the `double` at `at`: a slot of the function itself, or what a parameter points to.
+priv fn Machine.pop_real(mut m: Machine, at: Mem) fails { BadImage } {
+    let value: u64 = m.top
+    if value == NONE { fail m.refuse("`fstp` with nothing on the x87 stack") }
+    m.top = NONE
+    let (n, offset): (u64, i64) = m.pointer(at)?
+    if n != NONE {
+        let place: str = m.points(n, offset, 8, "double")?
+        return m.say(Said { text: "$place = ${m.exprs[value].text};" })
+    }
+    let (first, second): (Mem, Mem) = (at, at)
+    first.size = 4
+    second.size = 4
+    second.disp += 4
+    m.write(.Mem(first), .Real { value, high: false })?
+    m.write(.Mem(second), .Real { value, high: true })?
+}
+
 /// How far `shl`, `shr` and `sar` move: a number, or `cl`. Only its low 5 bits count.
 priv fn Machine.count(mut m: Machine, o: Operand) -> Held fails { BadImage } {
     if o is .Imm { value, .. } { return .Number(truncated(value, 1) & 31) }
@@ -520,7 +556,7 @@ priv fn Machine.step(mut m: Machine, i: Insn) fails { BadImage } {
     }
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
-    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not"
+    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp"
     if !keeps { m.flags = .Other }
     if clears { return m.write(i.a, .Number(0))? }
     match i.name {
@@ -554,6 +590,10 @@ priv fn Machine.step(mut m: Machine, i: Insn) fails { BadImage } {
             m.write(.Mem(Mem { base: 4, base_size: 4, size: 4 }), held)?
         },
         "pop" => m.pop(i.a)?,
+        "fld" | "fstp" => {
+            let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
+            if i.name == "fld" { m.push_real(at)? } else { m.pop_real(at)? }
+        },
         "leave" => {
             m.regs[ESP] = m.regs[5]
             m.pop(.Reg { num: 5, size: 4, high: false })?
@@ -786,7 +826,7 @@ priv fn Machine.call_slot(mut m: Machine, image: view Image, o: Operand) fails {
 /// The 4 bytes at `at` of the arguments of a call.
 priv fn Machine.argument(m: Machine, at: i64) -> Held fails { BadImage } {
     let .Some(held) = m.slots.get_cloned(at) else { fail m.refuse("a call without all its arguments") }
-    if !(held is .Number(_)) && !(held is .Value(_)) { fail m.refuse("an argument that is not a known number") }
+    if !(held is .Number(_)) && !(held is .Value(_)) && !(held is .Real { .. }) { fail m.refuse("an argument that is not a known number") }
     held
 }
 
@@ -820,13 +860,16 @@ priv fn Machine.whole_parameter(m: Machine, held: Held) -> u64 {
     NONE
 }
 
-/// The C of a `double` argument, whose halves are `low` and `high` on the stack: two parameters in a row that are
-/// passed on as they are. The `#` tells it from the first of them as a number until the C is done.
-priv fn Machine.real(mut m: Machine, low: Held, high: Held) -> str fails { BadImage } {
+/// The `double` whose halves are `low` and `high` on the stack, as its index in `exprs`: one that `fstp` stored, or
+/// two parameters in a row as they are. The `#` tells it from the first of them as a number until the C is done.
+/// Anything else is refused as `other`.
+priv fn Machine.real(mut m: Machine, low: Held, high: Held, other: str) -> u64 fails { BadImage } {
+    if low is .Real { value, high: false } { if high == (.Real { value, high: true }) { return value } }
     let n: u64 = m.whole_parameter(low)
-    if n == NONE || m.whole_parameter(high) != n + 1 { fail m.refuse("a `double` argument that is not a parameter") }
+    if n == NONE || m.whole_parameter(high) != n + 1 { fail m.refuse(other) }
     m.doubles.insert(n, m.rva)
-    "#param_$n"
+    m.exprs.push(Expr { text: "#param_$n", level: ATOM })
+    m.exprs.len() - 1
 }
 
 /// The call `made` of a function that is called as `found` says. Its arguments are on top of the stack.
@@ -855,7 +898,8 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
         if callee.casts[k] == "double" {
             let high: Held = m.argument(at)?
             at += 4
-            given.push(m.real(held, high)?)
+            let value: u64 = m.real(held, high, "a `double` argument that is not a parameter")?
+            given.push(m.exprs[value].text.clone())
             continue
         }
         given.push(if callee.casts[k] == "" { m.c(held, BITS)? } else { "(${callee.casts[k]})${m.c(held, ATOM)?}" })
@@ -881,7 +925,8 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
     let result: str = "call_$call"
     if callee.real {
         m.regs[EAX] = .Lost
-        m.top = call
+        m.exprs.push(Expr { text: result.clone(), level: ATOM })
+        m.top = m.exprs.len() - 1
         return m.say(Said { text: "double $result = $name($given);" })
     }
     let kind: str = if callee.wide { wide_type(callee.signed) } else if callee.narrow == 0 { "int" } else { narrow_type(callee.narrow, callee.signed) }
@@ -962,11 +1007,12 @@ priv fn Machine.unsigned(m: Machine, held: Held) -> str fails { BadImage } {
 /// What is in one place after two paths, or two rounds of a loop, that leave `x` and `y` there, when a
 /// variable cannot have it.
 priv fn Machine.apart(m: Machine, x: Held, y: Held) -> Option<Held> {
-    for held in [x, y] { if !(held is .Number(_) || held is .Value(_) || held is .Mixed) { return .Some(.Lost) } }
+    for held in [x, y] { if !(held is .Number(_) || held is .Value(_) || held is .Real { .. } || held is .Mixed) { return .Some(.Lost) } }
     for held in [x, y] {
         if held is .Mixed { return .Some(.Mixed) }
         if m.half(held) is .Some(half) { if half.high { return .Some(.Mixed) } }
     }
+    if x is .Real { .. } || y is .Real { .. } { return .Some(.Lost) }
     .None
 }
 
@@ -1027,7 +1073,7 @@ priv fn Machine.whole(m: Machine) -> Option<Half> fails { BadImage } {
             // Such as the high half alone, which was moved to eax.
             if a == b { return .None }
         }
-        if high is .Number(_) || high is .Value(_) { fail m.refuse("a return of half of a 64-bit result with something else in edx") }
+        if high is .Number(_) || high is .Value(_) || high is .Real { .. } { fail m.refuse("a return of half of a 64-bit result with something else in edx") }
         return .None
     }
     // `|` on the low half alone can be one on all of it. A sum also changes the high half.
@@ -1044,9 +1090,9 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
     // ebx, ebp, esi and edi belong to the caller.
     for r in [3u64, 5, 6, 7] { if m.regs[r] != .Entry(r) { fail m.refuse("a return with a changed ${reg_name(r.to_u8(), 4, false)}") } }
     if m.top != NONE {
-        // The call left nothing known in eax. What was written there since can be the result instead.
-        if m.regs[EAX] != .Lost { fail m.refuse("a return with a result on the x87 stack and something else in eax") }
-        return m.gives("double", "return call_${m.top};")?
+        // A call leaves nothing known in eax, or it is as it was. What was written there can be the result instead.
+        if !(m.regs[EAX] is .Lost | .Nothing) && m.regs[EAX] != .Entry(EAX) { fail m.refuse("a return with a result on the x87 stack and something else in eax") }
+        return m.gives("double", "return ${m.exprs[m.top].text};")?
     }
     let kind: str = "int"
     let text: str = match m.regs[EAX] {
@@ -1056,7 +1102,7 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
         .Narrow { value, size, signed } => { kind = narrow_type(size, signed); "return ${m.exprs[value].text};" },
         .Entry(r) if r == EAX => "return;",
         .Nothing => "return;",
-        .Entry(_) | .Lost | .Mixed => fail m.refuse("a return of an unknown value"),
+        .Entry(_) | .Lost | .Mixed | .Real { .. } => fail m.refuse("a return of an unknown value"),
         .Stack(_) => fail m.refuse("a return of a stack address"),
     }
     if text == "return;" { kind = "" }

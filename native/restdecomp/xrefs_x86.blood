@@ -98,7 +98,7 @@ priv fn confirm_x86(image: view Image, code: [u8], base: u64, site: RefSite, mut
     }
     if kind_at(image, i, site) is .Some(kind) { return .Some(plain_ref(i.rva, site.target, kind, i.text(0))) }
     let holds_it: bool = i.rva < site.rva && i.next() >= site.rva + 4
-    // An x87 or MMX instruction has no operands here, but its length shows that the address is in it.
+    // Most x87 and all MMX instructions have no operands here, but their length shows that the address is in it.
     if site.absolute && holds_it && !i.known { return .Some(plain_ref(i.rva, site.target, "address", i.text(0))) }
     // Some other number that only looks like a distance.
     if !site.absolute && holds_it && i.known { return .None }

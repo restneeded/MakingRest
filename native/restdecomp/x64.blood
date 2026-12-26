@@ -1,5 +1,6 @@
 /// An x64 instruction decoder for what compilers put in game code: the integer set, BMI, SSE to
-/// SSE4.2, AVX, AVX2, FMA, AES and SHA. AVX-512, x87 and MMX are not named. Those come back with
+/// SSE4.2, AVX, AVX2, FMA, AES and SHA. AVX-512, x87 and MMX are not named, besides `fld` and `fstp` of a
+/// `double` in memory in 32-bit code. The others come back with
 /// `known: false` and a length from `binfmt`, so a listing stays in step and never guesses.
 /// `text` follows Capstone's Intel syntax, which is what MakingRest shows elsewhere.
 /// `decode_x86` reads 32-bit code with the same tables, for listings and references.
@@ -380,9 +381,11 @@ priv fn x86_only(code: [u8], mut s: State, op: u8) -> Option<Body> {
             let _ = imm_next(code, mut s, 2)
             s.measured = true
         },
-        // x87, whose length depends on the ModRM byte alone.
+        // x87, whose length depends on the ModRM byte alone. Only a load and a store of a `double` have a name.
         0xD8 | 0xD9 | 0xDA | 0xDB | 0xDC | 0xDD | 0xDE | 0xDF => {
-            let _ = modrm_next(code, mut s)
+            let m = modrm_next(code, mut s)
+            let named: bool = op == 0xDD && !m.is_reg && (m.reg == 0 || m.reg == 3)
+            if named && !s.op16 && !s.lock && s.rep == 0 { return .Some(Body { name: if m.reg == 0 { "fld" } else { "fstp" }, a: s.e(m, 8) }) }
             s.measured = true
         },
         // Strings are listed without operands, which would hide that these are not the usual ones.

@@ -182,7 +182,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
 
 ## Known limits
 
-- AVX-512, x87 and MMX instructions have a length but no name here. MakingRest fills those in from
+- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld` and `fstp` of a `double` in memory in 32-bit code. MakingRest fills those in from
   Capstone. They were 18 of 288,000 instructions in the five binaries checked.
 - Only `exports`, `imports`, `strings`, `functions`, `function`, `find`, `xrefs`, `locate`, `disasm` and `graph` with
   `callees` read 32-bit x86 binaries. Every other command refuses them. A graph there has only direct
@@ -190,7 +190,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   targets of direct calls. One that is only reached through a pointer or a jump is not known, and
   `xrefs` and `locate` give no function for an address in it. If the function before it jumps
   past it, it can count as part of that one. `find` gives no vtables there. An
-  x87 or MMX instruction that uses an address has the kind `address`. In a file without a relocation
+  x87 or MMX instruction without a name that uses an address has the kind `address`. In a file without a relocation
   table, a number equal to an address counts as a reference to it.
 - `function` reads a 32-bit x86 function only when it is code on 32-bit numbers in registers and
   its own stack slots, and on cdecl integer parameters, which it can add, subtract, negate, multiply,
@@ -212,11 +212,14 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   still there returns that type, also when its source returned only the low half, which is the same code. Code can also use `eax` or `edx` alone, as `(int)call_1` or
   `(int)(call_1 >> 32)`, but a return is refused when `edx` can be part of a 64-bit result that is not whole.
   A C runtime import can also take and return a `double`, as `cos` and `pow` do. An argument of that type takes two stack slots, and has to be
-  two parameters in a row that are pushed as they are. They are then one `double param_1`, and the number of a parameter
+  two parameters in a row that are passed on as they are, or an earlier result. The parameters are then one `double param_1`, and the number of a parameter
   is still that of its first slot, so the next one is `param_3`. A constant or anything else as such an argument is refused, and so is a
-  parameter that is also used as a number. The result is in `ST(0)`, and is a `double call_1` that the function has to return right from there. As x87
-  instructions have no name here, code that loads or stores a `double` with `fld` or `fstp`, computes with it or drops it is refused.
-  So is another call while it is there, a branch or loop that leaves it on one path only, and a number in `eax` at the return.
+  parameter that is also used as a number. The result is in `ST(0)`, and is a `double call_1` that the function can return from there. `fld` and `fstp` move
+  a `double` between `ST(0)` and the function's own stack, also to pass it on, and `fld` reads a `double` parameter. `fstp` through a pointer
+  parameter is `*param_1 = call_1`. A `double` on the stack can also be copied as its two halves, but any other use of a half is refused. So is
+  a `double` that is a constant, is read through a pointer, is stored in a parameter, or differs between two paths, and more than one
+  value on the x87 stack. The other x87 instructions have no name here, so code that computes with a `double`, uses a `float` or drops a result is refused.
+  So is a call while a value is in `ST(0)`, a branch or loop that leaves it on one path only, and a number in `eax` at the return.
   A direct call of a function in the file that takes or returns a `double` is refused too. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
   it: code that uses it is refused, and a function that returns right then returns nothing either. An address of a
   string is a number there, as anywhere else. The few `cdecl` functions of these DLLs, as those of
