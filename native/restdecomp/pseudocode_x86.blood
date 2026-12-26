@@ -574,25 +574,41 @@ priv fn slot_x86(image: view Image, at: Mem) -> Option<u64> {
     .Some(less(truncated(at.disp, 4), image.pe.header.image_base))
 }
 
+/// Whether `dll` is one of the C runtime.
+priv fn is_runtime(dll: str) -> bool {
+    for start in ["api-ms-win-crt-", "ucrtbase", "msvcr", "vcruntime"] { if dll.starts_with(start) { return true } }
+    false
+}
+
 /// How many arguments the import `known` takes, if it is cdecl, they are integers and it returns one.
 /// The table is of x64, where nothing tells the calling convention. In 32-bit code the functions of the
 /// C runtime are cdecl, and those of Windows are not. Pointers have 8 bytes in the table.
 priv fn cdecl_arguments(full: str, known: view Prototype) -> Option<u64> {
-    let dll: str = lowered(full)
-    let runtime: bool = false
-    for start in ["api-ms-win-crt-", "ucrtbase", "msvcr", "vcruntime"] { if dll.starts_with(start) { runtime = true } }
-    if !runtime || known.more || known.result != 'w' { return .None }
+    if !is_runtime(lowered(full)) || known.more || known.result != 'w' { return .None }
     for kind in known.args { if kind != 'b' && kind != 'h' && kind != 'w' { return .None } }
     .Some(known.args.len())
 }
 
-/// The DLLs whose functions are stdcall, unless more arguments can follow. Others of Windows, such as
-/// ntdll, also have cdecl ones, and nothing in the table tells them apart.
-priv const STDCALL_DLLS: str = " kernel32 user32 gdi32 advapi32 "
+/// The functions of Windows that are cdecl although no more arguments can follow. All are of msvfw32:
+/// `vfw.h` gives them the convention of variadic ones, and nothing in the table tells them apart.
+priv const CDECL_NAMES: str = " ICCompress ICDecompress ICDraw ICDrawBegin MCIWndCreateA MCIWndCreateW MCIWndRegisterClass "
+
+/// Whether the known function `name` of `dll` is cdecl in 32-bit code, when no more arguments can follow.
+/// Those of Windows are stdcall, but some of its DLLs also export functions of the C runtime.
+priv fn is_cdecl(dll: str, name: str) -> bool {
+    // Such as api-ms-win-core-crt-l1-1-0.
+    if is_runtime(dll) || std.text.contains(dll, "-crt-") { return true }
+    // The names of their own functions start with a capital, and those of the C runtime never do.
+    if dll == "ntdll" || dll == "vertdll" {
+        let first: u8 = std.bytes.of_str(name)[0]
+        return first < 'A' || first > 'Z'
+    }
+    std.text.contains(CDECL_NAMES, " $name ")
+}
 
 /// Types that have 8 bytes in the table and 4 in 32-bit code, besides those with a `*`. The table does not
 /// tell them from what always has 8 bytes, such as `ULONGLONG`, `REGHANDLE` or a `POINT` that is no pointer.
-priv const POINTER_TYPES: str = r" SIZE_T SSIZE_T INT_PTR UINT_PTR LONG_PTR ULONG_PTR DWORD_PTR WPARAM LPARAM LRESULT HANDLE HWND HMODULE HINSTANCE HDC HKEY HMENU HICON HCURSOR HBRUSH HBITMAP HFONT HPEN HPALETTE HRGN HGDIOBJ HGLOBAL HLOCAL HRSRC HHOOK HKL HACCEL HDESK HWINSTA HMONITOR SC_HANDLE FARPROC PVOID LPVOID LPCVOID LPSTR LPCSTR LPWSTR LPCWSTR PSTR PCSTR PWSTR PCWSTR LPBYTE PBYTE LPWORD LPDWORD PDWORD LPINT LPBOOL PBOOL PULONG PULONG_PTR PSIZE_T LPHANDLE PHANDLE PHKEY PSID LPRECT LPPOINT LPMSG LPFILETIME LPSYSTEMTIME LPOVERLAPPED LPSECURITY_ATTRIBUTES LPCRITICAL_SECTION "
+priv const POINTER_TYPES: str = r" SIZE_T SSIZE_T INT_PTR UINT_PTR LONG_PTR ULONG_PTR DWORD_PTR WPARAM LPARAM LRESULT SOCKET HANDLE HWND HMODULE HINSTANCE HDC HKEY HMENU HICON HCURSOR HBRUSH HBITMAP HFONT HPEN HPALETTE HRGN HGDIOBJ HGLOBAL HLOCAL HRSRC HHOOK HKL HACCEL HDESK HWINSTA HMONITOR SC_HANDLE FARPROC PVOID LPVOID LPCVOID LPSTR LPCSTR LPWSTR LPCWSTR PSTR PCSTR PWSTR PCWSTR LPBYTE PBYTE LPWORD LPDWORD PDWORD LPINT LPBOOL PBOOL PULONG PULONG_PTR PSIZE_T LPHANDLE PHANDLE PHKEY PSID LPRECT LPPOINT LPMSG LPFILETIME LPSYSTEMTIME LPOVERLAPPED LPSECURITY_ATTRIBUTES LPCRITICAL_SECTION "
 
 /// Structs of 4 bytes, which the table has as integers. C cannot make one from an `int`.
 priv const SMALL_STRUCTS: str = " COORD BLENDFUNCTION in_addr "
@@ -626,10 +642,11 @@ priv fn stack_type(kind: u8, text: str) -> Option<str> {
 priv fn stdcall_import(full: str, known: view Prototype) -> Option<Callee> {
     let dll: str = lowered(full[..std.text.find(full, ".") ?? return .None])
     // The numbers in the table are those of the x64 DLLs.
-    if !std.text.contains(STDCALL_DLLS, " $dll ") || std.text.contains(full, "!#") || known.more { return .None }
+    if std.text.contains(full, "!#") || known.more { return .None }
     let returns: bool = known.result != 'v'
     if returns && known.result != 'w' && known.result != 'q' { return .None }
     let name: str = short_name(full)
+    if is_cdecl(dll, name) { return .None }
     let open: u64 = std.text.find(known.text, " $name(") ?? return .None
     let result: str = if returns { stack_type(known.result, known.text[..open].clone())? } else { "" }
     let rest: str = known.text[open + name.len() + 2..].clone()

@@ -2681,9 +2681,13 @@ test "a call in a 32-bit x86 file without a known prototype or with a wrong clea
 }
 
 /// `runtime_x86` where the function at 0x1060 jumps to the import `name` of KERNEL32.
-priv fn windows_x86(code: str, name: str) -> Vec<u8> {
+priv fn windows_x86(code: str, name: str) -> Vec<u8> { import_x86(code, "KERNEL32.dll", name) }
+
+/// The same with the import `name` of `dll`.
+priv fn import_x86(code: str, dll: str, name: str) -> Vec<u8> {
     let image: Vec<u8> = runtime_x86(code)
-    put(mut image, 0x2240, "KERNEL32.dll")
+    put(mut image, 0x2240, dll)
+    put(mut image, 0x2240 + dll.len(), [0])
     for at in [0x2200u64, 0x2210] { put_words(mut image, at, [0x2340]) }
     put(mut image, 0x2342, name)
     image
@@ -2754,6 +2758,34 @@ test "a call of an unknown import through its slot in a 32-bit x86 file is refus
     // push 1; call [0x10002210]; ret
     assert ran(windows_x86("6a01 ff1510220010 c3", "NoSuchImport"), ["function", "Max"])
         == "no pseudocode for this 32-bit x86 function: a call of a function without a known cdecl integer prototype at rva 0x1002 is not supported"
+}
+
+test "calls of closesocket of ws2_32 in a 32-bit x86 file are stdcall, by a jump or through its slot" {
+    // push ebp; mov ebp, esp; push [ebp + 8]; call 0x1060 or call [0x10002210]; add eax, [ebp + 12]; pop ebp; ret
+    for call in ["e855000000", "ff1510220010"] {
+        let image = import_x86("55 8bec ff7508 $call 03450c 5d c3", "WS2_32.dll", "closesocket")
+        let pe = open_code(image)?
+        let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+        let f = analyze_x86(whole, 0x1000, 0)?
+        assert f.pseudo_c == "int __stdcall closesocket(SOCKET s);\n\nint Max(int param_1, int param_2) {\n    int call_1 = closesocket((SOCKET)param_1);\n    return call_1 + param_2;\n}\n"
+        assert f.calls.len() == 1 && f.callee_names == ["closesocket"]
+    }
+}
+
+test "a call in a 32-bit x86 file of an import of an unknown DLL or without a prototype is refused" {
+    // push 1; call 0x1060; ret
+    for i in [("other.dll", "closesocket"), ("WS2_32.dll", "NoSuchImport")] {
+        assert ran(import_x86("6a01 e859000000 c3", i.0, i.1), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: a call of a function without a known cdecl integer prototype at rva 0x1002 is not supported"
+    }
+}
+
+test "a cdecl function with a pointer or no result in a 32-bit x86 file is not taken for a stdcall one" {
+    // push ebp; mov ebp, esp; push [ebp + 12]; push [ebp + 8]; call [0x10002210]; mov esp, ebp; pop ebp; ret
+    for i in [("ntdll.dll", "_wcsicmp"), ("msvcrt.dll", "_wcsicmp"), ("ucrtbase.dll", "srand"), ("MSVFW32.dll", "MCIWndRegisterClass")] {
+        assert ran(import_x86("55 8bec ff750c ff7508 ff1510220010 8be5 5d c3", i.0, i.1), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: a call of a function without a known cdecl integer prototype at rva 0x1009 is not supported"
+    }
 }
 
 test "branches on integer comparisons in a 32-bit x86 file are if and else" {
