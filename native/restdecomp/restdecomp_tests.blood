@@ -1692,6 +1692,30 @@ test "code that is only close to mktime keeps its number" {
     assert !std.text.contains(f.pseudo_c, "mktime")
 }
 
+test "random number, sorting and searching routines that are linked in have their names and prototypes" {
+    // Those of Visual C++ 14.44, without the addresses. The function that srand calls follows it, and qsort is only its start.
+    let cases: [(str, str, str, str); 4] = [
+        ("rand", "4883ec28e800000000694828fd43030081c1c39e2600894828c1e91081e1ff7f00008bc14883c428c3", "int rand(void);", "rand()"),
+        ("srand", "40534883ec208bd9e8090000008958284883c4205bc3 4883ec28e8000000004885c074054883c428c3e800000000cc", "void srand(unsigned int _Seed);", "srand(param_1)"),
+        ("qsort", "41544155415641574881ec48040000488b05000000004833c448898424100400004d8be14d8bf04c8bfa4c8be94885c9751a4885d27415e800000000c70016000000e800000000e92c0300004d85f674e64d85e474e1498bcce80000000033d2488d4c243041b8f0010000e80000000033d2488d8c242002000041b8f0010000e8000000004983ff020f82e902000049ffcf48899c24400400004d0faffe4889ac24380400004d03fd4889b4243004000033c94889bc242804000048894c242033d2498bc7492bc549f7f6488d58014883fb080f878b0000004d3bfd76654b8d342e498bdd488bfe493bf777200f1f00488bd3488bcf41ffd4", "void qsort(void* _Base, size_t _NumOfElements, size_t _SizeOfElements, _CoreCrtNonSecureSearchSortCompareFunction _CompareFunction);", "qsort(param_1, param_2, param_3, param_4)"),
+        ("bsearch", "488bc4488958084889681048897018488978204155415641574883ec2033db4d8bf1498be8488bf24c8be94885d2751c4d85c07417e800000000c70016000000e80000000033c0e98b0000004d85f674e448395c246074dd488b4c2460e800000000488d7dff490faffe4803fe483bf777624c8bfd49d1ef743e40f6c501498bcd498d6fff490f45ef488bdd490fafde4803de488bd3ff54246085c074367908488bfb492bfeeb074a8d3433498bef483bf776be33dbeb1c33db4885ed7415488bd6498bcdff54246033c9488bde85c0480f45d9488bc3488b5c2440488b6c2448488b742450488b7c24584883c420415f415e415dc3", "void* bsearch(const void* _Key, const void* _Base, size_t _NumOfElements, size_t _SizeOfElements, _CoreCrtNonSecureSearchSortCompareFunction _CompareFunction);", "bsearch(param_1, param_2, param_3, param_4, "),
+    ]
+    for (name, code, prototype, call) in cases {
+        let f = calling_long(code, 0)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x4000]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to bsearch keeps its number" {
+    // This is bsearch_s, which only differs in that it passes one more value to the function that compares.
+    let f = calling_long("488bc4488958084889681048897018488978204155415641574883ec2033ff4d8bf1498be8488bf24c8be94885d2751c4d85c07417e800000000c70016000000e80000000033c0e9950000004d85f674e448397c246074dd488b4c2460e800000000488d5dff490fafde4803de483bf3776c4c8bfd49d1ef7443488b4c246840f6c501498d6fff498bd5490f45ef488bfd490faffe4803fe4c8bc7ff54246085c0743b7908488bdf492bdeeb074a8d3437498bef483bf376b933ffeb2133ff4885ed741a488b4c24684c8bc6498bd5ff54246033c9488bfe85c0480f45f9488bc7488b5c2440488b6c2448488b742450488b7c24584883c420415f415e415dc3", 0)?
+    assert f.callee_names == ["sub_4000"]
+    assert !std.text.contains(f.pseudo_c, "bsearch")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
