@@ -1,0 +1,124 @@
+/// Where functions start in 32-bit x86 code, which has no table of them. Exports are starts, and so are
+/// the targets of direct calls, found in one pass over the code. A function that is only reached
+/// through a pointer or a jump is not found, and an address in it has no function.
+namespace restdecomp
+
+@derive(Eq, Show, std.Json)
+pub struct FunctionStart {
+    pub rva: u64
+    pub name: str
+    /// How it is known: `export` or `call`.
+    pub source: str
+}
+
+/// A section's code, with one bit for each byte where the pass over it had an instruction start.
+priv struct Swept {
+    base: u64
+    size: u64
+    begins: Vec<u64>
+}
+
+/// Decodes a section from its first byte to its last, and adds the targets of its direct calls.
+priv fn sweep(code: [u8], base: u64, mut targets: Vec<u64>) -> Swept {
+    let begins: Vec<u64> = Vec.filled(code.len() / 64 + 1, 0)
+    let at: u64 = 0
+    while at < code.len() {
+        begins[at >> 6] = begins[at >> 6] | (1u64 << (at & 63))
+        let i = decode_x86(code, at, base + at)
+        // A call of the next instruction only reads its own address.
+        if i.flow is .Call { target } { if target != i.next() { targets.push(target) } }
+        at += i.len
+    }
+    Swept { base, size: code.len(), begins }
+}
+
+/// Whether an instruction starts at `rva`. Data between functions can decode as a call, but its target
+/// is seldom one.
+priv fn begins_at(swept: [Swept], rva: u64) -> bool {
+    for s in swept {
+        if rva < s.base || rva - s.base >= s.size { continue }
+        let at: u64 = rva - s.base
+        return ((s.begins[at >> 6] >> (at & 63)) & 1) != 0
+    }
+    false
+}
+
+/// The known function starts of a 32-bit x86 image, in address order.
+pub fn function_starts(image: view Image) -> Vec<FunctionStart> {
+    let targets: Vec<u64> = []
+    let swept: Vec<Swept> = []
+    for s in image.pe.sections {
+        if !s.executable() { continue }
+        let .Some(code) = binfmt.span(image.bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        swept.push(sweep(code, s.virtual_address.to_u64(), mut targets))
+    }
+    targets.sort()
+    targets.dedup()
+    let out: Vec<FunctionStart> = []
+    for rva in targets {
+        if image.names.exports.contains(rva) || !begins_at(swept, rva) { continue }
+        out.push(FunctionStart { rva, name: "sub_${std.text.fmt_hex_u64(rva, 1)}", source: "call" })
+    }
+    let listed: Set<u64> = Set.new()
+    for e in exports(image.bytes, image.pe) {
+        // Exports can be data, and one function can have several names.
+        if e.forwarder is .Some(_) || !is_code(image.pe, e.rva) || listed.contains(e.rva) { continue }
+        let _ = listed.insert(e.rva)
+        out.push(FunctionStart { rva: e.rva, name: e.name.clone(), source: "export" })
+    }
+    out.sort_by { a, b => a.rva.cmp(b.rva) }
+    out
+}
+
+/// The function that holds `rva`, as its index in `starts` and its range. Its end is followed from the
+/// code, up to the next start.
+priv fn holder_x86(image: view Image, starts: [FunctionStart], rva: u64) -> Option<(u64, Span)> {
+    let lo: u64 = 0
+    let hi: u64 = starts.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if starts[mid].rva <= rva { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let next: Option<u64> = if lo < starts.len() { .Some(starts[lo].rva) } else { .None }
+    let span = scan_to(image.bytes, image.pe, starts[lo - 1].rva, next)?
+    if rva >= span.end { return .None }
+    .Some((lo - 1, span))
+}
+
+/// Gives each reference from code the function it is in. `refs` are in address order.
+priv fn name_holders(image: view Image, mut refs: Vec<Ref>) {
+    if refs.len() == 0 { return }
+    let starts: Vec<FunctionStart> = function_starts(image)
+    let held: Span = Span { start: 0, end: 0 }
+    let index: u64 = 0
+    for k in 0..refs.len() {
+        let from: u64 = refs[k].from_rva
+        if from < held.start || from >= held.end {
+            let .Some((found, span)) = holder_x86(image, starts, from) else { continue }
+            index = found
+            held = span
+        }
+        refs[k].function_rva = .Some(held.start)
+        refs[k].function = .Some(starts[index].name.clone())
+    }
+}
+
+/// `locate` for a 32-bit x86 image, whose functions start at `starts`.
+pub fn locate_x86(image: view Image, starts: [FunctionStart], rva: u64) -> Place {
+    let out: Place = Place {
+        rva, section: .None, function: .None, function_rva: .None, function_end_rva: .None, bounds: .None
+        import: image.names.slots.get_cloned(rva), vtable: .None, text: .None
+    }
+    if rva > 0xFFFF_FFFF { return out }
+    if binfmt.section_for_rva(image.pe, rva.to_u32()) is .Some(s) { out.section = .Some(s.name()) }
+    if holder_x86(image, starts, rva) is .Some((index, span)) {
+        out.function = .Some(starts[index].name.clone())
+        out.function_rva = .Some(span.start)
+        out.function_end_rva = .Some(span.end)
+        out.bounds = .Some("scan")
+    } else {
+        out.text = string_at(image.bytes, image.pe, rva)
+    }
+    out
+}

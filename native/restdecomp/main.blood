@@ -10,6 +10,7 @@ priv const USAGE: str = """
       restdecomp imports FILE                imported functions and their slots
       restdecomp interfaces FILE             Source engine interfaces, their create functions and methods
       restdecomp strings FILE [TEXT]         strings in the data sections, or those with TEXT
+      restdecomp functions FILE              known function starts, of 32-bit x86 files only
       restdecomp function FILE AT            one function: listing, calls and pseudocode
       restdecomp disasm FILE AT LENGTH       instructions, without regard to functions
       restdecomp locate FILE AT...           the function or data each address is in
@@ -21,8 +22,8 @@ priv const USAGE: str = """
 
     AT is an RVA, in decimal or in hexadecimal after 0x, an exported name, or an imported one.
     It can be anywhere in a function. Output is JSON.
-    Of 32-bit x86 files, only exports, imports, strings, find, xrefs and disasm read. There no
-    reference names its function.
+    Of 32-bit x86 files, only exports, imports, strings, functions, find, xrefs, locate and disasm
+    read. There only functions that are exported or called directly are known.
 
       --limit N     most results
       --depth N     levels of a graph, 1 when not given
@@ -85,6 +86,9 @@ priv struct StringList {
     /// There are more than were asked for.
     more: bool
 }
+
+@derive(std.Json)
+priv struct StartList { functions: Vec<FunctionStart> }
 
 @derive(std.Json)
 priv struct LineList { instructions: Vec<Line> }
@@ -183,6 +187,7 @@ priv fn disassemble(bytes: [u8], rest: [str], va: bool) -> str fails { BadImage,
 priv fn read_file(command: str, bytes: [u8], rest: [str], asked: Request) -> str fails { BadImage, NoFunction, NoName, Usage } {
     if command == "disasm" { return disassemble(bytes, rest, asked.va)? }
     let both: bool = command == "exports" || command == "imports" || command == "strings" || command == "find" || command == "xrefs"
+        || command == "locate" || command == "functions"
     let pe = if both { open_code(bytes)? } else { open_image(bytes)? }
     match command {
         "info" => return std.json.encode(info_of(bytes, pe)),
@@ -198,6 +203,11 @@ priv fn read_file(command: str, bytes: [u8], rest: [str], asked: Request) -> str
             return std.json.encode(StringList { strings: found, more })
         },
         _ => {},
+    }
+    if command == "functions" {
+        if !is_x86(pe) { fail BadImage { reason: "an x64 image, and functions lists only those of 32-bit x86 ones" } }
+        let names: Names = names_of(exports(bytes, pe), imports(bytes, pe))
+        return std.json.encode(StartList { functions: function_starts(Image { bytes, pe, names }) })
     }
     if rest.len() == 0 { fail Usage {} }
     let exported = exports(bytes, pe)
@@ -219,7 +229,12 @@ priv fn read_file(command: str, bytes: [u8], rest: [str], asked: Request) -> str
         "xrefs" => std.json.encode(references(image, at, limit)),
         "locate" => {
             let places: Vec<Place> = []
-            for rva in at { places.push(locate(image, rva)) }
+            if is_x86(image.pe) {
+                let starts: Vec<FunctionStart> = function_starts(image)
+                for rva in at { places.push(locate_x86(image, starts, rva)) }
+            } else {
+                for rva in at { places.push(locate(image, rva)) }
+            }
             std.json.encode(PlaceList { places })
         },
         "graph" => {

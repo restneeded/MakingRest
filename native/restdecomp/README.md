@@ -2,7 +2,7 @@
 
 Reads Windows x64 binaries without a project or an analysis pass: tables, strings, assembly,
 references, call graphs and pseudocode with structured control flow. MakingRest's `re_*` tools use it first for x64
-code. Of 32-bit x86 files it reads the tables and strings, lists instructions and finds references. It is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language, so the
+code. Of 32-bit x86 files it reads the tables and strings, lists instructions, and finds references and the functions that are exported or called directly. It is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language, so the
 toolchain is pinned to 0.0.23.
 
 Ghidra still makes the pseudocode of other files, and finds names in C++ and game engines. [PLAN.md](PLAN.md) lists what has to land before Ghidra
@@ -15,6 +15,7 @@ restdecomp exports FILE                exported functions
 restdecomp imports FILE                imported functions and their slots, with delay-loaded ones
 restdecomp interfaces FILE             Source engine interfaces, their create functions and methods
 restdecomp strings FILE [TEXT]         strings in the data sections, or those with TEXT
+restdecomp functions FILE              known function starts, of 32-bit x86 files only
 restdecomp function FILE AT            one function: listing, calls and pseudocode
 restdecomp disasm FILE AT LENGTH       instructions, without regard to functions
 restdecomp locate FILE AT...           the function or data each address is in
@@ -183,8 +184,11 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
 
 - AVX-512, x87 and MMX instructions have a length but no name here. MakingRest fills those in from
   Capstone. They were 18 of 288,000 instructions in the five binaries checked.
-- Only `exports`, `imports`, `strings`, `find`, `xrefs` and `disasm` read 32-bit x86 binaries. Every
-  other command refuses them. `find` gives no vtables there, and no reference names its function. An
+- Only `exports`, `imports`, `strings`, `functions`, `find`, `xrefs`, `locate` and `disasm` read
+  32-bit x86 binaries. Every other command refuses them. Functions there start at exports and at the
+  targets of direct calls. One that is only reached through a pointer or a jump is not known, and
+  `xrefs` and `locate` give no function for an address in it. If the function before it jumps
+  past it, it can count as part of that one. `find` gives no vtables there. An
   x87 or MMX instruction that uses an address has the kind `address`. In a file without a relocation
   table, a number equal to an address counts as a reference to it.
 - Encrypted code, such as a Steam-wrapped `.text` section, decodes as nonsense without a warning.

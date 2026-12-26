@@ -265,8 +265,8 @@ test "commands read a 32-bit x86 file unless they need its functions" {
     assert ran(image, ["find", "hello"]) == "{\"matches\":[{\"kind\":\"string\",\"rva\":8960,\"text\":\"hello engine\"}],\"refs\":[],\"more\":false}"
     assert ran(image, ["disasm", "Max", "1"]).contains("push ebp")
     assert ran(image, ["disasm", "Min", "1"]) == "no Min"
-    let refused: str = "a 32-bit x86 image, of which only exports, imports, strings, find, xrefs and disasm can read"
-    for command in ["function", "locate", "report", "interfaces", "info"] { assert ran(image, [command.clone(), "Max"]) == refused }
+    let refused: str = "a 32-bit x86 image, of which only exports, imports, strings, functions, find, xrefs, locate and disasm can read"
+    for command in ["function", "report", "interfaces", "info"] { assert ran(image, [command.clone(), "Max"]) == refused }
     assert ran(image, ["graph", "Max", "callers"]) == refused
 }
 
@@ -2501,7 +2501,7 @@ test "references in a 32-bit x86 file are found, and numbers that look like one 
     let image = linked_x86()
     assert refs_to(image, 0x1000)? == "1100 call -\n1131 jump -\n"
     assert refs_to(image, 0x1136)? == "112f jump -\n"
-    assert refs_to(image, 0x2100)? == "100d read -\n110a read -\n110f write -\n1129 address -\n"
+    assert refs_to(image, 0x2100)? == "100d read Max\n110a read -\n110f write -\n1129 address -\n"
     assert refs_to(image, 0x2210)? == "111e call -\n"
     assert refs_to(image, 0x2300)? == "1105 address -\n2340 pointer -\n"
     // Nothing refers to the other string.
@@ -2511,6 +2511,48 @@ test "references in a 32-bit x86 file are found, and numbers that look like one 
     // Without the table, nothing tells the number from an address.
     image.put_u32_le(0x98 + 96 + 5 * 8, 0)
     assert refs_to(image, 0x2300)? == "1105 address -\n1124 address -\n2340 pointer -\n"
+}
+
+/// `sample_x86` where `Max` calls a function that has no name, and nothing calls a third one.
+priv fn called_x86() -> Vec<u8> {
+    let image: Vec<u8> = sample_x86()
+    let filler: Vec<u8> = Vec.filled(0x200, 0xCCu8)
+    put(mut image, 0x1000, filler)
+    // push ebp; mov ebp, esp; call 0x1040; pop ebp; ret
+    put(mut image, 0x1000, bytes_of("55 8bec e838000000 5d c3"))
+    // mov eax, [0x10002100]; test eax, eax; je 0x104c; xor eax, eax; ret; mov eax, 1; ret
+    put(mut image, 0x1040, bytes_of("a100210010 85c0 7403 33c0 c3 b801000000 c3"))
+    // call 0x1085, which only reads its own address; pop eax; mov eax, [0x10002100]; a call into the
+    // middle of an instruction, as data can look like; ret
+    put(mut image, 0x1080, bytes_of("e800000000 58 a100210010 e8b1ffffff c3"))
+    image
+}
+
+test "functions of a 32-bit x86 file start at exports and at the targets of calls" {
+    let image = called_x86()
+    assert ran(image, ["functions"]) == "{\"functions\":[{\"rva\":4096,\"name\":\"Max\",\"source\":\"export\"},{\"rva\":4160,\"name\":\"sub_1040\",\"source\":\"call\"}]}"
+    // The caller and the callee are named. The function that nothing calls is not known.
+    assert refs_to(image, 0x1040)? == "1003 call Max\n"
+    assert refs_to(image, 0x2100)? == "1040 read sub_1040\n1086 read -\n"
+    assert ran(sample(), ["functions"]).starts_with("an x64 image")
+}
+
+test "an address in a 32-bit x86 file finds its function" {
+    let image = called_x86()
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let starts = function_starts(whole)
+    let caller = locate_x86(whole, starts, 0x1003)
+    assert caller.function == .Some("Max") && caller.function_rva == .Some(0x1000) && caller.function_end_rva == .Some(0x100A)
+    // Past the first return, which a branch jumps over.
+    let callee = locate_x86(whole, starts, 0x104C)
+    assert callee.function == .Some("sub_1040") && callee.function_rva == .Some(0x1040)
+    assert callee.function_end_rva == .Some(0x1052) && callee.bounds == .Some("scan")
+    // Filler, the function that nothing calls, and data.
+    for rva in [0u64, 0x100A, 0x1052, 0x1086, 0x2300, 0xFFFF_FFFF, 0x1_0000_1000] { assert locate_x86(whole, starts, rva).function is .None }
+    assert locate_x86(whole, starts, 0x2300).text == .Some("hello engine")
+    assert locate_x86(whole, starts, 0x2210).import == .Some("KERNEL32.dll!lstrlenA")
+    assert ran(image, ["locate", "0x104c", "Max"]).contains("\"function\":\"sub_1040\"")
 }
 
 test "an address inside a function has its branches and switches as references" {

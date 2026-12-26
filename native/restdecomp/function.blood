@@ -103,13 +103,20 @@ priv fn code_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64, cap: u64) -> Opti
 /// Follows a function without a table entry to its end: past every forward branch, up to a
 /// return, a jump away, or the next function in the table.
 pub fn scan_bounds(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<Span> {
+    scan_to(bytes, pe, rva, next_function(bytes, pe, rva))
+}
+
+/// The same for x64 or 32-bit x86 code, where the next function that is known starts at `next`.
+priv fn scan_to(bytes: [u8], pe: view binfmt.PeFile, rva: u64, next: Option<u64>) -> Option<Span> {
     let code = code_at(bytes, pe, rva, FUNCTION_CAP)?
+    let x86: bool = is_x86(pe)
     let limit: u64 = rva + (code.end - code.start)
-    if next_function(bytes, pe, rva) is .Some(next) { limit = std.num.min(limit, next) }
+    if next is .Some(start) { limit = std.num.min(limit, start) }
     let at: u64 = rva
     let furthest: u64 = rva
     while at < limit {
-        let i = decode(bytes[..code.end], code.start + (at - rva), at)
+        let from: u64 = code.start + (at - rva)
+        let i = if x86 { decode_x86(bytes[..code.end], from, at) } else { decode(bytes[..code.end], from, at) }
         at = i.next()
         let ends: bool = match i.flow {
             .Branch { target } => { if target < limit { furthest = std.num.max(furthest, target) }; false },

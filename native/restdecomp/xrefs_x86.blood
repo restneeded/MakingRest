@@ -1,6 +1,6 @@
 /// What refers to an address in 32-bit x86 code. There is no table of functions to step through, so
-/// each value that could be a reference is confirmed by decoding the code just before it. The holder
-/// of a reference is not known, and `function` is always `None`.
+/// each value that could be a reference is confirmed by decoding the code just before it. `function` is
+/// `None` where `function_starts` does not know the holder.
 namespace restdecomp
 
 /// How far before a value decoding starts. x86 code falls into step within a few instructions.
@@ -154,5 +154,6 @@ priv fn references_x86(image: view Image, targets: [u64], limit: u64) -> RefList
     refs.sort_by { a, b => a.from_rva.cmp(b.from_rva) }
     let more: bool = refs.len() > limit
     refs.truncate(limit)
+    name_holders(image, mut refs)
     RefList { refs, more }
 }
