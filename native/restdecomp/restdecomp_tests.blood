@@ -1057,6 +1057,33 @@ test "code that is only close to frexp keeps its number" {
     assert !std.text.contains(f.pseudo_c, "frexp")
 }
 
+/// `fmax` of Visual C++ 14.44, without the addresses.
+priv const FMAX: str = "4883ec480f297424300f28f00f297c24200f28f9e8000000006683f802743a0f28c7e8000000006683f802741a660f2ffe7726660f2ef77a0e750c66480f7ef0480fbae03f72120f28c60f287424300f287c24204883c448c30f287424300f28c70f287c24204883c448c3"
+
+test "positive difference, maximum, minimum and multiply-add that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44, as `FMAX` is. `fma` has the function it jumps to right after it.
+    let cases: [(str, str, str, str); 4] = [
+        ("fdim", "4883ec480f297424300f28f00f297c24200f28f9e8000000006683f802743c0f28c7e8000000006683f80275120f28c70f287424300f287c24204883c448c3660f2ffe72120f57c00f287424300f287c24204883c448c3f20f5cf70f287c24200f28c60f287424304883c448c3", "double fdim(double _X, double _Y);", "fdim(param_1, param_2)"),
+        ("fmax", FMAX, "double fmax(double _X, double _Y);", "fmax(param_1, param_2)"),
+        ("fmin", "4883ec480f297424300f28f00f297c24200f28f9e8000000006683f802743a0f28c7e8000000006683f802741a660f2ffe7714660f2ef77a20751e66480f7ef0480fbae03f73120f28c60f287424300f287c24204883c448c30f287424300f28c70f287c24204883c448c3", "double fmin(double _X, double _Y);", "fmin(param_1, param_2)"),
+        ("fma", "833d00000000007406c4e2f1a9c2c3e9000000004c8bdc574883ec700f29742450498d532033c00f297c2440450f2943b8498d4b08440f28c1f2410f114320f2410f114ba80f28faf20f115424280f28f0664189430866418943106641894318e8000000000fb7f86683f80275080f28c6e9cd000000", "double fma(double _X, double _Y, double _Z);", "fma(param_1, param_2, param_3)"),
+    ]
+    for (name, code, prototype, call) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to fmax keeps its number" {
+    // It tests another bit than the sign: bt rax, 0x3e, not bt rax, 0x3f
+    let f = calling("", std.text.replace(FMAX, "480fbae03f", "480fbae03e"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "fmax")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
