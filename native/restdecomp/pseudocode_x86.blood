@@ -567,13 +567,12 @@ priv fn Machine.real_at(mut m: Machine, image: view Image, at: Mem) -> u64 fails
     m.real(low, high, "a load of a `double` that was not stored as one")?
 }
 
-/// `fld` of the `double` at `at`, also right at the address in a pointer parameter.
+/// `fld` of the `double` at `at`, also through a pointer parameter, at a fixed offset or none.
 priv fn Machine.push_real(mut m: Machine, image: view Image, at: Mem) fails { BadImage } {
     if m.top != NONE { fail m.refuse("more than one value on the x87 stack") }
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE {
-        if offset != 0 { fail m.refuse("a `double` read at an offset from a pointer") }
-        if m.load(n, 0, 8, "double")? is .Value(value) { m.top = value }
+        if m.load(n, offset, 8, "double")? is .Value(value) { m.top = value }
         return
     }
     m.top = m.real_at(image, at)?

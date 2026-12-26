@@ -3022,10 +3022,22 @@ test "reads and writes of a double through a pointer parameter in a 32-bit x86 f
     for c in cases { assert image_c_x86(constant_x86(c.0))? == c.1 }
 }
 
-test "a read of a double at an offset from a pointer parameter in a 32-bit x86 file is refused" {
-    // mov eax, [esp + 4]; fld [eax + 8]; ret
-    assert ran(coded_x86("8b442404 dd4008 c3"), ["function", "Max"])
-        == "no pseudocode for this 32-bit x86 function: a `double` read at an offset from a pointer at rva 0x1004 is not supported"
+test "a double read and written at fixed offsets from a pointer parameter in a 32-bit x86 file has its type and byte offsets" {
+    // mov eax, [esp + 4]; fld [eax + 8]; fstp [eax + 16]; fld [eax + 16]; ret
+    assert c_x86("8b442404 dd4008 dd5810 dd4010 c3")?
+        == "double Max(void* param_1) {\n    double var_1;\n    double var_2;\n\n    var_1 = *(double*)((char*)param_1 + 8);\n    *(double*)((char*)param_1 + 16) = var_1;\n    var_2 = *(double*)((char*)param_1 + 16);\n    return var_2;\n}\n"
+}
+
+test "a constant and a double parameter are stored at fixed offsets from a pointer parameter in a 32-bit x86 file" {
+    // mov ecx, [esp + 4]; fld [0x10002360]; fstp [ecx + 8]; fld [esp + 8]; fstp [ecx + 16]; ret
+    assert image_c_x86(constant_x86("8b4c2404 dd0560230010 dd5908 dd442408 dd5910 c3"))?
+        == "void Max(void* param_1, double param_2) {\n    *(double*)((char*)param_1 + 8) = 2.0;\n    *(double*)((char*)param_1 + 16) = param_2;\n}\n"
+}
+
+test "a read of a double at an index from a pointer parameter in a 32-bit x86 file is refused" {
+    // mov eax, [esp + 4]; mov ecx, [esp + 8]; fld [eax + ecx*8 + 8]; ret
+    assert ran(coded_x86("8b442404 8b4c2408 dd44c808 c3"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x1008 is not supported"
 }
 
 test "an x87 operation on a double in a 32-bit x86 file that is not supported is refused" {
