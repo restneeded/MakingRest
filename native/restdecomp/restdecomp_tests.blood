@@ -2693,6 +2693,14 @@ priv fn import_x86(code: str, dll: str, name: str) -> Vec<u8> {
     image
 }
 
+/// The pseudocode of `Max` in `import_x86`.
+priv fn import_c_x86(code: str, dll: str, name: str) -> str fails { BadImage, NoFunction } {
+    let image = import_x86(code, dll, name)
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    analyze_x86(whole, 0x1000, 0)?.pseudo_c.clone()
+}
+
 test "direct stdcall calls of Windows imports in a 32-bit x86 file are in the pseudocode" {
     // push ebp; mov ebp, esp; push [ebp + 12]; push [ebp + 8]; call 0x1060; pop ebp; ret
     let code = "55 8bec ff750c ff7508 e852000000 5d c3"
@@ -2811,6 +2819,97 @@ test "an 8-bit or 16-bit import in a 32-bit x86 file with an incompatible type o
     ]
     for r in refused {
         assert ran(import_x86(r.0, r.1, r.2), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.3} is not supported"
+    }
+}
+
+test "a 64-bit argument and result of a cdecl import in a 32-bit x86 file are both halves, by a jump or through its slot" {
+    // push ebp; mov ebp, esp; push [ebp + 20]; push [ebp + 16]; push [ebp + 12]; push [ebp + 8];
+    // call 0x1060 or call [0x10002210]; add esp, 16; pop ebp; ret
+    for call in ["e84c000000", "ff1510220010"] {
+        assert import_c_x86("55 8bec ff7514 ff7510 ff750c ff7508 $call 83c410 5d c3", "msvcrt.dll", "_lseeki64")?
+            == "long long _lseeki64(int _FileHandle, long long _Offset, int _Origin);\n\nlong long Max(int param_1, int param_2, int param_3, int param_4) {\n    long long call_1 = _lseeki64(param_1, (unsigned long long)param_3 << 32 | (unsigned int)param_2, param_4);\n    return call_1;\n}\n"
+    }
+}
+
+test "the 64-bit result of GetTickCount64 in a 32-bit x86 file is returned whole, by a jump or through its slot" {
+    // call 0x1060 or call [0x10002210]; ret
+    for call in ["e85b000000", "ff1510220010"] {
+        assert import_c_x86("$call c3", "KERNEL32.dll", "GetTickCount64")?
+            == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(void) {\n    unsigned long long call_1 = GetTickCount64();\n    return call_1;\n}\n"
+    }
+}
+
+test "a 64-bit argument of a stdcall import in a 32-bit x86 file is two stack slots that the import removes" {
+    // push ebp; mov ebp, esp; push [ebp + 16]; push [ebp + 12]; push [ebp + 8]; call 0x1060 or call [0x10002210]; pop ebp; ret
+    for call in ["e84f000000", "ff1510220010"] {
+        assert import_c_x86("55 8bec ff7510 ff750c ff7508 $call 5d c3", "KERNEL32.dll", "SetFileValidData")?
+            == "BOOL __stdcall SetFileValidData(HANDLE hFile, LONGLONG ValidDataLength);\n\nint Max(int param_1, int param_2, int param_3) {\n    int call_1 = SetFileValidData((HANDLE)param_1, (unsigned long long)param_3 << 32 | (unsigned int)param_2);\n    return call_1;\n}\n"
+    }
+}
+
+test "a call with a 64-bit argument or result in a 32-bit x86 file and a wrong cleanup is refused" {
+    let refused: [(str, str, str, str); 3] = [
+        // push 0; push 0; push 5; push 3; call 0x1060; add esp, 12; ret. That is only right for a 32-bit offset.
+        ("6a00 6a00 6a05 6a03 e853000000 83c40c c3", "msvcrt.dll", "_lseeki64", "0x1010"),
+        // push 0; push 5; push 3; call 0x1060; add esp, 12; ret. The import removed them.
+        ("6a00 6a05 6a03 e855000000 83c40c c3", "KERNEL32.dll", "SetFileValidData", "0x100e"),
+        // call 0x1060; add esp, 4; ret
+        ("e85b000000 83c404 c3", "KERNEL32.dll", "GetTickCount64", "0x1008"),
+    ]
+    for r in refused {
+        assert ran(import_x86(r.0, r.1, r.2), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: a return with an unbalanced stack at rva ${r.3} is not supported"
+    }
+}
+
+test "a 64-bit argument in a 32-bit x86 file joins the halves of a number or of an earlier result" {
+    // push high; push low; call [0x10002210]; add esp, 8; ret
+    let numbers: [(str, str); 5] = [
+        ("6a00 6a05", "5"),
+        ("6aff 6afb", "-5"),
+        ("6a01 6a00", "4294967296"),
+        // The low half has no sign of its own.
+        ("6a00 6aff", "4294967295"),
+        ("6800000080 6a00", "(-9223372036854775807 - 1)"),
+    ]
+    for n in numbers {
+        assert import_c_x86("${n.0} ff1510220010 83c408 c3", "msvcrt.dll", "_abs64")?
+            == "long long _abs64(long long _Number);\n\nlong long Max(void) {\n    long long call_1 = _abs64(${n.1});\n    return call_1;\n}\n"
+    }
+    // push 0; push [esp + 8]; call [0x10002210]; add esp, 8; push edx; push eax; call [0x10002210]; add esp, 8; ret
+    assert import_c_x86("6a00 ff742408 ff1510220010 83c408 52 50 ff1510220010 83c408 c3", "msvcrt.dll", "_abs64")?
+        == "long long _abs64(long long _Number);\n\nlong long Max(int param_1) {\n    long long call_1 = _abs64((unsigned int)param_1);\n    long long call_2 = _abs64(call_1);\n    return call_2;\n}\n"
+}
+
+test "code in a 32-bit x86 file that uses one half of a 64-bit result has that half, and is refused when it can return both" {
+    let uses: [(str, str, str); 2] = [
+        // call [0x10002210]; sub eax, [esp + 4]; ret
+        ("2b442404", "int param_1", "(int)call_1 - param_1"),
+        // call [0x10002210]; mov eax, edx; ret
+        ("8bc2", "void", "(int)(call_1 >> 32)"),
+    ]
+    for u in uses {
+        assert import_c_x86("ff1510220010 ${u.0} c3", "KERNEL32.dll", "GetTickCount64")?
+            == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(${u.1}) {\n    unsigned long long call_1 = GetTickCount64();\n    return ${u.2};\n}\n"
+    }
+    let refused: [(str, str); 3] = [
+        // call [0x10002210]; xor edx, edx; ret
+        ("ff1510220010 33d2 c3", "a return of half of a 64-bit result with something else in edx at rva 0x1008"),
+        // call [0x10002210]; or eax, 1; ret
+        ("ff1510220010 83c801 c3", "a return with a part of a 64-bit result in edx at rva 0x1009"),
+        // cmp [esp + 4], 0; je 0x100f; call [0x10002210]; jmp 0x1013; xor eax, eax; xor edx, edx; ret
+        ("837c240400 7408 ff1510220010 eb04 33c0 33d2 c3", "a return with a part of a 64-bit result in edx at rva 0x1013"),
+    ]
+    for r in refused {
+        assert ran(import_x86(r.0, "KERNEL32.dll", "GetTickCount64"), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
+test "an import in a 32-bit x86 file with 8 bytes in the table that are no 64-bit integer is refused" {
+    // push 1; push 1; push 1; call 0x1060; ret. The first has a size_t, and the other a CY.
+    for i in [("msvcrt.dll", "_callnewh"), ("OLEAUT32.dll", "VarBoolFromCy")] {
+        assert ran(import_x86("6a01 6a01 6a01 e855000000 c3", i.0, i.1), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: a call of a function without a known cdecl integer prototype at rva 0x1006 is not supported"
     }
 }
 

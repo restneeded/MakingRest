@@ -202,15 +202,19 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   runtime import whose prototype is known, which can also return 1 or 2 bytes. `call [slot]`, right through the slot of an import, reads the same as
   a call of such a jump, for the same imports. A call either way of a function of any other DLL of Windows, such as
   `kernel32` or `ws2_32`, whose prototype is known is `stdcall`: the function removes its arguments itself, and code
-  that removes them again is refused. Its arguments and result are integers of up to 4 bytes, or pointers and handles, which are
+  that removes them again is refused. Its arguments and result are integers of up to 8 bytes, or pointers and handles, which are
   cast to and from `int`. An argument of 1 or 2 bytes is cast to its type in the prototype of either kind of import, as in
   `htons((u_short)param_1)`. A result of 1 or 2 bytes only fills `al` or `ax`, and is an `unsigned short call_1` or the like. `movsx` or `movzx` makes
   a number of it, and a function that returns right then returns that type. Any other use of it, also as the next argument, is
-  refused, and so is a type whose sign is not known here. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
+  refused, and so is a type whose sign is not known here. An argument of 8 bytes, such as a `long long` or `ULONGLONG`, takes
+  two stack slots for either kind of import, and is made from both, as in `(unsigned long long)param_3 << 32 | (unsigned int)param_2`.
+  A result of 8 bytes is in `edx` and `eax`, and is an `unsigned long long call_1` or the like. A function that returns with both
+  still there returns that type, also when its source returned only the low half, which is the same code. Code can also use `eax` or `edx` alone, as `(int)call_1` or
+  `(int)(call_1 >> 32)`, but a return is refused when `edx` can be part of a 64-bit result that is not whole. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
   it: code that uses it is refused, and a function that returns right then returns nothing either. An address of a
   string is a number there, as anywhere else. The few `cdecl` functions of these DLLs, as those of
   the C runtime in `ntdll`, are refused. So are imports of unknown DLLs or by number, with more arguments after a `...`,
-  with an argument or result of 8 bytes, a floating-point number, a struct or a type that is not known to have the size of a pointer.
+  with a floating-point number, a struct, or a type of 8 bytes on x64 that is not known to have the size of a pointer or 8 bytes here too, such as `size_t` or `time_t`.
   A branch right
   on a `cmp`, or on a `test` of a register with itself, is an `if`, with a `var_1` for what its sides leave
   different. So is a `je`, `jne`, `js` or `jns` right on the result of `add`, `sub`, `inc`, `dec`,
