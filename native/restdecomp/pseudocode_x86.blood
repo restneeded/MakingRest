@@ -1,7 +1,8 @@
 /// Pseudocode for the simplest 32-bit x86 functions: code that works on numbers in registers and in its
 /// own stack slots, and on cdecl integer parameters, and returns. What it computes is known here, so the
 /// C is its result, after the direct calls it makes to cdecl functions on integers. A branch on a
-/// comparison of such numbers is an `if`. What its two sides leave different is a variable after it.
+/// comparison of such numbers, or on whether a sum or difference is zero or negative, is an `if`. What its
+/// two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. Anything else, such as a pointer, an indirect call or a loop with a break,
 /// is refused by name and never guessed.
@@ -62,6 +63,9 @@ priv enum Flags {
     Compare { x: Held, y: Held }
     /// A number that was tested against itself.
     Test { x: Held }
+    /// What `add`, `sub`, `inc` or `dec` gave. Only the zero and sign flags are known from it: the carry and
+    /// overflow flags also depend on what it was made from.
+    Result { x: Held }
     /// Anything else.
     Other
 }
@@ -314,6 +318,11 @@ priv fn Machine.count(m: Machine, o: Operand) -> u64 fails { BadImage } {
     n & 31
 }
 
+/// The flags after arithmetic that gave `held`. Those of an address are not known.
+priv fn result_flags(held: Held) -> Flags {
+    if held is .Number(_) || held is .Value(_) { .Result { x: held } } else { .Other }
+}
+
 priv fn Machine.step(mut m: Machine, i: Insn) fails { BadImage } {
     if !i.known { fail m.refuse("an instruction that is not named") }
     match i.flow {
@@ -361,11 +370,13 @@ priv fn Machine.step(mut m: Machine, i: Insn) fails { BadImage } {
             let y: Held = m.read(i.b)?
             let held: Held = if i.name == "add" { m.add(x, y)? } else { m.subtract(x, y)? }
             m.write(i.a, held)?
+            m.flags = result_flags(held)
         },
         "inc" | "dec" => {
             let x: Held = m.read(i.a)?
             let held: Held = m.add(x, .Number(if i.name == "inc" { 1 } else { LOW_32 }))?
             m.write(i.a, held)?
+            m.flags = result_flags(held)
         },
         "neg" => {
             let x: Held = m.read(i.a)?
@@ -504,9 +515,13 @@ priv fn Machine.condition(m: Machine, name: str, not: bool) -> str fails { BadIm
     if not {
         for k in 0..16u64 { if CONDITIONS[k] == name[1..] { cc = CONDITIONS[k ^ 1].clone() } }
     }
+    if m.flags is .Result { .. } {
+        // The others read the carry, overflow or parity flag.
+        if !(cc is "e" | "ne" | "s" | "ns") { fail m.refuse("`$name` on the result of arithmetic") }
+    }
     let (x, y, compared): (Held, Held, bool) = match m.flags {
         .Compare { x, y } => (x, y, true),
-        .Test { x } => (x, .Number(0), false),
+        .Test { x } | .Result { x } => (x, .Number(0), false),
         .Other => fail m.refuse("a branch that is not on a `cmp` or `test` of numbers"),
     }
     let signed: str = match cc {
@@ -721,6 +736,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
                     .Compare { x: a, y: b }
                 },
                 .Test { x } => { let a: Held = m.settled(x, todo, calls)?; .Test { x: a } },
+                .Result { x } => { let a: Held = m.settled(x, todo, calls)?; .Result { x: a } },
                 .Other => .Other,
             }
             text = m.condition(jump, leaves)?

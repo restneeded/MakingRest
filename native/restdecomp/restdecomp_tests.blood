@@ -2749,6 +2749,54 @@ test "counting loops in a 32-bit x86 file are while and do" {
     assert c_x86("8b4c2404 33c0 03c1 49 85c9 75f9 c3")?.trim() == down.trim()
 }
 
+test "a countdown loop in a 32-bit x86 file that branches on dec is a do" {
+    // mov ecx, [esp + 4]; xor eax, eax; 0x1006: add eax, ecx; dec ecx; jne 0x1006; ret
+    let down: str = """
+        int Max(int param_1) {
+            int var_1;
+            int var_2;
+
+            var_1 = 0;
+            var_2 = param_1;
+            do {
+                var_1 = var_1 + var_2;
+                var_2 = var_2 - 1;
+            } while (var_2 != 0);
+            return var_1;
+        }
+        """
+    assert c_x86("8b4c2404 33c0 03c1 49 75fb c3")?.trim() == down.trim()
+}
+
+test "a branch on the result of sub in a 32-bit x86 file is an if and else" {
+    // mov eax, [esp + 4]; sub eax, [esp + 8]; je 0x100f; add eax, 3; jmp 0x1012; 0x100f: sub eax, 5; 0x1012: ret
+    let both: str = """
+        int Max(int param_1, int param_2) {
+            int var_1;
+
+            if (param_1 - param_2 != 0) {
+                var_1 = param_1 - param_2 + 3;
+            } else {
+                var_1 = param_1 - param_2 - 5;
+            }
+            return var_1;
+        }
+        """
+    assert c_x86("8b442404 2b442408 7405 83c003 eb03 83e805 c3")?.trim() == both.trim()
+}
+
+test "a branch on the overflow flag of arithmetic in a 32-bit x86 file is refused" {
+    let refused: [(str, str); 2] = [
+        // mov eax, [esp + 4]; dec eax; jg 0x1008; inc eax; ret
+        ("8b442404 48 7f01 40 c3", "`jg` on the result of arithmetic at rva 0x1005"),
+        // mov eax, [esp + 4]; add eax, 1; jo 0x100a; inc eax; ret
+        ("8b442404 83c001 7001 40 c3", "`jo` on the result of arithmetic at rva 0x1007"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "a loop with a break in a 32-bit x86 file is refused" {
     // mov ecx, [esp + 4]; xor eax, eax; 0x1006: cmp eax, ecx; jge 0x1014; cmp eax, 10; je 0x1014; inc eax;
     // jmp 0x1006; nop; nop; 0x1014: ret

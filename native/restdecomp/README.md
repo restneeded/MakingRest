@@ -200,10 +200,10 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   an `int`: either of a known function that can be read the same way, or, through a jump to its slot, of a C
   runtime import whose prototype is known. Windows imports are `stdcall`, so they are refused. A branch right
   on a `cmp`, or on a `test` of a register with itself, is an `if`, with a `var_1` for what its sides leave
-  different. Conditions that share a side, as `&&` and `||` do, are refused. A loop is a `while`
+  different. So is a `je`, `jne`, `js` or `jns` right on the result of `add`, `sub`, `inc` or `dec`. Other
+  branches there also need the carry, overflow or parity flag, and are refused. Conditions that share a side, as `&&` and `||` do, are refused. A loop is a `while`
   or a `do`, with a variable for each number it changes, when such a branch at its start or its end is the
-  only way out and one place goes back. One with a `break`, a `continue` or a `return` is refused. So is one
-  that branches right on the result of `dec` or `sub`, without a `cmp` or `test`. A pointer, an
+  only way out and one place goes back. One with a `break`, a `continue` or a `return` is refused. A pointer, an
   indirect call (also one through an import's slot), a switch, other memory or any other instruction makes it
   fail with the reason and the address. `re_decompile` does not use
   it yet, and leaves pseudocode of 32-bit code to Ghidra.
