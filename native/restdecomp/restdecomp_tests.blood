@@ -662,8 +662,8 @@ test "unsigned and floating point number routines that are linked in have their 
 }
 
 test "code that is only close to strtoul keeps its number" {
-    // wcstoul, which only differs from strtoul in the function it calls
-    let f = calling("41b820000000", std.text.replace(STRTOUL, "48895c240848896c24104889742418574154415541564157", "48895c241848894c240855565741544155415641574881eca0000000"))?
+    // strtoul that calls the function strtoul of 2013 goes to
+    let f = calling("41b820000000", std.text.replace(STRTOUL, "48895c240848896c24104889742418574154415541564157", "48895c240848896c241856574154415641574883ec40"))?
     assert f.callee_names == ["sub_1200"]
     assert !std.text.contains(f.pseudo_c, "strto")
 }
@@ -693,8 +693,39 @@ test "wide number routines that are linked in have their names and prototypes" {
 }
 
 test "code that is only close to wcstol keeps its number" {
-    // wcstoul, which only differs from wcstol in the sign it asks for: xor r9d, r9d, not mov r9b, 1
-    let f = calling("41b820000000", std.text.replace(WCSTOL, "41b101", "4533c9"))?
+    // wcstol that calls the function strtoul of 2013 goes to
+    let f = calling("41b820000000", std.text.replace(WCSTOL, "48895c241848894c240855565741544155415641574881eca0000000", "48895c240848896c241856574154415641574883ec40"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "wcsto")
+}
+
+/// `wcstod` of Visual C++ 14.44 as far as it is compared, with the start of the functions it goes to.
+priv const WCSTOD: str = "4533c0e90000000048895c2410574883ec50488bda488bf94885d2740348890a4885ff7515e800000000c70016000000e8000000000f57c0eb68498bd0488d4c2430e80000000048897c24200f57c0f20f1144246048895c24284885db740348893b4c8d442460488d542420488d4c2438e80000000048895c2420574881ec40030000488b05000000004833c44889842430030000498bf8488bda4d85c074054885c97526e800000000c70016000000e800000000488b4b084885c97406488b03488901b801000000eb284c8d442420e8000000004c8944241848894c24085355565741544155415641574883ec58"
+
+test "unsigned and floating point wide number routines that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44, each with the start of the functions it goes to
+    let long_: str = "48895c240848897c241055488bec4883ec70488365c000833d0000000000c645d000c645e800c645f000c645f80075100f100500000000c645e801f30f7f45d848894db0488955b84885d2740348890a4533c9488d55b0488d4dc0e806000000807de8028bf848895c241848894c240855565741544155415641574881eca0000000"
+    let wide: str = "48895c240848897c241055488bec4883ec70488365c000833d0000000000c645d000c645e800c645f000c645f80075100f100500000000c645e801f30f7f45d848894db0488955b84885d2740348890a4533c9488d55b0488d4dc0e807000000807de802488bf848895c241848894c240855565741544155415641574881eca0000000"
+    let short_: str = "33d2e90000000040534883ec50488bd94885c97515e800000000c70016000000e8000000000f57c0eb4b488d4c2430e8000000004883642428004c8d4424600f57c048895c2420488d542420f20f11442460488d4c2438e80000000048895c2420574881ec40030000488b05000000004833c44889842430030000498bf8488bda4d85c074054885c97526e800000000c70016000000e800000000488b4b084885c97406488b03488901b801000000eb284c8d442420e8000000004c8944241848894c24085355565741544155415641574883ec58"
+    // mov r8d, 0x20
+    let cases: [(str, str, str, str); 4] = [
+        ("wcstoul(param_1, param_2, 0x20)", "41b820000000", long_, "unsigned long wcstoul(const wchar_t* _String, wchar_t** _EndPtr, int _Radix);"),
+        ("wcstoull(param_1, param_2, 0x20)", "41b820000000", wide, "unsigned long long wcstoull(const wchar_t* _String, wchar_t** _EndPtr, int _Radix);"),
+        ("wcstod(param_1, param_2)", "", WCSTOD, "double wcstod(const wchar_t* _String, wchar_t** _EndPtr);"),
+        ("_wtof(param_1)", "", short_, "double _wtof(const wchar_t* _String);"),
+    ]
+    for (call, before, code, prototype) in cases {
+        let f = calling(before, code)?
+        assert f.callees == [0x1200] && f.calls.len() == 1 && !f.calls[0].is_import
+        assert call.starts_with("${f.calls[0].name}(")
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to wcstod keeps its number" {
+    // The result is cleared as a float, as wcstof does it
+    let f = calling("", std.text.replace(WCSTOD, "48897c24200f57c0f20f1144246048895c2428", "836424600048897c242048895c2428"))?
     assert f.callee_names == ["sub_1200"]
     assert !std.text.contains(f.pseudo_c, "wcsto")
 }
