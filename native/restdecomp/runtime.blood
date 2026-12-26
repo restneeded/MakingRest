@@ -1,4 +1,4 @@
-/// Memory, string, number, character, wide string, absolute value, rounding, square root, power, remainder, hypotenuse, sine, cosine, tangent, arcsine, arccosine, arctangent, hyperbolic sine, cosine and tangent, exponential, logarithm, base 10 and base 2 logarithm, power of two, scaling, exponent, fraction, sign and next number, positive difference, maximum, minimum, multiply-add, `float` square root, power, remainder, hypotenuse, sine, cosine, tangent, arcsine, arccosine, arctangent and hyperbolic sine, and heap routines of the C runtime that are linked into a file, known by their first bytes.
+/// Memory, string, number, character, wide string, absolute value, rounding, square root, power, remainder, hypotenuse, sine, cosine, tangent, arcsine, arccosine, arctangent, hyperbolic sine, cosine and tangent, exponential, logarithm, base 10 and base 2 logarithm, power of two, scaling, exponent, fraction, sign and next number, positive difference, maximum, minimum, multiply-add, `float` square root, power, remainder, hypotenuse, sine, cosine, tangent, arcsine, arccosine, arctangent, hyperbolic sine, cosine and tangent, exponential and logarithm, and heap routines of the C runtime that are linked into a file, known by their first bytes.
 namespace restdecomp
 
 /// A name and how its code starts, from the x64 libraries of Visual C++ 2010, 2013 and 14.44. `..`
@@ -109,6 +109,10 @@ namespace restdecomp
 /// `asinf`, `acosf`, `atanf` and `sinhf` are the start of a function. `asinf` and `acosf` of 2010 and 2013 go up to the number of
 /// the operation they report, 0xe and 0xd. All four of 14.44 choose as `pow` does, so each entry goes on in the function
 /// without FMA3, and those of `asinf` and `acosf` go up to the first exponent they test.
+///
+/// `coshf`, `tanhf`, `expf` and `logf` are the start of a function. `coshf` and `tanhf` of 14.44 choose as `pow` does, so each
+/// entry goes on in the function without FMA3. `expf` and `logf` of 14.44 test for FMA3 and go on with it. `log10f` of 14.44
+/// starts the same as `logf`, except for how far it jumps.
 priv const ROUTINES: str = """
     _stricmp 4883ec28833d........00752d4885c9751ae8........c70016000000e8........b8ffffff7f4883c428c34885d274e14883c428e98affffff4533c04883c428e9........
     _stricmp 4883ec28833d........00752d4885c9751ae8........c70016000000e8........b8ffffff7f4883c428c34885d274e14883c428e9aafeffff4533c04883c428e9........
@@ -180,9 +184,15 @@ priv const ROUTINES: str = """
     cosh 40534881ec8000000048baffffffffffffff7f0f29742470f20f118424a8000000488b8c24a80000000f297c2460660f28c8488bc14823c248ba000000000000303e440f29442450483bc2731e4885c0750df20f1005........e940030000b920000000e8........ebe748bb000000000000f07f483bc3726d764e
     cosh 40534881ec8000000048baffffffffffffff7f0f29742470f20f118424a8000000488b8c24a80000000f297c24600f28c8488bc14823c248ba000000000000303e440f29442450483bc2731e4885c0750df20f1005........e932030000b920000000e8........ebe748bb000000000000f07f483bc3726c764d
     cosh 8b05........83e0033c030f84........e9>4881ec8800000048baffffffffffffff7f0f57d2f20f10d00f28d866480f7ed1488bc14823c248ba000000000000303e483bc2731f4885c0740ab920000000e8........f20f1005........4881c488000000c3
+    coshf 4883ec58f20f102d........48baffffffffffffff7f0f28c80f14c90f5ae1f20f11642468488b4c2468488bc14823c248ba000000000000103f483bc273344885c0750df30f1005........e96e020000660f28c4f20f5805........660f2fc50f8687000000b920000000e8........ebd1
+    coshf 4883ec58f20f102d........48baffffffffffffff7f0f57e40f28c8f30f5ae1f20f11642468488b4c2468488bc14823c248ba000000000000103f483bc273334885c0750df30f1005........e9690200000f28c4f20f5805........660f2fc50f8687000000b920000000e8........ebd2
+    coshf 8b05........83e0033c030f84........e9>4883ec78f20f1015........0f57ed48baffffffffffffff7f0f28d8f30f5aeb0f28cd66480f7ec9488bc14823c248ba000000000000103f483bc2732d4885c0741b0f28c5f20f5805........660f2fc2764cb920000000e8........f30f1005........4883c478c3
     exp 4881ec88000000f20f11442430488b05........488b5424304823c24c8bca483b05........0f84240200004c230d........4c3b0d........f20f101d........0f8c28010000f20f59d8660f2f1d........0f87d6010000660f2f1d........0f86a8010000
     exp 4883ec3866480f7ec2480fbaf23f483b15........0f8d75010000833d........000f8568020000660f28d0660f28d8f20fc215........02f20fc21d........050f54d3660f2ed27a15660f2e05........0f8777010000e992010000
     exp 4883ec38f30f7ec066480f7ec2480fbaf23f483b15........0f8d71010000833d........000f8534020000660f28d0660f28d8f20fc215........02f20fc21d........050f54d3660f2ed27a21660f2e05........0f8763010000e97e010000
+    expf 4881ec88000000660f7ec28b05........23c23b05........0f84f1000000f30f5ac0f20f101d........f20f59d8660f2f1d........0f83b3000000660f2f1d........0f8285000000f20fe6e34c8d15........f30fe6ccf20f1015........f20f59d1
+    expf 4883ec38660f7ec20fbaf21f3b15........0f8d08010000833d........000f854b010000f30f5ac0f20f101d........f20f59d8660f2f1d........0f83bd000000660f2f1d........0f828f000000f20fe6e34c8d15........f30fe6ccf20f1015........f20f59d1
+    expf 833d........000f84........c5f97ec20fbaf21f81fa0000b0420f8d7f000000c5fa5ac0c5fb591d........c5fbe6e34c8d15........c5fae6ccc4e2f1bd05........c5f97ee148c7c03f00000023c1c5f928c82bc8c1f906
     exp2 f20f1144240855488bec4883ec20488d4d10e8........4533c00fbfc885c90f84b5000000ffc90f849d000000ffc90f848e000000f20f1005........f20f104d10660f2fc1735d660f2f0d........7353
     exp2 8b05........83e0033c030f84........e9>f20f114424080f28d8488b4c240841ba0000008048c1e93449bb000000000000f0ff81e1ff0700008d8137fcffff83f83f0f828c000000413bc20f833601000081f909040000+08948b80000000000cc90c0
     fabs 48895c2418f20f11442408574883ec40660f57c9bfc0ff0000b9801f00008bd70f29742430660f28f0f20f114c2458e8........0fb74c2456488bd8b8f07f00006623c8663bc8756a660f28c6e8........ffc8744cffc87433ffc8741cba15000000
@@ -248,6 +258,9 @@ priv const ROUTINES: str = """
     log 4881ec98000000660f7f7424404833c0660f6fd8f20f10e0660f73d33466480f7ec0660ffb1d........660f6fd0f30fe6f3660f6fe8660f542d........660f2f2d........0f8434020000660fdb15........f20f5c25........660f2f35........0f849c010000
     log 4883ec58660f7f742420833d........000f85b9020000660f6fd8660f28e0660f73d33466480f7ec0660ffb1d........488bc8480fbaf13f483b0d........0f834a020000660f6fd0f30fe6f3660fdb15........f20f5c25........660f2f35........0f84a4010000
     log 4883ec58660f7f742420833d........000f85a9020000660f6fd8660f28e0660f73d33466480f7ec0660ffb1d........488bc8480fbaf13f483b0d........0f834a020000660f6fd0f30fe6f3660fdb15........f20f5c25........660f2f35........0f84a4010000
+    logf 4883ec7833c0660f6fd8f30f10e0660f72d317660f7ec0660ffa1d........660f6fd00f5beb660f6fc80f540d........0f2f0d........0f84e2010000660fdb15........f30f5c25........0f2f2d........0f8445010000
+    logf 4883ec38833d........000f85ff0100004833c0660f6fd80f28e0660f72d317660f7ec08bc80fbaf11f3b0d........0f83ab010000660ffa1d........660f6fd00f5beb0f57c90f2fc10f8664010000660fdb15........f30f5c25........0f2f2d........0f8412010000
+    logf 833d........000f84........c5f97ec00fbaf01f3d0000807f0f8384010000c5f057c9c5f82fc10f864c0100008bc825ffff7f00c1e91783f9000f84ff00000083e97fc5f96ed9c5f85bebc5fa5c25........c5d85425........c5f82f25........0f8286000000
     log10 4881ec98000000660f7f7424404833c0660f6fd8f20f10e0660f73d33466480f7ec0660ffb1d........660f6fd0f30fe6f3660f6fe8660f542d........660f2f2d........0f8494020000660fdb15........f20f5c25........660f2f35........0f84f0010000
     log10 4883ec58660f7f742420833d........000f85f9020000660f28d8660f28e0660f73d33466480f7ec0660ffb1d........660f28e8660f542d........660f2f2d........0f8485020000660f28d0f30fe6f3660fdb15........f20f5c25........660f2f35........0f84e6010000
     log10 4883ec58660f7f742420833d........000f85e9020000660f28d8660f28e0660f73d33466480f7ec0660ffb1d........660f28e8660f542d........660f2f2d........0f8485020000660f28d0f30fe6f3660f57ed660f2fc50f862f020000660fdb15........f20f5c25........660f2f35........0f84d8010000
@@ -353,6 +366,9 @@ priv const ROUTINES: str = """
     tanh 4881ec8800000048baffffffffffffff7f0f29742470f20f11842498000000488b8c24980000000f297c2460440f29442450488bc14823c248ba000000000000303e66440f28c0483bc2731d4885c00f846f020000b920000000e8........66410f28c0e95b02000048ba000000000000f07f483bc27647
     tanh 4881ec8800000048baffffffffffffff7f0f29742470f20f11842498000000488b8c24980000000f297c2460440f29442450488bc14823c248ba000000000000303e440f28c0483bc2731c4885c00f8464020000b920000000e8........410f28c0e95102000048ba000000000000f07f483bc27646
     tanh 8b05........83e0033c030f84........e9>4883ec6848baffffffffffffff7f0f297c24400f28f80f57c0f20f10c766480f7ec1488bc14823c248ba000000000000303e483bc273204885c00f84c5020000b920000000e8........0f28c70f287c24404883c468c3
+    tanhf 488bc44881ecb80000000f2970e80f2978d8440f2940c8440f2948b8440f2950a8440f2958980f28f0f30f11b424c00000008b9424c00000008bc20fbaf01f3d00000039731b85c07505e961020000b920000000e8........0f28c6e94f02000033c93d0000807f764a
+    tanhf 488bc44881ecb80000000f2970e80f2978d8440f2940c8440f2948b8440f2950a8440f2958980f28f0f30f11b424c00000008b9424c00000008bc20fbaf01f3d00000039731a85c00f8461020000b920000000e8........0f28c6e94f02000033c93d0000807f764a
+    tanhf 8b05........83e0033c030f84........e9>4883ec780f297424600f28f0660f7ef20f28ce8bca0fbaf11f81f900000039731f85c90f8434020000b920000000e8........0f28c60f287424604883c478c381f90000807f7612660f7ec90f287424604883c478
     tolower 4883ec28833d........00740b33d2e8........8bc8eb0b8d41bf83f819770383c1208bc14883c428c3
     tolower 833d........00750e8d41bf83f819770383c1208bc1c333d2e9........
     toupper 4883ec28833d........00740b33d2e8........8bc8eb0b8d419f83f819770383c1e08bc14883c428c3

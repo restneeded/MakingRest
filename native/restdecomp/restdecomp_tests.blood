@@ -1165,6 +1165,33 @@ test "code that is only close to asinf keeps its number" {
     assert !std.text.contains(f.pseudo_c, "asinf") && !std.text.contains(f.pseudo_c, "acosf")
 }
 
+/// `logf` of Visual C++ 14.44 as far as it is compared, without the addresses.
+priv const LOGF: str = "833d00000000000f8400000000c5f97ec00fbaf01f3d0000807f0f8384010000c5f057c9c5f82fc10f864c0100008bc825ffff7f00c1e91783f9000f84ff00000083e97fc5f96ed9c5f85bebc5fa5c2500000000c5d8542500000000c5f82f25000000000f8286000000"
+
+test "float hyperbolic cosine and tangent, exponential and logarithm that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44, as `LOGF` is. `coshf` and `tanhf` have the function they go to without FMA3 right after them.
+    let cases: [(str, str); 4] = [
+        ("coshf", "8b050000000083e0033c030f8400000000e9000000004883ec78f20f1015000000000f57ed48baffffffffffffff7f0f28d8f30f5aeb0f28cd66480f7ec9488bc14823c248ba000000000000103f483bc2732d4885c0741b0f28c5f20f580500000000660f2fc2764cb920000000e800000000f30f1005000000004883c478c3"),
+        ("tanhf", "8b050000000083e0033c030f8400000000e9000000004883ec780f297424600f28f0660f7ef20f28ce8bca0fbaf11f81f900000039731f85c90f8434020000b920000000e8000000000f28c60f287424604883c478c381f90000807f7612660f7ec90f287424604883c478"),
+        ("expf", "833d00000000000f8400000000c5f97ec20fbaf21f81fa0000b0420f8d7f000000c5fa5ac0c5fb591d00000000c5fbe6e34c8d1500000000c5fae6ccc4e2f1bd0500000000c5f97ee148c7c03f00000023c1c5f928c82bc8c1f906"),
+        ("logf", LOGF),
+    ]
+    for (name, code) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with("float $name(float _X);")
+        assert std.text.contains(f.pseudo_c, "$name(param_1)")
+    }
+}
+
+test "code that is only close to logf keeps its number" {
+    // the first jump goes as far as that of log10f, 0x1bc, where logf has 0x184
+    let f = calling("", std.text.replace(LOGF, "0f8384010000", "0f83bc010000"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "logf") && !std.text.contains(f.pseudo_c, "log10f")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
