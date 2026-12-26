@@ -3,7 +3,7 @@
 /// C is its result, after the direct calls it makes to cdecl functions of the C runtime on integers, `double` and `float`, and to
 /// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
-/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. Branches on `cmp` of both halves are one on a comparison of 8 bytes. A `double` of an import
+/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. So is a low half that `and` with a constant masked under a high one that `xor` of a register with itself cleared. Branches on `cmp` of both halves are one on a comparison of 8 bytes. A `double` of an import
 /// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and
 /// another one in memory, or in another x87 register that `fld` loaded before in the same block, and `fiadd` and so on with a signed integer of 2 or 4 bytes in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
@@ -201,6 +201,7 @@ priv struct PathState {
     flags: Flags
     top: u64
     xmm: Vec<u64>
+    cleared: Vec<i64>
 }
 
 /// What a loop does with one register or stack slot.
@@ -246,6 +247,8 @@ priv struct Machine {
     regs: Vec<Held>
     /// By distance from the return address, always a multiple of 4.
     slots: Map<i64, Held>
+    /// The registers, by number, and stack slots of the function itself, by distance, that have the 0 of an `xor` of a register with itself.
+    cleared: Vec<i64>
     exprs: Vec<Expr>
     /// The type of each parameter, or nothing for one that is not read.
     params: Vec<str>
@@ -302,7 +305,7 @@ priv struct Machine {
     declared: Vec<str>
     /// The block whose `Pair` turned out not to compare the halves of two integers, or `NONE`.
     odd: u64
-    /// Whether two bitwise operations on parameters were taken for one of 8 bytes without anything else that says so.
+    /// Whether two bitwise operations on parameters, or a masked number under a cleared register, were taken for one of 8 bytes without anything else that says so.
     guessed: bool
     /// Whether that is not done, because the rest of the function did not agree with it.
     plain: bool
@@ -617,6 +620,7 @@ priv fn Machine.write(mut m: Machine, o: Operand, held: Held) fails { BadImage }
         .Reg { num, size, .. } => {
             if size != 4 { fail m.refuse("a register that is not 32 bits") }
             m.regs[num.to_u64()] = held
+            m.unclear(num.to_i64())
         },
         .Mem(at) => {
             let (n, offset): (u64, i64) = m.pointer(at)?
@@ -635,10 +639,44 @@ priv fn Machine.write(mut m: Machine, o: Operand, held: Held) fails { BadImage }
             let slot: i64 = m.slot(at)?
             if slot >= 4 { fail m.refuse("a write to a parameter") }
             m.slots.insert(slot, held)
+            m.unclear(slot)
             for word in [slot, slot + 2] { m.words.insert(word, .Lost) }
         },
         _ => fail m.refuse("this instruction"),
     }
+}
+
+/// The register or stack slot of the function itself that `o` is, as `cleared` has it.
+priv fn Machine.home(mut m: Machine, o: Operand) -> Option<i64> fails { BadImage } {
+    match o {
+        .Reg { num, .. } => .Some(num.to_i64()),
+        .Mem(at) => if m.address(at)? is .Stack(slot) { .Some(slot) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Whether `o` has the 0 of an `xor` of a register with itself.
+priv fn Machine.is_cleared(mut m: Machine, o: Operand) -> bool fails { BadImage } {
+    if m.home(o)? is .Some(at) { m.cleared.contains(at) } else { false }
+}
+
+/// Notes that `o`, which was just written, has such a 0.
+priv fn Machine.clear(mut m: Machine, o: Operand) fails { BadImage } {
+    if m.home(o)? is .Some(at) { m.cleared.push(at) }
+}
+
+/// Notes that something else was written to `at`.
+priv fn Machine.unclear(mut m: Machine, at: i64) {
+    let kept: Vec<i64> = []
+    for k in m.cleared { if k != at { kept.push(k) } }
+    m.cleared = move kept
+}
+
+/// Keeps only the places in `cleared` that are also in `other`, from another path.
+priv fn Machine.clear_both(mut m: Machine, other: Vec<i64>) {
+    let kept: Vec<i64> = []
+    for k in m.cleared { if other.contains(k) { kept.push(k) } }
+    m.cleared = move kept
 }
 
 /// Moves the stack pointer by `by`, and gives where it was.
@@ -1650,8 +1688,38 @@ priv fn Machine.joined(mut m: Machine, low: Held, high: Held) -> Option<(str, u6
         m.longs.insert(n, m.rva)
         return .Some(("#param_$n", ATOM, true))
     }
-    if low is .Value(_) && high == .Number(0) { return .Some(("(unsigned long long)${m.unsigned(low)?}", PRODUCT, false)) }
+    if low is .Value(_) && high == .Number(0) {
+        if m.masked_half(low)? is .Some(text) { return .Some((text, BITS, false)) }
+        return .Some(("(unsigned long long)${m.unsigned(low)?}", PRODUCT, false))
+    }
     .None
+}
+
+/// Whether `held` is a number of 4 bytes that `and` with a constant masked, or a bitwise operation on such ones and constants.
+priv fn Machine.is_masked(m: Machine, held: Held) -> bool {
+    let .Value(k) = held else { return false }
+    if m.exprs[k].half is .Some(_) { return false }
+    let .Some((sign, x, y)) = m.exprs[k].bits.clone() else { return false }
+    let fixed: bool = x is .Number(_) || y is .Number(_)
+    if sign == "&" && fixed { return true }
+    (x is .Number(_) || m.is_masked(x)) && (y is .Number(_) || m.is_masked(y))
+}
+
+/// The C of `held` with 0 above it when it is the low half of a 64-bit number, masked by a constant: the same mask on all of that. It is
+/// unsigned, and so is the constant, whose high half is 0.
+priv fn Machine.masked_half(m: Machine, held: Held) -> Option<str> fails { BadImage } {
+    let .Value(k) = held else { return .None }
+    let .Some((sign, x, y)) = m.exprs[k].bits.clone() else { return .None }
+    if sign != "&" || !(m.exprs[k].half is .None) { return .None }
+    let (of, mask): (Held, Held) = if x is .Number(_) { (y, x) } else { (x, y) }
+    let .Number(n) = mask else { return .None }
+    if m.half(of) is .Some(half) {
+        if half.high { return .None }
+        return .Some(if half.signed { "(unsigned long long)${m.c(.Value(half.all), ATOM)?} & $n" } else { "${m.c(.Value(half.all), PRODUCT)?} & $n" })
+    }
+    let first: u64 = m.whole_parameter(of)
+    if first == NONE || !m.longs.contains(first) { return .None }
+    .Some("(unsigned long long)#param_$first & $n")
 }
 
 /// `adc` or `sbb` of two high halves, after the `add` or `sub` of the low ones that `carry` has. Both together are one sum or
@@ -1771,7 +1839,11 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
     let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fst" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch" | "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1" | "frndint" | "fscale" | "fprem" | "fprem1" | "fxtract" | "ftst" | "fxam" | "fnop" | "fincstp" | "fdecstp" | "ffree" | "ffreep" | "fld1" | "fldz" | "fldpi" | "fldl2e" | "fldl2t" | "fldlg2" | "fldln2" | "movss" | "movsd" | "addss" | "addsd" | "subss" | "subsd" | "mulss" | "mulsd" | "divss" | "divsd" | "minss" | "minsd" | "maxss" | "maxsd" | "sqrtss" | "sqrtsd" | "cvtsi2ss" | "cvtsi2sd" | "cvttss2si" | "cvttsd2si" | "cvtss2si" | "cvtsd2si" | "cvtss2sd" | "cvtsd2ss" | "xorps" | "xorpd" | "pxor"
     let carry: Option<Carry> = m.carry
     if !keeps { m.flags = .Other; m.carry = .None }
-    if clears { return m.write(i.a, .Number(0))? }
+    if clears {
+        m.write(i.a, .Number(0))?
+        if i.name == "xor" { m.clear(i.a)? }
+        return
+    }
     if m.control(i)? { return }
     // These round, and C does that to the nearest. A copy between x87 registers does not.
     let copies: bool = i.name == "fstp" && i.a is .Reg { .. }
@@ -1793,7 +1865,9 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             let narrow: bool = false
             if i.a is .Mem(at) { narrow = at.size < 4 }
             let held: Held = if narrow { m.low(i.b)? } else { m.read(i.b)? }
+            let cleared: bool = m.is_cleared(i.b)?
             m.write(i.a, held)?
+            if cleared { m.clear(i.a)? }
         },
         "movsx" | "movzx" => { let held: Held = m.extended(i.b, i.name == "movsx")?; m.write(i.a, held)? },
         "lea" => {
@@ -1966,7 +2040,10 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             let x: Held = m.read(i.a)?
             let y: Held = m.read(i.b)?
             let held: Held = m.bitwise(match i.name { "and" => "&", "or" => "|", _ => "^" }, x, y)?
+            // The high halves of two masked numbers.
+            let cleared: bool = m.is_cleared(i.a)? && m.is_cleared(i.b)?
             m.write(i.a, held)?
+            if cleared { m.clear(i.a)? }
             m.flags = result_flags(held)
         },
         "not" => {
@@ -2573,18 +2650,30 @@ priv fn Machine.known_whole(m: Machine, low: Held, high: Held) -> bool {
     m.known_whole(x.0, x.1) || m.known_whole(y.0, y.1)
 }
 
-/// Whether `low` and `high` are two parameters in a row, or the same bitwise operation on both halves of only such ones.
+/// Whether `low` is a masked number and `high` the 0 of a register that `xor` cleared, as long as one still has that.
+priv fn Machine.is_zero_high(m: Machine, low: Held, high: Held) -> bool {
+    if high != .Number(0) || !m.is_masked(low) { return false }
+    for at in m.cleared {
+        let held: Held = if at < 0 { m.slots.get_cloned(at) ?? .Lost } else { m.regs[at.to_u64()] }
+        if held == .Number(0) { return true }
+    }
+    false
+}
+
+/// Whether `low` and `high` are two parameters in a row, a masked number under a cleared register, or the same bitwise operation on both halves of only such ones.
 priv fn Machine.only_rows(m: Machine, low: Held, high: Held) -> bool {
-    if m.is_row(low, high) { return true }
+    if m.is_row(low, high) || m.is_zero_high(low, high) { return true }
     let .Some((x, y)) = m.operands(low, high) else { return false }
     m.only_rows(x.0, x.1) && m.only_rows(y.0, y.1)
 }
 
 /// The flags of a comparison of 8 bytes, of `low` and `high`, which each have half of both sides. For one that is only for `equal`, two of 4 bytes are
-/// the same code, so then a side has to be known as one number, or both have to be two parameters in a row, or bitwise operations on such.
+/// the same code, so then a side has to be known as one number, or both have to be two parameters in a row, a masked number under a cleared register, or
+/// bitwise operations on such. The other side of a masked one can also be a constant.
 priv fn Machine.wide_flags(mut m: Machine, low: (Held, Held), high: (Held, Held), equal: bool) -> Option<Flags> fails { BadImage } {
     if equal && !m.known_whole(low.0, high.0) && !m.known_whole(low.1, high.1) {
-        if !m.only_rows(low.0, high.0) || !m.only_rows(low.1, high.1) { return .None }
+        let fixed: bool = low.1 is .Number(_) && high.1 is .Number(_) && m.is_zero_high(low.0, high.0)
+        if !fixed && (!m.only_rows(low.0, high.0) || !m.only_rows(low.1, high.1)) { return .None }
     }
     let .Some((a, a_level, x_signed)) = m.joined(low.0, high.0)? else { return .None }
     let .Some((b, b_level, y_signed)) = m.joined(low.1, high.1)? else { return .None }
@@ -2749,6 +2838,7 @@ priv fn Machine.merge(mut m: Machine, other: PathState, mut one: Vec<u64>, mut t
         let (x, y): (u64, u64) = (other.xmm[r], m.xmm[r])
         m.xmm[r] = m.join_scalar(x, y, mut joined, mut one, mut two)
     }
+    m.clear_both(other.cleared)
     if m.flags != other.flags { m.flags = .Other }
 }
 
@@ -2795,6 +2885,13 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
         let pointer: bool = n != NONE && m.pointees[n - 1].parts.len() != 0
         if !pointer && !(m.regs[EAX] is .Lost | .Nothing | .Control { .. }) && m.regs[EAX] != .Entry(EAX) { fail m.refuse("a return with a result on the x87 stack and something else in eax") }
         return m.gives(if m.exprs[m.top].single { "float" } else { "double" }, "return ${m.exprs[m.top].text};")?
+    }
+    // A function that returns an `int` can have cleared edx for something else, so all other returns have to agree.
+    if !m.plain && m.regs[EDX] == .Number(0) && m.cleared.contains(EDX.to_i64()) && m.is_masked(m.regs[EAX]) {
+        if m.joined(m.regs[EAX], m.regs[EDX])? is .Some((text, _, _)) {
+            m.guessed = true
+            return m.gives(wide_type(false), "return $text;")?
+        }
     }
     m.meet(m.regs[EAX], m.regs[EDX])?
     let kind: str = "int"
@@ -2913,6 +3010,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
     let changes: Vec<Change> = Vec.filled(before.len(), .Kept)
     // The same for the `xmm` registers.
     let scalars: Vec<u64> = m.xmm.clone()
+    let cleared: Vec<i64> = m.cleared.clone()
     let moves: Vec<Change> = []
     for r in 0..8u64 { moves.push(if scalars[r] == NONE { .Unknown } else { .Kept }) }
     for _ in 0..PASSES {
@@ -2921,6 +3019,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
         m.flags = .Other
         m.list = []
         m.slots = Map.new()
+        m.cleared = cleared.clone()
         let round: Vec<Held> = []
         let names: Vec<u64> = []
         for k in 0..before.len() {
@@ -2957,12 +3056,12 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
         // Whether the branch is taken to leave the loop.
         let leaves: bool = p.g.succs[left][0] == p.exit[head]
         let text: str = ""
-        let after: PathState = PathState { regs: [], slots: Map.new(), flags: .Other, top: real, xmm: [] }
+        let after: PathState = PathState { regs: [], slots: Map.new(), flags: .Other, top: real, xmm: [], cleared: [] }
         if first_test {
             if m.list.len() > 0 { fail m.refuse("a loop with a call or a pointer read before its comparison") }
             text = m.condition(jump, leaves)?
             if m.flags is .Wide { .. } { m.flags = .Other }
-            after = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone() }
+            after = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone() }
             let into: u64 = if leaves { p.g.succs[left][1] } else { p.g.succs[left][0] }
             let _ = m.walk(image, starts, p, into, head, false, mut seen, depth)?
         }
@@ -3035,6 +3134,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
             // `fcom` or `ficom`, or `fcomp` of two registers, before the exit leaves a value in `ST(0)`.
             m.top = after.top
             m.xmm = after.xmm.clone()
+            m.clear_both(after.cleared)
         } else {
             // The variables now have what the last round left.
             m.slots = Map.new()
@@ -3118,18 +3218,19 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
         let not: str = m.condition(jump, false)?
         // Each way there has the flags of another half.
         if m.flags is .Wide { .. } { m.flags = .Other }
-        let before: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone() }
+        let before: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone() }
         let above: Vec<u64> = std.mem.take(mut m.list)
         m.nest += 1
         let one_ends: bool = m.walk(image, starts, p, next, after, false, mut seen, depth)?
         m.nest -= 1
         let one: Vec<u64> = std.mem.take(mut m.list)
-        let first: PathState = PathState { regs: std.mem.take(mut m.regs), slots: std.mem.take(mut m.slots), flags: m.flags, top: m.top, xmm: m.xmm.clone() }
+        let first: PathState = PathState { regs: std.mem.take(mut m.regs), slots: std.mem.take(mut m.slots), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone() }
         m.regs = before.regs.clone()
         m.slots = before.slots.clone()
         m.flags = before.flags
         m.top = before.top
         m.xmm = before.xmm.clone()
+        m.cleared = before.cleared.clone()
         if one_ends {
             m.list = move above
             m.say(Said { text, not, body: one })
@@ -3147,6 +3248,7 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
             m.flags = first.flags
             m.top = first.top
             m.xmm = first.xmm.clone()
+            m.cleared = first.cleared.clone()
             m.say(Said { text: not, not: text, body: two })
             for k in one { m.list.push(k) }
         } else {
@@ -3289,7 +3391,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 /// The state in which the function at `rva` starts.
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
-        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], nest: depth, loops: 0
+        regs: [], slots: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], nest: depth, loops: 0
         returns: .None, removes: .None, declared: [], odd: NONE, guessed: false, plain: false, rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }

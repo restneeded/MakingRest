@@ -3218,6 +3218,134 @@ test "bitwise operations on mismatched halves in a 32-bit x86 file are no 64-bit
     for p in plain { assert c_x86("${p.0} c3")? == "int Max(${p.1}) {\n    ${p.2}\n}\n" }
 }
 
+test "a masked low half under a high one that xor cleared in a 32-bit x86 file is an unsigned 64-bit result, also for its caller" {
+    // push [esp + 4]; call 0x1040; add esp, 4; ret, and 0x1040: mov eax, [esp + 4]; and eax, 255; xor edx, edx; ret
+    let image = pair_x86("ff742404 e837000000 83c404 c3", "8b442404 25ff000000 33d2 c3")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    assert f.pseudo_c == "unsigned long long Max(int param_1) {\n    unsigned long long call_1 = sub_1040(param_1);\n    return call_1;\n}\n"
+    assert f.callees == [0x1040] && f.callee_names == ["sub_1040"]
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "unsigned long long sub_1040(int param_1) {\n    return (unsigned long long)(unsigned int)(param_1 & 255);\n}\n"
+    let same: [(str, str); 6] = [
+        // xor edx, edx; mov eax, [esp + 4]; and eax, 255
+        ("33d2 8b442404 25ff000000", "255"),
+        // mov eax, [esp + 4]; and eax, 255; xor ecx, ecx; mov edx, ecx
+        ("8b442404 25ff000000 33c9 8bd1", "255"),
+        // sub esp, 8; mov eax, [esp + 12]; and eax, 255; mov [esp], eax; xor ecx, ecx; mov [esp + 4], ecx; mov eax, [esp]; mov edx, [esp + 4]; add esp, 8
+        ("83ec08 8b44240c 25ff000000 890424 33c9 894c2404 8b0424 8b542404 83c408", "255"),
+        // mov eax, 255; and eax, [esp + 4]; xor edx, edx
+        ("b8ff000000 23442404 33d2", "255 &"),
+        // mov eax, [esp + 4]; and eax, -16; xor edx, edx, whose high half is 0 although the mask is negative
+        ("8b442404 83e0f0 33d2", "-16"),
+        // xor edx, edx; cmp [esp + 4], 0; je end; xor edx, edx; end: mov eax, [esp + 4]; and eax, 255, which clears it on both paths
+        ("33d2 837c240400 7402 33d2 8b442404 25ff000000", "255"),
+    ]
+    for u in same {
+        let masked: str = if u.1 == "255 &" { "255 & param_1" } else { "param_1 & ${u.1}" }
+        assert c_x86("${u.0} c3")? == "unsigned long long Max(int param_1) {\n    return (unsigned long long)(unsigned int)($masked);\n}\n"
+    }
+    // call [0x10002210]; and eax, 255; xor edx, edx; ret, and with and eax, -16, whose high half is 0 in C too
+    for (code, mask) in [("25ff000000", "255"), ("83e0f0", "4294967280")] {
+        assert import_c_x86("ff1510220010 $code 33d2 c3", "KERNEL32.dll", "GetTickCount64")?
+            == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(void) {\n    unsigned long long call_1 = GetTickCount64();\n    return call_1 & $mask;\n}\n"
+    }
+}
+
+test "nested 64-bit operations in a 32-bit x86 file take a masked low half under a cleared high one, also as an argument and from a result" {
+    // push ebp; mov ebp, esp; push ebx; mov eax, [ebp + 8]; and eax, 15; xor edx, edx; push edx; push eax; call 0x1040; add esp, 8;
+    // and eax, -16; xor edx, edx; or eax, [ebp + 12]; or edx, [ebp + 16]; shld edx, eax, 4; shl eax, 4;
+    // mov ecx, [ebp + 8]; and ecx, 255; xor ebx, ebx; add eax, ecx; adc edx, ebx; pop ebx; pop ebp; ret
+    // 0x1040: mov eax, [esp + 4]; mov edx, [esp + 8]; add eax, 1; adc edx, 0; ret
+    let image = pair_x86("55 8bec 53 8b4508 83e00f 33d2 52 50 e82d000000 83c408 83e0f0 33d2 0b450c 0b5510 0fa4c204 c1e004 8b4d08 81e1ff000000 33db 03c1 13d3 5b 5d c3",
+        "8b442404 8b542408 83c001 83d200 c3")
+    assert image_c_x86(image)?
+        == "unsigned long long Max(int param_1, long long param_2) {\n    long long call_1 = sub_1040((unsigned long long)(unsigned int)(param_1 & 15));\n    return ((((unsigned long long)call_1 & 4294967280) | param_2) << 4) + (unsigned long long)(unsigned int)(param_1 & 255);\n}\n"
+    let uses: [(str, str, str); 5] = [
+        // call [0x10002210]; and eax, 255; xor edx, edx; or eax, [esp + 4]; or edx, [esp + 8]; ret
+        ("25ff000000 33d2 0b442404 0b542408", "long long param_1", "(call_1 & 255) | param_1"),
+        // The same with sub eax, [esp + 4]; sbb edx, [esp + 8]
+        ("25ff000000 33d2 2b442404 1b542408", "long long param_1", "(call_1 & 255) - param_1"),
+        // The same with shld edx, eax, 5; shl eax, 5
+        ("25ff000000 33d2 0fa4c205 c1e005", "void", "(call_1 & 255) << 5"),
+        // The same with or eax, 256, which is still under the cleared edx
+        ("25ff000000 33d2 0d00010000", "void", "(unsigned long long)(unsigned int)(((int)call_1 & 255) | 256)"),
+        // The same with mov ecx, [esp + 4]; and ecx, 65280; push ebx; xor ebx, ebx; xor eax, ecx; xor edx, ebx; pop ebx, where both are masked
+        ("25ff000000 33d2 8b4c2404 81e100ff0000 53 33db 33c1 33d3 5b", "int param_1", "(unsigned long long)(unsigned int)(((int)call_1 & 255) ^ (param_1 & 65280))"),
+    ]
+    for u in uses {
+        assert import_c_x86("ff1510220010 ${u.0} c3", "KERNEL32.dll", "GetTickCount64")?
+            == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(${u.1}) {\n    unsigned long long call_1 = GetTickCount64();\n    return ${u.2};\n}\n"
+    }
+    // mov eax, [esp + 4]; mov edx, [esp + 8]; add eax, 1; adc edx, 0; mov eax, [esp + 4]; and eax, 255; xor edx, edx; ret, with the low half of a known long long
+    assert c_x86("8b442404 8b542408 83c001 83d200 8b442404 25ff000000 33d2 c3")?
+        == "unsigned long long Max(long long param_1) {\n    return (unsigned long long)param_1 & 255;\n}\n"
+    let compared: [(str, str, str); 3] = [
+        // call [0x10002210]; and eax, 255; xor edx, edx; cmp eax, [esp + 4]; jne else; cmp edx, [esp + 8]; jne else; mov eax, 1; ret; else: mov eax, 2; ret
+        ("3b442404 750c 3b542408 7506", "long long param_1", "(call_1 & 255) == param_1"),
+        // The same with cmp eax, 5; jne else; test edx, edx; jne else
+        ("83f805 750a 85d2 7506", "void", "(call_1 & 255) == 5"),
+        // The same with cmp edx, [esp + 8]; ja else; jb then; cmp eax, [esp + 4]; jae else
+        ("3b542408 770e 7206 3b442404 7306", "long long param_1", "(call_1 & 255) < (unsigned long long)param_1"),
+    ]
+    for u in compared {
+        assert import_c_x86("ff1510220010 25ff000000 33d2 ${u.0} b801000000 c3 b802000000 c3", "KERNEL32.dll", "GetTickCount64")?
+            == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(${u.1}) {\n    unsigned long long call_1 = GetTickCount64();\n    if (${u.2}) {\n        return 1;\n    }\n    return 2;\n}\n"
+    }
+}
+
+test "a masked low half under another high one in a 32-bit x86 file is no 64-bit number" {
+    let plain: [(str, str, str); 11] = [
+        // mov eax, [esp + 4]; and eax, 255; mov edx, 0; ret, which no xor cleared
+        ("8b442404 25ff000000 ba00000000", "int param_1", "param_1 & 255"),
+        // The same with sub edx, edx
+        ("8b442404 25ff000000 2bd2", "int param_1", "param_1 & 255"),
+        // The same with xor edx, edx; mov edx, 0
+        ("8b442404 25ff000000 33d2 ba00000000", "int param_1", "param_1 & 255"),
+        // The same with xor edx, edx; or edx, 1
+        ("8b442404 25ff000000 33d2 83ca01", "int param_1", "param_1 & 255"),
+        // The same with mov edx, [esp + 8]; xor edx, eax
+        ("8b442404 25ff000000 8b542408 33d0", "int param_1, int param_2", "param_1 & 255"),
+        // The same with xor ecx, ecx, which is another register
+        ("8b442404 25ff000000 33c9", "int param_1", "param_1 & 255"),
+        // mov eax, [esp + 4]; xor edx, edx; ret, without a mask
+        ("8b442404 33d2", "int param_1", "param_1"),
+        // The same with or eax, 255
+        ("8b442404 0dff000000 33d2", "int param_1", "param_1 | 255"),
+        // The same with and eax, [esp + 8], which is no constant
+        ("8b442404 23442408 33d2", "int param_1, int param_2", "param_1 & param_2"),
+        // mov edx, [esp + 4]; and edx, 255; xor eax, eax; ret, with the halves the other way around
+        ("8b542404 81e2ff000000 33c0", "int param_1", "0"),
+        // cmp [esp + 4], 0; je else; xor edx, edx; jmp end; else: mov edx, 0; end: mov eax, [esp + 8]; and eax, 1; ret
+        ("837c240400 7404 33d2 eb05 ba00000000 8b442408 83e001", "int param_1, int param_2", "param_2 & 1"),
+    ]
+    for p in plain { assert c_x86("${p.0} c3")? == "int Max(${p.1}) {\n    return ${p.2};\n}\n" }
+    // cmp [esp + 4], 0; je else; mov eax, [esp + 8]; and eax, 1; xor edx, edx; ret; else: xor eax, eax; ret, which returns no high half
+    assert c_x86("837c240400 740a 8b442408 83e001 33d2 c3 33c0 c3")?
+        == "int Max(int param_1, int param_2) {\n    if (param_1 != 0) {\n        return param_2 & 1;\n    }\n    return 0;\n}\n"
+    // mov eax, [esp + 4]; and eax, 255; mov edx, 0; cmp eax, [esp + 8]; jne else; cmp edx, [esp + 12]; jne else; mov eax, 1; ret; else: mov eax, 2; ret
+    assert c_x86("8b442404 25ff000000 ba00000000 3b442408 750c 3b54240c 7506 b801000000 c3 b802000000 c3")?
+        == "int Max(int param_1, int param_2, int param_3) {\n    if ((param_1 & 255) == param_2) {\n        if (0 == param_3) {\n            return 1;\n        }\n    }\n    return 2;\n}\n"
+    let part = "a return with a part of a 64-bit result in edx"
+    let other = "`adc` of something else than the high half of a 64-bit number"
+    let refused: [(str, str); 5] = [
+        // call [0x10002210]; and eax, 255; ret, with the high half of the result
+        ("25ff000000", "$part at rva 0x100b"),
+        // The same with or edx, [esp + 4]
+        ("25ff000000 0b542404", "$part at rva 0x100f"),
+        // The same with cmp [esp + 4], 0; je end; xor edx, edx; end: ret, which clears it on one path
+        ("25ff000000 837c240400 7402 33d2", "$part at rva 0x1014"),
+        // The same with xor edx, edx, but without a mask
+        ("33d2", "a return of half of a 64-bit result with something else in edx at rva 0x1008"),
+        // The same with and eax, 255; xor edx, edx; add eax, [esp + 4]; adc edx, [esp + 4], which has the low half again
+        ("25ff000000 33d2 03442404 13542404", "$other at rva 0x1011"),
+    ]
+    for r in refused {
+        assert ran(import_x86("ff1510220010 ${r.0} c3", "KERNEL32.dll", "GetTickCount64"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "branches on both halves in a 32-bit x86 file are an if on a 64-bit comparison" {
     let casts = "(unsigned long long)param_1 # (unsigned long long)param_2"
     let relations: [(str, str); 8] = [

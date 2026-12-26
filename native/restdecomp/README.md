@@ -222,9 +222,12 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   with a constant, whose halves can differ. Nothing but their use links the two, so they are only one where both results are used as one integer of 8 bytes: in another such operation, sum, shift, comparison or argument, or when a function
   returns with them in `edx` and `eax`. When only two parameters in a row say so, and the function also uses one of the halves as a number, they stay operations on an `int`. So do any other two halves of parameters, and a return with
   different operations on the halves of a 64-bit result is refused.
+  A low half that `and` with a constant masked is one `unsigned long long` with a high half that `xor` of a register with itself cleared, as in `call_1 & 255`, or
+  `(unsigned long long)(unsigned int)(param_1 & 255)` for an `int`. The 0 can be moved through registers and stack slots, and bitwise operations on such halves keep it. So a function that returns an `int` like that, and
+  cleared `edx` for something else, also gets that type. It stays an `int` when another return does not agree, or when `edx` is 0 in any other way.
   Branches on `cmp` or `test` of the high halves and then of the low ones are one comparison of two such integers in an `if` or loop, as in `param_1 < param_2`, or
   `(unsigned long long)param_1 < (unsigned long long)param_2` for `ja` and `jb` on the high halves. The branches have to go the right way for every order of both halves, and the low ones are always
-  compared unsigned. Anything else is refused. `==` and `!=` can compare either half first, but are the same code as two comparisons of an `int`. They are only one when a side is known to have 8 bytes, or each side is two parameters in a row or made from such by bitwise operations.
+  compared unsigned. Anything else is refused. `==` and `!=` can compare either half first, but are the same code as two comparisons of an `int`. They are only one when a side is known to have 8 bytes, or each side is two parameters in a row, such a masked number, or made from such by bitwise operations. A masked one can also be compared with a constant.
   A C runtime import can also take and return a `double`, as `cos` and `pow` do. An argument of that type takes two stack slots, and has to be
   two parameters in a row that are passed on as they are, an earlier result, a constant, or computed from these. The parameters are then one `double param_1`, and the
   next one is `param_2`, although it is in the third slot. A constant is one that `fld` reads from
