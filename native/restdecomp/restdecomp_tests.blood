@@ -4417,11 +4417,25 @@ test "cvtss2sd and cvtsd2ss in a 32-bit x86 file cast between float and double i
         == "float Max(double param_1, double param_2, float param_3) {\n    return (float)(param_1 + param_2) * param_3;\n}\n"
 }
 
-test "SSE conversions in a 32-bit x86 file that round to an integer, are packed or read an xmm register that is not known are refused" {
+test "cvtss2si and cvtsd2si in a 32-bit x86 file round a float or double as nearbyint does to an int that is returned or stored" {
+    // cvtss2si eax, dword ptr [esp + 4]; ret
+    assert c_x86("f30f2d442404 c3")? == "int Max(float param_1) {\n    return (int)nearbyintf(param_1);\n}\n"
+    // cvtsd2si eax, qword ptr [esp + 4]; mov ecx, [esp + 12]; mov [ecx], eax; ret
+    assert std.text.contains(c_x86("f20f2d442404 8b4c240c 8901 c3")?, "*param_2 = (int)nearbyint(param_1);")
+}
+
+test "cvtss2si and cvtsd2si in a 32-bit x86 file round computed numbers inside integer arithmetic" {
+    // movsd xmm0, [esp + 4]; addsd xmm0, [esp + 12]; cvtsd2si eax, xmm0; movss xmm1, [esp + 20]; mulss xmm1, xmm1; cvtss2si ecx, xmm1;
+    // sub eax, ecx; ret
+    assert c_x86("f20f10442404 f20f5844240c f20f2dc0 f30f104c2414 f30f59c9 f30f2dc9 29c8 c3")?
+        == "int Max(double param_1, double param_2, float param_3) {\n    return (int)nearbyint(param_1 + param_2) - (int)nearbyintf(param_3 * param_3);\n}\n"
+}
+
+test "SSE conversions in a 32-bit x86 file that are packed or read an xmm register that is not known are refused" {
     let rows: [(str, str); 6] = [
-        // cvtss2si eax, dword ptr [esp + 4]; ret, and the same with cvtsd2si
-        ("f30f2d442404 c3", "`cvtss2si` at rva 0x1000"),
-        ("f20f2d442404 c3", "`cvtsd2si` at rva 0x1000"),
+        // cvtss2si eax, xmm0; ret, and the same with cvtsd2si
+        ("f30f2dc0 c3", "`cvtss2si` of an unknown `xmm` register at rva 0x1000"),
+        ("f20f2dc0 c3", "`cvtsd2si` of an unknown `xmm` register at rva 0x1000"),
         // movss xmm0, [esp + 4]; cvtps2pd xmm0, xmm0; ret, and the same with cvtdq2ps
         ("f30f10442404 0f5ac0 c3", "`cvtps2pd` at rva 0x1006"),
         ("f30f10442404 0f5bc0 c3", "`cvtdq2ps` at rva 0x1006"),
