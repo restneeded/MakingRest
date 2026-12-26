@@ -730,6 +730,33 @@ test "code that is only close to wcstod keeps its number" {
     assert !std.text.contains(f.pseudo_c, "wcsto")
 }
 
+/// `isdigit` of Visual C++ 14.44 as far as it is compared, without the addresses.
+priv const ISDIGIT: str = "48895c2408574883ec20833d00000000004863d98d7b01752181ff000100007778488b05000000000fb7045883e004488b5c24304883c4205fc3e800000000488d542438488b889000000048894c2438488bc8e800000000488b44243881ff000100007715488b080fb7045983e004"
+
+test "character routines that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44 without the addresses
+    let cases: [(str, str); 4] = [
+        ("isdigit", ISDIGIT),
+        ("isalpha", "48895c2408574883ec20833d00000000004863d98d7b01752381ff00010000777d488b05000000000fb704582503010000488b5c24304883c4205fc3e800000000488d542438488b889000000048894c2438488bc8e800000000488b44243881ff000100007717488b080fb704592503010000"),
+        ("isalnum", "48895c2408574883ec20833d00000000004863d98d7b01752381ff00010000777d488b05000000000fb704582507010000488b5c24304883c4205fc3e800000000488d542438488b889000000048894c2438488bc8e800000000488b44243881ff000100007717488b080fb704592507010000"),
+        ("isspace", "48895c2408574883ec20833d00000000004863d98d7b01752181ff000100007778488b05000000000fb7045883e008488b5c24304883c4205fc3e800000000488d542438488b889000000048894c2438488bc8e800000000488b44243881ff000100007715488b080fb7045983e008"),
+    ]
+    for (name, code) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with("int $name(int _C);")
+        assert std.text.contains(f.pseudo_c, "$name(param_1)")
+    }
+}
+
+test "code that is only close to isdigit keeps its number" {
+    // isupper, which only differs from isdigit in the bit it tests: and eax, 1, not and eax, 4
+    let f = calling("", std.text.replace(ISDIGIT, "83e004", "83e001"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "isdigit")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"

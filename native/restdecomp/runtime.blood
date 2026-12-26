@@ -1,4 +1,4 @@
-/// Memory, string, number, wide string and heap routines of the C runtime that are linked into a file, known by their first bytes.
+/// Memory, string, number, character, wide string and heap routines of the C runtime that are linked into a file, known by their first bytes.
 namespace restdecomp
 
 /// A name and how its code starts, from the x64 libraries of Visual C++ 2010, 2013 and 14.44. `..`
@@ -46,6 +46,9 @@ namespace restdecomp
 /// `wcstoul`, `wcstoull`, `wcstod` and `_wtof` are the same again. `_wcstoui64` is the same code as `wcstoull`, and 2010
 /// only has it by that name. `wcstold` of 14.44 is the same code as `wcstod`. In 2010 and 2013 `wcstoul` goes to the same
 /// function as `wcstol` with another flag, and is also `_wcstoul_l`. Each has one entry for 2010 and 2013, except `_wtof`, which has two.
+///
+/// `isalnum`, `isalpha`, `isdigit` and `isspace` only differ from each other and from `isupper` and the rest in the bits
+/// of the character table they test, so each entry goes past that test. Each has one entry for 2010 and 2013.
 priv const ROUTINES: str = """
     _stricmp 4883ec28833d........00752d4885c9751ae8........c70016000000e8........b8ffffff7f4883c428c34885d274e14883c428e98affffff4533c04883c428e9........
     _stricmp 4883ec28833d........00752d4885c9751ae8........c70016000000e8........b8ffffff7f4883c428c34885d274e14883c428e9aafeffff4533c04883c428e9........
@@ -78,6 +81,14 @@ priv const ROUTINES: str = """
     calloc 40534883ec2083642440004c8d442440e8........488bd84885c0751b394424407415e8........4885c0740be8........8b4c24408908488bc34883c4205bc3
     free 4885c97436534883ec204c8bc133d2488b0d........ff15........85c07516ff15........8bc8e8........8bd8e8........89184883c4205bc3
     free 4885c97437534883ec204c8bc1488b0d........33d2ff15........85c07517e8........488bd8ff15........8bc8e8........89034883c4205bc3
+    isalnum 40534883ec40833d........004863d97512488b05........0fb704582507010000eb..488d4c242033d2e8........488b44242083b8
+    isalnum 48895c2408574883ec20833d........004863d98d7b01752381ff00010000777d488b05........0fb704582507010000488b5c24304883c4205fc3e8........488d542438488b889000000048894c2438488bc8e8........488b44243881ff000100007717488b080fb704592507010000
+    isalpha 40534883ec40833d........004863d97512488b05........0fb704582503010000eb..488d4c242033d2e8........488b44242083b8
+    isalpha 48895c2408574883ec20833d........004863d98d7b01752381ff00010000777d488b05........0fb704582503010000488b5c24304883c4205fc3e8........488d542438488b889000000048894c2438488bc8e8........488b44243881ff000100007717488b080fb704592503010000
+    isdigit 40534883ec40833d........004863d97510488b05........0fb7045883e004eb..488d4c242033d2e8........488b44242083b8
+    isdigit 48895c2408574883ec20833d........004863d98d7b01752181ff000100007778488b05........0fb7045883e004488b5c24304883c4205fc3e8........488d542438488b889000000048894c2438488bc8e8........488b44243881ff000100007715488b080fb7045983e004
+    isspace 40534883ec40833d........004863d97510488b05........0fb7045883e008eb..488d4c242033d2e8........488b44242083b8
+    isspace 48895c2408574883ec20833d........004863d98d7b01752181ff000100007778488b05........0fb7045883e008488b5c24304883c4205fc3e8........488d542438488b889000000048894c2438488bc8e8........488b44243881ff000100007715488b080fb7045983e008
     malloc 40534883ec20488bd94883f9e0773c4885c9b801000000480f44d8eb15e8........85c07425488bcbe8........85c07419488b0d........4c8bc333d2ff15........4885c074d4eb0de8........c7000c00000033c04883c4205bc3
     malloc 48895c24084889742410574883ec20488bd94883f9e0777cbf010000004885c9480f45f9488b0d........4885c97520e8........b91e000000e8........b9ff000000e8........488b0d........4c8bc733d2ff15........488bf04885c0752c39
     memcmp 482bd14983f8087222f6c107741466908a013a0411752c48ffc149ffc8f6c10775ee4d8bc849c1e903751f4d85c0740f8a013a0411750c48ffc149ffc875f14833c0c31bc083d8ffc39049c1e9027437488b01483b0411755b488b4108483b44
