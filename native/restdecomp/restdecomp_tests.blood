@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 87] = [
+    let cases: [(str, str); 93] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -387,6 +387,12 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("db442404", "fild dword ptr [esp + 4]"),
         ("db1c24", "fistp dword ptr [esp]"),
         ("db09", "fisttp dword ptr [ecx]"),
+        ("df442404", "fild word ptr [esp + 4]"),
+        ("df1c24", "fistp word ptr [esp]"),
+        ("df09", "fisttp word ptr [ecx]"),
+        ("df6c2404", "fild qword ptr [esp + 4]"),
+        ("df3c24", "fistp qword ptr [esp]"),
+        ("dd09", "fisttp qword ptr [ecx]"),
         ("d97c2406", "fnstcw word ptr [esp + 6]"),
         ("d96c2404", "fldcw word ptr [esp + 4]"),
         ("9e", "sahf"),
@@ -396,7 +402,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "d85508", "d86d08", "d87d08", "dc6d08", "dc7d08", "dc5508", "dcc1", "dec9", "d8d9", "dfe1", "dd7d08", "df4508", "df4d08", "df5d08", "df6d08", "df7d08", "dd4d08", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "d85508", "d86d08", "d87d08", "dc6d08", "dc7d08", "dc5508", "dcc1", "dec9", "d8d9", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -3192,10 +3198,39 @@ test "a double that x87 truncates to an int in a 32-bit x86 file is cast, for a 
     assert c_x86("8b4c240c dd442404 db09 c3")? == "void Max(double param_1, int* param_2) {\n    *param_2 = (int)param_1;\n}\n"
 }
 
-test "an x87 conversion of an integer in a 32-bit x86 file that has 64 bits or does not surely truncate is refused" {
+test "a short in a 32-bit x86 file that x87 loads is cast to a float" {
+    // push ecx; fild word ptr [esp + 8]; fstp dword ptr [esp]; fld dword ptr [esp]; add esp, 4; ret
+    assert c_x86("51 df442408 d91c24 d90424 83c404 c3")? == "float Max(short param_1) {\n    return (float)param_1;\n}\n"
+}
+
+test "a 64-bit integer in a 32-bit x86 file that x87 loads is cast to a double, and copied without one" {
+    // fild qword ptr [esp + 4]; ret
+    assert c_x86("df6c2404 c3")?
+        == "double Max(int param_1, int param_2) {\n    return (double)((long long)((unsigned long long)param_2 << 32 | (unsigned int)param_1));\n}\n"
+    // mov edx, [esp + 4]; mov ecx, [esp + 8]; fild qword ptr [edx]; fisttp qword ptr [ecx]; ret
+    assert c_x86("8b542404 8b4c2408 df2a dd09 c3")?
+        == "void Max(long long* param_1, long long* param_2) {\n    long long var_1;\n\n    var_1 = *param_1;\n    *param_2 = (long long)var_1;\n}\n"
+    // sub esp, 8; mov edx, [esp + 12]; mov ecx, [esp + 16]; fild qword ptr [edx]; fstp qword ptr [esp]; fld qword ptr [esp];
+    // fisttp qword ptr [ecx]; add esp, 8; ret, where the store as a `double` rounds
+    assert c_x86("83ec08 8b54240c 8b4c2410 df2a dd1c24 dd0424 dd09 83c408 c3")?
+        == "void Max(long long* param_1, long long* param_2) {\n    long long var_1;\n\n    var_1 = *param_1;\n    *param_2 = (long long)((double)var_1);\n}\n"
+}
+
+test "a double that x87 truncates to 64 or 16 bits in a 32-bit x86 file is cast, for a return and a store" {
+    // sub esp, 16; fnstcw [esp + 14]; movzx eax, word ptr [esp + 14]; or ah, 12; mov [esp + 12], ax; fld qword ptr [esp + 20];
+    // fldcw [esp + 12]; fistp qword ptr [esp]; fldcw [esp + 14]; mov eax, [esp]; mov edx, [esp + 4]; add esp, 16; ret
+    assert c_x86("83ec10 d97c240e 0fb744240e 80cc0c 668944240c dd442414 d96c240c df3c24 d96c240e 8b0424 8b542404 83c410 c3")?
+        == "long long Max(double param_1) {\n    return (long long)param_1;\n}\n"
+    // mov ecx, [esp + 12]; fld qword ptr [esp + 4]; fisttp qword ptr [ecx]; ret
+    assert c_x86("8b4c240c dd442404 dd09 c3")? == "void Max(double param_1, long long* param_2) {\n    *param_2 = (long long)param_1;\n}\n"
+    // push ecx; fld qword ptr [esp + 8]; fisttp word ptr [esp]; movsx eax, word ptr [esp]; add esp, 4; ret
+    assert c_x86("51 dd442408 df0c24 0fbf0424 83c404 c3")? == "int Max(double param_1) {\n    return (short)param_1;\n}\n"
+}
+
+test "an x87 conversion of an integer in a 32-bit x86 file that is unsigned or does not surely truncate is refused" {
     let refused: [(str, str); 5] = [
-        // fild qword ptr [esp + 4]; ret
-        ("df6c2404 c3", "an instruction that is not named at rva 0x1000"),
+        // push 0; push [esp + 8]; fild qword ptr [esp]; add esp, 8; ret, which is how an `unsigned int` is converted
+        ("6a00 ff742408 df2c24 83c408 c3", "`fild` of an unsigned integer at rva 0x1006"),
         // push ecx; fld qword ptr [esp + 8]; fistp dword ptr [esp]; pop eax; ret, which rounds to the nearest
         ("51 dd442408 db1c24 58 c3", "`fistp` that is not known to truncate at rva 0x1005"),
         // fldcw [esp + 6]; fistp dword ptr [esp], after the control word is back

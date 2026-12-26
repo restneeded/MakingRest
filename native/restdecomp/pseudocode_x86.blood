@@ -9,7 +9,7 @@
 /// another one in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
 /// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, also through a pointer, or computed with as a `double` is, with
 /// another one that is a parameter, on the stack or in read-only data. Where the code stores or computes with a `float` as a `double`,
-/// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of an integer of 4 bytes, and for `fisttp` to one, or `fistp`
+/// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, and for `fisttp` to one, or `fistp`
 /// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. So is one after `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`. What its two sides leave different is a variable after it.
@@ -64,7 +64,7 @@ priv enum Held {
     Value(u64)
     /// Whatever a call left there.
     Lost
-    /// The result of a call in the low `size` bytes, 1 or 2, as its index in `exprs`. What the call left in
+    /// The result of a call, or what `fistp` stored, in the low `size` bytes, 1 or 2, as its index in `exprs`. What is in
     /// the bytes above it is not known, so only `movsx`, `movzx` or a return makes something of it.
     Narrow { value: u64, size: u8, signed: bool }
     /// The low or high 4 bytes of a `double`, as its index in `exprs`. Only both together are something in C.
@@ -95,10 +95,12 @@ priv struct Expr {
     whole: Option<Held> = .None
 }
 
-/// Says that a number is half of the 64-bit result of a call, as the call left it in `eax` or `edx`.
+/// Says that a number is half of a 64-bit one: the result of a call, as the call left it in `eax` or `edx`, or what `fistp` stored.
 @derive(Copy, Eq)
 priv struct Half {
-    /// The number of the call, as in `call_1`.
+    /// All of it, as its index in `exprs`.
+    all: u64
+    /// The number of the call, as in `call_1`, or `NONE`.
     call: u64
     high: bool
     signed: bool
@@ -408,7 +410,7 @@ priv fn type_of_part(size: u8, kind: str) -> str {
 /// Notes that parameter `n` points to `size` bytes at `offset`, of the C type `kind` if that is known, and
 /// gives the C of them.
 priv fn Machine.points(mut m: Machine, n: u64, offset: i64, size: u8, kind: str) -> str fails { BadImage } {
-    if size != 1 && size != 2 && size != 4 && kind != "double" { fail m.refuse("a memory access of this size") }
+    if size != 1 && size != 2 && size != 4 && !(kind is "double" | "long long") { fail m.refuse("a memory access of this size") }
     let found: bool = false
     for k in 0..m.pointees[n - 1].parts.len() {
         let from: i64 = m.pointees[n - 1].parts[k].offset
@@ -433,7 +435,7 @@ priv fn Machine.variable(mut m: Machine, kind: str) -> u64 {
 /// What parameter `n` points to at `offset` now, in a variable: a later write or call can change it.
 priv fn Machine.load(mut m: Machine, n: u64, offset: i64, size: u8, kind: str) -> Held fails { BadImage } {
     let text: str = m.points(n, offset, size, kind)?
-    let set: u64 = m.variable(if kind == "double" || kind == "float" { kind } else { "int" })
+    let set: u64 = m.variable(if kind is "double" | "float" | "long long" { kind } else { "int" })
     m.say(Said { text, set })
     m.value("var_$set", ATOM)?
 }
@@ -455,8 +457,17 @@ priv fn narrow_type(size: u8, signed: bool) -> str {
 /// The C type of an integer of 8 bytes.
 priv fn wide_type(signed: bool) -> str { if signed { "long long" } else { "unsigned long long" } }
 
-/// What `movsx` and `movzx` read, which is only known of a parameter, what it points to, or the result of a
-/// call: the type has the size and sign.
+/// The low 2 bytes of `held`, which a stack slot has, as `movsx`, `movzx` or `fild` extends them.
+priv fn Machine.short_of(mut m: Machine, held: Held, signed: bool) -> Held fails { BadImage } {
+    if held is .Narrow { value, size: 2, signed: was } {
+        if signed == was { return .Value(value) }
+        return m.value("(${narrow_type(2, signed)})${m.exprs[value].text}", PRODUCT)?
+    }
+    m.value("(${narrow_type(2, signed)})${m.c(held, ATOM)?}", PRODUCT)?
+}
+
+/// What `movsx` and `movzx` read, and `fild` of 2 bytes, which is only known of a parameter, what it points to, the result of a
+/// call or 2 bytes at the start of a stack slot: the type has the size and sign.
 priv fn Machine.extended(mut m: Machine, o: Operand, signed: bool) -> Held fails { BadImage } {
     if o is .Reg { num, size, high } {
         if !high {
@@ -468,6 +479,16 @@ priv fn Machine.extended(mut m: Machine, o: Operand, signed: bool) -> Held fails
     }
     let .Mem(at) = o else { fail m.refuse("a register that is not 32 bits") }
     let (n, offset): (u64, i64) = m.pointer(at)?
+    if n == NONE && at.size == 2 {
+        if m.address(at)? is .Stack(place) {
+            if place < 0 {
+                let around: Mem = at
+                around.size = 4
+                let held: Held = m.read(.Mem(around))?
+                return m.short_of(held, signed)?
+            }
+        }
+    }
     let slot: i64 = if n == NONE { m.slot(at)? } else { 4 }
     if slot < 4 { fail m.refuse("this stack slot") }
     if at.size != 1 && at.size != 2 { fail m.refuse("this instruction") }
@@ -629,7 +650,7 @@ priv fn Machine.widened(mut m: Machine, value: u64) -> u64 fails { BadImage } {
 priv fn Machine.rounded(mut m: Machine, value: u64) -> u64 fails { BadImage } {
     let single: bool = m.exprs[value].single
     if single && m.exprs[value].made is .None { return value }
-    // Every `int` is a `double`, so only the `float` rounds.
+    // The x87 stack has every integer as it is, so only the `float` rounds.
     if m.exprs[value].whole is .Some(held) {
         m.exprs.push(Expr { text: "(float)${m.c(held, ATOM)?}", level: PRODUCT, single: true })
         return m.exprs.len() - 1
@@ -690,6 +711,8 @@ priv fn Machine.pop_real(mut m: Machine, at: Mem) fails { BadImage } {
     if m.top == NONE { fail m.refuse("`fstp` with nothing on the x87 stack") }
     let value: u64 = m.widened(m.top)?
     m.top = NONE
+    // The store rounds an integer of 8 bytes, so what is loaded from there is no longer it.
+    m.exprs[value].whole = .None
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE {
         let place: str = m.points(n, offset, 8, "double")?
@@ -736,23 +759,69 @@ priv fn Machine.pop_single(mut m: Machine, at: Mem) fails { BadImage } {
     m.write(.Mem(at), .Single(value))?
 }
 
-/// `fild` of the integer of 4 bytes at `at`, which is a `double` as it is.
+/// The signed integer of 8 bytes at `at`: what a parameter points to, or two stack slots, as for an argument of a call.
+priv fn Machine.long_at(mut m: Machine, at: Mem) -> Held fails { BadImage } {
+    let (n, offset): (u64, i64) = m.pointer(at)?
+    if n != NONE { return m.load(n, offset, 8, "long long")? }
+    let (first, second): (Mem, Mem) = (at, at)
+    first.size = 4
+    second.size = 4
+    second.disp += 4
+    let low: Held = m.read(.Mem(first))?
+    let high: Held = m.read(.Mem(second))?
+    if m.both(low, high) is .Some(half) { if half.signed { return .Value(half.all) } }
+    // This is how an `unsigned int` is converted.
+    if high == .Number(0) && !(low is .Number(_)) { fail m.refuse("`fild` of an unsigned integer") }
+    let text: str = m.wide(low, high)?
+    // Only halves that are joined have an operator outside of parentheses.
+    m.value(if text.starts_with("(unsigned long long)") { "(long long)($text)" } else { "(long long)$text" }, PRODUCT)?
+}
+
+/// `fild` of the signed integer of 2, 4 or 8 bytes at `at`. The x87 stack has it as it is, and a `double` can round one of 8.
 priv fn Machine.push_whole(mut m: Machine, at: Mem) fails { BadImage } {
     if m.top != NONE { fail m.refuse("more than one value on the x87 stack") }
-    let held: Held = m.read(.Mem(at))?
+    let held: Held = match at.size {
+        2 => m.extended(.Mem(at), true)?,
+        8 => m.long_at(at)?,
+        _ => m.read(.Mem(at))?,
+    }
     let text: str = "(double)${m.c(held, ATOM)?}"
     if m.value(text, PRODUCT)? is .Value(value) { m.exprs[value].whole = .Some(held); m.top = value }
 }
 
-/// `fisttp`, or `fistp` that truncates, to the integer of 4 bytes at `at`. The x87 stack does not round a computed `float` first.
+/// `fisttp`, or `fistp` that truncates, to the signed integer of 2, 4 or 8 bytes at `at`. The x87 stack does not round a computed `float` first.
 priv fn Machine.pop_whole(mut m: Machine, name: str, at: Mem) fails { BadImage } {
     if m.top == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
     if name == "fistp" && !m.cuts { fail m.refuse("`fistp` that is not known to truncate") }
     let value: u64 = if m.exprs[m.top].made is .None { m.top } else { m.widened(m.top)? }
     m.top = NONE
-    let text: str = "(int)${m.c(.Value(value), ATOM)?}"
+    let kind: str = match at.size { 2 => "short", 8 => "long long", _ => "int" }
+    let from: Held = .Value(value)
+    // A `double` does not have every integer of 8 bytes that `fild` loaded.
+    if at.size == 8 { if m.exprs[value].whole is .Some(loaded) { from = loaded } }
+    let text: str = "($kind)${m.c(from, ATOM)?}"
     let held: Held = m.value(text, PRODUCT)?
-    m.write(.Mem(at), held)?
+    if at.size == 4 { return m.write(.Mem(at), held)? }
+    let .Value(all) = held else { return }
+    let (n, offset): (u64, i64) = m.pointer(at)?
+    if n != NONE {
+        let place: str = m.points(n, offset, at.size, kind)?
+        return m.say(Said { text: "$place = ${m.exprs[all].text};" })
+    }
+    let (first, second): (Mem, Mem) = (at, at)
+    first.size = 4
+    second.size = 4
+    second.disp += 4
+    if at.size == 2 {
+        let slot: i64 = m.slot(first)?
+        if slot >= 4 { fail m.refuse("a write to a parameter") }
+        m.slots.insert(slot, .Narrow { value: all, size: 2, signed: true })
+        m.words.insert(slot, .Lost)
+        return
+    }
+    let (low, high): (Held, Held) = m.split(all, NONE, true)?
+    m.write(.Mem(first), low)?
+    m.write(.Mem(second), high)?
 }
 
 /// Where the 2 bytes at `at` are in the stack slots of the function itself.
@@ -1144,7 +1213,23 @@ priv fn Machine.half(m: Machine, held: Held) -> Option<Half> {
     if held is .Value(k) { m.exprs[k].half } else { .None }
 }
 
-/// The C of an argument of 8 bytes, whose halves are `low` and `high` on the stack.
+/// The low half of a 64-bit number, when `low` and `high` are both halves of the same one.
+priv fn Machine.both(m: Machine, low: Held, high: Held) -> Option<Half> {
+    let a: Half = m.half(low)?
+    let b: Half = m.half(high)?
+    if a.all == b.all && !a.high && b.high { .Some(a) } else { .None }
+}
+
+/// The low and high half of the 64-bit number with the index `all` in `exprs`, which is the result of `call` or `NONE`.
+priv fn Machine.split(mut m: Machine, all: u64, call: u64, signed: bool) -> (Held, Held) fails { BadImage } {
+    let low: str = "(int)${m.c(.Value(all), ATOM)?}"
+    let high: str = "(int)(${m.c(.Value(all), PRODUCT)?} >> 32)"
+    m.exprs.push(Expr { text: low, level: PRODUCT, half: .Some(Half { all, call, high: false, signed }) })
+    m.exprs.push(Expr { text: high, level: PRODUCT, half: .Some(Half { all, call, high: true, signed }) })
+    (.Value(m.exprs.len() - 2), .Value(m.exprs.len() - 1))
+}
+
+/// The C of an integer of 8 bytes, such as an argument, whose halves are `low` and `high` on the stack.
 priv fn Machine.wide(m: Machine, low: Held, high: Held) -> str fails { BadImage } {
     if low is .Number(a) {
         if high is .Number(b) {
@@ -1153,9 +1238,7 @@ priv fn Machine.wide(m: Machine, low: Held, high: Held) -> str fails { BadImage 
             return if v == i64.MIN { "(-9223372036854775807 - 1)" } else { "$v" }
         }
     }
-    if m.half(low) is .Some(a) {
-        if m.half(high) is .Some(b) { if a.call == b.call && !a.high && b.high { return "call_${a.call}" } }
-    }
+    if m.both(low, high) is .Some(half) { return m.exprs[half.all].text.clone() }
     if high == .Number(0) { return m.unsigned(low)? }
     // The high half loses its sign in the shift, and the low one must not have any.
     "(unsigned long long)${m.c(high, ATOM)?} << 32 | ${m.unsigned(low)?}"
@@ -1260,10 +1343,10 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
     let kind: str = if callee.wide { wide_type(callee.signed) } else if callee.narrow == 0 { "int" } else { narrow_type(callee.narrow, callee.signed) }
     m.say(Said { text: "$kind $result = ${if callee.pointer { "(int)" } else { "" }}$name($given);" })
     if callee.wide {
-        m.exprs.push(Expr { text: "(int)$result", level: PRODUCT, half: .Some(Half { call, high: false, signed: callee.signed }) })
-        m.regs[EAX] = .Value(m.exprs.len() - 1)
-        m.exprs.push(Expr { text: "(int)($result >> 32)", level: PRODUCT, half: .Some(Half { call, high: true, signed: callee.signed }) })
-        m.regs[EDX] = .Value(m.exprs.len() - 1)
+        m.exprs.push(Expr { text: result.clone(), level: ATOM })
+        let (low, high): (Held, Held) = m.split(m.exprs.len() - 1, call, callee.signed)?
+        m.regs[EAX] = low
+        m.regs[EDX] = high
         return
     }
     let held: Held = m.value(result, ATOM)?
@@ -1446,7 +1529,7 @@ priv fn Machine.merge(mut m: Machine, other: PathState, mut one: Vec<u64>, mut t
     if m.flags != other.flags { m.flags = .Other }
 }
 
-/// The low half of the 64-bit result that a return gives, when both are where the call left them. The same code
+/// The low half of the 64-bit result that a return gives, when both are where a call leaves them. The same code
 /// can return only the low half, and the caller then also gets that. Any other use of `edx` that can be part of a
 /// 64-bit result is refused, since only `eax` is in the C.
 priv fn Machine.whole(m: Machine) -> Option<Half> fails { BadImage } {
@@ -1454,9 +1537,9 @@ priv fn Machine.whole(m: Machine) -> Option<Half> fails { BadImage } {
     if high is .Mixed && (low is .Number(_) || low is .Value(_)) { fail m.refuse("a return with a part of a 64-bit result in edx") }
     let .Value(k) = low else { return .None }
     let top: Option<Half> = m.half(high)
+    if m.both(low, high) is .Some(half) { return .Some(half) }
     if m.half(low) is .Some(a) {
         if top is .Some(b) {
-            if a.call == b.call && !a.high && b.high { return .Some(a) }
             // Such as the high half alone, which was moved to eax.
             if a == b { return .None }
         }
@@ -1465,7 +1548,8 @@ priv fn Machine.whole(m: Machine) -> Option<Half> fails { BadImage } {
     }
     // `|` on the low half alone can be one on all of it. A sum also changes the high half.
     if top is .Some(b) {
-        if m.exprs[k].level == BITS && reads(m.exprs[k].text, "call_", b.call) { fail m.refuse("a return with a part of a 64-bit result in edx") }
+        let used: bool = if b.call == NONE { std.text.contains(m.exprs[k].text, m.exprs[b.all].text) } else { reads(m.exprs[k].text, "call_", b.call) }
+        if m.exprs[k].level == BITS && used { fail m.refuse("a return with a part of a 64-bit result in edx") }
     }
     .None
 }
@@ -1498,7 +1582,7 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
     if text == "return;" { kind = "" }
     if m.whole()? is .Some(half) {
         kind = wide_type(half.signed)
-        text = "return call_${half.call};"
+        text = "return ${m.exprs[half.all].text};"
     }
     m.gives(kind, text)?
 }

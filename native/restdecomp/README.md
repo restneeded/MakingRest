@@ -182,7 +182,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
 
 ## Known limits
 
-- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld`, `fstp`, `fadd`, `fsub`, `fmul`, `fdiv` and `fcomp` of a `double` or a `float` in memory, `fild`, `fistp` and `fisttp` of 4 bytes, `fnstcw`, `fldcw`, and `fnstsw ax`, in 32-bit code. MakingRest fills those in from
+- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld`, `fstp`, `fadd`, `fsub`, `fmul`, `fdiv` and `fcomp` of a `double` or a `float` in memory, `fild`, `fistp` and `fisttp`, `fnstcw`, `fldcw`, and `fnstsw ax`, in 32-bit code. MakingRest fills those in from
   Capstone. They were 18 of 288,000 instructions in the five binaries checked.
 - Only `exports`, `imports`, `strings`, `functions`, `function`, `find`, `xrefs`, `locate`, `disasm` and `graph` with
   `callees` read 32-bit x86 binaries. Every other command refuses them. A graph there has only direct
@@ -233,7 +233,9 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   `fild` of an `int` parameter, stack slot or `*param_1` is a cast, as in `cos((double)param_1)`, or `(float)param_1` when it is stored as a `float`. `fisttp` is `(int)param_1`.
   So is `fistp`, but only after `fldcw` of the function's own control word with `or` of both rounding bits, since it rounds to the nearest otherwise. The control word has to be back
   before the next call, branch or return, and arithmetic or `fstp` before that is refused. A number that does not fit an `int` is `0x80000000` in the code and undefined in C.
-  The forms of 16 and 64 bits have no name here, and are refused.
+  The forms of 16 and 64 bits are the same with a `short` and a `long long`, as in `(float)param_1` of a `short param_1` and `*param_2 = (long long)param_1`. One of 64 bits takes two stack slots, which are
+  joined as for an argument of 8 bytes, as in `(double)((long long)((unsigned long long)param_2 << 32 | (unsigned int)param_1))`, and is returned in `edx` and `eax`. The x87 stack has all 64 bits of it and
+  a `double` only 53, so arithmetic or a comparison right on it can differ in the C. `fild` of two slots with 0 in the high one, which converts an `unsigned int`, is refused.
   A call while a value is in `ST(0)`, a branch or loop that leaves it on one path only, and a number in `eax` at the return that is not a pointer the code reads or writes through are refused.
   `fcomp` of `ST(0)` with a `double` or `float` that `fld` could read, then `fnstsw ax`, `sahf` and a branch, is the condition of an `if` or a loop, as in
   `param_2 > param_1`. A NaN takes `jb`, `jbe` and `je` too, so these are `!(x >= y)`, `!(x > y)` and `!(x < y || x > y)`, and `jne` is `x < y || x > y`. `jp` and `jnp`,
