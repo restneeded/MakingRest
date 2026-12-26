@@ -637,6 +637,37 @@ test "code that is only close to a number routine keeps its number" {
     assert !std.text.contains(f.pseudo_c, "ato")
 }
 
+/// `strtoul` of Visual C++ 14.44 as far as it is compared, and then the start of the function it calls.
+priv const STRTOUL: str = "48895c240848897c241055488bec4883ec70488365c000833d0000000000c645d000c645e800c645f000c645f80075100f100500000000c645e801f30f7f45d848894db0488955b84885d2740348890a4533c9488d55b0488d4dc0e806000000807de8028bf848895c240848896c24104889742418574154415541564157"
+
+test "unsigned and floating point number routines that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44, each with the start of the functions it goes to
+    let wide: str = "48895c240848897c241055488bec4883ec70488365c000833d0000000000c645d000c645e800c645f000c645f80075100f100500000000c645e801f30f7f45d848894db0488955b84885d2740348890a4533c9488d55b0488d4dc0e807000000807de802488bf848895c240848896c24104889742418574154415541564157"
+    let double_: str = "4533c0e90000000048895c2410574883ec50488bda488bf94885d2740348890a4885ff7515e800000000c70016000000e8000000000f57c0eb68498bd0488d4c2430e80000000048897c24200f57c0f20f1144246048895c24284885db740348893b4c8d442460488d542420488d4c2438e80000000048895c2420574881ec40030000488b05000000004833c44889842430030000498bf8488bda4d85c074054885c97526e800000000c70016000000e800000000488b4b084885c97406488b03488901b801000000eb284c8d442420e80000000048895c240848897424204c89442418574154415541564157"
+    let short_: str = "33d2e90000000040534883ec50488bd94885c97515e800000000c70016000000e8000000000f57c0eb4b488d4c2430e8000000004883642428004c8d4424600f57c048895c2420488d542420f20f11442460488d4c2438e80000000048895c2420574881ec40030000488b05000000004833c44889842430030000498bf8488bda4d85c074054885c97526e800000000c70016000000e800000000488b4b084885c97406488b03488901b801000000eb284c8d442420e80000000048895c240848897424204c89442418574154415541564157"
+    // mov r8d, 0x20
+    let cases: [(str, str, str, str); 4] = [
+        ("strtoul(param_1, param_2, 0x20)", "41b820000000", STRTOUL, "unsigned long strtoul(const char* _String, char** _EndPtr, int _Radix);"),
+        ("strtoull(param_1, param_2, 0x20)", "41b820000000", wide, "unsigned long long strtoull(const char* _String, char** _EndPtr, int _Radix);"),
+        ("strtod(param_1, param_2)", "", double_, "double strtod(const char* _String, char** _EndPtr);"),
+        ("atof(param_1)", "", short_, "double atof(const char* _String);"),
+    ]
+    for (call, before, code, prototype) in cases {
+        let f = calling(before, code)?
+        assert f.callees == [0x1200] && f.calls.len() == 1 && !f.calls[0].is_import
+        assert call.starts_with("${f.calls[0].name}(")
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to strtoul keeps its number" {
+    // wcstoul, which only differs from strtoul in the function it calls
+    let f = calling("41b820000000", std.text.replace(STRTOUL, "48895c240848896c24104889742418574154415541564157", "48895c241848894c240855565741544155415641574881eca0000000"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "strto")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
