@@ -8,8 +8,7 @@ namespace restdecomp
 priv const LOCATOR_SIGNATURE: u64 = 1
 
 /// `N::C::vftable` if a vtable of the class `N::C` starts at `rva`. A table for a base at an offset
-/// in the object has that offset after it, in hexadecimal: `N::C::vftable_18`. Templates and
-/// unnamed namespaces give nothing.
+/// in the object has that offset after it, in hexadecimal: `N::C::vftable_18`.
 pub fn vtable_name(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str> {
     if rva < 8 || rva % 8 != 0 { return .None }
     let base: u64 = pe.header.image_base
@@ -27,9 +26,11 @@ pub fn vtable_name(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str>
 
 /// The name in a type descriptor: `.?AVC@N@@` is the class `N::C`, and `.?AU` starts a struct.
 priv fn class_name(name: str) -> Option<str> {
-    if !(name.starts_with(".?AV") || name.starts_with(".?AU")) || !name.ends_with("@@") { return .None }
-    // As a variable's name, which has its type after the scopes.
-    decoded_name("?${name[4..]}3")
+    if !(name.starts_with(".?AV") || name.starts_with(".?AU")) { return .None }
+    let d: Decoder = decoder(name, 4)
+    let parts: Vec<str> = d.scope(true)?
+    if parts.len() == 0 || !d.at_end() { return .None }
+    .Some(scoped(parts))
 }
 
 /// Every vtable whose name contains `query`, ignoring ASCII case, in address order. Stops after

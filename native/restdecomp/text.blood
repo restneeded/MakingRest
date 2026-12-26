@@ -257,32 +257,10 @@ pub fn decoded_name(name: str) -> Option<str> {
             _ => return .None,
         }
     }
-    let parts: Vec<str> = []
-    // A digit stands for a part that was there before.
-    let known: Vec<str> = []
-    while at < s.len() && s[at] != '@' {
-        if s[at] >= '0' && s[at] <= '9' {
-            let k: u64 = (s[at] - '0').to_u64()
-            if k >= known.len() { return .None }
-            parts.push(known[k].clone())
-            at += 1
-            continue
-        }
-        let end: u64 = at
-        while end < s.len() && s[end] != '@' {
-            if !(s[end] is '_' | '$' || (s[end] >= '0' && s[end] <= '9') || (s[end] >= 'a' && s[end] <= 'z') || (s[end] >= 'A' && s[end] <= 'Z')) { return .None }
-            end += 1
-        }
-        parts.push(name[at..end].clone())
-        known.push(name[at..end].clone())
-        at = end + 1
-    }
-    if at >= s.len() || (parts.len() == 0 && (made || last == "")) { return .None }
-    let out: str = ""
-    for k in 0..parts.len() {
-        if k > 0 { out.push("::") }
-        out.push(parts[parts.len() - 1 - k])
-    }
+    let d: Decoder = decoder(name, at)
+    let parts: Vec<str> = d.scope(false)?
+    if parts.len() == 0 && (made || last == "") { return .None }
+    let out: str = scoped(parts)
     if made { out.push("::$last${parts[0]}") } else if last != "" { out.push(if parts.len() > 0 { "::$last" } else { last }) }
     .Some(out)
 }

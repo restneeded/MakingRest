@@ -1,0 +1,250 @@
+/// Reads the parts of a name that Visual C++ or clang encoded: scopes, and for classes also template
+/// arguments and unnamed namespaces. What is not known here gives nothing, never a wrong name.
+namespace restdecomp
+
+/// Longest text of one part, and how deep templates and types nest. References to earlier parts
+/// could otherwise make a short name huge.
+priv const LONGEST_PART: u64 = 4096
+priv const DEEPEST_NAME: u64 = 64
+
+pub struct Decoder {
+    name: str
+    s: Vec<u8>
+    at: u64
+    depth: u64 = 0
+    /// A digit in a scope stands for a part that was there before, and in the parameters of a
+    /// function for a type. Each template has its own.
+    known: Vec<str> = []
+    types: Vec<str> = []
+    /// Digits from here on could mean two parts, as the compiler is not known.
+    unsure: u64 = 10
+}
+
+pub fn decoder(name: str, at: u64) -> Decoder { Decoder { name: name.clone(), s: std.bytes.of_str(name), at } }
+
+pub fn Decoder.at_end(d: Decoder) -> bool { d.at == d.s.len() }
+
+/// `N::C` from its parts, which are encoded from the inside out.
+pub fn scoped(parts: [str]) -> str {
+    let out: str = ""
+    for k in 0..parts.len() {
+        if k > 0 { out.push("::") }
+        out.push(parts[parts.len() - 1 - k])
+    }
+    out
+}
+
+priv fn Decoder.peek(d: Decoder) -> u8 { if d.at < d.s.len() { d.s[d.at] } else { 0 } }
+
+priv fn Decoder.next(mut d: Decoder) -> u8 {
+    let c: u8 = d.peek()
+    d.at += 1
+    c
+}
+
+priv fn Decoder.eat(mut d: Decoder, text: str) -> bool {
+    let want: Vec<u8> = std.bytes.of_str(text)
+    if d.at + want.len() > d.s.len() { return false }
+    for k in 0..want.len() { if d.s[d.at + k] != want[k] { return false } }
+    d.at += want.len()
+    true
+}
+
+/// A name up to its `@`. Lambdas and unnamed types have names like `<lambda_1>` and `<unnamed-tag>`.
+priv fn Decoder.plain(mut d: Decoder, encoded: bool) -> Option<str> {
+    let start: u64 = d.at
+    while d.at < d.s.len() && d.s[d.at] != '@' {
+        let c: u8 = d.s[d.at]
+        if !(c is '_' | '$' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (encoded && c is '<' | '>' | '-')) { return .None }
+        d.at += 1
+    }
+    if d.at >= d.s.len() || d.at == start { return .None }
+    d.at += 1
+    .Some(d.name[start..d.at - 1].clone())
+}
+
+/// The parts of a name up to the `@` that ends them, innermost first. Only with `encoded` can they
+/// be templates or unnamed namespaces.
+pub fn Decoder.scope(mut d: Decoder, encoded: bool) -> Option<Vec<str>> {
+    let parts: Vec<str> = []
+    while d.at < d.s.len() && d.s[d.at] != '@' {
+        let c: u8 = d.s[d.at]
+        if c >= '0' && c <= '9' {
+            let k: u64 = (c - '0').to_u64()
+            if k >= d.known.len() || k >= d.unsure { return .None }
+            parts.push(d.known[k].clone())
+            d.at += 1
+            continue
+        }
+        if encoded && d.eat("?A") {
+            parts.push("(anonymous namespace)")
+            d.unnamed()?
+            continue
+        }
+        let part: str = if encoded && d.eat("?$$") { d.template()? } else { d.plain(encoded)? }
+        parts.push(part.clone())
+        d.known.push(part)
+    }
+    if d.at >= d.s.len() { return .None }
+    d.at += 1
+    .Some(parts)
+}
+
+/// The rest of an unnamed namespace, `0x1f2e3d4c@`. Digits can refer to it in names from Visual C++,
+/// which writes the number in lower case, but not in those from clang, which uses upper case or
+/// leaves it out. If it has no letters, digits that come after the namespace are not known.
+priv fn Decoder.unnamed(mut d: Decoder) -> Option<()> {
+    let clang: bool = d.peek() == '@'
+    let microsoft: bool = false
+    let _ = d.eat("0x")
+    while d.peek() != '@' {
+        let c: u8 = d.next()
+        if c >= 'a' && c <= 'f' { microsoft = true } else if c >= 'A' && c <= 'F' { clang = true } else if !(c >= '0' && c <= '9') { return .None }
+    }
+    d.at += 1
+    if !clang && !microsoft { d.unsure = std.num.min(d.unsure, d.known.len()) }
+    if !clang { d.known.push("(anonymous namespace)") }
+    .Some(())
+}
+
+/// The rest of a template after `?$`: `Pool@H$03@` is `Pool<int, 4>`.
+priv fn Decoder.template(mut d: Decoder) -> Option<str> {
+    if d.depth >= DEEPEST_NAME { return .None }
+    d.depth += 1
+    let known: Vec<str> = std.mem.take(mut d.known)
+    let types: Vec<str> = std.mem.take(mut d.types)
+    let unsure: u64 = d.unsure
+    d.unsure = 10
+    let out: str = d.plain(true)?
+    d.known.push(out.clone())
+    out.push("<")
+    let count: u64 = 0
+    while !d.eat("@") {
+        // Empty packs, and what separates two packs.
+        if d.eat("$$$$V") || d.eat("$$$$Z") || d.eat("$$$$$$V") { continue }
+        let arg: str = if d.eat("$$0") { d.number()? } else { d.type_text()? }
+        if count > 0 { out.push(", ") }
+        out.push(arg)
+        count += 1
+        if out.len() > LONGEST_PART { return .None }
+    }
+    out.push(">")
+    d.known = known
+    d.types = types
+    d.unsure = unsure
+    d.depth -= 1
+    .Some(out)
+}
+
+/// A digit is a number from 1 to 10. Others have the letters `A` to `P` as hexadecimal digits.
+priv fn Decoder.number(mut d: Decoder) -> Option<str> {
+    let sign: str = if d.eat("?") { "-" } else { "" }
+    let c: u8 = d.peek()
+    if c >= '0' && c <= '9' {
+        d.at += 1
+        return .Some("$sign${(c - '0').to_u64() + 1}")
+    }
+    let value: u64 = 0
+    let start: u64 = d.at
+    while d.peek() != '@' {
+        let digit: u8 = d.next()
+        if digit < 'A' || digit > 'P' || (value >> 60) != 0 { return .None }
+        value = value * 16 + (digit - 'A').to_u64()
+    }
+    if d.at == start { return .None }
+    d.at += 1
+    .Some("$sign$value")
+}
+
+priv fn Decoder.type_text(mut d: Decoder) -> Option<str> {
+    if d.depth >= DEEPEST_NAME { return .None }
+    d.depth += 1
+    let out: str = d.any_type()?
+    d.depth -= 1
+    if out.len() > LONGEST_PART { return .None }
+    .Some(out)
+}
+
+priv fn Decoder.any_type(mut d: Decoder) -> Option<str> {
+    if d.eat("$$$$T") { return .Some("std::nullptr_t") }
+    if d.eat("$$$$A6") { return d.signature("") }
+    if d.eat("$$$$C") || d.eat("?") { return d.qualified() }
+    if d.eat("$$$$Q") { return d.pointer("&&") }
+    let simple: str = match d.next() {
+        'C' => "signed char", 'D' => "char", 'E' => "unsigned char", 'F' => "short", 'G' => "unsigned short",
+        'H' => "int", 'I' => "unsigned int", 'J' => "long", 'K' => "unsigned long",
+        'M' => "float", 'N' => "double", 'O' => "long double", 'X' => "void",
+        '_' => match d.next() {
+            'J' => "long long", 'K' => "unsigned long long", 'N' => "bool", 'W' => "wchar_t",
+            'Q' => "char8_t", 'S' => "char16_t", 'U' => "char32_t", _ => return .None,
+        },
+        'T' | 'U' | 'V' => return d.class_text(),
+        'W' => { if !d.eat("4") { return .None }; return d.class_text() },
+        'P' => return d.pointer("*"),
+        'Q' => return d.pointer("* const"),
+        'A' => return d.pointer("&"),
+        _ => return .None,
+    }
+    .Some(simple)
+}
+
+priv fn Decoder.class_text(mut d: Decoder) -> Option<str> {
+    let parts: Vec<str> = d.scope(true)?
+    if parts.len() == 0 { return .None }
+    .Some(scoped(parts))
+}
+
+/// What a pointer or reference leads to, and then its own `mark`.
+priv fn Decoder.pointer(mut d: Decoder, mark: str) -> Option<str> {
+    if d.eat("6") { return d.signature(" ($mark)") }
+    let _ = d.eat("E")
+    let to: str = d.qualified()?
+    // The mark of a pointer to a function pointer goes inside of it.
+    if to.ends_with(")") { return .None }
+    .Some("$to$mark")
+}
+
+/// `A` or, for `const`, `B` and then a type.
+priv fn Decoder.qualified(mut d: Decoder) -> Option<str> {
+    let c: u8 = d.next()
+    if c != 'A' && c != 'B' { return .None }
+    let of: str = d.type_text()?
+    if c == 'A' { return .Some(of) }
+    if of.ends_with(")") { return .None }
+    .Some(if of.ends_with("*") || of.ends_with("&") { "$of const" } else { "const $of" })
+}
+
+/// A function type after its `6`: calling convention, result, parameters and exceptions. `middle`
+/// goes before the parameters.
+priv fn Decoder.signature(mut d: Decoder, middle: str) -> Option<str> {
+    let convention: u8 = d.next()
+    if convention < 'A' || convention > 'Z' { return .None }
+    let out: str = d.type_text()?
+    if out.ends_with(")") { return .None }
+    out.push("$middle(")
+    if !d.eat("X") {
+        let count: u64 = 0
+        while !d.eat("@") {
+            if count > 0 { out.push(", ") }
+            count += 1
+            if d.eat("Z") { out.push("..."); break }
+            let c: u8 = d.peek()
+            if c >= '0' && c <= '9' {
+                let k: u64 = (c - '0').to_u64()
+                if k >= d.types.len() { return .None }
+                out.push(d.types[k])
+                d.at += 1
+            } else {
+                let start: u64 = d.at
+                let param: str = d.type_text()?
+                out.push(param)
+                // One letter is as short as a digit.
+                if d.at - start > 1 { d.types.push(param) }
+            }
+            if out.len() > LONGEST_PART { return .None }
+        }
+    }
+    if !d.eat("Z") && !d.eat("_E") { return .None }
+    out.push(")")
+    .Some(out)
+}

@@ -111,8 +111,9 @@ A parameter that the function itself reads or writes through is a pointer: `i32*
 `i32` right there, and `u8*` if it uses offsets, which are in bytes, or several types. As a number
 it is cast, as in `(u64)param_1 >> 4`. If the address is a sum of two values, both stay `u64`.
 
-Names of vtables come from the RTTI of Visual C++ and clang, and `find` and `locate` know them too. Classes
-that are templates or in an unnamed namespace have none yet.
+Names of vtables come from the RTTI of Visual C++ and clang, and `find` and `locate` know them too. They
+include template arguments and unnamed namespaces: `N::Pool<N::(anonymous namespace)::Item, 64>::vftable`.
+Classes local to a function, and rare template arguments such as arrays and addresses, have none.
 
 Only parameters have pointer types. There are no fields or classes, and variables do not get the types of prototypes. The
 arguments of other calls come from what the callee reads; for unknown imports and calls through a

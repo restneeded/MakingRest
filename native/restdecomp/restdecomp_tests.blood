@@ -915,6 +915,42 @@ test "RTTI names the vtables of a class in a listing, in C and in a search" {
     assert analyzed(image, 0x1160)?.pseudo_c.contains("= data_2688;")
 }
 
+test "RTTI names the vtables of templates and of classes in unnamed namespaces" {
+    let image = sample()
+    put_words(mut image, 0x2600, [1, 0, 0, 0x2640, 0, 0x2600])
+    put_words(mut image, 0x2620, [1, 0, 0, 0x26A0, 0, 0x2620])
+    put_words(mut image, 0x2700, [0x8000_2620, 1, 0x8000_1040, 1, 0x8000_2600, 1, 0x8000_1040, 1])
+    put(mut image, 0x1160, [
+        0x48, 0x8D, 0x05, 0xB1, 0x15, 0, 0,  // lea rax, [rip + 0x15b1] (0x2718)
+        0x48, 0x89, 0x01,                    // mov [rcx], rax
+        0x48, 0x8D, 0x05, 0x97, 0x15, 0, 0,  // lea rax, [rip + 0x1597] (0x2708)
+        0x48, 0x89, 0x41, 0x18, 0xC3,        // mov [rcx + 0x18], rax; ret
+    ])
+    let none: Vec<u8> = Vec.filled(80, 0u8)
+    let item: str = "game::(anonymous namespace)::Item"
+    // Names from cl and from clang. In those of cl, digits count the unnamed namespace.
+    let names: [(str, str); 5] = [
+        (".?AU?$$Pool@UItem@?A0xd8bf2418@game@@$$0EA@@game@@", "game::Pool<$item, 64>"),
+        (".?AU?$$Pack@UItem@?A0xd8bf2418@game@@UOther@23@@@", "Pack<$item, game::(anonymous namespace)::Other>"),
+        (".?AU?$$Pack@UItem@?A0x350AEBC9@game@@UOther@2@@@", "Pack<$item, game::Other>"),
+        (".?AU?$$Call@$$$$A6AXHPEBD0@Z@@", "Call<void(int, const char*, const char*)>"),
+        (".?AU?$$Pack@U?$$Pool@D$$0?0@@_NP6AXH@Z@@", "Pack<Pool<char, -1>, bool, void (*)(int)>"),
+    ]
+    for (from, class) in names {
+        put(mut image, 0x2650, none[..0x50])
+        put(mut image, 0x2650, std.bytes.of_str(from))
+        put(mut image, 0x26B0, ".?AUItem@?A0xd8bf2418@game@@")
+        let f = analyzed(image, 0x1160)?
+        assert f.disassembly[0].note == .Some("$class::vftable")
+        assert f.disassembly[2].note == .Some("$item::vftable")
+        assert f.pseudo_c.contains("= &$class::vftable;") && f.pseudo_c.contains("= &$item::vftable;")
+        let pe = open_image(image)?
+        let whole = Image { bytes: image.view_of(), pe, names: names_of([], []) }
+        assert matches(whole, [], [], "$class::vftable", 10) == [Match { kind: "vtable", rva: 0x2718, text: "$class::vftable" }]
+        assert matches(whole, [], [], "$item::vftable", 10) == [Match { kind: "vtable", rva: 0x2708, text: "$item::vftable" }]
+    }
+}
+
 test "AVX, BMI and later SSE instructions decode" {
     assert one([0xC5, 0xFA, 0x10, 0x41, 0x04]) == "vmovss xmm0, dword ptr [rcx + 4]"
     assert one([0xC5, 0xF4, 0x58, 0xC2]) == "vaddps ymm0, ymm1, ymm2"
