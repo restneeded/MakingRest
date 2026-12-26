@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 115] = [
+    let cases: [(str, str); 127] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -391,6 +391,10 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("d86c2410", "fsubr dword ptr [esp + 0x10]"), ("d87df8", "fdivr dword ptr [ebp - 8]"),
         ("d8e9", "fsubr st(1)"), ("d8fa", "fdivr st(2)"), ("dce1", "fsubr st(1), st(0)"), ("dcf2", "fdivr st(2), st(0)"),
         ("dee1", "fsubrp st(1)"), ("def2", "fdivrp st(2)"),
+        ("da442404", "fiadd dword ptr [esp + 4]"), ("da4d08", "fimul dword ptr [ebp + 8]"), ("da21", "fisub dword ptr [ecx]"),
+        ("da6d08", "fisubr dword ptr [ebp + 8]"), ("da3500210010", "fidiv dword ptr [0x10002100]"), ("da7d08", "fidivr dword ptr [ebp + 8]"),
+        ("de442404", "fiadd word ptr [esp + 4]"), ("de4d08", "fimul word ptr [ebp + 8]"), ("de21", "fisub word ptr [ecx]"),
+        ("de6d08", "fisubr word ptr [ebp + 8]"), ("de3500210010", "fidiv word ptr [0x10002100]"), ("de7d08", "fidivr word ptr [ebp + 8]"),
         ("db442404", "fild dword ptr [esp + 4]"),
         ("db1c24", "fistp dword ptr [esp]"),
         ("db09", "fisttp dword ptr [ecx]"),
@@ -409,7 +413,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "d85508", "da6d08", "da7d08", "de6d08", "de7d08", "dc5508", "ded9", "d8d9", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "d85508", "da5508", "da5d08", "de5508", "de5d08", "66da4508", "dc5508", "ded9", "d8d9", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -2549,6 +2553,8 @@ test "references in a 32-bit x86 file are found, and numbers that look like one 
         == "1000 read Max\n1006 read Max\n100c read Max\n1012 read Max\n"
     // fsubr [0x10002100]; fdivr [0x10002100]; ret
     assert refs_to(coded_x86("dc2d00210010 dc3d00210010 c3"), 0x2100)? == "1000 read Max\n1006 read Max\n"
+    // fiadd dword ptr [0x10002100]; fidivr word ptr [0x10002100]; ret
+    assert refs_to(coded_x86("da0500210010 de3d00210010 c3"), 0x2100)? == "1000 read Max\n1006 read Max\n"
     assert ran(image, ["xrefs", "Max"]).contains("\"text\":\"call 0x1000\"")
     assert ran(image, ["find", "hello"]).contains("\"text\":\"push 0x10002300\"")
     // Without the table, nothing tells the number from an address.
@@ -3271,6 +3277,25 @@ test "an int in a 32-bit x86 file that x87 loads is cast to a double or a float"
     // fld dword ptr [esp]; add esp, 4; ret
     assert c_x86("51 8b4c2408 034c240c 890c24 db0424 d91c24 d90424 83c404 c3")?
         == "float Max(int param_1, int param_2) {\n    return (float)(param_1 + param_2);\n}\n"
+}
+
+test "nested x87 arithmetic with integers in memory in a 32-bit x86 file casts them and keeps the order of its operands" {
+    // fld qword ptr [esp + 4]; fiadd dword ptr [esp + 12]; fld qword ptr [esp + 16]; fimul word ptr [esp + 24]; fisubr dword ptr [esp + 28];
+    // fidivr word ptr [esp + 32]; fdivp st(1); fisub word ptr [esp + 36]; fidiv dword ptr [esp + 40]; ret
+    assert c_x86("dd442404 da44240c dd442410 de4c2418 da6c241c de7c2420 def9 de642424 da742428 c3")?
+        == "double Max(double param_1, int param_2, double param_3, short param_4, int param_5, short param_6, short param_7, int param_8) {\n    return ((param_1 + (double)param_2) / ((double)param_6 / ((double)param_5 - param_3 * ((double)param_4))) - (double)param_7) / ((double)param_8);\n}\n"
+    // push ecx; fld dword ptr [esp + 8]; fisubr dword ptr [esp + 12]; fstp dword ptr [esp]; fld dword ptr [esp]; add esp, 4; ret
+    assert c_x86("51 d9442408 da6c240c d91c24 d90424 83c404 c3")?
+        == "float Max(float param_1, int param_2) {\n    return (float)((double)param_2 - (double)param_1);\n}\n"
+    // mov ecx, [esp + 12]; fld qword ptr [esp + 4]; fidivr word ptr [ecx]; ret
+    assert c_x86("8b4c240c dd442404 de39 c3")?
+        == "double Max(double param_1, short* param_2) {\n    int var_1;\n\n    var_1 = *param_2;\n    return (double)var_1 / param_1;\n}\n"
+}
+
+test "an x87 comparison with an integer in memory in a 32-bit x86 file is refused" {
+    // fld qword ptr [esp + 4]; ficomp dword ptr [esp + 12]; ret
+    assert ran(coded_x86("dd442404 da5c240c c3"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: an instruction that is not named at rva 0x1004 is not supported"
 }
 
 /// sub esp, 8; fnstcw [esp + 6]; movzx eax, word ptr [esp + 6]; or ah, 12; mov [esp + 4], ax; fld qword ptr [esp + 12]; fldcw [esp + 4]

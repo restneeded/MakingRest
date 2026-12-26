@@ -6,7 +6,7 @@
 /// from it, and an argument of 8 bytes is made from the two numbers on the stack. A `double` of an import of the
 /// C runtime is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and
-/// another one in memory, or in another x87 register that `fld` loaded before in the same block. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
+/// another one in memory, or in another x87 register that `fld` loaded before in the same block, and `fiadd` and so on with a signed integer of 2 or 4 bytes in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
 /// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, also through a pointer, or computed with as a `double` is, with
 /// another one that is a parameter, on the stack or in read-only data. Where the code stores or computes with a `float` as a `double`,
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
@@ -728,6 +728,15 @@ priv fn Machine.compute(mut m: Machine, image: view Image, name: str, at: Mem) f
     m.top = m.combined(name, m.top, y)?
 }
 
+/// `fiadd`, `fisub`, `fisubr`, `fimul`, `fidiv` or `fidivr` of `ST(0)` by the signed integer of 2 or 4 bytes at `at`, which a `double` has as it
+/// is. So it is cast to one, and so is a `float` in `ST(0)`.
+priv fn Machine.compute_whole(mut m: Machine, i: Insn, at: Mem) fails { BadImage } {
+    if m.top == NONE { fail m.refuse("`${i.name}` with nothing on the x87 stack") }
+    let name: str = match i.name { "fiadd" => "fadd", "fisub" => "fsub", "fisubr" => "fsubr", "fimul" => "fmul", "fidiv" => "fdiv", _ => "fdivr" }
+    let y: u64 = m.whole_at(at)?
+    m.top = m.combined(name, m.top, y)?
+}
+
 /// The same between `ST(0)` and another x87 register. The one it writes is the first operand, and is the other one when `i` has two
 /// operands or pops `ST(0)`.
 priv fn Machine.between(mut m: Machine, i: Insn, num: u8) fails { BadImage } {
@@ -868,16 +877,25 @@ priv fn Machine.long_at(mut m: Machine, at: Mem) -> Held fails { BadImage } {
     held
 }
 
-/// `fild` of the signed integer of 2, 4 or 8 bytes at `at`. The x87 stack has it as it is, and a `double` can round one of 8.
-priv fn Machine.push_whole(mut m: Machine, at: Mem) fails { BadImage } {
-    if m.top != NONE { fail m.refuse("more than one value on the x87 stack") }
+/// The signed integer of 2, 4 or 8 bytes at `at` cast to a `double`, as its index in `exprs`. The x87 stack has it as it is, and
+/// a `double` can round one of 8.
+priv fn Machine.whole_at(mut m: Machine, at: Mem) -> u64 fails { BadImage } {
     let held: Held = match at.size {
         2 => m.extended(.Mem(at), true)?,
         8 => m.long_at(at)?,
         _ => m.read(.Mem(at))?,
     }
     let text: str = "(double)${m.c(held, ATOM)?}"
-    if m.value(text, PRODUCT)? is .Value(value) { m.exprs[value].whole = .Some(held); m.top = value }
+    let _ = m.value(text, PRODUCT)?
+    let value: u64 = m.exprs.len() - 1
+    m.exprs[value].whole = .Some(held)
+    value
+}
+
+/// `fild` of the signed integer of 2, 4 or 8 bytes at `at`.
+priv fn Machine.push_whole(mut m: Machine, at: Mem) fails { BadImage } {
+    if m.top != NONE { fail m.refuse("more than one value on the x87 stack") }
+    m.top = m.whole_at(at)?
 }
 
 /// `fisttp`, or `fistp` that truncates, to the signed integer of 2, 4 or 8 bytes at `at`. The x87 stack does not round a computed `float` first.
@@ -995,12 +1013,12 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
     }
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
-    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fcomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw"
+    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw"
     if !keeps { m.flags = .Other }
     if clears { return m.write(i.a, .Number(0))? }
     if m.control(i)? { return }
     // These round, and C does that to the nearest.
-    if m.cuts && i.name is "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" { fail m.refuse("`${i.name}` while x87 truncates") }
+    if m.cuts && i.name is "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" { fail m.refuse("`${i.name}` while x87 truncates") }
     match i.name {
         "nop" => {},
         "cmp" => {
@@ -1043,6 +1061,11 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             if i.a is .Reg { num, .. } { return m.between(i, num)? }
             let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
             m.compute(image, i.name, at)?
+        },
+        "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" => {
+            m.status = .None
+            let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
+            m.compute_whole(i, at)?
         },
         "fild" | "fistp" | "fisttp" => {
             let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
