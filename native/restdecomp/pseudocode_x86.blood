@@ -8,7 +8,7 @@
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fmul` and `fdiv` compute with it and
 /// another one in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
 /// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, or computed with as a `double` is, but only with
-/// another `float` that is a parameter or on the stack. A call through the slot of such an import counts as direct. A branch on a
+/// another `float` that is a parameter, on the stack or in read-only data. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
@@ -544,23 +544,25 @@ priv fn is_loaded(image: view Image, rva: u64, size: u64) -> bool {
     false
 }
 
-/// The 8 bytes of a `double` at `rva`, when its section is only for reading.
-priv fn double_at(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64) -> Option<i64> {
+/// The bytes of a `double` or `float`, of `size` 8 or 4, at `rva`, when its section is only for reading.
+priv fn real_bits(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64, size: u8) -> Option<i64> {
     let src: Source = Source { bytes, pe, names }
-    let found: Val = constant_at(src, rva, 8, true)?
+    let found: Val = constant_at(src, rva, size, true)?
     // All of it has to be in the file, and in that section.
-    if offset_of(pe, rva + 7)? != offset_of(pe, rva)? + 7 { return .None }
+    let last: u64 = size.to_u64() - 1
+    if offset_of(pe, rva + last)? != offset_of(pe, rva)? + last { return .None }
     .Some(found.imm)
 }
 
-/// The `double` at `rva` as a literal in C, as its index in `exprs`, when nothing can change it.
-priv fn Machine.constant(mut m: Machine, image: view Image, rva: u64) -> u64 fails { BadImage } {
-    let .Some(bits) = double_at(image.bytes, image.pe, image.names, rva) else { fail m.refuse("a `double` that is not in read-only data") }
-    if is_loaded(image, rva, 8) { fail m.refuse("a `double` that the loader changes") }
-    let text: str = float_text(bits, 8)
+/// The `double` or `float`, of `size` 8 or 4, at `rva` as a literal in C, as its index in `exprs`, when nothing can change it.
+priv fn Machine.constant(mut m: Machine, image: view Image, rva: u64, size: u8) -> u64 fails { BadImage } {
+    let kind: str = if size == 4 { "float" } else { "double" }
+    let .Some(bits) = real_bits(image.bytes, image.pe, image.names, rva, size) else { fail m.refuse("a `$kind` that is not in read-only data") }
+    if is_loaded(image, rva, size.to_u64()) { fail m.refuse("a `$kind` that the loader changes") }
+    let text: str = float_text(bits, size)
     // C has no literal for these.
     if text.starts_with("as_") { fail m.refuse("a constant that is an infinity or no number") }
-    m.exprs.push(Expr { text, level: ATOM })
+    m.exprs.push(Expr { text, level: ATOM, single: size == 4 })
     m.exprs.len() - 1
 }
 
@@ -568,7 +570,7 @@ priv fn Machine.constant(mut m: Machine, image: view Image, rva: u64) -> u64 fai
 priv fn Machine.real_at(mut m: Machine, image: view Image, at: Mem) -> u64 fails { BadImage } {
     let (n, _): (u64, i64) = m.pointer(at)?
     if n != NONE { fail m.refuse("a `double` read through a pointer") }
-    if slot_x86(image, at) is .Some(rva) { return m.constant(image, rva)? }
+    if slot_x86(image, at) is .Some(rva) { return m.constant(image, rva, 8)? }
     let (first, second): (Mem, Mem) = (at, at)
     first.size = 4
     second.size = 4
@@ -596,7 +598,7 @@ priv fn Machine.compute(mut m: Machine, image: view Image, name: str, at: Mem) f
     let single: bool = m.exprs[m.top].single
     if single != (at.size == 4) { fail m.refuse("arithmetic on a `float` and a `double`") }
     let x: Held = .Value(m.top)
-    let y: Held = .Value(if single { m.single_at(at)? } else { m.real_at(image, at)? })
+    let y: Held = .Value(if single { m.single_at(image, at)? } else { m.real_at(image, at)? })
     let held: Held = match name {
         "fadd" => m.value("${m.c(x, SUM)?} + ${m.c(y, PRODUCT)?}", SUM)?,
         "fsub" => m.value("${m.c(x, SUM)?} - ${m.c(y, PRODUCT)?}", SUM)?,
@@ -625,18 +627,19 @@ priv fn Machine.pop_real(mut m: Machine, at: Mem) fails { BadImage } {
     m.write(.Mem(second), .Real { value, high: true })?
 }
 
-/// The `float` at `at`, as its index in `exprs`: a parameter, or one that was stored on the stack.
-priv fn Machine.single_at(mut m: Machine, at: Mem) -> u64 fails { BadImage } {
+/// The `float` at `at`, as its index in `exprs`: a parameter, one that was stored on the stack, or a constant.
+priv fn Machine.single_at(mut m: Machine, image: view Image, at: Mem) -> u64 fails { BadImage } {
     let (n, _): (u64, i64) = m.pointer(at)?
     if n != NONE { fail m.refuse("a `float` read through a pointer") }
+    if slot_x86(image, at) is .Some(rva) { return m.constant(image, rva, 4)? }
     let held: Held = m.read(.Mem(at))?
     m.single(held, "a load of a `float` that was not stored as one")?
 }
 
 /// `fld` of the `float` at `at`.
-priv fn Machine.push_single(mut m: Machine, at: Mem) fails { BadImage } {
+priv fn Machine.push_single(mut m: Machine, image: view Image, at: Mem) fails { BadImage } {
     if m.top != NONE { fail m.refuse("more than one value on the x87 stack") }
-    m.top = m.single_at(at)?
+    m.top = m.single_at(image, at)?
 }
 
 /// `fstp` to the `float` at `at`, a slot of the function itself. A `double` would be rounded there.
@@ -709,7 +712,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
         "pop" => m.pop(i.a)?,
         "fld" | "fstp" => {
             let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
-            if at.size == 4 { if i.name == "fld" { m.push_single(at)? } else { m.pop_single(at)? } }
+            if at.size == 4 { if i.name == "fld" { m.push_single(image, at)? } else { m.pop_single(at)? } }
             else if i.name == "fld" { m.push_real(image, at)? } else { m.pop_real(at)? }
         },
         "fadd" | "fsub" | "fmul" | "fdiv" => {
