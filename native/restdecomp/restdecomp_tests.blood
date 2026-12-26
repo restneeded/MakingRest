@@ -1408,6 +1408,33 @@ test "code that is only close to log1pf keeps its number" {
     assert !std.text.contains(f.pseudo_c, "log1p")
 }
 
+/// `nearbyintf` of Visual C++ 14.44 without the addresses.
+priv const NEARBYINTF: str = "4883ec38833d00000000020f297424200f28f07c0e0f287424204883c438e900000000660f3a0ac00cc3"
+
+test "exponential minus one and current mode rounding routines that are linked in have their names and prototypes" {
+    // Those of Visual C++ 14.44 without the addresses
+    let cases: [(str, str, str); 4] = [
+        ("expm1", "double expm1(double _X);", "4883ec380f297424200f28f0e8000000000fbfc885c90f84ff00000083e9010f84e200000083f9010f84ed000000660f2f35000000000f86b1000000f20f100500000000660f2fc60f869f000000f20f100d000000000f28def20f591d000000000f28c6f20f590500000000f20f581d00000000f20f5cc8f20f59def20f59cef20f581d00000000f20f5c0d00000000f20f59def20f59cef20f581d00000000f20f580d00000000f20f59def20f59cef20f581d00000000f20f5c0d00000000f20f59def20f59cef20f581d00000000f20f580d00000000f20f5ed9f20f59de0f28c30f287424204883c438c30f28c6e800000000f20f5c05000000000f287424204883c438c366480f7ef0480fbae03f7308f20f1035000000000f28c60f287424204883c438c3"),
+        ("expm1f", "float expm1f(float _X);", "4883ec380f297424200f28f0e8000000000fbfc885c90f84ae00000083e9010f849500000083f9010f849c0000000f2f35000000007669f30f1005000000000f2fc6765c0f28c60f28d6f30f590500000000f30f591500000000f30f580500000000f30f5c1500000000f30f59c6f30f59d6f30f580500000000f30f581500000000f30f59c6f30f580500000000f30f5ec2f30f59c60f287424204883c438c30f28c6e800000000f30f5c05000000000f287424204883c438c3660f7ef085c07908f30f1035000000000f28c60f287424204883c438c3"),
+        ("nearbyint", "double nearbyint(double _X);", "4883ec38833d00000000020f297424200f28f07c0e0f287424204883c438e900000000660f3a0bc00cc3"),
+        ("nearbyintf", "float nearbyintf(float _X);", NEARBYINTF),
+    ]
+    for (name, prototype, code) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, "$name(param_1")
+    }
+}
+
+test "code that is only close to nearbyintf keeps its number" {
+    // It reports an inexact result, as rintf does: roundss mode 4, not 12
+    let f = calling("", std.text.replace(NEARBYINTF, "660f3a0ac00cc3", "660f3a0ac004c3"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "nearbyint")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
