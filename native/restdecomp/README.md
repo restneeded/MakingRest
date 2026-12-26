@@ -229,9 +229,9 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   same limits and the same difference in the last bits as for a `double`. `fld` and `fstp` through a pointer parameter are as for a `double`, with a `float var_1` and `*param_1 = 2.0f`. Arithmetic right through a pointer is refused.
   `fstp` of a `float` to a `double` is a cast, as in `cos((double)param_1)`, and so is one of a `double` to a `float`, as in `*param_2 = (float)param_1`. Arithmetic on one of each casts
   the `float`, as in `(double)param_1 + param_2`. The x87 stack does not round a computed `float` before it is stored as one, so as a `double` it is `(double)param_1 + (double)param_2`,
-  and only `(double)(param_1 + param_2)` when it was. A comparison of a `float` with a `double` is refused.
-  So is a call while a value is in `ST(0)`, a branch or loop that leaves it on one path only, and a number in `eax` at the return that is not a pointer the code reads or writes through.
-  `fcomp` of `ST(0)` with a `double` or `float` of the same type that `fld` could read, then `fnstsw ax`, `sahf` and a branch, is the condition of an `if` or a loop, as in
+  and only `(double)(param_1 + param_2)` when it was. A comparison of one of each casts the `float` in the same way.
+  A call while a value is in `ST(0)`, a branch or loop that leaves it on one path only, and a number in `eax` at the return that is not a pointer the code reads or writes through are refused.
+  `fcomp` of `ST(0)` with a `double` or `float` that `fld` could read, then `fnstsw ax`, `sahf` and a branch, is the condition of an `if` or a loop, as in
   `param_2 > param_1`. A NaN takes `jb`, `jbe` and `je` too, so these are `!(x >= y)`, `!(x > y)` and `!(x < y || x > y)`, and `jne` is `x < y || x > y`. `jp` and `jnp`,
   which only ask for a NaN, are refused, and so is a `test` of `ah` instead of `sahf`. A `float` on the stack that differs between two paths or changes in a loop is a `float var_1`. A `double` there is not, and its later use is refused.
   A direct call of a function in the file that takes or returns a `double` or a `float` is refused too. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after

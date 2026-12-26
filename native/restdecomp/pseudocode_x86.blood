@@ -657,13 +657,15 @@ priv fn Machine.arithmetic(mut m: Machine, name: str, first: u64, second: u64) -
     m.exprs.len() - 1
 }
 
-/// `fcomp` of `ST(0)` with the `double` or `float` at `at`, which has to be the same type.
+/// `fcomp` of `ST(0)` with the `double` or `float` at `at`. When only one of them is a `float`, it is cast to a `double`.
 priv fn Machine.compare(mut m: Machine, image: view Image, at: Mem) fails { BadImage } {
     let x: u64 = m.top
     if x == NONE { fail m.refuse("`fcomp` with nothing on the x87 stack") }
-    let single: bool = m.exprs[x].single
-    if single != (at.size == 4) { fail m.refuse("a comparison of a `float` and a `double`") }
-    let y: u64 = if single { m.single_at(image, at)? } else { m.real_at(image, at)? }
+    let y: u64 = if at.size == 4 { m.single_at(image, at)? } else { m.real_at(image, at)? }
+    if m.exprs[x].single != m.exprs[y].single {
+        x = m.widened(x)?
+        y = m.widened(y)?
+    }
     m.top = NONE
     m.status = .Some((x, y))
 }

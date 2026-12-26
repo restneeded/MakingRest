@@ -3107,11 +3107,33 @@ test "a branch on whether an x87 comparison in a 32-bit x86 file is unordered is
     }
 }
 
-test "an x87 comparison of a float and a double in a 32-bit x86 file is refused" {
-    // fld dword ptr [esp + 4]; fcomp qword ptr [esp + 8]; fnstsw ax; sahf; ret, and with the two sizes the other way round
-    for code in ["d9442404 dc5c2408 dfe0 9e c3", "dd442404 d85c240c dfe0 9e c3"] {
-        assert ran(coded_x86(code), ["function", "Max"])
-            == "no pseudocode for this 32-bit x86 function: a comparison of a `float` and a `double` at rva 0x1004 is not supported"
+test "a branch on an x87 comparison of a float with a double in a 32-bit x86 file casts the float, and holds for a NaN as the code does" {
+    let cases: [(str, str); 6] = [
+        ("76", "(double)param_1 > param_2"), ("72", "(double)param_1 >= param_2"), ("74", "(double)param_1 < param_2 || (double)param_1 > param_2"),
+        ("77", "!((double)param_1 > param_2)"), ("73", "!((double)param_1 >= param_2)"), ("75", "!((double)param_1 < param_2 || (double)param_1 > param_2)"),
+    ]
+    for c in cases {
+        // mov ecx, [esp + 16]; fld dword ptr [esp + 4]; fcomp qword ptr [esp + 8]; fnstsw ax; sahf; jbe 0x1017, or another branch;
+        // fld qword ptr [esp + 8]; fstp qword ptr [ecx]; jmp 0x101d; 0x1017: fld dword ptr [esp + 4]; fstp qword ptr [ecx]; 0x101d: ret
+        assert c_x86("8b4c2410 d9442404 dc5c2408 dfe0 9e ${c.0}08 dd442408 dd19 eb06 d9442404 dd19 c3")?
+            == "void Max(float param_1, double param_2, double* param_3) {\n    if (${c.1}) {\n        *param_3 = param_2;\n    } else {\n        *param_3 = (double)param_1;\n    }\n}\n"
+    }
+}
+
+test "a loop on an x87 comparison of a double with a float in a 32-bit x86 file casts the float variable" {
+    // push ecx; fld dword ptr [esp + 8]; fstp dword ptr [esp]; 0x1008: fld qword ptr [esp + 12]; fcomp dword ptr [esp];
+    // fnstsw ax; sahf; jbe 0x1020; fld dword ptr [esp]; fadd dword ptr [esp + 20]; fstp dword ptr [esp]; jmp 0x1008;
+    // 0x1020: fld dword ptr [esp]; add esp, 4; ret
+    assert c_x86("51 d9442408 d91c24 dd44240c d81c24 dfe0 9e 760c d90424 d8442414 d91c24 ebe8 d90424 83c404 c3")?
+        == "float Max(float param_1, double param_2, float param_3) {\n    float var_1;\n\n    var_1 = param_1;\n    while (param_2 > (double)var_1) {\n        var_1 = var_1 + param_3;\n    }\n    return var_1;\n}\n"
+}
+
+test "a branch on whether an x87 comparison of a float with a double in a 32-bit x86 file is unordered is refused" {
+    // fld dword ptr [esp + 4]; fcomp qword ptr [esp + 8]; fnstsw ax; sahf; jp 0x1012, or jnp; fld dword ptr [esp + 4]; ret;
+    // 0x1012: fld qword ptr [esp + 8]; ret
+    for c in [("7a", "jp"), ("7b", "jnp")] {
+        assert ran(coded_x86("d9442404 dc5c2408 dfe0 9e ${c.0}05 d9442404 c3 dd442408 c3"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: `${c.1}` on a comparison of a `double` or `float` at rva 0x100b is not supported"
     }
 }
 
