@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 143] = [
+    let cases: [(str, str); 146] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -387,6 +387,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("d8d1", "fcom st(1)"), ("d8da", "fcomp st(2)"), ("ded9", "fcompp"),
         ("dde1", "fucom st(1)"), ("ddea", "fucomp st(2)"), ("dae9", "fucompp"),
         ("dbf1", "fcomi st(1)"), ("dff2", "fcompi st(2)"), ("dbe8", "fucomi st(0)"), ("dfe9", "fucompi st(1)"),
+        ("d9c9", "fxch st(1)"), ("d9ca", "fxch st(2)"), ("ddd8", "fstp st(0)"),
         ("dfe0", "fnstsw ax"),
         ("d8c1", "fadd st(1)"), ("d8ca", "fmul st(2)"), ("d8e1", "fsub st(1)"), ("d8f1", "fdiv st(1)"),
         ("dcc1", "fadd st(1), st(0)"), ("dcca", "fmul st(2), st(0)"), ("dce9", "fsub st(1), st(0)"), ("dcf9", "fdiv st(1), st(0)"),
@@ -419,7 +420,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "66d85508", "66da4508", "66da5d08", "dcd1", "dcd9", "ded1", "66ded9", "66dde1", "66dae9", "dae8", "dd6508", "66dbe9", "66dbf1", "66dfe9", "66dff1", "dbe0", "dff8", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d95508", "d96508", "ddd9", "66ddd8", "66d9c9", "d9d0", "d9c0", "66d85508", "66da4508", "66da5d08", "dcd1", "dcd9", "ded1", "66ded9", "66dde1", "66dae9", "dae8", "dd6508", "66dbe9", "66dbf1", "66dfe9", "66dff1", "dbe0", "dff8", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -3090,7 +3091,7 @@ test "x87 arithmetic between two registers in a 32-bit x86 file keeps the order 
     for c in cases { assert c_x86("$load ${c.0}")? == "double Max(double param_1, double param_2) {\n    return ${c.1};\n}\n" }
     let refused: [(str, str); 3] = [
         // fxch st(1); ret
-        ("d9c9 c3", "an instruction that is not named at rva 0x1008"),
+        ("d9c9 c3", "a branch or return with more than one value on the x87 stack at rva 0x100a"),
         // fsub st(1); ret, which leaves param_1 in ST(1)
         ("d8e1 c3", "a branch or return with more than one value on the x87 stack at rva 0x100a"),
         // faddp st(2); ret
@@ -3359,6 +3360,42 @@ test "a branch right after fcomi and the like in a 32-bit x86 file is an if with
     for compare in ["dbf0", "dbe8"] {
         assert c_x86("8b4c240c dd442404 $compare 7604 dd19 eb04 d8c0 dd19 c3")?
             == "void Max(double param_1, double* param_2) {\n    if (param_1 > param_1) {\n        *param_2 = param_1;\n    } else {\n        *param_2 = param_1 + param_1;\n    }\n}\n"
+    }
+}
+
+test "fstp st(0) between fcompi or fucompi and its branch in a 32-bit x86 file drops the other value and keeps the comparison" {
+    // fld [esp + 4]; fld [esp + 12]; fcompi st(1) or fucompi st(1); fstp st(0); jbe 0x1014, or jb; mov eax, 1; ret; 0x1014: xor eax, eax; ret
+    for compare in ["dff1", "dfe9"] {
+        for c in [("76", ">"), ("72", ">=")] {
+            assert c_x86("dd442404 dd44240c $compare ddd8 ${c.0}06 b801000000 c3 33c0 c3")?
+                == "int Max(double param_1, double param_2) {\n    if (param_2 ${c.1} param_1) {\n        return 1;\n    }\n    return 0;\n}\n"
+        }
+    }
+    // fstp st(0); ret
+    assert ran(coded_x86("ddd8 c3"), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: `fstp` with nothing on the x87 stack at rva 0x1000 is not supported"
+}
+
+test "fxch in a 32-bit x86 file swaps the operands of later arithmetic and comparisons, but not of earlier ones" {
+    // fld [esp + 4]; fld [esp + 12]; fxch st(1); fsubp st(1); ret
+    assert c_x86("dd442404 dd44240c d9c9 dee9 c3")? == "double Max(double param_1, double param_2) {\n    return param_2 - param_1;\n}\n"
+    // fld [esp + 4]; fld [esp + 12]; fld [esp + 20]; fxch st(2); fsubp st(1); fdivp st(1); ret
+    assert c_x86("dd442404 dd44240c dd442414 d9ca dee9 def9 c3")?
+        == "double Max(double param_1, double param_2, double param_3) {\n    return param_3 / (param_2 - param_1);\n}\n"
+    // fld [esp + 4]; fld [esp + 12]; fxch st(1); fcompi st(1); fstp st(0); jbe 0x1016; mov eax, 1; ret; 0x1016: xor eax, eax; ret
+    assert c_x86("dd442404 dd44240c d9c9 dff1 ddd8 7606 b801000000 c3 33c0 c3")?
+        == "int Max(double param_1, double param_2) {\n    if (param_1 > param_2) {\n        return 1;\n    }\n    return 0;\n}\n"
+    // mov ecx, [esp + 20]; fld [esp + 4]; fld [esp + 12]; fcomi st(1); fxch st(1); fstp st(0), which leaves param_2 for both sides;
+    // jbe 0x1018; fstp [ecx]; jmp 0x101e; 0x1018: fmul [esp + 4]; fstp [ecx]; 0x101e: ret
+    assert c_x86("8b4c2414 dd442404 dd44240c dbf1 d9c9 ddd8 7604 dd19 eb06 dc4c2404 dd19 c3")?
+        == "void Max(double param_1, double param_2, double* param_3) {\n    if (param_2 > param_1) {\n        *param_3 = param_2;\n    } else {\n        *param_3 = param_2 * param_1;\n    }\n}\n"
+    let refused: [(str, str); 2] = [
+        // fld [esp + 4]; fxch st(1); ret
+        ("dd442404 d9c9 c3", "`fxch` with an empty x87 register at rva 0x1004"),
+        // fld [esp + 4]; fld [esp + 12]; fcom st(1); fxch st(1); fnstsw ax; ret, where fxch leaves the status word undefined
+        ("dd442404 dd44240c d8d1 d9c9 dfe0 c3", "`fnstsw` that is not after `fcomp` at rva 0x100c"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
     }
 }
 

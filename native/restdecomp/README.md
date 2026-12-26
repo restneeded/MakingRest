@@ -182,7 +182,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
 
 ## Known limits
 
-- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld`, `fstp`, `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv`, `fdivr`, `fcom` and `fcomp` of a `double` or a `float` in memory, the arithmetic ones of these, also as `faddp` and so on, and `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp`, `fucompp`, `fcomi`, `fcompi`, `fucomi` and `fucompi` between two x87 registers, and as `fiadd` and so on of an integer of 16 or 32 bits in memory, `ficom` and `ficomp` of one, `fild`, `fistp` and `fisttp`, `fnstcw`, `fldcw`, and `fnstsw ax`, in 32-bit code. MakingRest fills those in from
+- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld`, `fstp`, `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv`, `fdivr`, `fcom` and `fcomp` of a `double` or a `float` in memory, the arithmetic ones of these, also as `faddp` and so on, and `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp`, `fucompp`, `fcomi`, `fcompi`, `fucomi` and `fucompi` between two x87 registers, `fxch` of two, `fstp st(0)`, and as `fiadd` and so on of an integer of 16 or 32 bits in memory, `ficom` and `ficomp` of one, `fild`, `fistp` and `fisttp`, `fnstcw`, `fldcw`, and `fnstsw ax`, in 32-bit code. MakingRest fills those in from
   Capstone. They were 18 of 288,000 instructions in the five binaries checked.
 - Only `exports`, `imports`, `strings`, `functions`, `function`, `find`, `xrefs`, `locate`, `disasm` and `graph` with
   `callees` read 32-bit x86 binaries. Every other command refuses them. A graph there has only direct
@@ -222,7 +222,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   in the order of the code and never simplified. x87 registers can be more precise than a `double`, so the last bits of the
   C can differ where the code stores no value in between. The forms between two x87 registers, also those that pop, are the same for values that `fld` loaded, as in
   `param_1 * param_2 + param_3 * param_4`. All but `ST(0)` have to be used up before the next call, branch or return, and `fild` is refused while there is a value. `fsubr` and `fdivr` are the same with the operands swapped, as in `param_2 - param_1`, for a `float` too. A `double` on the stack can also be copied as its two halves, but any other use of a half is refused. So is
-  a `double` that is read by arithmetic right through a pointer, is stored in a parameter, or differs between two paths. The other x87 instructions have no name here, so code that computes or compares in any other way with a `double`, or drops a result, is refused.
+  a `double` that is read by arithmetic right through a pointer, is stored in a parameter, or differs between two paths. The other x87 instructions have no name here, so code that computes or compares in any other way with a `double` is refused.
   A C runtime import can take and return a `float` too, as `cosf` does. An argument of that type takes one stack slot, and has to be a parameter that
   is passed on as it is, which is then a `float param_1`, an earlier result, a constant, or computed from these. A constant is read from read-only data under the same rules as a `double`, as in `powf(param_1, 2.0f)`. `fld` and `fstp` move a `float` between `ST(0)` and the function's own stack, and `fld` reads
   a `float` parameter. `fadd`, `fsub`, `fmul` and `fdiv` of `ST(0)` by a `float` that `fld` could read are the C for that, as in `(param_1 + param_2) * param_1`, with the
@@ -247,7 +247,8 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   as a `double`, as in `param_1 > (double)param_2`. `fcom` and `ficom` leave `ST(0)` there.
   `fcom`, `fcomp` and `fcompp` of `ST(0)` with another x87 register are the same for two values that are there, and pop none, one or both of them. At most one can be left at the branch.
   So are `fucom`, `fucomp` and `fucompp`, which only differ in that a quiet NaN is no invalid operation. The C does not show that.
-  `fcomi` and `fucomi`, and `fcompi` and `fucompi`, which pop and which Intel calls `fcomip` and `fucomip`, are the same without `fnstsw ax` and `sahf`. `jp` and `jnp`,
+  `fcomi` and `fucomi`, and `fcompi` and `fucompi`, which pop and which Intel calls `fcomip` and `fucomip`, are the same without `fnstsw ax` and `sahf`.
+  `fxch` swaps `ST(0)` with another x87 register that has a value, and `fstp st(0)` drops `ST(0)`. Neither is in the C, and a branch after them can still be on an earlier `fcompi` or `sahf`, but `fnstsw ax` after them is refused. `jp` and `jnp`,
   which only ask for a NaN, are refused, and so is a `test` of `ah` instead of `sahf`. A `float` on the stack that differs between two paths or changes in a loop is a `float var_1`. A `double` there is not, and its later use is refused.
   A direct call of a function in the file that takes or returns a `double` or a `float` is refused too. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
   it: code that uses it is refused, and a function that returns right then returns nothing either. An address of a

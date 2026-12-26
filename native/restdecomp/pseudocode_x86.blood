@@ -12,7 +12,7 @@
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
 /// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
-/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. What its two sides leave different is a variable after it.
+/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `fxch` swaps two x87 registers and `fstp st(0)` drops the top one, both without any C. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. Anything
@@ -650,6 +650,17 @@ priv fn Machine.push_top(mut m: Machine, value: u64) fails { BadImage } {
 /// Removes `ST(0)` from the x87 stack.
 priv fn Machine.pop_top(mut m: Machine) { m.top = (try m.below.pop()).ok() ?? NONE }
 
+/// `fxch` of `ST(0)` with the x87 register `num`. Only their places change, so what was compared before still has the same values.
+priv fn Machine.exchange(mut m: Machine, num: u8) fails { BadImage } {
+    let far: u64 = num.to_u64()
+    if m.top == NONE || far > m.below.len() { fail m.refuse("`fxch` with an empty x87 register") }
+    if far == 0 { return }
+    let at: u64 = m.below.len() - far
+    let other: u64 = m.below[at]
+    m.below[at] = m.top
+    m.top = other
+}
+
 /// `fld` of the `double` at `at`, also through a pointer parameter, at a fixed offset or none.
 priv fn Machine.push_real(mut m: Machine, image: view Image, at: Mem) fails { BadImage } {
     let (n, offset): (u64, i64) = m.pointer(at)?
@@ -1042,7 +1053,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
     }
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
-    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw"
+    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch"
     if !keeps { m.flags = .Other }
     if clears { return m.write(i.a, .Number(0))? }
     if m.control(i)? { return }
@@ -1079,6 +1090,17 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             m.write(.Mem(Mem { base: 4, base_size: 4, size: 4 }), held)?
         },
         "pop" => m.pop(i.a)?,
+        "fxch" => {
+            let .Reg { num, .. } = i.a else { fail m.refuse("`fxch`") }
+            m.status = .None
+            m.exchange(num)?
+        },
+        "fstp" if i.a is .Reg { .. } => {
+            // The decoder only names the one of `ST(0)`, which stores it in itself and pops it.
+            m.status = .None
+            if m.top == NONE { fail m.refuse("`fstp` with nothing on the x87 stack") }
+            m.pop_top()
+        },
         "fld" | "fstp" => {
             let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
             m.status = .None
