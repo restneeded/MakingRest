@@ -1,6 +1,6 @@
-"""Compares `mrscan report` with the same query in Ghidra: time, memory and answers.
+"""Compares `restdecomp report` with the same query in Ghidra: time, memory and answers.
 
-    python bench.py MRSCAN BINARY RVA [--ghidra DIR] [--jdk DIR] [--runs N] [--json OUT]
+    python bench.py RESTDECOMP BINARY RVA [--ghidra DIR] [--jdk DIR] [--runs N] [--json OUT]
 
 Ghidra runs in three ways:
 
@@ -126,17 +126,17 @@ def answer(report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("mrscan", type=Path)
+    parser.add_argument("restdecomp", type=Path)
     parser.add_argument("binary", type=Path)
     parser.add_argument("rva")
     parser.add_argument("--ghidra", type=Path, default=PAYLOAD / "ghidra")
     parser.add_argument("--jdk", type=Path, default=PAYLOAD / "jdk")
-    parser.add_argument("--runs", type=int, default=3, help="runs of `import` and `warm`; mrscan gets ten times as many")
+    parser.add_argument("--runs", type=int, default=3, help="runs of `import` and `warm`; restdecomp gets ten times as many")
     parser.add_argument("--keep", type=Path, help="folder for the results and every report")
     args = parser.parse_args()
-    binary, tool = args.binary.resolve(), args.mrscan.resolve()
+    binary, tool = args.binary.resolve(), args.restdecomp.resolve()
 
-    work = Path(tempfile.mkdtemp(prefix="mrscan-bench-"))
+    work = Path(tempfile.mkdtemp(prefix="restdecomp-bench-"))
     results, answers = {}, {}
 
     def record(mode, runs, report):
@@ -148,10 +148,10 @@ def main():
         print(f"{mode}: {results[mode]['seconds']:.3f} s", flush=True)
 
     try:
-        out = work / "mrscan.json"
+        out = work / "restdecomp.json"
         # The first run only brings the file into the system's cache, for all that follow.
         runs = [measure([str(tool), "report", str(binary), args.rva], out) for _ in range(args.runs * 10 + 1)]
-        record("mrscan", runs[1:], out)
+        record("restdecomp", runs[1:], out)
 
         # As MakingRest starts it.
         env = dict(os.environ, JAVA_HOME=str(args.jdk), GHIDRA_HEADLESS_MAXMEM="8G")
@@ -179,16 +179,16 @@ def main():
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
-    base = results["mrscan"]["seconds"]
+    base = results["restdecomp"]["seconds"]
     print(f"\n{binary.name}, {binary.stat().st_size / MB:.1f} MB, function {args.rva}\n")
-    print("| | Runs | Median time | Against mrscan | Peak commit | Peak resident |")
+    print("| | Runs | Median time | Against restdecomp | Peak commit | Peak resident |")
     print("|---|---|---|---|---|---|")
     for mode, r in results.items():
         print(
             f"| {mode} | {r['runs']} | {r['seconds']:.3f} s | {r['seconds'] / base:,.0f}x "
             f"| {r['commit'] / MB:,.0f} MB | {r['resident'] / MB:,.0f} MB |"
         )
-    print("\n| | " + " | ".join(answers["mrscan"]) + " |\n|---" + "|---" * len(answers["mrscan"]) + "|")
+    print("\n| | " + " | ".join(answers["restdecomp"]) + " |\n|---" + "|---" * len(answers["restdecomp"]) + "|")
     for mode, a in answers.items():
         print(f"| {mode} | " + " | ".join(str(v) for v in a.values()) + " |")
     if args.keep:

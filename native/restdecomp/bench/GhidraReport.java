@@ -1,4 +1,4 @@
-// The same answer as `mrscan report`, from Ghidra: exports, imports, strings and one function
+// The same answer as `restdecomp report`, from Ghidra: exports, imports, strings and one function
 // with its pseudocode. `bench.py` runs it. Args: <out.json> <function rva>
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileResults;

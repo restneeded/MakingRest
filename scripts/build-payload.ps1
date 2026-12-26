@@ -282,6 +282,10 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
     }
 }
 
+# RestDecomp is compiled with the LLVM staged above. It is tested on every build.
+Step 'Building RestDecomp'
+& (Join-Path $PSScriptRoot 'build-restdecomp.ps1') -Root $Root -Out (Join-Path $Stage 'bin\restdecomp.exe') -Cache $Cache -Llvm (Join-Path $Stage $pins.entries.llvm.path) -Test
+
 # Ghidra's function ID databases name the Visual C++ runtime inside a program. They end with
 # 2019, so one for the Visual Studio of the sysroot is made of its static libraries. There is
 # none for MinGW, so those are made of its libraries. Another GCC compiles most functions to

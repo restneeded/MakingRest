@@ -1,0 +1,470 @@
+/// What refers to an address, found on demand. No index is built or kept: a query scans the code
+/// once for four-byte values that could reach a target, then confirms each by decoding from the
+/// start of its function. Pointers in data come from the relocation table.
+///
+/// Not found: calls through a vtable or a register, and addresses a program computes.
+namespace restdecomp
+
+/// Most references kept for one step of a call graph.
+priv const GRAPH_REFS: u64 = 200_000
+/// Most strings and names a search follows to their references.
+pub const FIND_TARGETS: u64 = 64
+priv const DIR_RELOCATIONS: u64 = 5
+/// The largest stretch without table entries that is walked to find a function's start.
+priv const GAP_CAP: u64 = 1_048_576
+
+@derive(Eq, Show, std.Json)
+pub struct Ref {
+    pub from_rva: u64
+    pub to_rva: u64
+    /// `call`, `jump`, `branch`, `switch`, `address`, `read`, `write`, or `pointer` in data.
+    pub kind: str
+    /// The start and name of the function that holds the reference.
+    pub function_rva: Option<u64>
+    pub function: Option<str>
+    pub text: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RefList {
+    pub refs: Vec<Ref>
+    /// There are more than were asked for.
+    pub more: bool
+}
+
+/// Where an address is.
+@derive(Eq, Show, std.Json)
+pub struct Place {
+    pub rva: u64
+    pub section: Option<str>
+    pub function: Option<str>
+    pub function_rva: Option<u64>
+    pub function_end_rva: Option<u64>
+    /// How the function's range was found, as in `Function`.
+    pub bounds: Option<str>
+    /// What is at a data address: an import's name, or text.
+    pub import: Option<str>
+    pub text: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Node {
+    pub rva: u64
+    pub name: str
+    pub depth: u64
+    /// The node it was reached from.
+    pub parent: Option<u64>
+    /// An imported function. Its `rva` is that of its slot.
+    pub is_import: bool
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Edge {
+    pub from_rva: u64
+    pub to_rva: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Graph {
+    pub nodes: Vec<Node>
+    pub edges: Vec<Edge>
+    /// The goal was reached. Follow `parent` from it for the path.
+    pub found: bool
+    pub truncated: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Match {
+    /// `export`, `import` or `string`.
+    pub kind: str
+    pub rva: u64
+    pub text: str
+}
+
+/// An open image, and the names in it.
+pub struct Image {
+    pub bytes: view [u8]
+    pub pe: binfmt.PeFile
+    pub names: Names
+}
+
+/// A place in the code whose value could be a reference: `at` is where the value starts, and
+/// `tail` counts the immediate bytes after it.
+@derive(Copy)
+priv struct Candidate {
+    at: u64
+    target: u64
+    tail: u64
+}
+
+/// Whether the byte at a function's edge is only filler between functions.
+priv fn is_filler(b: u8) -> bool { b == 0xCC || b == 0x90 || b == 0 }
+
+/// A stretch of code without table entries around `rva`: from the end of the piece before it, or
+/// the start of its section, to the next piece.
+priv fn gap_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<Span> {
+    if !is_code(pe, rva) { return .None }
+    let s = binfmt.section_for_rva(pe, rva.to_u32())?
+    let start: u64 = s.virtual_address.to_u64()
+    let end: u64 = start + s.size_of_raw_data.to_u64()
+    if piece_before(bytes, pe, rva) is .Some(piece) {
+        if rva < piece.end { return .None }
+        start = std.num.max(start, piece.end)
+    }
+    if next_function(bytes, pe, rva) is .Some(next) { end = std.num.min(end, next) }
+    if rva < start || rva >= end { return .None }
+    .Some(Span { start, end })
+}
+
+/// The function that holds `rva`, and how that is known. Any address inside works, also in a
+/// leaf function, which has no table entry: the code before it is followed one function at a time.
+pub fn function_holding(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64) -> Option<(Span, str)> {
+    if function_at(bytes, pe, rva) is .Some(span) { return .Some((span, "pdata")) }
+    let gap = gap_at(bytes, pe, rva)?
+    let at: u64 = gap.start
+    if !names.exports.contains(rva) && rva - gap.start <= GAP_CAP {
+        while at < rva {
+            let offset: u64 = offset_of(pe, at) ?? break
+            if offset >= bytes.len() { break }
+            if is_filler(bytes[offset]) { at += 1; continue }
+            let span = scan_bounds(bytes, pe, at) ?? break
+            if span.end <= at { break }
+            if rva < span.end { return .Some((span, "scan")) }
+            at = span.end
+        }
+    }
+    let span = scan_bounds(bytes, pe, rva)?
+    .Some((span, "scan"))
+}
+
+/// One bit for each value of the low 16 bits that a reference to a target can have.
+priv fn filter_of(targets: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(1024, 0)
+    for target in targets {
+        for tail in [0u64, 1, 2, 4] {
+            let low: u64 = target.wrapping_sub(tail) & 0xFFFF
+            out[low >> 6] = out[low >> 6] | (1u64 << (low & 63))
+        }
+    }
+    out
+}
+
+priv fn holds(sorted: [u64], value: u64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if sorted[mid] == value { return true }
+        if sorted[mid] < value { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+/// Every place in `code`, which is loaded at `base`, with a relative value that reaches a target.
+@overflow(wrap)
+priv fn candidates(code: [u8], base: u64, filter: [u64], targets: [u64]) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    let value: u64 = 0
+    let end: u64 = base
+    for b in code {
+        value = (value >> 8) | (b.to_u64() << 24)
+        end += 1
+        let to: u64 = (end + value) & 0xFFFF_FFFF
+        if ((filter[(to >> 6) & 1023] >> (to & 63)) & 1) == 0 { continue }
+        if end - base < 4 { continue }
+        for tail in [0u64, 1, 2, 4] {
+            if holds(targets, to + tail) { out.push(Candidate { at: end - base - 4, target: to + tail, tail }) }
+        }
+    }
+    out
+}
+
+/// Whether an instruction with a memory operand first changes it.
+priv fn writes_memory(name: str) -> bool {
+    match name {
+        "cmp" | "test" | "bt" | "push" | "mul" | "imul" | "div" | "idiv" | "nop" | "ldmxcsr" | "vldmxcsr" | "fxrstor" | "fxrstor64" | "xrstor" | "xrstor64"
+            | "prefetch" | "prefetchw" | "prefetchnta" | "prefetcht0" | "prefetcht1" | "prefetcht2" | "clflush" | "clflushopt" => false,
+        _ => true,
+    }
+}
+
+/// How `i` refers to `target`, if it does.
+priv fn kind_of(i: Insn, target: u64) -> Option<str> {
+    match i.flow {
+        .Call { target: to } => return if to == target { .Some("call") } else { .None },
+        .Jump { target: to } => return if to == target { .Some("jump") } else { .None },
+        .Branch { target: to } => return if to == target { .Some("branch") } else { .None },
+        _ => {},
+    }
+    let first: bool = true
+    for o in [i.a, i.b, i.c] {
+        if o is .Mem(m) {
+            if i.address(m) == .Some(target) {
+                if i.flow is .CallIndirect { return .Some("call") }
+                if i.flow is .JumpIndirect { return .Some("jump") }
+                if i.name == "lea" { return .Some("address") }
+                return .Some(if first && writes_memory(i.name) { "write" } else { "read" })
+            }
+        }
+        first = false
+    }
+    .None
+}
+
+/// A reference with the function it is in.
+priv fn ref_from(image: view Image, from: u64, to: u64, kind: str, text: str) -> Ref {
+    let entry: Option<u64> = .None
+    let name: Option<str> = .None
+    if function_holding(image.bytes, image.pe, image.names, from) is .Some((span, _)) {
+        entry = .Some(span.start)
+        name = .Some(target_name(image.bytes, image.pe, image.names, span.start))
+    }
+    Ref { from_rva: from, to_rva: to, kind: kind.clone(), function_rva: entry, function: name, text: text.clone() }
+}
+
+/// Confirms candidates by stepping from the start of the piece each is in, so a value inside
+/// another instruction does not count. Code without a table entry has no certain start, and there
+/// the bytes before the value decide when stepping fails.
+priv fn confirm(image: view Image, code: [u8], base: u64, found: [Candidate], limit: u64, mut out: Vec<Ref>) -> bool {
+    let at: u64 = 0
+    let piece: Span = Span { start: 0, end: 0 }
+    let known: bool = false
+    for c in found {
+        let rva: u64 = base + c.at
+        if rva < piece.start || rva >= piece.end {
+            known = true
+            if piece_before(image.bytes, image.pe, rva) is .Some(p) {
+                piece = p
+                known = rva < p.end
+            }
+            if !known || piece.end == 0 {
+                known = false
+                piece = gap_at(image.bytes, image.pe, rva) ?? Span { start: rva, end: rva + 1 }
+            }
+            at = std.num.max(piece.start, base) - base
+        }
+        while at < c.at {
+            let len: u64 = std.num.max((binfmt.decode_instruction(code, at)).len, 1)
+            if at + len > c.at { break }
+            at += len
+        }
+        let start: u64 = at
+        let i = decode(code, start, base + start)
+        let hit: Option<str> = if i.next() == rva + 4 + c.tail { kind_of(i, c.target) } else { .None }
+        if hit is .None && !known {
+            // Take the longest instruction that ends here: a shorter one leaves out a prefix.
+            for back in 1..12u64 {
+                if back > c.at { break }
+                let guess = decode(code, c.at - back, rva - back)
+                if guess.next() != rva + 4 + c.tail { continue }
+                if kind_of(guess, c.target) is .Some(kind) { hit = .Some(kind); i = move guess }
+            }
+        }
+        if hit is .Some(kind) {
+            if out.len() >= limit { return true }
+            out.push(ref_from(image, i.rva, c.target, kind, i.text(0)))
+        }
+    }
+    false
+}
+
+/// References to a code address from its own function that the scan does not see: short branches,
+/// and the cases of a switch.
+priv fn local_refs(image: view Image, target: u64, mut out: Vec<Ref>) {
+    let .Some((span, _)) = function_holding(image.bytes, image.pe, image.names, target) else { return }
+    let .Some(body) = read_body(image.bytes, image.pe, span) else { return }
+    for i in body.insns {
+        if i.len == 2 {
+            if kind_of(i, target) is .Some(kind) { out.push(ref_from(image, i.rva, target, kind, i.text(0))) }
+        }
+        if i.flow is .JumpIndirect && i.a is .Reg { .. } && body.cases.contains(target) {
+            out.push(ref_from(image, i.rva, target, "switch", i.text(0)))
+        }
+    }
+}
+
+/// Pointers to the targets, from the relocation table: the loader must know every absolute
+/// address, so none is missed. An image that cannot move has no table, and its data is searched.
+priv fn pointers(image: view Image, targets: [u64], limit: u64, mut out: Vec<Ref>) -> bool {
+    let bytes = image.bytes
+    let base: u64 = image.pe.header.image_base
+    if directory(bytes, image.pe, DIR_RELOCATIONS) is .Some(dir) {
+        let block: u64 = dir.start
+        while block + 8 <= dir.end {
+            let page: u64 = u32_at(bytes, image.pe, block) ?? break
+            let size: u64 = u32_at(bytes, image.pe, block + 4) ?? break
+            let table: u64 = offset_of(image.pe, block + 8) ?? break
+            if size < 8 { break }
+            for k in 0..(size - 8) / 2 {
+                let .Some(entry) = binfmt.u16_le(bytes, table + k * 2) else { break }
+                // Type 10 is a 64-bit address.
+                if (entry >> 12) != 10 { continue }
+                let from: u64 = page + (entry & 0xFFF).to_u64()
+                let .Some(value) = u64_at(bytes, image.pe, from) else { continue }
+                if value < base || !holds(targets, value - base) { continue }
+                if out.len() >= limit { return true }
+                out.push(pointer_ref(image, from, value - base))
+            }
+            block += size
+        }
+        return false
+    }
+    for s in image.pe.sections {
+        if s.executable() { continue }
+        let .Some(data) = binfmt.span(bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        for k in 0..data.len() / 8 {
+            let value: u64 = binfmt.u64_le(data, k * 8) ?? break
+            if value < base || !holds(targets, value - base) { continue }
+            if out.len() >= limit { return true }
+            out.push(pointer_ref(image, s.virtual_address.to_u64() + k * 8, value - base))
+        }
+    }
+    false
+}
+
+priv fn pointer_ref(image: view Image, from: u64, to: u64) -> Ref {
+    if is_code(image.pe, from) { return ref_from(image, from, to, "address", "") }
+    Ref { from_rva: from, to_rva: to, kind: "pointer", function_rva: .None, function: .None, text: "" }
+}
+
+/// The references to any of `wanted`, in address order.
+pub fn references(image: view Image, wanted: [u64], limit: u64) -> RefList {
+    let targets: Vec<u64> = wanted.to_vec()
+    targets.sort()
+    targets.dedup()
+    let refs: Vec<Ref> = []
+    let more: bool = false
+    let filter: Vec<u64> = filter_of(targets)
+    for s in image.pe.sections {
+        if !s.executable() || more { continue }
+        let .Some(code) = binfmt.span(image.bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        let base: u64 = s.virtual_address.to_u64()
+        let found: Vec<Candidate> = candidates(code, base, filter, targets)
+        more = confirm(image, code, base, found, limit, mut refs)
+    }
+    for target in targets { if is_code(image.pe, target) { local_refs(image, target, mut refs) } }
+    if pointers(image, targets, limit + targets.len(), mut refs) { more = true }
+    refs.sort_by { a, b => a.from_rva.cmp(b.from_rva) }
+    if refs.len() > limit { refs.truncate(limit); more = true }
+    RefList { refs, more }
+}
+
+pub fn locate(image: view Image, rva: u64) -> Place {
+    let out: Place = Place {
+        rva, section: .None, function: .None, function_rva: .None, function_end_rva: .None, bounds: .None
+        import: image.names.slots.get_cloned(rva), text: .None
+    }
+    if rva > 0xFFFF_FFFF { return out }
+    if binfmt.section_for_rva(image.pe, rva.to_u32()) is .Some(s) { out.section = .Some(s.name()) }
+    if function_holding(image.bytes, image.pe, image.names, rva) is .Some((span, bounds)) {
+        out.function = .Some(target_name(image.bytes, image.pe, image.names, span.start))
+        out.function_rva = .Some(span.start)
+        out.function_end_rva = .Some(span.end)
+        out.bounds = .Some(bounds)
+    } else { out.text = string_at(image.bytes, image.pe, rva) }
+    out
+}
+
+/// What a function calls, or leaves to: other functions, and the slots of imports.
+priv fn callees_of(image: view Image, rva: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some((span, _)) = function_holding(image.bytes, image.pe, image.names, rva) else { return out }
+    let .Some(body) = read_body(image.bytes, image.pe, span) else { return out }
+    for i in body.insns {
+        match i.flow {
+            .Call { target } => out.push(target),
+            .Jump { target } | .Branch { target } => if target < span.start || target >= span.end { out.push(target) },
+            .CallIndirect | .JumpIndirect => if i.a is .Mem(m) {
+                if i.address(m) is .Some(slot) { if image.names.slots.contains(slot) { out.push(slot) } }
+            },
+            _ => {},
+        }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// The functions that call any of `level`, as `(caller, callee)`.
+priv fn callers_of(image: view Image, level: [u64], mut more: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let found = references(image, level, GRAPH_REFS)
+    if found.more { more = true }
+    for r in found.refs {
+        if r.kind != "call" && r.kind != "jump" { continue }
+        if r.function_rva is .Some(from) { if from != r.to_rva { out.push((from, r.to_rva)) } }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out.dedup()
+    out
+}
+
+/// Calls to or from `start`, level by level. Each level of callers is one scan of the code,
+/// however many functions are in it. Stops at `goal`, if one is given.
+pub fn call_graph(image: view Image, start: u64, callers: bool, depth: u64, limit: u64, goal: Option<u64>) -> Graph {
+    let nodes: Vec<Node> = []
+    let edges: Vec<Edge> = []
+    let seen: Set<u64> = Set.new()
+    let truncated: bool = false
+    let _ = seen.insert(start)
+    nodes.push(node_of(image, start, 0, .None))
+    let level: Vec<u64> = []
+    level.push(start)
+    let found: bool = goal == .Some(start)
+    for d in 1..depth + 1 {
+        if found || truncated || level.len() == 0 { break }
+        let steps: Vec<(u64, u64)> = []
+        if callers { steps = callers_of(image, level, mut truncated) } else {
+            for from in level { for to in callees_of(image, from) { if to != from { steps.push((from, to)) } } }
+        }
+        let next: Vec<u64> = []
+        for (from, to) in steps {
+            let (near, far): (u64, u64) = if callers { (to, from) } else { (from, to) }
+            if !seen.contains(far) {
+                if nodes.len() >= limit { truncated = true; continue }
+                let _ = seen.insert(far)
+                nodes.push(node_of(image, far, d, .Some(near)))
+                if !image.names.slots.contains(far) { next.push(far) }
+                if goal == .Some(far) { found = true }
+            }
+            edges.push(Edge { from_rva: from, to_rva: to })
+        }
+        level = move next
+    }
+    Graph { nodes, edges, found, truncated }
+}
+
+priv fn node_of(image: view Image, rva: u64, depth: u64, parent: Option<u64>) -> Node {
+    if image.names.slots.get_cloned(rva) is .Some(name) { return Node { rva, name, depth, parent, is_import: true } }
+    Node { rva, name: target_name(image.bytes, image.pe, image.names, rva), depth, parent, is_import: false }
+}
+
+/// Exports, imports and strings that contain `query`, ignoring ASCII case. The tables' own copies
+/// of the names are left out: no code refers to them.
+pub fn matches(image: view Image, exported: [Export], imported: [ImportDll], query: str, limit: u64) -> Vec<Match> {
+    let out: Vec<Match> = []
+    let want: str = std.text.ascii_lower_str(query)
+    let listed: Set<str> = Set.new()
+    for e in exported {
+        if out.len() >= limit { return out }
+        if std.text.ascii_lower_str(e.name).contains(want) {
+            let _ = listed.insert(e.name.clone())
+            // A forwarded export has no code here.
+            if e.forwarder is .None { out.push(Match { kind: "export", rva: e.rva, text: e.name.clone() }) }
+        }
+    }
+    for d in imported {
+        for f in d.functions {
+            if out.len() >= limit { return out }
+            if std.text.ascii_lower_str(f.name).contains(want) {
+                let _ = listed.insert(f.name.clone())
+                out.push(Match { kind: "import", rva: f.slot_rva, text: "${d.dll}!${f.name}" })
+            }
+        }
+    }
+    for s in strings(image.bytes, image.pe, 4, query, limit) {
+        if out.len() >= limit { break }
+        if !listed.contains(s.text) { out.push(Match { kind: "string", rva: s.rva, text: s.text.clone() }) }
+    }
+    out
+}

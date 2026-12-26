@@ -21,6 +21,15 @@ entry = "bin/makingrest-agent.exe"
 source = "bundle"
 built = true
 
+# Built by scripts/build-restdecomp.ps1, which pins the Blood compiler it needs.
+[entries.restdecomp]
+version = "0.1.0"
+kind = "file"
+path = "bin/restdecomp.exe"
+entry = "bin/restdecomp.exe"
+source = "bundle"
+built = true
+
 [entries.cheat-engine]
 version = "7.5-mr.1"
 kind = "tree"

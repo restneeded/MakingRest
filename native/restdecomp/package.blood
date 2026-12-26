@@ -1,9 +1,9 @@
-/// `mrscan`: a small native reader for Windows game binaries. It answers one question at a time
+/// `restdecomp`: a small native reader for Windows game binaries. It answers one question at a time
 /// (headers, exports, imports, strings, one function) without building a project first.
 Package {
-    name: "mrscan"
+    name: "restdecomp"
     version: "0.1.0"
-    entry: "mrscan.main"
+    entry: "restdecomp.main"
     toolchain: "0.0.23"
     caps: [.Env, .Fs, .Stdio]
     deps: [Dep { name: "binfmt", source: .Blood }]

@@ -1,6 +1,6 @@
 /// One function, read on demand: its bounds, a listing with names on what it touches, and
 /// pseudocode. Nothing outside the function is analyzed.
-namespace mrscan
+namespace restdecomp
 
 /// The longest function that is listed.
 pub const FUNCTION_CAP: u64 = 262_144
@@ -24,6 +24,24 @@ pub struct Line {
     pub note: Option<str>
 }
 
+@derive(Eq, Show, std.Json)
+pub struct Call {
+    pub from_rva: u64
+    /// The function, or the slot of an import.
+    pub to_rva: u64
+    pub name: str
+    pub is_import: bool
+}
+
+/// The instructions of one function, without the switch tables that follow them.
+pub struct Code {
+    pub insns: Vec<Insn>
+    /// Where the function's switches can go.
+    pub cases: Vec<u64>
+    /// The code in the file.
+    pub code: Span
+}
+
 /// The fields MakingRest reads from a Ghidra export have the same names here.
 @derive(Eq, Show, std.Json)
 pub struct Function {
@@ -42,6 +60,8 @@ pub struct Function {
     pub unresolved_switch: bool
     pub callees: Vec<u64>
     pub callee_names: Vec<str>
+    /// Every call and tail call to a known place, in address order.
+    pub calls: Vec<Call>
     pub strings: Vec<Text>
     pub pseudo_c: str
     pub disassembly: Vec<Line>
@@ -77,7 +97,7 @@ priv fn code_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64, cap: u64) -> Opti
 
 /// Follows a function without a table entry to its end: past every forward branch, up to a
 /// return, a jump away, or the next function in the table.
-priv fn scan_bounds(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<Span> {
+pub fn scan_bounds(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<Span> {
     let code = code_at(bytes, pe, rva, FUNCTION_CAP)?
     let limit: u64 = rva + (code.end - code.start)
     if next_function(bytes, pe, rva) is .Some(next) { limit = std.num.min(limit, next) }
@@ -156,18 +176,9 @@ priv fn switch_cases(bytes: [u8], pe: view binfmt.PeFile, tables: [(u64, u8)], s
     out
 }
 
-/// The function that holds `rva`.
-pub fn analyze(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64) -> Function fails { NoFunction } {
-    let bounds: str = "pdata"
-    let span: Span = match function_at(bytes, pe, rva) {
-        .Some(found) => found,
-        .None => {
-            bounds = "scan"
-            let .Some(found) = scan_bounds(bytes, pe, rva) else { fail NoFunction { rva } }
-            found
-        },
-    }
-    let .Some(code) = code_at(bytes, pe, span.start, std.num.min(span.end - span.start, FUNCTION_CAP)) else { fail NoFunction { rva } }
+/// Decodes a function's range.
+pub fn read_body(bytes: [u8], pe: view binfmt.PeFile, span: Span) -> Option<Code> {
+    let code = code_at(bytes, pe, span.start, std.num.min(span.end - span.start, FUNCTION_CAP))?
     let insns: Vec<Insn> = []
     let at: u64 = code.start
     while at < code.end {
@@ -182,7 +193,29 @@ pub fn analyze(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64)
         insns.retain { i => i.rva < first }
     }
     let cases: Vec<u64> = switch_cases(bytes, pe, tables, span)
+    .Some(Code { insns, cases, code })
+}
 
+/// Instructions one after the other from `rva`, without regard to functions.
+pub fn listing(bytes: [u8], pe: view binfmt.PeFile, rva: u64, len: u64, base: u64) -> Vec<Line> fails { NoFunction } {
+    let .Some(code) = code_at(bytes, pe, rva, len) else { fail NoFunction { rva } }
+    let out: Vec<Line> = []
+    let at: u64 = code.start
+    while at < code.end {
+        let i = decode(bytes[..code.end], at, rva + (at - code.start))
+        let next: u64 = std.num.min(at + i.len, code.end)
+        out.push(Line { rva: i.rva, bytes: std.enc.hex_str(bytes[at..next]), text: i.text(base), note: .None })
+        at = next
+    }
+    out
+}
+
+/// The function that holds `rva`. `base` is added to the branch targets in its listing.
+pub fn analyze(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64, base: u64) -> Function fails { NoFunction } {
+    let .Some((span, bounds)) = function_holding(bytes, pe, names, rva) else { fail NoFunction { rva } }
+    let .Some(body) = read_body(bytes, pe, span) else { fail NoFunction { rva } }
+    let Code { insns, cases, code } = move body
+    let calls: Vec<Call> = []
     let callees: Set<u64> = Set.new()
     let callee_names: Set<str> = Set.new()
     let texts: Vec<Text> = []
@@ -197,17 +230,22 @@ pub fn analyze(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64)
                 let name: str = target_name(bytes, pe, names, target)
                 let _ = callees.insert(target)
                 let _ = callee_names.insert(name.clone())
+                calls.push(Call { from_rva: i.rva, to_rva: target, name: name.clone(), is_import: false })
                 note = .Some(name)
             },
             .Jump { target } => if target < span.start || target >= span.end {
                 let name: str = target_name(bytes, pe, names, target)
                 let _ = callees.insert(target)
                 let _ = callee_names.insert(name.clone())
+                calls.push(Call { from_rva: i.rva, to_rva: target, name: name.clone(), is_import: false })
                 note = .Some(name)
             },
             .CallIndirect | .JumpIndirect => {
                 if slot_name(names, i, i.a) is .Some(name) {
                     let _ = callee_names.insert(short_name(name))
+                    if i.a is .Mem(m) {
+                        if i.address(m) is .Some(slot) { calls.push(Call { from_rva: i.rva, to_rva: slot, name: name.clone(), is_import: true }) }
+                    }
                     note = .Some(name)
                 } else if is_switch(bytes, code.start + (i.rva - span.start), i) {
                     indirect = true
@@ -232,7 +270,7 @@ pub fn analyze(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64)
             },
         }
         let from: u64 = code.start + (i.rva - span.start)
-        lines.push(Line { rva: i.rva, bytes: std.enc.hex_str(bytes[from..from + i.len]), text: i.text(), note })
+        lines.push(Line { rva: i.rva, bytes: std.enc.hex_str(bytes[from..from + i.len]), text: i.text(base), note })
     }
 
     let called: Vec<u64> = callees.items()
@@ -249,6 +287,7 @@ pub fn analyze(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64)
         unresolved_switch: indirect && cases.len() == 0
         callees: called
         callee_names: called_names
+        calls
         strings: texts
         pseudo_c: pseudocode(bytes, pe, names, insns, lines, cases, span)
         disassembly: lines

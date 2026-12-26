@@ -1,6 +1,7 @@
-//! Locating the bundled direct-analysis tools: Ghidra headless, the JDK it runs on,
-//! dnSpyEx console, and Detect It Easy. A `[re] ghidra` folder in config wins
-//! over detection; everything else comes from the installed payload.
+//! Locating the bundled direct-analysis tools: RestDecomp, Ghidra headless, the JDK it runs
+//! on, dnSpyEx console, and Detect It Easy. A `[re] ghidra` folder in config wins
+//! over detection; everything else comes from the installed payload. `MAKINGREST_RESTDECOMP`
+//! names a RestDecomp built from source instead, for development and tests.
 
 use makingrest_static::GhidraTool;
 use serde_json::{Value, json};
@@ -10,6 +11,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AnalysisTools {
     pub payload_dir: Option<PathBuf>,
+    pub restdecomp: Option<PathBuf>,
     pub ghidra: Option<PathBuf>,
     pub java_home: Option<PathBuf>,
     pub dnspy: Option<PathBuf>,
@@ -63,6 +65,14 @@ impl AnalysisTools {
                     .is_file()
             })
         });
+        let restdecomp = std::env::var_os("MAKINGREST_RESTDECOMP")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(|| {
+                payload
+                    .as_ref()
+                    .and_then(|p| payload_entry(p, "restdecomp", false))
+            });
         let ghidra = ghidra_override
             .map(Path::to_path_buf)
             .filter(|dir| is_ghidra(dir))
@@ -83,6 +93,7 @@ impl AnalysisTools {
             .and_then(|p| payload_entry(p, "detect-it-easy", false));
         Self {
             payload_dir,
+            restdecomp,
             ghidra,
             java_home,
             dnspy,
@@ -110,6 +121,7 @@ impl AnalysisTools {
                 .unwrap_or(Value::Null)
         };
         json!({
+            "restdecomp": path(&self.restdecomp),
             "ghidra": path(&self.ghidra),
             "jdk": path(&self.java_home),
             "dnspy": path(&self.dnspy),
@@ -146,7 +158,7 @@ mod tests {
     fn summary_names_every_direct_tool() {
         let tools = AnalysisTools::default();
         let v = tools.summary();
-        for key in ["ghidra", "jdk", "dnspy", "die"] {
+        for key in ["restdecomp", "ghidra", "jdk", "dnspy", "die"] {
             assert!(v.get(key).is_some(), "{key}: {v}");
         }
         // Retired from the payload, so it must not be advertised as a missing backend.

@@ -1,6 +1,6 @@
-/// Tests on an image built here, so they need no game. `live_mrscan.rs` in `makingrest-static`
-/// compares real binaries with Capstone.
-namespace mrscan
+/// Tests on an image built here, so they need no game. `live_restdecomp.rs` in `makingrest-static`
+/// compares real binaries with Capstone, and every vector opcode.
+namespace restdecomp
 
 priv const TEXT: u64 = 0x1000
 priv const DATA: u64 = 0x2000
@@ -125,13 +125,13 @@ priv fn sample() -> Vec<u8> {
 
 priv fn analyzed(image: [u8], rva: u64) -> Function fails { BadImage, NoFunction } {
     let pe = open_image(image)?
-    analyze(image, pe, names_of(exports(image, pe), imports(image, pe)), rva)?
+    analyze(image, pe, names_of(exports(image, pe), imports(image, pe)), rva, 0)?
 }
 
 priv fn one(bytes: [u8]) -> str {
     let i = decode(bytes, 0, 0x1000)
     if i.len != bytes.len() { return "length ${i.len}" }
-    i.text()
+    i.text(0)
 }
 
 test "headers and sections are read" {
@@ -177,14 +177,14 @@ test "the import names agree with binfmt" {
 test "strings are found in both encodings and filtered" {
     let image = sample()
     let pe = open_image(image)?
-    let all = strings(image, pe, 5, "")
+    let all = strings(image, pe, 5, "", 1000)
     assert all.contains(Text { rva: 0x2100, text: "hello engine", utf16: false })
     assert all.contains(Text { rva: 0x2120, text: "wide!", utf16: true })
     // Tabs and line breaks are part of the text, so it starts where code points.
     assert all.contains(Text { rva: 0x2140, text: "\t%d - %d\n", utf16: false })
     assert string_at(image, pe, 0x2140) == .Some("\t%d - %d\n")
     assert string_at(image, pe, 0x2120) == .Some("wide!")
-    let some = strings(image, pe, 5, "ENGINE")
+    let some = strings(image, pe, 5, "ENGINE", 1000)
     assert some == [Text { rva: 0x2100, text: "hello engine", utf16: false }]
 }
 
@@ -246,7 +246,7 @@ test "an address without code is refused" {
     let pe = open_image(image)?
     let names = names_of([], [])
     for rva in [0u64, 0x2100, 0x9000, 0x1_0000_1000] {
-        assert (try analyze(image, pe, names, rva)).is_err()
+        assert (try analyze(image, pe, names, rva, 0)).is_err()
     }
 }
 
@@ -264,15 +264,19 @@ priv fn read_all(image: [u8]) -> u64 {
     let exported = exports(image, pe)
     let imported = imports(image, pe)
     let names = names_of(exported, imported)
-    let total: u64 = exported.len() + imported.len() + strings(image, pe, 5, "").len()
+    let total: u64 = exported.len() + imported.len() + strings(image, pe, 5, "", 1000).len()
     for rva in [0x1000u64, 0x101E, 0x1040, 0x1060, 0x1080] {
-        if (try analyze(image, pe, names, rva)).ok() is .Some(f) { total += f.instruction_count }
+        if (try analyze(image, pe, names, rva, 0)).ok() is .Some(f) { total += f.instruction_count }
     }
-    total
+    let whole: Image = Image { bytes: image, pe, names }
+    total += references(whole, [0x1000, 0x101C, 0x1040, 0x1093, 0x2100, 0x2200, 0x2460], 1000).refs.len()
+    for callers in [true, false] { total += call_graph(whole, 0x1100, callers, 4, 100, .Some(0x2460)).nodes.len() }
+    for rva in [0u64, 0x1049, 0x1135, 0x2100, 0xFFFF_FFFF] { if locate(whole, rva).function is .Some(_) { total += 1 } }
+    total + matches(whole, exported, imported, "e", 100).len()
 }
 
 test "a file cut off anywhere is read without a trap" {
-    let image = sample()
+    let image = linked()
     let whole: u64 = read_all(image)
     assert whole > 20
     let cut: u64 = 0
@@ -284,7 +288,7 @@ test "a file cut off anywhere is read without a trap" {
 
 test "a damaged file is read without a trap" (seed: u64) {
     let state: u64 = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(0x2545_F491_4F6C_DD1D)
-    let clean = sample()
+    let clean = linked()
     for _ in 0..150u64 {
         let image = clean.clone()
         for _ in 0..12u64 {
@@ -293,6 +297,130 @@ test "a damaged file is read without a trap" (seed: u64) {
         }
         assert read_all(image) < 10_000_000
     }
+}
+
+/// `sample` with references of every kind to it, from code with and without a table entry and from
+/// data that the relocation table lists.
+priv fn linked() -> Vec<u8> {
+    let image: Vec<u8> = sample()
+    put(mut image, 0x1100, [
+        0xE8, 0x3B, 0xFF, 0xFF, 0xFF,                    // call 0x1040
+        0x48, 0x8D, 0x05, 0xF4, 0x0F, 0, 0,              // lea rax, [rip + 0xff4] (0x2100)
+        0x83, 0x3D, 0xED, 0x10, 0, 0, 5,                 // cmp dword ptr [rip + 0x10ed], 5 (0x2200)
+        0xC7, 0x05, 0xE3, 0x10, 0, 0, 0x00, 0x21, 0, 0,  // mov dword ptr [rip + 0x10e3], 0x2100 (0x2200)
+        0x48, 0x8B, 0x0D, 0x3C, 0x13, 0, 0,              // mov rcx, [rip + 0x133c] (0x2460)
+        0xB8, 0x17, 0xFF, 0xFF, 0xFF,                    // mov eax, 0xffffff17, which as a branch would reach 0x1040
+        0xE9, 0xD2, 0xFE, 0xFF, 0xFF,                    // jmp 0x1000
+    ])
+    // Two functions without table entries: a stub for Sleep, and one that reads a global.
+    put(mut image, 0x112E, [0xCC, 0xCC])
+    put(mut image, 0x1130, [0xFF, 0x25, 0x2A, 0x13, 0, 0])
+    put(mut image, 0x1136, [0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC])
+    put(mut image, 0x1140, [0x8B, 0x05, 0xBA, 0x10, 0, 0, 0xC3])
+    put_words(mut image, 0x3024, [0x1100, 0x112E, 0x2200])
+    image.put_u32_le(0x98 + 112 + 3 * 8 + 4, 48)
+    // Pointers to a function and to a string.
+    put_words(mut image, 0x2700, [0x8000_1040, 1, 0x8000_2100, 1])
+    put_words(mut image, 0x2600, [0x2000, 12, 0xA708_A700])
+    image.put_u32_le(0x98 + 112 + 5 * 8, 0x2600)
+    image.put_u32_le(0x98 + 112 + 5 * 8 + 4, 12)
+    image
+}
+
+/// `from kind function` for each reference to `rva`.
+priv fn refs_to(image: [u8], rva: u64) -> str fails { BadImage } {
+    let pe = open_image(image)?
+    let names = names_of(exports(image, pe), imports(image, pe))
+    let out: str = ""
+    for r in references(Image { bytes: image, pe, names }, [rva], 100).refs {
+        assert r.to_rva == rva
+        out.push("${std.text.fmt_hex_u64(r.from_rva, 1)} ${r.kind} ${r.function ?? "-"}\n")
+    }
+    out
+}
+
+test "every kind of reference is found, and a value inside another instruction is not one" {
+    let image = linked()
+    assert refs_to(image, 0x1040)? == "1100 call sub_1100\n2700 pointer -\n"
+    assert refs_to(image, 0x1000)? == "1129 jump sub_1100\n"
+    assert refs_to(image, 0x2100)? == "1004 address Open\n1105 address sub_1100\n2708 pointer -\n"
+    assert refs_to(image, 0x2200)? == "110c read sub_1100\n1113 write sub_1100\n1140 read sub_1140\n"
+    assert refs_to(image, 0x2460)? == "100b call Open\n111d read sub_1100\n1130 jump Sleep\n"
+}
+
+test "an address inside a function has its branches and switches as references" {
+    let image = linked()
+    assert refs_to(image, 0x101C)? == "1013 branch Open\n"
+    assert refs_to(image, 0x1095)? == "1091 switch sub_1080\n"
+}
+
+test "pointers are found without a relocation table" {
+    let image = linked()
+    image.put_u32_le(0x98 + 112 + 5 * 8, 0)
+    assert refs_to(image, 0x1040)? == "1100 call sub_1100\n2700 pointer -\n"
+}
+
+test "references stop at the limit and say so" {
+    let image = linked()
+    let pe = open_image(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of([], []) }
+    let some = references(whole, [0x2100, 0x2200], 2)
+    assert some.more && some.refs.len() == 2 && some.refs[0].from_rva == 0x1004
+    let all = references(whole, [0x2200, 0x2100, 0x2200], 6)
+    assert !all.more && all.refs.len() == 6
+}
+
+test "any address in a function finds it, with or without a table entry" {
+    let image = linked()
+    let pe = open_image(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let chained = locate(whole, 0x1020)
+    assert chained.function_rva == .Some(0x1000) && chained.bounds == .Some("pdata")
+    let leaf = locate(whole, 0x1145)
+    assert leaf.function_rva == .Some(0x1140) && leaf.function_end_rva == .Some(0x1147) && leaf.bounds == .Some("scan")
+    let slot = locate(whole, 0x2460)
+    assert slot.import == .Some("KERNEL32.dll!Sleep") && slot.function is .None
+    let text = locate(whole, 0x2100)
+    assert text.text == .Some("hello engine") && text.section == .Some(".rdata")
+}
+
+test "a call graph goes both ways, and stops at its goal" {
+    let image = linked()
+    let pe = open_image(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let up = call_graph(whole, 0x1040, true, 4, 100, .None)
+    assert up.nodes.len() == 2 && up.nodes[1].rva == 0x1100 && !up.truncated
+    assert up.edges == [Edge { from_rva: 0x1100, to_rva: 0x1040 }]
+    let down = call_graph(whole, 0x1100, false, 4, 100, .Some(0x2460))
+    assert down.found
+    let last = down.nodes[down.nodes.len() - 1]
+    assert last.rva == 0x2460 && last.is_import && last.depth == 2 && last.parent == .Some(0x1000)
+    assert !call_graph(whole, 0x1100, false, 1, 100, .Some(0x2460)).found
+    assert call_graph(whole, 0x1100, false, 1, 2, .None).truncated
+}
+
+test "a search finds names and strings" {
+    let image = linked()
+    let pe = open_image(image)?
+    let exported = exports(image, pe)
+    let imported = imports(image, pe)
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exported, imported) }
+    assert matches(whole, exported, imported, "SLEEP", 10) == [Match { kind: "import", rva: 0x2460, text: "KERNEL32.dll!Sleep" }]
+    assert matches(whole, exported, imported, "hello", 10) == [Match { kind: "string", rva: 0x2100, text: "hello engine" }]
+    // A forwarded export has no code here to refer to.
+    assert matches(whole, exported, imported, "sent", 10).len() == 0
+}
+
+test "AVX, BMI and later SSE instructions decode" {
+    assert one([0xC5, 0xFA, 0x10, 0x41, 0x04]) == "vmovss xmm0, dword ptr [rcx + 4]"
+    assert one([0xC5, 0xF4, 0x58, 0xC2]) == "vaddps ymm0, ymm1, ymm2"
+    assert one([0xC4, 0xE2, 0x71, 0xA9, 0xC2]) == "vfmadd213ss xmm0, xmm1, xmm2"
+    assert one([0xC5, 0xF8, 0x77]) == "vzeroupper"
+    assert one([0xC4, 0xE2, 0xF9, 0xF7, 0xC1]) == "shlx rax, rcx, rax"
+    assert one([0xC4, 0xE2, 0x78, 0xF2, 0xC1]) == "andn eax, eax, ecx"
+    assert one([0x66, 0x0F, 0x38, 0x00, 0xC1]) == "pshufb xmm0, xmm1"
+    assert one([0x66, 0x0F, 0x3A, 0x0B, 0xC1, 9]) == "roundsd xmm0, xmm1, 9"
+    assert one([0xF0, 0x48, 0x0F, 0xC7, 0x0F]) == "lock cmpxchg16b xmmword ptr [rdi]"
 }
 
 test "integer instructions decode" {
@@ -316,9 +444,10 @@ test "SSE instructions decode" {
 }
 
 test "what is not decoded keeps its length and says so" {
-    let vex: [u8; 5] = [0xC5, 0xF8, 0x28, 0xC1, 0xC3]
-    let i = decode(vex, 0, 0)
-    assert !i.known && i.len == 4 && i.text() == "(unknown)"
+    // vmovdqu64 zmm0, zmm1
+    let wide: [u8; 7] = [0x62, 0xF1, 0xFE, 0x48, 0x6F, 0xC1, 0xC3]
+    let i = decode(wide, 0, 0)
+    assert !i.known && i.len == 6 && i.text(0) == "(unknown)"
     let short = decode([0x48, 0x8D, 0x0D, 0xF5], 0, 0)
     assert !short.known && short.len == 1
 }

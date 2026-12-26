@@ -1,16 +1,19 @@
-//! Direct binary analysis on bundled tools: local PE inspection, Ghidra headless for
-//! native decompilation and call graphs, capstone for assembly and patterns, dnSpyEx for
-//! managed types/C#/IL, and Detect It Easy for non-PE summaries.
+//! Direct binary analysis on bundled tools: RestDecomp for x64 tables, strings, assembly,
+//! references and call graphs, Ghidra headless for typed pseudocode and for what RestDecomp
+//! does not read, local PE inspection and capstone patterns, dnSpyEx for managed types/C#/IL,
+//! and Detect It Easy for non-PE summaries.
 //!
 //! The `Analysis` trait keeps the tool routing injectable: the tests and the offline
 //! eval supply a deterministic fake engine, while runs use `DirectAnalysis`.
 
 use crate::backends::AnalysisTools;
 use crate::dotnet::DotnetAnalysis;
+use crate::native::{self, Native};
 use crate::probe::{self};
 use crate::{AnalysisCounters, ReConfig};
 use makingrest_static::ghidra::{GhidraCounters, GhidraIndex, GhidraSession, XrefRow};
 use makingrest_static::pe::{LIST_CAP, PeSection};
+use makingrest_static::restdecomp::{RestDecomp, RestDecompError};
 use makingrest_static::{
     self, PeFile, direct_call_xrefs, disasm, find_all, parse_pattern, rip_relative_xrefs, run_die,
 };
@@ -20,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 /// A decompile request after the router has parsed its arguments.
 #[derive(Debug, Clone)]
@@ -139,6 +143,15 @@ fn symbol_rva(pe: &PeFile, name: &str, index: Option<&GhidraIndex>) -> Option<u6
         .map(|e| e.rva as u64)
         .or_else(|| index.and_then(|i| i.by_name(name)).map(|f| f.entry_rva))
         .or_else(|| index.and_then(|i| unqualified_rva(i, name)))
+        .or_else(|| placeholder_rva(pe, name))
+}
+
+/// The address in `sub_12a40`, which is what a function without a name is called here.
+fn placeholder_rva(pe: &PeFile, name: &str) -> Option<u64> {
+    let rva = u64::from_str_radix(name.strip_prefix("sub_")?, 16).ok()?;
+    pe.section_of(rva)
+        .is_some_and(section_executable)
+        .then_some(rva)
 }
 
 /// The one method called `name` in any class: the index holds `Class::method`.
@@ -949,11 +962,28 @@ fn index_suggestions(
         .collect()
 }
 
+/// Functions found by a search, and whether Ghidra's names were among those searched.
+struct NativeProcedures {
+    rows: Vec<Value>,
+    indexed: bool,
+}
+
+const UNTYPED_NOTE: &str = "this is RestDecomp's untyped pseudocode: variables are registers and stack slots, and there are no inferred types or signatures. view=assembly has names and strings beside each instruction";
+
+/// Longest a RestDecomp call may take. The largest games need under a second.
+const RESTDECOMP_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn restdecomp_of(tools: &AnalysisTools) -> Option<RestDecomp> {
+    let exe = tools.restdecomp.clone()?;
+    Some(RestDecomp::new(exe, RESTDECOMP_TIMEOUT))
+}
+
 /// The bundled-tool analysis engine used by runs.
 #[derive(Debug)]
 pub struct DirectAnalysis {
     tools: AnalysisTools,
     local: LocalAnalysis,
+    restdecomp: Option<RestDecomp>,
     ghidra: Option<GhidraAnalysis>,
     dotnet: DotnetAnalysis,
     counters: Mutex<AnalysisCounters>,
@@ -981,6 +1011,7 @@ impl DirectAnalysis {
             cfg.call_timeout,
         );
         Self {
+            restdecomp: restdecomp_of(&tools),
             tools,
             local,
             ghidra,
@@ -998,6 +1029,7 @@ impl DirectAnalysis {
             die: tools.die.clone(),
         };
         Self {
+            restdecomp: restdecomp_of(&tools),
             tools,
             local,
             ghidra,
@@ -1016,6 +1048,18 @@ impl DirectAnalysis {
 
     pub fn ghidra(&self) -> Option<&GhidraAnalysis> {
         self.ghidra.as_ref()
+    }
+
+    /// RestDecomp for `path`, when it is installed and reads this kind of file.
+    fn native<'a>(
+        &'a self,
+        path: &'a Path,
+        pe: &'a PeFile,
+        index: Option<&'a GhidraIndex>,
+        cancel: &'a dyn Fn() -> bool,
+    ) -> Option<Native<'a>> {
+        let tool = self.restdecomp.as_ref()?;
+        native::is_readable(pe).then(|| Native::new(tool, path, pe, index, cancel))
     }
 
     fn ghidra_required(&self) -> Result<&GhidraAnalysis, String> {
@@ -1063,6 +1107,36 @@ impl DirectAnalysis {
                 cancel,
             ),
             other => Err(format!("unknown managed view `{other}`")),
+        }
+    }
+
+    /// The tables and strings RestDecomp reads. None leaves the view to the local parser.
+    fn native_view(
+        &self,
+        path: &Path,
+        view: &str,
+        filter: Option<&str>,
+        limit: Option<usize>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<Value>, String> {
+        if self.restdecomp.is_none() || !matches!(view, "strings" | "imports" | "exports") {
+            return Ok(None);
+        }
+        let Ok(pe) = PeFile::open(path) else {
+            return Ok(None);
+        };
+        let Some(native) = self.native(path, &pe, None, cancel) else {
+            return Ok(None);
+        };
+        let answer = match view {
+            "strings" => native.strings(filter, limit.unwrap_or(400)),
+            "imports" => native.imports(filter, limit.unwrap_or(LIST_CAP)).map(Some),
+            _ => native.exports(filter, limit.unwrap_or(LIST_CAP)).map(Some),
+        };
+        match answer {
+            Ok(value) => Ok(value),
+            Err(RestDecompError::Cancelled) => check_cancel(&|| true).map(|()| None),
+            Err(_) => Ok(None),
         }
     }
 
@@ -1114,6 +1188,30 @@ impl DirectAnalysis {
         Ok(json!({"symbols": hits, "count": hits.len()}))
     }
 
+    /// Functions RestDecomp finds for `query`. None when it found none or cannot be used.
+    fn native_procedures(
+        &self,
+        path: &Path,
+        pe: &PeFile,
+        query: &str,
+        limit: usize,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<NativeProcedures>, String> {
+        let index = self.ghidra.as_ref().and_then(|g| g.cached_index(path));
+        let Some(native) = self.native(path, pe, index.as_ref(), cancel) else {
+            return Ok(None);
+        };
+        match native.procedures(query, limit) {
+            Ok(rows) if rows.is_empty() && self.ghidra.is_some() => Ok(None),
+            Ok(rows) => Ok(Some(NativeProcedures {
+                rows,
+                indexed: index.is_some(),
+            })),
+            Err(RestDecompError::Cancelled) => check_cancel(&|| true).map(|()| None),
+            Err(_) => Ok(None),
+        }
+    }
+
     fn procedures_search(
         &self,
         path: &Path,
@@ -1135,6 +1233,11 @@ impl DirectAnalysis {
         if let Ok(pe) = PeFile::open(path) {
             if pe.is_dotnet() {
                 // Managed target handled above.
+            } else if let Some(found) = self.native_procedures(path, &pe, query, limit, cancel)? {
+                if self.ghidra.is_some() && !found.indexed {
+                    notes.push("names Ghidra would recover are not included: this file is not indexed yet. The first re_decompile view=pseudocode indexes it".into());
+                }
+                rows.extend(found.rows);
             } else if let Some(ghidra) = &self.ghidra {
                 match ghidra.index_with_cancel(path, cancel) {
                     Ok(index) => rows.extend(index_suggestions(
@@ -1186,17 +1289,43 @@ impl DirectAnalysis {
             match resolve_target_rva(pe, &req.path, function, index.as_ref()) {
                 Ok(rva) => rva,
                 Err(_) => {
-                    if index.is_none()
-                        && let Some(ghidra) = &self.ghidra
-                    {
-                        index = Some(ghidra.index_with_cancel(&req.path, cancel)?);
+                    let import = self
+                        .native(&req.path, pe, None, cancel)
+                        .and_then(|native| native.symbol(function));
+                    if let Some(slot) = import {
+                        slot
+                    } else {
+                        if index.is_none()
+                            && let Some(ghidra) = &self.ghidra
+                        {
+                            index = Some(ghidra.index_with_cancel(&req.path, cancel)?);
+                        }
+                        resolve_target_rva(pe, &req.path, function, index.as_ref())?
                     }
-                    resolve_target_rva(pe, &req.path, function, index.as_ref())?
                 }
             }
         } else {
             return Err("re_decompile needs `address` or `function`".into());
         };
+        let cap = req.limit.unwrap_or(200).clamp(1, 2000);
+        let native = self.native(&req.path, pe, index.as_ref(), cancel);
+        if let Some(native) = &native {
+            let answer = match req.view.as_str() {
+                "assembly" => Some(native.assembly(rva, cap)),
+                "callers" => Some(native.callers(rva, cap)),
+                "callees" => Some(native.callees(rva, cap)),
+                "pseudocode" if self.ghidra.is_none() => Some(native.pseudocode(rva, UNTYPED_NOTE)),
+                _ => None,
+            };
+            match answer {
+                Some(Ok(value)) => return Ok(value),
+                Some(Err(RestDecompError::NoCode)) => return Err(decompile_miss(pe, rva)),
+                Some(Err(RestDecompError::Cancelled)) => check_cancel(&|| true)?,
+                // The tools below still give some answer.
+                Some(Err(RestDecompError::Failed(_))) | None => {}
+            }
+        }
+        drop(native);
         let known_index: Option<GhidraIndex> =
             if req.view == "pseudocode" || req.view == "callers" || req.view == "callees" {
                 match &self.ghidra {
@@ -1223,7 +1352,6 @@ impl DirectAnalysis {
             })
             .unwrap_or_else(|| format!("sub_{rva:x}"));
         let va = pe.image_base + rva;
-        let cap = req.limit.unwrap_or(200).clamp(1, 2000);
         match req.view.as_str() {
             "pseudocode" => {
                 let ghidra = self.ghidra_required()?;
@@ -1437,6 +1565,84 @@ impl DirectAnalysis {
             .containing(rva)
             .map(|f| (f.entry_rva, f.name.clone()))
             .unwrap_or_else(|| (rva, format!("sub_{rva:x}"))))
+    }
+
+    /// The address of a trace's `start` or `goal`, without starting an analysis.
+    fn native_target(
+        &self,
+        native: &Native,
+        pe: &PeFile,
+        path: &Path,
+        index: Option<&GhidraIndex>,
+        text: &str,
+    ) -> Result<u64, String> {
+        resolve_target_rva(pe, path, text, index).or_else(|e| native.symbol(text.trim()).ok_or(e))
+    }
+
+    /// A trace by RestDecomp. None leaves it to Ghidra: RestDecomp does not read the file, or a
+    /// name may be one that only Ghidra knows.
+    fn native_trace(
+        &self,
+        pe: &PeFile,
+        req: &TraceRequest,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<Value>, String> {
+        let index = self.ghidra.as_ref().and_then(|g| g.cached_index(&req.path));
+        let Some(native) = self.native(&req.path, pe, index.as_ref(), cancel) else {
+            return Ok(None);
+        };
+        if let Some(direction) = req.direction.as_deref()
+            && direction != "callers"
+            && direction != "callees"
+        {
+            return Err(format!(
+                "unknown direction `{direction}`; use callers or callees"
+            ));
+        }
+        let text = |value: &Option<String>, missing: &str| -> Result<String, String> {
+            let text = value.as_deref().map(str::trim).filter(|t| !t.is_empty());
+            text.map(str::to_string).ok_or_else(|| missing.to_string())
+        };
+        let target =
+            |text: &str| match self.native_target(&native, pe, &req.path, index.as_ref(), text) {
+                Ok(rva) => Ok(Some(rva)),
+                Err(_) if self.ghidra.is_some() && index.is_none() => Ok(None),
+                Err(e) => Err(e),
+            };
+        let answer = match req.mode.as_str() {
+            "feature" => {
+                let query = text(
+                    &req.query,
+                    "re_trace feature needs `query` (a literal name, string, or symbol fragment)",
+                )?;
+                native.feature(&query, req.limit.unwrap_or(100).clamp(1, 1000))
+            }
+            "path" => {
+                let start = text(&req.start, "re_trace path needs `start`")?;
+                let goal = text(&req.goal, "re_trace path needs `goal`")?;
+                let (Some(start), Some(goal)) = (target(&start)?, target(&goal)?) else {
+                    return Ok(None);
+                };
+                native.call_path(start, goal, req)
+            }
+            "call_graph" => {
+                let start = text(
+                    &req.start,
+                    "re_trace call_graph needs `start` (a symbol name or hex address)",
+                )?;
+                let Some(start) = target(&start)? else {
+                    return Ok(None);
+                };
+                native.call_graph(start, req)
+            }
+            _ => return Ok(None),
+        };
+        match answer {
+            Ok(value) => Ok(Some(value)),
+            Err(RestDecompError::Cancelled) => check_cancel(&|| true).map(|()| None),
+            Err(e) if self.ghidra.is_none() => Err(e.to_string()),
+            Err(_) => Ok(None),
+        }
     }
 
     fn adjacency(
@@ -1815,7 +2021,10 @@ impl Analysis for DirectAnalysis {
                 })?;
                 self.inspect_dotnet(&assembly, view, filter, limit, cancel)
             }
-            other => self.local.inspect(path, other, filter, limit),
+            other => match self.native_view(path, other, filter, limit, cancel)? {
+                Some(value) => Ok(value),
+                None => self.local.inspect(path, other, filter, limit),
+            },
         }
     }
 
@@ -1829,9 +2038,13 @@ impl Analysis for DirectAnalysis {
     ) -> Result<Value, String> {
         check_cancel(cancel)?;
         match kind {
-            "strings" => self
-                .local
-                .strings_view(path, Some(query), limit.unwrap_or(200)),
+            "strings" => {
+                let limit = limit.unwrap_or(200);
+                match self.native_view(path, "strings", Some(query), Some(limit), cancel)? {
+                    Some(value) => Ok(value),
+                    None => self.local.strings_view(path, Some(query), limit),
+                }
+            }
             "symbols" => self.symbols_search(path, query, limit.unwrap_or(500), cancel),
             "procedures" => self.procedures_search(path, query, limit.unwrap_or(100), cancel),
             "instructions" => self
@@ -1885,13 +2098,12 @@ impl Analysis for DirectAnalysis {
 
     fn trace(&self, req: &TraceRequest, cancel: &dyn Fn() -> bool) -> Result<Value, String> {
         check_cancel(cancel)?;
+        let pe = PeFile::open(&req.path)
+            .map_err(|e| format!("re_trace reads PE files; {}: {e}", req.path.display()))?;
+        if let Some(value) = self.native_trace(&pe, req, cancel)? {
+            return Ok(value);
+        }
         let ghidra = self.ghidra_required()?;
-        let pe = PeFile::open(&req.path).map_err(|e| {
-            format!(
-                "re_trace reads PE files from the cached Ghidra function index; {}: {e}",
-                req.path.display()
-            )
-        })?;
         let index = ghidra.index_with_cancel(&req.path, cancel)?;
         match req.mode.as_str() {
             "call_graph" => self.trace_call_graph(&pe, &index, req, cancel),

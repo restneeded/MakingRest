@@ -459,7 +459,7 @@ impl ProbeRunner for SystemProbes {
                 );
             }
         };
-        let extras: Vec<String> = ["dnspyex", "detect-it-easy"]
+        let extras: Vec<String> = ["restdecomp", "dnspyex", "detect-it-easy"]
             .iter()
             .filter_map(|id| {
                 self.resolve(id)

@@ -74,7 +74,7 @@ Windows only. **Ctrl+Alt+Backspace stops the run.**
 
 ### Binary analysis
 
-Name the file in the goal. Ghidra, dnSpyEx, and Detect It Easy are bundled. The first decompile of a large file can take many minutes.
+Name the file in the goal. RestDecomp, Ghidra, dnSpyEx, and Detect It Easy are bundled. For x64 files, assembly, callers, call graphs, and searches take under a second. The first decompile to C of a large file can take many minutes.
 
 ## Memory
 

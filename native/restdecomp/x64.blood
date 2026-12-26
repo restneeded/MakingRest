@@ -1,13 +1,15 @@
-/// An x64 instruction decoder for what compilers put in game code: the integer set and SSE/SSE2.
-/// AVX, x87 and the rarer SSE extensions are not named. Those come back with `known: false` and a
-/// length from `binfmt`, so a listing stays in step and never guesses at what a byte means.
+/// An x64 instruction decoder for what compilers put in game code: the integer set, BMI, SSE to
+/// SSE4.2, AVX, AVX2, FMA, AES and SHA. AVX-512, x87 and MMX are not named. Those come back with
+/// `known: false` and a length from `binfmt`, so a listing stays in step and never guesses.
 /// `text` follows Capstone's Intel syntax, which is what MakingRest shows elsewhere.
-namespace mrscan
+namespace restdecomp
 
 /// No base or index register.
 pub const NO_REG: u8 = 255
 /// The operand size that stands for an XMM register.
 pub const XMM: u8 = 16
+/// The same for a YMM register.
+pub const YMM: u8 = 32
 
 @derive(Copy, Eq, Show)
 pub struct Mem {
@@ -21,6 +23,8 @@ pub struct Mem {
     pub segment: u8 = 0
     /// Bytes accessed, or 0 when the instruction only takes the address.
     pub size: u8 = 0
+    /// The size of the index register: 8, or a vector's for a gather.
+    pub index_size: u8 = 8
 }
 
 @derive(Copy, Eq, Show)
@@ -53,6 +57,7 @@ pub struct Insn {
     pub a: Operand
     pub b: Operand
     pub c: Operand
+    pub d: Operand
     pub flow: Flow
     pub known: bool
 }
@@ -78,6 +83,12 @@ priv struct State {
     rep: u8 = 0
     segment: u8 = 0
     lock: bool = false
+    /// A VEX prefix, its extra register, and whether it asks for 256 bits.
+    vex: bool = false
+    extra: u8 = 0
+    wide: bool = false
+    /// The index register size of a gather, else 0.
+    gather: u8 = 0
     /// The bytes ran out.
     short: bool = false
 }
@@ -87,6 +98,7 @@ priv struct Body {
     a: Operand = .None
     b: Operand = .None
     c: Operand = .None
+    d: Operand = .None
     flow: Flow = .Next
 }
 
@@ -170,7 +182,8 @@ priv fn modrm_next(code: [u8], mut s: State) -> ModRm {
     if low == 4 {
         let sib: u8 = u8_next(code, mut s)
         let index: u8 = ((sib >> 3) & 7) | ((s.rex & 2) << 2)
-        if index != 4 { mem.index = index; mem.scale = 1u8 << (sib >> 6) }
+        if index != 4 || s.gather != 0 { mem.index = index; mem.scale = 1u8 << (sib >> 6) }
+        if s.gather != 0 { mem.index_size = s.gather }
         if (sib & 7) == 5 && mode == 0 {
             mem.disp = imm_next(code, mut s, 4)
         } else {
@@ -205,8 +218,8 @@ pub fn decode(code: [u8], at: u64, rva: u64) -> Insn {
     let len: u64 = s.pos - at
     if !s.short && len <= 15 {
         if move body is .Some(found) {
-            let Body { name, a, b, c, flow } = move found
-            return Insn { rva, len, name: move name, a, b, c, flow, known: true }
+            let Body { name, a, b, c, d, flow } = move found
+            return Insn { rva, len, name: move name, a, b, c, d, flow, known: true }
         }
     }
     // Not decoded here. Its length still keeps the ones after it aligned.
@@ -218,6 +231,7 @@ pub fn decode(code: [u8], at: u64, rva: u64) -> Insn {
         a: .None
         b: .None
         c: .None
+        d: .None
         flow: .Next
         known: false
     }
@@ -245,11 +259,12 @@ priv fn decode_body(code: [u8], mut s: State) -> Option<Body> {
         s.rex = 0
         s.has_rex = false
     }
+    if op == 0xC4 || op == 0xC5 { return vex(code, mut s, op) }
     let body: Option<Body> = if op == 0x0F { two_byte(code, mut s) } else { one_byte(code, mut s, op) }
     if !s.lock { return move body }
     let .Some(plain) = move body else { return .None }
-    let Body { name, a, b, c, flow } = move plain
-    .Some(Body { name: "lock $name", a, b, c, flow })
+    let Body { name, a, b, c, d, flow } = move plain
+    .Some(Body { name: "lock $name", a, b, c, d, flow })
 }
 
 priv fn one_byte(code: [u8], mut s: State, op: u8) -> Option<Body> {
@@ -424,9 +439,11 @@ priv fn packed_integer(op: u8) -> str {
         0x6C => "punpcklqdq", 0x6D => "punpckhqdq",
         0x74 => "pcmpeqb", 0x75 => "pcmpeqw", 0x76 => "pcmpeqd",
         0xD1 => "psrlw", 0xD2 => "psrld", 0xD3 => "psrlq", 0xD4 => "paddq", 0xD5 => "pmullw",
-        0xDA => "pminub", 0xDB => "pand", 0xDE => "pmaxub", 0xDF => "pandn",
-        0xE1 => "psraw", 0xE2 => "psrad", 0xE4 => "pmulhuw", 0xE5 => "pmulhw",
-        0xEA => "pminsw", 0xEB => "por", 0xEE => "pmaxsw", 0xEF => "pxor",
+        0xD8 => "psubusb", 0xD9 => "psubusw", 0xDA => "pminub", 0xDB => "pand",
+        0xDC => "paddusb", 0xDD => "paddusw", 0xDE => "pmaxub", 0xDF => "pandn",
+        0xE0 => "pavgb", 0xE1 => "psraw", 0xE2 => "psrad", 0xE3 => "pavgw", 0xE4 => "pmulhuw", 0xE5 => "pmulhw",
+        0xE8 => "psubsb", 0xE9 => "psubsw", 0xEA => "pminsw", 0xEB => "por",
+        0xEC => "paddsb", 0xED => "paddsw", 0xEE => "pmaxsw", 0xEF => "pxor",
         0xF1 => "psllw", 0xF2 => "pslld", 0xF3 => "psllq", 0xF4 => "pmuludq", 0xF5 => "pmaddwd", 0xF6 => "psadbw",
         0xF8 => "psubb", 0xF9 => "psubw", 0xFA => "psubd", 0xFB => "psubq",
         0xFC => "paddb", 0xFD => "paddw", 0xFE => "paddd",
@@ -436,6 +453,12 @@ priv fn packed_integer(op: u8) -> str {
 
 priv fn two_byte(code: [u8], mut s: State) -> Option<Body> {
     let op: u8 = u8_next(code, mut s)
+    if op == 0x38 { let next: u8 = u8_next(code, mut s); return map_38(code, mut s, next) }
+    if op == 0x3A { let next: u8 = u8_next(code, mut s); return map_3a(code, mut s, next) }
+    two_byte_op(code, mut s, op)
+}
+
+priv fn two_byte_op(code: [u8], mut s: State, op: u8) -> Option<Body> {
     let v: u8 = s.v()
     let p: u64 = s.sse()
     if op >= 0x80 && op <= 0x8F {
@@ -450,8 +473,9 @@ priv fn two_byte(code: [u8], mut s: State) -> Option<Body> {
         0x0B => return .Some(Body { name: "ud2", flow: .Trap }),
         0x31 => return .Some(Body { name: "rdtsc" }),
         0xA2 => return .Some(Body { name: "cpuid" }),
-        // These have no ModRM byte, or belong to maps that are not decoded.
-        0x38 | 0x3A | 0x0F | 0x77 | 0x06 | 0x08 | 0x09 | 0x0E => return .None,
+        0x77 => return if p == 0 { .Some(Body { name: "emms" }) } else { .None },
+        // These have no ModRM byte.
+        0x0F | 0x06 | 0x08 | 0x09 | 0x0E => return .None,
         _ => {},
     }
     if op >= 0x30 && op <= 0x37 { return .None }
@@ -474,13 +498,25 @@ priv fn two_byte(code: [u8], mut s: State) -> Option<Body> {
         if name.len() > 0 { return .Some(Body { name, a: xmm(m.reg), b: s.x(m, 16) }) }
     }
     match op {
-        0x0D => if m.is_reg { .None } else {
-            .Some(Body { name: if (m.reg & 7) == 1 { "prefetchw" } else { "prefetch" }, a: s.e(m, 1) })
+        0x01 => {
+            if !m.is_reg { return .None }
+            let name: str = match (m.reg & 7, m.rm & 7) {
+                (2, 0) => "xgetbv", (2, 1) => "xsetbv", (7, 0) => "swapgs", (7, 1) => "rdtscp", _ => return .None,
+            }
+            .Some(Body { name })
+        },
+        0x0D => {
+            if m.is_reg || (m.reg & 7) > 2 { return .None }
+            .Some(Body { name: match m.reg & 7 { 0 => "prefetch", 1 => "prefetchw", _ => "prefetchwt1" }, a: s.e(m, 1) })
         },
         0x18 => {
             if m.is_reg || (m.reg & 7) > 3 { return .None }
             let name: str = match m.reg & 7 { 0 => "prefetchnta", 1 => "prefetcht0", 2 => "prefetcht1", _ => "prefetcht2" }
             .Some(Body { name, a: s.e(m, 1) })
+        },
+        0x1E => {
+            if s.rep != 0xF3 || !m.is_reg || (m.reg & 7) != 7 || (m.rm & 7) != 2 { return .None }
+            .Some(Body { name: "endbr64" })
         },
         0x1F => .Some(Body { name: "nop", a: s.e(m, v) }),
         0x10 | 0x11 => {
@@ -489,6 +525,10 @@ priv fn two_byte(code: [u8], mut s: State) -> Option<Body> {
             else { .Some(Body { name, a: s.x(m, size), b: xmm(m.reg) }) }
         },
         0x12 | 0x16 => {
+            if p > 1 {
+                if p == 3 { return if op == 0x12 { .Some(Body { name: "movddup", a: xmm(m.reg), b: s.x(m, 8) }) } else { .None } }
+                return .Some(Body { name: if op == 0x12 { "movsldup" } else { "movshdup" }, a: xmm(m.reg), b: s.x(m, 16) })
+            }
             if p > 1 || (p == 1 && m.is_reg) { return .None }
             let low: bool = op == 0x12
             let name: str = if m.is_reg { if low { "movhlps" } else { "movlhps" } }
@@ -509,7 +549,7 @@ priv fn two_byte(code: [u8], mut s: State) -> Option<Body> {
             .Some(Body { name, a: xmm(m.reg), b: s.x(m, size) })
         },
         0x28 | 0x29 | 0x2B => {
-            if p > 1 { return .None }
+            if p > 1 || (op == 0x2B && m.is_reg) { return .None }
             let (name, _) = float_form(if op == 0x2B { "movnt" } else { "mova" }, p)
             if op == 0x28 { .Some(Body { name, a: xmm(m.reg), b: s.x(m, 16) }) }
             else { .Some(Body { name, a: s.x(m, 16), b: xmm(m.reg) }) }
@@ -569,6 +609,41 @@ priv fn two_byte(code: [u8], mut s: State) -> Option<Body> {
             let b: Operand = s.x(m, 16)
             .Some(Body { name, a: xmm(m.reg), b, c: .Imm { value: imm_next(code, mut s, 1) & 0xFF, size: 1 } })
         },
+        0x7C | 0x7D | 0xD0 => {
+            if p != 1 && p != 3 { return .None }
+            let stem: str = match op { 0x7C => "hadd", 0x7D => "hsub", _ => "addsub" }
+            .Some(Body { name: "$stem${if p == 1 { "pd" } else { "ps" }}", a: xmm(m.reg), b: s.x(m, 16) })
+        },
+        0xF0 => if p == 3 && !m.is_reg { .Some(Body { name: "lddqu", a: xmm(m.reg), b: s.x(m, 16) }) } else { .None },
+        0xF7 => if p == 1 && m.is_reg { .Some(Body { name: "maskmovdqu", a: xmm(m.reg), b: xmm(m.rm) }) } else { .None },
+        0xAE => fences_and_state(s, m, p),
+        0xC2 => {
+            let (_, size) = float_form("", p)
+            let b: Operand = s.x(m, size)
+            let how: u64 = (imm_next(code, mut s, 1) & 0xFF).to_u64()
+            if how > 31 || (how > 7 && !s.vex) { return .None }
+            let (name, _) = float_form("cmp${COMPARISONS[how]}", p)
+            .Some(Body { name, a: xmm(m.reg), b })
+        },
+        0xC3 => if p == 0 && !m.is_reg { .Some(Body { name: "movnti", a: s.e(m, v), b: s.g(m, v) }) } else { .None },
+        0xC4 => {
+            if p != 1 { return .None }
+            let b: Operand = if m.is_reg { s.reg(m.rm, 4) } else { s.e(m, 2) }
+            .Some(Body { name: "pinsrw", a: xmm(m.reg), b, c: byte_next(code, mut s) })
+        },
+        0xC5 => {
+            if p != 1 || !m.is_reg { return .None }
+            .Some(Body { name: "pextrw", a: s.reg(m.reg, 4), b: xmm(m.rm), c: byte_next(code, mut s) })
+        },
+        0xC7 => {
+            match m.reg & 7 {
+                1 => if m.is_reg { .None } else if s.w() { .Some(Body { name: "cmpxchg16b", a: s.e(m, 16) }) } else { .Some(Body { name: "cmpxchg8b", a: s.e(m, 8) }) },
+                4 => if m.is_reg { .None } else { .Some(Body { name: if s.w() { "xsavec64" } else { "xsavec" }, a: s.e(m, 0) }) },
+                6 => if m.is_reg && s.rep == 0 { .Some(Body { name: "rdrand", a: s.e(m, v) }) } else { .None },
+                7 => if m.is_reg && s.rep == 0 { .Some(Body { name: "rdseed", a: s.e(m, v) }) } else { .None },
+                _ => .None,
+            }
+        },
         0x71 | 0x72 | 0x73 => {
             if p != 1 || !m.is_reg { return .None }
             let name: str = match (op, m.reg & 7) {
@@ -625,6 +700,384 @@ priv fn two_byte(code: [u8], mut s: State) -> Option<Body> {
     }
 }
 
+priv const COMPARISONS: [str; 32] = [
+    "eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord",
+    "eq_uq", "nge", "ngt", "false", "neq_oq", "ge", "gt", "true",
+    "eq_os", "lt_oq", "le_oq", "unord_s", "neq_us", "nlt_uq", "nle_uq", "ord_s",
+    "eq_us", "nge_uq", "ngt_uq", "false_os", "neq_os", "ge_oq", "gt_oq", "true_us",
+]
+
+/// An immediate byte that is not sign-extended.
+priv fn byte_next(code: [u8], mut s: State) -> Operand { .Imm { value: imm_next(code, mut s, 1) & 0xFF, size: 1 } }
+
+/// `0F AE`: fences, and saving or loading processor state.
+priv fn fences_and_state(s: State, m: ModRm, p: u64) -> Option<Body> {
+    let kind: u8 = m.reg & 7
+    if m.is_reg {
+        if p != 0 || s.w() { return .None }
+        return match kind { 5 => .Some(Body { name: "lfence" }), 6 => .Some(Body { name: "mfence" }), 7 => .Some(Body { name: "sfence" }), _ => .None }
+    }
+    if p == 1 && kind == 7 { return .Some(Body { name: "clflushopt", a: s.e(m, 1) }) }
+    if p != 0 { return .None }
+    let (name, size): (str, u8) = match kind {
+        0 => ("fxsave", 0), 1 => ("fxrstor", 0), 2 => ("ldmxcsr", 4), 3 => ("stmxcsr", 4),
+        4 => ("xsave", 0), 5 => ("xrstor", 0), 6 => ("xsaveopt", 0), _ => ("clflush", 1),
+    }
+    .Some(Body { name: if size == 0 && s.w() { "${name}64" } else { name }, a: s.e(m, size) })
+}
+
+/// The size of a whole vector operand.
+priv fn State.full(s: State) -> u8 { if s.wide { YMM } else { XMM } }
+
+/// A vector register that holds `size` bytes.
+priv fn vector(num: u8, size: u8) -> Operand { .Reg { num, size: if size == YMM { YMM } else { XMM }, high: false } }
+
+/// A vector register or memory, of `size` bytes.
+priv fn State.vx(s: State, m: ModRm, size: u8) -> Operand {
+    if m.is_reg { return vector(m.rm, size) }
+    s.e(m, size)
+}
+
+/// An operation on two sources: SSE overwrites the first, and AVX names it apart.
+priv fn State.two(s: State, name: str, m: ModRm, size: u8, b: Operand, c: Operand) -> Body {
+    if s.vex { return Body { name: "v$name", a: vector(m.reg, size), b: vector(s.extra, size), c: b, d: c } }
+    Body { name: name.clone(), a: vector(m.reg, size), b, c }
+}
+
+/// An operation on one source.
+priv fn State.one(s: State, name: str, a: Operand, b: Operand, c: Operand) -> Option<Body> {
+    if s.vex && s.extra != 0 { return .None }
+    .Some(Body { name: if s.vex { "v$name" } else { name.clone() }, a, b, c })
+}
+
+/// Reads a VEX prefix and what follows it.
+priv fn vex(code: [u8], mut s: State, first: u8) -> Option<Body> {
+    if s.has_rex || s.op16 || s.rep != 0 || s.lock { return .None }
+    let one: u8 = u8_next(code, mut s)
+    let map: u8 = 1
+    let last: u8 = one
+    s.rex = (one >> 5) & 4 ^ 4
+    if first == 0xC4 {
+        s.rex = (one >> 5) ^ 7
+        map = one & 31
+        last = u8_next(code, mut s)
+        s.rex |= (last >> 4) & 8
+    }
+    s.vex = true
+    s.extra = ((last >> 3) & 15) ^ 15
+    s.wide = (last & 4) != 0
+    match last & 3 { 1 => s.op16 = true, 2 => s.rep = 0xF3, 3 => s.rep = 0xF2, _ => {} }
+    let op: u8 = u8_next(code, mut s)
+    if !has_form(map, op, s.sse(), s.w(), s.wide) { return .None }
+    match map { 1 => vex_0f(code, mut s, op), 2 => map_38(code, mut s, op), 3 => map_3a(code, mut s, op), _ => .None }
+}
+
+/// Whether an AVX instruction exists in this form. Some have only one vector size, and some only
+/// one value of the W bit.
+priv fn has_form(map: u8, op: u8, p: u64, w: bool, wide: bool) -> bool {
+    let only_128: bool = match map {
+        1 => match op { 0x12 | 0x16 => p < 2, 0x13 | 0x17 | 0x6E | 0xAE | 0xC4 | 0xC5 | 0xD6 | 0xF7 | 0x7E => true, _ => false },
+        2 => op == 0x41 || op == 0xDB,
+        _ => (op >= 0x14 && op <= 0x17) || (op >= 0x20 && op <= 0x22) || op == 0x41 || (op >= 0x60 && op <= 0x63) || op == 0xDF || op == 0xF0,
+    }
+    let only_256: bool = match map {
+        1 => false,
+        2 => match op { 0x16 | 0x19 | 0x1A | 0x36 | 0x5A => true, _ => false },
+        _ => match op { 0x00 | 0x01 | 0x06 | 0x18 | 0x19 | 0x38 | 0x39 | 0x46 => true, _ => false },
+    }
+    if (wide && only_128) || (!wide && only_256) { return false }
+    if map == 3 && op < 2 { return w }
+    let no_w: bool = match map {
+        1 => op == 0xAE || op == 0xC4 || op == 0xC5,
+        2 => match op {
+            0x06 | 0x0C | 0x0D | 0x0E | 0x0F | 0x13 | 0x16 | 0x18 | 0x19 | 0x1A | 0x2B | 0x2C | 0x2D | 0x2E | 0x2F | 0x36 | 0x41 | 0x46 | 0x58 | 0x59 | 0x5A | 0x78 | 0x79 => true,
+            _ => false,
+        },
+        _ => match op {
+            0x02 | 0x04 | 0x05 | 0x06 | 0x14 | 0x15 | 0x17 | 0x18 | 0x19 | 0x1D | 0x20 | 0x21 | 0x38 | 0x39 | 0x46 | 0x4A | 0x4B | 0x4C => true,
+            _ => false,
+        },
+    }
+    !(w && no_w)
+}
+
+/// Whether a VEX instruction of the first map takes the extra register as its first source.
+priv fn takes_extra(op: u8, p: u64, is_reg: bool) -> bool {
+    match op {
+        0x10 | 0x11 => p > 1 && is_reg,
+        0x12 | 0x16 => p < 2,
+        0x51 | 0x52 | 0x53 | 0x5A => p > 1,
+        0x14 | 0x15 | 0x2A | 0x7C | 0x7D | 0xC2 | 0xC4 | 0xC6 | 0x74 | 0x75 | 0x76 => true,
+        0xD6 | 0xD7 | 0xE6 | 0xE7 | 0xF0 | 0xF7 => false,
+        _ => (op >= 0x54 && op <= 0x5F && op != 0x5B) || (op >= 0x60 && op <= 0x6D) || op >= 0xD0,
+    }
+}
+
+/// Whether an instruction of the first map works on one float, so its size stays the same.
+priv fn is_scalar(op: u8, p: u64) -> bool {
+    match op {
+        0x2E | 0x2F => true,
+        0x10 | 0x11 | 0x2A | 0x2C | 0x2D | 0x51 | 0x52 | 0x53 | 0x58 | 0x59 | 0x5A | 0x5C | 0x5D | 0x5E | 0x5F | 0xC2 => p > 1,
+        _ => false,
+    }
+}
+
+priv fn widened(o: Operand) -> Operand {
+    match o {
+        .Reg { num, size, high } => if size == XMM { .Reg { num, size: YMM, high } } else { o },
+        .Mem(m) => if m.size == 16 { .Mem(Mem { size: 32, ..m }) } else { o },
+        _ => o,
+    }
+}
+
+/// AVX forms of the SSE instructions behind `0F`: the same operation, with an extra source and
+/// maybe twice the size.
+priv fn vex_0f(code: [u8], mut s: State, op: u8) -> Option<Body> {
+    let p: u64 = s.sse()
+    if op == 0x77 { return if p == 0 && s.extra == 0 { .Some(Body { name: if s.wide { "vzeroall" } else { "vzeroupper" } }) } else { .None } }
+    let is_vector: bool = (op >= 0x10 && op <= 0x17) || (op >= 0x28 && op <= 0x2F) || (op >= 0x50 && op <= 0x7F) || op == 0xAE
+        || op == 0xC2 || (op >= 0xC4 && op <= 0xC6) || op >= 0xD0
+    if !is_vector || s.pos >= code.len() { return .None }
+    let is_reg: bool = code[s.pos] >= 0xC0
+    if op == 0xAE && (is_reg || ((code[s.pos] >> 3) & 6) != 2) { return .None }
+    let .Some(plain) = two_byte_op(code, mut s, op) else { return .None }
+    let Body { name, a, b, c, .. } = move plain
+    let d: Operand = .None
+    if s.wide && !is_scalar(op, p) {
+        // Conversions between sizes, and shifts by a count, keep one side at 128 bits.
+        let half: bool = (op == 0x5A && p == 0) || (op == 0xE6 && p == 2)
+        let narrow_result: bool = (op == 0x5A && p == 1) || (op == 0xE6 && p != 2)
+        let count: bool = match op { 0xD1 | 0xD2 | 0xD3 | 0xE1 | 0xE2 | 0xF1 | 0xF2 | 0xF3 => true, _ => false }
+        if !narrow_result { a = widened(a) }
+        if half {
+            if b is .Mem(m) { b = .Mem(Mem { size: 16, ..m }) }
+        } else if op == 0x12 && p == 3 {
+            if b is .Mem(m) { b = .Mem(Mem { size: 32, ..m }) } else { b = widened(b) }
+        } else if !count { b = widened(b) }
+    }
+    let size: u8 = if s.wide && !is_scalar(op, p) { YMM } else { XMM }
+    if op >= 0x71 && op <= 0x73 {
+        // A shift by a constant writes the extra register.
+        return .Some(Body { name: "v$name", a: vector(s.extra, size), b: a, c: b })
+    }
+    if takes_extra(op, p, is_reg) { d = c; c = b; b = vector(s.extra, size) } else if s.extra != 0 { return .None }
+    .Some(Body { name: "v$name", a, b, c, d })
+}
+
+/// Operations of `66 0F 38` on two whole vectors.
+priv fn two_vectors_38(op: u8) -> str {
+    match op {
+        0x00 => "pshufb", 0x01 => "phaddw", 0x02 => "phaddd", 0x03 => "phaddsw", 0x04 => "pmaddubsw",
+        0x05 => "phsubw", 0x06 => "phsubd", 0x07 => "phsubsw", 0x08 => "psignb", 0x09 => "psignw", 0x0A => "psignd", 0x0B => "pmulhrsw",
+        0x28 => "pmuldq", 0x29 => "pcmpeqq", 0x2B => "packusdw", 0x37 => "pcmpgtq",
+        0x38 => "pminsb", 0x39 => "pminsd", 0x3A => "pminuw", 0x3B => "pminud",
+        0x3C => "pmaxsb", 0x3D => "pmaxsd", 0x3E => "pmaxuw", 0x3F => "pmaxud", 0x40 => "pmulld",
+        0xDC => "aesenc", 0xDD => "aesenclast", 0xDE => "aesdec", 0xDF => "aesdeclast",
+        _ => "",
+    }
+}
+
+/// The same for those only AVX has.
+priv fn two_vectors_vex(op: u8, w: bool) -> str {
+    match op {
+        0x0C => "permilps", 0x0D => "permilpd", 0x16 => "permps", 0x36 => "permd", 0x46 => "psravd",
+        0x45 => if w { "psrlvq" } else { "psrlvd" },
+        0x47 => if w { "psllvq" } else { "psllvd" },
+        _ => "",
+    }
+}
+
+/// Operations that widen the elements of a source, with its size for a 128-bit result.
+priv fn widening(op: u8) -> (str, u8) {
+    match op {
+        0x20 => ("pmovsxbw", 8), 0x21 => ("pmovsxbd", 4), 0x22 => ("pmovsxbq", 2),
+        0x23 => ("pmovsxwd", 8), 0x24 => ("pmovsxwq", 4), 0x25 => ("pmovsxdq", 8),
+        0x30 => ("pmovzxbw", 8), 0x31 => ("pmovzxbd", 4), 0x32 => ("pmovzxbq", 2),
+        0x33 => ("pmovzxwd", 8), 0x34 => ("pmovzxwq", 4), 0x35 => ("pmovzxdq", 8),
+        _ => ("", 0),
+    }
+}
+
+/// `vfmadd213ss` and its relatives.
+priv fn fused(op: u8, w: bool) -> str {
+    let order: str = match op >> 4 { 0x9 => "132", 0xA => "213", 0xB => "231", _ => return "" }
+    let kind: str = match op & 15 {
+        6 => "maddsub", 7 => "msubadd", 8 | 9 => "madd", 10 | 11 => "msub", 12 | 13 => "nmadd", 14 | 15 => "nmsub", _ => return "",
+    }
+    let scalar: bool = (op & 15) >= 8 && (op & 1) == 1
+    "f$kind$order${if scalar { "s" } else { "p" }}${if w { "d" } else { "s" }}"
+}
+
+priv fn map_38(code: [u8], mut s: State, op: u8) -> Option<Body> {
+    if op >= 0xF0 { return general_38(code, mut s, op) }
+    let p: u64 = s.sse()
+    let full: u8 = s.full()
+    let w: bool = s.w()
+    if op >= 0x90 && op <= 0x93 {
+        if !s.vex || p != 1 { return .None }
+        // The index is as wide as the result, unless their elements differ in size.
+        let by_qword: bool = (op & 1) != 0
+        s.gather = if by_qword { full } else if w { XMM } else { full }
+        let size: u8 = if by_qword && !w { XMM } else { full }
+        let m = modrm_next(code, mut s)
+        if m.is_reg { return .None }
+        let index: str = if by_qword { "q" } else { "d" }
+        let element: str = if op < 0x92 { if w { "q" } else { "d" } } else if w { "pd" } else { "ps" }
+        return .Some(Body {
+            name: "v${if op < 0x92 { "p" } else { "" }}gather$index$element"
+            a: vector(m.reg, size)
+            // Two 4-byte elements fill only half a register.
+            b: s.e(m, if by_qword && !w && !s.wide { 8 } else { size })
+            c: vector(s.extra, size)
+        })
+    }
+    let m = modrm_next(code, mut s)
+    if op >= 0xC8 && op <= 0xCD {
+        if s.vex || p != 0 { return .None }
+        let name: str = match op { 0xC8 => "sha1nexte", 0xC9 => "sha1msg1", 0xCA => "sha1msg2", 0xCB => "sha256rnds2", 0xCC => "sha256msg1", _ => "sha256msg2" }
+        return .Some(Body { name, a: xmm(m.reg), b: s.x(m, 16), c: if op == 0xCB { xmm(0) } else { .None } })
+    }
+    if p != 1 { return .None }
+    let reg: Operand = vector(m.reg, full)
+    let name: str = two_vectors_38(op)
+    if name.len() == 0 && s.vex { name = two_vectors_vex(op, w) }
+    if name.len() > 0 { return .Some(s.two(name, m, full, s.vx(m, full), .None)) }
+    let (wider, part) = widening(op)
+    if part > 0 { return s.one(wider, reg, s.vx(m, if s.wide { part * 2 } else { part }), .None) }
+    if s.vex {
+        let fma: str = fused(op, w)
+        if fma.len() > 0 {
+            let scalar: bool = (op & 15) >= 8 && (op & 1) == 1
+            let size: u8 = if scalar { XMM } else { full }
+            return .Some(s.two(fma, m, size, s.vx(m, if !scalar { full } else if w { 8 } else { 4 }), .None))
+        }
+        let (copied, element): (str, u8) = match op {
+            0x18 => ("broadcastss", 4), 0x19 => ("broadcastsd", 8), 0x1A => ("broadcastf128", 16), 0x5A => ("broadcasti128", 16),
+            0x58 => ("pbroadcastd", 4), 0x59 => ("pbroadcastq", 8), 0x78 => ("pbroadcastb", 1), 0x79 => ("pbroadcastw", 2),
+            _ => ("", 0),
+        }
+        if element == 16 && m.is_reg { return .None }
+        if element > 0 { return s.one(copied, reg, s.vx(m, element), .None) }
+        match op {
+            0x0E => return s.one("testps", reg, s.vx(m, full), .None),
+            0x0F => return s.one("testpd", reg, s.vx(m, full), .None),
+            0x13 => return s.one("cvtph2ps", reg, s.vx(m, full / 2), .None),
+            0x2C | 0x2D | 0x2E | 0x2F | 0x8C | 0x8E => {
+                if m.is_reg { return .None }
+                let masked: str = if op >= 0x8C { if w { "vpmaskmovq" } else { "vpmaskmovd" } } else if (op & 1) == 0 { "vmaskmovps" } else { "vmaskmovpd" }
+                let mask: Operand = vector(s.extra, full)
+                let stores: bool = op == 0x2E || op == 0x2F || op == 0x8E
+                if stores { return .Some(Body { name: masked, a: s.e(m, full), b: mask, c: reg }) }
+                return .Some(Body { name: masked, a: reg, b: mask, c: s.e(m, full) })
+            },
+            _ => {},
+        }
+    }
+    match op {
+        0x10 | 0x14 | 0x15 => {
+            if s.vex { return .None }
+            .Some(Body { name: match op { 0x10 => "pblendvb", 0x14 => "blendvps", _ => "blendvpd" }, a: reg, b: s.x(m, 16), c: xmm(0) })
+        },
+        0x17 => s.one("ptest", reg, s.vx(m, full), .None),
+        0x1C => s.one("pabsb", reg, s.vx(m, full), .None),
+        0x1D => s.one("pabsw", reg, s.vx(m, full), .None),
+        0x1E => s.one("pabsd", reg, s.vx(m, full), .None),
+        0x2A => if m.is_reg { .None } else { s.one("movntdqa", reg, s.vx(m, full), .None) },
+        0x41 => s.one("phminposuw", reg, s.vx(m, full), .None),
+        0xDB => s.one("aesimc", reg, s.vx(m, full), .None),
+        _ => .None,
+    }
+}
+
+/// The part of `0F 38` that works on general registers: BMI, `movbe`, `crc32`, `adcx`.
+priv fn general_38(code: [u8], mut s: State, op: u8) -> Option<Body> {
+    let p: u64 = s.sse()
+    let size: u8 = if s.w() { 8 } else { 4 }
+    let v: u8 = s.v()
+    let m = modrm_next(code, mut s)
+    let reg: Operand = .Reg { num: m.reg, size, high: false }
+    let extra: Operand = .Reg { num: s.extra, size, high: false }
+    if !s.vex {
+        return match (op, p) {
+            (0xF0, 3) => .Some(Body { name: "crc32", a: reg, b: s.e(m, 1) }),
+            (0xF1, 3) => .Some(Body { name: "crc32", a: reg, b: s.e(m, v) }),
+            (0xF0, _) => if p < 2 && !m.is_reg { .Some(Body { name: "movbe", a: s.g(m, v), b: s.e(m, v) }) } else { .None },
+            (0xF1, _) => if p < 2 && !m.is_reg { .Some(Body { name: "movbe", a: s.e(m, v), b: s.g(m, v) }) } else { .None },
+            (0xF6, 1) => .Some(Body { name: "adcx", a: reg, b: s.e(m, size) }),
+            (0xF6, 2) => .Some(Body { name: "adox", a: reg, b: s.e(m, size) }),
+            _ => .None,
+        }
+    }
+    if s.wide { return .None }
+    let e: Operand = s.e(m, size)
+    match (op, p) {
+        (0xF2, 0) => .Some(Body { name: "andn", a: reg, b: extra, c: e }),
+        (0xF3, 0) => {
+            let name: str = match m.reg & 7 { 1 => "blsr", 2 => "blsmsk", 3 => "blsi", _ => return .None }
+            .Some(Body { name, a: extra, b: e })
+        },
+        (0xF5, 0) => .Some(Body { name: "bzhi", a: reg, b: e, c: extra }),
+        (0xF5, 2) => .Some(Body { name: "pext", a: reg, b: extra, c: e }),
+        (0xF5, 3) => .Some(Body { name: "pdep", a: reg, b: extra, c: e }),
+        (0xF6, 3) => .Some(Body { name: "mulx", a: reg, b: extra, c: e }),
+        (0xF7, 0) => .Some(Body { name: "bextr", a: reg, b: e, c: extra }),
+        (0xF7, 1) => .Some(Body { name: "shlx", a: reg, b: e, c: extra }),
+        (0xF7, 2) => .Some(Body { name: "sarx", a: reg, b: e, c: extra }),
+        (0xF7, 3) => .Some(Body { name: "shrx", a: reg, b: e, c: extra }),
+        _ => .None,
+    }
+}
+
+/// `0F 3A`: every instruction ends with an immediate byte.
+priv fn map_3a(code: [u8], mut s: State, op: u8) -> Option<Body> {
+    let p: u64 = s.sse()
+    let full: u8 = s.full()
+    let w: bool = s.w()
+    let general: u8 = if w { 8 } else { 4 }
+    let m = modrm_next(code, mut s)
+    let by: Operand = byte_next(code, mut s)
+    let reg: Operand = vector(m.reg, full)
+    if op == 0xF0 {
+        if !s.vex || p != 3 || s.extra != 0 { return .None }
+        return .Some(Body { name: "rorx", a: .Reg { num: m.reg, size: general, high: false }, b: s.e(m, general), c: by })
+    }
+    if op == 0xCC { return if s.vex || p != 0 { .None } else { .Some(Body { name: "sha1rnds4", a: reg, b: s.x(m, 16), c: by }) } }
+    if p != 1 { return .None }
+    // One source.
+    let one: str = match op {
+        0x08 => "roundps", 0x09 => "roundpd", 0x60 => "pcmpestrm", 0x61 => "pcmpestri", 0x62 => "pcmpistrm", 0x63 => "pcmpistri", 0xDF => "aeskeygenassist",
+        _ => if !s.vex { "" } else { match op { 0x00 => "permq", 0x01 => "permpd", 0x04 => "permilps", 0x05 => "permilpd", _ => "" } },
+    }
+    if one.len() > 0 { return s.one(one, reg, s.vx(m, full), by) }
+    // Two sources, the second of this size.
+    let (two, size): (str, u8) = match op {
+        0x0A => ("roundss", 4), 0x0B => ("roundsd", 8), 0x0C => ("blendps", full), 0x0D => ("blendpd", full), 0x0E => ("pblendw", full), 0x0F => ("palignr", full),
+        0x21 => ("insertps", 4), 0x40 => ("dpps", full), 0x41 => ("dppd", full), 0x42 => ("mpsadbw", full), 0x44 => ("pclmulqdq", full),
+        _ => if !s.vex { ("", 0) } else { match op {
+            0x02 => ("pblendd", full), 0x06 => ("perm2f128", full), 0x46 => ("perm2i128", full), 0x18 => ("insertf128", 16), 0x38 => ("inserti128", 16),
+            _ => ("", 0),
+        } },
+    }
+    if size > 0 { return .Some(s.two(two, m, if op == 0x0A || op == 0x0B { XMM } else { full }, s.vx(m, size), by)) }
+    match op {
+        0x20 => .Some(s.two("pinsrb", m, XMM, if m.is_reg { s.reg(m.rm, 4) } else { s.e(m, 1) }, by)),
+        0x22 => .Some(s.two(if w { "pinsrq" } else { "pinsrd" }, m, XMM, s.e(m, general), by)),
+        0x14 => s.one("pextrb", if m.is_reg { s.reg(m.rm, 4) } else { s.e(m, 1) }, xmm(m.reg), by),
+        0x15 => s.one("pextrw", if m.is_reg { s.reg(m.rm, 4) } else { s.e(m, 2) }, xmm(m.reg), by),
+        0x16 => s.one(if w { "pextrq" } else { "pextrd" }, s.e(m, general), xmm(m.reg), by),
+        0x17 => s.one("extractps", s.e(m, 4), xmm(m.reg), by),
+        0x19 | 0x39 => if s.vex { s.one(if op == 0x19 { "extractf128" } else { "extracti128" }, s.vx(m, 16), reg, by) } else { .None },
+        0x1D => if s.vex { s.one("cvtps2ph", s.vx(m, full / 2), reg, by) } else { .None },
+        0x4A | 0x4B | 0x4C => {
+            if !s.vex { return .None }
+            let .Imm { value, .. } = by else { return .None }
+            let name: str = match op { 0x4A => "blendvps", 0x4B => "blendvpd", _ => "pblendvb" }
+            .Some(s.two(name, m, full, s.vx(m, full), vector((value >> 4).to_u64().to_u8(), full)))
+        },
+        _ => .None,
+    }
+}
+
 priv const REG64: [str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
 priv const REG32: [str; 8] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"]
 priv const REG16: [str; 8] = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"]
@@ -634,6 +1087,7 @@ priv const REG8_HIGH: [str; 4] = ["ah", "ch", "dh", "bh"]
 pub fn reg_name(num: u8, size: u8, high: bool) -> str {
     let n: u64 = num.to_u64()
     if size == XMM { return "xmm$n" }
+    if size == YMM { return "ymm$n" }
     if high { return REG8_HIGH[n & 3].clone() }
     if size == 8 { return REG64[n & 15].clone() }
     if n >= 8 { return match size { 4 => "r${n}d", 2 => "r${n}w", _ => "r${n}b" } }
@@ -663,7 +1117,7 @@ pub fn push_mem(mut out: str, m: Mem) {
     if m.base != NO_REG { out.push(reg_name(m.base, 8, false)); first = false }
     if m.index != NO_REG {
         if !first { out.push(" + ") }
-        out.push(reg_name(m.index, 8, false))
+        out.push(reg_name(m.index, m.index_size, false))
         if m.scale != 1 { out.push("*"); out.push_u64(m.scale.to_u64()) }
         first = false
     }
@@ -685,20 +1139,20 @@ priv fn push_operand(mut out: str, o: Operand, unsigned: bool) {
         .Reg { num, size, high } => out.push(reg_name(num, size, high)),
         .Imm { value, size } => if unsigned { push_number(mut out, truncated(value, size)) } else { push_signed(mut out, value) },
         .Mem(m) => {
-            let width: str = match m.size { 1 => "byte ptr ", 2 => "word ptr ", 4 => "dword ptr ", 8 => "qword ptr ", 16 => "xmmword ptr ", _ => "" }
+            let width: str = match m.size { 1 => "byte ptr ", 2 => "word ptr ", 4 => "dword ptr ", 8 => "qword ptr ", 16 => "xmmword ptr ", 32 => "ymmword ptr ", _ => "" }
             out.push(width)
             push_mem(mut out, m)
         },
     }
 }
 
-/// The instruction in Intel syntax, with branch targets as RVAs.
-pub fn Insn.text(i: Insn) -> str {
+/// The instruction in Intel syntax. Branch targets are RVAs, plus `base`.
+pub fn Insn.text(i: Insn, base: u64) -> str {
     let out: str = i.name.clone()
     match i.flow {
         .Jump { target } | .Branch { target } | .Call { target } => {
             out.push(" ")
-            push_number(mut out, target)
+            push_number(mut out, base + target)
             return out
         },
         _ => {},
@@ -713,5 +1167,8 @@ pub fn Insn.text(i: Insn) -> str {
     if i.c is .None { return out }
     out.push(", ")
     push_operand(mut out, i.c, unsigned)
+    if i.d is .None { return out }
+    out.push(", ")
+    push_operand(mut out, i.d, unsigned)
     out
 }

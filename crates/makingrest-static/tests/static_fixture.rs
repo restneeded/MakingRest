@@ -226,3 +226,59 @@ fn a_non_pe_file_is_a_typed_failure() {
     let err = inspect(&path).unwrap_err();
     assert_eq!(err.code, "InvalidPe");
 }
+
+/// The same image with a delay-load directory: two DLLs whose name tables have several entries.
+/// `base` is 0 for descriptors that hold RVAs, and the image base for those that hold addresses.
+fn with_delay_imports(base: u64) -> Vec<u8> {
+    let mut bytes = synthetic_pe();
+    let mut put = |rva: usize, data: &[u8]| {
+        let at = rva - 0x2000 + 0x400;
+        bytes[at..at + data.len()].copy_from_slice(data);
+    };
+    let field = |rva: u32| rva.wrapping_add(base as u32).to_le_bytes();
+    for (at, name, names) in [(0x20a0, 0x2100, 0x2120), (0x20c0, 0x2110, 0x2148)] {
+        put(at, &u32::from(base == 0).to_le_bytes());
+        put(at + 4, &field(name));
+        put(at + 12, &field(names));
+        put(at + 16, &field(names));
+    }
+    put(0x2100, b"first.dll\0");
+    put(0x2110, b"second.dll\0");
+    let name = |rva: u64| (rva + base).to_le_bytes();
+    put(0x2120, &name(0x2160));
+    put(0x2128, &name(0x2170));
+    put(0x2130, &(1u64 << 63 | 7).to_le_bytes());
+    put(0x2138, &name(0x2180));
+    put(0x2148, &name(0x2170));
+    put(0x2150, &name(0x2160));
+    put(0x2162, b"Alpha\0");
+    put(0x2172, b"Beta\0");
+    put(0x2182, b"Gamma\0");
+    // Data directory 13.
+    let dir = 0x98 + 112 + 13 * 8;
+    bytes[dir..dir + 4].copy_from_slice(&0x20a0u32.to_le_bytes());
+    bytes[dir + 4..dir + 8].copy_from_slice(&0x60u32.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn every_function_of_a_delay_loaded_dll_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    for base in [0, 0x1_4000_0000] {
+        let path = dir.path().join(format!("delay-{base:x}.dll"));
+        std::fs::write(&path, with_delay_imports(base)).unwrap();
+        let found = PeFile::open(&path).unwrap().delayed_imports();
+        let found: Vec<(&str, Vec<&str>)> = found
+            .iter()
+            .map(|(dll, names)| (dll.as_str(), names.iter().map(String::as_str).collect()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("first.dll", vec!["Alpha", "Beta", "#7", "Gamma"]),
+                ("second.dll", vec!["Beta", "Alpha"]),
+            ],
+            "image base {base:#x} in the descriptors"
+        );
+    }
+}

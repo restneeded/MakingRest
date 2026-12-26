@@ -13,6 +13,8 @@ own tool folder:
   Ghidra (https://github.com/NationalSecurityAgency/ghidra), Apache License 2.0.
   Eclipse Temurin JDK (https://adoptium.net), GNU General Public License version 2 with the
   Classpath Exception; Ghidra runs on it.
+  RestDecomp, part of MakingRest, is written in Blood (https://github.com/anomalyco/blood),
+  MIT License, and contains parts of its standard library.
   dnSpyEx (https://github.com/dnSpyEx/dnSpy), GNU General Public License version 3.
   Detect It Easy (https://github.com/horsicq/Detect-It-Easy), MIT License.
   Capstone (https://github.com/capstone-engine/capstone), BSD 3-Clause License; linked

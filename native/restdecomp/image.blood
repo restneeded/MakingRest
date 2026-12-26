@@ -1,7 +1,7 @@
 /// The parts of a PE32+ image a targeted query needs. `binfmt` reads the headers, the section
 /// table and RVAs. This file adds what it lacks: exports, the import slot behind each name, and
 /// the `.pdata` function table. Every table is bounded, so a damaged file ends a walk early.
-namespace mrscan
+namespace restdecomp
 
 /// Most exports, or import slots in all, that are read.
 pub const TABLE_CAP: u64 = 65_536
@@ -90,7 +90,7 @@ priv fn u16_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<u64> {
     .Some(v.to_u64())
 }
 
-priv fn u64_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<u64> {
+pub fn u64_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<u64> {
     binfmt.u64_le(bytes, offset_of(pe, rva)?)
 }
 
@@ -246,8 +246,9 @@ priv fn narrow(data: [u8]) -> str {
 }
 
 /// ASCII and UTF-16 text of at least `min_len` characters in the data sections, in
-/// address order. `needle` keeps only text that contains it, ignoring ASCII case.
-pub fn strings(bytes: [u8], pe: view binfmt.PeFile, min_len: u64, needle: str) -> Vec<Text> {
+/// address order. `needle` keeps only text that contains it, ignoring ASCII case. Stops after
+/// `limit` of them.
+pub fn strings(bytes: [u8], pe: view binfmt.PeFile, min_len: u64, needle: str, limit: u64) -> Vec<Text> {
     let out: Vec<Text> = []
     let want: str = std.text.ascii_lower_str(needle)
     for s in pe.sections {
@@ -258,6 +259,7 @@ pub fn strings(bytes: [u8], pe: view binfmt.PeFile, min_len: u64, needle: str) -
         let .Some(data) = binfmt.span(bytes, raw, len) else { continue }
         let at: u64 = 0
         while at < data.len() {
+            if out.len() >= limit { return out }
             let start: u64 = at
             let end: u64 = ascii_end(data, at)
             at = end + 1
@@ -367,6 +369,13 @@ pub fn function_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<Span
     }
     // A moved piece is outside its function's range. Show the piece that was asked for.
     if rva >= whole.start && rva < whole.end { .Some(whole) } else { .Some(piece) }
+}
+
+/// The last piece of a function that starts at or before `rva`, whether it holds `rva` or not.
+pub fn piece_before(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<Span> {
+    let table = function_table(bytes, pe)
+    let (piece, _) = table_entry(bytes, pe, table, entry_before(bytes, pe, table, rva)?)?
+    .Some(piece)
 }
 
 /// Where the next function in the table starts after `rva`, to bound a function without an entry.

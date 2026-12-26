@@ -104,9 +104,9 @@ const INSPECT_DESC_NATIVE: &str = "Read a binary's structure locally. PE views: 
 const INSPECT_DESC_DOTNET: &str = "Read a binary's structure. On this managed target, view types lists types, member signatures, enums, and constants, and view native lists P/Invoke boundaries and interop structs, both from the dnSpyEx cache. PE views (summary, sections, imports, exports, strings, load_config, resources, entropy) read locally.";
 const INSPECT_DESC_BOTH: &str = "Read a binary's structure. PE views (summary, sections, imports, exports, strings, load_config, resources, entropy) read locally. On managed targets, view types lists types, member signatures, enums, and constants, and view native lists P/Invoke boundaries and interop structs from the dnSpyEx cache.";
 
-const DECOMPILE_DESC_NATIVE: &str = "Decompile one function: Ghidra C pseudocode and capstone assembly for a native PE, or show callers or callees. Give an address (VA or RVA, 0x...) or a function name.";
+const DECOMPILE_DESC_NATIVE: &str = "Read one native function: Ghidra C pseudocode, or its assembly, callers or callees from RestDecomp, which take milliseconds on x64. Callers also works on a data or string address, and on an import by name. Give an address (VA or RVA, 0x..., anywhere in the function) or a name.";
 const DECOMPILE_DESC_DOTNET: &str = "Decompile one .NET method with dnSpyEx: C# pseudocode, IL assembly, callers, or callees. Give a function name such as Type.Method or Namespace.Type::Method (or a type name).";
-const DECOMPILE_DESC_BOTH: &str = "Decompile one function: Ghidra C pseudocode and capstone assembly for native code, or dnSpyEx C#/IL for .NET methods; views pseudocode, assembly, callers, callees. Give an address (VA or RVA) or a function name (Type.Method for managed code).";
+const DECOMPILE_DESC_BOTH: &str = "Read one function: Ghidra C pseudocode for native code, or dnSpyEx C#/IL for .NET methods; views pseudocode, assembly, callers, callees. On x64 the last three come from RestDecomp in milliseconds, and callers also works on a data or string address, and on an import by name. Give an address (VA or RVA, anywhere in the function) or a function name (Type.Method for managed code).";
 
 /// The full nine-tool specification, independent of a run's profile.
 pub fn specs() -> Vec<ReSpec> {
@@ -116,7 +116,7 @@ pub fn specs() -> Vec<ReSpec> {
     vec![
         ReSpec {
             name: "re_probe",
-            description: "Identify a target without running anything: format (PE, .NET, ELF, Mach-O, minidump), architecture, SHA-256, PE sections and imported DLLs, which analysis tools are ready (Ghidra, JDK, dnSpyEx, Detect It Easy), and what is already known about it from earlier runs. Call this first; it is free.",
+            description: "Identify a target without running anything: format (PE, .NET, ELF, Mach-O, minidump), architecture, SHA-256, PE sections and imported DLLs, which analysis tools are ready (RestDecomp, Ghidra, JDK, dnSpyEx, Detect It Easy), and what is already known about it from earlier runs. Call this first; it is free.",
             parameters: object(json!({"path": path}), &["path"]),
         },
         ReSpec {
@@ -134,7 +134,7 @@ pub fn specs() -> Vec<ReSpec> {
         },
         ReSpec {
             name: "re_search",
-            description: "Search a target. strings are local; symbols come from PE exports/imports, Ghidra labels, and .NET type/method names; procedures use the Ghidra function index or .NET cache; instructions match capstone disassembly text in executable sections; bytes scans an IDA-style pattern such as `48 8B ?? 05` over executable sections.",
+            description: "Search a target. strings are local; symbols come from PE exports/imports, Ghidra labels, and .NET type/method names; procedures are functions by name, or by an import or string they use; instructions match capstone disassembly text in executable sections; bytes scans an IDA-style pattern such as `48 8B ?? 05` over executable sections.",
             parameters: object(
                 json!({
                     "path": path,
@@ -161,7 +161,7 @@ pub fn specs() -> Vec<ReSpec> {
         },
         ReSpec {
             name: "re_trace",
-            description: "Navigate the cached Ghidra function index. call_graph returns nodes and call edges from a start symbol/address (direction callers or callees, depth, limit); path finds the shortest observed call path from start to goal; feature matches a literal query over function names, exports, and strings and returns references to those addresses from one batched xref run.",
+            description: "Follow calls and references; on x64 this takes well under a second. call_graph returns nodes and call edges from a start symbol/address (direction callers or callees, depth, limit); path finds the shortest direct call path from start to goal; feature matches a literal query over function names, exports, and strings and returns what refers to them.",
             parameters: object(
                 json!({
                     "path": path,
@@ -1505,7 +1505,13 @@ fn next_steps(probe: &Probe, tools: &Value) -> Vec<String> {
             "re_inspect view=summary shows the format and Detect It Easy summary; other formats are best-effort".into(),
         ),
     }
-    if tools.get("ghidra").is_none_or(Value::is_null) {
+    let has = |tool: &str| tools.get(tool).is_some_and(|path| !path.is_null());
+    if has("restdecomp") {
+        steps.push("on x64, assembly, callers, callees and re_trace come from RestDecomp in milliseconds; use them before view=pseudocode, whose first call indexes the whole file with Ghidra".into());
+        if !has("ghidra") {
+            steps.push("Ghidra headless is not available: x64 pseudocode is RestDecomp's, without types; x86 pseudocode and re_trace need Ghidra".into());
+        }
+    } else if !has("ghidra") {
         steps.push("Ghidra headless is not available: pseudocode and re_trace need it; local views, capstone assembly, and crash analysis still work".into());
     }
     steps.push("save confirmed findings with re_evidence {path, record: [...]}; large results come back as rs_... handles".into());

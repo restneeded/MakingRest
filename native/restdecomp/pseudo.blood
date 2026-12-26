@@ -7,7 +7,7 @@
 /// - `return rax` does not mean that the caller uses the value.
 /// - `flags.l` means the comparison could not be tied to one expression.
 /// - `asm("..")` holds what has no simpler form.
-namespace mrscan
+namespace restdecomp
 
 /// What the flags hold, as text that is still true at the current instruction.
 @derive(Copy)
@@ -323,7 +323,7 @@ priv fn Lifter.statement(mut l: Lifter, i: Insn, called: str, note: Option<str>,
         if i.c is .None { return "$a = ${i.name}($a, $b);" }
         return "$a = ${i.name}($a, $b, ${value(i, i.c, 0)});"
     }
-    "asm(\"${i.text()}\");"
+    "asm(\"${i.text(0)}\");"
 }
 
 /// Records what `i` leaves in the flags.

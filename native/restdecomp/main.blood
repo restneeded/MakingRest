@@ -1,0 +1,318 @@
+/// The command line. Every command prints one JSON document.
+namespace restdecomp
+
+priv const USAGE: str = """
+    restdecomp: read a Windows x64 binary
+
+      restdecomp modules DIR                 .exe and .dll files under DIR
+      restdecomp info FILE                   headers and sections
+      restdecomp exports FILE                exported functions
+      restdecomp imports FILE                imported functions and their slots
+      restdecomp strings FILE [TEXT]         strings in the data sections, or those with TEXT
+      restdecomp function FILE AT            one function: listing, calls and pseudocode
+      restdecomp disasm FILE AT LENGTH       instructions, without regard to functions
+      restdecomp locate FILE AT...           the function or data each address is in
+      restdecomp xrefs FILE AT...            what refers to these addresses
+      restdecomp find FILE TEXT              names and strings with TEXT, and what refers to them
+      restdecomp graph FILE AT callers|callees [GOAL]
+                                             calls to or from a function, up to GOAL
+      restdecomp report FILE AT              info, exports, imports, strings and function in one
+
+    AT is an RVA, in decimal or in hexadecimal after 0x, an exported name, or an imported one.
+    It can be anywhere in a function. Output is JSON.
+
+      --limit N     most results
+      --depth N     levels of a graph, 1 when not given
+      --min N       shortest string, 5 when not given
+      --va          write branch targets in a listing as addresses, not RVAs
+      --            what follows is not an option
+    """
+
+priv const MIN_STRING: u64 = 5
+priv const REF_LIMIT: u64 = 1000
+priv const NODE_LIMIT: u64 = 1000
+/// How deep `modules` looks below its folder, and how many files it reads.
+priv const MODULE_DEPTH: u64 = 8
+priv const MODULE_CAP: u64 = 4096
+
+@derive(Copy)
+priv struct Usage {}
+priv struct NoName { name: str }
+
+@derive(std.Json)
+priv struct Info {
+    dll: bool
+    image_base: u64
+    entry_rva: u64
+    size_of_image: u64
+    timestamp: u64
+    file_size: u64
+    /// Entries in the exception table: close to the number of functions.
+    function_entries: u64
+    sections: Vec<Section>
+}
+
+@derive(std.Json)
+priv struct Module {
+    path: str
+    dll: bool
+    file_size: u64
+    exports: u64
+    imported_dlls: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Skipped { path: str, reason: str }
+
+@derive(std.Json)
+priv struct ModuleList { modules: Vec<Module>, skipped: Vec<Skipped> }
+
+@derive(std.Json)
+priv struct ExportList { exports: Vec<Export> }
+
+@derive(std.Json)
+priv struct ImportList { imports: Vec<ImportDll> }
+
+@derive(std.Json)
+priv struct StringList {
+    strings: Vec<Text>
+    /// There are more than were asked for.
+    more: bool
+}
+
+@derive(std.Json)
+priv struct LineList { instructions: Vec<Line> }
+
+@derive(std.Json)
+priv struct PlaceList { places: Vec<Place> }
+
+@derive(std.Json)
+priv struct Findings { matches: Vec<Match>, refs: Vec<Ref>, more: bool }
+
+/// `functions` holds one entry, in the shape MakingRest reads from Ghidra.
+@derive(std.Json)
+priv struct FunctionList { functions: Vec<Function> }
+
+@derive(std.Json)
+priv struct Report {
+    info: Info
+    exports: Vec<Export>
+    imports: Vec<ImportDll>
+    strings: Vec<Text>
+    functions: Vec<Function>
+}
+
+priv fn info_of(bytes: [u8], pe: view binfmt.PeFile) -> Info {
+    let h = pe.header
+    let table = function_table(bytes, pe)
+    Info {
+        dll: is_dll(pe)
+        image_base: h.image_base
+        entry_rva: h.address_of_entry_point.to_u64()
+        size_of_image: h.size_of_image.to_u64()
+        timestamp: h.time_date_stamp.to_u64()
+        file_size: bytes.len()
+        function_entries: table.count
+        sections: sections(pe)
+    }
+}
+
+/// What the command line asked for.
+priv struct Request {
+    words: Vec<str>
+    limit: Option<u64>
+    depth: u64
+    min: u64
+    va: bool
+}
+
+priv fn parse_args(args: [str]) -> Request fails { Usage } {
+    let out: Request = Request { words: [], limit: .None, depth: 1, min: MIN_STRING, va: false }
+    let i: u64 = 0
+    let plain: bool = false
+    while i < args.len() {
+        let word: str = args[i].clone()
+        i += 1
+        if plain || !word.starts_with("--") { out.words.push(word); continue }
+        if word == "--" { plain = true; continue }
+        if word == "--va" { out.va = true; continue }
+        if i >= args.len() { fail Usage {} }
+        let .Some(n) = (try std.num.parse_u64(args[i])).ok() else { fail Usage {} }
+        i += 1
+        match word { "--limit" => out.limit = .Some(n), "--depth" => out.depth = n, "--min" => out.min = std.num.max(n, 1), _ => fail Usage {} }
+    }
+    out
+}
+
+/// `0x1234`, `4660`, or the name of an export or import. An import can be written `dll!name`.
+priv fn resolve(text: str, exported: [Export], imported: [ImportDll]) -> u64 fails { NoName } {
+    if text.starts_with("0x") || text.starts_with("0X") {
+        let v: u64 = 0
+        let digits: [u8] = text[2..]
+        if digits.len() == 0 || digits.len() > 8 { fail NoName { name: text.clone() } }
+        for c in digits {
+            let .Some(d) = std.enc.hex_nibble(c) else { fail NoName { name: text.clone() } }
+            v = (v << 4) | d.to_u64()
+        }
+        return v
+    }
+    if (try std.num.parse_u64(text)).ok() is .Some(v) { return v }
+    for e in exported { if e.name == text { return e.rva } }
+    for d in imported {
+        for f in d.functions { if f.name == text || "${d.dll}!${f.name}" == text { return f.slot_rva } }
+    }
+    fail NoName { name: text.clone() }
+}
+
+/// Runs a command that reads one file.
+priv fn read_file(command: str, bytes: [u8], rest: [str], asked: Request) -> str fails { BadImage, NoFunction, NoName, Usage } {
+    let pe = open_image(bytes)?
+    match command {
+        "info" => return std.json.encode(info_of(bytes, pe)),
+        "exports" => return std.json.encode(ExportList { exports: exports(bytes, pe) }),
+        "imports" => return std.json.encode(ImportList { imports: imports(bytes, pe) }),
+        "strings" => {
+            let needle: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+            let limit: u64 = std.num.min(asked.limit ?? 0xFFFF_FFFF, 0xFFFF_FFFF)
+            let found: Vec<Text> = strings(bytes, pe, asked.min, needle, limit + 1)
+            let more: bool = found.len() > limit
+            found.truncate(limit)
+            return std.json.encode(StringList { strings: found, more })
+        },
+        _ => {},
+    }
+    if rest.len() == 0 { fail Usage {} }
+    let exported = exports(bytes, pe)
+    let imported = imports(bytes, pe)
+    let base: u64 = if asked.va { pe.header.image_base } else { 0 }
+    let image: Image = Image { bytes, pe, names: names_of(exported, imported) }
+    let limit: u64 = asked.limit ?? REF_LIMIT
+    if command == "find" {
+        let matches: Vec<Match> = matches(image, exported, imported, rest[0], limit)
+        let targets: Vec<u64> = []
+        for m in matches { if targets.len() < FIND_TARGETS { targets.push(m.rva) } }
+        let RefList { refs, more } = references(image, targets, limit * 4)
+        return std.json.encode(Findings { matches, refs, more })
+    }
+    let at: Vec<u64> = []
+    let numbers: u64 = match command { "xrefs" | "locate" => rest.len(), _ => 1 }
+    for text in rest[..numbers] { at.push(resolve(text, exported, imported)?) }
+    match command {
+        "xrefs" => std.json.encode(references(image, at, limit)),
+        "locate" => {
+            let places: Vec<Place> = []
+            for rva in at { places.push(locate(image, rva)) }
+            std.json.encode(PlaceList { places })
+        },
+        "disasm" => {
+            if rest.len() < 2 { fail Usage {} }
+            let len: u64 = resolve(rest[1], [], [])?
+            std.json.encode(LineList { instructions: listing(bytes, image.pe, at[0], len, base)? })
+        },
+        "graph" => {
+            if rest.len() < 2 || (rest[1] != "callers" && rest[1] != "callees") { fail Usage {} }
+            let start: u64 = entry_of(image, at[0])
+            let goal: Option<u64> = .None
+            if rest.len() > 2 { goal = .Some(entry_of(image, resolve(rest[2], exported, imported)?)) }
+            std.json.encode(call_graph(image, start, rest[1] == "callers", asked.depth, asked.limit ?? NODE_LIMIT, goal))
+        },
+        "function" | "report" => {
+            let functions: Vec<Function> = []
+            functions.push(analyze(bytes, image.pe, image.names, at[0], base)?)
+            if command == "function" { return std.json.encode(FunctionList { functions }) }
+            std.json.encode(Report {
+                info: info_of(bytes, image.pe)
+                exports: exported
+                imports: imported
+                strings: strings(bytes, image.pe, asked.min, "", 0xFFFF_FFFF)
+                functions
+            })
+        },
+        _ => fail Usage {},
+    }
+}
+
+/// The start of the function that holds `rva`, or `rva` when it is not code.
+priv fn entry_of(image: view Image, rva: u64) -> u64 {
+    if function_holding(image.bytes, image.pe, image.names, rva) is .Some((span, _)) { return span.start }
+    rva
+}
+
+/// The x64 modules under `root`. Files that are not x64 images are listed with the reason.
+priv fn modules(root: str) -> ModuleList needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: ModuleList = ModuleList { modules: [], skipped: [] }
+    let folders: Vec<(str, u64)> = []
+    folders.push((root.clone(), 0))
+    while (try folders.pop()).ok() is .Some((dir, depth)) {
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { .. } => {
+                if depth == 0 { fail std.sys.IoError { kind: .NotFound, path: dir.clone() } }
+                found.skipped.push(Skipped { path: dir.clone(), reason: "could not list this folder" })
+                continue
+            },
+        }
+        for entry in entries {
+            let path: str = std.path.join(dir, entry.name)
+            if entry.kind is .Dir {
+                if depth < MODULE_DEPTH { folders.push((path, depth + 1)) }
+                continue
+            }
+            let lower: str = std.text.ascii_lower_str(entry.name)
+            if !(entry.kind is .File) || !(lower.ends_with(".dll") || lower.ends_with(".exe")) { continue }
+            if found.modules.len() + found.skipped.len() >= MODULE_CAP { return found }
+            let map: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+                std.sys.IoError { .. } => {
+                    found.skipped.push(Skipped { path: path.clone(), reason: "could not open this file" })
+                    continue
+                },
+            }
+            {
+                let bytes: [u8] = map.view_of()
+                match try open_image(bytes) {
+                    .Ok(pe) => found.modules.push(Module {
+                        path: path.clone()
+                        dll: is_dll(pe)
+                        file_size: bytes.len()
+                        exports: exports(bytes, pe).len()
+                        imported_dlls: binfmt.imported_dlls(bytes, pe)
+                    }),
+                    .Err(e) => found.skipped.push(Skipped { path: path.clone(), reason: e.reason.clone() }),
+                }
+            }
+            close(move map)
+        }
+    }
+    found
+}
+
+/// Everything was read by now, so a failure to unmap changes no answer.
+priv fn close(move map: std.ReadMap) { let _ = try map.close() }
+
+priv fn run(args: [str]) -> str needs { std.sys.Fs } fails { BadImage, NoFunction, NoName, Usage, std.sys.IoError } {
+    let asked = parse_args(args)?
+    if asked.words.len() < 2 { fail Usage {} }
+    if asked.words[0] == "modules" { return std.json.encode(modules(asked.words[1])?) }
+    let map: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(asked.words[1]))?
+    defer close(move map)
+    read_file(asked.words[0], map.view_of(), asked.words[2..], asked)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let problem: str = try {
+            let out: str = run(args)?
+            out.push("\n")
+            std.sys.Stdio.write_out(out)?
+            return 0
+        } catch {
+            Usage { .. } => USAGE,
+            BadImage { reason } => "restdecomp: $reason",
+            NoFunction { rva } => "restdecomp: no code at rva 0x${std.text.fmt_hex_u64(rva, 1)}",
+            NoName { name } => "restdecomp: $name is not an RVA, or the name of an export or import",
+            std.sys.IoError { path, .. } => "restdecomp: could not read or write $path",
+        }
+        std.sys.Stdio.eprintln(problem)
+        2
+    }
+}

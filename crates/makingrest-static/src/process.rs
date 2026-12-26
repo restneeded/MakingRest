@@ -112,6 +112,8 @@ pub fn run_captured(
     let stdout = read_pipe(child.stdout.take().expect("piped stdout"));
     let stderr = read_pipe(child.stderr.take().expect("piped stderr"));
     let start = Instant::now();
+    // Fast tools end within milliseconds, so the first checks are close together.
+    let mut pause = Duration::from_millis(1);
     let status: ExitStatus = loop {
         if cancel() {
             return Err(finish_cancelled(
@@ -125,7 +127,8 @@ pub fn run_captured(
             Ok(Some(status)) => break status,
             Ok(None) if start.elapsed() < timeout => {
                 let remaining = timeout.saturating_sub(start.elapsed());
-                std::thread::sleep(Duration::from_millis(25).min(remaining));
+                std::thread::sleep(pause.min(remaining));
+                pause = (pause * 2).min(Duration::from_millis(25));
             }
             Ok(None) => {
                 return Err(finish_cancelled(

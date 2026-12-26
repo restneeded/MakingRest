@@ -471,6 +471,8 @@ impl PeFile {
         let Some(num_functions) = r32(20) else {
             return Vec::new();
         };
+        // The number of the first entry. Imports by number, and `#N` here, count from it.
+        let first = r32(16).unwrap_or(0);
         let Some(num_names) = r32(24) else {
             return Vec::new();
         };
@@ -516,7 +518,7 @@ impl PeFile {
                 .iter()
                 .find(|(ord, _)| *ord as usize == ordinal)
                 .map(|(_, n)| n.clone())
-                .unwrap_or_else(|| format!("#{}", ordinal));
+                .unwrap_or_else(|| format!("#{}", first.wrapping_add(ordinal as u32)));
             let forwarder = if func_rva >= dir_rva && func_rva < dir_rva.saturating_add(dir_size) {
                 self.cstr_at_rva(func_rva)
             } else {
@@ -524,7 +526,7 @@ impl PeFile {
             };
             out.push(ExportInfo {
                 name,
-                ordinal: ordinal as u32,
+                ordinal: first.wrapping_add(ordinal as u32),
                 rva: func_rva,
                 forwarder,
             });
@@ -532,7 +534,9 @@ impl PeFile {
         out
     }
 
-    /// Imports from the standard and delay-load directories.
+    /// Imports from the delay-load directory. The fields are RVAs when the lowest attribute bit
+    /// is set, and addresses in descriptors from old linkers. Either way the entries of the name
+    /// table are as wide as a pointer.
     pub fn delayed_imports(&self) -> Vec<(String, Vec<String>)> {
         let Some((rva, _)) = self.directory(13) else {
             return Vec::new();
@@ -555,11 +559,24 @@ impl PeFile {
             if name_rva == 0 && iat == 0 && int == 0 {
                 break;
             }
+            let base = if attrs & 1 == 0 {
+                self.image_base as u32
+            } else {
+                0
+            };
+            let rva = |field: u32| {
+                if field == 0 {
+                    0
+                } else {
+                    field.wrapping_sub(base)
+                }
+            };
+            let (name_rva, iat, int) = (rva(name_rva), rva(iat), rva(int));
             let dll = self.cstr_at_rva(name_rva).unwrap_or_else(|| "?".into());
             let thunks = if int != 0 { int } else { iat };
             let mut names = Vec::new();
             if let Some(mut t) = self.rva_to_offset(thunks) {
-                let width = if self.plus && attrs & 1 == 0 { 8 } else { 4 };
+                let width = if self.plus { 8 } else { 4 };
                 for _ in 0..LIST_CAP {
                     let entry = if width == 8 {
                         self.u64(t).unwrap_or(0)
@@ -574,7 +591,7 @@ impl PeFile {
                         names.push(format!("#{}", entry & 0xffff));
                     } else {
                         names.push(
-                            self.cstr_at_rva((entry as u32).wrapping_add(2))
+                            self.cstr_at_rva(rva(entry as u32).wrapping_add(2))
                                 .unwrap_or_else(|| "?".into()),
                         );
                     }

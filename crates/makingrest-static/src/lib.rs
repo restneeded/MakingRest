@@ -6,6 +6,7 @@ pub mod disasm;
 pub mod ghidra;
 pub mod pe;
 pub mod process;
+pub mod restdecomp;
 pub mod signature;
 pub mod trace;
 pub mod xref;
@@ -18,6 +19,7 @@ pub use ghidra::{
     parse_xrefs, parse_xrefs_batch, run_decompile,
 };
 pub use pe::{Export, ImportDll, PeFile, PeSection, inspect};
+pub use restdecomp::{RestDecomp, RestDecompError};
 pub use signature::{
     Signature, find_all, find_unique, make_signature, make_signature_from_file, parse_pattern,
     scan_live, scan_module, signature_to_hex,
