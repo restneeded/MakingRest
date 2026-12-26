@@ -486,6 +486,47 @@ test "code that is only close to a string search keeps its number" {
     assert !std.text.contains(f.pseudo_c, "strchr")
 }
 
+/// `strspn` and `strcspn` of Visual C++ 14.44, which start the same, without the addresses.
+priv const STRSPN: str = "48896c24184889742420574883ec204c8bda488d2d000000004183e30f488bf2492bf34533c9488bfa4c8bc10f57db498d43fff30f6f0e4883f80e77738b8485000000004803c5ffe0660f73d901eb60660f73d902eb59660f73d903eb52660f73d904eb4b660f73d905eb44660f73d906eb3d660f73d907eb36660f73d908eb"
+
+/// A function at 0x1160 that calls the code in `hex` at 0x4000, which has `branch` at 0x2ee.
+priv fn calling_long(hex: str, branch: u8) -> Function fails { BadImage, NoFunction } {
+    let image: Vec<u8> = sample()
+    while image.len() < 0x2400 { image.push(0) }
+    image.put_u16_le(0x86, 4)
+    image.put_u32_le(0x98 + 56, 0x5000)
+    section(mut image, 3, ".text2", 0x4000, 0x2000, 0x400, 0x6000_0020)
+    let code: Vec<u8> = bytes_of("4883ec28 e8972e0000 4883c428 c3")
+    put(mut image, 0x1160, code)
+    let routine: Vec<u8> = bytes_of(hex)
+    put(mut image, 0x4000, routine)
+    put(mut image, 0x42EE, [branch])
+    analyzed(image, 0x1160)?
+}
+
+test "string set and substring searches that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44 without the addresses.
+    let cases: [(str, str, u8, str); 4] = [
+        ("strstr", "48895c240848897c24100fb61a488bfa4c8bc184db7508488bc1e9c9010000833d000000000241baff0f0000458d5af10f8dd00000008bcb0f57dbc1e1080bcb660f6ec1f20f70c800660f70e100498bc04923c2493bc37728f3410f6f00660f6fc8660f74c4660f74cb0f56c8660fd7c185c075064983c010ebd30fbcc04c03", 0, "char* strstr(const char* _Str, const char* _SubStr);"),
+        ("strspn", STRSPN, 0x74, "size_t strspn(const char* _Str, const char* _Control);"),
+        ("strcspn", STRSPN, 0x75, "size_t strcspn(const char* _Str, const char* _Control);"),
+        ("strpbrk", "48895c24084889742418574c8bd2488d35000000004183e20f488bda492bda33ff4c8bda4c8bc10f57db498d42fff30f6f0b4883f80e77738b8486000000004803c6ffe0660f73d901eb60660f73d902eb59660f73d903eb52660f73d904eb4b660f73d905eb44660f73d906eb3d660f73d907eb36660f73d908eb2f660f73d9", 0, "char* strpbrk(const char* _Str, const char* _Control);"),
+    ]
+    for (name, code, branch, prototype) in cases {
+        let f = calling_long(code, branch)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x4000]
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, "$name(param_1, param_2)")
+    }
+}
+
+test "code that is only close to a string set search keeps its number" {
+    // The branch that tells strspn from strcspn is neither of theirs.
+    let f = calling_long(STRSPN, 0x7F)?
+    assert f.callee_names == ["sub_4000"]
+    assert !std.text.contains(f.pseudo_c, "spn")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"

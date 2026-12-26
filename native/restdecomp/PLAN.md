@@ -62,7 +62,8 @@ names, types and calls must be found, so they become the parity suite.
    cache, made on the first request that needs names. Queries that do not need it stay direct.
    It also gives the virtual calls that `xrefs` cannot see.
 4. **Runtime functions.** Started: `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`,
-   `strncmp`, `strcpy`, `strncpy`, `strnlen`, `strcat`, `strncat`, `strchr`, `strrchr`, `_stricmp`,
+   `strncmp`, `strcpy`, `strncpy`, `strnlen`, `strcat`, `strncat`, `strchr`, `strrchr`, `strstr`,
+   `strspn`, `strcspn`, `strpbrk`, `_stricmp`,
    `_strnicmp`, `wcslen`, `wcscmp`, `wcsncmp`, `wcscpy`, `malloc`, `calloc`, `realloc` and `free` of three Visual C++ versions.
    To do: a signature table of our own, made from the same Visual C++ and MinGW
    libraries, for `RuntimeFunctions` and `SelectSignatures`. It replaces 185 MB of databases.

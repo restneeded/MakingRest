@@ -109,7 +109,7 @@ again from the headers and import libraries of the installed Windows SDK and Vis
 only has a prototype if its DLL belongs to Windows or the C runtime.
 
 `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`, `strncmp`, `strcpy`, `strncpy`,
-`strnlen`, `strcat`, `strncat`, `strchr`, `strrchr`, `_stricmp`, `_strnicmp`, `wcslen`, `wcscmp`, `wcsncmp`, `wcscpy`, `malloc`, `calloc`, `realloc` and `free` also have their names and prototypes if they are linked into the file. They are known by their first bytes in
+`strnlen`, `strcat`, `strncat`, `strchr`, `strrchr`, `strstr`, `strspn`, `strcspn`, `strpbrk`, `_stricmp`, `_strnicmp`, `wcslen`, `wcscmp`, `wcsncmp`, `wcscpy`, `malloc`, `calloc`, `realloc` and `free` also have their names and prototypes if they are linked into the file. They are known by their first bytes, and `strspn` and `strcspn` of 14.44 also by one later byte, in
 Visual C++ 2010, 2013 and 14.44. These have one routine for `memcpy` and `memmove`, and a call of either is `memmove` here. `memcpy` is only a copy made with `__movsb`.
 In 14.44 `malloc` only jumps to `_malloc_base`, and both are `malloc` here, as with the other three. Any
 function that only jumps to one of these routines has its name. No other function of the runtime is known this way.
