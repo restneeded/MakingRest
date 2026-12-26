@@ -1455,11 +1455,32 @@ test "rounding routines that report an inexact result and are linked in have the
     }
 }
 
-test "code that is only close to lrint keeps its number" {
-    // It is lround of Visual C++ 14.44, which only differs in that it calls round
-    let f = calling("", "$LRINT 66480f7ec0488bd048c1ea344881e2ff070000")?
+/// `llround` of Visual C++ 14.44 without the addresses, but its call at 0x25 goes to the code that follows.
+priv const LLROUND: str = "4883ec380f297424200f28f0e8000000000fbfc885c9744383e901743483f901742f0f28c6e83d000000660f2f0500000000721df20f100d00000000660f2fc8720ff2480f2cc00f287424204883c438c3b901000000e8000000000f2874242033c04883c438c3"
+
+test "routines that round to a long and are linked in have their names and prototypes" {
+    // Those of Visual C++ 14.44 without the addresses. The start of round or roundf follows, which is all
+    // that tells lround from lrint.
+    let cases: [(str, str, str); 4] = [
+        ("lround", "long lround(double _X);", "$LRINT 66480f7ec0488bd048c1ea344881e2ff070000"),
+        ("lroundf", "long lroundf(float _X);", "4883ec380f297424200f28f0e8000000000fbfc885c9744083e901743183f901742c0f28c6e83a0000000f2f0500000000721bf30f100d000000000f2fc8720ef30f2cc00f287424204883c438c3b901000000e8000000000f2874242033c04883c438c3 660f7ec28bc225ffffff7f3d0000004b"),
+        ("llround", "long long llround(double _X);", "$LLROUND 66480f7ec0488bd048c1ea344881e2ff070000"),
+        ("llroundf", "long long llroundf(float _X);", "4883ec380f297424200f28f0e8000000000fbfc885c9744183e901743283f901742d0f28c6e83b0000000f2f0500000000721cf30f100d000000000f2fc8720ff3480f2cc00f287424204883c438c3b901000000e8000000000f2874242033c04883c438c3 660f7ec28bc225ffffff7f3d0000004b"),
+    ]
+    for (name, prototype, code) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, "$name(param_1")
+    }
+}
+
+test "code that is only close to llround keeps its number" {
+    // It is llrint of Visual C++ 14.44, which only differs in that it calls rint
+    let f = calling("", "$LLROUND 4883ec48833d00000000020f297c24200f28f8")?
     assert f.callee_names == ["sub_1200"]
-    assert !std.text.contains(f.pseudo_c, "lrint")
+    assert !std.text.contains(f.pseudo_c, "llround")
 }
 
 test "an integer parameter has the size that is read" {
