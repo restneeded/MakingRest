@@ -1510,6 +1510,36 @@ test "code that is only close to scalbn keeps its number" {
     assert !std.text.contains(f.pseudo_c, "scalbn")
 }
 
+/// `printf` of Visual C++ 14.44 as /O2 compiles it, without the addresses. It calls what follows it.
+priv const PRINTF: str = "48894c240848895424104c894424184c894c24205356574883ec30488bf9488d742458b901000000e800000000488bd8e8000000004533c948897424204c8bc7488bd3488b08e8080000004883c4305f5e5bc3"
+
+/// The functions `printf` and `fprintf` go through, each calling the next, up to where those of `printf_s` are different.
+priv const PRINTF_CALLS: str = "40555357488d6c24c14881ecb0000000488365bf00c645cf00c645e700c645ef00c645f7004d85c97406410f1001eb10833d000000000075100f100500000000c645e701f30f7f45d7488b457f488945774c89456f4889555f48894d674885d2752e488d45bfc645ef0148894424284533c94883642420004533c033d2c745eb1600000033c9e80000000083cfffeb4c4d85c074cd488d455f488955ff4889450f4c8d4dff488d45bf48895507488945174c8d450f488d45674889451f488d5507488d456f48894527488d4d7f488d45774889452fe80000000048895c24084c894c2420574883ec20498bd9498bf8488b0ae80000000090488bcfe800000000488bc44889581048897018488978205541564157488da848fcffff4881eca0040000488b05000000004833c448898590030000488b01488bd94c8b71084c8b38498bcfe800000000488b4b200f57c04c8b0b408af0488b394d8b09488b4b184c8b19488b4b104c8b11488b4b08836424400083642448008364244c008364245000668364245800836424680083a5880300000048894c2428488d4c2420c644244400c644246c00660f7f85700300004c898d800300004c895424204c895c243048897c2438e800000000488bc44889580848896810488970184889782041564883ec30488b4108488bd9488b896004000083cdff33f64885c97510c6403001c7402c16000000e9"
+
+test "routines that print and are linked in have their names and prototypes" {
+    // Those of Visual C++ 14.44 as /O2 compiles them, without the addresses.
+    let cases: [(str, str, str, str); 4] = [
+        ("printf", "$PRINTF $PRINTF_CALLS 22030000", "int printf(const char* _Format, ...);", "printf(param_1"),
+        ("fprintf", "48895424104c894424184c894c24205356574883ec30488bfa488d742460488bd9e8000000004533c948897424204c8bc7488bd3488b08e8080000004883c4305f5e5bc3 $PRINTF_CALLS 22030000", "int fprintf(FILE* _Stream, const char* _Format, ...);", "fprintf(param_1, param_2"),
+        ("sprintf", "48895424104c894424184c894c24205356574883ec30488bda488d742460488bf9e8000000004c8bcb488974242848c7c3ffffffff48c7442420000000004c8bc3488bd7488b084883c901e80d00000085c00f48c34883c4305f5e5bc3 4055535657415441564157488dac24f0fbffff4881ec10050000488b05000000004833c448898500040000488b85700400004533e44c89642450498bd84488642460488bf244886424784c8bf944886580448865884885c074050f1000eb104439250000000075120f100500000000c644247801f30f7f4424684d85c97532488d442450c645800148894424284533c94533c04c8964242033d2c744247c1600000033c9e80000000083cfffe93d010000", "int sprintf(char* _Buffer, const char* _Format, ...);", "sprintf(param_1, param_2"),
+        ("snprintf", "4c894424184c894c2420535556574883ec38498bf0488d6c2478488bda488bf9e80000000048896c24284c8bce4c8bc348c744242000000000488bd7488b084883c902e80000000085c0b9ffffffff0f48c14883c4385f5e5d5bc3", "int snprintf(char* _Buffer, const size_t _BufferCount, const char* _Format, ...);", "snprintf(param_1, param_2, param_3"),
+    ]
+    for (name, code, prototype, call) in cases {
+        let f = calling_long(code, 0)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x4000]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to printf keeps its number" {
+    // This is printf_s, which is only different in the last function.
+    let f = calling_long("$PRINTF $PRINTF_CALLS 1f030000", 0)?
+    assert f.callee_names == ["sub_4000"]
+    assert !std.text.contains(f.pseudo_c, "printf")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
