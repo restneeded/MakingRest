@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 168] = [
+    let cases: [(str, str); 169] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -388,7 +388,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("dde1", "fucom st(1)"), ("ddea", "fucomp st(2)"), ("dae9", "fucompp"),
         ("dbf1", "fcomi st(1)"), ("dff2", "fcompi st(2)"), ("dbe8", "fucomi st(0)"), ("dfe9", "fucompi st(1)"),
         ("d9c9", "fxch st(1)"), ("d9ca", "fxch st(2)"), ("ddd8", "fstp st(0)"),
-        ("d9e0", "fchs"), ("d9e1", "fabs"), ("d9fa", "fsqrt"), ("d9fb", "fsincos"), ("d9fe", "fsin"), ("d9ff", "fcos"), ("d9f2", "fptan"), ("d9f3", "fpatan"), ("d9f0", "f2xm1"), ("d9f1", "fyl2x"), ("d9f9", "fyl2xp1"), ("d9fc", "frndint"), ("d9fd", "fscale"), ("d9f8", "fprem"), ("d9f5", "fprem1"),
+        ("d9e0", "fchs"), ("d9e1", "fabs"), ("d9fa", "fsqrt"), ("d9fb", "fsincos"), ("d9fe", "fsin"), ("d9ff", "fcos"), ("d9f2", "fptan"), ("d9f3", "fpatan"), ("d9f0", "f2xm1"), ("d9f1", "fyl2x"), ("d9f9", "fyl2xp1"), ("d9fc", "frndint"), ("d9fd", "fscale"), ("d9f8", "fprem"), ("d9f5", "fprem1"), ("d9f4", "fxtract"),
         ("d9e8", "fld1"), ("d9e9", "fldl2t"), ("d9ea", "fldl2e"), ("d9eb", "fldpi"), ("d9ec", "fldlg2"), ("d9ed", "fldln2"), ("d9ee", "fldz"),
         ("dfe0", "fnstsw ax"),
         ("d8c1", "fadd st(1)"), ("d8ca", "fmul st(2)"), ("d8e1", "fsub st(1)"), ("d8f1", "fdiv st(1)"),
@@ -422,7 +422,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d95508", "d96508", "ddd9", "66ddd8", "66d9c9", "66d9e0", "66d9e1", "66d9fa", "66d9fb", "66d9fe", "66d9ff", "d9e4", "d9e5", "66d9e8", "66d9ee", "d9ef", "66d9f2", "66d9f3", "66d9f0", "66d9f1", "66d9f9", "66d9fc", "66d9fd", "66d9f8", "66d9f5", "d9f4", "d9d0", "d9c0", "66d85508", "66da4508", "66da5d08", "dcd1", "dcd9", "ded1", "66ded9", "66dde1", "66dae9", "dae8", "dd6508", "66dbe9", "66dbf1", "66dfe9", "66dff1", "dbe0", "dff8", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d95508", "d96508", "ddd9", "66ddd8", "66d9c9", "66d9e0", "66d9e1", "66d9fa", "66d9fb", "66d9fe", "66d9ff", "d9e4", "d9e5", "66d9e8", "66d9ee", "d9ef", "66d9f2", "66d9f3", "66d9f0", "66d9f1", "66d9f9", "66d9fc", "66d9fd", "66d9f8", "66d9f5", "66d9f4", "d9d0", "d9c0", "66d85508", "66da4508", "66da5d08", "dcd1", "dcd9", "ded1", "66ded9", "66dde1", "66dae9", "dae8", "dd6508", "66dbe9", "66dbf1", "66dfe9", "66dff1", "dbe0", "dff8", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -3382,6 +3382,29 @@ test "fprem and fprem1 in a 32-bit x86 file without their values are refused" {
     }
 }
 
+test "both results of fxtract in a 32-bit x86 file are used, with the mantissa on top" {
+    let cases: [(str, str); 3] = [
+        // fld [esp + 4]; fxtract; fdivp st(1); ret
+        ("dd442404 d9f4 def9 c3", "double Max(double param_1) {\n    return logb(param_1) / (scalbn(param_1, -1 - ilogb(param_1)) * 2.0);\n}\n"),
+        // fld dword ptr [esp + 4]; fxtract; fdivp st(1); ret
+        ("d9442404 d9f4 def9 c3", "float Max(float param_1) {\n    return logbf(param_1) / (scalbnf(param_1, -1 - ilogbf(param_1)) * 2.0f);\n}\n"),
+        // fld dword ptr [esp + 4]; fadd dword ptr [esp + 8]; fxtract; fsubp st(1); ret. The x87 stack does not round the sum to a float.
+        ("d9442404 d8442408 d9f4 dee9 c3", "double Max(float param_1, float param_2) {\n    return logb((double)param_1 + (double)param_2) - scalbn((double)param_1 + (double)param_2, -1 - ilogb((double)param_1 + (double)param_2)) * 2.0;\n}\n"),
+    ]
+    for c in cases { assert c_x86(c.0)? == c.1 }
+}
+
+test "fxtract in a 32-bit x86 file without a value or room for one is refused" {
+    let refused: [(str, str); 2] = [
+        ("d9f4 c3", "`fxtract` with nothing on the x87 stack at rva 0x1000"),
+        // fld [esp + 4] 8 times; fxtract; ret
+        ("dd442404 dd442404 dd442404 dd442404 dd442404 dd442404 dd442404 dd442404 d9f4 c3", "more than 8 values on the x87 stack at rva 0x1020"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "the x87 constants in a 32-bit x86 file are in the arithmetic, with 1 and 0 of the type of the other operand" {
     let cases: [(str, str); 5] = [
         // fld1; fadd [esp + 4]; fldpi; fmulp st(1); fldl2e; faddp st(1); fldl2t; fsubp st(1); fldlg2; fmulp st(1); fldln2;
@@ -3989,8 +4012,8 @@ test "a read of a double at an index from a pointer parameter in a 32-bit x86 fi
 }
 
 test "an x87 operation on a double in a 32-bit x86 file that is not supported is refused" {
-    // fld [esp + 4]; fxtract; ret
-    assert ran(coded_x86("dd442404 d9f4 c3"), ["function", "Max"])
+    // fld [esp + 4]; ftst; ret
+    assert ran(coded_x86("dd442404 d9e4 c3"), ["function", "Max"])
         == "no pseudocode for this 32-bit x86 function: an instruction that is not named at rva 0x1004 is not supported"
 }
 
@@ -4319,8 +4342,8 @@ test "a 32-bit x86 function that is not simple is refused with the reason" {
         ("8bc1 c3", "a return of an unknown value at rva 0x1002"),
         // push ecx; mov [esp], 1; lea eax, [esp]; pop ecx; ret
         ("51 c7042401000000 8d0424 59 c3", "a return of a stack address at rva 0x100c"),
-        // fxtract; ret
-        ("d9f4 c3", "an instruction that is not named at rva 0x1000"),
+        // ftst; ret
+        ("d9e4 c3", "an instruction that is not named at rva 0x1000"),
     ]
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
