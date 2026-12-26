@@ -458,6 +458,22 @@ test "variables on the stack are passed by address" {
     assert c == want.trim()
 }
 
+test "an object on the stack is one variable as far as a callee uses it" {
+    // Written by hand: o = {a, b, c}; whole(&o); part(&o.b);, with both functions after it.
+    // `whole` adds 8 to its argument and then writes 8 bytes further, or not.
+    let code: str = "4883ec38 48894c2420 4889542428 4c89442430 488d4c2420 e80f000000 488d4c2428 e811000000 4883c438 c3"
+    let one: str = coded("$code 488b01 4883c108 48894108 c3 48c70100000000 c3")?
+    assert std.text.contains(one, "u8 local_18[0x18];")
+    assert !std.text.contains(one, "local_10")
+    assert std.text.contains(one, "*(u64*)(local_18 + 8) = param_2;")
+    assert std.text.contains(one, "sub_118c(local_18)")
+    assert std.text.contains(one, "sub_1198(local_18 + 8)")
+    // Nothing shows that what lies beside a variable belongs to it.
+    let apart: str = coded("$code 488b01 4883c108 488bc190 c3 48c70100000000 c3")?
+    assert std.text.contains(apart, "sub_118c(&local_18)")
+    assert !std.text.contains(apart, "local_18 + 8")
+}
+
 test "a jump table is a switch with its cases" {
     // switch (a) { case 10: .. case 16: default: }, where case 12 goes on into case 13. The table is
     // at the end.

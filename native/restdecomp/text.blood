@@ -16,6 +16,8 @@ pub enum Sign { Any, Unsigned, Signed }
 pub struct Local {
     pub at: i64
     pub end: i64
+    /// The end of what callees use of it.
+    pub reach: i64
     /// Its only size, or 0 for bytes.
     pub size: u8 = 0
     pub float: bool = false
@@ -568,8 +570,28 @@ priv fn Speech.vote(mut w: Speech) {
     }
 }
 
-/// Finds the parts of the stack that stay memory.
+/// Where the objects end whose address goes to a function that can be looked at, by where they start.
+priv fn Speech.extents(w: Speech) -> Map<i64, i64> {
+    let out: Map<i64, i64> = Map.new()
+    for k in 0..w.p.l.sites.len() {
+        let to: u64 = w.p.l.sites[k].to
+        if to == NONE { continue }
+        let v = w.p.l.ir.vals[w.p.l.sites[k].call]
+        for n in 0..std.num.min(v.count, 4) {
+            let arg = w.p.l.ir.at(w.p.l.ir.pool[v.list + n])
+            // Arguments that came on the stack are apart.
+            if !(arg.op is .Frame) || arg.imm >= 0x28 { continue }
+            let end: i64 = std.num.min(arg.imm + reach_of(w.p.l.src, to, n, 0), if arg.imm < 0 { 0 } else { 0x28 })
+            if end > (out.get_cloned(arg.imm) ?? arg.imm) { out.insert(arg.imm, end) }
+        }
+    }
+    out
+}
+
+/// Finds the parts of the stack that stay memory. What a callee uses through one address is one
+/// object, also where the function has the address of a part of it.
 priv fn Speech.find_locals(mut w: Speech) {
+    let extents: Map<i64, i64> = w.extents()
     let points: Vec<(i64, u64, u64)> = []
     for id in 0..w.p.l.ir.vals.len() {
         let v = w.p.l.ir.vals[id]
@@ -582,12 +604,18 @@ priv fn Speech.find_locals(mut w: Speech) {
         let fresh: bool = true
         if n > 0 {
             let last = w.locals[n - 1]
-            if (last.at < 0) == (at < 0) { fresh = if kind == 0 { last.at != at } else { last.at != at && !last.taken && at >= last.end } }
+            if (last.at < 0) == (at < 0) { fresh = if kind == 0 { last.at != at && at >= last.reach } else { last.at != at && !last.taken && at >= last.end } }
         }
         let v = w.p.l.ir.vals[id]
-        if fresh { w.locals.push(Local { at, end: at }); n += 1 }
+        if fresh { w.locals.push(Local { at, end: at, reach: at }); n += 1 }
         let last: u64 = n - 1
-        if kind == 0 { w.locals[last].taken = true; continue }
+        if kind == 0 {
+            w.locals[last].taken = true
+            w.locals[last].reach = std.num.max(w.locals[last].reach, extents.get_cloned(at) ?? at)
+            // The address of a part is only right in bytes.
+            if at != w.locals[last].at { w.locals[last].size = 0; w.locals[last].touched = true }
+            continue
+        }
         let l = w.locals[last]
         let whole: bool = at == l.at && (!l.touched || (l.size == v.size && l.float == v.float))
         w.locals[last].size = if whole { v.size } else { 0 }
@@ -599,7 +627,8 @@ priv fn Speech.find_locals(mut w: Speech) {
     }
     for n in 0..w.locals.len() {
         let l = w.locals[n]
-        if l.size != 0 { continue }
+        if l.size != 0 && l.reach <= l.end { continue }
+        w.locals[n].size = 0
         let next: i64 = if n + 1 < w.locals.len() { w.locals[n + 1].at } else { l.end }
         if l.at < 0 && next > 0 { next = 0 }
         if next <= l.at { next = if l.at < 0 { 0 } else { l.at + 8 } }

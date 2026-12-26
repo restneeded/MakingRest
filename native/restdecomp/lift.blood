@@ -19,6 +19,8 @@ pub struct Slot {
 /// A call before its arguments are known.
 pub struct Site {
     pub call: u64
+    /// The function that is called, or `NONE` when only its address at run time says.
+    pub to: u64
     /// What the callee reads, when it could be looked at.
     pub reads: Option<Reads>
     /// Argument registers written since the call before.
@@ -429,7 +431,7 @@ priv fn Lift.call(mut l: Lift, target: Option<u64>, through: u64, jump: bool) {
         }
     }
     let call: u64 = l.effect(made)
-    l.sites.push(Site { call, reads, fresh: l.bits, looked: l.looked, ints, floats, height, known })
+    l.sites.push(Site { call, to: to ?? NONE, reads, fresh: l.bits, looked: l.looked, ints, floats, height, known })
     let kept: u32 = 0
     if to is .Some(rva) {
         if l.kept.get_cloned(rva) is .Some(known) { kept = known } else { kept = kept_by(l.src, rva, 0); l.kept.insert(rva, kept) }

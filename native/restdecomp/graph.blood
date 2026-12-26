@@ -545,3 +545,109 @@ pub fn reads_of(src: view Source, target: u64, depth: u64) -> Reads {
     }
     out
 }
+
+/// Not the address that `reach_of` follows.
+priv const LOST: i64 = 0x7FFF_FFFF_FFFF
+/// An object that a callee reaches further into than this is not followed.
+priv const REACH_CAP: i64 = 0x1000
+
+/// How many bytes from the address in integer argument `n` the function at `target` reads or
+/// writes at fixed offsets, itself or in what it hands the address on to. Every register that is
+/// followed holds the same offset on all paths seen so far, and a loop counts as run once.
+pub fn reach_of(src: view Source, target: u64, n: u64, depth: u64) -> i64 {
+    let .Some(code) = code_at(src.bytes, src.pe, target, 2048) else { return 0 }
+    let out: i64 = 0
+    // By register, how far past the argument it points.
+    let held: Vec<i64> = Vec.filled(16, LOST)
+    let order: [u64; 4] = [1, 2, 8, 9]
+    held[order[n]] = 0
+    let live: bool = true
+    let ahead: Vec<(u64, Vec<i64>)> = []
+    let furthest: u64 = 0
+    let at: u64 = code.start
+    for _ in 0..512u64 {
+        if at >= code.end { break }
+        let here: u64 = target + (at - code.start)
+        for k in 0..ahead.len() {
+            if ahead[k].0 != here { continue }
+            for r in 0..16u64 { if !live { held[r] = ahead[k].1[r] } else if held[r] != ahead[k].1[r] { held[r] = LOST } }
+            live = true
+        }
+        let i = decode(src.bytes[..code.end], at, here)
+        if !i.known { break }
+        at += i.len
+        if i.name.starts_with("nop") || i.name.starts_with("prefetch") { continue }
+        if live {
+            for o in [i.a, i.b, i.c, i.d] {
+                let .Mem(m) = o else { continue }
+                if m.size == 0 || m.rip || m.segment != 0 || m.index != NO_REG || m.base >= 16 { continue }
+                let from: i64 = held[m.base.to_u64()]
+                if from == LOST || from + m.disp < 0 { continue }
+                let end: i64 = from + m.disp + m.size.to_i64()
+                if end <= REACH_CAP { out = std.num.max(out, end) }
+            }
+        }
+        // A function that gets the address as it is, or a part of it.
+        let next: u64 = NONE
+        match i.flow {
+            .Call { target: to } => next = to,
+            .Jump { target: to } => if here == target || to < target || to >= target + 2048 { next = to },
+            _ => {},
+        }
+        if live && next != NONE && depth < 2 {
+            for k in 0..4u64 {
+                let from: i64 = held[order[k]]
+                if from == LOST || from < 0 { continue }
+                let more: i64 = reach_of(src, next, k, depth + 1)
+                if more > 0 && from + more <= REACH_CAP { out = std.num.max(out, from + more) }
+            }
+        }
+        match i.flow {
+            .Jump { target: to } | .Branch { target: to } => {
+                if next == NONE && to > here && to < target + 2048 {
+                    if live { ahead.push((to, held.clone())) }
+                    furthest = std.num.max(furthest, to)
+                }
+                if i.flow is .Branch { .. } { continue }
+                live = false
+                if furthest < i.next() { break }
+                continue
+            },
+            .Return | .Trap | .JumpIndirect => {
+                live = false
+                if furthest < i.next() { break }
+                continue
+            },
+            .Call { .. } | .CallIndirect => {
+                for r in [0u64, 1, 2, 8, 9, 10, 11] { held[r] = LOST }
+                continue
+            },
+            .Next => {},
+        }
+        let to: u64 = NONE
+        let now: i64 = LOST
+        if i.a is .Reg { num, size, .. } {
+            if size == 8 && num < 16 {
+                to = num.to_u64()
+                match i.b {
+                    .Reg { num: from, size: whole, .. } => if i.name == "mov" && whole == 8 && from < 16 { now = held[from.to_u64()] },
+                    .Mem(m) => if i.name == "lea" && !m.rip && m.index == NO_REG && m.base < 16 {
+                        let from: i64 = held[m.base.to_u64()]
+                        if from != LOST { now = from + m.disp }
+                    },
+                    .Imm { value, .. } => if i.name is "add" | "sub" && held[to] != LOST {
+                        now = if i.name == "add" { held[to] + value } else { held[to] - value }
+                    },
+                    _ => {},
+                }
+                if i.name is "cmp" | "test" | "push" | "bt" { now = held[to] }
+            }
+        }
+        let put: u32 = writes(i)
+        for r in 0..16u64 { if ((put >> r.to_u32()) & 1) != 0 { held[r] = LOST } }
+        // String instructions and the like change registers they do not name.
+        if i.a is .None || i.name.starts_with("rep") { for r in [0u64, 1, 2, 3, 5, 6, 7] { held[r] = LOST } }
+        if to != NONE { held[to] = now }
+    }
+    out
+}

@@ -109,8 +109,9 @@ only has a prototype if its DLL belongs to Windows or the C runtime.
 There are no pointer types, fields or classes, and variables do not get the types of prototypes. The
 arguments of other calls come from what the callee reads; for unknown imports and calls through a
 pointer they are the argument registers set since the last call, which can be too many. Names of C++ functions lose their parameter types, and
-templates stay mangled. An object on the stack can appear as
-several variables, even where a call gets the address of the whole. After `ucomiss`, `==` and `!=` do not show what happens for NaN.
+templates stay mangled. An object on the stack is one
+variable as far as a callee that gets its address uses it at fixed offsets. Where no callee shows that, as with
+unknown imports and calls through a pointer, it can still appear as several. After `ucomiss`, `==` and `!=` do not show what happens for NaN.
 
 ## Benchmark
 
