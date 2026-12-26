@@ -206,7 +206,11 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   carry, overflow or parity flag, and are refused. So is one right on a shift by a `cl` that is not constant:
   when that is 0, the flags are older. Conditions that share a side, as `&&` and `||` do, are refused. A loop is a `while`
   or a `do`, with a variable for each number it changes, when such a branch at its start or its end is the
-  only way out and one place goes back. One with a `break`, a `continue` or a `return` is refused. A pointer, an
+  only way out and one place goes back. One with a `break`, a `continue` or a `return` is refused. A parameter
+  that is read or written through, right at its address, is a pointer such as `int*` or `short*`, and each read
+  is a `var_1`. A pointer that is only written has a signed type. One that is also used as a number, returned
+  (as when it is just left in `eax`) or passed on is refused, and so is a call of a function that takes one.
+  An offset from a pointer, an array, an
   indirect call (also one through an import's slot), a switch, other memory or any other instruction makes it
   fail with the reason and the address. `re_decompile` does not use
   it yet, and leaves pseudocode of 32-bit code to Ghidra.

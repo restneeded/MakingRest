@@ -4,8 +4,9 @@
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
-/// for each number it changes. Anything else, such as a pointer, an indirect call or a loop with a break,
-/// is refused by name and never guessed.
+/// for each number it changes. A parameter whose address is read or written is a pointer to an integer, and
+/// each such read is a variable, so that it stays before the writes and calls after it. Anything else, such as
+/// an offset from a pointer, an indirect call or a loop with a break, is refused by name and never guessed.
 namespace restdecomp
 
 priv const LOW_32: u64 = 0xFFFF_FFFF
@@ -72,6 +73,16 @@ priv enum Flags {
     Other
 }
 
+/// What a parameter points to.
+priv struct Pointee {
+    /// How many bytes are read or written there, or 0 when the parameter is no pointer.
+    size: u8 = 0
+    /// Its C type, or nothing when it is only written, which does not tell its sign.
+    kind: str = ""
+    /// The first instruction that uses it.
+    rva: u64 = 0
+}
+
 /// A statement in C, an `if` when `not` has the opposite of its condition, `text`, or a loop.
 priv struct Said {
     text: str
@@ -125,6 +136,8 @@ priv struct Machine {
     exprs: Vec<Expr>
     /// The type of each parameter, or nothing for one that is not read.
     params: Vec<str>
+    /// What each of them points to.
+    pointees: Vec<Pointee>
     flags: Flags
     calls: Vec<Call>
     /// All statements, and as indexes in it those of the path being read.
@@ -149,6 +162,8 @@ priv struct Reading {
     pseudo_c: str
     /// How many parameters it has, as far as it reads them.
     takes: u64
+    /// Whether one of them is a pointer.
+    pointers: bool
     /// It returns an int, not nothing.
     returns: bool
     calls: Vec<Call>
@@ -269,22 +284,63 @@ priv fn Machine.slot(mut m: Machine, at: Mem) -> i64 fails { BadImage } {
 /// The parameter at `slot`, read as the C type `kind`.
 priv fn Machine.parameter(mut m: Machine, slot: i64, kind: str) -> Held fails { BadImage } {
     let n: u64 = (slot / 4).to_u64()
-    while m.params.len() < n { m.params.push("") }
+    while m.params.len() < n { m.params.push(""); m.pointees.push(Pointee {}) }
     if m.params[n - 1] != "" && m.params[n - 1] != kind { fail m.refuse("a parameter read as two types") }
     m.params[n - 1] = kind.clone()
     m.value("param_$n", ATOM)?
 }
 
-/// What `movsx` and `movzx` read, which is only known of a parameter: its type has the size and sign.
+/// The parameter a memory operand uses as a pointer, without an offset, or `NONE`.
+priv fn Machine.pointer(mut m: Machine, at: Mem) -> u64 fails { BadImage } {
+    let .Value(k) = m.address(at)? else { return NONE }
+    for n in 1..m.params.len() + 1 {
+        if m.exprs[k].text == "param_$n" && m.params[n - 1] == "int" { return n }
+    }
+    NONE
+}
+
+/// Notes that parameter `n` points to `size` bytes, of the C type `kind` if that is known.
+priv fn Machine.points(mut m: Machine, n: u64, size: u8, kind: str) fails { BadImage } {
+    if size != 1 && size != 2 && size != 4 { fail m.refuse("a memory access of this size") }
+    let old: u8 = m.pointees[n - 1].size
+    let known: str = m.pointees[n - 1].kind.clone()
+    if (old != 0 && old != size) || (known != "" && kind != "" && known != kind) { fail m.refuse("a pointer to two types") }
+    if old == 0 { m.pointees[n - 1].rva = m.rva }
+    m.pointees[n - 1].size = size
+    if kind != "" { m.pointees[n - 1].kind = kind.clone() }
+}
+
+/// What parameter `n` points to now, in a variable: a later write or call can change it.
+priv fn Machine.load(mut m: Machine, n: u64, size: u8, kind: str) -> Held fails { BadImage } {
+    m.points(n, size, kind)?
+    m.vars += 1
+    let set: u64 = m.vars
+    m.say(Said { text: "*param_$n", set })
+    m.value("var_$set", ATOM)?
+}
+
+/// A number, or all of a register of which a write only takes the low bytes.
+priv fn Machine.low(mut m: Machine, o: Operand) -> Held fails { BadImage } {
+    if o is .Reg { num, high, .. } {
+        if high { fail m.refuse("a register that is not 32 bits") }
+        return m.regs[num.to_u64()]
+    }
+    m.read(o)?
+}
+
+/// What `movsx` and `movzx` read, which is only known of a parameter or what it points to: the type has the
+/// size and sign.
 priv fn Machine.extended(mut m: Machine, o: Operand, signed: bool) -> Held fails { BadImage } {
     let .Mem(at) = o else { fail m.refuse("a register that is not 32 bits") }
-    let slot: i64 = m.slot(at)?
+    let n: u64 = m.pointer(at)?
+    let slot: i64 = if n == NONE { m.slot(at)? } else { 4 }
     if slot < 4 { fail m.refuse("this stack slot") }
     let kind: str = match at.size {
         1 => if signed { "signed char" } else { "unsigned char" },
         2 => if signed { "short" } else { "unsigned short" },
         _ => fail m.refuse("this instruction"),
     }
+    if n != NONE { return m.load(n, at.size, kind)? }
     m.parameter(slot, kind)?
 }
 
@@ -296,6 +352,11 @@ priv fn Machine.read(mut m: Machine, o: Operand) -> Held fails { BadImage } {
         },
         .Imm { value, .. } => .Number(truncated(value, 4)),
         .Mem(at) => {
+            let n: u64 = m.pointer(at)?
+            if n != NONE {
+                if at.size != 4 { fail m.refuse("a memory access that is not 4 bytes") }
+                return m.load(n, 4, "int")?
+            }
             let slot: i64 = m.slot(at)?
             if slot >= 4 {
                 if at.size != 4 { fail m.refuse("a memory access that is not 4 bytes") }
@@ -315,6 +376,13 @@ priv fn Machine.write(mut m: Machine, o: Operand, held: Held) fails { BadImage }
             m.regs[num.to_u64()] = held
         },
         .Mem(at) => {
+            let n: u64 = m.pointer(at)?
+            if n != NONE {
+                m.points(n, at.size, if at.size == 4 { "int" } else { "" })?
+                // C keeps the low bytes of a value here, as the processor does.
+                if at.size != 4 { if held is .Number(v) { return m.say(Said { text: "*param_$n = ${fit(v.to_i64(), at.size)};" }) } }
+                return m.say(Said { text: "*param_$n = ${m.c(held, BITS)?};" })
+            }
             let slot: i64 = m.slot(at)?
             if slot >= 4 { fail m.refuse("a write to a parameter") }
             m.slots.insert(slot, held)
@@ -376,7 +444,12 @@ priv fn Machine.step(mut m: Machine, i: Insn) fails { BadImage } {
             if i.a == i.b { m.flags = .Test { x } }
             else if !(result_flags(x) is .Other) && !(result_flags(y) is .Other) { m.flags = result_flags(m.bitwise("&", x, y)?) }
         },
-        "mov" => { let held: Held = m.read(i.b)?; m.write(i.a, held)? },
+        "mov" => {
+            let narrow: bool = false
+            if i.a is .Mem(at) { narrow = at.size < 4 }
+            let held: Held = if narrow { m.low(i.b)? } else { m.read(i.b)? }
+            m.write(i.a, held)?
+        },
         "movsx" | "movzx" => { let held: Held = m.extended(i.b, i.name == "movsx")?; m.write(i.a, held)? },
         "lea" => {
             let .Mem(at) = i.b else { fail m.refuse("`lea`") }
@@ -475,7 +548,7 @@ priv fn arguments_of(image: view Image, starts: [FunctionStart], index: u64, mut
     let (_, span) = holder_x86(image, starts, rva)?
     let reading: Option<Reading> = try read_x86(image, starts, index, span, mut seen, depth + 1)
     let answer: Option<u64> = .None
-    if reading is .Some(r) { if r.returns { answer = .Some(r.takes) } }
+    if reading is .Some(r) { if r.returns && !r.pointers { answer = .Some(r.takes) } }
     seen.insert(rva, answer)
     answer
 }
@@ -531,7 +604,14 @@ priv fn Machine.parameters(m: Machine) -> str {
     let out: str = ""
     for k in 0..m.params.len() {
         if k > 0 { out.push(", ") }
-        out.push(if m.params[k] == "" { "int" } else { m.params[k].clone() })
+        let to: view Pointee = m.pointees[k]
+        if to.size != 0 {
+            // As for numbers, nothing tells `unsigned` apart when it is only written.
+            out.push(if to.kind != "" { to.kind.clone() } else if to.size == 1 { "signed char" } else { "short" })
+            out.push("*")
+        } else {
+            out.push(if m.params[k] == "" { "int" } else { m.params[k].clone() })
+        }
         out.push(" param_${k + 1}")
     }
     out
@@ -734,7 +814,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
         let text: str = ""
         let after: PathState = PathState { regs: [], slots: Map.new(), flags: .Other }
         if first_test {
-            if m.list.len() > 0 { fail m.refuse("a loop with a call before its comparison") }
+            if m.list.len() > 0 { fail m.refuse("a loop with a call or a pointer read before its comparison") }
             text = m.condition(jump, leaves)?
             after = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags }
             let into: u64 = if leaves { p.g.succs[left][1] } else { p.g.succs[left][0] }
@@ -947,7 +1027,7 @@ priv fn Machine.text(m: Machine, list: [u64], depth: u64, mut used: Vec<bool>) -
 }
 
 /// The C of the function, once every path returned.
-priv fn Machine.result(mut m: Machine, name: str) -> str {
+priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     let before: str = ""
     for line in m.declared { before.push("$line\n") }
     if before.len() > 0 { before.push("\n") }
@@ -956,6 +1036,15 @@ priv fn Machine.result(mut m: Machine, name: str) -> str {
     if !gives { let _ = m.list.try_pop() }
     let used: Vec<bool> = Vec.filled(m.vars + 1, false)
     let body: str = m.text(m.list, 1, mut used)
+    // A pointer is only read and written through here, so it is nowhere in the C without its `*`.
+    let numbers: Vec<bool> = Vec.filled(m.params.len() + 1, false)
+    mark(std.text.replace(body, "*param_", ""), "param_", mut numbers)
+    for k in 0..m.params.len() {
+        if m.pointees[k].size != 0 && numbers[k + 1] {
+            m.rva = m.pointees[k].rva
+            fail m.refuse("a parameter that is a pointer and also a number")
+        }
+    }
     let names: str = ""
     for k in 1..used.len() { if used[k] { names.push("    int var_$k;\n") } }
     if names.len() > 0 { names.push("\n") }
@@ -971,7 +1060,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: Span, mut seen: Map<u64, Option<u64>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
     let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { fail NoFunction { rva: span.start } }
     let m: Machine = Machine {
-        regs: [], slots: Map.new(), exprs: [], params: [], flags: .Other, calls: [], said: [], list: [], vars: 0, nest: depth, loops: 0
+        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], flags: .Other, calls: [], said: [], list: [], vars: 0, nest: depth, loops: 0
         returns: .None, declared: [], rva: span.start
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
@@ -1022,8 +1111,10 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
     }
     let p: Paths = Paths { insns, g, o, kids, entries, latch, left, exit }
     let _ = m.walk(image, starts, p, 0, NONE, false, mut seen, depth)?
-    let pseudo_c: str = m.result(starts[index].name)
-    Reading { pseudo_c, takes: m.params.len(), returns: m.returns == .Some(true), calls: m.calls.clone() }
+    let pseudo_c: str = m.result(starts[index].name)?
+    let pointers: bool = false
+    for k in 0..m.pointees.len() { if m.pointees[k].size != 0 { pointers = true } }
+    Reading { pseudo_c, takes: m.params.len(), pointers, returns: m.returns == .Some(true), calls: m.calls.clone() }
 }
 /// The known function of a 32-bit x86 image that holds `rva`, when it is simple enough for pseudocode.
 /// `base` is added to the branch targets in its listing.

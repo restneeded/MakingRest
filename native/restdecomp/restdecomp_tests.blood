@@ -2832,6 +2832,29 @@ test "a branch on a bitwise result in a 32-bit x86 file that is not only on zero
     }
 }
 
+test "reads and writes through a pointer parameter in a 32-bit x86 file have its type" {
+    // mov ecx, [esp + 4]; mov eax, [ecx]; mov edx, [esp + 8]; mov [ecx], edx; ret, where the read stays first
+    assert c_x86("8b4c2404 8b01 8b542408 8911 c3")?
+        == "int Max(int* param_1, int param_2) {\n    int var_1;\n\n    var_1 = *param_1;\n    *param_1 = param_2;\n    return var_1;\n}\n"
+    // mov ecx, [esp + 4]; movsx eax, word ptr [ecx]; add eax, [esp + 8]; mov word ptr [ecx], ax; ret
+    assert c_x86("8b4c2404 0fbf01 03442408 668901 c3")?
+        == "int Max(short* param_1, int param_2) {\n    int var_1;\n\n    var_1 = *param_1;\n    *param_1 = var_1 + param_2;\n    return var_1 + param_2;\n}\n"
+}
+
+test "an offset from a pointer parameter in a 32-bit x86 file, or its use as a number, is refused" {
+    let refused: [(str, str); 3] = [
+        // mov ecx, [esp + 4]; mov eax, [ecx + 4]; ret
+        ("8b4c2404 8b4104 c3", "a value used as a pointer at rva 0x1004"),
+        // mov ecx, [esp + 4]; xor eax, eax; mov [ecx + 4], eax; ret
+        ("8b4c2404 33c0 894104 c3", "a value used as a pointer at rva 0x1006"),
+        // mov eax, [esp + 4]; inc [eax]; ret, which leaves the pointer in eax
+        ("8b442404 ff00 c3", "a parameter that is a pointer and also a number at rva 0x1004"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "a loop with a break in a 32-bit x86 file is refused" {
     // mov ecx, [esp + 4]; xor eax, eax; 0x1006: cmp eax, ecx; jge 0x1014; cmp eax, 10; je 0x1014; inc eax;
     // jmp 0x1006; nop; nop; 0x1014: ret
@@ -2845,8 +2868,8 @@ test "a 32-bit x86 function that is not simple is refused with the reason" {
         ("e83b000000 c3", "a call of a function without a known cdecl integer prototype at rva 0x1000"),
         // xor eax, eax; je 0x1005; inc eax; ret
         ("33c0 7401 40 c3", "a branch that is not on a `cmp` or `test` of numbers at rva 0x1002"),
-        // mov eax, [esp + 4]; mov eax, [eax]; ret
-        ("8b442404 8b00 c3", "a value used as a pointer at rva 0x1004"),
+        // mov eax, [esp + 4]; mov eax, [eax]; mov eax, [eax]; ret
+        ("8b442404 8b00 8b00 c3", "a value used as a pointer at rva 0x1006"),
         // mov eax, [0x10002100]; ret
         ("a100210010 c3", "memory outside the stack at rva 0x1000"),
         // mov eax, ecx; ret
