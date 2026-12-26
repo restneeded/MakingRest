@@ -2997,6 +2997,66 @@ test "a direct call in a 32-bit x86 file of a function with a 64-bit result and 
     }
 }
 
+test "add and adc, or sub and sbb, in a 32-bit x86 file are 64-bit arithmetic on parameters and results of calls" {
+    // push [esp + 16], four times; call 0x1040; add esp, 16; sub eax, [esp + 4]; sbb edx, [esp + 8]; ret
+    // 0x1040: mov eax, [esp + 4]; add eax, [esp + 12]; mov edx, [esp + 8]; adc edx, [esp + 16]; ret
+    let image = pair_x86("ff742410 ff742410 ff742410 ff742410 e82b000000 83c410 2b442404 1b542408 c3", "8b442404 0344240c 8b542408 13542410 c3")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    assert f.pseudo_c == "long long Max(long long param_1, long long param_2) {\n    long long call_1 = sub_1040(param_1, param_2);\n    return call_1 - param_1;\n}\n"
+    assert f.callees == [0x1040] && f.callee_names == ["sub_1040"]
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "long long sub_1040(long long param_1, long long param_2) {\n    return param_1 + param_2;\n}\n"
+    let uses: [(str, str, str); 4] = [
+        // call [0x10002210]; add eax, [esp + 4]; adc edx, [esp + 8]; ret
+        ("03442404 13542408", "long long param_1", "call_1 + param_1"),
+        // The same with sub eax, 5; sbb edx, 0
+        ("83e805 83da00", "void", "call_1 - 5"),
+        // The same with add eax, -5; adc edx, -1
+        ("83c0fb 83d2ff", "void", "call_1 - 5"),
+        // The same with add eax, [esp + 4]; adc edx, 0
+        ("03442404 83d200", "int param_1", "call_1 + (unsigned long long)(unsigned int)param_1"),
+    ]
+    for u in uses {
+        assert import_c_x86("ff1510220010 ${u.0} c3", "KERNEL32.dll", "GetTickCount64")?
+            == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(${u.1}) {\n    unsigned long long call_1 = GetTickCount64();\n    return ${u.2};\n}\n"
+    }
+}
+
+test "nested 64-bit sums and differences in a 32-bit x86 file go through stack slots and keep their order" {
+    // push ebp; mov ebp, esp; sub esp, 8; mov ecx, [ebp + 24]; mov edx, [ebp + 28]; sub ecx, [ebp + 8]; mov [ebp - 8], ecx;
+    // sbb edx, [ebp + 12]; mov [ebp - 4], edx; mov eax, [ebp + 8]; mov edx, [ebp + 12]; add eax, [ebp + 16]; adc edx, [ebp + 20];
+    // sub eax, [ebp - 8]; sbb edx, [ebp - 4]; leave; ret
+    assert c_x86("55 8bec 83ec08 8b4d18 8b551c 2b4d08 894df8 1b550c 8955fc 8b4508 8b550c 034510 135514 2b45f8 1b55fc c9 c3")?
+        == "long long Max(long long param_1, long long param_2, long long param_3) {\n    return param_1 + param_2 - (param_3 - param_1);\n}\n"
+}
+
+test "adc and sbb in a 32-bit x86 file with a wrong high half or another carry are refused" {
+    let refused: [(str, str); 9] = [
+        // mov eax, [esp + 4]; add eax, [esp + 12]; mov edx, [esp + 8]; adc edx, [esp + 12], which is the low half again
+        ("8b442404 0344240c 8b542408 1354240c c3", "`adc` of something else than the high half of a 64-bit number at rva 0x100c"),
+        // The same with mov edx, [esp + 16]; adc edx, [esp + 8], which are the other way around
+        ("8b442404 0344240c 8b542410 13542408 c3", "`adc` of something else than the high half of a 64-bit number at rva 0x100c"),
+        // mov edx, [esp + 8]; add edx, [esp + 16]; mov eax, [esp + 4]; adc eax, [esp + 12], with the high halves first
+        ("8b542408 03542410 8b442404 1344240c c3", "`adc` of something else than the high half of a 64-bit number at rva 0x100c"),
+        // mov eax, [esp + 4]; mov edx, [esp + 8]; adc edx, [esp + 16]
+        ("8b442404 8b542408 13542410 c3", "`adc` that is not after the `add` of a low half at rva 0x1008"),
+        // mov eax, [esp + 4]; add eax, [esp + 12]; mov edx, [esp + 8]; sbb edx, [esp + 16]
+        ("8b442404 0344240c 8b542408 1b542410 c3", "`sbb` that is not after the `sub` of a low half at rva 0x100c"),
+        // The same with cmp eax, [esp + 12] for the add
+        ("8b442404 3b44240c 8b542408 1b542410 c3", "`sbb` that is not after the `sub` of a low half at rva 0x100c"),
+        // The add and adc with xor ecx, ecx between them
+        ("8b442404 0344240c 8b542408 33c9 13542410 c3", "`adc` that is not after the `add` of a low half at rva 0x100e"),
+        // The add and adc; xor edx, edx; ret
+        ("8b442404 0344240c 8b542408 13542410 33d2 c3", "a return of half of a 64-bit result with something else in edx at rva 0x1012"),
+        // The add and adc; add eax, [esp + 4]; ret
+        ("8b442404 0344240c 8b542408 13542410 03442404 c3", "a parameter that is a `long long` and also something else at rva 0x100c"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 /// `runtime_x86` where the function at 0x1060 jumps to the import `name` of KERNEL32.
 priv fn windows_x86(code: str, name: str) -> Vec<u8> { import_x86(code, "KERNEL32.dll", name) }
 

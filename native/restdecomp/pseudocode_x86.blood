@@ -3,7 +3,7 @@
 /// C is its result, after the direct calls it makes to cdecl functions of the C runtime on integers, `double` and `float`, and to
 /// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
-/// from it, and an argument of 8 bytes is made from the two numbers on the stack. A `double` of an import
+/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes. A `double` of an import
 /// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and
 /// another one in memory, or in another x87 register that `fld` loaded before in the same block, and `fiadd` and so on with a signed integer of 2 or 4 bytes in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
@@ -129,6 +129,17 @@ priv enum Flags {
     Other
 }
 
+/// The `add` or `sub` of two low halves that the carry flag is of.
+@derive(Copy, Eq)
+priv struct Carry {
+    x: Held
+    y: Held
+    /// What it gave, as its index in `exprs`.
+    low: u64
+    /// It is a `sub`.
+    minus: bool
+}
+
 /// An integer at a fixed offset from a pointer.
 priv struct Part {
     offset: i64
@@ -207,6 +218,8 @@ priv struct Machine {
     pointees: Vec<Pointee>
     /// By the first of its two parameters, the call or x87 instruction that last used a `double`.
     doubles: Map<u64, u64>
+    /// By the first of its two parameters, the call, `adc` or `sbb` that last used a `long long`.
+    longs: Map<u64, u64>
     /// By parameter, the call or x87 instruction that last used it as a `float`.
     floats: Map<u64, u64>
     /// The `double` or `float` in `ST(0)`, as its index in `exprs`, or `NONE` when it is empty. `ffree` can empty it above others.
@@ -230,6 +243,8 @@ priv struct Machine {
     /// Whether an earlier block left one in `xmm0`.
     carried: bool
     flags: Flags
+    /// What the carry flag is of, when `adc` or `sbb` can use it. No block starts with one.
+    carry: Option<Carry>
     calls: Vec<Call>
     /// The numbers of those whose result in `ST(0)` was dropped by `fstp st(0)`, `ffree` or `ffreep`, or overwritten by `fst` or `fstp`.
     dropped: Vec<u64>
@@ -1492,6 +1507,56 @@ priv fn Machine.count(mut m: Machine, o: Operand) -> Held fails { BadImage } {
     m.bitwise("&", by, .Number(31))?
 }
 
+/// The integer of 8 bytes whose halves are `low` and `high`, as its C, how tightly that holds together and whether it has a sign: a
+/// number, one that is already whole, two parameters in a row as they are, or an unsigned one of 4 bytes with 0 above it. Each but
+/// a number has 8 bytes in C. The `#` is as in `real`. None for any other two halves.
+priv fn Machine.joined(mut m: Machine, low: Held, high: Held) -> Option<(str, u64, bool)> fails { BadImage } {
+    if low is .Number(_) && high is .Number(_) { return .Some((m.wide(low, high)?, ATOM, true)) }
+    if m.both(low, high) is .Some(half) { return .Some((m.exprs[half.all].text.clone(), m.exprs[half.all].level, half.signed)) }
+    let n: u64 = m.whole_parameter(low)
+    if n != NONE && m.whole_parameter(high) == n + 1 {
+        m.longs.insert(n, m.rva)
+        return .Some(("#param_$n", ATOM, true))
+    }
+    if low is .Value(_) && high == .Number(0) { return .Some(("(unsigned long long)${m.unsigned(low)?}", PRODUCT, false)) }
+    .None
+}
+
+/// `adc` or `sbb` of two high halves, after the `add` or `sub` of the low ones that `carry` has. Both together are one sum or
+/// difference of 8 bytes, which is unsigned as in C when one of its operands is.
+priv fn Machine.carried_step(mut m: Machine, i: Insn, carry: Option<Carry>) fails { BadImage } {
+    let minus: bool = i.name == "sbb"
+    let first: str = if minus { "sub" } else { "add" }
+    let .Some(from) = carry else { fail m.refuse("`${i.name}` that is not after the `$first` of a low half") }
+    if from.minus != minus { fail m.refuse("`${i.name}` that is not after the `$first` of a low half") }
+    let a: Held = m.read(i.a)?
+    let b: Held = m.read(i.b)?
+    let .Some((x, x_level, x_signed)) = m.joined(from.x, a)? else { fail m.refuse("`${i.name}` of something else than the high half of a 64-bit number") }
+    let .Some((y, y_level, y_signed)) = m.joined(from.y, b)? else { fail m.refuse("`${i.name}` of something else than the high half of a 64-bit number") }
+    let less: bool = minus
+    if from.y is .Number(c) {
+        if b is .Number(d) {
+            let v: i64 = (c | (d << 32)).to_i64()
+            if v < 0 && v != i64.MIN { y = "${-v}"; less = !minus }
+        }
+    }
+    let left: str = if x_level < SUM { "($x)" } else { x }
+    let right: str = if y_level < PRODUCT { "($y)" } else { y }
+    let whole: Held = m.value("$left ${if less { "-" } else { "+" }} $right", SUM)?
+    let .Value(all) = whole else { return }
+    let (low, high): (Held, Held) = m.split(all, NONE, x_signed && y_signed)?
+    // The low half can have been moved before this.
+    for r in 0..8u64 { if m.regs[r] == .Value(from.low) { m.regs[r] = low } }
+    let .Stack(at) = m.regs[ESP] else { fail m.refuse("an unknown stack pointer") }
+    if at < -LARGEST_FRAME || at % 4 != 0 { fail m.refuse("`${i.name}` with this stack") }
+    while at < 0 {
+        if m.slots.get_cloned(at) is .Some(held) { if held == .Value(from.low) { m.slots.insert(at, low) } }
+        at += 4
+    }
+    m.write(i.a, high)?
+    m.flags = result_flags(high)
+}
+
 /// The flags after arithmetic that gave `held`. Those of an address are not known.
 priv fn result_flags(held: Held) -> Flags {
     if held is .Number(_) || held is .Value(_) { .Result { x: held } } else { .Other }
@@ -1508,7 +1573,8 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
     let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fst" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch" | "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1" | "frndint" | "fscale" | "fprem" | "fprem1" | "fxtract" | "ftst" | "fxam" | "fnop" | "fincstp" | "fdecstp" | "ffree" | "ffreep" | "fld1" | "fldz" | "fldpi" | "fldl2e" | "fldl2t" | "fldlg2" | "fldln2" | "movss" | "movsd" | "addss" | "addsd" | "subss" | "subsd" | "mulss" | "mulsd" | "divss" | "divsd" | "minss" | "minsd" | "maxss" | "maxsd" | "sqrtss" | "sqrtsd" | "cvtsi2ss" | "cvtsi2sd" | "cvttss2si" | "cvttsd2si" | "cvtss2si" | "cvtsd2si" | "cvtss2sd" | "cvtsd2ss" | "xorps" | "xorpd" | "pxor"
-    if !keeps { m.flags = .Other }
+    let carry: Option<Carry> = m.carry
+    if !keeps { m.flags = .Other; m.carry = .None }
     if clears { return m.write(i.a, .Number(0))? }
     if m.control(i)? { return }
     // These round, and C does that to the nearest. A copy between x87 registers does not.
@@ -1673,10 +1739,14 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
         "add" | "sub" => {
             let x: Held = m.read(i.a)?
             let y: Held = m.read(i.b)?
+            let before: u64 = m.exprs.len()
             let held: Held = if i.name == "add" { m.add(x, y)? } else { m.subtract(x, y)? }
             m.write(i.a, held)?
             m.flags = result_flags(held)
+            // Only a new number can become the low half of a sum later, wherever it is then.
+            if held is .Value(low) { if low >= before { m.carry = .Some(Carry { x, y, low, minus: i.name == "sub" }) } }
         },
+        "adc" | "sbb" => m.carried_step(i, carry)?,
         "inc" | "dec" => {
             let x: Held = m.read(i.a)?
             let held: Held = m.add(x, .Number(if i.name == "inc" { 1 } else { LOW_32 }))?
@@ -1867,9 +1937,9 @@ priv fn Machine.signature(m: Machine) -> Option<Callee> {
             casts.push(m.pointer_type(k))
             continue
         }
-        // The second half of a `double`.
-        if m.doubles.contains(k) { continue }
-        casts.push(if m.doubles.contains(k + 1) { "double" } else if m.floats.contains(k + 1) { "float" } else { "" })
+        // The second half of a `double` or `long long`.
+        if m.doubles.contains(k) || m.longs.contains(k) { continue }
+        casts.push(if m.doubles.contains(k + 1) { "double" } else if m.longs.contains(k + 1) { wide_type(true) } else if m.floats.contains(k + 1) { "float" } else { "" })
     }
     .Some(Callee { casts, returns: kind != "", pointer: false, signed: kind == wide_type(true), wide, real: kind == "double", single: kind == "float", cleans: m.removed() != 0, declared: "" })
 }
@@ -2037,6 +2107,10 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
         if is_long(callee.casts[k]) {
             let high: Held = m.argument(at)?
             at += 4
+            // Two parameters that go to a function of the file as a `long long` are one here too.
+            if callee.declared == "" {
+                if m.joined(held, high)? is .Some((text, _, _)) { given.push(text); continue }
+            }
             given.push(m.wide(held, high)?)
             continue
         }
@@ -2065,6 +2139,7 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
     if callee.cleans { let _ = m.shift(size)? }
     m.calls.push(made.clone())
     m.flags = .Other
+    m.carry = .None
     m.status = .None
     m.xmm = Vec.filled(8, NONE)
     m.regs[1] = .Lost
@@ -2095,15 +2170,15 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
     if callee.narrow != 0 { if held is .Value(value) { m.regs[EAX] = .Narrow { value, size: callee.narrow, signed: callee.signed } } }
 }
 
-/// The number in C of the parameter that starts at the `n`th 4 bytes: a `double` before it has 8, and counts once.
+/// The number in C of the parameter that starts at the `n`th 4 bytes: a `double` or `long long` before it has 8, and counts once.
 priv fn Machine.place(m: Machine, n: u64) -> u64 {
     let before: u64 = 0
-    for k in 1..n { if m.doubles.contains(k) { before += 1 } }
+    for k in 1..n { if m.doubles.contains(k) || m.longs.contains(k) { before += 1 } }
     n - before
 }
 
 /// `text` with the numbers of the parameters in C. Until the end each has that of its first 4 bytes, since only then
-/// every `double` is known.
+/// every `double` and `long long` is known.
 priv fn Machine.placed(m: Machine, text: str) -> str {
     let out: str = ""
     let rest: str = text.clone()
@@ -2143,10 +2218,11 @@ priv fn Machine.parameters(m: Machine) -> str {
     if m.params.len() == 0 { return "void" }
     let out: str = ""
     for k in 0..m.params.len() {
-        // The second half of a `double`.
-        if m.doubles.contains(k) { continue }
+        // The second half of a `double` or `long long`.
+        if m.doubles.contains(k) || m.longs.contains(k) { continue }
         if k > 0 { out.push(", ") }
         if m.doubles.contains(k + 1) { out.push("double param_${m.place(k + 1)}"); continue }
+        if m.longs.contains(k + 1) { out.push("${wide_type(true)} param_${m.place(k + 1)}"); continue }
         if m.floats.contains(k + 1) { out.push("float param_${m.place(k + 1)}"); continue }
         if m.pointees[k].parts.len() != 0 {
             out.push(m.pointer_type(k))
@@ -2581,6 +2657,7 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
     let returned: bool = false
     // Another path can have compared something else.
     m.status = .None
+    m.carry = .None
     m.words = Map.new()
     for k in b.first..b.last {
         let i: view Insn = p.insns[k]
@@ -2758,9 +2835,19 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     for n in 1..m.params.len() {
         let .Some(rva) = m.doubles.get_cloned(n) else { continue }
         for k in [n, n + 1] {
-            if numbers[k] || m.pointees[k - 1].parts.len() != 0 || m.floats.contains(k) || (k > n && m.doubles.contains(k)) {
+            if numbers[k] || m.pointees[k - 1].parts.len() != 0 || m.floats.contains(k) || m.longs.contains(k) || (k > n && m.doubles.contains(k)) {
                 m.rva = rva
                 fail m.refuse("a parameter that is a `double` and also something else")
+            }
+        }
+    }
+    // The same for a `long long`.
+    for n in 1..m.params.len() {
+        let .Some(rva) = m.longs.get_cloned(n) else { continue }
+        for k in [n, n + 1] {
+            if numbers[k] || m.pointees[k - 1].parts.len() != 0 || m.floats.contains(k) || m.doubles.contains(k) || (k > n && m.longs.contains(k)) {
+                m.rva = rva
+                fail m.refuse("a parameter that is a `long long` and also something else")
             }
         }
     }
@@ -2798,7 +2885,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 /// The state in which the function at `rva` starts.
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
-        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, calls: [], dropped: [], said: [], list: [], vars: [], nest: depth, loops: 0
+        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, calls: [], dropped: [], said: [], list: [], vars: [], nest: depth, loops: 0
         returns: .None, removes: .None, declared: [], rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
