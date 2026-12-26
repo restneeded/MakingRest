@@ -578,6 +578,34 @@ test "code that is only close to a wide string search keeps its number" {
     assert !std.text.contains(f.pseudo_c, "wcschr")
 }
 
+/// `_wcsicmp` of Visual C++ 14.44, without the addresses.
+priv const WCSICMP: str = "833d000000000075134885c974094885d20f8500000000e9000000004533c0e900000000"
+
+test "counted and caseless wide string routines that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44 without the addresses.
+    // mov r8d, 0x20, and for wcsnlen mov edx, 0x20
+    let cases: [(str, str, str, str); 4] = [
+        ("wcsncpy(param_1, param_2, 0x20)", "41b820000000", "48895c2408488974241048897c24184c8974242041574883ec20488bda488bf1488bcb498bd0498bf8e800000000488bd3488bce4c8bf04c8d3c004d8bc7e8000000004c3bf77312492bfe498d0c3733d24c8d043fe800000000488b5c2430488bc6488b742438488b7c24404c8b7424484883c420415fc3", "wchar_t* wcsncpy(wchar_t* _Destination, const wchar_t* _Source, size_t _Count);"),
+        ("wcsnlen(param_1, 0x20)", "ba20000000", "8b05000000004c8bda4c8bc983f8050f8cdf00000041f6c1017432488d0451488bd1483bc80f84bf0000000f1f44000066833a000f84b00000004883c202483bd075ed492bd148d1fa488bc2c34533d283e11fb820000000498bd1482bc14885c94c0f45d049d1ea4d3bda4d0f42d34b8d04514c3bc8740f66833a0074094883", "size_t wcsnlen(const wchar_t* _Source, size_t _MaxCount);"),
+        ("_wcsicmp(param_1, param_2)", "", WCSICMP, "int _wcsicmp(const wchar_t* _String1, const wchar_t* _String2);"),
+        ("_wcsnicmp(param_1, param_2, 0x20)", "41b820000000", "833d000000000075134885c974094885d20f8500000000e9000000004533c9e900000000", "int _wcsnicmp(const wchar_t* _String1, const wchar_t* _String2, size_t _MaxCount);"),
+    ]
+    for (call, before, code, prototype) in cases {
+        let f = calling(before, code)?
+        assert f.callees == [0x1200] && f.calls.len() == 1 && !f.calls[0].is_import
+        assert call.starts_with("${f.calls[0].name}(")
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to a caseless wide string comparison keeps its number" {
+    // _wcsicmp that clears r10d, not r8d. _wcsnicmp clears r9d.
+    let f = calling("", std.text.replace(WCSICMP, "4533c0", "4533d2"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "wcs")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
