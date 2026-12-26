@@ -65,7 +65,7 @@ names, types and calls must be found, so they become the parity suite.
    `strncmp`, `strcpy`, `strncpy`, `strnlen`, `strcat`, `strncat`, `strchr`, `strrchr`, `strstr`,
    `strspn`, `strcspn`, `strpbrk`, `_stricmp`,
    `_strnicmp`, `atoi` (also `atol`), `atoll`, `atof`, `strtol`, `strtoul`, `strtoull`, `strtod`, `wcslen`, `wcscmp`, `wcsncmp`, `wcscpy`,
-   `wcsncpy`, `wcsnlen`, `_wcsicmp`, `_wcsnicmp`,
+   `wcsncpy`, `wcsnlen`, `_wcsicmp`, `_wcsnicmp`, `_wtoi` (also `_wtol`), `_wtoll`, `wcstol`,
    `wcscat`, `wcsncat`, `wcschr`, `wcsrchr`, `wcsstr`, `wcsspn`, `wcscspn`, `wcspbrk`, `malloc`, `calloc`, `realloc` and `free` of three Visual C++ versions.
    To do: a signature table of our own, made from the same Visual C++ and MinGW
    libraries, for `RuntimeFunctions` and `SelectSignatures`. It replaces 185 MB of databases.
