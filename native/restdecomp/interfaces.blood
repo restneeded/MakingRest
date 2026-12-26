@@ -1,0 +1,108 @@
+/// The interfaces a Source or Source 2 module offers through `CreateInterface`. Each has a static
+/// `InterfaceReg { create, name, next }` that is empty in the file: code that runs at load passes
+/// the record, the create function and the name to a constructor, which links it into a list.
+/// So the records are read from those calls, and the constructor has to fill in all three fields.
+namespace restdecomp
+
+/// `lea r64, [rip + x]` three times, then `call` or `jmp` to the constructor.
+priv const LEA_LEN: u64 = 7
+priv const REGISTER_LEN: u64 = 26
+/// Longest name, and most instructions read of a constructor.
+priv const INTERFACE_NAME_CAP: u64 = 128
+priv const CONSTRUCTOR_CAP: u64 = 16
+/// `IMAGE_SCN_MEM_WRITE`.
+priv const SECTION_WRITE: u32 = 0x8000_0000
+
+@derive(Eq, Show, std.Json)
+pub struct Interface {
+    /// With its version, such as `VEngineCvar007`.
+    pub name: str
+    pub create_rva: u64
+}
+
+/// The address the four-byte value at `at` reaches, in an instruction that ends after it.
+@overflow(wrap)
+priv fn relative(code: [u8], base: u64, at: u64) -> Option<u64> {
+    let value = binfmt.u32_le(code, at)?
+    .Some((base + at + 4 + value.to_u64()) & 0xFFFF_FFFF)
+}
+
+/// A name that ends in a version of three digits, as Source writes them.
+priv fn versioned_name(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str> {
+    if is_code(pe, rva) { return .None }
+    let name: str = binfmt.cstr(bytes, offset_of(pe, rva)?, INTERFACE_NAME_CAP)?
+    let text: [u8] = std.bytes.of_str(name)
+    if text.len() < 4 || (text[0] >= '0' && text[0] <= '9') { return .None }
+    for i in 0..text.len() {
+        let c: u8 = text[i]
+        let digit: bool = c >= '0' && c <= '9'
+        let letter: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if !digit && (!letter || i + 3 >= text.len()) { return .None }
+    }
+    .Some(name.clone())
+}
+
+/// Whether the function at `rva` stores `rdx`, `r8` and a third value at 0, 8 and 0x10 of `rcx`.
+priv fn is_constructor(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> bool {
+    if !is_code(pe, rva) { return false }
+    let create: bool = false
+    let name: bool = false
+    let next: bool = false
+    let at: u64 = rva
+    for _ in 0..CONSTRUCTOR_CAP {
+        let .Some(offset) = offset_of(pe, at) else { return false }
+        let i = decode(bytes, offset, at)
+        if !i.known || !(i.flow is .Next) { break }
+        at = i.next()
+        if i.name != "mov" { continue }
+        let .Mem(to) = i.a else { continue }
+        let .Reg { num, size, .. } = i.b else { continue }
+        if to.base != 1 || to.index != NO_REG || size != 8 { continue }
+        if to.disp == 0 && num == 2 { create = true }
+        if to.disp == 8 && num == 8 { name = true }
+        if to.disp == 16 { next = true }
+    }
+    create && name && next
+}
+
+/// The interface that the code at `at` registers, if that is what it does.
+priv fn registered(bytes: [u8], pe: view binfmt.PeFile, code: [u8], base: u64, at: u64) -> Option<Interface> {
+    let record: Option<u64> = .None
+    let create: Option<u64> = .None
+    let name: Option<u64> = .None
+    for k in 0..3u64 {
+        let lea: u64 = at + k * LEA_LEN
+        let to: Option<u64> = relative(code, base, lea + 3)
+        // The arguments in order: rcx, rdx and r8.
+        if code[lea] == 0x48 && code[lea + 2] == 0x0D { record = to }
+        if code[lea] == 0x48 && code[lea + 2] == 0x15 { create = to }
+        if code[lea] == 0x4C && code[lea + 2] == 0x05 { name = to }
+    }
+    let create_rva: u64 = create?
+    let place = binfmt.section_for_rva(pe, (record?).to_u32())?
+    if place.executable() || (place.characteristics & SECTION_WRITE) == 0 || !is_code(pe, create_rva) { return .None }
+    let text: str = versioned_name(bytes, pe, name?)?
+    if !is_constructor(bytes, pe, relative(code, base, at + REGISTER_LEN - 4)?) { return .None }
+    .Some(Interface { name: text, create_rva })
+}
+
+/// Every interface the module registers, in the order of the code that does.
+pub fn interfaces(bytes: [u8], pe: view binfmt.PeFile) -> Vec<Interface> {
+    let out: Vec<Interface> = []
+    for s in pe.sections {
+        if !s.executable() { continue }
+        let .Some(code) = binfmt.span(bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        let at: u64 = 0
+        while at + REGISTER_LEN <= code.len() && out.len() < TABLE_CAP {
+            let start: u64 = at
+            at += 1
+            if code[start + 1] != 0x8D || code[start + 8] != 0x8D || code[start + 15] != 0x8D { continue }
+            if code[start + 21] != 0xE8 && code[start + 21] != 0xE9 { continue }
+            if registered(bytes, pe, code, s.virtual_address.to_u64(), start) is .Some(found) {
+                out.push(found)
+                at = start + REGISTER_LEN
+            }
+        }
+    }
+    out
+}

@@ -2325,6 +2325,41 @@ test "a search finds names and strings" {
     assert matches(whole, exported, imported, "sent", 10).len() == 0
 }
 
+/// A module that registers `VDataCache003`. The create function is at `create`.
+priv fn with_interface(create: u32) -> Vec<u8> {
+    let image: Vec<u8> = sample()
+    // Makes the last section writable, and longer than its part of the file. The record is at 0x3800.
+    image.put_u32_le(0x188 + 2 * 40 + 8, 0x1000)
+    image.put_u32_le(0x188 + 2 * 40 + 36, 0xC000_0040)
+    put(mut image, 0x2700, "VDataCache003")
+    put(mut image, 0x1160, [
+        0x4C, 0x8D, 0x05, 0x99, 0x15, 0, 0,        // lea r8, [rip + 0x1599] (0x2700)
+        0x48, 0x8D, 0x15, 0, 0, 0, 0,              // lea rdx, [rip + ...] (create)
+        0x48, 0x8D, 0x0D, 0x8B, 0x26, 0, 0,        // lea rcx, [rip + 0x268b] (0x3800)
+        0xE9, 0x16, 0, 0, 0,                       // jmp 0x1190
+    ])
+    image.put_u32_le(raw(0x116A), create.wrapping_sub(0x116E))
+    put(mut image, 0x1190, [
+        0x4C, 0x89, 0x41, 0x08, 0x48, 0x89, 0x11,  // mov [rcx + 8], r8; mov [rcx], rdx
+        0x48, 0x8B, 0x05, 0x62, 0x27, 0, 0,        // mov rax, [rip + 0x2762] (0x3900)
+        0x48, 0x89, 0x41, 0x10, 0x48, 0x8B, 0xC1,  // mov [rcx + 0x10], rax; mov rax, rcx
+        0x48, 0x89, 0x0D, 0x54, 0x27, 0, 0, 0xC3,  // mov [rip + 0x2754], rcx (0x3900); ret
+    ])
+    image
+}
+
+test "a Source interface has its version and its create function" {
+    let image = with_interface(0x1040)
+    let pe = open_image(image)?
+    assert interfaces(image, pe) == [Interface { name: "VDataCache003", create_rva: 0x1040 }]
+}
+
+test "an interface record whose create function is data is left out" {
+    let image = with_interface(0x2100)
+    let pe = open_image(image)?
+    assert interfaces(image, pe).len() == 0
+}
+
 test "RTTI names the vtables of a class in a listing, in C and in a search" {
     let image = sample()
     // Two locators, for the object itself and for a base at 0x18, and their type descriptor.
