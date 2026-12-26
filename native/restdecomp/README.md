@@ -182,7 +182,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
 
 ## Known limits
 
-- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld`, `fstp`, `fadd`, `fsub`, `fmul`, `fdiv` and `fcomp` of a `double` or a `float` in memory, `fild`, `fistp` and `fisttp`, `fnstcw`, `fldcw`, and `fnstsw ax`, in 32-bit code. MakingRest fills those in from
+- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld`, `fstp`, `fadd`, `fsub`, `fmul`, `fdiv` and `fcomp` of a `double` or a `float` in memory, the first four of these operations and `faddp`, `fsubp`, `fmulp` and `fdivp` between two x87 registers, `fild`, `fistp` and `fisttp`, `fnstcw`, `fldcw`, and `fnstsw ax`, in 32-bit code. MakingRest fills those in from
   Capstone. They were 18 of 288,000 instructions in the five binaries checked.
 - Only `exports`, `imports`, `strings`, `functions`, `function`, `find`, `xrefs`, `locate`, `disasm` and `graph` with
   `callees` read 32-bit x86 binaries. Every other command refuses them. A graph there has only direct
@@ -220,9 +220,9 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   a `double` between `ST(0)` and the function's own stack, also to pass it on, and `fld` reads a `double` parameter. A constant can also be returned as it is. `fstp` through a pointer
   parameter is `*param_1 = call_1` or `*param_1 = 2.0`, and `fld` through one is a `double var_1` that is set to `*param_1` there, so that it stays before later writes. `fadd`, `fsub`, `fmul` and `fdiv` of `ST(0)` by a `double` on the stack or a constant that `fld` could read are the C for that, as in `(param_1 + 2.0) * param_2`,
   in the order of the code and never simplified. x87 registers can be more precise than a `double`, so the last bits of the
-  C can differ where the code stores no value in between. The forms between two registers, and `fsubr` and `fdivr`, which swap the operands, are refused. A `double` on the stack can also be copied as its two halves, but any other use of a half is refused. So is
-  a `double` that is read by arithmetic right through a pointer, is stored in a parameter, or differs between two paths, and more than one
-  value on the x87 stack. The other x87 instructions have no name here, so code that computes or compares in any other way with a `double`, or drops a result, is refused.
+  C can differ where the code stores no value in between. The forms between two x87 registers, also those that pop, are the same for values that `fld` loaded, as in
+  `param_1 * param_2 + param_3 * param_4`. All but `ST(0)` have to be used up before the next call, branch or return, and `fild` is refused while there is a value. `fsubr` and `fdivr`, which swap the operands, are refused. A `double` on the stack can also be copied as its two halves, but any other use of a half is refused. So is
+  a `double` that is read by arithmetic right through a pointer, is stored in a parameter, or differs between two paths. The other x87 instructions have no name here, so code that computes or compares in any other way with a `double`, or drops a result, is refused.
   A C runtime import can take and return a `float` too, as `cosf` does. An argument of that type takes one stack slot, and has to be a parameter that
   is passed on as it is, which is then a `float param_1`, an earlier result, a constant, or computed from these. A constant is read from read-only data under the same rules as a `double`, as in `powf(param_1, 2.0f)`. `fld` and `fstp` move a `float` between `ST(0)` and the function's own stack, and `fld` reads
   a `float` parameter. `fadd`, `fsub`, `fmul` and `fdiv` of `ST(0)` by a `float` that `fld` could read are the C for that, as in `(param_1 + param_2) * param_1`, with the

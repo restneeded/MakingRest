@@ -6,7 +6,7 @@
 /// from it, and an argument of 8 bytes is made from the two numbers on the stack. A `double` of an import of the
 /// C runtime is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fmul` and `fdiv` compute with it and
-/// another one in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
+/// another one in memory, or in another x87 register that `fld` loaded before in the same block. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
 /// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, also through a pointer, or computed with as a `double` is, with
 /// another one that is a parameter, on the stack or in read-only data. Where the code stores or computes with a `float` as a `double`,
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
@@ -202,8 +202,10 @@ priv struct Machine {
     doubles: Map<u64, u64>
     /// By parameter, the call or x87 instruction that last used it as a `float`.
     floats: Map<u64, u64>
-    /// The `double` or `float` in `ST(0)`, the only x87 register in use, as its index in `exprs`, or `NONE`.
+    /// The `double` or `float` in `ST(0)`, as its index in `exprs`, or `NONE`.
     top: u64
+    /// Those in the x87 registers below it, with `ST(1)` last. No block ends and no call is made with any.
+    below: Vec<u64>
     /// What `fcomp` compared, as indexes in `exprs`, as long as the x87 status word is known to have it.
     status: Option<(u64, u64)>
     /// The x87 control words that this block stored on the stack, by distance from the return address. Any other write there loses them.
@@ -638,15 +640,25 @@ priv fn Machine.real_at(mut m: Machine, image: view Image, at: Mem) -> u64 fails
     m.real(low, high, "a load of a `double` that was not stored as one")?
 }
 
+/// Puts a value, as its index in `exprs`, on the x87 stack, which has 8 registers.
+priv fn Machine.push_top(mut m: Machine, value: u64) fails { BadImage } {
+    if m.below.len() >= 7 { fail m.refuse("more than 8 values on the x87 stack") }
+    if m.top != NONE { m.below.push(m.top) }
+    m.top = value
+}
+
+/// Removes `ST(0)` from the x87 stack.
+priv fn Machine.pop_top(mut m: Machine) { m.top = (try m.below.pop()).ok() ?? NONE }
+
 /// `fld` of the `double` at `at`, also through a pointer parameter, at a fixed offset or none.
 priv fn Machine.push_real(mut m: Machine, image: view Image, at: Mem) fails { BadImage } {
-    if m.top != NONE { fail m.refuse("more than one value on the x87 stack") }
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE {
-        if m.load(n, offset, 8, "double")? is .Value(value) { m.top = value }
+        if m.load(n, offset, 8, "double")? is .Value(value) { m.push_top(value)? }
         return
     }
-    m.top = m.real_at(image, at)?
+    let value: u64 = m.real_at(image, at)?
+    m.push_top(value)?
 }
 
 /// The `double` or `float` with the index `value` in `exprs` as a `double`. The x87 stack does not round a computed `float`
@@ -712,9 +724,33 @@ priv fn Machine.lifts(mut m: Machine, image: view Image, at: Mem) -> bool fails 
 priv fn Machine.compute(mut m: Machine, image: view Image, name: str, at: Mem) fails { BadImage } {
     if m.top == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
     if name == "fadd" { if m.lifts(image, at)? { return } }
-    let x: u64 = m.top
     let y: u64 = if at.size == 4 { m.single_at(image, at)? } else { m.real_at(image, at)? }
-    let single: bool = m.exprs[x].single && at.size == 4
+    m.top = m.combined(name, m.top, y)?
+}
+
+/// The same between `ST(0)` and another x87 register. The one it writes is the first operand, and is the other one when `i` has two
+/// operands or pops `ST(0)`.
+priv fn Machine.between(mut m: Machine, i: Insn, num: u8) fails { BadImage } {
+    let far: u64 = num.to_u64()
+    if m.top == NONE || far > m.below.len() { fail m.refuse("`${i.name}` with an empty x87 register") }
+    let name: str = match i.name { "faddp" => "fadd", "fsubp" => "fsub", "fmulp" => "fmul", "fdivp" => "fdiv", _ => i.name.clone() }
+    let pops: bool = name != i.name
+    if far == 0 {
+        if pops { fail m.refuse("`${i.name}` that drops its result") }
+        m.top = m.combined(name, m.top, m.top)?
+        return
+    }
+    let at: u64 = m.below.len() - far
+    let other: u64 = m.below[at]
+    if !pops && i.b is .None { m.top = m.combined(name, m.top, other)?; return }
+    m.below[at] = m.combined(name, other, m.top)?
+    if pops { m.pop_top() }
+}
+
+/// The x87 instruction `name` on two values, as indexes in `exprs`, as they are on the x87 stack.
+priv fn Machine.combined(mut m: Machine, name: str, first: u64, second: u64) -> u64 fails { BadImage } {
+    let (x, y): (u64, u64) = (first, second)
+    let single: bool = m.exprs[x].single && m.exprs[y].single
     if !single {
         x = m.widened(x)?
         y = m.widened(y)?
@@ -724,7 +760,7 @@ priv fn Machine.compute(mut m: Machine, image: view Image, name: str, at: Mem) f
         m.exprs[value].single = true
         m.exprs[value].made = .Some((name.clone(), x, y))
     }
-    m.top = value
+    value
 }
 
 /// The C of the x87 instruction `name` on two values of the same type, all as indexes in `exprs`.
@@ -748,7 +784,7 @@ priv fn Machine.compare(mut m: Machine, image: view Image, at: Mem) fails { BadI
         x = m.widened(x)?
         y = m.widened(y)?
     }
-    m.top = NONE
+    m.pop_top()
     m.status = .Some((x, y))
 }
 
@@ -756,7 +792,7 @@ priv fn Machine.compare(mut m: Machine, image: view Image, at: Mem) fails { BadI
 priv fn Machine.pop_real(mut m: Machine, at: Mem) fails { BadImage } {
     if m.top == NONE { fail m.refuse("`fstp` with nothing on the x87 stack") }
     let value: u64 = m.widened(m.top)?
-    m.top = NONE
+    m.pop_top()
     // The store rounds an integer of 8 bytes, so what is loaded from there is no longer it.
     m.exprs[value].whole = .None
     let (n, offset): (u64, i64) = m.pointer(at)?
@@ -783,20 +819,20 @@ priv fn Machine.single_at(mut m: Machine, image: view Image, at: Mem) -> u64 fai
 
 /// `fld` of the `float` at `at`, also through a pointer parameter, at a fixed offset or none.
 priv fn Machine.push_single(mut m: Machine, image: view Image, at: Mem) fails { BadImage } {
-    if m.top != NONE { fail m.refuse("more than one value on the x87 stack") }
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE {
-        if m.load(n, offset, 4, "float")? is .Value(value) { m.exprs[value].single = true; m.top = value }
+        if m.load(n, offset, 4, "float")? is .Value(value) { m.exprs[value].single = true; m.push_top(value)? }
         return
     }
-    m.top = m.single_at(image, at)?
+    let value: u64 = m.single_at(image, at)?
+    m.push_top(value)?
 }
 
 /// `fstp` to the `float` at `at`: a slot of the function itself, or what a parameter points to. A `double` is cast to one.
 priv fn Machine.pop_single(mut m: Machine, at: Mem) fails { BadImage } {
     if m.top == NONE { fail m.refuse("`fstp` with nothing on the x87 stack") }
     let value: u64 = m.rounded(m.top)?
-    m.top = NONE
+    m.pop_top()
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE {
         let place: str = m.points(n, offset, 4, "float")?
@@ -846,7 +882,7 @@ priv fn Machine.pop_whole(mut m: Machine, name: str, at: Mem) fails { BadImage }
     if m.top == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
     if name == "fistp" && !m.cuts { fail m.refuse("`fistp` that is not known to truncate") }
     let value: u64 = if m.exprs[m.top].made is .None { m.top } else { m.widened(m.top)? }
-    m.top = NONE
+    m.pop_top()
     let kind: str = match at.size { 2 => "short", 8 => "long long", _ => "int" }
     let from: Held = .Value(value)
     // A `double` does not have every integer of 8 bytes that `fild` loaded.
@@ -956,12 +992,12 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
     }
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
-    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "fcomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw"
+    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fcomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw"
     if !keeps { m.flags = .Other }
     if clears { return m.write(i.a, .Number(0))? }
     if m.control(i)? { return }
     // These round, and C does that to the nearest.
-    if m.cuts && i.name is "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" { fail m.refuse("`${i.name}` while x87 truncates") }
+    if m.cuts && i.name is "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" { fail m.refuse("`${i.name}` while x87 truncates") }
     match i.name {
         "nop" => {},
         "cmp" => {
@@ -999,9 +1035,10 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             if at.size == 4 { if i.name == "fld" { m.push_single(image, at)? } else { m.pop_single(at)? } }
             else if i.name == "fld" { m.push_real(image, at)? } else { m.pop_real(at)? }
         },
-        "fadd" | "fsub" | "fmul" | "fdiv" => {
-            let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
+        "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" => {
             m.status = .None
+            if i.a is .Reg { num, .. } { return m.between(i, num)? }
+            let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
             m.compute(image, i.name, at)?
         },
         "fild" | "fistp" | "fisttp" => {
@@ -1858,6 +1895,7 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
         }
     }
     if m.cuts { fail m.refuse("a branch or return while x87 truncates") }
+    if m.below.len() != 0 { fail m.refuse("a branch or return with more than one value on the x87 stack") }
     if !returned && b.tail != NONE { fail m.refuse("a branch out of the function") }
     returned
 }
@@ -2045,7 +2083,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: Span, mut seen: Map<u64, Option<u64>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
     let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { fail NoFunction { rva: span.start } }
     let m: Machine = Machine {
-        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), floats: Map.new(), top: NONE, status: .None, words: Map.new(), cuts: false, flags: .Other, calls: [], said: [], list: [], vars: [], nest: depth, loops: 0
+        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), floats: Map.new(), top: NONE, below: [], status: .None, words: Map.new(), cuts: false, flags: .Other, calls: [], said: [], list: [], vars: [], nest: depth, loops: 0
         returns: .None, declared: [], rva: span.start
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }

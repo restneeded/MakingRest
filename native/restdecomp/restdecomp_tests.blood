@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 93] = [
+    let cases: [(str, str); 105] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -384,6 +384,9 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("dc5d08", "fcomp qword ptr [ebp + 8]"),
         ("d81c24", "fcomp dword ptr [esp]"),
         ("dfe0", "fnstsw ax"),
+        ("d8c1", "fadd st(1)"), ("d8ca", "fmul st(2)"), ("d8e1", "fsub st(1)"), ("d8f1", "fdiv st(1)"),
+        ("dcc1", "fadd st(1), st(0)"), ("dcca", "fmul st(2), st(0)"), ("dce9", "fsub st(1), st(0)"), ("dcf9", "fdiv st(1), st(0)"),
+        ("dec1", "faddp st(1)"), ("deca", "fmulp st(2)"), ("dee9", "fsubp st(1)"), ("def9", "fdivp st(1)"),
         ("db442404", "fild dword ptr [esp + 4]"),
         ("db1c24", "fistp dword ptr [esp]"),
         ("db09", "fisttp dword ptr [ecx]"),
@@ -402,7 +405,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "d85508", "d86d08", "d87d08", "dc6d08", "dc7d08", "dc5508", "dcc1", "dec9", "d8d9", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "d85508", "d86d08", "d87d08", "dc6d08", "dc7d08", "dc5508", "d8e9", "d8f9", "dce1", "dcf1", "dee1", "def1", "ded9", "d8d9", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -3037,10 +3040,43 @@ test "an x87 operation on a float in a 32-bit x86 file that is not supported is 
         == "no pseudocode for this 32-bit x86 function: an instruction that is not named at rva 0x1004 is not supported"
 }
 
-test "arithmetic between two x87 registers before a call of cos in a 32-bit x86 file is refused" {
+test "arithmetic of an x87 register with itself before a call of cos in a 32-bit x86 file is an expression" {
     // fld [esp + 4]; fadd st(0), st(0); sub esp, 8; fstp [esp]; call [0x10002210]; add esp, 8; ret
-    assert ran(import_x86("dd442404 d8c0 83ec08 dd1c24 ff1510220010 83c408 c3", "msvcrt.dll", "cos"), ["function", "Max"])
-        == "no pseudocode for this 32-bit x86 function: an instruction that is not named at rva 0x1004 is not supported"
+    assert import_c_x86("dd442404 d8c0 83ec08 dd1c24 ff1510220010 83c408 c3", "msvcrt.dll", "cos")?
+        == "double cos(double _X);\n\ndouble Max(double param_1) {\n    double call_1 = cos(param_1 + param_1);\n    return call_1;\n}\n"
+}
+
+test "a sum of two products in two x87 registers in a 32-bit x86 file is an expression" {
+    // fld [esp + 4]; fmul [esp + 12]; fld [esp + 20]; fmul [esp + 28]; faddp st(1); ret
+    assert c_x86("dd442404 dc4c240c dd442414 dc4c241c dec1 c3")?
+        == "double Max(double param_1, double param_2, double param_3, double param_4) {\n    return param_1 * param_2 + param_3 * param_4;\n}\n"
+}
+
+test "x87 arithmetic between two registers in a 32-bit x86 file keeps the order of its operands, and is refused when they are swapped" {
+    // fld [esp + 4]; fld [esp + 12]
+    let load = "dd442404 dd44240c"
+    let cases: [(str, str); 4] = [
+        // fsubp st(1); ret
+        ("dee9 c3", "param_1 - param_2"),
+        // fsub st(1); fdivp st(1); ret
+        ("d8e1 def9 c3", "param_1 / (param_2 - param_1)"),
+        // fsub st(1), st(0); fdivp st(1); ret
+        ("dce9 def9 c3", "(param_1 - param_2) / param_2"),
+        // fdiv st(1), st(0); fsubp st(1); ret
+        ("dcf9 dee9 c3", "param_1 / param_2 - param_2"),
+    ]
+    for c in cases { assert c_x86("$load ${c.0}")? == "double Max(double param_1, double param_2) {\n    return ${c.1};\n}\n" }
+    let refused: [(str, str); 3] = [
+        // fsubrp st(1); ret
+        ("dee1 c3", "an instruction that is not named at rva 0x1008"),
+        // fsub st(1); ret, which leaves param_1 in ST(1)
+        ("d8e1 c3", "a branch or return with more than one value on the x87 stack at rva 0x100a"),
+        // faddp st(2); ret
+        ("dec2 c3", "`faddp` with an empty x87 register at rva 0x1008"),
+    ]
+    for r in refused {
+        assert ran(coded_x86("$load ${r.0}"), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
 }
 
 test "x87 arithmetic on double parameters, locals and constants in a 32-bit x86 file is an expression, returned or passed to cos" {
