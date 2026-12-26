@@ -43,7 +43,7 @@ vcruntime_string.h eh.h rtcapi.h crtdbg.h
 APART = "windows.h winternl.h".split()
 
 # What Visual C++ calls by itself. No header has all of these. `strcat`, `strncat`,
-# `strcpy`, `strncpy`, `wcscat`, `wcsncat`, `wcscpy` and `wcsncpy` are only declared through a macro.
+# `strcpy`, `strncpy`, `tmpnam`, `wcscat`, `wcsncat`, `wcscpy` and `wcsncpy` are only declared through a macro.
 EXTRA = """
 void _CxxThrowException(void* pExceptionObject, void* pThrowInfo);
 int __CxxFrameHandler3(void* record, void* frame, void* context, void* dispatch);
@@ -72,6 +72,7 @@ void _purecall(void);
 char* strcat(char* _Destination, const char* _Source);
 char* strncat(char* _Destination, const char* _Source, size_t _Count);
 char* strcpy(char* _Destination, const char* _Source);
+char* tmpnam(char* _Buffer);
 char* strncpy(char* _Destination, const char* _Source, size_t _Count);
 wchar_t* wcscat(wchar_t* _Destination, const wchar_t* _Source);
 wchar_t* wcsncat(wchar_t* _Destination, const wchar_t* _Source, size_t _Count);

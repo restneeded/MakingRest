@@ -12630,6 +12630,7 @@ timeSetEvent wwwqqw MMRESULT(UINT uDelay, UINT uResolution, LPTIMECALLBACK fptc,
 timespec_get wqw int(timespec* _Ts, const int _Base)
 tmpfile q FILE*(void)
 tmpfile_s wq errno_t(FILE** _Stream)
+tmpnam qq char*(char* _Buffer)
 tmpnam_s wqq errno_t(char* _Buffer, rsize_t _Size)
 tolower ww int(int _C)
 toupper ww int(int _C)
