@@ -46,6 +46,26 @@ pub fn il2cpp_metadata_path(cache_dir: &Path, sha: &str) -> PathBuf {
     cache_dir.join("il2cpp").join(format!("{sha}.tsv"))
 }
 
+/// The names of functions in the IL2CPP metadata imported into `cache_dir` for a binary, by
+/// address, such as `Game::Player::Hit`. A function that several methods share has none. This
+/// needs no Ghidra.
+pub fn il2cpp_names(cache_dir: &Path, binary: &Path) -> std::collections::HashMap<u64, String> {
+    let text = BinaryId::of_file(binary)
+        .and_then(|id| std::fs::read_to_string(il2cpp_metadata_path(cache_dir, &id.0)))
+        .unwrap_or_default();
+    let named = |line: &str| {
+        let mut parts = line.split('\t');
+        if !matches!(parts.next()?, "M" | "N") {
+            return None;
+        }
+        let rva = u64::from_str_radix(parts.next()?, 16).ok()?;
+        let scope = parts.next()?.replace('\u{1f}', "::");
+        let name = parts.next()?;
+        Some((rva, format!("{scope}::{name}")))
+    };
+    text.lines().filter_map(named).collect()
+}
+
 /// Typed marker for an RVA with no function in the Ghidra export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoFunctionAtRva {
@@ -567,6 +587,10 @@ impl GhidraSession {
         &self.tool
     }
 
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
     pub fn counters(&self) -> GhidraCounters {
         *self.counters.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -587,29 +611,6 @@ impl GhidraSession {
                 "check file permissions",
             )
         })
-    }
-
-    /// The names of functions in the imported IL2CPP metadata of a binary, by address, such as
-    /// `Game::Player::Hit`. A function that several methods share has none. This needs no
-    /// Ghidra project and does not start one.
-    pub fn il2cpp_names(&self, binary: &Path) -> std::collections::HashMap<u64, String> {
-        let text = Self::sha(binary)
-            .ok()
-            .and_then(|sha| {
-                std::fs::read_to_string(il2cpp_metadata_path(&self.cache_dir, &sha)).ok()
-            })
-            .unwrap_or_default();
-        let named = |line: &str| {
-            let mut parts = line.split('\t');
-            if !matches!(parts.next()?, "M" | "N") {
-                return None;
-            }
-            let rva = u64::from_str_radix(parts.next()?, 16).ok()?;
-            let scope = parts.next()?.replace('\u{1f}', "::");
-            let name = parts.next()?;
-            Some((rva, format!("{scope}::{name}")))
-        };
-        text.lines().filter_map(named).collect()
     }
 
     fn lock_for(

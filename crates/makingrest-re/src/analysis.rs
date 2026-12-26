@@ -1059,8 +1059,12 @@ impl DirectAnalysis {
         cancel: &'a dyn Fn() -> bool,
     ) -> Option<Native<'a>> {
         let tool = self.restdecomp.as_ref()?;
-        let session = self.ghidra.as_ref().map(|g| &*g.session);
-        native::is_readable(pe).then(|| Native::new(tool, path, pe, index, session, cancel))
+        // Both use the same folder when they come from a config, but Ghidra can be missing.
+        let cache_dir = match &self.ghidra {
+            Some(ghidra) => ghidra.session.cache_dir(),
+            None => self.dotnet.cache_dir(),
+        };
+        native::is_readable(pe).then(|| Native::new(tool, path, pe, index, cache_dir, cancel))
     }
 
     fn ghidra_required(&self) -> Result<&GhidraAnalysis, String> {

@@ -3,7 +3,7 @@
 //! functions are used, but a call here never starts an analysis.
 
 use crate::analysis::{TraceRequest, c_token};
-use makingrest_static::ghidra::GhidraSession;
+use makingrest_static::ghidra::il2cpp_names;
 use makingrest_static::restdecomp::{GraphQuery, NativeRef, RestDecompResult};
 use makingrest_static::{GhidraIndex, PeFile, RestDecomp, disasm};
 use serde_json::{Value, json};
@@ -27,8 +27,8 @@ pub(crate) struct Native<'a> {
     pe: &'a PeFile,
     /// The names Ghidra found, by entry. Its placeholders are left out.
     names: HashMap<u64, &'a str>,
-    /// Has the imported IL2CPP metadata.
-    session: Option<&'a GhidraSession>,
+    /// Where imported IL2CPP metadata is kept.
+    cache_dir: &'a Path,
     /// The C# methods of an IL2CPP game, by entry. Read when a name is first needed.
     managed: OnceCell<HashMap<u64, String>>,
     cancel: &'a dyn Fn() -> bool,
@@ -49,7 +49,7 @@ impl<'a> Native<'a> {
         path: &'a Path,
         pe: &'a PeFile,
         index: Option<&'a GhidraIndex>,
-        session: Option<&'a GhidraSession>,
+        cache_dir: &'a Path,
         cancel: &'a dyn Fn() -> bool,
     ) -> Self {
         let names = index
@@ -63,7 +63,7 @@ impl<'a> Native<'a> {
             path,
             pe,
             names,
-            session,
+            cache_dir,
             managed: OnceCell::new(),
             cancel,
         }
@@ -75,8 +75,8 @@ impl<'a> Native<'a> {
 
     /// The C# method at `entry`, if the imported IL2CPP metadata names one.
     fn managed(&self, entry: u64) -> Option<&str> {
-        let read = || self.session.map(|s| s.il2cpp_names(self.path));
-        let names = self.managed.get_or_init(|| read().unwrap_or_default());
+        let read = || il2cpp_names(self.cache_dir, self.path);
+        let names = self.managed.get_or_init(read);
         names.get(&entry).map(String::as_str)
     }
 

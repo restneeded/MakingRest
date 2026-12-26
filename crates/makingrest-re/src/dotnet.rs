@@ -1088,6 +1088,10 @@ impl DotnetAnalysis {
         *self.counters.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
     fn count(&self, run: bool) {
         let mut c = self.counters.lock().unwrap_or_else(|e| e.into_inner());
         if run {

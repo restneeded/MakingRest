@@ -414,6 +414,71 @@ fn il2cpp_metadata_names_functions_and_calls_in_pseudocode() {
 
 #[test]
 #[ignore = "needs a built RestDecomp"]
+fn il2cpp_metadata_names_pseudocode_without_ghidra() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("GameAssembly.dll");
+    std::fs::copy(system("ucrtbase.dll"), &path).unwrap();
+    let cache = dir.path().join("cache");
+    let engine = DirectAnalysis::with_parts(
+        engine().tools().clone(),
+        None,
+        DotnetAnalysis::new(None, &cache, Duration::from_secs(1)),
+    );
+    assert!(engine.ghidra().is_none());
+    let ask = |function: &str, view: &str| {
+        let req = DecompileRequest {
+            path: path.clone(),
+            address: None,
+            function: Some(function.into()),
+            view: view.into(),
+            limit: None,
+        };
+        engine.decompile(&req, &never).unwrap()
+    };
+    let code = |function: &str| {
+        let out = ask(function, "pseudocode");
+        out["pseudocode"].as_str().unwrap().to_string()
+    };
+
+    // An export that calls at least two functions without a name.
+    let call = |rva: u64| format!("sub_{rva:x}(");
+    let (caller, called, shared, before) = ["fopen", "setlocale", "printf", "strtod", "system"]
+        .into_iter()
+        .find_map(|caller| {
+            let before = code(caller);
+            let callees = ask(caller, "callees");
+            let mut calls: Vec<u64> = rows(&callees, "callees")
+                .iter()
+                .map(|row| number(&row["rva"]))
+                .collect();
+            calls.retain(|rva| before.contains(&call(*rva)));
+            (calls.len() > 1).then(|| (caller, calls[0], calls[1], before))
+        })
+        .expect("an export that calls two functions without a name");
+
+    let sha = makingrest_wbcore::BinaryId::of_file(&path).unwrap().0;
+    let metadata = il2cpp_metadata_path(&cache, &sha);
+    std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+    let text = format!(
+        "MakingRest-il2cpp 1 0\n\
+         M\t{called:x}\tGame\u{1f}Player\tTakeDamage\tv\tp\tthis\tf4\tamount\tp\tmethod\n\
+         D\t{shared:x}\tGame.Player.OnDisable()\n\
+         D\t{shared:x}\tGame.Entity.OnEnable()\n\
+         X\t{shared:x}\t2\n"
+    );
+    std::fs::write(metadata, text).unwrap();
+
+    // Only the method's name differs. Nothing says which method the shared function is.
+    let after = code(caller);
+    let expected = before.replace(&call(called), "Game::Player::TakeDamage(");
+    assert_eq!(after, expected);
+    assert!(after.contains("Game::Player::TakeDamage("), "{after}");
+    assert!(after.contains(&call(shared)), "{after}");
+    assert_eq!(engine.counters(), AnalysisCounters::default());
+}
+
+#[test]
+#[ignore = "needs a built RestDecomp"]
 fn a_path_with_other_letters_and_a_wrong_address_are_handled() {
     let dir = tempfile::tempdir().unwrap();
     let copy = dir.path().join("jeu été 東京.dll");
