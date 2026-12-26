@@ -5,21 +5,24 @@ need them, and no new feature may depend on them.
 
 ## What it saves
 
-Measured on the staged payload of 2026-12-25, as one solid LZMA archive like the installer's:
+Measured on the staged payload of 2026-12-26, in millions of bytes. Compressed is one solid LZMA
+archive with a 64 MB dictionary, close to what the installer does:
 
 | Payload | On disk | Compressed |
 |---|---|---|
-| Now | 1,468 MB | 488 MB |
-| Without `tools\ghidra`, `tools\jdk` and `ghidra_scripts` | 768 MB | 186 MB |
+| With all of Ghidra | 1,540.9 MB | 491.4 MB |
+| Now, without the parts MakingRest never used | 1,446.4 MB | 409.1 MB |
+| Without `tools\ghidra`, `tools\jdk` and `ghidra_scripts` | 806.2 MB | 192.0 MB |
 
-That is about 300 MB less to download, or 62%. The 2.0.2 installer is 503 MB, 54 MB more than its
-payload alone compresses to, so expect an installer of about 240 MB. RestDecomp adds 0.7 MB.
+The first step is done and saves 82.3 MB of download. The rest saves another 217.1 MB. The 2.0.2
+installer is 503 MB, so expect about 420 MB now and 200 to 250 MB at the end. RestDecomp adds
+0.7 MB.
 
 | Part | On disk | Can go when |
 |---|---|---|
-| `tools\jdk` | 230 MB | Nothing starts Ghidra |
-| `Features\FunctionID` | 177 MB | Stage 4 |
-| The rest of `tools\ghidra` | 294 MB | Stages 1 to 6 |
+| `tools\jdk` | 241 MB | Nothing starts Ghidra |
+| `Features\FunctionID` | 185 MB | Stage 4 |
+| The rest of `tools\ghidra` | 214 MB | Stages 1 to 6 |
 | `ghidra_scripts` | under 1 MB | With the stage that replaces each |
 | `scripts\ghidra`, and the MinGW and MSVC database steps of `build-payload.ps1` | not shipped | Stage 4 |
 
@@ -56,7 +59,7 @@ names, types and calls must be found, so they become the parity suite.
    cache, made on the first request that needs names. Queries that do not need it stay direct.
    It also gives the virtual calls that `xrefs` cannot see.
 4. **Runtime functions.** A signature table of our own, made from the same Visual C++ and MinGW
-   libraries, for `RuntimeFunctions` and `SelectSignatures`. It replaces 177 MB of databases.
+   libraries, for `RuntimeFunctions` and `SelectSignatures`. It replaces 185 MB of databases.
 5. **Engine metadata.** `SourceEngine`, `UnrealEngine`, and the Source 2 and IL2CPP scripts still
    being written. They read tables in the file and need stage 3 for classes. IL2CPP is the smallest:
    `makingrest-dump` already decides every name, and only applying them is left.
@@ -72,7 +75,7 @@ since the untyped form would be a step back for whoever reads it.
 
 ## Before then
 
-These parts of Ghidra are not used by MakingRest: `Features\BSim`, `Features\GhidraServer`,
-`Features\PyGhidra`, `Features\VersionTracking`, `Ghidra\Debug` and `server`. Without them the
-payload is 90 MB smaller on disk and 407 MB compressed instead of 488 MB. `live_ghidra.rs` gives the
-same results on a copy trimmed this way. `build-payload.ps1` does not remove them yet.
+`build-payload.ps1` leaves out the parts of Ghidra that MakingRest does not use: the debugger, the
+server, BSim, PyGhidra, version tracking, the Go type data, the documentation and the bundled
+extensions. `live_ghidra.rs` gives the same results without them. Most of the source archives that
+come with each module are still there, 26 MB in all.

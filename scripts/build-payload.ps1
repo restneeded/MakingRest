@@ -264,14 +264,6 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
             Get-ChildItem $llvmLib -Force | Where-Object { $_.Name -ne 'clang' } | Remove-Item -Recurse -Force
         }
     }
-    if ($id -eq 'ghidra') {
-        # Keep headless decompilation and xrefs, drop bundled documentation, sample
-        # language type data, optional extensions, and unused debugger agent data.
-        foreach ($rel in 'docs', 'Ghidra\Debug\Debugger-agent-dbgeng', 'Ghidra\Features\Base\data\typeinfo\golang') {
-            Remove-Item -Recurse -Force (Join-Path $target $rel) -ErrorAction SilentlyContinue
-        }
-        Get-ChildItem (Join-Path $target 'Extensions\Ghidra') -Filter '*.zip' -ErrorAction SilentlyContinue | Remove-Item -Force
-    }
     if ($id -eq 'jdk') {
         foreach ($rel in 'lib\src.zip', 'lib\ct.sym') { Remove-Item -Force (Join-Path $target $rel) -ErrorAction SilentlyContinue }
     }
@@ -281,6 +273,18 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
         Remove-Item -Force (Join-Path $target 'dnSpy.exe') -ErrorAction SilentlyContinue
     }
 }
+
+# Ghidra only runs headless here, for decompilation, xrefs and the function IDs below. Drop its
+# documentation, optional extensions, Go type data, debugger, server, Python bridge, and the
+# program comparison features. The modules left do not use these. A reused stage has them trimmed too.
+$ghidra = Join-Path $Stage $pins.entries.ghidra.path
+foreach ($rel in 'docs', 'server', 'Ghidra\Debug', 'Ghidra\Features\Base\data\typeinfo\golang',
+    'Ghidra\Features\BSim', 'Ghidra\Features\BSimFeatureVisualizer', 'Ghidra\Features\GhidraServer',
+    'Ghidra\Features\PyGhidra', 'Ghidra\Features\VersionTracking', 'Ghidra\Features\VersionTrackingBSim') {
+    $unused = Join-Path $ghidra $rel
+    if (Test-Path $unused) { Remove-Item -Recurse -Force $unused }
+}
+Get-ChildItem (Join-Path $ghidra 'Extensions\Ghidra') -Filter '*.zip' -ErrorAction SilentlyContinue | Remove-Item -Force
 
 # RestDecomp is compiled with the LLVM staged above. It is tested on every build.
 Step 'Building RestDecomp'
@@ -471,6 +475,7 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
             $_.Name -match 'license|licence|copying|notice|eula|copyright'
         })
         if ($found.Count -gt 0) {
+            Remove-Item -Recurse -Force (Join-Path $licenseStage $id) -ErrorAction SilentlyContinue
             foreach ($file in $found) {
                 $relative = $file.FullName.Substring($targetRoot.Length).TrimStart('\')
                 $destination = Join-Path (Join-Path $licenseStage $id) $relative
