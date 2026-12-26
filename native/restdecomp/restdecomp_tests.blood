@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 82] = [
+    let cases: [(str, str); 87] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -384,6 +384,11 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("dc5d08", "fcomp qword ptr [ebp + 8]"),
         ("d81c24", "fcomp dword ptr [esp]"),
         ("dfe0", "fnstsw ax"),
+        ("db442404", "fild dword ptr [esp + 4]"),
+        ("db1c24", "fistp dword ptr [esp]"),
+        ("db09", "fisttp dword ptr [ecx]"),
+        ("d97c2406", "fnstcw word ptr [esp + 6]"),
+        ("d96c2404", "fldcw word ptr [esp + 4]"),
         ("9e", "sahf"),
     ]
     for c in cases { assert one_x86(c.0) == c.1 }
@@ -391,7 +396,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "d85508", "d86d08", "d87d08", "dc6d08", "dc7d08", "dc5508", "dcc1", "dec9", "d8d9", "dfe1", "dd7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "d85508", "d86d08", "d87d08", "dc6d08", "dc7d08", "dc5508", "dcc1", "dec9", "d8d9", "dfe1", "dd7d08", "df4508", "df4d08", "df5d08", "df6d08", "df7d08", "dd4d08", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -3165,6 +3170,44 @@ test "a double stored as a float in a 32-bit x86 file is cast" {
     // push ecx; fld qword ptr [esp + 8]; fadd qword ptr [esp + 16]; fstp dword ptr [esp]; fld dword ptr [esp]; add esp, 4; ret
     assert c_x86("51 dd442408 dc442410 d91c24 d90424 83c404 c3")?
         == "float Max(double param_1, double param_2) {\n    return (float)(param_1 + param_2);\n}\n"
+}
+
+test "an int in a 32-bit x86 file that x87 loads is cast to a double or a float" {
+    // fild dword ptr [esp + 4]; sub esp, 8; fstp qword ptr [esp]; call [0x10002210]; add esp, 8; ret
+    assert import_c_x86("db442404 83ec08 dd1c24 ff1510220010 83c408 c3", "msvcrt.dll", "cos")?
+        == "double cos(double _X);\n\ndouble Max(int param_1) {\n    double call_1 = cos((double)param_1);\n    return call_1;\n}\n"
+    // push ecx; mov ecx, [esp + 8]; add ecx, [esp + 12]; mov [esp], ecx; fild dword ptr [esp]; fstp dword ptr [esp];
+    // fld dword ptr [esp]; add esp, 4; ret
+    assert c_x86("51 8b4c2408 034c240c 890c24 db0424 d91c24 d90424 83c404 c3")?
+        == "float Max(int param_1, int param_2) {\n    return (float)(param_1 + param_2);\n}\n"
+}
+
+/// sub esp, 8; fnstcw [esp + 6]; movzx eax, word ptr [esp + 6]; or ah, 12; mov [esp + 4], ax; fld qword ptr [esp + 12]; fldcw [esp + 4]
+priv const TRUNCATES: str = "83ec08 d97c2406 0fb7442406 80cc0c 6689442404 dd44240c d96c2404"
+
+test "a double that x87 truncates to an int in a 32-bit x86 file is cast, for a return and a store" {
+    // fistp dword ptr [esp]; fldcw [esp + 6]; mov eax, [esp]; add esp, 8; ret
+    assert c_x86("$TRUNCATES db1c24 d96c2406 8b0424 83c408 c3")? == "int Max(double param_1) {\n    return (int)param_1;\n}\n"
+    // mov ecx, [esp + 12]; fld qword ptr [esp + 4]; fisttp dword ptr [ecx]; ret
+    assert c_x86("8b4c240c dd442404 db09 c3")? == "void Max(double param_1, int* param_2) {\n    *param_2 = (int)param_1;\n}\n"
+}
+
+test "an x87 conversion of an integer in a 32-bit x86 file that has 64 bits or does not surely truncate is refused" {
+    let refused: [(str, str); 5] = [
+        // fild qword ptr [esp + 4]; ret
+        ("df6c2404 c3", "an instruction that is not named at rva 0x1000"),
+        // push ecx; fld qword ptr [esp + 8]; fistp dword ptr [esp]; pop eax; ret, which rounds to the nearest
+        ("51 dd442408 db1c24 58 c3", "`fistp` that is not known to truncate at rva 0x1005"),
+        // fldcw [esp + 6]; fistp dword ptr [esp], after the control word is back
+        ("$TRUNCATES d96c2406 db1c24", "`fistp` that is not known to truncate at rva 0x1020"),
+        // fstp qword ptr [esp]
+        ("$TRUNCATES dd1c24", "`fstp` while x87 truncates at rva 0x101c"),
+        // fistp dword ptr [esp]; mov eax, [esp]; add esp, 8; ret
+        ("$TRUNCATES db1c24 8b0424 83c408 c3", "a branch or return while x87 truncates at rva 0x1025"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
 }
 
 test "a double read and written at fixed offsets from a pointer parameter in a 32-bit x86 file has its type and byte offsets" {

@@ -9,7 +9,8 @@
 /// another one in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
 /// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, also through a pointer, or computed with as a `double` is, with
 /// another one that is a parameter, on the stack or in read-only data. Where the code stores or computes with a `float` as a `double`,
-/// or stores a `double` as a `float`, the C has a cast. A call through the slot of such an import counts as direct. A branch on a
+/// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of an integer of 4 bytes, and for `fisttp` to one, or `fistp`
+/// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. So is one after `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
@@ -78,6 +79,8 @@ priv enum Held {
     Nothing
     /// The x87 status word that `fnstsw ax` stored after `fcomp` compared these two, as indexes in `exprs`.
     Status { x: u64, y: u64 }
+    /// The x87 control word in the low 2 bytes: the one the function started with, or when `cuts`, that with truncation set.
+    Control { cuts: bool }
 }
 
 priv struct Expr {
@@ -88,6 +91,8 @@ priv struct Expr {
     single: bool = false
     /// The x87 instruction that computed this `float`, and its operands as indexes in `exprs`, until `fstp` rounds it.
     made: Option<(str, u64, u64)> = .None
+    /// The integer that `fild` made this `double` from.
+    whole: Option<Held> = .None
 }
 
 /// Says that a number is half of the 64-bit result of a call, as the call left it in `eax` or `edx`.
@@ -197,6 +202,10 @@ priv struct Machine {
     top: u64
     /// What `fcomp` compared, as indexes in `exprs`, as long as the x87 status word is known to have it.
     status: Option<(u64, u64)>
+    /// The x87 control words that this block stored on the stack, by distance from the return address. Any other write there loses them.
+    words: Map<i64, Held>
+    /// Whether the x87 control word now makes it truncate. No block ends and no call is made like that.
+    cuts: bool
     flags: Flags
     calls: Vec<Call>
     /// All statements, and as indexes in it those of the path being read.
@@ -509,6 +518,7 @@ priv fn Machine.write(mut m: Machine, o: Operand, held: Held) fails { BadImage }
             let slot: i64 = m.slot(at)?
             if slot >= 4 { fail m.refuse("a write to a parameter") }
             m.slots.insert(slot, held)
+            for word in [slot, slot + 2] { m.words.insert(word, .Lost) }
         },
         _ => fail m.refuse("this instruction"),
     }
@@ -619,6 +629,11 @@ priv fn Machine.widened(mut m: Machine, value: u64) -> u64 fails { BadImage } {
 priv fn Machine.rounded(mut m: Machine, value: u64) -> u64 fails { BadImage } {
     let single: bool = m.exprs[value].single
     if single && m.exprs[value].made is .None { return value }
+    // Every `int` is a `double`, so only the `float` rounds.
+    if m.exprs[value].whole is .Some(held) {
+        m.exprs.push(Expr { text: "(float)${m.c(held, ATOM)?}", level: PRODUCT, single: true })
+        return m.exprs.len() - 1
+    }
     let level: u64 = if single { m.exprs[value].level } else { PRODUCT }
     let text: str = if single { m.exprs[value].text.clone() } else { "(float)${m.c(.Value(value), ATOM)?}" }
     if text.len() > LONGEST { fail m.refuse("an expression this long") }
@@ -721,6 +736,82 @@ priv fn Machine.pop_single(mut m: Machine, at: Mem) fails { BadImage } {
     m.write(.Mem(at), .Single(value))?
 }
 
+/// `fild` of the integer of 4 bytes at `at`, which is a `double` as it is.
+priv fn Machine.push_whole(mut m: Machine, at: Mem) fails { BadImage } {
+    if m.top != NONE { fail m.refuse("more than one value on the x87 stack") }
+    let held: Held = m.read(.Mem(at))?
+    let text: str = "(double)${m.c(held, ATOM)?}"
+    if m.value(text, PRODUCT)? is .Value(value) { m.exprs[value].whole = .Some(held); m.top = value }
+}
+
+/// `fisttp`, or `fistp` that truncates, to the integer of 4 bytes at `at`. The x87 stack does not round a computed `float` first.
+priv fn Machine.pop_whole(mut m: Machine, name: str, at: Mem) fails { BadImage } {
+    if m.top == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
+    if name == "fistp" && !m.cuts { fail m.refuse("`fistp` that is not known to truncate") }
+    let value: u64 = if m.exprs[m.top].made is .None { m.top } else { m.widened(m.top)? }
+    m.top = NONE
+    let text: str = "(int)${m.c(.Value(value), ATOM)?}"
+    let held: Held = m.value(text, PRODUCT)?
+    m.write(.Mem(at), held)?
+}
+
+/// Where the 2 bytes at `at` are in the stack slots of the function itself.
+priv fn Machine.word(mut m: Machine, at: Mem) -> Option<i64> fails { BadImage } {
+    if at.size != 2 { return .None }
+    let .Stack(slot) = m.address(at)? else { return .None }
+    let .Stack(top) = m.regs[ESP] else { return .None }
+    if slot >= 0 || slot < top || slot % 2 != 0 { .None } else { .Some(slot) }
+}
+
+/// Puts a control word at `slot`, where the 4 bytes around it are then no number.
+priv fn Machine.put_word(mut m: Machine, slot: i64, held: Held) {
+    m.slots.insert(if slot % 4 == 0 { slot } else { slot - 2 }, .Lost)
+    m.words.insert(slot, held)
+}
+
+/// Reads `i` when it only moves the x87 control word, or sets truncation in a copy of it. Says whether it did.
+priv fn Machine.control(mut m: Machine, i: Insn) -> bool fails { BadImage } {
+    if i.name is "fnstcw" | "fldcw" {
+        let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
+        let .Some(slot) = m.word(at)? else { fail m.refuse("`${i.name}` outside the stack slots of the function") }
+        m.status = .None
+        if i.name == "fnstcw" { m.put_word(slot, .Control { cuts: m.cuts }); return true }
+        let .Control { cuts } = m.words.get_cloned(slot) ?? .Lost else { fail m.refuse("`fldcw` of an unknown control word") }
+        m.cuts = cuts
+        return true
+    }
+    if i.a is .Reg { num, high, .. } {
+        let to: u64 = num.to_u64()
+        if i.name is "mov" | "movzx" && !high {
+            if i.b is .Mem(at) {
+                if at.size != 2 || m.words.len() == 0 { return false }
+                let .Some(slot) = m.word(at)? else { return false }
+                let held: Held = m.words.get_cloned(slot) ?? .Lost
+                if !(held is .Control { .. }) { return false }
+                m.regs[to] = held
+                return true
+            }
+        }
+        if i.name == "or" && m.regs[to] is .Control { .. } {
+            if i.b is .Imm { value, .. } {
+                // Both bits of the rounding, which are also in `ah`.
+                if value != (if high { 0xC } else { 0xC00 }) { return false }
+                m.regs[to] = .Control { cuts: true }
+                return true
+            }
+        }
+        return false
+    }
+    if i.name != "mov" { return false }
+    let .Mem(at) = i.a else { return false }
+    let .Reg { num, size: 2, high: false } = i.b else { return false }
+    let held: Held = m.regs[num.to_u64()]
+    if !(held is .Control { .. }) { return false }
+    let .Some(slot) = m.word(at)? else { return false }
+    m.put_word(slot, held)
+    true
+}
+
 /// How far `shl`, `shr` and `sar` move: a number, or `cl`. Only its low 5 bits count.
 priv fn Machine.count(mut m: Machine, o: Operand) -> Held fails { BadImage } {
     if o is .Imm { value, .. } { return .Number(truncated(value, 1) & 31) }
@@ -744,9 +835,12 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
     }
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
-    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "fcomp" | "fnstsw"
+    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "fcomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw"
     if !keeps { m.flags = .Other }
     if clears { return m.write(i.a, .Number(0))? }
+    if m.control(i)? { return }
+    // These round, and C does that to the nearest.
+    if m.cuts && i.name is "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" { fail m.refuse("`${i.name}` while x87 truncates") }
     match i.name {
         "nop" => {},
         "cmp" => {
@@ -788,6 +882,11 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
             m.status = .None
             m.compute(image, i.name, at)?
+        },
+        "fild" | "fistp" | "fisttp" => {
+            let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
+            m.status = .None
+            if i.name == "fild" { m.push_whole(at)? } else { m.pop_whole(i.name, at)? }
         },
         "fcomp" => {
             let .Mem(at) = i.a else { fail m.refuse("`fcomp`") }
@@ -1100,6 +1199,8 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
     let .Some(callee) = found else { fail m.refuse("a call of a function without a known cdecl integer prototype") }
     // The x87 stack is empty when a function starts.
     if m.top != NONE { fail m.refuse("a call with an earlier result on the x87 stack") }
+    if m.cuts { fail m.refuse("a call while x87 truncates") }
+    m.words = Map.new()
     if callee.declared != "" && !m.declared.contains(callee.declared) { m.declared.push(callee.declared.clone()) }
     let .Stack(top) = m.regs[ESP] else { fail m.refuse("an unknown stack pointer") }
     if top > 0 || top < -LARGEST_FRAME || top % 4 != 0 { fail m.refuse("a call with this stack") }
@@ -1391,7 +1492,7 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
         .Narrow { value, size, signed } => { kind = narrow_type(size, signed); "return ${m.exprs[value].text};" },
         .Entry(r) if r == EAX => "return;",
         .Nothing => "return;",
-        .Entry(_) | .Lost | .Mixed | .Real { .. } | .Single(_) | .Status { .. } => fail m.refuse("a return of an unknown value"),
+        .Entry(_) | .Lost | .Mixed | .Real { .. } | .Single(_) | .Status { .. } | .Control { .. } => fail m.refuse("a return of an unknown value"),
         .Stack(_) => fail m.refuse("a return of a stack address"),
     }
     if text == "return;" { kind = "" }
@@ -1586,6 +1687,7 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
     let returned: bool = false
     // Another path can have compared something else.
     m.status = .None
+    m.words = Map.new()
     for k in b.first..b.last {
         let i: view Insn = p.insns[k]
         m.rva = i.rva
@@ -1599,6 +1701,7 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
             _ => m.step(image, i)?,
         }
     }
+    if m.cuts { fail m.refuse("a branch or return while x87 truncates") }
     if !returned && b.tail != NONE { fail m.refuse("a branch out of the function") }
     returned
 }
@@ -1786,7 +1889,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: Span, mut seen: Map<u64, Option<u64>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
     let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { fail NoFunction { rva: span.start } }
     let m: Machine = Machine {
-        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), floats: Map.new(), top: NONE, status: .None, flags: .Other, calls: [], said: [], list: [], vars: [], nest: depth, loops: 0
+        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), floats: Map.new(), top: NONE, status: .None, words: Map.new(), cuts: false, flags: .Other, calls: [], said: [], list: [], vars: [], nest: depth, loops: 0
         returns: .None, declared: [], rva: span.start
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
