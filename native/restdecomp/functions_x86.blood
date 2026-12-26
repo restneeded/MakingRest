@@ -70,20 +70,53 @@ pub fn function_starts(image: view Image) -> Vec<FunctionStart> {
     out
 }
 
-/// The function that holds `rva`, as its index in `starts` and its range. Its end is followed from the
-/// code, up to the next start.
-priv fn holder_x86(image: view Image, starts: [FunctionStart], rva: u64) -> Option<(u64, Span)> {
+/// How many of `starts` are at or before `rva`.
+priv fn starts_to(starts: [FunctionStart], rva: u64) -> u64 {
     let lo: u64 = 0
     let hi: u64 = starts.len()
     while lo < hi {
         let mid: u64 = lo + (hi - lo) / 2
         if starts[mid].rva <= rva { lo = mid + 1 } else { hi = mid }
     }
+    lo
+}
+
+/// The function that holds `rva`, as its index in `starts` and its range. Its end is followed from the
+/// code, up to the next start.
+priv fn holder_x86(image: view Image, starts: [FunctionStart], rva: u64) -> Option<(u64, Span)> {
+    let lo: u64 = starts_to(starts, rva)
     if lo == 0 { return .None }
     let next: Option<u64> = if lo < starts.len() { .Some(starts[lo].rva) } else { .None }
     let span = scan_to(image.bytes, image.pe, starts[lo - 1].rva, next)?
     if rva >= span.end { return .None }
     .Some((lo - 1, span))
+}
+
+/// The start of the known function that holds `rva`.
+pub fn entry_x86(image: view Image, starts: [FunctionStart], rva: u64) -> Option<u64> {
+    let (_, span) = holder_x86(image, starts, rva)?
+    .Some(span.start)
+}
+
+/// The known functions that the one holding `rva` calls directly, in address order. Calls through a
+/// register or memory, and jumps to other functions, are left out.
+pub fn callees_x86(image: view Image, starts: [FunctionStart], rva: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some((_, span)) = holder_x86(image, starts, rva) else { return out }
+    let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { return out }
+    let at: u64 = code.start
+    while at < code.end {
+        let i = decode_x86(image.bytes[..code.end], at, span.start + (at - code.start))
+        at += i.len
+        if i.flow is .Call { target } {
+            // A call of the next instruction only reads its own address.
+            let n: u64 = starts_to(starts, target)
+            if target != i.next() && n > 0 && starts[n - 1].rva == target { out.push(target) }
+        }
+    }
+    out.sort()
+    out.dedup()
+    out
 }
 
 /// Gives each reference from code the function it is in. `refs` are in address order.

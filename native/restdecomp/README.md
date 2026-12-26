@@ -2,7 +2,7 @@
 
 Reads Windows x64 binaries without a project or an analysis pass: tables, strings, assembly,
 references, call graphs and pseudocode with structured control flow. MakingRest's `re_*` tools use it first for x64
-code. Of 32-bit x86 files it reads the tables and strings, lists instructions, and finds references and the functions that are exported or called directly. It is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language, so the
+code. Of 32-bit x86 files it reads the tables and strings, lists instructions, and finds references, the functions that are exported or called directly, and the direct calls they make. It is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language, so the
 toolchain is pinned to 0.0.23.
 
 Ghidra still makes the pseudocode of other files, and finds names in C++ and game engines. [PLAN.md](PLAN.md) lists what has to land before Ghidra
@@ -184,8 +184,9 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
 
 - AVX-512, x87 and MMX instructions have a length but no name here. MakingRest fills those in from
   Capstone. They were 18 of 288,000 instructions in the five binaries checked.
-- Only `exports`, `imports`, `strings`, `functions`, `find`, `xrefs`, `locate` and `disasm` read
-  32-bit x86 binaries. Every other command refuses them. Functions there start at exports and at the
+- Only `exports`, `imports`, `strings`, `functions`, `find`, `xrefs`, `locate`, `disasm` and `graph` with
+  `callees` read 32-bit x86 binaries. Every other command refuses them. A graph there has only direct
+  calls: none through a register, a vtable or an import's slot, and no tail calls. Functions there start at exports and at the
   targets of direct calls. One that is only reached through a pointer or a jump is not known, and
   `xrefs` and `locate` give no function for an address in it. If the function before it jumps
   past it, it can count as part of that one. `find` gives no vtables there. An

@@ -22,8 +22,9 @@ priv const USAGE: str = """
 
     AT is an RVA, in decimal or in hexadecimal after 0x, an exported name, or an imported one.
     It can be anywhere in a function. Output is JSON.
-    Of 32-bit x86 files, only exports, imports, strings, functions, find, xrefs, locate and disasm
-    read. There only functions that are exported or called directly are known.
+    Of 32-bit x86 files, only exports, imports, strings, functions, find, xrefs, locate, disasm and
+    graph with callees read. There only functions that are exported or called directly are known, and
+    a graph has only direct calls.
 
       --limit N     most results
       --depth N     levels of a graph, 1 when not given
@@ -187,7 +188,7 @@ priv fn disassemble(bytes: [u8], rest: [str], va: bool) -> str fails { BadImage,
 priv fn read_file(command: str, bytes: [u8], rest: [str], asked: Request) -> str fails { BadImage, NoFunction, NoName, Usage } {
     if command == "disasm" { return disassemble(bytes, rest, asked.va)? }
     let both: bool = command == "exports" || command == "imports" || command == "strings" || command == "find" || command == "xrefs"
-        || command == "locate" || command == "functions"
+        || command == "locate" || command == "functions" || (command == "graph" && rest.len() > 1 && rest[1] == "callees")
     let pe = if both { open_code(bytes)? } else { open_image(bytes)? }
     match command {
         "info" => return std.json.encode(info_of(bytes, pe)),
@@ -239,9 +240,9 @@ priv fn read_file(command: str, bytes: [u8], rest: [str], asked: Request) -> str
         },
         "graph" => {
             if rest.len() < 2 || (rest[1] != "callers" && rest[1] != "callees") { fail Usage {} }
-            let start: u64 = entry_of(image, at[0])
+            let start: u64 = graph_entry(image, at[0])?
             let goal: Option<u64> = .None
-            if rest.len() > 2 { goal = .Some(entry_of(image, resolve(rest[2], exported, imported)?)) }
+            if rest.len() > 2 { goal = .Some(graph_entry(image, resolve(rest[2], exported, imported)?)?) }
             std.json.encode(call_graph(image, start, rest[1] == "callers", asked.depth, asked.limit ?? NODE_LIMIT, goal))
         },
         "function" | "report" => {
@@ -258,6 +259,17 @@ priv fn read_file(command: str, bytes: [u8], rest: [str], asked: Request) -> str
         },
         _ => fail Usage {},
     }
+}
+
+/// Where a graph starts or ends for `rva`. In 32-bit x86 code it has to be in a known function, as a
+/// graph without calls would say that it makes none.
+priv fn graph_entry(image: view Image, rva: u64) -> u64 fails { BadImage } {
+    if !is_x86(image.pe) { return entry_of(image, rva) }
+    let starts: Vec<FunctionStart> = function_starts(image)
+    let .Some(entry) = entry_x86(image, starts, rva) else {
+        fail BadImage { reason: "no known function at rva 0x${std.text.fmt_hex_u64(rva, 1)}" }
+    }
+    entry
 }
 
 /// The start of the function that holds `rva`, or `rva` when it is not code.

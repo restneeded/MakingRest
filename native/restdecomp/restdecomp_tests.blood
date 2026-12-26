@@ -265,7 +265,7 @@ test "commands read a 32-bit x86 file unless they need its functions" {
     assert ran(image, ["find", "hello"]) == "{\"matches\":[{\"kind\":\"string\",\"rva\":8960,\"text\":\"hello engine\"}],\"refs\":[],\"more\":false}"
     assert ran(image, ["disasm", "Max", "1"]).contains("push ebp")
     assert ran(image, ["disasm", "Min", "1"]) == "no Min"
-    let refused: str = "a 32-bit x86 image, of which only exports, imports, strings, functions, find, xrefs, locate and disasm can read"
+    let refused: str = "a 32-bit x86 image, of which only exports, imports, strings, functions, find, xrefs, locate, graph callees and disasm can read"
     for command in ["function", "report", "interfaces", "info"] { assert ran(image, [command.clone(), "Max"]) == refused }
     assert ran(image, ["graph", "Max", "callers"]) == refused
 }
@@ -2553,6 +2553,47 @@ test "an address in a 32-bit x86 file finds its function" {
     assert locate_x86(whole, starts, 0x2300).text == .Some("hello engine")
     assert locate_x86(whole, starts, 0x2210).import == .Some("KERNEL32.dll!lstrlenA")
     assert ran(image, ["locate", "0x104c", "Max"]).contains("\"function\":\"sub_1040\"")
+}
+
+/// `sample_x86` where `Max` calls two functions directly, and an import and a third function indirectly.
+priv fn calling_x86() -> Vec<u8> {
+    let image: Vec<u8> = sample_x86()
+    let filler: Vec<u8> = Vec.filled(0x200, 0xCCu8)
+    put(mut image, 0x1000, filler)
+    // push ebp; mov ebp, esp; call 0x1040; call 0x1060; call [0x10002210], the slot of lstrlenA;
+    // mov eax, 0x10001080; call eax; pop ebp; ret
+    put(mut image, 0x1000, bytes_of("55 8bec e838000000 e853000000 ff1510220010 b880100010 ffd0 5d c3"))
+    // xor eax, eax; ret
+    put(mut image, 0x1040, bytes_of("33c0 c3"))
+    // call 0x1040; ret
+    put(mut image, 0x1060, bytes_of("e8dbffffff c3"))
+    put(mut image, 0x1080, bytes_of("33c0 c3"))
+    image
+}
+
+test "a call graph of a 32-bit x86 file follows direct calls, and no indirect ones" {
+    let image = calling_x86()
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let starts = function_starts(whole)
+    assert callees_x86(whole, starts, 0x1000) == [0x1040, 0x1060]
+    assert callees_x86(whole, starts, 0x1040).len() == 0
+    let near = call_graph(whole, 0x1000, false, 1, 100, .None)
+    assert near.nodes == [
+        Node { rva: 0x1000, name: "Max", depth: 0, parent: .None, is_import: false },
+        Node { rva: 0x1040, name: "sub_1040", depth: 1, parent: .Some(0x1000), is_import: false },
+        Node { rva: 0x1060, name: "sub_1060", depth: 1, parent: .Some(0x1000), is_import: false },
+    ]
+    assert near.edges == [Edge { from_rva: 0x1000, to_rva: 0x1040 }, Edge { from_rva: 0x1000, to_rva: 0x1060 }]
+    // One level more only adds the call between the two.
+    let far = call_graph(whole, 0x1000, false, 4, 100, .None)
+    assert far.nodes == near.nodes && far.edges.len() == 3
+    assert far.edges[2] == Edge { from_rva: 0x1060, to_rva: 0x1040 }
+    // An address inside the caller works too, and so does a goal.
+    assert ran(image, ["graph", "0x1008", "callees"]) == ran(image, ["graph", "Max", "callees"])
+    assert ran(image, ["graph", "Max", "callees", "0x1060"]).contains("\"found\":true")
+    // The function that is only called through a register is not known.
+    assert ran(image, ["graph", "0x1080", "callees"]) == "no known function at rva 0x1080"
 }
 
 test "an address inside a function has its branches and switches as references" {

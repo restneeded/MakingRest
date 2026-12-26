@@ -407,12 +407,15 @@ priv fn callers_of(image: view Image, level: [u64], mut more: bool) -> Vec<(u64,
 }
 
 /// Calls to or from `start`, level by level. Each level of callers is one scan of the code,
-/// however many functions are in it. Stops at `goal`, if one is given.
+/// however many functions are in it. Stops at `goal`, if one is given. Of 32-bit x86 images, only direct
+/// calls from `start` are followed.
 pub fn call_graph(image: view Image, start: u64, callers: bool, depth: u64, limit: u64, goal: Option<u64>) -> Graph {
     let nodes: Vec<Node> = []
     let edges: Vec<Edge> = []
     let seen: Set<u64> = Set.new()
     let truncated: bool = false
+    let x86: bool = is_x86(image.pe)
+    let starts: Vec<FunctionStart> = if x86 { function_starts(image) } else { [] }
     let _ = seen.insert(start)
     nodes.push(node_of(image, start, 0, .None))
     let level: Vec<u64> = []
@@ -422,7 +425,10 @@ pub fn call_graph(image: view Image, start: u64, callers: bool, depth: u64, limi
         if found || truncated || level.len() == 0 { break }
         let steps: Vec<(u64, u64)> = []
         if callers { steps = callers_of(image, level, mut truncated) } else {
-            for from in level { for to in callees_of(image, from) { if to != from { steps.push((from, to)) } } }
+            for from in level {
+                let called: Vec<u64> = if x86 { callees_x86(image, starts, from) } else { callees_of(image, from) }
+                for to in called { if to != from { steps.push((from, to)) } }
+            }
         }
         let next: Vec<u64> = []
         for (from, to) in steps {
@@ -443,7 +449,13 @@ pub fn call_graph(image: view Image, start: u64, callers: bool, depth: u64, limi
 
 priv fn node_of(image: view Image, rva: u64, depth: u64, parent: Option<u64>) -> Node {
     if image.names.slots.get_cloned(rva) is .Some(name) { return Node { rva, name, depth, parent, is_import: true } }
-    Node { rva, name: target_name(image.bytes, image.pe, image.names, rva), depth, parent, is_import: false }
+    // `target_name` decodes x64 code.
+    let name: str = if is_x86(image.pe) {
+        image.names.exports.get_cloned(rva) ?? "sub_${std.text.fmt_hex_u64(rva, 1)}"
+    } else {
+        target_name(image.bytes, image.pe, image.names, rva)
+    }
+    Node { rva, name, depth, parent, is_import: false }
 }
 
 /// Exports, imports, vtables and strings that contain `query`, ignoring ASCII case. The tables' own copies
