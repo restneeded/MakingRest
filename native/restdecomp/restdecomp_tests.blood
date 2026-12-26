@@ -1246,6 +1246,33 @@ test "code that is only close to copysignf keeps its number" {
     assert !std.text.contains(f.pseudo_c, "copysign")
 }
 
+/// `fmaxf` of Visual C++ 14.44, without the addresses.
+priv const FMAXF: str = "4883ec480f297424300f28f00f297c24200f28f9e8000000006683f80274340f28c7e8000000006683f80274140f2ffe77210f2ef77a0a7508660f7ef085c078120f28c60f287424300f287c24204883c448c30f287424300f28c70f287c24204883c448c3"
+
+test "float positive difference, maximum, minimum and multiply-add that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44, as `FMAXF` is. `fmaf` has the function it jumps to right after it.
+    let cases: [(str, str, str, str); 4] = [
+        ("fdimf", "4883ec480f297424300f28f00f297c24200f28f9e8000000006683f802743b0f28c7e8000000006683f80275120f28c70f287424300f287c24204883c448c30f2ffe72120f57c00f287424300f287c24204883c448c3f30f5cf70f287c24200f28c60f287424304883c448c3", "float fdimf(float _X, float _Y);", "fdimf(param_1, param_2)"),
+        ("fmaxf", FMAXF, "float fmaxf(float _X, float _Y);", "fmaxf(param_1, param_2)"),
+        ("fminf", "4883ec480f297424300f28f00f297c24200f28f9e8000000006683f80274340f28c7e8000000006683f80274140f2ffe770f0f2ef77a1c751a660f7ef085c079120f28c60f287424300f287c24204883c448c30f287424300f28c70f287c24204883c448c3", "float fminf(float _X, float _Y);", "fminf(param_1, param_2)"),
+        ("fmaf", "833d00000000007406c4e271a9c2c3e9000000004c8bdc574883ec700f29742450498d532033c00f297c2440450f2943b8498d4b08440f28c166418943080f28faf3450f1143a80f28f0f30f117c2424f3410f11732066418943106641894318e8000000000fb7f86683f80275080f28c6e9c0000000", "float fmaf(float _X, float _Y, float _Z);", "fmaf(param_1, param_2, param_3)"),
+    ]
+    for (name, code, prototype, call) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to fmaxf keeps its number" {
+    // It takes the other number if the sign is clear: jns, not js
+    let f = calling("", std.text.replace(FMAXF, "85c07812", "85c07912"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "fmax")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
