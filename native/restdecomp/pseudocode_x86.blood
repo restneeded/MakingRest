@@ -12,7 +12,7 @@
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
 /// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
-/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `fxch` swaps two x87 registers and `fstp st(0)` drops the top one, both without any C. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. A call whose result is dropped like that is only a statement. What its two sides leave different is a variable after it.
+/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `fxch` swaps two x87 registers and `fstp st(0)` drops the top one, both without any C. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. Anything
@@ -89,6 +89,8 @@ priv struct Expr {
     half: Option<Half> = .None
     /// It is a `float`.
     single: bool = false
+    /// It is the 1 or 0 of `fld1` or `fldz`, which is the same as a `float` and as a `double`, so it has the type of what it is used with.
+    either: bool = false
     /// The x87 instruction that computed this `float`, and its operands as indexes in `exprs`, until `fstp` rounds it.
     made: Option<(str, u64, u64)> = .None
     /// The integer that `fild` made this `double` from.
@@ -651,6 +653,29 @@ priv fn Machine.push_top(mut m: Machine, value: u64) fails { BadImage } {
     m.top = value
 }
 
+/// `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` or `fldln2`, which push a constant. The C has the `double` nearest to it.
+priv fn Machine.push_constant(mut m: Machine, name: str) fails { BadImage } {
+    let text: str = match name {
+        "fld1" => "1.0",
+        "fldz" => "0.0",
+        "fldpi" => "3.141592653589793",
+        "fldl2e" => "1.4426950408889634",
+        "fldl2t" => "3.321928094887362",
+        "fldlg2" => "0.3010299956639812",
+        _ => "0.6931471805599453",
+    }
+    m.exprs.push(Expr { text, level: ATOM, either: name is "fld1" | "fldz" })
+    m.push_top(m.exprs.len() - 1)?
+}
+
+/// The value with the index `value` in `exprs`, as a `float` when it is the 1 or 0 of `fld1` or `fldz`.
+priv fn Machine.lowered(mut m: Machine, value: u64) -> u64 {
+    if !m.exprs[value].either || m.exprs[value].single { return value }
+    let text: str = "${m.exprs[value].text}f"
+    m.exprs.push(Expr { text, level: ATOM, single: true, either: true })
+    m.exprs.len() - 1
+}
+
 /// Removes `ST(0)` from the x87 stack.
 priv fn Machine.pop_top(mut m: Machine) { m.top = (try m.below.pop()).ok() ?? NONE }
 
@@ -702,6 +727,11 @@ priv fn Machine.push_real(mut m: Machine, image: view Image, at: Mem) fails { Ba
 /// to one, so that is computed from its operands as `double` instead.
 priv fn Machine.widened(mut m: Machine, value: u64) -> u64 fails { BadImage } {
     if !m.exprs[value].single { return value }
+    if m.exprs[value].either {
+        let text: str = std.text.replace(m.exprs[value].text, "f", "")
+        m.exprs.push(Expr { text, level: ATOM, either: true })
+        return m.exprs.len() - 1
+    }
     if m.exprs[value].made.clone() is .Some((name, x, y)) {
         let a: u64 = m.widened(x)?
         // An operation on one value has it twice, and `fscale` only takes the integer part of the second one.
@@ -715,6 +745,7 @@ priv fn Machine.widened(mut m: Machine, value: u64) -> u64 fails { BadImage } {
 
 /// The `double` or `float` with the index `value` in `exprs` as the `float` that `fstp` stores, which is rounded.
 priv fn Machine.rounded(mut m: Machine, value: u64) -> u64 fails { BadImage } {
+    if m.exprs[value].either { return m.lowered(value) }
     let single: bool = m.exprs[value].single
     if single && m.exprs[value].made is .None { return value }
     // The x87 stack has every integer as it is, so only the `float` rounds.
@@ -800,6 +831,8 @@ priv fn Machine.combined(mut m: Machine, name: str, first: u64, second: u64) -> 
     if name == "fsubr" { return m.combined("fsub", second, first)? }
     if name == "fdivr" { return m.combined("fdiv", second, first)? }
     let (x, y): (u64, u64) = (first, second)
+    if m.exprs[y].single { x = m.lowered(x) }
+    if m.exprs[x].single { y = m.lowered(y) }
     let single: bool = m.exprs[x].single && m.exprs[y].single
     if !single {
         x = m.widened(x)?
@@ -954,6 +987,8 @@ priv fn Machine.compare_registers(mut m: Machine, name: str, num: u8) fails { Ba
 /// Puts the comparison of two values, as indexes in `exprs`, in the x87 status word. When only one of them is a `float`, it is cast to a `double`.
 priv fn Machine.order(mut m: Machine, first: u64, second: u64) fails { BadImage } {
     let (x, y): (u64, u64) = (first, second)
+    if m.exprs[y].single { x = m.lowered(x) }
+    if m.exprs[x].single { y = m.lowered(y) }
     if m.exprs[x].single != m.exprs[y].single {
         x = m.widened(x)?
         y = m.widened(y)?
@@ -978,6 +1013,8 @@ priv fn Machine.pop_real(mut m: Machine, at: Mem) fails { BadImage } {
     m.pop_top()
     // The store rounds an integer of 8 bytes, so what is loaded from there is no longer it.
     m.exprs[value].whole = .None
+    // What is loaded from there is a `double` in the code, also next to a `float`.
+    m.exprs[value].either = false
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE {
         let place: str = m.points(n, offset, 8, "double")?
@@ -1185,7 +1222,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
     }
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
-    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch" | "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1" | "frndint" | "fscale" | "fprem" | "fprem1"
+    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch" | "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1" | "frndint" | "fscale" | "fprem" | "fprem1" | "fld1" | "fldz" | "fldpi" | "fldl2e" | "fldl2t" | "fldlg2" | "fldln2"
     if !keeps { m.flags = .Other }
     if clears { return m.write(i.a, .Number(0))? }
     if m.control(i)? { return }
@@ -1242,6 +1279,10 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
         "fprem" | "fprem1" => {
             m.status = .None
             m.remains(i.name)?
+        },
+        "fld1" | "fldz" | "fldpi" | "fldl2e" | "fldl2t" | "fldlg2" | "fldln2" => {
+            m.status = .None
+            m.push_constant(i.name)?
         },
         "fsincos" => {
             m.status = .None
