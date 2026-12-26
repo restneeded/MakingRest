@@ -4318,6 +4318,38 @@ test "an x87 operation on a double in a 32-bit x86 file that is not supported is
         == "no pseudocode for this 32-bit x86 function: an instruction that is not named at rva 0x1004 is not supported"
 }
 
+test "movss and addss in a 32-bit x86 file add float parameters, also after they were stored on the stack" {
+    // sub esp, 8; movss xmm0, [esp + 12]; movss [esp], xmm0; movss xmm1, [esp + 16]; addss xmm1, [esp]; addss xmm0, xmm1;
+    // movss xmm2, xmm0; movss [esp + 4], xmm2; fld dword ptr [esp + 4]; add esp, 8; ret
+    let code = "83ec08 f30f1044240c f30f110424 f30f104c2410 f30f580c24 f30f58c1 f30f10d0 f30f11542404 d9442404 83c408 c3"
+    assert c_x86(code)? == "float Max(float param_1, float param_2) {\n    return param_1 + (param_2 + param_1);\n}\n"
+}
+
+test "movsd and addsd in a 32-bit x86 file add double parameters, also after they were stored on the stack" {
+    // sub esp, 16; movsd xmm0, [esp + 20]; movsd [esp], xmm0; movsd xmm1, [esp + 28]; addsd xmm1, [esp]; addsd xmm0, xmm1;
+    // movsd xmm2, xmm0; movsd [esp + 8], xmm2; fld qword ptr [esp + 8]; add esp, 16; ret
+    let code = "83ec10 f20f10442414 f20f110424 f20f104c241c f20f580c24 f20f58c1 f20f10d0 f20f11542408 dd442408 83c410 c3"
+    assert c_x86(code)? == "double Max(double param_1, double param_2) {\n    return param_1 + (param_2 + param_1);\n}\n"
+}
+
+test "scalar SSE subtraction in a 32-bit x86 file, and a value in an xmm register that is not known, are refused" {
+    let rows: [(str, str); 6] = [
+        // movss xmm0, [esp + 4]; subss xmm0, [esp + 8]; ret, and the same with movsd, subsd and [esp + 12]
+        ("f30f10442404 f30f5c442408 c3", "`subss` at rva 0x1006"),
+        ("f20f10442404 f20f5c44240c c3", "`subsd` at rva 0x1006"),
+        // addss xmm0, [esp + 4]; ret
+        ("f30f58442404 c3", "`addss` of an unknown `xmm` register at rva 0x1000"),
+        // movss xmm0, [esp + 4]; addsd xmm0, xmm0; ret
+        ("f30f10442404 f20f58c0 c3", "`addsd` of an `xmm` register with another type at rva 0x1006"),
+        // movss xmm0, [esp + 4]; ret, and cmp dword ptr [esp + 8], 0 and a je to the ret before it
+        ("f30f10442404 c3", "a return with nothing but a value in xmm0 at rva 0x1006"),
+        ("837c240800 7406 f30f10442404 c3", "a return with nothing but a value in xmm0 at rva 0x100d"),
+    ]
+    for r in rows {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "a read-only double is a literal argument of pow in a 32-bit x86 file, by a jump or through its slot" {
     // push ebp; mov ebp, esp; sub esp, 8; fld [0x10002360]; fstp [esp]; sub esp, 8; fld [ebp + 8]; fstp [esp];
     // call 0x1060 or call [0x10002210]; add esp, 16; pop ebp; ret

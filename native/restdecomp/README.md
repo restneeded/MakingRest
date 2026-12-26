@@ -230,6 +230,9 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   `fstp` of a `float` to a `double` is a cast, as in `cos((double)param_1)`, and so is one of a `double` to a `float`, as in `*param_2 = (float)param_1`. Arithmetic on one of each casts
   the `float`, as in `(double)param_1 + param_2`. The x87 stack does not round a computed `float` before it is stored as one, so as a `double` it is `(double)param_1 + (double)param_2`,
   and only `(double)(param_1 + param_2)` when it was. A comparison of one of each casts the `float` in the same way.
+  `movss` and `movsd` move a `float` and a `double` between `xmm` registers, or from a parameter, the function's own stack or read-only data to one, and from one to that stack. `addss` and `addsd` add
+  one that they could read, as in `param_1 + param_2`, which is rounded to its type at once. As a cdecl function returns in `ST(0)`, `fld` has to load the result from the stack. A value in an `xmm` register is only known up to the next
+  call, branch or jump target. A use after that, one as the other type, one through a pointer, and a return of nothing with a value in `xmm0` are refused, as is every other SSE instruction.
   `fild` of an `int` parameter, stack slot or `*param_1` is a cast, as in `cos((double)param_1)`, or `(float)param_1` when it is stored as a `float`. `fisttp` is `(int)param_1`.
   `fiadd`, `fisub`, `fimul` and `fidiv` of `ST(0)` by such an `int` or a `short`, and `fisubr` and `fidivr`, which swap the operands, cast it to a `double` in the same way, as in `param_1 + (double)param_2`. A `float` in `ST(0)`
   is then cast too, as in `(float)((double)param_1 + (double)param_2)` when the sum is stored as one.
