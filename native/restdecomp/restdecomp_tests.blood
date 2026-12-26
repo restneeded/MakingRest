@@ -1138,6 +1138,33 @@ test "code that is only close to sinf keeps its number" {
     assert !std.text.contains(f.pseudo_c, "sinf")
 }
 
+/// `asinf` of Visual C++ 14.44 without the addresses, with the function it goes to without FMA3 right after it.
+priv const ASINF: str = "8b050000000083e0033c030f8400000000e9000000004883ec68660f7ec10f57e40f297424500f28f08bc1c1e8170fb6d08bc10fbaf01f3d0000807f760e0f287424504883c468e90000000083fa71"
+
+test "float arcsine, arccosine, arctangent and hyperbolic sine that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44, as `ASINF` is.
+    let cases: [(str, str); 4] = [
+        ("asinf", ASINF),
+        ("acosf", "8b050000000083e0033c030f8400000000e9000000004883ec680f28d00f57ed660f7ed18bc1c1e8170fb6d08bc10fbaf01f3d0000807f76094883c468e90000000083fa65"),
+        ("atanf", "8b050000000083e0033c030f8400000000e9000000004883ec280f57e448baffffffffffffff7ff30f5ae00f28cc66480f7ec9488bc14823c24885c979070f57250000000048ba000000000000dc3f483bc273080f57ede91f01000048ba000000000000e63f483bc2"),
+        ("sinhf", "8b050000000083e0033c030f8400000000e9000000004883ec780f2974246048baffffffffffffff7f0f297c24500f28f00f57fff30f5afe0f28cf66480f7ec9488bc14823c248ba000000000000103f483bc273254885c00f84ec020000"),
+    ]
+    for (name, code) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with("float $name(float _X);")
+        assert std.text.contains(f.pseudo_c, "$name(param_1)")
+    }
+}
+
+test "code that is only close to asinf keeps its number" {
+    // cmp edx, 0x65, which is the bound of acosf, where asinf has cmp edx, 0x71
+    let f = calling("", std.text.replace(ASINF, "83fa71", "83fa65"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "asinf") && !std.text.contains(f.pseudo_c, "acosf")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
