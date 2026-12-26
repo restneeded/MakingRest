@@ -199,7 +199,8 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   `unsigned` apart, and one that is never read is only known when a later one is. The C has the result,
   not the steps. A direct call is a statement before it, when its arguments are such numbers and it returns
   an `int`: either of a known function that can be read the same way, or, through a jump to its slot, of a C
-  runtime import whose prototype is known. A call through such a jump of a function of `kernel32`, `user32`,
+  runtime import whose prototype is known. `call [slot]`, right through the slot of an import, reads the same as
+  a call of such a jump, for the same imports. A call either way of a function of `kernel32`, `user32`,
   `gdi32` or `advapi32` is `stdcall`: the function removes its arguments itself, and code that removes them again
   is refused. Its arguments and result are integers of up to 4 bytes, or pointers and handles, which are cast to and
   from `int`. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
@@ -220,7 +221,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   A read or write at a fixed positive offset is `*(int*)((char*)param_1 + 4)`, and a pointer that is only used
   with offsets is a `void*`. Accesses that overlap with another size or sign are refused. A negative offset, an
   array or any other index, a pointer read through a pointer, an
-  indirect call (also one through an import's slot), a switch, other memory or any other instruction makes it
+  indirect call other than one right through an import's slot, a switch, other memory or any other instruction makes it
   fail with the reason and the address. `re_decompile` does not use
   it yet, and leaves pseudocode of 32-bit code to Ghidra.
 - Encrypted code, such as a Steam-wrapped `.text` section, decodes as nonsense without a warning.

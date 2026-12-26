@@ -1,13 +1,13 @@
 /// Pseudocode for the simplest 32-bit x86 functions: code that works on numbers in registers and in its
 /// own stack slots, and on cdecl integer parameters, and returns. What it computes is known here, so the
 /// C is its result, after the direct calls it makes to cdecl functions on integers, and to stdcall ones
-/// of Windows on integers and pointers. A branch on a
+/// of Windows on integers and pointers. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. Anything
-/// else, such as an array, an indirect call or a loop with a break, is refused by name and never guessed.
+/// else, such as an array, any other indirect call or a loop with a break, is refused by name and never guessed.
 namespace restdecomp
 
 priv const LOW_32: u64 = 0xFFFF_FFFF
@@ -565,8 +565,13 @@ priv fn import_behind_x86(image: view Image, target: u64) -> Option<str> {
     let i = decode_x86(image.bytes[..code.end], code.start, target)
     if !(i.flow is .JumpIndirect) { return .None }
     let .Mem(at) = i.a else { return .None }
+    image.names.slots.get_cloned(slot_x86(image, at)?)
+}
+
+/// The address in the image that a memory operand names on its own, without a register.
+priv fn slot_x86(image: view Image, at: Mem) -> Option<u64> {
     if at.base != NO_REG || at.index != NO_REG || at.segment != 0 { return .None }
-    image.names.slots.get_cloned(less(truncated(at.disp, 4), image.pe.header.image_base))
+    .Some(less(truncated(at.disp, 4), image.pe.header.image_base))
 }
 
 /// How many arguments the import `known` takes, if it is cdecl, they are integers and it returns one.
@@ -638,6 +643,15 @@ priv fn stdcall_import(full: str, known: view Prototype) -> Option<Callee> {
     .Some(Callee { casts, returns, pointer: result != "", cleans: true, declared })
 }
 
+/// How the import `full` is called, when its prototype is known and can be read here.
+priv fn import_callee(full: str) -> Option<Callee> {
+    let known: Prototype = prototype_of(full)?
+    if cdecl_arguments(full, known) is .Some(count) {
+        return .Some(Callee { casts: Vec.filled(count, ""), returns: true, pointer: false, cleans: false, declared: known.text.clone() })
+    }
+    stdcall_import(full, known)
+}
+
 /// How many arguments the known function at `starts[index]` takes, if it can be read and returns an int.
 /// `seen` has the answers so far, and none for a function that is still being read.
 priv fn arguments_of(image: view Image, starts: [FunctionStart], index: u64, mut seen: Map<u64, Option<u64>>, depth: u64) -> Option<u64> {
@@ -653,18 +667,13 @@ priv fn arguments_of(image: view Image, starts: [FunctionStart], index: u64, mut
     answer
 }
 
-/// A direct call. Its arguments are on top of the stack. They stay there for the caller to remove, unless
-/// the function is stdcall.
+/// A direct call.
 priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart], target: u64, mut seen: Map<u64, Option<u64>>, depth: u64) fails { BadImage } {
     let name: str = ""
     let found: Option<Callee> = .None
     if import_behind_x86(image, target) is .Some(full) {
         name = short_name(full)
-        if prototype_of(full) is .Some(known) {
-            found = if cdecl_arguments(full, known) is .Some(count) {
-                .Some(Callee { casts: Vec.filled(count, ""), returns: true, pointer: false, cleans: false, declared: known.text.clone() })
-            } else { stdcall_import(full, known) }
-        }
+        found = import_callee(full)
     } else {
         let n: u64 = starts_to(starts, target)
         if n > 0 && starts[n - 1].rva == target {
@@ -674,6 +683,23 @@ priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart],
             }
         }
     }
+    m.apply(Call { from_rva: m.rva, to_rva: target, name, is_import: false }, found)?
+}
+
+/// A call through the slot of an import, `call [slot]`. Any other indirect call is refused.
+priv fn Machine.call_slot(mut m: Machine, image: view Image, o: Operand) fails { BadImage } {
+    let .Mem(at) = o else { fail m.refuse("an indirect call") }
+    // A prefix can make the address, or what is read there, 16 bits.
+    if at.size != 4 || at.base_size != 4 { fail m.refuse("an indirect call") }
+    let .Some(slot) = slot_x86(image, at) else { fail m.refuse("an indirect call") }
+    let .Some(full) = image.names.slots.get_cloned(slot) else { fail m.refuse("an indirect call") }
+    m.apply(Call { from_rva: m.rva, to_rva: slot, name: full.clone(), is_import: true }, import_callee(full))?
+}
+
+/// The call `made` of a function that is called as `found` says. Its arguments are on top of the stack.
+/// They stay there for the caller to remove, unless the function is stdcall.
+priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails { BadImage } {
+    let name: str = if made.is_import { short_name(made.name) } else { made.name.clone() }
     let .Some(callee) = found else { fail m.refuse("a call of a function without a known cdecl integer prototype") }
     if callee.declared != "" && !m.declared.contains(callee.declared) { m.declared.push(callee.declared.clone()) }
     let count: u64 = callee.casts.len()
@@ -695,7 +721,7 @@ priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart],
     }
     m.slots = move kept
     if callee.cleans { let _ = m.shift(count.to_i64() * 4)? }
-    m.calls.push(Call { from_rva: m.rva, to_rva: target, name: name.clone(), is_import: false })
+    m.calls.push(made.clone())
     m.flags = .Other
     m.regs[1] = .Lost
     m.regs[2] = .Lost
@@ -1000,6 +1026,7 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
         match i.flow {
             .Return => { m.leave(i)?; returned = true },
             .Call { target } => m.call(image, starts, target, mut seen, depth)?,
+            .CallIndirect => m.call_slot(image, i.a)?,
             .Branch { .. } => {},
             .Jump { .. } if b.tail == NONE => {},
             _ => m.step(i)?,
@@ -1243,7 +1270,11 @@ pub fn analyze_x86(image: view Image, rva: u64, base: u64) -> Function fails { B
     let Reading { pseudo_c, calls, .. } = read_x86(image, starts, index, span, mut seen, 0)?
     let callees: Vec<u64> = []
     let callee_names: Vec<str> = []
-    for c in calls { callees.push(c.to_rva); callee_names.push(c.name.clone()) }
+    // As for x64 code, the slot of an import is only in `calls`.
+    for c in calls {
+        if !c.is_import { callees.push(c.to_rva) }
+        callee_names.push(if c.is_import { short_name(c.name) } else { c.name.clone() })
+    }
     callees.sort()
     callees.dedup()
     callee_names.sort()
