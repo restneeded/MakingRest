@@ -606,6 +606,37 @@ test "code that is only close to a caseless wide string comparison keeps its num
     assert !std.text.contains(f.pseudo_c, "wcs")
 }
 
+/// `atoi` of Visual C++ 14.44 as far as it is compared, and then the start of the function it calls.
+priv const ATOI: str = "48895c240848897c241055488bec4883ec70488365c000833d0000000000c645d000c645e800c645f000c645f80075100f100500000000c645e801f30f7f45d8488365b800488d55b048894db041b101488d4dc041b80a000000e806000000807de8028bf8 48895c240848896c24104889742418574154415541564157"
+
+test "number routines that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44, and atol of 2010, which is the same code as atoi.
+    let long_: str = "33d2448d420ae900000000 4883ec3833c0458bc84c8bc239050000000089442420488bd17509488d0d00000000eb0233c9e8050000004883c438c3 48895c2408488974241848897c2420554154415541564157488bec4883ec40"
+    let wide: str = "48895c240848897c241055488bec4883ec70488365c000833d0000000000c645d000c645e800c645f000c645f80075100f100500000000c645e801f30f7f45d8488365b800488d55b048894db041b101488d4dc041b80a000000e807000000807de802488bf8 48895c240848896c24104889742418574154415541564157"
+    let radix: str = "48895c240848897c241055488bec4883ec70488365c000833d0000000000c645d000c645e800c645f000c645f80075100f100500000000c645e801f30f7f45d848894db0488955b84885d2740348890a41b101488d55b0488d4dc0e806000000807de8028bf8 48895c240848896c24104889742418574154415541564157"
+    // mov r8d, 0x20
+    let cases: [(str, str, str, str); 4] = [
+        ("atoi(param_1)", "", ATOI, "int atoi(const char* _String);"),
+        ("atoi(param_1)", "", long_, "int atoi(const char* _String);"),
+        ("atoll(param_1)", "", wide, "long long atoll(const char* _String);"),
+        ("strtol(param_1, param_2, 0x20)", "41b820000000", radix, "long strtol(const char* _String, char** _EndPtr, int _Radix);"),
+    ]
+    for (call, before, code, prototype) in cases {
+        let f = calling(before, code)?
+        assert f.callees == [0x1200] && f.calls.len() == 1 && !f.calls[0].is_import
+        assert call.starts_with("${f.calls[0].name}(")
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to a number routine keeps its number" {
+    // _wtoi, which only differs from atoi in the function it calls
+    let f = calling("", std.text.replace(ATOI, "48895c240848896c24104889742418574154415541564157", "48895c241848894c240855565741544155415641574881eca0000000"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "ato")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"

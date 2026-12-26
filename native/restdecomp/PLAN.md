@@ -64,7 +64,7 @@ names, types and calls must be found, so they become the parity suite.
 4. **Runtime functions.** Started: `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`,
    `strncmp`, `strcpy`, `strncpy`, `strnlen`, `strcat`, `strncat`, `strchr`, `strrchr`, `strstr`,
    `strspn`, `strcspn`, `strpbrk`, `_stricmp`,
-   `_strnicmp`, `wcslen`, `wcscmp`, `wcsncmp`, `wcscpy`,
+   `_strnicmp`, `atoi` (also `atol`), `atoll`, `strtol`, `wcslen`, `wcscmp`, `wcsncmp`, `wcscpy`,
    `wcsncpy`, `wcsnlen`, `_wcsicmp`, `_wcsnicmp`,
    `wcscat`, `wcsncat`, `wcschr`, `wcsrchr`, `wcsstr`, `wcsspn`, `wcscspn`, `wcspbrk`, `malloc`, `calloc`, `realloc` and `free` of three Visual C++ versions.
    To do: a signature table of our own, made from the same Visual C++ and MinGW
