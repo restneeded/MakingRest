@@ -4449,6 +4449,49 @@ test "SSE conversions in a 32-bit x86 file that are packed or read an xmm regist
     }
 }
 
+test "xorps, xorpd and pxor of an xmm register with itself in a 32-bit x86 file are 0 in float and double arithmetic" {
+    for clear in ["0f57", "660f57", "660fef"] {
+        // push ecx; xorps, xorpd or pxor xmm0, xmm0; subss xmm0, [esp + 8]; movss [esp], xmm0; fld dword ptr [esp]; add esp, 4; ret
+        assert c_x86("51 ${clear}c0 f30f5c442408 f30f110424 d90424 83c404 c3")? == "float Max(float param_1) {\n    return 0.0f - param_1;\n}\n"
+        // sub esp, 8; movsd xmm0, [esp + 12]; the same of xmm1, xmm1; addsd xmm0, xmm1; movsd [esp], xmm0; fld qword ptr [esp]; add esp, 8; ret
+        assert c_x86("83ec08 f20f1044240c ${clear}c9 f20f58c1 f20f110424 dd0424 83c408 c3")?
+            == "double Max(double param_1) {\n    return param_1 + 0.0;\n}\n"
+        // sub esp, 8; the same of xmm1, xmm1; movss xmm0, [esp + 12]; addss xmm0, xmm1; cvtss2sd xmm0, xmm0; subsd xmm1, xmm0;
+        // movsd [esp], xmm1; fld qword ptr [esp]; add esp, 8; ret, where one cleared register is read as both types
+        assert c_x86("83ec08 ${clear}c9 f30f1044240c f30f58c1 f30f5ac0 f20f5cc8 f20f110c24 dd0424 83c408 c3")?
+            == "double Max(float param_1) {\n    return 0.0 - (double)(param_1 + 0.0f);\n}\n"
+    }
+}
+
+test "an xmm register that is cleared in a 32-bit x86 file is a 0 that is returned or stored" {
+    // push ecx; xorps xmm0, xmm0; movss [esp], xmm0; fld dword ptr [esp]; add esp, 4; ret
+    assert c_x86("51 0f57c0 f30f110424 d90424 83c404 c3")? == "float Max(void) {\n    return 0.0f;\n}\n"
+    // sub esp, 8; pxor xmm0, xmm0; movsd [esp], xmm0; fld qword ptr [esp]; add esp, 8; ret
+    assert c_x86("83ec08 660fefc0 f20f110424 dd0424 83c408 c3")? == "double Max(void) {\n    return 0.0;\n}\n"
+    // sub esp, 8; mov ecx, [esp + 12]; xorpd xmm2, xmm2; movsd [esp], xmm2; fld qword ptr [esp]; fstp qword ptr [ecx]; add esp, 8; ret
+    assert c_x86("83ec08 8b4c240c 660f57d2 f20f111424 dd0424 dd19 83c408 c3")? == "void Max(double* param_1) {\n    *param_1 = 0.0;\n}\n"
+}
+
+test "xorps, xorpd and pxor in a 32-bit x86 file that do not clear an xmm register, and a use of a cleared one as the wrong type, are refused" {
+    let rows: [(str, str); 7] = [
+        // xorps xmm0, xmm1; ret, and the same with xorpd and pxor
+        ("0f57c1 c3", "`xorps` at rva 0x1000"),
+        ("660f57c1 c3", "`xorpd` at rva 0x1000"),
+        ("660fefc1 c3", "`pxor` at rva 0x1000"),
+        // xorps xmm0, xmm0; xorps xmm1, xmm1; xorps xmm0, xmm1; ret
+        ("0f57c0 0f57c9 0f57c1 c3", "`xorps` at rva 0x1006"),
+        // xorps xmm0, [esp + 4]; ret
+        ("0f57442404 c3", "`xorps` at rva 0x1000"),
+        // pxor mm0, mm0; ret
+        ("0fefc0 c3", "an instruction that is not named at rva 0x1000"),
+        // xorps xmm0, xmm0; addss xmm0, xmm0; addsd xmm0, xmm0; ret
+        ("0f57c0 f30f58c0 f20f58c0 c3", "`addsd` of an `xmm` register with another type at rva 0x1007"),
+    ]
+    for r in rows {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "a branch on ucomiss or comiss in a 32-bit x86 file is an if with an else, and holds for a NaN as the code does" {
     let conditions: [(str, str); 8] = [
         ("76", "param_1 > param_2"), ("72", "param_1 >= param_2"), ("74", "param_1 < param_2 || param_1 > param_2"),
