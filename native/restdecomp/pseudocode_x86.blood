@@ -2,7 +2,9 @@
 /// own stack slots, and on cdecl integer parameters, and returns. What it computes is known here, so the
 /// C is its result, after the direct calls it makes to cdecl functions on integers. A branch on a
 /// comparison of such numbers is an `if`. What its two sides leave different is a variable after it.
-/// Anything else, such as a pointer, an indirect call or a loop, is refused by name and never guessed.
+/// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
+/// for each number it changes. Anything else, such as a pointer, an indirect call or a loop with a break,
+/// is refused by name and never guessed.
 namespace restdecomp
 
 priv const LOW_32: u64 = 0xFFFF_FFFF
@@ -28,6 +30,12 @@ priv const LARGEST_FRAME: i64 = 65_536
 
 /// How many branches and calls deep functions are read. Each takes some of the stack here.
 priv const NESTED: u64 = 60
+
+/// How many loops deep code is read. Each is read several times, and so are the loops in it.
+priv const LOOPS: u64 = 3
+
+/// How often a loop is read to find what it changes.
+priv const PASSES: u64 = 8
 
 /// What a register or a stack slot holds.
 @derive(Copy, Eq)
@@ -58,7 +66,7 @@ priv enum Flags {
     Other
 }
 
-/// A statement in C, or an `if` when `not` has the opposite of its condition, `text`.
+/// A statement in C, an `if` when `not` has the opposite of its condition, `text`, or a loop.
 priv struct Said {
     text: str
     not: str = ""
@@ -66,6 +74,8 @@ priv struct Said {
     other: Vec<u64> = []
     /// The number of the variable that is set to `text`, or `NONE`.
     set: u64 = NONE
+    /// `while` or `do` for a loop of `body` as long as `text` holds.
+    loops: str = ""
 }
 
 /// What a path changes besides `said`.
@@ -75,13 +85,30 @@ priv struct PathState {
     flags: Flags
 }
 
-/// The function as a graph without loops.
+/// What a loop does with one register or stack slot.
+@derive(Copy, Eq)
+priv enum Change {
+    Kept
+    /// Each round starts with another number there.
+    Varies
+    /// What is there at the start of a round is not known.
+    Unknown
+}
+
+/// The function as a graph.
 priv struct Paths {
     insns: Vec<Insn>
     g: Cfg
     o: Order
     /// By block, those after it that several paths from it lead to.
     kids: Vec<Vec<u64>>
+    /// By block, how many lead to it, without those that go back to the start of a loop.
+    entries: Vec<u64>
+    /// By first block of a loop, the block that goes back to it, or `NONE`.
+    latch: Vec<u64>
+    /// By first block of a loop, the block that leaves it, and where to.
+    left: Vec<u64>
+    exit: Vec<u64>
 }
 
 priv struct Machine {
@@ -101,6 +128,8 @@ priv struct Machine {
     vars: u64
     /// How many branches and calls this is in.
     nest: u64
+    /// How many loops this is in.
+    loops: u64
     /// Whether it returns an int, once a return was read.
     returns: Option<bool>
     /// The prototypes of the imports that are called.
@@ -559,31 +588,201 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
     m.say(Said { text })
 }
 
+/// Says that two places hold the same number, or the same of anything else.
+priv fn Machine.same(m: Machine, x: Held, y: Held) -> bool {
+    if x is .Value(a) { if y is .Value(b) { return m.exprs[a].text == m.exprs[b].text } }
+    x == y
+}
+
+/// Sets variables to what `todo` has for each, all at once: one that others still read is set after them.
+priv fn Machine.update(mut m: Machine, mut todo: Vec<(u64, str)>) {
+    while todo.len() > 0 {
+        let pick: u64 = NONE
+        for k in 0..todo.len() {
+            let wanted: bool = false
+            for j in 0..todo.len() { if j != k && reads(todo[j].1, "var_", todo[k].0) { wanted = true } }
+            if !wanted { pick = k; break }
+        }
+        if pick == NONE {
+            // They read each other, so the first new number waits in a variable of its own.
+            m.vars += 1
+            let set: u64 = m.vars
+            m.say(Said { text: todo[0].1.clone(), set })
+            todo[0] = (todo[0].0, "var_$set")
+            continue
+        }
+        m.say(Said { text: todo[pick].1.clone(), set: todo[pick].0 })
+        let _ = todo.remove(pick) ?? (NONE, "")
+    }
+}
+
+/// `held` as it is read after the variables in `todo` are set, outside the block of the calls after `calls`.
+priv fn Machine.settled(mut m: Machine, held: Held, todo: Vec<(u64, str)>, calls: u64) -> Held fails { BadImage } {
+    if !(held is .Value(_)) { return held }
+    let text: str = m.c(held, SUM)?
+    let stale: bool = false
+    for t in todo {
+        if t.1 == text { return m.value("var_${t.0}", ATOM)? }
+        if reads(text, "var_", t.0) { stale = true }
+    }
+    for k in calls..m.calls.len() { if reads(text, "call_", k + 1) { stale = true } }
+    if !stale { return held }
+    m.vars += 1
+    let set: u64 = m.vars
+    m.say(Said { text, set })
+    m.value("var_$set", ATOM)?
+}
+
+/// Reads the loop that starts with the block `head`, and gives the block after it. What it changes is only
+/// known once it was read, so it is read again with variables for that until nothing else changes.
+priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, head: u64, mut seen: Map<u64, Option<u64>>, depth: u64) -> u64 fails { BadImage } {
+    if m.nest >= NESTED || m.loops >= LOOPS { fail m.refuse("code nested this deeply") }
+    let latch: u64 = p.latch[head]
+    let left: u64 = p.left[head]
+    let first_test: bool = left == head && head != latch
+    let .Stack(top) = m.regs[ESP] else { fail m.refuse("an unknown stack pointer") }
+    if top > 0 || top < -LARGEST_FRAME || top % 4 != 0 { fail m.refuse("a loop with this stack") }
+    // The registers, and then the slots.
+    let before: Vec<Held> = m.regs.clone()
+    let places: Vec<i64> = []
+    let at: i64 = top
+    while at < 0 {
+        if m.slots.get_cloned(at) is .Some(held) { places.push(at); before.push(held) }
+        at += 4
+    }
+    let above: Vec<u64> = std.mem.take(mut m.list)
+    let (vars, calls): (u64, u64) = (m.vars, m.calls.len())
+    let changes: Vec<Change> = Vec.filled(before.len(), .Kept)
+    for _ in 0..PASSES {
+        m.vars = vars
+        m.calls.truncate(calls)
+        m.flags = .Other
+        m.list = []
+        m.slots = Map.new()
+        let round: Vec<Held> = []
+        let names: Vec<u64> = []
+        for k in 0..before.len() {
+            let held: Held = before[k]
+            let name: u64 = NONE
+            if changes[k] == .Unknown { held = .Lost }
+            if changes[k] == .Varies {
+                m.vars += 1
+                name = m.vars
+                held = m.value("var_$name", ATOM)?
+            }
+            round.push(held)
+            names.push(name)
+            if k < 8 { m.regs[k] = held } else { m.slots.insert(places[k - 8], held) }
+        }
+
+        m.loops += 1
+        m.nest += 1
+        if !first_test && head != latch { let _ = m.walk(image, starts, p, head, latch, true, mut seen, depth)? }
+        let _ = m.block(image, starts, p, left, mut seen, depth)?
+        if !(p.g.blocks[left].end is .Branch) { fail m.refuse("a loop without a comparison") }
+        let jump: str = p.insns[p.g.blocks[left].last - 1].name.clone()
+        // Whether the branch is taken to leave the loop.
+        let leaves: bool = p.g.succs[left][0] == p.exit[head]
+        let text: str = ""
+        let after: PathState = PathState { regs: [], slots: Map.new(), flags: .Other }
+        if first_test {
+            if m.list.len() > 0 { fail m.refuse("a loop with a call before its comparison") }
+            text = m.condition(jump, leaves)?
+            after = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags }
+            let into: u64 = if leaves { p.g.succs[left][1] } else { p.g.succs[left][0] }
+            let _ = m.walk(image, starts, p, into, head, false, mut seen, depth)?
+        }
+        m.loops -= 1
+        m.nest -= 1
+        if m.regs[ESP] != .Stack(top) { fail m.refuse("a loop that changes the stack pointer") }
+
+        let again: bool = false
+        let todo: Vec<(u64, str)> = []
+        for k in 0..before.len() {
+            let held: Held = if k < 8 { m.regs[k] } else { m.slots.get_cloned(places[k - 8]) ?? .Lost }
+            let number: bool = held is .Number(_) || held is .Value(_)
+            if changes[k] == .Kept && !m.same(round[k], held) {
+                let was: bool = before[k] is .Number(_) || before[k] is .Value(_)
+                changes[k] = if number && was { .Varies } else { .Unknown }
+                again = true
+            } else if changes[k] == .Varies {
+                if !number { changes[k] = .Unknown; again = true }
+                else if !m.same(round[k], held) { todo.push((names[k], m.c(held, SUM)?)) }
+            }
+        }
+        if again { continue }
+
+        if !first_test {
+            // The comparison was before the variables are set, and C has it after that.
+            m.flags = match m.flags {
+                .Compare { x, y } => {
+                    let a: Held = m.settled(x, todo, calls)?
+                    let b: Held = m.settled(y, todo, calls)?
+                    .Compare { x: a, y: b }
+                },
+                .Test { x } => { let a: Held = m.settled(x, todo, calls)?; .Test { x: a } },
+                .Other => .Other,
+            }
+            text = m.condition(jump, leaves)?
+        }
+        m.update(mut todo)
+        let body: Vec<u64> = std.mem.take(mut m.list)
+        m.list = above.clone()
+        for k in 0..before.len() {
+            if names[k] != NONE { let first: str = m.c(before[k], SUM)?; m.say(Said { text: first, set: names[k] }) }
+        }
+        m.say(Said { text, body, loops: if first_test { "while" } else { "do" } })
+        if first_test {
+            m.regs = after.regs.clone()
+            m.slots = after.slots.clone()
+            m.flags = after.flags
+        } else {
+            // The variables now have what the last round left.
+            m.slots = Map.new()
+            for k in 0..before.len() { if k < 8 { m.regs[k] = round[k] } else { m.slots.insert(places[k - 8], round[k]) } }
+            m.flags = .Other
+        }
+        return p.exit[head]
+    }
+    fail m.refuse("a loop that changes this much")
+}
+
+/// Reads the instructions of one block, without the jump at its end. Says whether it returned.
+priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, mut seen: Map<u64, Option<u64>>, depth: u64) -> bool fails { BadImage } {
+    let b = p.g.blocks[at]
+    let returned: bool = false
+    for k in b.first..b.last {
+        let i: view Insn = p.insns[k]
+        m.rva = i.rva
+        if !i.known { m.step(i)?; continue }
+        match i.flow {
+            .Return => { m.leave(i)?; returned = true },
+            .Call { target } => m.call(image, starts, target, mut seen, depth)?,
+            .Branch { .. } => {},
+            .Jump { .. } if b.tail == NONE => {},
+            _ => m.step(i)?,
+        }
+    }
+    if !returned && b.tail != NONE { fail m.refuse("a branch out of the function") }
+    returned
+}
+
 /// Reads the block `start` and what follows, up to the block `follow`. Says whether every path returned
-/// before that.
-priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, start: u64, follow: u64, mut seen: Map<u64, Option<u64>>, depth: u64) -> bool fails { BadImage } {
+/// before that. `inside` is for the first block of a loop that is already being read.
+priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, start: u64, follow: u64, inside: bool, mut seen: Map<u64, Option<u64>>, depth: u64) -> bool fails { BadImage } {
     if m.nest >= NESTED { fail m.refuse("code nested this deeply") }
     let at: u64 = start
     while at != follow {
-        let b = p.g.blocks[at]
-        let returned: bool = false
-        for k in b.first..b.last {
-            let i: view Insn = p.insns[k]
-            m.rva = i.rva
-            if !i.known { m.step(i)?; continue }
-            match i.flow {
-                .Return => { m.leave(i)?; returned = true },
-                .Call { target } => m.call(image, starts, target, mut seen, depth)?,
-                .Branch { .. } => {},
-                .Jump { .. } if b.tail == NONE => {},
-                _ => m.step(i)?,
-            }
+        if p.latch[at] != NONE && !(inside && at == start) {
+            at = m.repeat(image, starts, p, at, mut seen, depth)?
+            if at != follow && p.entries[at] > 1 { fail m.refuse("branches that are not nested") }
+            continue
         }
-        if returned { return true }
-        if b.tail != NONE { fail m.refuse("a branch out of the function") }
+        let b = p.g.blocks[at]
+        if m.block(image, starts, p, at, mut seen, depth)? { return true }
         if b.end is .Goto {
             let to: u64 = p.g.succs[at][0]
-            if to != follow && p.o.preds[to].len() > 1 { fail m.refuse("branches that are not nested") }
+            if to != follow && p.entries[to] > 1 { fail m.refuse("branches that are not nested") }
             at = to
             continue
         }
@@ -594,14 +793,14 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
         // The other blocks that several paths lead to end no `if`, and C has no statement for them.
         // The code right after the branch goes first: the source most likely has it in that order.
         let (taken, next): (u64, u64) = (p.g.succs[at][0], p.g.succs[at][1])
-        for to in [taken, next] { if to != after && p.o.preds[to].len() > 1 { fail m.refuse("branches that are not nested") } }
+        for to in [taken, next] { if to != after && p.entries[to] > 1 { fail m.refuse("branches that are not nested") } }
         let jump: str = p.insns[b.last - 1].name.clone()
         let text: str = m.condition(jump, true)?
         let not: str = m.condition(jump, false)?
         let before: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags }
         let above: Vec<u64> = std.mem.take(mut m.list)
         m.nest += 1
-        let one_ends: bool = m.walk(image, starts, p, next, after, mut seen, depth)?
+        let one_ends: bool = m.walk(image, starts, p, next, after, false, mut seen, depth)?
         m.nest -= 1
         let one: Vec<u64> = std.mem.take(mut m.list)
         let first: PathState = PathState { regs: std.mem.take(mut m.regs), slots: std.mem.take(mut m.slots), flags: m.flags }
@@ -615,7 +814,7 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
             continue
         }
         m.nest += 1
-        let two_ends: bool = m.walk(image, starts, p, taken, after, mut seen, depth)?
+        let two_ends: bool = m.walk(image, starts, p, taken, after, false, mut seen, depth)?
         m.nest -= 1
         let two: Vec<u64> = std.mem.take(mut m.list)
         m.list = move above
@@ -634,12 +833,19 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
     false
 }
 
-/// Marks the variables in `text`.
-priv fn mark_vars(text: str, mut used: Vec<bool>) {
+/// Whether `text` has the variable or result of a call `n`.
+priv fn reads(text: str, prefix: str, n: u64) -> bool {
+    let used: Vec<bool> = Vec.filled(n + 1, false)
+    mark(text, prefix, mut used)
+    used[n]
+}
+
+/// Marks the numbers that follow `prefix` in `text`: `var_` for variables, `call_` for results of calls.
+priv fn mark(text: str, prefix: str, mut used: Vec<bool>) {
     let rest: str = text.clone()
     while rest.len() > 0 {
-        let at: u64 = std.text.find(rest, "var_") ?? return
-        rest = rest[at + 4..].clone()
+        let at: u64 = std.text.find(rest, prefix) ?? return
+        rest = rest[at + prefix.len()..].clone()
         let n: u64 = 0
         for c in std.bytes.of_str(rest) {
             if c < 0x30 || c > 0x39 || n >= used.len() { break }
@@ -657,16 +863,31 @@ priv fn Machine.text(m: Machine, list: [u64], depth: u64, mut used: Vec<bool>) -
     let parts: Vec<str> = []
     for k in 0..list.len() {
         let s: view Said = m.said[list[list.len() - 1 - k]]
+        if s.loops != "" {
+            mark(s.text, "var_", mut used)
+            // What a round reads can be set at the end of the one before it.
+            let body: str = ""
+            let known: u64 = NONE
+            while true {
+                let count: u64 = 0
+                for u in used { if u { count += 1 } }
+                if count == known { break }
+                known = count
+                body = m.text(s.body, depth + 1, mut used)
+            }
+            parts.push(if s.loops == "do" { "${pad}do {\n$body$pad} while (${s.text});\n" } else { "${pad}while (${s.text}) {\n$body$pad}\n" })
+            continue
+        }
         if s.not == "" {
             if s.set != NONE && !used[s.set] { continue }
-            mark_vars(s.text, mut used)
+            mark(s.text, "var_", mut used)
             parts.push(if s.set == NONE { "$pad${s.text}\n" } else { "${pad}var_${s.set} = ${s.text};\n" })
             continue
         }
         let other: str = m.text(s.other, depth + 1, mut used)
         let body: str = m.text(s.body, depth + 1, mut used)
         if body == "" && other == "" { continue }
-        mark_vars(s.text, mut used)
+        mark(s.text, "var_", mut used)
         if body == "" { parts.push("${pad}if (${s.not}) {\n$other$pad}\n") }
         else if other == "" { parts.push("${pad}if (${s.text}) {\n$body$pad}\n") }
         else { parts.push("${pad}if (${s.text}) {\n$body$pad} else {\n$other$pad}\n") }
@@ -701,7 +922,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: Span, mut seen: Map<u64, Option<u64>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
     let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { fail NoFunction { rva: span.start } }
     let m: Machine = Machine {
-        regs: [], slots: Map.new(), exprs: [], params: [], flags: .Other, calls: [], said: [], list: [], vars: 0, nest: depth
+        regs: [], slots: Map.new(), exprs: [], params: [], flags: .Other, calls: [], said: [], list: [], vars: 0, nest: depth, loops: 0
         returns: .None, declared: [], rva: span.start
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
@@ -716,17 +937,42 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
     let g = graph_x86(image.bytes, image.pe, image.names, insns, span)
     let o = order_of(g.succs)
     let kids: Vec<Vec<u64>> = Vec.filled(g.blocks.len(), [])
+    let entries: Vec<u64> = Vec.filled(g.blocks.len(), 0)
+    let latch: Vec<u64> = Vec.filled(g.blocks.len(), NONE)
+    let left: Vec<u64> = Vec.filled(g.blocks.len(), NONE)
+    let exit: Vec<u64> = Vec.filled(g.blocks.len(), NONE)
     for b in o.list {
+        for from in o.preds[b] { if o.rank[from] < o.rank[b] { entries[b] += 1 } }
+        if entries[b] > 1 { kids[o.idom[b]].push(b) }
         for to in g.succs[b] {
             // Every other way through the graph goes on in its order.
             if o.rank[to] > o.rank[b] { continue }
             m.rva = insns[g.blocks[b].last - 1].rva
-            fail m.refuse("a loop")
+            if !o.dominates(to, b) { fail m.refuse("a loop with two starts") }
+            if latch[to] != NONE { fail m.refuse("a loop that goes back from two places") }
+            latch[to] = b
         }
-        if o.preds[b].len() > 1 { kids[o.idom[b]].push(b) }
     }
-    let p: Paths = Paths { insns, g, o, kids }
-    let _ = m.walk(image, starts, p, 0, NONE, mut seen, depth)?
+    for head in o.list {
+        if latch[head] == NONE { continue }
+        for b in o.list {
+            if !o.in_loop(b, head) { continue }
+            for to in g.succs[b] {
+                if o.in_loop(to, head) { continue }
+                m.rva = insns[g.blocks[b].last - 1].rva
+                if left[head] != NONE { fail m.refuse("a loop that is left from two places") }
+                left[head] = b
+                exit[head] = to
+            }
+        }
+        if left[head] == NONE {
+            m.rva = insns[g.blocks[latch[head]].last - 1].rva
+            fail m.refuse("a loop without an end")
+        }
+        if left[head] != head && left[head] != latch[head] { fail m.refuse("a loop that is left in its middle") }
+    }
+    let p: Paths = Paths { insns, g, o, kids, entries, latch, left, exit }
+    let _ = m.walk(image, starts, p, 0, NONE, false, mut seen, depth)?
     let pseudo_c: str = m.result(starts[index].name)
     Reading { pseudo_c, takes: m.params.len(), returns: m.returns == .Some(true), calls: m.calls.clone() }
 }

@@ -2713,10 +2713,47 @@ test "branches on integer comparisons in a 32-bit x86 file are if and else" {
     assert c_x86("8b4c2404 85c9 7506 b8ffffffff c3 8bc1 0faf442408 c3")?.trim() == early.trim()
 }
 
-test "a loop in a 32-bit x86 file is refused" {
+test "counting loops in a 32-bit x86 file are while and do" {
+    // mov ecx, [esp + 4]; xor eax, eax; xor edx, edx; jmp 0x100d; 0x100a: add eax, edx; inc edx;
+    // 0x100d: cmp edx, ecx; jl 0x100a; ret
+    let up: str = """
+        int Max(int param_1) {
+            int var_1;
+            int var_2;
+
+            var_1 = 0;
+            var_2 = 0;
+            while (var_2 < param_1) {
+                var_1 = var_1 + var_2;
+                var_2 = var_2 + 1;
+            }
+            return var_1;
+        }
+        """
+    assert c_x86("8b4c2404 33c0 33d2 eb03 03c2 42 3bd1 7cf9 c3")?.trim() == up.trim()
     // mov ecx, [esp + 4]; xor eax, eax; 0x1006: add eax, ecx; dec ecx; test ecx, ecx; jne 0x1006; ret
-    assert ran(coded_x86("8b4c2404 33c0 03c1 49 85c9 75f9 c3"), ["function", "Max"])
-        == "no pseudocode for this 32-bit x86 function: a loop at rva 0x100b is not supported"
+    let down: str = """
+        int Max(int param_1) {
+            int var_1;
+            int var_2;
+
+            var_1 = 0;
+            var_2 = param_1;
+            do {
+                var_1 = var_1 + var_2;
+                var_2 = var_2 - 1;
+            } while (var_2 != 0);
+            return var_1;
+        }
+        """
+    assert c_x86("8b4c2404 33c0 03c1 49 85c9 75f9 c3")?.trim() == down.trim()
+}
+
+test "a loop with a break in a 32-bit x86 file is refused" {
+    // mov ecx, [esp + 4]; xor eax, eax; 0x1006: cmp eax, ecx; jge 0x1014; cmp eax, 10; je 0x1014; inc eax;
+    // jmp 0x1006; nop; nop; 0x1014: ret
+    assert ran(coded_x86("8b4c2404 33c0 3bc1 7d0a 83f80a 7405 40 ebf4 9090 c3"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: a loop that is left from two places at rva 0x100d is not supported"
 }
 
 test "a 32-bit x86 function that is not simple is refused with the reason" {

@@ -25,8 +25,8 @@ priv const USAGE: str = """
     Of 32-bit x86 files, only exports, imports, strings, functions, function, find, xrefs, locate, disasm and
     graph with callees read. There only functions that are exported or called directly are known, and
     a graph has only direct calls. function reads the simplest of them: numbers in registers and on
-    the stack, cdecl integer parameters, branches on them and direct cdecl calls on integers, without
-    pointers or loops.
+    the stack, cdecl integer parameters, branches and simple loops on them and direct cdecl calls
+    on integers, without pointers.
 
       --limit N     most results
       --depth N     levels of a graph, 1 when not given

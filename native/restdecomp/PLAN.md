@@ -72,7 +72,7 @@ names, types and calls must be found, so they become the parity suite.
 5. **Engine metadata.** `SourceEngine`, `UnrealEngine`, and the Source 2 and IL2CPP scripts still
    being written. They read tables in the file and need stage 3 for classes. IL2CPP is the smallest:
    `makingrest-dump` already decides every name, and only applying them is left.
-6. **x86, and files that are not PE.** Tables, strings, `disasm`, direct references, functions that are exported or called directly, graphs of their direct calls, and pseudocode of code without loops on cdecl integer parameters, with `if` and direct cdecl calls, already work for 32-bit files. Left are the rest of its pseudocode, its other calling conventions, and
+6. **x86, and files that are not PE.** Tables, strings, `disasm`, direct references, functions that are exported or called directly, graphs of their direct calls, and pseudocode of code on cdecl integer parameters, with `if`, simple loops and direct cdecl calls, already work for 32-bit files. Left are the rest of its pseudocode, its other calling conventions, and
    the functions that only pointers and jumps reach. ELF needs its headers and symbols read. Dropping these
    would be the only way to remove Ghidra earlier.
 7. **Removal.** `re_decompile` uses RestDecomp alone. Delete `ghidra.rs`, the scripts, the two rows

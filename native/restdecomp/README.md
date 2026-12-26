@@ -192,7 +192,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   past it, it can count as part of that one. `find` gives no vtables there. An
   x87 or MMX instruction that uses an address has the kind `address`. In a file without a relocation
   table, a number equal to an address counts as a reference to it.
-- `function` reads a 32-bit x86 function only when it is code without loops on 32-bit numbers in registers and
+- `function` reads a 32-bit x86 function only when it is code on 32-bit numbers in registers and
   its own stack slots, and on cdecl integer parameters, which it can add, subtract, negate and multiply.
   `movsx` and `movzx` give a parameter its size and sign. Other ones are `int`, as nothing there tells
   `unsigned` apart, and one that is never read is only known when a later one is. The C has the result,
@@ -200,7 +200,10 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   an `int`: either of a known function that can be read the same way, or, through a jump to its slot, of a C
   runtime import whose prototype is known. Windows imports are `stdcall`, so they are refused. A branch right
   on a `cmp`, or on a `test` of a register with itself, is an `if`, with a `var_1` for what its sides leave
-  different. Conditions that share a side, as `&&` and `||` do, are refused, and so are loops. A pointer, an
+  different. Conditions that share a side, as `&&` and `||` do, are refused. A loop is a `while`
+  or a `do`, with a variable for each number it changes, when such a branch at its start or its end is the
+  only way out and one place goes back. One with a `break`, a `continue` or a `return` is refused. So is one
+  that branches right on the result of `dec` or `sub`, without a `cmp` or `test`. A pointer, an
   indirect call (also one through an import's slot), a switch, other memory or any other instruction makes it
   fail with the reason and the address. `re_decompile` does not use
   it yet, and leaves pseudocode of 32-bit code to Ghidra.
