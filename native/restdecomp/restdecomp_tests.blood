@@ -751,10 +751,37 @@ test "character routines that are linked in have their names and prototypes" {
 }
 
 test "code that is only close to isdigit keeps its number" {
-    // isupper, which only differs from isdigit in the bit it tests: and eax, 1, not and eax, 4
-    let f = calling("", std.text.replace(ISDIGIT, "83e004", "83e001"))?
+    // ispunct, which only differs from isdigit in the bit it tests: and eax, 0x10, not and eax, 4
+    let f = calling("", std.text.replace(ISDIGIT, "83e004", "83e010"))?
     assert f.callee_names == ["sub_1200"]
     assert !std.text.contains(f.pseudo_c, "isdigit")
+}
+
+/// `tolower` of Visual C++ 14.44, without the addresses.
+priv const TOLOWER: str = "4883ec28833d0000000000740b33d2e8000000008bc8eb0b8d41bf83f819770383c1208bc14883c428c3"
+
+test "case routines that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44 without the addresses
+    let cases: [(str, str); 4] = [
+        ("tolower", TOLOWER),
+        ("toupper", "4883ec28833d0000000000740b33d2e8000000008bc8eb0b8d419f83f819770383c1e08bc14883c428c3"),
+        ("islower", "48895c2408574883ec20833d00000000004863d98d7b01752181ff000100007778488b05000000000fb7045883e002488b5c24304883c4205fc3e800000000488d542438488b889000000048894c2438488bc8e800000000488b44243881ff000100007715488b080fb7045983e002"),
+        ("isupper", "48895c2408574883ec20833d00000000004863d98d7b01752181ff000100007778488b05000000000fb7045883e001488b5c24304883c4205fc3e800000000488d542438488b889000000048894c2438488bc8e800000000488b44243881ff000100007715488b080fb7045983e001"),
+    ]
+    for (name, code) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with("int $name(int _C);")
+        assert std.text.contains(f.pseudo_c, "$name(param_1)")
+    }
+}
+
+test "code that is only close to tolower keeps its number" {
+    // It tests for the letters of toupper: lea eax, [rcx - 0x61], not lea eax, [rcx - 0x41]
+    let f = calling("", std.text.replace(TOLOWER, "8d41bf", "8d419f"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "tolower") && !std.text.contains(f.pseudo_c, "toupper")
 }
 
 test "an integer parameter has the size that is read" {
