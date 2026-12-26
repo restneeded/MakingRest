@@ -67,14 +67,14 @@ pub struct Span {
     pub end: u64
 }
 
-/// Parses a PE32+ x64 image. Other machines are refused: only a listing can be made of x86 code.
+/// Parses a PE32+ x64 image. Other machines are refused.
 pub fn open_image(bytes: [u8]) -> binfmt.PeFile fails { BadImage } {
     let pe = open_code(bytes)?
-    if is_x86(pe) { fail BadImage { reason: "a 32-bit x86 image, which only disasm can read" } }
+    if is_x86(pe) { fail BadImage { reason: "a 32-bit x86 image, of which only exports, imports, strings, find and disasm can read" } }
     pe
 }
 
-/// The same, and 32-bit x86 images too. For `listing` and `exports`, which read both.
+/// The same, and 32-bit x86 images too. For the tables, `strings`, `matches` and `listing`, which read both.
 pub fn open_code(bytes: [u8]) -> binfmt.PeFile fails { BadImage } {
     let .Some(pe) = binfmt.parse_pe(bytes) else { fail BadImage { reason: "not a readable PE image" } }
     let x64: bool = pe.header.machine == binfmt.PE_MACHINE_AMD64 && pe.header.pe32_plus
@@ -173,24 +173,31 @@ pub fn exports(bytes: [u8], pe: view binfmt.PeFile) -> Vec<Export> {
     out
 }
 
-/// The names in one thunk table, paired with the slots of the address table beside it.
-priv fn thunks(bytes: [u8], pe: view binfmt.PeFile, lookup: u64, slots: u64, mut budget: u64) -> Vec<ImportSlot> {
+/// The names in one thunk table, paired with the slots of the address table beside it. Names are at
+/// RVAs, or at addresses when `base` is that of the image. Entries of a PE32 image have 4 bytes.
+priv fn thunks(bytes: [u8], pe: view binfmt.PeFile, lookup: u64, slots: u64, base: u64, mut budget: u64) -> Vec<ImportSlot> {
     let out: Vec<ImportSlot> = []
+    let x86: bool = is_x86(pe)
+    let width: u64 = if x86 { 4 } else { 8 }
     let i: u64 = 0
     while budget > 0 {
-        let entry: u64 = u64_at(bytes, pe, lookup + i * 8) ?? 0
+        let at: u64 = lookup + i * width
+        let entry: u64 = (if x86 { u32_at(bytes, pe, at) } else { u64_at(bytes, pe, at) }) ?? 0
         if entry == 0 { break }
-        let name: str = if (entry >> 63) != 0 {
+        let name: str = if (entry >> (width * 8 - 1)) != 0 {
             "#${entry & 0xFFFF}"
         } else {
-            name_at(bytes, pe, (entry & 0x7FFF_FFFF) + 2) ?? "?"
+            name_at(bytes, pe, less(entry & 0x7FFF_FFFF, base) + 2) ?? "?"
         }
-        out.push(ImportSlot { name, slot_rva: slots + i * 8 })
+        out.push(ImportSlot { name, slot_rva: slots + i * width })
         budget -= 1
         i += 1
     }
     out
 }
+
+/// The RVA of an address, or 0 when it is below `base`.
+priv fn less(address: u64, base: u64) -> u64 { if address < base { 0 } else { address - base } }
 
 /// Imported DLLs with their functions, then the delay-loaded ones.
 pub fn imports(bytes: [u8], pe: view binfmt.PeFile) -> Vec<ImportDll> {
@@ -206,23 +213,25 @@ pub fn imports(bytes: [u8], pe: view binfmt.PeFile) -> Vec<ImportDll> {
             out.push(ImportDll {
                 dll: name_at(bytes, pe, name_rva) ?? "?"
                 delayed: false
-                functions: thunks(bytes, pe, if lookup != 0 { lookup } else { slots }, slots, mut budget)
+                functions: thunks(bytes, pe, if lookup != 0 { lookup } else { slots }, slots, 0, mut budget)
             })
         }
     }
     if directory(bytes, pe, DIR_DELAY_IMPORT) is .Some(dir) {
         for i in 0..DLL_CAP {
             let at: u64 = dir.start + i * 32
-            let name_rva: u64 = u32_at(bytes, pe, at + 4) ?? 0
-            let slots: u64 = u32_at(bytes, pe, at + 12) ?? 0
-            let lookup: u64 = u32_at(bytes, pe, at + 16) ?? 0
-            if name_rva == 0 || slots == 0 || lookup == 0 { break }
             // Before Visual C++ 7 these fields were addresses, not RVAs. No x64 linker writes that.
-            if ((u32_at(bytes, pe, at) ?? 0) & 1) == 0 { break }
+            let old: bool = ((u32_at(bytes, pe, at) ?? 0) & 1) == 0
+            if old && !is_x86(pe) { break }
+            let base: u64 = if old { pe.header.image_base } else { 0 }
+            let name_rva: u64 = less(u32_at(bytes, pe, at + 4) ?? 0, base)
+            let slots: u64 = less(u32_at(bytes, pe, at + 12) ?? 0, base)
+            let lookup: u64 = less(u32_at(bytes, pe, at + 16) ?? 0, base)
+            if name_rva == 0 || slots == 0 || lookup == 0 { break }
             out.push(ImportDll {
                 dll: name_at(bytes, pe, name_rva) ?? "?"
                 delayed: true
-                functions: thunks(bytes, pe, lookup, slots, mut budget)
+                functions: thunks(bytes, pe, lookup, slots, base, mut budget)
             })
         }
     }

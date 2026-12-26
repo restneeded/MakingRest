@@ -2,7 +2,7 @@
 
 Reads Windows x64 binaries without a project or an analysis pass: tables, strings, assembly,
 references, call graphs and pseudocode with structured control flow. MakingRest's `re_*` tools use it first for x64
-code. Of 32-bit x86 files it only lists instructions. It is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language, so the
+code. Of 32-bit x86 files it reads the tables and strings, and lists instructions. It is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language, so the
 toolchain is pinned to 0.0.23.
 
 Ghidra still makes the pseudocode of other files, and finds names in C++ and game engines. [PLAN.md](PLAN.md) lists what has to land before Ghidra
@@ -16,7 +16,7 @@ restdecomp imports FILE                imported functions and their slots, with 
 restdecomp interfaces FILE             Source engine interfaces, their create functions and methods
 restdecomp strings FILE [TEXT]         strings in the data sections, or those with TEXT
 restdecomp function FILE AT            one function: listing, calls and pseudocode
-restdecomp disasm FILE AT LENGTH       instructions, without regard to functions; also of 32-bit x86 files
+restdecomp disasm FILE AT LENGTH       instructions, without regard to functions
 restdecomp locate FILE AT...           the function or data each address is in
 restdecomp xrefs FILE AT...            what refers to these addresses
 restdecomp find FILE TEXT              names and strings with TEXT, and what refers to them
@@ -183,6 +183,6 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
 
 - AVX-512, x87 and MMX instructions have a length but no name here. MakingRest fills those in from
   Capstone. They were 18 of 288,000 instructions in the five binaries checked.
-- Only `disasm` reads 32-bit x86 binaries, at an RVA or an exported name. Every other command
-  refuses them.
+- Only `exports`, `imports`, `strings`, `find` and `disasm` read 32-bit x86 binaries. Every other
+  command refuses them. `find` gives names and strings there, but no vtables, and has no `refs`.
 - Encrypted code, such as a Steam-wrapped `.text` section, decodes as nonsense without a warning.

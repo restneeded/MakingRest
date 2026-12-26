@@ -176,9 +176,9 @@ priv fn one_x86(hex: str) -> str {
 }
 
 /// A 32-bit x86 DLL with one function, exported as `Max`: the larger of two numbers, or of the first
-/// and a global when the second is 0.
+/// and a global when the second is 0. It also has imports, delay-loaded ones of both kinds, and strings.
 priv fn sample_x86() -> Vec<u8> {
-    let image: Vec<u8> = Vec.filled(0xA00, 0u8)
+    let image: Vec<u8> = Vec.filled(0xC00, 0u8)
     image.put_u16_le(0, 0x5A4D)
     image.put_u32_le(0x3C, 0x80)
     image.put_u32_le(0x80, 0x4550)
@@ -195,16 +195,80 @@ priv fn sample_x86() -> Vec<u8> {
     image.put_u32_le(opt + 56, 0x3000)
     image.put_u32_le(opt + 60, 0x400)
     image.put_u32_le(opt + 92, 16)
-    image.put_u32_le(opt + 96, 0x2000)
-    image.put_u32_le(opt + 100, 0x100)
+    let directories: [(u64, u32, u32); 3] = [(0, 0x2000, 0x100), (1, 0x2110, 40), (13, 0x2140, 96)]
+    for d in directories {
+        image.put_u32_le(opt + 96 + d.0 * 8, d.1)
+        image.put_u32_le(opt + 100 + d.0 * 8, d.2)
+    }
     section(mut image, 0, ".text", 0x1000, 0x400, 0x200, 0x6000_0020)
-    section(mut image, 1, ".rdata", 0x2000, 0x800, 0x200, 0x4000_0040)
+    section(mut image, 1, ".rdata", 0x2000, 0x800, 0x400, 0x4000_0040)
     put(mut image, 0x1000, bytes_of("55 8bec 8b4508 8b4d0c 85c9 7506 8b0d00210010 3bc1 7d02 8bc1 5d c3"))
     put_words(mut image, 0x2010, [1, 1, 1, 0x2040, 0x2050, 0x2060])
     put_words(mut image, 0x2040, [0x1000])
     put_words(mut image, 0x2050, [0x2070])
     put(mut image, 0x2070, "Max")
+
+    put_words(mut image, 0x2110, [0x2200, 0, 0, 0x2240, 0x2210])
+    for at in [0x2200u64, 0x2210] { put_words(mut image, at, [0x2250, 0x8000_0011]) }
+    put(mut image, 0x2240, "KERNEL32.dll")
+    put(mut image, 0x2252, "lstrlenA")
+    // The second is as Visual C++ 6 writes it, with addresses.
+    put_words(mut image, 0x2140, [1, 0x2260, 0, 0x2280, 0x2290])
+    put_words(mut image, 0x2160, [0, 0x1000_22A0, 0, 0x1000_22B0, 0x1000_22C0])
+    put(mut image, 0x2260, "late.dll")
+    put_words(mut image, 0x2290, [0x22D0])
+    put(mut image, 0x22D2, "LateInit")
+    put(mut image, 0x22A0, "old.dll")
+    put_words(mut image, 0x22C0, [0x1000_22E0, 0x8000_0005])
+    put(mut image, 0x22E2, "OldInit")
+
+    put(mut image, 0x2300, "hello engine")
+    put(mut image, 0x2320, [0x77, 0, 0x69, 0, 0x64, 0, 0x65, 0, 0x21, 0])
     image
+}
+
+/// What a command prints for `image`, or why it refuses it. The first of `words` is the command.
+priv fn ran(image: [u8], words: [str]) -> str {
+    let asked = parse_args(words) catch { Usage { .. } => return "usage" }
+    try { return read_file(asked.words[0], image, asked.words[1..], asked)? } catch {
+        BadImage { reason } => reason,
+        NoFunction { .. } => "no code",
+        NoName { name } => "no $name",
+        Usage { .. } => "usage",
+    }
+}
+
+test "the tables and strings of a 32-bit x86 file are read" {
+    let image = sample_x86()
+    let pe = open_code(image)?
+    assert exports(image, pe) == [Export { name: "Max", ordinal: 1, rva: 0x1000, forwarder: .None }]
+    let found = imports(image, pe)
+    assert found.len() == 3
+    assert found[0].dll == "KERNEL32.dll" && !found[0].delayed
+    assert found[0].functions == [ImportSlot { name: "lstrlenA", slot_rva: 0x2210 }, ImportSlot { name: "#17", slot_rva: 0x2214 }]
+    assert found[1].dll == "late.dll" && found[1].delayed
+    assert found[1].functions == [ImportSlot { name: "LateInit", slot_rva: 0x2280 }]
+    assert found[2].dll == "old.dll" && found[2].delayed
+    assert found[2].functions == [ImportSlot { name: "OldInit", slot_rva: 0x22B0 }, ImportSlot { name: "#5", slot_rva: 0x22B4 }]
+    let all = strings(image, pe, 5, "", 1000)
+    assert all.contains(Text { rva: 0x2300, text: "hello engine", utf16: false })
+    assert all.contains(Text { rva: 0x2320, text: "wide!", utf16: true })
+}
+
+test "commands read a 32-bit x86 file unless they need its functions" {
+    let image = sample_x86()
+    assert ran(image, ["exports"]) == "{\"exports\":[{\"name\":\"Max\",\"ordinal\":1,\"rva\":4096,\"forwarder\":null}]}"
+    assert ran(image, ["imports"]).contains("\"lstrlenA\"")
+    assert ran(image, ["strings", "ENGINE"]) == "{\"strings\":[{\"rva\":8960,\"text\":\"hello engine\",\"utf16\":false}],\"more\":false}"
+    // Matches only: references are not read, and not said to be none.
+    assert ran(image, ["find", "max"]) == "{\"matches\":[{\"kind\":\"export\",\"rva\":4096,\"text\":\"Max\"}]}"
+    assert ran(image, ["find", "LSTRLEN"]) == "{\"matches\":[{\"kind\":\"import\",\"rva\":8720,\"text\":\"KERNEL32.dll!lstrlenA\"}]}"
+    assert ran(image, ["find", "hello"]) == "{\"matches\":[{\"kind\":\"string\",\"rva\":8960,\"text\":\"hello engine\"}]}"
+    assert ran(image, ["disasm", "Max", "1"]).contains("push ebp")
+    assert ran(image, ["disasm", "Min", "1"]) == "no Min"
+    let refused: str = "a 32-bit x86 image, of which only exports, imports, strings, find and disasm can read"
+    for command in ["function", "xrefs", "locate", "report", "interfaces", "info"] { assert ran(image, [command.clone(), "Max"]) == refused }
+    assert ran(image, ["graph", "Max", "callers"]) == refused
 }
 
 test "a function of a 32-bit x86 file is listed" {
@@ -228,10 +292,10 @@ test "a function of a 32-bit x86 file is listed" {
     assert based[0].rva == 0x100B && based[0].text == "jne 0x10001013"
 }
 
-test "a 32-bit x86 file is refused by everything but a listing" {
+test "a 32-bit x86 file is not opened as an x64 one" {
     let image = sample_x86()
     let refused: str = match try open_image(image) { .Ok(_) => "", .Err(e) => e.reason.clone() }
-    assert refused == "a 32-bit x86 image, which only disasm can read"
+    assert refused.starts_with("a 32-bit x86 image")
     let pe = open_code(image)?
     for rva in [0u64, 0x2000, 0x9000, 0xFFFF_FFFF] { assert (try listing(image, pe, rva, 16, 0)).is_err() }
     // x86 in a PE32+ header, and ARM.

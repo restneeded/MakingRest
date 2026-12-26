@@ -446,7 +446,7 @@ priv fn node_of(image: view Image, rva: u64, depth: u64, parent: Option<u64>) ->
 }
 
 /// Exports, imports, vtables and strings that contain `query`, ignoring ASCII case. The tables' own copies
-/// of the names are left out: no code refers to them.
+/// of the names are left out: no code refers to them. Vtables of 32-bit x86 images are not read.
 pub fn matches(image: view Image, exported: [Export], imported: [ImportDll], query: str, limit: u64) -> Vec<Match> {
     let out: Vec<Match> = []
     let want: str = std.text.ascii_lower_str(query)
@@ -468,8 +468,10 @@ pub fn matches(image: view Image, exported: [Export], imported: [ImportDll], que
             }
         }
     }
-    for (rva, name) in vtables(image.bytes, image.pe, query, limit - out.len()) {
-        out.push(Match { kind: "vtable", rva, text: name.clone() })
+    if !is_x86(image.pe) {
+        for (rva, name) in vtables(image.bytes, image.pe, query, limit - out.len()) {
+            out.push(Match { kind: "vtable", rva, text: name.clone() })
+        }
     }
     for s in strings(image.bytes, image.pe, 4, query, limit) {
         if out.len() >= limit { break }
