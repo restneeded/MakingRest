@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 179] = [
+    let cases: [(str, str); 183] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -389,6 +389,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("dbf1", "fcomi st(1)"), ("dff2", "fcompi st(2)"), ("dbe8", "fucomi st(0)"), ("dfe9", "fucompi st(1)"),
         ("d9c9", "fxch st(1)"), ("d9ca", "fxch st(2)"), ("ddd8", "fstp st(0)"), ("ddd9", "fstp st(1)"), ("ddd1", "fst st(1)"), ("ddd7", "fst st(7)"), ("d9c0", "fld st(0)"), ("d9c2", "fld st(2)"),
         ("d9e0", "fchs"), ("d9e1", "fabs"), ("d9fa", "fsqrt"), ("d9fb", "fsincos"), ("d9fe", "fsin"), ("d9ff", "fcos"), ("d9f2", "fptan"), ("d9f3", "fpatan"), ("d9f0", "f2xm1"), ("d9f1", "fyl2x"), ("d9f9", "fyl2xp1"), ("d9fc", "frndint"), ("d9fd", "fscale"), ("d9f8", "fprem"), ("d9f5", "fprem1"), ("d9f4", "fxtract"), ("d9e4", "ftst"), ("d9e5", "fxam"), ("d9d0", "fnop"), ("d9f6", "fdecstp"), ("d9f7", "fincstp"),
+        ("ddc0", "ffree st(0)"), ("ddc7", "ffree st(7)"), ("dfc0", "ffreep st(0)"), ("dfc1", "ffreep st(1)"),
         ("d9e8", "fld1"), ("d9e9", "fldl2t"), ("d9ea", "fldl2e"), ("d9eb", "fldpi"), ("d9ec", "fldlg2"), ("d9ed", "fldln2"), ("d9ee", "fldz"),
         ("dfe0", "fnstsw ax"),
         ("d8c1", "fadd st(1)"), ("d8ca", "fmul st(2)"), ("d8e1", "fsub st(1)"), ("d8f1", "fdiv st(1)"),
@@ -422,7 +423,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d95508", "d96508", "66ddd1", "66ddd8", "66ddd9", "66d9c9", "66d9e0", "66d9e1", "66d9fa", "66d9fb", "66d9fe", "66d9ff", "66d9e4", "66d9e5", "66d9e8", "66d9ee", "d9ef", "66d9f2", "66d9f3", "66d9f0", "66d9f1", "66d9f9", "66d9fc", "66d9fd", "66d9f8", "66d9f5", "66d9f4", "66d9d0", "66d9f6", "66d9f7", "ddc0", "66d9c0", "66d85508", "66da4508", "66da5d08", "dcd1", "dcd9", "ded1", "66ded9", "66dde1", "66dae9", "dae8", "dd6508", "66dbe9", "66dbf1", "66dfe9", "66dff1", "dbe0", "dff8", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d95508", "d96508", "66ddd1", "66ddd8", "66ddd9", "66d9c9", "66d9e0", "66d9e1", "66d9fa", "66d9fb", "66d9fe", "66d9ff", "66d9e4", "66d9e5", "66d9e8", "66d9ee", "d9ef", "66d9f2", "66d9f3", "66d9f0", "66d9f1", "66d9f9", "66d9fc", "66d9fd", "66d9f8", "66d9f5", "66d9f4", "66d9d0", "66d9f6", "66d9f7", "66ddc0", "66dfc0", "66d9c0", "66d85508", "66da4508", "66da5d08", "dcd1", "dcd9", "ded1", "66ded9", "66dde1", "66dae9", "dae8", "dd6508", "66dbe9", "66dbf1", "66dfe9", "66dff1", "dbe0", "dff8", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -3929,6 +3930,85 @@ test "fld, fst and fstp of an empty x87 register, or fld with all 8 full, in a 3
     }
 }
 
+test "ffree and ffreep in a 32-bit x86 file between arithmetic and a comparison empty a register and move no other" {
+    // fld [esp + 4]; fld [esp + 12]; fld [esp + 20]; fmul st(1); ffree st(1); fcomi st(2); fsub st(2); ffree st(2); fld st(0); ffreep st(0);
+    // jbe 0x1021; fadd [esp + 12]; ret; 0x1021: ret, where st(2) stays st(2) after ffree st(1), and the flags stay those of fcomi
+    assert c_x86("dd442404 dd44240c dd442414 d8c9 ddc1 dbf2 d8e2 ddc2 d9c0 dfc0 7605 dc44240c c3 c3")?
+        == "double Max(double param_1, double param_2, double param_3) {\n    if (param_3 * param_2 > param_1) {\n        return param_3 * param_2 - param_1 + param_2;\n    }\n    return param_3 * param_2 - param_1;\n}\n"
+}
+
+test "ffree with fincstp, and ffreep, in a 32-bit x86 file drop values as fstp st(0) does" {
+    // fld [esp + 4]; fld [esp + 12]; fld [esp + 20]
+    let load = "dd442404 dd44240c dd442414"
+    let cases: [(str, str); 11] = [
+        // ffree st(0); fincstp, or fincstp; ffree st(7), or ffreep st(0), and then fsubp st(1); ret
+        ("ddc0 d9f7 dee9 c3", "param_1 - param_2"),
+        ("d9f7 ddc7 dee9 c3", "param_1 - param_2"),
+        ("dfc0 dee9 c3", "param_1 - param_2"),
+        // Two values: ffree st(0) and ffree st(1) in both orders, then fincstp twice; ffree st(0) and fincstp twice; fincstp twice, then
+        // ffree st(7) and ffree st(6); ffreep st(1), which pops once, so that the register it emptied is st(0), then fincstp
+        ("ddc0 ddc1 d9f7 d9f7 c3", "param_1"),
+        ("ddc1 ddc0 d9f7 d9f7 c3", "param_1"),
+        ("ddc0 d9f7 ddc0 d9f7 c3", "param_1"),
+        ("d9f7 d9f7 ddc7 ddc6 c3", "param_1"),
+        ("dfc1 d9f7 c3", "param_1"),
+        // ffree st(1); ffree st(2); ret, which leaves the top one
+        ("ddc1 ddc2 c3", "param_3"),
+        // ffree st(0); ffree st(1); ffree st(2); fincstp 3 times; fld [esp + 12]; ret
+        ("ddc0 ddc1 ddc2 d9f7 d9f7 d9f7 dd44240c c3", "param_2"),
+        // fincstp; ffree st(0); fdecstp; fsub st(2); ffree st(2); ret, where fdecstp goes back over the emptied register
+        ("d9f7 ddc0 d9f6 d8e2 ddc2 c3", "param_3 - param_1"),
+    ]
+    for c in cases {
+        assert c_x86("$load ${c.0}")? == "double Max(double param_1, double param_2, double param_3) {\n    return ${c.1};\n}\n"
+    }
+    // push [esp + 8]; push [esp + 8]; call [0x10002210]; add esp, 8; ffree st(0); fincstp; ret, which drops the result of the call
+    assert import_c_x86("ff742408 ff742408 ff1510220010 83c408 ddc0 d9f7 c3", "msvcrt.dll", "cos")?
+        == "double cos(double _X);\n\nvoid Max(double param_1) {\n    cos(param_1);\n}\n"
+}
+
+test "ffree and ffreep of an empty x87 register, and a use of an emptied one, in a 32-bit x86 file are refused" {
+    // fld [esp + 4]; fld [esp + 12]
+    let two = "dd442404 dd44240c"
+    // fld [esp + 4] 8 times
+    let full = "dd442404 dd442404 dd442404 dd442404 dd442404 dd442404 dd442404 dd442404"
+    let refused: [(str, str); 23] = [
+        ("ddc0 c3", "`ffree` with an empty x87 register at rva 0x1000"),
+        ("dfc0 c3", "`ffreep` with an empty x87 register at rva 0x1000"),
+        ("dd442404 ddc1 c3", "`ffree` with an empty x87 register at rva 0x1004"),
+        ("dd442404 ddc7 c3", "`ffree` with an empty x87 register at rva 0x1004"),
+        ("dd442404 dfc1 c3", "`ffreep` with an empty x87 register at rva 0x1004"),
+        // ffree st(0) twice, and ffreep st(1) after ffree st(0)
+        ("dd442404 ddc0 ddc0 c3", "`ffree` with an empty x87 register at rva 0x1006"),
+        ("$two ddc0 dfc1 c3", "`ffreep` with an empty x87 register at rva 0x100a"),
+        // ffree st(0); fadd [esp + 4]
+        ("dd442404 ddc0 dc442404 c3", "`fadd` with nothing on the x87 stack at rva 0x1006"),
+        // ffree st(1), then faddp, fcom, fxch, fld and fstp of st(1), and fpatan, fscale and fprem, which read it
+        ("$two ddc1 dec1 c3", "`faddp` with an empty x87 register at rva 0x100a"),
+        ("$two ddc1 d8d1 c3", "`fcom` with an empty x87 register at rva 0x100a"),
+        ("$two ddc1 d9c9 c3", "`fxch` with an empty x87 register at rva 0x100a"),
+        ("$two ddc1 d9c1 c3", "`fld` with an empty x87 register at rva 0x100a"),
+        ("$two ddc1 ddd9 c3", "`fstp` with an empty x87 register at rva 0x100a"),
+        ("$two ddc1 d9f3 c3", "`fpatan` with an empty x87 register at rva 0x100a"),
+        ("$two ddc1 d9fd c3", "`fscale` with an empty x87 register at rva 0x100a"),
+        ("$two ddc1 d9f8 c3", "`fprem` with an empty x87 register at rva 0x100a"),
+        // ffree st(0), then ret, or fild dword ptr [esp + 20], with a value in st(1)
+        ("$two ddc0 c3", "a branch or return with a value under an empty `ST(0)` at rva 0x100a"),
+        ("$two ddc0 db442414 c3", "more than one value on the x87 stack at rva 0x100a"),
+        // ffree st(0); fincstp, then another fincstp, or fdecstp
+        ("dd442404 ddc0 d9f7 d9f7 c3", "`fincstp` with an empty x87 register at rva 0x1008"),
+        ("dd442404 ddc0 d9f7 d9f6 c3", "`fdecstp` that is not after `fincstp` at rva 0x1008"),
+        // fcom st(1); ffree st(1); fnstsw ax, where the status word is undefined
+        ("$two d8d1 ddc1 dfe0 c3", "`fnstsw` that is not after `fcomp` at rva 0x100c"),
+        // ffree st(7) makes room for one more fld, so only the return is refused, but ffree st(6) does not
+        ("$full ddc7 dd442404 c3", "a branch or return with more than one value on the x87 stack at rva 0x1026"),
+        ("$full ddc6 dd442404 c3", "more than 8 values on the x87 stack at rva 0x1022"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "a loop on fcompi or fucompi in a 32-bit x86 file is a while with a float variable" {
     // push ecx; fld dword ptr [esp + 8]; fstp dword ptr [esp]; 0x1008: fld dword ptr [esp]; fld dword ptr [esp + 12]; fcompi st(1) or fucompi st(1);
     // jbe 0x101c, or jb; fadd dword ptr [esp + 16]; fstp dword ptr [esp]; jmp 0x1008; 0x101c: add esp, 4; ret
@@ -4157,8 +4237,8 @@ test "a read of a double at an index from a pointer parameter in a 32-bit x86 fi
 }
 
 test "an x87 operation on a double in a 32-bit x86 file that is not supported is refused" {
-    // fld [esp + 4]; ffree st(0); ret
-    assert ran(coded_x86("dd442404 ddc0 c3"), ["function", "Max"])
+    // fld [esp + 4]; fcom st(1) as dc d1, which is not documented; ret
+    assert ran(coded_x86("dd442404 dcd1 c3"), ["function", "Max"])
         == "no pseudocode for this 32-bit x86 function: an instruction that is not named at rva 0x1004 is not supported"
 }
 
@@ -4487,8 +4567,8 @@ test "a 32-bit x86 function that is not simple is refused with the reason" {
         ("8bc1 c3", "a return of an unknown value at rva 0x1002"),
         // push ecx; mov [esp], 1; lea eax, [esp]; pop ecx; ret
         ("51 c7042401000000 8d0424 59 c3", "a return of a stack address at rva 0x100c"),
-        // ffree st(0); ret
-        ("ddc0 c3", "an instruction that is not named at rva 0x1000"),
+        // fcom st(1) as dc d1, which is not documented; ret
+        ("dcd1 c3", "an instruction that is not named at rva 0x1000"),
     ]
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
