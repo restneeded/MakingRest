@@ -2773,9 +2773,7 @@ test "a direct call in a 32-bit x86 file of a function with another floating sig
     // push [esp + 8]; push [esp + 8]; call 0x1040; add esp, 8; ret
     let code = "ff742408 ff742408 e833000000 83c408 c3"
     let unknown = "a call of a function without a known cdecl integer prototype at rva 0x1008"
-    let refused: [(str, str, str); 5] = [
-        // mov eax, [esp + 4]; fld qword ptr [eax]; ret, which takes a pointer
-        (code.clone(), "8b442404 dd00 c3", unknown.clone()),
+    let refused: [(str, str, str); 4] = [
         // fld qword ptr [esp + 4]; ret 8, which is stdcall, so the caller removes its arguments again
         (code.clone(), "dd442404 c20800", "a return with an unbalanced stack at rva 0x1010"),
         // fld tbyte ptr [esp + 4]; ret, which takes a `long double`
@@ -2784,6 +2782,56 @@ test "a direct call in a 32-bit x86 file of a function with another floating sig
         ("ff742408 ff742408 e833000000 83c404 c3", "dd442404 c3", "a return with an unbalanced stack at rva 0x1010"),
         // The same function after push 1; push 1
         ("6a01 6a01 e837000000 83c408 c3", "dd442404 c3", "a `double` argument that is not a parameter at rva 0x1004"),
+    ]
+    for r in refused {
+        assert ran(pair_x86(r.0, r.1), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"
+    }
+}
+
+test "a direct cdecl call in a 32-bit x86 file of a function that writes through a pointer and returns nothing is a statement" {
+    // push [esp + 8]; push [esp + 8]; call 0x1040; add esp, 8; ret
+    // 0x1040: mov ecx, [esp + 4]; mov edx, [esp + 8]; mov [ecx], edx; ret
+    let image = pair_x86("ff742408 ff742408 e833000000 83c408 c3", "8b4c2404 8b542408 8911 c3")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    assert f.pseudo_c == "void Max(int param_1, int param_2) {\n    sub_1040((int*)param_1, param_2);\n}\n"
+    assert f.callees == [0x1040] && f.callee_names == ["sub_1040"]
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "void sub_1040(int* param_1, int param_2) {\n    *param_1 = param_2;\n}\n"
+    // push [esp + 4]; call 0x1040; add esp, 4; ret
+    // 0x1040: mov eax, [esp + 4]; fld qword ptr [eax]; ret, which has a result
+    assert image_c_x86(pair_x86("ff742404 e837000000 83c404 c3", "8b442404 dd00 c3"))?
+        == "double Max(int param_1) {\n    double call_1 = sub_1040((double*)param_1);\n    return call_1;\n}\n"
+}
+
+test "a direct cdecl call in a 32-bit x86 file of a function with a pointer, a double and an int has their types" {
+    // push [esp + 16], four times; call 0x1040; add esp, 16; ret
+    // 0x1040: mov ecx, [esp + 4]; fld qword ptr [esp + 8]; fiadd dword ptr [esp + 16]; fstp qword ptr [ecx]; ret
+    let image = pair_x86("ff742410 ff742410 ff742410 ff742410 e82b000000 83c410 c3", "8b4c2404 dd442408 da442410 dd19 c3")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    assert analyze_x86(whole, 0x1000, 0)?.pseudo_c == "void Max(int param_1, double param_2, int param_3) {\n    sub_1040((double*)param_1, param_2, param_3);\n}\n"
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "void sub_1040(double* param_1, double param_2, int param_3) {\n    *param_1 = param_2 + (double)param_3;\n}\n"
+}
+
+test "a direct cdecl call in a 32-bit x86 file of a function with a pointer and no result with a wrong cleanup or a use of its result is refused" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; mov [ecx], edx; ret
+    let writes = "8b4c2404 8b542408 8911 c3"
+    // mov ecx, [esp + 4]; fld qword ptr [esp + 8]; fiadd dword ptr [esp + 16]; fstp qword ptr [ecx]; ret
+    let mixed = "8b4c2404 dd442408 da442410 dd19 c3"
+    let refused: [(str, str, str); 6] = [
+        // push [esp + 8]; push [esp + 8]; call 0x1040; ret, without a cleanup
+        ("ff742408 ff742408 e833000000 c3", writes.clone(), "a return with an unbalanced stack at rva 0x100d"),
+        // The same with add esp, 4 before ret
+        ("ff742408 ff742408 e833000000 83c404 c3", writes.clone(), "a return with an unbalanced stack at rva 0x1010"),
+        // The same with add esp, 12
+        ("ff742408 ff742408 e833000000 83c40c c3", writes.clone(), "a return with an unbalanced stack at rva 0x1010"),
+        // The same with add esp, 8; add eax, [esp + 4]
+        ("ff742408 ff742408 e833000000 83c408 03442404 c3", writes, "arithmetic on an unknown value at rva 0x1010"),
+        // push [esp + 16], four times; call 0x1040; add esp, 12; ret
+        ("ff742410 ff742410 ff742410 ff742410 e82b000000 83c40c c3", mixed.clone(), "a return with an unbalanced stack at rva 0x1018"),
+        // The same with add esp, 20
+        ("ff742410 ff742410 ff742410 ff742410 e82b000000 83c414 c3", mixed, "a return with an unbalanced stack at rva 0x1018"),
     ]
     for r in refused {
         assert ran(pair_x86(r.0, r.1), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"

@@ -1,7 +1,7 @@
 /// Pseudocode for the simplest 32-bit x86 functions: code that works on numbers in registers and in its
 /// own stack slots, and on cdecl integer parameters, and returns. What it computes is known here, so the
-/// C is its result, after the direct calls it makes to cdecl functions on integers, `double` and `float`, and to stdcall ones
-/// of Windows or of the file on integers, pointers, `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
+/// C is its result, after the direct calls it makes to cdecl functions of the C runtime on integers, `double` and `float`, and to
+/// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
 /// from it, and an argument of 8 bytes is made from the two numbers on the stack. A `double` of an import
 /// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
@@ -279,7 +279,7 @@ priv struct Callee {
 /// What reading a function gives.
 priv struct Reading {
     pseudo_c: str
-    /// How it is called, or none when it returns an integer that has not 4 bytes, or is cdecl and has a pointer parameter or returns nothing.
+    /// How it is called, or none when it returns an integer that has not 4 bytes.
     callee: Option<Callee>
     calls: Vec<Call>
 }
@@ -1855,17 +1855,14 @@ priv fn import_callee(full: str) -> Option<Callee> {
     .Some(Callee { casts, returns, pointer: result != "" && narrow == 0 && !wide && !real && !single, narrow, signed, wide, real, single, cleans, declared })
 }
 
-/// How the function that was read into `m` is called: with integers, `double` and `float`, as far as it reads its parameters,
-/// for an `int`, also an unsigned one, a `double` or a `float`. A stdcall one can also take pointers and return nothing, as its
-/// `ret` tells how many parameters it has. Any other signature is none.
+/// How the function that was read into `m` is called: with integers, pointers, `double` and `float`, as far as it reads its
+/// parameters, for nothing, an `int`, also an unsigned one, a `double` or a `float`. Any other signature is none.
 priv fn Machine.signature(m: Machine) -> Option<Callee> {
     let kind: str = m.returns.clone() ?? ""
-    let cleans: bool = m.removed() != 0
-    if !(kind is "int" | "unsigned int" | "double" | "float") && !(cleans && kind == "") { return .None }
+    if !(kind is "" | "int" | "unsigned int" | "double" | "float") { return .None }
     let casts: Vec<str> = []
     for k in 0..m.params.len() {
         if m.pointees[k].parts.len() != 0 {
-            if !cleans { return .None }
             casts.push(m.pointer_type(k))
             continue
         }
@@ -1873,7 +1870,7 @@ priv fn Machine.signature(m: Machine) -> Option<Callee> {
         if m.doubles.contains(k) { continue }
         casts.push(if m.doubles.contains(k + 1) { "double" } else if m.floats.contains(k + 1) { "float" } else { "" })
     }
-    .Some(Callee { casts, returns: kind != "", pointer: false, real: kind == "double", single: kind == "float", cleans, declared: "" })
+    .Some(Callee { casts, returns: kind != "", pointer: false, real: kind == "double", single: kind == "float", cleans: m.removed() != 0, declared: "" })
 }
 
 /// How many bytes of parameters the function removes when it returns.
