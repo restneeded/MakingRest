@@ -3135,6 +3135,89 @@ test "shld and shrd in a 32-bit x86 file with mismatched halves are refused" {
     }
 }
 
+test "nested 64-bit bitwise operations in a 32-bit x86 file are on parameters and results of calls, through registers and stack slots" {
+    // push ebp; mov ebp, esp; sub esp, 8; push [ebp + 20]; push [ebp + 16]; push [ebp + 12]; push [ebp + 8]; call 0x1040; add esp, 16;
+    // mov ecx, [ebp + 16]; xor ecx, eax; mov [ebp - 8], ecx; mov ecx, [ebp + 20]; xor ecx, edx; mov [ebp - 4], ecx;
+    // and edx, [ebp + 12]; and eax, [ebp + 8]; or eax, [ebp - 8]; or edx, [ebp - 4]; leave; ret
+    // 0x1040: mov eax, [esp + 4]; and eax, [esp + 12]; mov edx, [esp + 8]; and edx, [esp + 16]; ret
+    let image = pair_x86("55 8bec 83ec08 ff7514 ff7510 ff750c ff7508 e829000000 83c410 8b4d10 33c8 894df8 8b4d14 33ca 894dfc 23550c 234508 0b45f8 0b55fc c9 c3",
+        "8b442404 2344240c 8b542408 23542410 c3")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    assert f.pseudo_c == "long long Max(long long param_1, long long param_2) {\n    long long call_1 = sub_1040(param_1, param_2);\n    return (call_1 & param_1) | (param_2 ^ call_1);\n}\n"
+    assert f.callees == [0x1040] && f.callee_names == ["sub_1040"]
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "long long sub_1040(long long param_1, long long param_2) {\n    return param_1 & param_2;\n}\n"
+    let uses: [(str, str, str); 7] = [
+        // call [0x10002210]; and edx, [esp + 8]; and eax, [esp + 4]; ret
+        ("23542408 23442404", "long long param_1", "call_1 & param_1"),
+        // The same with mov ecx, [esp + 4]; or ecx, eax; or edx, [esp + 8]; mov eax, ecx, where the low half has its operands swapped
+        ("8b4c2404 0bc8 0b542408 8bc1", "long long param_1", "param_1 | call_1"),
+        // The same with xor eax, 5; xor edx, 1, whose constants differ
+        ("83f005 83f201", "void", "call_1 ^ 4294967301"),
+        // The same with and eax, -16; and edx, -1
+        ("83e0f0 83e2ff", "void", "call_1 & -16"),
+        // The same with or eax, [esp + 4]; or edx, [esp + 8]; add eax, 5; adc edx, 0
+        ("0b442404 0b542408 83c005 83d200", "long long param_1", "(call_1 | param_1) + 5"),
+        // The same with xor eax, [esp + 4]; xor edx, [esp + 8]; shld edx, eax, 5; shl eax, 5
+        ("33442404 33542408 0fa4c205 c1e005", "long long param_1", "(call_1 ^ param_1) << 5"),
+        // The same with add eax, [esp + 4]; adc edx, [esp + 8]; and eax, 5; and edx, 1
+        ("03442404 13542408 83e005 83e201", "long long param_1", "(call_1 + param_1) & 4294967301"),
+    ]
+    for u in uses {
+        assert import_c_x86("ff1510220010 ${u.0} c3", "KERNEL32.dll", "GetTickCount64")?
+            == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(${u.1}) {\n    unsigned long long call_1 = GetTickCount64();\n    return ${u.2};\n}\n"
+    }
+}
+
+test "a branch on both halves of a 64-bit bitwise result in a 32-bit x86 file is one comparison, and a result keeps 8 bytes after it" {
+    // mov eax, [esp + 4]; and eax, [esp + 12]; mov edx, [esp + 8]; and edx, [esp + 16]; cmp eax, [esp + 20]; jne else; cmp edx, [esp + 24]; jne else;
+    // mov eax, 1; ret; else: mov eax, 2; ret
+    assert c_x86("8b442404 2344240c 8b542408 23542410 3b442414 750c 3b542418 7506 b801000000 c3 b802000000 c3")?
+        == "int Max(long long param_1, long long param_2, long long param_3) {\n    if ((param_1 & param_2) == param_3) {\n        return 1;\n    }\n    return 2;\n}\n"
+    // call [0x10002210]; and eax, [esp + 4]; and edx, [esp + 8]; cmp [esp + 12], 0; je end; or eax, 1; or edx, 2; end: ret, whose paths leave other halves
+    assert ran(import_x86("ff1510220010 23442404 23542408 837c240c00 7406 83c801 83ca02 c3", "KERNEL32.dll", "GetTickCount64"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: a return with a part of a 64-bit result in edx at rva 0x101b is not supported"
+}
+
+test "bitwise operations on mismatched halves in a 32-bit x86 file are no 64-bit one" {
+    let part = "a return with a part of a 64-bit result in edx"
+    let refused: [(str, str); 6] = [
+        // call [0x10002210]; and eax, [esp + 4]; or edx, [esp + 8]; ret
+        ("23442404 0b542408", "$part at rva 0x100e"),
+        // The same with and edx, [esp + 4], which is the low half again
+        ("23442404 23542404", "$part at rva 0x100e"),
+        // The same with and eax, [esp + 8]; and edx, [esp + 4], which are the other way around
+        ("23442408 23542404", "$part at rva 0x100e"),
+        // The same with only and eax, [esp + 4]
+        ("23442404", "$part at rva 0x100a"),
+        // The same with only and edx, [esp + 8]
+        ("23542408", "a return of half of a 64-bit result with something else in edx at rva 0x100a"),
+        // push edx; push eax; call [0x10002210]; and eax, [esp]; and edx, [esp]; add esp, 8, with the low half of the first result twice
+        ("52 50 ff1510220010 230424 231424 83c408", "$part at rva 0x1017"),
+    ]
+    for r in refused {
+        assert ran(import_x86("ff1510220010 ${r.0} c3", "KERNEL32.dll", "GetTickCount64"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+    // mov eax, [esp + 4]; and eax, [esp + 12]; mov edx, [esp + 8]; and edx, [esp + 16]; adc edx, 0
+    assert ran(coded_x86("8b442404 2344240c 8b542408 23542410 83d200 c3"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: `adc` that is not after the `add` of a low half at rva 0x1010 is not supported"
+    let plain: [(str, str, str); 5] = [
+        // mov eax, [esp + 4]; and eax, [esp + 12]; mov edx, [esp + 8]; or edx, [esp + 16]; ret
+        ("8b442404 2344240c 8b542408 0b542410", "int param_1, int param_2, int param_3, int param_4", "return param_1 & param_3;"),
+        // The same with and edx, [esp + 12]
+        ("8b442404 2344240c 8b542408 2354240c", "int param_1, int param_2, int param_3", "return param_1 & param_3;"),
+        // The same with and eax, [esp + 16]; mov edx, [esp + 8]; and edx, [esp + 12]
+        ("8b442404 23442410 8b542408 2354240c", "int param_1, int param_2, int param_3, int param_4", "return param_1 & param_4;"),
+        // The right halves; mov ecx, [esp + 20]; mov [ecx], edx, which uses the high one as a number
+        ("8b442404 2344240c 8b542408 23542410 8b4c2414 8911", "int param_1, int param_2, int param_3, int param_4, int* param_5", "*param_5 = param_2 & param_4;\n    return param_1 & param_3;"),
+        // mov edx, [esp + 8]; mov eax, [esp + 4]; and eax, edx; and edx, [esp + 12], where one parameter would be in both
+        ("8b542408 8b442404 23c2 2354240c", "int param_1, int param_2, int param_3", "return param_1 & param_2;"),
+    ]
+    for p in plain { assert c_x86("${p.0} c3")? == "int Max(${p.1}) {\n    ${p.2}\n}\n" }
+}
+
 test "branches on both halves in a 32-bit x86 file are an if on a 64-bit comparison" {
     let casts = "(unsigned long long)param_1 # (unsigned long long)param_2"
     let relations: [(str, str); 8] = [

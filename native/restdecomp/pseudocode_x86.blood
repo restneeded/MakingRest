@@ -3,7 +3,7 @@
 /// C is its result, after the direct calls it makes to cdecl functions of the C runtime on integers, `double` and `float`, and to
 /// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
-/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. Branches on `cmp` of both halves are one on a comparison of 8 bytes. A `double` of an import
+/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. Branches on `cmp` of both halves are one on a comparison of 8 bytes. A `double` of an import
 /// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and
 /// another one in memory, or in another x87 register that `fld` loaded before in the same block, and `fiadd` and so on with a signed integer of 2 or 4 bytes in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
@@ -103,6 +103,8 @@ priv struct Expr {
     fits: bool = false
     /// The low and high 4 bytes on the stack that `fild` read this integer of 8 bytes from.
     halves: Option<(Held, Held)> = .None
+    /// The bitwise operation that gave this number, `&`, `|` or `^`, and its operands. It can be half of one on 8 bytes.
+    bits: Option<(str, Held, Held)> = .None
 }
 
 /// Says that a number is half of a 64-bit one: the result of a call, as the call left it in `eax` or `edx`, or what `fistp` stored.
@@ -251,7 +253,7 @@ priv struct Machine {
     pointees: Vec<Pointee>
     /// By the first of its two parameters, the call or x87 instruction that last used a `double`.
     doubles: Map<u64, u64>
-    /// By the first of its two parameters, the call, `adc`, `sbb`, `shld`, `shrd` or branch that last used a `long long`.
+    /// By the first of its two parameters, the call, `adc`, `sbb`, `shld`, `shrd`, return or branch that last used a `long long`.
     longs: Map<u64, u64>
     /// By parameter, the call or x87 instruction that last used it as a `float`.
     floats: Map<u64, u64>
@@ -300,6 +302,10 @@ priv struct Machine {
     declared: Vec<str>
     /// The block whose `Pair` turned out not to compare the halves of two integers, or `NONE`.
     odd: u64
+    /// Whether two bitwise operations on parameters were taken for one of 8 bytes without anything else that says so.
+    guessed: bool
+    /// Whether that is not done, because the rest of the function did not agree with it.
+    plain: bool
     /// The instruction being read.
     rva: u64
 }
@@ -415,7 +421,9 @@ priv fn Machine.bitwise(mut m: Machine, sign: str, x: Held, y: Held) -> Held fai
     }
     // The usual way to set the flags of a register.
     if x == y && sign != "^" { return x }
-    m.value("${m.c(x, PRODUCT)?} $sign ${m.c(y, PRODUCT)?}", BITS)?
+    let held: Held = m.value("${m.c(x, PRODUCT)?} $sign ${m.c(y, PRODUCT)?}", BITS)?
+    if held is .Value(k) { m.exprs[k].bits = .Some((sign.clone(), x, y)) }
+    held
 }
 
 /// `shl`, `shr` or `sar` of `x` by `by`, which is below 32.
@@ -1289,6 +1297,7 @@ priv fn Machine.long_at(mut m: Machine, at: Mem) -> Held fails { BadImage } {
     let low: Held = m.read(.Mem(first))?
     let high: Held = m.read(.Mem(second))?
     if high == .Number(0) && !(low is .Number(_)) { return m.value(m.unsigned(low)?, PRODUCT)? }
+    m.meet(low, high)?
     let held: Held = low
     let known: bool = false
     if m.both(low, high) is .Some(half) { if half.signed { held = .Value(half.all); known = true } }
@@ -1544,11 +1553,97 @@ priv fn Machine.count(mut m: Machine, o: Operand) -> Held fails { BadImage } {
     m.bitwise("&", by, .Number(31))?
 }
 
+/// The operands of the bitwise operations that gave `low` and `high`, as the two halves of each, when these are the same operation
+/// and `joins` holds for both. The code of one half can have them the other way around.
+priv fn Machine.operands(m: Machine, low: Held, high: Held) -> Option<((Held, Held), (Held, Held))> {
+    let .Value(a) = low else { return .None }
+    let .Value(b) = high else { return .None }
+    let (sign, x, y): (str, Held, Held) = m.exprs[a].bits.clone()?
+    let (other, v, w): (str, Held, Held) = m.exprs[b].bits.clone()?
+    if sign != other { return .None }
+    if m.joins(x, v) && m.joins(y, w) { return .Some(((x, v), (y, w))) }
+    if m.joins(x, w) && m.joins(y, v) { return .Some(((x, w), (y, v))) }
+    .None
+}
+
+/// Whether `joined` gives the integer of 8 bytes whose halves are `low` and `high`.
+priv fn Machine.joins(m: Machine, low: Held, high: Held) -> bool {
+    if low is .Number(_) && high is .Number(_) { return true }
+    if low is .Value(_) && high == .Number(0) { return true }
+    m.both(low, high) is .Some(_) || m.is_row(low, high) || m.operands(low, high) is .Some(_)
+}
+
+/// Whether `low` and `high` are two parameters in a row as they are.
+priv fn Machine.is_row(m: Machine, low: Held, high: Held) -> bool {
+    let n: u64 = m.whole_parameter(low)
+    n != NONE && m.whole_parameter(high) == n + 1
+}
+
+/// Makes `low` and `high` the halves of one bitwise operation on 8 bytes, wherever they are, when each has the same one on half of
+/// its operands. It is unsigned as in C when one of these is.
+priv fn Machine.fuse(mut m: Machine, low: Held, high: Held) fails { BadImage } {
+    if m.both(low, high) is .Some(_) { return }
+    let .Some((first, second)) = m.operands(low, high) else { return }
+    let .Value(a) = low else { return }
+    let .Value(b) = high else { return }
+    let .Some((sign, _, _)) = m.exprs[a].bits.clone() else { return }
+    let .Some((x, x_level, x_signed)) = m.joined(first.0, first.1)? else { return }
+    let .Some((y, y_level, y_signed)) = m.joined(second.0, second.1)? else { return }
+    let left: str = if x_level < PRODUCT { "($x)" } else { x }
+    let right: str = if y_level < PRODUCT { "($y)" } else { y }
+    let .Value(all) = m.value("$left $sign $right", BITS)? else { return }
+    let _ = m.split(all, NONE, x_signed && y_signed)?
+    for (to, from) in [(a, m.exprs.len() - 2), (b, m.exprs.len() - 1)] {
+        m.exprs[to].text = m.exprs[from].text.clone()
+        m.exprs[to].level = m.exprs[from].level
+        m.exprs[to].half = m.exprs[from].half
+    }
+}
+
+/// `fuse` where the code can also use `low` and `high` as two numbers of 4 bytes. When only parameters say that they are one, all
+/// other uses of these have to agree, or the function is read again without this.
+priv fn Machine.meet(mut m: Machine, low: Held, high: Held) fails { BadImage } {
+    if m.both(low, high) is .Some(_) || m.operands(low, high) is .None { return }
+    if !m.known_whole(low, high) {
+        if m.plain { return }
+        m.guessed = true
+    }
+    m.fuse(low, high)?
+}
+
+/// Puts in `out` which 64-bit numbers `held` has the low or the `high` half of, itself or in the bitwise operations that gave it.
+priv fn Machine.halves_in(m: Machine, held: Held, high: bool, mut out: Vec<u64>) {
+    let .Value(k) = held else { return }
+    if m.exprs[k].half is .Some(half) {
+        if half.high == high { out.push(half.all) }
+        return
+    }
+    if m.exprs[k].bits.clone() is .Some((_, x, y)) {
+        m.halves_in(x, high, mut out)
+        m.halves_in(y, high, mut out)
+    }
+}
+
+/// Whether `low` and `high` were made by bitwise operations from the low and the high half of the same 64-bit number.
+priv fn Machine.splits(m: Machine, low: Held, high: Held) -> bool {
+    let of: Vec<Vec<u64>> = []
+    for held in [low, high] {
+        for side in [false, true] {
+            let found: Vec<u64> = []
+            m.halves_in(held, side, mut found)
+            of.push(found)
+        }
+    }
+    for all in of[0] { if listed(of[3], all) && !listed(of[1], all) && !listed(of[2], all) { return true } }
+    false
+}
+
 /// The integer of 8 bytes whose halves are `low` and `high`, as its C, how tightly that holds together and whether it has a sign: a
-/// number, one that is already whole, two parameters in a row as they are, or an unsigned one of 4 bytes with 0 above it. Each but
+/// number, one that is already whole, two parameters in a row as they are, the same bitwise operation on both halves of two of these, or an unsigned one of 4 bytes with 0 above it. Each but
 /// a number has 8 bytes in C. The `#` is as in `real`. None for any other two halves.
 priv fn Machine.joined(mut m: Machine, low: Held, high: Held) -> Option<(str, u64, bool)> fails { BadImage } {
     if low is .Number(_) && high is .Number(_) { return .Some((m.wide(low, high)?, ATOM, true)) }
+    m.fuse(low, high)?
     if m.both(low, high) is .Some(half) { return .Some((m.exprs[half.all].text.clone(), m.exprs[half.all].level, half.signed)) }
     let n: u64 = m.whole_parameter(low)
     if n != NONE && m.whole_parameter(high) == n + 1 {
@@ -2213,6 +2308,7 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
             if callee.declared == "" {
                 if m.joined(held, high)? is .Some((text, _, _)) { given.push(text); continue }
             }
+            m.meet(held, high)?
             given.push(m.wide(held, high)?)
             continue
         }
@@ -2469,20 +2565,26 @@ priv fn Machine.compared(m: Machine) -> Option<(Held, Held)> {
     match m.flags { .Compare { x, y } => .Some((x, y)), .Test { x } => .Some((x, .Number(0))), _ => .None }
 }
 
-/// Whether `low` and `high` are known to be one number: halves of the same one, or parameters that something else uses as one.
+/// Whether `low` and `high` are known to be one number: halves of the same one, parameters that something else uses as one, or the
+/// same bitwise operation on both halves of one of these.
 priv fn Machine.known_whole(m: Machine, low: Held, high: Held) -> bool {
-    let n: u64 = m.whole_parameter(low)
-    m.both(low, high) is .Some(_) || (n != NONE && m.whole_parameter(high) == n + 1 && m.longs.contains(n))
+    if m.both(low, high) is .Some(_) || (m.is_row(low, high) && m.longs.contains(m.whole_parameter(low))) { return true }
+    let .Some((x, y)) = m.operands(low, high) else { return false }
+    m.known_whole(x.0, x.1) || m.known_whole(y.0, y.1)
+}
+
+/// Whether `low` and `high` are two parameters in a row, or the same bitwise operation on both halves of only such ones.
+priv fn Machine.only_rows(m: Machine, low: Held, high: Held) -> bool {
+    if m.is_row(low, high) { return true }
+    let .Some((x, y)) = m.operands(low, high) else { return false }
+    m.only_rows(x.0, x.1) && m.only_rows(y.0, y.1)
 }
 
 /// The flags of a comparison of 8 bytes, of `low` and `high`, which each have half of both sides. For one that is only for `equal`, two of 4 bytes are
-/// the same code, so then a side has to be known as one number, or both have to be two parameters in a row.
+/// the same code, so then a side has to be known as one number, or both have to be two parameters in a row, or bitwise operations on such.
 priv fn Machine.wide_flags(mut m: Machine, low: (Held, Held), high: (Held, Held), equal: bool) -> Option<Flags> fails { BadImage } {
     if equal && !m.known_whole(low.0, high.0) && !m.known_whole(low.1, high.1) {
-        for (a, b) in [(low.0, high.0), (low.1, high.1)] {
-            let n: u64 = m.whole_parameter(a)
-            if n == NONE || m.whole_parameter(b) != n + 1 { return .None }
-        }
+        if !m.only_rows(low.0, high.0) || !m.only_rows(low.1, high.1) { return .None }
     }
     let .Some((a, a_level, x_signed)) = m.joined(low.0, high.0)? else { return .None }
     let .Some((b, b_level, y_signed)) = m.joined(low.1, high.1)? else { return .None }
@@ -2667,6 +2769,8 @@ priv fn Machine.whole(m: Machine) -> Option<Half> fails { BadImage } {
         if high is .Number(_) || high is .Value(_) || high is .Real { .. } | .Single(_) { fail m.refuse("a return of half of a 64-bit result with something else in edx") }
         return .None
     }
+    // Such as `&` on the low half and `|` on the high one.
+    if m.splits(low, high) { fail m.refuse("a return with a part of a 64-bit result in edx") }
     // `|` on the low half alone can be one on all of it. A sum also changes the high half.
     if top is .Some(b) {
         let used: bool = if b.call == NONE { std.text.contains(m.exprs[k].text, m.exprs[b.all].text) } else { reads(m.exprs[k].text, "call_", b.call) }
@@ -2692,6 +2796,7 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
         if !pointer && !(m.regs[EAX] is .Lost | .Nothing | .Control { .. }) && m.regs[EAX] != .Entry(EAX) { fail m.refuse("a return with a result on the x87 stack and something else in eax") }
         return m.gives(if m.exprs[m.top].single { "float" } else { "double" }, "return ${m.exprs[m.top].text};")?
     }
+    m.meet(m.regs[EAX], m.regs[EDX])?
     let kind: str = "int"
     let text: str = match m.regs[EAX] {
         .Number(n) => "return ${fit(n.to_i64(), 4)};",
@@ -2966,6 +3071,8 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
         }
     }
     m.whole_shift()?
+    // Once two paths meet, a variable for each half would hide that both are one number.
+    if m.known_whole(m.regs[EAX], m.regs[EDX]) { m.meet(m.regs[EAX], m.regs[EDX])? }
     // Also when another path leaves nothing known there.
     if m.xmm[0] != NONE { m.carried = true }
     if m.cuts { fail m.refuse("a branch or return while x87 truncates") }
@@ -3183,7 +3290,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
         regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], nest: depth, loops: 0
-        returns: .None, removes: .None, declared: [], odd: NONE, rva
+        returns: .None, removes: .None, declared: [], odd: NONE, guessed: false, plain: false, rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
     m
@@ -3203,8 +3310,10 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
     // Two comparisons of 4 bytes can look like one of 8. Only reading them tells, and then it starts again without that one.
     let skip: Vec<u64> = []
     let reason: str = ""
+    let plain: bool = false
     while true {
         let m: Machine = machine_at(span.start, depth)
+        m.plain = plain
         let g = graph_x86(image.bytes, image.pe, image.names, insns, span)
         let all: bool = skip.len() >= LARGEST_SKIP
         let pairs: Vec<Option<Pair>> = if all { Vec.filled(g.blocks.len(), .None) } else { pair_blocks(insns, mut g, skip) }
@@ -3214,6 +3323,7 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
         for k in 0..pairs.len() { ordered.push(if pairs[k].clone() is .Some(pair) { !(pair.jump is "je" | "jne") } else { false }) }
         let pseudo_c: str = m.all_c(image, starts, starts[index].name, insns.clone(), g, pairs, mut seen, depth) catch {
             BadImage { reason: why } => {
+                if m.guessed && m.odd == NONE { plain = true; continue }
                 if !paired { fail BadImage { reason: if reason == "" { why } else { reason } } }
                 if m.odd != NONE {
                     // Only a comparison of 8 bytes has the branches of `<` and the like.
