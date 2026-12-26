@@ -1570,6 +1570,30 @@ test "code that is only close to sscanf keeps its number" {
     assert !std.text.contains(f.pseudo_c, "scanf")
 }
 
+test "file routines that are linked in have their names and prototypes" {
+    // Those of Visual C++ 14.44 and the start of the function each goes to, without the addresses.
+    let cases: [(str, str, str, str); 4] = [
+        ("fopen", "41b840000000e900000000 48895c24104889742418574883ec30418bf0488bda488bf94885c97522e800000000c70016000000e80000000033c0488b5c2448488b7424504883c4305fc34885db74d9803a00", "FILE* fopen(const char* _FileName, const char* _Mode);", "fopen(param_1, param_2)"),
+        ("fclose", "48895c240848897c241055488bec4883ec60488365c000833d0000000000c645d000c645e800c645f000c645f80075100f100500000000c645e801f30f7f45d8488d55c0e84f000000807de8028bf8750b488b4dc083a1a8030000fd807df000740f8b5dec488d4dc0e800000000895820807df800740f8b5df4488d4dc0e800000000895824488b5c24708bc7488b7c24784883c4605dc3 488bc44889581048894808574883ec30488bfa488bd94885c9752ec6423001c7422c16000000488950f0482148e84533c94533c033d2e80000000083c8ff488b5c24484883c4305fc38b411490c1e80c24017407e800000000ebe0", "int fclose(FILE* _Stream);", "fclose(param_1)"),
+        ("fread", "4883ec384c894c24204d8bc84c8bc24883caffe8050000004883c438c3 488bc44889580848897010488978184c89702041574883ec30498bf14d8bf8488bfa4c8bf14d85c0742f4d85c9742a488b5c24604885db753d4883faff740a4c8bc233d2e800000000e800000000c70016000000e800000000", "size_t fread(void* _Buffer, size_t _ElementSize, size_t _ElementCount, FILE* _Stream);", "fread(param_1, param_2, param_3, param_4)"),
+        ("fwrite", "48895c240848897c241055488bec4883ec70488365c000833d0000000000c645d000c645e800c645f000c645f80075100f100500000000c645e801f30f7f45d8488d45c04889442420e853000000807de802488bf8750b488b4dc083a1a8030000fd807df000740f8b5dec488d4dc0e800000000895820807df800740f8b5df4488d4dc0e8000000008958244c8d5c2470488bc7498b5b10498b7b18498be35dc3 4c8bdc4d894b204d8943184989531049894b0855488bec4883ec704885d2742d4d85c074284d85c9752b488b45304533c0498943b033d24d214ba833c9c6403001c7402c16000000e80000000033c04883c4705dc3488d45284c894dc8488945d84c8d45d8488b4530488d55d0488945e0488d4dc0488d45104c894dd0488945e84c8d4dc8488d4518488945f0488d4520488945f8", "size_t fwrite(const void* _Buffer, size_t _ElementSize, size_t _ElementCount, FILE* _Stream);", "fwrite(param_1, param_2, param_3, param_4)"),
+    ]
+    for (name, code, prototype, call) in cases {
+        let f = calling_long(code, 0)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x4000]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to fopen keeps its number" {
+    // This is _wfopen, which is only different in the function it jumps to.
+    let f = calling_long("41b840000000e900000000 48895c2410488974241848897c242041564883ec30418bf0488bda488bf94533f64885c97528e800000000c70016000000e80000000033c0488b5c2448488b742450488b7c24584883c430415ec34885db74d36644393274", 0)?
+    assert f.callee_names == ["sub_4000"]
+    assert !std.text.contains(f.pseudo_c, "fopen")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
