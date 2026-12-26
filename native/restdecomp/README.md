@@ -215,6 +215,9 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   stack slots. Two parameters in a row that are used like this are one `long long param_1`, and cannot also be numbers or go to an import. An operand can also be a constant, or an `int` with 0 as its
   high half, which is `(unsigned long long)(unsigned int)param_1`. The result is an `unsigned long long` when an operand is. Between the two instructions only ones that keep the flags can be, and any other
   two halves, or an `adc` or `sbb` after anything else, such as `cmp`, are refused.
+  `shld` and then `shl` of the low half, or `shrd` and then `shr` or `sar` of the high one, are one shift of such an integer, as in `param_1 << 5`. `shr` makes it one of an `unsigned long long`, as in
+  `(unsigned long long)param_1 >> 5`, and `sar` one of a `long long`. A shift by `cl` is by `param_2 & 31` or the like, since only 5 bits of it count. Any other two halves are refused, and so are a `shld` or `shrd`
+  without the other half shifted by the same count before the next branch, call or return.
   A C runtime import can also take and return a `double`, as `cos` and `pow` do. An argument of that type takes two stack slots, and has to be
   two parameters in a row that are passed on as they are, an earlier result, a constant, or computed from these. The parameters are then one `double param_1`, and the
   next one is `param_2`, although it is in the third slot. A constant is one that `fld` reads from

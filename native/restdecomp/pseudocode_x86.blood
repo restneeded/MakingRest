@@ -3,7 +3,7 @@
 /// C is its result, after the direct calls it makes to cdecl functions of the C runtime on integers, `double` and `float`, and to
 /// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
-/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes. A `double` of an import
+/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. A `double` of an import
 /// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and
 /// another one in memory, or in another x87 register that `fld` loaded before in the same block, and `fiadd` and so on with a signed integer of 2 or 4 bytes in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
@@ -140,6 +140,24 @@ priv struct Carry {
     minus: bool
 }
 
+/// The shift of 8 bytes that `shld` or `shrd` began, until `shl`, or `shr` or `sar`, does the other half.
+@derive(Copy, Eq)
+priv struct Moved {
+    /// It is a `shld`.
+    left: bool
+    /// The half that is not shifted yet.
+    rest: Held
+    /// How far: a number below 32, or what is in `ecx`.
+    by: Held
+    /// What is shifted, all of the result, and its halves, as indexes in `exprs`.
+    from: u64
+    all: u64
+    low: u64
+    high: u64
+    signed: bool
+    rva: u64
+}
+
 /// An integer at a fixed offset from a pointer.
 priv struct Part {
     offset: i64
@@ -218,7 +236,7 @@ priv struct Machine {
     pointees: Vec<Pointee>
     /// By the first of its two parameters, the call or x87 instruction that last used a `double`.
     doubles: Map<u64, u64>
-    /// By the first of its two parameters, the call, `adc` or `sbb` that last used a `long long`.
+    /// By the first of its two parameters, the call, `adc`, `sbb`, `shld` or `shrd` that last used a `long long`.
     longs: Map<u64, u64>
     /// By parameter, the call or x87 instruction that last used it as a `float`.
     floats: Map<u64, u64>
@@ -245,6 +263,8 @@ priv struct Machine {
     flags: Flags
     /// What the carry flag is of, when `adc` or `sbb` can use it. No block starts with one.
     carry: Option<Carry>
+    /// The shift that still needs its other half. No block ends and no call is made with one.
+    moved: Option<Moved>
     calls: Vec<Call>
     /// The numbers of those whose result in `ST(0)` was dropped by `fstp st(0)`, `ffree` or `ffreep`, or overwritten by `fst` or `fstp`.
     dropped: Vec<u64>
@@ -1557,6 +1577,70 @@ priv fn Machine.carried_step(mut m: Machine, i: Insn, carry: Option<Carry>) fail
     m.flags = result_flags(high)
 }
 
+/// Whether `x` and `y` are the same number, also when they are one parameter that was read twice.
+priv fn Machine.alike(m: Machine, x: Held, y: Held) -> bool {
+    x == y || (m.whole_parameter(x) != NONE && m.whole_parameter(x) == m.whole_parameter(y))
+}
+
+/// `shld` or `shrd`, which is one half of a shift of 8 bytes: the high one of `<<`, or the low one of `>>`.
+priv fn Machine.begin_shift(mut m: Machine, i: Insn) fails { BadImage } {
+    m.whole_shift()?
+    let left: bool = i.name == "shld"
+    let a: Held = m.read(i.a)?
+    let b: Held = m.read(i.b)?
+    let by: Held = m.count(i.c)?
+    let (low, high): (Held, Held) = if left { (b, a) } else { (a, b) }
+    let .Some((text, level, signed)) = m.joined(low, high)? else { fail m.refuse("`${i.name}` of something else than both halves of a 64-bit number") }
+    if by == .Number(0) { return }
+    if low is .Number(c) {
+        if high is .Number(d) {
+            if by is .Number(n) {
+                let v: u64 = c | (d << 32)
+                return m.write(i.a, .Number(if left { ((v << n) >> 32) & LOW_32 } else { (v >> n) & LOW_32 }))?
+            }
+            // A literal can have only 4 bytes in C.
+            text = "(long long)$text"
+            level = PRODUCT
+        }
+    }
+    let .Value(from) = m.value(text, level)? else { return }
+    let sign: str = if left { "<<" } else { ">>" }
+    let .Value(all) = m.value("${m.c(.Value(from), PRODUCT)?} $sign ${m.c(by, PRODUCT)?}", BITS)? else { return }
+    let (first, second): (Held, Held) = m.split(all, NONE, signed)?
+    let .Value(l) = first else { return }
+    let .Value(h) = second else { return }
+    m.moved = .Some(Moved { left, rest: if left { low } else { high }, by: if by is .Number(_) { by } else { m.regs[1] }, from, all, low: l, high: h, signed, rva: m.rva })
+    m.write(i.a, if left { second } else { first })?
+}
+
+/// The other half of the shift that `shld` or `shrd` began, when `name` shifts `x` by `by` as that needs. The one of a `>>`
+/// also tells whether it is one of a signed number, which makes no difference for the low half.
+priv fn Machine.end_shift(mut m: Machine, name: str, x: Held, by: Held) -> Option<Held> fails { BadImage } {
+    let .Some(moved) = m.moved else { return .None }
+    if moved.left != (name == "shl") || !m.alike(moved.rest, x) { return .None }
+    if !m.alike(moved.by, if by is .Number(_) { by } else { m.regs[1] }) { return .None }
+    m.moved = .None
+    if moved.left { return .Some(.Value(moved.low)) }
+    let signed: bool = name == "sar"
+    if signed != moved.signed {
+        let count: str = m.c(if by is .Number(_) { by } else { m.bitwise("&", moved.by, .Number(31))? }, PRODUCT)?
+        m.exprs[moved.all].text = "(${wide_type(signed)})${m.c(.Value(moved.from), ATOM)?} >> $count"
+        // What has the low half already gets the new text too.
+        let (low, high): (Held, Held) = m.split(moved.all, NONE, signed)?
+        if low is .Value(k) { m.exprs[moved.low].text = m.exprs[k].text.clone(); m.exprs[moved.low].half = m.exprs[k].half }
+        return .Some(high)
+    }
+    .Some(.Value(moved.high))
+}
+
+/// Refuses a `shld` or `shrd` whose other half was not shifted the same way.
+priv fn Machine.whole_shift(mut m: Machine) fails { BadImage } {
+    if m.moved is .Some(moved) {
+        m.rva = moved.rva
+        fail m.refuse(if moved.left { "`shld` without the same `shl` of the low half" } else { "`shrd` without the same `shr` or `sar` of the high half" })
+    }
+}
+
 /// The flags after arithmetic that gave `held`. Those of an address are not known.
 priv fn result_flags(held: Held) -> Flags {
     if held is .Number(_) || held is .Value(_) { .Result { x: held } } else { .Other }
@@ -1781,11 +1865,12 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
         "shl" | "shr" | "sar" => {
             let x: Held = m.read(i.a)?
             let by: Held = m.count(i.b)?
-            let held: Held = m.shifted(i.name, x, by)?
+            let held: Held = if m.end_shift(i.name, x, by)? is .Some(half) { half } else { m.shifted(i.name, x, by)? }
             m.write(i.a, held)?
             // A shift by 0 leaves the flags of an earlier instruction.
             if by is .Number(n) { if n != 0 { m.flags = result_flags(held) } }
         },
+        "shld" | "shrd" => m.begin_shift(i)?,
         _ => fail m.refuse("`${i.name}`"),
     }
 }
@@ -2658,11 +2743,13 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
     // Another path can have compared something else.
     m.status = .None
     m.carry = .None
+    m.moved = .None
     m.words = Map.new()
     for k in b.first..b.last {
         let i: view Insn = p.insns[k]
         m.rva = i.rva
         if !i.known { m.step(image, i)?; continue }
+        if i.flow is .Return | .Call { .. } | .CallIndirect | .Branch { .. } | .Jump { .. } { m.whole_shift()? }
         match i.flow {
             .Return => { m.leave(i)?; returned = true },
             .Call { target } => m.call(image, starts, target, mut seen, depth)?,
@@ -2672,6 +2759,7 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
             _ => m.step(image, i)?,
         }
     }
+    m.whole_shift()?
     // Also when another path leaves nothing known there.
     if m.xmm[0] != NONE { m.carried = true }
     if m.cuts { fail m.refuse("a branch or return while x87 truncates") }
@@ -2885,7 +2973,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 /// The state in which the function at `rva` starts.
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
-        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, calls: [], dropped: [], said: [], list: [], vars: [], nest: depth, loops: 0
+        regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], nest: depth, loops: 0
         returns: .None, removes: .None, declared: [], rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }

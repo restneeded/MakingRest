@@ -3057,6 +3057,84 @@ test "adc and sbb in a 32-bit x86 file with a wrong high half or another carry a
     }
 }
 
+test "shld and shl, or shrd and shr or sar, in a 32-bit x86 file are 64-bit shifts of parameters and results of calls" {
+    // push [esp + 8]; push [esp + 8]; call 0x1040; add esp, 8; shrd eax, edx, 3; sar edx, 3; ret
+    // 0x1040: mov eax, [esp + 4]; mov edx, [esp + 8]; shld edx, eax, 5; shl eax, 5; ret
+    let image = pair_x86("ff742408 ff742408 e833000000 83c408 0facd003 c1fa03 c3", "8b442404 8b542408 0fa4c205 c1e005 c3")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    assert analyze_x86(whole, 0x1000, 0)?.pseudo_c == "long long Max(long long param_1) {\n    long long call_1 = sub_1040(param_1);\n    return call_1 >> 3;\n}\n"
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "long long sub_1040(long long param_1) {\n    return param_1 << 5;\n}\n"
+    let shifts: [(str, str, str); 4] = [
+        // mov eax, [esp + 4]; mov edx, [esp + 8]; shrd eax, edx, 5; sar edx, 5; ret
+        ("0facd005 c1fa05", "long long", "param_1 >> 5"),
+        // The same with shr edx, 5
+        ("0facd005 c1ea05", "unsigned long long", "(unsigned long long)param_1 >> 5"),
+        // The same with mov ecx, eax; mov eax, ecx between the two
+        ("0facd005 8bc8 8bc1 c1ea05", "unsigned long long", "(unsigned long long)param_1 >> 5"),
+        // shld edx, eax, 5; shl eax, 5; add eax, [esp + 4]; adc edx, [esp + 8]
+        ("0fa4c205 c1e005 03442404 13542408", "long long", "(param_1 << 5) + param_1"),
+    ]
+    for s in shifts { assert c_x86("8b442404 8b542408 ${s.0} c3")? == "${s.1} Max(long long param_1) {\n    return ${s.2};\n}\n" }
+    let results: [(str, str, str); 3] = [
+        // call [0x10002210]; shld edx, eax, 5; shl eax, 5; ret
+        ("0fa4c205 c1e005", "unsigned long long", "call_1 << 5"),
+        // The same with shrd eax, edx, 5; shr edx, 5
+        ("0facd005 c1ea05", "unsigned long long", "call_1 >> 5"),
+        // The same with sar edx, 5
+        ("0facd005 c1fa05", "long long", "(long long)call_1 >> 5"),
+    ]
+    for r in results {
+        assert import_c_x86("ff1510220010 ${r.0} c3", "KERNEL32.dll", "GetTickCount64")?
+            == "ULONGLONG __stdcall GetTickCount64(void);\n\n${r.1} Max(void) {\n    unsigned long long call_1 = GetTickCount64();\n    return ${r.2};\n}\n"
+    }
+}
+
+test "64-bit shifts by cl in a 32-bit x86 file only count its low 5 bits" {
+    let shifts: [(str, str, str); 3] = [
+        // mov eax, [esp + 4]; mov edx, [esp + 8]; mov ecx, [esp + 12]; shld edx, eax, cl; shl eax, cl; ret
+        ("0fa5c2 d3e0", "long long", "param_1 << (param_2 & 31)"),
+        // The same with shrd eax, edx, cl; sar edx, cl
+        ("0fadd0 d3fa", "long long", "param_1 >> (param_2 & 31)"),
+        // The same with shr edx, cl
+        ("0fadd0 d3ea", "unsigned long long", "(unsigned long long)param_1 >> (param_2 & 31)"),
+    ]
+    for s in shifts { assert c_x86("8b442404 8b542408 8b4c240c ${s.0} c3")? == "${s.1} Max(long long param_1, int param_2) {\n    return ${s.2};\n}\n" }
+    // mov eax, 1; xor edx, edx; mov ecx, [esp + 4]; shld edx, eax, cl; shl eax, cl; ret
+    assert c_x86("b801000000 33d2 8b4c2404 0fa5c2 d3e0 c3")? == "long long Max(int param_1) {\n    return (long long)1 << (param_1 & 31);\n}\n"
+}
+
+test "shld and shrd in a 32-bit x86 file with mismatched halves are refused" {
+    let halves = "of something else than both halves of a 64-bit number"
+    let left = "`shld` without the same `shl` of the low half"
+    let right = "`shrd` without the same `shr` or `sar` of the high half"
+    let refused: [(str, str); 10] = [
+        // mov eax, [esp + 4]; mov edx, [esp + 8]; shld edx, eax, 5; shl eax, 4; ret
+        ("8b442404 8b542408 0fa4c205 c1e004 c3", "$left at rva 0x1008"),
+        // The same with shr eax, 5
+        ("8b442404 8b542408 0fa4c205 c1e805 c3", "$left at rva 0x1008"),
+        // The same without a second shift
+        ("8b442404 8b542408 0fa4c205 c3", "$left at rva 0x1008"),
+        // The same with shrd eax, edx, 5; shl edx, 5
+        ("8b442404 8b542408 0facd005 c1e205 c3", "$right at rva 0x1008"),
+        // The same with shl eax, 5 before shld edx, eax, 5
+        ("8b442404 8b542408 c1e005 0fa4c205 c3", "`shld` $halves at rva 0x100b"),
+        // The same with shld eax, edx, 5; shl edx, 5, which are the other way around
+        ("8b442404 8b542408 0fa4d005 c1e205 c3", "`shld` $halves at rva 0x1008"),
+        // The same with mov edx, [esp + 12]; shrd eax, edx, 5; sar edx, 5
+        ("8b442404 8b54240c 0facd005 c1fa05 c3", "`shrd` $halves at rva 0x1008"),
+        // The same with shrd eax, eax, 5, which rotates
+        ("8b442404 8b542408 0facc005 c1fa05 c3", "`shrd` $halves at rva 0x1008"),
+        // mov ecx, [esp + 12]; shld edx, eax, cl; inc ecx; shl eax, cl
+        ("8b442404 8b542408 8b4c240c 0fa5c2 41 d3e0 c3", "$left at rva 0x100c"),
+        // shld edx, eax, 5; shl eax, 5; xor edx, edx
+        ("8b442404 8b542408 0fa4c205 c1e005 33d2 c3", "a return of half of a 64-bit result with something else in edx at rva 0x1011"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 /// `runtime_x86` where the function at 0x1060 jumps to the import `name` of KERNEL32.
 priv fn windows_x86(code: str, name: str) -> Vec<u8> { import_x86(code, "KERNEL32.dll", name) }
 
