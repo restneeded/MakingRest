@@ -3,7 +3,7 @@
 /// C is its result, after the direct calls it makes to cdecl functions of the C runtime on integers, `double` and `float`, and to
 /// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
-/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. A `double` of an import
+/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. Branches on `cmp` of both halves are one on a comparison of 8 bytes. A `double` of an import
 /// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and
 /// another one in memory, or in another x87 register that `fld` loaded before in the same block, and `fiadd` and so on with a signed integer of 2 or 4 bytes in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
@@ -51,6 +51,9 @@ priv const LOOPS: u64 = 3
 
 /// How often a loop is read to find what it changes.
 priv const PASSES: u64 = 8
+
+/// How many comparisons of 4 bytes that look like halves of one of 8 are found one by one, before all are read as 4 bytes.
+priv const LARGEST_SKIP: u64 = 32
 
 /// What a register or a stack slot holds.
 @derive(Copy, Eq)
@@ -125,6 +128,8 @@ priv enum Flags {
     /// An x87 comparison of two `double` or two `float`, as indexes in `exprs`, once `sahf` moved it to the flags, or `fcomi` and the like, or `comiss` and the like, put it there.
     /// When `y` is `NONE`, it is the class that `fxam` gave `x` instead.
     Real { x: u64, y: u64 }
+    /// Both halves of two integers of 8 bytes, as indexes in `exprs`, and whether each has a sign. Only the branch of a `Pair` reads it.
+    Wide { x: u64, y: u64, x_signed: bool, y_signed: bool }
     /// Anything else.
     Other
 }
@@ -208,6 +213,14 @@ priv enum Change {
     Mixed
 }
 
+/// The blocks that compare two integers of 8 bytes by their halves, which are read as one block.
+priv struct Pair {
+    /// The block that compares the other halves. Nothing else leads to it.
+    second: u64
+    /// The branch that a comparison of all 8 bytes would have, to where `second` branches.
+    jump: str
+}
+
 /// The function as a graph.
 priv struct Paths {
     insns: Vec<Insn>
@@ -222,6 +235,8 @@ priv struct Paths {
     /// By first block of a loop, the block that leaves it, and where to.
     left: Vec<u64>
     exit: Vec<u64>
+    /// By block, the comparison of 8 bytes that starts at its end.
+    pairs: Vec<Option<Pair>>
 }
 
 priv struct Machine {
@@ -236,7 +251,7 @@ priv struct Machine {
     pointees: Vec<Pointee>
     /// By the first of its two parameters, the call or x87 instruction that last used a `double`.
     doubles: Map<u64, u64>
-    /// By the first of its two parameters, the call, `adc`, `sbb`, `shld` or `shrd` that last used a `long long`.
+    /// By the first of its two parameters, the call, `adc`, `sbb`, `shld`, `shrd` or branch that last used a `long long`.
     longs: Map<u64, u64>
     /// By parameter, the call or x87 instruction that last used it as a `float`.
     floats: Map<u64, u64>
@@ -283,6 +298,8 @@ priv struct Machine {
     removes: Option<(i64, u64)>
     /// The prototypes of the imports that are called.
     declared: Vec<str>
+    /// The block whose `Pair` turned out not to compare the halves of two integers, or `NONE`.
+    odd: u64
     /// The instruction being read.
     rva: u64
 }
@@ -2324,6 +2341,181 @@ priv fn Machine.say(mut m: Machine, move what: Said) {
     m.list.push(m.said.len() - 1)
 }
 
+/// Whether the integer of 8 bytes with the index `k` in `exprs` is a literal.
+priv fn Machine.is_literal(m: Machine, k: u64) -> bool {
+    let c: u8 = std.bytes.of_str(m.exprs[k].text)[0]
+    m.exprs[k].level == ATOM && (c == '-' || c == '(' || (c >= '0' && c <= '9'))
+}
+
+/// The integer of 8 bytes with the index `k` in `exprs`, as one side of a comparison that is `signed` or not. A literal gets the
+/// type of the `other` side.
+priv fn Machine.with_sign(m: Machine, k: u64, has: bool, signed: bool, other: u64) -> str fails { BadImage } {
+    if has == signed || (m.is_literal(k) && !m.is_literal(other)) { return m.c(.Value(k), SUM)? }
+    "(${wide_type(signed)})${m.c(.Value(k), ATOM)?}"
+}
+
+/// Whether a branch on `cc` is taken when the first number is below (0), the same as (1) or above (2) the second one.
+priv fn is_taken(cc: str, order: u64) -> Option<bool> {
+    match cc {
+        "e" => .Some(order == 1), "ne" => .Some(order != 1),
+        "l" | "b" => .Some(order == 0), "ge" | "ae" => .Some(order != 0),
+        "le" | "be" => .Some(order != 2), "g" | "a" => .Some(order == 2),
+        _ => .None,
+    }
+}
+
+/// The condition of the branch at the end of the block `at`.
+priv fn condition_of(insns: [Insn], g: view Cfg, at: u64) -> str { insns[g.blocks[at].last - 1].name[1..].clone() }
+
+/// Whether the block `at` only loads registers, compares two numbers and branches on that.
+priv fn only_compares(insns: [Insn], g: view Cfg, at: u64) -> bool {
+    let b = g.blocks[at]
+    if !(b.end is .Branch) || b.tail != NONE || b.last < b.first + 2 { return false }
+    if !(insns[b.last - 2].name is "cmp" | "test") { return false }
+    for k in b.first..b.last - 2 {
+        if insns[k].name != "mov" { return false }
+        let .Reg { num, size, .. } = insns[k].a else { return false }
+        if size != 4 || num.to_u64() == ESP { return false }
+    }
+    true
+}
+
+/// The branch on 8 bytes that those at the end of `first`, `middle`, which can be `NONE`, and `second` are together. The first two are on
+/// the high halves and the last one on the low ones, or for `==` and `!=` also the other way around. It is only one when it goes the same way for every order of both halves.
+priv fn pair_of(insns: [Insn], g: view Cfg, first: u64, middle: u64, second: u64) -> Option<Pair> {
+    let (yes, no): (u64, u64) = (g.succs[second][0], g.succs[second][1])
+    if yes == no { return .None }
+    let one: str = condition_of(insns, g, first)
+    let two: str = if middle == NONE { "e" } else { condition_of(insns, g, middle) }
+    let last: str = condition_of(insns, g, second)
+    // The low halves have no sign.
+    if last is "l" | "ge" | "le" | "g" { return .None }
+    let (signed, unsigned): (bool, bool) = (false, false)
+    for cc in [one.clone(), two.clone()] {
+        if cc is "l" | "ge" | "le" | "g" { signed = true }
+        if cc is "b" | "ae" | "be" | "a" { unsigned = true }
+    }
+    if signed && unsigned { return .None }
+    let ways: Vec<bool> = []
+    for high in 0..3u64 {
+        for low in 0..3u64 {
+            let to: u64 = g.succs[first][if is_taken(one, high)? { 0u64 } else { 1u64 }]
+            if to == middle { to = g.succs[middle][if is_taken(two, high)? { 0u64 } else { 1u64 }] }
+            if to == second { to = if is_taken(last, low)? { yes } else { no } }
+            if to != yes && to != no { return .None }
+            ways.push(to == yes)
+        }
+    }
+    let names: [(str, str); 6] = [("e", "e"), ("ne", "ne"), ("l", "b"), ("ge", "ae"), ("le", "be"), ("g", "a")]
+    for n in names {
+        let fits: bool = true
+        for k in 0..9u64 {
+            let order: u64 = if k / 3 == 1 { k % 3 } else { k / 3 }
+            if is_taken(n.0, order)? != ways[k] { fits = false }
+        }
+        if fits { return .Some(Pair { second, jump: "j${if unsigned { n.1 } else { n.0 }}" }) }
+    }
+    .None
+}
+
+/// Whether `n` is in `list`.
+priv fn listed(list: [u64], n: u64) -> bool {
+    for k in list { if k == n { return true } }
+    false
+}
+
+/// Finds the comparisons of 8 bytes in the graph, except those that start in the blocks `skip`, and makes one branch of each.
+priv fn pair_blocks(insns: [Insn], mut g: Cfg, skip: [u64]) -> Vec<Option<Pair>> {
+    let pairs: Vec<Option<Pair>> = Vec.filled(g.blocks.len(), .None)
+    let entries: Vec<u64> = Vec.filled(g.blocks.len(), 0)
+    // The function also starts with the first one.
+    if entries.len() > 0 { entries[0] = 1 }
+    for list in g.succs { for to in list { entries[to] += 1 } }
+    for first in 0..g.blocks.len() {
+        if !(g.blocks[first].end is .Branch) || g.blocks[first].tail != NONE || g.succs[first].len() != 2 || listed(skip, first) { continue }
+        for side in 0..2u64 {
+            let next: u64 = g.succs[first][side]
+            if next == first || entries[next] != 1 || g.succs[next].len() != 2 || !(g.blocks[next].end is .Branch) || g.blocks[next].tail != NONE { continue }
+            let middle: u64 = NONE
+            let found: Option<Pair> = .None
+            if g.blocks[next].last == g.blocks[next].first + 1 {
+                middle = next
+                for other in 0..2u64 {
+                    let second: u64 = g.succs[next][other]
+                    if second == first || entries[second] != 1 || !only_compares(insns, g, second) || g.succs[second].len() != 2 { continue }
+                    found = pair_of(insns, g, first, middle, second)
+                    if found is .Some(_) { break }
+                }
+            } else if only_compares(insns, g, next) { found = pair_of(insns, g, first, NONE, next) }
+            let .Some(pair) = found else { continue }
+            g.succs[first] = g.succs[pair.second].clone()
+            g.succs[pair.second] = []
+            if middle != NONE { g.succs[middle] = [] }
+            pairs[first] = .Some(pair)
+            break
+        }
+    }
+    pairs
+}
+
+/// The branch at the end of the block `at`.
+priv fn Paths.jump(p: Paths, at: u64) -> str {
+    if p.pairs[at].clone() is .Some(pair) { return pair.jump }
+    p.insns[p.g.blocks[at].last - 1].name.clone()
+}
+
+/// The two numbers that were compared.
+priv fn Machine.compared(m: Machine) -> Option<(Held, Held)> {
+    match m.flags { .Compare { x, y } => .Some((x, y)), .Test { x } => .Some((x, .Number(0))), _ => .None }
+}
+
+/// Whether `low` and `high` are known to be one number: halves of the same one, or parameters that something else uses as one.
+priv fn Machine.known_whole(m: Machine, low: Held, high: Held) -> bool {
+    let n: u64 = m.whole_parameter(low)
+    m.both(low, high) is .Some(_) || (n != NONE && m.whole_parameter(high) == n + 1 && m.longs.contains(n))
+}
+
+/// The flags of a comparison of 8 bytes, of `low` and `high`, which each have half of both sides. For one that is only for `equal`, two of 4 bytes are
+/// the same code, so then a side has to be known as one number, or both have to be two parameters in a row.
+priv fn Machine.wide_flags(mut m: Machine, low: (Held, Held), high: (Held, Held), equal: bool) -> Option<Flags> fails { BadImage } {
+    if equal && !m.known_whole(low.0, high.0) && !m.known_whole(low.1, high.1) {
+        for (a, b) in [(low.0, high.0), (low.1, high.1)] {
+            let n: u64 = m.whole_parameter(a)
+            if n == NONE || m.whole_parameter(b) != n + 1 { return .None }
+        }
+    }
+    let .Some((a, a_level, x_signed)) = m.joined(low.0, high.0)? else { return .None }
+    let .Some((b, b_level, y_signed)) = m.joined(low.1, high.1)? else { return .None }
+    let .Value(x) = m.value(a, a_level)? else { return .None }
+    let .Value(y) = m.value(b, b_level)? else { return .None }
+    .Some(.Wide { x, y, x_signed, y_signed })
+}
+
+/// Reads the rest of a comparison of 8 bytes, after the block `at` compared the first halves.
+priv fn Machine.finish_pair(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, pair: Pair, mut seen: Map<u64, Option<Callee>>, depth: u64) fails { BadImage } {
+    let first: Option<(Held, Held)> = m.compared()
+    let before: Vec<Held> = m.regs.clone()
+    let _ = m.block(image, starts, p, pair.second, mut seen, depth)?
+    let second: Option<(Held, Held)> = m.compared()
+    m.flags = .Other
+    if first is .Some(a) {
+        if second is .Some(b) {
+            let equal: bool = pair.jump is "je" | "jne"
+            if m.wide_flags(b, a, equal)? is .Some(flags) { m.flags = flags }
+            else if equal { if m.wide_flags(a, b, true)? is .Some(flags) { m.flags = flags } }
+        }
+    }
+    if m.flags is .Other {
+        m.odd = at
+        fail m.refuse("a comparison of something else than both halves of two 64-bit numbers")
+    }
+    // The code only loads these when the first halves do not decide.
+    for r in 0..8u64 {
+        if m.same(before[r], m.regs[r]) { continue }
+        m.regs[r] = if m.apart(before[r], m.regs[r]) == .Some(.Mixed) { .Mixed } else { .Lost }
+    }
+}
+
 /// The condition of the branch `name` in C, or the opposite of it.
 priv fn Machine.condition(m: Machine, name: str, not: bool) -> str fails { BadImage } {
     let cc: str = name[1..].clone()
@@ -2352,6 +2544,12 @@ priv fn Machine.condition(m: Machine, name: str, not: bool) -> str fails { BadIm
             _ => fail m.refuse("`$name` on a comparison of a `double` or `float`"),
         }
     }
+    if m.flags is .Wide { x, y, x_signed, y_signed } {
+        let signed: str = match cc { "e" => "==", "ne" => "!=", "l" => "<", "ge" => ">=", "le" => "<=", "g" => ">", _ => "" }
+        if cc is "e" | "ne" { return "${m.c(.Value(x), SUM)?} $signed ${m.c(.Value(y), SUM)?}" }
+        let sign: str = if signed != "" { signed } else { match cc { "b" => "<", "ae" => ">=", "be" => "<=", "a" => ">", _ => fail m.refuse("`$name` here") } }
+        return "${m.with_sign(x, x_signed, signed != "", y)?} $sign ${m.with_sign(y, y_signed, signed != "", x)?}"
+    }
     if m.flags is .Result { .. } {
         // The others read the carry, overflow or parity flag.
         if !(cc is "e" | "ne" | "s" | "ns") { fail m.refuse("`$name` on the result of arithmetic") }
@@ -2359,7 +2557,7 @@ priv fn Machine.condition(m: Machine, name: str, not: bool) -> str fails { BadIm
     let (x, y, compared): (Held, Held, bool) = match m.flags {
         .Compare { x, y } => (x, y, true),
         .Test { x } | .Result { x } => (x, .Number(0), false),
-        .Real { .. } | .Other => fail m.refuse("a branch that is not on a `cmp` or `test` of numbers"),
+        .Real { .. } | .Wide { .. } | .Other => fail m.refuse("a branch that is not on a `cmp` or `test` of numbers"),
     }
     let signed: str = match cc {
         "e" => "==", "ne" => "!=", "l" => "<", "ge" => ">=", "le" => "<=", "g" => ">",
@@ -2578,7 +2776,7 @@ priv fn Machine.settled(mut m: Machine, held: Held, todo: Vec<(u64, str)>, calls
     let text: str = m.c(held, BITS)?
     let stale: bool = false
     for t in todo {
-        if t.1 == text { return m.value("var_${t.0}", ATOM)? }
+        if t.1 == text && !kind.ends_with("long long") { return m.value("var_${t.0}", ATOM)? }
         if reads(text, "var_", t.0) { stale = true }
     }
     for k in calls..m.calls.len() { if reads(text, "call_", k + 1) { stale = true } }
@@ -2650,7 +2848,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
         if !first_test && head != latch { let _ = m.walk(image, starts, p, head, latch, true, mut seen, depth)? }
         let _ = m.block(image, starts, p, left, mut seen, depth)?
         if !(p.g.blocks[left].end is .Branch) { fail m.refuse("a loop without a comparison") }
-        let jump: str = p.insns[p.g.blocks[left].last - 1].name.clone()
+        let jump: str = p.jump(left)
         // Whether the branch is taken to leave the loop.
         let leaves: bool = p.g.succs[left][0] == p.exit[head]
         let text: str = ""
@@ -2658,6 +2856,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
         if first_test {
             if m.list.len() > 0 { fail m.refuse("a loop with a call or a pointer read before its comparison") }
             text = m.condition(jump, leaves)?
+            if m.flags is .Wide { .. } { m.flags = .Other }
             after = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone() }
             let into: u64 = if leaves { p.g.succs[left][1] } else { p.g.succs[left][0] }
             let _ = m.walk(image, starts, p, into, head, false, mut seen, depth)?
@@ -2704,6 +2903,13 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
                     let a: u64 = m.settled_real(x, todo, calls)?
                     let b: u64 = if y == NONE { NONE } else { m.settled_real(y, todo, calls)? }
                     .Real { x: a, y: b }
+                },
+                .Wide { x, y, x_signed, y_signed } => {
+                    let a: Held = m.settled(.Value(x), todo, calls, wide_type(x_signed))?
+                    let b: Held = m.settled(.Value(y), todo, calls, wide_type(y_signed))?
+                    let one: u64 = if a is .Value(k) { k } else { x }
+                    let two: u64 = if b is .Value(k) { k } else { y }
+                    .Wide { x: one, y: two, x_signed, y_signed }
                 },
                 .Other => .Other,
             }
@@ -2769,6 +2975,7 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
     m.freed = 0
     if m.below.len() != 0 { fail m.refuse("a branch or return with more than one value on the x87 stack") }
     if !returned && b.tail != NONE { fail m.refuse("a branch out of the function") }
+    if p.pairs[at].clone() is .Some(pair) { m.finish_pair(image, starts, p, at, pair, mut seen, depth)? }
     returned
 }
 
@@ -2799,9 +3006,11 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
         // The code right after the branch goes first: the source most likely has it in that order.
         let (taken, next): (u64, u64) = (p.g.succs[at][0], p.g.succs[at][1])
         for to in [taken, next] { if to != after && p.entries[to] > 1 { fail m.refuse("branches that are not nested") } }
-        let jump: str = p.insns[b.last - 1].name.clone()
+        let jump: str = p.jump(at)
         let text: str = m.condition(jump, true)?
         let not: str = m.condition(jump, false)?
+        // Each way there has the flags of another half.
+        if m.flags is .Wide { .. } { m.flags = .Other }
         let before: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone() }
         let above: Vec<u64> = std.mem.take(mut m.list)
         m.nest += 1
@@ -2974,7 +3183,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
         regs: [], slots: Map.new(), exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], nest: depth, loops: 0
-        returns: .None, removes: .None, declared: [], rva
+        returns: .None, removes: .None, declared: [], odd: NONE, rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
     m
@@ -2983,7 +3192,6 @@ priv fn machine_at(rva: u64, depth: u64) -> Machine {
 /// Reads the function at `starts[index]`, whose range is `span`.
 priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: Span, mut seen: Map<u64, Option<Callee>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
     let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { fail NoFunction { rva: span.start } }
-    let m: Machine = machine_at(span.start, depth)
     let insns: Vec<Insn> = []
     let at: u64 = code.start
     while at < code.end {
@@ -2991,8 +3199,40 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
         at += i.len
         insns.push(i)
     }
-    if insns.len() == 0 { fail m.refuse("code that does not return") }
-    let g = graph_x86(image.bytes, image.pe, image.names, insns, span)
+    if insns.len() == 0 { fail machine_at(span.start, depth).refuse("code that does not return") }
+    // Two comparisons of 4 bytes can look like one of 8. Only reading them tells, and then it starts again without that one.
+    let skip: Vec<u64> = []
+    let reason: str = ""
+    while true {
+        let m: Machine = machine_at(span.start, depth)
+        let g = graph_x86(image.bytes, image.pe, image.names, insns, span)
+        let all: bool = skip.len() >= LARGEST_SKIP
+        let pairs: Vec<Option<Pair>> = if all { Vec.filled(g.blocks.len(), .None) } else { pair_blocks(insns, mut g, skip) }
+        let paired: bool = false
+        for k in 0..pairs.len() { if pairs[k] is .Some(_) { paired = true } }
+        let ordered: Vec<bool> = []
+        for k in 0..pairs.len() { ordered.push(if pairs[k].clone() is .Some(pair) { !(pair.jump is "je" | "jne") } else { false }) }
+        let pseudo_c: str = m.all_c(image, starts, starts[index].name, insns.clone(), g, pairs, mut seen, depth) catch {
+            BadImage { reason: why } => {
+                if !paired { fail BadImage { reason: if reason == "" { why } else { reason } } }
+                if m.odd != NONE {
+                    // Only a comparison of 8 bytes has the branches of `<` and the like.
+                    if ordered[m.odd] && reason == "" { reason = why }
+                    skip.push(m.odd)
+                } else {
+                    if reason == "" { reason = why }
+                    while skip.len() < LARGEST_SKIP { skip.push(NONE) }
+                }
+                continue
+            },
+        }
+        return Reading { pseudo_c, callee: m.signature(), calls: m.calls.clone() }
+    }
+    fail NoFunction { rva: span.start }
+}
+
+/// The C of the function `name`, whose graph is `g` with the comparisons `pairs`.
+priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart], name: str, move insns: Vec<Insn>, move g: Cfg, move pairs: Vec<Option<Pair>>, mut seen: Map<u64, Option<Callee>>, depth: u64) -> str fails { BadImage } {
     let o = order_of(g.succs)
     let kids: Vec<Vec<u64>> = Vec.filled(g.blocks.len(), [])
     let entries: Vec<u64> = Vec.filled(g.blocks.len(), 0)
@@ -3029,11 +3269,11 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
         }
         if left[head] != head && left[head] != latch[head] { fail m.refuse("a loop that is left in its middle") }
     }
-    let p: Paths = Paths { insns, g, o, kids, entries, latch, left, exit }
+    let p: Paths = Paths { insns, g, o, kids, entries, latch, left, exit, pairs }
     let _ = m.walk(image, starts, p, 0, NONE, false, mut seen, depth)?
-    let pseudo_c: str = m.result(starts[index].name)?
-    Reading { pseudo_c, callee: m.signature(), calls: m.calls.clone() }
+    m.result(name)?
 }
+
 /// The known function of a 32-bit x86 image that holds `rva`, when it is simple enough for pseudocode.
 /// `base` is added to the branch targets in its listing.
 pub fn analyze_x86(image: view Image, rva: u64, base: u64) -> Function fails { BadImage, NoFunction } {

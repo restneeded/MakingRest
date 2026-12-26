@@ -3135,6 +3135,94 @@ test "shld and shrd in a 32-bit x86 file with mismatched halves are refused" {
     }
 }
 
+test "branches on both halves in a 32-bit x86 file are an if on a 64-bit comparison" {
+    let casts = "(unsigned long long)param_1 # (unsigned long long)param_2"
+    let relations: [(str, str); 8] = [
+        // mov eax, [esp + 8]; cmp eax, [esp + 16]; jg else; jl then; mov eax, [esp + 4]; cmp eax, [esp + 12]; jae else
+        ("7f 7c 73", "param_1 < param_2"),
+        // The same with ja else at the end
+        ("7f 7c 77", "param_1 <= param_2"),
+        // The same with jl else; jg then; and jbe else or jb else at the end
+        ("7c 7f 76", "param_1 > param_2"),
+        ("7c 7f 72", "param_1 >= param_2"),
+        // The same four with ja and jb for the high halves
+        ("77 72 73", std.text.replace(casts, "#", "<")),
+        ("77 72 77", std.text.replace(casts, "#", "<=")),
+        ("72 77 76", std.text.replace(casts, "#", ">")),
+        ("72 77 72", std.text.replace(casts, "#", ">=")),
+    ]
+    for r in relations {
+        let (first, second, last): (str, str, str) = (r.0[0..2].clone(), r.0[3..5].clone(), r.0[6..8].clone())
+        // then: mov eax, 1; ret; else: mov eax, 2; ret
+        assert c_x86("8b442408 3b442410 ${first}12 ${second}0a 8b442404 3b44240c ${last}06 b801000000 c3 b802000000 c3")?
+            == "int Max(long long param_1, long long param_2) {\n    if (${r.1}) {\n        return 1;\n    }\n    return 2;\n}\n"
+        // then: mov eax, 1; jmp end; else: mov eax, 2; end: ret
+        assert c_x86("8b442408 3b442410 ${first}13 ${second}0a 8b442404 3b44240c ${last}07 b801000000 eb05 b802000000 c3")?
+            == "int Max(long long param_1, long long param_2) {\n    int var_1;\n\n    if (${r.1}) {\n        var_1 = 1;\n    } else {\n        var_1 = 2;\n    }\n    return var_1;\n}\n"
+    }
+    let equalities: [(str, str); 3] = [
+        // mov eax, [esp + 8]; cmp eax, [esp + 16]; jne else; mov eax, [esp + 4]; cmp eax, [esp + 12]; jne else
+        ("8b442408 3b442410 7510 8b442404 3b44240c 7506", "=="),
+        // The same with the low halves first
+        ("8b442404 3b44240c 7510 8b442408 3b442410 7506", "=="),
+        // The same with jne then; je else
+        ("8b442404 3b44240c 750a 8b442408 3b442410 7406", "!="),
+    ]
+    for e in equalities {
+        assert c_x86("${e.0} b801000000 c3 b802000000 c3")?
+            == "int Max(long long param_1, long long param_2) {\n    if (param_1 ${e.1} param_2) {\n        return 1;\n    }\n    return 2;\n}\n"
+    }
+    let results: [(str, str); 3] = [
+        // call [0x10002210]; cmp eax, 5; jne else; cmp edx, 0; jne else
+        ("83f805 750b 83fa00 7506", "call_1 == 5"),
+        // The same with cmp edx, 1; ja else; jb then; cmp eax, 5; jae else
+        ("83fa01 770d 7205 83f805 7306", "call_1 < 4294967301"),
+        // The same with test edx, edx; jg else; jl then; cmp eax, 5; jae else
+        ("85d2 7f0d 7c05 83f805 7306", "(long long)call_1 < 5"),
+    ]
+    for r in results {
+        assert import_c_x86("ff1510220010 ${r.0} b801000000 c3 b802000000 c3", "KERNEL32.dll", "GetTickCount64")?
+            == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(void) {\n    unsigned long long call_1 = GetTickCount64();\n    if (${r.1}) {\n        return 1;\n    }\n    return 2;\n}\n"
+    }
+}
+
+test "a loop on a 64-bit comparison of both halves in a 32-bit x86 file is a while or a do" {
+    // xor eax, eax; test: cmp [esp + 8], 0; jb end; ja body; cmp [esp + 4], eax; jbe end; body: inc eax; jmp test; end: ret
+    assert c_x86("33c0 837c240800 720b 7706 39442404 7603 40 ebee c3")?
+        == "int Max(long long param_1) {\n    int var_1;\n\n    var_1 = 0;\n    while ((unsigned long long)param_1 > (unsigned long long)(unsigned int)var_1) {\n        var_1 = var_1 + 1;\n    }\n    return var_1;\n}\n"
+    // again: call [0x10002210]; cmp edx, [esp + 8]; jb again; ja end; cmp eax, [esp + 4]; jb again; end: mov eax, 1; ret
+    assert import_c_x86("ff1510220010 3b542408 72f4 7706 3b442404 72ec b801000000 c3", "KERNEL32.dll", "GetTickCount64")?
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(long long param_1) {\n    unsigned long long var_1;\n\n    do {\n        unsigned long long call_1 = GetTickCount64();\n        var_1 = call_1;\n    } while (var_1 < (unsigned long long)param_1);\n    return 1;\n}\n"
+}
+
+test "branches on mismatched halves in a 32-bit x86 file are no 64-bit comparison" {
+    let end = "b801000000 c3 b802000000 c3"
+    let halves = "a comparison of something else than both halves of two 64-bit numbers at rva 0x1014"
+    let refused: [(str, str); 6] = [
+        // mov eax, [esp + 8]; cmp eax, [esp + 16]; jg else; jl then; mov eax, [esp + 4]; cmp eax, [esp + 16]; jae else
+        ("8b442408 3b442410 7f12 7c0a 8b442404 3b442410 7306", halves.clone()),
+        // The same with [esp + 8] and [esp + 12] for the low halves
+        ("8b442408 3b442410 7f12 7c0a 8b442408 3b44240c 7306", halves.clone()),
+        // The same with the low halves first
+        ("8b442404 3b44240c 7f12 7c0a 8b442408 3b442410 7306", halves.clone()),
+        // The right halves with jge else at the end, which is signed
+        ("8b442408 3b442410 7f12 7c0a 8b442404 3b44240c 7d06", "branches that are not nested at rva 0x1014"),
+        // The same with jg else; jb then; and jae else, which are signed and unsigned
+        ("8b442408 3b442410 7f12 720a 8b442404 3b44240c 7306", "branches that are not nested at rva 0x1014"),
+        // The same with jg else; jl then; jb else, which is no order
+        ("8b442408 3b442410 7f12 7c0a 8b442404 3b44240c 7206", "branches that are not nested at rva 0x1014"),
+    ]
+    for r in refused {
+        assert ran(coded_x86("${r.0} $end"), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+    // mov eax, [esp + 8]; cmp eax, [esp + 12]; jne else; mov eax, [esp + 4]; cmp eax, [esp + 16]; jne else
+    assert c_x86("8b442408 3b44240c 7510 8b442404 3b442410 7506 $end")?
+        == "int Max(int param_1, int param_2, int param_3, int param_4) {\n    if (param_2 == param_3) {\n        if (param_1 == param_4) {\n            return 1;\n        }\n    }\n    return 2;\n}\n"
+    // cmp [esp + 4], 1; jne else; cmp [esp + 8], 2; jne else, which nothing tells apart from two numbers
+    assert c_x86("837c240401 750d 837c240802 7506 $end")?
+        == "int Max(int param_1, int param_2) {\n    if (param_1 == 1) {\n        if (param_2 == 2) {\n            return 1;\n        }\n    }\n    return 2;\n}\n"
+}
+
 /// `runtime_x86` where the function at 0x1060 jumps to the import `name` of KERNEL32.
 priv fn windows_x86(code: str, name: str) -> Vec<u8> { import_x86(code, "KERNEL32.dll", name) }
 

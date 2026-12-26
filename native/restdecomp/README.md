@@ -218,6 +218,9 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   `shld` and then `shl` of the low half, or `shrd` and then `shr` or `sar` of the high one, are one shift of such an integer, as in `param_1 << 5`. `shr` makes it one of an `unsigned long long`, as in
   `(unsigned long long)param_1 >> 5`, and `sar` one of a `long long`. A shift by `cl` is by `param_2 & 31` or the like, since only 5 bits of it count. Any other two halves are refused, and so are a `shld` or `shrd`
   without the other half shifted by the same count before the next branch, call or return.
+  Branches on `cmp` or `test` of the high halves and then of the low ones are one comparison of two such integers in an `if` or loop, as in `param_1 < param_2`, or
+  `(unsigned long long)param_1 < (unsigned long long)param_2` for `ja` and `jb` on the high halves. The branches have to go the right way for every order of both halves, and the low ones are always
+  compared unsigned. Anything else is refused. `==` and `!=` can compare either half first, but are the same code as two comparisons of an `int`. They are only one when a side is known to have 8 bytes, or each side is two parameters in a row.
   A C runtime import can also take and return a `double`, as `cos` and `pow` do. An argument of that type takes two stack slots, and has to be
   two parameters in a row that are passed on as they are, an earlier result, a constant, or computed from these. The parameters are then one `double param_1`, and the
   next one is `param_2`, although it is in the third slot. A constant is one that `fld` reads from
