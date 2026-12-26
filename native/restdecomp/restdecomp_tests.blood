@@ -2797,6 +2797,41 @@ test "a branch on the overflow flag of arithmetic in a 32-bit x86 file is refuse
     }
 }
 
+test "bitwise operations and shifts in a 32-bit x86 file are in the result" {
+    // mov eax, [esp + 4]; mov ecx, [esp + 8]; and eax, [esp + 8]; not ecx; shl eax, 4; shr ecx, 8; or eax, ecx;
+    // sar eax, 2; ret
+    assert c_x86("8b442404 8b4c2408 23442408 f7d1 c1e004 c1e908 0bc1 c1f802 c3")?
+        == "int Max(int param_1, int param_2) {\n    return (((param_1 & param_2) << 4) | (int)((unsigned int)(~param_2) >> 8)) >> 2;\n}\n"
+    // push ecx; mov eax, [esp + 8]; mov [esp], eax; mov ecx, [esp + 12]; shl [esp], cl; xor [esp], 5; mov eax, [esp];
+    // pop ecx; ret
+    assert c_x86("51 8b442408 890424 8b4c240c d32424 83342405 8b0424 59 c3")?
+        == "int Max(int param_1, int param_2) {\n    return (param_1 << (param_2 & 31)) ^ 5;\n}\n"
+}
+
+test "a branch on a bitwise result in a 32-bit x86 file is an if" {
+    let branches: [(str, str); 3] = [
+        // mov eax, [esp + 4]; xor eax, [esp + 8]; je 0x1010; mov eax, -1; ret; 0x1010: mov eax, 1; ret
+        ("8b442404 33442408 7406 b8ffffffff c3 b801000000 c3", "int param_1, int param_2) {\n    if ((param_1 ^ param_2) != 0) {"),
+        // The same with test eax, 0x100; jne
+        ("8b442404 a900010000 7506 b8ffffffff c3 b801000000 c3", "int param_1) {\n    if ((param_1 & 256) == 0) {"),
+        // The same with sar eax, 2; jns
+        ("8b442404 c1f802 7906 b8ffffffff c3 b801000000 c3", "int param_1) {\n    if ((param_1 >> 2) < 0) {"),
+    ]
+    for b in branches { assert c_x86(b.0)? == "int Max(${b.1}\n        return -1;\n    }\n    return 1;\n}\n" }
+}
+
+test "a branch on a bitwise result in a 32-bit x86 file that is not only on zero or the sign is refused" {
+    let refused: [(str, str); 2] = [
+        // mov eax, [esp + 4]; mov ecx, [esp + 8]; sar eax, cl; js 0x100d; inc eax; ret, where cl can be 0
+        ("8b442404 8b4c2408 d3f8 7801 40 c3", "a branch that is not on a `cmp` or `test` of numbers at rva 0x100a"),
+        // mov eax, [esp + 4]; and eax, 7; jg 0x100a; inc eax; ret
+        ("8b442404 83e007 7f01 40 c3", "`jg` on the result of arithmetic at rva 0x1007"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "a loop with a break in a 32-bit x86 file is refused" {
     // mov ecx, [esp + 4]; xor eax, eax; 0x1006: cmp eax, ecx; jge 0x1014; cmp eax, 10; je 0x1014; inc eax;
     // jmp 0x1006; nop; nop; 0x1014: ret

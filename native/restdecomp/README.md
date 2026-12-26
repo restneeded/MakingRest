@@ -193,15 +193,18 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   x87 or MMX instruction that uses an address has the kind `address`. In a file without a relocation
   table, a number equal to an address counts as a reference to it.
 - `function` reads a 32-bit x86 function only when it is code on 32-bit numbers in registers and
-  its own stack slots, and on cdecl integer parameters, which it can add, subtract, negate and multiply.
+  its own stack slots, and on cdecl integer parameters, which it can add, subtract, negate, multiply,
+  shift and combine with `and`, `or`, `xor` and `not`. A shift by `cl` is by `& 31`, as the processor does it.
   `movsx` and `movzx` give a parameter its size and sign. Other ones are `int`, as nothing there tells
   `unsigned` apart, and one that is never read is only known when a later one is. The C has the result,
   not the steps. A direct call is a statement before it, when its arguments are such numbers and it returns
   an `int`: either of a known function that can be read the same way, or, through a jump to its slot, of a C
   runtime import whose prototype is known. Windows imports are `stdcall`, so they are refused. A branch right
   on a `cmp`, or on a `test` of a register with itself, is an `if`, with a `var_1` for what its sides leave
-  different. So is a `je`, `jne`, `js` or `jns` right on the result of `add`, `sub`, `inc` or `dec`. Other
-  branches there also need the carry, overflow or parity flag, and are refused. Conditions that share a side, as `&&` and `||` do, are refused. A loop is a `while`
+  different. So is a `je`, `jne`, `js` or `jns` right on the result of `add`, `sub`, `inc`, `dec`,
+  `and`, `or`, `xor`, a `test` of two numbers, or a shift by a constant. Other branches there also need the
+  carry, overflow or parity flag, and are refused. So is one right on a shift by a `cl` that is not constant:
+  when that is 0, the flags are older. Conditions that share a side, as `&&` and `||` do, are refused. A loop is a `while`
   or a `do`, with a variable for each number it changes, when such a branch at its start or its end is the
   only way out and one place goes back. One with a `break`, a `continue` or a `return` is refused. A pointer, an
   indirect call (also one through an import's slot), a switch, other memory or any other instruction makes it
