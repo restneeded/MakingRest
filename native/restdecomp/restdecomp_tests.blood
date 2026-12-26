@@ -550,6 +550,34 @@ test "code that is only close to a wide string set search keeps its number" {
     assert !std.text.contains(f.pseudo_c, "wcs")
 }
 
+/// `wcschr` of Visual C++ 14.44.
+priv const WCSCHR: str = "440fb7d24c8bc14533c966410f6ec2f20f70c800660f70d100498bc025ff0f0000483df00f00007722f3410f6f000f57c9660f75c8660f75c20f56c8660fd7c185c0751db810000000eb1166413910742766453908741eb8020000004c03c0ebb80fbcd04903d00fb70a413bca4c0f44ca498bc1c333c0c3498bc0c3"
+
+test "wide string joins and searches that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44 without the addresses.
+    // mov r8d, 0x20 for wcsncat, and mov edx, 0x2f for wcschr and wcsrchr
+    let cases: [(str, str, str, str); 4] = [
+        ("wcscat(param_1, param_2)", "", "48895c2408574883ec20488bda488bf9e800000000488bd3488d0c47e800000000488b5c2430488bc74883c4205fc3", "wchar_t* wcscat(wchar_t* _Destination, const wchar_t* _Source);"),
+        ("wcsncat(param_1, param_2, 0x20)", "41b820000000", "48895c2408488974241048897c241841564883ec20498bd8488bf24c8bf1e800000000488bd3488bce498d3c46e800000000488bd6488bcf488d1c004c8bc3e800000000488b74243833c06689043b498bc6488b5c2430488b7c24404883c420415ec3", "wchar_t* wcsncat(wchar_t* _Destination, const wchar_t* _Source, size_t _Count);"),
+        ("wcschr(param_1, 0x2f)", "ba2f000000", WCSCHR, "wchar_t* wcschr(const wchar_t* _Str, wchar_t _Ch);"),
+        ("wcsrchr(param_1, 0x2f)", "ba2f000000", "4c8bc1440fb7ca33c9833d00000000027d2f498bd0410fb7004983c0026685c075f34983e8024c3bc2740a6645390875f1498bc0c366453908490f44c8488bc1c3488bd1eb1266453908490f44d06641390874574983c002418d4001a80e75e666413bc97524b80100ffff660f6ec8eb044983c010f3410f6f00660f3a63c815", "wchar_t* wcsrchr(const wchar_t* _Str, wchar_t _Ch);"),
+    ]
+    for (call, before, code, prototype) in cases {
+        let f = calling(before, code)?
+        assert f.callees == [0x1200] && f.calls.len() == 1 && !f.calls[0].is_import
+        assert call.starts_with("${f.calls[0].name}(")
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to a wide string search keeps its number" {
+    // wcschr that returns the end of the string, not null, if the character is not there
+    let f = calling("ba2f000000", std.text.replace(WCSCHR, "413bca4c0f44ca498bc1", "488bc2"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "wcschr")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
