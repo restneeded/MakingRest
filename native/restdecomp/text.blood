@@ -621,6 +621,21 @@ pub fn speech_of(move p: Placed) -> Speech {
     w
 }
 
+/// The prototypes of the imports that are called and known, each on a line of its own.
+pub fn Speech.prototypes(w: Speech) -> str {
+    let out: Vec<str> = []
+    for k in 0..w.p.l.sites.len() {
+        let known: u64 = w.p.l.sites[k].known
+        if known == NONE { continue }
+        let text: str = w.p.l.known[known].text.clone()
+        if !out.contains(text) { out.push(text) }
+    }
+    let all: str = ""
+    for line in out { all.push("$line\n") }
+    if all.len() > 0 { all.push("\n") }
+    all
+}
+
 /// The return type, name and parameters.
 pub fn Speech.header(w: Speech, name: str) -> str {
     let kinds: Vec<str> = []

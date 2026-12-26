@@ -1,0 +1,87 @@
+/// What is known about functions of Windows and the C runtime, from the table in `prototypes.blood`.
+namespace restdecomp
+
+/// How an imported function is called.
+pub struct Prototype {
+    /// `b`, `h`, `w`, `q`, `f`, `d`, `x` or `v`, as in `PROTOTYPES`.
+    pub result: u8
+    /// The same for each argument.
+    pub args: Vec<u8>
+    /// More arguments can follow.
+    pub more: bool
+    /// Those are for a format string, which is the last of `args`.
+    pub format: bool
+    /// The function in C, under the name it is called by.
+    pub text: str
+}
+
+/// What follows `name` and a space on its line of `table`, whose lines are in order.
+priv fn entry(table: str, name: str) -> Option<str> {
+    let bytes: [u8] = std.bytes.of_str(table)
+    let want: [u8] = std.bytes.of_str(name)
+    let low: u64 = 0
+    let high: u64 = bytes.len()
+    while low < high {
+        let start: u64 = low + (high - low) / 2
+        while start > low && bytes[start - 1] != '\n' { start -= 1 }
+        let end: u64 = start
+        while end < high && bytes[end] != '\n' { end += 1 }
+        // Compares up to the space, which is before every letter of a name.
+        let n: u64 = 0
+        while n < want.len() && start + n < end && bytes[start + n] == want[n] { n += 1 }
+        let here: u8 = if start + n < end { bytes[start + n] } else { 0 }
+        if n == want.len() && here == ' ' { return .Some(table[start + n + 1..end].clone()) }
+        let next: u8 = if n < want.len() { want[n] } else { ' ' }
+        if here < next { low = end + 1 } else { high = start }
+    }
+    .None
+}
+
+/// Whether `dll` belongs to Windows or the C runtime. Other DLLs can use the same names.
+priv fn is_system(dll: str) -> bool {
+    for start in ["api-ms-win-", "ext-ms-win-", "ucrtbase", "msvcr", "vcruntime", "xinput", "xaudio2", "d3dcompiler_"] {
+        if dll.starts_with(start) { return true }
+    }
+    std.text.contains(SYSTEM_DLLS, " $dll ")
+}
+
+/// The prototype of `full`, which is `dll!function` or `dll!#number`.
+pub fn prototype_of(full: str) -> Option<Prototype> {
+    let at: u64 = std.text.find(full, "!") ?? return .None
+    let dot: u64 = std.text.find(full, ".") ?? at
+    let dll: str = lowered(full[..std.num.min(dot, at)])
+    if !is_system(dll) { return .None }
+    let called: str = short_name(full)
+    let name: str = called.clone()
+    let by_number: bool = full[at + 1..].starts_with("#")
+    if by_number {
+        let key: str = lowered(called)
+        let .Some(found) = entry(BY_NUMBER, key) else { return .None }
+        name = found
+    }
+    let .Some(line) = entry(PROTOTYPES, name) else { return .None }
+    let space: u64 = std.text.find(line, " ") ?? return .None
+    let open: u64 = std.text.find(line, "(") ?? return .None
+    let code: [u8] = std.bytes.of_str(line)
+    let args: Vec<u8> = []
+    let more: bool = false
+    for n in 1..space { if code[n] == '.' { more = true } else { args.push(code[n]) } }
+    let note: str = if by_number { " // $name" } else { "" }
+    let text: str = "${line[space + 1..open]} $called${line[open..]};$note"
+    .Some(Prototype { result: code[0], args, more, format: more && std.text.contains(name, "printf"), text })
+}
+
+/// `s` in lower case. No known name has anything but ASCII, so the rest becomes `?`.
+priv fn lowered(s: str) -> str {
+    let out: str = ""
+    for c in std.bytes.of_str(s) {
+        let small: u8 = if c >= 'A' && c <= 'Z' { c + 32 } else if c < 128 { c } else { '?' }
+        out.push_byte(small)
+    }
+    out
+}
+
+/// How many bytes an argument of this kind has.
+pub fn kind_size(kind: u8) -> u8 {
+    match kind { 'b' => 1, 'h' => 2, 'w' | 'f' => 4, 'x' => 16, _ => 8 }
+}

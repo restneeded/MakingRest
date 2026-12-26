@@ -35,6 +35,8 @@ pub struct Site {
     pub cut: bool = false
     /// More than this are not passed.
     pub most: u64 = 0xFFFF
+    /// Which of `Lift.known` is called.
+    pub known: u64 = NONE
 }
 
 pub struct Lift {
@@ -54,6 +56,9 @@ pub struct Lift {
     priv done: Vec<bool>
     priv fresh: Vec<u32>
     pub sites: Vec<Site>
+    /// Prototypes of imports, and which of them goes with a name in `ir.texts`.
+    pub known: Vec<Prototype>
+    priv known_by: Map<u64, u64>
     /// What `kept_by` said about each function called.
     priv kept: Map<u64, u32>
     /// Phis without arguments yet.
@@ -227,6 +232,16 @@ priv fn segment_name(m: Mem, write: bool, size: u8) -> str {
     "__${if write { "write" } else { "read" }}$side$kind"
 }
 
+/// The name of the import `full`, for `ir.texts`. Its prototype is kept with it.
+priv fn Lift.import_text(mut l: Lift, full: str) -> u64 {
+    let text: u64 = l.ir.text(short_name(full))
+    if prototype_of(full) is .Some(found) {
+        l.known_by.insert(text, l.known.len())
+        l.known.push(found)
+    }
+    text
+}
+
 priv fn Lift.load(mut l: Lift, i: Insn, m: Mem, size: u8, float: bool) -> u64 {
     if m.segment != 0 {
         let at: u64 = l.address(i, m)
@@ -235,7 +250,7 @@ priv fn Lift.load(mut l: Lift, i: Insn, m: Mem, size: u8, float: bool) -> u64 {
     if i.address(m) is .Some(rva) {
         if size == 8 {
             if l.src.names.slots.get_cloned(rva) is .Some(full) {
-                let text: u64 = l.ir.text(short_name(full))
+                let text: u64 = l.import_text(full)
                 return l.ir.make(Val { op: .Name, size: 8, text })
             }
         }
@@ -355,8 +370,8 @@ pub fn is_cookie(ir: view Ir, v: Val) -> bool {
     ir.at(v.a).op is .Frame || ir.at(v.b).op is .Frame
 }
 
-/// Calls `target`, or what `through` holds.
-priv fn Lift.call(mut l: Lift, target: Option<u64>, through: u64) {
+/// Calls `target`, or what `through` holds. A jump there has the return address on the stack already.
+priv fn Lift.call(mut l: Lift, target: Option<u64>, through: u64, jump: bool) {
     let first: u64 = l.now(1)
     // `__security_check_cookie` keeps every register.
     if is_cookie(l.ir, l.ir.at(first)) { return }
@@ -374,7 +389,10 @@ priv fn Lift.call(mut l: Lift, target: Option<u64>, through: u64) {
     }
     if to is .Some(rva) {
         reads = .Some(reads_of(l.src, rva, 0))
-        made.text = l.ir.text(target_name(l.src.bytes, l.src.pe, l.src.names, rva))
+        if import_behind(l.src.bytes, l.src.pe, l.src.names, rva) is .Some(full) {
+            made.text = l.import_text(full)
+            l.ir.texts[made.text] = target_name(l.src.bytes, l.src.pe, l.src.names, rva)
+        } else { made.text = l.ir.text(target_name(l.src.bytes, l.src.pe, l.src.names, rva)) }
         // An import's stub reads nothing itself.
         if code_at(l.src.bytes, l.src.pe, rva, 16) is .Some(code) {
             let i = decode(l.src.bytes[..code.end], code.start, rva)
@@ -384,14 +402,23 @@ priv fn Lift.call(mut l: Lift, target: Option<u64>, through: u64) {
         let v = l.ir.at(by)
         if v.op is .Name { made.text = v.text } else { made.a = by }
     }
+    let known: u64 = NONE
+    if made.a == NONE { known = l.known_by.get_cloned(made.text) ?? NONE }
+    let result: u8 = if known != NONE { l.known[known].result } else { 0 }
+    if result == 'w' { made.size = 4 }
     let ints: Vec<u64> = []
     let floats: Vec<u64> = []
     let bits: u32 = l.bits
     if reads is .Some(r) { bits |= r.sure }
+    if known != NONE {
+        for n in 0..std.num.min(l.known[known].args.len(), 4) {
+            if l.known[known].args[n] is 'f' | 'd' | 'x' { bits |= 0x10u32 << n.to_u32() }
+        }
+    }
     for n in [1u64, 2, 8, 9] { ints.push(l.now(n)) }
     for n in 0..4u64 { floats.push(if ((bits >> (n + 4).to_u32()) & 1) != 0 { l.now(XMM0 + n) } else { NONE }) }
     let stack = l.ir.at(l.now(RSP))
-    let height: Option<i64> = if stack.op is .Frame { .Some(stack.imm) } else { .None }
+    let height: Option<i64> = if stack.op is .Frame { .Some(if jump { stack.imm + 8 } else { stack.imm }) } else { .None }
     // A virtual call passes the object that it got the function from.
     if by != NONE && made.a != NONE {
         let entry = l.ir.at(by)
@@ -402,7 +429,7 @@ priv fn Lift.call(mut l: Lift, target: Option<u64>, through: u64) {
         }
     }
     let call: u64 = l.effect(made)
-    l.sites.push(Site { call, reads, fresh: l.bits, looked: l.looked, ints, floats, height })
+    l.sites.push(Site { call, reads, fresh: l.bits, looked: l.looked, ints, floats, height, known })
     let kept: u32 = 0
     if to is .Some(rva) {
         if l.kept.get_cloned(rva) is .Some(known) { kept = known } else { kept = kept_by(l.src, rva, 0); l.kept.insert(rva, kept) }
@@ -410,11 +437,20 @@ priv fn Lift.call(mut l: Lift, target: Option<u64>, through: u64) {
     let none: u64 = l.ir.undef(8)
     for n in [1u64, 2, 8, 9, 10, 11] { if ((kept >> n.to_u32()) & 1) == 0 { l.keep(n, none) } }
     for n in 1..6u64 { if ((kept >> (n + 16).to_u32()) & 1) == 0 { let left: u64 = l.ir.undef(l.size_of(XMM0 + n)); l.keep(XMM0 + n, left) } }
-    if (kept & 1) == 0 { l.keep(0, call) }
+    if (kept & 1) == 0 {
+        let left: u64 = if result is 'v' | 'f' | 'd' | 'x' { none } else { l.ir.zext(call, 8) }
+        l.keep(0, left)
+    }
     if (kept & 0x1_0000) == 0 {
-        let result: u64 = l.ir.make(Val { op: .CallFloat, size: 16, a: call })
-        let wide: u64 = l.ir.zext(result, l.size_of(XMM0))
-        l.keep(XMM0, wide)
+        if result is 0 | 'f' | 'd' | 'x' {
+            let size: u8 = if result is 'f' | 'd' { kind_size(result) } else { 16 }
+            let float: u64 = l.ir.make(Val { op: .CallFloat, size, float: size < 16, a: call })
+            let wide: u64 = l.ir.zext(float, l.size_of(XMM0))
+            l.keep(XMM0, wide)
+        } else {
+            let left: u64 = l.ir.undef(l.size_of(XMM0))
+            l.keep(XMM0, left)
+        }
     }
     l.no_flags()
     l.bits = 0
@@ -1172,8 +1208,8 @@ priv fn Lift.other(mut l: Lift, i: Insn) {
 priv fn Lift.step(mut l: Lift, insns: [Insn], k: u64) {
     let i = insns[k].clone()
     match i.flow {
-        .Call { target } => { if !is_probe(insns, k) { l.call(.Some(target), NONE) }; return },
-        .CallIndirect => { let to: u64 = l.value(i, i.a, 8); l.call(.None, to); return },
+        .Call { target } => { if !is_probe(insns, k) { l.call(.Some(target), NONE, false) }; return },
+        .CallIndirect => { let to: u64 = l.value(i, i.a, 8); l.call(.None, to, false); return },
         .Trap => {
             let after_call: bool = k > 0 && insns[k - 1].flow is .Call { .. } | .CallIndirect
             let none: [u64; 0] = []
@@ -1248,7 +1284,7 @@ priv fn Lift.lift_block(mut l: Lift, insns: [Insn], span: Span, b: u64) {
             l.g.tables[t].index = v
         },
         .Return => {
-            if block.tail != NONE { l.call(.Some(block.tail), NONE) }
+            if block.tail != NONE { l.call(.Some(block.tail), NONE, true) }
             else if block.last > block.first {
                 let i = insns[block.last - 1].clone()
                 if i.flow is .JumpIndirect {
@@ -1257,7 +1293,7 @@ priv fn Lift.lift_block(mut l: Lift, insns: [Insn], span: Span, b: u64) {
                     if is_switch(l.src.bytes, start + (i.rva - span.start), i) {
                         let _ = l.act("jump", 0, [to])
                         l.g.blocks[b].end = .Stop
-                    } else { l.call(.None, to) }
+                    } else { l.call(.None, to, true) }
                 }
             }
             if l.g.blocks[b].end is .Return {
@@ -1285,7 +1321,7 @@ pub fn lift(src: view Source, insns: [Insn], span: Span) -> Lift {
     let l: Lift = Lift {
         src, ir: new_ir(n), g, preds: o.preds.clone(), list: o.list.clone(), effects: [], slots: [],
         regs: Vec.filled(n * VARS, NONE), held: Map.new(), done: Vec.filled(n, false), fresh: Vec.filled(n, 0),
-        sites: [], last: [], kept: Map.new(), todo: [], wide, index: Map.new(), at: 0, bits: 0, looked: 0,
+        sites: [], known: [], known_by: Map.new(), last: [], kept: Map.new(), todo: [], wide, index: Map.new(), at: 0, bits: 0, looked: 0,
     }
     for b in o.list { l.lift_block(insns, span, b) }
     l.fill()

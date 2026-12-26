@@ -4,7 +4,8 @@
 
 Sampled functions are compiled again with MSVC and run beside the original ones, on the same
 arguments and memory. Results, calls and all memory they wrote must be the same. The image is mapped
-without starting it, and its imports are stubs, so no code of it reaches the system.
+without starting it, and its imports are stubs, so no code of it reaches the system. Those that
+`prototypes.blood` knows to return 32 bits leave the upper half of `rax` empty.
 """
 import argparse
 import collections
@@ -206,6 +207,8 @@ def translate(image, c, rva, code):
         return f"(image_base + {at:#x})"
     c = re.sub(r'(L?)"((?:\\.|[^"\\])*)"', quoted, c)
     head, body = c.split("{\n", 1)
+    # Prototypes of imports are before it.
+    head = head.split("\n\n")[-1]
     for text, found in sorted(spelled(image, code, used).items(), key=lambda x: -len(x[0])):
         if not re.search(rf"(?<![\w:~?]){re.escape(text)}(?![\w:@])", body):
             continue
@@ -314,7 +317,14 @@ def compiler():
     return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
 
 
-def build(work, env, made):
+def narrow(image):
+    """Slots of the imports that return 32 bits."""
+    table = (HERE.parent / "prototypes.blood").read_text(encoding="utf-8")
+    known = set(re.findall(r"^(\w+) w[a-z]*\.? ", table, re.M))
+    return sorted(at for name, at in image.imports.items() if name in known)
+
+
+def build(work, env, made, slots):
     """Leaves out what does not compile, and says why."""
     refused = {}
     subprocess.run(["cl", "/nologo", "/c", "/O2", "/std:c++17", "/EHsc", "/MT", "/GS-", f"/I{HERE}", str(HERE / "roundtrip.cpp"), "/Foharness.obj"], cwd=work, env=env, shell=True, check=True, stdout=subprocess.DEVNULL)
@@ -347,7 +357,7 @@ def build(work, env, made):
         kept = [x for p in pool.map(part, range(8)) for x in p]
     kept.sort()
     rows = [f"extern {re.match(r'(.*?) *{', t).group(1)};" for _, t, _ in kept]
-    (work / "table.cpp").write_text('#include "roundtrip.h"\nstruct Test { u64 rva; void* made; char result; const char* args; };\n' + "\n".join(rows) + "\nextern const Test tests[] = {" + ",\n".join(r for _, _, r in kept) + f"}};\nextern const int test_count = {len(kept)};\n", encoding="utf-8")
+    (work / "table.cpp").write_text('#include "roundtrip.h"\n#include <set>\nstruct Test { u64 rva; void* made; char result; const char* args; };\n' + "extern const std::set<u64> narrow = {" + ", ".join(map(hex, slots)) + "};\n" + "\n".join(rows) + "\nextern const Test tests[] = {" + ",\n".join(r for _, _, r in kept) + f"}};\nextern const int test_count = {len(kept)};\n", encoding="utf-8")
     r = subprocess.run("cl /nologo /w /std:c++17 /MT /I\"" + str(HERE) + "\" table.cpp harness.obj " + " ".join(f"part{n}.obj" for n in range(8)) + " /Fe:roundtrip.exe /link /STACK:8388608,4194304", cwd=work, env=env, shell=True, capture_output=True, text=True, errors="replace")
     if r.returncode:
         raise SystemExit(r.stdout[:3000])
@@ -389,7 +399,7 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         work = Path(a.keep or temp).resolve()
         work.mkdir(parents=True, exist_ok=True)
-        kept, refused = build(work, compiler(), made)
+        kept, refused = build(work, compiler(), made, narrow(image))
         results, first = {}, 0
         while first < len(kept):
             r = subprocess.run([work / "roundtrip.exe", a.image, str(first), str(a.trials)], capture_output=True, text=True, errors="replace")

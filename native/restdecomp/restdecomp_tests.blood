@@ -59,7 +59,7 @@ priv fn sample() -> Vec<u8> {
     section(mut image, 1, ".rdata", 0x2000, 0x800, 0x800, 0x4000_0040)
     section(mut image, 2, ".pdata", 0x3000, 0x1000, 0x200, 0x4000_0040)
 
-    // Calls Sleep with a string and tests the result. Its last part has a chained table entry.
+    // Calls lstrlenA with a string and tests the result. Its last part has a chained table entry.
     put(mut image, 0x1000, [
         0x48, 0x83, 0xEC, 0x28,                    // sub rsp, 0x28
         0x48, 0x8D, 0x0D, 0xF5, 0x10, 0, 0,        // lea rcx, [rip + 0x10f5] (0x2100)
@@ -108,7 +108,7 @@ priv fn sample() -> Vec<u8> {
     put_words(mut image, 0x2440, [0x2490, 0, 17, 0x8000_0000])
     put_words(mut image, 0x2460, [0x2490, 0, 17, 0x8000_0000])
     put(mut image, 0x2480, "KERNEL32.dll")
-    put(mut image, 0x2492, "Sleep")
+    put(mut image, 0x2492, "lstrlenA")
     put_words(mut image, 0x2500, [1, 0x2540, 0, 0x2560, 0x2580])
     put(mut image, 0x2540, "late.dll")
     put_words(mut image, 0x2580, [0x25A0, 0, 0x25B0])
@@ -148,6 +148,20 @@ priv fn coded(hex: str) -> str fails { BadImage, NoFunction } {
     analyzed(image, 0x1160)?.pseudo_c.trim().clone()
 }
 
+/// The same where the slot at 0x2460 has `name` of `dll`, or its function `number` if that is not 0.
+priv fn coded_with(dll: str, name: str, number: u32, hex: str) -> str fails { BadImage, NoFunction } {
+    let image: Vec<u8> = sample()
+    let none: Vec<u8> = Vec.filled(16, 0u8)
+    put(mut image, 0x2480, none)
+    put(mut image, 0x2480, std.bytes.of_str(dll))
+    put(mut image, 0x2492, none)
+    put(mut image, 0x2492, std.bytes.of_str(name))
+    if number > 0 { for at in [0x2440u64, 0x2460] { put_words(mut image, at, [number, 0x8000_0000]) } }
+    let bytes: Vec<u8> = bytes_of(hex)
+    put(mut image, 0x1160, bytes)
+    analyzed(image, 0x1160)?.pseudo_c.trim().clone()
+}
+
 priv fn one(bytes: [u8]) -> str {
     let i = decode(bytes, 0, 0x1000)
     if i.len != bytes.len() { return "length ${i.len}" }
@@ -181,7 +195,7 @@ test "imports have the slot each address is loaded into" {
     let found = imports(image, pe)
     assert found.len() == 2
     assert found[0].dll == "KERNEL32.dll" && !found[0].delayed
-    assert found[0].functions == [ImportSlot { name: "Sleep", slot_rva: 0x2460 }, ImportSlot { name: "#17", slot_rva: 0x2468 }]
+    assert found[0].functions == [ImportSlot { name: "lstrlenA", slot_rva: 0x2460 }, ImportSlot { name: "#17", slot_rva: 0x2468 }]
     assert found[1].dll == "late.dll" && found[1].delayed
     assert found[1].functions == [ImportSlot { name: "LateInit", slot_rva: 0x2560 }, ImportSlot { name: "LateStop", slot_rva: 0x2568 }]
 }
@@ -191,7 +205,7 @@ test "the import names agree with binfmt" {
     let pe = open_image(image)?
     let theirs = binfmt.parse_imports(image, pe)
     assert theirs.len() == 1
-    assert theirs[0].dll == "KERNEL32.dll" && theirs[0].functions == ["Sleep"] && theirs[0].ordinals == [17]
+    assert theirs[0].dll == "KERNEL32.dll" && theirs[0].functions == ["lstrlenA"] && theirs[0].ordinals == [17]
 }
 
 test "C++ names are read without their types" {
@@ -232,11 +246,13 @@ test "a function shows the import, string and branch it uses" {
     let f = analyzed(sample(), 0x1010)?
     assert f.name == "Open" && f.bounds == "pdata"
     assert f.instruction_count == 10 && f.unknown_count == 0
-    assert f.callee_names == ["Sleep"]
+    assert f.callee_names == ["lstrlenA"]
     assert f.strings.len() == 1 && f.strings[0].text == "hello engine"
     let want: str = """
+        int lstrlenA(LPCSTR lpString);
+
         i32 Open() {
-            if ((i32)Sleep("hello engine") == 0) {
+            if ((i32)lstrlenA("hello engine") == 0) {
                 return 0;
             }
             return 1;
@@ -523,6 +539,45 @@ test "a function with any number of arguments gets those its format asks for" {
     }
 }
 
+// sub rsp, 0x28; xor ecx, ecx; mov edx, 5; call [0x2460]; add rsp, 0x28; ret
+priv const TWO_SET: str = "4883ec28 33c9 ba05000000 ff15ef120000 4883c428 c3"
+
+test "a known import gets as many arguments as it has" {
+    // Nothing, though two registers were set.
+    let none = coded_with("KERNEL32.dll", "SwitchToThread", 0, TWO_SET)?
+    assert std.text.contains(none, "BOOL SwitchToThread(void);\n")
+    assert std.text.contains(none, "return SwitchToThread();")
+    // One, and no result.
+    let void = coded_with("KERNEL32.dll", "Sleep", 0, TWO_SET)?
+    assert std.text.contains(void, "void Sleep(DWORD dwMilliseconds);\n\nvoid sub_1160()")
+    assert std.text.contains(void, "    Sleep(0);\n")
+    // Seven, of which three are on the stack.
+    let seven = coded_with("KERNEL32.dll", "CreateFileW", 0, "4883ec48 4533c9 48c744243000000000 c744242880000000 ba00000080 c744242003000000 458d4101 ff15d1120000 4883c448 c3")?
+    assert std.text.contains(seven, "return CreateFileW(param_1, 0x80000000, 1, 0, 3, 0x80, 0);")
+    // Two in vector registers that this function never touches: jmp [0x2460].
+    let floats = coded_with("ucrtbase.dll", "powf", 0, "48ff25f9120000")?
+    assert std.text.contains(floats, "f32 sub_1160(f32 param_1, f32 param_2)")
+    assert std.text.contains(floats, "return powf(param_1, param_2);")
+}
+
+test "a known import with any number of arguments gets those its format asks for" {
+    // mov r8d, edx; mov edx, ecx; xor r9d, r9d; lea rcx, [0x2140]; call [0x2460]
+    let c = coded_with("msvcrt.dll", "printf", 0, "4883ec28 448bc2 8bd1 4533c9 488d0dcd0f0000 ff15e7120000 4883c428 c3")?
+    assert std.text.contains(c, "printf(\"\\t%d - %d\\n\", (u64)param_1, (u64)param_2)")
+}
+
+test "an import by number has the prototype of its function" {
+    let c = coded_with("WS2_32.dll", "", 52, TWO_SET)?
+    assert std.text.contains(c, "hostent* WS2_32_52(const char* name); // gethostbyname\n")
+    assert std.text.contains(c, "return WS2_32_52(0);")
+}
+
+test "a DLL that is not part of Windows has no known functions" {
+    let c = coded_with("game.dll", "SwitchToThread", 0, TWO_SET)?
+    assert !std.text.contains(c, "BOOL")
+    assert std.text.contains(c, "return SwitchToThread(0, 5);")
+}
+
 test "setting the low byte of a register does not read it" {
     // Written by hand: a call of f(5), where f sets dl to 1 and adds it.
     let c: str = coded("4883ec28b905000000e8050000004883c428c3b2010fb6c203c1c3")?
@@ -692,7 +747,7 @@ priv fn linked() -> Vec<u8> {
         0xB8, 0x17, 0xFF, 0xFF, 0xFF,                    // mov eax, 0xffffff17, which as a branch would reach 0x1040
         0xE9, 0xD2, 0xFE, 0xFF, 0xFF,                    // jmp 0x1000
     ])
-    // Two functions without table entries: a stub for Sleep, and one that reads a global.
+    // Two functions without table entries: a stub for lstrlenA, and one that reads a global.
     put(mut image, 0x112E, [0xCC, 0xCC])
     put(mut image, 0x1130, [0xFF, 0x25, 0x2A, 0x13, 0, 0])
     put(mut image, 0x1136, [0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC])
@@ -725,7 +780,7 @@ test "every kind of reference is found, and a value inside another instruction i
     assert refs_to(image, 0x1000)? == "1129 jump sub_1100\n"
     assert refs_to(image, 0x2100)? == "1004 address Open\n1105 address sub_1100\n2708 pointer -\n"
     assert refs_to(image, 0x2200)? == "110c read sub_1100\n1113 write sub_1100\n1140 read sub_1140\n"
-    assert refs_to(image, 0x2460)? == "100b call Open\n111d read sub_1100\n1130 jump Sleep\n"
+    assert refs_to(image, 0x2460)? == "100b call Open\n111d read sub_1100\n1130 jump lstrlenA\n"
 }
 
 test "an address inside a function has its branches and switches as references" {
@@ -759,7 +814,7 @@ test "any address in a function finds it, with or without a table entry" {
     let leaf = locate(whole, 0x1145)
     assert leaf.function_rva == .Some(0x1140) && leaf.function_end_rva == .Some(0x1147) && leaf.bounds == .Some("scan")
     let slot = locate(whole, 0x2460)
-    assert slot.import == .Some("KERNEL32.dll!Sleep") && slot.function is .None
+    assert slot.import == .Some("KERNEL32.dll!lstrlenA") && slot.function is .None
     let text = locate(whole, 0x2100)
     assert text.text == .Some("hello engine") && text.section == .Some(".rdata")
 }
@@ -785,7 +840,7 @@ test "a search finds names and strings" {
     let exported = exports(image, pe)
     let imported = imports(image, pe)
     let whole = Image { bytes: image.view_of(), pe, names: names_of(exported, imported) }
-    assert matches(whole, exported, imported, "SLEEP", 10) == [Match { kind: "import", rva: 0x2460, text: "KERNEL32.dll!Sleep" }]
+    assert matches(whole, exported, imported, "LSTRLEN", 10) == [Match { kind: "import", rva: 0x2460, text: "KERNEL32.dll!lstrlenA" }]
     assert matches(whole, exported, imported, "hello", 10) == [Match { kind: "string", rva: 0x2100, text: "hello engine" }]
     // A forwarded export has no code here to refer to.
     assert matches(whole, exported, imported, "sent", 10).len() == 0

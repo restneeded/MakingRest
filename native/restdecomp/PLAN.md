@@ -16,7 +16,7 @@ archive with a 64 MB dictionary, close to what the installer does:
 
 The first step is done and saves 82.3 MB of download. The rest saves another 217.1 MB. The 2.0.2
 installer is 503 MB, so expect about 420 MB now and 200 to 250 MB at the end. RestDecomp adds
-1.2 MB.
+2.3 MB, half of it prototypes.
 
 | Part | On disk | Can go when |
 |---|---|---|
@@ -51,7 +51,8 @@ names, types and calls must be found, so they become the parity suite.
    register names, within 50 ms and 50 MB for a function of 1,000 instructions.
 2. **Types.** Sizes and signedness from the instructions, pointers and fields from the addresses
    used, and prototypes of Windows and C runtime functions from a compact table made from the
-   SDK headers. Types spread through copies and calls. Done when pseudocode has a signature,
+   SDK headers. Types spread through copies and calls. The prototypes
+   are done: known imports are called with the right number and sizes of arguments. Done when pseudocode has a signature,
    and arguments of known imports have their real types.
 3. **C++ classes.** RTTI and vtables, typed `this`, resolved virtual calls, and prototypes shared
    by overrides. Replaces `CppClasses`, `CppObjects`, `CppPrototypes` and `NameFunctions`

@@ -87,7 +87,19 @@ pub fn Lift.at_end(mut l: Lift, block: u64) {
     l.ir.move_to(Val { op: .Undef, block, order: b.last * 2 + 1, epoch: b.epoch })
 }
 
-/// Picks which registers a call passes: what the callee reads, or else what was written for it.
+/// The part of `v` that an argument of this kind has, for the call of site `k`.
+priv fn Lift.argument(mut l: Lift, k: u64, v: u64, kind: u8) -> u64 {
+    l.ir.move_to(l.ir.vals[l.sites[k].call])
+    l.ir.low(v, kind_size(kind), kind is 'f' | 'd')
+}
+
+/// How each argument of site `k` is passed, as far as a prototype says.
+priv fn Lift.kinds(l: Lift, k: u64) -> Vec<u8> {
+    let known: u64 = l.sites[k].known
+    if known == NONE { [] } else { l.known[known].args.clone() }
+}
+
+/// Picks which registers a call passes: those in its prototype, or what the callee reads, or else what was written for it.
 priv fn Lift.pass_registers(mut l: Lift) {
     for k in 0..l.sites.len() {
         let fresh: u32 = l.sites[k].fresh
@@ -103,8 +115,20 @@ priv fn Lift.pass_registers(mut l: Lift) {
             sure = r.sure & ~spilled
             used = sure | ((r.maybe | spilled) & fresh & ~looked)
         }
+        let kinds: Vec<u8> = l.kinds(k)
+        let fixed: u64 = std.num.min(kinds.len(), 4)
+        let texts: (u64, u64) = (0, 3)
+        let more: bool = false
+        if l.sites[k].known != NONE {
+            let known: u64 = l.sites[k].known
+            more = l.known[known].more
+            varied = l.known[known].format
+            texts = if varied && kinds.len() > 0 && kinds.len() <= 4 { (kinds.len() - 1, kinds.len()) } else { (0, 0) }
+            if !more { l.sites[k].most = kinds.len() }
+            for n in 0..fixed { used |= 1u32 << n.to_u32() }
+        }
         // A format string says how many more follow it, also those left as they came in.
-        for n in 0..3u64 {
+        for n in texts.0..texts.1 {
             let v = l.ir.at(l.sites[k].ints[n])
             if !(v.op is .Address) || ((used >> n.to_u32()) & 1) == 0 { continue }
             let text: str = string_at(l.src.bytes, l.src.pe, v.imm.to_u64()) ?? ""
@@ -118,6 +142,11 @@ priv fn Lift.pass_registers(mut l: Lift) {
         }
         let args: Vec<u64> = []
         for n in 0..std.num.min(l.sites[k].most, 4) {
+            if n < fixed {
+                let from: u64 = if kinds[n] is 'f' | 'd' | 'x' { l.sites[k].floats[n] } else { l.sites[k].ints[n] }
+                args.push(l.argument(k, from, kinds[n]))
+                continue
+            }
             // What the last call left in a register is no argument, so what follows was not set
             // for this call either.
             if (sure >> n.to_u32()) == 0 && ((used >> n.to_u32()) & 0x10) == 0 && l.ir.at(l.sites[k].ints[n]).op is .Undef { l.sites[k].cut = l.sites[k].reads is .None; break }
@@ -125,6 +154,8 @@ priv fn Lift.pass_registers(mut l: Lift) {
             let float: u32 = 0x10u32 << n.to_u32()
             if (used >> n.to_u32()) & 0x11 == 0 && (used >> n.to_u32()) == 0 { break }
             let as_float: bool = if (sure & (int | float)) != 0 { (sure & int) == 0 } else { (fresh & float) != 0 && ((fresh & int) == 0 || ((looked & int) != 0 && (looked & float) == 0)) }
+            // With any number of arguments, a float is also in the other register.
+            if more && (fresh & float) != 0 { as_float = true }
             let v: u64 = if as_float { l.sites[k].floats[n] } else { l.sites[k].ints[n] }
             if as_float && v != NONE {
                 // Only the scalar that was put there counts.
@@ -149,8 +180,8 @@ priv fn Lift.pass_registers(mut l: Lift) {
             args.push(v)
         }
         // Registers above the last used one can still have a bit for the other kind.
-        while args.len() > 0 && ((used >> (args.len() - 1).to_u32()) & 0x11) == 0 { args.truncate(args.len() - 1) }
-        while args.len() > 0 && l.ir.at(args[args.len() - 1]).op is .Undef { args.truncate(args.len() - 1) }
+        while args.len() > fixed && ((used >> (args.len() - 1).to_u32()) & 0x11) == 0 { args.truncate(args.len() - 1) }
+        while args.len() > fixed && l.ir.at(args[args.len() - 1]).op is .Undef { args.truncate(args.len() - 1) }
         l.set_args(l.sites[k].call, args)
     }
 }
@@ -194,7 +225,9 @@ priv fn Lift.returned(l: Lift, uses: [u64], floating: [bool], v: u64, strict: bo
             // A call gives one result, and here that was an integer.
             .CallFloat => { let call: u64 = l.ir.find(w.a); if uses[call] > 0 && !floating[call] { return 0 } },
             .Insert if strict => if uses[id] == 0 && (l.ir.at(w.b).op is .Const || uses[l.ir.find(w.b)] == 0) { best = 2 },
-            .Zext => { let from = l.ir.at(w.a); if !(from.op is .CallFloat) && uses[id] == 0 && !(strict && uses[l.ir.find(w.a)] > 0) { best = 2 } },
+            // Only a prototype gives such a call a size, and then this is its result.
+            .Zext if l.ir.at(w.a).op is .CallFloat && l.ir.at(w.a).size < 16 => if uses[l.ir.find(w.a)] == 0 { best = 2 },
+            .Zext => { let from = l.ir.at(w.a); if !(from.op is .CallFloat | .Call) && uses[id] == 0 && !(strict && uses[l.ir.find(w.a)] > 0) { best = 2 } },
             // A register that was cleared to store zeros.
             .Const if strict && w.size == 16 => {},
             _ => if is_cookie(l.ir, w) { return 0 } else if uses[id] == 0 { best = 2 },
@@ -396,6 +429,12 @@ priv fn Lift.promote(mut l: Lift) {
         accesses.push((v.imm, v.size))
         if v.op is .StoreFrame { if is_saved(l.ir, l.ir.at(v.b)) { saved.push(v.imm) } }
     }
+    // What a prototype says is on the stack.
+    for k in 0..l.sites.len() {
+        let .Some(height) = l.sites[k].height else { continue }
+        let kinds: Vec<u8> = l.kinds(k)
+        for n in 4..kinds.len() { accesses.push((height + (n * 8).to_i64(), kind_size(kinds[n]))) }
+    }
     accesses.sort_by { a, b => a.0.cmp(b.0) }
     let slot_at: Map<i64, u64> = Map.new()
     let k: u64 = 0
@@ -469,10 +508,27 @@ priv fn Lift.promote(mut l: Lift) {
 
 /// The fifth argument and those after it are on the stack.
 priv fn Lift.pass_stack(mut l: Lift, slot_at: view Map<i64, u64>, fresh: view Vec<i64>, site: u64, b: u64) {
-    let .Some(height) = l.sites[site].height else { return }
     let call: u64 = l.sites[site].call
     let more: Vec<u64> = []
+    let kinds: Vec<u8> = l.kinds(site)
+    let .Some(height) = l.sites[site].height else {
+        // Nothing says where they are, but they are there.
+        if kinds.len() <= 4 { return }
+        let v = l.ir.vals[call]
+        let args: Vec<u64> = []
+        for n in 0..v.count { args.push(l.ir.pool[v.list + n]) }
+        for n in 4..kinds.len() { args.push(l.ir.undef(kind_size(kinds[n]))) }
+        l.set_args(call, args)
+        return
+    }
     let at: i64 = height + 0x20
+    for n in 4..kinds.len() {
+        let v: u64 = NONE
+        if slot_at.get_cloned(at) is .Some(slot) { v = l.read(b, slot) }
+        else { v = l.ir.make(Val { op: .LoadFrame, size: kind_size(kinds[n]), float: kinds[n] is 'f' | 'd', imm: at }) }
+        more.push(l.argument(site, v, kinds[n]))
+        at += 8
+    }
     while fresh.contains(at) && 4 + more.len() < l.sites[site].most {
         let .Some(slot) = slot_at.get_cloned(at) else { break }
         more.push(l.read(b, slot))
@@ -484,7 +540,7 @@ priv fn Lift.pass_stack(mut l: Lift, slot_at: view Map<i64, u64>, fresh: view Ve
     let args: Vec<u64> = []
     for n in 0..4u64 { args.push(if n < v.count { l.ir.pool[v.list + n] } else { l.sites[site].ints[n] }) }
     // Those in registers come first, so all of these were given a value.
-    for n in v.count..4u64 { if l.ir.at(args[n]).op is .Undef && l.sites[site].floats[n] == NONE { return } }
+    if kinds.len() <= 4 { for n in v.count..4u64 { if l.ir.at(args[n]).op is .Undef && l.sites[site].floats[n] == NONE { return } } }
     for m in more { args.push(m) }
     l.set_args(call, args)
 }
@@ -494,7 +550,7 @@ priv fn Lift.trim_stack(mut l: Lift) {
     for k in 0..l.sites.len() {
         let v = l.ir.vals[l.sites[k].call]
         if v.count <= 4 { continue }
-        let count: u64 = 4
+        let count: u64 = std.num.max(l.kinds(k).len(), 4)
         while count < v.count {
             let arg = l.ir.at(l.ir.pool[v.list + count])
             if is_saved(l.ir, arg) || arg.op is .Undef { break }

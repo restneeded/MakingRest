@@ -9,10 +9,12 @@
 #include <stdlib.h>
 #include <vector>
 #include <map>
+#include <set>
 
 struct Test { u64 rva; void* made; char result; const char* args; };
 extern const Test tests[];
 extern const int test_count;
+extern const std::set<u64> narrow;    // slots of imports that return 32 bits
 u64 image_base;
 
 static const u64 BUF = 0x10000, BUFS = 4, OBJ = 0x100, STUBS = 0x4000;
@@ -25,7 +27,7 @@ static CONTEXT back;
 static volatile long running, serial;
 static volatile int fault; static volatile u64 fault_at, fault_to;
 static std::vector<u64> calls; static u64 seed; static u32 returned;
-static HANDLE self;
+static HANDLE self; static bool is_narrow[0x4000];     // by stub
 static u64 junk, *junk_at; static u8 *enter, *resume;   // what registers and the stack hold that nobody set
 static u8 *gates, *gate; static std::map<u64, u64> gate_of;
 u64 through(u64 f) {
@@ -55,7 +57,7 @@ static u64 any(u64 r) {
 static void fill(u8* p, u64 n, u64 s) {
     for (u64 k = 0; k < n; k += 8) *(u64*)(p + k) = k % OBJ == 0 ? (u64)vtable : any(mix(s + k));
 }
-extern "C" u64 stub(u64 a, u64 which) { calls.push_back(which); returned++; return any(mix(seed * 31 + returned)); }
+extern "C" u64 stub(u64 a, u64 which) { calls.push_back(which); returned++; u64 r = any(mix(seed * 31 + returned)); return is_narrow[(u32)which % STUBS] ? (u32)r : r; }
 
 static bool in_image(u64 a) { for (auto& w : writable) if (a >= w.first && a < w.second) return true; return false; }
 static const int SPARES = 48;
@@ -217,6 +219,7 @@ int main(int argc, char** argv) {
     if (dir.Size) for (auto d = (IMAGE_IMPORT_DESCRIPTOR*)(image_base + dir.VirtualAddress); d->FirstThunk; d++) {
         for (u64* s = (u64*)(image_base + d->FirstThunk); *s; s++) {
             VirtualProtect(s, 8, PAGE_READWRITE, &old);
+            if (narrow.count((u64)s - image_base)) is_narrow[stubs % (STUBS - 512)] = true;
             *s = (u64)thunks + stubs++ % (STUBS - 512) * 32;
         }
     }

@@ -664,5 +664,6 @@ pub fn pseudocode(src: view Source, insns: [Insn], span: Span, name: str) -> str
     let names: str = t.w.declarations()
     let gap: str = if names.len() > 0 { "\n" } else { "" }
     let given: str = t.w.stack_arguments()
-    "$head {\n$names$gap$given${t.out}}\n"
+    let used: str = t.w.prototypes()
+    "$used$head {\n$names$gap$given${t.out}}\n"
 }

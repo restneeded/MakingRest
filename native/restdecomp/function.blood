@@ -80,7 +80,7 @@ pub fn names_of(exported: [Export], imported: [ImportDll]) -> Names {
 }
 
 /// The part of `dll!function` after the DLL. An import by number is `dll_17`.
-priv fn short_name(full: str) -> str {
+pub fn short_name(full: str) -> str {
     let at: u64 = std.text.find(full, "!") ?? return full.clone()
     if full[at + 1..].starts_with("#") {
         let dll: str = full[..std.text.find(full, ".") ?? at].clone()
@@ -133,6 +133,14 @@ pub fn target_name(bytes: [u8], pe: view binfmt.PeFile, names: view Names, targe
         }
     }
     "sub_${std.text.fmt_hex_u64(target, 1)}"
+}
+
+/// `dll!function` when `target` only jumps through its import slot.
+pub fn import_behind(bytes: [u8], pe: view binfmt.PeFile, names: view Names, target: u64) -> Option<str> {
+    let code = code_at(bytes, pe, target, 16)?
+    let i = decode(bytes[..code.end], code.start, target)
+    if !(i.flow is .JumpIndirect) { return .None }
+    slot_name(names, i, i.a)
 }
 
 /// `dll!function` when an operand reads an import slot.

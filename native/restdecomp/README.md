@@ -50,7 +50,7 @@ cargo test -p makingrest-re --test live_restdecomp -- --ignored
 
 `python bench\roundtrip.py BINARY` checks that pseudocode means what the machine code does. It
 compiles the C of 400 functions with Visual C++ and runs each beside the original on the same
-made-up arguments and memory, with every import and unknown callee replaced by a stub. Results,
+made-up arguments and memory, with every import and unknown callee replaced by a stub. Imports known to return 32 bits do so. Results,
 memory and calls have to agree. `--at RVA...` picks functions, `--count` and `--seed` change the
 sample, and `--faults` lists those that only faulted, which say little. It runs code of the
 binary, so use it only on files you trust.
@@ -93,9 +93,22 @@ where C has no statement for it.
 | `undefined` | an argument the caller never set |
 | `input_3` | a register read before anything set it |
 
-There are no pointer types, fields, classes or prototypes. The arguments of a call come from what
-the callee reads; for imports and calls through a pointer they are the argument registers set since
-the last call, which can be too many. Names of C++ functions lose their parameter types, and
+Calls of Windows and C runtime functions have the arguments and the result of their prototype, also
+those on the stack and in vector registers. The prototypes of the ones a function calls stand
+before it, and an import by number has its real name there:
+
+```c
+HANDLE CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode, ...);
+hostent* WS2_32_52(const char* name); // gethostbyname
+```
+
+They come from `prototypes.blood`, which has 11,743 functions. `python tools\prototypes.py` makes it
+again from the headers and import libraries of the installed Windows SDK and Visual C++. A function
+only has a prototype if its DLL belongs to Windows or the C runtime.
+
+There are no pointer types, fields or classes, and variables do not get the types of prototypes. The
+arguments of other calls come from what the callee reads; for unknown imports and calls through a
+pointer they are the argument registers set since the last call, which can be too many. Names of C++ functions lose their parameter types, and
 templates stay mangled. An object on the stack can appear as
 several variables, even where a call gets the address of the whole. After `ucomiss`, `==` and `!=` do not show what happens for NaN.
 
