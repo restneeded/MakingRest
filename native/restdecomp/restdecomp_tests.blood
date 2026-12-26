@@ -1435,6 +1435,33 @@ test "code that is only close to nearbyintf keeps its number" {
     assert !std.text.contains(f.pseudo_c, "nearbyint")
 }
 
+/// `lrint` of Visual C++ 14.44 without the addresses, but its call at 0x25 goes to the code that follows.
+priv const LRINT: str = "4883ec380f297424200f28f0e8000000000fbfc885c9744283e901743383f901742e0f28c6e83c000000660f2f0500000000721cf20f100d00000000660f2fc8720ef20f2cc00f287424204883c438c3b901000000e8000000000f2874242033c04883c438c3"
+
+test "rounding routines that report an inexact result and are linked in have their names and prototypes" {
+    // Those of Visual C++ 14.44 without the addresses. The start of rint or rintf follows lrint and lrintf.
+    let cases: [(str, str, str); 4] = [
+        ("rint", "double rint(double _X);", "4883ec48833d00000000020f297c24200f28f87c0e0f287c24204883c448e900000000660f3a0bc004c3"),
+        ("rintf", "float rintf(float _X);", "4883ec48833d00000000020f297c24200f28f87c0e0f287c24204883c448e900000000660f3a0ac004c3"),
+        ("lrint", "long lrint(double _X);", "$LRINT 4883ec48833d00000000020f297c24200f28f8"),
+        ("lrintf", "long lrintf(float _X);", "4883ec380f297424200f28f0e8000000000fbfc885c9744083e901743183f901742c0f28c6e83a0000000f2f0500000000721bf30f100d000000000f2fc8720ef30f2cc00f287424204883c438c3b901000000e8000000000f2874242033c04883c438c3 4883ec48833d00000000020f297c24200f28f8"),
+    ]
+    for (name, prototype, code) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, "$name(param_1")
+    }
+}
+
+test "code that is only close to lrint keeps its number" {
+    // It is lround of Visual C++ 14.44, which only differs in that it calls round
+    let f = calling("", "$LRINT 66480f7ec0488bd048c1ea344881e2ff070000")?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "lrint")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
