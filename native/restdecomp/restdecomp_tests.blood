@@ -4492,6 +4492,48 @@ test "xorps, xorpd and pxor in a 32-bit x86 file that do not clear an xmm regist
     }
 }
 
+test "movss and movsd through pointer parameters in a 32-bit x86 file, at fixed offsets or none, have their type, also of a constant" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; movss xmm1, [ecx]; movss [ecx + 4], xmm1; movss xmm2, [ecx + 8]; movss [ecx], xmm2;
+    // movsd xmm1, [edx]; movsd [edx + 8], xmm1; movsd xmm2, [edx + 16]; movsd [edx], xmm2
+    let moves = "8b4c2404 8b542408 f30f1009 f30f114904 f30f105108 f30f1111 f20f100a f20f114a08 f20f105210 f20f1112 c3"
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; movss xmm1, [0x10002364], the high half of the double, which is 2.0f; movss [ecx + 12], xmm1; movsd xmm1, [0x10002360];
+    // movsd [edx + 24], xmm1; xorps xmm2, xmm2; movss [ecx], xmm2; movsd [edx], xmm2; ret
+    let constants = "8b4c2404 8b542408 f30f100d64230010 f30f11490c f20f100d60230010 f20f114a18 0f57d2 f30f1111 f20f1112 c3"
+    let c: str = """
+        void Max(float* param_1, double* param_2) {
+            float var_1;
+            float var_2;
+            double var_3;
+            double var_4;
+
+            var_1 = *param_1;
+            *(float*)((char*)param_1 + 4) = var_1;
+            var_2 = *(float*)((char*)param_1 + 8);
+            *param_1 = var_2;
+            var_3 = *param_2;
+            *(double*)((char*)param_2 + 8) = var_3;
+            var_4 = *(double*)((char*)param_2 + 16);
+            *param_2 = var_4;
+        }
+        """
+    assert image_c_x86(constant_x86(moves))?.trim() == c.trim()
+    let stored: str = """
+        void Max(float* param_1, double* param_2) {
+            *(float*)((char*)param_1 + 12) = 2.0f;
+            *(double*)((char*)param_2 + 24) = 2.0;
+            *param_1 = 0.0f;
+            *param_2 = 0.0;
+        }
+        """
+    assert image_c_x86(constant_x86(constants))?.trim() == stored.trim()
+}
+
+test "a movss at an index from a pointer parameter in a 32-bit x86 file is refused" {
+    // mov eax, [esp + 4]; mov ecx, [esp + 8]; movss xmm1, [eax + ecx*4 + 4]; ret
+    assert ran(coded_x86("8b442404 8b4c2408 f30f104c8804 c3"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x1008 is not supported"
+}
+
 test "a branch on ucomiss or comiss in a 32-bit x86 file is an if with an else, and holds for a NaN as the code does" {
     let conditions: [(str, str); 8] = [
         ("76", "param_1 > param_2"), ("72", "param_1 >= param_2"), ("74", "param_1 < param_2 || param_1 > param_2"),
