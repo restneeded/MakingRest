@@ -1192,6 +1192,33 @@ test "code that is only close to logf keeps its number" {
     assert !std.text.contains(f.pseudo_c, "logf") && !std.text.contains(f.pseudo_c, "log10f")
 }
 
+/// `ldexpf` of Visual C++ 14.44, with `ldexp` as far as it is compared right after it, without the addresses.
+priv const LDEXPF: str = "4883ec28f30f5ac0e809000000f20f5ac04883c428c348895c2410574883ec700f2974246066480f7ec04863fa0f28f048ba000000000000f07f440f294424404823c2483bc20f85a900000048b8000000000000100066480f7ec14803c148baffffffffffffff7f4885c20f847202000048b8000000000000f87fbac0ff00004823c8483bc8b9801f00007438e800000000660f6edf0f28c6f20f580500000000ba19000000"
+
+test "float base 10 and base 2 logarithm, power of two and scaling that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44, as `LDEXPF` is. `log2f` and `exp2f` have the function they go to without FMA3 right after them.
+    let cases: [(str, str, str, str); 4] = [
+        ("log10f", "833d00000000000f8400000000c5f97ec00fbaf01f3d0000807f0f83bc010000c5f057c9c5f82fc10f86840100008bc825ffff7f00c1e91783f9000f843701000083e97fc5f96ed9c5f85bebc5fa5c2500000000c5d8542500000000c5f82f25000000000f8296000000", "float log10f(float _X);", "log10f(param_1)"),
+        ("log2f", "8b050000000083e0033c030f8400000000e900000000660f7ec281fa0000803f75040f57c0c38d82000080ff3d0000007f72408d041285c075088d4801e90000000081fa0000807f0f84b200000085d20f88ab0000003d000000ff0f83a0000000f30f590500000000660f7ec281c2000080f48d8a0000cdc0", "float log2f(float _X);", "log2f(param_1)"),
+        ("exp2f", "8b050000000083e0033c030f8400000000e9000000000f28c80f57dbf30f114c24088b442408c1e81425ff070000f30f5ad93d300400007246f30f114c2408817c2408000080ff75040f57c0c33df80700007208f30f58c90f28c1c30f57c00f2fc8760733c9e900000000f30f1005000000000f2fc1720733c9e900000000", "float exp2f(float _X);", "exp2f(param_1)"),
+        ("ldexpf", LDEXPF, "float ldexpf(float _X, int _Y);", "ldexpf(param_1, param_2)"),
+    ]
+    for (name, code, prototype, call) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to ldexpf keeps its number" {
+    // addsd xmm0, xmm0 after the call of ldexp, where ldexpf has cvtsd2ss xmm0, xmm0
+    let f = calling("", std.text.replace(LDEXPF, "f20f5ac0", "f20f58c0"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "ldexp")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"

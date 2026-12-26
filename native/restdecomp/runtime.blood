@@ -1,4 +1,4 @@
-/// Memory, string, number, character, wide string, absolute value, rounding, square root, power, remainder, hypotenuse, sine, cosine, tangent, arcsine, arccosine, arctangent, hyperbolic sine, cosine and tangent, exponential, logarithm, base 10 and base 2 logarithm, power of two, scaling, exponent, fraction, sign and next number, positive difference, maximum, minimum, multiply-add, `float` square root, power, remainder, hypotenuse, sine, cosine, tangent, arcsine, arccosine, arctangent, hyperbolic sine, cosine and tangent, exponential and logarithm, and heap routines of the C runtime that are linked into a file, known by their first bytes.
+/// Memory, string, number, character, wide string, absolute value, rounding, square root, power, remainder, hypotenuse, sine, cosine, tangent, arcsine, arccosine, arctangent, hyperbolic sine, cosine and tangent, exponential, logarithm, base 10 and base 2 logarithm, power of two, scaling, exponent, fraction, sign and next number, positive difference, maximum, minimum, multiply-add, `float` square root, power, remainder, hypotenuse, sine, cosine, tangent, arcsine, arccosine, arctangent, hyperbolic sine, cosine and tangent, exponential, logarithm, base 10 and base 2 logarithm, power of two and scaling, and heap routines of the C runtime that are linked into a file, known by their first bytes.
 namespace restdecomp
 
 /// A name and how its code starts, from the x64 libraries of Visual C++ 2010, 2013 and 14.44. `..`
@@ -113,6 +113,11 @@ namespace restdecomp
 /// `coshf`, `tanhf`, `expf` and `logf` are the start of a function. `coshf` and `tanhf` of 14.44 choose as `pow` does, so each
 /// entry goes on in the function without FMA3. `expf` and `logf` of 14.44 test for FMA3 and go on with it. `log10f` of 14.44
 /// starts the same as `logf`, except for how far it jumps.
+///
+/// `log10f`, `log2f` and `exp2f` are the start of a function. `log2f` of 2013 only sets edx and jumps, so its entry goes on
+/// there. `log2f` and `exp2f` of 14.44 choose as `pow` does, so each entry goes on in the function without FMA3. 2010 has
+/// neither. `ldexpf` is only in the header, as a call of `ldexp`, and a copy of it is in the library of 14.44. Its entry is all
+/// of that function, as /O2 and /O1 also make it, and then goes on in `ldexp`. The header's code of 2010 and 2013 is not listed.
 priv const ROUTINES: str = """
     _stricmp 4883ec28833d........00752d4885c9751ae8........c70016000000e8........b8ffffff7f4883c428c34885d274e14883c428e98affffff4533c04883c428e9........
     _stricmp 4883ec28833d........00752d4885c9751ae8........c70016000000e8........b8ffffff7f4883c428c34885d274e14883c428e9aafeffff4533c04883c428e9........
@@ -195,6 +200,8 @@ priv const ROUTINES: str = """
     expf 833d........000f84........c5f97ec20fbaf21f81fa0000b0420f8d7f000000c5fa5ac0c5fb591d........c5fbe6e34c8d15........c5fae6ccc4e2f1bd05........c5f97ee148c7c03f00000023c1c5f928c82bc8c1f906
     exp2 f20f1144240855488bec4883ec20488d4d10e8........4533c00fbfc885c90f84b5000000ffc90f849d000000ffc90f848e000000f20f1005........f20f104d10660f2fc1735d660f2f0d........7353
     exp2 8b05........83e0033c030f84........e9>f20f114424080f28d8488b4c240841ba0000008048c1e93449bb000000000000f0ff81e1ff0700008d8137fcffff83f83f0f828c000000413bc20f833601000081f909040000+08948b80000000000cc90c0
+    exp2f f30f1144240855488bec4883ec20488d4d10e8........4533c00fbfc885c90f84b1000000ffc90f8499000000ffc90f848a000000f30f1005........f30f104d100f2fc1735a0f2f0d........7351
+    exp2f 8b05........83e0033c030f84........e9>0f28c80f57dbf30f114c24088b442408c1e81425ff070000f30f5ad93d300400007246f30f114c2408817c2408000080ff75040f57c0c33df80700007208f30f58c90f28c1c30f57c00f2fc8760733c9e9........f30f1005........0f2fc1720733c9e9........
     fabs 48895c2418f20f11442408574883ec40660f57c9bfc0ff0000b9801f00008bd70f29742430660f28f0f20f114c2458e8........0fb74c2456488bd8b8f07f00006623c8663bc8756a660f28c6e8........ffc8744cffc87433ffc8741cba15000000
     fabs 48895c2418f20f11442408574883ec400f57c9bfc0ff0000b9801f00008bd70f297424300f28f0f20f114c2458e8........0fb74c2456488bd8b8f07f00006623c8663bc875640f28c6e8........ffc87448ffc87430ffc8741aba15000000
     fabs 0f5405+007c3+003@ffffffffffffff7fffffffffffffff7f
@@ -253,6 +260,7 @@ priv const ROUTINES: str = """
     ldexp 488bc44889581048897020f20f114008574883ec408bda0f2970e8bec0ff0000b9801f00008bd6660f28f0e8........0fb74c2456488bf8b8f07f00006623c8663bc8754d660f28c6e8........85c07e2a83f8020f8eca00000083f803751c660f6ed38d4816
     ldexp 488bc44889581048897020f20f114008574883ec408bda0f2970e8bec0ff0000b9801f00008bd60f28f0e8........0fb74c2456488bf8b8f07f00006623c8663bc8754a0f28c6e8........85c07e2983f8020f8ec600000083f803751b660f6ed38d4816
     ldexp 48895c2410574883ec700f2974246066480f7ec04863fa0f28f048ba000000000000f07f440f294424404823c2483bc20f85a900000048b8000000000000100066480f7ec14803c148baffffffffffffff7f4885c20f847202000048b8000000000000f87fbac0ff00004823c8483bc8b9801f00007438e8........660f6edf0f28c6f20f5805........ba19000000
+    ldexpf 4883ec28f30f5ac0e8........f20f5ac04883c428c3+009>48895c2410574883ec700f2974246066480f7ec04863fa0f28f048ba000000000000f07f440f294424404823c2483bc20f85a900000048b8000000000000100066480f7ec14803c148baffffffffffffff7f4885c20f847202000048b8000000000000f87fbac0ff00004823c8483bc8b9801f00007438e8........660f6edf0f28c6f20f5805........ba19000000
     llabs 488bc148994833c2482bc2c3
     llabs 488bc148f7d8480f48c1c3
     log 4881ec98000000660f7f7424404833c0660f6fd8f20f10e0660f73d33466480f7ec0660ffb1d........660f6fd0f30fe6f3660f6fe8660f542d........660f2f2d........0f8434020000660fdb15........f20f5c25........660f2f35........0f849c010000
@@ -264,8 +272,13 @@ priv const ROUTINES: str = """
     log10 4881ec98000000660f7f7424404833c0660f6fd8f20f10e0660f73d33466480f7ec0660ffb1d........660f6fd0f30fe6f3660f6fe8660f542d........660f2f2d........0f8494020000660fdb15........f20f5c25........660f2f35........0f84f0010000
     log10 4883ec58660f7f742420833d........000f85f9020000660f28d8660f28e0660f73d33466480f7ec0660ffb1d........660f28e8660f542d........660f2f2d........0f8485020000660f28d0f30fe6f3660fdb15........f20f5c25........660f2f35........0f84e6010000
     log10 4883ec58660f7f742420833d........000f85e9020000660f28d8660f28e0660f73d33466480f7ec0660ffb1d........660f28e8660f542d........660f2f2d........0f8485020000660f28d0f30fe6f3660f57ed660f2fc50f862f020000660fdb15........f20f5c25........660f2f35........0f84d8010000
+    log10f 4883ec7833c0660f6fd8f30f10e0660f72d317660f7ec0660ffa1d........660f6fd00f5beb660f6fc80f540d........0f2f0d........0f8412020000660fdb15........f30f5c25........0f2f2d........0f8472010000
+    log10f 4883ec78833d........000f858f02000033c0660f6fd8f30f10e0660f72d317660f7ec0660f6fc80f540d........0f2f0d........0f8424020000660ffa1d........660f6fd00f5beb660fdb15........f30f5c25........0f2f2d........0f8475010000
+    log10f 833d........000f84........c5f97ec00fbaf01f3d0000807f0f83bc010000c5f057c9c5f82fc10f86840100008bc825ffff7f00c1e91783f9000f843701000083e97fc5f96ed9c5f85bebc5fa5c25........c5d85425........c5f82f25........0f8296000000
     log2 4883ec6848b9000000000000f07ff20f114424700f29742450488b5424700f28e8488bc24823c1483bc10f85a800000048b9ffffffffffff0f004885d17453c7442440010000000f57c048b80000000000000800480bd04533c0f20f11442438f20f116c2430c74424282100000044894424204c8bc241b901000000488d0d........ba1a000000
     log2 4883ec7848b9000000000000f07f0f297c24500f28f80f57c0f20f10c766480f7ec2488bc24823c1483bc10f858200000048b9ffffffffffff0f004885d17411488bca0f287c24504883c478e9........4885d27950c744244001000000488d0d........ba1a000000
+    log2f 83caffe9>f30f11442408534883ec208bda488d4c2440488d542430e8........0fbfc885c90f8449010000b800800000ffc9740fffc97514f30f10442430e94a01000066854424327509ebec66854424327417b901000000e8........f30f1005........e923010000f30f1005........f30f104c24300fb74424400f2fc17607f30f58c966ffc80f28d9f30f580d........98
+    log2f 8b05........83e0033c030f84........e9>660f7ec281fa0000803f75040f57c0c38d82000080ff3d0000007f72408d041285c075088d4801e9........81fa0000807f0f84b200000085d20f88ab0000003d000000ff0f83a0000000f30f5905........660f7ec281c2000080f48d8a0000cdc0
     malloc 40534883ec20488bd94883f9e0773c4885c9b801000000480f44d8eb15e8........85c07425488bcbe8........85c07419488b0d........4c8bc333d2ff15........4885c074d4eb0de8........c7000c00000033c04883c4205bc3
     malloc 48895c24084889742410574883ec20488bd94883f9e0777cbf010000004885c9480f45f9488b0d........4885c97520e8........b91e000000e8........b9ff000000e8........488b0d........4c8bc733d2ff15........488bf04885c0752c39
     memcmp 482bd14983f8087222f6c107741466908a013a0411752c48ffc149ffc8f6c10775ee4d8bc849c1e903751f4d85c0740f8a013a0411750c48ffc149ffc875f14833c0c31bc083d8ffc39049c1e9027437488b01483b0411755b488b4108483b44
