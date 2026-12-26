@@ -1030,6 +1030,33 @@ test "code that is only close to log2 keeps its number" {
     assert !std.text.contains(f.pseudo_c, "log2")
 }
 
+/// `frexp` of Visual C++ 14.44 as far as it is compared, without the addresses.
+priv const FREXP: str = "4883ec480f297424300f28f04c8bc24885d2751de800000000c70016000000e8000000000f57c00f287424304883c448c348ba000000000000f07f66480f7ef04823c2483bc2757b48b8000000000000100041c700ffffffff66480f7ef148baffffffffffffff7f4803c14885c20f844501000048b8000000000000f87f4823c8483bc80f842f010000bac0ff0000b9801f0000e8000000000f28de4889442420f20f581d00000000ba17000000"
+
+test "exponent, fraction, sign and next number that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44, as `FREXP` is. `nextafter` has the function it jumps to right after it.
+    let cases: [(str, str, str, str); 4] = [
+        ("frexp", FREXP, "double frexp(double _X, int* _Y);", "frexp(param_1, param_2)"),
+        ("modf", "48b9ffffffffffffff7f0f57d2f20f10d00f28d866490f7ed0498bc04823c148b90000000000004043483bc1722e48b9000000000000f07ff20f1102483bc17608f20f58db0f28c3c348b800000000000000804c23c066490f6ec0c348b9000000000000f03f483bc1731148b800000000000000804c23c04c8902c3498bc0b93300000048c1e8342ac8b80100000048d3e048f7d84923c066480f6ec8660f2ed9f20f110a7a1475120f57c0660f2fc37609f20f100500000000c3f20f5cd90f28c3c3", "double modf(double _X, double* _Y);", "modf(param_1, param_2)"),
+        ("copysign", "48b8ffffffffffffff7f0f57dbf20f10d848ba00000000000000800f28c166480f7ed94823c80f57c9f20f10c866480f7ec84823c2480bc866480f6ec1c3", "double copysign(double _Number, double _Sign);", "copysign(param_1, param_2)"),
+        ("nextafter", "e90000000048895c2408574883ec400f297424300f57dbf20f10d80f297c242066480f7edb0f28f90f28f0e8000000000fb7f86683f80275080f28c6e9bd0000000f28c7e8000000006683f8020f84a8000000660f2ef77a060f849c0000006683ff01750e488d43ff66480f6ec0e98b00000048b9000000000000f07f6685ff7526660f2ffe7614bb010000008d4b0fe80000000066480f6ec3eb62", "double nextafter(double _X, double _Y);", "nextafter(param_1, param_2)"),
+    ]
+    for (name, code, prototype, call) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to frexp keeps its number" {
+    // It reports another operation: mov edx, 0x18, not mov edx, 0x17
+    let f = calling("", std.text.replace(FREXP, "ba17000000", "ba18000000"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "frexp")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
