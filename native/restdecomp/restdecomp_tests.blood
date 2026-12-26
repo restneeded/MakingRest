@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 67] = [
+    let cases: [(str, str); 71] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -370,13 +370,17 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("dd4508", "fld qword ptr [ebp + 8]"),
         ("dd1c24", "fstp qword ptr [esp]"),
         ("dd0500210010", "fld qword ptr [0x10002100]"),
+        ("dc4508", "fadd qword ptr [ebp + 8]"),
+        ("dc642410", "fsub qword ptr [esp + 0x10]"),
+        ("dc0d00210010", "fmul qword ptr [0x10002100]"),
+        ("dc75f8", "fdiv qword ptr [ebp - 8]"),
     ]
     for c in cases { assert one_x86(c.0) == c.1 }
 }
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d94508", "ddd8", "d9c0", "67d94604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d94508", "ddd8", "d9c0", "d84508", "dc6d08", "dc7d08", "dc5508", "dcc1", "dec9", "67d94604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -2511,6 +2515,9 @@ test "references in a 32-bit x86 file are found, and numbers that look like one 
     assert refs_to(image, 0x2320)? == ""
     // fld [0x10002100]; fstp [0x10002100]; ret
     assert refs_to(coded_x86("dd0500210010 dd1d00210010 c3"), 0x2100)? == "1000 read Max\n1006 write Max\n"
+    // fadd [0x10002100]; fsub [0x10002100]; fmul [0x10002100]; fdiv [0x10002100]; ret
+    assert refs_to(coded_x86("dc0500210010 dc2500210010 dc0d00210010 dc3500210010 c3"), 0x2100)?
+        == "1000 read Max\n1006 read Max\n100c read Max\n1012 read Max\n"
     assert ran(image, ["xrefs", "Max"]).contains("\"text\":\"call 0x1000\"")
     assert ran(image, ["find", "hello"]).contains("\"text\":\"push 0x10002300\"")
     // Without the table, nothing tells the number from an address.
@@ -2966,9 +2973,37 @@ test "fld and fstp move the double argument and result of cos in a 32-bit x86 fi
     }
 }
 
-test "x87 arithmetic on a double before a call of cos in a 32-bit x86 file is refused" {
+test "arithmetic between two x87 registers before a call of cos in a 32-bit x86 file is refused" {
     // fld [esp + 4]; fadd st(0), st(0); sub esp, 8; fstp [esp]; call [0x10002210]; add esp, 8; ret
     assert ran(import_x86("dd442404 d8c0 83ec08 dd1c24 ff1510220010 83c408 c3", "msvcrt.dll", "cos"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: an instruction that is not named at rva 0x1004 is not supported"
+}
+
+test "x87 arithmetic on double parameters, locals and constants in a 32-bit x86 file is an expression, returned or passed to cos" {
+    let cases: [(str, str); 5] = [
+        // fld [esp + 4]; fadd [0x10002360]; fmul [esp + 12]; ret
+        ("dd442404 dc0560230010 dc4c240c c3", "double Max(double param_1, double param_2) {\n    return (param_1 + 2.0) * param_2;\n}\n"),
+        // The same with sub esp, 8; fstp [esp]; call [0x10002210]; add esp, 8 before the ret.
+        ("dd442404 dc0560230010 dc4c240c 83ec08 dd1c24 ff1510220010 83c408 c3",
+            "double cos(double _X);\n\ndouble Max(double param_1, double param_2) {\n    double call_1 = cos((param_1 + 2.0) * param_2);\n    return call_1;\n}\n"),
+        // sub esp, 8; fld [0x10002360]; fsub [esp + 12]; fstp [esp]; fld [esp + 20]; fdiv [esp]; fsub [esp]; add esp, 8; ret
+        ("83ec08 dd0560230010 dc64240c dd1c24 dd442414 dc3424 dc2424 83c408 c3",
+            "double Max(double param_1, double param_2) {\n    return param_2 / (2.0 - param_1) - (2.0 - param_1);\n}\n"),
+        // fld [esp + 4]; fdiv [0x10002360]; fdiv [esp + 4]; ret
+        ("dd442404 dc3560230010 dc742404 c3", "double Max(double param_1) {\n    return param_1 / 2.0 / param_1;\n}\n"),
+        // fld [esp + 4]; fadd [0x10002360]; mov ecx, [esp + 12]; fstp [ecx]; xor eax, eax; ret
+        ("dd442404 dc0560230010 8b4c240c dd19 33c0 c3", "int Max(double param_1, double* param_2) {\n    *param_2 = param_1 + 2.0;\n    return 0;\n}\n"),
+    ]
+    for c in cases {
+        let image: Vec<u8> = import_x86(c.0, "msvcrt.dll", "cos")
+        put_words(mut image, 0x2360, [0, 0x4000_0000])
+        assert image_c_x86(image)? == c.1
+    }
+}
+
+test "an x87 operation on a double in a 32-bit x86 file that is not supported is refused" {
+    // fld [esp + 4]; fsqrt; ret
+    assert ran(coded_x86("dd442404 d9fa c3"), ["function", "Max"])
         == "no pseudocode for this 32-bit x86 function: an instruction that is not named at rva 0x1004 is not supported"
 }
 

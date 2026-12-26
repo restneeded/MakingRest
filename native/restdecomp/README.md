@@ -182,7 +182,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
 
 ## Known limits
 
-- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld` and `fstp` of a `double` in memory in 32-bit code. MakingRest fills those in from
+- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld`, `fstp`, `fadd`, `fsub`, `fmul` and `fdiv` of a `double` in memory in 32-bit code. MakingRest fills those in from
   Capstone. They were 18 of 288,000 instructions in the five binaries checked.
 - Only `exports`, `imports`, `strings`, `functions`, `function`, `find`, `xrefs`, `locate`, `disasm` and `graph` with
   `callees` read 32-bit x86 binaries. Every other command refuses them. A graph there has only direct
@@ -212,15 +212,17 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   still there returns that type, also when its source returned only the low half, which is the same code. Code can also use `eax` or `edx` alone, as `(int)call_1` or
   `(int)(call_1 >> 32)`, but a return is refused when `edx` can be part of a 64-bit result that is not whole.
   A C runtime import can also take and return a `double`, as `cos` and `pow` do. An argument of that type takes two stack slots, and has to be
-  two parameters in a row that are passed on as they are, an earlier result, or a constant. The parameters are then one `double param_1`, and the number of a parameter
-  is still that of its first slot, so the next one is `param_3`. A constant is one that `fld` reads from
+  two parameters in a row that are passed on as they are, an earlier result, a constant, or computed from these. The parameters are then one `double param_1`, and the
+  next one is `param_2`, although it is in the third slot. A constant is one that `fld` reads from
   read-only data of the file, as in `pow(param_1, 2.0)`. One in writable or executable data, or that the loader changes, is refused, and so is an infinity or a NaN,
-  one that is returned or stored through a pointer, and one whose halves are numbers in the code. Anything else as such an argument is refused too, and so is a
+  one that is returned or stored through a pointer as it is, and one whose halves are numbers in the code. Anything else as such an argument is refused too, and so is a
   parameter that is also used as a number. The result is in `ST(0)`, and is a `double call_1` that the function can return from there. `fld` and `fstp` move
   a `double` between `ST(0)` and the function's own stack, also to pass it on, and `fld` reads a `double` parameter. `fstp` through a pointer
-  parameter is `*param_1 = call_1`. A `double` on the stack can also be copied as its two halves, but any other use of a half is refused. So is
+  parameter is `*param_1 = call_1`. `fadd`, `fsub`, `fmul` and `fdiv` of `ST(0)` by a `double` that `fld` could read are the C for that, as in `(param_1 + 2.0) * param_2`,
+  in the order of the code and never simplified. x87 registers can be more precise than a `double`, so the last bits of the
+  C can differ where the code stores no value in between. The forms between two registers, and `fsubr` and `fdivr`, which swap the operands, are refused. A `double` on the stack can also be copied as its two halves, but any other use of a half is refused. So is
   a `double` that is read through a pointer, is stored in a parameter, or differs between two paths, and more than one
-  value on the x87 stack. The other x87 instructions have no name here, so code that computes with a `double`, uses a `float` or drops a result is refused.
+  value on the x87 stack. The other x87 instructions have no name here, so code that computes in any other way with a `double`, compares one, uses a `float` or drops a result is refused.
   So is a call while a value is in `ST(0)`, a branch or loop that leaves it on one path only, and a number in `eax` at the return.
   A direct call of a function in the file that takes or returns a `double` is refused too. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
   it: code that uses it is refused, and a function that returns right then returns nothing either. An address of a

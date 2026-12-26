@@ -5,8 +5,8 @@
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
 /// from it, and an argument of 8 bytes is made from the two numbers on the stack. A `double` of an import of the
 /// C runtime is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or stored through a
-/// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. One that `fld` reads from read-only data
-/// is a literal, and only an argument. A call through the slot of such an import counts as direct. A branch on a
+/// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fmul` and `fdiv` compute with it and
+/// another one in memory. One that is read from read-only data is a literal, and only an argument or in such an expression. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
@@ -177,7 +177,7 @@ priv struct Machine {
     params: Vec<str>
     /// What each of them points to.
     pointees: Vec<Pointee>
-    /// By the first of its two parameters, the call or `fld` that last used a `double`.
+    /// By the first of its two parameters, the call or x87 instruction that last used a `double`.
     doubles: Map<u64, u64>
     /// The `double` in `ST(0)`, the only x87 register in use, as its index in `exprs`, or `NONE`.
     top: u64
@@ -550,19 +550,39 @@ priv fn Machine.constant(mut m: Machine, image: view Image, rva: u64) -> u64 fai
     m.exprs.len() - 1
 }
 
-/// `fld` of the `double` at `at`: a parameter, one that was stored on the stack, or a constant.
-priv fn Machine.push_real(mut m: Machine, image: view Image, at: Mem) fails { BadImage } {
-    if m.top != NONE { fail m.refuse("more than one value on the x87 stack") }
+/// The `double` at `at`, as its index in `exprs`: a parameter, one that was stored on the stack, or a constant.
+priv fn Machine.real_at(mut m: Machine, image: view Image, at: Mem) -> u64 fails { BadImage } {
     let (n, _): (u64, i64) = m.pointer(at)?
     if n != NONE { fail m.refuse("a `double` read through a pointer") }
-    if slot_x86(image, at) is .Some(rva) { m.top = m.constant(image, rva)?; return }
+    if slot_x86(image, at) is .Some(rva) { return m.constant(image, rva)? }
     let (first, second): (Mem, Mem) = (at, at)
     first.size = 4
     second.size = 4
     second.disp += 4
     let low: Held = m.read(.Mem(first))?
     let high: Held = m.read(.Mem(second))?
-    m.top = m.real(low, high, "a load of a `double` that was not stored as one")?
+    m.real(low, high, "a load of a `double` that was not stored as one")?
+}
+
+/// `fld` of the `double` at `at`.
+priv fn Machine.push_real(mut m: Machine, image: view Image, at: Mem) fails { BadImage } {
+    if m.top != NONE { fail m.refuse("more than one value on the x87 stack") }
+    m.top = m.real_at(image, at)?
+}
+
+/// `fadd`, `fsub`, `fmul` or `fdiv` of `ST(0)` by the `double` at `at`. Each rounds, so the C has all of them, in
+/// the order and with the operands of the code, also when both are constants.
+priv fn Machine.compute(mut m: Machine, image: view Image, name: str, at: Mem) fails { BadImage } {
+    if m.top == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
+    let x: Held = .Value(m.top)
+    let y: Held = .Value(m.real_at(image, at)?)
+    let held: Held = match name {
+        "fadd" => m.value("${m.c(x, SUM)?} + ${m.c(y, PRODUCT)?}", SUM)?,
+        "fsub" => m.value("${m.c(x, SUM)?} - ${m.c(y, PRODUCT)?}", SUM)?,
+        "fmul" => m.value("${m.c(x, PRODUCT)?} * ${m.c(y, ATOM)?}", PRODUCT)?,
+        _ => m.value("${m.c(x, PRODUCT)?} / ${m.c(y, ATOM)?}", PRODUCT)?,
+    }
+    if held is .Value(value) { m.top = value }
 }
 
 /// `fstp` to the `double` at `at`: a slot of the function itself, or what a parameter points to.
@@ -607,7 +627,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
     }
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
-    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp"
+    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv"
     if !keeps { m.flags = .Other }
     if clears { return m.write(i.a, .Number(0))? }
     match i.name {
@@ -644,6 +664,10 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
         "fld" | "fstp" => {
             let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
             if i.name == "fld" { m.push_real(image, at)? } else { m.pop_real(at)? }
+        },
+        "fadd" | "fsub" | "fmul" | "fdiv" => {
+            let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
+            m.compute(image, i.name, at)?
         },
         "leave" => {
             m.regs[ESP] = m.regs[5]
@@ -994,6 +1018,40 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
     if callee.narrow != 0 { if held is .Value(value) { m.regs[EAX] = .Narrow { value, size: callee.narrow, signed: callee.signed } } }
 }
 
+/// The number in C of the parameter that starts at the `n`th 4 bytes: a `double` before it has 8, and counts once.
+priv fn Machine.place(m: Machine, n: u64) -> u64 {
+    let before: u64 = 0
+    for k in 1..n { if m.doubles.contains(k) { before += 1 } }
+    n - before
+}
+
+/// `text` with the numbers of the parameters in C. Until the end each has that of its first 4 bytes, since only then
+/// every `double` is known.
+priv fn Machine.placed(m: Machine, text: str) -> str {
+    let out: str = ""
+    let rest: str = text.clone()
+    while rest.len() > 0 {
+        let at: u64 = std.text.find(rest, "param_") ?? break
+        let end: u64 = at + 6
+        // Another name can end in this.
+        let whole: bool = at == 0 || !is_word(std.bytes.of_str(rest)[at - 1])
+        let n: u64 = 0
+        while end < rest.len() {
+            let c: u8 = std.bytes.of_str(rest)[end]
+            if c < 0x30 || c > 0x39 || n > m.params.len() { break }
+            n = n * 10 + (c - 0x30).to_u64()
+            end += 1
+        }
+        if whole && n >= 1 && n <= m.params.len() { out.push("${rest[..at]}param_${m.place(n)}") } else { out.push(rest[..end]) }
+        rest = rest[end..].clone()
+    }
+    out.push(rest)
+    out
+}
+
+/// Whether `c` can be in a name in C.
+priv fn is_word(c: u8) -> bool { c == '_' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+
 /// The parameters of the function in C. One that is not read, but is before one that is, is an int.
 priv fn Machine.parameters(m: Machine) -> str {
     if m.params.len() == 0 { return "void" }
@@ -1002,7 +1060,7 @@ priv fn Machine.parameters(m: Machine) -> str {
         // The second half of a `double`.
         if m.doubles.contains(k) { continue }
         if k > 0 { out.push(", ") }
-        if m.doubles.contains(k + 1) { out.push("double param_${k + 1}"); continue }
+        if m.doubles.contains(k + 1) { out.push("double param_${m.place(k + 1)}"); continue }
         let to: view Pointee = m.pointees[k]
         if to.parts.len() != 0 {
             // What is right at the address gives the type. Offsets alone do not tell what it points to.
@@ -1012,7 +1070,7 @@ priv fn Machine.parameters(m: Machine) -> str {
         } else {
             out.push(if m.params[k] == "" { "int" } else { m.params[k].clone() })
         }
-        out.push(" param_${k + 1}")
+        out.push(" param_${m.place(k + 1)}")
     }
     out
 }
@@ -1515,7 +1573,7 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     let names: str = ""
     for k in 1..used.len() { if used[k] { names.push("    int var_$k;\n") } }
     if names.len() > 0 { names.push("\n") }
-    "$before${if kind == "" { "void" } else { kind }} $name(${m.parameters()}) {\n$names${std.text.replace(body, "#param_", "param_")}}\n"
+    "$before${if kind == "" { "void" } else { kind }} $name(${m.parameters()}) {\n$names${m.placed(std.text.replace(body, "#param_", "param_"))}}\n"
 }
 
 priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns: [Insn], span: Span) -> Cfg {
