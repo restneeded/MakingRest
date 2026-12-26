@@ -1111,6 +1111,33 @@ test "code that is only close to sqrtf keeps its number" {
     assert !std.text.contains(f.pseudo_c, "sqrtf")
 }
 
+/// `sinf` of Visual C++ 14.44 as far as it is compared, without the addresses.
+priv const SINF: str = "833d00000000000f8400000000c5f97ec00fbaf01f3d0000807f0f8328030000c5fa5ae8c4c1f97ee9490fbaf13f3ddb0f493f0f8f870000003d0000003c7d403d000000397d19"
+
+test "float sine, cosine, tangent and arctangent that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44, as `SINF` is. `atan2f` has the function it goes to without FMA3 right after it.
+    let cases: [(str, str, str, str); 4] = [
+        ("sinf", SINF, "float sinf(float _X);", "sinf(param_1)"),
+        ("cosf", "833d00000000000f84000000004883ec68c5f97ec00fbaf01f3d0000807f0f83f1010000c5fa5ae8c4c1f97ee9490fbaf13f3ddb0f493f0f8fa30000003d0000003c7d3c3d000000397d15", "float cosf(float _X);", "cosf(param_1)"),
+        ("tanf", "833d00000000000f8400000000c5f97ec00fbaf01f3d0000807f0f83b5020000c5fa5ae8c4c1f97ee9490fbaf13f3ddb0f493f7f7a3d000000397d2e3d000000327d11", "float tanf(float _X);", "tanf(param_1)"),
+        ("atan2f", "8b050000000083e0033c030f8400000000e90000000048895c240848896c2410488974241848897c24204154415641574883ec400f2974243049bcffffffffffffff7f0f297c24200f57f60f57ff49bf000000000000f07ff30f5af9f30f5af00f28d766480f7ed70f28d666480f7ed3488bc748c1e834488bf348c1ee3425ff070000", "float atan2f(float _Y, float _X);", "atan2f(param_1, param_2)"),
+    ]
+    for (name, code, prototype, call) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to sinf keeps its number" {
+    // bts r9, 0x3f where sinf has btr r9, 0x3f
+    let f = calling("", std.text.replace(SINF, "490fbaf13f", "490fbae93f"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "sinf")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
