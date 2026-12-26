@@ -1,4 +1,4 @@
-/// Memory and string routines of the C runtime that are linked into a file, known by their first bytes.
+/// Memory, string and heap routines of the C runtime that are linked into a file, known by their first bytes.
 namespace restdecomp
 
 /// A name and how its code starts, from the x64 libraries of Visual C++ 2010, 2013 and 14.44. `..`
@@ -8,7 +8,16 @@ namespace restdecomp
 /// The `memcpy` entries are all of a function around `__movsb`, as programs without a C runtime have
 /// it, from /O2 and /O1. It only copies forward. The library's own `rep movsb` and `rep stosb` helpers
 /// do not set a result, so they are not listed.
+///
+/// The heap entries are `malloc` and the others of 2010 and 2013, which are the same code, and
+/// `_malloc_base` and the others of 14.44, to which its `malloc` only jumps.
 priv const ROUTINES: str = """
+    calloc 40534883ec204c8bc2488bd94885c9740e33d2488d42e048f7f3493bc07243490fafd8b8010000004885db480f44d8eb15e8........85c07428488bcbe8........85c0741c488b0d........4c8bc3ba08000000ff15........4885c074d1eb0de8........c7000c00000033c04883c4205bc3
+    calloc 40534883ec2083642440004c8d442440e8........488bd84885c0751b394424407415e8........4885c0740be8........8b4c24408908488bc34883c4205bc3
+    free 4885c97436534883ec204c8bc133d2488b0d........ff15........85c07516ff15........8bc8e8........8bd8e8........89184883c4205bc3
+    free 4885c97437534883ec204c8bc1488b0d........33d2ff15........85c07517e8........488bd8ff15........8bc8e8........89034883c4205bc3
+    malloc 40534883ec20488bd94883f9e0773c4885c9b801000000480f44d8eb15e8........85c07425488bcbe8........85c07419488b0d........4c8bc333d2ff15........4885c074d4eb0de8........c7000c00000033c04883c4205bc3
+    malloc 48895c24084889742410574883ec20488bd94883f9e0777cbf010000004885c9480f45f9488b0d........4885c97520e8........b91e000000e8........b9ff000000e8........488b0d........4c8bc733d2ff15........488bf04885c0752c39
     memcmp 482bd14983f8087222f6c107741466908a013a0411752c48ffc149ffc8f6c10775ee4d8bc849c1e903751f4d85c0740f8a013a0411750c48ffc149ffc875f14833c0c31bc083d8ffc39049c1e9027437488b01483b0411755b488b4108483b44
     memcmp 482bd14983f8087222f6c107741466908a013a040a752c48ffc149ffc8f6c10775ee4d8bc849c1e903751f4d85c0740f8a013a040a750c48ffc149ffc875f14833c0c31bc083d8ffc39049c1e9027437488b01483b040a755b488b4108483b44
     memcpy 488974240848897c2410488bc1488bf9498bc8488bf2f3a4488b742408488b7c2410c3
@@ -19,6 +28,8 @@ priv const ROUTINES: str = """
     memset 488bc14c8bc94c8d15........0fb6d249bb01010101010101014c0fafda66490f6ec34983f80f0f87830000000f1f004903c8478b8c82........4d03ca41ffe14c8959f1448959f966448959fd448859ffc34c8959f2448959fa66448959fe
     memset 488bc14983f80872530fb6d249b90101010101010101490fafd14983f840721e48f7d983e10774064c2bc14889104803c84d8bc84983e03f49c1e90675394d8bc84983e00749c1e903741166666690904889114883c10849ffc975f44d85c074
     memset 4c8bd90fb6d24983f8100f825c0100000fba25........01730e57488bf98bc2498bc8f3aa5feb6d49b90101010101010101490fafd10fba25........020f829c0000004983f840721e48f7d983e10774064c2bc14989134903cb4d8bc84983
+    realloc 48895c24084889742410574883ec20488bda488bf94885c9750a488bcae8........eb6a4885d27507e8........eb5c4883fae07743488b0d........b8010000004885db480f44d84c8bc733d24c8bcbff15........488bf04885c0756f3905
+    realloc 48895c2408574883ec20488bda488bf94885c9750a488bcae8........eb1f4885db7507e8........eb114883fbe0762de8........c7000c00000033c0488b5c24304883c4205fc3e8........85c074df488bcbe8........85c074d3488b0d........4c8bcb4c8bc733d2ff15........4885c074d1ebc4
     strcmp 482bd14c8bcaf6c107741b8a01428a14093ac2755648ffc184c0745748f7c10700000075e69049bb00010101010101814a8d14096681e2ff0f6681faf80f77cb488b014a8b1409483bc275bf49bafffefefefefefe7e4c03d24883f0ff4883c10849
     strcmp 482bd1f6c10774140fb6013a040a754f48ffc184c07445f6c10775ec49bb808080808080808049bafffefefefefefefe678d040a25ff0f00003df80f000077c8488b01483b040a75bf4e8d0c1048f7d04883c1084923c14985c374d433c0c3481bc0
     strcmp 482bd1f6c10774140fb6013a0411754f48ffc184c07445f6c10775ec49bb808080808080808049bafffefefefefefefe678d041125ff0f00003df80f000077c8488b01483b041175bf4d8d0c0248f7d04883c1084923c14985c374d433c0c3481bc0
@@ -30,9 +41,14 @@ priv const ROUTINES: str = """
     strncmp 4d85c07475482bd14c8bca49bb0001010101010181f6c107741f8a01428a140948ffc13ac2755749ffc8744e84c0744a48f7c10700000075e14a8d14096681e2ff0f6681faf80f77d1488b014a8b1409483bc275c54883c1084983e80849bafffefe
     """
 
-/// The name in `ROUTINES` whose code starts at `rva`.
+/// The name in `ROUTINES` whose code starts at `rva`, or where the jump at `rva` goes.
 pub fn runtime_name(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str> {
-    let code = code_at(bytes, pe, rva, 128)?
+    let first = code_at(bytes, pe, rva, 16)?
+    let start: u64 = match decode(bytes[..first.end], first.start, rva).flow {
+        .Jump { target } => target,
+        _ => rva,
+    }
+    let code = code_at(bytes, pe, start, 128)?
     let table: [u8] = std.bytes.of_str(ROUTINES)
     let at: u64 = 0
     while at < table.len() {

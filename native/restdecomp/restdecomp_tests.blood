@@ -367,6 +367,35 @@ test "code that is only close to a string routine keeps its number" {
     assert !std.text.contains(f.pseudo_c, "str")
 }
 
+/// `_malloc_base` of Visual C++ 14.44, without the addresses.
+priv const MALLOC: str = "40534883ec20488bd94883f9e0773c4885c9b801000000480f44d8eb15e80000000085c07425488bcbe80000000085c07419488b0d000000004c8bc333d2ff15000000004885c074d4eb0de800000000c7000c00000033c04883c4205bc3"
+
+test "heap routines that are linked in have their names and prototypes" {
+    // Of Visual C++ 2010, from a program, and of 14.44, where `malloc` is a jump to `_malloc_base`.
+    let cases: [(str, str, str, str); 4] = [
+        ("malloc(param_1)", "48895c24084889742410574883ec20488bd94883f9e0777cbf010000004885c9480f45f9488b0d653401004885c97520e8134a0000b91e000000e8a9470000b9ff000000e8ef430000488b0d403401004c8bc733d2ff15a5db0000488bf04885c0752c39", MALLOC, "void* malloc(size_t _Size);"),
+        ("calloc(param_1, param_2)", "40534883ec2083642440004c8d442440e8fb350000488bd84885c0751b394424407415e8ec2700004885c0740be8e22700008b4c24408908488bc34883c4205bc3", "40534883ec204c8bc2488bd94885c9740e33d2488d42e048f7f3493bc07243490fafd8b8010000004885db480f44d8eb15e80000000085c07428488bcbe80000000085c0741c488b0d000000004c8bc3ba08000000ff15000000004885c074d1eb0de800000000c7000c00000033c04883c4205bc3", "void* calloc(size_t _Count, size_t _Size);"),
+        ("realloc(param_1, param_2)", "48895c24084889742410574883ec20488bda488bf94885c9750a488bcae8564dffffeb6a4885d27507e8724affffeb5c4883fae07743488b0dcb810000b8010000004885db480f44d84c8bc733d24c8bcbff15a92a0000488bf04885c0756f3905", "48895c2408574883ec20488bda488bf94885c9750a488bcae800000000eb1f4885db7507e800000000eb114883fbe0762de800000000c7000c00000033c0488b5c24304883c4205fc3e80000000085c074df488bcbe80000000085c074d3488b0d000000004c8bcb4c8bc733d2ff15000000004885c074d1ebc4", "void* realloc(void* _Block, size_t _Size);"),
+        ("free(param_1)", "4885c97437534883ec204c8bc1488b0d5437010033d2ff15b4de000085c07517e82f280000488bd8ff1552de00008bc8e8d727000089034883c4205bc3", "4885c97436534883ec204c8bc133d2488b0d00000000ff150000000085c07516ff15000000008bc8e8000000008bd8e80000000089184883c4205bc3", "void free(void* _Block);"),
+    ]
+    for (call, old, base, prototype) in cases {
+        for code in [old.clone(), "e90b000000 cccccccccccccccccccccc $base"] {
+            let f = calling("", code)?
+            assert f.callees == [0x1200] && f.calls.len() == 1 && !f.calls[0].is_import
+            assert call.starts_with("${f.calls[0].name}(")
+            assert f.pseudo_c.starts_with(prototype)
+            assert std.text.contains(f.pseudo_c, call)
+        }
+    }
+}
+
+test "code that is only close to a heap routine keeps its number" {
+    // malloc that sets errno to EINVAL instead of ENOMEM
+    let f = calling("", "e90b000000 cccccccccccccccccccccc ${std.text.replace(MALLOC, "c7000c", "c70016")}")?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "alloc")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
