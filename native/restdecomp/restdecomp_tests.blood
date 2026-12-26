@@ -1219,6 +1219,33 @@ test "code that is only close to ldexpf keeps its number" {
     assert !std.text.contains(f.pseudo_c, "ldexp")
 }
 
+/// `copysignf` of Visual C++ 14.44.
+priv const COPYSIGNF: str = "660f7ec1660f7ec80fbaf11f25000000800bc8660f6ec1c3"
+
+test "float exponent, fraction, sign and next number that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44, as `COPYSIGNF` is. `frexpf` and `nextafterf` have the function they go to right after them.
+    let cases: [(str, str, str, str); 4] = [
+        ("frexpf", "4883ec28f30f5ac0e809000000f20f5ac04883c428c34883ec480f297424300f28f04c8bc24885d2751de800000000c70016000000e8000000000f57c00f287424304883c448c348ba000000000000f07f66480f7ef04823c2483bc2757b48b8000000000000100041c700ffffffff66480f7ef148baffffffffffffff7f4803c14885c20f844501000048b8000000000000f87f4823c8483bc80f842f010000bac0ff0000b9801f0000e8000000000f28de4889442420f20f581d00000000ba17000000", "float frexpf(float _X, int* _Y);", "frexpf(param_1, param_2)"),
+        ("modff", "0f28d066410f7ed0418bc0c1e817440fb6c84183f97f730b4181e000000080448902c3b996000000443bc97335412bc9b8ffffffffd3e04123c0660f6ec80f2ed1f30f110a7a1375110f57c00f2fc27609f30f100500000000c3f30f5cd10f28c2c3418bc0f30f11120fbaf01f3d0000807f7608f30f58d20f28c2c34181e00000008066410f6ec0c3", "float modff(float _X, float* _Y);", "modff(param_1, param_2)"),
+        ("copysignf", COPYSIGNF, "float copysignf(float _Number, float _Sign);", "copysignf(param_1, param_2)"),
+        ("nextafterf", "f30f5ac9e90000000048895c2408574883ec400f297424300f28f10f297c24200f28f8660f7efbe8000000000fb7f86683f80275080f28c7e9b30000000f28c6e8000000006683f8020f849a0000000f57c0f30f5ac7660f2ec67a060f84870000006683ff0175098d43ff660f6ec0eb7f6685ff7520660f2ff07613bb010000008d4b0fe800000000660f6ec3eb61bb01000080eb3b", "float nextafterf(float _X, float _Y);", "nextafterf(param_1, param_2)"),
+    ]
+    for (name, code, prototype, call) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to copysignf keeps its number" {
+    // It flips the sign of the first number: btc ecx, 0x1f, not btr ecx, 0x1f
+    let f = calling("", std.text.replace(COPYSIGNF, "0fbaf11f", "0fbaf91f"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "copysign")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
