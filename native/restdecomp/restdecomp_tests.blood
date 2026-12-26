@@ -1084,6 +1084,33 @@ test "code that is only close to fmax keeps its number" {
     assert !std.text.contains(f.pseudo_c, "fmax")
 }
 
+/// `sqrtf` of Visual C++ 14.44, without the addresses.
+priv const SQRTF: str = "4883ec580f28d00f57c0f30f10c2660f7ec28bc2250000807f3d0000807f755ef7c2ffff7f00740b8bca4883c458e90000000085d27947c744244001000000488d0d00000000ba050000000f57c0f30f1144243841b80000c0fff30f11542430c744242821000000448d4afcc744242008000000e8000000004883c458c3f7c2ffffff7f0f95c10fbae21f0f92c084c875a5f30f51c04883c458c3"
+
+test "float square root, power, remainder and hypotenuse that are linked in have their names and prototypes" {
+    // Of Visual C++ 14.44, as `SQRTF` is.
+    let cases: [(str, str, str, str); 4] = [
+        ("sqrtf", SQRTF, "float sqrtf(float _X);", "sqrtf(param_1)"),
+        ("powf", "4883ec68660f7f742420660f7f7c2430833d00000000000f8599070000660f62c8660fefed660f7ec8660f7ec1448bc90fbaf01f0fbaf11f3d0000807f0f831d0400003d0000803f0f8ec204000081f90000807f0f83260300000f5ac14181f90000883f0f8c46010000", "float powf(float _X, float _Y);", "powf(param_1, param_2)"),
+        ("fmodf", "f30f114424084883ec680f57d20f28e948b8ffffffffffffff7f0f28c8f30f5ad166490f7ed00f57d2f30f5ad5498bc84d8bc848c1e9344c23c881e1ff07000066490f7ed3498bd34d8bd348c1ea344c23d081e2ff07000083f9010f8c5202000081f9fe0700000f8f4e0200008d42ff3dfd0700000f87380200004d3bca751b48b800000000000000804c23c066490f6ec0660f5ac04883c468c366490f6ed166490f6eda731b0f57c00f2fc176070f5715000000000f57c0f20f5ac24883c468c3", "float fmodf(float _X, float _Y);", "fmodf(param_1, param_2)"),
+        ("hypotf", "4883ec780f2974246048b8ffffffffffffff7f0f297c24500f28e00f57ff0f57f60f28e949b9ffffffffffff0f00f30f5afcf30f5af50f28d70f28c666490f7ed04c23c066480f7ec24823d0498bc0488bca48c1e83448c1e934483dff0700000f84880000004881f9ff0700000f8489000000f20f59f6f20f59fff20f58f7f20f51c6660f2f0500000000764ec744244002000000488d0d00000000f30f116c2438ba18000000", "float hypotf(float _X, float _Y);", "hypotf(param_1, param_2)"),
+    ]
+    for (name, code, prototype, call) in cases {
+        let f = calling("", code)?
+        assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+        assert f.calls.len() == 1 && !f.calls[0].is_import
+        assert f.pseudo_c.starts_with(prototype)
+        assert std.text.contains(f.pseudo_c, call)
+    }
+}
+
+test "code that is only close to sqrtf keeps its number" {
+    // addss xmm0, xmm0 where sqrtf has sqrtss xmm0, xmm0
+    let f = calling("", std.text.replace(SQRTF, "f30f51c0", "f30f58c0"))?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "sqrtf")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
