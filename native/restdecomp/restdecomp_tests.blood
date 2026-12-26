@@ -3107,6 +3107,44 @@ test "a branch on whether an x87 comparison in a 32-bit x86 file is unordered is
     }
 }
 
+test "an x87 comparison of a float and a double in a 32-bit x86 file is refused" {
+    // fld dword ptr [esp + 4]; fcomp qword ptr [esp + 8]; fnstsw ax; sahf; ret, and with the two sizes the other way round
+    for code in ["d9442404 dc5c2408 dfe0 9e c3", "dd442404 d85c240c dfe0 9e c3"] {
+        assert ran(coded_x86(code), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: a comparison of a `float` and a `double` at rva 0x1004 is not supported"
+    }
+}
+
+test "a float passed, returned or computed with as a double in a 32-bit x86 file is cast" {
+    // fld dword ptr [esp + 4]; sub esp, 8; fstp qword ptr [esp]; call [0x10002210]; add esp, 8; ret
+    assert import_c_x86("d9442404 83ec08 dd1c24 ff1510220010 83c408 c3", "msvcrt.dll", "cos")?
+        == "double cos(double _X);\n\ndouble Max(float param_1) {\n    double call_1 = cos((double)param_1);\n    return call_1;\n}\n"
+    // push [esp + 4]; call [0x10002210]; add esp, 4; sub esp, 8; fstp qword ptr [esp]; fld qword ptr [esp]; add esp, 8; ret
+    assert import_c_x86("ff742404 ff1510220010 83c404 83ec08 dd1c24 dd0424 83c408 c3", "msvcrt.dll", "cosf")?
+        == "float cosf(float _X);\n\ndouble Max(float param_1) {\n    float call_1 = cosf(param_1);\n    return (double)call_1;\n}\n"
+    let cases: [(str, str); 3] = [
+        // fld qword ptr [esp + 4]; fsub dword ptr [esp + 12]; ret
+        ("dd442404 d864240c c3", "double Max(double param_1, float param_2) {\n    return param_1 - (double)param_2;\n}\n"),
+        // fld dword ptr [esp + 4]; fadd dword ptr [esp + 8]; fmul qword ptr [esp + 12]; ret, where nothing rounds the sum to a float
+        ("d9442404 d8442408 dc4c240c c3",
+            "double Max(float param_1, float param_2, double param_3) {\n    return ((double)param_1 + (double)param_2) * param_3;\n}\n"),
+        // push ecx; fld dword ptr [esp + 8]; fadd dword ptr [esp + 12]; fstp dword ptr [esp]; fld dword ptr [esp];
+        // fmul qword ptr [esp + 16]; add esp, 4; ret, where the store does
+        ("51 d9442408 d844240c d91c24 d90424 dc4c2410 83c404 c3",
+            "double Max(float param_1, float param_2, double param_3) {\n    return (double)(param_1 + param_2) * param_3;\n}\n"),
+    ]
+    for c in cases { assert c_x86(c.0)? == c.1 }
+}
+
+test "a double stored as a float in a 32-bit x86 file is cast" {
+    // fld qword ptr [esp + 4]; mov ecx, [esp + 12]; fstp dword ptr [ecx]; ret
+    assert c_x86("dd442404 8b4c240c d919 c3")?
+        == "void Max(double param_1, float* param_2) {\n    *param_2 = (float)param_1;\n}\n"
+    // push ecx; fld qword ptr [esp + 8]; fadd qword ptr [esp + 16]; fstp dword ptr [esp]; fld dword ptr [esp]; add esp, 4; ret
+    assert c_x86("51 dd442408 dc442410 d91c24 d90424 83c404 c3")?
+        == "float Max(double param_1, double param_2) {\n    return (float)(param_1 + param_2);\n}\n"
+}
+
 test "a double read and written at fixed offsets from a pointer parameter in a 32-bit x86 file has its type and byte offsets" {
     // mov eax, [esp + 4]; fld [eax + 8]; fstp [eax + 16]; fld [eax + 16]; ret
     assert c_x86("8b442404 dd4008 dd5810 dd4010 c3")?

@@ -226,7 +226,10 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   A C runtime import can take and return a `float` too, as `cosf` does. An argument of that type takes one stack slot, and has to be a parameter that
   is passed on as it is, which is then a `float param_1`, an earlier result, a constant, or computed from these. A constant is read from read-only data under the same rules as a `double`, as in `powf(param_1, 2.0f)`. `fld` and `fstp` move a `float` between `ST(0)` and the function's own stack, and `fld` reads
   a `float` parameter. `fadd`, `fsub`, `fmul` and `fdiv` of `ST(0)` by a `float` that `fld` could read are the C for that, as in `(param_1 + param_2) * param_1`, with the
-  same limits and the same difference in the last bits as for a `double`. `fld` and `fstp` through a pointer parameter are as for a `double`, with a `float var_1` and `*param_1 = 2.0f`. Arithmetic right through a pointer, and a conversion to or from a `double` are refused.
+  same limits and the same difference in the last bits as for a `double`. `fld` and `fstp` through a pointer parameter are as for a `double`, with a `float var_1` and `*param_1 = 2.0f`. Arithmetic right through a pointer is refused.
+  `fstp` of a `float` to a `double` is a cast, as in `cos((double)param_1)`, and so is one of a `double` to a `float`, as in `*param_2 = (float)param_1`. Arithmetic on one of each casts
+  the `float`, as in `(double)param_1 + param_2`. The x87 stack does not round a computed `float` before it is stored as one, so as a `double` it is `(double)param_1 + (double)param_2`,
+  and only `(double)(param_1 + param_2)` when it was. A comparison of a `float` with a `double` is refused.
   So is a call while a value is in `ST(0)`, a branch or loop that leaves it on one path only, and a number in `eax` at the return that is not a pointer the code reads or writes through.
   `fcomp` of `ST(0)` with a `double` or `float` of the same type that `fld` could read, then `fnstsw ax`, `sahf` and a branch, is the condition of an `if` or a loop, as in
   `param_2 > param_1`. A NaN takes `jb`, `jbe` and `je` too, so these are `!(x >= y)`, `!(x > y)` and `!(x < y || x > y)`, and `jne` is `x < y || x > y`. `jp` and `jnp`,

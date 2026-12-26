@@ -7,8 +7,9 @@
 /// C runtime is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fmul` and `fdiv` compute with it and
 /// another one in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
-/// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, also through a pointer, or computed with as a `double` is, but only with
-/// another `float` that is a parameter, on the stack or in read-only data. A call through the slot of such an import counts as direct. A branch on a
+/// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, also through a pointer, or computed with as a `double` is, with
+/// another one that is a parameter, on the stack or in read-only data. Where the code stores or computes with a `float` as a `double`,
+/// or stores a `double` as a `float`, the C has a cast. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. So is one after `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
@@ -85,6 +86,8 @@ priv struct Expr {
     half: Option<Half> = .None
     /// It is a `float`.
     single: bool = false
+    /// The x87 instruction that computed this `float`, and its operands as indexes in `exprs`, until `fstp` rounds it.
+    made: Option<(str, u64, u64)> = .None
 }
 
 /// Says that a number is half of the 64-bit result of a call, as the call left it in `eax` or `edx`.
@@ -598,21 +601,60 @@ priv fn Machine.push_real(mut m: Machine, image: view Image, at: Mem) fails { Ba
     m.top = m.real_at(image, at)?
 }
 
-/// `fadd`, `fsub`, `fmul` or `fdiv` of `ST(0)` by the `double` or `float` at `at`, which has to be the same type. Each rounds, so the C has all of them, in
-/// the order and with the operands of the code, also when both are constants.
+/// The `double` or `float` with the index `value` in `exprs` as a `double`. The x87 stack does not round a computed `float`
+/// to one, so that is computed from its operands as `double` instead.
+priv fn Machine.widened(mut m: Machine, value: u64) -> u64 fails { BadImage } {
+    if !m.exprs[value].single { return value }
+    if m.exprs[value].made.clone() is .Some((name, x, y)) {
+        let a: u64 = m.widened(x)?
+        let b: u64 = m.widened(y)?
+        return m.arithmetic(name, a, b)?
+    }
+    let text: str = "(double)${m.c(.Value(value), ATOM)?}"
+    if m.value(text, PRODUCT)? is .Value(wide) { return wide }
+    value
+}
+
+/// The `double` or `float` with the index `value` in `exprs` as the `float` that `fstp` stores, which is rounded.
+priv fn Machine.rounded(mut m: Machine, value: u64) -> u64 fails { BadImage } {
+    let single: bool = m.exprs[value].single
+    if single && m.exprs[value].made is .None { return value }
+    let level: u64 = if single { m.exprs[value].level } else { PRODUCT }
+    let text: str = if single { m.exprs[value].text.clone() } else { "(float)${m.c(.Value(value), ATOM)?}" }
+    if text.len() > LONGEST { fail m.refuse("an expression this long") }
+    m.exprs.push(Expr { text, level, single: true })
+    m.exprs.len() - 1
+}
+
+/// `fadd`, `fsub`, `fmul` or `fdiv` of `ST(0)` by the `double` or `float` at `at`. When only one of them is a `float`, it is cast to
+/// a `double`. Each rounds, so the C has all of them, in the order and with the operands of the code, also when both are constants.
 priv fn Machine.compute(mut m: Machine, image: view Image, name: str, at: Mem) fails { BadImage } {
     if m.top == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
-    let single: bool = m.exprs[m.top].single
-    if single != (at.size == 4) { fail m.refuse("arithmetic on a `float` and a `double`") }
-    let x: Held = .Value(m.top)
-    let y: Held = .Value(if single { m.single_at(image, at)? } else { m.real_at(image, at)? })
-    let held: Held = match name {
+    let x: u64 = m.top
+    let y: u64 = if at.size == 4 { m.single_at(image, at)? } else { m.real_at(image, at)? }
+    let single: bool = m.exprs[x].single && at.size == 4
+    if !single {
+        x = m.widened(x)?
+        y = m.widened(y)?
+    }
+    let value: u64 = m.arithmetic(name, x, y)?
+    if single {
+        m.exprs[value].single = true
+        m.exprs[value].made = .Some((name.clone(), x, y))
+    }
+    m.top = value
+}
+
+/// The C of the x87 instruction `name` on two values of the same type, all as indexes in `exprs`.
+priv fn Machine.arithmetic(mut m: Machine, name: str, first: u64, second: u64) -> u64 fails { BadImage } {
+    let (x, y): (Held, Held) = (.Value(first), .Value(second))
+    let _ = match name {
         "fadd" => m.value("${m.c(x, SUM)?} + ${m.c(y, PRODUCT)?}", SUM)?,
         "fsub" => m.value("${m.c(x, SUM)?} - ${m.c(y, PRODUCT)?}", SUM)?,
         "fmul" => m.value("${m.c(x, PRODUCT)?} * ${m.c(y, ATOM)?}", PRODUCT)?,
         _ => m.value("${m.c(x, PRODUCT)?} / ${m.c(y, ATOM)?}", PRODUCT)?,
     }
-    if held is .Value(value) { m.exprs[value].single = single; m.top = value }
+    m.exprs.len() - 1
 }
 
 /// `fcomp` of `ST(0)` with the `double` or `float` at `at`, which has to be the same type.
@@ -626,11 +668,10 @@ priv fn Machine.compare(mut m: Machine, image: view Image, at: Mem) fails { BadI
     m.status = .Some((x, y))
 }
 
-/// `fstp` to the `double` at `at`: a slot of the function itself, or what a parameter points to.
+/// `fstp` to the `double` at `at`: a slot of the function itself, or what a parameter points to. A `float` is cast to one.
 priv fn Machine.pop_real(mut m: Machine, at: Mem) fails { BadImage } {
-    let value: u64 = m.top
-    if value == NONE { fail m.refuse("`fstp` with nothing on the x87 stack") }
-    if m.exprs[value].single { fail m.refuse("a `float` stored as a `double`") }
+    if m.top == NONE { fail m.refuse("`fstp` with nothing on the x87 stack") }
+    let value: u64 = m.widened(m.top)?
     m.top = NONE
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE {
@@ -665,11 +706,10 @@ priv fn Machine.push_single(mut m: Machine, image: view Image, at: Mem) fails { 
     m.top = m.single_at(image, at)?
 }
 
-/// `fstp` to the `float` at `at`: a slot of the function itself, or what a parameter points to. A `double` would be rounded there.
+/// `fstp` to the `float` at `at`: a slot of the function itself, or what a parameter points to. A `double` is cast to one.
 priv fn Machine.pop_single(mut m: Machine, at: Mem) fails { BadImage } {
-    let value: u64 = m.top
-    if value == NONE { fail m.refuse("`fstp` with nothing on the x87 stack") }
-    if !m.exprs[value].single { fail m.refuse("a `double` stored as a `float`") }
+    if m.top == NONE { fail m.refuse("`fstp` with nothing on the x87 stack") }
+    let value: u64 = m.rounded(m.top)?
     m.top = NONE
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE {
