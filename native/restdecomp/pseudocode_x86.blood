@@ -1,6 +1,6 @@
 /// Pseudocode for the simplest 32-bit x86 functions: code that works on numbers in registers and in its
 /// own stack slots, and on cdecl integer parameters, and returns. What it computes is known here, so the
-/// C is its result, after the direct calls it makes to cdecl functions on integers, and to stdcall ones
+/// C is its result, after the direct calls it makes to cdecl functions on integers, `double` and `float`, and to stdcall ones
 /// of Windows on integers, pointers, `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
 /// from it, and an argument of 8 bytes is made from the two numbers on the stack. A `double` of an import
@@ -277,12 +277,8 @@ priv struct Callee {
 /// What reading a function gives.
 priv struct Reading {
     pseudo_c: str
-    /// How many parameters it has, as far as it reads them.
-    takes: u64
-    /// Whether each of them is an integer, and none a pointer, a `double` or a `float`.
-    integers: bool
-    /// It returns an int, also an unsigned one, not nothing, a smaller integer, a `double` or a `float`.
-    returns: bool
+    /// How it is called, or none when it has a pointer parameter, or returns nothing or an integer that has not 4 bytes.
+    callee: Option<Callee>
     calls: Vec<Call>
 }
 
@@ -1857,23 +1853,38 @@ priv fn import_callee(full: str) -> Option<Callee> {
     .Some(Callee { casts, returns, pointer: result != "" && narrow == 0 && !wide && !real && !single, narrow, signed, wide, real, single, cleans, declared })
 }
 
-/// How many arguments the known function at `starts[index]` takes, if it can be read and returns an int.
+/// How the function that was read into `m` is called: with integers, `double` and `float`, as far as it reads its parameters,
+/// for an `int`, also an unsigned one, a `double` or a `float`. Any other signature is none.
+priv fn Machine.signature(m: Machine) -> Option<Callee> {
+    let kind: str = m.returns.clone() ?? ""
+    if !(kind is "int" | "unsigned int" | "double" | "float") { return .None }
+    let casts: Vec<str> = []
+    for k in 0..m.params.len() {
+        if m.pointees[k].parts.len() != 0 { return .None }
+        // The second half of a `double`.
+        if m.doubles.contains(k) { continue }
+        casts.push(if m.doubles.contains(k + 1) { "double" } else if m.floats.contains(k + 1) { "float" } else { "" })
+    }
+    .Some(Callee { casts, returns: true, pointer: false, real: kind == "double", single: kind == "float", cleans: false, declared: "" })
+}
+
+/// How the known function at `starts[index]` is called, if it can be read and has a signature for that.
 /// `seen` has the answers so far, and none for a function that is still being read.
-priv fn arguments_of(image: view Image, starts: [FunctionStart], index: u64, mut seen: Map<u64, Option<u64>>, depth: u64) -> Option<u64> {
+priv fn callee_of(image: view Image, starts: [FunctionStart], index: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) -> Option<Callee> {
     let rva: u64 = starts[index].rva
     if seen.get_cloned(rva) is .Some(answer) { return answer }
     if depth >= CALL_LEVELS { return .None }
     seen.insert(rva, .None)
     let (_, span) = holder_x86(image, starts, rva)?
     let reading: Option<Reading> = try read_x86(image, starts, index, span, mut seen, depth + 1)
-    let answer: Option<u64> = .None
-    if reading is .Some(r) { if r.returns && r.integers { answer = .Some(r.takes) } }
-    seen.insert(rva, answer)
+    let answer: Option<Callee> = .None
+    if reading is .Some(r) { answer = r.callee.clone() }
+    seen.insert(rva, answer.clone())
     answer
 }
 
 /// A direct call.
-priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart], target: u64, mut seen: Map<u64, Option<u64>>, depth: u64) fails { BadImage } {
+priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart], target: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) fails { BadImage } {
     let name: str = ""
     let found: Option<Callee> = .None
     if import_behind_x86(image, target) is .Some(full) {
@@ -1883,9 +1894,7 @@ priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart],
         let n: u64 = starts_to(starts, target)
         if n > 0 && starts[n - 1].rva == target {
             name = starts[n - 1].name.clone()
-            if arguments_of(image, starts, n - 1, mut seen, depth) is .Some(count) {
-                found = .Some(Callee { casts: Vec.filled(count, ""), returns: true, pointer: false, cleans: false, declared: "" })
-            }
+            found = callee_of(image, starts, n - 1, mut seen, depth)
         }
     }
     m.apply(Call { from_rva: m.rva, to_rva: target, name, is_import: false }, found)?
@@ -2391,7 +2400,7 @@ priv fn Machine.settled(mut m: Machine, held: Held, todo: Vec<(u64, str)>, calls
 
 /// Reads the loop that starts with the block `head`, and gives the block after it. What it changes is only
 /// known once it was read, so it is read again with variables for that until nothing else changes.
-priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, head: u64, mut seen: Map<u64, Option<u64>>, depth: u64) -> u64 fails { BadImage } {
+priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, head: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) -> u64 fails { BadImage } {
     if m.nest >= NESTED || m.loops >= LOOPS { fail m.refuse("code nested this deeply") }
     let latch: u64 = p.latch[head]
     let left: u64 = p.left[head]
@@ -2538,7 +2547,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
 }
 
 /// Reads the instructions of one block, without the jump at its end. Says whether it returned.
-priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, mut seen: Map<u64, Option<u64>>, depth: u64) -> bool fails { BadImage } {
+priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) -> bool fails { BadImage } {
     let b = p.g.blocks[at]
     let returned: bool = false
     // Another path can have compared something else.
@@ -2571,7 +2580,7 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
 
 /// Reads the block `start` and what follows, up to the block `follow`. Says whether every path returned
 /// before that. `inside` is for the first block of a loop that is already being read.
-priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, start: u64, follow: u64, inside: bool, mut seen: Map<u64, Option<u64>>, depth: u64) -> bool fails { BadImage } {
+priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, start: u64, follow: u64, inside: bool, mut seen: Map<u64, Option<Callee>>, depth: u64) -> bool fails { BadImage } {
     if m.nest >= NESTED { fail m.refuse("code nested this deeply") }
     let at: u64 = start
     while at != follow {
@@ -2761,7 +2770,7 @@ priv fn machine_at(rva: u64, depth: u64) -> Machine {
 }
 
 /// Reads the function at `starts[index]`, whose range is `span`.
-priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: Span, mut seen: Map<u64, Option<u64>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
+priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: Span, mut seen: Map<u64, Option<Callee>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
     let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { fail NoFunction { rva: span.start } }
     let m: Machine = machine_at(span.start, depth)
     let insns: Vec<Insn> = []
@@ -2812,9 +2821,7 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
     let p: Paths = Paths { insns, g, o, kids, entries, latch, left, exit }
     let _ = m.walk(image, starts, p, 0, NONE, false, mut seen, depth)?
     let pseudo_c: str = m.result(starts[index].name)?
-    let integers: bool = m.doubles.len() == 0 && m.floats.len() == 0
-    for k in 0..m.pointees.len() { if m.pointees[k].parts.len() != 0 { integers = false } }
-    Reading { pseudo_c, takes: m.params.len(), integers, returns: m.returns == .Some("int") || m.returns == .Some("unsigned int"), calls: m.calls.clone() }
+    Reading { pseudo_c, callee: m.signature(), calls: m.calls.clone() }
 }
 /// The known function of a 32-bit x86 image that holds `rva`, when it is simple enough for pseudocode.
 /// `base` is added to the branch targets in its listing.
@@ -2824,7 +2831,7 @@ pub fn analyze_x86(image: view Image, rva: u64, base: u64) -> Function fails { B
         fail BadImage { reason: "no known function at rva 0x${std.text.fmt_hex_u64(rva, 1)}" }
     }
     let name: str = starts[index].name.clone()
-    let seen: Map<u64, Option<u64>> = Map.new()
+    let seen: Map<u64, Option<Callee>> = Map.new()
     // What a function that calls itself takes is not known while it is read.
     seen.insert(span.start, .None)
     let Reading { pseudo_c, calls, .. } = read_x86(image, starts, index, span, mut seen, 0)?

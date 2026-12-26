@@ -2743,6 +2743,53 @@ test "a call in a 32-bit x86 file without a known prototype or with a wrong clea
     }
 }
 
+/// `coded_x86` with `callee` as the function at 0x1040.
+priv fn pair_x86(code: str, callee: str) -> Vec<u8> {
+    let image: Vec<u8> = coded_x86(code)
+    put(mut image, 0x1040, bytes_of(callee))
+    image
+}
+
+test "a direct cdecl call in a 32-bit x86 file of a function with a double parameter and result has their types" {
+    // push [esp + 12], three times; call 0x1040; add esp, 12; fadd qword ptr [esp + 8]; ret
+    // 0x1040: fld qword ptr [esp + 8]; fiadd dword ptr [esp + 4]; ret
+    let image = pair_x86("ff74240c ff74240c ff74240c e82f000000 83c40c dc442408 c3", "dd442408 da442404 c3")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    assert f.pseudo_c == "double Max(int param_1, double param_2) {\n    double call_1 = sub_1040(param_1, param_2);\n    return call_1 + param_2;\n}\n"
+    assert f.callees == [0x1040] && f.callee_names == ["sub_1040"]
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "double sub_1040(int param_1, double param_2) {\n    return param_2 + (double)param_1;\n}\n"
+}
+
+test "a direct cdecl call in a 32-bit x86 file of a function with a float parameter and result has their types" {
+    // push [esp + 4]; call 0x1040; add esp, 4; ret
+    // 0x1040: fld dword ptr [esp + 4]; fmul dword ptr [esp + 4]; ret
+    assert image_c_x86(pair_x86("ff742404 e837000000 83c404 c3", "d9442404 d84c2404 c3"))?
+        == "float Max(float param_1) {\n    float call_1 = sub_1040(param_1);\n    return call_1;\n}\n"
+}
+
+test "a direct call in a 32-bit x86 file of a function with another floating signature or a wrong use of it is refused" {
+    // push [esp + 8]; push [esp + 8]; call 0x1040; add esp, 8; ret
+    let code = "ff742408 ff742408 e833000000 83c408 c3"
+    let unknown = "a call of a function without a known cdecl integer prototype at rva 0x1008"
+    let refused: [(str, str, str); 5] = [
+        // mov eax, [esp + 4]; fld qword ptr [eax]; ret, which takes a pointer
+        (code.clone(), "8b442404 dd00 c3", unknown.clone()),
+        // fld qword ptr [esp + 4]; ret 8, which is stdcall
+        (code.clone(), "dd442404 c20800", unknown.clone()),
+        // fld tbyte ptr [esp + 4]; ret, which takes a `long double`
+        (code, "db6c2404 c3", unknown),
+        // fld qword ptr [esp + 4]; ret, with add esp, 4 after the call
+        ("ff742408 ff742408 e833000000 83c404 c3", "dd442404 c3", "a return with an unbalanced stack at rva 0x1010"),
+        // The same function after push 1; push 1
+        ("6a01 6a01 e837000000 83c408 c3", "dd442404 c3", "a `double` argument that is not a parameter at rva 0x1004"),
+    ]
+    for r in refused {
+        assert ran(pair_x86(r.0, r.1), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"
+    }
+}
+
 /// `runtime_x86` where the function at 0x1060 jumps to the import `name` of KERNEL32.
 priv fn windows_x86(code: str, name: str) -> Vec<u8> { import_x86(code, "KERNEL32.dll", name) }
 
