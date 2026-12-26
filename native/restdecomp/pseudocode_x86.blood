@@ -9,7 +9,7 @@
 /// another one in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
 /// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, also through a pointer, or computed with as a `double` is, with
 /// another one that is a parameter, on the stack or in read-only data. Where the code stores or computes with a `float` as a `double`,
-/// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, and for `fisttp` to one, or `fistp`
+/// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
 /// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. So is one after `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`. What its two sides leave different is a variable after it.
@@ -93,6 +93,8 @@ priv struct Expr {
     made: Option<(str, u64, u64)> = .None
     /// The integer that `fild` made this `double` from.
     whole: Option<Held> = .None
+    /// The low and high 4 bytes on the stack that `fild` read this integer of 8 bytes from.
+    halves: Option<(Held, Held)> = .None
 }
 
 /// Says that a number is half of a 64-bit one: the result of a call, as the call left it in `eax` or `edx`, or what `fistp` stored.
@@ -258,7 +260,7 @@ priv struct Reading {
     takes: u64
     /// Whether each of them is an integer, and none a pointer, a `double` or a `float`.
     integers: bool
-    /// It returns an int, not nothing, a smaller integer, a `double` or a `float`.
+    /// It returns an int, also an unsigned one, not nothing, a smaller integer, a `double` or a `float`.
     returns: bool
     calls: Vec<Call>
 }
@@ -407,6 +409,14 @@ priv fn type_of_part(size: u8, kind: str) -> str {
     if kind != "" { kind.clone() } else if size == 1 { "signed char" } else if size == 2 { "short" } else { "int" }
 }
 
+/// The C type of a place or result that has both of these types, where nothing is one that is not known. Only `int` and
+/// `unsigned int` go together, as an `int`: that is what any number is here.
+priv fn agreed(a: str, b: str) -> Option<str> {
+    if a == b || b == "" { return .Some(a.clone()) }
+    if a == "" { return .Some(b.clone()) }
+    if a is "int" | "unsigned int" && b is "int" | "unsigned int" { .Some("int") } else { .None }
+}
+
 /// Notes that parameter `n` points to `size` bytes at `offset`, of the C type `kind` if that is known, and
 /// gives the C of them.
 priv fn Machine.points(mut m: Machine, n: u64, offset: i64, size: u8, kind: str) -> str fails { BadImage } {
@@ -417,8 +427,9 @@ priv fn Machine.points(mut m: Machine, n: u64, offset: i64, size: u8, kind: str)
         let old: u8 = m.pointees[n - 1].parts[k].size
         if offset >= from + old.to_i64() || from >= offset + size.to_i64() { continue }
         let known: str = m.pointees[n - 1].parts[k].kind.clone()
-        if from != offset || old != size || (known != "" && kind != "" && known != kind) { fail m.refuse("a pointer to two types") }
-        if kind != "" { m.pointees[n - 1].parts[k].kind = kind.clone() }
+        if from != offset || old != size { fail m.refuse("a pointer to two types") }
+        let .Some(both) = agreed(known, kind) else { fail m.refuse("a pointer to two types") }
+        m.pointees[n - 1].parts[k].kind = both
         found = true
     }
     if m.pointees[n - 1].parts.len() == 0 { m.pointees[n - 1].rva = m.rva }
@@ -531,6 +542,12 @@ priv fn Machine.write(mut m: Machine, o: Operand, held: Held) fails { BadImage }
         .Mem(at) => {
             let (n, offset): (u64, i64) = m.pointer(at)?
             if n != NONE {
+                if at.size == 4 {
+                    if m.cut_unsigned(held)? is .Some(text) {
+                        let place: str = m.points(n, offset, 4, "unsigned int")?
+                        return m.say(Said { text: "$place = $text;" })
+                    }
+                }
                 let place: str = m.points(n, offset, at.size, if at.size == 4 { "int" } else { "" })?
                 // C keeps the low bytes of a value here, as the processor does.
                 if at.size != 4 { if held is .Number(v) { return m.say(Said { text: "$place = ${fit(v.to_i64(), at.size)};" }) } }
@@ -662,10 +679,39 @@ priv fn Machine.rounded(mut m: Machine, value: u64) -> u64 fails { BadImage } {
     m.exprs.len() - 1
 }
 
+/// Reads the `fadd` that makes an `unsigned long long` of the `long long` that `fild` just loaded, and says whether it is one: it
+/// adds 0 or 2 to the 64th, from two `float` in read-only data at `at`, by the sign bit of the high half.
+priv fn Machine.lifts(mut m: Machine, image: view Image, at: Mem) -> bool fails { BadImage } {
+    if m.top == NONE || at.size != 4 || at.segment != 0 || at.base != NO_REG || at.index == NO_REG || at.scale != 4 { return false }
+    let .Some(loaded) = m.exprs[m.top].whole else { return false }
+    let .Value(k) = loaded else { return false }
+    let .Some((low, high)) = m.exprs[k].halves else { return false }
+    if !(high is .Value(_)) { return false }
+    let sign: Held = m.shifted("shr", high, .Number(31))?
+    let index: u64 = at.index.to_u64()
+    if !m.same(m.regs[index], sign) { return false }
+    let rva: u64 = less(truncated(at.disp, 4), image.pe.header.image_base)
+    if real_bits(image.bytes, image.pe, image.names, rva, 4) != .Some(0) { return false }
+    if real_bits(image.bytes, image.pe, image.names, rva + 4, 4) != .Some(0x5F80_0000) { return false }
+    if is_loaded(image, rva, 8) { return false }
+    let held: Held = loaded
+    if m.both(low, high) is .Some(half) {
+        held = .Value(half.all)
+        if half.signed { held = m.value("(unsigned long long)${m.c(held, ATOM)?}", PRODUCT)? }
+    } else {
+        held = m.value(m.wide(low, high)?, BITS)?
+    }
+    if m.value("(double)${m.c(held, ATOM)?}", PRODUCT)? is .Value(value) { m.exprs[value].whole = .Some(held); m.top = value }
+    // The sign bit was only there for this, so it is no result of the function.
+    if index == EAX { m.regs[EAX] = .Lost }
+    true
+}
+
 /// `fadd`, `fsub`, `fmul` or `fdiv` of `ST(0)` by the `double` or `float` at `at`. When only one of them is a `float`, it is cast to
 /// a `double`. Each rounds, so the C has all of them, in the order and with the operands of the code, also when both are constants.
 priv fn Machine.compute(mut m: Machine, image: view Image, name: str, at: Mem) fails { BadImage } {
     if m.top == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
+    if name == "fadd" { if m.lifts(image, at)? { return } }
     let x: u64 = m.top
     let y: u64 = if at.size == 4 { m.single_at(image, at)? } else { m.real_at(image, at)? }
     let single: bool = m.exprs[x].single && at.size == 4
@@ -759,7 +805,8 @@ priv fn Machine.pop_single(mut m: Machine, at: Mem) fails { BadImage } {
     m.write(.Mem(at), .Single(value))?
 }
 
-/// The signed integer of 8 bytes at `at`: what a parameter points to, or two stack slots, as for an argument of a call.
+/// The signed integer of 8 bytes at `at`: what a parameter points to, or two stack slots, as for an argument of a call. With 0 in
+/// the high one it is an `unsigned int`.
 priv fn Machine.long_at(mut m: Machine, at: Mem) -> Held fails { BadImage } {
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE { return m.load(n, offset, 8, "long long")? }
@@ -769,12 +816,17 @@ priv fn Machine.long_at(mut m: Machine, at: Mem) -> Held fails { BadImage } {
     second.disp += 4
     let low: Held = m.read(.Mem(first))?
     let high: Held = m.read(.Mem(second))?
-    if m.both(low, high) is .Some(half) { if half.signed { return .Value(half.all) } }
-    // This is how an `unsigned int` is converted.
-    if high == .Number(0) && !(low is .Number(_)) { fail m.refuse("`fild` of an unsigned integer") }
-    let text: str = m.wide(low, high)?
-    // Only halves that are joined have an operator outside of parentheses.
-    m.value(if text.starts_with("(unsigned long long)") { "(long long)($text)" } else { "(long long)$text" }, PRODUCT)?
+    if high == .Number(0) && !(low is .Number(_)) { return m.value(m.unsigned(low)?, PRODUCT)? }
+    let held: Held = low
+    let known: bool = false
+    if m.both(low, high) is .Some(half) { if half.signed { held = .Value(half.all); known = true } }
+    if !known {
+        let text: str = m.wide(low, high)?
+        // Only halves that are joined have an operator outside of parentheses.
+        held = m.value(if text.starts_with("(unsigned long long)") { "(long long)($text)" } else { "(long long)$text" }, PRODUCT)?
+    }
+    if held is .Value(k) { m.exprs[k].halves = .Some((low, high)) }
+    held
 }
 
 /// `fild` of the signed integer of 2, 4 or 8 bytes at `at`. The x87 stack has it as it is, and a `double` can round one of 8.
@@ -1213,6 +1265,15 @@ priv fn Machine.half(m: Machine, held: Held) -> Option<Half> {
     if held is .Value(k) { m.exprs[k].half } else { .None }
 }
 
+/// The C of `held` as an `unsigned int`, when it is the low half of what `fistp` or `fisttp` stored in 8 bytes: that is how a
+/// `double` is converted to one. The cast to `long long` in it stays, so it is also right for a negative number.
+priv fn Machine.cut_unsigned(m: Machine, held: Held) -> Option<str> fails { BadImage } {
+    if m.half(held) is .Some(half) {
+        if half.call == NONE && !half.high { return .Some("(unsigned int)${m.c(.Value(half.all), ATOM)?}") }
+    }
+    .None
+}
+
 /// The low half of a 64-bit number, when `low` and `high` are both halves of the same one.
 priv fn Machine.both(m: Machine, low: Held, high: Held) -> Option<Half> {
     let a: Half = m.half(low)?
@@ -1583,14 +1644,25 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
     if m.whole()? is .Some(half) {
         kind = wide_type(half.signed)
         text = "return ${m.exprs[half.all].text};"
+    } else if m.cut_unsigned(m.regs[EAX])? is .Some(low) {
+        kind = "unsigned int"
+        text = "return $low;"
     }
     m.gives(kind, text)?
 }
 
 /// Returns with the statement `text`, which has the C type `kind`, or nothing.
 priv fn Machine.gives(mut m: Machine, kind: str, text: str) fails { BadImage } {
-    if m.returns is .Some(before) { if before != kind { fail m.refuse("a return of an unknown value") } }
-    m.returns = .Some(kind.clone())
+    let known: str = kind.clone()
+    if m.returns is .Some(before) {
+        if before != kind {
+            // Nothing is a function that returns none here.
+            if before == "" || kind == "" { fail m.refuse("a return of an unknown value") }
+            let .Some(both) = agreed(before, kind) else { fail m.refuse("a return of an unknown value") }
+            known = both
+        }
+    }
+    m.returns = .Some(known)
     m.say(Said { text: text.clone() })
 }
 
@@ -2027,7 +2099,7 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
     let pseudo_c: str = m.result(starts[index].name)?
     let integers: bool = m.doubles.len() == 0 && m.floats.len() == 0
     for k in 0..m.pointees.len() { if m.pointees[k].parts.len() != 0 { integers = false } }
-    Reading { pseudo_c, takes: m.params.len(), integers, returns: m.returns == .Some("int"), calls: m.calls.clone() }
+    Reading { pseudo_c, takes: m.params.len(), integers, returns: m.returns == .Some("int") || m.returns == .Some("unsigned int"), calls: m.calls.clone() }
 }
 /// The known function of a 32-bit x86 image that holds `rva`, when it is simple enough for pseudocode.
 /// `base` is added to the branch targets in its listing.

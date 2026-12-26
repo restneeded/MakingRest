@@ -3227,10 +3227,35 @@ test "a double that x87 truncates to 64 or 16 bits in a 32-bit x86 file is cast,
     assert c_x86("51 dd442408 df0c24 0fbf0424 83c404 c3")? == "int Max(double param_1) {\n    return (short)param_1;\n}\n"
 }
 
-test "an x87 conversion of an integer in a 32-bit x86 file that is unsigned or does not surely truncate is refused" {
-    let refused: [(str, str); 5] = [
-        // push 0; push [esp + 8]; fild qword ptr [esp]; add esp, 8; ret, which is how an `unsigned int` is converted
-        ("6a00 ff742408 df2c24 83c408 c3", "`fild` of an unsigned integer at rva 0x1006"),
+test "an unsigned int in a 32-bit x86 file that x87 loads from two slots with 0 in the high one is cast to a double" {
+    // push 0; push [esp + 8]; fild qword ptr [esp]; add esp, 8; ret
+    assert c_x86("6a00 ff742408 df2c24 83c408 c3")? == "double Max(int param_1) {\n    return (double)((unsigned int)param_1);\n}\n"
+}
+
+test "an unsigned 64-bit integer in a 32-bit x86 file that x87 loads and corrects by its sign bit is cast to a float" {
+    // push ecx; mov eax, [esp + 12]; shr eax, 31; fild qword ptr [esp + 8]; fadd dword ptr [eax*4 + 0x10002360];
+    // fstp dword ptr [esp]; fld dword ptr [esp]; add esp, 4; ret
+    let image: Vec<u8> = coded_x86("51 8b44240c c1e81f df6c2408 d8048560230010 d91c24 d90424 83c404 c3")
+    put_words(mut image, 0x2360, [0, 0x5F80_0000])
+    assert image_c_x86(image)?
+        == "float Max(int param_1, int param_2) {\n    return (float)((unsigned long long)param_2 << 32 | (unsigned int)param_1);\n}\n"
+    // Any other table is not that correction.
+    put_words(mut image, 0x2360, [0, 0x4F80_0000])
+    assert ran(image, ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x100c is not supported"
+}
+
+test "a double in a 32-bit x86 file that x87 truncates to 64 bits for the low half is cast to an unsigned int, for a return and a store" {
+    // sub esp, 8; fld qword ptr [esp + 12]; fisttp qword ptr [esp]; mov eax, [esp]; add esp, 8; ret
+    assert c_x86("83ec08 dd44240c dd0c24 8b0424 83c408 c3")?
+        == "unsigned int Max(double param_1) {\n    return (unsigned int)((long long)param_1);\n}\n"
+    // sub esp, 8; mov ecx, [esp + 20]; fld qword ptr [esp + 12]; fisttp qword ptr [esp]; mov edx, [esp]; mov [ecx], edx; add esp, 8; ret
+    assert c_x86("83ec08 8b4c2414 dd44240c dd0c24 8b1424 8911 83c408 c3")?
+        == "void Max(double param_1, unsigned int* param_2) {\n    *param_2 = (unsigned int)((long long)param_1);\n}\n"
+}
+
+test "an x87 conversion to an integer in a 32-bit x86 file that does not surely truncate is refused" {
+    let refused: [(str, str); 4] = [
         // push ecx; fld qword ptr [esp + 8]; fistp dword ptr [esp]; pop eax; ret, which rounds to the nearest
         ("51 dd442408 db1c24 58 c3", "`fistp` that is not known to truncate at rva 0x1005"),
         // fldcw [esp + 6]; fistp dword ptr [esp], after the control word is back
