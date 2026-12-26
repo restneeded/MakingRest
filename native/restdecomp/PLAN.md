@@ -54,7 +54,8 @@ names, types and calls must be found, so they become the parity suite.
    SDK headers. Types spread through copies and calls. The prototypes
    are done: known imports are called with the right number and sizes of arguments. Done when pseudocode has a signature,
    and arguments of known imports have their real types.
-3. **C++ classes.** Started: vtables have the class names of their RTTI. To do: typed `this`, resolved virtual calls, and prototypes shared
+3. **C++ classes.** Started: vtables have the class names of their RTTI, and a virtual call has its target
+   if the object got its vtable in the same block. To do: typed `this`, other virtual calls, and prototypes shared
    by overrides. Replaces `CppClasses`, `CppObjects`, `CppPrototypes` and `NameFunctions`
    (4,662 lines of Java). This needs one pass over the file, so its result is a small file in the
    cache, made on the first request that needs names. Queries that do not need it stay direct.

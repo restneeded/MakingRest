@@ -63,7 +63,8 @@ kept between queries.
 
 It does not find:
 
-- Calls through a register or a vtable.
+- Calls through a register or a vtable. The callees of a function do include the virtual calls that
+  pseudocode has a target for.
 - The places that pass an address on after `lea` loaded it. Ghidra lists those too.
 - RVAs in data, such as exception tables and the export table.
 
@@ -114,6 +115,10 @@ it is cast, as in `(u64)param_1 >> 4`. If the address is a sum of two values, bo
 Names of vtables come from the RTTI of Visual C++ and clang, and `find` and `locate` know them too. They
 include template arguments and unnamed namespaces: `N::Pool<N::(anonymous namespace)::Item, 64>::vftable`.
 Classes local to a function, and rare template arguments such as arrays and addresses, have none.
+
+A virtual call has its target if the function itself gave the object such a vtable shortly before:
+`/* N::C::vftable[1] */ sub_1140(param_1, param_2)`. Between the two there can be no branch, no other call,
+and no store through another pointer, as each could change the vtable.
 
 Only parameters have pointer types. There are no fields or classes, and variables do not get the types of prototypes. The
 arguments of other calls come from what the callee reads; for unknown imports and calls through a

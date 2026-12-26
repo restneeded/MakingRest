@@ -6,6 +6,8 @@ namespace restdecomp
 
 /// `COL_SIG_REV1`, which every x64 locator starts with.
 priv const LOCATOR_SIGNATURE: u64 = 1
+/// The longest vtable that an entry is looked up in.
+priv const METHOD_CAP: u64 = 4096
 
 /// `N::C::vftable` if a vtable of the class `N::C` starts at `rva`. A table for a base at an offset
 /// in the object has that offset after it, in hexadecimal: `N::C::vftable_18`.
@@ -22,6 +24,19 @@ pub fn vtable_name(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str>
     let class: str = class_name(name_at(bytes, pe, u32_at(bytes, pe, locator + 12)? + 16)?)?
     if offset == 0 { return .Some("$class::vftable") }
     .Some("$class::vftable_${std.text.fmt_hex_u64(offset, 1)}")
+}
+
+/// The entry of a vtable that `slot` is, as `N::C::vftable[2]`. All before it have to be methods too.
+pub fn method_name(bytes: [u8], pe: view binfmt.PeFile, slot: u64) -> Option<str> {
+    let base: u64 = pe.header.image_base
+    for n in 0..METHOD_CAP {
+        if slot < n * 8 { return .None }
+        let at: u64 = slot - n * 8
+        let to: u64 = u64_at(bytes, pe, at)?
+        if to <= base || !is_code(pe, to - base) { return .None }
+        if vtable_name(bytes, pe, at) is .Some(table) { return .Some("$table[$n]") }
+    }
+    .None
 }
 
 /// The name in a type descriptor: `.?AVC@N@@` is the class `N::C`, and `.?AU` starts a struct.

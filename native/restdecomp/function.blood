@@ -248,6 +248,7 @@ pub fn analyze(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64,
     let lines: Vec<Line> = []
     let unknown: u64 = 0
     let indirect: bool = false
+    let methods: Vec<Method> = virtual_calls(bytes, pe, names, insns, span)
     for i in insns {
         if !i.known { unknown += 1 }
         let note: Option<str> = .None
@@ -296,6 +297,14 @@ pub fn analyze(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64,
                     }
                 }
             },
+        }
+        for m in methods {
+            if m.from_rva != i.rva { continue }
+            let name: str = target_name(bytes, pe, names, m.to_rva)
+            let _ = callees.insert(m.to_rva)
+            let _ = callee_names.insert(name.clone())
+            calls.push(Call { from_rva: i.rva, to_rva: m.to_rva, name: name.clone(), is_import: false })
+            note = .Some("${m.name}: $name")
         }
         let from: u64 = code.start + (i.rva - span.start)
         lines.push(Line { rva: i.rva, bytes: std.enc.hex_str(bytes[from..from + i.len]), text: i.text(base), note })

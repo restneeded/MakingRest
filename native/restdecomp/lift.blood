@@ -41,6 +41,23 @@ pub struct Site {
     pub known: u64 = NONE
 }
 
+/// A virtual call whose object got its vtable in the same block.
+pub struct Method {
+    /// The call, or the jump that leaves the function.
+    pub from_rva: u64
+    pub to_rva: u64
+    /// The entry it goes through: `N::C::vftable[2]`.
+    pub name: str
+}
+
+/// A vtable that an object at `offset` from the value `base` has now.
+@derive(Copy)
+struct Tabled {
+    pub base: u64
+    pub offset: i64
+    pub table: u64
+}
+
 pub struct Lift {
     /// `last_writes` of each block.
     pub last: Vec<u8>
@@ -63,6 +80,16 @@ pub struct Lift {
     priv known_by: Map<u64, u64>
     /// What `kept_by` said about each function called.
     priv kept: Map<u64, u32>
+    /// Virtual calls with a known target. The `imm` of such a call is its number here, from 1.
+    pub methods: Vec<Method>
+    /// The objects with a known vtable, where the lifter is in the block.
+    priv objects: Vec<Tabled>
+    /// Loads of such a vtable from its object, and the vtable.
+    priv tables: Map<u64, u64>
+    /// Where in the image a constant address was read.
+    priv entries: Map<u64, u64>
+    /// The instruction the lifter is at.
+    priv rva: u64
     /// Phis without arguments yet.
     priv todo: Vec<u64>
     /// Vector registers used at 32 bytes.
@@ -264,16 +291,49 @@ priv fn Lift.load(mut l: Lift, i: Insn, m: Mem, size: u8, float: bool) -> u64 {
 priv fn Lift.load_at(mut l: Lift, at: u64, size: u8, float: bool) -> u64 {
     let v = l.ir.at(at)
     if v.op is .Address {
-        if constant_at(l.src, v.imm.to_u64(), size, float) is .Some(c) { return l.ir.make(c) }
+        if constant_at(l.src, v.imm.to_u64(), size, float) is .Some(c) {
+            let id: u64 = l.ir.make(c)
+            if c.op is .Address { l.entries.insert(id, v.imm.to_u64()) }
+            return id
+        }
     }
-    if v.op is .Frame { return l.ir.make(Val { op: .LoadFrame, size, float, imm: v.imm }) }
-    l.ir.make(Val { op: .Load, size, float, a: at })
+    let made: Val = if v.op is .Frame { Val { op: .LoadFrame, size, float, imm: v.imm } } else { Val { op: .Load, size, float, a: at } }
+    let id: u64 = l.ir.make(made)
+    if size == 8 && l.objects.len() > 0 {
+        let (base, offset) = l.place_of(at)
+        for n in 0..l.objects.len() {
+            let o = l.objects[n]
+            if o.base == base && o.offset == offset { l.tables.insert(id, o.table) }
+        }
+    }
+    id
+}
+
+/// An address as a value and an offset from it. All of the stack has one base, as has the image.
+priv fn Lift.place_of(l: Lift, at: u64) -> (u64, i64) {
+    let v = l.ir.at(at)
+    if v.op is .Frame { return (NONE, v.imm) }
+    if v.op is .Address { return (NONE - 1, v.imm) }
+    if v.op is .Add { let by = l.ir.at(v.b); if by.op is .Const { return (l.ir.find(v.a), by.imm) } }
+    (l.ir.find(at), 0)
+}
+
+/// The vtable entry that `by` was read from, when it is known.
+priv fn Lift.entry_of(l: Lift, by: u64) -> Option<u64> {
+    if l.entries.get_cloned(l.ir.find(by)) is .Some(slot) { return .Some(slot) }
+    let v = l.ir.at(by)
+    if !(v.op is .Load) || v.size != 8 { return .None }
+    let (table, offset) = l.place_of(v.a)
+    let start: u64 = l.tables.get_cloned(table)?
+    if offset < 0 { return .None }
+    .Some(start + offset.to_u64())
 }
 
 priv fn Lift.effect(mut l: Lift, v: Val) -> u64 {
     let id: u64 = l.ir.make(v)
     l.effects.push(id)
     l.ir.epoch += 1
+    l.objects = []
     id
 }
 
@@ -281,6 +341,7 @@ priv fn Lift.act(mut l: Lift, name: str, size: u8, args: [u64]) -> u64 {
     let id: u64 = l.ir.named(.Effect, name, size, false, args)
     l.effects.push(id)
     l.ir.epoch += 1
+    l.objects = []
     id
 }
 
@@ -289,7 +350,16 @@ priv fn Lift.store_at(mut l: Lift, at: u64, v: u64) {
     let from = l.ir.at(v)
     let made: Val = if to.op is .Frame { Val { op: .StoreFrame, size: from.size, float: from.float, imm: to.imm, b: v } }
         else { Val { op: .Store, size: from.size, float: from.float, a: at, b: v } }
+    // Only a store beside an object, from the same base, surely leaves its vtable as it was.
+    let (base, offset) = l.place_of(at)
+    let objects: Vec<Tabled> = l.objects.clone()
+    objects.retain { o => o.base == base && (offset >= o.offset + 8 || offset + from.size.to_i64() <= o.offset) }
     let _ = l.effect(made)
+    if from.op is .Address && from.size == 8 {
+        let table: u64 = from.imm.to_u64()
+        if vtable_name(l.src.bytes, l.src.pe, table) is .Some(_) { objects.push(Tabled { base, offset, table }) }
+    }
+    l.objects = move objects
 }
 
 /// Writes `v` to a register or to memory.
@@ -387,6 +457,19 @@ priv fn Lift.call(mut l: Lift, target: Option<u64>, through: u64, jump: bool) {
             by = l.now(0)
             let v = l.ir.at(by)
             to = if v.op is .Address { .Some(v.imm.to_u64()) } else { .None }
+        }
+    }
+    if by != NONE {
+        if l.entry_of(by) is .Some(slot) {
+            if to is .None { if constant_at(l.src, slot, 8, false) is .Some(c) { if c.op is .Address { to = .Some(c.imm.to_u64()) } } }
+            if to is .Some(rva) {
+                if method_name(l.src.bytes, l.src.pe, slot) is .Some(name) {
+                    l.methods.push(Method { from_rva: l.rva, to_rva: rva, name })
+                    made.imm = l.methods.len().to_i64()
+                    // The object is always passed.
+                    l.bits |= 1
+                }
+            }
         }
     }
     if to is .Some(rva) {
@@ -1243,6 +1326,7 @@ priv fn Lift.lift_block(mut l: Lift, insns: [Insn], span: Span, b: u64) {
     l.ir.order = block.first * 2
     l.bits = 0
     l.looked = 0
+    l.objects = []
     if b == 0 {
         let top: u64 = l.ir.make(Val { op: .Frame, size: 8, imm: 0 })
         l.keep(RSP, top)
@@ -1263,6 +1347,7 @@ priv fn Lift.lift_block(mut l: Lift, insns: [Insn], span: Span, b: u64) {
     }
     for k in block.first..block.last {
         l.ir.order = k * 2 + 2
+        l.rva = insns[k].rva
         l.step(insns, k)
     }
     l.ir.order = block.last * 2 + 1
@@ -1323,10 +1408,31 @@ pub fn lift(src: view Source, insns: [Insn], span: Span) -> Lift {
     let l: Lift = Lift {
         src, ir: new_ir(n), g, preds: o.preds.clone(), list: o.list.clone(), effects: [], slots: [],
         regs: Vec.filled(n * VARS, NONE), held: Map.new(), done: Vec.filled(n, false), fresh: Vec.filled(n, 0),
-        sites: [], known: [], known_by: Map.new(), last: [], kept: Map.new(), todo: [], wide, index: Map.new(), at: 0, bits: 0, looked: 0,
+        sites: [], known: [], known_by: Map.new(), last: [], kept: Map.new(), todo: [], methods: [], objects: [], tables: Map.new(), entries: Map.new(), rva: 0, wide, index: Map.new(), at: 0, bits: 0, looked: 0,
     }
     for b in o.list { l.lift_block(insns, span, b) }
     l.fill()
     l.last = last_writes(src, l.g, l.preds, l.list, insns)
     l
+}
+
+/// The virtual calls whose target is known. Only a function that has the address of a vtable and
+/// calls through a value is lifted for it.
+pub fn virtual_calls(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns: [Insn], span: Span) -> Vec<Method> {
+    let src: Source = Source { bytes, pe, names }
+    let table: bool = false
+    let through: bool = false
+    for i in insns {
+        match i.flow {
+            .CallIndirect | .JumpIndirect => through = true,
+            .Call { target } => if !through { through = is_guard(src, target) },
+            _ => if !table && i.name == "lea" && i.b is .Mem(m) {
+                if i.address(m) is .Some(to) { table = vtable_name(src.bytes, src.pe, to) is .Some(_) }
+            },
+        }
+    }
+    if !table || !through { return [] }
+    let l = lift(src, insns, span)
+    l.methods.sort_by { a, b => a.from_rva.cmp(b.from_rva) }
+    l.methods.clone()
 }

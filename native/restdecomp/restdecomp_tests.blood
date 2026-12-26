@@ -915,6 +915,57 @@ test "RTTI names the vtables of a class in a listing, in C and in a search" {
     assert analyzed(image, 0x1160)?.pseudo_c.contains("= data_2688;")
 }
 
+/// The class `game::Player` with a vtable of two methods at 0x2688, and `code` at 0x1160. `hit` is
+/// the function at 0x1040.
+priv fn with_player(code: [u8]) -> Vec<u8> {
+    let image: Vec<u8> = sample()
+    put_words(mut image, 0x2600, [1, 0, 0, 0x2640, 0, 0x2600])
+    put(mut image, 0x2650, ".?AVPlayer@game@@")
+    put_words(mut image, 0x2680, [0x8000_2600, 1, 0x8000_1060, 1, 0x8000_1140, 1])
+    put(mut image, 0x1140, [0x29, 0x51, 0x08, 0x8B, 0x41, 0x08, 0xC3])  // sub [rcx + 8], edx; mov eax, [rcx + 8]; ret
+    put(mut image, 0x1160, code)
+    image
+}
+
+/// struct Player { virtual int heal(int); virtual int hit(int by); int health; };
+/// int start(Player* p, int by) { new (p) Player; p->health = 9; return p->hit(by) + 1; }
+priv const VIRTUAL_CALL: [u8; 38] = [
+    0x48, 0x83, 0xEC, 0x28,              // sub rsp, 0x28
+    0x48, 0x8D, 0x05, 0x1D, 0x15, 0, 0,  // lea rax, [rip + 0x151d] (0x2688)
+    0x48, 0x89, 0x01,                    // mov [rcx], rax
+    0xC7, 0x41, 0x08, 9, 0, 0, 0,        // mov dword ptr [rcx + 8], 9
+    0x48, 0x8B, 0x01, 0xFF, 0x50, 0x08,  // mov rax, [rcx]; call [rax + 8]
+    0xFF, 0xC0, 0x90, 0x90, 0x90, 0x90,  // inc eax
+    0x48, 0x83, 0xC4, 0x28, 0xC3,        // add rsp, 0x28; ret
+]
+
+test "a virtual call has a target when the function gave the object its vtable" {
+    let image = with_player(VIRTUAL_CALL)
+    let f = analyzed(image, 0x1160)?
+    assert f.pseudo_c.contains("/* game::Player::vftable[1] */ sub_1140(param_1, param_2)")
+    assert f.callees == [0x1140] && f.callee_names == ["sub_1140"]
+    assert f.calls == [Call { from_rva: 0x1178, to_rva: 0x1140, name: "sub_1140", is_import: false }]
+    assert f.disassembly[5].note == .Some("game::Player::vftable[1]: sub_1140")
+    let pe = open_image(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of([], []) }
+    assert call_graph(whole, 0x1160, false, 1, 100, .None).edges == [Edge { from_rva: 0x1160, to_rva: 0x1140 }]
+}
+
+test "a virtual call stays unknown without a known vtable, or when it may have changed" {
+    // The locator does not hold its own address, so this is no vtable with RTTI.
+    let image = with_player(VIRTUAL_CALL)
+    put_words(mut image, 0x2614, [0x2604])
+    let f = analyzed(image, 0x1160)?
+    assert f.pseudo_c.contains("(*v1)(param_1)") && !f.pseudo_c.contains("sub_1140") && !f.pseudo_c.contains("vftable")
+    assert f.callees.len() == 0 && f.calls.len() == 0 && f.disassembly[5].note is .None
+    // A store through another pointer, `mov [rdx + 8], r9`, may reach the object.
+    let other = with_player(VIRTUAL_CALL)
+    put(mut other, 0x116E, [0x4C, 0x89, 0x4A, 0x08, 0x90, 0x90, 0x90])
+    let g = analyzed(other, 0x1160)?
+    assert g.pseudo_c.contains("&game::Player::vftable;") && !g.pseudo_c.contains("sub_1140")
+    assert g.callees.len() == 0 && g.calls.len() == 0
+}
+
 test "RTTI names the vtables of templates and of classes in unnamed namespaces" {
     let image = sample()
     put_words(mut image, 0x2600, [1, 0, 0, 0x2640, 0, 0x2600])

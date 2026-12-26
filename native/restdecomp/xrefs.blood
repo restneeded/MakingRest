@@ -2,7 +2,8 @@
 /// once for four-byte values that could reach a target, then confirms each by decoding from the
 /// start of its function. Pointers in data come from the relocation table.
 ///
-/// Not found: calls through a vtable or a register, and addresses a program computes.
+/// Not found: calls through a vtable or a register, and addresses a program computes. What a function
+/// calls does include virtual calls that `virtual_calls` resolves.
 namespace restdecomp
 
 /// Most references kept for one step of a call graph.
@@ -384,6 +385,7 @@ priv fn callees_of(image: view Image, rva: u64) -> Vec<u64> {
             _ => {},
         }
     }
+    for m in virtual_calls(image.bytes, image.pe, image.names, body.insns, span) { out.push(m.to_rva) }
     out.sort()
     out.dedup()
     out

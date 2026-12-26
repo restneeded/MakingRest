@@ -226,6 +226,7 @@ priv fn Speech.call_text(mut w: Speech, v: Val) -> str {
         return "(*${within(p, UNARY)})($args)"
     }
     let name: str = c_name(w.p.l.ir.texts[v.text])
+    if v.op is .Call && v.imm > 0 { return "/* ${w.p.l.methods[v.imm.to_u64() - 1].name} */ $name($args)" }
     "$name($args)"
 }
 
