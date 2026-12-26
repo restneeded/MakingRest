@@ -66,7 +66,7 @@ names, types and calls must be found, so they become the parity suite.
    `strspn`, `strcspn`, `strpbrk`, `_stricmp`,
    `_strnicmp`, `atoi` (also `atol`), `atoll`, `atof`, `strtol`, `strtoul`, `strtoull`, `strtod`, `wcslen`, `wcscmp`, `wcsncmp`, `wcscpy`,
    `wcsncpy`, `wcsnlen`, `_wcsicmp`, `_wcsnicmp`, `_wtoi` (also `_wtol`), `_wtoll`, `_wtof`, `wcstol`, `wcstoul`, `wcstoull`, `wcstod`,
-   `wcscat`, `wcsncat`, `wcschr`, `wcsrchr`, `wcsstr`, `wcsspn`, `wcscspn`, `wcspbrk`, `isalpha`, `isdigit`, `isalnum`, `isspace`, `islower`, `isupper`, `tolower`, `toupper`, `malloc`, `calloc`, `realloc` and `free` of three Visual C++ versions.
+   `wcscat`, `wcsncat`, `wcschr`, `wcsrchr`, `wcsstr`, `wcsspn`, `wcscspn`, `wcspbrk`, `isalpha`, `isdigit`, `isalnum`, `isspace`, `islower`, `isupper`, `tolower`, `toupper`, `iswalpha`, `iswdigit`, `iswalnum`, `iswspace`, `malloc`, `calloc`, `realloc` and `free` of three Visual C++ versions.
    To do: a signature table of our own, made from the same Visual C++ and MinGW
    libraries, for `RuntimeFunctions` and `SelectSignatures`. It replaces 185 MB of databases.
 5. **Engine metadata.** `SourceEngine`, `UnrealEngine`, and the Source 2 and IL2CPP scripts still

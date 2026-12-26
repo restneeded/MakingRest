@@ -784,6 +784,37 @@ test "code that is only close to tolower keeps its number" {
     assert !std.text.contains(f.pseudo_c, "tolower") && !std.text.contains(f.pseudo_c, "toupper")
 }
 
+/// `iswctype` of Visual C++ 14.44 as far as it is compared, without the address.
+priv const ISWCTYPE: str = "48895c2410574883ec20b8ffff00000fb7da663bc87448b800010000663bc87312488b05000000000fb7c90fb7044823c3eb2e"
+
+test "wide character routines that are linked in have their names and prototypes" {
+    // Each puts the bits it tests in edx and jumps to iswctype, which follows here: of 14.44, and of 2010 and 2013
+    let old: str = "66894c2408534883ec20b8ffff00000fb7da663bc8750433c0eb45b800010000663bc87310488b05000000000fb7c90fb70448eb26"
+    let cases: [(str, str); 4] = [
+        ("iswalpha", "ba03010000e900000000"),
+        ("iswdigit", "ba04000000e900000000"),
+        ("iswalnum", "ba07010000e900000000"),
+        ("iswspace", "ba08000000e900000000"),
+    ]
+    for (name, code) in cases {
+        for iswctype in [ISWCTYPE, old.clone()] {
+            let f = calling("", "$code$iswctype")?
+            assert f.callee_names == [name.clone()] && f.callees == [0x1200]
+            assert f.calls.len() == 1 && !f.calls[0].is_import
+            assert f.pseudo_c.starts_with("int $name(wint_t _C);")
+            assert std.text.contains(f.pseudo_c, "$name(param_1)")
+        }
+    }
+}
+
+test "code that is only close to iswdigit keeps its number" {
+    // The function it jumps to has a table of 0x80 characters: mov eax, 0x80, not mov eax, 0x100
+    let other = std.text.replace(ISWCTYPE, "b800010000", "b880000000")
+    let f = calling("", "ba04000000e900000000$other")?
+    assert f.callee_names == ["sub_1200"]
+    assert !std.text.contains(f.pseudo_c, "iswdigit")
+}
+
 test "an integer parameter has the size that is read" {
     // movzx eax, cx; ret
     assert coded("0fb7c1 c3")? == "u16 sub_1160(u16 param_1) {\n    return param_1;\n}"
