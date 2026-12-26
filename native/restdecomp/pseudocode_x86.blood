@@ -12,7 +12,7 @@
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
 /// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
-/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `jp` and `jnp` after any of these are `isunordered` and `!isunordered`. `ftst` is `fcom` with 0, and `je` and `jne` after `fxam` are `==` and `!=` with 0. `fxch` swaps two x87 registers, `fld` of one pushes a copy of it, `fst` and `fstp` to one overwrite it, and `fstp st(0)` drops the top one, all without any C. So do `fnop`, and `fincstp` and the `fdecstp` that takes it back, which only move what `ST(0)` is, and `ffree` and `ffreep`, which empty a register. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fxtract` is `logb` or `logbf`, with the mantissa on top, which is made with `scalbn` and `ilogb`, or `scalbnf` and `ilogbf`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. `movss` and `movsd` move a `float` or `double` between the stack, read-only data, what a pointer parameter points to and the low part of an `xmm` register, and `addss`, `subss`, `mulss`, `divss` and their `sd` forms compute with one in that, all in one block. So do `sqrtss`, which is `sqrtf`, and `minss` and `maxss`, which are `x < y ? x : y` and `x > y ? x : y`, and their `sd` forms. `cvtsi2ss`, `cvtsi2sd`, `cvttss2si`, `cvttsd2si`, `cvtss2sd` and `cvtsd2ss` are casts between an `int` of 4 bytes, a `float` and a `double`, and `cvtss2si` and `cvtsd2si` are one to `int` of `nearbyintf` and `nearbyint`. `xorps`, `xorpd` and `pxor` of an `xmm` register with itself are 0. A branch after `ucomiss`, `comiss`, `ucomisd` or `comisd` is as one after `fcomi`. All of these also read a `float` or `double` that a pointer parameter points to. What its two sides leave different is a variable after it.
+/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `jp` and `jnp` after any of these are `isunordered` and `!isunordered`. `ftst` is `fcom` with 0, and `je` and `jne` after `fxam` are `==` and `!=` with 0. `fxch` swaps two x87 registers, `fld` of one pushes a copy of it, `fst` and `fstp` to one overwrite it, and `fstp st(0)` drops the top one, all without any C. So do `fnop`, and `fincstp` and the `fdecstp` that takes it back, which only move what `ST(0)` is, and `ffree` and `ffreep`, which empty a register. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fxtract` is `logb` or `logbf`, with the mantissa on top, which is made with `scalbn` and `ilogb`, or `scalbnf` and `ilogbf`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. `movss` and `movsd` move a `float` or `double` between the stack, read-only data, what a pointer parameter points to and the low part of an `xmm` register, and `addss`, `subss`, `mulss`, `divss` and their `sd` forms compute with one in that. A branch or loop keeps it, with a variable for one that its paths or rounds leave different, when all of them leave one of the same type. So do `sqrtss`, which is `sqrtf`, and `minss` and `maxss`, which are `x < y ? x : y` and `x > y ? x : y`, and their `sd` forms. `cvtsi2ss`, `cvtsi2sd`, `cvttss2si`, `cvttsd2si`, `cvtss2sd` and `cvtsd2ss` are casts between an `int` of 4 bytes, a `float` and a `double`, and `cvtss2si` and `cvtsd2si` are one to `int` of `nearbyintf` and `nearbyint`. `xorps`, `xorpd` and `pxor` of an `xmm` register with itself are 0. A branch after `ucomiss`, `comiss`, `ucomisd` or `comisd` is as one after `fcomi`. All of these also read a `float` or `double` that a pointer parameter points to. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. Anything
@@ -164,6 +164,7 @@ priv struct PathState {
     slots: Map<i64, Held>
     flags: Flags
     top: u64
+    xmm: Vec<u64>
 }
 
 /// What a loop does with one register or stack slot.
@@ -224,7 +225,7 @@ priv struct Machine {
     words: Map<i64, Held>
     /// Whether the x87 control word now makes it truncate. No block ends and no call is made like that.
     cuts: bool
-    /// The `float` or `double` in the low part of each `xmm` register, as its index in `exprs`, or `NONE` when this block did not put one there since the last call.
+    /// The `float` or `double` in the low part of each `xmm` register, as its index in `exprs`, or `NONE` when it is not known that every path here put one of the same type there since the last call.
     xmm: Vec<u64>
     /// Whether an earlier block left one in `xmm0`.
     carried: bool
@@ -1308,6 +1309,54 @@ priv fn Machine.pop_whole(mut m: Machine, name: str, at: Mem) fails { BadImage }
     m.write(.Mem(second), high)?
 }
 
+/// Whether `value`, from an `xmm` register, is the 0 of one that was cleared, which is 0 as either type.
+priv fn Machine.cleared(m: Machine, value: u64) -> bool { m.exprs[value].either && !m.exprs[value].single }
+
+/// 0 as a `float` or a `double`, as its index in `exprs`.
+priv fn Machine.zero(mut m: Machine, single: bool) -> u64 {
+    m.exprs.push(Expr { text: if single { "0.0f" } else { "0.0" }, level: ATOM, single })
+    m.exprs.len() - 1
+}
+
+/// What an `xmm` register holds as `x`, with the type of `like` when it was cleared and `like` has one.
+priv fn Machine.typed(mut m: Machine, x: u64, like: u64) -> u64 {
+    if x == NONE || like == NONE { return x }
+    if !m.cleared(x) || m.cleared(like) { return x }
+    m.zero(m.exprs[like].single)
+}
+
+/// Whether `x` and `y`, from an `xmm` register, are both known and have the same type.
+priv fn Machine.matches(m: Machine, x: u64, y: u64) -> bool { x != NONE && y != NONE && m.exprs[x].single == m.exprs[y].single }
+
+/// A new variable of the type of `like`, from an `xmm` register, and its index in `exprs`.
+priv fn Machine.fresh_scalar(mut m: Machine, like: u64) -> (u64, u64) {
+    let single: bool = m.exprs[like].single
+    let set: u64 = m.variable(if single { "float" } else { "double" })
+    m.exprs.push(Expr { text: "var_$set", level: ATOM, single })
+    (set, m.exprs.len() - 1)
+}
+
+/// `join` for what two paths leave in an `xmm` register, which is not known after them unless both leave one of the same type.
+priv fn Machine.join_scalar(mut m: Machine, first: u64, second: u64, mut joined: Vec<(Held, Held, Held)>, mut one: Vec<u64>, mut two: Vec<u64>) -> u64 {
+    let x: u64 = m.typed(first, second)
+    let y: u64 = m.typed(second, first)
+    if !m.matches(x, y) { return NONE }
+    if m.exprs[x].text == m.exprs[y].text { return x }
+    let single: bool = m.exprs[x].single
+    let from: Held = if single { .Single(x) } else { .Real { value: x, high: false } }
+    let to: Held = if single { .Single(y) } else { .Real { value: y, high: false } }
+    for (a, b, held) in joined {
+        if a == from && b == to { if held is .Single(value) | .Real { value, .. } { return value } }
+    }
+    let (set, value): (u64, u64) = m.fresh_scalar(x)
+    m.said.push(Said { text: m.exprs[x].text.clone(), set })
+    one.push(m.said.len() - 1)
+    m.said.push(Said { text: m.exprs[y].text.clone(), set })
+    two.push(m.said.len() - 1)
+    joined.push((from, to, if single { .Single(value) } else { .Real { value, high: false } }))
+    value
+}
+
 /// The `float` or `double`, as `single` says, that a scalar SSE instruction reads from `o`, as its index in `exprs`. Through a pointer
 /// parameter, at a fixed offset or none, it is a new variable.
 priv fn Machine.scalar(mut m: Machine, image: view Image, name: str, o: Operand, single: bool) -> u64 fails { BadImage } {
@@ -1324,11 +1373,8 @@ priv fn Machine.scalar(mut m: Machine, image: view Image, name: str, o: Operand,
     let .Reg { num, size: 16, .. } = o else { fail m.refuse("`$name`") }
     let value: u64 = m.xmm[num.to_u64()]
     if value == NONE { fail m.refuse("`$name` of an unknown `xmm` register") }
-    // A cleared register is 0 as either type. What is read from it has the type of this instruction from then on.
-    if m.exprs[value].either && !m.exprs[value].single {
-        m.exprs.push(Expr { text: if single { "0.0f" } else { "0.0" }, level: ATOM, single })
-        return m.exprs.len() - 1
-    }
+    // What is read from a cleared register has the type of this instruction from then on.
+    if m.cleared(value) { return m.zero(single) }
     if m.exprs[value].single != single { fail m.refuse("`$name` of an `xmm` register with another type") }
     value
 }
@@ -2203,6 +2249,10 @@ priv fn Machine.merge(mut m: Machine, other: PathState, mut one: Vec<u64>, mut t
         at += 4
     }
     m.slots = move kept
+    for r in 0..8u64 {
+        let (x, y): (u64, u64) = (other.xmm[r], m.xmm[r])
+        m.xmm[r] = m.join_scalar(x, y, mut joined, mut one, mut two)
+    }
     if m.flags != other.flags { m.flags = .Other }
 }
 
@@ -2359,6 +2409,10 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
     let above: Vec<u64> = std.mem.take(mut m.list)
     let (vars, calls, real): (u64, u64, u64) = (m.vars.len(), m.calls.len(), m.top)
     let changes: Vec<Change> = Vec.filled(before.len(), .Kept)
+    // The same for the `xmm` registers.
+    let scalars: Vec<u64> = m.xmm.clone()
+    let moves: Vec<Change> = []
+    for r in 0..8u64 { moves.push(if scalars[r] == NONE { .Unknown } else { .Kept }) }
     for _ in 0..PASSES {
         m.vars.truncate(vars)
         m.calls.truncate(calls)
@@ -2381,6 +2435,16 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
             names.push(name)
             if k < 8 { m.regs[k] = held } else { m.slots.insert(places[k - 8], held) }
         }
+        let sets: Vec<u64> = Vec.filled(8, NONE)
+        for r in 0..8u64 {
+            m.xmm[r] = if moves[r] == .Unknown { NONE } else { scalars[r] }
+            if moves[r] == .Varies {
+                let (set, now): (u64, u64) = m.fresh_scalar(scalars[r])
+                sets[r] = set
+                m.xmm[r] = now
+            }
+        }
+        let starting: Vec<u64> = m.xmm.clone()
 
         m.loops += 1
         m.nest += 1
@@ -2391,11 +2455,11 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
         // Whether the branch is taken to leave the loop.
         let leaves: bool = p.g.succs[left][0] == p.exit[head]
         let text: str = ""
-        let after: PathState = PathState { regs: [], slots: Map.new(), flags: .Other, top: real }
+        let after: PathState = PathState { regs: [], slots: Map.new(), flags: .Other, top: real, xmm: [] }
         if first_test {
             if m.list.len() > 0 { fail m.refuse("a loop with a call or a pointer read before its comparison") }
             text = m.condition(jump, leaves)?
-            after = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top }
+            after = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone() }
             let into: u64 = if leaves { p.g.succs[left][1] } else { p.g.succs[left][0] }
             let _ = m.walk(image, starts, p, into, head, false, mut seen, depth)?
         }
@@ -2413,6 +2477,17 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
                 if next != changes[k] { changes[k] = next; again = true }
                 else { todo.push((names[k], m.whole_text(held)?)) }
             }
+        }
+        for r in 0..8u64 {
+            if moves[r] == .Unknown { continue }
+            let held: u64 = m.xmm[r]
+            if m.matches(starting[r], held) { if m.exprs[starting[r]].text == m.exprs[held].text { continue } }
+            // A register that was cleared before the loop has the type of what a round leaves there.
+            scalars[r] = m.typed(scalars[r], held)
+            let now: u64 = m.typed(held, scalars[r])
+            let next: Change = if m.matches(scalars[r], now) { .Varies } else { .Unknown }
+            if next != moves[r] { moves[r] = next; again = true }
+            else { todo.push((sets[r], m.exprs[now].text.clone())) }
         }
         if again { continue }
 
@@ -2441,6 +2516,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
         for k in 0..before.len() {
             if names[k] != NONE { let first: str = m.whole_text(before[k])?; m.say(Said { text: first, set: names[k] }) }
         }
+        for r in 0..8u64 { if sets[r] != NONE { m.say(Said { text: m.exprs[scalars[r]].text.clone(), set: sets[r] }) } }
         m.say(Said { text, body, loops: if first_test { "while" } else { "do" } })
         if first_test {
             m.regs = after.regs.clone()
@@ -2448,10 +2524,12 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
             m.flags = after.flags
             // `fcom` or `ficom`, or `fcomp` of two registers, before the exit leaves a value in `ST(0)`.
             m.top = after.top
+            m.xmm = after.xmm.clone()
         } else {
             // The variables now have what the last round left.
             m.slots = Map.new()
             for k in 0..before.len() { if k < 8 { m.regs[k] = round[k] } else { m.slots.insert(places[k - 8], round[k]) } }
+            m.xmm = starting.clone()
             m.flags = .Other
         }
         return p.exit[head]
@@ -2466,8 +2544,6 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
     // Another path can have compared something else.
     m.status = .None
     m.words = Map.new()
-    if m.xmm[0] != NONE { m.carried = true }
-    m.xmm = Vec.filled(8, NONE)
     for k in b.first..b.last {
         let i: view Insn = p.insns[k]
         m.rva = i.rva
@@ -2481,6 +2557,8 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
             _ => m.step(image, i)?,
         }
     }
+    // Also when another path leaves nothing known there.
+    if m.xmm[0] != NONE { m.carried = true }
     if m.cuts { fail m.refuse("a branch or return while x87 truncates") }
     if m.above.len() != 0 { fail m.refuse("a branch or return between `fincstp` and `fdecstp`") }
     if m.top == NONE && m.below.len() != 0 { fail m.refuse("a branch or return with a value under an empty `ST(0)`") }
@@ -2521,17 +2599,18 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
         let jump: str = p.insns[b.last - 1].name.clone()
         let text: str = m.condition(jump, true)?
         let not: str = m.condition(jump, false)?
-        let before: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top }
+        let before: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone() }
         let above: Vec<u64> = std.mem.take(mut m.list)
         m.nest += 1
         let one_ends: bool = m.walk(image, starts, p, next, after, false, mut seen, depth)?
         m.nest -= 1
         let one: Vec<u64> = std.mem.take(mut m.list)
-        let first: PathState = PathState { regs: std.mem.take(mut m.regs), slots: std.mem.take(mut m.slots), flags: m.flags, top: m.top }
+        let first: PathState = PathState { regs: std.mem.take(mut m.regs), slots: std.mem.take(mut m.slots), flags: m.flags, top: m.top, xmm: m.xmm.clone() }
         m.regs = before.regs.clone()
         m.slots = before.slots.clone()
         m.flags = before.flags
         m.top = before.top
+        m.xmm = before.xmm.clone()
         if one_ends {
             m.list = move above
             m.say(Said { text, not, body: one })
@@ -2548,6 +2627,7 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
             m.slots = first.slots.clone()
             m.flags = first.flags
             m.top = first.top
+            m.xmm = first.xmm.clone()
             m.say(Said { text: not, not: text, body: two })
             for k in one { m.list.push(k) }
         } else {

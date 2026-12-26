@@ -4675,8 +4675,54 @@ test "a branch on stale flags after comiss in a 32-bit x86 file, and a compariso
         ("0f2f442404 c3", "`comiss` of an unknown `xmm` register at rva 0x1000"),
         // movss xmm0, [esp + 4]; ucomisd xmm0, xmm0; ret
         ("f30f10442404 660f2ec0 c3", "`ucomisd` of an `xmm` register with another type at rva 0x1006"),
-        // movss xmm0, [esp + 4]; comiss xmm0, [esp + 8]; ja to the ret; ucomiss xmm0, [esp + 8]; ret
-        ("f30f10442404 0f2f442408 7705 0f2e442408 c3", "`ucomiss` of an unknown `xmm` register at rva 0x100d"),
+        // movss xmm0, [esp + 4]; comiss xmm0, [esp + 8]; ja to the ret; ucomiss xmm0, [esp + 8], which knows it; ret
+        ("f30f10442404 0f2f442408 7705 0f2e442408 c3", "a return with nothing but a value in xmm0 at rva 0x1012"),
+    ]
+    for r in rows {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
+test "a float or double in an xmm register after an if and else in a 32-bit x86 file is a variable when they differ" {
+    // push ecx; cmp dword ptr [esp + 16], 0; je to the second movss; movss xmm0, [esp + 8]; jmp to the addss; movss xmm0, [esp + 12];
+    // addss xmm0, [esp + 8]; movss [esp], xmm0; fld dword ptr [esp]; add esp, 4; ret
+    assert c_x86("51 837c241000 7408 f30f10442408 eb06 f30f1044240c f30f58442408 f30f110424 d90424 83c404 c3")?
+        == "float Max(float param_1, float param_2, int param_3) {\n    float var_1;\n\n    if (param_3 != 0) {\n        var_1 = param_1;\n    } else {\n        var_1 = param_2;\n    }\n    return var_1 + param_1;\n}\n"
+    // sub esp, 8; cmp dword ptr [esp + 20], 0; je to the xorps; movsd xmm0, [esp + 12]; jmp to the addsd; xorps xmm0, xmm0;
+    // addsd xmm0, [esp + 12]; movsd [esp], xmm0; fld qword ptr [esp]; add esp, 8; ret
+    assert c_x86("83ec08 837c241400 7408 f20f1044240c eb03 0f57c0 f20f5844240c f20f110424 dd0424 83c408 c3")?
+        == "double Max(double param_1, int param_2) {\n    double var_1;\n\n    if (param_2 != 0) {\n        var_1 = param_1;\n    } else {\n        var_1 = 0.0;\n    }\n    return var_1 + param_1;\n}\n"
+    // push ecx; movss xmm0, [esp + 8]; movss xmm1, [esp + 16]; cmp dword ptr [esp + 12], 0; je to the second addss; addss xmm0, [esp + 8];
+    // addss xmm0, xmm1; movss [esp], xmm0; fld dword ptr [esp]; add esp, 4; ret, where xmm1 stays as it is
+    assert c_x86("51 f30f10442408 f30f104c2410 837c240c00 7406 f30f58442408 f30f58c1 f30f110424 d90424 83c404 c3")?
+        == "float Max(float param_1, int param_2, float param_3) {\n    float var_1;\n\n    if (param_2 != 0) {\n        var_1 = param_1 + param_1;\n    } else {\n        var_1 = param_1;\n    }\n    return var_1 + param_3;\n}\n"
+}
+
+test "a float or double in an xmm register that a loop in a 32-bit x86 file changes is a variable" {
+    // push ecx; xorps xmm0, xmm0; mov ecx, [esp + 8]; 0x1008: addss xmm0, [esp + 12]; dec ecx; jne 0x1008; movss [esp], xmm0;
+    // fld dword ptr [esp]; add esp, 4; ret
+    assert c_x86("51 0f57c0 8b4c2408 f30f5844240c 49 75f7 f30f110424 d90424 83c404 c3")?
+        == "float Max(int param_1, float param_2) {\n    int var_1;\n    float var_2;\n\n    var_1 = param_1;\n    var_2 = 0.0f;\n    do {\n        var_1 = var_1 - 1;\n        var_2 = var_2 + param_2;\n    } while (var_1 != 0);\n    return var_2;\n}\n"
+    // sub esp, 8; movsd xmm0, [esp + 12]; 0x1009: comisd xmm0, [esp + 20]; jae to the second movsd; addsd xmm0, [esp + 28]; jmp 0x1009;
+    // movsd [esp], xmm0; fld qword ptr [esp]; add esp, 8; ret
+    assert c_x86("83ec08 f20f1044240c 660f2f442414 7308 f20f5844241c ebf0 f20f110424 dd0424 83c408 c3")?
+        == "double Max(double param_1, double param_2, double param_3) {\n    double var_1;\n\n    var_1 = param_1;\n    while (!(var_1 >= param_2)) {\n        var_1 = var_1 + param_3;\n    }\n    return var_1;\n}\n"
+}
+
+test "an xmm register that paths or rounds in a 32-bit x86 file leave with another type or nothing known is refused" {
+    let unknown = "`addss` of an unknown `xmm` register"
+    // cmp dword ptr [esp + 12], 0; je to the movsd; movss xmm0, [esp + 4]; jmp past the movsd; movsd xmm0, [esp + 4]
+    let types = "837c240c00 7408 f30f10442404 eb06 f20f10442404"
+    let rows: [(str, str); 5] = [
+        // The above; addss xmm0, [esp + 4]; ret, and only a ret
+        ("$types f30f58442404 c3", "$unknown at rva 0x1015"),
+        ("$types c3", "a return with nothing but a value in xmm0 at rva 0x1015"),
+        // cmp dword ptr [esp + 8], 0; je to the addss; movss xmm0, [esp + 4]; addss xmm0, [esp + 4]; ret
+        ("837c240800 7406 f30f10442404 f30f58442404 c3", "$unknown at rva 0x100d"),
+        // movss xmm0, [esp + 4]; mov ecx, [esp + 8]; 0x100a: addss xmm0, [esp + 4]; cvtss2sd xmm0, xmm0; dec ecx; jne 0x100a; ret
+        ("f30f10442404 8b4c2408 f30f58442404 f30f5ac0 49 75f3 c3", "$unknown at rva 0x100a"),
+        // mov ecx, [esp + 8]; 0x1004: movss xmm0, [esp + 4]; dec ecx; jne 0x1004; addss xmm0, [esp + 4]; ret
+        ("8b4c2408 f30f10442404 49 75f7 f30f58442404 c3", "$unknown at rva 0x100d"),
     ]
     for r in rows {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
