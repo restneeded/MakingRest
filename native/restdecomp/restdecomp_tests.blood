@@ -2678,11 +2678,38 @@ test "a call in a 32-bit x86 file without a known prototype or with a wrong clea
     for r in refused {
         assert ran(runtime_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
     }
-    // push 1; push 2; call 0x1060; add esp, 8; ret, where the import is `Beep` of Windows: stdcall.
-    let image = runtime_x86("6a01 6a02 e857000000 83c408 c3")
+}
+
+/// `runtime_x86` where the function at 0x1060 jumps to the import `name` of KERNEL32.
+priv fn windows_x86(code: str, name: str) -> Vec<u8> {
+    let image: Vec<u8> = runtime_x86(code)
     put(mut image, 0x2240, "KERNEL32.dll")
-    put(mut image, 0x2252, "Beep")
-    assert ran(image, ["function", "Max"]).contains("without a known cdecl integer prototype at rva 0x1004")
+    for at in [0x2200u64, 0x2210] { put_words(mut image, at, [0x2340]) }
+    put(mut image, 0x2342, name)
+    image
+}
+
+test "direct stdcall calls of Windows imports in a 32-bit x86 file are in the pseudocode" {
+    // push ebp; mov ebp, esp; push [ebp + 12]; push [ebp + 8]; call 0x1060; pop ebp; ret
+    let code = "55 8bec ff750c ff7508 e852000000 5d c3"
+    let cases: [(str, str, str); 2] = [
+        ("Beep", "BOOL __stdcall Beep(DWORD dwFreq, DWORD dwDuration);", "Beep(param_1, param_2)"),
+        ("GetProcAddress", "FARPROC __stdcall GetProcAddress(HMODULE hModule, LPCSTR lpProcName);", "(int)GetProcAddress((HMODULE)param_1, (LPCSTR)param_2)"),
+    ]
+    for i in cases {
+        let image = windows_x86(code, i.0)
+        let pe = open_code(image)?
+        let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+        let f = analyze_x86(whole, 0x1000, 0)?
+        assert f.pseudo_c == "${i.1}\n\nint Max(int param_1, int param_2) {\n    int call_1 = ${i.2};\n    return call_1;\n}\n"
+        assert f.callees == [0x1060] && f.callee_names == [i.0]
+    }
+}
+
+test "a stdcall call in a 32-bit x86 file whose arguments the caller also removes is refused" {
+    // push 1; push 2; call 0x1060; add esp, 8; ret
+    assert ran(windows_x86("6a01 6a02 e857000000 83c408 c3", "Beep"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: a return with an unbalanced stack at rva 0x100c is not supported"
 }
 
 test "branches on integer comparisons in a 32-bit x86 file are if and else" {

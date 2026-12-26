@@ -199,7 +199,12 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   `unsigned` apart, and one that is never read is only known when a later one is. The C has the result,
   not the steps. A direct call is a statement before it, when its arguments are such numbers and it returns
   an `int`: either of a known function that can be read the same way, or, through a jump to its slot, of a C
-  runtime import whose prototype is known. Windows imports are `stdcall`, so they are refused. A branch right
+  runtime import whose prototype is known. A call through such a jump of a function of `kernel32`, `user32`,
+  `gdi32` or `advapi32` is `stdcall`: the function removes its arguments itself, and code that removes them again
+  is refused. Its arguments and result are integers of up to 4 bytes, or pointers and handles, which are cast to and
+  from `int`. An address of a string is a number there, as anywhere else. Imports of other DLLs or by number, with more
+  arguments after a `...`, with an argument or result of 8 bytes, a struct, or a type that is not known to have the size
+  of a pointer, or without a result are refused. A branch right
   on a `cmp`, or on a `test` of a register with itself, is an `if`, with a `var_1` for what its sides leave
   different. So is a `je`, `jne`, `js` or `jns` right on the result of `add`, `sub`, `inc`, `dec`,
   `and`, `or`, `xor`, a `test` of two numbers, or a shift by a constant. Other branches there also need the

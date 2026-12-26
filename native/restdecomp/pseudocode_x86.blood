@@ -1,6 +1,7 @@
 /// Pseudocode for the simplest 32-bit x86 functions: code that works on numbers in registers and in its
 /// own stack slots, and on cdecl integer parameters, and returns. What it computes is known here, so the
-/// C is its result, after the direct calls it makes to cdecl functions on integers. A branch on a
+/// C is its result, after the direct calls it makes to cdecl functions on integers, and to stdcall ones
+/// of Windows on integers and pointers. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
@@ -162,6 +163,18 @@ priv struct Machine {
     declared: Vec<str>
     /// The instruction being read.
     rva: u64
+}
+
+/// How a function is called from C.
+priv struct Callee {
+    /// For each argument, the type it is cast to, or nothing when it is an integer.
+    casts: Vec<str>
+    /// Its result is a pointer or has the size of one, and is cast to `int`.
+    pointer: bool
+    /// It removes its arguments from the stack, as stdcall functions do.
+    cleans: bool
+    /// Its prototype, when it is an import.
+    declared: str
 }
 
 /// What reading a function gives.
@@ -564,6 +577,62 @@ priv fn cdecl_arguments(full: str, known: view Prototype) -> Option<u64> {
     .Some(known.args.len())
 }
 
+/// The DLLs whose functions are stdcall, unless more arguments can follow. Others of Windows, such as
+/// ntdll, also have cdecl ones, and nothing in the table tells them apart.
+priv const STDCALL_DLLS: str = " kernel32 user32 gdi32 advapi32 "
+
+/// Types that have 8 bytes in the table and 4 in 32-bit code, besides those with a `*`. The table does not
+/// tell them from what always has 8 bytes, such as `ULONGLONG`, `REGHANDLE` or a `POINT` that is no pointer.
+priv const POINTER_TYPES: str = r" SIZE_T SSIZE_T INT_PTR UINT_PTR LONG_PTR ULONG_PTR DWORD_PTR WPARAM LPARAM LRESULT HANDLE HWND HMODULE HINSTANCE HDC HKEY HMENU HICON HCURSOR HBRUSH HBITMAP HFONT HPEN HPALETTE HRGN HGDIOBJ HGLOBAL HLOCAL HRSRC HHOOK HKL HACCEL HDESK HWINSTA HMONITOR SC_HANDLE FARPROC PVOID LPVOID LPCVOID LPSTR LPCSTR LPWSTR LPCWSTR PSTR PCSTR PWSTR PCWSTR LPBYTE PBYTE LPWORD LPDWORD PDWORD LPINT LPBOOL PBOOL PULONG PULONG_PTR PSIZE_T LPHANDLE PHANDLE PHKEY PSID LPRECT LPPOINT LPMSG LPFILETIME LPSYSTEMTIME LPOVERLAPPED LPSECURITY_ATTRIBUTES LPCRITICAL_SECTION "
+
+/// Structs of 4 bytes, which the table has as integers. C cannot make one from an `int`.
+priv const SMALL_STRUCTS: str = " COORD BLENDFUNCTION in_addr "
+
+/// The type in `text`, a parameter or a result in C, without the name after it.
+priv fn type_in(text: str) -> str {
+    let last: u64 = NONE
+    let bytes: [u8] = std.bytes.of_str(text)
+    for k in 0..bytes.len() { if bytes[k] == '*' { last = k } }
+    if last != NONE { return text[..last + 1].clone() }
+    let word: str = if text.starts_with("const ") { text[6..].clone() } else { text.clone() }
+    let space: u64 = std.text.find(word, " ") ?? word.len()
+    word[..space].clone()
+}
+
+/// What `kind` in the table and `text` in C are in 32-bit code: nothing for an integer of up to 4 bytes,
+/// the type of a pointer or a number of its size, and none for anything else.
+priv fn stack_type(kind: u8, text: str) -> Option<str> {
+    // A pointer to a function or an array has its name inside its type.
+    if std.text.contains(text, "(") || std.text.contains(text, "[") { return .None }
+    let name: str = type_in(text)
+    if kind == 'b' || kind == 'h' || kind == 'w' {
+        return if std.text.contains(SMALL_STRUCTS, " $name ") { .None } else { .Some("") }
+    }
+    if kind != 'q' || !(name.ends_with("*") || std.text.contains(POINTER_TYPES, " $name ")) { return .None }
+    .Some(name)
+}
+
+/// How the import `full` is called, if it is stdcall, its arguments are integers and pointers, and it
+/// returns one of these with 4 bytes.
+priv fn stdcall_import(full: str, known: view Prototype) -> Option<Callee> {
+    let dll: str = lowered(full[..std.text.find(full, ".") ?? return .None])
+    // The numbers in the table are those of the x64 DLLs.
+    if !std.text.contains(STDCALL_DLLS, " $dll ") || std.text.contains(full, "!#") || known.more { return .None }
+    if known.result != 'w' && known.result != 'q' { return .None }
+    let name: str = short_name(full)
+    let open: u64 = std.text.find(known.text, " $name(") ?? return .None
+    let result: str = stack_type(known.result, known.text[..open].clone())?
+    let rest: str = known.text[open + name.len() + 2..].clone()
+    let casts: Vec<str> = []
+    for k in 0..known.args.len() {
+        let end: u64 = std.text.find(rest, if k + 1 < known.args.len() { ", " } else { ");" }) ?? return .None
+        casts.push(stack_type(known.args[k], rest[..end].clone())?)
+        rest = rest[end + 2..].clone()
+    }
+    let declared: str = "${known.text[..open]} __stdcall${known.text[open..]}"
+    .Some(Callee { casts, pointer: result != "", cleans: true, declared })
+}
+
 /// How many arguments the known function at `starts[index]` takes, if it can be read and returns an int.
 /// `seen` has the answers so far, and none for a function that is still being read.
 priv fn arguments_of(image: view Image, starts: [FunctionStart], index: u64, mut seen: Map<u64, Option<u64>>, depth: u64) -> Option<u64> {
@@ -579,24 +648,30 @@ priv fn arguments_of(image: view Image, starts: [FunctionStart], index: u64, mut
     answer
 }
 
-/// A direct call. Its arguments are on top of the stack, and stay there for the caller to remove.
+/// A direct call. Its arguments are on top of the stack. They stay there for the caller to remove, unless
+/// the function is stdcall.
 priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart], target: u64, mut seen: Map<u64, Option<u64>>, depth: u64) fails { BadImage } {
     let name: str = ""
-    let takes: Option<u64> = .None
+    let found: Option<Callee> = .None
     if import_behind_x86(image, target) is .Some(full) {
         name = short_name(full)
         if prototype_of(full) is .Some(known) {
-            takes = cdecl_arguments(full, known)
-            if takes is .Some(_) && !m.declared.contains(known.text) { m.declared.push(known.text.clone()) }
+            found = if cdecl_arguments(full, known) is .Some(count) {
+                .Some(Callee { casts: Vec.filled(count, ""), pointer: false, cleans: false, declared: known.text.clone() })
+            } else { stdcall_import(full, known) }
         }
     } else {
         let n: u64 = starts_to(starts, target)
         if n > 0 && starts[n - 1].rva == target {
             name = starts[n - 1].name.clone()
-            takes = arguments_of(image, starts, n - 1, mut seen, depth)
+            if arguments_of(image, starts, n - 1, mut seen, depth) is .Some(count) {
+                found = .Some(Callee { casts: Vec.filled(count, ""), pointer: false, cleans: false, declared: "" })
+            }
         }
     }
-    let .Some(count) = takes else { fail m.refuse("a call of a function without a known cdecl integer prototype") }
+    let .Some(callee) = found else { fail m.refuse("a call of a function without a known cdecl integer prototype") }
+    if callee.declared != "" && !m.declared.contains(callee.declared) { m.declared.push(callee.declared.clone()) }
+    let count: u64 = callee.casts.len()
     let .Stack(top) = m.regs[ESP] else { fail m.refuse("an unknown stack pointer") }
     if top > 0 || top < -LARGEST_FRAME || top % 4 != 0 { fail m.refuse("a call with this stack") }
     let given: str = ""
@@ -604,7 +679,7 @@ priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart],
         let .Some(held) = m.slots.get_cloned(top + k.to_i64() * 4) else { fail m.refuse("a call without all its arguments") }
         if !(held is .Number(_)) && !(held is .Value(_)) { fail m.refuse("an argument that is not a known number") }
         if k > 0 { given.push(", ") }
-        given.push(m.c(held, BITS)?)
+        given.push(if callee.casts[k] == "" { m.c(held, BITS)? } else { "(${callee.casts[k]})${m.c(held, ATOM)?}" })
     }
     // The callee owns its arguments and what is below them, and can have written there.
     let kept: Map<i64, Held> = Map.new()
@@ -614,9 +689,10 @@ priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart],
         at += 4
     }
     m.slots = move kept
+    if callee.cleans { let _ = m.shift(count.to_i64() * 4)? }
     m.calls.push(Call { from_rva: m.rva, to_rva: target, name: name.clone(), is_import: false })
     let result: str = "call_${m.calls.len()}"
-    m.say(Said { text: "int $result = $name($given);" })
+    m.say(Said { text: "int $result = ${if callee.pointer { "(int)" } else { "" }}$name($given);" })
     m.flags = .Other
     m.regs[1] = .Lost
     m.regs[2] = .Lost
