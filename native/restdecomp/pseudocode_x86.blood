@@ -7,7 +7,8 @@
 /// C runtime is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fmul` and `fdiv` compute with it and
 /// another one in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
-/// slot, or a result in `ST(0)`, and is only passed on, returned, or moved by `fld` and `fstp`. A call through the slot of such an import counts as direct. A branch on a
+/// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, or computed with as a `double` is, but only with
+/// another `float` that is a parameter or on the stack. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
@@ -588,20 +589,21 @@ priv fn Machine.push_real(mut m: Machine, image: view Image, at: Mem) fails { Ba
     m.top = m.real_at(image, at)?
 }
 
-/// `fadd`, `fsub`, `fmul` or `fdiv` of `ST(0)` by the `double` at `at`. Each rounds, so the C has all of them, in
+/// `fadd`, `fsub`, `fmul` or `fdiv` of `ST(0)` by the `double` or `float` at `at`, which has to be the same type. Each rounds, so the C has all of them, in
 /// the order and with the operands of the code, also when both are constants.
 priv fn Machine.compute(mut m: Machine, image: view Image, name: str, at: Mem) fails { BadImage } {
     if m.top == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
-    if m.exprs[m.top].single { fail m.refuse("arithmetic on a `float`") }
+    let single: bool = m.exprs[m.top].single
+    if single != (at.size == 4) { fail m.refuse("arithmetic on a `float` and a `double`") }
     let x: Held = .Value(m.top)
-    let y: Held = .Value(m.real_at(image, at)?)
+    let y: Held = .Value(if single { m.single_at(at)? } else { m.real_at(image, at)? })
     let held: Held = match name {
         "fadd" => m.value("${m.c(x, SUM)?} + ${m.c(y, PRODUCT)?}", SUM)?,
         "fsub" => m.value("${m.c(x, SUM)?} - ${m.c(y, PRODUCT)?}", SUM)?,
         "fmul" => m.value("${m.c(x, PRODUCT)?} * ${m.c(y, ATOM)?}", PRODUCT)?,
         _ => m.value("${m.c(x, PRODUCT)?} / ${m.c(y, ATOM)?}", PRODUCT)?,
     }
-    if held is .Value(value) { m.top = value }
+    if held is .Value(value) { m.exprs[value].single = single; m.top = value }
 }
 
 /// `fstp` to the `double` at `at`: a slot of the function itself, or what a parameter points to.
@@ -623,13 +625,18 @@ priv fn Machine.pop_real(mut m: Machine, at: Mem) fails { BadImage } {
     m.write(.Mem(second), .Real { value, high: true })?
 }
 
-/// `fld` of the `float` at `at`: a parameter, or one that was stored on the stack.
-priv fn Machine.push_single(mut m: Machine, at: Mem) fails { BadImage } {
-    if m.top != NONE { fail m.refuse("more than one value on the x87 stack") }
+/// The `float` at `at`, as its index in `exprs`: a parameter, or one that was stored on the stack.
+priv fn Machine.single_at(mut m: Machine, at: Mem) -> u64 fails { BadImage } {
     let (n, _): (u64, i64) = m.pointer(at)?
     if n != NONE { fail m.refuse("a `float` read through a pointer") }
     let held: Held = m.read(.Mem(at))?
-    m.top = m.single(held, "a load of a `float` that was not stored as one")?
+    m.single(held, "a load of a `float` that was not stored as one")?
+}
+
+/// `fld` of the `float` at `at`.
+priv fn Machine.push_single(mut m: Machine, at: Mem) fails { BadImage } {
+    if m.top != NONE { fail m.refuse("more than one value on the x87 stack") }
+    m.top = m.single_at(at)?
 }
 
 /// `fstp` to the `float` at `at`, a slot of the function itself. A `double` would be rounded there.

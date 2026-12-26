@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 74] = [
+    let cases: [(str, str); 78] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -377,13 +377,17 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("d94508", "fld dword ptr [ebp + 8]"),
         ("d91c24", "fstp dword ptr [esp]"),
         ("67d94604", "fld dword ptr [bp + 4]"),
+        ("d84508", "fadd dword ptr [ebp + 8]"),
+        ("d8642410", "fsub dword ptr [esp + 0x10]"),
+        ("d80d00210010", "fmul dword ptr [0x10002100]"),
+        ("d875f8", "fdiv dword ptr [ebp - 8]"),
     ]
     for c in cases { assert one_x86(c.0) == c.1 }
 }
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "d84508", "dc6d08", "dc7d08", "dc5508", "dcc1", "dec9", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "d85508", "d86d08", "d87d08", "dc6d08", "dc7d08", "dc5508", "dcc1", "dec9", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -2995,6 +2999,27 @@ test "a call of cosf in a 32-bit x86 file with a wrong cleanup or another use of
     for r in refused {
         assert ran(import_x86(r.0, "msvcrt.dll", "cosf"), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
     }
+}
+
+test "x87 arithmetic on float parameters and locals in a 32-bit x86 file is an expression, returned or passed to cosf" {
+    let cases: [(str, str); 3] = [
+        // fld dword ptr [esp + 4]; fadd dword ptr [esp + 8]; fmul dword ptr [esp + 4]; ret
+        ("d9442404 d8442408 d84c2404 c3", "float Max(float param_1, float param_2) {\n    return (param_1 + param_2) * param_1;\n}\n"),
+        // The same with push ecx; fstp dword ptr [esp]; call [0x10002210]; add esp, 4 before the ret.
+        ("d9442404 d8442408 d84c2404 51 d91c24 ff1510220010 83c404 c3",
+            "float cosf(float _X);\n\nfloat Max(float param_1, float param_2) {\n    float call_1 = cosf((param_1 + param_2) * param_1);\n    return call_1;\n}\n"),
+        // push ecx; fld dword ptr [esp + 8]; fsub dword ptr [esp + 12]; fstp dword ptr [esp]; fld dword ptr [esp + 12];
+        // fdiv dword ptr [esp]; fsub dword ptr [esp]; add esp, 4; ret
+        ("51 d9442408 d864240c d91c24 d944240c d83424 d82424 83c404 c3",
+            "float Max(float param_1, float param_2) {\n    return param_2 / (param_1 - param_2) - (param_1 - param_2);\n}\n"),
+    ]
+    for c in cases { assert import_c_x86(c.0, "msvcrt.dll", "cosf")? == c.1 }
+}
+
+test "an x87 operation on a float in a 32-bit x86 file that is not supported is refused" {
+    // fld dword ptr [esp + 4]; fsubr dword ptr [esp + 8]; ret
+    assert ran(coded_x86("d9442404 d86c2408 c3"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: an instruction that is not named at rva 0x1004 is not supported"
 }
 
 test "arithmetic between two x87 registers before a call of cos in a 32-bit x86 file is refused" {

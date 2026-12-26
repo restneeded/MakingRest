@@ -182,7 +182,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
 
 ## Known limits
 
-- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld`, `fstp`, `fadd`, `fsub`, `fmul` and `fdiv` of a `double`, and `fld` and `fstp` of a `float`, in memory in 32-bit code. MakingRest fills those in from
+- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld`, `fstp`, `fadd`, `fsub`, `fmul` and `fdiv` of a `double` or a `float` in memory in 32-bit code. MakingRest fills those in from
   Capstone. They were 18 of 288,000 instructions in the five binaries checked.
 - Only `exports`, `imports`, `strings`, `functions`, `function`, `find`, `xrefs`, `locate`, `disasm` and `graph` with
   `callees` read 32-bit x86 binaries. Every other command refuses them. A graph there has only direct
@@ -224,8 +224,9 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   a `double` that is read by arithmetic right through a pointer, is stored in a parameter, or differs between two paths, and more than one
   value on the x87 stack. The other x87 instructions have no name here, so code that computes in any other way with a `double`, compares one or drops a result is refused.
   A C runtime import can take and return a `float` too, as `cosf` does. An argument of that type takes one stack slot, and has to be a parameter that
-  is passed on as it is, which is then a `float param_1`, or an earlier result. `fld` and `fstp` move a `float` between `ST(0)` and the function's own stack, and `fld` reads
-  a `float` parameter. Arithmetic on one, a constant, one read or written through a pointer, and a conversion to or from a `double` are refused.
+  is passed on as it is, which is then a `float param_1`, an earlier result, or computed from these. `fld` and `fstp` move a `float` between `ST(0)` and the function's own stack, and `fld` reads
+  a `float` parameter. `fadd`, `fsub`, `fmul` and `fdiv` of `ST(0)` by a `float` that `fld` could read are the C for that, as in `(param_1 + param_2) * param_1`, with the
+  same limits and the same difference in the last bits as for a `double`. A constant, one read or written through a pointer, and a conversion to or from a `double` are refused.
   So is a call while a value is in `ST(0)`, a branch or loop that leaves it on one path only, and a number in `eax` at the return that is not a pointer the code reads or writes through.
   A direct call of a function in the file that takes or returns a `double` or a `float` is refused too. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
   it: code that uses it is refused, and a function that returns right then returns nothing either. An address of a
