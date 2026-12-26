@@ -212,12 +212,14 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   still there returns that type, also when its source returned only the low half, which is the same code. Code can also use `eax` or `edx` alone, as `(int)call_1` or
   `(int)(call_1 >> 32)`, but a return is refused when `edx` can be part of a 64-bit result that is not whole.
   A C runtime import can also take and return a `double`, as `cos` and `pow` do. An argument of that type takes two stack slots, and has to be
-  two parameters in a row that are passed on as they are, or an earlier result. The parameters are then one `double param_1`, and the number of a parameter
-  is still that of its first slot, so the next one is `param_3`. A constant or anything else as such an argument is refused, and so is a
+  two parameters in a row that are passed on as they are, an earlier result, or a constant. The parameters are then one `double param_1`, and the number of a parameter
+  is still that of its first slot, so the next one is `param_3`. A constant is one that `fld` reads from
+  read-only data of the file, as in `pow(param_1, 2.0)`. One in writable or executable data, or that the loader changes, is refused, and so is an infinity or a NaN,
+  one that is returned or stored through a pointer, and one whose halves are numbers in the code. Anything else as such an argument is refused too, and so is a
   parameter that is also used as a number. The result is in `ST(0)`, and is a `double call_1` that the function can return from there. `fld` and `fstp` move
   a `double` between `ST(0)` and the function's own stack, also to pass it on, and `fld` reads a `double` parameter. `fstp` through a pointer
   parameter is `*param_1 = call_1`. A `double` on the stack can also be copied as its two halves, but any other use of a half is refused. So is
-  a `double` that is a constant, is read through a pointer, is stored in a parameter, or differs between two paths, and more than one
+  a `double` that is read through a pointer, is stored in a parameter, or differs between two paths, and more than one
   value on the x87 stack. The other x87 instructions have no name here, so code that computes with a `double`, uses a `float` or drops a result is refused.
   So is a call while a value is in `ST(0)`, a branch or loop that leaves it on one path only, and a number in `eax` at the return.
   A direct call of a function in the file that takes or returns a `double` is refused too. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after

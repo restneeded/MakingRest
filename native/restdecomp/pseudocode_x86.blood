@@ -5,7 +5,8 @@
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
 /// from it, and an argument of 8 bytes is made from the two numbers on the stack. A `double` of an import of the
 /// C runtime is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or stored through a
-/// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. A call through the slot of such an import counts as direct. A branch on a
+/// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. One that `fld` reads from read-only data
+/// is a literal, and only an argument. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
@@ -75,6 +76,8 @@ priv struct Expr {
     text: str
     level: u64
     half: Option<Half> = .None
+    /// It is a `double` from read-only data.
+    constant: bool = false
 }
 
 /// Says that a number is half of the 64-bit result of a call, as the call left it in `eax` or `edx`.
@@ -501,11 +504,58 @@ priv fn Machine.pop(mut m: Machine, to: Operand) fails { BadImage } {
     m.write(to, held)?
 }
 
-/// `fld` of the `double` at `at`: a parameter, or one that was stored on the stack.
-priv fn Machine.push_real(mut m: Machine, at: Mem) fails { BadImage } {
+/// Whether the loader writes to the `size` bytes at `rva`, whatever their section allows: the address of an
+/// import, or one that moves with the image.
+priv fn is_loaded(image: view Image, rva: u64, size: u64) -> bool {
+    // Each of them has 4 bytes, and can start before these.
+    let first: u64 = less(rva, 3)
+    for at in first..rva + size { if image.names.slots.contains(at) { return true } }
+    let .Some(dir) = directory(image.bytes, image.pe, DIR_RELOCATIONS) else { return false }
+    let block: u64 = dir.start
+    while block + 8 <= dir.end {
+        let page: u64 = u32_at(image.bytes, image.pe, block) ?? break
+        let length: u64 = u32_at(image.bytes, image.pe, block + 4) ?? break
+        if length < 8 { break }
+        // A block is for the 4096 bytes from `page`.
+        if page < rva + size && page + 0x1000 + 3 > rva {
+            for k in 0..(length - 8) / 2 {
+                let entry: u64 = u16_at(image.bytes, image.pe, block + 8 + k * 2) ?? break
+                let at: u64 = page + (entry & 0xFFF)
+                // Type 0 only fills the block up.
+                if (entry >> 12) != 0 && at >= first && at < rva + size { return true }
+            }
+        }
+        block += length
+    }
+    false
+}
+
+/// The 8 bytes of a `double` at `rva`, when its section is only for reading.
+priv fn double_at(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64) -> Option<i64> {
+    let src: Source = Source { bytes, pe, names }
+    let found: Val = constant_at(src, rva, 8, true)?
+    // All of it has to be in the file, and in that section.
+    if offset_of(pe, rva + 7)? != offset_of(pe, rva)? + 7 { return .None }
+    .Some(found.imm)
+}
+
+/// The `double` at `rva` as a literal in C, as its index in `exprs`, when nothing can change it.
+priv fn Machine.constant(mut m: Machine, image: view Image, rva: u64) -> u64 fails { BadImage } {
+    let .Some(bits) = double_at(image.bytes, image.pe, image.names, rva) else { fail m.refuse("a `double` that is not in read-only data") }
+    if is_loaded(image, rva, 8) { fail m.refuse("a `double` that the loader changes") }
+    let text: str = float_text(bits, 8)
+    // C has no literal for these.
+    if text.starts_with("as_") { fail m.refuse("a constant that is an infinity or no number") }
+    m.exprs.push(Expr { text, level: ATOM, constant: true })
+    m.exprs.len() - 1
+}
+
+/// `fld` of the `double` at `at`: a parameter, one that was stored on the stack, or a constant.
+priv fn Machine.push_real(mut m: Machine, image: view Image, at: Mem) fails { BadImage } {
     if m.top != NONE { fail m.refuse("more than one value on the x87 stack") }
     let (n, _): (u64, i64) = m.pointer(at)?
     if n != NONE { fail m.refuse("a `double` read through a pointer") }
+    if slot_x86(image, at) is .Some(rva) { m.top = m.constant(image, rva)?; return }
     let (first, second): (Mem, Mem) = (at, at)
     first.size = 4
     second.size = 4
@@ -522,6 +572,7 @@ priv fn Machine.pop_real(mut m: Machine, at: Mem) fails { BadImage } {
     m.top = NONE
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE {
+        if m.exprs[value].constant { fail m.refuse("a constant `double` that is not an argument") }
         let place: str = m.points(n, offset, 8, "double")?
         return m.say(Said { text: "$place = ${m.exprs[value].text};" })
     }
@@ -546,7 +597,7 @@ priv fn result_flags(held: Held) -> Flags {
     if held is .Number(_) || held is .Value(_) { .Result { x: held } } else { .Other }
 }
 
-priv fn Machine.step(mut m: Machine, i: Insn) fails { BadImage } {
+priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImage } {
     if !i.known { fail m.refuse("an instruction that is not named") }
     match i.flow {
         .Next => {},
@@ -592,7 +643,7 @@ priv fn Machine.step(mut m: Machine, i: Insn) fails { BadImage } {
         "pop" => m.pop(i.a)?,
         "fld" | "fstp" => {
             let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
-            if i.name == "fld" { m.push_real(at)? } else { m.pop_real(at)? }
+            if i.name == "fld" { m.push_real(image, at)? } else { m.pop_real(at)? }
         },
         "leave" => {
             m.regs[ESP] = m.regs[5]
@@ -860,7 +911,7 @@ priv fn Machine.whole_parameter(m: Machine, held: Held) -> u64 {
     NONE
 }
 
-/// The `double` whose halves are `low` and `high` on the stack, as its index in `exprs`: one that `fstp` stored, or
+/// The `double` whose halves are `low` and `high` on the stack, as its index in `exprs`: one that `fstp` stored, also a constant, or
 /// two parameters in a row as they are. The `#` tells it from the first of them as a number until the C is done.
 /// Anything else is refused as `other`.
 priv fn Machine.real(mut m: Machine, low: Held, high: Held, other: str) -> u64 fails { BadImage } {
@@ -1092,6 +1143,7 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
     if m.top != NONE {
         // A call leaves nothing known in eax, or it is as it was. What was written there can be the result instead.
         if !(m.regs[EAX] is .Lost | .Nothing) && m.regs[EAX] != .Entry(EAX) { fail m.refuse("a return with a result on the x87 stack and something else in eax") }
+        if m.exprs[m.top].constant { fail m.refuse("a constant `double` that is not an argument") }
         return m.gives("double", "return ${m.exprs[m.top].text};")?
     }
     let kind: str = "int"
@@ -1285,14 +1337,14 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
     for k in b.first..b.last {
         let i: view Insn = p.insns[k]
         m.rva = i.rva
-        if !i.known { m.step(i)?; continue }
+        if !i.known { m.step(image, i)?; continue }
         match i.flow {
             .Return => { m.leave(i)?; returned = true },
             .Call { target } => m.call(image, starts, target, mut seen, depth)?,
             .CallIndirect => m.call_slot(image, i.a)?,
             .Branch { .. } => {},
             .Jump { .. } if b.tail == NONE => {},
-            _ => m.step(i)?,
+            _ => m.step(image, i)?,
         }
     }
     if !returned && b.tail != NONE { fail m.refuse("a branch out of the function") }

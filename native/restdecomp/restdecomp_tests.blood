@@ -2700,9 +2700,20 @@ priv fn import_x86(code: str, dll: str, name: str) -> Vec<u8> {
 
 /// The pseudocode of `Max` in `import_x86`.
 priv fn import_c_x86(code: str, dll: str, name: str) -> str fails { BadImage, NoFunction } {
-    let image = import_x86(code, dll, name)
+    image_c_x86(import_x86(code, dll, name))?
+}
+
+/// `import_x86` for `pow`, with the double 2.0 in read-only data at 0x2360.
+priv fn constant_x86(code: str) -> Vec<u8> {
+    let image: Vec<u8> = import_x86(code, "msvcrt.dll", "pow")
+    put_words(mut image, 0x2360, [0, 0x4000_0000])
+    image
+}
+
+/// The pseudocode of `Max` in `image`.
+priv fn image_c_x86(image: [u8]) -> str fails { BadImage, NoFunction } {
     let pe = open_code(image)?
-    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let whole = Image { bytes: image, pe, names: names_of(exports(image, pe), imports(image, pe)) }
     analyze_x86(whole, 0x1000, 0)?.pseudo_c.clone()
 }
 
@@ -2959,6 +2970,42 @@ test "x87 arithmetic on a double before a call of cos in a 32-bit x86 file is re
     // fld [esp + 4]; fadd st(0), st(0); sub esp, 8; fstp [esp]; call [0x10002210]; add esp, 8; ret
     assert ran(import_x86("dd442404 d8c0 83ec08 dd1c24 ff1510220010 83c408 c3", "msvcrt.dll", "cos"), ["function", "Max"])
         == "no pseudocode for this 32-bit x86 function: an instruction that is not named at rva 0x1004 is not supported"
+}
+
+test "a read-only double is a literal argument of pow in a 32-bit x86 file, by a jump or through its slot" {
+    // push ebp; mov ebp, esp; sub esp, 8; fld [0x10002360]; fstp [esp]; sub esp, 8; fld [ebp + 8]; fstp [esp];
+    // call 0x1060 or call [0x10002210]; add esp, 16; pop ebp; ret
+    for call in ["e843000000", "ff1510220010"] {
+        assert image_c_x86(constant_x86("55 8bec 83ec08 dd0560230010 dd1c24 83ec08 dd4508 dd1c24 $call 83c410 5d c3"))?
+            == "double pow(double _X, double _Y);\n\ndouble Max(double param_1) {\n    double call_1 = pow(param_1, 2.0);\n    return call_1;\n}\n"
+    }
+}
+
+test "a double argument of pow in a 32-bit x86 file that is writable or no known constant is refused" {
+    // sub esp, 16; fld [0x10002360]; fstp [esp + 8]
+    let load = "83ec10 dd0560230010 dd5c2408"
+    let refused: Vec<(Vec<u8>, str)> = []
+    let image: Vec<u8> = constant_x86(load)
+    // The section can also be written.
+    image.put_u32_le(0x188 + 40 + 36, 0xC000_0040)
+    refused.push((image.clone(), "a `double` that is not in read-only data"))
+    // fld [0x10004000], which is in no section, and fld [0x100027fc], whose second half is not in the file.
+    for at in ["00400010", "fc270010"] { refused.push((constant_x86("83ec10 dd05$at dd5c2408"), "a `double` that is not in read-only data")) }
+    // fld [0x1000220c], whose second half is the slot of the import.
+    refused.push((constant_x86("83ec10 dd050c220010 dd5c2408"), "a `double` that the loader changes"))
+    // A relocation table with the second half.
+    image = constant_x86(load)
+    put_words(mut image, 0x2380, [0x2000, 12, 0x3364])
+    image.put_u32_le(0x98 + 96 + 5 * 8, 0x2380)
+    image.put_u32_le(0x98 + 96 + 5 * 8 + 4, 12)
+    refused.push((image.clone(), "a `double` that the loader changes"))
+    // An infinity.
+    image = constant_x86(load)
+    put_words(mut image, 0x2360, [0, 0x7FF0_0000])
+    refused.push((image.clone(), "a constant that is an infinity or no number"))
+    for r in refused {
+        assert ran(r.0, ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} at rva 0x1003 is not supported"
+    }
 }
 
 test "a call in a 32-bit x86 file of an import of an unknown DLL or without a prototype is refused" {
