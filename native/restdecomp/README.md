@@ -182,7 +182,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
 
 ## Known limits
 
-- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld`, `fstp`, `fadd`, `fsub`, `fmul` and `fdiv` of a `double` in memory in 32-bit code. MakingRest fills those in from
+- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld`, `fstp`, `fadd`, `fsub`, `fmul` and `fdiv` of a `double`, and `fld` and `fstp` of a `float`, in memory in 32-bit code. MakingRest fills those in from
   Capstone. They were 18 of 288,000 instructions in the five binaries checked.
 - Only `exports`, `imports`, `strings`, `functions`, `function`, `find`, `xrefs`, `locate`, `disasm` and `graph` with
   `callees` read 32-bit x86 binaries. Every other command refuses them. A graph there has only direct
@@ -222,13 +222,16 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   in the order of the code and never simplified. x87 registers can be more precise than a `double`, so the last bits of the
   C can differ where the code stores no value in between. The forms between two registers, and `fsubr` and `fdivr`, which swap the operands, are refused. A `double` on the stack can also be copied as its two halves, but any other use of a half is refused. So is
   a `double` that is read by arithmetic right through a pointer, is stored in a parameter, or differs between two paths, and more than one
-  value on the x87 stack. The other x87 instructions have no name here, so code that computes in any other way with a `double`, compares one, uses a `float` or drops a result is refused.
+  value on the x87 stack. The other x87 instructions have no name here, so code that computes in any other way with a `double`, compares one or drops a result is refused.
+  A C runtime import can take and return a `float` too, as `cosf` does. An argument of that type takes one stack slot, and has to be a parameter that
+  is passed on as it is, which is then a `float param_1`, or an earlier result. `fld` and `fstp` move a `float` between `ST(0)` and the function's own stack, and `fld` reads
+  a `float` parameter. Arithmetic on one, a constant, one read or written through a pointer, and a conversion to or from a `double` are refused.
   So is a call while a value is in `ST(0)`, a branch or loop that leaves it on one path only, and a number in `eax` at the return that is not a pointer the code reads or writes through.
-  A direct call of a function in the file that takes or returns a `double` is refused too. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
+  A direct call of a function in the file that takes or returns a `double` or a `float` is refused too. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
   it: code that uses it is refused, and a function that returns right then returns nothing either. An address of a
   string is a number there, as anywhere else. The few `cdecl` functions of these DLLs, as those of
   the C runtime in `ntdll`, are refused. So are imports of unknown DLLs or by number, with more arguments after a `...`,
-  with a `float`, a `long double`, a `double` of a `stdcall` function, a struct, or a type of 8 bytes on x64 that is not known to have the size of a pointer or 8 bytes here too, such as `size_t` or `time_t`.
+  with a `long double`, a `double` or `float` of a `stdcall` function, a struct, or a type of 8 bytes on x64 that is not known to have the size of a pointer or 8 bytes here too, such as `size_t` or `time_t`.
   A branch right
   on a `cmp`, or on a `test` of a register with itself, is an `if`, with a `var_1` for what its sides leave
   different. So is a `je`, `jne`, `js` or `jns` right on the result of `add`, `sub`, `inc`, `dec`,

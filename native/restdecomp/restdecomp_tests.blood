@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 71] = [
+    let cases: [(str, str); 74] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -374,13 +374,16 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("dc642410", "fsub qword ptr [esp + 0x10]"),
         ("dc0d00210010", "fmul qword ptr [0x10002100]"),
         ("dc75f8", "fdiv qword ptr [ebp - 8]"),
+        ("d94508", "fld dword ptr [ebp + 8]"),
+        ("d91c24", "fstp dword ptr [esp]"),
+        ("67d94604", "fld dword ptr [bp + 4]"),
     ]
     for c in cases { assert one_x86(c.0) == c.1 }
 }
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d94508", "ddd8", "d9c0", "d84508", "dc6d08", "dc7d08", "dc5508", "dcc1", "dec9", "67d94604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "d84508", "dc6d08", "dc7d08", "dc5508", "dcc1", "dec9", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -2508,7 +2511,7 @@ test "references in a 32-bit x86 file are found, and numbers that look like one 
     let image = linked_x86()
     assert refs_to(image, 0x1000)? == "1100 call -\n1131 jump -\n"
     assert refs_to(image, 0x1136)? == "112f jump -\n"
-    assert refs_to(image, 0x2100)? == "100d read Max\n110a read -\n110f write -\n1129 address -\n"
+    assert refs_to(image, 0x2100)? == "100d read Max\n110a read -\n110f write -\n1129 read -\n"
     assert refs_to(image, 0x2210)? == "111e call -\n"
     assert refs_to(image, 0x2300)? == "1105 address -\n2340 pointer -\n"
     // Nothing refers to the other string.
@@ -2970,6 +2973,27 @@ test "fld and fstp move the double argument and result of cos in a 32-bit x86 fi
     for call in ["e84c000000", "ff1510220010"] {
         assert import_c_x86("55 8bec 83ec08 dd4508 83ec08 dd1c24 $call 83c408 dd5df8 dd45f8 8be5 5d c3", "msvcrt.dll", "cos")?
             == "double cos(double _X);\n\ndouble Max(double param_1) {\n    double call_1 = cos(param_1);\n    return call_1;\n}\n"
+    }
+}
+
+test "fld and fstp move the float argument and result of cosf in a 32-bit x86 file, by a jump or through its slot" {
+    // push ebp; mov ebp, esp; push ecx; fld dword ptr [ebp + 8]; push ecx; fstp dword ptr [esp]; call 0x1060 or
+    // call [0x10002210]; add esp, 4; fstp dword ptr [ebp - 4]; fld dword ptr [ebp - 4]; mov esp, ebp; pop ebp; ret
+    for call in ["e850000000", "ff1510220010"] {
+        assert import_c_x86("55 8bec 51 d94508 51 d91c24 $call 83c404 d95dfc d945fc 8be5 5d c3", "msvcrt.dll", "cosf")?
+            == "float cosf(float _X);\n\nfloat Max(float param_1) {\n    float call_1 = cosf(param_1);\n    return call_1;\n}\n"
+    }
+}
+
+test "a call of cosf in a 32-bit x86 file with a wrong cleanup or another use of its float is refused" {
+    let refused: [(str, str); 2] = [
+        // push [esp + 4]; call [0x10002210]; add esp, 8; ret. That is only right for an 8-byte argument.
+        ("ff742404 ff1510220010 83c408 c3", "a return with an unbalanced stack at rva 0x100d"),
+        // The same with add esp, 4; add eax, 1; ret. The result is not in eax.
+        ("ff742404 ff1510220010 83c404 83c001 c3", "arithmetic on an unknown value at rva 0x100d"),
+    ]
+    for r in refused {
+        assert ran(import_x86(r.0, "msvcrt.dll", "cosf"), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
     }
 }
 
