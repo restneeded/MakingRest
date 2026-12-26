@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 127] = [
+    let cases: [(str, str); 131] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -395,6 +395,8 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("da6d08", "fisubr dword ptr [ebp + 8]"), ("da3500210010", "fidiv dword ptr [0x10002100]"), ("da7d08", "fidivr dword ptr [ebp + 8]"),
         ("de442404", "fiadd word ptr [esp + 4]"), ("de4d08", "fimul word ptr [ebp + 8]"), ("de21", "fisub word ptr [ecx]"),
         ("de6d08", "fisubr word ptr [ebp + 8]"), ("de3500210010", "fidiv word ptr [0x10002100]"), ("de7d08", "fidivr word ptr [ebp + 8]"),
+        ("da542404", "ficom dword ptr [esp + 4]"), ("da5d08", "ficomp dword ptr [ebp + 8]"),
+        ("de542404", "ficom word ptr [esp + 4]"), ("de5d08", "ficomp word ptr [ebp + 8]"),
         ("db442404", "fild dword ptr [esp + 4]"),
         ("db1c24", "fistp dword ptr [esp]"),
         ("db09", "fisttp dword ptr [ecx]"),
@@ -413,7 +415,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "d85508", "da5508", "da5d08", "de5508", "de5d08", "66da4508", "dc5508", "ded9", "d8d9", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d95508", "d96508", "ddd8", "d9c0", "d85508", "66da4508", "66da5d08", "dc5508", "ded9", "d8d9", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -2555,6 +2557,8 @@ test "references in a 32-bit x86 file are found, and numbers that look like one 
     assert refs_to(coded_x86("dc2d00210010 dc3d00210010 c3"), 0x2100)? == "1000 read Max\n1006 read Max\n"
     // fiadd dword ptr [0x10002100]; fidivr word ptr [0x10002100]; ret
     assert refs_to(coded_x86("da0500210010 de3d00210010 c3"), 0x2100)? == "1000 read Max\n1006 read Max\n"
+    // ficom dword ptr [0x10002100]; ficomp word ptr [0x10002100]; ret
+    assert refs_to(coded_x86("da1500210010 de1d00210010 c3"), 0x2100)? == "1000 read Max\n1006 read Max\n"
     assert ran(image, ["xrefs", "Max"]).contains("\"text\":\"call 0x1000\"")
     assert ran(image, ["find", "hello"]).contains("\"text\":\"push 0x10002300\"")
     // Without the table, nothing tells the number from an address.
@@ -3292,10 +3296,36 @@ test "nested x87 arithmetic with integers in memory in a 32-bit x86 file casts t
         == "double Max(double param_1, short* param_2) {\n    int var_1;\n\n    var_1 = *param_2;\n    return (double)var_1 / param_1;\n}\n"
 }
 
-test "an x87 comparison with an integer in memory in a 32-bit x86 file is refused" {
-    // fld qword ptr [esp + 4]; ficomp dword ptr [esp + 12]; ret
-    assert ran(coded_x86("dd442404 da5c240c c3"), ["function", "Max"])
-        == "no pseudocode for this 32-bit x86 function: an instruction that is not named at rva 0x1004 is not supported"
+test "a branch on an x87 comparison with an integer in memory in a 32-bit x86 file casts it, and holds for a NaN as the code does" {
+    let y = "(double)param_2"
+    let cases: [(str, str); 6] = [
+        ("76", "param_1 > $y"), ("72", "param_1 >= $y"), ("74", "param_1 < $y || param_1 > $y"),
+        ("77", "!(param_1 > $y)"), ("73", "!(param_1 >= $y)"), ("75", "!(param_1 < $y || param_1 > $y)"),
+    ]
+    for kind in [("da", "db", "int"), ("de", "df", "short")] {
+        for c in cases {
+            // mov ecx, [esp + 16]; fld qword ptr [esp + 4]; ficomp [esp + 12]; fnstsw ax; sahf; jbe 0x1019, or another branch;
+            // fld qword ptr [esp + 4]; fstp qword ptr [ecx]; jmp 0x101f; 0x1019: fild [esp + 12]; fstp qword ptr [ecx]; 0x101f: ret
+            assert c_x86("8b4c2410 dd442404 ${kind.0}5c240c dfe0 9e ${c.0}08 dd442404 dd19 eb06 ${kind.1}44240c dd19 c3")?
+                == "void Max(double param_1, ${kind.2} param_2, double* param_3) {\n    if (${c.1}) {\n        *param_3 = param_1;\n    } else {\n        *param_3 = (double)param_2;\n    }\n}\n"
+        }
+    }
+}
+
+test "a loop on an x87 comparison with an integer in memory in a 32-bit x86 file keeps the value that ficom does not pop" {
+    // push ecx; fld dword ptr [esp + 8]; fstp dword ptr [esp]; 0x1008: fld dword ptr [esp]; ficom word ptr [esp + 12];
+    // fnstsw ax; sahf; jae 0x101d; fadd dword ptr [esp + 16]; fstp dword ptr [esp]; jmp 0x1008; 0x101d: add esp, 4; ret
+    assert c_x86("51 d9442408 d91c24 d90424 de54240c dfe0 9e 7309 d8442410 d91c24 ebeb 83c404 c3")?
+        == "float Max(float param_1, short param_2, float param_3) {\n    float var_1;\n\n    var_1 = param_1;\n    while (!((double)var_1 >= (double)param_2)) {\n        var_1 = var_1 + param_3;\n    }\n    return var_1;\n}\n"
+}
+
+test "a branch on whether an x87 comparison with an integer in memory in a 32-bit x86 file is unordered is refused" {
+    // fld qword ptr [esp + 4]; ficomp dword ptr [esp + 12]; fnstsw ax; sahf; jp 0x1012, or jnp; fld qword ptr [esp + 4]; ret;
+    // 0x1012: fild dword ptr [esp + 12]; ret
+    for c in [("7a", "jp"), ("7b", "jnp")] {
+        assert ran(coded_x86("dd442404 da5c240c dfe0 9e ${c.0}05 dd442404 c3 db44240c c3"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: `${c.1}` on a comparison of a `double` or `float` at rva 0x100b is not supported"
+    }
 }
 
 /// sub esp, 8; fnstcw [esp + 6]; movzx eax, word ptr [esp + 6]; or ah, 12; mov [esp + 4], ax; fld qword ptr [esp + 12]; fldcw [esp + 4]

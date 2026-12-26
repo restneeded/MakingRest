@@ -12,7 +12,7 @@
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
 /// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
-/// zero or negative, is an `if`. So is one after `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`. What its two sides leave different is a variable after it.
+/// zero or negative, is an `if`. So is one after `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. Anything
@@ -77,7 +77,7 @@ priv enum Held {
     /// What is in `eax` after a call that returns nothing, or after `sahf` used the x87 status word there. It is no
     /// result, also not of this function.
     Nothing
-    /// The x87 status word that `fnstsw ax` stored after `fcomp` compared these two, as indexes in `exprs`.
+    /// The x87 status word that `fnstsw ax` stored after `fcomp`, `ficom` or `ficomp` compared these two, as indexes in `exprs`.
     Status { x: u64, y: u64 }
     /// The x87 control word in the low 2 bytes: the one the function started with, or when `cuts`, that with truncation set.
     Control { cuts: bool }
@@ -206,7 +206,7 @@ priv struct Machine {
     top: u64
     /// Those in the x87 registers below it, with `ST(1)` last. No block ends and no call is made with any.
     below: Vec<u64>
-    /// What `fcomp` compared, as indexes in `exprs`, as long as the x87 status word is known to have it.
+    /// What `fcomp`, `ficom` or `ficomp` compared, as indexes in `exprs`, as long as the x87 status word is known to have it.
     status: Option<(u64, u64)>
     /// The x87 control words that this block stored on the stack, by distance from the return address. Any other write there loses them.
     words: Map<i64, Held>
@@ -800,6 +800,16 @@ priv fn Machine.compare(mut m: Machine, image: view Image, at: Mem) fails { BadI
     m.status = .Some((x, y))
 }
 
+/// `ficom` or `ficomp` of `ST(0)` with the signed integer of 2 or 4 bytes at `at`. It is cast to a `double`, which has it as it is, and so is a
+/// `float` in `ST(0)`. Only `ficomp` pops.
+priv fn Machine.compare_whole(mut m: Machine, name: str, at: Mem) fails { BadImage } {
+    if m.top == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
+    let x: u64 = m.widened(m.top)?
+    let y: u64 = m.whole_at(at)?
+    if name == "ficomp" { m.pop_top() }
+    m.status = .Some((x, y))
+}
+
 /// `fstp` to the `double` at `at`: a slot of the function itself, or what a parameter points to. A `float` is cast to one.
 priv fn Machine.pop_real(mut m: Machine, at: Mem) fails { BadImage } {
     if m.top == NONE { fail m.refuse("`fstp` with nothing on the x87 stack") }
@@ -1013,7 +1023,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
     }
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
-    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw"
+    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcomp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw"
     if !keeps { m.flags = .Other }
     if clears { return m.write(i.a, .Number(0))? }
     if m.control(i)? { return }
@@ -1075,6 +1085,10 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
         "fcomp" => {
             let .Mem(at) = i.a else { fail m.refuse("`fcomp`") }
             m.compare(image, at)?
+        },
+        "ficom" | "ficomp" => {
+            let .Mem(at) = i.a else { fail m.refuse("`${i.name}`") }
+            m.compare_whole(i.name, at)?
         },
         "fnstsw" => {
             let .Some((x, y)) = m.status else { fail m.refuse("`fnstsw` that is not after `fcomp`") }
@@ -1889,6 +1903,8 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
             m.regs = after.regs.clone()
             m.slots = after.slots.clone()
             m.flags = after.flags
+            // `ficom` before the exit leaves its value in `ST(0)`.
+            m.top = after.top
         } else {
             // The variables now have what the last round left.
             m.slots = Map.new()

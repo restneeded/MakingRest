@@ -182,7 +182,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
 
 ## Known limits
 
-- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld`, `fstp`, `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv`, `fdivr` and `fcomp` of a `double` or a `float` in memory, the arithmetic ones of these, also as `faddp` and so on, between two x87 registers, and as `fiadd` and so on of an integer of 16 or 32 bits in memory, `fild`, `fistp` and `fisttp`, `fnstcw`, `fldcw`, and `fnstsw ax`, in 32-bit code. MakingRest fills those in from
+- AVX-512, x87 and MMX instructions have a length but no name here, besides `fld`, `fstp`, `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv`, `fdivr` and `fcomp` of a `double` or a `float` in memory, the arithmetic ones of these, also as `faddp` and so on, between two x87 registers, and as `fiadd` and so on of an integer of 16 or 32 bits in memory, `ficom` and `ficomp` of one, `fild`, `fistp` and `fisttp`, `fnstcw`, `fldcw`, and `fnstsw ax`, in 32-bit code. MakingRest fills those in from
   Capstone. They were 18 of 288,000 instructions in the five binaries checked.
 - Only `exports`, `imports`, `strings`, `functions`, `function`, `find`, `xrefs`, `locate`, `disasm` and `graph` with
   `callees` read 32-bit x86 binaries. Every other command refuses them. A graph there has only direct
@@ -232,7 +232,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   and only `(double)(param_1 + param_2)` when it was. A comparison of one of each casts the `float` in the same way.
   `fild` of an `int` parameter, stack slot or `*param_1` is a cast, as in `cos((double)param_1)`, or `(float)param_1` when it is stored as a `float`. `fisttp` is `(int)param_1`.
   `fiadd`, `fisub`, `fimul` and `fidiv` of `ST(0)` by such an `int` or a `short`, and `fisubr` and `fidivr`, which swap the operands, cast it to a `double` in the same way, as in `param_1 + (double)param_2`. A `float` in `ST(0)`
-  is then cast too, as in `(float)((double)param_1 + (double)param_2)` when the sum is stored as one. The comparisons `ficom` and `ficomp` have no name here.
+  is then cast too, as in `(float)((double)param_1 + (double)param_2)` when the sum is stored as one.
   So is `fistp`, but only after `fldcw` of the function's own control word with `or` of both rounding bits, since it rounds to the nearest otherwise. The control word has to be back
   before the next call, branch or return, and arithmetic or `fstp` before that is refused. A number that does not fit an `int` is `0x80000000` in the code and undefined in C.
   The forms of 16 and 64 bits are the same with a `short` and a `long long`, as in `(float)param_1` of a `short param_1` and `*param_2 = (long long)param_1`. One of 64 bits takes two stack slots, which are
@@ -243,7 +243,8 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   `(unsigned int)((long long)param_1)`. A truncation to an `unsigned long long` is not recognized.
   A call while a value is in `ST(0)`, a branch or loop that leaves it on one path only, and a number in `eax` at the return that is not a pointer the code reads or writes through are refused.
   `fcomp` of `ST(0)` with a `double` or `float` that `fld` could read, then `fnstsw ax`, `sahf` and a branch, is the condition of an `if` or a loop, as in
-  `param_2 > param_1`. A NaN takes `jb`, `jbe` and `je` too, so these are `!(x >= y)`, `!(x > y)` and `!(x < y || x > y)`, and `jne` is `x < y || x > y`. `jp` and `jnp`,
+  `param_2 > param_1`. A NaN takes `jb`, `jbe` and `je` too, so these are `!(x >= y)`, `!(x > y)` and `!(x < y || x > y)`, and `jne` is `x < y || x > y`. `ficom` and `ficomp` with an `int` or a `short` in memory are the same with both sides
+  as a `double`, as in `param_1 > (double)param_2`. `ficom` leaves `ST(0)` there. `jp` and `jnp`,
   which only ask for a NaN, are refused, and so is a `test` of `ah` instead of `sahf`. A `float` on the stack that differs between two paths or changes in a loop is a `float var_1`. A `double` there is not, and its later use is refused.
   A direct call of a function in the file that takes or returns a `double` or a `float` is refused too. A call that returns nothing, such as one of `Sleep`, is only a statement, and `eax` has no number after
   it: code that uses it is refused, and a function that returns right then returns nothing either. An address of a
