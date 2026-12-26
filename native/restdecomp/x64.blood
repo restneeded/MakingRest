@@ -1,7 +1,7 @@
 /// An x64 instruction decoder for what compilers put in game code: the integer set, BMI, SSE to
 /// SSE4.2, AVX, AVX2, FMA, AES and SHA. AVX-512, x87 and MMX are not named, besides `fld`, `fstp`, `fadd`, `fsub`,
 /// `fsubr`, `fmul`, `fdiv`, `fdivr`, `fcom` and `fcomp` of a `double` or a `float` in memory, the arithmetic ones of these, also as
-/// `faddp` and so on, and `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp`, `fucompp`, `fcomi`, `fcompi`, `fucomi` and `fucompi` between two x87 registers, `fxch` of two, `fstp st(0)`, and as `fiadd` and so on of an integer of 2 or 4 bytes in memory, `ficom` and `ficomp` of one, `fild`, `fistp` and `fisttp`, `fnstcw`, `fldcw`, and
+/// `faddp` and so on, and `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp`, `fucompp`, `fcomi`, `fcompi`, `fucomi` and `fucompi` between two x87 registers, `fxch` of two, `fstp st(0)`, `fabs`, `fchs` and `fsqrt`, and as `fiadd` and so on of an integer of 2 or 4 bytes in memory, `ficom` and `ficomp` of one, `fild`, `fistp` and `fisttp`, `fnstcw`, `fldcw`, and
 /// `fnstsw ax`, in 32-bit code. The others come back with
 /// `known: false` and a length from `binfmt`, so a listing stays in step and never guesses.
 /// `text` follows Capstone's Intel syntax, which is what MakingRest shows elsewhere.
@@ -388,7 +388,7 @@ priv fn x86_only(code: [u8], mut s: State, op: u8) -> Option<Body> {
         },
         // x87, whose length depends on the ModRM byte alone. Only those with a `double` or a `float` in memory that load,
         // store, add, subtract, multiply, divide or compare have a name, those that load or store an integer and pop or the control word, and `fnstsw ax`. So have the
-        // arithmetic ones between `ST(0)` and another x87 register, or an integer of 2 or 4 bytes in memory, and `ficom` and `ficomp` of one, and `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp`, `fucompp`, `fcomi`, `fcompi`, `fucomi` and `fucompi` of two registers, `fxch`, and `fstp st(0)`, which only pops. `fsubr` and `fdivr` swap the operands.
+        // arithmetic ones between `ST(0)` and another x87 register, or an integer of 2 or 4 bytes in memory, and `ficom` and `ficomp` of one, and `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp`, `fucompp`, `fcomi`, `fcompi`, `fucomi` and `fucompi` of two registers, `fxch`, `fstp st(0)`, which only pops, and `fabs`, `fchs` and `fsqrt`. `fsubr` and `fdivr` swap the operands.
         0xD8 | 0xD9 | 0xDA | 0xDB | 0xDC | 0xDD | 0xDE | 0xDF => {
             let m = modrm_next(code, mut s)
             let name: str = match (op, m.reg) {
@@ -408,6 +408,11 @@ priv fn x86_only(code: [u8], mut s: State, op: u8) -> Option<Body> {
             // These always compare `ST(0)` with `ST(1)`, so they have no operand.
             if op == 0xDE && m.is_reg && m.reg == 3 && m.rm == 1 && !s.op16 && !s.lock && s.rep == 0 { return .Some(Body { name: "fcompp" }) }
             if op == 0xDA && m.is_reg && m.reg == 5 && m.rm == 1 && !s.op16 && !s.lock && s.rep == 0 { return .Some(Body { name: "fucompp" }) }
+            // These change `ST(0)` alone, so they have no operand either.
+            if op == 0xD9 && m.is_reg && !s.op16 && !s.lock && s.rep == 0 {
+                let alone: str = match (m.reg, m.rm) { (4, 0) => "fchs", (4, 1) => "fabs", (7, 2) => "fsqrt", _ => "" }
+                if alone != "" { return .Some(Body { name: alone }) }
+            }
             if m.is_reg && op is 0xD8 | 0xD9 | 0xDB | 0xDC | 0xDD | 0xDE | 0xDF && !s.op16 && !s.lock && s.rep == 0 {
                 // 0xDC and 0xDE write the other register, and have the numbers of `fsub` and `fsubr`, and of `fdiv` and `fdivr`, the other way around.
                 let between: str = match (op, m.reg) {

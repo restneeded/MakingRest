@@ -12,7 +12,7 @@
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
 /// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
-/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `fxch` swaps two x87 registers and `fstp st(0)` drops the top one, both without any C. A call whose result is dropped like that is only a statement. What its two sides leave different is a variable after it.
+/// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `fxch` swaps two x87 registers and `fstp st(0)` drops the top one, both without any C. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. A call whose result is dropped like that is only a statement. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. Anything
@@ -702,7 +702,8 @@ priv fn Machine.widened(mut m: Machine, value: u64) -> u64 fails { BadImage } {
     if !m.exprs[value].single { return value }
     if m.exprs[value].made.clone() is .Some((name, x, y)) {
         let a: u64 = m.widened(x)?
-        let b: u64 = m.widened(y)?
+        // An operation on one value has it twice.
+        let b: u64 = if y == x { a } else { m.widened(y)? }
         return m.arithmetic(name, a, b)?
     }
     let text: str = "(double)${m.c(.Value(value), ATOM)?}"
@@ -810,13 +811,30 @@ priv fn Machine.combined(mut m: Machine, name: str, first: u64, second: u64) -> 
     value
 }
 
-/// The C of the x87 instruction `name` on two values of the same type, all as indexes in `exprs`.
+/// `fabs`, `fchs` or `fsqrt` of `ST(0)`, which stays a `float` if it is one.
+priv fn Machine.alone(mut m: Machine, name: str) fails { BadImage } {
+    if m.top == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
+    m.top = m.combined(name, m.top, m.top)?
+}
+
+/// The C of the x87 instruction `name` on two values of the same type, all as indexes in `exprs`. `fabs`, `fchs` and `fsqrt` only
+/// have the first one.
 priv fn Machine.arithmetic(mut m: Machine, name: str, first: u64, second: u64) -> u64 fails { BadImage } {
     let (x, y): (Held, Held) = (.Value(first), .Value(second))
     let _ = match name {
         "fadd" => m.value("${m.c(x, SUM)?} + ${m.c(y, PRODUCT)?}", SUM)?,
         "fsub" => m.value("${m.c(x, SUM)?} - ${m.c(y, PRODUCT)?}", SUM)?,
         "fmul" => m.value("${m.c(x, PRODUCT)?} * ${m.c(y, ATOM)?}", PRODUCT)?,
+        "fabs" | "fsqrt" => {
+            let stem: str = if name == "fabs" { "fabs" } else { "sqrt" }
+            let suffix: str = if m.exprs[first].single { "f" } else { "" }
+            m.value("$stem$suffix(${m.c(x, BITS)?})", ATOM)?
+        },
+        "fchs" => {
+            // A constant can have a sign of its own, and `--` is something else in C.
+            let text: str = m.c(x, ATOM)?
+            m.value(if text.starts_with("-") { "-($text)" } else { "-$text" }, PRODUCT)?
+        },
         _ => m.value("${m.c(x, PRODUCT)?} / ${m.c(y, ATOM)?}", PRODUCT)?,
     }
     m.exprs.len() - 1
@@ -1077,12 +1095,12 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
     }
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
-    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch"
+    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch" | "fabs" | "fchs" | "fsqrt"
     if !keeps { m.flags = .Other }
     if clears { return m.write(i.a, .Number(0))? }
     if m.control(i)? { return }
     // These round, and C does that to the nearest.
-    if m.cuts && i.name is "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" { fail m.refuse("`${i.name}` while x87 truncates") }
+    if m.cuts && i.name is "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fsqrt" { fail m.refuse("`${i.name}` while x87 truncates") }
     match i.name {
         "nop" => {},
         "cmp" => {
@@ -1118,6 +1136,10 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             let .Reg { num, .. } = i.a else { fail m.refuse("`fxch`") }
             m.status = .None
             m.exchange(num)?
+        },
+        "fabs" | "fchs" | "fsqrt" => {
+            m.status = .None
+            m.alone(i.name)?
         },
         "fstp" if i.a is .Reg { .. } => {
             // The decoder only names the one of `ST(0)`, which stores it in itself and pops it.
