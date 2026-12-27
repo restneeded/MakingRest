@@ -6172,7 +6172,7 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
     returned
 }
 
-/// The block with the jump through a table that only the block `at` leads to, by the check of its index right before it, or `NONE`.
+/// The block with the jump through a table that only the block `at` leads to, by the check of its index right before it, or `NONE`. After more than one check, the later ones are in that block too.
 priv fn Paths.switch_after(p: Paths, at: u64) -> u64 { switch_from(p.g, p.o, p.pairs, p.shorts, at) }
 
 /// `Paths.switch_after` for the graph `g`.
@@ -6181,7 +6181,7 @@ priv fn switch_from(g: view Cfg, o: view Order, pairs: view Vec<Option<Pair>>, s
     if !(b.end is .Branch) || g.succs[at].len() != 2 || b.last < b.first + 2 { return NONE }
     if pairs[at] is .Some(_) || shorts[at] is .Some(_) { return NONE }
     let to: u64 = g.succs[at][1]
-    if !(g.blocks[to].end is .Switch) || g.blocks[to].first != b.last || g.blocks[to].last != b.last + 1 || o.preds[to].len() != 1 { return NONE }
+    if !(g.blocks[to].end is .Switch) || g.blocks[to].first != b.last || g.blocks[to].last <= b.last || o.preds[to].len() != 1 { return NONE }
     to
 }
 
@@ -6410,11 +6410,20 @@ priv fn Machine.starts_as(m: Machine, held: Held, other: Held, first: [u64]) -> 
 /// code after the inner one is empty, and the case around it goes on from there.
 /// Several cases, and code outside of it, can share a block that returns, which each then has a copy of.
 priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, jump: u64, follow: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) -> u64 fails { BadImage } {
-    let k: u64 = p.g.blocks[jump].first
-    m.rva = p.insns[k].rva
+    let k: u64 = p.g.blocks[jump].last - 1
     let .Mem(from) = p.insns[k].a else { fail m.refuse("a jump") }
+    let index: u64 = from.index.to_u64()
+    // What the index register has in the default. The code can change it between the checks and after them, and when they do not all leave the same there, it is not known.
+    let past: Held = m.regs[index]
+    for n in p.g.blocks[jump].first..k {
+        let i: view Insn = p.insns[n]
+        m.rva = i.rva
+        if i.flow is .Branch { .. } { if m.regs[index] != past { past = .Lost } }
+        else if !(i.name is "cmp" | "test") { m.carries = false; m.step(image, i)? }
+    }
+    m.rva = p.insns[k].rva
     // The index is what the source has with a constant added, which also wraps around at 32 bits.
-    let value: Held = m.regs[from.index.to_u64()]
+    let value: Held = m.regs[index]
     let added: u64 = 0
     while value is .Value(v) {
         let .Some((x, y, minus)) = m.exprs[v].sum else { break }
@@ -6428,14 +6437,15 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
     let goals: Vec<u64> = []
     let labels: Vec<(str, u64)> = []
     let table: u64 = p.g.blocks[jump].table
+    let low: i64 = p.g.tables[table].low
     for n in 0..p.g.tables[table].to.len() {
         let to: u64 = p.g.tables[table].to[n]
         // A gap in the cases leads there too.
-        if to == other { continue }
+        if to == other { if m.regs[index] != past { past = .Lost }; continue }
         let place: u64 = goals.len()
         for j in 0..goals.len() { if goals[j] == to { place = j } }
         if place == goals.len() { goals.push(to) }
-        labels.push(("case ${m.c(.Number(n.wrapping_sub(added) & LOW_32), BITS)?}", place))
+        labels.push(("case ${m.c(.Number((low + n.to_i64()).to_u64().wrapping_sub(added) & LOW_32), BITS)?}", place))
     }
     labels.push(("default", goals.len()))
     goals.push(other)
@@ -6454,6 +6464,8 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
     for n in 0..labels.len() { labels[n] = (labels[n].0.clone(), places[labels[n].1]) }
     m.flags = .Other
     let before: PathState = m.state()
+    let outside: PathState = m.state()
+    outside.regs[index] = past
     let above: Vec<u64> = std.mem.take(mut m.list)
     // By case, its statements. After those come the ones that each `break` in an `if` still gets.
     let lists: Vec<Vec<u64>> = []
@@ -6479,9 +6491,9 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
         let to: u64 = goals[place]
         if entered {
             let list: Vec<u64> = lists[lists.len() - 1].clone()
-            m.fall(before, mut first, mut list)?
+            if to == other { m.fall(outside, mut first, mut list)? } else { m.fall(before, mut first, mut list)? }
             lists[lists.len() - 1] = move list
-        } else { m.back_to(before) }
+        } else if to == other { m.back_to(outside) } else { m.back_to(before) }
         let more: bool = entered
         entered = falls
         if to != exit {

@@ -49,6 +49,8 @@ pub struct Table {
     pub index: u64
     /// Where values outside the table go, when the check for them was found.
     pub other: u64
+    /// The value that the first of `to` is for.
+    pub low: i64 = 0
 }
 
 pub struct Cfg {
@@ -91,6 +93,8 @@ pub fn graph_of(src: view Source, insns: [Insn], span: Span) -> Cfg {
     // The instruction each switch jumps at, and the instructions its table names.
     let jumps: Map<u64, u64> = Map.new()
     let tables: Vec<Table> = []
+    // The first instruction that checks the index of a switch, when more follow before its jump, and that jump.
+    let checks: Vec<(u64, u64)> = []
     for k in 0..insns.len() {
         let i = insns[k]
         match i.flow {
@@ -128,7 +132,7 @@ pub fn graph_of(src: view Source, insns: [Insn], span: Span) -> Cfg {
                 }
             } else if is_x86(src.pe) {
                 if dense_table(src.bytes, src.pe, insns, k) is .Some(dense) {
-                    let t: Table = Table { to: [], map: [], at: dense.at, map_at: NONE, index: NONE, other: NONE }
+                    let t: Table = Table { to: [], map: [], at: dense.at, map_at: NONE, index: NONE, other: NONE, low: dense.low }
                     // Every entry has to lead to an instruction of the function, and the table is none of these.
                     let fits: bool = dense.at >= span.end || dense.at + dense.to.len() * 4 <= span.start
                     for to in dense.to { if at_rva.get_cloned(to) is .Some(insn) { t.to.push(insn) } else { fits = false } }
@@ -136,6 +140,7 @@ pub fn graph_of(src: view Source, insns: [Insn], span: Span) -> Cfg {
                         for insn in t.to { starts[insn] = true; if insn == 0 { again = true } }
                         jumps.insert(k, tables.len())
                         tables.push(move t)
+                        if dense.check + 1 < k { checks.push((dense.check, k)) }
                     }
                 }
             },
@@ -200,7 +205,29 @@ pub fn graph_of(src: view Source, insns: [Insn], span: Span) -> Cfg {
         }
     }
     g.tables = move tables
+    for (first, k) in checks { join_checks(mut g, block_of[first], block_of[k]) }
     g
+}
+
+/// Makes one check of those of a 32-bit x86 switch, from the block `at` up to the one with the jump `jump`: `at` has the first one, and `jump` the instructions
+/// after that one. When other code also leads in between, the jump can have any index, and it is no switch.
+priv fn join_checks(mut g: Cfg, at: u64, jump: u64) {
+    let fits: bool = at < jump
+    for b in at..jump { if !(g.blocks[b].end is .Branch) || g.succs[b][0] != g.succs[at][0] || g.succs[b][1] != b + 1 { fits = false } }
+    let entries: Vec<u64> = Vec.filled(g.blocks.len(), 0)
+    for list in g.succs { for to in list { entries[to] += 1 } }
+    for b in at + 1..jump + 1 { if entries[b] != 1 { fits = false } }
+    if !fits {
+        g.blocks[jump].end = .Return
+        g.succs[jump] = []
+        return
+    }
+    for b in at + 1..jump {
+        g.blocks[b].end = .Stop
+        g.succs[b] = []
+    }
+    g.succs[at] = [g.succs[at][0], jump]
+    g.blocks[jump].first = g.blocks[at].last
 }
 
 /// The argument registers a function reads before it writes them: bits 0 to 3 for `rcx`, `rdx`,
