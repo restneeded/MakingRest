@@ -219,7 +219,9 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   `(unsigned long long)param_1 >> 5`, and `sar` one of a `long long`. A shift by `cl` is by `param_2 & 31` or the like, since only 5 bits of it count. Any other two halves are refused, and so are a `shld` or `shrd`
   without the other half shifted by the same count before the next branch, call or return.
   `mul` of two numbers of 32 bits is one unsigned product of 64, as in `(unsigned long long)(unsigned int)param_1 * (unsigned int)param_2`, whose halves are in `edx` and `eax` as those of a result are. So a function that ends
-  with both still there returns an `unsigned long long`, also when its source only returned the low half as an `int`. Halves that go through a pointer are two stores of 4 bytes. `imul` with one operand is the
+  with both still there returns an `unsigned long long`, also when its source only returned the low half as an `int`. Two stores right after each other of both halves of one such product, or of any other
+  number that is known to have 8 bytes, to 8 bytes in a row are one, as in `*param_3 = (long long)param_1 * param_2` of a `long long* param_3`, or an `unsigned long long*` for one without a sign. They stay two of 4 bytes when a call, a branch or another
+  read or write through a pointer is between them, or when anything else in the function uses only a part of these bytes. So do two constants, and two parameters that nothing else says are one. `imul` with one operand is the
   signed product, as in `(long long)param_1 * param_2`, and such a function returns a `long long`. Either of 8 or 16 bits is refused, and so is a branch on the flags after it.
   `and`, `or` or `xor` of the low halves and the same one of the high halves of two such integers are one operation, as in `(call_1 & param_1) | (param_2 ^ call_1)`, in either order, with any other code between them, and also
   with a constant, whose halves can differ. Nothing but their use links the two, so they are only one where both results are used as one integer of 8 bytes: in another such operation, sum, shift, comparison or argument, or when a function
@@ -307,7 +309,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   that is read or written through, right at its address, is a pointer such as `int*` or `short*`, and each read
   is a `var_1`. A pointer that is only written has a signed type. One that is also used as a number, returned
   (as when it is just left in `eax`) or passed on is refused, and so is a call of a function that takes one.
-  A read or write at a fixed positive offset is `*(int*)((char*)param_1 + 4)`, or `*(double*)((char*)param_1 + 8)` or the same with `float*` for `fld`, `fstp` and the scalar SSE instructions, and a pointer that is only used
+  A read or write at a fixed positive offset is `*(int*)((char*)param_1 + 4)`, or `*(double*)((char*)param_1 + 8)` or the same with `float*` for `fld`, `fstp` and the scalar SSE instructions, or with `long long*` for two stores that are one of 8 bytes, and a pointer that is only used
   with offsets is a `void*`. Accesses that overlap with another size or sign are refused. A negative offset, an
   array or any other index, a pointer read through a pointer, an
   indirect call other than one right through an import's slot, a switch, other memory or any other instruction makes it

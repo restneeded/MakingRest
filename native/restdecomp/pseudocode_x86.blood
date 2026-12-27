@@ -3,7 +3,7 @@
 /// C is its result, after the direct calls it makes to cdecl functions of the C runtime on integers, `double` and `float`, and to
 /// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
-/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `mul` of two numbers of 4 bytes is one unsigned product of 8, and `imul` with one operand a signed one. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. So is a low half that `and` with a constant masked under a high one that `xor` of a register with itself cleared. Branches on `cmp` of both halves are one on a comparison of 8 bytes. Two paths or a loop that leave different numbers of 8 bytes from parameters or results of calls in the same places give them one variable of 8 bytes. A `double` of an import
+/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `mul` of two numbers of 4 bytes is one unsigned product of 8, and `imul` with one operand a signed one. Two stores in a row of both halves of such a number through a pointer are one store of 8 bytes, unless something else uses only a part of these. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. So is a low half that `and` with a constant masked under a high one that `xor` of a register with itself cleared. Branches on `cmp` of both halves are one on a comparison of 8 bytes. Two paths or a loop that leave different numbers of 8 bytes from parameters or results of calls in the same places give them one variable of 8 bytes. A `double` of an import
 /// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and
 /// another one in memory, or in another x87 register that `fld` loaded before in the same block, and `fiadd` and so on with a signed integer of 2 or 4 bytes in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
@@ -179,6 +179,17 @@ priv struct Part {
     kind: str
 }
 
+/// A read or write through a pointer.
+@derive(Copy, Eq)
+priv struct Access {
+    /// The parameter that is the pointer.
+    n: u64
+    offset: i64
+    size: u8
+    /// The number of 4 bytes that is written, or `Lost` for anything else.
+    held: Held
+}
+
 /// What a parameter points to.
 priv struct Pointee {
     /// What is read or written there, or nothing when the parameter is no pointer.
@@ -187,7 +198,8 @@ priv struct Pointee {
     rva: u64 = 0
 }
 
-/// A statement in C, an `if` when `not` has the opposite of its condition, `text`, or a loop.
+/// A statement in C, an `if` when `not` has the opposite of its condition, `text`, or a loop. One without `text` is the
+/// second store of a number of 8 bytes, which the first one has all of.
 priv struct Said {
     text: str
     not: str = ""
@@ -197,6 +209,8 @@ priv struct Said {
     set: u64 = NONE
     /// `while` or `do` for a loop of `body` as long as `text` holds.
     loops: str = ""
+    /// What it reads or writes through a pointer.
+    at: Option<Access> = .None
 }
 
 /// What a path changes besides `said`.
@@ -314,6 +328,10 @@ priv struct Machine {
     guessed: bool
     /// Whether that is not done, because the rest of the function did not agree with it.
     plain: bool
+    /// Whether two stores through a pointer were taken for one of 8 bytes.
+    stored: bool
+    /// Whether that is not done, because the rest of the function did not agree with it.
+    apart: bool
     /// The variables of 8 bytes that only parameters or cleared registers on every path say so of. Using one of their halves alone does not agree with that.
     unproven: Vec<u64>
     /// A variable of 8 bytes, the first of two parameters in a row that it is set to, and where. They are one `long long` if the C has that variable.
@@ -541,7 +559,12 @@ priv fn Machine.points(mut m: Machine, n: u64, offset: i64, size: u8, kind: str)
     }
     if m.pointees[n - 1].parts.len() == 0 { m.pointees[n - 1].rva = m.rva }
     if !found { m.pointees[n - 1].parts.push(Part { offset, size, kind: kind.clone() }) }
-    if offset == 0 { "*param_$n" } else { "*(${type_of_part(size, kind)}*)((char*)param_$n + $offset)" }
+    place_c(n, offset, type_of_part(size, kind))
+}
+
+/// The C of what parameter `n` points to at `offset`, of the C type `kind`.
+priv fn place_c(n: u64, offset: i64, kind: str) -> str {
+    if offset == 0 { "*param_$n" } else { "*($kind*)((char*)param_$n + $offset)" }
 }
 
 /// The number of a new variable of the C type `kind`.
@@ -554,7 +577,7 @@ priv fn Machine.variable(mut m: Machine, kind: str) -> u64 {
 priv fn Machine.load(mut m: Machine, n: u64, offset: i64, size: u8, kind: str) -> Held fails { BadImage } {
     let text: str = m.points(n, offset, size, kind)?
     let set: u64 = m.variable(if kind is "double" | "float" | "long long" { kind } else { "int" })
-    m.say(Said { text, set })
+    m.say(Said { text, set, at: .Some(Access { n, offset, size, held: .Lost }) })
     m.value("var_$set", ATOM)?
 }
 
@@ -650,16 +673,17 @@ priv fn Machine.write(mut m: Machine, o: Operand, held: Held) fails { BadImage }
         .Mem(at) => {
             let (n, offset): (u64, i64) = m.pointer(at)?
             if n != NONE {
+                let into: Option<Access> = .Some(Access { n, offset, size: at.size, held: if at.size == 4 { held } else { .Lost } })
                 if at.size == 4 {
                     if m.cut_unsigned(held)? is .Some(text) {
                         let place: str = m.points(n, offset, 4, "unsigned int")?
-                        return m.say(Said { text: "$place = $text;" })
+                        return m.say(Said { text: "$place = $text;", at: into })
                     }
                 }
                 let place: str = m.points(n, offset, at.size, if at.size == 4 { "int" } else { "" })?
                 // C keeps the low bytes of a value here, as the processor does.
-                if at.size != 4 { if held is .Number(v) { return m.say(Said { text: "$place = ${fit(v.to_i64(), at.size)};" }) } }
-                return m.say(Said { text: "$place = ${m.c(held, BITS)?};" })
+                if at.size != 4 { if held is .Number(v) { return m.say(Said { text: "$place = ${fit(v.to_i64(), at.size)};", at: into }) } }
+                return m.say(Said { text: "$place = ${m.c(held, BITS)?};", at: into })
             }
             let slot: i64 = m.slot(at)?
             if slot >= 4 { fail m.refuse("a write to a parameter") }
@@ -1305,7 +1329,7 @@ priv fn Machine.pop_real(mut m: Machine, at: Mem) fails { BadImage } {
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE {
         let place: str = m.points(n, offset, 8, "double")?
-        return m.say(Said { text: "$place = ${m.exprs[value].text};" })
+        return m.say(Said { text: "$place = ${m.exprs[value].text};", at: .Some(Access { n, offset, size: 8, held: .Lost }) })
     }
     let (first, second): (Mem, Mem) = (at, at)
     first.size = 4
@@ -1343,7 +1367,7 @@ priv fn Machine.pop_single(mut m: Machine, at: Mem) fails { BadImage } {
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE {
         let place: str = m.points(n, offset, 4, "float")?
-        return m.say(Said { text: "$place = ${m.exprs[value].text};" })
+        return m.say(Said { text: "$place = ${m.exprs[value].text};", at: .Some(Access { n, offset, size: 4, held: .Lost }) })
     }
     m.write(.Mem(at), .Single(value))?
 }
@@ -1415,7 +1439,7 @@ priv fn Machine.pop_whole(mut m: Machine, name: str, at: Mem) fails { BadImage }
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE {
         let place: str = m.points(n, offset, at.size, kind)?
-        return m.say(Said { text: "$place = ${m.exprs[all].text};" })
+        return m.say(Said { text: "$place = ${m.exprs[all].text};", at: .Some(Access { n, offset, size: at.size, held: .Lost }) })
     }
     let (first, second): (Mem, Mem) = (at, at)
     first.size = 4
@@ -1527,7 +1551,7 @@ priv fn Machine.scalar_step(mut m: Machine, image: view Image, i: Insn) fails { 
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE {
         let place: str = m.points(n, offset, if single { 4 } else { 8 }, if single { "float" } else { "double" })?
-        return m.say(Said { text: "$place = ${m.exprs[value].text};" })
+        return m.say(Said { text: "$place = ${m.exprs[value].text};", at: .Some(Access { n, offset, size: if single { 4 } else { 8 }, held: .Lost }) })
     }
     if single { return m.write(i.a, .Single(value))? }
     let (first, second): (Mem, Mem) = (at, at)
@@ -1901,6 +1925,10 @@ priv fn Machine.replace(mut m: Machine, old: u64, now: Held) fails { BadImage } 
     while at < 0 {
         if m.slots.get_cloned(at) is .Some(held) { if held == .Value(old) { m.slots.insert(at, now) } }
         at += 4
+    }
+    // A store before the `adc` or `sbb` has it too.
+    for k in 0..m.said.len() {
+        if m.said[k].at is .Some(into) { if into.held == .Value(old) { m.said[k].at = .Some(Access { n: into.n, offset: into.offset, size: into.size, held: now }) } }
     }
 }
 
@@ -3568,6 +3596,7 @@ priv fn Machine.text(m: Machine, list: [u64], depth: u64, mut used: Vec<bool>) -
     let parts: Vec<str> = []
     for k in 0..list.len() {
         let s: view Said = m.said[list[list.len() - 1 - k]]
+        if s.text == "" { continue }
         if s.loops != "" {
             mark(s.text, "var_", mut used)
             // What a round reads can be set at the end of the one before it.
@@ -3602,6 +3631,73 @@ priv fn Machine.text(m: Machine, list: [u64], depth: u64, mut used: Vec<bool>) -
     out
 }
 
+/// Whether `first` and `second` store the low and the high half of one number of 8 bytes, in this order, in 8 bytes in a row. Two
+/// constants or parameters can also be two numbers, so something else has to say that these are one.
+priv fn Machine.stores_whole(m: Machine, first: Access, second: Access) -> bool {
+    first.n == second.n && first.size == 4 && second.size == 4 && first.offset + 4 == second.offset && m.known_whole(first.held, second.held) && !m.is_unproven(first.held, second.held)
+}
+
+/// Finds the stores in `list`, and in the statements in it, that are one of 8 bytes, as the statements with the low and the high half, and
+/// puts every other read and write through a pointer in `others`. The two are right after each other in the C, in either order: a call, a branch,
+/// or another read or write between them can depend on what is there.
+priv fn Machine.find_stores(m: Machine, list: [u64], mut pairs: Vec<(u64, u64)>, mut others: Vec<Access>) {
+    let k: u64 = 0
+    while k < list.len() {
+        let s: view Said = m.said[list[k]]
+        k += 1
+        if s.at is .Some(one) {
+            if k < list.len() {
+                if m.said[list[k]].at is .Some(two) {
+                    let found: bool = true
+                    if m.stores_whole(one, two) { pairs.push((list[k - 1], list[k])) }
+                    else if m.stores_whole(two, one) { pairs.push((list[k], list[k - 1])) }
+                    else { found = false }
+                    if found { k += 1; continue }
+                }
+            }
+            others.push(one)
+        }
+        m.find_stores(s.body, mut pairs, mut others)
+        m.find_stores(s.other, mut pairs, mut others)
+    }
+}
+
+/// Makes one store of each two that `find_stores` finds, where nothing else in the function reads or writes only a part of these 8 bytes.
+/// Where numbers with and without a sign go to the same place, it is a `long long`.
+priv fn Machine.join_stores(mut m: Machine) fails { BadImage } {
+    let pairs: Vec<(u64, u64)> = []
+    let others: Vec<Access> = []
+    m.find_stores(m.list, mut pairs, mut others)
+    // The statements, the pointer, the offset, and the C of the number and whether it has a sign.
+    let stores: Vec<(u64, u64, u64, i64, str, bool)> = []
+    for (low, high) in pairs {
+        let .Some(one) = m.said[low].at else { continue }
+        let .Some(two) = m.said[high].at else { continue }
+        let alone: bool = true
+        for other in others { if other.n == one.n && other.offset < one.offset + 8 && one.offset < other.offset + other.size.to_i64() { alone = false } }
+        for (k, _) in pairs {
+            if m.said[k].at is .Some(other) { if other.n == one.n && other.offset != one.offset && other.offset < one.offset + 8 && one.offset < other.offset + 8 { alone = false } }
+        }
+        if !alone { continue }
+        m.stored = true
+        let .Some((text, _, signed)) = m.joined(one.held, two.held)? else { fail m.refuse("a part of a 64-bit number") }
+        stores.push((low, high, one.n, one.offset, text, signed))
+    }
+    for (low, high, n, offset, text, _) in stores {
+        let signed: bool = false
+        for other in stores { if other.2 == n && other.3 == offset && other.5 { signed = true } }
+        let kind: str = wide_type(signed)
+        m.said[low].text = "${place_c(n, offset, kind)} = $text;"
+        m.said[high].text = ""
+        let parts: Vec<Part> = []
+        for part in m.pointees[n - 1].parts {
+            if part.offset < offset || part.offset >= offset + 8 { parts.push(Part { offset: part.offset, size: part.size, kind: part.kind.clone() }) }
+        }
+        parts.push(Part { offset, size: 8, kind })
+        m.pointees[n - 1].parts = move parts
+    }
+}
+
 /// The C of the function, once every path returned.
 priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     let before: str = ""
@@ -3610,6 +3706,7 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     let kind: str = m.returns.clone() ?? ""
     // A `return` without a value says nothing at the end.
     if kind == "" { let _ = m.list.try_pop() }
+    if !m.apart { m.join_stores()? }
     let used: Vec<bool> = Vec.filled(m.vars.len() + 1, false)
     let body: str = m.without_dropped(m.text(m.list, 1, mut used))
     // What is not in the C, such as a variable that nothing reads, does not make a parameter one.
@@ -3677,7 +3774,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
         regs: [], slots: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], nest: depth, loops: 0
-        returns: .None, removes: .None, declared: [], odd: NONE, guessed: false, plain: false, unproven: [], lent: [], supposed: [], carries: false, rva
+        returns: .None, removes: .None, declared: [], odd: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], carries: false, rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
     m
@@ -3698,9 +3795,11 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
     let skip: Vec<u64> = []
     let reason: str = ""
     let plain: bool = false
+    let apart: bool = false
     while true {
         let m: Machine = machine_at(span.start, depth)
         m.plain = plain
+        m.apart = apart
         let g = graph_x86(image.bytes, image.pe, image.names, insns, span)
         let all: bool = skip.len() >= LARGEST_SKIP
         let pairs: Vec<Option<Pair>> = if all { Vec.filled(g.blocks.len(), .None) } else { pair_blocks(insns, mut g, skip) }
@@ -3710,6 +3809,8 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
         for k in 0..pairs.len() { ordered.push(if pairs[k].clone() is .Some(pair) { !(pair.jump is "je" | "jne") } else { false }) }
         let pseudo_c: str = m.all_c(image, starts, starts[index].name, insns.clone(), g, pairs, mut seen, depth) catch {
             BadImage { reason: why } => {
+                if m.stored { apart = true; continue }
+                apart = false
                 if m.guessed && m.odd == NONE { plain = true; continue }
                 if !paired { fail BadImage { reason: if reason == "" { why } else { reason } } }
                 if m.odd != NONE {

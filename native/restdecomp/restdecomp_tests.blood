@@ -3098,10 +3098,10 @@ test "an unsigned 32-bit mul in a 32-bit x86 file returns and stores a 64-bit pr
     let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
     let f = analyze_x86(whole, 0x1000, 0)?
     let product = "(unsigned long long)(unsigned int)param_1 * (unsigned int)param_2"
-    assert f.pseudo_c == "unsigned long long Max(int param_1, int param_2, int param_3) {\n    unsigned long long call_1 = sub_1040(param_1, param_2, (unsigned int*)param_3);\n    return call_1;\n}\n"
+    assert f.pseudo_c == "unsigned long long Max(int param_1, int param_2, int param_3) {\n    unsigned long long call_1 = sub_1040(param_1, param_2, (unsigned long long*)param_3);\n    return call_1;\n}\n"
     assert f.callees == [0x1040] && f.callee_names == ["sub_1040"]
     assert analyze_x86(whole, 0x1040, 0)?.pseudo_c
-        == "unsigned long long sub_1040(int param_1, int param_2, unsigned int* param_3) {\n    *param_3 = (unsigned int)($product);\n    *(int*)((char*)param_3 + 4) = (int)($product >> 32);\n    return $product;\n}\n"
+        == "unsigned long long sub_1040(int param_1, int param_2, unsigned long long* param_3) {\n    *param_3 = $product;\n    return $product;\n}\n"
 }
 
 test "nested unsigned 64-bit products in a 32-bit x86 file are of parameters, results of calls and halves of other products" {
@@ -3184,10 +3184,148 @@ test "a signed 32-bit imul with one operand in a 32-bit x86 file returns and sto
     let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
     let f = analyze_x86(whole, 0x1000, 0)?
     let product = "(long long)param_1 * param_2"
-    assert f.pseudo_c == "long long Max(int param_1, int param_2, int param_3) {\n    long long call_1 = sub_1040(param_1, param_2, (unsigned int*)param_3);\n    return call_1;\n}\n"
+    assert f.pseudo_c == "long long Max(int param_1, int param_2, int param_3) {\n    long long call_1 = sub_1040(param_1, param_2, (long long*)param_3);\n    return call_1;\n}\n"
     assert f.callees == [0x1040] && f.callee_names == ["sub_1040"]
     assert analyze_x86(whole, 0x1040, 0)?.pseudo_c
-        == "long long sub_1040(int param_1, int param_2, unsigned int* param_3) {\n    *param_3 = (unsigned int)($product);\n    *(int*)((char*)param_3 + 4) = (int)($product >> 32);\n    return $product;\n}\n"
+        == "long long sub_1040(int param_1, int param_2, long long* param_3) {\n    *param_3 = $product;\n    return $product;\n}\n"
+}
+
+test "both halves of a signed or unsigned product that a 32-bit x86 file stores through a pointer are one 64-bit store" {
+    let kinds: [(str, str, str); 2] = [
+        // mov eax, [esp + 4]; imul dword ptr [esp + 8]; mov ecx, [esp + 12]
+        ("8b442404 f76c2408 8b4c240c", "long long", "(long long)param_1 * param_2"),
+        // The same with mul
+        ("8b442404 f7642408 8b4c240c", "unsigned long long", "(unsigned long long)(unsigned int)param_1 * (unsigned int)param_2"),
+    ]
+    let stores: [str; 4] = [
+        // mov [ecx], eax; mov [ecx + 4], edx
+        "8901 895104"
+        // mov [ecx + 4], edx; mov [ecx], eax
+        "895104 8901"
+        // mov [ecx], eax; mov ecx, [esp + 12]; mov [ecx + 4], edx, which loads the pointer again
+        "8901 8b4c240c 895104"
+        // push esi; mov esi, edx; mov [ecx], eax; mov edx, 7; mov [ecx + 4], esi; pop esi, with the high half in another register
+        "56 8bf2 8901 ba07000000 897104 5e"
+    ]
+    for k in kinds {
+        // xor eax, eax; ret
+        for s in stores { assert c_x86("${k.0} $s 33c0 c3")? == "int Max(int param_1, int param_2, ${k.1}* param_3) {\n    *param_3 = ${k.2};\n    return 0;\n}\n" }
+    }
+    // The signed one, and then the unsigned one at the same place, which gets one type
+    assert c_x86("${kinds[0].0} 8901 895104 ${kinds[1].0} 8901 895104 33c0 c3")?
+        == "int Max(int param_1, int param_2, long long* param_3) {\n    *param_3 = ${kinds[0].2};\n    *param_3 = ${kinds[1].2};\n    return 0;\n}\n"
+    // mov ecx, [esp + 12]; push ebx; mov ebx, [esp + 8]; start: mov eax, [esp + 8]; imul dword ptr [esp + 12]; mov [ecx], eax; mov [ecx + 4], edx; dec ebx; jne start; xor eax, eax; pop ebx; ret
+    assert c_x86("8b4c240c 53 8b5c2408 8b442408 f76c240c 8901 895104 4b 75f0 33c0 5b c3")?
+        == "int Max(int param_1, int param_2, long long* param_3) {\n    int var_1;\n\n    var_1 = param_1;\n    do {\n        *param_3 = ${kinds[0].2};\n        var_1 = var_1 - 1;\n    } while (var_1 != 0);\n    return 0;\n}\n"
+}
+
+test "a 64-bit store of a product in a 32-bit x86 file can be at a fixed offset from a pointer, also for its caller" {
+    let signed = "(long long)param_1 * param_2"
+    let unsigned = "(unsigned long long)(unsigned int)param_1 * (unsigned int)param_2"
+    // push [esp + 12], three times; call 0x1040; add esp, 12; ret
+    // 0x1040: mov eax, [esp + 4]; imul dword ptr [esp + 8]; mov ecx, [esp + 12]; mov [ecx + 8], eax; mov [ecx + 12], edx; ret
+    let image = pair_x86("ff74240c ff74240c ff74240c e82f000000 83c40c c3", "8b442404 f76c2408 8b4c240c 894108 89510c c3")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    assert analyze_x86(whole, 0x1000, 0)?.pseudo_c
+        == "long long Max(int param_1, int param_2, int param_3) {\n    long long call_1 = sub_1040(param_1, param_2, (void*)param_3);\n    return call_1;\n}\n"
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c
+        == "long long sub_1040(int param_1, int param_2, void* param_3) {\n    *(long long*)((char*)param_3 + 8) = $signed;\n    return $signed;\n}\n"
+    // mov eax, [esp + 4]; mul dword ptr [esp + 8]; mov ecx, [esp + 12]; mov [ecx + 132], edx; mov [ecx + 128], eax; xor eax, eax; ret
+    assert c_x86("8b442404 f7642408 8b4c240c 899184000000 898180000000 33c0 c3")?
+        == "int Max(int param_1, int param_2, void* param_3) {\n    *(unsigned long long*)((char*)param_3 + 128) = $unsigned;\n    return 0;\n}\n"
+    // The same with imul, mov [ecx], eax; mov [ecx + 4], edx, and then the unsigned one at ecx + 8, and mov edx, [ecx + 16]; mov eax, edx; ret
+    assert c_x86("8b442404 f76c2408 8b4c240c 8901 895104 8b442404 f7642408 894108 89510c 8b5110 8bc2 c3")?
+        == "int Max(int param_1, int param_2, long long* param_3) {\n    int var_1;\n\n    *param_3 = $signed;\n    *(unsigned long long*)((char*)param_3 + 8) = $unsigned;\n    var_1 = *(int*)((char*)param_3 + 16);\n    return var_1;\n}\n"
+}
+
+test "other 64-bit numbers whose halves a 32-bit x86 file stores in a row through a pointer are one store" {
+    let product = "(long long)param_1 * param_2"
+    // mov eax, [esp + 4]; imul dword ptr [esp + 8]; mov ecx, [esp + 12]
+    let start = "8b442404 f76c2408 8b4c240c"
+    let sums: [(str, str); 3] = [
+        // add eax, [esp + 16]; adc edx, [esp + 20]; mov [ecx], eax; mov [ecx + 4], edx
+        ("03442410 13542414 8901 895104", "$product + param_4"),
+        // The same with mov [ecx], eax before adc
+        ("03442410 8901 13542414 895104", "$product + param_4"),
+        // xor eax, [esp + 16]; xor edx, [esp + 20]; mov [ecx], eax; mov [ecx + 4], edx
+        ("33442410 33542414 8901 895104", "$product ^ param_4"),
+    ]
+    for s in sums { assert c_x86("$start ${s.0} 33c0 c3")? == "int Max(int param_1, int param_2, long long* param_3, long long param_4) {\n    *param_3 = ${s.1};\n    return 0;\n}\n" }
+    // mov eax, [esp + 4]; mov edx, [esp + 8]; add eax, [esp + 12]; adc edx, [esp + 16]; mov ecx, [esp + 20]; mov [ecx], eax; mov [ecx + 4], edx;
+    // mov eax, [esp + 4]; mov edx, [esp + 8]; mov [ecx + 8], eax; mov [ecx + 12], edx; xor eax, eax; ret, where the sum says that the parameters are one
+    assert c_x86("8b442404 8b542408 0344240c 13542410 8b4c2414 8901 895104 8b442404 8b542408 894108 89510c 33c0 c3")?
+        == "int Max(long long param_1, long long param_2, long long* param_3) {\n    *param_3 = param_1 + param_2;\n    *(long long*)((char*)param_3 + 8) = param_1;\n    return 0;\n}\n"
+    // fld qword ptr [esp + 4]; sub esp, 8; fisttp qword ptr [esp]; mov eax, [esp]; mov edx, [esp + 4]; add esp, 8; mov ecx, [esp + 12]; mov [ecx], eax; mov [ecx + 4], edx; xor eax, eax; ret
+    assert c_x86("dd442404 83ec08 dd0c24 8b0424 8b542404 83c408 8b4c240c 8901 895104 33c0 c3")?
+        == "int Max(double param_1, long long* param_2) {\n    *param_2 = (long long)param_1;\n    return 0;\n}\n"
+    let results: [(str, str, str); 3] = [
+        // call [0x10002210]; mov ecx, [esp + 4]; mov [ecx], eax; mov [ecx + 4], edx; xor eax, eax; ret
+        ("8901 895104", "unsigned long long", "call_1"),
+        // The same with shrd eax, edx, 5 before the first store and sar edx, 5 after it
+        ("0facd005 8901 c1fa05 895104", "long long", "(long long)call_1 >> 5"),
+        // The same with add eax, 5 before the first store and adc edx, 0 after it
+        ("83c005 8901 83d200 895104", "unsigned long long", "call_1 + 5"),
+    ]
+    for r in results {
+        assert import_c_x86("ff1510220010 8b4c2404 ${r.0} 33c0 c3", "KERNEL32.dll", "GetTickCount64")?
+            == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(${r.1}* param_1) {\n    unsigned long long call_1 = GetTickCount64();\n    *param_1 = ${r.2};\n    return 0;\n}\n"
+    }
+}
+
+test "stores through a pointer in a 32-bit x86 file that are split or of halves of different numbers stay two stores" {
+    // mov eax, [esp + 4]; imul dword ptr [esp + 8]; mov ecx, [esp + 12]
+    let start = "8b442404 f76c2408 8b4c240c"
+    let low = "(unsigned int)((long long)param_1 * param_2)"
+    let high = "(int)((long long)param_1 * param_2 >> 32)"
+    let to = "*param_3"
+    let next = "*(int*)((char*)param_3 + 4)"
+    let two = "int param_1, int param_2, unsigned int* param_3"
+    let kept: [(str, str, str); 17] = [
+        // mov [ecx], edx; mov [ecx + 4], eax, with the halves the other way around
+        ("8911 894104 33c0", "int param_1, int param_2, int* param_3", "$to = $high;\n    *(unsigned int*)((char*)param_3 + 4) = $low;\n    return 0;"),
+        // mov [ecx], eax; mov [ecx + 4], eax
+        ("8901 894104 33c0", "$two", "$to = $low;\n    *(unsigned int*)((char*)param_3 + 4) = $low;\n    return 0;"),
+        // mov [ecx], eax; mov [ecx + 8], edx
+        ("8901 895108 33c0", "$two", "$to = $low;\n    *(int*)((char*)param_3 + 8) = $high;\n    return 0;"),
+        // mov [ecx], eax
+        ("8901 33c0", "$two", "$to = $low;\n    return 0;"),
+        // mov [ecx + 4], edx
+        ("895104 33c0", "int param_1, int param_2, void* param_3", "$next = $high;\n    return 0;"),
+        // mov [ecx], eax; mov ecx, [esp + 16]; mov [ecx + 4], edx, through two pointers
+        ("8901 8b4c2410 895104 33c0", "$two, void* param_4", "$to = $low;\n    *(int*)((char*)param_4 + 4) = $high;\n    return 0;"),
+        // inc edx; mov [ecx], eax; mov [ecx + 4], edx
+        ("42 8901 895104 33c0", "$two", "$to = $low;\n    $next = $high + 1;\n    return 0;"),
+        // mov [ecx], eax; mov eax, [esp + 4]; mul dword ptr [esp + 8]; mov [ecx + 4], edx, with the high half of another product
+        ("8901 8b442404 f7642408 895104 33c0", "$two", "$to = $low;\n    $next = (int)((unsigned long long)(unsigned int)param_1 * (unsigned int)param_2 >> 32);\n    return 0;"),
+        // mov [ecx], eax; mov eax, [esp + 16]; mov eax, [eax]; mov [ecx + 4], edx, with a read that can be of the same place
+        ("8901 8b442410 8b00 895104", "$two, int* param_4", "$to = $low;\n    var_1 = *param_4;\n    $next = $high;\n    return var_1;"),
+        // push ebx; mov ebx, [esp + 20]; mov [ecx], eax; mov [ebx], 7; mov [ecx + 4], edx; pop ebx, with a write that can be to the same place
+        ("53 8b5c2414 8901 c70307000000 895104 5b 33c0", "$two, int* param_4", "$to = $low;\n    *param_4 = 7;\n    $next = $high;\n    return 0;"),
+        // mov [ecx], eax; cmp [esp + 4], 0; jne end; mov [ecx + 4], edx; end:
+        ("8901 837c240400 7503 895104 33c0", "$two", "$to = $low;\n    if (param_1 == 0) {\n        $next = $high;\n    }\n    return 0;"),
+        // mov [ecx], eax; cmp [esp + 4], 0; jne next; xor eax, eax; ret; next: mov [ecx + 4], edx
+        ("8901 837c240400 7503 33c0 c3 895104 33c0", "$two", "$to = $low;\n    if (param_1 == 0) {\n        return 0;\n    }\n    $next = $high;\n    return 0;"),
+        // mov [ecx], eax; mov [ecx + 4], edx; mov eax, [ecx], which reads one half
+        ("8901 895104 8b01", "int param_1, int param_2, int* param_3", "$to = $low;\n    $next = $high;\n    var_1 = $to;\n    return var_1;"),
+        // mov [ecx], eax; mov [ecx + 4], edx; mov [ecx + 4], 7, which writes one half again
+        ("8901 895104 c7410407000000 33c0", "$two", "$to = $low;\n    $next = $high;\n    $next = 7;\n    return 0;"),
+        // mov [ecx], eax; mov [ecx + 4], edx; mov [ecx + 4], eax; mov [ecx + 8], edx, which overlap
+        ("8901 895104 894104 895108 33c0", "$two", "$to = $low;\n    $next = $high;\n    *(unsigned int*)((char*)param_3 + 4) = $low;\n    *(int*)((char*)param_3 + 8) = $high;\n    return 0;"),
+        // xor eax, [esp + 16]; xor edx, [esp + 20]; mov [ecx], eax; mov [ecx + 4], edx; mov eax, [esp + 20], which uses half of the other operand alone
+        ("33442410 33542414 8901 895104 8b442414", "int param_1, int param_2, int* param_3, int param_4, int param_5", "$to = (int)((long long)param_1 * param_2) ^ param_4;\n    $next = $high ^ param_5;\n    return param_5;"),
+        // mov eax, [esp + 4]; mov edx, [esp + 8]; mov [ecx], eax; mov [ecx + 4], edx, which can be two numbers
+        ("8b442404 8b542408 8901 895104 33c0", "int param_1, int param_2, int* param_3", "$to = param_1;\n    $next = param_2;\n    return 0;"),
+    ]
+    for k in kept {
+        let names: str = if std.text.contains(k.2, "var_1") { "    int var_1;\n\n" } else { "" }
+        assert c_x86("$start ${k.0} c3")? == "int Max(${k.1}) {\n$names    ${k.2}\n}\n"
+    }
+    // mov ecx, [esp + 4]; mov [ecx], 5; mov [ecx + 4], 6; xor eax, eax; ret
+    assert c_x86("8b4c2404 c70105000000 c7410406000000 33c0 c3")? == "int Max(int* param_1) {\n    *param_1 = 5;\n    *(int*)((char*)param_1 + 4) = 6;\n    return 0;\n}\n"
+    // push esi; push edi; mov esi, [esp + 12]; call [0x10002210]; mov edi, edx; mov [esi], eax; call [0x10002210]; mov [esi + 4], edi; xor eax, eax; pop edi; pop esi; ret, with a call between the stores
+    assert import_c_x86("56 57 8b74240c ff1510220010 8bfa 8906 ff1510220010 897e04 33c0 5f 5e c3", "KERNEL32.dll", "GetTickCount64")?
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(int* param_1) {\n    unsigned long long call_1 = GetTickCount64();\n    *param_1 = (int)call_1;\n    unsigned long long call_2 = GetTickCount64();\n    *(int*)((char*)param_1 + 4) = (int)(call_1 >> 32);\n    return 0;\n}\n"
 }
 
 test "nested signed 64-bit products in a 32-bit x86 file are of parameters, results of calls and halves of other products" {
