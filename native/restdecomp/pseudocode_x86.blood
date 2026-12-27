@@ -441,6 +441,10 @@ priv struct Paths {
     ended: Vec<u64>
     /// By block, whether one side of its branch is a `continue`.
     turns: Vec<bool>
+    /// By block that checks the index of a `switch` in a loop, where its cases go on after it, or `NONE`.
+    after: Vec<u64>
+    /// By block that stands for a `continue` in a `switch` case, the test of the loop that it goes to, or `NONE`.
+    goes: Vec<u64>
     /// By block, the comparison of 8 bytes that starts at its end.
     pairs: Vec<Option<Pair>>
     /// By block, the comparisons joined by `&&` or `||` that start at its end.
@@ -453,6 +457,8 @@ priv struct Machine {
     /// The number of each `if` in `said` that has a `continue` of the loop that is being read, and whether that is its `other` side. The last one in the
     /// loop is first, since the others have it in them.
     turns: Vec<(u64, bool)>
+    /// Each `continue` of that loop in a `switch` case, by its own number in `said`.
+    resumed: Vec<Cut>
     /// Where the `switch` whose case is being read ends, or `NONE`, and each `break` in an `if` of that case.
     out: u64
     leaving: Vec<Cut>
@@ -5660,6 +5666,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
     // Those of the loop around this one wait until this one was read.
     let breaks: Vec<Cut> = std.mem.take(mut m.breaks)
     let turns: Vec<(u64, bool)> = std.mem.take(mut m.turns)
+    let resumed: Vec<Cut> = std.mem.take(mut m.resumed)
     // In C a `break` in the loop does not leave the `switch` around it.
     let out: u64 = m.out
     m.out = NONE
@@ -5699,6 +5706,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
         m.flags = .Other
         m.breaks = []
         m.turns = []
+        m.resumed = []
         m.list = []
         m.slots = Map.new()
         m.cleared = cleared.clone()
@@ -5751,10 +5759,14 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
 
         m.loops += 1
         m.nest += 1
+        let first_said: u64 = m.said.len()
+        // By way to the test, the statements that set the variables for what these leave different.
+        let ways: Vec<Vec<u64>> = []
         if !first_test && head != latch { let _ = m.walk(image, starts, p, head, latch, true, mut seen, depth)? }
+        if !first_test { ways = m.meet_rounds(calls)? }
         let count: u64 = m.list.len()
         let _ = m.block(image, starts, p, left, mut seen, depth)?
-        if m.turns.len() != 0 && m.list.len() != count { fail m.refuse("a `continue` to a test with a call or a pointer read before it") }
+        if (m.turns.len() != 0 || ways.len() != 0) && m.list.len() != count { fail m.refuse("a `continue` to a test with a call or a pointer read before it") }
         if !(p.g.blocks[left].end is .Branch) { fail m.refuse("a loop without a comparison") }
         let jump: str = p.jump(left)
         // Whether the branch is taken to leave the loop.
@@ -5768,6 +5780,8 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
             after = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone() }
             let into: u64 = if leaves { p.g.succs[left][1] } else { p.g.succs[left][0] }
             let _ = m.walk(image, starts, p, into, head, false, mut seen, depth)?
+            ways = m.meet_rounds(calls)?
+            count = m.list.len()
         }
         m.loops -= 1
         m.nest -= 1
@@ -5859,6 +5873,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
             } else { m.flags = m.settled_flags(m.flags, todo, calls)? }
             text = m.condition(jump, leaves)?
         }
+        if ways.len() != 0 { todo = m.resume(todo, ways, count, first_said) }
         m.end_round(todo)?
         let body: Vec<u64> = std.mem.take(mut m.list)
         m.list = above.clone()
@@ -5890,6 +5905,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
         m.meet_breaks(top, places, round, names)?
         m.breaks = std.mem.take(mut breaks)
         m.turns = std.mem.take(mut turns)
+        m.resumed = std.mem.take(mut resumed)
         m.out = out
         return p.exit[head]
     }
@@ -5936,6 +5952,49 @@ priv fn Machine.end_round(mut m: Machine, move todo: Vec<(u64, str)>) fails { Ba
     m.update(mut todo)
     for s in std.mem.take(mut m.list) { done.push(s) }
     m.list = move done
+}
+
+/// Goes on where the end of a round and each `continue` in a `switch` case meet, before the test of the loop. Gives the statements for each of these, in this order, which set the
+/// variables for what they leave different, or nothing without such a `continue`. Those of the end of the round are in `list` too.
+priv fn Machine.meet_rounds(mut m: Machine, calls: u64) -> Vec<Vec<u64>> fails { BadImage } {
+    if m.resumed.len() == 0 { return [] }
+    m.flags = .Other
+    let states: Vec<PathState> = [m.state()]
+    let lists: Vec<Vec<u64>> = [std.mem.take(mut m.list)]
+    let going: Vec<u64> = [0]
+    for cut in m.resumed {
+        let s: view PathState = cut.state
+        states.push(PathState { regs: s.regs.clone(), slots: s.slots.clone(), flags: .Other, top: s.top, xmm: s.xmm.clone(), cleared: s.cleared.clone() })
+        going.push(lists.len())
+        lists.push([])
+    }
+    m.meet_cases(states, going, mut lists, calls, false)?
+    m.list = lists[0].clone()
+    lists
+}
+
+/// Sets the variables of the next round, which `todo` has, before each `continue` in a `switch` case, and gives what is left of `todo` for the end of the round. `ways` is what
+/// `meet_rounds` gave, each path also gets the statements after the first `count` in `list`, and the loop has the statements from `first` on.
+priv fn Machine.resume(mut m: Machine, todo: Vec<(u64, str)>, ways: Vec<Vec<u64>>, count: u64, first: u64) -> Vec<(u64, str)> {
+    let main: Vec<u64> = std.mem.take(mut m.list)
+    let all: Vec<u64> = []
+    let cuts: Vec<Cut> = std.mem.take(mut m.resumed)
+    for c in 0..cuts.len() {
+        let own: Vec<u64> = ways[c + 1].clone()
+        for k in own { all.push(k) }
+        let early: Vec<(u64, str)> = m.on_path(todo, own, main)
+        m.list = own
+        for k in main[count..] { m.list.push(k) }
+        m.update(mut early)
+        let sets: Vec<u64> = std.mem.take(mut m.list)
+        for k in first..m.said.len() {
+            m.said[k].body = with_before(m.said[k].body, cuts[c].said, sets)
+            m.said[k].other = with_before(m.said[k].other, cuts[c].said, sets)
+        }
+    }
+    let rest: Vec<(u64, str)> = m.on_path(todo, main, all)
+    m.list = main
+    rest
 }
 
 /// `todo` at the end of the path `own`, where the variables that both this and the path `other` set, for what the two leave different, are what this one sets
@@ -6109,12 +6168,15 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
 }
 
 /// The block with the jump through a table that only the block `at` leads to, by the check of its index right before it, or `NONE`.
-priv fn Paths.switch_after(p: Paths, at: u64) -> u64 {
-    let b = p.g.blocks[at]
-    if !(b.end is .Branch) || p.g.succs[at].len() != 2 || b.last < b.first + 2 || p.o.inner[at] != NONE { return NONE }
-    if p.pairs[at] is .Some(_) || p.shorts[at] is .Some(_) { return NONE }
-    let to: u64 = p.g.succs[at][1]
-    if !(p.g.blocks[to].end is .Switch) || p.g.blocks[to].first != b.last || p.g.blocks[to].last != b.last + 1 || p.o.preds[to].len() != 1 { return NONE }
+priv fn Paths.switch_after(p: Paths, at: u64) -> u64 { switch_from(p.g, p.o, p.pairs, p.shorts, at) }
+
+/// `Paths.switch_after` for the graph `g`.
+priv fn switch_from(g: view Cfg, o: view Order, pairs: view Vec<Option<Pair>>, shorts: view Vec<Option<Short>>, at: u64) -> u64 {
+    let b = g.blocks[at]
+    if !(b.end is .Branch) || g.succs[at].len() != 2 || b.last < b.first + 2 { return NONE }
+    if pairs[at] is .Some(_) || shorts[at] is .Some(_) { return NONE }
+    let to: u64 = g.succs[at][1]
+    if !(g.blocks[to].end is .Switch) || g.blocks[to].first != b.last || g.blocks[to].last != b.last + 1 || o.preds[to].len() != 1 { return NONE }
     to
 }
 
@@ -6197,7 +6259,7 @@ priv fn Machine.switch_cases(mut m: Machine, p: view Paths, at: u64, jump: u64, 
     let falls: Vec<bool> = Vec.filled(p.g.blocks.len(), false)
     for n in 0..goals.len() {
         // Code that only one case goes on with can also be after the `switch`, but not a loop that is right there.
-        if p.g.blocks[goals[n]].end is .Goto { let to: u64 = p.g.succs[goals[n]][0]; if own[to] == n && to != goals[n] && !p.runs_into(goals[n], to) { outs[n].push(to) } }
+        if p.g.blocks[goals[n]].end is .Goto && p.g.succs[goals[n]].len() == 1 { let to: u64 = p.g.succs[goals[n]][0]; if own[to] == n && to != goals[n] && !p.runs_into(goals[n], to) { outs[n].push(to) } }
     }
     for b in p.o.list {
         let n: u64 = own[b]
@@ -6209,9 +6271,9 @@ priv fn Machine.switch_cases(mut m: Machine, p: view Paths, at: u64, jump: u64, 
             if !(p.insns[p.g.blocks[b].last - 1].flow is .Jump { .. }) { falls[to] = true }
         }
     }
-    let exit: u64 = NONE
+    let exit: u64 = p.after[at]
     let tried: Vec<bool> = Vec.filled(p.g.blocks.len(), false)
-    for list in outs {
+    for list in if exit == NONE { outs } else { [] } {
         for to in list {
             if tried[to] { continue }
             tried[to] = true
@@ -6412,8 +6474,10 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
             while within.len() < m.leaving.len() { within.push(n) }
             if ends {
                 let list: Vec<u64> = std.mem.take(mut m.list)
-                if !cases.splits[place] {
-                    let last: u64 = if list.len() == 0 { NONE } else { list[list.len() - 1] }
+                let last: u64 = if list.len() == 0 { NONE } else { list[list.len() - 1] }
+                let resumes: bool = false
+                if last != NONE { resumes = m.said[last].text == "continue;" }
+                if !cases.splits[place] && !resumes {
                     if (list.len() != 1 && !more) || !m.ends.contains(last) || m.said[last].text == "return;" {
                         m.rva = start
                         fail m.refuse("a switch case that does not only return a value")
@@ -6583,6 +6647,13 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
     if m.nest >= NESTED { fail m.refuse("code nested this deeply") }
     let at: u64 = start
     while at != follow {
+        if p.goes[at] != NONE {
+            // What this sets for the next round is only known after the round.
+            m.say(Said { text: "continue;" })
+            m.flags = .Other
+            m.resumed.push(Cut { state: m.state(), said: m.said.len() - 1 })
+            return true
+        }
         if at == m.out {
             // As after a `return`, nothing goes on here. What the `break` sets is only known after all cases.
             m.say(Said { text: "break;" })
@@ -7092,7 +7163,7 @@ priv fn with_case_blocks(body: str) -> str {
         if inside && line.ends_with(":") && (line.starts_with("${open}case ") || line == "${open}default:") { text.push("$open}\n"); inside = false }
         text.push(line)
         if inside {
-            if line == "$open    break;" || line.starts_with("$open    return") { text.push("\n$open}"); inside = false }
+            if line == "$open    break;" || line == "$open    continue;" || line.starts_with("$open    return") { text.push("\n$open}"); inside = false }
             continue
         }
         if !line.ends_with(":") { continue }
@@ -7101,7 +7172,7 @@ priv fn with_case_blocks(body: str) -> str {
         for j in k + 1..lines.len() {
             // One in an `if` is in a block already.
             if declares_result(lines[j]) && !lines[j].starts_with("$open     ") { inside = true; break }
-            if lines[j].ends_with(":") || lines[j] == "$open    break;" || lines[j].starts_with("$open    return") { break }
+            if lines[j].ends_with(":") || lines[j] == "$open    break;" || lines[j] == "$open    continue;" || lines[j].starts_with("$open    return") { break }
         }
         if inside { text.push(" {") }
     }
@@ -7276,10 +7347,200 @@ priv fn direct_continues(insns: [Insn], mut g: Cfg) {
     }
 }
 
+/// What `settle_switches` finds.
+priv struct Rounds {
+    /// `after` and `goes` of `Paths`.
+    after: Vec<u64>
+    goes: Vec<u64>
+    /// By block in a case of a `switch` in a loop, and by those of its check and its jump, the first block of that loop, or `NONE`.
+    homes: Vec<u64>
+}
+
+/// Whether the block `from` leads to the block `to` without going on from one that `stop` has.
+priv fn reaches(succs: Vec<Vec<u64>>, from: u64, to: u64, stop: [bool]) -> bool {
+    let seen: Vec<bool> = Vec.filled(succs.len(), false)
+    seen[from] = true
+    let work: Vec<u64> = [from]
+    while work.try_pop() is .Some(b) {
+        if b == to { return true }
+        if b < stop.len() { if stop[b] { continue } }
+        for next in succs[b] { if !seen[next] { seen[next] = true; work.push(next) } }
+    }
+    false
+}
+
+/// Whether each way through the cases `goals` gets to the block `to` or to one that `stop` has, and is in one of the cases `own` until then.
+priv fn cases_meet_at(g: view Cfg, goals: [u64], own: [u64], to: u64, stop: [bool]) -> bool {
+    let seen: Vec<bool> = stop.to_vec()
+    seen[to] = true
+    let work: Vec<u64> = []
+    for goal in goals { if !seen[goal] { seen[goal] = true; work.push(goal) } }
+    while work.try_pop() is .Some(b) {
+        if own[b] == NONE { return false }
+        for next in g.succs[b] { if !seen[next] { seen[next] = true; work.push(next) } }
+    }
+    true
+}
+
+/// Whether the block `to`, which the case `n` leaves a loop for, only returns, or starts code of that case alone.
+priv fn only_returns(g: view Cfg, own: [u64], to: u64, n: u64) -> bool {
+    if g.blocks[to].end is .Return && g.blocks[to].tail == NONE { return true }
+    let seen: Vec<bool> = Vec.filled(own.len(), false)
+    seen[to] = true
+    let work: Vec<u64> = [to]
+    while work.try_pop() is .Some(b) {
+        if own[b] != n { return false }
+        for next in g.succs[b] { if !seen[next] { seen[next] = true; work.push(next) } }
+    }
+    true
+}
+
+/// Adds `block`, which goes to the blocks `to`, to the graph.
+priv fn add_block(mut g: Cfg, mut pairs: Vec<Option<Pair>>, mut shorts: Vec<Option<Short>>, mut out: Rounds, block: Block, move to: Vec<u64>, goes: u64) -> u64 {
+    g.blocks.push(block)
+    g.succs.push(move to)
+    pairs.push(.None)
+    shorts.push(.None)
+    out.after.push(NONE)
+    out.goes.push(goes)
+    out.homes.push(NONE)
+    g.blocks.len() - 1
+}
+
+/// Makes the block `b` go to the block `now` where it goes to the block `to`.
+priv fn redirect(mut g: Cfg, b: u64, to: u64, now: u64) {
+    let succs: Vec<u64> = []
+    for old in g.succs[b] {
+        let next: u64 = if old == to { now } else { old }
+        if !(g.blocks[b].end is .Switch) || !succs.contains(next) { succs.push(next) }
+    }
+    g.succs[b] = move succs
+    if !(g.blocks[b].end is .Switch) { return }
+    let table: u64 = g.blocks[b].table
+    for n in 0..g.tables[table].to.len() { if g.tables[table].to[n] == to { g.tables[table].to[n] = now } }
+}
+
+/// Finds where each `switch` that is right in a loop ends, and makes every other way from its cases to the test of the loop a block of its own for a `continue`. When nothing in the
+/// loop follows the `switch`, all ways to the next round get a common empty block, where it ends. A block that only returns, and that a case shares with
+/// something else, is copied, so that it is the `return` of that case. Then the loop has the same graph as one without a `switch`.
+priv fn settle_switches(mut g: Cfg, mut pairs: Vec<Option<Pair>>, mut shorts: Vec<Option<Short>>) -> Rounds {
+    let out: Rounds = Rounds { after: Vec.filled(g.blocks.len(), NONE), goes: Vec.filled(g.blocks.len(), NONE), homes: Vec.filled(g.blocks.len(), NONE) }
+    for at in order_of(g.succs).list {
+        let o = order_of(g.succs)
+        let count: u64 = g.blocks.len()
+        // One in a case of another is refused later.
+        if o.rank[at] == NONE || o.inner[at] == NONE || out.homes[at] != NONE { continue }
+        let jump: u64 = switch_from(g, o, pairs, shorts, at)
+        if jump == NONE { continue }
+        let head: u64 = o.inner[at]
+        let goals: Vec<u64> = []
+        let other: u64 = g.succs[at][0]
+        for to in g.tables[g.blocks[jump].table].to { if to != other && !goals.contains(to) { goals.push(to) } }
+        goals.push(other)
+        // By block, which case it is in. The start of the loop can be a case, but the `switch` is not in that.
+        let own: Vec<u64> = Vec.filled(count, NONE)
+        for n in 0..goals.len() { if !o.dominates(goals[n], at) { own[goals[n]] = n } }
+        for b in o.list { if own[b] == NONE && o.idom[b] != NONE { own[b] = own[o.idom[b]] } }
+        // The test at the end of the loop, if it has one.
+        let tail: u64 = NONE
+        let backs: u64 = 0
+        for b in o.preds[head] { if o.dominates(head, b) { backs += 1; tail = b } }
+        let leaves: bool = false
+        if backs == 1 && tail != at { for to in g.succs[tail] { if !o.in_loop(to, head) { leaves = true } } }
+        if !leaves { tail = NONE }
+        // Where a round ends, or the loop.
+        let stop: Vec<bool> = []
+        for b in 0..count { stop.push(b == head || b == tail || o.rank[b] == NONE || !o.in_loop(b, head)) }
+
+        // As in `switch_cases`, where the cases go on, and by how many of them.
+        let outs: Vec<(u64, u64)> = []
+        let entered: Vec<u64> = Vec.filled(count, 0)
+        for b in o.list {
+            if own[b] == NONE || b == tail { continue }
+            for to in g.succs[b] {
+                if own[to] == own[b] { continue }
+                if !outs.contains((own[b], to)) { outs.push((own[b], to)); entered[to] += 1 }
+            }
+        }
+        let exit: u64 = NONE
+        for n in 0..goals.len() {
+            for (from, to) in outs {
+                if from != n || to == exit || (stop[to] && to != tail) { continue }
+                // One case falls into this one.
+                if to != tail && goals.contains(to) && entered[to] == 1 { continue }
+                if exit != NONE && !(goals.contains(to) && reaches(g.succs, to, exit, stop)) { continue }
+                if cases_meet_at(g, goals, own, to, stop) { exit = to }
+            }
+        }
+        if exit == NONE {
+            // The code of the only case that goes on can also be after the `switch`, and is when the loop ends in it.
+            for b in o.list {
+                if own[b] == NONE || o.inner[b] != head { continue }
+                let ends: bool = b == tail
+                for to in g.succs[b] { if !o.in_loop(to, head) { if !only_returns(g, own, to, own[b]) { ends = true } } }
+                if !ends { continue }
+                if exit == NONE { exit = b }
+                let from: u64 = b
+                while exit != from { if o.rank[exit] > o.rank[from] { exit = o.idom[exit] } else { from = o.idom[from] } }
+            }
+            while exit != NONE {
+                if own[exit] == NONE { exit = NONE; break }
+                if cases_meet_at(g, goals, own, exit, stop) { break }
+                exit = o.idom[exit]
+            }
+        }
+        let common: bool = false
+        if exit == NONE { for b in o.preds[head] { if o.dominates(head, b) && (b == at || b == jump || own[b] != NONE) { common = true } } }
+        if common {
+            exit = add_block(mut g, mut pairs, mut shorts, mut out, Block { first: g.blocks[at].last, last: g.blocks[at].last, end: .Goto }, [head], NONE)
+            for b in o.preds[head] { if o.dominates(head, b) { redirect(mut g, b, head, exit) } }
+        }
+        out.after[at] = exit
+        // The check and the jump go first, since a case can run into the start of another one.
+        let inside: Vec<u64> = [at, jump]
+        for b in o.list {
+            if own[b] == NONE { continue }
+            if exit < count { if o.dominates(exit, b) { continue } }
+            inside.push(b)
+        }
+        for b in inside { out.homes[b] = head }
+        // Whose the new blocks are, which block each is for, and its number. All blocks of an inner loop, which has only one place after it, share them.
+        let made: Vec<(u64, u64, u64)> = []
+        for b in inside {
+            let whole: bool = b == at || b == jump
+            let who: u64 = if whole { at } else if o.in_loop(b, head) && o.inner[b] != head { count + o.step_in(b, head) } else { b }
+            for to in g.succs[b].clone() {
+                if to == exit || to >= count { continue }
+                let owner: u64 = who
+                let round: bool = to == head || to == tail
+                if !round {
+                    if o.in_loop(to, head) || !(g.blocks[to].end is .Return) || g.blocks[to].tail != NONE { continue }
+                    if goals.contains(to) && !whole && (entered[to] < 2 || g.blocks[to].first == g.blocks[b].last) { owner = at }
+                    if owner == at {
+                        // Nothing but the cases leads there.
+                        let shared: bool = false
+                        for from in o.preds[to] { if out.homes[from] != head { shared = true } }
+                        if !shared { continue }
+                    } else if own[to] == own[b] { continue }
+                }
+                let now: u64 = NONE
+                for (a, c, block) in made { if a == owner && c == to { now = block } }
+                if now == NONE {
+                    let block: Block = if round { Block { first: g.blocks[at].last, last: g.blocks[at].last, end: .Goto } } else { g.blocks[to] }
+                    now = add_block(mut g, mut pairs, mut shorts, mut out, block, [], if round { to } else { NONE })
+                    made.push((owner, to, now))
+                }
+                redirect(mut g, b, to, now)
+            }
+        }
+    }
+    out
+}
+
 /// The state in which the function at `rva` starts.
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
-        breaks: [], turns: [], out: NONE, leaving: [], cased: false, early: false, picked: [], regs: [], slots: Map.new(), pushed: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), twords: Map.new(), has_tword: false, functions: Map.new(), callees: [], tables: [], passed: Map.new(), made: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], aims: [], given: Map.new(), reached: Map.new(), ends: [], sums: Map.new(), gives_to: .None, nest: depth, loops: 0, probes: false, probed: false
+        breaks: [], turns: [], resumed: [], out: NONE, leaving: [], cased: false, early: false, picked: [], regs: [], slots: Map.new(), pushed: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), twords: Map.new(), has_tword: false, functions: Map.new(), callees: [], tables: [], passed: Map.new(), made: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], aims: [], given: Map.new(), reached: Map.new(), ends: [], sums: Map.new(), gives_to: .None, nest: depth, loops: 0, probes: false, probed: false
         returns: .None, removes: .None, in_registers: 0, declared: [], odd: NONE, joint: .None, split: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], places: [], loaded: [], fours: [], found: [], left: [], halves: [], split_loads: false, whole_at: [], indexed: [], shifted: [], carries: false, rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
@@ -7367,11 +7628,12 @@ priv fn read_joined(image: view Image, starts: [FunctionStart], index: u64, span
         let pairs: Vec<Option<Pair>> = if all { Vec.filled(g.blocks.len(), .None) } else { pair_blocks(insns, mut g, skip) }
         let shorts: Vec<Option<Short>> = if chains { chain_blocks(insns, mut g, pairs, separate) } else if joins { short_blocks(insns, mut g, pairs, separate) } else { Vec.filled(g.blocks.len(), .None) }
         if breaks { direct_continues(insns, mut g) }
+        let rounds: Rounds = settle_switches(mut g, mut pairs, mut shorts)
         let paired: bool = false
         for k in 0..pairs.len() { if pairs[k] is .Some(_) { paired = true } }
         let ordered: Vec<bool> = []
         for k in 0..pairs.len() { ordered.push(if pairs[k].clone() is .Some(pair) { !(pair.jump is "je" | "jne") } else { false }) }
-        let pseudo_c: str = m.all_c(image, starts, starts[index].name, insns.clone(), g, pairs, shorts, breaks, mut seen, depth) catch {
+        let pseudo_c: str = m.all_c(image, starts, starts[index].name, insns.clone(), g, pairs, shorts, rounds, breaks, mut seen, depth) catch {
             BadImage { reason: why } => {
                 // One of them can still turn out to be no comparison of 8 bytes, which is not about joining them.
                 if m.split != NONE && m.odd == NONE { separate.push(m.split); continue }
@@ -7450,7 +7712,7 @@ priv fn skip_entry(o: view Order, mut entries: Vec<u64>, mut kids: Vec<Vec<u64>>
 }
 
 /// The C of the function `name`, whose graph is `g` with the comparisons `pairs` and `shorts`. `breaks` says whether a loop can have any `break`, `continue` and `return`.
-priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart], name: str, move insns: Vec<Insn>, move g: Cfg, move pairs: Vec<Option<Pair>>, move shorts: Vec<Option<Short>>, breaks: bool, mut seen: Map<u64, Option<Callee>>, depth: u64) -> str fails { BadImage } {
+priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart], name: str, move insns: Vec<Insn>, move g: Cfg, move pairs: Vec<Option<Pair>>, move shorts: Vec<Option<Short>>, move rounds: Rounds, breaks: bool, mut seen: Map<u64, Option<Callee>>, depth: u64) -> str fails { BadImage } {
     let o = order_of(g.succs)
     let kids: Vec<Vec<u64>> = Vec.filled(g.blocks.len(), [])
     let entries: Vec<u64> = Vec.filled(g.blocks.len(), 0)
@@ -7483,10 +7745,16 @@ priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart]
         if latch[head] == NONE { continue }
         // The blocks that leave it, and where to.
         let exits: Vec<(u64, u64)> = []
+        // Those in the cases of a `switch` in it, and whether one that is right in it has a `continue` to the start of the loop.
+        let asides: Vec<(u64, u64)> = []
+        let resumed: bool = false
+        for b in o.list { if rounds.homes[b] == head { for to in g.succs[b] { if rounds.goes[to] == head { resumed = true } } } }
         for b in o.list {
             if !o.in_loop(b, head) { continue }
             for to in g.succs[b] {
                 if o.in_loop(to, head) { continue }
+                let home: u64 = rounds.homes[b]
+                if home != NONE { if o.in_loop(home, head) { if rounds.goes[to] == NONE { asides.push((b, to)) }; continue } }
                 m.rva = insns[g.blocks[b].last - 1].rva
                 if exits.len() != 0 && !breaks { fail m.refuse("a loop that is left from two places") }
                 exits.push((b, to))
@@ -7494,12 +7762,13 @@ priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart]
         }
         if exits.len() == 0 {
             m.rva = insns[g.blocks[latch[head]].last - 1].rva
+            if asides.len() != 0 { fail m.refuse("a loop that only a switch case leaves") }
             fail m.refuse("a loop without an end")
         }
         // The one at the end is the test, or else the one at the start, and each other one is a `break` when it goes to the same place, or
         // a `return` when it goes to a block that only returns. With a `continue` that goes right to the start, the test is there.
         let tests: bool = false
-        for at in [if back[head].len() == 0 { latch[head] } else { head }, head] {
+        for at in [if back[head].len() == 0 && !resumed { latch[head] } else { head }, head] {
             if left[head] != NONE { break }
             let goal: u64 = NONE
             for (b, to) in exits { if b == at { goal = to } }
@@ -7515,8 +7784,22 @@ priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart]
             }
             if fits { left[head] = at; exit[head] = goal }
         }
+        if !tests && resumed { fail m.refuse("a `continue` that skips the test") }
         if !tests { fail m.refuse("a loop that is left in its middle") }
         if left[head] == NONE { fail m.refuse("a loop that is left from two places") }
+        for b in o.list {
+            if rounds.homes[b] != head { continue }
+            for to in g.succs[b] {
+                if rounds.goes[to] == NONE || rounds.goes[to] == left[head] { continue }
+                m.rva = insns[g.blocks[b].last - 1].rva
+                fail m.refuse("a `continue` that skips the test")
+            }
+        }
+        // In C a `break` there only leaves the `switch`.
+        for (b, to) in asides {
+            m.rva = insns[g.blocks[b].last - 1].rva
+            if reaches(g.succs, to, exit[head], []) { fail m.refuse("a switch case that leaves the loop around it") }
+        }
         let early: Vec<u64> = []
         for (b, to) in exits {
             if b == left[head] { continue }
@@ -7600,7 +7883,7 @@ priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart]
         kids[o.idom[to]] = move kept
         kids[at].push(to)
     }
-    let p: Paths = Paths { insns, g, o, kids, entries, latch, left, exit, broken, ended, turns, pairs, shorts }
+    let p: Paths = Paths { insns, g, o, kids, entries, latch, left, exit, broken, ended, turns, after: rounds.after, goes: rounds.goes, pairs, shorts }
     let _ = m.walk(image, starts, p, 0, NONE, false, mut seen, depth)?
     m.result(name)?
 }
