@@ -13414,17 +13414,300 @@ test "a branch in a switch case in a 32-bit x86 file into the middle of another,
     for r in rows { assert switch_refused(r.0, r.1) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported" }
 }
 
-test "a switch case in a 32-bit x86 file with a loop or another switch in it is refused" {
-    let rows: [(str, [u32; 4], str); 3] = [
-        // mov eax, [esp + 4]; mov edx, [esp + 8]; mov ecx, [esp + 12]; cmp eax, 1; ja end; jmp [eax*4 + 0x10002380]; 0x1018: mov dword ptr [ecx], 1; add ecx, 4; dec edx; jne 0x1018; jmp end; 0x1026:
-        // mov dword ptr [ecx], 2; end: mov eax, edx; ret
-        ("8b442404 8b542408 8b4c240c 83f801 771b ff248580230010 c70101000000 83c104 4a 75f4 eb06 c70102000000 89d0 c3", [0x1000_1018, 0x1000_1026, 0, 0], "a switch case with a loop at rva 0x1022"),
-        // mov eax, [esp + 4]; mov edx, [esp + 8]; mov ecx, [esp + 12]; cmp eax, 1; ja end; jmp [eax*4 + 0x10002380]; 0x1018: test edx, edx; je end; 0x101c: mov dword ptr [ecx], 1; add ecx, 4; dec edx;
-        // jne 0x101c; jmp end; 0x102a: mov dword ptr [ecx], 2; end: mov eax, edx; ret
-        ("8b442404 8b542408 8b4c240c 83f801 771f ff248580230010 85d2 7414 c70101000000 83c104 4a 75f4 eb06 c70102000000 89d0 c3", [0x1000_1018, 0x1000_102A, 0, 0], "a switch case with a loop at rva 0x1026"),
+test "a loop in a switch case in a 32-bit x86 file is a while or a do, whose break and continue are its own" {
+    // mov eax, [esp + 4]; mov edx, [esp + 8]; mov ecx, [esp + 12]; cmp eax, 2; ja 0x1052; jmp [eax*4 + 0x10002380]; 0x1018: xor eax, eax; 0x101a: cmp eax, 100; jge end; test edx, edx; jle end; dec
+    // edx; cmp edx, 9; je end; cmp edx, 5; je 0x101a; cmp edx, 20; jle 0x1035; mov [ecx], edx; 0x1035: add eax, edx; jmp 0x101a; 0x1039: xor eax, eax; 0x103b: add eax, edx; cmp eax, 100; jg
+    // 0x1047; dec edx; jne 0x103b; jmp end; 0x1047: or eax, -1; ret; 0x104b: mov eax, 30; jmp end; 0x1052: xor eax, eax; end: ret
+    let image = coded_x86("8b442404 8b542408 8b4c240c 83f802 7741 ff248580230010 31c0 83f864 7d35 85d2 7e31 4a 83fa09 742b 83fa05 74ec 83fa14 7e02 8911 01d0 ebe1 31c0 01d0 83f864 7f05 4a 75f6 eb0d 83c8ff c3 b81e000000 eb02 31c0 c3")
+    put_words(mut image, 0x2380, [0x1000_1018, 0x1000_1039, 0x1000_104B])
+    let image_c: str = """
+        int Max(int param_1, int param_2, int* param_3) {
+            int var_1;
+            int var_2;
+            int var_4;
+            int var_5;
+            int var_10;
+
+            switch (param_1) {
+            case 0:
+                var_1 = 0;
+                var_2 = param_2;
+                while (var_1 < 100 && var_2 > 0) {
+                    if (var_2 - 1 == 9) {
+                        var_2 = var_2 - 1;
+                        break;
+                    }
+                    if (var_2 - 1 == 5) {
+                        var_2 = var_2 - 1;
+                        continue;
+                    }
+                    if (var_2 - 1 > 20) {
+                        *param_3 = var_2 - 1;
+                    }
+                    var_1 = var_1 + (var_2 - 1);
+                    var_2 = var_2 - 1;
+                }
+                var_10 = var_1;
+                break;
+            case 1:
+                var_4 = 0;
+                var_5 = param_2;
+                do {
+                    if (var_4 + var_5 > 100) {
+                        return (var_4 + var_5) | -1;
+                    }
+                    var_4 = var_4 + var_5;
+                    var_5 = var_5 - 1;
+                } while (var_5 != 0);
+                var_10 = var_4;
+                break;
+            case 2:
+                var_10 = 30;
+                break;
+            default:
+                var_10 = 0;
+                break;
+            }
+            return var_10;
+        }
+        """
+    assert image_c_x86(image)?.trim() == image_c.trim()
+    // When no case goes on after the switch, a loop right after the start of one is in it, and not after the switch.
+    // mov eax, [esp + 4]; mov edx, [esp + 8]; mov ecx, [esp + 12]; cmp eax, 1; ja 0x102a; jmp [eax*4 + 0x10002380]; 0x1018: xor eax, eax; jmp 0x101f; 0x101c: add eax, edx; dec edx; 0x101f: test
+    // edx, edx; jg 0x101c; ret; 0x1024: mov eax, 20; ret; 0x102a: xor eax, eax; ret
+    let alone = coded_x86("8b442404 8b542408 8b4c240c 83f801 7719 ff248580230010 31c0 eb03 01d0 4a 85d2 7ff9 c3 b814000000 c3 31c0 c3")
+    put_words(mut alone, 0x2380, [0x1000_1018, 0x1000_1024])
+    let alone_c: str = """
+        int Max(int param_1, int param_2, int param_3) {
+            int var_1;
+            int var_2;
+
+            switch (param_1) {
+            case 0:
+                var_1 = 0;
+                var_2 = param_2;
+                while (var_2 > 0) {
+                    var_1 = var_1 + var_2;
+                    var_2 = var_2 - 1;
+                }
+                return var_1;
+            case 1:
+                return 20;
+            default:
+                return 0;
+            }
+        }
+        """
+    assert image_c_x86(alone)?.trim() == alone_c.trim()
+}
+
+test "a loop in a loop in a switch case in a 32-bit x86 file can fall into the next case, which starts with a loop" {
+    // push esi; mov eax, [esp + 8]; mov edx, [esp + 12]; mov ecx, [esp + 16]; cmp eax, 2; ja 0x1041; jmp [eax*4 + 0x10002380]; 0x1019: xor eax, eax; 0x101b: xor esi, esi; 0x101d: inc esi; add eax,
+    // esi; cmp eax, 100; jg 0x1029; cmp esi, edx; jl 0x101d; 0x1029: dec edx; jne 0x101b; 0x102c: cmp eax, 10; jle 0x1036; sub eax, 3; jmp 0x102c; 0x1036: mov [ecx], eax; jmp end; 0x103a: mov eax,
+    // 30; jmp end; 0x1041: xor eax, eax; end: pop esi; ret
+    let image = coded_x86("56 8b442408 8b54240c 8b4c2410 83f802 772f ff248580230010 31c0 31f6 46 01f0 83f864 7f04 39d6 7cf4 4a 75ef 83f80a 7e05 83e803 ebf6 8901 eb09 b81e000000 eb02 31c0 5e c3")
+    put_words(mut image, 0x2380, [0x1000_1019, 0x1000_102C, 0x1000_103A])
+    let image_c: str = """
+        int Max(int param_1, int param_2, int* param_3) {
+            int var_1;
+            int var_2;
+            int var_3;
+            int var_4;
+            int var_5;
+            int var_7;
+            int var_10;
+
+            var_5 = param_1;
+            switch (param_1) {
+            case 0:
+                var_1 = 0;
+                var_2 = param_2;
+                do {
+                    var_3 = var_1;
+                    var_4 = 0;
+                    do {
+                        var_3 = var_3 + (var_4 + 1);
+                        var_4 = var_4 + 1;
+                    } while (var_3 <= 100 && var_4 < var_2);
+                    var_1 = var_3;
+                    var_2 = var_2 - 1;
+                } while (var_2 != 0);
+                var_5 = var_1;
+            case 1:
+                var_7 = var_5;
+                while (var_7 > 10) {
+                    var_7 = var_7 - 3;
+                }
+                *param_3 = var_7;
+                var_10 = var_7;
+                break;
+            case 2:
+                var_10 = 30;
+                break;
+            default:
+                var_10 = 0;
+                break;
+            }
+            return var_10;
+        }
+        """
+    assert image_c_x86(image)?.trim() == image_c.trim()
+}
+
+test "a loop in a switch case in a 32-bit x86 file on one side of an if goes on after the switch, also when the other side falls into the next case" {
+    // mov eax, [esp + 4]; mov edx, [esp + 8]; mov ecx, [esp + 12]; cmp eax, 1; ja end; jmp [eax*4 + 0x10002380]; 0x1018: test edx, edx; je end; 0x101c: mov dword ptr [ecx], 1; add ecx, 4; dec edx;
+    // jne 0x101c; jmp end; 0x102a: mov dword ptr [ecx], 2; end: mov eax, edx; ret
+    let sides = coded_x86("8b442404 8b542408 8b4c240c 83f801 771f ff248580230010 85d2 7414 c70101000000 83c104 4a 75f4 eb06 c70102000000 89d0 c3")
+    put_words(mut sides, 0x2380, [0x1000_1018, 0x1000_102A])
+    let sides_c: str = """
+        int Max(int param_1, int param_2, int* param_3) {
+            int* var_1;
+            int var_2;
+            int var_4;
+            int var_8;
+
+            switch (param_1) {
+            case 0:
+                if (param_2 != 0) {
+                    var_1 = (int*)param_3;
+                    var_2 = param_2;
+                    do {
+                        *var_1 = 1;
+                        var_1 = (int*)((char*)var_1 + 4);
+                        var_2 = var_2 - 1;
+                    } while (var_2 != 0);
+                    var_4 = var_2;
+                } else {
+                    var_4 = param_2;
+                }
+                var_8 = var_4;
+                break;
+            case 1:
+                *param_3 = 2;
+                var_8 = param_2;
+                break;
+            default:
+                var_8 = param_2;
+                break;
+            }
+            return var_8;
+        }
+        """
+    assert image_c_x86(sides)?.trim() == sides_c.trim()
+    // mov eax, [esp + 4]; mov edx, [esp + 8]; mov ecx, [esp + 12]; cmp eax, 1; ja 0x1033; jmp [eax*4 + 0x10002380]; 0x1018: cmp edx, 3; jle 0x102c; 0x101d: cmp eax, 100; jge end; cmp edx, 40; jge
+    // end; add eax, edx; inc edx; jmp 0x101d; 0x102c: mov [ecx], eax; 0x102e: add eax, 3; jmp end; 0x1033: xor eax, eax; end: add eax, edx; ret
+    let falls = coded_x86("8b442404 8b542408 8b4c240c 83f801 7722 ff248580230010 83fa03 7e0f 83f864 7d13 83fa28 7d0e 01d0 42 ebf1 8901 83c003 eb02 31c0 01d0 c3")
+    put_words(mut falls, 0x2380, [0x1000_1018, 0x1000_102E])
+    let falls_c: str = """
+        int Max(int param_1, int param_2, int* param_3) {
+            int var_1;
+            int var_2;
+            int var_4;
+            int var_5;
+
+            switch (param_1) {
+            case 0:
+                if (param_2 > 3) {
+                    var_1 = param_1;
+                    var_2 = param_2;
+                    while (var_1 < 100 && var_2 < 40) {
+                        var_1 = var_1 + var_2;
+                        var_2 = var_2 + 1;
+                    }
+                    var_4 = var_1;
+                    var_5 = var_2;
+                    break;
+                }
+                *param_3 = param_1;
+            case 1:
+                var_4 = param_1 + 3;
+                var_5 = param_2;
+                break;
+            default:
+                var_4 = 0;
+                var_5 = param_2;
+                break;
+            }
+            return var_4 + var_5;
+        }
+        """
+    assert image_c_x86(falls)?.trim() == falls_c.trim()
+}
+
+test "a loop in a switch case in a 32-bit x86 file that goes to another case or the end of the switch has a return when that only returns" {
+    // mov eax, [esp + 4]; mov edx, [esp + 8]; mov ecx, [esp + 12]; cmp eax, 2; ja 0x103b; jmp [eax*4 + 0x10002380]; 0x1018: xor eax, eax; 0x101a: add eax, edx; cmp eax, 50; jg 0x102e; cmp eax, 40;
+    // je end; dec edx; jne 0x101a; add eax, 7; jmp end; 0x102e: mov eax, 20; ret; 0x1034: mov eax, 30; jmp end; 0x103b: xor eax, eax; end: ret
+    let image = coded_x86("8b442404 8b542408 8b4c240c 83f802 772a ff248580230010 31c0 01d0 83f832 7f0d 83f828 7417 4a 75f1 83c007 eb0f b814000000 c3 b81e000000 eb02 31c0 c3")
+    put_words(mut image, 0x2380, [0x1000_1018, 0x1000_102E, 0x1000_1034])
+    let image_c: str = """
+        int Max(int param_1, int param_2, int param_3) {
+            int var_1;
+            int var_2;
+            int var_5;
+
+            switch (param_1) {
+            case 0:
+                var_1 = 0;
+                var_2 = param_2;
+                do {
+                    if (var_1 + var_2 > 50) {
+                        return 20;
+                    }
+                    if (var_1 + var_2 == 40) {
+                        return var_1 + var_2;
+                    }
+                    var_1 = var_1 + var_2;
+                    var_2 = var_2 - 1;
+                } while (var_2 != 0);
+                var_5 = var_1 + 7;
+                break;
+            case 1:
+                return 20;
+            case 2:
+                var_5 = 30;
+                break;
+            default:
+                var_5 = 0;
+                break;
+            }
+            return var_5;
+        }
+        """
+    assert image_c_x86(image)?.trim() == image_c.trim()
+}
+
+test "a loop in a switch case in a 32-bit x86 file that goes to another case, another loop or the end of the switch from its middle, or that another case goes into, is refused" {
+    let rows: [(str, [u32; 2], str); 6] = [
+        // mov eax, [esp + 4]; mov edx, [esp + 8]; mov ecx, [esp + 12]; cmp eax, 1; ja 0x102e; jmp [eax*4 + 0x10002380]; 0x1018: xor eax, eax; 0x101a: add eax, edx; cmp eax, 50; jg 0x1026; dec edx; jne
+        // 0x101a; jmp end; 0x1026: mov dword ptr [ecx], 2; jmp end; 0x102e: xor eax, eax; end: test edx, edx; je 0x1036; add eax, edx; 0x1036: ret
+        ("8b442404 8b542408 8b4c240c 83f801 771d ff248580230010 31c0 01d0 83f832 7f05 4a 75f6 eb0a c70102000000 eb02 31c0 85d2 7402 01d0 c3", [0x1000_1018, 0x1000_1026], "a loop that is left from two places at rva 0x1022"),
+        // mov eax, [esp + 4]; mov edx, [esp + 8]; mov ecx, [esp + 12]; cmp eax, 1; ja 0x1034; jmp [eax*4 + 0x10002380]; 0x1018: xor eax, eax; 0x101a: add eax, edx; cmp eax, 50; jg end; dec edx; jne
+        // 0x101a; mov dword ptr [ecx], 1; jmp end; 0x102c: mov dword ptr [ecx], 2; jmp end; 0x1034: xor eax, eax; end: test edx, edx; je 0x103c; add eax, edx; 0x103c: ret
+        ("8b442404 8b542408 8b4c240c 83f801 7723 ff248580230010 31c0 01d0 83f832 7f15 4a 75f6 c70101000000 eb0a c70102000000 eb02 31c0 85d2 7402 01d0 c3", [0x1000_1018, 0x1000_102C], "a loop that is left from two places at rva 0x1022"),
+        // push esi; mov eax, [esp + 8]; mov edx, [esp + 12]; mov ecx, [esp + 16]; cmp eax, 1; ja 0x1038; jmp [eax*4 + 0x10002380]; 0x1019: xor eax, eax; 0x101b: xor esi, esi; 0x101d: inc esi; add eax,
+        // esi; cmp eax, 100; jg 0x102c; cmp esi, edx; jl 0x101d; dec edx; jne 0x101b; 0x102c: mov [ecx], eax; jmp end; 0x1030: mov dword ptr [ecx], 2; jmp end; 0x1038: xor eax, eax; end: pop esi; ret
+        ("56 8b442408 8b54240c 8b4c2410 83f801 7726 ff248580230010 31c0 31f6 46 01f0 83f864 7f07 39d6 7cf4 4a 75ef 8901 eb0a c70102000000 eb02 31c0 5e c3", [0x1000_1019, 0x1000_1030], "a loop that is left from two places at rva 0x102a"),
+        // mov eax, [esp + 4]; mov edx, [esp + 8]; mov ecx, [esp + 12]; cmp eax, 1; ja 0x102b; jmp [eax*4 + 0x10002380]; 0x1018: xor eax, eax; 0x101a: add eax, edx; 0x101c: add eax, 3; dec edx; jne
+        // 0x101a; jmp end; 0x1024: mov eax, 20; jmp 0x101c; 0x102b: xor eax, eax; end: test edx, edx; je 0x1033; add eax, edx; 0x1033: ret
+        ("8b442404 8b542408 8b4c240c 83f801 771a ff248580230010 31c0 01d0 83c003 4a 75f8 eb09 b814000000 ebf1 31c0 85d2 7402 01d0 c3", [0x1000_1018, 0x1000_1024], "a loop with two starts at rva 0x101a"),
+        // mov eax, [esp + 4]; mov edx, [esp + 8]; mov ecx, [esp + 12]; cmp eax, 1; ja 0x1030; jmp [eax*4 + 0x10002380]; 0x1018: xor eax, eax; 0x101a: add eax, edx; dec edx; jne 0x101a; jmp 0x1027;
+        // 0x1021: mov dword ptr [ecx], 2; 0x1027: mov dword ptr [ecx + 4], 3; jmp end; 0x1030: xor eax, eax; end: test edx, edx; je 0x1038; add eax, edx; 0x1038: ret
+        ("8b442404 8b542408 8b4c240c 83f801 771f ff248580230010 31c0 01d0 4a 75fb eb06 c70102000000 c7410403000000 eb02 31c0 85d2 7402 01d0 c3", [0x1000_1018, 0x1000_1021], "switch cases that do not go on at one place at rva 0x1030"),
+        // mov eax, [esp + 4]; mov edx, [esp + 8]; mov ecx, [esp + 12]; cmp eax, 1; ja 0x102a; jmp [eax*4 + 0x10002380]; 0x1018: xor eax, eax; 0x101a: add eax, edx; dec edx; jne 0x101a; mov [ecx], eax;
+        // jmp end; 0x1023: mov eax, 20; jmp 0x101a; 0x102a: xor eax, eax; end: test edx, edx; je 0x1032; add eax, edx; 0x1032: ret
+        ("8b442404 8b542408 8b4c240c 83f801 7719 ff248580230010 31c0 01d0 4a 75fb 8901 eb09 b814000000 ebf0 31c0 85d2 7402 01d0 c3", [0x1000_1018, 0x1000_1023], "switch cases that do not go on at one place at rva 0x102a"),
+    ]
+    for r in rows { assert switch_refused(r.0, r.1) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported" }
+}
+
+test "a switch case in a 32-bit x86 file with another switch in it is refused" {
+    let rows: [(str, [u32; 4], str); 2] = [
         // mov eax, [esp + 4]; mov edx, [esp + 8]; mov ecx, [esp + 12]; cmp eax, 1; ja end; jmp [eax*4 + 0x10002380]; 0x1018: cmp edx, 1; ja end; jmp [edx*4 + 0x10002388]; 0x1024: mov dword ptr [ecx],
         // 1; jmp end; 0x102c: mov dword ptr [ecx], 2; end: mov eax, edx; ret
         ("8b442404 8b542408 8b4c240c 83f801 7721 ff248580230010 83fa01 7715 ff249588230010 c70101000000 eb06 c70102000000 89d0 c3", [0x1000_1018, 0x1000_102C, 0x1000_1024, 0x1000_102C], "a switch case with another switch at rva 0x101d"),
+        // The same in a loop: 0x1018: dec edx; cmp edx, 1; ja 0x102b; jmp [edx*4 + 0x10002388]; 0x1025: mov dword ptr [ecx], 1; 0x102b: test edx, edx; jne 0x1018; jmp end; 0x1031: mov dword ptr [ecx],
+        // 2; end: mov eax, edx; ret
+        ("8b442404 8b542408 8b4c240c 83f801 7726 ff248580230010 4a 83fa01 770d ff249588230010 c70101000000 85d2 75e9 eb06 c70102000000 89d0 c3", [0x1000_1018, 0x1000_1031, 0x1000_1025, 0x1000_102B], "a switch case with another switch at rva 0x101e"),
     ]
     for r in rows { assert switch_refused(r.0, r.1) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported" }
 }
