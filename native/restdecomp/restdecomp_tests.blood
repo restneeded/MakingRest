@@ -3718,6 +3718,67 @@ test "indirect calls in a 32-bit x86 file of a loaded pointer that do not agree,
     }
 }
 
+test "indirect calls in a 32-bit x86 file of pointers from a table at a constant address have a cast to their mixed signatures" {
+    // push ebp; mov ebp, esp; push esi; mov esi, [ebp + 8]; push [ebp + 24]; push [ebp + 12]; call [esi*4 + 0x10002380]; add esp, 8;
+    // push eax; sub esp, 8; fld qword ptr [ebp + 16]; fstp qword ptr [esp]; mov eax, [esi*4 + 0x10002384]; call eax; inc eax; pop esi; pop ebp; ret
+    let c: str = """
+        int Max(int param_1, int param_2, double param_3, int param_4) {
+            int var_1;
+            int var_2;
+
+            var_1 = ((int*)0x10002380)[param_1];
+            int call_1 = (*(int (*)(int, int))var_1)(param_2, param_4);
+            var_2 = ((int*)0x10002384)[param_1];
+            int call_2 = (*(int (__stdcall *)(double, int))var_2)(param_3, call_1);
+            return call_2 + 1;
+        }
+        """
+    let image = coded_x86("55 8bec 56 8b7508 ff7518 ff750c ff14b580230010 83c408 50 83ec08 dd4510 dd1c24 8b04b584230010 ffd0 40 5e 5d c3")
+    put_words(mut image, 0x2380, [0x1000_1080, 0x1000_1090, 0x1000_10A0])
+    assert image_c_x86(image)?.trim() == c.trim()
+    // mov eax, [esp + 4]; mov ecx, [esp + 8]; call [eax*4 + 0x10002380]; inc eax; ret
+    assert image_c_x86(coded_x86("8b442404 8b4c2408 ff148580230010 40 c3"))?
+        == "int Max(int param_1, int param_2) {\n    int var_1;\n\n    var_1 = ((int*)0x10002380)[param_1];\n    int call_1 = (*(int (__thiscall *)(int))var_1)(param_2);\n    return call_1 + 1;\n}\n"
+    // mov ecx, [esp + 4]; mov ecx, [ecx*4 + 0x10002380]; call ecx; inc eax; ret, where the pointer takes the place of the index
+    assert image_c_x86(coded_x86("8b4c2404 8b0c8d80230010 ffd1 40 c3"))?
+        == "int Max(int param_1) {\n    int var_1;\n\n    var_1 = ((int*)0x10002380)[param_1];\n    int call_1 = (*(int (*)(void))var_1)();\n    return call_1 + 1;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a pointer from a table at a constant address with a double result has a cast to its type" {
+    // push ebp; mov ebp, esp; mov eax, [ebp + 8]; push ecx; fld dword ptr [ebp + 12]; fstp dword ptr [esp]; call [eax*4 + 0x10002380]; add esp, 4;
+    // fadd qword ptr [ebp + 16]; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec 8b4508 51 d9450c d91c24 ff148580230010 83c404 dc4510 5d c3"))?
+        == "double Max(int param_1, float param_2, double param_3) {\n    int var_1;\n\n    var_1 = ((int*)0x10002380)[param_1];\n    double call_1 = (*(double (*)(float))var_1)(param_2);\n    return call_1 + param_3;\n}\n"
+}
+
+test "indirect calls in a 32-bit x86 file of one entry of a table that do not agree, or with another form of index, are refused" {
+    let refused: [(str, str); 10] = [
+        // push esi; mov esi, [esp + 8]; call [esi*4 + 0x10002380]; push 1; call [esi*4 + 0x10002380]; add esp, 4; pop esi; mov eax, 7; ret
+        ("56 8b742408 ff14b580230010 6a01 ff14b580230010 83c404 5e b807000000 c3", "a loaded pointer that is called with different numbers of arguments at rva 0x100e"),
+        // push esi; mov esi, [esp + 8]; call [esi*4 + 0x10002380]; fstp st(0); call [esi*4 + 0x10002380]; inc eax; pop esi; ret
+        ("56 8b742408 ff14b580230010 ddd8 ff14b580230010 40 5e c3", "a loaded pointer that is called with different types of results at rva 0x100e"),
+        // mov eax, [esp + 4]; call [eax*8 + 0x10002380]; inc eax; ret
+        ("8b442404 ff14c580230010 40 c3", "an indirect call at rva 0x1004"),
+        // mov eax, [esp + 4]; mov eax, [eax*2 + 0x10002380]; call eax; inc eax; ret
+        ("8b442404 8b044580230010 ffd0 40 c3", "a value used as a pointer at rva 0x1004"),
+        // mov eax, [esp + 4]; call [eax*4 + 0x20000000]; inc eax; ret, which is outside the file
+        ("8b442404 ff148500000020 40 c3", "an indirect call at rva 0x1004"),
+        // mov ecx, [esp + 4]; call [ecx*4 + 0x10002380]; inc eax; ret, where ecx can be an argument
+        ("8b4c2404 ff148d80230010 40 c3", "an indirect call of a loaded pointer that can have arguments at rva 0x1004"),
+        // mov ecx, [esp + 4]; mov eax, [ecx*4 + 0x10002380]; call eax; inc eax; ret, where it is still in ecx
+        ("8b4c2404 8b048d80230010 ffd0 40 c3", "an indirect call of a loaded pointer that can have arguments at rva 0x100b"),
+        // mov edx, [esp + 4]; mov ecx, [esp + 8]; call [edx*4 + 0x10002380]; inc eax; ret, where edx can be one too
+        ("8b542404 8b4c2408 ff149580230010 40 c3", "an indirect call of a loaded pointer that can have arguments at rva 0x1008"),
+        // mov eax, [esp + 4]; mov eax, [eax*4 + 0x10002380]; inc eax; ret, which calls nothing
+        ("8b442404 8b048580230010 40 c3", "a value used as a pointer at rva 0x1004"),
+        // mov eax, [esp + 4]; mov eax, [eax*4 + 0x10002380]; call [eax + 8]; inc eax; ret, which is a table of pointers to tables
+        ("8b442404 8b048580230010 ff5008 40 c3", "an indirect call at rva 0x100b"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "an indirect call in a 32-bit x86 file of a function of mixed signature that only a pointer reaches is a direct call" {
     // push ebp; mov ebp, esp; mov eax, 0x10001080; push [ebp + 20]; push [ebp + 16]; push [ebp + 12]; push [ebp + 8]; call eax;
     // mov eax, 7; pop ebp; ret
