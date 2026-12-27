@@ -6319,18 +6319,118 @@ test "the x87 constants next to a long double in a 32-bit x86 file have all bits
         == "no pseudocode for this 32-bit x86 function: x87 arithmetic on a `long double` and another type at rva 0x1022 is not supported"
 }
 
-test "x87 arithmetic on a long double and a result that was never rounded to a double or float in a 32-bit x86 file is refused" {
-    let refused: Vec<(str, str)> = []
-    // fld qword ptr [esp + 4] or fld dword ptr [esp + 4]; fsqrt; fld tbyte ptr [esp + 12]; faddp
-    for code in ["dd442404", "d9442404"] { refused.push(("$code d9fa db6c240c dec1 c3", "0x100a")) }
-    // fldpi; fchs; fld tbyte ptr [esp + 4]; fmulp
-    refused.push(("d9eb d9e0 db6c2404 dec9 c3", "0x1008"))
+test "x87 arithmetic on a long double and a result of a call that was never rounded to a double or float in a 32-bit x86 file is refused" {
+    // push [esp + 8] twice; call [cos]; add esp, 8, whose result can have more bits than a double
+    let start = "ff742408 ff742408 ff1510220010 83c408"
+    let mixed = "x87 arithmetic on a `long double` and another type"
+    let refused: [(str, str); 4] = [
+        // fld tbyte ptr [esp + 12]; fmulp, or fpatan; ret
+        ("db6c240c dec9 c3", "$mixed at rva 0x1015"),
+        ("db6c240c d9f3 c3", "$mixed at rva 0x1015"),
+        // fsqrt; fld tbyte ptr [esp + 12]; fmulp; ret
+        ("d9fa db6c240c dec9 c3", "$mixed at rva 0x1017"),
+        // mov ecx, [esp + 12]; fsqrt; fstp tbyte ptr [ecx]; ret
+        ("8b4c240c d9fa db39 c3", "a conversion to a `long double` at rva 0x1017"),
+    ]
     for r in refused {
-        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: x87 arithmetic on a `long double` and another type at rva ${r.1} is not supported"
+        assert ran(import_x86("$start ${r.0}", "msvcrt.dll", "cos"), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
     }
-    // push [esp + 8] twice; call [cos]; add esp, 8; fld tbyte ptr [esp + 12]; fmulp; ret, as the result can have more bits than a double
-    assert ran(import_x86("ff742408 ff742408 ff1510220010 83c408 db6c240c dec9 c3", "msvcrt.dll", "cos"), ["function", "Max"])
-        == "no pseudocode for this 32-bit x86 function: x87 arithmetic on a `long double` and another type at rva 0x1015 is not supported"
+}
+
+test "nested x87 math instructions on long doubles in a 32-bit x86 file are the long double functions of math.h, in the order of the x87 stack" {
+    let cases: [(str, str); 19] = [
+        // fld tbyte ptr [esp + 4]; fchs; fabs; fsqrt; fsin; fcos; f2xm1; frndint; ret
+        ("db6c2404 d9e0 d9e1 d9fa d9fe d9ff d9f0 d9fc c3",
+            "long double Max(long double param_1) {\n    return nearbyintl(exp2l(cosl(sinl(sqrtl(fabsl(-param_1))))) - 1.0L);\n}\n"),
+        // fld tbyte ptr [esp + 4]; fld [esp + 16]; fld [esp + 28]; fld [esp + 40]; fpatan; fyl2x; fyl2xp1; ret, which each pop one
+        ("db6c2404 db6c2410 db6c241c db6c2428 d9f3 d9f1 d9f9 c3",
+            "long double Max(long double param_1, long double param_2, long double param_3, long double param_4) {\n    return param_1 * log2l(param_2 * log2l(atan2l(param_3, param_4)) + 1.0L);\n}\n"),
+        // fld tbyte ptr [esp + 28]; fld [esp + 16]; fld [esp + 4]; fprem; fprem1; fscale; faddp; fmulp; ret, which leave ST(1)
+        ("db6c241c db6c2410 db6c2404 d9f8 d9f5 d9fd dec1 dec9 c3",
+            "long double Max(long double param_1, long double param_2, long double param_3) {\n    return param_3 * (param_2 + scalbnl(remainderl(fmodl(param_1, param_2), param_2), (int)param_2));\n}\n"),
+        // The sequence of `TRUNCATES` with fld tbyte ptr [esp + 12]; frndint; fldcw [esp + 6]; add esp, 8; ret
+        ("${std.text.replace(TRUNCATES, "dd44240c", "db6c240c")} d9fc d96c2406 83c408 c3", "long double Max(long double param_1) {\n    return truncl(param_1);\n}\n"),
+        // fild dword ptr [esp + 16]; fld tbyte ptr [esp + 4]; fscale, or fprem; fstp st(1); ret
+        ("db442410 db6c2404 d9fd ddd9 c3", "long double Max(long double param_1, int param_2) {\n    return scalbnl(param_1, param_2);\n}\n"),
+        ("db442410 db6c2404 d9f8 ddd9 c3", "long double Max(long double param_1, int param_2) {\n    return fmodl(param_1, (long double)param_2);\n}\n"),
+        // fld qword ptr [esp + 16]; fmul qword ptr [esp + 24]; fld tbyte ptr [esp + 4]; fscale; fstp st(1); ret, where nothing rounds the product
+        ("dd442410 dc4c2418 db6c2404 d9fd ddd9 c3",
+            "long double Max(long double param_1, double param_2, double param_3) {\n    return scalbnl(param_1, (int)((long double)param_2 * ((long double)param_3)));\n}\n"),
+        // fld tbyte ptr [esp + 12]; fld qword ptr [esp + 4]; fscale; fstp st(1); ret
+        ("db6c240c dd442404 d9fd ddd9 c3", "long double Max(double param_1, long double param_2) {\n    return scalbnl((long double)param_1, (int)param_2);\n}\n"),
+        // fld dword ptr [esp + 4]; fld tbyte ptr [esp + 8]; fpatan; ret, and fyl2x the other way around
+        ("d9442404 db6c2408 d9f3 c3", "long double Max(float param_1, long double param_2) {\n    return atan2l((long double)param_1, param_2);\n}\n"),
+        ("db6c2404 d9442410 d9f1 c3", "long double Max(long double param_1, float param_2) {\n    return param_1 * log2l((long double)param_2);\n}\n"),
+        // fld qword ptr [esp + 4], or fld dword ptr [esp + 4]; fsqrt; fld tbyte ptr [esp + 12] or [esp + 8]; faddp; ret, as x87 does not round the root
+        ("dd442404 d9fa db6c240c dec1 c3", "long double Max(double param_1, long double param_2) {\n    return sqrtl((long double)param_1) + param_2;\n}\n"),
+        ("d9442404 d9fa db6c2408 dec1 c3", "long double Max(float param_1, long double param_2) {\n    return sqrtl((long double)param_1) + param_2;\n}\n"),
+        // sub esp, 8; fld qword ptr [esp + 12]; fsqrt; fstp qword ptr [esp]; fld qword ptr [esp]; fld tbyte ptr [esp + 20]; faddp; add esp, 8; ret, which did
+        ("83ec08 dd44240c d9fa dd1c24 dd0424 db6c2414 dec1 83c408 c3",
+            "long double Max(double param_1, long double param_2) {\n    return (long double)((double)sqrt(param_1)) + param_2;\n}\n"),
+        // fld dword ptr [esp + 4]; fadd dword ptr [esp + 8]; frndint; fld tbyte ptr [esp + 12]; faddp; ret, where it does not round the sum either
+        ("d9442404 d8442408 d9fc db6c240c dec1 c3",
+            "long double Max(float param_1, float param_2, long double param_3) {\n    return nearbyintl((long double)param_1 + (long double)param_2) + param_3;\n}\n"),
+        // fld dword ptr [esp + 8]; fmul dword ptr [esp + 8]; fld dword ptr [esp + 4]; fscale; fstp st(1); fld tbyte ptr [esp + 12]; faddp; ret
+        ("d9442408 d84c2408 d9442404 d9fd ddd9 db6c240c dec1 c3",
+            "long double Max(float param_1, float param_2, long double param_3) {\n    return scalbnl((long double)param_1, (int)((long double)param_2 * ((long double)param_2))) + param_3;\n}\n"),
+        // fldpi; fchs; fld tbyte ptr [esp + 4]; fmulp; ret
+        ("d9eb d9e0 db6c2404 dec9 c3", "long double Max(long double param_1) {\n    return -3.14159265358979323846L * param_1;\n}\n"),
+        // mov ecx, [esp + 12]; fld qword ptr [esp + 4]; fsqrt; fstp tbyte ptr [ecx]; ret
+        ("8b4c240c dd442404 d9fa db39 c3", "void Max(double param_1, long double* param_2) {\n    *param_2 = sqrtl((long double)param_1);\n}\n"),
+        // mov ecx, [esp + 16]; fld tbyte ptr [esp + 4]; fsqrt; fstp qword ptr [ecx]; ret
+        ("8b4c2410 db6c2404 d9fa dd19 c3", "void Max(long double param_1, double* param_2) {\n    *param_2 = (double)sqrtl(param_1);\n}\n"),
+        // fld qword ptr [esp + 4]; fsqrt; fld tbyte ptr [esp + 12]; fcompi st(1); fstp st(0); jb over the next two; mov eax, 1; ret; xor eax, eax; ret
+        ("dd442404 d9fa db6c240c dff1 ddd8 7206 b801000000 c3 33c0 c3",
+            "int Max(double param_1, long double param_2) {\n    if (param_2 >= sqrtl((long double)param_1)) {\n        return 1;\n    }\n    return 0;\n}\n"),
+    ]
+    for c in cases { assert c_x86(c.0)? == c.1 }
+}
+
+test "both results of fsincos, fptan and fxtract of a long double in a 32-bit x86 file are used, with the cosine, 1 or the mantissa on top" {
+    let cases: [(str, str); 9] = [
+        // fld tbyte ptr [esp + 4]; fsincos, fptan or fxtract; fdivp; ret
+        ("db6c2404 d9fb def9 c3", "long double Max(long double param_1) {\n    return sinl(param_1) / cosl(param_1);\n}\n"),
+        ("db6c2404 d9f2 def9 c3", "long double Max(long double param_1) {\n    return tanl(param_1) / 1.0L;\n}\n"),
+        ("db6c2404 d9f4 def9 c3", "long double Max(long double param_1) {\n    return logbl(param_1) / (scalbnl(param_1, -1 - ilogbl(param_1)) * 2.0L);\n}\n"),
+        // fld tbyte ptr [esp + 16]; fld [esp + 4]; fsincos; fmul st, st(2); fsubp; fmulp; ret, which has a value below the angle
+        ("db6c2410 db6c2404 d9fb d8ca dee9 dec9 c3",
+            "long double Max(long double param_1, long double param_2) {\n    return param_2 * (sinl(param_1) - cosl(param_1) * param_2);\n}\n"),
+        // fld tbyte ptr [esp + 4]; fptan; fstp st(0); fsincos; faddp; ret
+        ("db6c2404 d9f2 ddd8 d9fb dec1 c3", "long double Max(long double param_1) {\n    return sinl(tanl(param_1)) + cosl(tanl(param_1));\n}\n"),
+        // mov ecx, [esp + 16]; fld tbyte ptr [esp + 4]; fsincos, or fxtract; fstp tbyte ptr [ecx]; fstp tbyte ptr [ecx + 12]; ret
+        ("8b4c2410 db6c2404 d9fb db39 db790c c3",
+            "void Max(long double param_1, long double* param_2) {\n    *param_2 = cosl(param_1);\n    *(long double*)((char*)param_2 + 12) = sinl(param_1);\n}\n"),
+        ("8b4c2410 db6c2404 d9f4 db39 db790c c3",
+            "void Max(long double param_1, long double* param_2) {\n    *param_2 = scalbnl(param_1, -1 - ilogbl(param_1)) * 2.0L;\n    *(long double*)((char*)param_2 + 12) = logbl(param_1);\n}\n"),
+        // fld qword ptr [esp + 4]; fsincos, or fptan; fld tbyte ptr [esp + 12]; fmulp; faddp; ret
+        ("dd442404 d9fb db6c240c dec9 dec1 c3",
+            "long double Max(double param_1, long double param_2) {\n    return sinl((long double)param_1) + cosl((long double)param_1) * param_2;\n}\n"),
+        ("dd442404 d9f2 db6c240c dec9 dec1 c3",
+            "long double Max(double param_1, long double param_2) {\n    return tanl((long double)param_1) + (long double)1.0 * param_2;\n}\n"),
+    ]
+    for c in cases { assert c_x86(c.0)? == c.1 }
+}
+
+test "x87 math instructions in a 32-bit x86 file without all of their long double operands or room for both results, and ones that round while x87 truncates, are refused" {
+    let refused: Vec<(str, str)> = []
+    // fld tbyte ptr [esp + 4]; fstp st(0), and then one that needs a value
+    let alone: [(str, str); 10] = [
+        ("d9e1", "fabs"), ("d9e0", "fchs"), ("d9fa", "fsqrt"), ("d9fe", "fsin"), ("d9ff", "fcos"), ("d9f0", "f2xm1"), ("d9fc", "frndint"),
+        ("d9fb", "fsincos"), ("d9f2", "fptan"), ("d9f4", "fxtract"),
+    ]
+    for c in alone { refused.push(("db6c2404 ddd8 ${c.0} c3", "`${c.1}` with nothing on the x87 stack at rva 0x1006")) }
+    // fld tbyte ptr [esp + 4], and then one that needs two
+    let pairs: [(str, str); 6] = [("d9f3", "fpatan"), ("d9f1", "fyl2x"), ("d9f9", "fyl2xp1"), ("d9fd", "fscale"), ("d9f8", "fprem"), ("d9f5", "fprem1")]
+    for c in pairs { refused.push(("db6c2404 ${c.0} c3", "`${c.1}` with an empty x87 register at rva 0x1004")) }
+    // fld tbyte ptr [esp + 4] 8 times, and then one that pushes a second result
+    let full = "db6c2404 db6c2404 db6c2404 db6c2404 db6c2404 db6c2404 db6c2404 db6c2404"
+    for code in ["d9fb", "d9f2", "d9f4"] { refused.push(("$full $code c3", "more than 8 values on the x87 stack at rva 0x1020")) }
+    // The sequence of `TRUNCATES` with fld tbyte ptr [esp + 12]
+    let rounding: [(str, str); 6] = [("d9fa", "fsqrt"), ("d9fe", "fsin"), ("d9ff", "fcos"), ("d9f0", "f2xm1"), ("d9fb", "fsincos"), ("d9f2", "fptan")]
+    for c in rounding { refused.push(("${std.text.replace(TRUNCATES, "dd44240c", "db6c240c")} ${c.0}", "`${c.1}` while x87 truncates at rva 0x101c")) }
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
 }
 
 test "a branch on an x87 comparison of a long double in a 32-bit x86 file is an if with an else, and holds for a NaN as the code does" {
@@ -6409,11 +6509,9 @@ test "a loop on an x87 comparison of a long double with a float or an int in a 3
 
 test "fxam of a long double, a comparison of one with a result that was never rounded, and a test of ah after one in a 32-bit x86 file are refused" {
     let mixed = "a comparison of a `long double` and another type"
-    let refused: [(str, str); 4] = [
+    let refused: [(str, str); 3] = [
         // fld tbyte ptr [esp + 4]; fxam, whose zero flag is also set for a denormal of 80 bits
         ("db6c2404 d9e5 dfe0 9e 7406 b801000000 c3 33c0 c3", "`fxam` of a `long double` at rva 0x1004"),
-        // fld qword ptr [esp + 4]; fsqrt; fld tbyte ptr [esp + 12]; fcompi st(1)
-        ("dd442404 d9fa db6c240c dff1 c3", "$mixed at rva 0x100a"),
         // fld tbyte ptr [esp + 4]; fcomp qword ptr [esp + 16]; fnstsw ax; test ah, 0x41; jne, or sahf; jo
         ("db6c2404 dc5c2410 dfe0 f6c441 7506 b801000000 c3 33c0 c3", "a register that is not 32 bits at rva 0x100a"),
         ("db6c2404 dc5c2410 dfe0 9e 7006 b801000000 c3 33c0 c3", "`jo` on a comparison of a `double` or `float` at rva 0x100b"),
@@ -6426,18 +6524,12 @@ test "fxam of a long double, a comparison of one with a result that was never ro
         == "no pseudocode for this 32-bit x86 function: $mixed at rva 0x1015 is not supported"
 }
 
-test "conversions and other x87 instructions of a long double in a 32-bit x86 file, and other uses of it, are refused" {
+test "fistp of a long double in a 32-bit x86 file that is not known to truncate, and other uses of it, are refused" {
     // fld tbyte ptr [esp + 4]
     let start = "db6c2404"
     let refused: Vec<(str, str)> = []
-    // fabs, fchs, fsqrt, fsin, fsincos, fptan, frndint and fxtract
-    for code in ["d9e1", "d9e0", "d9fa", "d9fe", "d9fb", "d9f2", "d9fc", "d9f4"] { refused.push(("$start $code c3", "this x87 instruction on a `long double` at rva 0x1004")) }
     // mov ecx, [esp + 16]; fistp dword ptr [ecx], which rounds to the nearest
     refused.push(("8b4c2410 $start db19 c3", "`fistp` that is not known to truncate at rva 0x1008"))
-    // fld tbyte ptr [esp + 16], and then fpatan, fyl2x, fscale and fprem
-    for code in ["d9f3", "d9f1", "d9fd", "d9f8"] { refused.push(("$start db6c2410 $code c3", "this x87 instruction on a `long double` at rva 0x1008")) }
-    // mov ecx, [esp + 12]; fld qword ptr [esp + 4]; fsqrt; fstp tbyte ptr [ecx]
-    refused.push(("8b4c240c dd442404 d9fa db39 c3", "a conversion to a `long double` at rva 0x100a"))
     // sub esp, 12; fld qword ptr [esp + 16]; fstp qword ptr [esp]; fld tbyte ptr [esp]
     refused.push(("83ec0c dd442410 dd1c24 db2c24 83c40c c3", "a stack slot without a value at rva 0x100a"))
     // sub esp, 12; fld tbyte ptr [esp + 16]; fstp tbyte ptr [esp]; mov dword ptr [esp + 8], 0; fld tbyte ptr [esp]
