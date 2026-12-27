@@ -1,7 +1,7 @@
-//! Locating the bundled direct-analysis tools: RestDecomp, Ghidra headless, the JDK it runs
-//! on, dnSpyEx console, and Detect It Easy. A `[re] ghidra` folder in config wins
-//! over detection; everything else comes from the installed payload. `MAKINGREST_RESTDECOMP`
-//! names a RestDecomp built from source instead, for development and tests.
+//! Locating the bundled direct-analysis tools: Ghidra headless, the JDK it runs on, dnSpyEx
+//! console, and Detect It Easy. A `[re] ghidra` folder in config wins over detection;
+//! everything else comes from the installed payload. Ghidra is the default for every native
+//! file. RestDecomp is used only when `MAKINGREST_RESTDECOMP` names its executable.
 
 use makingrest_static::GhidraTool;
 use serde_json::{Value, json};
@@ -65,14 +65,10 @@ impl AnalysisTools {
                     .is_file()
             })
         });
+        // The payload's own copy is not looked up: it would answer before Ghidra.
         let restdecomp = std::env::var_os("MAKINGREST_RESTDECOMP")
             .map(PathBuf::from)
-            .filter(|path| path.is_file())
-            .or_else(|| {
-                payload
-                    .as_ref()
-                    .and_then(|p| payload_entry(p, "restdecomp", false))
-            });
+            .filter(|path| path.is_file());
         let ghidra = ghidra_override
             .map(Path::to_path_buf)
             .filter(|dir| is_ghidra(dir))
@@ -120,13 +116,17 @@ impl AnalysisTools {
                 .map(|p| json!(p.display().to_string()))
                 .unwrap_or(Value::Null)
         };
-        json!({
-            "restdecomp": path(&self.restdecomp),
+        let mut out = json!({
             "ghidra": path(&self.ghidra),
             "jdk": path(&self.java_home),
             "dnspy": path(&self.dnspy),
             "die": path(&self.die),
-        })
+        });
+        // It is optional, so it is not reported as missing.
+        if self.restdecomp.is_some() {
+            out["restdecomp"] = path(&self.restdecomp);
+        }
+        out
     }
 }
 
@@ -155,12 +155,21 @@ mod tests {
     }
 
     #[test]
+    fn restdecomp_is_used_only_when_the_environment_names_it() {
+        let named = std::env::var_os("MAKINGREST_RESTDECOMP")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file());
+        assert_eq!(AnalysisTools::detect(None).restdecomp, named);
+    }
+
+    #[test]
     fn summary_names_every_direct_tool() {
         let tools = AnalysisTools::default();
         let v = tools.summary();
-        for key in ["restdecomp", "ghidra", "jdk", "dnspy", "die"] {
+        for key in ["ghidra", "jdk", "dnspy", "die"] {
             assert!(v.get(key).is_some(), "{key}: {v}");
         }
+        assert!(v.get("restdecomp").is_none(), "{v}");
         // Retired from the payload, so it must not be advertised as a missing backend.
         assert!(v.get("x64dbg").is_none(), "{v}");
         assert!(!v.to_string().contains("rea"));

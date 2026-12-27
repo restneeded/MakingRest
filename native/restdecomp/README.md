@@ -1,7 +1,8 @@
 # RestDecomp
 
 Reads Windows x64 binaries without a project or an analysis pass: tables, strings, assembly,
-references, call graphs and pseudocode with structured control flow. MakingRest's `re_*` tools use it first for x64
+references, call graphs and pseudocode with structured control flow. MakingRest's `re_*` tools use Ghidra
+by default. When `MAKINGREST_RESTDECOMP` names this program, they use it first for x64
 code, and for what it reads of x86. Of 32-bit x86 files it reads the tables and strings, lists instructions, and finds references, the functions that are exported or called directly, and the direct calls they make. It makes pseudocode of the simplest ones. It is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language, so the
 toolchain is pinned to 0.0.23.
 

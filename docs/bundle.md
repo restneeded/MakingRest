@@ -6,8 +6,8 @@ Everything a run needs ships in the installer. [`payload/pins.toml`](../payload/
 | --- | --- |
 | `makingrest-wb`, `makingrest-agent` | The workbench helper, and the DMA agent for the game PC |
 | `cheat-engine`, `cheat-engine-driver` | Cheat Engine fork and its kernel driver |
-| `restdecomp` | x64 assembly, references, call graphs, tables and strings ([source](../native/restdecomp/README.md)) |
-| `ghidra`, `jdk` | Typed decompilation, and x86 code |
+| `restdecomp` | Experimental x64 analyzer, not used by default ([source](../native/restdecomp/README.md)) |
+| `ghidra`, `jdk` | Decompilation |
 | `dnspyex` | C# and IL for .NET and Mono |
 | `detect-it-easy` | Packer and compiler detection |
 | `zircon`, `il2cppdumper`, `ue4ss`, `dumper7` | Unreal, IL2CPP, and Mono dumps |
@@ -27,7 +27,7 @@ The install root is `MAKINGREST_ROOT`, or the nearest folder at or above the exe
 
 - A downloaded tool without a license file needs a notice in `payload/licenses/upstream`, or staging fails.
 - To sign, set `MAKINGREST_SIGN_COMMAND` to a command with `%1` for the file. Sign the standalone DMA helper installer separately.
-- `scripts/build-restdecomp.ps1` builds RestDecomp with a pinned Blood compiler and the payload's own LLVM. Run it alone to work on RestDecomp, and set `MAKINGREST_RESTDECOMP` to the result to use it instead of the installed one.
+- `scripts/build-restdecomp.ps1` builds RestDecomp with a pinned Blood compiler and the payload's own LLVM. Run it alone to work on RestDecomp, and set `MAKINGREST_RESTDECOMP` to the result to use it. Without that variable, Ghidra answers for every native file.
 - The DMA agent must match the harness version. After an upgrade, copy the new one to the game PC.
 
 The main installer is about 490 MB, and the payload 1.35 GB on disk.

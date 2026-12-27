@@ -1,7 +1,7 @@
-//! Direct binary analysis on bundled tools: RestDecomp for x64 and x86 tables, strings, assembly,
-//! references and call graphs, and for x64 pseudocode, Ghidra headless for what RestDecomp does not read,
-//! local PE inspection and capstone patterns, dnSpyEx for managed types/C#/IL, and Detect It
-//! Easy for non-PE summaries.
+//! Direct binary analysis on bundled tools: Ghidra headless for native decompilation, references
+//! and call graphs, local PE inspection and capstone patterns, dnSpyEx for managed types/C#/IL,
+//! and Detect It Easy for non-PE summaries. RestDecomp answers first for x64 and x86 files, but
+//! only when `AnalysisTools` has it, which takes an explicit choice.
 //!
 //! The `Analysis` trait keeps the tool routing injectable: the tests and the offline
 //! eval supply a deterministic fake engine, while runs use `DirectAnalysis`.
@@ -2497,7 +2497,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn pseudocode_is_restdecomps_for_x64_and_ghidras_for_the_rest() {
+    fn pseudocode_is_ghidras_unless_restdecomp_is_chosen_for_x64() {
         let dir = tempfile::tempdir().unwrap();
         let answer = json!({"functions": [{
             "name": "sub_1020", "entry_rva": 0x1020, "end_rva": 0x1030, "calls": [], "disassembly": [],
@@ -2516,7 +2516,7 @@ mod tests {
             "name": "FUN_140001020", "entry_rva": 0x1020, "end_rva": 0x1030,
             "signature": "int FUN_140001020(void)", "pseudo_c": "int FUN_140001020(void) {}",
         });
-        let decompile = |name: &str, machine: u16, restdecomp: &Path| {
+        let decompile = |name: &str, machine: u16, restdecomp: Option<&Path>| {
             let exe = dir.path().join(name);
             let mut bytes = tiny_pe(false);
             let header = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
@@ -2524,7 +2524,8 @@ mod tests {
             std::fs::write(&exe, bytes).unwrap();
             let mut engine =
                 with_cached_index(dir.path(), &exe, headless.clone(), json!([function]));
-            engine.restdecomp = Some(RestDecomp::new(restdecomp.into(), RESTDECOMP_TIMEOUT));
+            engine.restdecomp =
+                restdecomp.map(|exe| RestDecomp::new(exe.into(), RESTDECOMP_TIMEOUT));
             let sha = makingrest_wbcore::BinaryId::of_file(&exe).unwrap().0;
             let cached = dir
                 .path()
@@ -2542,14 +2543,16 @@ mod tests {
                 .unwrap()
         };
 
-        let x64 = decompile("x64.exe", 0x8664, &works);
+        let x64 = decompile("x64.exe", 0x8664, Some(&works));
         assert_eq!(x64["source"], "restdecomp", "{x64}");
         assert_eq!(x64["signature"], "i32 sub_1020(i32* param_1)");
         assert!(x64["pseudocode"].as_str().unwrap().contains("*param_1;"));
         for other in [
-            decompile("arm64.exe", 0xaa64, &works),
+            // The default.
+            decompile("default.exe", 0x8664, None),
+            decompile("arm64.exe", 0xaa64, Some(&works)),
             // RestDecomp cannot read this one after all.
-            decompile("odd.exe", 0x8664, &fails),
+            decompile("odd.exe", 0x8664, Some(&fails)),
         ] {
             assert_eq!(other["signature"], "int FUN_140001020(void)", "{other}");
             assert!(other.get("source").is_none(), "{other}");

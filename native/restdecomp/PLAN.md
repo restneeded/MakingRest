@@ -30,6 +30,8 @@ Ghidra and the JDK leave together: as long as one feature starts Ghidra, both sh
 
 ## What still uses Ghidra
 
+By default, everything. This is what is left once `MAKINGREST_RESTDECOMP` turns RestDecomp on:
+
 | Feature | For x64 PE files | For other files |
 |---|---|---|
 | Assembly, callers, callees, call graphs, text search with references | RestDecomp | Ghidra or the local fallback |
@@ -83,8 +85,8 @@ names, types and calls must be found, so they become the parity suite.
    in `pins.toml`, the function ID steps, and the `[re] ghidra` setting.
 
 Stages 1 and 2 decide whether the plan works: they are where Ghidra is far ahead. Stages 3 to 6
-are ports of logic that exists and has tests. With both done, RestDecomp's C is the default for x64
-PE files. Until stages 3 to 5 are done it lacks the class, field and engine names of Ghidra's.
+are ports of logic that exists and has tests. With both done, RestDecomp's C is used first for x64
+PE files when it is turned on. Until stages 3 to 5 are done it lacks the class, field and engine names of Ghidra's.
 
 ## Before then
 
