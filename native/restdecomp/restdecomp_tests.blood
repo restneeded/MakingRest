@@ -5039,6 +5039,66 @@ test "a thiscall function in a 32-bit x86 file with an argument on the stack pas
     }
 }
 
+test "a thiscall function in a 32-bit x86 file passes its ecx on to a parameter or loaded pointer that it calls" {
+    // mov ecx, [esp + 4]; push [esp + 12], twice; call 0x1040; ret
+    // 0x1040: push [esp + 8]; call [esp + 8]; inc eax; ret 8
+    let image = pair_x86("8b4c2404 ff74240c ff74240c e82f000000 c3", "ff742408 ff542408 40 c20800")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c
+        == "int __thiscall sub_1040(int param_1, int (__thiscall *param_2)(int, int), int param_3) {\n    int call_1 = param_2(param_1, param_3);\n    return call_1 + 1;\n}\n"
+    // push [ecx]; mov ecx, [esp + 12]; call [esp + 8]; inc eax; ret 8, which has another first argument
+    assert image_c_x86(coded_x86("ff31 8b4c240c ff542408 40 c20800"))?
+        == "int __thiscall Max(int* param_1, int (__thiscall *param_2)(int, int), int param_3) {\n    int var_1;\n\n    var_1 = *param_1;\n    int call_1 = param_2(param_3, var_1);\n    return call_1 + 1;\n}\n"
+    // mov eax, [ecx]; push [esp + 8]; call [eax + 8]; add eax, [esp + 4]; ret 8, which reads ecx only for the table
+    assert image_c_x86(coded_x86("8b01 ff742408 ff5008 03442404 c20800"))?
+        == "int __thiscall Max(int* param_1, int param_2, int param_3) {\n    int var_1;\n    int var_2;\n\n    var_1 = *param_1;\n    var_2 = *(int*)((char*)var_1 + 8);\n    int call_1 = (*(int (__thiscall *)(int*, int))var_2)(param_1, param_3);\n    return call_1 + param_2;\n}\n"
+    // push [ecx]; push [esp + 8]; call [0x10002210]; add eax, [esp + 4]; ret 4, where the import does not take what is left in ecx
+    assert image_c_x86(windows_x86("ff31 ff742408 ff1510220010 03442404 c20400", "Beep"))?
+        == "BOOL __stdcall Beep(DWORD dwFreq, DWORD dwDuration);\n\nint __thiscall Max(int* param_1, int param_2) {\n    int var_1;\n\n    var_1 = *param_1;\n    int call_1 = Beep(param_2, var_1);\n    return call_1 + param_2;\n}\n"
+    // push [ecx]; call [esp + 8]; add esp, 4; inc eax; ret 4, where the caller removes the argument, so what is left in ecx is none
+    assert image_c_x86(coded_x86("ff31 ff542408 83c404 40 c20400"))?
+        == "int __thiscall Max(int* param_1, int (*param_2)(int)) {\n    int var_1;\n\n    var_1 = *param_1;\n    int call_1 = param_2(var_1);\n    return call_1 + 1;\n}\n"
+}
+
+test "a fastcall function in a 32-bit x86 file passes its ecx and edx on to a parameter with float and double arguments" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; push [esp + 24], four times; call 0x1040; ret
+    // 0x1040: mov eax, [esp + 4]; sub esp, 8; fld qword ptr [esp + 20]; fstp qword ptr [esp]; sub esp, 4; fld dword ptr [esp + 20]; fstp dword ptr [esp]; call eax; inc eax; ret 16
+    let image = pair_x86("8b4c2404 8b542408 ff742418 ff742418 ff742418 ff742418 e823000000 c3", "8b442404 83ec08 dd442414 dd1c24 83ec04 d9442414 d91c24 ffd0 40 c21000")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c
+        == "int __fastcall sub_1040(int param_1, int param_2, int (__fastcall *param_3)(int, int, float, double), float param_4, double param_5) {\n    int call_1 = param_3(param_1, param_2, param_4, param_5);\n    return call_1 + 1;\n}\n"
+    // mov edx, [edx]; call [esp + 4]; inc eax; ret 4, which only changes the second argument
+    assert image_c_x86(coded_x86("8b12 ff542404 40 c20400"))?
+        == "int __fastcall Max(int param_1, int* param_2, int (__fastcall *param_3)(int, int)) {\n    int var_1;\n\n    var_1 = *param_2;\n    int call_1 = param_3(param_1, var_1);\n    return call_1 + 1;\n}\n"
+}
+
+test "an indirect call in a thiscall function of a 32-bit x86 file with an unclear ecx or different conventions is refused" {
+    // mov ecx, [esp + 4]; push [esp + 12], twice; call 0x1040; ret
+    let sets = "8b4c2404 ff74240c ff74240c e82f000000 c3"
+    // One whose ecx is read is only read as a thiscall one, and the first reason, from without that, is the one it gives.
+    let memory = "memory outside the stack at rva 0x1040"
+    let refused: [(str, str); 7] = [
+        // push [ecx]; call [esp + 8]; inc eax; ret 8, where ecx can just be left there
+        ("ff31 ff542408 40 c20800", memory.clone()),
+        // and ecx, -4; push [esp + 8]; call [esp + 8]; inc eax; ret 8, which changes only a part of ecx
+        ("83e1fc ff742408 ff542408 40 c20800", "arithmetic on an unknown value at rva 0x1040"),
+        // push [ecx]; mov ecx, [esp + 12]; call [esp + 8]; add esp, 4; inc eax; ret 8, where the caller removes the argument next to a new ecx
+        ("ff31 8b4c240c ff542408 83c404 40 c20800", memory.clone()),
+        // push [ecx]; mov ecx, [esp + 12]; call [esp + 8]; push 1; push 2; call [esp + 12]; inc eax; ret 8, with thiscall and stdcall
+        ("ff31 8b4c240c ff542408 6a01 6a02 ff54240c 40 c20800", memory.clone()),
+        // The same with add esp, 8 after the second call, which is then cdecl
+        ("ff31 8b4c240c ff542408 6a01 6a02 ff54240c 83c408 40 c20800", memory.clone()),
+        // push [esp + 8]; call [esp + 8]; push 1; call [esp + 8]; add esp, 4; inc eax; ret 8, where only the second one is cdecl
+        ("ff742408 ff542408 6a01 ff542408 83c404 40 c20800", "a parameter that is called with different calling conventions at rva 0x104a"),
+        // push [esp + 8]; call [esp + 8]; mov ecx, 1; mov edx, 2; call [esp + 4]; inc eax; ret 8, with thiscall and fastcall
+        ("ff742408 ff542408 b901000000 ba02000000 ff542404 40 c20800", "a parameter that is called with different numbers of arguments at rva 0x1052"),
+    ]
+    for r in refused {
+        assert ran(pair_x86(sets, r.0), ["function", "0x1040"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
 test "a function in a 32-bit x86 file that does not pass its own ecx on is refused" {
     // mov ecx, [esp + 4]; call 0x1040; ret
     let sets = "8b4c2404 e837000000 c3"
