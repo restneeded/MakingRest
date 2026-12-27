@@ -14,10 +14,10 @@
 //! instead of one per click. Once the screen has settled, an action shows the model a
 //! fresh screenshot of the window, so acting and looking cost one round trip, not two.
 //!
-//! Tools: `screenshot`, `ui_tree`, `list_windows`, `click`, `type_text`, `press_key`,
-//! `scroll`, `drag`, `hover`, `focus_window`, `wait_for_screen`, `desktop_batch`,
-//! `close_window`, `open_browser`, and `open_app`. Mouse and keyboard tools are only
-//! offered when control is allowed.
+//! Tools: `screenshot`, `record_screen`, `ui_tree`, `list_windows`, `click`, `type_text`,
+//! `press_key`, `scroll`, `drag`, `hover`, `focus_window`, `wait_for_screen`,
+//! `desktop_batch`, `close_window`, `open_browser`, and `open_app`. Mouse and keyboard
+//! tools are only offered when control is allowed.
 //!
 //! Calls are read forgivingly (`desktop_args`): a model that learned computer use on
 //! another convention, with `coordinate: [x, y]`, xdotool key names, or a single
@@ -55,6 +55,7 @@ use std::process::Child;
 use std::time::{Duration, Instant};
 
 pub const SCREENSHOT_TOOL: &str = "screenshot";
+pub const RECORD_TOOL: &str = "record_screen";
 pub const UI_TREE_TOOL: &str = "ui_tree";
 pub const LIST_WINDOWS_TOOL: &str = "list_windows";
 pub const CLICK_TOOL: &str = "click";
@@ -82,8 +83,9 @@ pub const ACTION_TOOLS: [&str; 9] = [
     BATCH_TOOL,
     CLOSE_TOOL,
 ];
-const LOOK_TOOLS: [&str; 6] = [
+const LOOK_TOOLS: [&str; 7] = [
     SCREENSHOT_TOOL,
+    RECORD_TOOL,
     UI_TREE_TOOL,
     LIST_WINDOWS_TOOL,
     WAIT_TOOL,
@@ -105,12 +107,18 @@ const LOOK_AFTER: [&str; 9] = [
 /// What a model without desktop tools is told, so it does not try to reach the screen
 /// some other way.
 pub const NO_SCREEN_PROMPT: &str = "Desktop: you have no desktop tools here, because no windows were approved for this run, or because you work side by side with other executors, who get no screen. Never write or run a script or a shell command that moves the mouse, presses keys, finds, focuses, or resizes windows, or captures the screen (pyautogui, pynput, pywinauto, SendKeys, user32 calls such as SetCursorPos or SendInput, AutoHotkey, and the like): the runtime refuses it before it runs. If the work needs the screen, do the rest, and say in your report, or when you finish, which part needs it.";
+/// What the system prompt says of `record_screen`, for a model that takes images.
+const RECORD_PROMPT: &str = " For changes that a still image misses, record_screen shows four timed frames of the window in one picture.";
 /// How long `open_app` waits for the program's first window.
 const APP_WINDOW_WAIT: Duration = Duration::from_secs(30);
 
 /// Screenshots are shrunk to fit this box before the model sees them. Most models that
 /// take images work best at about a megapixel, and text stays readable at this size.
 pub const DEFAULT_MAX_IMAGE: (u32, u32) = (1280, 800);
+/// How many frames `record_screen` takes, two to a row, and how long after one the next
+/// is due.
+const RECORD_FRAMES: u32 = 4;
+const RECORD_EVERY: Duration = Duration::from_millis(250);
 /// Longest an action waits for the screen to stop changing before it gives up waiting.
 const SETTLE_MAX: Duration = Duration::from_millis(700);
 /// The same for a window that was already moving before the action, such as a game or a
@@ -833,6 +841,7 @@ impl DesktopSession {
                  - Look: screenshot shows the window and lists its clickable elements with ids and where they are, such as [e7] button \"Save\" at (412, 88).");
             if self.images {
                 text.push_str(" After every action you are shown the window again, with that list, once it has settled. So do not take a screenshot after acting, or of a window you were just shown: decide from what the action showed you. A wait or a batch that fails shows it too. Give look: false on an action whose result you do not need to see, above all a key that only toggles something, such as pause, mute, or an overlay. To read one part closely after an action, give the action zoom: [left, top, right, bottom], in the last full screenshot's pixels, instead of zooming with a second call.");
+                text.push_str(RECORD_PROMPT);
             } else {
                 text.push_str(" This model does not take images, so read the list, and after acting call ui_tree or screenshot again to see what happened.");
             }
@@ -848,7 +857,11 @@ impl DesktopSession {
                  - A program you built in the working directory, such as a game: open_app {\"path\": \"target/release/game.exe\"} starts it and approves its window. open_browser does the same for a web page.\n\
                  These tools are the only way to the screen. Never write or run a script or a shell command that moves the mouse, presses keys, finds, focuses, or resizes windows, or captures the screen (pyautogui, pynput, pywinauto, SendKeys, user32 calls such as SetCursorPos or SendInput, AutoHotkey, and the like): the runtime refuses it before it runs, and it costs a step.");
         } else {
-            text.push_str(" Mouse and keyboard control is off for this run, so you can look but not click or type. screenshot shows a window and lists its elements; screenshot with x, y, width, and height zooms in to read small text; ui_tree {\"find\": \"...\"} searches a window's elements and text; wait_for_screen waits for it to stop changing, or for a text, an element, or a change in a region, so wait once instead of taking screenshots again and again; list_windows gives each window an exact window_id for when titles are alike. open_app starts a program you built in the working directory and open_browser a web page, each with its window approved for this run.\n\
+            text.push_str(" Mouse and keyboard control is off for this run, so you can look but not click or type. screenshot shows a window and lists its elements; screenshot with x, y, width, and height zooms in to read small text; ui_tree {\"find\": \"...\"} searches a window's elements and text; wait_for_screen waits for it to stop changing, or for a text, an element, or a change in a region, so wait once instead of taking screenshots again and again; list_windows gives each window an exact window_id for when titles are alike. open_app starts a program you built in the working directory and open_browser a web page, each with its window approved for this run.");
+            if self.images {
+                text.push_str(RECORD_PROMPT);
+            }
+            text.push_str("\n\
                  These tools are the only way to the screen. Never write or run a script or a shell command that moves the mouse, presses keys, finds, focuses, or resizes windows, or captures the screen (pyautogui, pynput, pywinauto, SendKeys, user32 calls such as SetCursorPos or SendInput, AutoHotkey, and the like): the runtime refuses it before it runs, and it costs a step.");
         }
         match &self.guard.scope().monitor {
@@ -910,6 +923,12 @@ impl DesktopSession {
                     "width": {"type": "integer", "description": "Width of the part to zoom into."},
                     "height": {"type": "integer", "description": "Height of the part to zoom into."}
                 }),
+                &[],
+            ),
+            spec(
+                RECORD_TOOL,
+                "Show four timed frames of an approved window, 250 ms apart, for changes that a still image misses. They come in one picture, in order from left to right and then top to bottom. Click coordinates keep referring to the last full screenshot, not to this picture.",
+                json!({"window": window, "window_id": window_id}),
                 &[],
             ),
             spec(
@@ -1078,6 +1097,7 @@ impl DesktopSession {
         let before = self.spent;
         let result = match name {
             SCREENSHOT_TOOL => self.screenshot_tool(args),
+            RECORD_TOOL => self.record_tool(args),
             UI_TREE_TOOL => self.ui_tree(args),
             LIST_WINDOWS_TOOL => self.list_windows(),
             WAIT_TOOL => self.wait_tool(args),
@@ -1234,6 +1254,76 @@ impl DesktopSession {
             }
         };
         self.screenshot_of(&which, region)
+    }
+
+    /// `record_screen`: four timed frames of one window in one picture. The last
+    /// screenshot stays the one that clicks, zooms, and waits for a region refer to.
+    fn record_tool(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
+        let mut which = Which::of(args)?;
+        let (max_w, max_h) = self.settings.max_image;
+        let (cell_w, cell_h) = ((max_w / 2).max(1), (max_h / 2).max(1));
+        let started = Instant::now();
+        let mut frames = Vec::new();
+        let mut times = Vec::new();
+        let mut last = None;
+        for number in 0..RECORD_FRAMES {
+            std::thread::sleep((RECORD_EVERY * number).saturating_sub(started.elapsed()));
+            times.push(started.elapsed().as_millis() as u64);
+            let (mut capture, window) = self.capture_of(&which, true)?;
+            // The rest are of the same window, even when another comes to the front.
+            if let Some(w) = &window {
+                which = Which::Id(w.id);
+            }
+            let frame = std::mem::take(&mut capture.frame);
+            if number + 1 == RECORD_FRAMES {
+                last = Some((frame.screen_hash(), capture, window));
+            }
+            frames.push(frame.fit_into(cell_w, cell_h).0);
+        }
+        let (hash, capture, window) =
+            last.ok_or_else(|| ControlError::Failed("no frame was captured".into()))?;
+        let sheet = contact_sheet(&frames);
+        let bytes = sheet
+            .to_jpeg(SCREENSHOT_QUALITY)
+            .map_err(|e| ControlError::Failed(e.to_string()))?;
+        let path = self.next_shot_path("record");
+        save_shot(&path, &bytes)?;
+        self.last_hash = Some(hash.clone());
+        self.last_file = Some(path.clone());
+        let what = match &window {
+            Some(w) => format!("window \"{}\" (window_id {})", w.title, w.id),
+            None => "the desktop".into(),
+        };
+        let at: Vec<String> = times.iter().map(u64::to_string).collect();
+        let mut content = format!(
+            "Four timed frames of {what}, taken at {} ms, in order from left to right and then top to bottom: {}x{} pixels in all. Click coordinates do not refer to this picture but to the last full screenshot. Saved as {}.",
+            at.join(", "),
+            sheet.width,
+            sheet.height,
+            path.display()
+        );
+        if !self.images {
+            content.push_str(
+                " This model does not take images, so the picture is not shown. Use ui_tree to read the window.",
+            );
+        }
+        let screenshot = path.display().to_string();
+        Ok(DesktopReply {
+            ok: true,
+            content,
+            image: self.images.then(|| ScreenImage {
+                path,
+                hash: hash.clone(),
+                bytes,
+            }),
+            extra: json!({
+                "screenshot": screenshot,
+                "screen_hash": hash,
+                "method": capture.method,
+                "area": capture.area,
+                "frames_at_ms": times,
+            }),
+        })
     }
 
     fn next_path(&mut self, kind: &str) -> PathBuf {
@@ -1799,12 +1889,7 @@ impl DesktopSession {
             .map_err(|_| ControlError::Failed("encoding the screenshot failed".into()))?;
         let png = encoded.map_err(|e| ControlError::Failed(e.to_string()))?;
         self.shown = Some(kept);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| ControlError::Failed(format!("could not save the screenshot: {e}")))?;
-        }
-        std::fs::write(&path, &png)
-            .map_err(|e| ControlError::Failed(format!("could not save the screenshot: {e}")))?;
+        save_shot(&path, &png)?;
         self.last_hash = Some(hash.clone());
         self.last_file = Some(path.clone());
         if let Some(list) = listing {
@@ -3616,6 +3701,34 @@ fn launch_browser(_url: &str, _profile: &Path) -> Result<Child, ControlError> {
     ))
 }
 
+fn save_shot(path: &Path, bytes: &[u8]) -> Result<(), ControlError> {
+    let fail = |e| ControlError::Failed(format!("could not save the screenshot: {e}"));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(fail)?;
+    }
+    std::fs::write(path, bytes).map_err(fail)
+}
+
+/// Frames in one picture, two to a row, from left to right and then top to bottom. Every
+/// cell is as large as the largest frame, with a smaller one in the middle of it on black.
+fn contact_sheet(frames: &[Frame]) -> Frame {
+    let cell_w = frames.iter().map(|f| f.width).max().unwrap_or(0) as usize;
+    let cell_h = frames.iter().map(|f| f.height).max().unwrap_or(0) as usize;
+    let rows = frames.len().div_ceil(2);
+    let mut sheet = Frame::solid((cell_w * 2) as u32, (cell_h * rows) as u32, [0, 0, 0, 255]);
+    let stride = cell_w * 2 * 4;
+    for (i, frame) in frames.iter().enumerate().filter(|(_, f)| !f.is_empty()) {
+        let (width, height) = (frame.width as usize, frame.height as usize);
+        let left = (i % 2) * cell_w + (cell_w - width) / 2;
+        let top = (i / 2) * cell_h + (cell_h - height) / 2;
+        for (y, line) in frame.rgba.chunks_exact(width * 4).enumerate() {
+            let start = (top + y) * stride + left * 4;
+            sheet.rgba[start..start + line.len()].copy_from_slice(line);
+        }
+    }
+    sheet
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3657,7 +3770,13 @@ mod tests {
         assert!(act.handles("hover"));
         assert!(act.handles("focus_window"));
         assert!(act.handles("desktop_batch"));
-        assert_eq!(act.specs().len(), 15);
+        assert_eq!(act.specs().len(), 16);
+        for s in [&look, &act] {
+            assert!(s.specs().iter().any(|t| t.name == "record_screen"));
+            assert!(s.handles("record_screen"));
+            assert!(s.prompt().contains("record_screen"));
+        }
+        assert!(!DesktopSession::is_action("record_screen"));
         assert!(look.handles("open_app"));
         assert!(act.prompt().contains("windows titled \"helper\""));
     }
@@ -3744,6 +3863,118 @@ mod tests {
         assert!(matches!(press, Action::Click { x: 150, y: 160, .. }));
         let outside = s.call("click", &json!({"x": 5000, "y": 60}));
         assert!(!outside.ok);
+    }
+
+    /// Paints a capture one flat gray, darker or lighter by its number.
+    fn numbered(capture: u32, frame: &mut Frame) {
+        let shade = (capture * 40) as u8;
+        let all = Rect::new(0, 0, frame.width, frame.height);
+        frame.fill(all, [shade, shade, shade, 255]);
+    }
+
+    #[test]
+    fn record_screen_shows_four_fresh_frames_in_order() {
+        let (mut s, fake, _dir) = session(false);
+        fake.draw_over(numbered);
+        // A backend that keeps frames is still asked for a new one each time.
+        fake.keep_frames(Duration::from_secs(60));
+        let started = Instant::now();
+        let reply = s.call("record_screen", &json!({"window": "helper"}));
+        assert!(reply.ok, "{}", reply.content);
+        assert!(started.elapsed() >= RECORD_EVERY * 3);
+        assert_eq!(fake.captures(), 4);
+        let times: Vec<u64> = serde_json::from_value(reply.extra["frames_at_ms"].clone()).unwrap();
+        assert_eq!(times.len(), 4);
+        for (i, at) in times.iter().enumerate() {
+            assert!(*at >= 250 * i as u64, "{times:?}");
+        }
+        let image = reply.image.expect("an image for the model");
+        assert!(image.data_url().starts_with("data:image/jpeg;base64,"));
+        assert_eq!(image.path.extension().unwrap(), "jpg");
+        assert_eq!(std::fs::read(&image.path).unwrap(), image.bytes);
+        assert_eq!(s.last_file(), Some(image.path.as_path()));
+        // The helper is 400x300, which fits a quarter of the largest picture as it is.
+        let sheet = Frame::from_image_bytes(&image.bytes).unwrap();
+        assert_eq!((sheet.width, sheet.height), (800, 600));
+        let middles = [(200, 150), (600, 150), (200, 450), (600, 450)];
+        for (i, (x, y)) in middles.into_iter().enumerate() {
+            let shade = sheet.pixel(x, y).unwrap()[0];
+            let wanted = (i as u8 + 1) * 40;
+            assert!(shade.abs_diff(wanted) <= 3, "frame {i}: {shade}");
+        }
+    }
+
+    #[test]
+    fn record_screen_fits_the_largest_picture() {
+        let (mut s, _, _dir) = session(false);
+        s.settings.max_image = (400, 400);
+        let reply = s.call("record_screen", &json!({}));
+        assert!(reply.ok, "{}", reply.content);
+        let sheet = Frame::from_image_bytes(&reply.image.unwrap().bytes).unwrap();
+        assert_eq!((sheet.width, sheet.height), (400, 300));
+        // A model without images is told where the picture is, and not shown it.
+        s.set_images(false);
+        assert!(!s.prompt().contains("record_screen"));
+        let unseen = s.call("record_screen", &json!({}));
+        assert!(unseen.ok && unseen.image.is_none());
+        assert!(unseen.content.contains("does not take images"));
+    }
+
+    #[test]
+    fn record_screen_leaves_clicks_on_the_last_screenshot() {
+        let (mut s, fake, _dir) = session(true);
+        s.settings.max_image = (200, 150);
+        assert!(s.call("screenshot", &json!({})).ok);
+        let (view, elements) = (s.view, s.elements.len());
+        assert!(s.call("record_screen", &json!({})).ok);
+        assert_eq!(s.view, view);
+        assert_eq!(s.elements.len(), elements);
+        // The screenshot was at half size, so its (50, 60) is 100 and 120 into the window.
+        let click = s.call("click", &json!({"x": 50, "y": 60}));
+        assert!(click.ok, "{}", click.content);
+        let press = fake
+            .actions()
+            .into_iter()
+            .find(|a| matches!(a, Action::Click { .. }))
+            .expect("a click reached the desktop");
+        assert!(
+            matches!(press, Action::Click { x: 200, y: 220, .. }),
+            "{press:?}"
+        );
+    }
+
+    #[test]
+    fn record_screen_keeps_to_approved_windows_and_stops() {
+        let (mut s, fake, _dir) = session(false);
+        let other = s.call("record_screen", &json!({"window_id": 2}));
+        assert!(other.refused(), "{}", other.content);
+        assert_eq!(fake.captures(), 0);
+        fake.fail_captures_after(2, "the window is gone");
+        let lost = s.call("record_screen", &json!({}));
+        assert!(!lost.ok && lost.image.is_none(), "{}", lost.content);
+        s.stop_signal().request();
+        assert!(s.call("record_screen", &json!({})).stopped());
+    }
+
+    #[test]
+    fn a_contact_sheet_centers_each_frame_in_an_equal_cell() {
+        let gray = |w, h, shade: u8| Frame::solid(w, h, [shade, shade, shade, 255]);
+        let sheet = contact_sheet(&[
+            gray(10, 8, 50),
+            gray(4, 8, 100),
+            gray(10, 2, 150),
+            gray(10, 8, 200),
+        ]);
+        assert_eq!((sheet.width, sheet.height), (20, 16));
+        let at = |x, y| sheet.pixel(x, y).unwrap();
+        assert_eq!(at(0, 0), [50, 50, 50, 255]);
+        assert_eq!(at(19, 15), [200, 200, 200, 255]);
+        // Narrower than its cell: three black pixels on either side.
+        assert_eq!((at(12, 0), at(17, 0)), ([0, 0, 0, 255], [0, 0, 0, 255]));
+        assert_eq!((at(13, 0)[0], at(16, 7)[0]), (100, 100));
+        // Shorter than its cell: three black rows above and below.
+        assert_eq!((at(0, 10), at(0, 13)), ([0, 0, 0, 255], [0, 0, 0, 255]));
+        assert_eq!((at(0, 11)[0], at(9, 12)[0]), (150, 150));
     }
 
     #[test]
@@ -4799,7 +5030,7 @@ mod tests {
             assert_eq!(fields["look"]["type"], "boolean", "{tool}");
             assert_eq!(fields["zoom"]["type"], "array", "{tool}");
         }
-        for tool in [SCREENSHOT_TOOL, UI_TREE_TOOL, CLOSE_TOOL] {
+        for tool in [SCREENSHOT_TOOL, RECORD_TOOL, UI_TREE_TOOL, CLOSE_TOOL] {
             assert!(of(tool).parameters["properties"]["window_id"].is_object());
         }
         let look = &of("press_key").parameters["properties"]["look"]["description"];

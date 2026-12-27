@@ -12,7 +12,8 @@
 
 use crate::desktop::{
     APP_TOOL, BATCH_TOOL, BROWSER_TOOL, CLICK_TOOL, CLOSE_TOOL, DRAG_TOOL, FOCUS_TOOL, HOVER_TOOL,
-    KEY_TOOL, LIST_WINDOWS_TOOL, SCREENSHOT_TOOL, SCROLL_TOOL, TYPE_TOOL, UI_TREE_TOOL, WAIT_TOOL,
+    KEY_TOOL, LIST_WINDOWS_TOOL, RECORD_TOOL, SCREENSHOT_TOOL, SCROLL_TOOL, TYPE_TOOL,
+    UI_TREE_TOOL, WAIT_TOOL,
 };
 use makingrest_control::parse_combo;
 use serde_json::{Map, Value, json};
@@ -44,6 +45,7 @@ pub fn tool_name(name: &str) -> Option<&'static str> {
         "screenshot" | "take_screenshot" | "capture_screen" | "screen_capture" | "zoom" => {
             SCREENSHOT_TOOL
         }
+        "record_screen" | "screen_record" | "record_window" | "screen_recording" => RECORD_TOOL,
         "ui_tree" | "accessibility_tree" | "get_ui_tree" => UI_TREE_TOOL,
         "list_windows" | "get_windows" => LIST_WINDOWS_TOOL,
         "open_app" | "launch_app" | "open_application" | "start_app" => APP_TOOL,
@@ -69,6 +71,7 @@ fn action_name(name: &str) -> Option<&'static str> {
         "wait" | "sleep" | "pause" => WAIT_TOOL,
         "close" => CLOSE_TOOL,
         "capture" | "look" => SCREENSHOT_TOOL,
+        "record" => RECORD_TOOL,
         "inspect" | "elements" | "find_element" | "find_elements" => UI_TREE_TOOL,
         "windows" => LIST_WINDOWS_TOOL,
         "launch" | "open" => APP_TOOL,
@@ -95,7 +98,7 @@ pub fn read_call(name: &str, args: &Value) -> Option<Result<(&'static str, Value
         };
         let Some(tool) = action_name(action) else {
             return Some(Err(format!(
-                "`{action}` is not a desktop action. Use click, type_text, press_key, scroll, drag, hover, screenshot, ui_tree, or desktop_batch"
+                "`{action}` is not a desktop action. Use click, type_text, press_key, scroll, drag, hover, screenshot, record_screen, ui_tree, or desktop_batch"
             )));
         };
         let mut rest = args.as_object().cloned().unwrap_or_default();
@@ -644,7 +647,7 @@ fn arguments(tool: &str, presets: Map<String, Value>, args: Value) -> Value {
     }
     if tool != APP_TOOL && tool != BROWSER_TOOL {
         window(&mut out);
-        if tool != SCREENSHOT_TOOL {
+        if tool != SCREENSHOT_TOOL && tool != RECORD_TOOL {
             look(&mut out);
         }
     }
@@ -847,6 +850,17 @@ mod tests {
                 json!({"path": "build/game.exe", "args": ["--windowed", "--fps", "30"]})
             )
         );
+        for name in ["recordScreen", "screen_record", "record_window"] {
+            assert_eq!(
+                read(name, json!({"title": "Game"})),
+                ("record_screen", json!({"window": "Game"}))
+            );
+        }
+        assert_eq!(
+            read("computer", json!({"action": "record", "hwnd": 7})),
+            ("record_screen", json!({"window_id": 7}))
+        );
+        assert!(read_call("record", &json!({})).is_none());
         // Short words are only read inside a computer call or a batch step.
         assert!(read_call("type", &json!({"text": "x"})).is_none());
         assert!(read_call("wait", &json!({})).is_none());

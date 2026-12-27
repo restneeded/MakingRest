@@ -1836,6 +1836,7 @@ fn only_reads(description: &str) -> bool {
             | "git_log"
             | "git_show"
             | "screenshot"
+            | "record_screen"
             | "ui_tree"
             | "update_plan"
             | "mark_step"
