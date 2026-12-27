@@ -3139,7 +3139,7 @@ test "nested unsigned 64-bit products in a 32-bit x86 file are of parameters, re
 test "an unsigned 64-bit product in a 32-bit x86 file with a wrong high half, width or flag is refused" {
     // mov eax, [esp + 4]; mul dword ptr [esp + 8]
     let start = "8b442404 f7642408"
-    let refused: [(str, str); 16] = [
+    let refused: [(str, str); 15] = [
         // xor edx, edx; ret
         ("$start 33d2 c3", "a return of half of a 64-bit result with something else in edx at rva 0x100a"),
         // inc edx; ret
@@ -3166,12 +3166,122 @@ test "an unsigned 64-bit product in a 32-bit x86 file with a wrong high half, wi
         ("$start 7001 40 c3", "a branch that is not on a `cmp` or `test` of numbers at rva 0x1008"),
         // je end; inc eax; end: ret, whose flag mul leaves undefined
         ("$start 7401 40 c3", "a branch that is not on a `cmp` or `test` of numbers at rva 0x1008"),
-        // mov eax, [esp + 4]; imul dword ptr [esp + 8]; ret
-        ("8b442404 f76c2408 c3", "`imul` at rva 0x1004"),
         // mov eax, [esp + 4]; mov ecx, [esp + 8]; mul cx; ret
         ("8b442404 8b4c2408 66f7e1 c3", "a register that is not 32 bits at rva 0x1008"),
         // The same with mul cl
         ("8b442404 8b4c2408 f6e1 c3", "a register that is not 32 bits at rva 0x1008"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
+test "a signed 32-bit imul with one operand in a 32-bit x86 file returns and stores a 64-bit product, also for its caller" {
+    // push [esp + 12], three times; call 0x1040; add esp, 12; ret
+    // 0x1040: mov eax, [esp + 4]; imul dword ptr [esp + 8]; mov ecx, [esp + 12]; mov [ecx], eax; mov [ecx + 4], edx; ret
+    let image = pair_x86("ff74240c ff74240c ff74240c e82f000000 83c40c c3", "8b442404 f76c2408 8b4c240c 8901 895104 c3")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    let product = "(long long)param_1 * param_2"
+    assert f.pseudo_c == "long long Max(int param_1, int param_2, int param_3) {\n    long long call_1 = sub_1040(param_1, param_2, (unsigned int*)param_3);\n    return call_1;\n}\n"
+    assert f.callees == [0x1040] && f.callee_names == ["sub_1040"]
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c
+        == "long long sub_1040(int param_1, int param_2, unsigned int* param_3) {\n    *param_3 = (unsigned int)($product);\n    *(int*)((char*)param_3 + 4) = (int)($product >> 32);\n    return $product;\n}\n"
+}
+
+test "nested signed 64-bit products in a 32-bit x86 file are of parameters, results of calls and halves of other products" {
+    // push [esp + 8]; push [esp + 8]; call 0x1040; add esp, 8; imul dword ptr [esp + 12]; mov eax, edx; imul dword ptr [esp + 4]; ret
+    // 0x1040: mov eax, [esp + 4]; sub eax, [esp + 8]; ret
+    assert image_c_x86(pair_x86("ff742408 ff742408 e833000000 83c408 f76c240c 8bc2 f76c2404 c3", "8b442404 2b442408 c3"))?
+        == "long long Max(int param_1, int param_2, int param_3) {\n    int call_1 = sub_1040(param_1, param_2);\n    return (long long)((int)((long long)call_1 * param_3 >> 32)) * param_1;\n}\n"
+    let product = "(long long)param_1 * param_2"
+    let uses: [(str, str, str); 15] = [
+        // mov eax, [esp + 4]; imul dword ptr [esp + 8]; add eax, [esp + 12]; adc edx, [esp + 16]; ret
+        ("0344240c 13542410", "long long Max(int param_1, int param_2, long long param_3)", "$product + param_3"),
+        // The same with add eax, [esp + 12]; adc edx, 0, whose operand has no sign
+        ("0344240c 83d200", "unsigned long long Max(int param_1, int param_2, int param_3)", "$product + (unsigned long long)(unsigned int)param_3"),
+        // The same with xor eax, [esp + 12]; xor edx, [esp + 16]
+        ("3344240c 33542410", "long long Max(int param_1, int param_2, long long param_3)", "$product ^ param_3"),
+        // The same with shld edx, eax, 5; shl eax, 5
+        ("0fa4c205 c1e005", "long long Max(int param_1, int param_2)", "$product << 5"),
+        // The same with shrd eax, edx, 5; sar edx, 5
+        ("0facd005 c1fa05", "long long Max(int param_1, int param_2)", "$product >> 5"),
+        // The same with shr edx, 5
+        ("0facd005 c1ea05", "unsigned long long Max(int param_1, int param_2)", "(unsigned long long)($product) >> 5"),
+        // The same with imul edx, of the two halves
+        ("f7ea", "long long Max(int param_1, int param_2)", "(long long)((int)($product)) * ((int)($product >> 32))"),
+        // The same with mov eax, [esp + 4]; sub eax, 5; imul dword ptr [esp + 8], where nothing is left of the first one
+        ("8b442404 83e805 f76c2408", "long long Max(int param_1, int param_2)", "(long long)(param_1 - 5) * param_2"),
+        // The same with imul eax, [esp + 8] in place of sub, whose product of 4 bytes is cast as a whole
+        ("8b442404 0faf442408 f76c2408", "long long Max(int param_1, int param_2)", "(long long)(param_1 * param_2) * param_2"),
+        // The same with shr eax, 3, whose result is an int again before it is extended
+        ("8b442404 c1e803 f76c2408", "long long Max(int param_1, int param_2)", "(long long)((int)((unsigned int)param_1 >> 3)) * param_2"),
+        // The same with mov eax, -1; imul dword ptr [esp + 4]
+        ("b8ffffffff f76c2404", "long long Max(int param_1, int param_2)", "(long long)param_1 * -1"),
+        // The same with mov eax, -1; imul eax
+        ("b8ffffffff f7e8", "long long Max(int param_1, int param_2)", "(long long)-1 * -1"),
+        // The same with mov eax, 0x80000000; imul eax, whose high half is not lost
+        ("b800000080 f7e8", "long long Max(int param_1, int param_2)", "(long long)(-2147483647 - 1) * (-2147483647 - 1)"),
+        // The same with mov eax, edx, which is only the high half
+        ("8bc2", "int Max(int param_1, int param_2)", "(int)($product >> 32)"),
+        // The same with sar edx, 3; mov eax, edx, as in a division by a constant
+        ("c1fa03 8bc2", "int Max(int param_1, int param_2)", "(int)($product >> 32) >> 3"),
+    ]
+    for u in uses {
+        assert c_x86("8b442404 f76c2408 ${u.0} c3")? == "${u.1} {\n    return ${u.2};\n}\n"
+    }
+    // push edx; push eax; fild qword ptr [esp]; add esp, 8; mov ecx, [esp + 12]; fstp qword ptr [ecx]; xor eax, eax; ret
+    assert c_x86("8b442404 f76c2408 52 50 df2c24 83c408 8b4c240c dd19 33c0 c3")?
+        == "int Max(int param_1, int param_2, double* param_3) {\n    *param_3 = (double)($product);\n    return 0;\n}\n"
+}
+
+test "a signed 64-bit product in a 32-bit x86 file with a wrong high half, width or flag is refused" {
+    // mov eax, [esp + 4]; imul dword ptr [esp + 8]
+    let start = "8b442404 f76c2408"
+    let other = "a return of half of a 64-bit result with something else in edx"
+    let branch = "a branch that is not on a `cmp` or `test` of numbers at rva 0x1008"
+    let refused: [(str, str); 20] = [
+        // xor edx, edx; ret
+        ("$start 33d2 c3", "$other at rva 0x100a"),
+        // inc edx; ret
+        ("$start 42 c3", "$other at rva 0x1009"),
+        // sar edx, 31; ret, with only the sign of the high half
+        ("$start c1fa1f c3", "$other at rva 0x100b"),
+        // mov edx, [esp + 12]; ret
+        ("$start 8b54240c c3", "$other at rva 0x100c"),
+        // mov ecx, eax; mov eax, edx; mov edx, ecx; ret, with the halves the other way around
+        ("$start 8bc8 8bc2 8bd1 c3", "$other at rva 0x100e"),
+        // mov ecx, edx; mov eax, [esp + 4]; imul dword ptr [esp + 12]; mov edx, ecx; ret, with the high half of another product
+        ("$start 8bca 8b442404 f76c240c 8bd1 c3", "$other at rva 0x1014"),
+        // The same with mul dword ptr [esp + 8], whose low half is the same number but whose high one is not
+        ("$start 8bca 8b442404 f7642408 8bd1 c3", "$other at rva 0x1014"),
+        // mov eax, [esp + 4]; mul dword ptr [esp + 8]; mov ecx, edx; mov eax, [esp + 4]; imul dword ptr [esp + 8]; mov edx, ecx; ret
+        ("8b442404 f7642408 8bca 8b442404 f76c2408 8bd1 c3", "$other at rva 0x1014"),
+        // or eax, 1; ret
+        ("$start 83c801 c3", "a return with a part of a 64-bit result in edx at rva 0x100b"),
+        // adc edx, 0; ret
+        ("$start 83d200 c3", "`adc` that is not after the `add` of a low half at rva 0x1008"),
+        // add eax, [esp + 12]; mov edx, [esp + 8]; adc edx, 0; ret
+        ("$start 0344240c 8b542408 83d200 c3", "`adc` of something else than the high half of a 64-bit number at rva 0x1010"),
+        // mov ecx, [esp + 12]; shrd eax, ecx, 5; ret
+        ("$start 8b4c240c 0facc805 c3", "`shrd` of something else than both halves of a 64-bit number at rva 0x100c"),
+        // shrd eax, edx, 5; sar edx, 4; ret
+        ("$start 0facd005 c1fa04 c3", "`shrd` without the same `shr` or `sar` of the high half at rva 0x1008"),
+        // cmp [esp + 12], 0; je end; xor edx, edx; end: ret
+        ("$start 837c240c00 7402 33d2 c3", "a return with a part of a 64-bit result in edx at rva 0x1011"),
+        // jc end; inc eax; end: ret
+        ("$start 7201 40 c3", "$branch"),
+        // jo end; inc eax; end: ret
+        ("$start 7001 40 c3", "$branch"),
+        // je end; inc eax; end: ret, whose flag imul leaves undefined
+        ("$start 7401 40 c3", "$branch"),
+        // add eax, [esp + 8] before imul dword ptr [esp + 12]; adc edx, 0; ret, whose carry is not the one of the sum
+        ("8b442404 03442408 f76c240c 83d200 c3", "`adc` that is not after the `add` of a low half at rva 0x100c"),
+        // mov eax, [esp + 4]; mov ecx, [esp + 8]; imul cx; ret
+        ("8b442404 8b4c2408 66f7e9 c3", "a register that is not 32 bits at rva 0x1008"),
+        // The same with imul cl
+        ("8b442404 8b4c2408 f6e9 c3", "a register that is not 32 bits at rva 0x1008"),
     ]
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"

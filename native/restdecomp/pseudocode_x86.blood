@@ -3,7 +3,7 @@
 /// C is its result, after the direct calls it makes to cdecl functions of the C runtime on integers, `double` and `float`, and to
 /// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
-/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `mul` of two numbers of 4 bytes is one unsigned product of 8. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. So is a low half that `and` with a constant masked under a high one that `xor` of a register with itself cleared. Branches on `cmp` of both halves are one on a comparison of 8 bytes. Two paths or a loop that leave different numbers of 8 bytes from parameters or results of calls in the same places give them one variable of 8 bytes. A `double` of an import
+/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `mul` of two numbers of 4 bytes is one unsigned product of 8, and `imul` with one operand a signed one. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. So is a low half that `and` with a constant masked under a high one that `xor` of a register with itself cleared. Branches on `cmp` of both halves are one on a comparison of 8 bytes. Two paths or a loop that leave different numbers of 8 bytes from parameters or results of calls in the same places give them one variable of 8 bytes. A `double` of an import
 /// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and
 /// another one in memory, or in another x87 register that `fld` loaded before in the same block, and `fiadd` and so on with a signed integer of 2 or 4 bytes in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
@@ -430,13 +430,16 @@ priv fn Machine.multiply(mut m: Machine, x: Held, y: Held) -> Held fails { BadIm
     m.value("${m.c(x, PRODUCT)?} * ${m.c(y, ATOM)?}", PRODUCT)?
 }
 
-/// The low and high half of the unsigned product of 8 bytes that `mul` makes of `x` and `y`. C only has all of it when an operand is cast
-/// before that. Constants stay a product too, since that is what says that the halves are one number.
-priv fn Machine.product(mut m: Machine, x: Held, y: Held) -> (Held, Held) fails { BadImage } {
-    if x is .Number(_) && !(y is .Number(_)) { return m.product(y, x)? }
-    let held: Held = m.value("(${wide_type(false)})${m.unsigned(x)?} * ${m.unsigned(y)?}", PRODUCT)?
-    let .Value(all) = held else { fail m.refuse("`mul`") }
-    m.split(all, NONE, false)?
+/// The low and high half of the product of 8 bytes that `mul`, or the `signed` one that `imul`, makes of `x` and `y`. C only has all of it when
+/// an operand is cast before that, and extends the other one by its own sign. Constants stay a product too, since that is what says that the
+/// halves are one number.
+priv fn Machine.product(mut m: Machine, x: Held, y: Held, signed: bool) -> (Held, Held) fails { BadImage } {
+    if x is .Number(_) && !(y is .Number(_)) { return m.product(y, x, signed)? }
+    // The cast has to be of all of the first number, also of a product of 4 bytes.
+    let first: str = if signed { m.c(x, ATOM)? } else { m.unsigned(x)? }
+    let second: str = if signed { m.c(y, ATOM)? } else { m.unsigned(y)? }
+    let .Value(all) = m.value("(${wide_type(signed)})$first * $second", PRODUCT)? else { fail m.refuse("this product") }
+    m.split(all, NONE, signed)?
 }
 
 /// `and`, `or` or `xor`, whose C is `sign`.
@@ -2178,7 +2181,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             let held: Held = m.subtract(.Number(0), x)?
             m.write(i.a, held)?
         },
-        // The form with one operand also writes edx.
+        // The form with one operand is below, since it also writes edx.
         "imul" if !(i.b is .None) => {
             let x: Held = m.read(i.b)?
             let y: Held = m.read(if i.c is .None { i.a } else { i.c })?
@@ -2187,9 +2190,9 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             m.write(i.a, held)?
         },
         // Its operand can be eax or edx, so that is read before they are written.
-        "mul" => {
+        "mul" | "imul" => {
             let y: Held = m.read(i.a)?
-            let (low, high): (Held, Held) = m.product(m.regs[EAX], y)?
+            let (low, high): (Held, Held) = m.product(m.regs[EAX], y, i.name == "imul")?
             m.write(.Reg { num: 0, size: 4, high: false }, low)?
             m.write(.Reg { num: 2, size: 4, high: false }, high)?
         },
