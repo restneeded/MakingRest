@@ -2884,6 +2884,41 @@ test "an indirect call in a 32-bit x86 file of a parameter that can have argumen
     }
 }
 
+test "an indirect call in a 32-bit x86 file of a pointer to a void function that a test for 0 skips is in an if" {
+    // mov eax, [esp + 4]; test eax, eax; je 0x100a; call eax; 0x100a: mov eax, 7; ret
+    assert image_c_x86(coded_x86("8b442404 85c0 7402 ffd0 b807000000 c3"))?
+        == "int Max(void (*param_1)(void)) {\n    if (param_1 != 0) {\n        param_1();\n    }\n    return 7;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a pointer to an int function that a comparison with 0 skips is in an if" {
+    // cmp dword ptr [esp + 4], 0; je 0x1010; call [esp + 4]; add eax, [esp + 8]; ret; 0x1010: xor eax, eax; ret
+    assert image_c_x86(coded_x86("837c240400 7409 ff542404 03442408 c3 33c0 c3"))?
+        == "int Max(int (*param_1)(void), int param_2) {\n    if (param_1 != 0) {\n        int call_1 = param_1();\n        return call_1 + param_2;\n    }\n    return 0;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter under any other condition on it is refused" {
+    let refused: [(str, str); 7] = [
+        // mov eax, [esp + 4]; cmp eax, 1; je over the call; call eax; mov eax, 7; ret
+        ("8b442404 83f801 7402 ffd0 b807000000 c3", "0x1009"),
+        // The same with test eax, eax and jle
+        ("8b442404 85c0 7e02 ffd0 b807000000 c3", "0x1008"),
+        // The same with test eax, eax and jne, which calls it when it is 0
+        ("8b442404 85c0 7502 ffd0 b807000000 c3", "0x1008"),
+        // The same with test eax, 1 and je
+        ("8b442404 a901000000 7402 ffd0 b807000000 c3", "0x100b"),
+        // The same with cmp eax, 0 and jbe
+        ("8b442404 83f800 7602 ffd0 b807000000 c3", "0x1009"),
+        // The same with cmp eax, [esp + 8] and je
+        ("8b442404 3b442408 7402 ffd0 b807000000 c3", "0x100a"),
+        // call [esp + 4]; cmp dword ptr [esp + 4], 0; mov eax, 7; je 0x1015; mov eax, 8; 0x1015: ret, where the test is not around the call
+        ("ff542404 837c240400 b807000000 7405 b808000000 c3", "0x1000"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: a parameter that is called and also something else at rva ${r.1} is not supported"
+    }
+}
+
 test "an indirect call in a 32-bit x86 file of a function of mixed signature that only a pointer reaches is a direct call" {
     // push ebp; mov ebp, esp; mov eax, 0x10001080; push [ebp + 20]; push [ebp + 16]; push [ebp + 12]; push [ebp + 8]; call eax;
     // mov eax, 7; pop ebp; ret
