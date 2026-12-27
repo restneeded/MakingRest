@@ -6576,9 +6576,59 @@ test "a number at a fixed offset from a pointer that 32-bit x86 code loads throu
     }
 }
 
-test "a number at a fixed offset from a pointer that 32-bit x86 code loads through three others is refused" {
-    // mov ecx, [esp + 4]; mov ecx, [ecx]; mov ecx, [ecx + 4]; mov ecx, [ecx]; xor eax, eax; fldz; xorps xmm1, xmm1
-    let start = "8b4c2404 8b09 8b4904 8b09 33c0 d9ee 0f57c9"
+test "a number at a fixed offset or an index from a pointer that 32-bit x86 code loads through three others is read and written there" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; mov ecx, [ecx]; mov ecx, [ecx + 4]
+    let start = "8b4c2404 8b542408 8b09 8b4904"
+    // mov ecx, [ecx]; mov ecx, [ecx + 8]; mov eax, [esp + 12]; mov ecx, [ecx + eax*4 + 4]; add ecx, 4; mov ecx, [ecx + edx*4]
+    for (load, from) in [
+        ("8b09", "*(int*)var_2"), ("8b4908", "*(int*)((char*)var_2 + 8)"), ("8b44240c 8b4c8104", "((int*)var_2)[param_3 + 1]"),
+        ("83c104 8b0c91", "((int*)((char*)var_2 + 4))[param_2]"),
+    ] {
+        let last: str = if reads(from, "param_", 3) { ", int param_3" } else { "" }
+        let head = "Max(int* param_1, int param_2$last) {\n    int var_1;\n    int var_2;\n    int var_3;\n"
+        let set = "    var_1 = *param_1;\n    var_2 = *(int*)((char*)var_1 + 4);\n    var_3 = $from;\n"
+        // movsx, movzx or mov eax, of what is at 8; mov of al, ax or eax to the element before; ret. Then from the next element to 0.
+        for (kind, stored, first, second) in [
+            ("signed char", "signed char", "0fbe4108 884411ff", "0fbe441101 8801"), ("unsigned char", "signed char", "0fb64108 884411ff", "0fb6441101 8801"),
+            ("short", "short", "0fbf4108 66894451fe", "0fbf445102 668901"), ("unsigned short", "short", "0fb74108 66894451fe", "0fb7445102 668901"),
+            ("int", "int", "8b4108 894491fc", "8b449104 8901"),
+        ] {
+            assert c_x86("$start $load $first c3")?
+                == "int $head    int var_4;\n\n$set    var_4 = *($kind*)((char*)var_3 + 8);\n    (($stored*)var_3)[param_2 - 1] = var_4;\n    return var_4;\n}\n"
+            assert c_x86("$start $load $second c3")?
+                == "int $head    int var_4;\n\n$set    var_4 = (($kind*)var_3)[param_2 + 1];\n    *($stored*)var_3 = var_4;\n    return var_4;\n}\n"
+        }
+        // The same with fld, fchs and fstp, or movss or movsd to and from xmm1; xor eax, eax; ret
+        for (kind, sign, first, second) in [
+            ("float", "-", "d94108 d9e0 d95c91fc", "d9449104 d9e0 d919"), ("double", "-", "dd4108 d9e0 dd5cd1f8", "dd44d108 d9e0 dd19"),
+            ("float", "", "f30f104908 f30f114c91fc", "f30f104c9104 f30f1109"), ("double", "", "f20f104908 f20f114cd1f8", "f20f104cd108 f20f1109"),
+        ] {
+            assert c_x86("$start $load $first 33c0 c3")?
+                == "int $head    $kind var_4;\n\n$set    var_4 = *($kind*)((char*)var_3 + 8);\n    (($kind*)var_3)[param_2 - 1] = ${sign}var_4;\n    return 0;\n}\n"
+            assert c_x86("$start $load $second 33c0 c3")?
+                == "int $head    $kind var_4;\n\n$set    var_4 = (($kind*)var_3)[param_2 + 1];\n    *($kind*)var_3 = ${sign}var_4;\n    return 0;\n}\n"
+        }
+        // mov eax, [ecx + edx*8]; mov edx, [ecx + edx*8 + 4]; ret
+        assert c_x86("$start $load 8b04d1 8b54d104 c3")?
+            == "long long $head    long long var_4;\n\n$set    var_4 = ((long long*)var_3)[param_2];\n    return var_4;\n}\n"
+    }
+}
+
+test "a loop in a 32-bit x86 file reads and writes a float or double at its index from a pointer that it loads through three others" {
+    // mov ecx, [esp + 4]; mov ecx, [ecx + 4]; mov ecx, [ecx + 12]; xor edx, edx; 0x100c: mov eax, [ecx + 8]; add eax, [esp + 12]; fld dword ptr [eax + edx*4] or
+    // qword ptr [eax + edx*8]; fchs; fstp of the one before, or movss or movsd of xmm1 without the fchs; inc edx; cmp edx, [esp + 8]; jl 0x100c; xor eax, eax; ret
+    for (kind, access, sign, back) in [
+        ("float", "d90490 d9e0 d95c90fc", "-", "e9"), ("double", "dd04d0 d9e0 dd5cd0f8", "-", "e9"),
+        ("float", "f30f100c90 f30f114c90fc", "", "e7"), ("double", "f20f100cd0 f20f114cd0f8", "", "e7"),
+    ] {
+        assert c_x86("8b4c2404 8b4904 8b490c 33d2 8b4108 0344240c $access 42 3b542408 7c$back 33c0 c3")?
+            == "int Max(void* param_1, int param_2, int param_3) {\n    int var_1;\n    int var_2;\n    int var_3;\n    int var_4;\n    $kind var_5;\n\n    var_1 = *(int*)((char*)param_1 + 4);\n    var_2 = *(int*)((char*)var_1 + 12);\n    var_3 = 0;\n    do {\n        var_4 = *(int*)((char*)var_2 + 8);\n        var_5 = (($kind*)((char*)var_4 + param_3))[var_3];\n        (($kind*)((char*)var_4 + param_3))[var_3 - 1] = ${sign}var_5;\n        var_3 = var_3 + 1;\n    } while (var_3 < param_2);\n    return 0;\n}\n"
+    }
+}
+
+test "a number at a fixed offset from a pointer that 32-bit x86 code loads through four others is refused" {
+    // mov ecx, [esp + 4]; mov ecx, [ecx]; mov ecx, [ecx + 4]; mov ecx, [ecx]; mov ecx, [ecx]; xor eax, eax; fldz; xorps xmm1, xmm1
+    let start = "8b4c2404 8b09 8b4904 8b09 8b09 33c0 d9ee 0f57c9"
     for access in [
         // mov eax, [ecx] and [ecx + 4]; movsx eax, byte ptr [ecx]; movzx eax, word ptr [ecx + 4]; mov [ecx], eax; mov [ecx + 4], al
         "8b01", "8b4104", "0fbe01", "0fb74104", "8901", "884104",
@@ -6586,16 +6636,17 @@ test "a number at a fixed offset from a pointer that 32-bit x86 code loads throu
         "d901", "dd4104", "d919", "dd5904", "f30f1009", "f20f104904", "f30f1109", "f20f114904",
     ] {
         assert ran(coded_x86("$start $access c3"), ["function", "Max"])
-            == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x1012 is not supported"
+            == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x1014 is not supported"
     }
 }
 
-test "an element from a pointer that 32-bit x86 code loads through three others, or computes from two loaded numbers, is refused" {
+test "an element from a pointer that 32-bit x86 code loads through four others, or computes from two loaded numbers, is refused" {
     // mov ecx, [esp + 4]; mov edx, [esp + 8]; mov ecx, [ecx]
     let start = "8b4c2404 8b542408 8b09"
     for (code, at) in [
-        // Two more of mov ecx, [ecx], mov ecx, [ecx + 4] and mov ecx, [ecx + edx*4], the last one also with add ecx, 4
-        ("8b09 8b09", "0e"), ("8b4904 8b4904", "10"), ("8b0c91 8b09", "0f"), ("8b09 8b0c91", "0f"), ("8b0c91 8b0c91", "10"), ("8b0c91 8b0c91 83c104", "13"),
+        // Three more of mov ecx, [ecx], mov ecx, [ecx + 4] and mov ecx, [ecx + edx*4], the last one also with add ecx, 4
+        ("8b09 8b09 8b09", "10"), ("8b4904 8b4904 8b4904", "13"), ("8b0c91 8b09 8b09", "11"), ("8b09 8b09 8b0c91", "11"), ("8b0c91 8b0c91 8b0c91", "13"),
+        ("8b0c91 8b0c91 8b0c91 83c104", "16"),
         // mov eax, [esp + 4]; add ecx, [eax], also after mov ecx, [ecx + edx*4]; mov eax, [ecx]; add eax, [ecx + 4]; mov ecx, eax
         ("8b442404 0308", "10"), ("8b0c91 8b442404 0308", "13"), ("8b01 034104 8bc8", "11"),
         // imul ecx, [esp + 12]; not ecx
@@ -7242,8 +7293,8 @@ test "a 32-bit x86 function that is not simple is refused with the reason" {
         ("e83b000000 c3", "a call of a function without a known cdecl integer prototype at rva 0x1000"),
         // xor eax, eax; je 0x1005; inc eax; ret
         ("33c0 7401 40 c3", "a branch that is not on a `cmp` or `test` of numbers at rva 0x1002"),
-        // mov eax, [esp + 4]; mov eax, [eax], four times; ret
-        ("8b442404 8b00 8b00 8b00 8b00 c3", "a value used as a pointer at rva 0x100a"),
+        // mov eax, [esp + 4]; mov eax, [eax], five times; ret
+        ("8b442404 8b00 8b00 8b00 8b00 8b00 c3", "a value used as a pointer at rva 0x100c"),
         // mov eax, [0x10002100]; ret
         ("a100210010 c3", "memory outside the stack at rva 0x1000"),
         // mov eax, ecx; ret
