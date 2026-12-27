@@ -269,6 +269,10 @@ export interface AgentStatus {
   paired: boolean; reachable: boolean;
   status?: string; endpoint?: string; device_id?: string;
   agent_version?: string; protocol?: number; stale?: boolean;
+  /** With status `awaiting_pairing`: the code of the pairing this app already started, if it is still good. */
+  pair_code?: string | null;
+  /** The address was paired before with another helper identity, so pairing again is the person's call. */
+  identity_changed?: boolean;
   failure?: { code: string; message: string; fix: string };
   fix?: string;
 }

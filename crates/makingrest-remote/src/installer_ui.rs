@@ -155,18 +155,21 @@ pub fn run_install_flow(install_opts: &InstallOptions, flow: &FlowOptions) -> Wb
 
     let deadline = Instant::now() + flow.pair_timeout;
     let mut shown_code: Option<String> = None;
-    let mut agent_confirmed = flow.auto_confirm;
     while !server.is_paired() && Instant::now() < deadline {
-        server.poll_once()?;
-        if let Some(code) = server.pairing_code() {
-            if shown_code.as_deref() != Some(code.as_str()) {
-                println!("pair-code {code}");
-                let _ = std::io::stdout().flush();
-                shown_code = Some(code.clone());
-            }
-            if !agent_confirmed {
+        match server.poll_once() {
+            Err(e) if e.code == "AcceptFailed" => return Err(e),
+            // One bad connection (a port check, a dropped handshake) must not end the install.
+            _ => {}
+        }
+        // The harness gets a new code each time it starts pairing, so show and confirm each.
+        if let Some(code) = server.pairing_code()
+            && shown_code.as_deref() != Some(code.as_str())
+        {
+            println!("pair-code {code}");
+            let _ = std::io::stdout().flush();
+            shown_code = Some(code);
+            if !flow.auto_confirm {
                 server.confirm_agent()?;
-                agent_confirmed = true;
             }
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -212,6 +215,47 @@ pub fn run_install_flow(install_opts: &InstallOptions, flow: &FlowOptions) -> Wb
         installer: record,
         background_pid,
     })
+}
+
+/// Shows the pairing code on the console of an agent that is serving while unpaired. Such
+/// an agent may start unattended at sign-in, so it never confirms by itself: a person here
+/// has to press Enter for the code on screen.
+#[derive(Debug, Default)]
+pub struct PairingPrompt {
+    shown: Option<String>,
+}
+
+impl PairingPrompt {
+    /// Returns the lines to print now. `confirmed` is whether Enter was pressed since the
+    /// last call; it only counts for a code that was already on screen.
+    pub fn tick(&mut self, server: &mut AgentServer, confirmed: bool) -> Vec<String> {
+        let code = server.pairing_code();
+        if code != self.shown {
+            self.shown = code;
+            return match &self.shown {
+                Some(code) => vec![
+                    format!("pair-code {code}"),
+                    "Compare the six digits with the MakingRest app, then press Enter here to confirm."
+                        .into(),
+                ],
+                None if server.is_paired() => vec!["paired".into()],
+                None => vec!["pairing ended; start it again from the MakingRest app".into()],
+            };
+        }
+        if !confirmed || self.shown.is_none() {
+            return Vec::new();
+        }
+        match server.confirm_agent() {
+            Ok(status) if status.paired => Vec::new(), // the next tick says so
+            Ok(_) => vec!["confirmed here; now press Confirm in the MakingRest app".into()],
+            Err(e) => vec![e.to_string()],
+        }
+    }
+}
+
+/// Whether a harness still has to pair with this install.
+pub fn needs_pairing(pairing_path: &std::path::Path) -> bool {
+    matches!(pin_store::load_agent_pairing(pairing_path), Ok(None))
 }
 
 /// Reads an existing install record (used by a plain `makingrest-agent.exe` run).

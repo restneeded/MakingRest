@@ -210,3 +210,65 @@ fn the_installer_flow_pairs_over_loopback_and_starts_the_background_agent() {
     // A second install still leaves the pairing file in place.
     assert!(opts.pairing_path().exists());
 }
+
+#[test]
+fn the_installer_flow_survives_a_port_check_and_confirms_a_restarted_pairing() {
+    let _env = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    unsafe {
+        std::env::set_var("MAKINGREST_HOME", &home);
+    }
+    let mut opts = options(dir.path());
+    // Its own key: another test checks that the shared one is gone.
+    let key = format!(
+        r"Software\MakingRest\TestUninstall\{}-again",
+        std::process::id()
+    );
+    opts.uninstall_key = Some(key.clone());
+    let endpoint_file = dir.path().join("endpoint.txt");
+    let flow = FlowOptions {
+        bind: makingrest_remote::BindMode::Loopback,
+        port: 0,
+        desktop: DesktopChoice::Fake,
+        auto_confirm: false,
+        pair_timeout: Duration::from_secs(15),
+        endpoint_file: Some(endpoint_file.clone()),
+        no_elevate: true,
+        no_firewall: false,
+    };
+    assert!(installer_ui::needs_pairing(&opts.pairing_path()));
+    let opts_thread = opts.clone();
+    let handle = std::thread::spawn(move || installer_ui::run_install_flow(&opts_thread, &flow));
+    let mut endpoint = String::new();
+    for _ in 0..250 {
+        if let Ok(text) = std::fs::read_to_string(&endpoint_file)
+            && !text.trim().is_empty()
+        {
+            endpoint = text.trim().to_string();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !endpoint.is_empty(),
+        "installer did not publish its endpoint"
+    );
+
+    // Something that connects and goes away without a handshake.
+    drop(std::net::TcpStream::connect(&endpoint).unwrap());
+    // Pair is pressed twice: only the second code counts, and the installer confirms it.
+    makingrest_remote::client::pair_begin(&endpoint).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let attempt = makingrest_remote::client::pair_begin(&endpoint).unwrap();
+    let paired = attempt.wait_until_paired(Duration::from_secs(5));
+    let report = handle.join().unwrap();
+    if let Some(pid) = report.as_ref().ok().and_then(|r| r.background_pid) {
+        kill_pid(pid);
+    }
+    install::delete_uninstall_registry(&key).unwrap();
+    paired.unwrap();
+    assert_eq!(report.unwrap().code, attempt.code);
+    assert!(!installer_ui::needs_pairing(&opts.pairing_path()));
+}

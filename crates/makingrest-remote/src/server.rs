@@ -415,8 +415,15 @@ impl AgentServer {
 
     /// Serves connections until `stop` is set. Nonblocking accept with a short sleep.
     pub fn serve_until(&mut self, stop: &AtomicBool) {
+        self.serve_with(stop, |_| {});
+    }
+
+    /// `serve_until`, calling `tick` between connections so a console can show the pairing
+    /// code while the agent waits for a harness.
+    pub fn serve_with(&mut self, stop: &AtomicBool, mut tick: impl FnMut(&mut Self)) {
         let _ = self.listener.set_nonblocking(true);
         while !stop.load(Ordering::Relaxed) {
+            tick(self);
             match self.listener.accept() {
                 Ok((stream, peer)) => {
                     if !peer_allowed(self.config.bind, peer) {

@@ -3,6 +3,7 @@
 use crate::common;
 use crate::envelope::ErrorEnvelope;
 use clap::Subcommand;
+use makingrest_remote::client::AgentState;
 use makingrest_remote::{RemoteDesktop, client};
 use makingrest_wbcore::TypedFailure;
 use serde_json::json;
@@ -58,22 +59,39 @@ pub enum AgentCmd {
 pub fn run(cmd: AgentCmd) -> Result<ExitCode, TypedFailure> {
     match cmd {
         AgentCmd::Status { endpoint, json: _ } => {
-            let local = match client::load_pairing(endpoint.as_deref()) {
-                Ok(Some(p)) => p,
-                Ok(None) => {
+            let local = match client::agent_state(endpoint.as_deref())? {
+                AgentState::Paired(p, _) | AgentState::Unreachable(p, _) => p,
+                AgentState::AwaitingPairing(agent) => {
                     common::print_json(&json!({
                         "ok": true,
-                        "installed": false,
+                        "installed": true,
                         "paired": false,
+                        "reachable": true,
+                        "awaiting_pairing": true,
+                        "endpoint": agent.endpoint,
+                        "agent_version": agent.agent_version,
+                        "identity_changed": agent.identity_changed,
                         "failure": ErrorEnvelope::from(TypedFailure::new(
                             "AgentUnpaired",
-                            "no paired agent is stored on this harness",
-                            "install the agent on the game PC, then run `makingrest-wb agent pair --endpoint <host:port>`",
+                            format!("the agent at {} is running and waiting to be paired", agent.endpoint),
+                            format!("run `makingrest-wb agent pair --endpoint {}` to get the pair code", agent.endpoint),
                         )),
                     }))?;
                     return Ok(ExitCode::SUCCESS);
                 }
-                Err(e) => return Err(e),
+                AgentState::NotPaired(failure) => {
+                    common::print_json(&json!({
+                        "ok": true,
+                        "installed": false,
+                        "paired": false,
+                        "failure": ErrorEnvelope::from(failure.unwrap_or_else(|| TypedFailure::new(
+                            "AgentUnpaired",
+                            "no paired agent is stored on this harness",
+                            "install the agent on the game PC, then run `makingrest-wb agent pair --endpoint <host:port>`",
+                        ))),
+                    }))?;
+                    return Ok(ExitCode::SUCCESS);
+                }
             };
             let probe = makingrest_target::probe_agent(endpoint.as_deref());
             match probe {

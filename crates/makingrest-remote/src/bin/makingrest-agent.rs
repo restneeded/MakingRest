@@ -136,7 +136,12 @@ fn run(cli: &Cli) -> Result<(), makingrest_wbcore::TypedFailure> {
         return run_serve(cli);
     }
     let opts = install_options(cli);
-    if cli.install || !installer_ui::has_install_record(&opts) {
+    // An install whose pairing timed out is not finished: run it again so the code is shown.
+    let pairing_path = cli.pairing.clone().unwrap_or_else(|| opts.pairing_path());
+    if cli.install
+        || !installer_ui::has_install_record(&opts)
+        || installer_ui::needs_pairing(&pairing_path)
+    {
         return run_install(cli, &opts);
     }
     run_serve(cli)
@@ -210,8 +215,41 @@ fn run_serve(cli: &Cli) -> Result<(), makingrest_wbcore::TypedFailure> {
         eprintln!("MakingRest agent listening on {endpoint}");
     }
     let _ = addr;
-    server.serve_until(&stop);
+    if cli.yes {
+        server.serve_until(&stop);
+        return Ok(());
+    }
+    if !server.is_paired() {
+        eprintln!(
+            "Waiting to be paired. Enter {endpoint} in the MakingRest app (Settings, System); the code will appear here."
+        );
+    }
+    let enter = enter_presses();
+    let mut prompt = installer_ui::PairingPrompt::default();
+    server.serve_with(&stop, |server| {
+        let confirmed = enter.try_iter().count() > 0;
+        for line in prompt.tick(server, confirmed) {
+            println!("{line}");
+        }
+    });
     Ok(())
+}
+
+/// One message per Enter press on this console. Without a console there are none, so a
+/// hidden agent cannot be confirmed by accident.
+fn enter_presses() -> std::sync::mpsc::Receiver<()> {
+    use std::io::{BufRead, IsTerminal};
+    let (send, receive) = std::sync::mpsc::channel();
+    if std::io::stdin().is_terminal() {
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                if line.is_err() || send.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    receive
 }
 
 fn run_uninstall(cli: &Cli) -> Result<(), makingrest_wbcore::TypedFailure> {

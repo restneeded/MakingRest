@@ -399,6 +399,72 @@ test("closing the Save dialog exports nothing, and a failed export says why", as
   assert.ok(!(card().querySelectorAll("button")[0] as any).disabled);
 });
 
+// ----- DMA helper -----
+
+const { dmaHelperCard } = await load<typeof import("./readiness.ts")>("./readiness.ts");
+const helper = "192.168.1.20:43655";
+const waiting = { paired: false, reachable: true, status: "awaiting_pairing", endpoint: helper };
+async function dmaCard() {
+  local.setItem("dma-endpoint", helper);
+  const v = await open(() => dmaHelperCard());
+  local.removeItem("dma-endpoint");
+  return v;
+}
+
+test("a DMA helper that waits to be paired shows its code without pressing Pair", async () => {
+  answers = { agent_status: () => waiting, agent_pair_start: () => ({ code: "123456" }) };
+  const v = await dmaCard();
+  assert.match(v.text("dma-code"), /Pair code 123456/);
+  assert.equal(v.text("pill"), "Pairing");
+  assert.deepEqual(asked("agent_pair_start").map((a) => a.endpoint), [helper]);
+  assert.deepEqual(asked("agent_pair_confirm"), [], "only a person confirms");
+});
+
+test("a code that is still good is shown again, not replaced", async () => {
+  answers = { agent_status: () => ({ ...waiting, pair_code: "654321" }) };
+  const v = await dmaCard();
+  assert.match(v.text("dma-code"), /Pair code 654321/);
+  await v.press("Check");
+  assert.match(v.text("dma-code"), /Pair code 654321/);
+  assert.deepEqual(asked("agent_pair_start"), []);
+});
+
+test("Pair during a check that is getting a code does not start pairing twice", async () => {
+  const start = later<{ code: string }>();
+  answers = { agent_status: () => waiting, agent_pair_start: () => start.promise };
+  const v = await dmaCard();
+  await v.press("Pair");
+  await start.give({ code: "222333" });
+  assert.match(v.text("dma-code"), /Pair code 222333/);
+  assert.equal(asked("agent_pair_start").length, 1);
+});
+
+test("pairing is not started for a changed helper, or right after Unpair", async () => {
+  answers = { agent_status: () => ({ ...waiting, identity_changed: true }) };
+  const changed = await dmaCard();
+  assert.match(changed.page.textContent, /not the one you paired before/);
+  assert.deepEqual(asked("agent_pair_start"), []);
+
+  answers = { agent_status: () => ({ paired: true, reachable: true, status: "paired", endpoint: helper }) };
+  const v = await dmaCard();
+  answers = { agent_status: () => waiting };
+  await v.press("Unpair");
+  assert.equal(v.text("dma-code"), "Unpaired.");
+  assert.match(v.page.textContent, /waiting to be paired\. Press Pair/);
+  assert.deepEqual(asked("agent_pair_start"), []);
+});
+
+test("an old code goes away when the helper stops answering", async () => {
+  answers = { agent_status: () => ({ ...waiting, pair_code: "654321" }) };
+  const v = await dmaCard();
+  answers = {
+    agent_status: () => ({ paired: false, reachable: false, status: "unreachable", failure: { code: "AgentUnreachable", message: "no answer in time", fix: "start it" } }),
+  };
+  await v.press("Check");
+  assert.equal(v.text("dma-code"), "");
+  assert.match(v.page.textContent, /no answer in time/);
+});
+
 test("key boxes are styled like the other text boxes", () => {
   const css = readFileSync(new URL("../style.css", import.meta.url), "utf8");
   const rule = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]

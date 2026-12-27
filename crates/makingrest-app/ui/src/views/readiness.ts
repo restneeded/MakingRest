@@ -82,6 +82,18 @@ export function readinessCard(): ReadinessCard {
   return { el: box, refresh: load };
 }
 
+/** Pairing that is being started. Starting again would replace its code, so callers share it. */
+let starting: { endpoint: string; code: Promise<string> } | null = null;
+
+function startPairing(endpoint: string): Promise<string> {
+  if (starting?.endpoint === endpoint) return starting.code;
+  const mine = { endpoint, code: api.agentPairStart(endpoint).then((r) => r.code) };
+  starting = mine;
+  const done = () => { if (starting === mine) starting = null; };
+  mine.code.then(done, done);
+  return mine.code;
+}
+
 export function dmaHelperCard(onChange?: () => void): HTMLElement {
   const savedEndpoint = localStorage.getItem("dma-endpoint") || "";
   const endpoint = h("input.mono", {
@@ -98,10 +110,25 @@ export function dmaHelperCard(onChange?: () => void): HTMLElement {
   const codeBox = h("div.hint.mono.dma-code");
   const card = h("div.card.dma-helper-card");
   let sequence = 0;
+  let codeShown = false;
 
   const endpointValue = () => endpoint.value.trim();
 
-  async function refresh() {
+  function say(...content: (Node | string)[]) {
+    codeShown = false;
+    clear(codeBox, ...content);
+  }
+
+  function showCode(code: string) {
+    pill.className = "pill plain";
+    clear(pill, "Pairing");
+    clear(status, "The DMA helper is running and waiting to be paired.");
+    clear(fix);
+    say(`Pair code ${code} \u2014 compare this on the game PC, then press Confirm here. If the game PC asks, press Enter there too.`);
+    codeShown = true;
+  }
+
+  async function refresh(mayPair = true) {
     const mine = ++sequence;
     clear(pill, "Checking");
     pill.className = "pill plain";
@@ -110,7 +137,8 @@ export function dmaHelperCard(onChange?: () => void): HTMLElement {
     try {
       const st = await api.agentStatus(endpointValue() || undefined);
       if (mine !== sequence) return;
-      render(st);
+      if (st.status === "awaiting_pairing") await showPairing(st, mine, mayPair);
+      else render(st);
     } catch (e) {
       if (mine !== sequence) return;
       pill.className = "pill missing";
@@ -120,7 +148,34 @@ export function dmaHelperCard(onChange?: () => void): HTMLElement {
     }
   }
 
+  // A helper has no code until this side starts pairing, so a waiting one is asked for it.
+  async function showPairing(st: AgentStatus, mine: number, mayPair: boolean) {
+    if (st.pair_code) { showCode(st.pair_code); return; }
+    if (codeShown) say();
+    pill.className = "pill missing";
+    clear(pill, "Not paired");
+    if (st.identity_changed) {
+      clear(status, "The helper at this address is not the one you paired before.");
+      clear(fix, h("span.label", "Fix"), h("span", "If you reinstalled the helper, press Pair and compare the six digits."));
+      return;
+    }
+    if (!mayPair) {
+      clear(status, "The DMA helper is running and waiting to be paired. Press Pair to get a code.");
+      return;
+    }
+    clear(status, "The DMA helper is running. Getting its pair code\u2026");
+    try {
+      const code = await startPairing(st.endpoint || endpointValue());
+      if (mine === sequence) showCode(code);
+    } catch (e) {
+      if (mine !== sequence) return;
+      clear(status, "The DMA helper is running and waiting to be paired.");
+      say(h("span.err", errorText(e)));
+    }
+  }
+
   function render(st: AgentStatus) {
+    if (codeShown) say();
     if (st.paired && st.reachable) {
       pill.className = "pill ok";
       clear(pill, "Connected");
@@ -137,7 +192,9 @@ export function dmaHelperCard(onChange?: () => void): HTMLElement {
     }
     pill.className = "pill missing";
     clear(pill, "Not paired");
-    clear(status, "No DMA helper is paired yet. Copy the helper to the game PC, run it there, then pair below.");
+    clear(status, st.status === "unreachable"
+      ? `No DMA helper is paired yet: ${st.failure?.message || "no answer"}.`
+      : "No DMA helper is paired yet. Copy the helper to the game PC, run it there, then pair below.");
     const hint = st.fix || st.failure?.fix;
     if (hint) clear(fix, h("span.label", "Fix"), h("span", hint));
   }
@@ -149,7 +206,7 @@ export function dmaHelperCard(onChange?: () => void): HTMLElement {
     try {
       await run();
     } catch (e) {
-      clear(codeBox, h("span.err", errorText(e)));
+      say(h("span.err", errorText(e)));
     } finally {
       button.removeAttribute("disabled");
       button.textContent = was;
@@ -162,7 +219,7 @@ export function dmaHelperCard(onChange?: () => void): HTMLElement {
       const button = copyBtn as HTMLButtonElement;
       void withBusy(button, "Copying\u2026", async () => {
         const r = await api.agentCopy("");
-        clear(codeBox, `Copied to ${r.path} (${r.version}, sha256 ${String(r.sha256).slice(0, 16)}\u2026)`);
+        say(`Copied to ${r.path} (${r.version}, sha256 ${String(r.sha256).slice(0, 16)}\u2026)`);
         toast("DMA helper copied to your Desktop");
         onChange?.();
       });
@@ -175,11 +232,10 @@ export function dmaHelperCard(onChange?: () => void): HTMLElement {
       const button = pairBtn as HTMLButtonElement;
       void withBusy(button, "Starting\u2026", async () => {
         const ep = endpointValue();
-        if (!ep) { clear(codeBox, h("span.err", "Type the game PC address first, such as 192.168.1.20:43655.")); return; }
-        const r = await api.agentPairStart(ep);
-        pill.className = "pill plain";
-        clear(pill, "Pairing");
-        clear(codeBox, `Pair code ${r.code} \u2014 compare this on the game PC, then press Confirm here.`);
+        if (!ep) { say(h("span.err", "Type the game PC address first, such as 192.168.1.20:43655.")); return; }
+        const mine = ++sequence; // a check still running must not start pairing again
+        const code = await startPairing(ep);
+        if (mine === sequence) showCode(code);
       });
     },
   }, "Pair");
@@ -189,9 +245,9 @@ export function dmaHelperCard(onChange?: () => void): HTMLElement {
       const button = confirmBtn as HTMLButtonElement;
       void withBusy(button, "Confirming\u2026", async () => {
         const ep = endpointValue();
-        if (!ep) { clear(codeBox, h("span.err", "Type the game PC address first.")); return; }
+        if (!ep) { say(h("span.err", "Type the game PC address first.")); return; }
         const r = await api.agentPairConfirm(ep);
-        clear(codeBox, `Paired with ${r.device_id} at ${r.endpoint}.`);
+        say(`Paired with ${r.device_id} at ${r.endpoint}.`);
         toast("DMA helper paired");
         await refresh();
         onChange?.();
@@ -204,8 +260,8 @@ export function dmaHelperCard(onChange?: () => void): HTMLElement {
       const button = unpairBtn as HTMLButtonElement;
       void withBusy(button, "Unpairing\u2026", async () => {
         await api.agentUnpair(endpointValue() || undefined);
-        clear(codeBox, "Unpaired.");
-        await refresh();
+        say("Unpaired.");
+        await refresh(false); // it was just unpaired on purpose
         onChange?.();
       });
     },

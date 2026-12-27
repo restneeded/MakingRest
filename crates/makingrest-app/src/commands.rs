@@ -11,6 +11,8 @@ use crate::menu_check::{self, MenuCheck};
 use crate::readiness::{self as ready, ReadinessReport};
 use makingrest_core::paths;
 use makingrest_core::{draft, inbox};
+use makingrest_remote::PairingAttempt;
+use makingrest_remote::client::{AgentState, UnpairedAgent};
 use makingrest_wbcore::menu::{self, MenuTemplate, MenuTemplateList};
 use serde::Serialize;
 use serde_json::Value;
@@ -18,7 +20,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::State;
 
@@ -973,9 +975,15 @@ async fn list_monitors() -> Result<Vec<makingrest_control::Monitor>, String> {
 }
 
 /// Pending agent pairing attempts, keyed by endpoint, while the code is displayed.
-static AGENT_PAIRING: std::sync::OnceLock<
-    Mutex<HashMap<String, makingrest_remote::PairingAttempt>>,
-> = std::sync::OnceLock::new();
+static AGENT_PAIRING: std::sync::OnceLock<Mutex<HashMap<String, Arc<PairingAttempt>>>> =
+    std::sync::OnceLock::new();
+
+fn agent_pairing() -> std::sync::MutexGuard<'static, HashMap<String, Arc<PairingAttempt>>> {
+    AGENT_PAIRING
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 fn wbcore_home(state: &AppState) {
     if std::env::var_os("MAKINGREST_HOME").is_none() {
@@ -993,48 +1001,77 @@ async fn agent_status(
 ) -> Result<Value, String> {
     wbcore_home(&state);
     blocking(move || {
-        let pairing = makingrest_remote::client::load_pairing(endpoint.as_deref())
+        let state = makingrest_remote::client::agent_state(endpoint.as_deref())
             .map_err(|e| e.to_string())?;
-        let Some(p) = pairing else {
-            return Ok(serde_json::json!({
-                "paired": false,
-                "reachable": false,
-                "status": "not_installed",
-                "failure": {
-                    "code": "AgentUnpaired",
-                    "message": "no paired agent is stored on this harness",
-                    "fix": "copy the agent to the game PC, run it, then pair with its host:port",
-                },
-            }));
-        };
-        Ok(
-            match makingrest_remote::client::probe_paired(endpoint.as_deref()) {
-                Ok(hello) => {
-                    let stale = hello.version != env!("CARGO_PKG_VERSION");
-                    serde_json::json!({
-                        "paired": true,
-                        "reachable": true,
-                        "status": if stale { "stale" } else { "paired" },
-                        "endpoint": p.endpoint,
-                        "device_id": p.device_id,
-                        "agent_version": hello.version,
-                        "protocol": hello.protocol,
-                        "stale": stale,
-                    })
-                }
-                Err(e) => serde_json::json!({
-                    "paired": true,
-                    "reachable": false,
-                    "status": if e.code == "AgentStale" { "stale" } else if e.code == "AgentTlsPinMismatch" { "pin_mismatch" } else { "unreachable" },
-                    "endpoint": p.endpoint,
-                    "device_id": p.device_id,
-                    "failure": e,
-                    "fix": e.fix,
-                }),
-            },
-        )
+        Ok(agent_status_json(state, |agent| {
+            let attempts = agent_pairing();
+            let attempt = attempts.get(&agent.endpoint)?;
+            attempt.live_code(agent).map(str::to_string)
+        }))
     })
     .await
+}
+
+/// The DMA panel's view of `state`. `live_code` gives the code of a pairing this app has
+/// started with an agent that still waits, so the panel can show it again.
+fn agent_status_json(
+    state: AgentState,
+    live_code: impl Fn(&UnpairedAgent) -> Option<String>,
+) -> Value {
+    match state {
+        AgentState::NotPaired(None) => serde_json::json!({
+            "paired": false,
+            "reachable": false,
+            "status": "not_installed",
+            "failure": {
+                "code": "AgentUnpaired",
+                "message": "no paired agent is stored on this harness",
+                "fix": "copy the agent to the game PC, run it, then pair with its host:port",
+            },
+        }),
+        AgentState::NotPaired(Some(e)) => serde_json::json!({
+            "paired": false,
+            "reachable": false,
+            "status": "unreachable",
+            "fix": e.fix,
+            "failure": e,
+        }),
+        AgentState::AwaitingPairing(agent) => serde_json::json!({
+            "paired": false,
+            "reachable": true,
+            "status": "awaiting_pairing",
+            "pair_code": live_code(&agent),
+            "identity_changed": agent.identity_changed,
+            "endpoint": agent.endpoint,
+            "agent_version": agent.agent_version,
+        }),
+        AgentState::Paired(p, hello) => {
+            let stale = hello.version != env!("CARGO_PKG_VERSION");
+            serde_json::json!({
+                "paired": true,
+                "reachable": true,
+                "status": if stale { "stale" } else { "paired" },
+                "endpoint": p.endpoint,
+                "device_id": p.device_id,
+                "agent_version": hello.version,
+                "protocol": hello.protocol,
+                "stale": stale,
+            })
+        }
+        AgentState::Unreachable(p, e) => serde_json::json!({
+            "paired": true,
+            "reachable": false,
+            "status": match e.code.as_str() {
+                "AgentStale" => "stale",
+                "AgentTlsPinMismatch" => "pin_mismatch",
+                _ => "unreachable",
+            },
+            "endpoint": p.endpoint,
+            "device_id": p.device_id,
+            "fix": e.fix,
+            "failure": e,
+        }),
+    }
 }
 
 /// Copies `payload\bin\makingrest-agent.exe` to a folder/drive for the game PC.
@@ -1088,11 +1125,7 @@ async fn agent_pair_start(state: State<'_, AppState>, endpoint: String) -> Resul
             "endpoint": attempt.endpoint,
             "agent_version": attempt.challenge.agent_version,
         });
-        AGENT_PAIRING
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(attempt.endpoint.clone(), attempt);
+        agent_pairing().insert(attempt.endpoint.clone(), Arc::new(attempt));
         Ok(value)
     })
     .await
@@ -1104,16 +1137,20 @@ async fn agent_pair_confirm(state: State<'_, AppState>, endpoint: String) -> Res
     wbcore_home(&state);
     blocking(move || {
         let key = makingrest_remote::client::normalize_endpoint(&endpoint);
-        let attempt = AGENT_PAIRING
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key)
+        // The attempt stays listed while the game PC confirms, so its code can still be shown.
+        let attempt = agent_pairing()
+            .get(&key)
+            .cloned()
             .ok_or_else(|| "Start pairing first.".to_string())?;
-        attempt
+        let paired = attempt
             .wait_until_paired(Duration::from_secs(120))
-            .map_err(|e| e.to_string())?;
-        let pairing = attempt.save().map_err(|e| e.to_string())?;
+            .and_then(|_| attempt.save());
+        let mut attempts = agent_pairing();
+        if attempts.get(&key).is_some_and(|a| Arc::ptr_eq(a, &attempt)) {
+            attempts.remove(&key);
+        }
+        drop(attempts);
+        let pairing = paired.map_err(|e| e.to_string())?;
         Ok(serde_json::json!({
             "paired": true,
             "device_id": pairing.device_id,
@@ -1349,6 +1386,29 @@ fn memory_target(_view: &tauri::WebviewWindow, _low: bool) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_waiting_dma_helper_is_reported_with_the_code_already_started() {
+        let agent = UnpairedAgent {
+            endpoint: "192.168.1.20:43655".into(),
+            agent_version: "2.0.3".into(),
+            server_fingerprint: "ab".into(),
+            identity_changed: false,
+        };
+        let waiting = |code: Option<&str>| {
+            let state = AgentState::AwaitingPairing(agent.clone());
+            agent_status_json(state, |_| code.map(str::to_string))
+        };
+        let shown = waiting(Some("123456"));
+        assert_eq!(shown["status"], "awaiting_pairing");
+        assert_eq!(shown["reachable"], true);
+        assert_eq!(shown["paired"], false);
+        assert_eq!(shown["endpoint"], "192.168.1.20:43655");
+        assert_eq!(shown["pair_code"], "123456");
+        assert!(waiting(None)["pair_code"].is_null());
+        let none = agent_status_json(AgentState::NotPaired(None), |_| None);
+        assert_eq!(none["status"], "not_installed");
+    }
 
     #[test]
     fn only_the_end_of_a_long_output_is_read() {

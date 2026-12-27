@@ -73,6 +73,16 @@ impl Fixture {
         }
     }
 
+    /// `drive` with nobody on the agent side to press Confirm.
+    fn drive_unconfirmed<F, T>(&mut self, client: F) -> (T, Option<String>)
+    where
+        F: FnOnce(String) -> Result<T, String> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.agent_confirmed = true; // `drive` confirms once
+        self.drive(client)
+    }
+
     /// Runs `client` on a thread while this thread serves connections. The agent-side
     /// Confirm is pressed as soon as the code is displayed (the normal installer action).
     fn drive<F, T>(&mut self, client: F) -> (T, Option<String>)
@@ -450,4 +460,103 @@ fn the_agent_binary_serves_over_loopback_and_pairs() {
     assert!(std::path::Path::new(&pairing_path).exists());
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// The state of the agent at `endpoint`, which must be waiting to be paired.
+fn waiting(endpoint: &str) -> Result<client::UnpairedAgent, String> {
+    match client::agent_state(Some(endpoint)).map_err(|e| e.to_string())? {
+        client::AgentState::AwaitingPairing(agent) => Ok(agent),
+        other => Err(format!("not waiting to be paired: {other:?}")),
+    }
+}
+
+#[test]
+fn a_listening_unpaired_agent_is_reported_and_its_code_can_be_shown_again() {
+    let _env = ENV_LOCK.lock().unwrap();
+    let mut fixture = Fixture::start(true, "9.9.9");
+    let (first, _) = fixture.drive(|endpoint| waiting(&endpoint));
+    assert_eq!(first.endpoint, fixture.endpoint);
+    assert_eq!(first.agent_version, "9.9.9");
+    assert!(!first.identity_changed);
+    // Looking never starts pairing.
+    assert_eq!(fixture.server.pairing_code(), None);
+
+    let (attempt, _) =
+        fixture.drive(|endpoint| client::pair_begin(&endpoint).map_err(|e| e.to_string()));
+    let (again, _) = fixture.drive(|endpoint| waiting(&endpoint));
+    assert_eq!(attempt.live_code(&again), Some(attempt.code.as_str()));
+    assert_eq!(fixture.server.pairing_code(), Some(attempt.code.clone()));
+    // An agent that restarted has a new certificate, so the old code is not offered for it.
+    let restarted = client::UnpairedAgent {
+        server_fingerprint: "other".into(),
+        ..again
+    };
+    assert_eq!(attempt.live_code(&restarted), None);
+}
+
+#[test]
+fn a_reinstalled_agent_is_reported_as_waiting_with_a_changed_identity() {
+    let _env = ENV_LOCK.lock().unwrap();
+    let mut fixture = Fixture::start(true, env!("CARGO_PKG_VERSION"));
+    let (agent, _) = fixture.drive(|endpoint| {
+        let (mut stored, _) = client::pair_now(&endpoint).map_err(|e| e.to_string())?;
+        assert!(matches!(
+            client::agent_state(Some(&endpoint)),
+            Ok(client::AgentState::Paired(..))
+        ));
+        client::unpair(Some(&endpoint)).map_err(|e| e.to_string())?;
+        // What is left after a reinstall: this side still has the old certificate.
+        stored.server_fingerprint = "0".repeat(64);
+        makingrest_remote::pin_store::save_harness_pairing(&stored).map_err(|e| e.to_string())?;
+        waiting(&endpoint)
+    });
+    assert!(agent.identity_changed);
+}
+
+#[test]
+fn a_serving_agent_shows_its_code_and_pairs_only_after_a_person_confirms_it() {
+    let _env = ENV_LOCK.lock().unwrap();
+    let mut fixture = Fixture::start(true, env!("CARGO_PKG_VERSION"));
+    let config = AgentServerConfig {
+        bind: BindMode::Loopback,
+        port: 0,
+        auto_confirm: false, // `--serve` without `--yes`
+        staging_root: fixture.staging.clone(),
+        pairing_path: fixture.staging.join("serve-pairing.json"),
+        log_path: fixture.staging.join("serve.log"),
+        agent_version: env!("CARGO_PKG_VERSION").into(),
+        identity: TlsIdentity::generate("makingrest-agent").unwrap(),
+        pair_timeout_ms: 120_000,
+    };
+    let (server, addr) = AgentServer::bind(config, Box::new(FakeDesktop::new(Vec::new()))).unwrap();
+    fixture.server = server;
+    fixture.endpoint = format!("127.0.0.1:{}", addr.port());
+    let mut prompt = makingrest_remote::installer_ui::PairingPrompt::default();
+    let begin = |endpoint: String| client::pair_begin(&endpoint).map_err(|e| e.to_string());
+
+    // Enter before there is a code confirms nothing.
+    assert!(prompt.tick(&mut fixture.server, true).is_empty());
+    let (old, _) = fixture.drive_unconfirmed(begin);
+    let lines = prompt.tick(&mut fixture.server, false);
+    assert_eq!(lines[0], format!("pair-code {}", old.code));
+
+    // A new attempt replaces the code. Enter was meant for the old one, so it is not used.
+    let (attempt, _) = fixture.drive_unconfirmed(begin);
+    let lines = prompt.tick(&mut fixture.server, true);
+    assert_eq!(lines[0], format!("pair-code {}", attempt.code));
+    let (attempt, _) = fixture.drive_unconfirmed(move |_| {
+        let early = attempt.wait_until_paired(Duration::from_millis(300));
+        assert!(early.is_err(), "paired without a person on the game PC");
+        Ok(attempt)
+    });
+    assert!(!fixture.server.is_paired());
+
+    prompt.tick(&mut fixture.server, true);
+    fixture.drive_unconfirmed(move |_| {
+        attempt
+            .wait_until_paired(Duration::from_secs(5))
+            .map_err(|e| e.to_string())
+    });
+    assert!(fixture.server.is_paired());
+    assert_eq!(prompt.tick(&mut fixture.server, false), ["paired"]);
 }

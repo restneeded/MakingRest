@@ -412,9 +412,18 @@ pub struct PairingAttempt {
     pub identity: TlsIdentity,
     pub challenge: PairChallenge,
     pub code: String,
+    started: Instant,
 }
 
 impl PairingAttempt {
+    /// The code, while it can still pair with `agent`: it has not expired, and the agent is
+    /// the same one (an agent that restarted has a new certificate and no challenge).
+    pub fn live_code(&self, agent: &UnpairedAgent) -> Option<&str> {
+        let live = self.started.elapsed() < Duration::from_millis(crate::pairing::PAIR_TIMEOUT_MS)
+            && self.challenge.server_cert_fp == agent.server_fingerprint;
+        live.then_some(self.code.as_str())
+    }
+
     pub fn device_id(&self) -> &str {
         &self.challenge.device_id
     }
@@ -528,7 +537,76 @@ pub fn pair_begin(endpoint: &str) -> WbResult<PairingAttempt> {
         identity,
         challenge,
         code,
+        started: Instant::now(),
     })
+}
+
+/// An agent that answers but is paired with no harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnpairedAgent {
+    pub endpoint: String,
+    pub agent_version: String,
+    pub server_fingerprint: String,
+    /// This endpoint was paired before, with another certificate. Either the agent was
+    /// reinstalled or something else answers there, so only a person may start pairing.
+    pub identity_changed: bool,
+}
+
+/// What the harness knows about the agent at an endpoint.
+#[derive(Debug, Clone)]
+pub enum AgentState {
+    /// No pairing is stored. The failure says why the endpoint did not answer, if one was given.
+    NotPaired(Option<TypedFailure>),
+    /// The agent is listening and waits for a harness to start pairing.
+    AwaitingPairing(UnpairedAgent),
+    Paired(HarnessPairing, Hello),
+    Unreachable(HarnessPairing, TypedFailure),
+}
+
+/// Checks the stored pairing against the agent, and asks an agent this harness has no
+/// usable pairing for whether it is waiting to be paired. Never starts pairing.
+pub fn agent_state(endpoint: Option<&str>) -> WbResult<AgentState> {
+    let Some(pairing) = load_pairing(endpoint)? else {
+        let Some(endpoint) = endpoint else {
+            return Ok(AgentState::NotPaired(None));
+        };
+        return Ok(match probe_unpaired(endpoint) {
+            Ok(Some(agent)) => AgentState::AwaitingPairing(agent),
+            Ok(None) => AgentState::NotPaired(None),
+            Err(e) => AgentState::NotPaired(Some(e)),
+        });
+    };
+    let failure = match probe_paired(endpoint) {
+        Ok(hello) => return Ok(AgentState::Paired(pairing, hello)),
+        Err(e) => e,
+    };
+    if matches!(
+        failure.code.as_str(),
+        "AgentUnpaired" | "AgentTlsPinMismatch"
+    ) {
+        let ep = endpoint.unwrap_or(&pairing.endpoint);
+        if let Ok(Some(mut agent)) = probe_unpaired(ep) {
+            agent.identity_changed = agent.endpoint == pairing.endpoint
+                && agent.server_fingerprint != pairing.server_fingerprint;
+            return Ok(AgentState::AwaitingPairing(agent));
+        }
+    }
+    Ok(AgentState::Unreachable(pairing, failure))
+}
+
+/// Handshakes without a pairing. `None` means the agent is paired already.
+fn probe_unpaired(endpoint: &str) -> WbResult<Option<UnpairedAgent>> {
+    let endpoint = normalize_endpoint(endpoint);
+    let identity = TlsIdentity::generate("makingrest-harness")?;
+    let (_, hello, peer) = one_shot(&endpoint, &identity, None, Op::Ping)?;
+    Ok(
+        (hello.role == "agent" && hello.device_id.is_none()).then_some(UnpairedAgent {
+            endpoint,
+            agent_version: hello.version,
+            server_fingerprint: peer.fingerprint,
+            identity_changed: false,
+        }),
+    )
 }
 
 /// Begins pairing, confirms the code immediately, and waits for the agent side to
@@ -602,19 +680,22 @@ pub fn probe_paired(endpoint: Option<&str>) -> WbResult<Hello> {
             "connect to the MakingRest agent, not another service",
         ));
     }
-    if let Some(device) = &hello.device_id
-        && device != &pairing.device_id
-    {
-        return Err(TypedFailure::new(
+    match &hello.device_id {
+        Some(device) if device != &pairing.device_id => Err(TypedFailure::new(
             "PairedToOtherHarness",
             format!(
                 "agent is paired to device {device}, but this harness is {}",
                 pairing.device_id
             ),
             "unpair and pair again from this harness",
-        ));
+        )),
+        None => Err(TypedFailure::new(
+            "AgentUnpaired",
+            "the agent reports no pairing",
+            "pair again from the harness",
+        )),
+        Some(_) => Ok(hello),
     }
-    Ok(hello)
 }
 
 fn map_connect_error(endpoint: &str, e: TypedFailure) -> TypedFailure {
