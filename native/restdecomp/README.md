@@ -139,7 +139,13 @@ that are used as two different values are no fields. Offsets of those are in byt
 In 32-bit x86 code this is only so for what a `thiscall` function gets in `ecx`, as in `int __thiscall sub_1040(N::C* param_1, int param_2)`.
 Fields have C types there: `// int N::C::field_8;`. Other parameters have no class there. A virtual call has its target there too, as in
 `/* N::C::vftable[1] */ sub_1140((void*)param_1, param_2)`, when the function stored the vtable through a pointer parameter on every path to
-the call, with no other call and no store in between that can change it. Other virtual calls there are calls through a loaded pointer.
+the call, with no other call and no store in between that can change it.
+
+A `thiscall` function there that is in the vtable of one class only is a method of that class, so what it gets in `ecx` has that class too, if it
+reads or writes through it. A parameter, or a pointer loaded at a fixed offset from one, has the class of such a method that got it in `ecx` on every
+path before, and so has the object of the method itself. Virtual calls through these have the target of that class, until a loop starts or a store
+replaces the pointer or vtable. The object can be of a derived class that overrides the method, which this does not show. If the address of the
+method is anywhere else in the data, or methods of two classes get the object, there is no class. Other virtual calls there are calls through a loaded pointer.
 
 Only parameters have pointer types. Only those to a class have fields, and variables do not get the types of prototypes. The
 arguments of other calls come from what the callee reads; for unknown imports and calls through a

@@ -4956,7 +4956,7 @@ test "a virtual call in a 32-bit x86 file has a target when the function gave th
     let want: str = """
         int Max(int* param_1, int param_2) {
             *param_1 = 268445344;
-            int call_1 = /* game::Player::vftable[1] */ sub_1060((void*)param_1, param_2);
+            int call_1 = /* game::Player::vftable[1] */ sub_1060((game::Player*)param_1, param_2);
             return call_1;
         }
         """
@@ -4965,7 +4965,7 @@ test "a virtual call in a 32-bit x86 file has a target when the function gave th
     assert f.calls == [Call { from_rva: 0x1010, to_rva: 0x1060, name: "sub_1060", is_import: false }]
     // mov eax, [esp + 8]; mov dword ptr [eax], 5; and then the same, where the method takes that pointer as an integer
     assert image_c_x86(virtual_x86("8b442408 c70005000000 8b4c2404 c701a0260010 8b01 ff742408 ff5004 c3", HIT_X86))?
-        == "int Max(int* param_1, int* param_2) {\n    *param_2 = 5;\n    *param_1 = 268445344;\n    int call_1 = /* game::Player::vftable[1] */ sub_1060((void*)param_1, (int)param_2);\n    return call_1;\n}\n"
+        == "int Max(int* param_1, int* param_2) {\n    *param_2 = 5;\n    *param_1 = 268445344;\n    int call_1 = /* game::Player::vftable[1] */ sub_1060((game::Player*)param_1, (int)param_2);\n    return call_1;\n}\n"
 }
 
 test "a virtual call in a 32-bit x86 file of a method with a name has that name and its mixed arguments" {
@@ -4984,13 +4984,13 @@ test "a virtual call in a 32-bit x86 file of a method with a name has that name 
     let want: str = """
         int Max(int* param_1, double param_2, int param_3) {
             *param_1 = 268445344;
-            int call_1 = /* game::Player::vftable[1] */ Hit((void*)param_1, param_2, param_3);
+            int call_1 = /* game::Player::vftable[1] */ Hit((game::Player*)param_1, param_2, param_3);
             return call_1;
         }
         """
     assert f.pseudo_c.trim() == want.trim()
     assert f.callees == [0x1060] && f.callee_names == ["Hit"]
-    assert analyze_x86(whole, 0x1060, 0)?.pseudo_c.contains("int __thiscall Hit(void* param_1, double param_2, int param_3) {")
+    assert analyze_x86(whole, 0x1060, 0)?.pseudo_c.contains("int __thiscall Hit(game::Player* param_1, double param_2, int param_3) {")
 }
 
 test "a virtual call in a 32-bit x86 file has a target only when every path to it leaves the same vtable" {
@@ -5044,6 +5044,86 @@ test "a virtual call in a 32-bit x86 file has no target when its vtable or entry
         assert c.contains("(__thiscall *)") && !c.contains("sub_") && !c.contains("vftable")
     }
 }
+
+/// `virtual_x86` with another method in the first entry, at 0x1040: mov eax, [ecx + 8]; ret
+priv fn known_x86(code: str, hit: str) -> Vec<u8> {
+    let image: Vec<u8> = virtual_x86(code, hit)
+    put(mut image, 0x1040, bytes_of("8b4108 c3"))
+    image
+}
+
+test "a virtual call in a 32-bit x86 file has a target when the class of the parameter is known" {
+    // mov ecx, [esp + 4]; call 0x1040; mov ecx, [esp + 4]; mov eax, [ecx]; push [esp + 8]; call [eax + 4]; ret
+    let image = known_x86("8b4c2404 e837000000 8b4c2404 8b01 ff742408 ff5004 c3", HIT_X86)
+    let whole = Image { bytes: image.view_of(), pe: open_code(image)?, names: names_of(exports(image, open_code(image)?), []) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    let want: str = """
+        int Max(int* param_1, int param_2) {
+            int call_1 = sub_1040((game::Player*)param_1);
+            int call_2 = /* game::Player::vftable[1] */ sub_1060((game::Player*)param_1, param_2);
+            return call_2;
+        }
+        """
+    assert f.pseudo_c.trim() == want.trim()
+    assert f.callees == [0x1040, 0x1060]
+    let method: str = """
+        // int game::Player::field_8;
+        int __thiscall sub_1040(game::Player* param_1) {
+            int var_1;
+
+            var_1 = param_1->field_8;
+            return var_1;
+        }
+        """
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c.trim() == method.trim()
+    // The object of a method itself, with the pointer in a register: mov eax, [ecx]; mov edx, [eax]; call edx; add eax, [esp + 4]; ret 4
+    let own = known_x86("8b4c2404 ff742408 e853000000 c3", "8b01 8b10 ffd2 03442404 c20400")
+    let other = Image { bytes: own.view_of(), pe: open_code(own)?, names: names_of([], []) }
+    let c: str = analyze_x86(other, 0x1060, 0)?.pseudo_c.clone()
+    assert c.contains("int __thiscall sub_1060(game::Player* param_1, int param_2) {")
+    assert c.contains("/* game::Player::vftable[0] */ sub_1040((game::Player*)param_1)")
+}
+
+test "a virtual call in a 32-bit x86 file has a target when the class of a loaded field is known" {
+    // mov eax, [esp + 4]; mov ecx, [eax + 8]; call 0x1040; mov eax, [esp + 4]; mov ecx, [eax + 8]; mov eax, [ecx]; push [esp + 8]; call [eax + 4]; ret
+    let c: str = image_c_x86(known_x86("8b442404 8b4808 e834000000 8b442404 8b4808 8b01 ff742408 ff5004 c3", HIT_X86))?
+    assert c.contains(" = sub_1040((game::Player*)var_1);")
+    assert c.contains(" = /* game::Player::vftable[1] */ sub_1060((game::Player*)var_2, param_2);")
+    assert !c.contains("(__thiscall *)")
+    // The same for the field at 12 in the second part, which no method got, and then inc eax. Without a target that call is refused.
+    let other: Vec<u8> = known_x86("8b442404 8b4808 e834000000 8b442404 8b480c 8b01 ff742408 ff5004 40 c3", HIT_X86)
+    assert ran(other, ["function", "0x1000"]).contains("an indirect call of a loaded pointer that can have arguments")
+}
+
+test "a virtual call in a 32-bit x86 file has no target when a method is shared or methods of two classes get the object" {
+    // mov ecx, [esp + 4]; call 0x1040; then `path`; mov ecx, [esp + 4]; mov eax, [ecx]; push [esp + 8]; call [eax + 4]; inc eax; ret
+    let start = "8b4c2404 e837000000"
+    let end = "8b4c2404 8b01 ff742408 ff5004 40 c3"
+    // The path, a word in the data, and whether the class of the method at 0x1040 is known.
+    let cases: [(str, u64, u32, bool); 5] = [
+        // Another class has the method too, or something without a name has its address.
+        ("", 0x27A0, 0x1000_1040, false), ("", 0x2690, 0x1000_1040, false),
+        // mov ecx, [esp + 4]; call 0x1080, a method of another class
+        ("8b4c2404 e86e000000", 0x27A0, 0x1000_1080, true),
+        // mov ecx, [esp + 4]; mov dword ptr [ecx], 5
+        ("8b4c2404 c70105000000", 0x27A0, 0x1000_1080, true),
+        // The other class has another method, which says nothing about this one.
+        ("", 0x27A0, 0x1000_1080, true),
+    ]
+    for k in 0..cases.len() {
+        let (path, at, word, known) = cases[k]
+        let image = known_x86("$start $path $end", HIT_X86)
+        put(mut image, 0x1080, bytes_of("8b410c c3"))
+        put_class_x86(mut image, 0x2700, 0, ".?AVEnemy@game@@")
+        put_words(mut image, 0x27A0, [0x1000_1080])
+        put_words(mut image, at, [word])
+        let c: str = image_c_x86(image)?
+        assert c.contains("sub_1040((game::Player*)param_1)") == known
+        assert c.contains("/* game::Player::vftable[1] */ sub_1060(") == (k == 4)
+        assert c.contains("(__thiscall *)") == (k != 4)
+    }
+}
+
 /// `Max`, which calls a function at 0x1040 that stores two vtables of `game::Player` in an object, and their RTTI.
 priv fn with_player_x86() -> Vec<u8> {
     // call 0x1040; ret

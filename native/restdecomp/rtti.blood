@@ -63,6 +63,12 @@ pub fn vtable_class(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str
 
 /// The entry of a vtable that `slot` is, as `N::C::vftable[2]`. All before it have to be methods too.
 pub fn method_name(bytes: [u8], pe: view binfmt.PeFile, slot: u64) -> Option<str> {
+    let (_, name): (u64, str) = method_entry(bytes, pe, slot)?
+    .Some(name)
+}
+
+/// `method_name`, after the RVA of the vtable.
+priv fn method_entry(bytes: [u8], pe: view binfmt.PeFile, slot: u64) -> Option<(u64, str)> {
     let base: u64 = pe.header.image_base
     let x86: bool = is_x86(pe)
     let size: u64 = if x86 { 4 } else { 8 }
@@ -71,7 +77,7 @@ pub fn method_name(bytes: [u8], pe: view binfmt.PeFile, slot: u64) -> Option<str
         let at: u64 = slot - n * size
         let to: u64 = if x86 { u32_at(bytes, pe, at)? } else { u64_at(bytes, pe, at)? }
         if to <= base || !is_code(pe, to - base) { return .None }
-        if vtable_name(bytes, pe, at) is .Some(table) { return .Some("$table[$n]") }
+        if vtable_name(bytes, pe, at) is .Some(table) { return .Some((at, "$table[$n]")) }
     }
     .None
 }
@@ -88,6 +94,26 @@ priv fn is_method_x86(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> bool {
         }
     }
     false
+}
+
+/// The RVA of the one vtable that has the method at `rva` in a 32-bit x86 file, when objects of its class start with it. None when the address is also
+/// anywhere else in the data: a class that shares or inherits the method can have it there.
+priv fn method_table_x86(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<u64> {
+    let address: u64 = pe.header.image_base + rva
+    let found: u64 = 0
+    for s in pe.sections {
+        if s.executable() { continue }
+        let .Some(data) = binfmt.span(bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        for k in 0..data.len() / 4 {
+            if (binfmt.u32_le(data, k * 4) ?? break).to_u64() != address { continue }
+            let (table, _): (u64, str) = method_entry(bytes, pe, s.virtual_address.to_u64() + k * 4)?
+            if found != 0 && found != table { return .None }
+            found = table
+        }
+    }
+    if found == 0 { return .None }
+    let _ = vtable_class(bytes, pe, found)?
+    .Some(found)
 }
 
 /// The name in a type descriptor: `.?AVC@N@@` is the class `N::C`, and `.?AU` starts a struct.

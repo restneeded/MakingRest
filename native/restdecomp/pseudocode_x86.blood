@@ -360,6 +360,7 @@ priv struct PathState {
     xmm: Vec<u64>
     cleared: Vec<i64>
     tabled: Vec<TableStore>
+    known: Vec<(str, u64)>
 }
 
 /// What a `break` of a loop leaves, and the number of the `if` in `said` that has it.
@@ -496,6 +497,13 @@ priv struct Machine {
     cleared: Vec<i64>
     /// The addresses that are still where the code stored them, on every path. A call loses them, and so does any store that can reach them.
     tabled: Vec<TableStore> = []
+    /// The objects that methods got in `ecx` on every path, each as the number of the parameter or the `place` of the loaded pointer, and that method.
+    /// The class of the method is the one of the object. Unlike `tabled`, a call does not lose them.
+    known: Vec<(str, u64)> = []
+    /// Where this function starts when it is a thiscall one, or 0.
+    own: u64 = 0
+    /// By method, what `method_table_x86` found, or 0.
+    homes: Map<u64, u64> = Map.new()
     /// The entry of a vtable, as `N::C::vftable[1]`, that the call which is being read goes through, or nothing.
     method: str = ""
     exprs: Vec<Expr>
@@ -567,8 +575,10 @@ priv struct Machine {
     sums: Map<u64, u64>
     /// What the function returns a pointer to, once all of it was read.
     gives_to: Option<Pointee>
-    /// The one class whose vtable a thiscall function stores right where `ecx` points, or nothing.
+    /// The one class whose vtable a thiscall function stores right where `ecx` points, or whose method it is, or nothing.
     class: str = ""
+    /// Whether only the vtable that the function is in tells that class.
+    inherent: bool = false
     /// How many branches and calls this is in.
     nest: u64
     /// How many loops this is in.
@@ -1582,6 +1592,7 @@ priv fn Machine.load_integer(mut m: Machine, at: Mem, kind: str) -> Option<Held>
 /// Writes `held` to the integer of 4 or fewer bytes that `place_at` names, or to half of one of 8 bytes, if it names one. `join_stores` makes one
 /// statement of both halves.
 priv fn Machine.store_integer(mut m: Machine, at: Mem, held: Held) -> bool fails { BadImage } {
+    if at.base != NO_REG && at.index == NO_REG { m.forget_object(m.object(m.regs[at.base.to_u64()]), fit(at.disp, 4)) }
     if m.half_element(at, "")? is .Some((n, place, high)) {
         // Anything else than a number is refused here.
         let _ = m.c(held, BITS)?
@@ -1789,8 +1800,11 @@ priv fn Machine.clear_both(mut m: Machine, other: Vec<i64>) {
     m.cleared = move kept
 }
 
-/// Keeps only what is in `tabled` and also in `other`, from another path.
-priv fn Machine.table_both(mut m: Machine, other: Vec<TableStore>) {
+/// Keeps only what is in `tabled` and also in `other`, from another path, and so for `known` and `also`.
+priv fn Machine.table_both(mut m: Machine, other: Vec<TableStore>, also: Vec<(str, u64)>) {
+    let same: Vec<(str, u64)> = []
+    for one in m.known { if also.contains(one) { same.push(one.clone()) } }
+    m.known = move same
     let kept: Vec<TableStore> = []
     for t in m.tabled { if other.contains(t) { kept.push(t) } }
     m.tabled = move kept
@@ -1801,10 +1815,85 @@ priv fn Machine.table_store(mut m: Machine, to: Access) {
     let kept: Vec<TableStore> = []
     let end: i64 = to.offset + to.size.to_i64()
     if to.n != NONE {
+        m.forget_object("${to.n}", to.offset)
         for t in m.tabled { if t.n == to.n && (t.offset >= end || t.offset + 4 <= to.offset) { kept.push(t) } }
         if to.size == 4 { if to.held is .Number(table) { kept.push(TableStore { n: to.n, offset: to.offset, table }) } }
     }
     m.tabled = move kept
+}
+
+/// The object that `held` points to, as `known` has it, or nothing.
+priv fn Machine.object(m: Machine, held: Held) -> str {
+    let n: u64 = m.whole_parameter(held)
+    if n != NONE { return "$n" }
+    let .Value(k) = held else { return "" }
+    if !m.exprs[k].loaded || m.exprs[k].place.starts_with("@") { return "" }
+    m.exprs[k].place.clone()
+}
+
+/// Drops from `known` what a store to `object` at `offset` can change: the pointer that was there and all that was loaded through it, and `object` itself
+/// when that is where its vtable is.
+priv fn Machine.forget_object(mut m: Machine, object: str, offset: i64) {
+    if object == "" { return }
+    let kept: Vec<(str, u64)> = []
+    for one in m.known {
+        if (offset == 0 && one.0 == object) || one.0 == "$object+$offset" || one.0.starts_with("$object+$offset+") { continue }
+        kept.push(one.clone())
+    }
+    m.known = move kept
+}
+
+/// The object whose vtable an indirect call through `o` loads its target from, and the offset in that.
+priv fn Machine.called_object(m: Machine, o: Operand) -> Option<(str, u64)> {
+    let table: str = ""
+    let offset: u64 = 0
+    match o {
+        .Reg { num, size: 4, .. } => {
+            let place: str = m.object(m.regs[num.to_u64()])
+            let end: u64 = place.len()
+            let unit: u64 = 1
+            while end > 0 {
+                let c: u8 = std.bytes.of_str(place)[end - 1]
+                if c < 0x30 || c > 0x39 || unit > 0x1_0000_0000 { break }
+                offset += (c - 0x30).to_u64() * unit
+                unit *= 10
+                end -= 1
+            }
+            if end == 0 || end == place.len() || std.bytes.of_str(place)[end - 1] != '+' { return .None }
+            table = place[..end - 1].clone()
+        },
+        .Mem(at) => {
+            if at.size != 4 || at.base_size != 4 || at.segment != 0 || at.base == NO_REG || at.index != NO_REG || fit(at.disp, 4) < 0 { return .None }
+            table = m.object(m.regs[at.base.to_u64()])
+            offset = fit(at.disp, 4).to_u64()
+        },
+        _ => {},
+    }
+    if !table.ends_with("+0") { return .None }
+    .Some((table[..table.len() - 2].clone(), offset))
+}
+
+/// What `method_table_x86` finds for the method at `rva`, or 0.
+priv fn Machine.method_home(mut m: Machine, image: view Image, rva: u64) -> u64 {
+    if m.homes.get_cloned(rva) is .Some(old) { return old }
+    let table: u64 = method_table_x86(image.bytes, image.pe, rva) ?? 0
+    m.homes.insert(rva, table)
+    table
+}
+
+/// The vtable of the class of `object`, when all the methods in `known` that tell one agree. The function itself counts more than those that it calls,
+/// which can be of a base class.
+priv fn Machine.object_table(mut m: Machine, image: view Image, object: str) -> Option<u64> {
+    let found: u64 = 0
+    for (one, rva) in m.known.clone() {
+        if one != object { continue }
+        let table: u64 = m.method_home(image, rva)
+        if table == 0 { continue }
+        if rva == m.own { return .Some(table) }
+        if found != 0 && found != table { return .None }
+        found = table
+    }
+    if found == 0 { .None } else { .Some(found) }
 }
 
 /// The address in `tabled` that an indirect call through `o` loads its target from, and the offset from it.
@@ -1826,11 +1915,21 @@ priv fn Machine.table_entry(m: Machine, at: Mem) -> Option<(u64, u64)> {
 }
 
 /// The method that a virtual call through `o` calls, and its entry as `N::C::vftable[1]`, when the function gave the object that vtable on every path to
-/// the call. None when it cannot be read, so that the call stays one of a loaded pointer.
-priv fn Machine.virtual_target(m: Machine, image: view Image, starts: [FunctionStart], o: Operand, mut seen: Map<u64, Option<Callee>>, depth: u64) -> Option<(u64, str)> {
-    let (address, offset): (u64, u64) = m.called_entry(o)?
-    if m.whole_parameter(m.regs[1]) == NONE { return .None }
+/// the call, or when `object_table` knows it. None when it cannot be read, so that the call stays one of a loaded pointer.
+priv fn Machine.virtual_target(mut m: Machine, image: view Image, starts: [FunctionStart], o: Operand, mut seen: Map<u64, Option<Callee>>, depth: u64) -> Option<(u64, str)> {
     let base: u64 = image.pe.header.image_base
+    let address: u64 = 0
+    let offset: u64 = 0
+    if m.called_entry(o) is .Some((table, at)) {
+        if m.whole_parameter(m.regs[1]) == NONE { return .None }
+        address = table
+        offset = at
+    } else {
+        let (object, at): (str, u64) = m.called_object(o)?
+        if m.object(m.regs[1]) != object { return .None }
+        address = base + m.object_table(image, object)?
+        offset = at
+    }
     if address < base || offset % 4 != 0 { return .None }
     let table: str = vtable_name(image.bytes, image.pe, address - base)?
     let slot: u64 = address - base + offset
@@ -4657,8 +4756,8 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
             given.push(m.exprs[value].text.clone())
             continue
         }
-        // The object is a pointer here too, and so can the others be. `result` replaces `(@i)`.
-        if method != "" && m.whole_parameter(held) != NONE {
+        // The object of a method is a pointer here too, and so can the others of a virtual call be. `result` replaces `(@i)`.
+        if (method != "" || (k == 0 && callee.in_registers == 1 && !callee.casts[k].starts_with("@"))) && m.whole_parameter(held) != NONE {
             given.push("(${if callee.casts[k] == "" { "@i" } else { callee.casts[k].clone() }})@${m.c(held, BITS)?}")
             continue
         }
@@ -4681,6 +4780,10 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
     m.carry = .None
     m.status = .None
     m.xmm = Vec.filled(8, NONE)
+    if callee.in_registers == 1 && !made.is_import && made.to_rva != NONE {
+        let object: str = m.object(m.regs[1])
+        if object != "" && !m.known.contains((object.clone(), made.to_rva)) { m.known.push((object, made.to_rva)) }
+    }
     m.regs[1] = .Lost
     m.regs[EDX] = .Lost
     if !callee.returns {
@@ -5477,7 +5580,7 @@ priv fn Machine.merge(mut m: Machine, other: PathState, mut one: Vec<u64>, mut t
         m.xmm[r] = m.join_scalar(x, y, mut joined, mut one, mut two)
     }
     m.clear_both(other.cleared)
-    m.table_both(other.tabled)
+    m.table_both(other.tabled, other.known)
     if m.flags != other.flags { m.flags = .Other }
 }
 
@@ -5832,6 +5935,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
         m.cleared = cleared.clone()
         // An earlier round can have changed them.
         m.tabled = []
+        m.known = []
         let round: Vec<Held> = []
         let names: Vec<u64> = []
         for k in 0..before.len() {
@@ -5894,12 +5998,12 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
         // Whether the branch is taken to leave the loop.
         let leaves: bool = p.g.succs[left][0] == p.exit[head]
         let text: str = ""
-        let after: PathState = PathState { regs: [], slots: Map.new(), flags: .Other, top: real, xmm: [], cleared: [], tabled: [] }
+        let after: PathState = PathState { regs: [], slots: Map.new(), flags: .Other, top: real, xmm: [], cleared: [], tabled: [], known: [] }
         if first_test {
             if m.list.len() > 0 { fail m.refuse("a loop with a call or a pointer read before its comparison") }
             text = m.condition(jump, leaves)?
             if m.flags is .Wide { .. } | .Joint { m.flags = .Other }
-            after = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone(), tabled: m.tabled.clone() }
+            after = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone(), tabled: m.tabled.clone(), known: m.known.clone() }
             let into: u64 = if leaves { p.g.succs[left][1] } else { p.g.succs[left][0] }
             let _ = m.walk(image, starts, p, into, head, false, mut seen, depth)?
             ways = m.meet_rounds(calls)?
@@ -6017,7 +6121,7 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
             m.top = after.top
             m.xmm = after.xmm.clone()
             m.clear_both(after.cleared)
-            m.table_both(after.tabled)
+            m.table_both(after.tabled, after.known)
         } else {
             // The variables now have what the last round left.
             m.slots = Map.new()
@@ -6087,7 +6191,7 @@ priv fn Machine.meet_rounds(mut m: Machine, calls: u64) -> Vec<Vec<u64>> fails {
     let going: Vec<u64> = [0]
     for cut in m.resumed {
         let s: view PathState = cut.state
-        states.push(PathState { regs: s.regs.clone(), slots: s.slots.clone(), flags: .Other, top: s.top, xmm: s.xmm.clone(), cleared: s.cleared.clone(), tabled: s.tabled.clone() })
+        states.push(PathState { regs: s.regs.clone(), slots: s.slots.clone(), flags: .Other, top: s.top, xmm: s.xmm.clone(), cleared: s.cleared.clone(), tabled: s.tabled.clone(), known: s.known.clone() })
         going.push(lists.len())
         lists.push([])
     }
@@ -6194,7 +6298,7 @@ priv fn Machine.meet_breaks(mut m: Machine, top: i64, places: Vec<i64>, round: V
             if !alike { m.xmm[r] = NONE }
         }
         m.clear_both(cuts[c].state.cleared)
-        m.table_both(cuts[c].state.tabled)
+        m.table_both(cuts[c].state.tabled, cuts[c].state.known)
     }
     m.flags = .Other
     let after: Vec<u64> = std.mem.take(mut m.list)
@@ -6333,7 +6437,7 @@ priv fn switch_from(g: view Cfg, o: view Order, pairs: view Vec<Option<Pair>>, s
 
 /// The registers, the stack and so on as they are now.
 priv fn Machine.state(m: Machine) -> PathState {
-    PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone(), tabled: m.tabled.clone() }
+    PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone(), tabled: m.tabled.clone(), known: m.known.clone() }
 }
 
 /// Goes back to where `state` was.
@@ -6345,6 +6449,7 @@ priv fn Machine.back_to(mut m: Machine, state: view PathState) {
     m.xmm = state.xmm.clone()
     m.cleared = state.cleared.clone()
     m.tabled = state.tabled.clone()
+    m.known = state.known.clone()
 }
 
 /// By block, which of the cases that start with the blocks `goals` it is in, or `NONE`: the one whose first block every path to it goes through.
@@ -6518,7 +6623,7 @@ priv fn Machine.case_order(m: Machine, into: [u64]) -> Vec<(u64, bool)> fails { 
 /// `switch` that set the variables for what the two leave different. The case before it, whose statements are `list`, sets them at its end.
 priv fn Machine.fall(mut m: Machine, before: view PathState, mut first: Vec<u64>, mut list: Vec<u64>) fails { BadImage } {
     if m.regs[ESP] != before.regs[ESP] { fail m.refuse("a switch case that changes the stack pointer") }
-    let label: PathState = PathState { regs: before.regs.clone(), slots: before.slots.clone(), flags: .Other, top: before.top, xmm: before.xmm.clone(), cleared: before.cleared.clone(), tabled: before.tabled.clone() }
+    let label: PathState = PathState { regs: before.regs.clone(), slots: before.slots.clone(), flags: .Other, top: before.top, xmm: before.xmm.clone(), cleared: before.cleared.clone(), tabled: before.tabled.clone(), known: before.known.clone() }
     // A variable from an earlier case in the same row already has what the label has.
     for r in 0..8u64 {
         if m.starts_as(m.regs[r], label.regs[r], first)? { label.regs[r] = m.regs[r] }
@@ -6722,7 +6827,7 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
         if states.len() != 0 { if states[0].regs[ESP] != cut.state.regs[ESP] { fail m.refuse("a switch case that changes the stack pointer") } }
         going.push(lists.len())
         lists.push([])
-        states.push(PathState { regs: cut.state.regs.clone(), slots: cut.state.slots.clone(), flags: .Other, top: cut.state.top, xmm: cut.state.xmm.clone(), cleared: cut.state.cleared.clone(), tabled: cut.state.tabled.clone() })
+        states.push(PathState { regs: cut.state.regs.clone(), slots: cut.state.slots.clone(), flags: .Other, top: cut.state.top, xmm: cut.state.xmm.clone(), cleared: cut.state.cleared.clone(), tabled: cut.state.tabled.clone(), known: cut.state.known.clone() })
         homes.push(within[lists.len() - 1 - order.len()])
     }
     let alone: bool = true
@@ -6910,7 +7015,7 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
             m.said.push(Said { text: "break;" })
             let body: Vec<u64> = [m.said.len() - 1]
             m.say(Said { text, not, body })
-            let state: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone(), tabled: m.tabled.clone() }
+            let state: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone(), tabled: m.tabled.clone(), known: m.known.clone() }
             m.breaks.push(Cut { state, said: m.said.len() - 1 })
             at = if leaves { p.g.succs[at][1] } else { p.g.succs[at][0] }
             continue
@@ -6923,7 +7028,7 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
             let not: str = m.condition(p.jump(at), leaves)?
             if m.flags is .Wide { .. } | .Joint { m.flags = .Other }
             // What follows goes on with what was there before the `return`, which nothing goes on after.
-            let before: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone(), tabled: m.tabled.clone() }
+            let before: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone(), tabled: m.tabled.clone(), known: m.known.clone() }
             let above: Vec<u64> = std.mem.take(mut m.list)
             m.nest += 1
             if !m.walk(image, starts, p, p.ended[at], NONE, false, mut seen, depth)? { fail m.refuse("code that does not return") }
@@ -6938,6 +7043,7 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
             m.xmm = before.xmm.clone()
             m.cleared = before.cleared.clone()
             m.tabled = before.tabled.clone()
+            m.known = before.known.clone()
             at = next
             continue
         }
@@ -6953,13 +7059,13 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
         let not: str = m.condition(jump, false)?
         // Each way there has the flags of another half.
         if m.flags is .Wide { .. } | .Joint { m.flags = .Other }
-        let before: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone(), tabled: m.tabled.clone() }
+        let before: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone(), tabled: m.tabled.clone(), known: m.known.clone() }
         let above: Vec<u64> = std.mem.take(mut m.list)
         m.nest += 1
         let one_ends: bool = m.walk(image, starts, p, next, after, false, mut seen, depth)?
         m.nest -= 1
         let one: Vec<u64> = std.mem.take(mut m.list)
-        let first: PathState = PathState { regs: std.mem.take(mut m.regs), slots: std.mem.take(mut m.slots), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone(), tabled: m.tabled.clone() }
+        let first: PathState = PathState { regs: std.mem.take(mut m.regs), slots: std.mem.take(mut m.slots), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone(), tabled: m.tabled.clone(), known: m.known.clone() }
         m.regs = before.regs.clone()
         m.slots = before.slots.clone()
         m.flags = before.flags
@@ -6967,6 +7073,7 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
         m.xmm = before.xmm.clone()
         m.cleared = before.cleared.clone()
         m.tabled = before.tabled.clone()
+        m.known = before.known.clone()
         if one_ends {
             m.list = move above
             m.say(Said { text, not, body: one })
@@ -6986,6 +7093,7 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
             m.xmm = first.xmm.clone()
             m.cleared = first.cleared.clone()
             m.tabled = first.tabled.clone()
+            m.known = first.known.clone()
             m.say(Said { text: not, not: text, body: two })
             for k in one { m.list.push(k) }
         } else {
@@ -7420,7 +7528,8 @@ priv fn declares_result(line: str) -> bool {
     k < at && line[..k].ends_with(" call_")
 }
 
-/// Finds the class of the object that a thiscall function gets in `ecx`: the one whose vtable, and that of no other class, it stores right there.
+/// Finds the class of the object that a thiscall function gets in `ecx`: the one whose vtable, and that of no other class, it stores right there,
+/// or else the one whose vtable has the function, when no other has it.
 /// The stores of its vtables, also of those for a base at an offset, then have their names.
 priv fn Machine.find_class(mut m: Machine, image: view Image) {
     if m.in_registers != 1 { return }
@@ -7441,7 +7550,14 @@ priv fn Machine.find_class(mut m: Machine, image: view Image) {
         // As `c` writes it.
         stores.push((k, " = ${fit(v.to_i64(), 4)};", name))
     }
-    if class == "" { return }
+    if class == "" {
+        if m.own == 0 || m.pointees[0].parts.len() == 0 { return }
+        let table: u64 = m.method_home(image, m.own)
+        if table == 0 { return }
+        m.class = vtable_class(image.bytes, image.pe, table) ?? return
+        m.inherent = true
+        return
+    }
     for (k, end, name) in stores {
         let text: str = m.said[k].text.clone()
         if text.ends_with(end) { m.said[k].text = "${text[..text.len() - end.len()]} = &$name;" }
@@ -7452,18 +7568,22 @@ priv fn Machine.find_class(mut m: Machine, image: view Image) {
 /// `body` with the object in `ecx` as one of the class that `find_class` found, and a line with the type of each of its fields. As for x64 code, one that a
 /// loop moves has no class, and neither do elements at an index. A field is a number of up to 8 bytes after the vtable. `points` refused any that overlap.
 priv fn Machine.with_class(mut m: Machine, body: str) -> (str, str) {
-    if m.class == "" || m.pointees[0].stride != 0 || !std.text.contains(body, " = &${m.class}::vftable;") { return (body.clone(), "") }
+    if m.class == "" || m.pointees[0].stride != 0 { return (body.clone(), "") }
+    if !m.inherent && !std.text.contains(body, " = &${m.class}::vftable;") { return (body.clone(), "") }
     for k in 1..m.vars.len() + 1 {
         if m.vars[k - 1] == "*" && std.text.contains(body, "var_$k = (${m.type_of(k)})param_1;") { return (body.clone(), "") }
     }
     let start: str = ""
+    // A method need not use its vtable, but anything else there is not one.
+    let bare: bool = m.inherent
     let order: Vec<(i64, u64)> = []
     for k in 0..m.pointees[0].parts.len() {
         let part: view Part = m.pointees[0].parts[k]
+        if part.offset < 4 { bare = false }
         if part.offset == 0 && part.size == 4 { start = type_of_part(part.size, part.kind) }
         if part.offset >= 4 && part.size <= 8 { order.push((part.offset, k)) }
     }
-    if start == "" { return (body.clone(), "") }
+    if start == "" && !bare { return (body.clone(), "") }
     order.sort()
     let out: str = body.clone()
     let fields: str = ""
@@ -7940,6 +8060,10 @@ priv fn read_joined(image: view Image, starts: [FunctionStart], index: u64, span
             m.params.push("int")
             m.pointees.push(Pointee {})
             m.regs[n] = m.value("param_$n", ATOM)?
+        }
+        if in_registers == 1 {
+            m.own = span.start
+            m.known.push(("1", span.start))
         }
         m.plain = plain
         m.apart = apart
