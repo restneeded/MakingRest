@@ -138,6 +138,7 @@ For model keys, see [providers.md](providers.md#built-in-providers).
 | `GITHUB_TOKEN`, `GH_TOKEN` | GitHub. Without either, the `gh` login is used |
 | `MAKINGREST_POWERSHELL` | PowerShell program to run. Default: PowerShell 7 if installed |
 | `MAKINGREST_SHELL_HOST=0` | Start a new PowerShell for each command |
+| `MAKINGREST_GHIDRA_PROCESSES` | Most Ghidra processes at once. Default: one per core, from 2 to 4. Fewer run when memory is short |
 | `MAKINGREST_CONFIG` | Another config file |
 | `MAKINGREST_HOME` | Another state folder |
 

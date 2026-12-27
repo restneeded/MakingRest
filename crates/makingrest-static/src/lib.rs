@@ -5,6 +5,7 @@ pub mod clr;
 pub mod die;
 pub mod disasm;
 pub mod ghidra;
+mod jobs;
 pub mod pe;
 pub mod process;
 pub mod restdecomp;

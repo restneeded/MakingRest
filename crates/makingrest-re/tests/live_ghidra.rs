@@ -17,6 +17,17 @@ fn never() -> bool {
     false
 }
 
+/// Checks these at the same time, as most of each is a wait for Ghidra. How many of those run
+/// together is up to the limit in `makingrest-static`.
+fn at_once<T: Send>(items: impl IntoIterator<Item = T>, check: impl Fn(T) + Sync) {
+    let check = &check;
+    std::thread::scope(|scope| {
+        for item in items {
+            scope.spawn(move || check(item));
+        }
+    });
+}
+
 fn payload_tools() -> Option<(AnalysisTools, PathBuf)> {
     let payload = makingrest_payload::Payload::discover().ok()?;
     let mut tools = AnalysisTools::detect(None);
@@ -45,9 +56,12 @@ fn ghidra_cache_index_xrefs_and_decompile_reuse_one_project() {
         .unwrap_or_else(|| {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evals/re-toolpack/bin/game.dll")
         });
-    let cache = std::env::temp_dir().join("makingrest-live-ghidra-cache");
-    let _ = std::fs::remove_dir_all(&cache);
-    std::fs::create_dir_all(&cache).unwrap();
+    // Not a fixed folder, which another run of these tests would delete.
+    let dir = tempfile::Builder::new()
+        .prefix("makingrest-live-ghidra-")
+        .tempdir()
+        .unwrap();
+    let cache = dir.path().join("cache");
     let tool = tools.ghidra_tool().expect("ghidra tool");
     eprintln!("ghidra headless: {}", tool.headless.display());
     eprintln!("scripts: {}", tool.script_dir.display());
@@ -715,9 +729,9 @@ fn classes_get_typed_this_fields_and_resolved_virtual_calls() {
         eprintln!("no bundled Ghidra found; skipping");
         return;
     };
-    for build in &OBJECT_BUILDS {
+    at_once(&OBJECT_BUILDS, |build| {
         build.check(&tools, &payload);
-    }
+    });
 }
 
 /// Games on the Source engine describe the members of their classes and ask for interfaces by
@@ -729,7 +743,8 @@ fn source_engine_members_and_interfaces_get_their_names() {
         eprintln!("no bundled Ghidra found; skipping");
         return;
     };
-    for build in OBJECT_BUILDS.iter().filter(|b| b.file.starts_with("msvc")) {
+    let builds = OBJECT_BUILDS.iter().filter(|b| b.file.starts_with("msvc"));
+    at_once(builds, |build| {
         eprintln!("--- {} ---", build.file);
         let dir = tempfile::Builder::new()
             .prefix("makingrest-source-")
@@ -869,7 +884,7 @@ fn source_engine_members_and_interfaces_get_their_names() {
         // What this one is called depends on what runs.
         let either = code("ReadEither");
         assert!(!either.contains("cl_"), "{either}");
-    }
+    });
 }
 
 /// Games on Unreal Engine come without RTTI, but register their types from tables. Every layout
@@ -886,7 +901,8 @@ fn unreal_properties_functions_classes_and_enums_get_their_names() {
         file: "unreal.dll",
         ..OBJECT_BUILDS[1]
     };
-    for layout in ["-DUE_LAYOUT=1", "-DUE_LAYOUT=2", "-DUE_LAYOUT=3"] {
+    let layouts = ["-DUE_LAYOUT=1", "-DUE_LAYOUT=2", "-DUE_LAYOUT=3"];
+    at_once(layouts, |layout| {
         eprintln!("--- {layout} ---");
         let dir = tempfile::Builder::new()
             .prefix("makingrest-unreal-")
@@ -1021,7 +1037,7 @@ fn unreal_properties_functions_classes_and_enums_get_their_names() {
         // Two structs have this name.
         assert!(!names.iter().any(|n| n.contains("FSlot")), "{names:?}");
         assert!(!hit.contains("FSlot"), "{hit}");
-    }
+    });
 }
 
 /// Builds `fixtures/names.cpp` against the runtime DLLs with the bundled clang and sysroot.
@@ -1474,7 +1490,7 @@ struct MinGwBuild {
 }
 
 /// What a fixture is linked with. The libraries are not in the payload, only in the download
-/// cache of `build-payload.ps1`, which makes the signatures of them.
+/// cache of `build-function-ids.ps1`, which makes the signatures of them.
 struct MinGwToolchain {
     linker: PathBuf,
     /// Where the linker looks for libraries, in this order.
@@ -1482,9 +1498,10 @@ struct MinGwToolchain {
     startup: Option<PathBuf>,
 }
 
-/// The strings in `build-payload.ps1`, which pins the libraries.
+/// The strings in `function-id-libraries.ps1`, which pins the libraries.
 fn pinned_strings() -> Vec<String> {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/build-payload.ps1");
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/function-id-libraries.ps1");
     let script = std::fs::read_to_string(script).unwrap();
     script.split('\'').map(String::from).collect()
 }
@@ -1496,23 +1513,42 @@ fn cached(name: &str) -> PathBuf {
     let path = cache.join(name);
     assert!(
         path.exists(),
-        "{} is missing; build the payload, or set MAKINGREST_PAYLOAD_CACHE to its cache",
+        "{} is missing; run scripts/build-function-ids.ps1 -LibrariesOnly, or set \
+         MAKINGREST_PAYLOAD_CACHE to the cache it is in",
         path.display()
     );
     path
 }
 
-fn unpack(archive: &str, options: &[&str], to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-    run_tool(
-        std::process::Command::new(windows.join("System32/tar.exe"))
-            .arg("-xf")
-            .arg(cached(archive))
-            .args(options)
-            .arg("-C")
-            .arg(to),
-    );
+/// Unpacks the files with these names, or all of them. The tar of Windows Server 2022 cannot
+/// read these archives on its own, and hangs with the xz it finds in the PATH.
+fn unpack(archive: &str, names: &[&str], to: &Path) {
+    let installed = PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join("7-Zip/7z.exe");
+    let program = if installed.exists() {
+        installed
+    } else {
+        PathBuf::from("7z.exe")
+    };
+    let extract = |archive: &Path, names: &[&str]| {
+        let mut out = std::ffi::OsString::from("-o");
+        out.push(to);
+        run_tool(
+            std::process::Command::new(&program)
+                .args(["x", "-y", "-r"])
+                .arg(out)
+                .arg(archive)
+                .args(names),
+        );
+    };
+    let archive = cached(archive);
+    if archive.extension().is_some_and(|e| e == "xz") {
+        extract(&archive, &[]);
+        let tar = to.join(archive.file_stem().unwrap());
+        extract(&tar, names);
+        std::fs::remove_file(tar).unwrap();
+    } else {
+        extract(&archive, names);
+    }
 }
 
 impl MinGwToolchain {
@@ -1523,8 +1559,11 @@ impl MinGwToolchain {
             .iter()
             .rfind(|pin| pin.starts_with("rust-mingw-") && pin.contains(arch))
             .expect("a MinGW archive for the architecture");
-        let unpacked = dir.join("rust-mingw");
-        unpack(archive, &["--strip-components=5"], &unpacked);
+        unpack(archive, &[], dir);
+        let unpacked = dir
+            .join(archive.strip_suffix(".tar.xz").unwrap())
+            .join("rust-mingw/lib/rustlib")
+            .join(format!("{arch}-pc-windows-gnu"));
         Self {
             linker: unpacked.join("bin/self-contained/ld.exe"),
             libraries: vec![unpacked.join("lib/self-contained")],
@@ -1550,9 +1589,7 @@ impl MinGwToolchain {
             } else if pin.starts_with(&format!("{arch}-")) && pin.ends_with(".7z") {
                 let version = pin.split('-').nth(1).unwrap();
                 let unpacked = dir.join(version);
-                let options = ["*/lib*.a", "*/crt2.o", "*/bin/ld.exe", "mingw*/bin/*.dll"];
-                let options: Vec<&str> = options.iter().flat_map(|o| ["--include", *o]).collect();
-                unpack(pin, &options, &unpacked);
+                unpack(pin, &["lib*.a", "crt2.o", "ld.exe", "*.dll"], &unpacked);
                 let (root, target) = (unpacked.join(root), format!("{arch}-w64-mingw32"));
                 let libraries = root.join(&target).join("lib");
                 let startup = Some(libraries.join("crt2.o"));
@@ -1945,7 +1982,7 @@ fn mingw_runtime_functions_are_named_in_a_32_bit_program() {
 
 /// Programs of GCC 15 and 16, as MSYS2 and mingw-builds make them.
 fn check_current_gcc(arch: &str, at_least: usize, expected: &[&str]) {
-    let Some((mut tools, payload)) = payload_tools() else {
+    let Some((tools, payload)) = payload_tools() else {
         eprintln!("no bundled Ghidra found; skipping");
         return;
     };
@@ -1958,10 +1995,9 @@ fn check_current_gcc(arch: &str, at_least: usize, expected: &[&str]) {
         .tempdir()
         .unwrap();
     let timeout = Duration::from_secs(300);
-    for (i, (name, toolchain)) in MinGwToolchain::current(dir.path(), arch)
-        .into_iter()
-        .enumerate()
-    {
+    let toolchains = MinGwToolchain::current(dir.path(), arch).into_iter();
+    at_once(toolchains.enumerate(), |(i, (name, toolchain))| {
+        let mut tools = tools.clone();
         eprintln!("--- {arch} {name} ---");
         let dir = dir.path().join(format!("build-{i}"));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1979,7 +2015,7 @@ fn check_current_gcc(arch: &str, at_least: usize, expected: &[&str]) {
         for name in expected {
             assert!(index.by_name(name).is_some(), "no {name}");
         }
-    }
+    });
 }
 
 #[test]

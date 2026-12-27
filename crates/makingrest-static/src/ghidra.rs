@@ -2,14 +2,15 @@
 //! cached per binary SHA-256 so a second function decompile or xref query reuses the
 //! analyzed program instead of importing it again.
 
-use crate::process::{ProcessErrorKind, run_captured};
+use crate::jobs::{self, Flights, ProcessGate};
+use crate::process::{ProcessErrorKind, run_captured_with};
 use makingrest_wbcore::{BinaryId, TypedFailure, WbResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Mutex;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn never_cancel() -> bool {
@@ -25,6 +26,111 @@ fn cancelled() -> TypedFailure {
 
 fn check_cancel(cancel: &dyn Fn() -> bool) -> WbResult<()> {
     if cancel() { Err(cancelled()) } else { Ok(()) }
+}
+
+/// Its own limit of 2 GB is not enough for a program of 20 MB on Unreal Engine.
+const DEFAULT_HEAP: &str = "8G";
+/// The variables that set another limit.
+const HEAP_VARIABLES: [&str; 2] = ["GHIDRA_HEADLESS_MAXMEM", "GHIDRA_MAXMEM"];
+/// What a Ghidra process needs for a small program, where up to 2.8 GB was seen, and for each
+/// byte of a larger one. Few come near their limit, and to keep all of it free for each would
+/// let only one run.
+const BASE_MEMORY: u64 = 3 << 30;
+const MEMORY_PER_BYTE: u64 = 128;
+/// The error code of a Ghidra process that took too long.
+const TIMED_OUT: &str = "GhidraTimedOut";
+/// How much of the log of such a process its error shows.
+const LOG_TAIL_LINES: usize = 15;
+const LOG_TAIL_BYTES: usize = 2000;
+
+/// The gate that all Ghidra processes of this process go through, whatever their session.
+static GHIDRA_GATE: LazyLock<ProcessGate> = LazyLock::new(|| {
+    let most = std::env::var("MAKINGREST_GHIDRA_PROCESSES")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or_else(default_processes);
+    ProcessGate::new(most, jobs::available_memory)
+});
+
+/// How many Ghidra processes may run at once when `MAKINGREST_GHIDRA_PROCESSES` is not set.
+/// Fewer do when there is not the memory for them.
+fn default_processes() -> usize {
+    std::thread::available_parallelism().map_or(2, |cores| cores.get().clamp(2, 4))
+}
+
+/// The memory to have free for a run on a program of `size` bytes with this heap limit.
+fn memory_need(size: u64, heap: u64) -> u64 {
+    size.saturating_mul(MEMORY_PER_BYTE)
+        .saturating_add(BASE_MEMORY)
+        .min(heap)
+}
+
+/// The size of the program that a run with these arguments works on.
+fn program_size(work: &Path, args: &[String]) -> u64 {
+    match args {
+        [import, binary, ..] if import == "-import" => {
+            std::fs::metadata(binary).map_or(0, |file| file.len())
+        }
+        _ => read_meta(work).map_or(0, |meta| meta.binary_len),
+    }
+}
+
+/// What a request computes. Two that are equal have the same answer.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Job {
+    /// The cache folder of the binary, which is named by its SHA-256.
+    work: PathBuf,
+    /// The id of the IL2CPP metadata the answer has to include.
+    metadata: Option<String>,
+    view: View,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum View {
+    Index,
+    /// Pseudocode, callees, and callers of the function at an address.
+    Function(u64),
+    /// References to these addresses, in this order.
+    Xrefs(Vec<u64>),
+}
+
+static INDEXES: Flights<Job, Arc<GhidraIndex>> = Flights::new();
+static FUNCTIONS: Flights<Job, GhidraFunction> = Flights::new();
+static XREFS: Flights<Job, Vec<XrefRow>> = Flights::new();
+
+/// The bytes a Java memory limit such as `8G` or `4096m` stands for.
+fn parse_heap(limit: &str) -> Option<u64> {
+    let limit = limit.trim().to_ascii_lowercase();
+    let digits = limit.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let shift = match &limit[digits.len()..] {
+        "" => 0,
+        "k" => 10,
+        "m" => 20,
+        "g" => 30,
+        "t" => 40,
+        _ => return None,
+    };
+    digits.parse::<u64>().ok()?.checked_mul(1 << shift)
+}
+
+/// The last lines of what a process wrote, without the empty ones.
+fn log_tail(text: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut bytes = 0;
+    for line in text.lines().rev().map(str::trim_end) {
+        if line.is_empty() {
+            continue;
+        }
+        bytes += line.len() + 1;
+        if kept.len() == LOG_TAIL_LINES || (bytes > LOG_TAIL_BYTES && !kept.is_empty()) {
+            break;
+        }
+        // One line alone can be longer than all that is shown.
+        let from = line.ceil_char_boundary(line.len().saturating_sub(LOG_TAIL_BYTES));
+        kept.push(&line[from..]);
+    }
+    kept.reverse();
+    kept.join("\n")
 }
 
 /// Bump when the cached project layout or scripts change incompatibly, together with the
@@ -627,17 +733,65 @@ impl GhidraSession {
         })
     }
 
-    fn lock_for(
+    /// Answers a request from what is `cached`, or with what `make` computes. Equal requests
+    /// made meanwhile wait for that one answer, and others for the same binary take turns.
+    fn answer<T: Clone>(
         &self,
-        work: &Path,
-        timeout: Duration,
+        flights: &Flights<Job, T>,
+        binary: &Path,
+        view: View,
         cancel: &dyn Fn() -> bool,
-    ) -> WbResult<DirLock> {
-        acquire_lock(
-            &work.join("lock"),
-            timeout.max(Duration::from_secs(5)),
+        cached: impl Fn(&Path) -> Option<T>,
+        make: impl FnOnce(&Path, &str) -> WbResult<T>,
+    ) -> WbResult<T> {
+        if !self.tool.headless.is_file() {
+            return Err(backend_failure(
+                format!(
+                    "Ghidra headless was not found at {}",
+                    self.tool.headless.display()
+                ),
+                "run `makingrest-wb payload verify ghidra`, or reinstall MakingRest",
+            ));
+        }
+        check_cancel(cancel)?;
+        let sha = Self::sha(binary)?;
+        let work = cache_work_dir(&self.cache_dir, &sha);
+        // This does not wait for whatever else is being done with the binary.
+        if self.is_current(&work, &sha)
+            && let Some(answer) = cached(&work)
+        {
+            self.count(false);
+            return Ok(answer);
+        }
+        let job = Job {
+            work: work.clone(),
+            metadata: self.il2cpp_metadata(&sha).map(|(_, id)| id),
+            view,
+        };
+        let (answer, shared) = flights.run(
+            job,
             cancel,
-        )
+            || Err(cancelled()),
+            || {
+                // Only another process can hold the lock for longer than its timeout then.
+                let turn = jobs::turn(&work);
+                let _turn = turn.enter(0, cancel).ok_or_else(cancelled)?;
+                let timeout = self.open_timeout.max(Duration::from_secs(5));
+                let _lock = acquire_lock(&work.join("lock"), timeout, cancel)?;
+                make(&work, &sha)
+            },
+        );
+        if shared && answer.is_ok() {
+            self.count(false);
+        }
+        answer
+    }
+
+    /// Whether the cache of a binary is complete and of this version, so that what is in it
+    /// can be used.
+    fn is_current(&self, work: &Path, sha: &str) -> bool {
+        read_meta(work).is_some_and(|meta| meta.cache_version == GHIDRA_CACHE_VERSION)
+            && !self.lacks_metadata(work, sha)
     }
 
     /// The IL2CPP metadata there is for a binary, and its id.
@@ -741,12 +895,11 @@ impl GhidraSession {
                 .iter()
                 .map(|(path, _)| path.to_string_lossy().into_owned()),
         );
-        let start = Instant::now();
         if let Err(e) = self.run_headless(work, &args, self.open_timeout, cancel) {
             // An import takes longer than this did, so it cannot help after a timeout. Nor
             // can it when the project is current and only the IL2CPP metadata is new.
             let is_current = meta.cache_version == GHIDRA_CACHE_VERSION;
-            return if cancel() || is_current || start.elapsed() >= self.open_timeout {
+            return if cancel() || is_current || e.code == TIMED_OUT {
                 Err(e)
             } else {
                 Ok(false)
@@ -874,23 +1027,18 @@ impl GhidraSession {
             script.to_string(),
         ];
         args.extend(script_args.iter().cloned());
-        let start = Instant::now();
         match self.run_headless(work, &args, timeout, cancel) {
             Ok(()) => Ok(()),
             Err(first) => {
                 // Only a command-line incompatibility justifies a retry. In particular,
                 // timeouts, cancellations, and script failures must not multiply latency.
                 let log = std::fs::read_to_string(work.join("ghidra.log")).unwrap_or_default();
-                if !read_only_incompatibility(&log) {
-                    return Err(first);
-                }
-                let remaining = timeout.saturating_sub(start.elapsed());
-                if remaining.is_zero() {
+                if cancel() || first.code == TIMED_OUT || !read_only_incompatibility(&log) {
                     return Err(first);
                 }
                 let mut retry = args;
                 retry.retain(|a| a != "-readOnly");
-                self.run_headless(work, &retry, remaining, cancel)
+                self.run_headless(work, &retry, timeout, cancel)
                     .map_err(|second| {
                         backend_failure(
                             format!(
@@ -921,39 +1069,36 @@ impl GhidraSession {
         binary: &Path,
         cancel: &dyn Fn() -> bool,
     ) -> WbResult<GhidraIndex> {
-        self.ensure_index_path(binary, cancel)
-            .map(|(_, index)| index)
+        self.answer(
+            &INDEXES,
+            binary,
+            View::Index,
+            cancel,
+            |work| read_index(&work.join("functions.json")).map(Arc::new),
+            |work, sha| self.make_index(binary, work, sha, cancel).map(Arc::new),
+        )
+        .map(Arc::unwrap_or_clone)
     }
 
-    fn ensure_index_path(
+    fn make_index(
         &self,
         binary: &Path,
+        work: &Path,
+        sha: &str,
         cancel: &dyn Fn() -> bool,
-    ) -> WbResult<(String, GhidraIndex)> {
-        if !self.tool.headless.is_file() {
-            return Err(backend_failure(
-                format!(
-                    "Ghidra headless was not found at {}",
-                    self.tool.headless.display()
-                ),
-                "run `makingrest-wb payload verify ghidra`, or reinstall MakingRest",
-            ));
-        }
-        let sha = Self::sha(binary)?;
-        let work = cache_work_dir(&self.cache_dir, &sha);
-        let _lock = self.lock_for(&work, self.open_timeout, cancel)?;
+    ) -> WbResult<GhidraIndex> {
         let index_path = work.join("functions.json");
-        if let Some(index) = self.current_index(&work, &sha) {
+        if let Some(index) = self.current_index(work, sha) {
             self.count(false);
-            return Ok((sha, index));
+            return Ok(index);
         }
-        let program = self.ensure_project_locked(binary, &work, &sha, cancel)?;
+        let program = self.ensure_project_locked(binary, work, sha, cancel)?;
         let index = match read_index(&index_path) {
             Some(index) => index,
             None => {
                 let args = vec![index_path.to_string_lossy().into_owned()];
                 self.run_process_script(
-                    &work,
+                    work,
                     &program,
                     "ExportFunctions.java",
                     &args,
@@ -981,7 +1126,7 @@ impl GhidraSession {
                 "delete the binary's cache folder and retry",
             ));
         }
-        Ok((sha, index))
+        Ok(index)
     }
 
     /// Decompiles the function at (or containing) `rva`, cached by function entry.
@@ -995,40 +1140,36 @@ impl GhidraSession {
         rva: u64,
         cancel: &dyn Fn() -> bool,
     ) -> WbResult<GhidraFunction> {
-        if !self.tool.headless.is_file() {
-            return Err(backend_failure(
-                format!(
-                    "Ghidra headless was not found at {}",
-                    self.tool.headless.display()
-                ),
-                "run `makingrest-wb payload verify ghidra`, or reinstall MakingRest",
-            ));
-        }
-        let sha = Self::sha(binary)?;
-        let work = cache_work_dir(&self.cache_dir, &sha);
-        let _lock = self.lock_for(&work, self.open_timeout, cancel)?;
-        let cache_rva = read_index(&work.join("functions.json"))
-            .and_then(|index| index.containing(rva).map(|f| f.entry_rva))
-            .unwrap_or(rva);
-        let cache_file = work
-            .join("functions")
-            .join(format!("{cache_rva:016x}.json"));
-        // Functions decompiled by an older version have the names of that version.
-        let current = read_meta(&work).is_some_and(|m| m.cache_version == GHIDRA_CACHE_VERSION)
-            && !self.lacks_metadata(&work, &sha);
-        if current
-            && cache_file.is_file()
-            && let Ok(text) = std::fs::read_to_string(&cache_file)
-            && let Ok(func) = parse_export(&text, rva)
+        self.answer(
+            &FUNCTIONS,
+            binary,
+            View::Function(rva),
+            cancel,
+            |work| cached_function(work, rva),
+            |work, sha| self.make_function(binary, work, sha, rva, cancel),
+        )
+    }
+
+    fn make_function(
+        &self,
+        binary: &Path,
+        work: &Path,
+        sha: &str,
+        rva: u64,
+        cancel: &dyn Fn() -> bool,
+    ) -> WbResult<GhidraFunction> {
+        // A request for another address in the function may have been before this one.
+        if self.is_current(work, sha)
+            && let Some(function) = cached_function(work, rva)
         {
             self.count(false);
-            return Ok(func);
+            return Ok(function);
         }
-        let program = self.ensure_project_locked(binary, &work, &sha, cancel)?;
+        let program = self.ensure_project_locked(binary, work, sha, cancel)?;
         let out = work.join(format!("function-{rva:016x}.json"));
         let args = vec![format!("{rva:#x}"), out.to_string_lossy().into_owned()];
         self.run_process_script(
-            &work,
+            work,
             &program,
             "ExportFunction.java",
             &args,
@@ -1068,42 +1209,37 @@ impl GhidraSession {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        if !self.tool.headless.is_file() {
-            return Err(backend_failure(
-                format!(
-                    "Ghidra headless was not found at {}",
-                    self.tool.headless.display()
-                ),
-                "run `makingrest-wb payload verify ghidra`, or reinstall MakingRest",
-            ));
-        }
-        let sha = Self::sha(binary)?;
-        let work = cache_work_dir(&self.cache_dir, &sha);
-        let _lock = self.lock_for(&work, self.open_timeout, cancel)?;
-        if self.lacks_metadata(&work, &sha) {
+        self.answer(
+            &XREFS,
+            binary,
+            View::Xrefs(targets.to_vec()),
+            cancel,
+            |work| {
+                let (found, missing) = cached_xrefs(work, targets);
+                missing.is_empty().then(|| merge_xrefs(found, targets))
+            },
+            |work, sha| self.make_xrefs(binary, work, sha, targets, cancel),
+        )
+    }
+
+    fn make_xrefs(
+        &self,
+        binary: &Path,
+        work: &Path,
+        sha: &str,
+        targets: &[u64],
+        cancel: &dyn Fn() -> bool,
+    ) -> WbResult<Vec<XrefRow>> {
+        if self.lacks_metadata(work, sha) {
             // Its functions can start elsewhere, so this clears what was cached.
-            self.ensure_project_locked(binary, &work, &sha, cancel)?;
+            self.ensure_project_locked(binary, work, sha, cancel)?;
         }
-        let xref_dir = work.join("xrefs");
-        let mut by_target: std::collections::BTreeMap<u64, Vec<XrefRow>> = Default::default();
-        let mut missing = Vec::new();
-        for &target in targets {
-            let file = xref_dir.join(format!("{target:016x}.json"));
-            let cached = std::fs::read_to_string(&file)
-                .ok()
-                .and_then(|text| parse_xrefs_batch(&text).ok());
-            match cached {
-                Some(rows) => {
-                    by_target.insert(target, rows);
-                }
-                None => missing.push(target),
-            }
-        }
+        let (mut by_target, missing) = cached_xrefs(work, targets);
         if missing.is_empty() {
             self.count(false);
             return Ok(merge_xrefs(by_target, targets));
         }
-        let program = self.ensure_project_locked(binary, &work, &sha, cancel)?;
+        let program = self.ensure_project_locked(binary, work, sha, cancel)?;
         let out = work.join("xrefs-batch.json");
         let target_arg = missing
             .iter()
@@ -1113,7 +1249,7 @@ impl GhidraSession {
             .join(":");
         let args = vec![target_arg, out.to_string_lossy().into_owned()];
         self.run_process_script(
-            &work,
+            work,
             &program,
             "ExportXrefs.java",
             &args,
@@ -1127,6 +1263,7 @@ impl GhidraSession {
             )
         })?;
         let all = parse_xrefs_batch(&text)?;
+        let xref_dir = work.join("xrefs");
         let _ = std::fs::create_dir_all(&xref_dir);
         for &target in &missing {
             let rows: Vec<XrefRow> = all.iter().filter(|r| r.to_rva == target).cloned().collect();
@@ -1202,17 +1339,54 @@ impl GhidraSession {
             joined.push(path);
             cmd.env("PATH", joined);
         }
-        // Its own limit of 2 GB is not enough for a program of 20 MB on Unreal Engine.
-        let limits = ["GHIDRA_HEADLESS_MAXMEM", "GHIDRA_MAXMEM"];
-        if limits.iter().all(|name| std::env::var_os(name).is_none()) {
-            cmd.env(limits[0], "8G");
-        }
+        let heap = HEAP_VARIABLES
+            .iter()
+            .find_map(|name| std::env::var(name).ok())
+            .unwrap_or_else(|| {
+                cmd.env(HEAP_VARIABLES[0], DEFAULT_HEAP);
+                DEFAULT_HEAP.into()
+            });
+        let need = memory_need(
+            program_size(work, args),
+            parse_heap(&heap).unwrap_or(8 << 30),
+        );
         cmd.current_dir(work);
-        let _ = std::fs::remove_file(work.join("ghidra.log"));
-        let output = run_captured(&mut cmd, timeout, cancel, "Ghidra headless").map_err(|e| {
+        let log_path = work.join("ghidra.log");
+        let write_log = |exit: &str, stdout: &[u8], stderr: &[u8]| {
+            let log = format!(
+                "args: {}\nexit: {exit}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                full.join(" "),
+                String::from_utf8_lossy(stdout),
+                String::from_utf8_lossy(stderr)
+            );
+            let _ = std::fs::write(&log_path, log);
+        };
+        // The time it waits here is not part of its timeout.
+        let slot = GHIDRA_GATE.enter(need, cancel).ok_or_else(cancelled)?;
+        let _ = std::fs::remove_file(&log_path);
+        let watch = |child: &Child| slot.watch(child);
+        let output = run_captured_with(&mut cmd, timeout, cancel, "Ghidra headless", &watch);
+        let output = output.map_err(|e| {
+            if e.kind != ProcessErrorKind::Spawn {
+                write_log(&e.message, &e.stdout, &e.stderr);
+            }
             let fix = match e.kind {
                 ProcessErrorKind::Timeout => {
-                    "raise [re] decompile_timeout_secs, or use `re_search`/`static disasm`"
+                    let mut message = format!("{}; log: {}", e.message, log_path.display());
+                    for (name, bytes) in [("output", &e.stdout), ("errors", &e.stderr)] {
+                        let tail = log_tail(&String::from_utf8_lossy(bytes));
+                        if !tail.is_empty() {
+                            message += &format!("\nlast {name}:\n{tail}");
+                        }
+                    }
+                    return TypedFailure::new(
+                        TIMED_OUT,
+                        message,
+                        format!(
+                            "raise [re] {}, or use `re_search`/`static disasm`",
+                            timeout_setting(args)
+                        ),
+                    );
                 }
                 ProcessErrorKind::Spawn => {
                     "verify the bundled Ghidra and JDK with `makingrest-wb payload verify ghidra`"
@@ -1222,15 +1396,11 @@ impl GhidraSession {
             };
             backend_failure(e.message, fix)
         })?;
-        let log_path = work.join("ghidra.log");
-        let log = format!(
-            "args: {}\nexit: {:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-            full.join(" "),
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+        write_log(
+            &format!("{:?}", output.status.code()),
+            &output.stdout,
+            &output.stderr,
         );
-        let _ = std::fs::write(&log_path, &log);
         if !output.status.success() {
             return Err(backend_failure(
                 format!(
@@ -1243,6 +1413,55 @@ impl GhidraSession {
         }
         Ok(())
     }
+}
+
+/// The setting in `[re]` for how long a run with these arguments may take.
+fn timeout_setting(args: &[String]) -> &'static str {
+    let has = |name: &str| args.iter().any(|arg| arg == name);
+    if has("-import") {
+        "open_timeout_secs"
+    } else if has("ExportFunction.java") {
+        "decompile_timeout_secs"
+    } else {
+        "call_timeout_secs"
+    }
+}
+
+/// The export of the function at or around `rva` in the cache folder of a binary.
+fn cached_function(work: &Path, rva: u64) -> Option<GhidraFunction> {
+    let read = |entry: u64| {
+        let file = work.join("functions").join(format!("{entry:016x}.json"));
+        parse_export(&std::fs::read_to_string(file).ok()?, rva).ok()
+    };
+    // The index of a large program takes long to read, and a start needs none.
+    read(rva).or_else(|| {
+        let entry = read_index(&work.join("functions.json"))?
+            .containing(rva)?
+            .entry_rva;
+        (entry != rva).then(|| read(entry)).flatten()
+    })
+}
+
+/// The references in the cache folder of a binary by target, and the targets it lacks.
+fn cached_xrefs(
+    work: &Path,
+    targets: &[u64],
+) -> (std::collections::BTreeMap<u64, Vec<XrefRow>>, Vec<u64>) {
+    let mut by_target = std::collections::BTreeMap::new();
+    let mut missing = Vec::new();
+    for &target in targets {
+        let file = work.join("xrefs").join(format!("{target:016x}.json"));
+        let cached = std::fs::read_to_string(file)
+            .ok()
+            .and_then(|text| parse_xrefs_batch(&text).ok());
+        match cached {
+            Some(rows) => {
+                by_target.insert(target, rows);
+            }
+            None => missing.push(target),
+        }
+    }
+    (by_target, missing)
 }
 
 fn merge_xrefs(
@@ -1279,6 +1498,8 @@ pub fn run_decompile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::jobs::tests::wait_until;
 
     #[test]
     fn an_export_finds_the_function_and_xrefs() {
@@ -1383,7 +1604,9 @@ mod tests {
 
     /// A session whose launcher takes its arguments one by one, as `analyzeHeadless.bat`
     /// does, so `cmd` splits them the same way. It logs them to `args.txt` and answers
-    /// the index and xref scripts at the output path each is given.
+    /// the index and xref scripts at the output path each is given, and the script for one
+    /// function when there is a `function.json` to answer with. While there is a `hold` file
+    /// it does not end, and it has a `running` folder for as long as it runs.
     #[cfg(windows)]
     fn fake_session(dir: &Path) -> (GhidraSession, PathBuf, PathBuf) {
         let binary = dir.join("game.exe");
@@ -1393,19 +1616,28 @@ mod tests {
             "@echo off",
             // `shift` moves %0 as well.
             r#"set "DIR=%~dp0""#,
+            r#"md "%DIR%running" 2>nul"#,
+            "echo Working on it",
             ":loop",
             r#"if "%~1"=="" goto done"#,
             r#">>"%DIR%args.txt" echo %~1"#,
             r#"if "%~1"=="ExportXrefs.java" set "XREFS=%~3""#,
             r#"if "%~1"=="ExportFunctions.java" set "INDEX=%~2""#,
+            r#"if "%~1"=="ExportFunction.java" set "FUNCTION=%~3""#,
             "shift",
             "goto loop",
             ":done",
+            r#"if not exist "%DIR%hold" goto go"#,
+            "ping -n 2 127.0.0.1 >nul",
+            "goto done",
+            ":go",
+            r#"rd "%DIR%running" 2>nul"#,
             r#"if exist "%DIR%fail-process" findstr /x /c:"-import" "%DIR%args.txt" >nul || exit /b 1"#,
             r#"if defined XREFS >"%XREFS%" echo {"xrefs":[{"from_rva":1,"to_rva":4096,"kind":"call"},{"from_rva":2,"to_rva":8192,"kind":"call"}]}"#,
             &format!(
                 r#"if defined INDEX >"%INDEX%" echo {{"cache_version":{GHIDRA_CACHE_VERSION},"functions":[{{"name":"Player::vfunc_0","entry_rva":4096,"end_rva":4112}}]}}"#
             ),
+            r#"if defined FUNCTION if exist "%DIR%function.json" copy /y "%DIR%function.json" "%FUNCTION%" >nul"#,
             "exit /b 0",
         ]
         .join("\r\n");
@@ -1584,6 +1816,226 @@ mod tests {
         assert!(launcher_args(dir.path()).contains(&"-import".to_string()));
         assert!(!work.join("project/analysis").exists());
         assert_eq!(read_meta(&work).unwrap().program, "game.exe");
+    }
+
+    /// Lets the launcher of `fake_session` answer for the functions at 0x1000 and 0x2000.
+    #[cfg(windows)]
+    fn answer_functions(dir: &Path) {
+        let functions = r#"{"functions":[{"name":"one","entry_rva":4096,"end_rva":4112,"pseudo_c":"one"},{"name":"two","entry_rva":8192,"end_rva":8208,"pseudo_c":"two"}]}"#;
+        std::fs::write(dir.join("function.json"), functions).unwrap();
+    }
+
+    /// How often the launcher of `fake_session` ran a script.
+    #[cfg(windows)]
+    fn runs_of(dir: &Path, script: &str) -> usize {
+        let args = launcher_args(dir);
+        args.iter().filter(|arg| *arg == script).count()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn equal_requests_at_once_share_one_ghidra_run_and_its_failure() {
+        for works in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (session, binary, work) = fake_session(dir.path());
+            session.ensure_index(&binary).unwrap();
+            if works {
+                answer_functions(dir.path());
+            }
+            // Another session of the same cache shares the run as well.
+            let timeout = Duration::from_secs(30);
+            let other = GhidraSession::new(
+                session.tool().clone(),
+                session.cache_dir(),
+                timeout,
+                timeout,
+                timeout,
+            );
+            let hold = dir.path().join("hold");
+            std::fs::write(&hold, "").unwrap();
+            let job = Job {
+                work,
+                metadata: None,
+                view: View::Function(0x1000),
+            };
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let threads: Vec<_> = [&session, &session, &other, &other]
+                    .map(|session| scope.spawn(|| session.decompile(&binary, 0x1000)))
+                    .into_iter()
+                    .collect();
+                wait_until(|| FUNCTIONS.waiting(&job) == 3);
+                std::fs::remove_file(&hold).unwrap();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(runs_of(dir.path(), "ExportFunction.java"), 1);
+            for result in &results {
+                assert_eq!(result.is_ok(), works, "{result:?}");
+            }
+            // An answer is kept for later, a failure is not.
+            assert_eq!(session.decompile(&binary, 0x1000).is_ok(), works);
+            let runs = if works { 1 } else { 2 };
+            assert_eq!(runs_of(dir.path(), "ExportFunction.java"), runs);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn requests_that_differ_do_not_share_an_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, binary, _) = fake_session(dir.path());
+        answer_functions(dir.path());
+        let other = dir.path().join("other.exe");
+        std::fs::write(&other, "another binary").unwrap();
+        let same = dir.path().join("copy.exe");
+        std::fs::copy(&binary, &same).unwrap();
+
+        let ran = |script: &str| runs_of(dir.path(), script);
+        let name = |binary: &Path, rva| session.decompile(binary, rva).unwrap().name;
+        for _ in 0..2 {
+            assert_eq!(name(&binary, 0x1000), "one");
+            assert_eq!(name(&binary, 0x2000), "two");
+            assert_eq!(name(&other, 0x1000), "one");
+            // The contents count, not the path.
+            assert_eq!(name(&same, 0x1000), "one");
+            assert_eq!(session.xrefs(&binary, &[0x1000]).unwrap()[0].from_rva, 1);
+            assert_eq!(session.xrefs(&binary, &[0x2000]).unwrap()[0].from_rva, 2);
+        }
+        assert_eq!(ran("-import"), 2);
+        assert_eq!(ran("ExportFunction.java"), 3);
+        assert_eq!(ran("ExportXrefs.java"), 2);
+
+        let job = |work: &str, metadata: Option<&str>, view| Job {
+            work: work.into(),
+            metadata: metadata.map(str::to_string),
+            view,
+        };
+        let jobs = std::collections::BTreeSet::from([
+            job("a", None, View::Index),
+            job("b", None, View::Index),
+            job("a", Some("one"), View::Index),
+            job("a", Some("two"), View::Index),
+            job("a", None, View::Function(1)),
+            job("a", None, View::Function(2)),
+            job("a", None, View::Xrefs(vec![1])),
+            job("a", None, View::Xrefs(vec![1, 2])),
+            job("a", None, View::Xrefs(vec![2, 1])),
+        ]);
+        assert_eq!(jobs.len(), 9);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_timeout_shows_the_end_of_the_log_and_is_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, binary, work) = fake_session(dir.path());
+        session.ensure_index(&binary).unwrap();
+        let long = Duration::from_secs(30);
+        let short = Duration::from_secs(4);
+        let hasty = GhidraSession::new(
+            session.tool().clone(),
+            session.cache_dir(),
+            long,
+            long,
+            short,
+        );
+        std::fs::write(dir.path().join("hold"), "").unwrap();
+        let error = hasty.decompile(&binary, 0x1000).unwrap_err();
+        assert_eq!(error.code, TIMED_OUT);
+        assert!(error.fix.contains("decompile_timeout_secs"), "{error:?}");
+        assert_eq!(timeout_setting(&["-import".into()]), "open_timeout_secs");
+        assert_eq!(timeout_setting(&["-process".into()]), "call_timeout_secs");
+        let log_path = work.join("ghidra.log");
+        for part in [
+            "timed out after 4s",
+            "last output:\nWorking on it",
+            &log_path.display().to_string(),
+        ] {
+            assert!(error.message.contains(part), "{part}: {}", error.message);
+        }
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log.contains("exit: Ghidra headless timed out"), "{log}");
+        assert!(log.contains("Working on it"), "{log}");
+        assert_eq!(runs_of(dir.path(), "ExportFunction.java"), 1);
+
+        // The next request is not held up by what the stopped one left.
+        std::fs::remove_file(dir.path().join("hold")).unwrap();
+        answer_functions(dir.path());
+        assert_eq!(hasty.decompile(&binary, 0x1000).unwrap().name, "one");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sessions_together_keep_to_the_process_limit() {
+        let dirs: Vec<_> = (0..default_processes() + 3)
+            .map(|_| tempfile::tempdir().unwrap())
+            .collect();
+        let sessions: Vec<_> = dirs.iter().map(|dir| fake_session(dir.path())).collect();
+        for dir in &dirs {
+            std::fs::write(dir.path().join("hold"), "").unwrap();
+        }
+        let running = || {
+            let dirs = dirs.iter();
+            dirs.filter(|dir| dir.path().join("running").is_dir())
+                .count()
+        };
+        std::thread::scope(|scope| {
+            for (session, binary, _) in &sessions {
+                scope.spawn(|| session.ensure_index(binary).unwrap());
+            }
+            wait_until(|| running() > 0);
+            std::thread::sleep(Duration::from_secs(2));
+            let most = running();
+            for dir in &dirs {
+                std::fs::remove_file(dir.path().join("hold")).unwrap();
+            }
+            assert!((1..=default_processes()).contains(&most), "{most} at once");
+        });
+        for (session, _, _) in &sessions {
+            assert_eq!(session.counters().analysis_runs, 1);
+        }
+    }
+
+    #[test]
+    fn a_heap_limit_is_read_as_java_does() {
+        assert_eq!(parse_heap("8G"), Some(8 << 30));
+        assert_eq!(parse_heap(" 4096m "), Some(4 << 30));
+        assert_eq!(parse_heap("1024"), Some(1024));
+        for wrong in ["", "G", "8 apples", "99999999999999999999g"] {
+            assert_eq!(parse_heap(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_run_needs_memory_for_its_program_and_not_all_of_its_heap() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(memory_need(0, 8 * GIB), BASE_MEMORY);
+        assert_eq!(memory_need(8 << 20, 8 * GIB), 4 * GIB);
+        assert_eq!(memory_need(500 << 20, 8 * GIB), 8 * GIB);
+        assert_eq!(memory_need(0, GIB), GIB);
+        // Two on small programs fit in 8 GB.
+        assert!(2 * memory_need(3 << 20, 8 * GIB) < 8 * GIB);
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("game.exe");
+        std::fs::write(&binary, [0; 300]).unwrap();
+        let import = ["-import".to_string(), binary.display().to_string()];
+        assert_eq!(program_size(dir.path(), &import), 300);
+        let process = ["-process".to_string(), "game.exe".to_string()];
+        assert_eq!(program_size(dir.path(), &process), 0);
+        let meta = r#"{"cache_version":2,"program":"game.exe","sha256":"","binary_len":70,"imported_at":5}"#;
+        std::fs::write(dir.path().join("meta.json"), meta).unwrap();
+        assert_eq!(program_size(dir.path(), &process), 70);
+    }
+
+    #[test]
+    fn a_log_tail_is_short_and_ends_with_the_last_line() {
+        let long: String = (0..100).map(|n| format!("line {n}\r\n\r\n")).collect();
+        let tail = log_tail(&long);
+        assert_eq!(tail.lines().count(), LOG_TAIL_LINES);
+        assert!(tail.starts_with("line 85\n") && tail.ends_with("line 99"));
+        let wide = log_tail(&"\u{e9}".repeat(LOG_TAIL_BYTES));
+        assert!(!wide.is_empty() && wide.len() <= LOG_TAIL_BYTES);
+        assert_eq!(log_tail("\n \n"), "");
     }
 
     #[test]

@@ -1388,18 +1388,20 @@ impl DirectAnalysis {
             }
         }
         drop(native);
-        let known_index: Option<GhidraIndex> =
-            if req.view == "pseudocode" || req.view == "callers" || req.view == "callees" {
-                match &self.ghidra {
-                    Some(g) => match index {
-                        Some(index) => Some(index),
-                        None => g.index_with_cancel(&req.path, cancel).ok(),
-                    },
-                    None => index,
-                }
-            } else {
-                index
-            };
+        // Without an index Ghidra has no project of the file, so nothing below may start the
+        // same long analysis again only to see it fail again.
+        let mut no_index: Option<String> = None;
+        let known_index: Option<GhidraIndex> = match (&self.ghidra, index) {
+            (Some(ghidra), None)
+                if matches!(req.view.as_str(), "pseudocode" | "callers" | "callees") =>
+            {
+                ghidra
+                    .index_with_cancel(&req.path, cancel)
+                    .map_err(|e| no_index = Some(e))
+                    .ok()
+            }
+            (_, index) => index,
+        };
         let name = known_index
             .as_ref()
             .and_then(|i| i.containing(rva))
@@ -1417,6 +1419,9 @@ impl DirectAnalysis {
         match req.view.as_str() {
             "pseudocode" => {
                 let ghidra = self.ghidra_required()?;
+                if let Some(e) = no_index {
+                    return Err(e);
+                }
                 let func = ghidra
                     .session
                     .decompile_with_cancel(&req.path, rva, cancel)
@@ -1454,7 +1459,11 @@ impl DirectAnalysis {
                 if let Some(ghidra) = &self.ghidra
                     && !cancel()
                 {
-                    match ghidra.xrefs_with_cancel(&req.path, &[rva], cancel) {
+                    let refs = match no_index {
+                        Some(e) => Err(e),
+                        None => ghidra.xrefs_with_cancel(&req.path, &[rva], cancel),
+                    };
+                    match refs {
                         Ok(refs) => {
                             used_ghidra = true;
                             for r in refs.into_iter().filter(|r| r.to_rva == rva) {
@@ -1514,11 +1523,14 @@ impl DirectAnalysis {
                 if let Some(ghidra) = &self.ghidra
                     && !cancel()
                 {
-                    match ghidra
-                        .session
-                        .decompile_with_cancel(&req.path, rva, cancel)
-                        .map_err(|e| decompile_error(pe, rva, e))
-                    {
+                    let function = match no_index {
+                        Some(e) => Err(e),
+                        None => ghidra
+                            .session
+                            .decompile_with_cancel(&req.path, rva, cancel)
+                            .map_err(|e| decompile_error(pe, rva, e)),
+                    };
+                    match function {
                         Ok(func) => {
                             used_ghidra = true;
                             for (i, target) in func.callees.iter().enumerate() {
@@ -2655,6 +2667,24 @@ mod tests {
                 json!({"imports": [{"dll": "restdecomp.dll", "delayed": false, "functions": []}]}),
             ),
         ]
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_import_is_not_started_again_by_the_same_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, engine, ghidra_ran) = x86_engine(dir.path(), &[]);
+        std::fs::write(&exe, tiny_pe(false)).unwrap();
+        let headless = "@echo ran>>\"%~dp0ghidra-ran\"\r\n@exit /b 1\r\n";
+        std::fs::write(dir.path().join("headless.bat"), headless).unwrap();
+        for view in ["pseudocode", "callers", "callees"] {
+            let _ = std::fs::remove_file(&ghidra_ran);
+            let out = engine.decompile(&miss_request(&exe, 0x1020, view), &never);
+            let runs = std::fs::read_to_string(&ghidra_ran).unwrap();
+            assert_eq!(runs.lines().count(), 1, "{view}: {out:?}");
+            let shown = format!("{out:?}");
+            assert!(shown.contains("ghidra.log"), "{view}: {shown}");
+        }
     }
 
     #[cfg(windows)]
