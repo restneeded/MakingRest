@@ -5940,10 +5940,22 @@ test "a constant and a double parameter are stored at fixed offsets from a point
         == "void Max(void* param_1, double param_2) {\n    *(double*)((char*)param_1 + 8) = 2.0;\n    *(double*)((char*)param_1 + 16) = param_2;\n}\n"
 }
 
-test "a read of a double at an index from a pointer parameter in a 32-bit x86 file is refused" {
-    // mov eax, [esp + 4]; mov ecx, [esp + 8]; fld [eax + ecx*8 + 8]; ret
-    assert ran(coded_x86("8b442404 8b4c2408 dd44c808 c3"), ["function", "Max"])
-        == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x1008 is not supported"
+test "doubles at an index and an offset from a pointer parameter in a 32-bit x86 file are elements of an array" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; fld qword ptr [ecx + edx*8 + 8]; fstp qword ptr [ecx + edx*8]; movsd xmm1, [ecx + edx*8 + 16];
+    // movsd [ecx + edx*8 - 8], xmm1; movsd [ecx + edx*8 + 4], xmm1, which is between two elements; ret
+    let c: str = """
+        void Max(double* param_1, int param_2) {
+            double var_1;
+            double var_2;
+
+            var_1 = param_1[param_2 + 1];
+            param_1[param_2] = var_1;
+            var_2 = param_1[param_2 + 2];
+            param_1[param_2 - 1] = var_2;
+            ((double*)((char*)param_1 + 4))[param_2] = var_2;
+        }
+        """
+    assert c_x86("8b4c2404 8b542408 dd44d108 dd1cd1 f20f104cd110 f20f114cd1f8 f20f114cd104 c3")?.trim() == c.trim()
 }
 
 test "an x87 operation on a double in a 32-bit x86 file that is not supported is refused" {
@@ -6162,10 +6174,29 @@ test "movss and movsd through pointer parameters in a 32-bit x86 file, at fixed 
     assert image_c_x86(constant_x86(constants))?.trim() == stored.trim()
 }
 
-test "a movss at an index from a pointer parameter in a 32-bit x86 file is refused" {
-    // mov eax, [esp + 4]; mov ecx, [esp + 8]; movss xmm1, [eax + ecx*4 + 4]; ret
-    assert ran(coded_x86("8b442404 8b4c2408 f30f104c8804 c3"), ["function", "Max"])
-        == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x1008 is not supported"
+test "a float or double at an index from a pointer parameter in a 32-bit x86 file with another scale, a computed index or another type there is refused" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]
+    let start = "8b4c2404 8b542408"
+    let refused: Vec<(str, str)> = []
+    // [ecx + edx], [ecx + edx*2], and [ecx + edx*8] of a float or [ecx + edx*4] of a double
+    for (float, double) in [("11", "11"), ("51", "51"), ("d1", "91")] {
+        // fld dword ptr, movss xmm1, fld qword ptr and movsd xmm1 of it
+        for load in ["d904$float", "f30f100c$float", "dd04$double", "f20f100c$double"] { refused.push(("$start $load c3", "a value used as a pointer at rva 0x1008")) }
+        // fld1; fstp dword ptr or fstp qword ptr of it
+        for store in ["d91c$float", "dd1c$double"] { refused.push(("$start d9e8 $store c3", "a value used as a pointer at rva 0x100a")) }
+        // xorps xmm1, xmm1; movss or movsd of it, xmm1
+        for store in ["f30f110c$float", "f20f110c$double"] { refused.push(("$start 0f57c9 $store c3", "a value used as a pointer at rva 0x100b")) }
+    }
+    // add edx, [esp + 12]; movss xmm1, [ecx + edx*4]; ret
+    refused.push(("$start 0354240c f30f100c91 c3", "a value used as a pointer at rva 0x100c"))
+    // mov eax, [ecx + 4]; movss xmm1, [ecx + edx*4]; ret, and the other way around
+    refused.push(("$start 8b4104 f30f100c91 c3", "a pointer to two types at rva 0x100b"))
+    refused.push(("$start f30f100c91 8b4104 c3", "a pointer to two types at rva 0x100d"))
+    // movss xmm1, [ecx + edx*4]; mov eax, ecx; ret
+    refused.push(("$start f30f100c91 8bc1 c3", "a parameter that is a pointer and also a number at rva 0x1008"))
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
 }
 
 test "nested scalar SSE arithmetic in a 32-bit x86 file reads float and double operands through pointer parameters" {
@@ -6435,10 +6466,14 @@ test "floats read and written through pointer parameters in a 32-bit x86 file, a
         == "void Max(float* param_1, float* param_2) {\n    float var_1;\n    float var_2;\n    float var_3;\n\n    var_1 = *param_1;\n    *param_2 = var_1;\n    var_2 = *(float*)((char*)param_1 + 4);\n    *(float*)((char*)param_2 + 4) = var_2;\n    var_3 = *(float*)((char*)param_1 + 8);\n    *(float*)((char*)param_2 + 8) = var_3;\n    *param_1 = 2.0f;\n}\n"
 }
 
-test "a read of a float at an index from a pointer parameter in a 32-bit x86 file is refused" {
-    // mov eax, [esp + 4]; mov ecx, [esp + 8]; fld dword ptr [eax + ecx*4 + 4]; ret
-    assert ran(coded_x86("8b442404 8b4c2408 d9448804 c3"), ["function", "Max"])
-        == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x1008 is not supported"
+test "floats at an index from a pointer parameter in a 32-bit x86 file are elements of an array, also in a loop" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; fld dword ptr [ecx + edx*4]; fstp dword ptr [ecx + edx*4 + 4]; movss xmm1, [ecx + edx*4 + 8];
+    // movss [ecx + edx*4 - 4], xmm1; ret
+    assert c_x86("8b4c2404 8b542408 d90491 d95c9104 f30f104c9108 f30f114c91fc c3")?
+        == "void Max(float* param_1, int param_2) {\n    float var_1;\n    float var_2;\n\n    var_1 = param_1[param_2];\n    param_1[param_2 + 1] = var_1;\n    var_2 = param_1[param_2 + 2];\n    param_1[param_2 - 1] = var_2;\n}\n"
+    // mov ecx, [esp + 4]; xor edx, edx; 0x1006: fld dword ptr [ecx + edx*4]; fchs; fstp dword ptr [ecx + edx*4]; inc edx; cmp edx, [esp + 8]; jl 0x1006; ret
+    assert c_x86("8b4c2404 33d2 d90491 d9e0 d91c91 42 3b542408 7cf1 c3")?
+        == "void Max(float* param_1, int param_2) {\n    int var_1;\n    float var_2;\n\n    var_1 = 0;\n    do {\n        var_2 = param_1[var_1];\n        param_1[var_1] = -var_2;\n        var_1 = var_1 + 1;\n    } while (var_1 < param_2);\n}\n"
 }
 
 test "a float in a 32-bit x86 file that is writable or no known constant is refused" {
