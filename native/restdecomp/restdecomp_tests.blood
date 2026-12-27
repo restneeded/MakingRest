@@ -2828,7 +2828,7 @@ test "an indirect call in a 32-bit x86 file of an unknown target or with a wrong
         // mov eax, [esp + 4]; call eax; ret
         ("8b442404 ffd0 c3", "an indirect call with a result of unknown type at rva 0x1004"),
         // mov eax, [esp + 4]; mov eax, [eax]; call [eax]; ret
-        ("8b442404 8b00 ff10 c3", "an indirect call at rva 0x1006"),
+        ("8b442404 8b00 ff10 c3", "an indirect call with a result of unknown type at rva 0x1006"),
         // call eax; ret
         ("ffd0 c3", "an indirect call at rva 0x1000"),
         // cmp [esp + 4], 0; mov eax, 0x10001040; jne 0x1011; mov eax, 0x10001060; 0x1011: call eax; ret
@@ -3421,6 +3421,69 @@ test "an indirect call in a 32-bit x86 file of a parameter under any other condi
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"])
             == "no pseudocode for this 32-bit x86 function: a parameter that is called and also something else at rva ${r.1} is not supported"
+    }
+}
+
+test "indirect calls in a 32-bit x86 file of pointers that are loaded at fixed offsets have a cast to their mixed signatures" {
+    // push ebp; mov ebp, esp; push esi; push edi; mov esi, [ebp + 8]; push [ebp + 12]; push [ebp + 24]; call [esi + 8]; add esp, 8; mov edi, eax;
+    // push edi; sub esp, 8; fld qword ptr [ebp + 16]; fstp qword ptr [esp]; mov eax, [esi + 4]; call [eax + 12]; add eax, edi;
+    // mov ecx, [ebp + 12]; add eax, [ecx]; pop edi; pop esi; pop ebp; ret
+    let c: str = """
+        int Max(void* param_1, int* param_2, double param_3, int param_4) {
+            int var_1;
+            int var_2;
+            int var_3;
+            int var_4;
+
+            var_1 = *(int*)((char*)param_1 + 8);
+            int call_1 = (*(int (*)(int, int*))var_1)(param_4, param_2);
+            var_2 = *(int*)((char*)param_1 + 4);
+            var_3 = *(int*)((char*)var_2 + 12);
+            int call_2 = (*(int (__stdcall *)(double, int))var_3)(param_3, call_1);
+            var_4 = *param_2;
+            return call_2 + call_1 + var_4;
+        }
+        """
+    assert image_c_x86(coded_x86("55 8bec 56 57 8b7508 ff750c ff7518 ff5608 83c408 8bf8 57 83ec08 dd4510 dd1c24 8b4604 ff500c 03c7 8b4d0c 0301 5f 5e 5d c3"))?.trim() == c.trim()
+    // mov eax, [esp + 4]; push [esp + 8]; mov ecx, eax; call [eax + 8]; inc eax; ret
+    assert image_c_x86(coded_x86("8b442404 ff742408 8bc8 ff5008 40 c3"))?
+        == "int Max(void* param_1, int param_2) {\n    int var_1;\n\n    var_1 = *(int*)((char*)param_1 + 8);\n    int call_1 = (*(int (__thiscall *)(void*, int))var_1)(param_1, param_2);\n    return call_1 + 1;\n}\n"
+    // mov eax, [esp + 4]; mov eax, [eax]; mov edx, [esp + 8]; mov ecx, 5; call eax; mov eax, 7; ret
+    assert image_c_x86(coded_x86("8b442404 8b00 8b542408 b905000000 ffd0 b807000000 c3"))?
+        == "int Max(int* param_1, int param_2) {\n    int var_1;\n\n    var_1 = *param_1;\n    (*(void (__fastcall *)(int, int))var_1)(5, param_2);\n    return 7;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a pointer that is loaded at a fixed offset with a double result has a cast to its type" {
+    // push ebp; mov ebp, esp; mov eax, [ebp + 8]; push ecx; fld dword ptr [ebp + 12]; fstp dword ptr [esp]; call [eax + 4]; add esp, 4;
+    // fadd qword ptr [ebp + 16]; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec 8b4508 51 d9450c d91c24 ff5004 83c404 dc4510 5d c3"))?
+        == "double Max(void* param_1, float param_2, double param_3) {\n    int var_1;\n\n    var_1 = *(int*)((char*)param_1 + 4);\n    double call_1 = (*(double (*)(float))var_1)(param_2);\n    return call_1 + param_3;\n}\n"
+}
+
+test "indirect calls in a 32-bit x86 file of a loaded pointer that do not agree, or of one that is anything else, are refused" {
+    let refused: [(str, str); 9] = [
+        // push esi; mov esi, [esp + 8]; call [esi + 4]; push 1; call [esi + 4]; add esp, 4; pop esi; mov eax, 7; ret
+        ("56 8b742408 ff5604 6a01 ff5604 83c404 5e b807000000 c3", "a loaded pointer that is called with different numbers of arguments at rva 0x100a"),
+        // push esi; mov esi, [esp + 8]; mov eax, [esi]; call [eax + 4]; push 1; mov eax, [esi]; call [eax + 4]; add esp, 4; pop esi; mov eax, 7; ret
+        ("56 8b742408 8b06 ff5004 6a01 8b06 ff5004 83c404 5e b807000000 c3", "a loaded pointer that is called with different numbers of arguments at rva 0x100e"),
+        // push esi; mov esi, [esp + 8]; push 1; call [esi + 4]; add esp, 4; push 1; call [esi + 4]; pop esi; mov eax, 7; ret
+        ("56 8b742408 6a01 ff5604 83c404 6a01 ff5604 5e b807000000 c3", "a loaded pointer that is called with different calling conventions at rva 0x100f"),
+        // push esi; mov esi, [esp + 8]; call [esi + 4]; fstp st(0); call [esi + 4]; inc eax; pop esi; ret
+        ("56 8b742408 ff5604 ddd8 ff5604 40 5e c3", "a loaded pointer that is called with different types of results at rva 0x100a"),
+        // push esi; mov esi, [esp + 8]; push [esp + 12]; call [esi + 4]; add esp, 4; fld dword ptr [esp + 12]; push ecx; fstp dword ptr [esp];
+        // call [esi + 4]; add esp, 4; inc eax; pop esi; ret
+        ("56 8b742408 ff74240c ff5604 83c404 d944240c 51 d91c24 ff5604 83c404 40 5e c3", "a loaded pointer that is called with different types of arguments at rva 0x1017"),
+        // mov ecx, [esp + 4]; call [ecx + 8]; inc eax; ret, where the `ecx` can be an argument
+        ("8b4c2404 ff5108 40 c3", "an indirect call of a loaded pointer that can have arguments at rva 0x1004"),
+        // push esi; mov eax, [esp + 8]; mov esi, [eax + 4]; call esi; add eax, [esi]; pop esi; ret
+        ("56 8b442408 8b7004 ffd6 0306 5e c3", "a loaded pointer that is called and also read or written through at rva 0x1008"),
+        // mov eax, [esp + 4]; mov ecx, [esp + 8]; call [eax + ecx*4]; inc eax; ret
+        ("8b442404 8b4c2408 ff1488 40 c3", "an indirect call at rva 0x1008"),
+        // mov eax, [esp + 4]; mov ecx, [esp + 8]; mov eax, [eax + ecx*4]; call eax; inc eax; ret
+        ("8b442404 8b4c2408 8b0488 ffd0 40 c3", "an indirect call at rva 0x100b"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
     }
 }
 
