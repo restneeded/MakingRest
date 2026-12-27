@@ -315,9 +315,10 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   integers of 4 bytes or pointers, are one condition in the order of the code, as in `if (param_1 > 5 && param_2 < 3)`
   or `while (var_1 < 10 || var_1 < param_1)`, where nested ones are not enough. So are two on integers of 8 bytes, with or
   without a sign, and two on a `float`, `double` or `long double`, which hold for a NaN as the code does, as in
-  `if (!(param_1 >= param_2) && param_3 > param_4)`. Such a pair is refused when the second one
-  reads through a pointer or does anything else than load registers and compare, and so are three in a row, and
-  two on different ones of these three kinds. A loop is a `while`
+  `if (!(param_1 >= param_2) && param_3 > param_4)`. Three in a row of one kind are one condition too, in the grouping
+  of the code, as in `if ((param_1 > 5 || param_2 < 3) && param_3 != 7)`. Such ones are refused when a later one
+  reads through a pointer or does anything else than load registers and compare, and so are four or more in a row, and
+  ones on different ones of these three kinds. A loop is a `while`
   or a `do`, with a variable for each number it changes, when such a branch at its start or its end is the
   only way out and one place goes back. One with any other `break`, a `continue` or a `return` is refused. A parameter
   that is read or written through, right at its address, is a pointer such as `int*` or `short*`, and each read
