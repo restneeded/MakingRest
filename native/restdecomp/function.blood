@@ -300,8 +300,9 @@ priv struct BitTest {
 }
 
 /// What the branch `k` tests when that is `jb` or `jae` right after `mov reg, mask` and `bt reg, index`, and these are right after checks that only let an index from 0 to 31 through.
-/// `bt` itself takes any other one modulo 32.
+/// `bt` itself takes any other one modulo 32. The same for what `shifted_bit` finds.
 priv fn bit_test(insns: [Insn], k: u64) -> Option<BitTest> {
+    if k >= 5 && insns[k].flow is .Branch { .. } && insns[k].name is "je" | "jne" { return shifted_bit(insns, k) }
     if k < 4 || !(insns[k].flow is .Branch { .. }) || !(insns[k].name is "jb" | "jae") { return .None }
     let load: u64 = k - 2
     if !insns[load].known || insns[load].name != "mov" || !insns[k - 1].known || insns[k - 1].name != "bt" { return .None }
@@ -313,6 +314,27 @@ priv fn bit_test(insns: [Insn], k: u64) -> Option<BitTest> {
     let (check, low, high) = index_checks(insns, load, index)?
     if low < 0 || high > 31 { return .None }
     .Some(BitTest { mask: truncated(value, 4), low, high, check, index, load, taken: insns[k].name == "jb" })
+}
+
+/// What the branch `k`, which is `je` or `jne`, tests when it is right after `mov reg, 1`, `shl reg, cl` and `test reg, mask`, or `mov reg, mask`, `shr reg, cl` and `test reg, 1`. The index is `ecx` then, with
+/// the same checks as for `bt`. The `test` can be of the low part of the register, which has no more bits of the mask than that.
+priv fn shifted_bit(insns: [Insn], k: u64) -> Option<BitTest> {
+    let load: u64 = k - 3
+    for i in insns[load..k] { if !i.known { return .None } }
+    let shift: str = insns[k - 2].name.clone()
+    if insns[load].name != "mov" || !(shift is "shl" | "shr") || insns[k - 1].name != "test" { return .None }
+    let .Reg { num: holds, size: 4, .. } = insns[load].a else { return .None }
+    let .Imm { value: first, .. } = insns[load].b else { return .None }
+    let .Reg { num: moved, size: 4, .. } = insns[k - 2].a else { return .None }
+    let .Reg { num: 1, size: 1, high: false } = insns[k - 2].b else { return .None }
+    let .Reg { num: tested, size, high: false } = insns[k - 1].a else { return .None }
+    let .Imm { value: second, .. } = insns[k - 1].b else { return .None }
+    if moved != holds || tested != holds || holds == 1 || holds == 4 { return .None }
+    let (start, bits): (u64, u64) = (truncated(first, 4), truncated(second, size))
+    if (if shift == "shl" { start } else { bits }) != 1 { return .None }
+    let (check, low, high) = index_checks(insns, load, 1)?
+    if low < 0 || high > 31 { return .None }
+    .Some(BitTest { mask: if shift == "shl" { bits } else { start }, low, high, check, index: 1, load, taken: insns[k].name == "jne" })
 }
 
 /// The same for x64 or 32-bit x86 code, where the next function that is known starts at `next`.

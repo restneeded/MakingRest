@@ -13331,6 +13331,62 @@ test "the case and the default of a test of a bit in a 32-bit x86 file can have 
         == "int Max(int param_1) {\n    switch (param_1) {\n    case 1:\n    case 3:\n    case 9:\n        break;\n    default:\n        return -1;\n    }\n    return 11;\n}\n"
 }
 
+test "a test of a bit with shl in a 32-bit x86 file whose two ways only return is a switch" {
+    // mov ecx, [esp + 4]; cmp ecx, 9; ja 0x101d; mov eax, 1; shl eax, cl; test eax, 0x120a; je 0x101d; mov eax, 10; ret; 0x101d: mov eax, -1; ret. No index gets to the bit 12.
+    assert c_x86("8b4c2404 83f909 7714 b801000000 d3e0 a90a120000 7406 b80a000000 c3 b8ffffffff c3")? == "int Max(int param_1) {\n    switch (param_1) {\n    case 1:\n    case 3:\n    case 9:\n        return 10;\n    default:\n        return -1;\n    }\n}\n"
+    // The same with mov edx, 1; shl edx, cl; test dl, 0x8a; jne 0x101b; mov eax, -1; ret; 0x101b: mov eax, 10; ret. The low byte has no bit 8 or 9.
+    assert c_x86("8b4c2404 83f909 770c ba01000000 d3e2 f6c28a 7506 b8ffffffff c3 b80a000000 c3")? == "int Max(int param_1) {\n    switch (param_1) {\n    case 1:\n    case 3:\n    case 7:\n        return 10;\n    default:\n        return -1;\n    }\n}\n"
+}
+
+test "the case and the default of a test of a bit with shr in a 32-bit x86 file can have assignments, pointer accesses and calls" {
+    // push esi; mov esi, [esp + 12]; mov ecx, [esp + 8]; cmp ecx, 9; ja 0x1030; mov edx, 0x20a; shr edx, cl; test dl, 1; je 0x1030; mov ecx, [esp + 16]; mov dword ptr [ecx], 5; push esi; call 0x1100;
+    // add esp, 4; inc eax; jmp end; 0x1030: mov ecx, [esp + 16]; mov eax, [ecx + 4]; end: pop esi; ret
+    let image = coded_x86("56 8b74240c 8b4c2408 83f909 7722 ba0a020000 d3ea f6c201 7416 8b4c2410 c70105000000 56 e8d6000000 83c404 40 eb07 8b4c2410 8b4104 5e c3")
+    // mov eax, [esp + 4]; imul eax, [esp + 4]; ret
+    put(mut image, 0x1100, bytes_of("8b442404 0faf442404 c3"))
+    let c: str = """
+        int Max(int param_1, int param_2, int* param_3) {
+            int var_1;
+            int var_2;
+
+            switch (param_1) {
+            case 1:
+            case 3:
+            case 9: {
+                *param_3 = 5;
+                int call_1 = sub_1100(param_2);
+                var_2 = call_1 + 1;
+                break;
+            }
+            default:
+                var_1 = *(int*)((char*)param_3 + 4);
+                var_2 = var_1;
+                break;
+            }
+            return var_2;
+        }
+        """
+    assert image_c_x86(image)?.trim() == c.trim()
+}
+
+test "a test of a bit with shl or shr in a 32-bit x86 file with an unknown mask, an index that can be 32 or another place to go to is no switch" {
+    let rows: [(str, str); 7] = [
+        // mov ecx, [esp + 4]; cmp ecx, 9; ja default; mov eax, 1; shl eax, cl; test eax, [esp + 8]; je default; mov eax, 10; ret; default: mov eax, -1; ret
+        ("8b4c2404 83f909 7713 b801000000 d3e0 85442408 7406 b80a000000 c3 b8ffffffff c3", "int Max(int param_1, int param_2) {\n    if ((unsigned int)param_1 <= 9u) {\n        if ((param_2 & (1 << (param_1 & 31))) != 0) {\n            return 10;\n        }\n    }\n    return -1;\n}\n"),
+        // The same with mov edx, [esp + 8]; shr edx, cl; test edx, 1
+        ("8b4c2404 83f909 7714 8b542408 d3ea f7c201000000 7406 b80a000000 c3 b8ffffffff c3", "int Max(int param_1, int param_2) {\n    if ((unsigned int)param_1 <= 9u) {\n        if (((int)((unsigned int)param_2 >> (param_1 & 31)) & 1) != 0) {\n            return 10;\n        }\n    }\n    return -1;\n}\n"),
+        // cmp ecx, 32, which the shifts take as 0, with test eax, 0x20a and with mov edx, 0x20a; test edx, 1
+        ("8b4c2404 83f920 7714 b801000000 d3e0 a90a020000 7406 b80a000000 c3 b8ffffffff c3", "int Max(int param_1) {\n    if ((unsigned int)param_1 <= 32u) {\n        if (((1 << (param_1 & 31)) & 522) != 0) {\n            return 10;\n        }\n    }\n    return -1;\n}\n"),
+        ("8b4c2404 83f920 7715 ba0a020000 d3ea f7c201000000 7406 b80a000000 c3 b8ffffffff c3", "int Max(int param_1) {\n    if ((unsigned int)param_1 <= 32u) {\n        if (((int)(522u >> (param_1 & 31)) & 1) != 0) {\n            return 10;\n        }\n    }\n    return -1;\n}\n"),
+        // ja to another block, which returns 5
+        ("8b4c2404 83f909 771a b801000000 d3e0 a90a020000 7406 b80a000000 c3 b8ffffffff c3 b805000000 c3", "int Max(int param_1) {\n    if ((unsigned int)param_1 <= 9u) {\n        if (((1 << (param_1 & 31)) & 522) != 0) {\n            return 10;\n        }\n        return -1;\n    }\n    return 5;\n}\n"),
+        ("8b4c2404 83f909 771b ba0a020000 d3ea f7c201000000 7406 b80a000000 c3 b8ffffffff c3 b805000000 c3", "int Max(int param_1) {\n    if ((unsigned int)param_1 <= 9u) {\n        if (((int)(522u >> (param_1 & 31)) & 1) != 0) {\n            return 10;\n        }\n        return -1;\n    }\n    return 5;\n}\n"),
+        // test edx, 2, which is of the next bit
+        ("8b4c2404 83f909 7715 ba0a020000 d3ea f7c202000000 7406 b80a000000 c3 b8ffffffff c3", "int Max(int param_1) {\n    if ((unsigned int)param_1 <= 9u) {\n        if (((int)(522u >> (param_1 & 31)) & 2) != 0) {\n            return 10;\n        }\n    }\n    return -1;\n}\n"),
+    ]
+    for r in rows { assert c_x86(r.0)? == r.1 }
+}
+
 test "the case of a test of a bit in a 32-bit x86 file can have a loop and a break, and fall into the default" {
     // mov eax, [esp + 8]; mov ecx, [esp + 4]; cmp ecx, 9; ja 0x1021; mov edx, 0x20a; bt edx, ecx; jae 0x1021; 0x1017: add eax, eax; dec ecx; jne 0x1017; cmp eax, 100; jg end; 0x1021: add eax, 10; end: ret
     let c: str = """
