@@ -324,7 +324,8 @@ const TEAM_BRIEF_DONE: usize = 8;
 /// Characters of a handoff's report kept for the team brief.
 const TEAM_SUMMARY_CHARS: usize = 240;
 
-/// A handoff this close in words to one that failed is refused once.
+/// A handoff this close in words to one that failed is refused once, and for good after
+/// its one retry failed too.
 const REPEAT_JACCARD: f64 = 0.8;
 
 /// The last warning comes with this many steps left.
@@ -1011,6 +1012,236 @@ fn check_key(task: u32, verifier: &Verifier) -> String {
 
 /// How a refusal over a handoff's checks ends.
 const HAND_OUT_AGAIN: &str = "Then hand it out again.";
+
+/// The failed handoffs a new one repeats.
+struct RepeatedFailure<'a> {
+    /// The latest of them.
+    last: &'a Delegation,
+    failures: usize,
+    /// The planner was warned about one of them and a later one failed as well.
+    retried: bool,
+}
+
+/// Whether an executor run ended without doing its task. One the person stopped, or that
+/// never started, says nothing about the task.
+fn handoff_failed(d: &Delegation) -> bool {
+    d.outcome
+        .as_deref()
+        .is_some_and(|o| !matches!(o, "verified" | "finished" | "stopped" | "not_run"))
+}
+
+/// The failures a handoff of `task` owning `owns` repeats, or `None` when it may be handed
+/// out: nothing like it failed, or it is the one retry allowed after the warning. `warned`
+/// holds the numbers of the handoffs a near copy was already refused against.
+fn repeated_failure<'a>(
+    delegations: &'a [Delegation],
+    warned: &[u32],
+    task: &str,
+    owns: &[String],
+) -> Option<RepeatedFailure<'a>> {
+    let failed: Vec<&Delegation> = delegations.iter().filter(|d| handoff_failed(d)).collect();
+    let near: Vec<&Delegation> = failed
+        .iter()
+        .copied()
+        .filter(|d| same_handoff((&d.task, &d.owns), (task, owns)))
+        .collect();
+    let last = *near.last()?;
+    // With what those repeated in turn, so a task reworded a little each time does not
+    // drift away from its first failure.
+    let group: Vec<&Delegation> = failed
+        .iter()
+        .copied()
+        .filter(|d| {
+            near.iter()
+                .any(|n| same_handoff((&n.task, &n.owns), (&d.task, &d.owns)))
+        })
+        .collect();
+    let first_warned = group
+        .iter()
+        .map(|d| d.number)
+        .filter(|n| warned.contains(n))
+        .min();
+    let retried = first_warned.is_some_and(|w| group.iter().any(|d| d.number > w));
+    if !retried && warned.contains(&last.number) {
+        return None;
+    }
+    Some(RepeatedFailure {
+        last: if retried { group.last()? } else { last },
+        failures: group.len(),
+        retried,
+    })
+}
+
+/// Whether two handoffs, each a task and what it owns, are nearly the same one. The same
+/// words for files that do not touch are different work, as side by side tasks often are.
+fn same_handoff((a, a_owns): (&str, &[String]), (b, b_owns): (&str, &[String])) -> bool {
+    let keys = |owns: &[String]| -> Option<Vec<String>> {
+        owns.iter().map(|p| parallel::claim_key(p)).collect()
+    };
+    let apart = !a_owns.is_empty()
+        && !b_owns.is_empty()
+        && keys(a_owns).zip(keys(b_owns)).is_some_and(|(a, b)| {
+            !a.iter()
+                .any(|a| b.iter().any(|b| parallel::claims_overlap(a, b)))
+        });
+    !apart && same_task(a, b)
+}
+
+/// Whether two tasks ask for nearly the same thing: close in words, and about the same
+/// paths and numbers, which the word comparison leaves out. Which attempt a task says it
+/// is does not count.
+fn same_task(a: &str, b: &str) -> bool {
+    let (a, b) = (
+        without_attempt_numbers(asked_task(a)),
+        without_attempt_numbers(asked_task(b)),
+    );
+    makingrest_memory::token_jaccard(&a, &b) >= REPEAT_JACCARD
+        && task_specifics(&a) == task_specifics(&b)
+}
+
+/// `bare_task`, also without what the runtime adds to a handoff that comes with no
+/// briefing or owns no files.
+fn asked_task(task: &str) -> &str {
+    let task = bare_task(task);
+    let cut = [
+        "\n\nYou own no files.",
+        "\n\nThis handoff only reports:",
+        "\n\nRead these first, all in one reply",
+        "\n\nKeep this plan marked as you work",
+    ]
+    .iter()
+    .filter_map(|m| task.find(m))
+    .min()
+    .unwrap_or(task.len());
+    &task[..cut]
+}
+
+/// `task` without the words that only say which attempt it is, such as "Attempt 3:",
+/// "(retry 2 of 5)" or "third attempt". A number that counts something stays, as in
+/// "retry 3 times".
+fn without_attempt_numbers(task: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for line in task.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let start = out.len();
+        let mut i = 0;
+        while i < words.len() {
+            let before = out[start..].last().map(|w| word_core(w));
+            match attempt_label(&words[i..], before.as_deref()) {
+                0 => {
+                    out.push(words[i]);
+                    i += 1;
+                }
+                n => {
+                    // "Retry attempt 3" is one label.
+                    if before.as_deref() == Some("retry") {
+                        out.pop();
+                    }
+                    i += n;
+                }
+            }
+        }
+    }
+    out.join(" ")
+}
+
+/// How many of `words`, from the first, are a label that says which attempt this is; 0
+/// when they do not start with one. `before` is the word ahead of them on the line.
+fn attempt_label(words: &[&str], before: Option<&str>) -> usize {
+    let core = |i: usize| words.get(i).map(|w| word_core(w)).unwrap_or_default();
+    // Whether the label can end after word `i`: at the end of the line, at punctuation, or
+    // before a word that leads on to the work. Otherwise the number counts what follows.
+    let ends = |i: usize| {
+        words[i].ends_with(|c: char| !c.is_alphanumeric() && c != '%')
+            || words
+                .get(i + 1)
+                .is_none_or(|w| !w.starts_with(|c: char| c.is_alphanumeric() || "`'\"".contains(c)))
+            || matches!(
+                core(i + 1).as_str(),
+                "to" | "at" | "on" | "for" | "in" | "with" | "after" | "since" | "because"
+            )
+    };
+    let first = core(0);
+    if is_ordinal(&first) {
+        let named = matches!(core(1).as_str(), "attempt" | "retry" | "try");
+        return if named && ends(1) { 2 } else { 0 };
+    }
+    let digits = |t: &str| !t.is_empty() && t.len() <= 2 && t.bytes().all(|b| b.is_ascii_digit());
+    let number = |t: &str| {
+        const WORDS: [&str; 10] = [
+            "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        ];
+        digits(t)
+            || WORDS.contains(&t)
+            || t.split_once('/')
+                .is_some_and(|(n, of)| digits(n) && digits(of))
+    };
+    let joined = ["attempt", "retry"].iter().any(|m| {
+        first
+            .strip_prefix(m)
+            .is_some_and(|rest| digits(rest.trim_start_matches(['-', '_', '#'])))
+    });
+    let at = if joined {
+        0
+    } else {
+        let attempt = first == "attempt";
+        // "retry: 3" is more likely a setting than a label, and so is "max retry 3".
+        if !(attempt || first == "retry")
+            || words[0].ends_with(|c: char| !c.is_alphanumeric() && !(attempt && c == ':'))
+            || matches!(before, Some("max" | "maximum" | "set"))
+        {
+            return 0;
+        }
+        let at = match core(1).as_str() {
+            "" | "no" | "number" | "nr" => 2,
+            _ => 1,
+        };
+        if !number(&core(at)) {
+            return 0;
+        }
+        at
+    };
+    if core(at + 1) == "of" && digits(&core(at + 2)) {
+        return at + 3;
+    }
+    if core(at + 1) == "out" && core(at + 2) == "of" && digits(&core(at + 3)) {
+        return at + 4;
+    }
+    // "Attempt 3 create it" at the start, but not "Attempt 3 connections".
+    let opens = first == "attempt" && before.is_none() && !core(at + 1).ends_with('s');
+    if joined || opens || ends(at) {
+        at + 1
+    } else {
+        0
+    }
+}
+
+/// "first" to "tenth", or a number like "3rd".
+fn is_ordinal(word: &str) -> bool {
+    const WORDS: [&str; 10] = [
+        "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
+        "tenth",
+    ];
+    WORDS.contains(&word)
+        || ["st", "nd", "rd", "th"].iter().any(|end| {
+            word.strip_suffix(end)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// A word in lower case without the punctuation around it.
+fn word_core(word: &str) -> String {
+    word.trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase()
+}
+
+/// The paths and numbers a task names.
+fn task_specifics(task: &str) -> std::collections::BTreeSet<String> {
+    task.split_whitespace()
+        .map(|t| word_core(t).replace('\\', "/"))
+        .filter(|t| t.contains('/') || t.contains(|c: char| c.is_ascii_digit()))
+        .collect()
+}
 
 /// A check that passes when `command` exits with 0.
 fn exits_well(command: &str) -> Verifier {
@@ -4566,7 +4797,7 @@ impl<'a> Supervisor<'a> {
                 self.keep_refused(DELEGATE_TOOL, args);
                 Some("not handed out: work in the background that changes files needs `owns`, the files or folders only it changes. When it should only find something out and report, set `kind` to \"outcome\". Send the call again with only that field: the runtime keeps the rest.".to_string())
             } else {
-                self.repeats_a_failure(&ask.task)
+                None
             };
             if let Some(problem) = problem {
                 self.answer(step, call, false, &problem, json!({}))?;
@@ -4587,7 +4818,7 @@ impl<'a> Supervisor<'a> {
             self.answer(step, call, false, &content, json!({}))?;
             return Ok(None);
         }
-        if let Some(problem) = self.repeats_a_failure(&ask.task) {
+        if let Some(problem) = self.repeats_a_failure(std::slice::from_ref(&ask)) {
             self.answer(step, call, false, &problem, json!({}))?;
             return Ok(None);
         }
@@ -5074,6 +5305,10 @@ impl<'a> Supervisor<'a> {
             return Ok(HandOut::Refused);
         }
         if let Some(problem) = self.clash_with_jobs(&asks) {
+            self.answer(step, call, false, &problem, json!({}))?;
+            return Ok(HandOut::Refused);
+        }
+        if let Some(problem) = self.repeats_a_failure(&asks) {
             self.answer(step, call, false, &problem, json!({}))?;
             return Ok(HandOut::Refused);
         }
@@ -8964,28 +9199,71 @@ impl<'a> Supervisor<'a> {
 
     /// A handoff that is nearly the same task as one that failed in this run is refused
     /// once with what happened then, so the planner changes something before trying again.
-    fn repeats_a_failure(&mut self, task: &str) -> Option<String> {
-        let failed = self.state.delegations.iter().rev().find(|d| {
-            let failed = d
-                .outcome
-                .as_deref()
-                .is_some_and(|o| !matches!(o, "verified" | "finished" | "stopped" | "not_run"));
-            failed
-                && makingrest_memory::token_jaccard(bare_task(&d.task), bare_task(task))
-                    >= REPEAT_JACCARD
-        })?;
-        if self.state.repeats_refused.contains(&failed.number) {
+    /// When the retry that warning let through failed too, it is refused every time. One
+    /// such task holds back all of `asks`, so the planner sends a whole batch again.
+    fn repeats_a_failure(&mut self, asks: &[delegate::DelegateArgs]) -> Option<String> {
+        let runs = &self.state.delegations;
+        let mut warned = Vec::new();
+        let mut problems = Vec::new();
+        for (i, ask) in asks.iter().enumerate() {
+            let this = (ask.task.as_str(), ask.owns.as_slice());
+            let problem = match repeated_failure(runs, &self.state.repeats_refused, this.0, this.1)
+            {
+                Some(repeat) => {
+                    let (number, steps) = (repeat.last.number, repeat.last.steps);
+                    let outcome = repeat.last.outcome.as_deref().unwrap_or_default();
+                    if repeat.retried {
+                        format!(
+                            "nearly the same task has already failed {} times, last as executor run {number}, which ended {outcome} after {steps} steps. It is not handed out again, reworded or not. Read that report and hand out something different: a smaller piece, or another approach.",
+                            repeat.failures
+                        )
+                    } else {
+                        warned.push(number);
+                        format!(
+                            "executor run {number} was given nearly the same task and ended {outcome} after {steps} steps. Change something first: a smaller piece, another approach, or what it needs to know from that report. Sent again as it is, it goes through once more, and not again if that fails too."
+                        )
+                    }
+                }
+                None => {
+                    // The one retry of a failed task, twice in the same batch.
+                    let twin = asks[..i]
+                        .iter()
+                        .position(|a| same_handoff((&a.task, &a.owns), this));
+                    let failed = || {
+                        runs.iter()
+                            .any(|d| handoff_failed(d) && same_handoff((&d.task, &d.owns), this))
+                    };
+                    match twin {
+                        Some(twin) if failed() => format!(
+                            "it is nearly the same as task {}, and a task that failed is tried once more, not twice at the same time. Leave one of them out.",
+                            twin + 1
+                        ),
+                        _ => continue,
+                    }
+                }
+            };
+            problems.push(if asks.len() == 1 {
+                problem
+            } else {
+                format!("Task {}: {problem}", i + 1)
+            });
+        }
+        if problems.is_empty() {
             return None;
         }
-        let (number, outcome, steps) = (
-            failed.number,
-            failed.outcome.clone().unwrap_or_default(),
-            failed.steps,
-        );
-        self.state.repeats_refused.push(number);
-        Some(format!(
-            "not handed out: executor run {number} was given nearly the same task and ended {outcome} after {steps} steps. Change something first: a smaller piece, another approach, or what it needs to know from that report. Sent again as it is, it goes through."
-        ))
+        for number in warned {
+            if !self.state.repeats_refused.contains(&number) {
+                self.state.repeats_refused.push(number);
+            }
+        }
+        Some(if asks.len() == 1 {
+            format!("not handed out: {}", problems.join("\n"))
+        } else {
+            format!(
+                "none of the tasks was handed out: {}\nTasks not named here can go out without the ones that are.",
+                problems.join("\n")
+            )
+        })
     }
 
     /// Keeps what a finished handoff said it did, short, for the team brief.
@@ -10905,17 +11183,22 @@ mod tests {
     }
 
     #[test]
-    fn a_handoff_that_repeats_a_failed_one_is_refused_once() {
+    fn a_handoff_that_repeats_a_failed_one_gets_one_retry_and_no_more() {
         let mut h = Harness::new();
         let contract = GoalContract::new("create done.txt", 30, 600);
-        let task =
-            json!({"task": "Create done.txt containing yes.", "checks": [file_exists_check()]});
+        let handoff = |task: &str| json!({"task": task, "checks": [file_exists_check()]});
+        let task = handoff("Create done.txt containing yes.");
         // Each executor run reaches its budget, and the planner checks in and stops it.
         let mut planner = script(json!([
             call("delegate", task.clone()),
             {"text": "STOP: it only reads files that do not exist."},
             call("delegate", task.clone()),
+            call("delegate", task.clone()),
+            {"text": "STOP: still reading."},
+            call("delegate", task.clone()),
+            call("delegate", handoff("Create the done.txt file, containing yes.")),
             call("delegate", task),
+            call("delegate", handoff("Create done.txt and leave it empty.")),
             {"text": "STOP: still reading."},
             call("finish", json!({"summary": "gave up"})),
         ]));
@@ -10924,6 +11207,8 @@ mod tests {
             call("read_file", json!({"path": "b.txt"})),
             call("read_file", json!({"path": "c.txt"})),
             call("read_file", json!({"path": "d.txt"})),
+            call("read_file", json!({"path": "e.txt"})),
+            call("read_file", json!({"path": "f.txt"})),
         ]));
         let services = Services {
             model: &mut planner,
@@ -10949,20 +11234,201 @@ mod tests {
             .filter(|r| r["name"] == "delegate")
             .cloned()
             .collect();
-        assert_eq!(results.len(), 3, "{results:?}");
+        assert_eq!(results.len(), 7, "{results:?}");
         assert_eq!(results[0]["outcome"], "step_budget");
-        let refused = results[1]["content"].as_str().unwrap();
+        let said = |i: usize| results[i]["content"].as_str().unwrap();
         assert!(
-            refused.contains("executor run 1 was given nearly the same task"),
-            "{refused}"
+            said(1).contains("executor run 1 was given nearly the same task"),
+            "{}",
+            said(1)
         );
-        // Sent again as it is, it goes through.
-        assert!(
-            results[2]["content"]
-                .as_str()
-                .unwrap()
-                .contains("Executor run 2")
-        );
+        // Sent again as it is, it goes through once.
+        assert!(said(2).contains("Executor run 2"), "{}", said(2));
+        // After that failed too, neither it nor a rewording goes out, however often sent.
+        for i in 3..6 {
+            assert!(
+                said(i).contains("already failed 2 times, last as executor run 2"),
+                "{i}: {}",
+                said(i)
+            );
+        }
+        // A narrower task does.
+        assert!(said(6).contains("Executor run 3"), "{}", said(6));
+    }
+
+    fn ended(number: u32, task: &str, outcome: &str) -> Delegation {
+        Delegation {
+            number,
+            task: task.into(),
+            outcome: Some(outcome.into()),
+            ..Delegation::default()
+        }
+    }
+
+    #[test]
+    fn only_failed_handoffs_count_as_repeats() {
+        let task = "Create done.txt containing yes.";
+        for outcome in ["verified", "finished", "stopped", "not_run"] {
+            let runs = [ended(1, task, outcome), ended(2, task, outcome)];
+            assert!(
+                repeated_failure(&runs, &[], task, &[]).is_none(),
+                "{outcome}"
+            );
+            // The retry did not fail, so the one failure before it is all there is.
+            let runs = [ended(1, task, "step_budget"), ended(2, task, outcome)];
+            assert!(
+                repeated_failure(&runs, &[1], task, &[]).is_none(),
+                "{outcome}"
+            );
+        }
+        // Two failures without a warning in between still get the warning first.
+        let runs = [ended(1, task, "step_budget"), ended(2, task, "stuck")];
+        let repeat = repeated_failure(&runs, &[], task, &[]).unwrap();
+        assert!(!repeat.retried);
+        assert_eq!(repeat.last.number, 2);
+        assert!(repeated_failure(&runs, &[2], task, &[]).is_none());
+        assert!(repeated_failure(&runs, &[1], task, &[]).unwrap().retried);
+    }
+
+    #[test]
+    fn a_task_reworded_a_little_each_time_is_still_the_same_repeat() {
+        let first = "Create done.txt containing yes.";
+        let second = "Create the done.txt file containing yes.";
+        let third = "Create the done.txt text file containing yes.";
+        assert!(same_task(first, second) && same_task(second, third));
+        assert!(!same_task(first, third));
+        let runs = [
+            ended(1, first, "step_budget"),
+            ended(2, second, "step_budget"),
+        ];
+        let repeat = repeated_failure(&runs, &[1], third, &[]).unwrap();
+        assert!(repeat.retried);
+        assert_eq!((repeat.last.number, repeat.failures), (2, 2));
+    }
+
+    #[test]
+    fn a_task_about_other_paths_or_numbers_is_not_a_repeat() {
+        let task = "Fix the parser error in src/a/parse.rs at line 40.";
+        let runs = [ended(1, task, "step_budget"), ended(2, task, "step_budget")];
+        let repeats = |task: &str| repeated_failure(&runs, &[1], task, &[]).is_some();
+        assert!(repeats(
+            "Fix the parser error at line 40 in `src\\a\\parse.rs`."
+        ));
+        assert!(!repeats(
+            "Fix the parser error in src/b/parse.rs at line 40."
+        ));
+        assert!(!repeats(
+            "Fix the parser error in src/a/parse.rs at line 90."
+        ));
+    }
+
+    #[test]
+    fn which_attempt_a_task_says_it_is_does_not_make_it_another_task() {
+        let task = "Create done.txt containing yes.";
+        for same in [
+            "Attempt 3: Create done.txt containing yes.",
+            "Attempt 3\nCreate done.txt containing yes.",
+            "Attempt 3 create done.txt containing yes.",
+            "Attempt #4 - create done.txt containing yes.",
+            "Attempt: 4. Create done.txt containing yes.",
+            "Retry 2: create done.txt containing yes.",
+            "Retry attempt 2 to create done.txt containing yes.",
+            "Create done.txt containing yes (attempt 3/5).",
+            "Create done.txt containing yes. Attempt 3 of 5.",
+            "Create done.txt containing yes, retry number 2",
+            "Create done.txt containing yes [retry-2]",
+            "Third attempt: create done.txt containing yes.",
+            "Create done.txt containing yes (3rd try).",
+        ] {
+            assert!(same_task(task, same), "{same}");
+            let runs = [ended(1, task, "step_budget"), ended(2, same, "stuck")];
+            assert!(
+                repeated_failure(&runs, &[1], same, &[]).is_some_and(|r| r.retried),
+                "{same}"
+            );
+        }
+        // The other numbers beside a label still count.
+        assert!(same_task(
+            "Attempt 2: patch the jump at offset 0x40 in the loader.",
+            "Attempt 3: patch the jump at offset 0x40 in the loader."
+        ));
+        assert!(!same_task(
+            "Attempt 2: patch the jump at offset 0x40 in the loader.",
+            "Attempt 3: patch the jump at offset 0x48 in the loader."
+        ));
+    }
+
+    #[test]
+    fn numbers_that_mean_something_make_another_task() {
+        for (a, b) in [
+            (
+                "Patch the jump at offset 0x40.",
+                "Patch the jump at offset 0x48.",
+            ),
+            (
+                "Serve the page on port 8080.",
+                "Serve the page on port 9090.",
+            ),
+            (
+                "Shrink the buffer to 64 bytes.",
+                "Shrink the buffer to 32 bytes.",
+            ),
+            (
+                "Fix test case 3 of the parser.",
+                "Fix test case 4 of the parser.",
+            ),
+            (
+                "Make the client retry 3 times.",
+                "Make the client retry 5 times.",
+            ),
+            (
+                "Make it retry 3 failed requests.",
+                "Make it retry 5 failed requests.",
+            ),
+            (
+                "Set the client's max retry 3.",
+                "Set the client's max retry 5.",
+            ),
+            ("Set retry: 3 in the client.", "Set retry: 5 in the client."),
+            (
+                "Allow 3 attempts for a login.",
+                "Allow 5 attempts for a login.",
+            ),
+            (
+                "Fix logs/attempt-3/out.txt now.",
+                "Fix logs/attempt-4/out.txt now.",
+            ),
+        ] {
+            assert!(!same_task(a, b), "{a} / {b}");
+        }
+    }
+
+    #[test]
+    fn the_same_words_for_other_files_are_not_a_repeat() {
+        let task = "Port the module to the new API.";
+        let run = |number, owns: &str| Delegation {
+            owns: vec![owns.into()],
+            ..ended(number, task, "step_budget")
+        };
+        let runs = [run(1, "src/a"), run(2, "src/a")];
+        let repeats = |owns: &[&str]| {
+            let owns: Vec<String> = owns.iter().map(|o| o.to_string()).collect();
+            repeated_failure(&runs, &[1], task, &owns).is_some()
+        };
+        assert!(repeats(&["src/a"]) && repeats(&["src\\a\\x.rs"]) && repeats(&[]));
+        assert!(!repeats(&["src/b"]));
+    }
+
+    #[test]
+    fn what_the_runtime_adds_to_a_task_does_not_hide_a_repeat() {
+        let task = "Find where the save file is written.";
+        for added in [
+            parallel::area_text(&[]),
+            parallel::area_text(&["src/a".into()]),
+            REPORT_ONLY.to_string(),
+        ] {
+            assert!(same_task(&format!("{task}\n\n{added}"), task), "{added}");
+        }
     }
 
     /// A provider whose window is smaller than the run thinks: the first request over
@@ -15321,7 +15787,7 @@ mod tests {
 
     fn run_parallel(
         h: &mut Harness,
-        launcher: &FakeLauncher,
+        launcher: &dyn crate::parallel::Launcher,
         planner: &mut FakeModel,
         run_dir: &Path,
     ) -> SupervisedReport {
@@ -15353,6 +15819,162 @@ mod tests {
             s,
         )
         .unwrap()
+    }
+
+    /// Stands in for executor processes that all reach their step budget.
+    struct FailingLauncher {
+        logs: PathBuf,
+        launched: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl crate::parallel::Launcher for FailingLauncher {
+        fn launch(
+            &self,
+            launch: &crate::parallel::ExecutorLaunch,
+        ) -> Result<Box<dyn crate::parallel::ExecutorProcess>, String> {
+            let path = self.logs.join(format!("{}.jsonl", launch.run_id));
+            let mut log = crate::eventlog::JsonlEventLog::create(&path).unwrap();
+            log.append(EventKind::RunStarted, json!({"goal": launch.goal}))
+                .unwrap();
+            log.append(
+                EventKind::RunEnded,
+                json!({"end": "step_budget", "detail": "out of steps", "steps": 2}),
+            )
+            .unwrap();
+            self.launched
+                .borrow_mut()
+                .push(bare_task(&launch.goal).to_string());
+            Ok(Box::new(Ended(path)))
+        }
+        fn stop_run(&self, _run_id: &str) {}
+    }
+
+    /// Runs a planner that makes `calls` and gives up, with executors that all fail.
+    /// Returns what each handoff was answered and the tasks that were started, or `None`
+    /// without git.
+    fn failing_handoffs(calls: Vec<Value>) -> Option<(Vec<String>, Vec<String>)> {
+        let mut h = Harness::new();
+        if !git_repo(&h, &[("a.txt", "a\n")]) {
+            eprintln!("git is not available, skipping");
+            return None;
+        }
+        let state = tempfile::tempdir().unwrap();
+        let launcher = FailingLauncher {
+            logs: state.path().to_path_buf(),
+            launched: Default::default(),
+        };
+        let mut replies = vec![call(
+            "update_plan",
+            json!({"brief": "Plain text files in a test repository. Each file holds short lines ending in a newline; nothing reads them but the checks.", "steps": [
+                {"title": "Fixtures", "detail": "Write the text files, side by side."},
+            ]}),
+        )];
+        replies.extend(calls);
+        replies.push(call("finish", json!({"summary": "gave up"})));
+        let mut planner = script(Value::Array(replies));
+        run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
+        let said = h
+            .events(EventKind::ToolResult)
+            .iter()
+            .filter(|r| r["name"] == "delegate_parallel" || r["name"] == "delegate")
+            .map(|r| r["content"].as_str().unwrap().to_string())
+            .collect();
+        Some((said, launcher.launched.take()))
+    }
+
+    #[test]
+    fn a_batch_gives_each_failed_task_one_retry_and_no_more() {
+        let write = |task: &str, file: &str| {
+            json!({"task": task, "step": 1, "owns": [file], "checks": ["exit 1"],
+                "detail": format!("{file} is one of the fixtures; it shares nothing with the others, so write only {file}."),
+                "actions": [format!("Create {file} holding the single line yes"), format!("In {file}, end the line with a newline")]})
+        };
+        let batch = |a: &Value, b: &Value| call("delegate_parallel", json!({"tasks": [a, b]}));
+        let done = write("Create done.txt containing yes.", "done.txt");
+        let reworded = write(
+            "Attempt 3: create the done.txt file, containing yes.",
+            "done.txt",
+        );
+        let narrower = write("Create done.txt and leave it empty.", "done.txt");
+        let [b, c, d] = ["b.txt", "c.txt", "d.txt"]
+            .map(|f| write(&format!("Write the greeting for {f} in French."), f));
+        let mut background = done.clone();
+        background["background"] = json!(true);
+        let Some((said, launched)) = failing_handoffs(vec![
+            batch(&done, &b),
+            batch(&done, &c),
+            batch(&done, &c),
+            batch(&done, &d),
+            batch(&d, &reworded),
+            call("delegate", background),
+            batch(&narrower, &d),
+        ]) else {
+            return;
+        };
+        assert_eq!(said.len(), 7, "{said:#?}");
+        // The first repeat is warned about, and holds back the new task beside it.
+        assert!(
+            said[1].starts_with(
+                "none of the tasks was handed out: Task 1: executor run 1 was given nearly the same task"
+            ) && !said[1].contains("Task 2:"),
+            "{}",
+            said[1]
+        );
+        // After the retry failed too, no batch and no background job takes it.
+        for (i, task) in [(3, "Task 1: "), (4, "Task 2: "), (5, "not handed out: ")] {
+            assert!(
+                said[i].contains(&format!(
+                    "{task}nearly the same task has already failed 2 times, last as executor run 3"
+                )),
+                "{i}: {}",
+                said[i]
+            );
+        }
+        // Only the first try, the one retry, and the narrower task were started.
+        assert_eq!(launched.len(), 6, "{launched:#?}");
+        assert!(launched[4].contains("leave it empty"), "{launched:#?}");
+    }
+
+    #[test]
+    fn a_batch_cannot_hold_the_one_retry_twice() {
+        let find = |task: &str| {
+            json!({"task": task, "step": 1, "kind": "outcome",
+                "detail": "The later steps need to know this before anything is changed, so only find it out and report.",
+                "actions": ["Read a.txt and note what each line holds", "Report the line numbers with their text"]})
+        };
+        let batch = |a: &Value, b: &Value| call("delegate_parallel", json!({"tasks": [a, b]}));
+        let first = find("Find which line of a.txt holds the greeting.");
+        let again = find("Attempt 2: find which line of a.txt holds the greeting.");
+        let other = find("Report how the fixtures are encoded.");
+        let Some((said, launched)) = failing_handoffs(vec![
+            batch(&first, &other),
+            batch(&first, &other),
+            batch(&first, &again),
+            batch(&first, &other),
+            batch(&first, &other),
+        ]) else {
+            return;
+        };
+        assert_eq!(said.len(), 5, "{said:#?}");
+        // Every task of the batch is looked at, not only the first.
+        assert!(
+            said[1].contains("Task 1: executor run 1")
+                && said[1].contains("Task 2: executor run 2"),
+            "{}",
+            said[1]
+        );
+        assert!(
+            said[2].contains("Task 2: it is nearly the same as task 1"),
+            "{}",
+            said[2]
+        );
+        assert_eq!(
+            said[4].matches("already failed 2 times").count(),
+            2,
+            "{}",
+            said[4]
+        );
+        assert_eq!(launched.len(), 4, "{launched:#?}");
     }
 
     #[test]
