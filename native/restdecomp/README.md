@@ -147,6 +147,11 @@ path before, and so has the object of the method itself. Virtual calls through t
 replaces the pointer or vtable. The object can be of a derived class that overrides the method, which this does not show. If the address of the
 method is anywhere else in the data, or methods of two classes get the object, there is no class. Other virtual calls there are calls through a loaded pointer.
 
+Such a method there that overrides one of a base class, in the same entry of its vtable, has the types of that one for parameters that it does not read, and
+an object of its own class even when it does not use that. A result of only 0.0 or 1.0 is a `float` if that one gives a `float`, one that is always 0 can be its pointer, and
+bytes and 16-bit fields that are only written have its sign. What the code of the method itself tells stays as it is. This needs classes with at most one base
+each, both methods in one entry of one vtable only, and the same number of bytes of parameters. Methods of classes with several bases take nothing from another.
+
 Only parameters have pointer types. Only those to a class have fields, and variables do not get the types of prototypes. The
 arguments of other calls come from what the callee reads; for unknown imports and calls through a
 pointer they are the argument registers set since the last call, which can be too many. Names of C++ functions lose their parameter types, and

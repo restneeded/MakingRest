@@ -9,6 +9,8 @@ namespace restdecomp
 priv const LOCATOR_SIGNATURE: u64 = 1
 /// The longest vtable that an entry is looked up in.
 priv const METHOD_CAP: u64 = 4096
+/// The most classes in the list of base classes that an overridden method is looked up in.
+priv const BASE_CAP: u64 = 64
 
 /// `N::C::vftable` if a vtable of the class `N::C` starts at `rva`. A table for a base at an offset
 /// in the object has that offset after it, in hexadecimal: `N::C::vftable_18`.
@@ -99,21 +101,87 @@ priv fn is_method_x86(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> bool {
 /// The RVA of the one vtable that has the method at `rva` in a 32-bit x86 file, when objects of its class start with it. None when the address is also
 /// anywhere else in the data: a class that shares or inherits the method can have it there.
 priv fn method_table_x86(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<u64> {
+    let (table, _): (u64, Vec<u64>) = method_slots_x86(bytes, pe, rva)?
+    .Some(table)
+}
+
+/// `method_table_x86`, with the RVA of each entry of that vtable that has the method.
+priv fn method_slots_x86(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<(u64, Vec<u64>)> {
     let address: u64 = pe.header.image_base + rva
     let found: u64 = 0
+    let slots: Vec<u64> = []
     for s in pe.sections {
         if s.executable() { continue }
         let .Some(data) = binfmt.span(bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
         for k in 0..data.len() / 4 {
             if (binfmt.u32_le(data, k * 4) ?? break).to_u64() != address { continue }
-            let (table, _): (u64, str) = method_entry(bytes, pe, s.virtual_address.to_u64() + k * 4)?
+            let slot: u64 = s.virtual_address.to_u64() + k * 4
+            let (table, _): (u64, str) = method_entry(bytes, pe, slot)?
             if found != 0 && found != table { return .None }
             found = table
+            slots.push(slot)
         }
     }
     if found == 0 { return .None }
     let _ = vtable_class(bytes, pe, found)?
-    .Some(found)
+    .Some((found, slots))
+}
+
+/// The class of the method at `rva` in a 32-bit x86 file, and the RVA of the method that it overrides: the one in the same entry of the vtable of the nearest
+/// base class that has one. Only when each class there has at most one base, at the start of the object, and both methods are in one entry of one vtable only.
+priv fn overridden_x86(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<(str, u64)> {
+    let (own, slots): (u64, Vec<u64>) = method_slots_x86(bytes, pe, rva)?
+    if slots.len() != 1 { return .None }
+    let class: str = vtable_class(bytes, pe, own)?
+    let hierarchy: u64 = followed(bytes, pe, followed(bytes, pe, own - 4)? + 16)?
+    let count: u64 = u32_at(bytes, pe, hierarchy + 8)?
+    if count < 2 || count > BASE_CAP { return .None }
+    let list: u64 = followed(bytes, pe, hierarchy + 12)?
+    let bases: Vec<u64> = []
+    for k in 0..count {
+        let one: u64 = followed(bytes, pe, list + k * 4)?
+        // How many bases it has itself, and then its place in the object, which is not in a virtual base.
+        if u32_at(bytes, pe, one + 4)? != count - 1 - k || u32_at(bytes, pe, one + 8)? != 0 { return .None }
+        if u32_at(bytes, pe, one + 12)? != 0xFFFF_FFFF || u32_at(bytes, pe, one + 16)? != 0 { return .None }
+        bases.push(followed(bytes, pe, one)?)
+    }
+    for k in 1..count {
+        let table: u64 = 0
+        for (one, _) in vtables_of_x86(bytes, pe, bases[k]) {
+            if table != 0 { return .None }
+            table = one
+        }
+        // The compiler can leave out the vtable of a class that nothing makes an object of.
+        if table == 0 { continue }
+        let slot: u64 = table + (slots[0] - own)
+        let (home, _): (u64, str) = method_entry(bytes, pe, slot)?
+        if home != table { return .None }
+        let target: u64 = followed(bytes, pe, slot)?
+        let (only, all): (u64, Vec<u64>) = method_slots_x86(bytes, pe, target)?
+        if only != table || all.len() != 1 { return .None }
+        return .Some((class, target))
+    }
+    .None
+}
+
+/// Every vtable in a 32-bit x86 file for the start of an object of the class with the type descriptor at `described`, and that class.
+priv fn vtables_of_x86(bytes: [u8], pe: view binfmt.PeFile, described: u64) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let base: u64 = pe.header.image_base
+    let end: u64 = base + pe.header.size_of_image.to_u64()
+    for s in pe.sections {
+        if s.executable() { continue }
+        let .Some(data) = binfmt.span(bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        for k in 0..data.len() / 4 {
+            let value: u64 = (binfmt.u32_le(data, k * 4) ?? break).to_u64()
+            if value <= base || value >= end { continue }
+            if (followed(bytes, pe, value - base + 12) ?? continue) != described { continue }
+            let rva: u64 = s.virtual_address.to_u64() + (k + 1) * 4
+            let .Some(class) = vtable_class(bytes, pe, rva) else { continue }
+            out.push((rva, class))
+        }
+    }
+    out
 }
 
 /// The name in a type descriptor: `.?AVC@N@@` is the class `N::C`, and `.?AU` starts a struct.

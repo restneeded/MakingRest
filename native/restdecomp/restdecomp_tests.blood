@@ -5124,6 +5124,114 @@ test "a virtual call in a 32-bit x86 file has no target when a method is shared 
     }
 }
 
+/// `pair_x86` where `Max` calls the method `own` of `game::Player` at 0x1060, which overrides `base`, the one of its base class `game::Actor` at 0x1040. Only the
+/// vtable at 0x26A0 leads to that. The vtable of `game::Player` is at 0x27A0, and its list of base classes at 0x2800.
+priv fn override_x86(base: str, own: str) -> Vec<u8> {
+    // mov ecx, [esp + 4]; push [esp + 20], four times; call 0x1060; ret
+    let image: Vec<u8> = pair_x86("8b4c2404 ff742414 ff742414 ff742414 ff742414 e847000000 c3", base)
+    put(mut image, 0x1060, bytes_of(own))
+    put_class_x86(mut image, 0x2600, 0, ".?AVActor@game@@")
+    put_class_x86(mut image, 0x2700, 0, ".?AVPlayer@game@@")
+    put_words(mut image, 0x2768, [2, 0x1000_2800])
+    put_words(mut image, 0x2778, [1])
+    put_words(mut image, 0x2800, [0x1000_2774, 0x1000_2674])
+    put_words(mut image, 0x27A0, [0x1000_1060])
+    image
+}
+
+/// The pseudocode of the method at 0x1060, or why it has none.
+priv fn method_c_x86(image: [u8]) -> str { ran(image, ["function", "0x1060"]) }
+
+/// fld qword ptr [esp + 4]; fstp qword ptr [ecx + 8]; fld dword ptr [esp + 16]; fstp dword ptr [ecx + 16]; mov eax, [esp + 12]; mov edx, [ecx + 4]; mov [eax], edx; mov eax, edx; ret 16
+priv const MIXED_X86: str = "dd442404 dd5908 d9442410 d95910 8b44240c 8b5104 8910 8bc2 c21000"
+
+test "a method in a 32-bit x86 file has the types of the one that it overrides for parameters it does not read" {
+    // mov eax, [ecx + 4]; ret 16
+    let image = override_x86(MIXED_X86, "8b4104 c21000")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let want: str = """
+        // int game::Player::field_4;
+        int __thiscall sub_1060(game::Player* param_1, double param_2, int* param_3, float param_4) {
+            int var_1;
+
+            var_1 = param_1->field_4;
+            return var_1;
+        }
+        """
+    assert analyze_x86(whole, 0x1060, 0)?.pseudo_c.trim() == want.trim()
+    // Its callers have the same types.
+    let caller: str = analyze_x86(whole, 0x1000, 0)?.pseudo_c.clone()
+    assert caller.contains("int Max(int param_1, double param_2, ")
+    assert caller.contains("sub_1060((game::Player*)param_1, param_2, (int*)param_")
+    // It does not use its object either: xor eax, eax; ret 16
+    let unused = override_x86(MIXED_X86, "33c0 c21000")
+    let other = Image { bytes: unused.view_of(), pe: open_code(unused)?, names: names_of([], []) }
+    assert analyze_x86(other, 0x1060, 0)?.pseudo_c == "int __thiscall sub_1060(game::Player* param_1, double param_2, int* param_3, float param_4) {\n    return 0;\n}\n"
+    // The other one gives the pointer that it gets, and this one always 0. mov eax, [esp + 4]; mov edx, [ecx + 4]; mov [eax], edx; ret 4
+    let null = override_x86("8b442404 8b5104 8910 c20400", "33c0 c20400")
+    let empty = Image { bytes: null.view_of(), pe: open_code(null)?, names: names_of([], []) }
+    assert analyze_x86(empty, 0x1060, 0)?.pseudo_c == "int* __thiscall sub_1060(game::Player* param_1, int* param_2) {\n    return 0;\n}\n"
+    // The field that it only writes has the sign that the other one reads. movzx eax, byte ptr [ecx + 4]; sub eax, [esp + 4]; ret 4
+    // mov byte ptr [ecx + 4], 5; xor eax, eax; ret 4
+    let field = override_x86("0fb64104 2b442404 c20400", "c6410405 33c0 c20400")
+    let last = Image { bytes: field.view_of(), pe: open_code(field)?, names: names_of([], []) }
+    assert analyze_x86(last, 0x1060, 0)?.pseudo_c.starts_with("// unsigned char game::Player::field_4;\nint __thiscall sub_1060(game::Player* param_1, int param_2) {")
+}
+
+/// fld dword ptr [esp + 4]; fstp dword ptr [ecx + 8]; fld dword ptr [ecx + 4]; ret 4
+priv const REAL_X86: str = "d9442404 d95908 d94104 c20400"
+
+test "a method in a 32-bit x86 file has the floating result of the one that it overrides" {
+    // fldz or fld1; ret 4, which can be a float or a double
+    for (code, value) in [("d9ee", "0.0f"), ("d9e8", "1.0f")] {
+        let image = override_x86(REAL_X86, "$code c20400")
+        let whole = Image { bytes: image.view_of(), pe: open_code(image)?, names: names_of([], []) }
+        assert analyze_x86(whole, 0x1060, 0)?.pseudo_c == "float __thiscall sub_1060(game::Player* param_1, float param_2) {\n    return $value;\n}\n"
+    }
+    // The other one gives a double: fld dword ptr [esp + 4]; fstp dword ptr [ecx + 16]; fld qword ptr [ecx + 8]; ret 4
+    let image = override_x86("d9442404 d95910 dd4108 c20400", "d9ee c20400")
+    let whole = Image { bytes: image.view_of(), pe: open_code(image)?, names: names_of([], []) }
+    assert analyze_x86(whole, 0x1060, 0)?.pseudo_c == "double __thiscall sub_1060(game::Player* param_1, float param_2) {\n    return 0.0;\n}\n"
+}
+
+test "a method in a 32-bit x86 file keeps the types that its own code has when the one that it overrides has others" {
+    // fld qword ptr [ecx + 8]; ret 4, whose result is no float
+    let image = override_x86(REAL_X86, "dd4108 c20400")
+    let whole = Image { bytes: image.view_of(), pe: open_code(image)?, names: names_of([], []) }
+    assert analyze_x86(whole, 0x1060, 0)?.pseudo_c.contains("double __thiscall sub_1060(game::Player* param_1, float param_2) {")
+    // mov eax, [esp + 4]; add eax, [ecx + 4]; ret 4, which has an integer and gives one
+    let whole_number = override_x86(REAL_X86, "8b442404 034104 c20400")
+    let other = Image { bytes: whole_number.view_of(), pe: open_code(whole_number)?, names: names_of([], []) }
+    assert analyze_x86(other, 0x1060, 0)?.pseudo_c.contains("int __thiscall sub_1060(game::Player* param_1, int param_2) {")
+    // mov eax, [esp + 4]; add eax, [ecx + 4]; ret 16, which reads half of the double as an integer. Nothing tells what the other half is then.
+    assert method_c_x86(override_x86(MIXED_X86, "8b442404 034104 c21000")).starts_with("no pseudocode for this 32-bit x86 function: ")
+    // mov eax, [ecx + 4]; ret 8, which removes other parameters
+    assert method_c_x86(override_x86(MIXED_X86, "8b4104 c20800")) == "no pseudocode for this 32-bit x86 function: arithmetic on an unknown value at rva 0x1060 is not supported"
+}
+
+test "a method in a 32-bit x86 file takes no types from another when a method is shared or the base class is not certain" {
+    // mov eax, [ecx + 4]; ret 16
+    let own = "8b4104 c21000"
+    assert method_c_x86(override_x86(MIXED_X86, own.clone())).contains("double param_2")
+    let cases: [(u64, [u32]); 8] = [
+        // The method, or the one that it overrides, is in two entries of its vtable, in the vtable of another class, or somewhere without a name.
+        (0x27A4, [0x1000_1060]), (0x26A4, [0x1000_1040]), (0x29A0, [0x1000_1060]), (0x29A0, [0x1000_1040]), (0x2A00, [0x1000_1040]),
+        // The base class is at an offset in the object, or a virtual one, or there are two next to each other.
+        (0x267C, [8]), (0x2680, [0]), (0x2778, [0]),
+    ]
+    for (at, words) in cases {
+        let image = override_x86(MIXED_X86, own.clone())
+        put_class_x86(mut image, 0x2900, 0, ".?AVEnemy@game@@")
+        put_words(mut image, 0x29A0, [0x1000_1000])
+        put_words(mut image, at, words)
+        assert method_c_x86(image) == "no pseudocode for this 32-bit x86 function: arithmetic on an unknown value at rva 0x1060 is not supported"
+    }
+    // The class has no base class.
+    let alone = override_x86(MIXED_X86, own)
+    put_words(mut alone, 0x2768, [1])
+    assert method_c_x86(alone) == "no pseudocode for this 32-bit x86 function: arithmetic on an unknown value at rva 0x1060 is not supported"
+}
 /// `Max`, which calls a function at 0x1040 that stores two vtables of `game::Player` in an object, and their RTTI.
 priv fn with_player_x86() -> Vec<u8> {
     // call 0x1040; ret

@@ -579,6 +579,13 @@ priv struct Machine {
     class: str = ""
     /// Whether only the vtable that the function is in tells that class.
     inherent: bool = false
+    /// The class of the method that the function is, and what the one that it overrides tells about its types.
+    heir: Option<(str, Shared)> = .None
+    /// Whether such a method was read without its object in `ecx`, which it does not use, and whether that is right because it cannot be read with it.
+    skips: bool = false
+    stays: bool = false
+    /// The returns, as indexes in `said`, of a 1 or 0 that can be a `float` as well as a `double`.
+    loose: Vec<u64> = []
     /// How many branches and calls this is in.
     nest: u64
     /// How many loops this is in.
@@ -685,6 +692,30 @@ priv struct Callee {
     in_registers: u64 = 0
     /// Its prototype, when it is an import.
     declared: str
+    /// What a method that overrides it can take over, when it is a method of one class.
+    shares: Option<Shared> = .None
+}
+
+/// What the code of a method tells about its types, for those that override it.
+priv struct Shared {
+    /// The type of its result, as in `Machine.returns`, and what that points to when it is a typed pointer.
+    returns: str
+    points: Option<Pointee>
+    /// By parameter, as in `Machine.params`, with the object first.
+    words: Vec<Word>
+    /// The fields of its object.
+    fields: Vec<Part>
+}
+
+/// A parameter of 4 bytes, or a part of a longer one.
+priv struct Word {
+    /// Its type in C. It is `*` for a pointer, `()` for one that is called, and nothing for a part that is not the first.
+    kind: str
+    /// How many parameters of 4 bytes it has.
+    size: u64
+    to: Pointee
+    /// As in `Machine.functions`.
+    called: Option<(u64, str, Vec<str>, Convention)>
 }
 
 /// What reading a function gives.
@@ -1938,14 +1969,16 @@ priv fn Machine.virtual_target(mut m: Machine, image: view Image, starts: [Funct
     if entry != "$table[${offset / 4}]" { return .None }
     let target: u64 = followed(image.bytes, image.pe, slot)?
     if import_behind_x86(image, target) is .Some(_) { return .None }
-    if is_start(starts, target) {
-        let _ = callee_of(image, starts, starts_to(starts, target) - 1, mut seen, depth)?
-    } else {
-        if !seen.contains(target) && !enters_x86(image, starts, target) { return .None }
-        let more: Vec<FunctionStart> = with_start(starts, target)
-        let _ = callee_of(image, more, starts_to(more, target) - 1, mut seen, depth)?
-    }
+    let _ = method_callee(image, starts, target, mut seen, depth)?
     .Some((target, entry))
+}
+
+/// `callee_of` for the method at `target`, which `starts` can lack.
+priv fn method_callee(image: view Image, starts: [FunctionStart], target: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) -> Option<Callee> {
+    if is_start(starts, target) { return callee_of(image, starts, starts_to(starts, target) - 1, mut seen, depth) }
+    if !seen.contains(target) && !enters_x86(image, starts, target) { return .None }
+    let more: Vec<FunctionStart> = with_start(starts, target)
+    callee_of(image, more, starts_to(more, target) - 1, mut seen, depth)
 }
 
 /// Moves the stack pointer by `by`, and gives where it was.
@@ -3861,7 +3894,94 @@ priv fn Machine.signature(m: Machine) -> Option<Callee> {
         if m.twords.contains(k) || (k > 0 && m.twords.contains(k - 1)) { continue }
         casts.push(if m.twords.contains(k + 1) { "long double" } else if m.doubles.contains(k + 1) { "double" } else if m.longs.contains(k + 1) { wide_type(true) } else if m.floats.contains(k + 1) { "float" } else { "" })
     }
-    .Some(Callee { casts, returns: kind != "", pointer: false, signed: kind == wide_type(true), wide, real: kind == "double", single: kind == "float", tword: kind == "long double", points: m.gives_to.clone(), cleans: m.removed() != 0, in_registers: m.in_registers, declared: "" })
+    .Some(Callee { casts, returns: kind != "", pointer: false, signed: kind == wide_type(true), wide, real: kind == "double", single: kind == "float", tword: kind == "long double", points: m.gives_to.clone(), cleans: m.removed() != 0, in_registers: m.in_registers, declared: "", shares: m.shared() })
+}
+
+/// What the function that was read into `m` has for those that override it. None when it is no method of one class, or one that stores a vtable, as constructors and destructors do.
+priv fn Machine.shared(m: Machine) -> Option<Shared> {
+    if m.in_registers != 1 || !m.inherent || m.class == "" { return .None }
+    let words: Vec<Word> = []
+    for n in 1..m.params.len() + 1 {
+        let (kind, size): (str, u64) = if m.twords.contains(n) { ("long double", 3) } else if m.doubles.contains(n) { ("double", 2) } else if m.longs.contains(n) { (wide_type(true), 2) }
+            else if m.floats.contains(n) { ("float", 1) } else if m.functions.contains(n) { ("()", 1) } else if m.pointees[n - 1].parts.len() != 0 { ("*", 1) } else { (m.params[n - 1].clone(), 1) }
+        if m.doubles.contains(n - 1) || m.longs.contains(n - 1) || m.twords.contains(n - 1) || (n > 1 && m.twords.contains(n - 2)) { kind = "" }
+        words.push(Word { kind, size, to: m.pointees[n - 1].clone(), called: m.functions.get_cloned(n) })
+    }
+    let fields: Vec<Part> = if m.pointees[0].stride == 0 { m.pointees[0].parts.clone() } else { [] }
+    .Some(Shared { returns: m.returns.clone() ?? "", points: m.gives_to.clone(), words, fields })
+}
+
+/// Finds what the method at `rva` that this function is overrides, and gives its result the type of that one where its own code fits both. Such a method that does not use
+/// its object looks like a function without it, so it is then refused to be read again with it. One that removes other parameters overrides nothing here.
+priv fn Machine.inherit(mut m: Machine, image: view Image, starts: [FunctionStart], rva: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) fails { BadImage } {
+    let alone: bool = m.in_registers == 0
+    if m.in_registers > 1 { return }
+    if alone {
+        // A search of the data for each function takes long, and what has parameters that it does not remove is no method.
+        if m.stays || (m.removed() == 0 && (m.params.len() != 0 || m.calls.len() != 0)) { return }
+    } else if !m.inherent && (m.class != "" || m.pointees[0].parts.len() != 0) { return }
+    let .Some((class, target)) = overridden_x86(image.bytes, image.pe, rva) else { return }
+    if import_behind_x86(image, target) is .Some(_) { return }
+    let .Some(callee) = method_callee(image, starts, target, mut seen, depth) else { return }
+    let .Some(from) = callee.shares.clone() else { return }
+    if m.removed() != (from.words.len().to_i64() - 1) * 4 { return }
+    if alone {
+        m.skips = true
+        fail m.refuse("a method that does not use its object")
+    }
+    let kind: str = m.returns.clone() ?? ""
+    // Whether every return gives a 1 or 0 of either type, or a null pointer.
+    let (loose, null): (bool, bool) = (m.ends.len() != 0, m.ends.len() != 0)
+    for k in m.ends {
+        let text: str = m.said[k].text.clone()
+        if !m.loose.contains(k) || !(text is "return 0.0;" | "return 1.0;") { loose = false }
+        if text != "return 0;" { null = false }
+    }
+    if kind == "double" && from.returns == "float" && loose {
+        for k in m.ends { m.said[k].text = if m.said[k].text == "return 0.0;" { "return 0.0f;" } else { "return 1.0f;" } }
+        m.returns = .Some("float")
+    }
+    if kind == "int" && from.points is .Some(_) && null { m.gives_to = from.points.clone() }
+    m.heir = .Some((class, from))
+}
+
+/// Gives each parameter that the code of an override does not read the type that it has in the method that it overrides, and each field that is only written the sign there.
+/// What its own code uses stays as it is. `numbers` is whether each parameter is in the C as a number.
+priv fn Machine.take_shared(mut m: Machine, numbers: [bool]) {
+    let .Some((class, from)) = m.heir.clone() else { return }
+    while m.params.len() < from.words.len() { m.params.push(""); m.pointees.push(Pointee {}) }
+    for n in 2..from.words.len() + 1 {
+        let word: Word = from.words[n - 1].clone()
+        if word.kind == "" || n + word.size > from.words.len() + 1 { continue }
+        let open: bool = true
+        for k in n..n + word.size { if m.params[k - 1] != "" { open = false } }
+        if !open { continue }
+        for k in n..n + word.size { m.params[k - 1] = "int" }
+        match word.kind {
+            "long double" => { m.twords.insert(n, m.rva) },
+            "double" => { m.doubles.insert(n, m.rva) },
+            "float" => { m.floats.insert(n, m.rva) },
+            "*" => { m.pointees[n - 1] = word.to.clone() },
+            "()" => { if word.called.clone() is .Some(called) { m.functions.insert(n, called) } },
+            _ => { if word.size == 2 { m.longs.insert(n, m.rva) } else { m.params[n - 1] = word.kind.clone() } },
+        }
+    }
+    if m.pointees[0].parts.len() == 0 {
+        if numbers[1] { return }
+        // All that is known is that it starts with its vtable.
+        m.pointees[0].parts.push(Part { offset: 0, size: 4, kind: "int" })
+        m.class = class
+        m.inherent = true
+        return
+    }
+    if m.pointees[0].stride != 0 { return }
+    for k in 0..m.pointees[0].parts.len() {
+        for part in from.fields {
+            if part.offset != m.pointees[0].parts[k].offset || part.size != m.pointees[0].parts[k].size { continue }
+            // Another type than an integer would change what the C writes.
+            if m.pointees[0].parts[k].kind == "" && part.kind.starts_with("unsigned ") { m.pointees[0].parts[k].kind = part.kind.clone() }
+        }
+    }
 }
 
 /// How many bytes of parameters the function removes when it returns.
@@ -5626,7 +5746,9 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
         let n: u64 = m.whole_parameter(m.regs[EAX])
         let pointer: bool = n != NONE && m.pointees[n - 1].parts.len() != 0
         if !pointer && !(m.regs[EAX] is .Lost | .Nothing | .Control { .. }) && m.regs[EAX] != .Entry(EAX) { fail m.refuse("a return with a result on the x87 stack and something else in eax") }
-        return m.gives(if m.exprs[m.top].tword { "long double" } else if m.exprs[m.top].single { "float" } else { "double" }, "return ${m.exprs[m.top].text};")?
+        m.gives(if m.exprs[m.top].tword { "long double" } else if m.exprs[m.top].single { "float" } else { "double" }, "return ${m.exprs[m.top].text};")?
+        if m.exprs[m.top].either { m.loose.push(m.said.len() - 1) }
+        return
     }
     // A function that returns an `int` can have cleared edx for something else, so all other returns have to agree.
     if !m.plain && m.regs[EDX] == .Number(0) && m.cleared.contains(EDX.to_i64()) && m.is_masked(m.regs[EAX]) {
@@ -7731,6 +7853,7 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
             fail m.refuse("a parameter that is a pointer and also a number")
         }
     }
+    m.take_shared(numbers)
     if m.removes is .Some((size, rva)) {
         if if m.in_registers == 0 { size != 0 && !m.is_stdcall() } else { !m.is_register_call(numbers) } {
             m.rva = rva
@@ -8045,9 +8168,13 @@ priv fn read_joined(image: view Image, starts: [FunctionStart], index: u64, span
     // Comparisons are only joined by `&&` or `||` when no `if` or loop in another one has them, except those that start in `separate`.
     let joins: bool = chains
     let separate: Vec<u64> = []
+    // An override that does not use its object is read with it, and without it again if that does not work.
+    let skips: bool = false
+    let stays: bool = false
     while true {
         let m: Machine = machine_at(span.start, depth)
         m.in_registers = in_registers
+        m.stays = stays
         m.split_loads = split_loads
         m.shifted = shifted.clone()
         for h in halves {
@@ -8080,6 +8207,18 @@ priv fn read_joined(image: view Image, starts: [FunctionStart], index: u64, span
         for k in 0..pairs.len() { ordered.push(if pairs[k].clone() is .Some(pair) { !(pair.jump is "je" | "jne") } else { false }) }
         let pseudo_c: str = m.all_c(image, starts, starts[index].name, insns.clone(), g, pairs, shorts, rounds, breaks, mut seen, depth) catch {
             BadImage { reason: why } => {
+                if m.skips || (skips && !stays && in_registers == 2) {
+                    stays = skips
+                    skips = true
+                    in_registers = if stays { 0 } else { 1 }
+                    halves = []
+                    split_loads = false
+                    skip = []
+                    reason = ""
+                    plain = false
+                    apart = false
+                    continue
+                }
                 // One of them can still turn out to be no comparison of 8 bytes, which is not about joining them.
                 if m.split != NONE && m.odd == NONE { separate.push(m.split); continue }
                 if !joins && is_tangled(why) { joins = true; continue }
@@ -8136,7 +8275,8 @@ priv fn read_joined(image: view Image, starts: [FunctionStart], index: u64, span
             },
         }
         // Only its callers tell a thiscall or fastcall function without parameters on the stack from one that just uses `ecx` or `edx`.
-        if in_registers != 0 && m.removed() == 0 {
+        // One that overrides a thiscall method is one too.
+        if in_registers != 0 && m.removed() == 0 && !(m.heir is .Some(_)) {
             let shown: Map<u64, bool> = Map.new()
             if !calls_with_registers(image, starts, span.start, in_registers, mut shown) {
                 if kept is .Some(_) { break }
@@ -8147,7 +8287,7 @@ priv fn read_joined(image: view Image, starts: [FunctionStart], index: u64, span
         let calls: Vec<Call> = []
         for c in m.calls { if c.to_rva != NONE { calls.push(c.clone()) } }
         let read: Reading = Reading { pseudo_c, callee: m.signature(), calls }
-        if !m.idle || kept is .Some(_) { return read }
+        if !m.idle || kept is .Some(_) || m.heir is .Some(_) { return read }
         let more: u64 = 0
         for count in in_registers + 1..3 {
             let shown: Map<u64, bool> = Map.new()
@@ -8352,6 +8492,7 @@ priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart]
     let p: Paths = Paths { insns, g, o, kids, entries, latch, left, exit, broken, ended, turns, after: rounds.after, goes: rounds.goes, pairs, shorts }
     let _ = m.walk(image, starts, p, 0, NONE, false, mut seen, depth)?
     m.find_class(image)
+    m.inherit(image, starts, p.insns[0].rva, mut seen, depth)?
     m.result(name)?
 }
 
